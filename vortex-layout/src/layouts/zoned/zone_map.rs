@@ -9,6 +9,7 @@ use vortex_aggregates::all_nan::AllNan;
 use vortex_aggregates::all_non_nan::AllNonNan;
 use vortex_aggregates::all_non_null::AllNonNull;
 use vortex_aggregates::all_null::AllNull;
+use vortex_aggregates::stat_aggregate_fn;
 use vortex_array::ArrayRef;
 use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
@@ -281,7 +282,7 @@ impl ZoneMap {
     }
 
     fn stat_field_expr(&self, stat: Stat) -> Option<Expression> {
-        self.aggregate_field_expr(&stat.aggregate_fn()?)
+        self.aggregate_field_expr(&stat_aggregate_fn(stat)?)
     }
 }
 
@@ -344,6 +345,7 @@ mod tests {
     use std::sync::Arc;
 
     use rstest::rstest;
+    use vortex_aggregates::stat_aggregate_fn;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
@@ -387,7 +389,7 @@ mod tests {
     ) -> VortexResult<ZoneMap> {
         let aggregate_fns: Arc<[AggregateFnRef]> = stats
             .iter()
-            .map(|(stat, _)| stat.aggregate_fn().vortex_expect("stat with an aggregate"))
+            .map(|(stat, _)| stat_aggregate_fn(*stat).vortex_expect("stat with an aggregate"))
             .collect();
         let fields: Vec<_> = aggregate_fns
             .iter()

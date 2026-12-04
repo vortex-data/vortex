@@ -73,7 +73,9 @@ fn zone_map(
     segment: u32,
 ) -> (LayoutRef, NonZeroUsize, Arc<[AggregateFnRef]>) {
     let aggregate_fns: Arc<[AggregateFnRef]> =
-        Arc::from([stat.aggregate_fn().vortex_expect("stat with an aggregate")]);
+        Arc::from([
+            vortex_aggregates::stat_aggregate_fn(stat).vortex_expect("stat with an aggregate")
+        ]);
     let zones = FlatLayout::new(
         ROWS.div_ceil(zone_len as u64),
         aggregate_stats_table_dtype(&column_dtype(), &aggregate_fns),
@@ -144,9 +146,9 @@ fn write_zoned(
         FlatLayoutStrategy::default(),
         ZonedLayoutOptions {
             block_size: NonZeroUsize::new(zone_len).vortex_expect("non zero"),
-            aggregate_fns: Some(Arc::from([stat
-                .aggregate_fn()
-                .vortex_expect("stat with an aggregate")])),
+            aggregate_fns: Some(Arc::from([
+                vortex_aggregates::stat_aggregate_fn(stat).vortex_expect("stat with an aggregate")
+            ])),
             ..Default::default()
         },
     );

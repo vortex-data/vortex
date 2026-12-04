@@ -15,7 +15,6 @@ use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::Dict;
@@ -33,6 +32,8 @@ use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_session::SessionExt;
 use vortex_session::VortexSession;
+
+use crate::sum::Sum;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();

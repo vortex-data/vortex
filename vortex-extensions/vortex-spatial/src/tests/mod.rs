@@ -15,10 +15,10 @@ mod wkb;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
+use vortex_aggregates::null_count::NullCount;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::StructArray;
 use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability;

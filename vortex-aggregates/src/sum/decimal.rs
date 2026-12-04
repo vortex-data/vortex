@@ -5,6 +5,15 @@ use itertools::Itertools;
 use num_traits::AsPrimitive;
 use num_traits::CheckedAdd;
 use num_traits::NumOps;
+use vortex_array::ExecutionCtx;
+use vortex_array::arrays::DecimalArray;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::DecimalDType;
+use vortex_array::dtype::DecimalType;
+use vortex_array::dtype::NativeDecimalType;
+use vortex_array::dtype::NativePType;
+use vortex_array::match_each_decimal_value_type;
+use vortex_array::scalar::DecimalValue;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
@@ -16,15 +25,6 @@ use super::SumState;
 use super::checked_add_sum_states;
 use super::primitive::sum_signed_valid;
 use super::sum_signed_all;
-use crate::ExecutionCtx;
-use crate::arrays::DecimalArray;
-use crate::dtype::DType;
-use crate::dtype::DecimalDType;
-use crate::dtype::DecimalType;
-use crate::dtype::NativeDecimalType;
-use crate::dtype::NativePType;
-use crate::match_each_decimal_value_type;
-use crate::scalar::DecimalValue;
 
 /// Accumulate a decimal array into the sum state.
 /// Returns Ok(true) if saturated (overflow), Ok(false) if not.
@@ -161,36 +161,41 @@ where
 
 #[cfg(test)]
 mod tests {
+
     use std::sync::LazyLock;
 
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::AggregateDTypes;
+    use vortex_array::aggregate_fn::AggregateFnVTable;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::arrays::DecimalArray;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::DecimalDType;
+    use vortex_array::dtype::NativeDecimalType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::Nullability::Nullable;
+    use vortex_array::dtype::i256;
+    use vortex_array::scalar::DecimalValue;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::scalar::ScalarValue;
+    use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
-    use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::aggregate_fn::AggregateDTypes;
-    use crate::aggregate_fn::AggregateFnVTable;
-    use crate::aggregate_fn::NumericalAggregateOpts;
-    use crate::aggregate_fn::fns::sum::Sum;
-    use crate::aggregate_fn::fns::sum::SumPartial;
-    use crate::aggregate_fn::fns::sum::SumState;
-    use crate::aggregate_fn::fns::sum::sum;
-    use crate::arrays::DecimalArray;
-    use crate::dtype::DType;
-    use crate::dtype::DecimalDType;
-    use crate::dtype::NativeDecimalType;
-    use crate::dtype::Nullability;
-    use crate::dtype::Nullability::Nullable;
-    use crate::dtype::i256;
-    use crate::scalar::DecimalValue;
-    use crate::scalar::Scalar;
-    use crate::scalar::ScalarValue;
-    use crate::validity::Validity;
+    use crate::sum::Sum;
+    use crate::sum::SumPartial;
+    use crate::sum::SumState;
+    use crate::sum::sum;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
 
     /// A partial whose running decimal sum is `value` (test-only helper bypassing scalar parsing).
     fn partial_with_decimal(value: DecimalValue) -> SumPartial {
@@ -545,7 +550,7 @@ mod tests {
         );
 
         // Drive accumulate through the vtable directly.
-        let columnar = crate::Columnar::Canonical(crate::Canonical::Decimal(decimal));
+        let columnar = vortex_array::Columnar::Canonical(vortex_array::Canonical::Decimal(decimal));
         Sum.accumulate(dtypes.args(&options), &mut state, &columnar, &mut ctx)?;
 
         let result = Sum.to_scalar(dtypes.args(&options), &state)?;

@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_array::ExecutionCtx;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::NativePType;
+use vortex_array::match_each_float_ptype;
 use vortex_compute::lane_kernels::IndexedFoldExt;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
-
-use crate::ExecutionCtx;
-use crate::arrays::PrimitiveArray;
-use crate::dtype::NativePType;
-use crate::match_each_float_ptype;
 
 pub(super) fn accumulate_primitive(
     count: &mut u64,
@@ -39,19 +38,24 @@ fn count_primitive_nans<T: NativePType>(
 
 #[cfg(test)]
 mod tests {
+
     use std::sync::LazyLock;
 
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
-    use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::aggregate_fn::fns::nan_count::nan_count;
-    use crate::arrays::PrimitiveArray;
-    use crate::validity::Validity;
+    use crate::nan_count::nan_count;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
 
     #[test]
     fn primitive_nan_count() -> VortexResult<()> {

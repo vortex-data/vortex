@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use vortex_aggregates::stat_aggregate_fn;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -78,7 +79,7 @@ pub(crate) fn legacy_stats_to_aggregates(
     let mut aggregate_fns = Vec::with_capacity(stats.len());
     let mut elements = Vec::with_capacity(stats.len());
     for stat in stats {
-        let Some(aggregate_fn) = stat.aggregate_fn() else {
+        let Some(aggregate_fn) = stat_aggregate_fn(*stat) else {
             continue;
         };
         let Some(stored) = fields.and_then(|fields| fields.field(stat.name())) else {
@@ -143,7 +144,7 @@ mod tests {
         let stored: Vec<_> = PRUNING_STATS
             .iter()
             .filter(|stat| fields.field(stat.name()).is_some())
-            .filter_map(Stat::aggregate_fn)
+            .filter_map(|stat| stat_aggregate_fn(*stat))
             .collect();
 
         let (aggregate_fns, _) =

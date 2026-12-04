@@ -514,8 +514,7 @@ mod test {
     fn stateless_aggregates_read_data_child() -> VortexResult<()> {
         // An integer column has no NaN count.
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let aggregate_fns = Arc::from([Stat::NaNCount
-            .aggregate_fn()
+        let aggregate_fns = Arc::from([vortex_aggregates::stat_aggregate_fn(Stat::NaNCount)
             .vortex_expect("NaN count aggregate")]);
         let read_ctx = ReadContext::new([]);
         let data = FlatLayout::new(9, dtype.clone(), SegmentId::from(0), read_ctx.clone());

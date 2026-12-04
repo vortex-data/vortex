@@ -5,48 +5,52 @@ use std::sync::LazyLock;
 
 use prost::Message;
 use rstest::rstest;
+use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
+use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::Accumulator;
+use vortex_array::aggregate_fn::AggregateDTypes;
+use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::DynAccumulator;
+use vortex_array::aggregate_fn::DynGroupedAccumulator;
+use vortex_array::aggregate_fn::GroupedAccumulator;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::DecimalArray;
+use vortex_array::arrays::ListViewArray;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::StructArray;
+use vortex_array::assert_arrays_eq;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::DecimalDType;
+use vortex_array::dtype::FieldNames;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::Nullability::Nullable;
+use vortex_array::dtype::PType;
+use vortex_array::proto::expr as pb;
+use vortex_array::scalar::Scalar;
+use vortex_array::scalar::ScalarValue;
+use vortex_array::stats::Precision;
+use vortex_array::stats::Stat;
+use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use super::SumV2;
 use super::sum_v2;
-use crate::ArrayRef;
-use crate::ExecutionCtx;
-use crate::IntoArray;
-use crate::VortexSessionExecute;
-use crate::aggregate_fn::Accumulator;
-use crate::aggregate_fn::AggregateDTypes;
-use crate::aggregate_fn::AggregateFnRef;
-use crate::aggregate_fn::AggregateFnVTable;
-use crate::aggregate_fn::AggregateFnVTableExt;
-use crate::aggregate_fn::DynAccumulator;
-use crate::aggregate_fn::DynGroupedAccumulator;
-use crate::aggregate_fn::GroupedAccumulator;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::sum::Sum;
-use crate::arrays::BoolArray;
-use crate::arrays::ChunkedArray;
-use crate::arrays::ConstantArray;
-use crate::arrays::DecimalArray;
-use crate::arrays::ListViewArray;
-use crate::arrays::PrimitiveArray;
-use crate::arrays::StructArray;
-use crate::assert_arrays_eq;
-use crate::dtype::DType;
-use crate::dtype::DecimalDType;
-use crate::dtype::FieldNames;
-use crate::dtype::Nullability;
-use crate::dtype::Nullability::Nullable;
-use crate::dtype::PType;
-use crate::proto::expr as pb;
-use crate::scalar::Scalar;
-use crate::scalar::ScalarValue;
-use crate::stats::Precision;
-use crate::stats::Stat;
-use crate::validity::Validity;
+use crate::sum::Sum;
 
-static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    crate::initialize(&session);
+    session
+});
 
 fn sum_with_options(array: &ArrayRef, options: NumericalAggregateOpts) -> VortexResult<Scalar> {
     let mut accumulator = Accumulator::try_new(SumV2, options, array.dtype().clone())?;
@@ -476,7 +480,7 @@ fn reference_sums(
         .ok_or_else(|| vortex_error::vortex_err!("no sum dtype"))?;
     let valid = validity.execute_mask(groups.len(), ctx)?;
     let mut builder =
-        crate::builders::builder_with_capacity_in(&dtype, groups.len(), ctx.allocator());
+        vortex_array::builders::builder_with_capacity_in(&dtype, groups.len(), ctx.allocator());
     for (group, &(offset, size)) in groups.iter().enumerate() {
         let sum = if valid.value(group) {
             let slice = elements.slice(offset as usize..(offset + size) as usize)?;

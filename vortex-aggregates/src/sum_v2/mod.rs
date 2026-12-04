@@ -10,6 +10,33 @@
 mod grouped;
 pub(crate) use grouped::BoolGroupedSumV2EncodingKernel;
 pub(crate) use grouped::PrimitiveGroupedSumV2EncodingKernel;
+use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
+use vortex_array::Canonical;
+use vortex_array::Columnar;
+use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::Accumulator;
+use vortex_array::aggregate_fn::AggregateArgs;
+use vortex_array::aggregate_fn::AggregateFnId;
+use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::DynAccumulator;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::arrays::Struct;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::FieldName;
+use vortex_array::dtype::FieldNames;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
+use vortex_array::dtype::StructFields;
+use vortex_array::scalar::Scalar;
+use vortex_array::scalar::ScalarValue;
+use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
+use vortex_array::stats::Precision;
+use vortex_array::stats::Stat;
+use vortex_array::stats::StatsProviderExt;
+use vortex_array::validity::Validity;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -18,41 +45,14 @@ use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-use crate::ArrayRef;
-use crate::ArrayView;
-use crate::Canonical;
-use crate::Columnar;
-use crate::ExecutionCtx;
-use crate::aggregate_fn::Accumulator;
-use crate::aggregate_fn::AggregateArgs;
-use crate::aggregate_fn::AggregateFnId;
-use crate::aggregate_fn::AggregateFnVTable;
-use crate::aggregate_fn::DynAccumulator;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::sum::Sum;
-use crate::aggregate_fn::fns::sum::SumState;
-use crate::aggregate_fn::fns::sum::accumulate_bool;
-use crate::aggregate_fn::fns::sum::accumulate_decimal;
-use crate::aggregate_fn::fns::sum::accumulate_primitive;
-use crate::aggregate_fn::fns::sum::checked_add_sum_states;
-use crate::aggregate_fn::fns::sum::make_zero_state;
-use crate::aggregate_fn::fns::sum::multiply_constant;
-use crate::arrays::Struct;
-use crate::arrays::struct_::StructArrayExt;
-use crate::builtins::ArrayBuiltins;
-use crate::dtype::DType;
-use crate::dtype::FieldName;
-use crate::dtype::FieldNames;
-use crate::dtype::Nullability;
-use crate::dtype::PType;
-use crate::dtype::StructFields;
-use crate::scalar::Scalar;
-use crate::scalar::ScalarValue;
-use crate::scalar_fn::builtin::operators::BooleanOperator;
-use crate::stats::Precision;
-use crate::stats::Stat;
-use crate::stats::StatsProviderExt;
-use crate::validity::Validity;
+use crate::sum::Sum;
+use crate::sum::SumState;
+use crate::sum::accumulate_bool;
+use crate::sum::accumulate_decimal;
+use crate::sum::accumulate_primitive;
+use crate::sum::checked_add_sum_states;
+use crate::sum::make_zero_state;
+use crate::sum::multiply_constant;
 
 const SUM_FIELD: &str = "sum";
 const IS_OVERFLOW_FIELD: &str = "is_overflow";
@@ -60,7 +60,7 @@ const IS_EMPTY_FIELD: &str = "is_empty";
 
 /// Return the SQL-style sum of an array.
 ///
-/// Unlike [`sum`](crate::aggregate_fn::fns::sum::sum), this returns null when the array has no
+/// Unlike [`sum`](crate::sum::sum), this returns null when the array has no
 /// valid values.
 pub fn sum_v2(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
     let mut acc = Accumulator::try_new(

@@ -11,7 +11,6 @@ use vortex_array::aggregate_fn::DynGroupedAccumulator;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::GroupedAccumulator;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::assert_arrays_eq;
@@ -26,6 +25,7 @@ use vortex_session::VortexSession;
 use crate::combined::PairOptions;
 use crate::count::Count;
 use crate::mean::Mean;
+use crate::null_count::NullCount;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
