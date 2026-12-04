@@ -203,6 +203,7 @@ jobs:
         if: startsWith(inputs.fuzz_target, 'file_scan_expr')
         env:
           MAX_CORPUS_FILES: 2000
+          MINIMIZE_DEADLINE: 600
         run: .github/scripts/minimize-fuzz-corpus.sh
         continue-on-error: true
 
