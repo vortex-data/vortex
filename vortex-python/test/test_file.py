@@ -204,7 +204,9 @@ def test_stream_pyarrow(tmpdir_factory) -> None:
         (pa.array([b"abc"], pa.binary(3)), "FixedSizeBinary Arrow imports"),
     ],
 )
-def test_write_reports_unsupported_arrow_type(tmp_path, as_reader: bool, array: pa.Array, error: str) -> None:
+def test_write_reports_unsupported_arrow_type(
+    tmp_path, as_reader: bool, array: pa.MonthDayNanoIntervalArray | pa.FixedSizeBinaryArray, error: str
+) -> None:
     table = pa.table({"unsupported": array})
     source = pa.RecordBatchReader.from_batches(table.schema, table.to_batches()) if as_reader else table
     dest = tmp_path / "x.vortex"
