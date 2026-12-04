@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+mod normalize;
+mod plugin;
 mod reader;
 pub mod writer;
 
 use std::sync::Arc;
 
 use reader::StructReader;
-use vortex_array::EmptyMetadata;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldMask;
@@ -23,9 +24,9 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 pub use writer::StructStrategy;
 
+use crate::EmptyLayoutData;
 use crate::Layout;
 use crate::LayoutChildType;
-use crate::LayoutDeserializeArgs;
 use crate::LayoutId;
 use crate::LayoutParts;
 use crate::LayoutReaderContext;
@@ -49,34 +50,11 @@ pub use Struct as StructLayoutEncoding;
 pub type StructLayout = Layout<Struct>;
 
 impl VTable for Struct {
-    type LayoutData = ();
-    type Metadata = EmptyMetadata;
+    type LayoutData = EmptyLayoutData;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.struct");
         *ID
-    }
-
-    fn metadata(_layout: &Layout<Self>) -> Self::Metadata {
-        EmptyMetadata
-    }
-
-    fn deserialize(
-        &self,
-        args: &LayoutDeserializeArgs<'_>,
-        _metadata: &EmptyMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        Layout::<Struct>::validate_children(args.dtype, args.children.nchildren())?;
-
-        for idx in 0..args.children.nchildren() {
-            let child_row_count = args.children.child_row_count(idx);
-            vortex_ensure_eq!(
-                child_row_count,
-                args.row_count,
-                "Struct child {idx} row count does not match parent"
-            );
-        }
-        Ok(())
     }
 
     fn nslots(layout: &Layout<Self>) -> usize {
@@ -153,7 +131,7 @@ impl Layout<Struct> {
             row_count,
             Vec::new(),
             OwnedLayoutChildren::layout_children(children),
-            (),
+            EmptyLayoutData,
         )
         .into_typed()
     }

@@ -17,7 +17,6 @@ use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::arrays::TemporalArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::assert_arrays_eq;
@@ -28,7 +27,6 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::extension::ExtId;
 use vortex_array::dtype::extension::ExtVTable;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::validity::Validity;
@@ -41,6 +39,8 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::TimeUnit;
 
 use super::detach_scalar;
 use super::is_constant_for_compression;
@@ -49,7 +49,11 @@ use crate::builtins::FloatDictScheme;
 use crate::builtins::IntDictScheme;
 use crate::builtins::StringDictScheme;
 
-static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    vortex_temporal::initialize(&session);
+    session
+});
 
 /// Constant detection is built into the compressor, so it must work with no schemes at all.
 fn empty_compressor() -> CascadingCompressor {
@@ -416,7 +420,7 @@ fn extension_with_constant_storage() -> VortexResult<()> {
     let array = ExtensionArray::new(dtype.erased(), storage).into_array();
     let mut ctx = SESSION.create_execution_ctx();
 
-    assert!(is_constant_for_compression(&array, &mut ctx)?);
+    assert!(is_constant_for_compression(&array, true, &mut ctx)?);
     let compressed = empty_compressor().compress(&array, &mut ctx)?;
     assert!(compressed.is::<Constant>());
     assert_arrays_eq!(compressed, array, &mut ctx);
@@ -451,7 +455,10 @@ fn encoded_storage_constant_detection(
     };
     let mut ctx = SESSION.create_execution_ctx();
 
-    assert_eq!(is_constant_for_compression(&array, &mut ctx)?, constant);
+    assert_eq!(
+        is_constant_for_compression(&array, true, &mut ctx)?,
+        constant
+    );
     let compressed = empty_compressor().compress(&array, &mut ctx)?;
     assert_arrays_eq!(compressed, array, &mut ctx);
     Ok(())
@@ -492,7 +499,10 @@ fn string_and_binary_constants(
     )
     .into_array();
     let mut ctx = SESSION.create_execution_ctx();
-    assert_eq!(is_constant_for_compression(&array, &mut ctx)?, constant);
+    assert_eq!(
+        is_constant_for_compression(&array, true, &mut ctx)?,
+        constant
+    );
     let compressed =
         CascadingCompressor::new(vec![&StringDictScheme]).compress(&array, &mut ctx)?;
     assert_arrays_eq!(compressed, array, &mut ctx);
@@ -546,7 +556,7 @@ fn binary_references(
     )?
     .into_array()
     .slice(1..99)?;
-    assert!(is_constant_for_compression(&array, &mut ctx)?);
+    assert!(is_constant_for_compression(&array, true, &mut ctx)?);
     let compressed = empty_compressor().compress(&array, &mut ctx)?;
     assert_arrays_eq!(compressed, array, &mut ctx);
     Ok(())
@@ -573,7 +583,7 @@ fn values_under_nulls_are_ignored(
 ) -> VortexResult<()> {
     let array = if sliced { array.slice(1..99)? } else { array };
     let mut ctx = SESSION.create_execution_ctx();
-    assert!(is_constant_for_compression(&array, &mut ctx)?);
+    assert!(is_constant_for_compression(&array, true, &mut ctx)?);
     let compressed = empty_compressor().compress(&array, &mut ctx)?;
     assert!(compressed.is::<Masked>());
     assert!(compressed.children()[0].is::<Constant>());

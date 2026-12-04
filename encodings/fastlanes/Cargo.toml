@@ -45,6 +45,7 @@ vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-bench-support = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-fastlanes = { path = ".", features = ["_test-harness"] }
+vortex-hegel = { workspace = true }
 vortex-sparse = { workspace = true }
 
 [features]
@@ -103,6 +104,10 @@ harness = false
 
 [[bench]]
 name = "delta_decode"
+harness = false
+
+[[bench]]
+name = "for_stack_decode"
 harness = false
 
 [[bench]]

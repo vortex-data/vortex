@@ -17,6 +17,7 @@ use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::fns::is_constant::is_constant;
+use vortex_array::aggregate_fn::fns::is_constant::supports_is_constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::MaskedArray;
 use vortex_array::arrays::VarBinView;
@@ -44,24 +45,31 @@ const CONSTANT_SCHEME_ID: SchemeId = SchemeId {
 
 /// Checks for equal valid values without generating compression statistics.
 ///
-/// The caller has already handled empty and all-null arrays. Unsupported nullable storage types
-/// conservatively return false. All-valid arrays reuse the ordinary constant check.
+/// The caller has already handled empty and all-null arrays. All-valid arrays reuse the ordinary
+/// constant check when [`supports_is_constant`] allows their dtype. Arrays that neither check
+/// supports conservatively return false, so that the compressor keeps them as they are.
 pub(crate) fn is_constant_for_compression(
     array: &ArrayRef,
+    allow_masked: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let mask = array.validity()?.execute_mask(array.len(), ctx)?;
     let Some(first) = mask.first() else {
         return Ok(!array.is_empty());
     };
+    if !allow_masked && !mask.all_true() {
+        return Ok(false);
+    }
 
     Ok(match array.clone().execute::<Columnar>(ctx)? {
         Columnar::Constant(_) => true,
         Columnar::Canonical(Canonical::Extension(array)) => {
             // Compare storage before consulting extension min/max, which can hide NaNs.
-            is_constant_for_compression(array.storage_array(), ctx)?
+            is_constant_for_compression(array.storage_array(), allow_masked, ctx)?
         }
-        Columnar::Canonical(_) if mask.all_true() => is_constant(array, ctx)?,
+        Columnar::Canonical(_) if mask.all_true() && supports_is_constant(array.dtype()) => {
+            is_constant(array, ctx)?
+        }
         Columnar::Canonical(Canonical::Primitive(array)) => {
             match_each_native_ptype!(array.ptype(), |T| {
                 let values = array.as_slice::<T>();

@@ -26,8 +26,8 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::extension::datetime::Date;
-use vortex_array::extension::datetime::TimeUnit;
+use vortex_array::dtype::extension::ExtId;
+use vortex_array::dtype::extension::ForeignExtDType;
 use vortex_array::kernel::ExecuteParentKernel;
 use vortex_array::matcher::Matcher;
 use vortex_array::optimizer::rules::ArrayParentReduceRule;
@@ -36,6 +36,7 @@ use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::fill_null::*;
 use vortex_array::scalar_fn::builtin::numeric::Numeric;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
@@ -49,6 +50,18 @@ use crate::lit;
 use crate::root;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+#[expect(clippy::disallowed_methods, reason = "test-only ID")]
+fn generic_i32_extension() -> DType {
+    DType::Extension(
+        ForeignExtDType::from_parts(
+            ExtId::new("test.generic"),
+            vec![],
+            DType::Primitive(PType::I32, Nullability::Nullable),
+        )
+        .vortex_expect("valid test extension dtype"),
+    )
+}
 
 #[test]
 fn test_fill_null_rejects_other_base_type_for_non_nullable_input() -> VortexResult<()> {
@@ -264,7 +277,7 @@ fn evaluate_non_nullable_input() {
 #[case::decimal(DType::Decimal(DecimalDType::new(19, 2), Nullability::Nullable))]
 #[case::utf8(DType::Utf8(Nullability::Nullable))]
 #[case::binary(DType::Binary(Nullability::Nullable))]
-#[case::date(DType::Extension(Date::new(TimeUnit::Days, Nullability::Nullable).erased()))]
+#[case::extension(generic_i32_extension())]
 fn supported_dtypes_fill_mixed_validity(
     #[case] dtype: DType,
     #[values(Nullability::NonNullable, Nullability::Nullable)] fill_nullability: Nullability,
@@ -342,6 +355,7 @@ fn executes_non_columnar_input_iteratively() -> VortexResult<()> {
         .compare(
             ConstantArray::new(2i32, 3).into_array(),
             CompareOperator::Gt,
+            CompareMode::TOTAL_ORDER,
         )?;
 
     let result = input.fill_null(Scalar::from(false))?;

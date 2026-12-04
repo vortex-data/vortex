@@ -52,6 +52,7 @@ pub use exprs::cast;
 pub use exprs::checked_add;
 pub use exprs::col;
 pub use exprs::compare;
+pub use exprs::compare_with_mode;
 pub use exprs::eq;
 pub use exprs::fill_null;
 pub use exprs::get_item;
@@ -79,12 +80,15 @@ pub use vortex_array::expr::ExactBoundExpr;
 pub use vortex_array::expr::ExactIdentity;
 pub use vortex_array::expr::ExactKey;
 pub use vortex_array::expr::WeakBoundExprKey;
-use vortex_array::scalar_fn::session::ScalarFnSessionExt;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_session::VortexSession;
 
+use crate::lambda::row_count::RowCount;
 use crate::stats::stat_fn::StatFn;
 
 /// Register the scalar functions this crate defines with the session.
 pub fn initialize(session: &VortexSession) {
-    session.scalar_fns().register(StatFn);
+    session.register_scalar_fn(StatFn);
+    session.kernels().register_scalar_fn(RowCount);
 }

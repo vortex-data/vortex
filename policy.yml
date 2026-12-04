@@ -7,7 +7,7 @@ policy:
     - or:
         - a vortex committer has approved
         - an untouched renovate pull request has an allowed approval
-    - claude or codex authored pull requests have two committer approvals
+    - agent authored pull requests have two committer approvals
     - core edition changes have an edition owner approval
   disapproval:
     options:
@@ -15,13 +15,11 @@ policy:
         disapprove:
           comments:
             - ":-1:"
-            - "-1"
             - "👎"
           github_review: true
         revoke:
           comments:
             - ":+1:"
-            - "+1"
             - "👍"
           github_review: true
     requires:
@@ -34,7 +32,6 @@ approval_defaults:
     methods:
       comments:
         - ":+1:"
-        - "+1"
         - "👍"
       comment_patterns: []
       github_review: true
@@ -72,7 +69,7 @@ approval_rules:
       teams:
         - "vortex-data/committers"
 
-  - name: claude or codex authored pull requests have two committer approvals
+  - name: agent authored pull requests have two committer approvals
     description: "Requires two approvals from the Committers team when an agent GitHub App opened the pull request."
     if:
       has_author_in:
@@ -82,7 +79,7 @@ approval_rules:
           - "openai-codex[bot]"
           - "claude-code[bot]"
           - "claude[bot]"
-          - "vortex-claude[bot]"
+          - "devin-ai-integration[bot]"
     requires:
       count: 2
       teams:

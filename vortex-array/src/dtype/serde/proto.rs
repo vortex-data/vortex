@@ -55,6 +55,7 @@ impl DType {
             )),
             DtypeType::Utf8(u) => Ok(Self::Utf8(u.nullable.into())),
             DtypeType::Binary(b) => Ok(Self::Binary(b.nullable.into())),
+            DtypeType::FixedSizeBinary(b) => Ok(Self::FixedSizeBinary(b.size, b.nullable.into())),
             DtypeType::List(l) => {
                 let nullable = l.nullable.into();
                 Ok(Self::List(
@@ -105,13 +106,13 @@ impl DType {
                 map.nullable.into(),
             )),
             DtypeType::Struct(s) => Ok(Self::Struct(
-                StructFields::new(
+                StructFields::try_new(
                     s.names.iter().map(|s| s.as_str()).collect(),
                     s.dtypes
                         .iter()
                         .map(|dt| DType::from_proto(dt, session))
                         .collect::<VortexResult<Vec<_>>>()?,
-                ),
+                )?,
                 s.nullable.into(),
             )),
             DtypeType::Union(u) => {
@@ -181,6 +182,12 @@ impl TryFrom<&DType> for pb::DType {
                 DType::Binary(null) => DtypeType::Binary(pb::Binary {
                     nullable: (*null).into(),
                 }),
+                DType::FixedSizeBinary(size, null) => {
+                    DtypeType::FixedSizeBinary(pb::FixedSizeBinary {
+                        size: *size,
+                        nullable: (*null).into(),
+                    })
+                }
                 DType::List(edt, null) => DtypeType::List(Box::new(pb::List {
                     element_type: Some(Box::new(edt.as_ref().try_into()?)),
                     nullable: (*null).into(),
@@ -307,12 +314,15 @@ mod tests {
     use crate::dtype::proto::dtype::d_type::DtypeType;
     use crate::dtype::proto::dtype::field::FieldType;
     use crate::dtype::test::SESSION;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::extension::tests::extension_dtype;
 
     fn round_trip_dtype(dtype: &DType) -> DType {
+        round_trip_dtype_with_session(dtype, &SESSION)
+    }
+
+    fn round_trip_dtype_with_session(dtype: &DType, session: &VortexSession) -> DType {
         let pb_dtype = pb::DType::try_from(dtype).unwrap();
-        DType::from_proto(&pb_dtype, &SESSION).expect("Failed to convert from protobuf")
+        DType::from_proto(&pb_dtype, session).expect("Failed to convert from protobuf")
     }
 
     #[test]
@@ -326,6 +336,8 @@ mod tests {
             DType::Primitive(PType::F64, Nullability::NonNullable),
             DType::Utf8(Nullability::Nullable),
             DType::Binary(Nullability::NonNullable),
+            DType::FixedSizeBinary(16, Nullability::NonNullable),
+            DType::FixedSizeBinary(4, Nullability::Nullable),
         ];
 
         for dtype in test_cases {
@@ -454,11 +466,16 @@ mod tests {
     }
 
     #[test]
-    fn test_extension_round_trip() {
-        let ext_dtype =
-            DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullability::Nullable).erased());
-        let converted = round_trip_dtype(&ext_dtype);
+    fn test_extension_round_trip() -> VortexResult<()> {
+        let ext_dtype = DType::Extension(extension_dtype(
+            vec![0],
+            DType::Primitive(PType::I64, Nullability::Nullable),
+        )?);
+        let session = VortexSession::empty();
+        session.allow_unknown();
+        let converted = round_trip_dtype_with_session(&ext_dtype, &session);
         assert_eq!(ext_dtype, converted);
+        Ok(())
     }
 
     #[test]
@@ -719,10 +736,10 @@ mod tests {
 
     #[test]
     fn test_missing_extension_storage() {
-        // Use a registered extension type ID so we can reach the storage_dtype check
+        // Storage presence is validated before looking up the extension ID in the registry.
         let pb_dtype = pb::DType {
             dtype_type: Some(DtypeType::Extension(Box::new(pb::Extension {
-                id: "vortex.date".to_string(),
+                id: "test.generic".to_string(),
                 storage_dtype: None,
                 metadata: None,
             }))),

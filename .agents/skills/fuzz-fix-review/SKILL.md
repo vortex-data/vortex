@@ -52,8 +52,10 @@ The nightly toolchain for `cargo fuzz` is `$NIGHTLY_TOOLCHAIN` in CI. Outside CI
 Decide whether a Vortex maintainer should spend time reviewing this fix as a pull request. Approve
 only when all of the following hold.
 
-- **The crash is gone.** Re-run the input yourself:
-  `cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none $target $crash_input -- -runs=1 -rss_limit_mb=0`.
+- **The crash is gone.** Re-run the input yourself (use `-rss_limit_mb=2048` when the crash file
+  starts with `oom-`, and `-rss_limit_mb=0` otherwise):
+  `cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none $target $crash_input -- -runs=1 -rss_limit_mb=$rss_limit_mb
+  --corruption-files=fuzz/corruption_files`.
 - **The fix addresses the cause, not the symptom.** Find the code that creates the invalid value,
   and check that the fix is there, or explains why it can't be. These are signs of a symptom fix:
   catching or ignoring the panic; turning an error into a fallback (a null, an unknown or a default)
@@ -97,7 +99,8 @@ these fields:
 ```json
 {
   "verdict": "approve",
-  "summary": "One paragraph: the root cause and the line that creates the invalid value, whether the fix addresses it, and what you ran.",
+  "title": "Imperative PR title, at most 72 chars, no prefix or trailing period",
+  "summary": "1-3 sentences of plain prose explaining the root cause and why this fix was chosen.",
   "checks": {"crash_fixed": true, "regression_test_passes": true, "clippy_clean": true, "fmt_clean": true},
   "findings": [
     {"file": "path/to/file.rs", "line": 123, "severity": "blocking", "issue": "...", "suggestion": "..."}
@@ -107,7 +110,16 @@ these fields:
 
 `verdict` is `approve` or `request_changes`. A finding is `blocking` when a maintainer would reject
 the pull request because of it, and `nit` otherwise. Use `request_changes` only when at least one
-finding is blocking or a check fails; approve when nits are the only findings. Set a check to `false`
-when you could not run it, and say why in the summary.
+finding is blocking or a check fails; approve when nits are the only findings. Keep each finding
+concise (one or two sentences).
+
+`title` and `summary` become the pull request title and description (and squash-merge commit
+message), so follow the Pull Requests section of `AGENTS.md`:
+
+- `title`: imperative mood, at most 72 characters, no trailing period, and no `fix:`/`fix(fuzz):`
+  prefix; describe the corrected behaviour rather than the crash symptom.
+- `summary`: 1-3 sentences of plain prose explaining why the change is needed and why this approach
+  was chosen. Leave out headings, commands run, check inventories, file walkthroughs, and test
+  lists. If a check could not be run, set it to `false` and note why in one sentence.
 
 End your reply with the verdict and the findings in Markdown, so that the author can act on them.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_array::ArrayDataRef;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
@@ -18,10 +19,13 @@ use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::DType;
 use vortex_array::kernel::ExecuteParentKernel;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::builtin::fill_null::FillNull;
+use vortex_array::scalar_fn::builtin::fill_null::fill_dtype_matches;
 use vortex_array::scalar_fn::builtin::fill_null::short_circuit;
 use vortex_array::validity::Validity;
 use vortex_error::VortexExpect;
@@ -37,9 +41,21 @@ use crate::zip::Zip;
 pub(crate) fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
     kernels.register_execute_parent_kernel(FillNull.id(), Struct, StructFillNullKernel);
-    kernels.register_execute_parent_kernel(FillNull.id(), ListView, ZipFillNullKernel);
-    kernels.register_execute_parent_kernel(FillNull.id(), FixedSizeList, ZipFillNullKernel);
-    kernels.register_execute_parent_kernel(FillNull.id(), Map, ZipFillNullKernel);
+    kernels.register_execute_parent_kernel(
+        FillNull.id(),
+        ListView,
+        ZipFillNullKernel(|d| matches!(d, DType::List(..))),
+    );
+    kernels.register_execute_parent_kernel(
+        FillNull.id(),
+        FixedSizeList,
+        ZipFillNullKernel(|d| matches!(d, DType::FixedSizeList(..))),
+    );
+    kernels.register_execute_parent_kernel(
+        FillNull.id(),
+        Map,
+        ZipFillNullKernel(|d| matches!(d, DType::Map(..))),
+    );
 }
 
 /// Fills null struct rows with the fields of a struct scalar.
@@ -105,14 +121,23 @@ impl ExecuteParentKernel<Struct> for StructFillNullKernel {
             .into_array(),
         ))
     }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
+        supports_fill(children, |d| matches!(d, DType::Struct(..)))
+    }
 }
 
 /// Fills nulls by zipping the input with a constant fill over the input validity.
 ///
 /// Reuses `zip` instead of rebuilding offsets here. The zip result is nullable like the input, so
 /// a cast gives it the nullability of the fill value. The result is lazy.
-#[derive(Default, Debug)]
-struct ZipFillNullKernel;
+#[derive(Debug)]
+struct ZipFillNullKernel(fn(&DType) -> bool);
 
 impl<V: VTable> ExecuteParentKernel<V> for ZipFillNullKernel {
     type Parent = ExactScalarFn<FillNull>;
@@ -153,6 +178,27 @@ impl<V: VTable> ExecuteParentKernel<V> for ZipFillNullKernel {
             .cast(result_dtype)
             .map(Some)
     }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
+        supports_fill(children, self.0)
+    }
+}
+
+/// The fills that [`StructFillNullKernel`] and [`ZipFillNullKernel`] execute.
+fn supports_fill(children: &[DType], matches_dtype: impl FnOnce(&DType) -> bool) -> bool {
+    match children {
+        [input, fill] => {
+            matches_dtype(input)
+                && fill_dtype_matches(input, fill)
+                && FillNull::supports_dtype(input)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -183,7 +229,10 @@ mod tests {
     use vortex_array::dtype::StructFields;
     use vortex_array::dtype::UnionVariants;
     use vortex_array::memory::BufferAllocatorRef;
+    use vortex_array::optimizer::kernels::ArrayKernelsExt;
     use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::EmptyOptions;
+    use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::scalar_fn::builtin::fill_null::FillNull;
     use vortex_array::validity::Validity;
     use vortex_error::VortexExpect;
@@ -507,5 +556,45 @@ mod tests {
         let result = input.fill_null(fill)?;
         assert_arrays_eq!(result, expected, &mut ctx);
         Ok(())
+    }
+
+    fn list(element: DType, nullability: Nullability) -> DType {
+        DType::List(Arc::new(element), nullability)
+    }
+
+    fn union_dtype() -> DType {
+        let variants = UnionVariants::try_new(["num"].into(), vec![i32_dtype()], vec![0])
+            .vortex_expect("valid union variants");
+        DType::Union(variants, Nullability::NonNullable)
+    }
+
+    /// The fills the nested fill_null kernels of this crate declare. A fill whose nested
+    /// nullability differs from the input's is not declared: fill_null would return the dtype of
+    /// the fill rather than the declared return dtype.
+    #[rstest]
+    #[case::struct_(DType::struct_([("a", i32_dtype())], Nullability::Nullable), None, true)]
+    #[case::list(list(i32_dtype(), Nullability::Nullable), None, true)]
+    #[case::map(DType::Map(map_dtype(), Nullability::Nullable), None, true)]
+    #[case::list_of_union(list(union_dtype(), Nullability::Nullable), None, false)]
+    #[case::nested_nullability_mismatch(
+        list(i32_dtype(), Nullability::Nullable),
+        Some(list(
+            DType::Primitive(PType::I32, Nullability::Nullable),
+            Nullability::NonNullable
+        )),
+        false
+    )]
+    fn fill_null_supports(
+        #[case] input: DType,
+        #[case] fill: Option<DType>,
+        #[case] supported: bool,
+    ) {
+        let fill = fill.unwrap_or_else(|| input.with_nullability(Nullability::NonNullable));
+        assert_eq!(
+            SESSION
+                .kernels()
+                .supports(&FillNull.bind(EmptyOptions), &[input, fill]),
+            supported
+        );
     }
 }

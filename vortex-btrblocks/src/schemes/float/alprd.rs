@@ -5,8 +5,8 @@
 
 use vortex_alp::ALPRDArrayExt;
 use vortex_alp::ALPRDArrayOwnedExt;
-use vortex_alp::RDEncoder;
-use vortex_alp::RDEncoderExt;
+use vortex_alp::ALPRDDataParts;
+use vortex_alp::alp_rd_encode;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -14,22 +14,23 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::arrays::Constant;
-use vortex_array::arrays::Primitive;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
+use vortex_array::validity::Validity;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::DeferredEstimate;
 use vortex_compressor::scheme::EstimateVerdict;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_error::vortex_panic;
+use vortex_error::vortex_ensure;
+use vortex_fastlanes::BitPacked;
+use vortex_fastlanes::BitPackedSlots;
 use vortex_fastlanes::bitpacked_v1_id;
 
 use crate::ArrayAndStats;
-use crate::CascadingCompressor;
 use crate::CompressorContext;
+use crate::Encoded;
 use crate::Scheme;
-use crate::compress_patches;
+use crate::schemes::patches::KeptPatches;
 
 /// ALPRD (ALP with Real Double) encoding variant.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -64,41 +65,105 @@ impl Scheme for ALPRDScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    fn compress(
+    /// Patches, kept, from 0 on. The left parts store the input's validity, which is registered.
+    fn encode(
         &self,
-        compressor: &CascadingCompressor,
         data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
+        _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        let input = compressor.with_compressed_validity(data.array(), exec_ctx)?;
-        let primitive_array = input
-            .as_opt::<Primitive>()
-            .vortex_expect("compressing the validity keeps a primitive leaf primitive");
-
-        let encoder = match primitive_array.ptype() {
-            PType::F32 => RDEncoder::new(primitive_array.as_slice::<f32>()),
-            PType::F64 => RDEncoder::new(primitive_array.as_slice::<f64>()),
-            ptype => vortex_panic!("cannot ALPRD compress ptype {ptype}"),
-        };
-
-        let alp_rd = encoder.encode(primitive_array);
+    ) -> VortexResult<Encoded> {
+        let alp_rd = alp_rd_encode(data.array_as_primitive(), exec_ctx)?;
         let dtype = alp_rd.dtype().clone();
         let right_bit_width = alp_rd.right_bit_width();
-        let mut parts = ALPRDArrayOwnedExt::into_data_parts(alp_rd);
-        parts.left_parts_patches = parts
-            .left_parts_patches
-            .map(|p| compress_patches(p, exec_ctx))
-            .transpose()?;
+        let ALPRDDataParts {
+            left_parts,
+            left_parts_patches,
+            left_parts_dictionary,
+            right_parts,
+        } = ALPRDArrayOwnedExt::into_data_parts(alp_rd);
+        vortex_ensure!(
+            left_parts.is::<BitPacked>(),
+            "ALP-RD left parts are {}, not bit-packed",
+            left_parts.encoding_id()
+        );
+        let validity = left_parts.validity()?;
 
-        Ok(vortex_alp::ALPRD::try_new(
-            dtype,
-            parts.left_parts,
-            parts.left_parts_dictionary,
-            parts.right_parts,
-            right_bit_width,
-            parts.left_parts_patches,
-        )?
-        .into_array())
+        // The patches are of the left parts, not of the input, so they stay inside ALP-RD.
+        let (patches, keep) = KeptPatches::interior(self, 0, left_parts_patches, exec_ctx)?;
+        Ok(Encoded::new(Vec::new(), keep, move |children, _| {
+            let left_parts = with_compressed_validity(left_parts, children.validity()?)?;
+            patches.build(children, |patches| {
+                Ok(vortex_alp::ALPRD::try_new(
+                    dtype,
+                    left_parts,
+                    left_parts_dictionary,
+                    right_parts,
+                    right_bit_width,
+                    patches,
+                )?
+                .into_array())
+            })
+        })
+        .with_validity(validity))
+    }
+}
+
+/// Puts `validity`, the compressed form of the validity of the bit-packed `left_parts`, in place of
+/// their own.
+fn with_compressed_validity(left_parts: ArrayRef, validity: Validity) -> VortexResult<ArrayRef> {
+    if left_parts.slots()[BitPackedSlots::VALIDITY_CHILD].is_none() {
+        // An all-valid or non-nullable validity has no bitmap, so compression leaves it as it is.
+        return Ok(left_parts);
+    }
+    let bitmap = validity.to_array(left_parts.len());
+    // SAFETY: the bitmap is a compressed form of the one it replaces, which holds the same values.
+    unsafe { left_parts.with_slot(BitPackedSlots::VALIDITY_CHILD, bitmap) }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_alp::ALPRD;
+    use vortex_alp::ALPRDArrayExt;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
+    use vortex_compressor::CascadingCompressor;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+
+    use crate::schemes::float::ALPRDScheme;
+
+    #[test]
+    fn test_alprd_scheme_ignores_dirty_nulls() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        vortex_alp::initialize(&session);
+        vortex_fastlanes::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        let (raw, is_valid): (Vec<f64>, Vec<bool>) = (0..4096)
+            .map(|row| {
+                if row % 10 == 0 {
+                    let prefix = (row % 16) as u64;
+                    (
+                        f64::from_bits((0x2000 + prefix * 0x0333) << 48 | 0x1234_5678_9abc),
+                        false,
+                    )
+                } else {
+                    (1.0 + (row % 64) as f64 * 1e-6, true)
+                }
+            })
+            .unzip();
+        let array = PrimitiveArray::new(Buffer::from(raw), Validity::from_iter(is_valid));
+
+        let compressed = CascadingCompressor::new(vec![&ALPRDScheme])
+            .compress(&array.clone().into_array(), &mut ctx)?;
+        let alprd = compressed.as_opt::<ALPRD>().expect("expected ALPRD");
+        assert!(alprd.left_parts_patches().is_none());
+        assert_arrays_eq!(compressed, array, &mut ctx);
+
+        Ok(())
     }
 }

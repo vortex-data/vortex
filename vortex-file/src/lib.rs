@@ -103,7 +103,6 @@
 //! when it needs more bytes or a file size, and returns [`Footer`] once all required footer segments
 //! are available. [`VortexOpenOptions`] drives this state machine for ordinary file opens.
 
-mod counting;
 mod file;
 pub mod flatbuffers;
 mod footer;
@@ -112,7 +111,6 @@ mod open;
 mod pruning;
 /// Segment sources, caches, and sinks used by file readers and writers.
 pub mod segments;
-mod size_estimator;
 mod source;
 mod strategy;
 #[cfg(test)]
@@ -121,16 +119,14 @@ mod tests;
 pub mod v2;
 mod writer;
 
-pub use counting::CountingVortexWrite;
 pub use file::*;
 pub use footer::*;
 pub use forever_constant::*;
 pub use open::*;
-pub use size_estimator::WriteSizeEstimator;
 pub use strategy::*;
 use vortex_array::arrays::Patched;
-use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::session::ArraySessionExt;
+pub use vortex_io::CountingVortexWrite;
 use vortex_session::VortexSession;
 pub use writer::*;
 
@@ -199,9 +195,7 @@ pub fn register_default_encodings(session: &VortexSession) {
     vortex_zstd::initialize(session);
 
     vortex_pco::initialize(session);
-    if use_experimental_patches() {
-        session.arrays().register(Patched);
-    }
+    session.arrays().register(Patched);
 
     vortex_alp::initialize(session);
     vortex_datetime_parts::initialize(session);

@@ -11,12 +11,15 @@ use vortex::VortexSessionDefault;
 use vortex::editions::CORE_2026_08_3;
 use vortex::editions::EditionSessionExt;
 use vortex::error::VortexExpect;
+use vortex::error::VortexResult;
+use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
 
 use crate::RUNTIME;
+use crate::errors::is_invalid_handle;
 use crate::errors::try_or_throw;
 
 /// Constructs a fresh [`VortexSession`] bound to the JNI-shared tokio runtime and returns
@@ -31,10 +34,11 @@ pub(crate) fn new_session() -> Box<VortexSession> {
     Box::new(session)
 }
 
-/// SAFETY: caller must pass a pointer previously returned by [`new_session`].
-pub(crate) unsafe fn session_ref<'a>(ptr: jlong) -> &'a VortexSession {
-    debug_assert!(ptr != 0, "null session pointer");
-    unsafe { &*(ptr as *const VortexSession) }
+/// SAFETY: caller must pass a pointer previously returned by [`new_session`] (or `0`/`-1`, which
+/// are rejected with an error).
+pub(crate) unsafe fn session_ref<'a>(ptr: jlong) -> VortexResult<&'a VortexSession> {
+    vortex_ensure!(!is_invalid_handle(ptr), "invalid session pointer");
+    Ok(unsafe { &*(ptr as *const VortexSession) })
 }
 
 #[unsafe(no_mangle)]
@@ -51,6 +55,9 @@ pub extern "system" fn Java_dev_vortex_jni_NativeSession_free(
     _class: JClass,
     pointer: jlong,
 ) {
+    if is_invalid_handle(pointer) {
+        return;
+    }
     // SAFETY: pointer must have been created by `newSession` and not yet freed.
     drop(unsafe { Box::from_raw(pointer as *mut VortexSession) });
 }
@@ -68,10 +75,9 @@ pub extern "system" fn Java_dev_vortex_jni_NativeSession_enableEdition(
     edition: JString,
 ) {
     try_or_throw(&mut env, |env| {
-        let name: String = edition.try_to_string(env)?;
-
         // SAFETY: pointer must have been created by `newSession` and not yet freed.
-        let session = unsafe { session_ref(pointer) };
+        let session = unsafe { session_ref(pointer) }?;
+        let name: String = edition.try_to_string(env)?;
 
         let edition = session
             .editions()
@@ -84,4 +90,15 @@ pub extern "system" fn Java_dev_vortex_jni_NativeSession_enableEdition(
 
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_ref;
+
+    #[test]
+    fn test_session_ref_rejects_invalid_sentinel_pointers() {
+        assert!(unsafe { session_ref(0) }.is_err());
+        assert!(unsafe { session_ref(-1) }.is_err());
+    }
 }

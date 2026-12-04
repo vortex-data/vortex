@@ -31,6 +31,7 @@ use vortex_cuda_driver::CudaViewMut;
 use vortex_cuda_driver::DevicePtr;
 use vortex_cuda_driver::DeviceRepr;
 use vortex_cuda_driver::DriverError;
+use vortex_cuda_driver::SyncOnDrop;
 use vortex_cuda_driver::sys;
 
 use crate::stream::await_stream_callback;
@@ -288,6 +289,102 @@ pub(crate) fn with_cuda_view_mut<T: DeviceRepr + Send + Sync + 'static, R>(
     Ok((BufferHandle::new_device(cuda_buf), result))
 }
 
+/// Tracks a read of a CUDA device buffer on a stream until the work using its pointer is enqueued.
+///
+/// Keep this guard alive until after the kernel or external CUDA call reading the pointer is
+/// enqueued on the stream, then call [`finish`](Self::finish) so cross-stream frees and later
+/// writes wait for that work.
+#[must_use]
+pub struct CudaReadGuard<'a> {
+    guard: SyncOnDrop<'a>,
+}
+
+impl<'a> CudaReadGuard<'a> {
+    /// Records the read on its stream after the work using the pointer is enqueued.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if recording the CUDA stream event fails.
+    pub fn finish(self) -> VortexResult<()> {
+        self.guard.finish().map_err(|err| {
+            VortexError::external(err).with_context("Failed to track CUDA buffer read")
+        })
+    }
+}
+
+/// Collects CUDA stream access guards for indirect pointers read by a single launch.
+///
+/// Hold this across the kernel or external CUDA launch, then call [`finish_after`](Self::finish_after)
+/// (or [`finish`](Self::finish)) so every tracked buffer records its post-launch access event.
+#[must_use]
+#[derive(Default)]
+pub struct CudaReadGuards<'a> {
+    guards: Vec<SyncOnDrop<'a>>,
+}
+
+impl<'a> CudaReadGuards<'a> {
+    /// Creates an empty guard set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates an empty guard set with pre-allocated capacity.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            guards: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Orders a read of `buffer` on `stream`, keeps its guard, and returns its device pointer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `buffer` is not a CUDA buffer or ordering the read fails.
+    pub fn track_read(
+        &mut self,
+        buffer: &'a BufferHandle,
+        stream: &'a CudaStream,
+    ) -> VortexResult<sys::CUdeviceptr> {
+        let (ptr, guard) = buffer.cuda_device_ptr(stream)?;
+        self.guards.push(guard.guard);
+        Ok(ptr)
+    }
+
+    /// Adds an existing [`SyncOnDrop`] guard (such as a write guard from `device_ptr_mut`).
+    pub fn push(&mut self, guard: SyncOnDrop<'a>) {
+        self.guards.push(guard);
+    }
+
+    /// Finishes all tracked guards after a launch, preserving the launch error if both fail.
+    ///
+    /// # Errors
+    ///
+    /// Returns the launch error if launching failed, or the first guard tracking error otherwise.
+    pub fn finish_after<T>(self, launch_result: VortexResult<T>, context: &str) -> VortexResult<T> {
+        let finish_result = SyncOnDrop::finish_all(self.guards).map_err(|err| {
+            VortexError::external(err).with_context(format!("Failed to track {context}"))
+        });
+        let output = launch_result.inspect_err(|_| {
+            if let Err(error) = &finish_result {
+                error!(%error, "Failed to track {context} after launch failure");
+            }
+        })?;
+        finish_result?;
+        Ok(output)
+    }
+
+    /// Finishes all tracked guards after work is enqueued.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error encountered while recording stream events.
+    pub fn finish(self) -> VortexResult<()> {
+        SyncOnDrop::finish_all(self.guards).map_err(|err| {
+            VortexError::external(err).with_context("Failed to track CUDA buffer reads")
+        })
+    }
+}
+
 /// Extension trait for getting CUDA views from a [`BufferHandle`].
 pub trait CudaBufferExt {
     /// Returns a readonly [`CudaView`] for the buffer handle.
@@ -297,15 +394,29 @@ pub trait CudaBufferExt {
     /// Returns an error if the buffer is not a CUDA buffer.
     fn cuda_view<T: DeviceRepr + Send + Sync + 'static>(&self) -> VortexResult<CudaView<'_, T>>;
 
-    /// Returns the on-device pointer for the start of the buffer handle, for reading on `stream`.
+    /// Returns the on-device pointer and a [`CudaReadGuard`] for reading on `stream`.
     ///
-    /// Later work on `stream` runs after earlier writes to the buffer on other streams. Frees and
-    /// later writes are not ordered after that work, so keep the buffer alive until it completes.
+    /// Later work on `stream` runs after earlier writes to the buffer on other streams. Keep the
+    /// returned guard alive until after the work reading the pointer is enqueued, then call
+    /// [`CudaReadGuard::finish`] so cross-stream frees and later writes wait for that work.
     ///
     /// # Errors
     ///
     /// Returns an error if the buffer is not a CUDA buffer or ordering the read fails.
-    fn cuda_device_ptr(&self, stream: &CudaStream) -> VortexResult<sys::CUdeviceptr>;
+    fn cuda_device_ptr<'a>(
+        &'a self,
+        stream: &'a CudaStream,
+    ) -> VortexResult<(sys::CUdeviceptr, CudaReadGuard<'a>)>;
+
+    /// Returns the raw on-device address without ordering or tracking stream access.
+    ///
+    /// Use only for metadata/alignment checks or building pointer tables whose reads are tracked
+    /// separately around kernel launch via [`CudaReadGuards`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the buffer is not a CUDA buffer.
+    fn cuda_device_address(&self) -> VortexResult<sys::CUdeviceptr>;
 
     /// Returns whether this buffer has zeroed tail padding for the requested extent.
     ///
@@ -329,16 +440,28 @@ impl CudaBufferExt for BufferHandle {
         Ok(cuda_buf.as_view::<T>())
     }
 
-    fn cuda_device_ptr(&self, stream: &CudaStream) -> VortexResult<sys::CUdeviceptr> {
+    fn cuda_device_ptr<'a>(
+        &'a self,
+        stream: &'a CudaStream,
+    ) -> VortexResult<(sys::CUdeviceptr, CudaReadGuard<'a>)> {
         let view = self.cuda_view::<u8>()?;
-        // Finishing right away keeps the queued wait for earlier writes on other streams.
-        let (ptr, record_read) = view.device_ptr(stream).map_err(|err| {
+        let (ptr, guard) = view.into_device_ptr(stream).map_err(|err| {
             VortexError::external(err).with_context("Failed to order CUDA buffer read")
         })?;
-        record_read.finish().map_err(|err| {
-            VortexError::external(err).with_context("Failed to track CUDA buffer read")
-        })?;
-        Ok(ptr)
+        Ok((ptr, CudaReadGuard { guard }))
+    }
+
+    fn cuda_device_address(&self) -> VortexResult<sys::CUdeviceptr> {
+        let device_buffer = self
+            .as_device_opt()
+            .ok_or_else(|| vortex_err!("Buffer is not on device"))?;
+
+        let cuda_buf = device_buffer
+            .as_any()
+            .downcast_ref::<CudaDeviceBuffer>()
+            .ok_or_else(|| vortex_err!("expected CudaDeviceBuffer, was {device_buffer:?}"))?;
+
+        Ok(cuda_buf.offset_ptr())
     }
 
     fn has_zeroed_tail_padding(&self, logical_len: usize, padded_len: usize) -> VortexResult<bool> {
@@ -464,6 +587,11 @@ impl DeviceBuffer for CudaDeviceBuffer {
         self.alignment
     }
 
+    fn is_aligned(&self, alignment: Alignment) -> bool {
+        let effective_ptr = self.device_ptr + self.offset as u64;
+        effective_ptr.is_multiple_of(alignment.as_usize() as u64)
+    }
+
     /// Synchronous copy of CUDA device to host memory.
     ///
     /// The copy is not started before other operations on the streams are completed.
@@ -585,9 +713,8 @@ impl DeviceBuffer for CudaDeviceBuffer {
     }
 
     fn aligned(self: Arc<Self>, alignment: Alignment) -> VortexResult<Arc<dyn DeviceBuffer>> {
-        let effective_ptr = self.device_ptr + self.offset as u64;
         vortex_ensure!(
-            effective_ptr.is_multiple_of(alignment.as_usize() as u64),
+            self.is_aligned(alignment),
             "CUDA buffer cannot satisfy alignment {alignment} without copying"
         );
         Ok(Arc::new(CudaDeviceBuffer {
@@ -848,6 +975,61 @@ mod tests {
 
         let values = Buffer::<u32>::from_byte_buffer(handle.try_to_host()?.await?);
         assert_eq!(values.as_slice(), &[42; 4]);
+        Ok(())
+    }
+
+    #[crate::test]
+    fn test_read_guard_orders_cross_stream_free_after_enqueued_work() -> VortexResult<()> {
+        let context = CudaContext::new_non_primary(0, 0).map_err(VortexError::external)?;
+        let cuda_session = CudaSession::with_context(context).with_stream_pool_capacity(2);
+        let session = VortexSession::empty().with_some(cuda_session);
+        let alloc_ctx = CudaSession::create_execution_ctx(&session)?;
+        let read_ctx = CudaSession::create_execution_ctx(&session)?;
+        assert_ne!(
+            alloc_ctx.stream().cu_stream(),
+            read_ctx.stream().cu_stream()
+        );
+
+        let buffer = alloc_ctx.copy_to_device(&[1u32, 2, 3, 4])?;
+        let read_stream = read_ctx.stream().clone();
+
+        thread::scope(|scope| -> VortexResult<()> {
+            let mut guards = CudaReadGuards::new();
+            let ptr = guards.track_read(&buffer, &read_stream)?;
+            assert_eq!(ptr, buffer.cuda_device_address()?);
+
+            // Simulate a kernel reading `ptr` on `read_stream` before finishing the read guard.
+            // If the guard had been finished before this work (as pre-launch `cuda_device_ptr`
+            // did), dropping `buffer` would let `alloc_ctx.stream()` free the allocation before
+            // `gate` is released.
+            let gate = block_stream(&read_stream)?;
+            guards.finish()?;
+
+            let alloc_stream = alloc_ctx.stream().clone();
+            let (started, starting) = channel();
+            let (finished, completion) = channel();
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                // Drop inside the worker thread: without async memory pools, `free_raw`
+                // synchronizes `alloc_stream` directly inside `drop(buffer)`.
+                drop(buffer);
+                let sync_result = alloc_stream.synchronize();
+                let _ = finished.send(sync_result);
+            });
+            starting.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                completion.recv_timeout(Duration::from_millis(250)),
+                Err(RecvTimeoutError::Timeout),
+                "allocation stream freed buffer before cross-stream reader finished"
+            );
+
+            drop(gate);
+            completion
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .map_err(VortexError::external)?;
+            Ok(())
+        })?;
         Ok(())
     }
 }

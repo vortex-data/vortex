@@ -239,6 +239,9 @@ pub(crate) fn canonical_uncompressed_size_in_bytes(
         Canonical::Struct(array) => struct_uncompressed_size_in_bytes(array, ctx),
         Canonical::Union(array) => union_uncompressed_size_in_bytes(array, ctx),
         Canonical::Extension(array) => extension_uncompressed_size_in_bytes(array, ctx),
+        Canonical::FixedSizeBinary(_) => {
+            vortex_bail!("UncompressedSizeInBytes is not supported for FixedSizeBinary arrays yet")
+        }
         Canonical::Variant(_) => {
             vortex_bail!("UncompressedSizeInBytes is not supported for Variant arrays")
         }
@@ -250,6 +253,7 @@ pub(crate) fn constant_uncompressed_size_in_bytes(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<u64> {
     let value_size = match array.dtype() {
+        DType::FixedSizeBinary(..) => vortex_bail!("FixedSizeBinary is not supported yet"),
         DType::Null => return Ok(0),
         DType::Bool(_) => packed_bit_buffer_size_in_bytes(array.len())?,
         DType::Primitive(ptype, _) => {
@@ -323,6 +327,7 @@ fn checked_len_mul(len: usize, width: usize, name: &str) -> VortexResult<u64> {
 
 fn supports_uncompressed_size_in_bytes(dtype: &DType) -> bool {
     match dtype {
+        DType::FixedSizeBinary(..) => false,
         DType::Null
         | DType::Bool(_)
         | DType::Primitive(..)
@@ -409,8 +414,7 @@ mod tests {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::UnionVariants;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::TimeUnit;
+    use crate::extension::tests::extension_dtype;
     use crate::scalar::Scalar;
     use crate::scalar::ScalarValue;
     use crate::stats::Precision;
@@ -767,7 +771,8 @@ mod tests {
     #[test]
     fn extension_matches_materialized_size() -> VortexResult<()> {
         let storage = PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)]).into_array();
-        let ext_dtype = Date::new(TimeUnit::Days, Nullability::Nullable).erased();
+        let ext_dtype =
+            extension_dtype(vec![0], DType::Primitive(PType::I32, Nullability::Nullable))?;
         let array = ExtensionArray::new(ext_dtype, storage).into_array();
 
         assert_eq!(

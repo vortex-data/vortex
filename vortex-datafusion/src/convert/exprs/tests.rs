@@ -8,6 +8,7 @@ use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::BooleanArray;
 use arrow_array::DictionaryArray;
 use arrow_array::FixedSizeBinaryArray;
+use arrow_array::Float64Array;
 use arrow_array::Int8Array;
 use arrow_array::Int32Array;
 use arrow_array::Int64Array;
@@ -44,24 +45,44 @@ use datafusion_common::arrow::buffer::OffsetBuffer;
 use datafusion_common::arrow::compute::cast;
 use datafusion_common::arrow::datatypes::i256 as arrow_i256;
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::format::DEFAULT_FORMAT_OPTIONS;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_expr::HigherOrderUDF;
 use datafusion_expr::Operator as DFOperator;
 use datafusion_expr::ScalarUDF;
 use datafusion_functions::core::coalesce::CoalesceFunc;
+use datafusion_functions::core::getfield::GetFieldFunc;
+use datafusion_functions::string::contains::ContainsFunc;
+use datafusion_functions::string::ends_with::EndsWithFunc;
+use datafusion_functions::string::lower::LowerFunc;
+use datafusion_functions::string::octet_length::OctetLengthFunc;
+use datafusion_functions::string::starts_with::StartsWithFunc;
+use datafusion_functions::unicode::strpos::StrposFunc;
+use datafusion_functions_nested::array_sum::ArraySum;
+use datafusion_functions_nested::array_transform::ArrayTransform;
+use datafusion_functions_nested::length::ArrayLength;
+use datafusion_physical_expr::HigherOrderFunctionExpr;
 use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion_physical_expr::projection::ProjectionExpr;
 use datafusion_physical_plan::expressions as df_expr;
+use datafusion_physical_plan::expressions::BinaryExpr as DFBinaryExpr;
+use datafusion_physical_plan::expressions::Column as DFColumn;
+use datafusion_physical_plan::expressions::Literal as DFLiteral;
 use insta::assert_snapshot;
 use rstest::rstest;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
+use vortex::array::VortexSessionExecute;
+use vortex::array::arrays::BoolArray;
 use vortex::array::arrays::ConstantArray;
 use vortex::array::arrays::PrimitiveArray;
+use vortex::array::arrays::StructArray as VortexStructArray;
 use vortex::array::builtins::ArrayBuiltins;
+use vortex::dtype::DecimalDType;
 use vortex::dtype::PType;
 use vortex::dtype::extension::ExtDTypeRef;
 use vortex::dtype::session::DTypeSessionExt;
@@ -69,16 +90,37 @@ use vortex::encodings::uuid::Uuid;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::expr::ArrayExprExt;
+use vortex::expr::ScalarFnExprExt;
 use vortex::expr::between;
+use vortex::expr::change_time_unit;
+use vortex::expr::compare_with_mode;
+use vortex::expr::ext_storage;
+use vortex::expr::is_null;
+use vortex::expr::lit;
+use vortex::expr::nested_case_when;
+use vortex::expr::not;
 use vortex::expr::proto::ExprSerializeProtoExt;
+use vortex::expr::variant_get;
+use vortex::extension::datetime::TemporalRounding;
+use vortex::extension::datetime::TimeUnit;
 use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
+use vortex::functions::like::Like;
+use vortex::functions::like::LikeOptions;
 use vortex::functions::list_contains::ListContains;
+use vortex::functions::variant_get::VariantPath;
+use vortex::functions::variant_get::VariantPathElement;
+use vortex::scalar::NumericOperator;
 use vortex::scalar::Scalar;
 use vortex::scalar_fn::builtin::cast::Cast;
 use vortex::scalar_fn::builtin::compare::Compare;
 use vortex::scalar_fn::builtin::literal::Literal;
 use vortex::scalar_fn::builtin::numeric::Numeric;
+use vortex::scalar_fn::builtin::operators::BinaryOperator;
+use vortex::scalar_fn::builtin::operators::BooleanOperator;
+use vortex::scalar_fn::builtin::operators::CompareMode;
+use vortex::scalar_fn::builtin::operators::CompareOperator;
+use vortex::scalar_fn::builtin::operators::FloatOrder;
 use vortex::session::registry::CachedId;
 use vortex::session::registry::Id;
 use vortex_array::assert_arrays_eq;
@@ -89,11 +131,25 @@ use vortex_arrow::ArrowImport;
 use vortex_arrow::ArrowImportVTable;
 use vortex_arrow::ArrowSession;
 
+use super::convertible::supported_data_types;
+use super::convertible::try_operator_from_df;
 use super::*;
 use crate::common_tests::ANY_STORAGE_ID;
 use crate::common_tests::AnyStorage;
 use crate::common_tests::TestSessionContext;
+use crate::convert::ConversionRule;
+use crate::convert::ConversionStep;
+use crate::convert::ConvertArrayTransform;
+use crate::convert::ConvertCase;
+use crate::convert::ConvertColumn;
+use crate::convert::ConvertIsNull;
+use crate::convert::ConvertNot;
+use crate::convert::Convertible;
+use crate::convert::ConvertibleCtx as Ctx;
 use crate::convert::TryToDataFusion;
+use crate::convert::default_convert;
+use crate::convert::default_convert_recursive;
+use crate::convert::scalar_udf;
 
 #[test]
 fn test_row_index_conversion_and_raw_projection() -> DFResult<()> {
@@ -579,6 +635,7 @@ fn test_in_list_from_array_converts_to_set_lookup(#[case] data_type: DataType) -
 fn test_native_in_list_float(
     #[values(false, true)] negated: bool,
     #[values(DataType::Float32, DataType::Float64)] data_type: DataType,
+    #[values(-0.0, 0.0)] zero: f64,
 ) -> anyhow::Result<()> {
     let values = [
         Some(-0.0),
@@ -600,8 +657,11 @@ fn test_native_in_list_float(
     )])?;
     assert_in_list_matches(
         Arc::new(df_expr::Column::new("a", 0)),
+        // The list holds one zero and the values hold both: DataFusion makes the zeros equal,
+        // and so must the pushed list.
         vec![
-            Arc::new(df_expr::Literal::new(scalar(Some(-0.0))?)),
+            Arc::new(df_expr::Literal::new(scalar(Some(zero))?)),
+            Arc::new(df_expr::Literal::new(scalar(Some(f64::INFINITY))?)),
             Arc::new(df_expr::Literal::new(scalar(Some(f64::NAN))?)),
         ],
         negated,
@@ -634,8 +694,9 @@ fn test_in_list_unsupported_input(
 
 #[test]
 fn test_in_list_unsupported_type() -> DFResult<()> {
-    let value: Arc<dyn PhysicalExpr> =
-        Arc::new(df_expr::Literal::new(ScalarValue::DurationSecond(Some(1))));
+    let value: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Literal::new(
+        ScalarValue::IntervalYearMonth(Some(1)),
+    ));
     let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::InListExpr::try_new(
         Arc::clone(&value),
         vec![value],
@@ -702,7 +763,7 @@ fn test_operator_conversion_supported(
 #[case::regex_match(DFOperator::RegexMatch)]
 #[case::like_match(DFOperator::LikeMatch)]
 fn test_operator_conversion_unsupported(#[case] df_op: DFOperator) {
-    assert_eq!(try_operator_from_df(&df_op), None);
+    assert!(try_operator_from_df(&df_op).is_none());
 }
 
 #[test]
@@ -880,6 +941,7 @@ fn test_literal_preserves_extension_metadata(
 }
 
 const REJECT_VALUE_EXTENSION_NAME: &str = "test.reject_value";
+
 static REJECT_VALUE_ID: CachedId = CachedId::new(REJECT_VALUE_EXTENSION_NAME);
 
 /// An Arrow importer that accepts every field with its extension name and rejects every value.
@@ -936,6 +998,7 @@ fn test_literal_rejected_by_importer_is_unsupported() -> anyhow::Result<()> {
 }
 
 const ABSOLUTE_EXTENSION_NAME: &str = "test.absolute";
+
 static ABSOLUTE_ID: CachedId = CachedId::new(ABSOLUTE_EXTENSION_NAME);
 
 /// An Arrow importer that imports every `Int32` as its absolute value, so two Arrow values can
@@ -1057,8 +1120,10 @@ fn test_comparison_literal_metadata_is_not_replaced(
     Ok(())
 }
 
-#[test]
-fn test_comparison_inherits_complete_extension_metadata() -> anyhow::Result<()> {
+#[rstest]
+fn test_comparison_inherits_complete_extension_metadata(
+    #[values(false, true)] membership: bool,
+) -> anyhow::Result<()> {
     let mut field = Field::new("id", DataType::FixedSizeBinary(16), false);
     field.try_with_extension_type(ArrowUuid)?;
     let bytes = *b"0123456789abcdef";
@@ -1077,11 +1142,18 @@ fn test_comparison_inherits_complete_extension_metadata() -> anyhow::Result<()> 
         ScalarValue::FixedSizeBinary(16, Some(bytes.to_vec())),
         Some(FieldMetadata::new_from_field(&literal_field)),
     );
-    let predicate = Arc::new(df_expr::BinaryExpr::new(
-        Arc::new(df_expr::Column::new("id", 0)),
-        DFOperator::Eq,
-        Arc::new(literal),
-    ));
+    let column: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("id", 0));
+    let literal: Arc<dyn PhysicalExpr> = Arc::new(literal);
+    let predicate: Arc<dyn PhysicalExpr> = if membership {
+        Arc::new(df_expr::InListExpr::try_new(
+            column,
+            vec![literal],
+            false,
+            &batch.schema(),
+        )?)
+    } else {
+        Arc::new(df_expr::BinaryExpr::new(column, DFOperator::Eq, literal))
+    };
 
     assert_native_matches(predicate, batch)
 }
@@ -1125,6 +1197,151 @@ fn test_expr_from_df_binary() -> DFResult<()> {
     │   └── input: vortex.root()
     └── rhs: vortex.literal(42i32)
     ");
+    Ok(())
+}
+
+/// DataFusion compares floats in total order after it replaces `-0.0` with `+0.0`, so a pushed
+/// float comparison makes the zeros equal.
+#[test]
+fn test_float_comparison_uses_datafusion_compare_mode() -> DFResult<()> {
+    let schema = Schema::new(vec![Field::new("value", DataType::Float64, false)]);
+    let expr = Arc::new(df_expr::BinaryExpr::new(
+        Arc::new(df_expr::Column::new("value", 0)),
+        DFOperator::Lt,
+        Arc::new(df_expr::Literal::new(ScalarValue::Float64(Some(0.0)))),
+    )) as Arc<dyn PhysicalExpr>;
+
+    assert_eq!(
+        convert(expr, &schema)?,
+        compare_with_mode(
+            CompareOperator::Lt,
+            CompareMode::new(FloatOrder::ZerosEqual),
+            get_item("value", root()),
+            lit(0.0f64)
+        ),
+    );
+    Ok(())
+}
+
+/// DataFusion does not replace `-0.0` in the values of a dictionary, but replaces it in a plain
+/// float, so their comparison stays in DataFusion.
+#[test]
+fn test_dictionary_float_comparison_is_unsupported() -> DFResult<()> {
+    let schema = Schema::new(vec![Field::new(
+        "value",
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64)),
+        false,
+    )]);
+    let expr = Arc::new(df_expr::BinaryExpr::new(
+        Arc::new(df_expr::Column::new("value", 0)),
+        DFOperator::Eq,
+        Arc::new(df_expr::Literal::new(ScalarValue::Float64(Some(0.0)))),
+    )) as Arc<dyn PhysicalExpr>;
+
+    assert!(!converts(&expr, &schema)?);
+    Ok(())
+}
+
+/// Nested encodings over floats (such as a run-end encoded dictionary) still compare float bits
+/// in DataFusion, so comparisons that can distinguish `-0.0` from `+0.0` stay in DataFusion.
+#[test]
+fn test_ree_dictionary_float_comparison_is_unsupported() -> DFResult<()> {
+    let ree_dict = DataType::RunEndEncoded(
+        Arc::new(Field::new("run_ends", DataType::Int32, false)),
+        Arc::new(Field::new(
+            "values",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64)),
+            true,
+        )),
+    );
+    let schema = Schema::new(vec![
+        Field::new("a", ree_dict.clone(), true),
+        Field::new("b", ree_dict, true),
+    ]);
+
+    let col_eq_col = Arc::new(df_expr::BinaryExpr::new(
+        Arc::new(df_expr::Column::new("a", 0)),
+        DFOperator::Eq,
+        Arc::new(df_expr::Column::new("b", 1)),
+    )) as Arc<dyn PhysicalExpr>;
+    assert!(!converts(&col_eq_col, &schema)?);
+
+    let col_eq_plain_zero = Arc::new(df_expr::BinaryExpr::new(
+        Arc::new(df_expr::Column::new("a", 0)),
+        DFOperator::Eq,
+        Arc::new(df_expr::Literal::new(ScalarValue::Float64(Some(0.0)))),
+    )) as Arc<dyn PhysicalExpr>;
+    assert!(!converts(&col_eq_plain_zero, &schema)?);
+
+    Ok(())
+}
+
+/// A float list without a zero gives the rows that DataFusion gives, for a list of any length.
+#[rstest]
+fn test_float_in_list_matches_datafusion(
+    #[values(2, 8)] len: usize,
+    #[values(false, true)] negated: bool,
+) -> anyhow::Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Float64,
+        true,
+    )]));
+    let values = Float64Array::from(vec![
+        Some(-0.0),
+        Some(0.0),
+        Some(f64::NAN),
+        Some(-f64::NAN),
+        Some(1.0),
+        None,
+    ]);
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])?;
+
+    let list = [1.0, f64::NAN, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0][..len]
+        .iter()
+        .map(|value| {
+            Arc::new(df_expr::Literal::new(ScalarValue::Float64(Some(*value))))
+                as Arc<dyn PhysicalExpr>
+        })
+        .collect();
+    let expr = Arc::new(df_expr::InListExpr::try_new(
+        Arc::new(df_expr::Column::new("value", 0)),
+        list,
+        negated,
+        &schema,
+    )?);
+
+    assert_native_matches(expr, batch)
+}
+
+/// A pushed list that holds one float zero matches both zeros, as DataFusion's `IN` does.
+#[rstest]
+fn test_float_in_list_makes_zeros_equal(#[values(0.0, -0.0)] zero: f64) -> anyhow::Result<()> {
+    let schema = Schema::new(vec![Field::new("value", DataType::Float64, false)]);
+    let expr = Arc::new(df_expr::InListExpr::try_new(
+        Arc::new(df_expr::Column::new("value", 0)),
+        vec![
+            Arc::new(df_expr::Literal::new(ScalarValue::Float64(Some(zero)))),
+            Arc::new(df_expr::Literal::new(ScalarValue::Float64(Some(1.0)))),
+        ],
+        false,
+        &schema,
+    )?) as Arc<dyn PhysicalExpr>;
+    let converted = convert(expr, &schema)?;
+
+    let session = VortexSession::default();
+    let mut ctx = session.create_execution_ctx();
+    let values = VortexStructArray::from_fields(&[(
+        "value",
+        PrimitiveArray::from_iter([-0.0f64, 0.0, 1.0, 2.0]).into_array(),
+    )])?
+    .into_array();
+
+    assert_arrays_eq!(
+        values.apply(&converted)?,
+        BoolArray::from_iter([true, true, true, false]),
+        &mut ctx
+    );
     Ok(())
 }
 
@@ -1307,7 +1524,6 @@ fn test_can_be_pushed_down_column_supported(test_schema: Schema) -> DFResult<()>
 }
 
 #[rstest]
-#[case::duration(DataType::Duration(ArrowTimeUnit::Second))]
 #[case::interval(DataType::Interval(IntervalUnit::YearMonth))]
 #[case::fixed_size_binary(DataType::FixedSizeBinary(16))]
 #[case::decimal32(DataType::Decimal32(1, 2))]
@@ -1335,7 +1551,10 @@ fn test_unsupported_field_is_declined_only_when_referenced(
         ));
         assert_eq!(
             convert(expr, &schema)?,
-            Compare.new_expr(CompareOperator::Eq, [get_item("id", root()), lit(42i32)]),
+            Compare.new_expr(
+                CompareOperator::Eq.into(),
+                [get_item("id", root()), lit(42i32)]
+            ),
         );
     }
     Ok(())
@@ -1359,7 +1578,7 @@ fn test_projection_ignores_unreferenced_unsupported_field() -> DFResult<()> {
         Field::new("a", DataType::Int32, false),
         Field::new(
             "unsupported",
-            DataType::Duration(ArrowTimeUnit::Second),
+            DataType::Interval(IntervalUnit::YearMonth),
             true,
         ),
         Field::new("b", DataType::Int32, false),
@@ -1458,8 +1677,6 @@ fn test_can_be_pushed_down_literal_supported(test_schema: Schema) -> DFResult<()
 }
 
 #[rstest]
-#[case::duration(ScalarValue::DurationSecond(Some(42)))]
-#[case::null_duration(ScalarValue::DurationSecond(None))]
 #[case::interval(ScalarValue::IntervalYearMonth(Some(1)))]
 #[case::fixed_size_binary(ScalarValue::FixedSizeBinary(5, Some(vec![1, 2, 3, 4, 5])))]
 #[case::null_fixed_size_binary(ScalarValue::FixedSizeBinary(5, None))]
@@ -2359,7 +2576,9 @@ fn test_encoded_comparison_matches_datafusion(
             &value_type,
         )?
     } else {
-        let ints = Int64Array::from(vec![0, 1, 2, 3]);
+        // DataFusion compares the bits of encoded floats, so a comparison with a float zero is
+        // not pushed down.
+        let ints = Int64Array::from(vec![1, 2, 3, 4]);
         cast(&ints, &value_type).or_else(|_| cast(&cast(&ints, &DataType::Int32)?, &value_type))?
     };
     // Rows: v0, v0, NULL, v1, v1, v0. The dictionary also holds values no key references.
@@ -2968,15 +3187,38 @@ fn test_malformed_get_field_returns_error(
     Ok(())
 }
 
-#[test]
-fn test_column_identity_validation_skips_dynamic_filters() -> DFResult<()> {
+#[rstest]
+#[case::distinct_fields("b", Some(get_item("b", root())))]
+#[case::duplicate_fields("a", None)]
+fn test_column_conversion_uses_schema_index(
+    #[case] indexed_field: &str,
+    #[case] expected: Option<Expression>,
+) -> DFResult<()> {
     let schema = Schema::new(vec![
         Field::new("a", DataType::Int32, true),
-        Field::new("b", DataType::Int32, true),
+        Field::new(indexed_field, DataType::Int32, true),
     ]);
     let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("a", 1));
+    let session = VortexSession::default();
+    assert_eq!(
+        convert_with_subset(&expr, &Ctx::new(&schema, &session), None)?,
+        expected
+    );
+    assert_eq!(
+        DefaultExpressionConverter::new(session).try_convert(&expr, &schema)?,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn test_column_bounds_validation_skips_dynamic_filters() -> DFResult<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("a", 1));
+    let session = VortexSession::default();
+    assert!(convert_with_subset(&expr, &Ctx::new(&schema, &session), None).is_err());
     assert!(
-        DefaultExpressionConverter::default()
+        DefaultExpressionConverter::new(session)
             .try_convert(&expr, &schema)
             .is_err()
     );
@@ -3383,5 +3625,1034 @@ fn test_fallible_boolean_rhs_is_residual(
     // DataFusion selects the one row that needs RHS evaluation at this selectivity.
     expr.evaluate(&batch)?;
     assert!(!converts(&expr, &batch.schema())?);
+    Ok(())
+}
+
+fn timestamp_ms(zone: Option<&str>) -> DataType {
+    DataType::Timestamp(ArrowTimeUnit::Millisecond, zone.map(Into::into))
+}
+
+fn ts_to_ms() -> Expression {
+    change_time_unit(
+        get_item("ts", root()),
+        TimeUnit::Milliseconds,
+        TemporalRounding::TowardZero,
+    )
+}
+
+#[rstest]
+#[case::raw_count(DataType::Int64, Some(ext_storage(get_item("ts", root()))))]
+#[case::coarser_unit(timestamp_ms(Some("UTC")), Some(ts_to_ms()))]
+#[case::coarser_unit_other_zone(timestamp_ms(Some("+01:00")), None)]
+#[case::coarser_unit_no_zone(timestamp_ms(None), None)]
+#[case::finer_unit(DataType::Timestamp(ArrowTimeUnit::Nanosecond, Some("UTC".into())), None)]
+#[case::same_type(
+    DataType::Timestamp(ArrowTimeUnit::Microsecond, Some("UTC".into())),
+    Some(get_item("ts", root())),
+)]
+#[case::other_integer(DataType::Int32, None)]
+fn test_timestamp_cast_pushdown(
+    #[case] target: DataType,
+    #[case] expected: Option<Expression>,
+) -> DFResult<()> {
+    let schema = Schema::new(vec![Field::new(
+        "ts",
+        DataType::Timestamp(ArrowTimeUnit::Microsecond, Some("UTC".into())),
+        true,
+    )]);
+    // SQL plans a `CAST` as `CastExpr::new`, which keeps the nullability of the column.
+    let cast: Arc<dyn PhysicalExpr> = Arc::new(df_expr::CastExpr::new(
+        Arc::new(df_expr::Column::new("ts", 0)),
+        target,
+        None,
+    ));
+
+    assert_eq!(
+        DefaultExpressionConverter::default().try_convert(&cast, &schema)?,
+        expected
+    );
+    Ok(())
+}
+
+/// DataFusion's schema adapter casts a file column to the table's field, which can be nullable
+/// over a non-nullable file column. The conversion keeps the nullability of the column.
+#[test]
+fn test_timestamp_cast_from_schema_adapter() -> DFResult<()> {
+    let schema = Schema::new(vec![Field::new(
+        "ts",
+        DataType::Timestamp(ArrowTimeUnit::Microsecond, Some("UTC".into())),
+        false,
+    )]);
+    let cast: Arc<dyn PhysicalExpr> = Arc::new(df_expr::CastExpr::new_with_target_field(
+        Arc::new(df_expr::Column::new("ts", 0)),
+        Arc::new(Field::new("ts", timestamp_ms(Some("UTC")), true)),
+        None,
+    ));
+
+    assert_eq!(
+        DefaultExpressionConverter::default().try_convert(&cast, &schema)?,
+        Some(ts_to_ms())
+    );
+    Ok(())
+}
+
+struct ExactConverter(DefaultExpressionConverter);
+
+impl ExpressionConverter for ExactConverter {
+    fn try_convert(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        schema: &Schema,
+    ) -> DFResult<Option<Expression>> {
+        self.0.try_convert(expr, schema)
+    }
+}
+
+#[test]
+fn advisory_conversion_default_requires_infallible_evaluation() -> DFResult<()> {
+    let converter = ExactConverter(DefaultExpressionConverter::default());
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let column: Arc<dyn PhysicalExpr> = Arc::new(DFColumn::new("a", 0));
+    let comparison: Arc<dyn PhysicalExpr> = Arc::new(DFBinaryExpr::new(
+        Arc::clone(&column),
+        DFOperator::Eq,
+        Arc::new(DFLiteral::new(ScalarValue::Int32(Some(1)))),
+    ));
+    assert!(
+        converter
+            .try_convert_dynamic(&comparison, &schema)?
+            .is_some()
+    );
+
+    let arithmetic_comparison: Arc<dyn PhysicalExpr> = Arc::new(DFBinaryExpr::new(
+        Arc::new(DFBinaryExpr::new(
+            column,
+            DFOperator::Plus,
+            Arc::new(DFLiteral::new(ScalarValue::Int32(Some(1)))),
+        )),
+        DFOperator::Eq,
+        Arc::new(DFLiteral::new(ScalarValue::Int32(Some(1)))),
+    ));
+    assert!(
+        converter
+            .try_convert(&arithmetic_comparison, &schema)?
+            .is_some()
+    );
+    assert!(
+        converter
+            .try_convert_dynamic(&arithmetic_comparison, &schema)?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn test_projection_evaluates_duplicate_expressions_once() -> anyhow::Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let column = |name: &str, index| Arc::new(df_expr::Column::new(name, index));
+    let projection = ProjectionExprs::from(vec![
+        ProjectionExpr::new(column("b", 1), "first"),
+        ProjectionExpr::new(column("a", 0), "other"),
+        ProjectionExpr::new(column("b", 1), "second"),
+    ]);
+    let output_schema = projection.project_schema(&schema)?;
+
+    let processed = DefaultExpressionConverter::default().split_projection(
+        projection,
+        &schema,
+        &output_schema,
+    )?;
+
+    assert_eq!(
+        processed.scan_projection,
+        pack(
+            [
+                ("first", get_item("b", root())),
+                ("other", get_item("a", root())),
+            ],
+            Nullability::NonNullable,
+        ),
+    );
+    assert_eq!(
+        processed.scan_reference_schema,
+        output_schema.project(&[0, 1])?
+    );
+    assert_eq!(
+        processed.leftover_projection,
+        ProjectionExprs::from(vec![
+            ProjectionExpr::new(column("first", 0), "first"),
+            ProjectionExpr::new(column("other", 1), "other"),
+            ProjectionExpr::new(column("first", 0), "second"),
+        ]),
+    );
+    Ok(())
+}
+
+#[test]
+fn test_projection_keeps_distinct_arrow_types_separate() -> anyhow::Result<()> {
+    let schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]);
+    let column = Arc::new(df_expr::Column::new("s", 0)) as Arc<dyn PhysicalExpr>;
+    let view = Arc::new(df_expr::CastExpr::new(
+        Arc::clone(&column),
+        DataType::Utf8View,
+        None,
+    )) as Arc<dyn PhysicalExpr>;
+    let projection = ProjectionExprs::from(vec![
+        ProjectionExpr::new(column, "plain"),
+        ProjectionExpr::new(view, "view"),
+    ]);
+    let output_schema = projection.project_schema(&schema)?;
+
+    let processed = DefaultExpressionConverter::default().split_projection(
+        projection,
+        &schema,
+        &output_schema,
+    )?;
+
+    assert_eq!(
+        processed.scan_projection,
+        pack(
+            [
+                ("plain", get_item("s", root())),
+                ("view", get_item("s", root())),
+            ],
+            Nullability::NonNullable,
+        ),
+    );
+    assert_eq!(processed.scan_reference_schema, output_schema);
+    assert_eq!(
+        processed.leftover_projection,
+        ProjectionExprs::from(vec![
+            ProjectionExpr::new(Arc::new(df_expr::Column::new("plain", 0)), "plain"),
+            ProjectionExpr::new(Arc::new(df_expr::Column::new("view", 1)), "view"),
+        ]),
+    );
+    Ok(())
+}
+
+/// A stand-in for `try_variant_get` / `variant_get` of datafusion-variant, which returns the
+/// type its third argument names, or the target of the cast it was rewritten from. Only its name
+/// and return type matter to the conversion.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct TestVariantGet {
+    name: &'static str,
+    signature: datafusion_expr::Signature,
+    return_type: DataType,
+}
+
+impl datafusion_expr::ScalarUDFImpl for TestVariantGet {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &datafusion_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(self.return_type.clone())
+    }
+
+    fn invoke_with_args(
+        &self,
+        _args: datafusion_expr::ScalarFunctionArgs,
+    ) -> DFResult<datafusion_expr::ColumnarValue> {
+        Err(exec_datafusion_err!(
+            "the conversion never invokes {}",
+            self.name
+        ))
+    }
+}
+
+/// A schema with one Variant column, `data`, and `fn_name(data, path, type)` over it, which
+/// returns `return_type`.
+fn variant_get_expr_named(
+    fn_name: &'static str,
+    path: &str,
+    return_type: DataType,
+) -> anyhow::Result<(Schema, Arc<dyn PhysicalExpr>)> {
+    variant_get_call(fn_name, path, Some("VARCHAR"), return_type)
+}
+
+/// A schema with one Variant column, `data`, and `fn_name(data, path[, type_hint])` over it,
+/// which returns `return_type`.
+fn variant_get_call(
+    fn_name: &'static str,
+    path: &str,
+    type_hint: Option<&str>,
+    return_type: DataType,
+) -> anyhow::Result<(Schema, Arc<dyn PhysicalExpr>)> {
+    let session = VortexSession::default();
+    let schema =
+        Schema::new(vec![session.arrow().to_arrow_field(
+            "data",
+            &DType::Variant(Nullability::NonNullable),
+        )?]);
+    let literal = |value: &str| -> Arc<dyn PhysicalExpr> {
+        Arc::new(df_expr::Literal::new(ScalarValue::Utf8(Some(
+            value.to_string(),
+        ))))
+    };
+    let mut args: Vec<Arc<dyn PhysicalExpr>> =
+        vec![Arc::new(df_expr::Column::new("data", 0)), literal(path)];
+    args.extend(type_hint.map(literal));
+
+    let function = TestVariantGet {
+        name: fn_name,
+        signature: datafusion_expr::Signature::any(
+            args.len(),
+            datafusion_expr::Volatility::Immutable,
+        ),
+        return_type,
+    };
+    let expr = Arc::new(ScalarFunctionExpr::try_new(
+        Arc::new(ScalarUDF::from(function)),
+        args,
+        &schema,
+        Arc::new(ConfigOptions::new()),
+    )?);
+    Ok((schema, expr))
+}
+
+/// A schema with one Variant column, `data`, and `try_variant_get(data, path, 'VARCHAR')` over it.
+fn variant_get_expr(path: &str) -> anyhow::Result<(Schema, Arc<dyn PhysicalExpr>)> {
+    variant_get_expr_named("try_variant_get", path, DataType::Utf8View)
+}
+
+#[test]
+fn test_variant_get_converts_to_native_extraction() -> anyhow::Result<()> {
+    let (schema, expr) = variant_get_expr("$.commit.collection")?;
+
+    assert_eq!(
+        DefaultExpressionConverter::default().try_convert(&expr, &schema)?,
+        Some(variant_get(
+            get_item("data", root()),
+            VariantPath::new([
+                VariantPathElement::field("commit"),
+                VariantPathElement::field("collection"),
+            ]),
+            Some(DType::Utf8(Nullability::Nullable)),
+        )),
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::bare_path("commit.collection")]
+#[case::list_index("$.posts[0]")]
+#[case::quoted_field("$['a.b']")]
+#[case::empty_field("$.commit..collection")]
+#[case::root("$")]
+#[case::root_dot("$.")]
+#[case::empty("")]
+fn test_variant_get_keeps_other_paths_in_datafusion(#[case] path: &str) -> anyhow::Result<()> {
+    let (schema, expr) = variant_get_expr(path)?;
+
+    assert_eq!(
+        DefaultExpressionConverter::default().try_convert(&expr, &schema)?,
+        None,
+    );
+    Ok(())
+}
+
+#[test]
+fn test_strict_variant_get_stays_in_datafusion() -> anyhow::Result<()> {
+    let (schema, expr) =
+        variant_get_expr_named("variant_get", "$.commit.collection", DataType::Utf8View)?;
+
+    assert_eq!(
+        DefaultExpressionConverter::default().try_convert(&expr, &schema)?,
+        None,
+    );
+    Ok(())
+}
+
+/// Vortex converts Booleans, numbers, decimals and strings as Arrow does, so these targets convert.
+#[rstest]
+#[case::boolean(DataType::Boolean, DType::Bool(Nullability::Nullable))]
+#[case::integer(DataType::Int64, DType::Primitive(PType::I64, Nullability::Nullable))]
+#[case::float(DataType::Float64, DType::Primitive(PType::F64, Nullability::Nullable))]
+#[case::decimal(
+    DataType::Decimal128(12, 2),
+    DType::Decimal(DecimalDType::new(12, 2), Nullability::Nullable)
+)]
+#[case::string(DataType::Utf8, DType::Utf8(Nullability::Nullable))]
+fn test_variant_get_converts_targets_that_convert_as_arrow(
+    #[case] return_type: DataType,
+    #[case] expected: DType,
+) -> anyhow::Result<()> {
+    let (schema, expr) = variant_get_expr_named("try_variant_get", "$.a", return_type)?;
+
+    assert_eq!(
+        DefaultExpressionConverter::default().try_convert(&expr, &schema)?,
+        Some(variant_get(
+            get_item("data", root()),
+            VariantPath::field("a"),
+            Some(expected),
+        )),
+    );
+    Ok(())
+}
+
+/// Nested targets stay in DataFusion.
+#[rstest]
+#[case::list(DataType::List(Arc::new(Field::new("item", DataType::Int64, true))))]
+#[case::struct_(DataType::Struct(vec![Field::new("b", DataType::Int64, true)].into()))]
+fn test_variant_get_keeps_nested_targets_in_datafusion(
+    #[case] return_type: DataType,
+) -> anyhow::Result<()> {
+    let (schema, expr) = variant_get_expr_named("try_variant_get", "$.a", return_type)?;
+
+    assert_eq!(
+        DefaultExpressionConverter::default().try_convert(&expr, &schema)?,
+        None,
+    );
+    Ok(())
+}
+
+/// datafusion-variant rewrites `TRY_CAST(v:a AS BIGINT)` to `try_variant_get(v, '$.a')` that
+/// returns the cast target, so the form without a type hint converts as the typed form does.
+#[test]
+fn test_variant_get_converts_the_rewritten_cast() -> anyhow::Result<()> {
+    let (schema, expr) = variant_get_call("try_variant_get", "$.a", None, DataType::Int64)?;
+
+    assert_eq!(
+        DefaultExpressionConverter::default().try_convert(&expr, &schema)?,
+        Some(variant_get(
+            get_item("data", root()),
+            VariantPath::field("a"),
+            Some(DType::Primitive(PType::I64, Nullability::Nullable)),
+        )),
+    );
+    Ok(())
+}
+
+fn coalesce_rule() -> impl ConversionRule {
+    scalar_udf::<CoalesceFunc>(|call, _ctx| {
+        Ok(match call.args() {
+            [input] => Some(ConversionStep::identity(input)),
+            _ => None,
+        })
+    })
+}
+
+fn convert_with_custom_coalesce(
+    expr: &Arc<dyn PhysicalExpr>,
+    ctx: &Ctx<'_>,
+    type_hint: Option<&Field>,
+    visited: &mut Vec<String>,
+) -> DFResult<Option<Expression>> {
+    visited.push(expr.to_string());
+    if let Some(converted) =
+        default_convert_recursive(expr, ctx, type_hint, |expr, ctx, type_hint| {
+            convert_with_custom_coalesce(expr, ctx, type_hint, visited)
+        })?
+    {
+        return Ok(Some(converted));
+    }
+    if let Some(scalar_fn) = expr.downcast_ref::<ScalarFunctionExpr>()
+        && ScalarFunctionExpr::try_downcast_func::<CoalesceFunc>(scalar_fn).is_some()
+        && let [input] = scalar_fn.args()
+    {
+        // A one-argument coalesce is the identity, including for null inputs.
+        return convert_with_custom_coalesce(input, ctx, None, visited);
+    }
+    Ok(None)
+}
+
+#[test]
+fn test_one_step_custom_child_under_native_parents() -> anyhow::Result<()> {
+    let batch = arrow_array::record_batch!(("a", Int32, vec![Some(1), None, Some(3)]))?;
+    let schema = batch.schema();
+    let column: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("a", 0));
+    let custom: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+        Arc::new(ScalarUDF::from(CoalesceFunc::new())),
+        vec![Arc::clone(&column)],
+        &schema,
+        Arc::new(ConfigOptions::new()),
+    )?);
+    let one: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(1))));
+    let comparison: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(
+        Arc::clone(&custom),
+        DFOperator::Eq,
+        Arc::clone(&one),
+    ));
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::NotExpr::new(comparison));
+    let session = VortexSession::default();
+    let converter = DefaultExpressionConverter::new(session.clone());
+    assert!(converter.try_convert(&expr, &schema)?.is_none());
+    assert!(
+        default_convert_recursive(&custom, &Ctx::new(&schema, &session), None, |_, _, _| {
+            Err(exec_datafusion_err!("Unsupported nodes must not recurse"))
+        })?
+        .is_none()
+    );
+    let mut visited = Vec::new();
+    let converted =
+        convert_with_custom_coalesce(&expr, &Ctx::new(&schema, &session), None, &mut visited)?
+            .ok_or_else(|| exec_datafusion_err!("Expected custom conversion"))?;
+    assert_eq!(
+        visited,
+        vec![
+            expr.to_string(),
+            expr.children()[0].to_string(),
+            custom.to_string(),
+            column.to_string(),
+            one.to_string(),
+        ]
+    );
+    assert_eq!(
+        DefaultExpressionConverter::new(session.clone())
+            .with_rule(coalesce_rule())
+            .try_convert(&expr, &schema)?,
+        Some(converted.clone()),
+    );
+    assert_eq!(
+        converted,
+        not(Compare.new_expr(
+            CompareOperator::Eq.into(),
+            [get_item("a", root()), lit(1i32)]
+        ))
+    );
+    let input = session.arrow().from_arrow_record_batch(batch, &schema)?;
+    assert_arrays_eq!(
+        input.apply(&converted)?,
+        BoolArray::from_iter([Some(false), None, Some(true)]),
+        &mut session.create_execution_ctx()
+    );
+    Ok(())
+}
+
+#[rstest]
+fn test_registered_rule_follows_builtin(
+    #[values(true, false)] supported_child: bool,
+) -> DFResult<()> {
+    let schema = Schema::empty();
+    let options = Arc::new(ConfigOptions::new());
+    let literal: Arc<dyn PhysicalExpr> =
+        Arc::new(df_expr::Literal::new(ScalarValue::Utf8(Some("ABC".into()))));
+    let child = if supported_child {
+        literal
+    } else {
+        Arc::new(ScalarFunctionExpr::try_new(
+            Arc::new(ScalarUDF::from(CoalesceFunc::new())),
+            vec![literal],
+            &schema,
+            Arc::clone(&options),
+        )?)
+    };
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+        Arc::new(ScalarUDF::from(LowerFunc::new())),
+        vec![child],
+        &schema,
+        options,
+    )?);
+    let default = DefaultExpressionConverter::default();
+    let built_in = default.try_convert(&expr, &schema)?;
+    assert_eq!(built_in.is_some(), supported_child);
+    let converter = default.with_rule(scalar_udf::<LowerFunc>(|_, _| {
+        Ok(Some(ConversionStep::new(Vec::new(), |_, _| {
+            Ok(Some(lit("abc")))
+        })))
+    }));
+
+    let expected = built_in.unwrap_or_else(|| lit("abc"));
+    assert_eq!(converter.try_convert(&expr, &schema)?, Some(expected));
+    Ok(())
+}
+
+#[rstest]
+fn test_one_step_selects_function_inputs(
+    #[values(false, true)] length: bool,
+) -> anyhow::Result<()> {
+    let schema = Schema::new(vec![Field::new(
+        "a",
+        if length {
+            DataType::List(Arc::new(Field::new("item", DataType::Int32, true)))
+        } else {
+            DataType::Struct(vec![Field::new("leaf", DataType::Int32, true)].into())
+        },
+        true,
+    )]);
+    let source: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("a", 0));
+    let expr = if length {
+        array_length_expr(
+            vec![
+                Arc::clone(&source),
+                Arc::new(df_expr::Literal::new(ScalarValue::Int64(Some(1)))),
+            ],
+            &schema,
+        )
+    } else {
+        get_field_expr(Arc::clone(&source), &["leaf"], &schema)?
+    };
+    let session = VortexSession::default();
+    let converter = DefaultExpressionConverter::new(session.clone());
+    let mut selected = Vec::new();
+    let parent_hint = Field::new("parent", DataType::Int32, false);
+    let converted = default_convert_recursive(
+        &expr,
+        &Ctx::new(&schema, &session),
+        Some(&parent_hint),
+        |child, child_ctx, type_hint| {
+            assert!(child_ctx.scope.is_none());
+            assert!(type_hint.is_none());
+            selected.push(child);
+            Ok(Some(get_item("a", root())))
+        },
+    )?;
+    assert_eq!(selected.len(), 1);
+    assert!(Arc::ptr_eq(selected[0], &source));
+    assert_eq!(converted, converter.try_convert(&expr, &schema)?);
+    Ok(())
+}
+
+#[test]
+fn test_one_step_imports_in_list_literals_before_traversal() -> anyhow::Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::InListExpr::try_new(
+        Arc::new(df_expr::Column::new("a", 0)),
+        int_literals([Some(7), None, Some(1), Some(7), None, Some(1)]),
+        false,
+        &schema,
+    )?);
+    let session = VortexSession::default();
+    let converter = DefaultExpressionConverter::new(session.clone());
+    let mut selected = Vec::new();
+    let converted = default_convert_recursive(
+        &expr,
+        &Ctx::new(&schema, &session),
+        None,
+        |child, child_ctx, type_hint| {
+            assert!(child_ctx.scope.is_none());
+            assert!(type_hint.is_none());
+            selected.push(child);
+            Ok(Some(convert(Arc::clone(child), &schema)?))
+        },
+    )?;
+    assert_eq!(selected.len(), 1);
+    let original_children = expr.children();
+    for (selected, original) in selected.iter().zip(original_children) {
+        assert!(Arc::ptr_eq(selected, original));
+    }
+    assert_eq!(converted, converter.try_convert(&expr, &schema)?);
+    Ok(())
+}
+
+fn convert_hinted_float<'a>(
+    expr: &'a Arc<dyn PhysicalExpr>,
+    _ctx: &Ctx<'_>,
+    type_hint: Option<&Field>,
+) -> DFResult<Option<ConversionStep<'a>>> {
+    if !type_hint
+        .is_some_and(|field| field.extension_type_name() == Some(REJECT_VALUE_EXTENSION_NAME))
+    {
+        return Ok(None);
+    }
+    let Some(ScalarValue::Float64(value)) = expr
+        .downcast_ref::<df_expr::Literal>()
+        .map(|literal| literal.value())
+    else {
+        return Ok(None);
+    };
+    let value = *value;
+    Ok(Some(ConversionStep::new(Vec::new(), move |_, _| {
+        Ok(Some(lit(value)))
+    })))
+}
+
+#[rstest]
+#[case::positive(vec![0.0], true)]
+#[case::negative(vec![-0.0], true)]
+#[case::both(vec![-0.0, 0.0], true)]
+#[case::inherits_metadata(vec![0.0], false)]
+fn test_one_step_in_list_custom_literals_preserve_signed_zero(
+    #[case] zeros: Vec<f64>,
+    #[case] literal_has_metadata: bool,
+    #[values(false, true)] negated: bool,
+) -> anyhow::Result<()> {
+    let session = VortexSession::default();
+    session
+        .arrow()
+        .register_importer(Arc::new(ValueRejectingImporter));
+    let field = Field::new("a", DataType::Float64, false).with_metadata(Metadata::from_iter([(
+        EXTENSION_TYPE_NAME_KEY.to_string(),
+        REJECT_VALUE_EXTENSION_NAME.to_string(),
+    )]));
+    let schema = Schema::new(vec![field.clone()]);
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::InListExpr::try_new(
+        Arc::new(df_expr::Column::new("a", 0)),
+        zeros
+            .iter()
+            .map(|zero| {
+                Arc::new(df_expr::Literal::new_with_metadata(
+                    ScalarValue::Float64(Some(*zero)),
+                    literal_has_metadata.then(|| FieldMetadata::new_from_field(&field)),
+                )) as _
+            })
+            .collect(),
+        negated,
+        &schema,
+    )?);
+    assert!(
+        DefaultExpressionConverter::new(session.clone())
+            .try_convert(&expr, &schema)?
+            .is_none()
+    );
+
+    let mut visited = 0;
+    let ctx = Ctx::new(&schema, &session);
+    let converted = default_convert_recursive(&expr, &ctx, None, |child, _ctx, type_hint| {
+        visited += 1;
+        if let Some(literal) = child.downcast_ref::<df_expr::Literal>() {
+            assert_eq!(type_hint, Some(&field));
+            let ScalarValue::Float64(value) = literal.value() else {
+                panic!("Expected a float literal");
+            };
+            Ok(Some(lit(*value)))
+        } else {
+            assert!(type_hint.is_none());
+            Ok(Some(get_item("a", root())))
+        }
+    })?
+    .ok_or_else(|| exec_datafusion_err!("Expected custom IN-list conversion"))?;
+    assert_eq!(visited, zeros.len() + 1);
+    let registered =
+        DefaultExpressionConverter::new(session.clone()).with_rule(convert_hinted_float);
+    assert_eq!(
+        registered.try_convert(&expr, &schema)?,
+        Some(converted.clone())
+    );
+
+    let input = VortexStructArray::from_fields(&[(
+        "a",
+        PrimitiveArray::from_iter([-0.0f64, 0.0, 1.0]).into_array(),
+    )])?
+    .into_array();
+    assert_arrays_eq!(
+        input.apply(&converted)?,
+        BoolArray::from_iter([!negated, !negated, negated]),
+        &mut session.create_execution_ctx()
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::and(DFOperator::And)]
+#[case::or(DFOperator::Or)]
+fn test_one_step_constructor_declines_fallible_children(
+    #[case] operator: DFOperator,
+) -> anyhow::Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Boolean, false)]);
+    let column: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("a", 0));
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(
+        Arc::clone(&column),
+        operator,
+        column,
+    ));
+    let session = VortexSession::default();
+    let fallible = is_null(Numeric.new_expr(NumericOperator::Div, [lit(1i32), lit(0i32)]));
+    let mut children = [get_item("a", root()), fallible].into_iter();
+    assert!(
+        default_convert_recursive(&expr, &Ctx::new(&schema, &session), None, |_, _, _| Ok(
+            children.next()
+        ))?
+        .is_none()
+    );
+    Ok(())
+}
+
+#[rstest]
+fn test_fixed_arity_converter_rejects_wrong_arity(
+    #[values(0, 2)] arity: usize,
+) -> anyhow::Result<()> {
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::NotExpr::new(Arc::new(
+        df_expr::Literal::new(ScalarValue::Boolean(Some(true))),
+    )));
+    let session = VortexSession::default();
+    let schema = Schema::empty();
+    let ctx = Ctx::new(&schema, &session);
+    let step = ConvertNot::recognize(&expr, &ctx, None)?.expect("Expected NOT converter");
+    let error = step.finish(vec![lit(true); arity], &ctx).unwrap_err();
+    assert!(error.to_string().contains("Cannot construct expression"));
+    Ok(())
+}
+
+#[rstest]
+fn test_one_step_case_child_order(#[values(false, true)] with_else: bool) -> anyhow::Result<()> {
+    let condition: Arc<dyn PhysicalExpr> =
+        Arc::new(df_expr::Literal::new(ScalarValue::Boolean(Some(false))));
+    let value: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(1))));
+    let otherwise: Arc<dyn PhysicalExpr> =
+        Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(2))));
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::CaseExpr::try_new(
+        None,
+        vec![(Arc::clone(&condition), Arc::clone(&value))],
+        with_else.then(|| Arc::clone(&otherwise)),
+    )?);
+    let schema = Schema::empty();
+    let session = VortexSession::default();
+    let mut children = vec![lit(false), lit(1i32)];
+    if with_else {
+        children.push(lit(2i32));
+    }
+    let mut children = children.into_iter();
+    let mut selected = Vec::new();
+    let converted = default_convert_recursive(
+        &expr,
+        &Ctx::new(&schema, &session),
+        None,
+        |child, child_ctx, type_hint| {
+            assert!(child_ctx.scope.is_none());
+            assert!(type_hint.is_none());
+            selected.push(child);
+            Ok(children.next())
+        },
+    )?;
+    assert_eq!(selected.len(), if with_else { 3 } else { 2 });
+    assert!(Arc::ptr_eq(selected[0], &condition));
+    assert!(Arc::ptr_eq(selected[1], &value));
+    if with_else {
+        assert!(Arc::ptr_eq(selected[2], &otherwise));
+    }
+    assert_eq!(
+        converted,
+        Some(nested_case_when(
+            vec![(lit(false), lit(1i32))],
+            with_else.then(|| lit(2i32)),
+        )),
+    );
+    Ok(())
+}
+
+#[test]
+fn test_one_step_ignores_unreferenced_unsupported_field() -> anyhow::Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("unreferenced", DataType::FixedSizeBinary(16), true),
+    ]);
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(
+        Arc::new(df_expr::Column::new("a", 0)),
+        DFOperator::Eq,
+        Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(1)))),
+    ));
+    let session = VortexSession::default();
+    let converted =
+        convert_with_custom_coalesce(&expr, &Ctx::new(&schema, &session), None, &mut Vec::new())?;
+    assert_eq!(
+        converted,
+        Some(Compare.new_expr(
+            CompareOperator::Eq.into(),
+            [get_item("a", root()), lit(1i32)]
+        ))
+    );
+    Ok(())
+}
+
+#[rstest]
+fn test_variable_arity_converter_rejects_wrong_arity(
+    #[values(1, 3)] arity: usize,
+) -> anyhow::Result<()> {
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::CaseExpr::try_new(
+        None,
+        vec![(
+            Arc::new(df_expr::Literal::new(ScalarValue::Boolean(Some(true)))),
+            Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(1)))) as Arc<dyn PhysicalExpr>,
+        )],
+        None,
+    )?);
+    let session = VortexSession::default();
+    let schema = Schema::empty();
+    let ctx = Ctx::new(&schema, &session);
+    let step = ConvertCase::recognize(&expr, &ctx, None)?.expect("Expected CASE converter");
+    let error = step.finish(vec![lit(true); arity], &ctx).unwrap_err();
+    assert!(error.to_string().contains("Expected 2 converted children"));
+    Ok(())
+}
+
+fn convert_with_subset(
+    expr: &Arc<dyn PhysicalExpr>,
+    ctx: &Ctx<'_>,
+    type_hint: Option<&Field>,
+) -> DFResult<Option<Expression>> {
+    if let Some(converted) =
+        ConvertNot::convert_recursive(expr, ctx, type_hint, convert_with_subset)?
+    {
+        return Ok(Some(converted));
+    }
+    if let Some(converted) =
+        ConvertIsNull::convert_recursive(expr, ctx, type_hint, convert_with_subset)?
+    {
+        return Ok(Some(converted));
+    }
+    ConvertColumn::convert_recursive(expr, ctx, type_hint, convert_with_subset)
+}
+
+#[test]
+fn test_compose_public_converters_with_borrowed_inputs() -> anyhow::Result<()> {
+    let batch = arrow_array::record_batch!(("a", Int32, vec![Some(1), None, Some(3)]))?;
+    let schema = batch.schema();
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::NotExpr::new(Arc::new(
+        df_expr::IsNullExpr::new(Arc::new(df_expr::Column::new("a", 0))),
+    )));
+    let session = VortexSession::default();
+    let converted = convert_with_subset(&expr, &Ctx::new(&schema, &session), None)?
+        .ok_or_else(|| exec_datafusion_err!("Expected subset conversion"))?;
+    assert_eq!(converted, not(is_null(get_item("a", root()))));
+    let input = session.arrow().from_arrow_record_batch(batch, &schema)?;
+    assert_arrays_eq!(
+        input.apply(&converted)?,
+        BoolArray::from_iter([true, false, true]),
+        &mut session.create_execution_ctx()
+    );
+    Ok(())
+}
+
+#[test]
+fn test_boxed_converter_borrows_expression_not_context() -> anyhow::Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let session = VortexSession::default();
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("a", 0));
+    let step = default_convert(&expr, &Ctx::new(&schema, &session), None)?
+        .expect("Expected column converter");
+    assert!(step.children().is_empty());
+    let converted = step.finish(Vec::new(), &Ctx::new(&schema, &session))?;
+    assert_eq!(converted, Some(get_item("a", root())));
+    Ok(())
+}
+
+#[test]
+fn test_boxed_converter_preserves_conversion_errors() {
+    let schema = Schema::empty();
+    let session = VortexSession::default();
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Literal::new(ScalarValue::Decimal128(
+        Some(1),
+        0,
+        0,
+    )));
+    assert!(default_convert(&expr, &Ctx::new(&schema, &session), None).is_err());
+}
+
+#[rstest]
+fn test_array_transform_selects_child_scopes(
+    #[values(false, true)] boxed: bool,
+) -> anyhow::Result<()> {
+    let batch = int_lists()?;
+    let schema = batch.schema();
+    let session = VortexSession::default();
+    let ctx = Ctx::new(&schema, &session);
+    let expr = array_transform_expr(
+        Arc::new(df_expr::Column::new("xs", 0)),
+        "x",
+        1,
+        plus_one_body,
+        &schema,
+    )?;
+    let converter = DefaultExpressionConverter::new(session.clone());
+    let mut visited = Vec::new();
+    let mut recur =
+        |expr: &Arc<dyn PhysicalExpr>, child_ctx: &Ctx<'_>, type_hint: Option<&Field>| {
+            assert!(type_hint.is_none());
+            visited.push((Arc::clone(expr), child_ctx.scope.cloned()));
+            converter.convert_tree(expr, child_ctx, type_hint)
+        };
+    let converted = if boxed {
+        let step = default_convert(&expr, &ctx, None)?.expect("Expected array transform converter");
+        let [list, body] = step.children() else {
+            panic!("Expected a list and a lambda body");
+        };
+        assert!(list.new_scope.is_none());
+        assert!(body.new_scope.is_some());
+        let children = step
+            .children()
+            .iter()
+            .map(|child| recur(child.expr, &child.context(&ctx), child.type_hint.as_deref()))
+            .collect::<DFResult<Option<Vec<_>>>>()?
+            .expect("Expected both children to convert");
+        step.finish(children, &ctx)?
+    } else {
+        ConvertArrayTransform::convert_recursive(&expr, &ctx, None, recur)?
+    };
+    assert_eq!(converted, converter.try_convert(&expr, &schema)?);
+    assert_eq!(visited.len(), 2);
+    let function = expr.downcast_ref::<HigherOrderFunctionExpr>().unwrap();
+    assert!(Arc::ptr_eq(&visited[0].0, &function.args()[0]));
+    assert!(visited[0].1.is_none());
+    let lambda = function.args()[1]
+        .downcast_ref::<df_expr::LambdaExpr>()
+        .unwrap();
+    assert!(Arc::ptr_eq(&visited[1].0, lambda.body()));
+    assert_eq!(
+        visited[1].1.as_ref().unwrap().field("x"),
+        Some(DType::Primitive(PType::I64, Nullability::Nullable)),
+    );
+    assert!(ctx.scope.is_none());
+    Ok(())
+}
+
+#[test]
+fn test_array_transform_custom_conversion_in_lambda_body() -> anyhow::Result<()> {
+    let batch = int_lists()?;
+    let schema = batch.schema();
+    let session = VortexSession::default();
+    let expr = array_transform_expr(
+        Arc::new(df_expr::Column::new("xs", 0)),
+        "x",
+        1,
+        |x| {
+            Ok(Arc::new(ScalarFunctionExpr::try_new(
+                Arc::new(ScalarUDF::from(CoalesceFunc::new())),
+                vec![x],
+                &schema,
+                Arc::new(ConfigOptions::new()),
+            )?))
+        },
+        &schema,
+    )?;
+    assert!(
+        DefaultExpressionConverter::default()
+            .try_convert(&expr, &schema)?
+            .is_none()
+    );
+    let converted = DefaultExpressionConverter::new(session.clone())
+        .with_rule(coalesce_rule())
+        .try_convert(&expr, &schema)?
+        .ok_or_else(|| exec_datafusion_err!("Expected custom lambda conversion"))?;
+    let input = session.arrow().from_arrow_record_batch(batch, &schema)?;
+    assert_arrays_eq!(
+        input.clone().apply(&converted)?,
+        input.apply(&get_item("xs", root()))?,
+        &mut session.create_execution_ctx()
+    );
+    Ok(())
+}
+
+#[test]
+fn test_array_transform_rejects_changed_list_element_type() -> anyhow::Result<()> {
+    let batch = int_lists()?;
+    let schema = batch.schema();
+    let session = VortexSession::default();
+    let ctx = Ctx::new(&schema, &session);
+    let expr = array_transform_expr(
+        Arc::new(df_expr::Column::new("xs", 0)),
+        "x",
+        1,
+        plus_one_body,
+        &schema,
+    )?;
+    let step = ConvertArrayTransform::recognize(&expr, &ctx, None)?
+        .expect("Expected array transform converter");
+    let replacement = Scalar::list(
+        Arc::new(DType::Utf8(Nullability::NonNullable)),
+        vec![Scalar::from("changed")],
+        Nullability::NonNullable,
+    );
+    assert!(
+        step.finish(vec![lit(replacement), get_item("x", root())], &ctx)?
+            .is_none()
+    );
     Ok(())
 }

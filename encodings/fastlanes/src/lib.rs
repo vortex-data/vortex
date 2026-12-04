@@ -34,6 +34,7 @@ pub use rle::*;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
@@ -41,6 +42,7 @@ use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 
 mod bitpacking;
+mod block;
 mod delta;
 mod for_;
 mod rle;
@@ -57,22 +59,14 @@ use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
 use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
-use vortex_array::arrays::patched::use_experimental_patches;
-use vortex_array::session::ArraySessionExt;
 use vortex_session::VortexSession;
 
 /// Initialize fastlanes encodings in the given session.
 pub fn initialize(session: &VortexSession) {
-    // If we're using the experimental Patched encoding, register a shim
-    // for BitPacked with interior patches decode as Patched array.
-    if use_experimental_patches() {
-        session.arrays().register(BitPackedPatchedPlugin);
-    } else {
-        session.arrays().register(BitPackedPlugin);
-    }
-    session.arrays().register(Delta);
-    session.arrays().register(FoRPlugin);
-    session.arrays().register(RLE);
+    session.register_array(BitPackedPlugin, BitPacked);
+    session.register_array(Delta, Delta);
+    session.register_array(FoRPlugin, FoR);
+    session.register_array(RLE, RLE);
     bitpacking::initialize(session);
     delta::initialize(session);
     for_::initialize(session);

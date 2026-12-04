@@ -16,10 +16,11 @@ use criterion::BenchmarkId;
 use criterion::Criterion;
 use criterion::Throughput;
 use mimalloc::MiMalloc;
+use vortex_cuda::CudaSession;
+use vortex_cuda::cuda_session;
 use vortex_cuda_driver::CudaContext;
+use vortex_cuda_driver::CudaSlice;
 use vortex_cuda_driver::CudaStream;
-use vortex_cuda_driver::DriverError;
-use vortex_cuda_driver::HostSlice;
 use vortex_cuda_driver::SyncOnDrop;
 use vortex_cuda_driver::device;
 use vortex_cuda_driver::mem_pool;
@@ -37,6 +38,8 @@ const BUFFER_SIZE: usize = 1024 * 1024 * 1024;
 const BUFFER_SIZE_NAME: &str = "1GiB";
 const DEVICE_MEM_POOL_RELEASE_THRESHOLD_PERCENT: usize = 50;
 const CPU_WORK_DURATION: Duration = Duration::from_millis(4);
+// The benchmarks measure transfer time, so use the same arbitrary byte for every source.
+const COPY_FILL_BYTE: u8 = 0xA5;
 
 const HOST_MEMORY_KINDS: &[(&str, Option<u32>)] = &[
     // Pageable host memory allocated through the Rust global allocator. CUDA may need to stage or
@@ -60,63 +63,70 @@ fn synthetic_cpu_work(duration: Duration) {
     std::hint::black_box(work);
 }
 
-struct CudaHostBuffer {
-    ctx: Arc<CudaContext>,
-    ptr: *mut u8,
+struct PinnedHostBuffer {
+    context: Arc<CudaContext>,
+    pointer: *mut u8,
     len: usize,
 }
 
-// TODO(0ax1): Move CudaHostBuffer out of the test logic and make
+// TODO(0ax1): Move PinnedHostBuffer out of the test logic and make
 // explicit allocation with flags part of the vortex-cuda API.
-impl CudaHostBuffer {
-    fn alloc(ctx: &Arc<CudaContext>, len: usize, flags: u32) -> Self {
-        ctx.bind_to_thread().expect("bind cuda context");
-        let ptr = unsafe { memory::malloc_host(len, flags) }.expect("allocate cuda host buffer");
+impl PinnedHostBuffer {
+    fn allocate_filled(context: &Arc<CudaContext>, len: usize, flags: u32) -> Self {
+        context.bind_to_thread().expect("bind CUDA context");
+        // SAFETY: The call above made the CUDA context current on this thread.
+        let pointer = unsafe { memory::malloc_host(len, flags) }
+            .expect("allocate pinned host buffer")
+            .cast::<u8>();
+
+        // SAFETY: CUDA returned `len` writable bytes. Fill them through the raw pointer because
+        // Rust requires initialized bytes before we can borrow them as a byte slice.
+        unsafe { pointer.write_bytes(COPY_FILL_BYTE, len) };
+
         Self {
-            ctx: Arc::clone(ctx),
-            ptr: ptr.cast(),
+            context: Arc::clone(context),
+            pointer,
             len,
         }
     }
 
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self` owns these `len` bytes and keeps them alive for the borrow.
+        // `allocate_filled` initialized every byte.
+        unsafe { std::slice::from_raw_parts(self.pointer, self.len) }
     }
 }
 
-impl HostSlice<u8> for CudaHostBuffer {
-    fn len(&self) -> usize {
-        self.len
+/// Enqueues the copy, runs any requested CPU work, then waits for the transfer.
+fn copy_to_and_wait(
+    stream: &Arc<CudaStream>,
+    source: &[u8],
+    destination: &mut CudaSlice<u8>,
+    cpu_work_duration: Option<Duration>,
+) {
+    let wait_for_copy = SyncOnDrop::wait_for(stream);
+    // SAFETY: CUDA can keep reading the source after enqueueing. The shared borrow keeps it
+    // alive and unchanged while the guard waits for the stream. If CPU work panics, dropping
+    // the guard still waits for the stream.
+    unsafe { stream.memcpy_htod_async(source, destination) }.expect("enqueue host copy");
+
+    if let Some(duration) = cpu_work_duration {
+        synthetic_cpu_work(duration);
     }
 
-    unsafe fn stream_synced_slice<'a>(
-        &'a self,
-        _stream: &'a CudaStream,
-    ) -> Result<(&'a [u8], SyncOnDrop<'a>), DriverError> {
-        Ok((
-            unsafe { std::slice::from_raw_parts(self.ptr, self.len) },
-            SyncOnDrop::none(),
-        ))
-    }
-
-    unsafe fn stream_synced_mut_slice<'a>(
-        &'a mut self,
-        _stream: &'a CudaStream,
-    ) -> Result<(&'a mut [u8], SyncOnDrop<'a>), DriverError> {
-        Ok((
-            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) },
-            SyncOnDrop::none(),
-        ))
-    }
+    wait_for_copy.finish().expect("wait for host copy");
 }
 
-impl Drop for CudaHostBuffer {
+impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
-        if let Err(error) = self.ctx.bind_to_thread() {
+        if let Err(error) = self.context.bind_to_thread() {
             tracing::error!(%error, "Failed to bind CUDA context; leaking host buffer");
             return;
         }
-        if let Err(error) = unsafe { memory::free_host(self.ptr.cast()) } {
+
+        // SAFETY: This pointer came from `malloc_host`. All copies go through `copy_to_and_wait`,
+        // which waits for CUDA to stop reading the buffer before releasing its borrow.
+        if let Err(error) = unsafe { memory::free_host(self.pointer.cast()) } {
             tracing::error!(%error, "Failed to free CUDA host buffer");
         }
     }
@@ -306,29 +316,26 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                 match flags {
                     Some(flags) => b.iter_batched(
                         || {
-                            let mut source = CudaHostBuffer::alloc(&cuda_ctx, size, flags);
-                            source.as_mut_slice().fill(0xA5);
+                            let source = PinnedHostBuffer::allocate_filled(&cuda_ctx, size, flags);
                             let dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
                             (source, dest)
                         },
                         |(source, mut dest)| {
-                            stream.memcpy_htod(&source, &mut dest).expect("memcpy_htod");
-                            stream.synchronize().expect("synchronize stream");
+                            copy_to_and_wait(&stream, source.as_slice(), &mut dest, None);
                         },
                         BatchSize::PerIteration,
                     ),
                     None => b.iter_batched(
                         || {
                             let mut source = vec![0u8; size];
-                            source.fill(0xA5);
+                            source.fill(COPY_FILL_BYTE);
                             let dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
                             (source, dest)
                         },
                         |(source, mut dest)| {
-                            stream.memcpy_htod(&source, &mut dest).expect("memcpy_htod");
-                            stream.synchronize().expect("synchronize stream");
+                            copy_to_and_wait(&stream, &source, &mut dest, None);
                         },
                         BatchSize::PerIteration,
                     ),
@@ -340,7 +347,7 @@ fn benchmark_core_primitives(c: &mut Criterion) {
     copy_group.finish();
 
     // Measures host-to-device copy with a fixed CPU-side workload between enqueue
-    // and synchronization. Pinned host memory should let memcpy_htod return after
+    // and synchronization. Pinned host memory should let memcpy_htod_async return after
     // enqueueing the DMA, so more of the CPU work can overlap the transfer.
     let mut overlap_group = c.benchmark_group(
         "cuda/core_primitives/allocated_host_to_device_copy_4ms_cpu_work_then_sync",
@@ -359,31 +366,31 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                 match flags {
                     Some(flags) => b.iter_batched(
                         || {
-                            let mut source = CudaHostBuffer::alloc(&cuda_ctx, size, flags);
-                            source.as_mut_slice().fill(0xA5);
+                            let source = PinnedHostBuffer::allocate_filled(&cuda_ctx, size, flags);
                             let dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
                             (source, dest)
                         },
                         |(source, mut dest)| {
-                            stream.memcpy_htod(&source, &mut dest).expect("memcpy_htod");
-                            synthetic_cpu_work(CPU_WORK_DURATION);
-                            stream.synchronize().expect("synchronize stream");
+                            copy_to_and_wait(
+                                &stream,
+                                source.as_slice(),
+                                &mut dest,
+                                Some(CPU_WORK_DURATION),
+                            );
                         },
                         BatchSize::PerIteration,
                     ),
                     None => b.iter_batched(
                         || {
                             let mut source = vec![0u8; size];
-                            source.fill(0xA5);
+                            source.fill(COPY_FILL_BYTE);
                             let dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
                             (source, dest)
                         },
                         |(source, mut dest)| {
-                            stream.memcpy_htod(&source, &mut dest).expect("memcpy_htod");
-                            synthetic_cpu_work(CPU_WORK_DURATION);
-                            stream.synchronize().expect("synchronize stream");
+                            copy_to_and_wait(&stream, &source, &mut dest, Some(CPU_WORK_DURATION));
                         },
                         BatchSize::PerIteration,
                     ),
@@ -412,30 +419,24 @@ fn benchmark_core_primitives(c: &mut Criterion) {
 
                 match flags {
                     Some(flags) => b.iter_batched(
-                        || {
-                            let mut source = CudaHostBuffer::alloc(&cuda_ctx, size, flags);
-                            source.as_mut_slice().fill(0xA5);
-                            source
-                        },
+                        || PinnedHostBuffer::allocate_filled(&cuda_ctx, size, flags),
                         |source| {
                             let mut dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
-                            stream.memcpy_htod(&source, &mut dest).expect("memcpy_htod");
-                            stream.synchronize().expect("synchronize stream");
+                            copy_to_and_wait(&stream, source.as_slice(), &mut dest, None);
                         },
                         BatchSize::PerIteration,
                     ),
                     None => b.iter_batched(
                         || {
                             let mut source = vec![0u8; size];
-                            source.fill(0xA5);
+                            source.fill(COPY_FILL_BYTE);
                             source
                         },
                         |source| {
                             let mut dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
-                            stream.memcpy_htod(&source, &mut dest).expect("memcpy_htod");
-                            stream.synchronize().expect("synchronize stream");
+                            copy_to_and_wait(&stream, &source, &mut dest, None);
                         },
                         BatchSize::PerIteration,
                     ),
@@ -447,10 +448,42 @@ fn benchmark_core_primitives(c: &mut Criterion) {
     alloc_copy_group.finish();
 }
 
+fn benchmark_pageable_upload_latency(c: &mut Criterion) {
+    let mut group = c.benchmark_group("cuda/core_primitives/pageable_4KiB_upload_host_latency");
+    for (name, busy) in [("idle_stream", false), ("after_1GiB_memset", true)] {
+        group.bench_function(name, |b| {
+            let session = cuda_session();
+            let ctx = CudaSession::create_execution_ctx(&session).expect("CUDA execution context");
+            let source = [COPY_FILL_BYTE; 4096];
+            let mut scratch =
+                busy.then(|| ctx.device_alloc::<u8>(BUFFER_SIZE).expect("scratch buffer"));
+            ctx.synchronize_stream().expect("wait for setup");
+
+            b.iter_custom(|iters| {
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..iters {
+                    if let Some(scratch) = &mut scratch {
+                        ctx.stream().memset_zeros(scratch).expect("enqueue memset");
+                    }
+                    let start = Instant::now();
+                    let uploaded = ctx.copy_to_device(&source).expect("upload pageable slice");
+                    elapsed += start.elapsed();
+
+                    // Measure when the caller regains control, not when cleanup finishes.
+                    drop(uploaded);
+                    ctx.synchronize_stream().expect("drain before next upload");
+                }
+                elapsed
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion::criterion_group! {
     name = benches;
     config = bench_config::cuda_bench_config();
-    targets = benchmark_core_primitives
+    targets = benchmark_core_primitives, benchmark_pageable_upload_latency
 }
 
 #[cuda_available]

@@ -12,7 +12,7 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::BoolArray;
-use vortex_array::arrays::DecimalArray;
+use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListView;
@@ -24,6 +24,7 @@ use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
@@ -39,31 +40,27 @@ use vortex_array::builders::VarBinBuilder;
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::IntegerPType;
-use vortex_array::dtype::NativeDecimalType;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::OffsetBuilderPType;
 use vortex_array::dtype::StructFields;
-use vortex_array::match_each_decimal_value_type;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::match_each_native_ptype;
 use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::match_smallest_list_offset_type;
 use vortex_array::patches::Patches;
-use vortex_array::scalar::DecimalScalar;
 use vortex_array::scalar::ListScalar;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::StructScalar;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
+use vortex_buffer::BufferMut;
 use vortex_buffer::BufferString;
 use vortex_buffer::ByteBuffer;
-use vortex_buffer::buffer;
 use vortex_buffer::buffer_mut;
-use vortex_error::VortexError;
+use vortex_compute::lane_kernels::collect_sparse_bits;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -297,7 +294,7 @@ pub(super) fn execute_sparse(parts: SparseParts, ctx: &mut ExecutionCtx) -> Vort
         return Ok(ConstantArray::new(fill_value, len).into_array());
     }
 
-    // Patches are already resolved (offset subtracted) by SparseParts::resolve_patches().
+    // The primitive decoder subtracts the logical offset as it writes. Other decoders receive slice-relative indices.
     Ok(match &dtype {
         DType::Null => {
             assert!(fill_value.is_null());
@@ -309,19 +306,14 @@ pub(super) fn execute_sparse(parts: SparseParts, ctx: &mut ExecutionCtx) -> Vort
                 execute_sparse_primitives::<P>(&patches, &fill_value, ctx)?
             })
         }
-        DType::Decimal(decimal_dtype, nullability) => {
-            let canonical_decimal_value_type = decimal_dtype.canonical_values_type();
-            let fill_decimal = fill_value.as_decimal();
-            match_each_decimal_value_type!(canonical_decimal_value_type, |D| {
-                execute_sparse_decimal::<D>(
-                    *decimal_dtype,
-                    *nullability,
-                    fill_decimal,
-                    &patches,
-                    len,
-                    ctx,
-                )?
-            })
+        DType::Decimal(..) | DType::FixedSizeBinary(..) => {
+            // TODO(connor): Reuse PatchedArray for sparse decoding once it supports Decimal
+            // and FixedSizeBinary.
+            ConstantArray::new(fill_value, len)
+                .into_array()
+                .execute::<Canonical>(ctx)?
+                .patch_fixed_width(&patches, ctx)?
+                .into_array()
         }
         dtype @ DType::Utf8(..) => {
             let fill = fill_value.as_utf8().value().cloned();
@@ -358,10 +350,43 @@ pub(super) fn execute_sparse(parts: SparseParts, ctx: &mut ExecutionCtx) -> Vort
         DType::Variant(_) => {
             vortex_bail!("Sparse canonicalization does not support Variant")
         }
-        DType::Extension(..) => {
-            vortex_bail!("Sparse canonicalization does not support Extension arrays yet")
-        }
+        DType::Extension(..) => execute_sparse_extension(patches, &fill_value, len, ctx)?,
     })
+}
+
+/// Executes a sparse extension array into an extension array over flat, canonical storage.
+///
+/// The patch values and fill scalar are unwrapped to their storage, the storage is executed as a
+/// sparse array of the storage dtype, and the extension dtype is restored around the result.
+fn execute_sparse_extension(
+    patches: Patches,
+    fill_value: &Scalar,
+    len: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let fill = fill_value.as_extension();
+    let ext_dtype = fill.ext_dtype().clone();
+    let storage_fill = fill.to_storage_scalar();
+    // The storage sparse decoders expect canonical patch values, but a canonical extension array
+    // may still hold non-canonical storage.
+    let patches = patches.map_values(|values| {
+        Ok(values
+            .execute::<ExtensionArray>(ctx)?
+            .storage_array()
+            .clone()
+            .execute::<Canonical>(ctx)?
+            .into_array())
+    })?;
+    let storage = execute_sparse(
+        SparseParts {
+            patches,
+            dtype: storage_fill.dtype().clone(),
+            fill_value: storage_fill,
+            len,
+        },
+        ctx,
+    )?;
+    Ok(ExtensionArray::try_new(ext_dtype, storage)?.into_array())
 }
 
 fn execute_sparse_lists(
@@ -697,29 +722,57 @@ fn execute_sparse_bools(
     Ok(bools.patch(patches, ctx)?.into_array())
 }
 
-fn execute_sparse_primitives<T: NativePType + for<'a> TryFrom<&'a Scalar, Error = VortexError>>(
+fn execute_sparse_primitives<T: NativePType>(
     patches: &Patches,
     fill_value: &Scalar,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let (primitive_fill, validity) = if fill_value.is_null() {
-        (T::default(), Validity::AllInvalid)
-    } else {
-        (
-            fill_value
-                .try_into()
-                .vortex_expect("Fill value must convert to target T"),
-            if patches.dtype().nullability() == Nullability::NonNullable {
-                Validity::NonNullable
+    let indices = patches.indices().as_::<Primitive>();
+    let values = patches.values().as_::<Primitive>();
+    let mask = values.validity()?.execute_mask(values.len(), ctx)?;
+    let fill = fill_value.as_primitive().typed_value::<T>();
+    let len = patches.array_len();
+    let valid_count = mask.true_count()
+        + if fill.is_some() {
+            len - values.len()
+        } else {
+            0
+        };
+    let allocator = ctx.allocator().clone();
+    let mut output = BufferMut::full_in(fill.unwrap_or_default(), len, allocator);
+    let source = values.as_slice::<T>();
+    let offset = patches.offset();
+    let validity = match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
+        let indices = indices.as_slice::<I>();
+        let dst = &mut output.as_mut_slice()[..len];
+        let rows = indices.iter().zip(source).map(|(&index, &value)| {
+            let index: usize = index.as_();
+            let row = index - offset;
+            dst[row] = value;
+            row
+        });
+        if valid_count == len || valid_count == 0 {
+            rows.for_each(|_| ());
+            if valid_count == len {
+                Validity::from(fill_value.dtype().nullability())
             } else {
-                Validity::AllValid
-            },
-        )
-    };
-
-    let parray = PrimitiveArray::new(buffer![primitive_fill; patches.array_len()], validity);
-
-    Ok(parray.patch(patches, ctx)?.into_array())
+                Validity::AllInvalid
+            }
+        } else {
+            let fill_valid = fill.is_some();
+            let bits = if mask.all_true() || mask.all_false() {
+                // A uniform patch mask can produce mixed output only if every patch differs from the fill.
+                collect_sparse_bits(len, fill_valid, rows, ctx.allocator())
+            } else {
+                let exceptions = rows
+                    .zip(mask.iter())
+                    .filter_map(|(row, valid)| (valid != fill_valid).then_some(row));
+                collect_sparse_bits(len, fill_valid, exceptions, ctx.allocator())
+            };
+            Validity::Array(BoolArray::from(bits).into_array())
+        }
+    });
+    Ok(PrimitiveArray::new(output.freeze(), validity).into_array())
 }
 
 fn execute_sparse_struct(
@@ -776,34 +829,6 @@ fn sparse_field(patches: &Patches, values: ArrayRef, fill_value: Scalar) -> Arra
         .map_values(|_| Ok(values))
         .vortex_expect("Replacing patch values");
     unsafe { Sparse::new_unchecked(patches, fill_value) }.into_array()
-}
-
-fn execute_sparse_decimal<D: NativeDecimalType>(
-    decimal_dtype: DecimalDType,
-    nullability: Nullability,
-    fill_value: DecimalScalar,
-    patches: &Patches,
-    len: usize,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    // Fill the buffer in one go rather than a value at a time, as the other fills do.
-    let (values, validity) = match fill_value.decimal_value() {
-        Some(fill_value) => (
-            Buffer::full(
-                fill_value
-                    .cast::<D>()
-                    .vortex_expect("unexpected value type"),
-                len,
-            ),
-            Validity::from(nullability),
-        ),
-        None => (Buffer::<D>::zeroed(len), Validity::AllInvalid),
-    };
-
-    // SAFETY: the buffer holds `len` values of the dtype's value type, and the validity carries no
-    // length of its own.
-    let filled_array = unsafe { DecimalArray::new_unchecked(values, decimal_dtype, validity) };
-    Ok(filled_array.patch(patches, ctx)?.into_array())
 }
 
 fn execute_varbin(
@@ -878,6 +903,8 @@ mod test {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Chunked;
     use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::ExtensionArray;
+    use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::ListViewArray;
@@ -886,6 +913,7 @@ mod test {
     use vortex_array::arrays::VarBinArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::chunked::ChunkedArrayExt;
+    use vortex_array::arrays::extension::ExtensionArrayExt;
     use vortex_array::arrays::listview::ListViewArrayExt;
     use vortex_array::arrays::listview::ListViewArraySlotsExt;
     use vortex_array::assert_arrays_eq;
@@ -910,6 +938,8 @@ mod test {
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
 
     use crate::Sparse;
 
@@ -950,12 +980,11 @@ mod test {
     #[case(Some(0i32))]
     #[case(Some(-1i32))]
     #[case(None)]
-    fn test_sparse_primitive(#[case] fill_value: Option<i32>) {
+    fn test_sparse_primitive(#[case] fill_value: Option<i32>) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let indices = buffer![0u64, 1, 7].into_array();
         let values = PrimitiveArray::from_option_iter([Some(0i32), None, Some(1)]).into_array();
-        let sparse_ints =
-            Sparse::try_new(indices, values, 10, Scalar::from(fill_value), &mut ctx).unwrap();
+        let sparse_ints = Sparse::try_new(indices, values, 10, Scalar::from(fill_value), &mut ctx)?;
         assert_eq!(*sparse_ints.dtype(), DType::Primitive(PType::I32, Nullable));
 
         let expected = PrimitiveArray::from_option_iter([
@@ -972,6 +1001,36 @@ mod test {
         ]);
 
         assert_arrays_eq!(&sparse_ints, &expected, &mut ctx);
+        let sliced = sparse_ints
+            .slice(1..9)?
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        assert_arrays_eq!(sliced, expected.slice(1..9)?, &mut ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case(None)]
+    #[case(Some(42))]
+    fn test_sparse_extension(#[case] fill: Option<i64>) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ext = Timestamp::new(TimeUnit::Milliseconds, Nullable).erased();
+        let patch_indices = buffer![0u64, 2, 3, 5].into_array();
+        let storage = PrimitiveArray::from_option_iter([Some(1i64), Some(-7), None, Some(9)]);
+        let patches = ExtensionArray::try_new(ext.clone(), storage.into_array())?.into_array();
+        let fill_value = Scalar::try_new(
+            DType::Extension(ext.clone()),
+            Scalar::from(fill).into_value(),
+        )?;
+        let sparse = Sparse::try_new(patch_indices, patches, 7, fill_value, &mut ctx)?;
+
+        let expected_storage =
+            PrimitiveArray::from_option_iter([fill, Some(-7), None, fill, Some(9)]);
+        let expected = ExtensionArray::try_new(ext, expected_storage.into_array())?;
+        let sliced = sparse.slice(1..6)?;
+        let canonical = sliced.clone().execute::<ExtensionArray>(&mut ctx)?;
+        assert!(canonical.storage_array().is_canonical());
+        assert_arrays_eq!(sliced, expected, &mut ctx);
+        Ok(())
     }
 
     #[test]
@@ -1131,6 +1190,48 @@ mod test {
         assert_arrays_eq!(sparse_struct, expected, &mut ctx);
     }
 
+    // Regression test for https://github.com/vortex-data/vortex/issues/12035.
+    #[rstest]
+    #[case::valid_fill(true)]
+    #[case::null_fill(false)]
+    fn test_sparse_struct_no_fields(#[case] fill_valid: bool) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let struct_fields = StructFields::empty();
+        let struct_dtype = DType::Struct(struct_fields.clone(), Nullable);
+
+        let indices = buffer![0u64, 1, 7].into_array();
+        let patch_values = StructArray::try_new_with_dtype(
+            Vec::new(),
+            struct_fields.clone(),
+            3,
+            Validity::from_iter([true, false, true]),
+        )?
+        .into_array();
+
+        let fill_scalar = if fill_valid {
+            Scalar::struct_(struct_dtype, Vec::new())
+        } else {
+            Scalar::null(struct_dtype)
+        };
+        let len = 10;
+        let sparse_struct = Sparse::try_new(indices, patch_values, len, fill_scalar, &mut ctx)?;
+
+        let valid = (0..len).map(|i| match i {
+            0 | 7 => true,
+            1 => false,
+            _ => fill_valid,
+        });
+        let expected = StructArray::try_new_with_dtype(
+            Vec::new(),
+            struct_fields,
+            len,
+            Validity::from_iter(valid),
+        )?;
+
+        assert_arrays_eq!(sparse_struct, expected, &mut ctx);
+        Ok(())
+    }
+
     #[test]
     fn test_sparse_decimal() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
@@ -1153,6 +1254,30 @@ mod test {
         );
         assert_arrays_eq!(sparse, expected, &mut ctx);
 
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::value_fill(
+        Scalar::fixed_size_binary(b"ff".to_vec(), Nullable),
+        [Some(b"ab"), Some(b"ff"), None, Some(b"ff"), Some(b"cd")],
+    )]
+    #[case::null_fill(
+        Scalar::null(DType::FixedSizeBinary(2, Nullable)),
+        [Some(b"ab"), None, None, None, Some(b"cd")],
+    )]
+    fn test_sparse_fixed_size_binary(
+        #[case] fill_scalar: Scalar,
+        #[case] expected: [Option<&[u8; 2]>; 5],
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let indices = buffer![0u32, 2, 4].into_array();
+        let patch_values =
+            FixedSizeBinaryArray::from_option_iter([Some(b"ab"), None, Some(b"cd")], 2)
+                .into_array();
+        let sparse = Sparse::try_new(indices, patch_values, 5, fill_scalar, &mut ctx)?;
+        let expected = FixedSizeBinaryArray::from_option_iter(expected, 2);
+        assert_arrays_eq!(sparse, expected, &mut ctx);
         Ok(())
     }
 

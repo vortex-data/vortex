@@ -32,6 +32,7 @@ use crate::IntoArray;
 use crate::VTable;
 use crate::aggregate_fn::fns::sum::sum;
 use crate::array::ArrayData;
+use crate::array::ArrayDataRef;
 use crate::array::ArrayId;
 use crate::array::ArrayInner;
 use crate::array::ArraySlots;
@@ -42,6 +43,8 @@ use crate::arrays::Constant;
 use crate::arrays::DictArray;
 use crate::arrays::FilterArray;
 use crate::arrays::SliceArray;
+use crate::block::BlockOp;
+use crate::block::BlockSource;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
 use crate::dtype::DType;
@@ -92,6 +95,12 @@ impl ArrayRef {
     #[inline(always)]
     pub(crate) fn dyn_array(&self) -> &dyn DynArrayData {
         &self.0.data
+    }
+
+    /// Takes the slots of this array when nothing else holds it, for the iterative drop of deep
+    /// trees.
+    pub(crate) fn take_slots_if_unique(&mut self) -> Option<ArraySlots> {
+        Arc::get_mut(&mut self.0).map(|inner| std::mem::take(&mut *inner.slots))
     }
 
     /// Returns a mutable reference to the inner if this is the sole owner.
@@ -178,7 +187,7 @@ impl ArrayHash for ArrayRef {
         self.0.dtype.hash(state);
         self.0.encoding_id.hash(state);
         self.0.slots.len().hash(state);
-        for slot in &self.0.slots {
+        for slot in self.0.slots.iter() {
             slot.array_hash(state, accuracy);
         }
         self.0
@@ -225,6 +234,13 @@ impl ArrayRef {
     #[inline]
     pub fn encoding_id(&self) -> ArrayId {
         self.0.encoding_id
+    }
+
+    /// Returns the array's vtable and data, without its children, as an [`ArrayDataRef`].
+    ///
+    /// This copies the encoding's data.
+    pub fn array_data(&self) -> ArrayDataRef {
+        self.0.data.array_data()
     }
 
     /// Performs a constant-time slice of the array.
@@ -400,6 +416,9 @@ impl ArrayRef {
     }
 
     /// Writes the array into the canonical builder.
+    ///
+    /// If this returns `Err`, the builder's contents are unspecified and callers must discard it
+    /// (see [`ArrayBuilder`]).
     pub fn append_to_builder(
         &self,
         builder: &mut dyn ArrayBuilder,
@@ -679,6 +698,24 @@ impl ArrayRef {
         self.0.data.reduce(self)
     }
 
+    /// See [`VTable::block_source`].
+    pub(crate) fn block_source(
+        &self,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        self.0.data.block_source(self, ctx)
+    }
+
+    /// See [`VTable::block_op`].
+    pub(crate) fn block_op(
+        &self,
+        slot_idx: usize,
+        child_dtype: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockOp>>> {
+        self.0.data.block_op(self, slot_idx, child_dtype, ctx)
+    }
+
     pub(crate) fn execute_encoding(self, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         let len = self.len();
         let dtype = self.dtype().clone();
@@ -717,7 +754,12 @@ impl ArrayRef {
         // step runs and possibly drops the last reference. Moving `self` in without an extra
         // `Arc` clone preserves uniqueness, so execute-time metadata cursors can use
         // `Arc::get_mut`.
-        let execute = self.0.data.execute_fn();
+        // The session's registry of `execute` steps first.
+        let execute = ctx
+            .registered_execute(self.0.encoding_id)
+            // TODO(joe): temporary until every encoding and scalar function registers its
+            // `execute` with the session; then an unregistered id becomes an error.
+            .unwrap_or_else(|| self.0.data.execute_fn());
         execute(self, ctx)
     }
 

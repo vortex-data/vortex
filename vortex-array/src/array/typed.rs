@@ -13,6 +13,7 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::mem::MaybeUninit;
 use std::ops::Deref;
 use std::ops::DerefMut;
@@ -24,9 +25,11 @@ use crate::ArrayRef;
 use crate::ArraySlots;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::array::ArrayDataRef;
 use crate::array::ArrayId;
 use crate::array::ArrayView;
 use crate::array::VTable;
+use crate::drop_guard::DropDepthGuard;
 use crate::dtype::DType;
 use crate::optimizer::OptimizedState;
 use crate::scalar::Scalar;
@@ -47,10 +50,95 @@ pub(crate) struct ArrayInner<D: ?Sized> {
     pub(crate) len: usize,
     pub(crate) encoding_id: ArrayId,
     pub(crate) dtype: DType,
-    pub(crate) slots: ArraySlots,
+    pub(crate) slots: Slots,
     pub(crate) stats: ArrayStats,
     pub(crate) optimized: OptimizedState,
     pub(crate) data: D, // must be last for unsized coercion
+}
+
+/// The children of an array node, in slot order.
+///
+/// Drops iteratively, so a lazy tree deeper than the thread's stack allows, such as a chain of
+/// thousands of nested scalar functions, still drops. A child that another owner holds is left to
+/// that owner, so only uniquely held subtrees are walked here.
+#[derive(Clone, Default)]
+pub(crate) struct Slots(ManuallyDrop<ArraySlots>);
+
+impl Slots {
+    pub(crate) fn into_inner(self) -> ArraySlots {
+        let mut this = ManuallyDrop::new(self);
+
+        // SAFETY: `this` is never used again and its drop does not run, so the slots are taken
+        // once and never dropped twice.
+        unsafe { ManuallyDrop::take(&mut this.0) }
+    }
+}
+
+impl From<ArraySlots> for Slots {
+    fn from(slots: ArraySlots) -> Self {
+        Self(ManuallyDrop::new(slots))
+    }
+}
+
+impl Deref for Slots {
+    type Target = ArraySlots;
+
+    fn deref(&self) -> &ArraySlots {
+        &self.0
+    }
+}
+
+impl DerefMut for Slots {
+    fn deref_mut(&mut self) -> &mut ArraySlots {
+        &mut self.0
+    }
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        // When no child has children of its own, the drop recurses at most one level. Then the
+        // depth guard is not necessary, and the common shapes, such as a struct of leaf columns,
+        // do not pay for it.
+        let has_grandchildren = self
+            .0
+            .iter()
+            .flatten()
+            .any(|child| child.slots().iter().any(Option::is_some));
+        if !has_grandchildren {
+            // SAFETY: the slots are dropped only here, and `self` is not used after its drop.
+            unsafe { ManuallyDrop::drop(&mut self.0) };
+            return;
+        }
+
+        match DropDepthGuard::enter() {
+            Some(_guard) => {
+                // SAFETY: the slots are dropped only here, and `self` is not used after its drop.
+                // The guard is held while the children drop.
+                unsafe { ManuallyDrop::drop(&mut self.0) };
+            }
+            None => {
+                // SAFETY: the slots are taken only here, and `self` is not used after its drop.
+                drop_iteratively(unsafe { ManuallyDrop::take(&mut self.0) });
+            }
+        }
+    }
+}
+
+/// Drops a subtree too deep to drop recursively, one node at a time.
+///
+/// Kept out of [`Slots::drop`], so the recursive drop of shallow trees does not pay for its
+/// stack frame.
+#[cold]
+#[inline(never)]
+fn drop_iteratively(mut to_drop: ArraySlots) {
+    while let Some(slot) = to_drop.pop() {
+        let Some(mut child) = slot else {
+            continue;
+        };
+        if let Some(mut grandchildren) = child.take_slots_if_unique() {
+            to_drop.append(&mut grandchildren);
+        }
+    }
 }
 
 /// Construction parameters for typed arrays.
@@ -150,14 +238,41 @@ impl<'a, V: VTable> BorrowArraySlots<'a, V> for ArrayView<'a, V> {
     }
 }
 // =============================================================================
-// ArrayData<V> — the concrete type stored inside Arc<dyn DynArrayData>
+// ArrayData<V> — an encoding's vtable and data, without children
 // =============================================================================
 
-/// A VTable and its instance data, this can be type-erased to [`DynArrayData`](DynArrayData).
-#[doc(hidden)]
-pub(crate) struct ArrayData<V: VTable> {
+/// An encoding's vtable and its data: an array node without its children, length or dtype.
+///
+/// This is the array counterpart of
+/// [`TypedScalarFnInstance`](crate::scalar_fn::TypedScalarFnInstance), a scalar function's
+/// vtable and options. Every array holds one; [`ArrayRef::array_data`] returns it erased, and
+/// [`new`](Self::new) builds one with no array at all. Erase it with [`erased`](Self::erased)
+/// to obtain an [`ArrayDataRef`].
+pub struct ArrayData<V: VTable> {
     pub(crate) vtable: V,
     pub(crate) data: V::TypedArrayData,
+}
+
+impl<V: VTable> ArrayData<V> {
+    /// Pairs `vtable` with its `data`.
+    pub fn new(vtable: V, data: V::TypedArrayData) -> Self {
+        Self { vtable, data }
+    }
+
+    /// Returns the vtable.
+    pub fn vtable(&self) -> &V {
+        &self.vtable
+    }
+
+    /// Returns the encoding's data.
+    pub fn data(&self) -> &V::TypedArrayData {
+        &self.data
+    }
+
+    /// Erases the encoding, returning an [`ArrayDataRef`].
+    pub fn erased(self) -> ArrayDataRef {
+        ArrayDataRef::new(self)
+    }
 }
 
 impl<V: VTable> ArrayInner<ArrayData<V>> {
@@ -198,7 +313,7 @@ impl<V: VTable> ArrayInner<ArrayData<V>> {
                     len,
                     encoding_id,
                     dtype,
-                    slots,
+                    slots: slots.into(),
                     stats,
                     optimized: OptimizedState::default(),
                     data: ArrayData { vtable, data },
@@ -404,7 +519,7 @@ impl<V: VTable> Array<V> {
                 dtype: store.dtype,
                 len: store.len,
                 data: store.data.data,
-                slots: store.slots,
+                slots: store.slots.into_inner(),
             }),
             Err(typed_arc) => Err(Self {
                 inner: ArrayRef::from_inner(typed_arc),

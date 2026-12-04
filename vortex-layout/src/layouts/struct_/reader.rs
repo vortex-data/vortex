@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::cell::Cell;
 use std::ops::BitAnd;
 use std::ops::Deref;
 use std::ops::Range;
@@ -18,6 +19,7 @@ use vortex_array::dtype::RESERVED_VALIDITY_FIELD_NAME;
 use vortex_array::dtype::StructFields;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::builtin::mask::Mask as MaskFn;
@@ -26,6 +28,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_expr::analysis::AnnotationFn;
+use vortex_expr::bound::cast;
 use vortex_expr::bound::get_item;
 use vortex_expr::bound::is_not_null;
 use vortex_expr::bound::mask;
@@ -213,10 +216,20 @@ impl StructReader {
     }
 
     fn compute_partitioned_expr(&self, expr: &BoundExpression) -> VortexResult<Partitioned> {
-        // First, we expand the root scope into the fields of the struct to ensure
-        // that partitioning works correctly.
-        let expr =
+        let expanded =
             expand_struct_root(expr.clone(), &self.expanded_root_expr, self.struct_fields())?;
+
+        // Expansion can turn `$.a.b` into `mask($.a, is_not_null($)).b`. Optimizing moves the
+        // field read below the mask so the partition reads only `a.b`. The scan has already
+        // declared its dtype, so keep the expanded expression if optimization changes its dtype.
+        let expr = if self.dtype().is_nullable()
+            && let Some(optimized) = expanded.try_optimize_recursive()?
+            && optimized.dtype() == expanded.dtype()
+        {
+            optimized
+        } else {
+            expanded
+        };
 
         // Partition the expression into expressions that can be evaluated
         // over individual coordinates.
@@ -297,12 +310,22 @@ fn expand_struct_root(
         Some(validity) => mask(expr, validity.clone()),
         None => expr,
     };
+    let parent_is_cast = Cell::new(false);
+    let with_dtype = |expanded: BoundExpression, node: &BoundExpression, under_cast: bool| {
+        if under_cast && expanded.dtype() != node.dtype() {
+            cast(expanded, node.dtype().clone())
+        } else {
+            expanded
+        }
+    };
 
     Ok(expr
         .transform_down(|node| {
+            let is_cast = node.as_scalar().is_some_and(|f| f.is::<Cast>());
+            let under_cast = parent_is_cast.replace(is_cast);
             if node.is_root() {
                 return Ok(Transformed {
-                    value: expanded_root.clone(),
+                    value: with_dtype(expanded_root.clone(), &node, under_cast),
                     changed: true,
                     order: TraversalOrder::Skip,
                 });
@@ -342,11 +365,9 @@ fn expand_struct_root(
                         packed.children()[idx].clone()
                     })
                     .collect();
+                let selected = pack(names.into_iter().zip(children), Nullability::NonNullable);
                 return Ok(Transformed {
-                    value: with_validity(pack(
-                        names.into_iter().zip(children),
-                        Nullability::NonNullable,
-                    )),
+                    value: with_dtype(with_validity(selected), &node, under_cast),
                     changed: true,
                     order: TraversalOrder::Skip,
                 });
@@ -693,12 +714,14 @@ mod tests {
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::assert_nth_scalar;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::FieldMask;
     use vortex_array::dtype::FieldName;
+    use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::FieldPath;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
@@ -711,6 +734,7 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_expr::Expression;
     use vortex_expr::and;
+    use vortex_expr::cast;
     use vortex_expr::col;
     use vortex_expr::eq;
     use vortex_expr::get_item;
@@ -1693,6 +1717,22 @@ mod tests {
     }
 
     #[rstest]
+    fn test_constant_mask_projection_preserves_declared_dtype(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) -> VortexResult<()> {
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let expr = mask(lit(1i32), lit(true)).bind(reader.dtype())?;
+
+        let future = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        let result = block_on(|_| future)?;
+
+        assert_eq!(result.dtype(), expr.dtype());
+        let expected = PrimitiveArray::from_option_iter([Some(1i32); 3]);
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    #[rstest]
     fn test_constant_projection_evicts_from_partition_cache(
         #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
     ) -> VortexResult<()> {
@@ -1743,6 +1783,26 @@ mod tests {
             Validity::Array(BoolArray::from_iter([false, true, true]).into_array()),
         )?;
         assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case(root(), &["a", "b", "c"])]
+    #[case(select(["a", "c"], root()), &["a", "c"])]
+    fn test_cast_to_nullable_fields_over_nullable_struct(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+        #[case] input: Expression,
+        #[case] names: &[&str],
+    ) -> VortexResult<()> {
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let field = DType::Primitive(PType::I32, Nullability::Nullable);
+        let target = DType::struct_(
+            names.iter().map(|&name| (name, field.clone())),
+            Nullability::Nullable,
+        );
+        let expr = cast(input, target.clone()).bind(reader.dtype())?;
+        let future = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        assert_eq!(block_on(|_| future)?.dtype(), &target);
         Ok(())
     }
 
@@ -1854,8 +1914,7 @@ mod tests {
         .into_array())
     }
 
-    fn nested_validity_reader(root_nullable: bool) -> VortexResult<LayoutReaderRef> {
-        let array = nested_validity_array(root_nullable)?;
+    fn write_flat_table(array: ArrayRef) -> VortexResult<LayoutReaderRef> {
         let ctx = ArrayContext::empty();
         let segments = Arc::new(TestSegments::default());
         let (ptr, eof) = SequenceId::root().split();
@@ -1881,14 +1940,14 @@ mod tests {
         expr: Expression,
         mask: Mask,
     ) -> VortexResult<ArrayRef> {
-        let reader = nested_validity_reader(root_nullable)?;
+        let reader = write_flat_table(nested_validity_array(root_nullable)?)?;
         let expr = expr.bind(reader.dtype())?;
         let future = reader.projection_evaluation(&(0..6), &expr, MaskFuture::ready(mask))?;
         block_on(move |_| future)
     }
 
     fn nested_validity_filter(root_nullable: bool, expr: Expression) -> VortexResult<Mask> {
-        let reader = nested_validity_reader(root_nullable)?;
+        let reader = write_flat_table(nested_validity_array(root_nullable)?)?;
         let expr = expr.bind(reader.dtype())?;
         let future = reader.filter_evaluation(&(0..6), &expr, MaskFuture::new_true(6))?;
         block_on(move |_| future)
@@ -1896,6 +1955,44 @@ mod tests {
 
     fn a_b() -> Expression {
         get_item("b", col("a"))
+    }
+
+    #[test]
+    fn test_normalized_nullable_leaves_roundtrip() -> VortexResult<()> {
+        // Rows 0 and 1 hold real values behind null structs. Rows 2 and 3 have a null in
+        // just one leaf, so both leaves still need their own validity after normalization.
+        let numbers = PrimitiveArray::from_option_iter([Some(10i32), Some(20), None, Some(40)]);
+        let text = VarBinViewArray::from_iter_nullable_str([
+            Some("hidden by root"),
+            Some("hidden by s"),
+            Some("visible string"),
+            None,
+        ]);
+        let nested = StructArray::try_from_iter_with_validity(
+            [("n", numbers.into_array()), ("text", text.into_array())],
+            Validity::from_iter([false, false, true, true]),
+        )?;
+        let input = StructArray::try_from_iter_with_validity(
+            [("s", nested.into_array())],
+            Validity::from_iter([false, true, true, true]),
+        )?
+        .into_array();
+        let reader = write_flat_table(input.clone())?;
+
+        let numbers = PrimitiveArray::from_option_iter([None, None, None, Some(40i32)]);
+        let text =
+            VarBinViewArray::from_iter_nullable_str([None, None, Some("visible string"), None]);
+        let mut ctx = SESSION.create_execution_ctx();
+        for (expr, expected) in [
+            (root(), input),
+            (get_item("n", col("s")), numbers.into_array()),
+            (get_item("text", col("s")), text.into_array()),
+        ] {
+            let expr = expr.bind(reader.dtype())?;
+            let read = reader.projection_evaluation(&(0..4), &expr, MaskFuture::new_true(4))?;
+            assert_arrays_eq!(block_on(move |_| read)?, expected, &mut ctx);
+        }
+        Ok(())
     }
 
     #[rstest]
@@ -1989,6 +2086,21 @@ mod tests {
         let expected = StructArray::try_from_iter_with_validity(
             [("c", c.into_array())],
             Validity::Array(validity.into_array()),
+        )?;
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    #[test]
+    fn test_empty_nested_selection_preserves_nulls() -> VortexResult<()> {
+        let projection = select(FieldNames::empty(), a_b());
+        let result = nested_validity_project(true, projection, Mask::new_true(6))?;
+
+        let expected = StructArray::try_new(
+            FieldNames::empty(),
+            [],
+            6,
+            Validity::from_iter([false, false, false, true, true, true]),
         )?;
         assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
         Ok(())

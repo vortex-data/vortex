@@ -3,12 +3,13 @@
 
 use vortex::array::ExecutionCtx;
 use vortex::array::arrays::ExtensionArray;
-use vortex::array::arrays::TemporalArray;
 use vortex::array::arrays::extension::ExtensionArrayExt;
-use vortex::array::extension::datetime::AnyTemporal;
 use vortex::encodings::uuid::Uuid;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
+use vortex::extension::datetime::AnyTemporal;
+use vortex::extension::datetime::Duration;
+use vortex::temporal::arrays::TemporalArray;
 use vortex_spatial::extension::LineString;
 use vortex_spatial::extension::LineStringData;
 use vortex_spatial::extension::MultiLineString;
@@ -33,6 +34,10 @@ pub(crate) fn new_exporter(
     ext: ExtensionArray,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Box<dyn ColumnExporter>> {
+    if ext.ext_dtype().is::<Duration>() {
+        vortex_bail!("DuckDB does not support Duration extension type");
+    }
+
     if ext.ext_dtype().is::<AnyTemporal>() {
         return temporal::new_exporter(TemporalArray::try_from(ext)?, ctx);
     }

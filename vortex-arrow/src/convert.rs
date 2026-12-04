@@ -39,6 +39,10 @@ use arrow_array::types::Decimal32Type;
 use arrow_array::types::Decimal64Type;
 use arrow_array::types::Decimal128Type;
 use arrow_array::types::Decimal256Type;
+use arrow_array::types::DurationMicrosecondType;
+use arrow_array::types::DurationMillisecondType;
+use arrow_array::types::DurationNanosecondType;
+use arrow_array::types::DurationSecondType;
 use arrow_array::types::Float16Type;
 use arrow_array::types::Float32Type;
 use arrow_array::types::Float64Type;
@@ -80,7 +84,6 @@ use vortex_array::arrays::NullArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::TemporalArray;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::decimal::check_precision;
@@ -97,8 +100,6 @@ use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::i256;
-use vortex_array::extension::datetime::TimeUnit;
-use vortex_array::extension::datetime::Timestamp;
 use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
 use vortex_buffer::BitBuffer;
@@ -111,6 +112,9 @@ use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_mask::Mask;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::TimeUnit;
+use vortex_temporal::datetime::Timestamp;
 
 use crate::dtype::from_arrow_time_unit;
 use crate::import_nullability::import_leaf;
@@ -338,7 +342,10 @@ where
         }
         DataType::Date32 => TemporalArray::new_date(storage, TimeUnit::Days).into(),
         DataType::Date64 => TemporalArray::new_date(storage, TimeUnit::Milliseconds).into(),
-        DataType::Duration(_) | DataType::Interval(_) => {
+        DataType::Duration(time_unit) => {
+            TemporalArray::new_duration(storage, from_arrow_time_unit(*time_unit)).into()
+        }
+        DataType::Interval(_) => {
             vortex_bail!("Arrow {} arrays are not supported", value.data_type())
         }
         _ => vortex_panic!("Invalid temporal type: {}", value.data_type()),
@@ -768,6 +775,20 @@ pub fn from_arrow_dyn(array: &dyn ArrowArray, nullable: bool) -> VortexResult<Ar
             }
             ArrowTimeUnit::Second | ArrowTimeUnit::Millisecond => unreachable!(),
         },
+        DataType::Duration(u) => match u {
+            ArrowTimeUnit::Second => {
+                from_arrow_temporal(array.as_primitive::<DurationSecondType>(), nullable)
+            }
+            ArrowTimeUnit::Millisecond => {
+                from_arrow_temporal(array.as_primitive::<DurationMillisecondType>(), nullable)
+            }
+            ArrowTimeUnit::Microsecond => {
+                from_arrow_temporal(array.as_primitive::<DurationMicrosecondType>(), nullable)
+            }
+            ArrowTimeUnit::Nanosecond => {
+                from_arrow_temporal(array.as_primitive::<DurationNanosecondType>(), nullable)
+            }
+        },
         DataType::Decimal32(..) => {
             from_arrow_decimal32(array.as_primitive::<Decimal32Type>(), nullable)
         }
@@ -893,7 +914,6 @@ mod tests {
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::Struct;
     use vortex_array::arrays::StructArray as VortexStructArray;
-    use vortex_array::arrays::TemporalArray;
     use vortex_array::arrays::VarBinArray;
     use vortex_array::arrays::VarBinView;
     use vortex_array::arrays::VarBinViewArray;
@@ -910,13 +930,14 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::i256;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
+    use vortex_temporal::arrays::TemporalArray;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
 
     use crate::ArrowSessionExt;
     use crate::IntoVortexArray as _;
@@ -924,7 +945,11 @@ mod tests {
     use crate::convert::from_arrow_dyn;
     use crate::convert::from_arrow_temporal;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex_temporal::initialize(&session);
+        session
+    });
 
     #[derive(Clone, Copy)]
     enum ImportPath {

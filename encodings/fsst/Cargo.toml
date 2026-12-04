@@ -19,6 +19,7 @@ fsst-rs = { workspace = true }
 num-traits = { workspace = true }
 prost = { workspace = true }
 rand = { workspace = true, optional = true }
+simdutf8 = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
@@ -32,12 +33,13 @@ _test-harness = ["dep:rand", "vortex-array/_test-harness"]
 
 [dev-dependencies]
 divan = { workspace = true }
+hegeltest = { workspace = true }
 mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
-test-with = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-expr = { workspace = true }
+vortex-hegel = { workspace = true }
 
 [[bench]]
 name = "fsst_compress"
@@ -63,6 +65,10 @@ required-features = ["_test-harness"]
 name = "fsst_take"
 harness = false
 required-features = ["_test-harness"]
+
+[[bench]]
+name = "fsst_dict_take"
+harness = false
 
 [package.metadata.cargo-shear]
 ignored = ["fsst-rs"]

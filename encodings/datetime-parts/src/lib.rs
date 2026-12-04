@@ -5,6 +5,7 @@ pub use array::*;
 pub use compress::*;
 
 mod array;
+mod block;
 mod canonical;
 mod compress;
 mod compute;
@@ -15,12 +16,12 @@ use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
-use vortex_array::session::ArraySessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_session::VortexSession;
 
 /// Initialize datetime-parts encoding in the given session.
 pub fn initialize(session: &VortexSession) {
-    session.arrays().register(DateTimeParts);
+    session.register_array(DateTimeParts, DateTimeParts);
     compute::kernel::initialize(session);
 
     session.aggregate_fns().register_aggregate_kernel(

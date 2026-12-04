@@ -47,7 +47,6 @@ documentation in `docs/`, and benchmark tooling in `vortex-bench/` and `benchmar
 Before changing files in a subtree, read the closest nested `AGENTS.md`. In particular:
 
 - `.github/AGENTS.md` covers workflows and other GitHub configuration.
-- `docs/AGENTS.md` covers Sphinx documentation.
 
 ## Verification
 
@@ -89,6 +88,7 @@ cargo test --doc -p <crate-name>
 ```
 
 If needed for a requested test run, install cargo-nextest with `cargo install --locked cargo-nextest`.
+When running fuzz targets locally, pass `-s none` (for example, `cargo fuzz -s none ...`).
 
 ### Python
 
@@ -191,21 +191,27 @@ These CI checks are the ones most often missed when adding files rather than edi
 
 ## Rust Code Style
 
-- Follow `STYLE.md` for Rust formatting, documentation, API, error-handling, import, safety, and
-  performance conventions. Its hidden-cost accessor table is the reference for changes to
-  per-element loops; back such changes with the benchmarks it names.
-- Only write comments that explain non-obvious logic or important context. Do not comment
-  self-explanatory code.
-- Keep `match_each_*!` and other dispatch macro bodies to a call into a generic function, because
-  cargo-mutants cannot mutate code inside macros; see `vortex-array/src/dtype/AGENTS.md`.
-- Use `vortex_ensure_eq!(left, right)` instead of `vortex_ensure!(left == right)` whenever
-  possible so equality failures report both values.
+- Follow `STYLE.md` for Rust formatting, documentation, type signatures, error handling, imports,
+  safety, dispatch macros, and performance conventions (including the hidden-cost accessor table
+  for per-element loops, backed by the benchmarks it names).
+- Keep diffs small and focused (target under 500 lines when practical). Prefer modifying or
+  extending an existing implementation over adding a parallel one.
 - When adding or changing a serialized format (an `ArrayPlugin`, layout, or other wire ID), follow
   `docs/specs/versioning/wire-contracts.md`.
 
 ## Tests
 
-- Strongly consider `rstest` cases when parameterizing repetitive test logic.
+- Test observable properties and behavior rather than internal implementation details. Prefer
+  property tests with `hegeltest` plus focused corner cases, and `.slt` tests over Rust unit tests
+  when testing DuckDB or DataFusion SQL behavior.
+- Write Hegel property tests with `#[vortex_hegel::test(...)]`, never `#[hegel::test]`. It takes
+  the same arguments and multiplies `test_cases` (default 100) by `VORTEX_HEGEL_SCALE`, which
+  pull request CI leaves unset and the nightly run raises. Set `test_cases` to what a pull request
+  can afford; the nightly run supplies the volume. A crate that adds Hegel tests needs
+  `vortex-hegel = { workspace = true }` in its `[dev-dependencies]`, which also puts it in the
+  nightly run.
+- Keep test additions bounded: if a change adds more than 20 test cases or a parameterized test
+  monomorphizes to more than 20 cases, justify it or reduce it.
 - Prefer test functions that return `VortexResult<()>` and use `?` instead of `unwrap`.
 - Prefer test module names `tests`, not `test`.
 - Use `assert_arrays_eq!` for array comparisons instead of element-by-element assertions. Put the
@@ -217,7 +223,6 @@ These CI checks are the ones most often missed when adding files rather than edi
   dtypes. Scalar probing alone may bypass the batch kernel.
 - Derive expected errors from the input contract or a reference result; do not silently skip
   failed operations. Invalid-input fixtures should reach the specific guard they claim to test.
-- Keep tests concise and focused on behavior, edge cases, and regressions.
 - If a bug fix is requested, add or identify a regression test when practical. Leave execution
   to the user; when tests are run, a test that passes before and after the fix does not prove it.
 - If clippy lints in tests prohibit patterns that are acceptable only in test code, consider
@@ -310,7 +315,9 @@ CodSpeed measures the change against a baseline:
 
 1. Open a PR into `develop` that adds only the benchmark: the benchmark file, its `[[bench]]`
    entry, and its entry in `scripts/codspeed_bench_counts.json`, which holds the number of
-   benchmarks it runs under `cfg(codspeed)`. It must build and run on `develop` without the change.
+   benchmarks it runs under `cfg(codspeed)`. It must build and run on `develop` without the change,
+   and all CodSpeed benchmarks MUST run in less than 1 ms per iteration (see
+   `docs/developer-guide/benchmarking.md`).
 2. Open the change as a second PR based on the benchmark branch, with `Stacked on #N`. CodSpeed
    compares it against the benchmark branch.
 3. Merge the benchmark PR first. Merge the change only once its base is `develop` again; GitHub
