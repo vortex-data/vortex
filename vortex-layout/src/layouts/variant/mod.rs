@@ -14,6 +14,8 @@
 //! lead to unreadable files in the future.
 
 mod reader;
+#[cfg(test)]
+mod tests;
 pub mod writer;
 
 use std::any::Any;
