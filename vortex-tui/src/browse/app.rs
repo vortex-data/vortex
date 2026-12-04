@@ -15,7 +15,7 @@ use vortex::file::SegmentSpec;
 use vortex::file::VortexFile;
 use vortex::layout::LayoutRef;
 use vortex::layout::layouts::flat::Flat;
-use vortex::layout::layouts::legacy_stats::LegacyStats;
+use vortex::layout::layouts::zoned::LegacyStats;
 use vortex::layout::layouts::zoned::Zoned;
 use vortex::layout::segments::SegmentId;
 use vortex::layout::segments::SegmentSource;

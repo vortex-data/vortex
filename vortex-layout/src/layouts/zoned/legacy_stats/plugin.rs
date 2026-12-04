@@ -27,7 +27,7 @@ use crate::LayoutPlugin;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::VTable;
-use crate::layouts::legacy_stats::schema::legacy_stats_table_dtype;
+use crate::layouts::zoned::legacy_stats::schema::legacy_stats_table_dtype;
 
 /// Serialized metadata for legacy `vortex.stats` layouts.
 ///

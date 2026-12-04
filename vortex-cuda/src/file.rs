@@ -15,7 +15,7 @@ use vortex::file::VortexOpenOptions;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::io::std_file::FileReadAt;
 use vortex::layout::DynLayout;
-use vortex::layout::layouts::legacy_stats::LegacyStats;
+use vortex::layout::layouts::zoned::LegacyStats;
 use vortex::layout::layouts::zoned::Zoned;
 use vortex::layout::segments::SegmentFuture;
 use vortex::layout::segments::SegmentId;

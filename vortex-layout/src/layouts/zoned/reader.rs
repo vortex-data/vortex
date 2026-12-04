@@ -34,13 +34,13 @@ use crate::layouts::zoned::pruning::PruningState;
 use crate::segments::SegmentSource;
 
 /// How a [`ZonedReader`] reads the zones child of its layout as a zone map.
-pub(crate) struct ZoneMapSpec {
+pub(super) struct ZoneMapSpec {
     /// The number of rows in each zone. Only the final zone may be shorter.
-    pub(crate) zone_len: usize,
+    pub(super) zone_len: usize,
     /// The aggregates of the zone map, in field order.
-    pub(crate) aggregate_fns: Arc<[AggregateFnRef]>,
+    pub(super) aggregate_fns: Arc<[AggregateFnRef]>,
     /// Converts the zones child to the zone map schema of `aggregate_fns`.
-    pub(crate) zones_projection: Expression,
+    pub(super) zones_projection: Expression,
 }
 
 pub struct ZonedReader {
@@ -53,7 +53,7 @@ pub struct ZonedReader {
 }
 
 impl ZonedReader {
-    pub(crate) fn try_new<V: VTable>(
+    pub(super) fn try_new<V: VTable>(
         layout: Layout<V>,
         zone_count: usize,
         spec: ZoneMapSpec,

@@ -17,7 +17,7 @@ use vortex_expr::get_item;
 use vortex_expr::pack;
 use vortex_expr::root;
 
-use crate::layouts::zoned::aggregate_state_dtype;
+use crate::layouts::zoned::schema::aggregate_state_dtype;
 
 pub const MAX_IS_TRUNCATED: &str = "max_is_truncated";
 pub const MIN_IS_TRUNCATED: &str = "min_is_truncated";

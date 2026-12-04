@@ -13,6 +13,7 @@
 
 pub mod aggregates;
 mod builder;
+mod legacy_stats;
 mod plugin;
 mod pruning;
 mod reader;
@@ -24,10 +25,17 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 pub(crate) use builder::AggregateStatsAccumulator;
+pub use legacy_stats::LegacyStats;
+pub(crate) use legacy_stats::LegacyStatsAccumulator;
+pub use legacy_stats::LegacyStatsData;
+pub use legacy_stats::LegacyStatsLayout;
+pub use legacy_stats::LegacyStatsLayoutEncoding;
+pub use legacy_stats::LegacyStatsMetadata;
+pub use legacy_stats::MAX_IS_TRUNCATED;
+pub use legacy_stats::MIN_IS_TRUNCATED;
+pub(crate) use legacy_stats::legacy_stat_values;
+pub(crate) use legacy_stats::legacy_stats_to_aggregates;
 pub use plugin::ZonedMetadata;
-pub(crate) use reader::ZoneMapSpec;
-pub(crate) use reader::ZonedReader;
-pub(crate) use schema::aggregate_state_dtype;
 pub(crate) use schema::default_bounded_stat_max_bytes;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
@@ -49,6 +57,8 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
+use crate::layouts::zoned::reader::ZoneMapSpec;
+use crate::layouts::zoned::reader::ZonedReader;
 use crate::layouts::zoned::schema::aggregate_specs_from_fns;
 use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
 use crate::lowering::slots_from_layout_slots;
