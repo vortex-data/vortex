@@ -626,7 +626,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_literalBinary(
 ) -> jlong {
     try_or_throw(&mut env, |env| {
         if value.is_null() {
-            let scalar = Scalar::null_native::<vortex::buffer::ByteBuffer>();
+            let scalar = Scalar::null_native::<ByteBuffer>();
             return Ok(into_raw(lit(scalar)));
         }
         let bytes: Vec<u8> = env.convert_byte_array(&value)?;

@@ -36,7 +36,6 @@ use vortex::dtype::FieldName;
 use vortex::dtype::FieldNames;
 use vortex::dtype::MAX_PRECISION;
 use vortex::dtype::Nullability;
-use vortex::dtype::PType;
 use vortex::dtype::StructFields;
 use vortex::dtype::extension::ExtDType;
 use vortex::dtype::i256;
