@@ -165,10 +165,12 @@ def test_unsupported_arrow_type_raises_value_error() -> None:
 def test_fixed_size_binary_arrow_import_raises_value_error() -> None:
     dtype = pa.binary(3)
     array = pa.array([b"abc"], type=dtype)
+    # PyArrow supports typed empty chunked arrays even though the stubs omit this overload.
+    empty = pa.chunked_array([], type=dtype)  # ty: ignore[no-matching-overload]
     for value in (
         array,
         pa.chunked_array([array]),
-        pa.chunked_array([], type=dtype),
+        empty,
         pa.table({"bytes": pa.array([[b"abc"]], type=pa.list_(dtype))}),
     ):
         with pytest.raises(ValueError, match="FixedSizeBinary Arrow imports"):
