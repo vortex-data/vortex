@@ -29,9 +29,6 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::arbitrary::ArbitraryArray;
-use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
-use vortex_array::arrays::arbitrary::ArbitraryWith;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
@@ -50,6 +47,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 use vortex_fuzz::SESSION;
 use vortex_fuzz::array::CompressorStrategy;
+use vortex_fuzz::array::arbitrary_array;
 use vortex_fuzz::array::compress_array;
 use vortex_row::RowSortField;
 use vortex_row::compute_row_sizes;
@@ -77,14 +75,7 @@ impl<'a> Arbitrary<'a> for FuzzRowEncode {
         let mut columns = Vec::with_capacity(ncols);
         let mut fields = Vec::with_capacity(ncols);
         for _ in 0..ncols {
-            let array = ArbitraryArray::arbitrary_with_config(
-                u,
-                &ArbitraryArrayConfig {
-                    dtype: None,
-                    len: nrows..=nrows,
-                },
-            )?
-            .0;
+            let array = arbitrary_array(u, nrows..=nrows)?;
             columns.push(array);
             fields.push(RowSortField::new(u.arbitrary()?, u.arbitrary()?));
         }

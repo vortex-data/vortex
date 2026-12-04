@@ -146,6 +146,16 @@ def _build_template_variables(
     return variables
 
 
+def _classify_dedup(dedup: dict | None) -> tuple[str, dict | None]:
+    if not dedup or not dedup.get("duplicate", False):
+        return "create", dedup
+
+    if dedup.get("confidence") == "exact":
+        return "skip", dedup
+
+    return "update_count", dedup
+
+
 def _determine_action(
     dedup_path: str | Path | None,
 ) -> tuple[str, dict | None]:
@@ -160,13 +170,7 @@ def _determine_action(
         return "create", None
 
     dedup = json.loads(Path(dedup_path).read_text())
-    if not dedup.get("duplicate", False):
-        return "create", dedup
-
-    if dedup.get("confidence") == "exact":
-        return "skip", dedup
-
-    return "update_count", dedup
+    return _classify_dedup(dedup)
 
 
 def _render_recurrence_body(count: int) -> str:
@@ -179,9 +183,10 @@ def _update_recurrence_count(repo: str, issue_number: int | str) -> int:
     existing_id = None
     current_count = 0
     for comment in _list_comments(repo, issue_number):
-        if _RECURRENCE_KEY in comment["body"]:
+        comment_body = comment.get("body") or ""
+        if _RECURRENCE_KEY in comment_body:
             existing_id = comment["id"]
-            m = re.search(r"Seen \*\*(\d+)\*\*", comment["body"])
+            m = re.search(r"Seen \*\*(\d+)\*\*", comment_body)
             if m:
                 current_count = int(m.group(1))
             break
@@ -225,12 +230,20 @@ def _list_comments(repo: str, issue_number: int | str) -> list[dict]:
             "api",
             f"repos/{repo}/issues/{issue_number}/comments",
             "--paginate",
+            "--slurp",
         ],
         capture_output=True,
         text=True,
     )
 
-    return json.loads(result.stdout or "[]")
+    pages = json.loads(result.stdout or "[]")
+    comments: list[dict] = []
+    for item in pages:
+        if isinstance(item, list):
+            comments.extend(item)
+        elif isinstance(item, dict):
+            comments.append(item)
+    return comments
 
 
 def _fix_attempt_due(repo: str, issue_number: int | str) -> bool:
@@ -242,7 +255,7 @@ def _fix_attempt_due(repo: str, issue_number: int | str) -> bool:
         return False
 
     for comment in comments:
-        m = _FIX_STATE_RE.search(comment["body"])
+        m = _FIX_STATE_RE.search(comment.get("body") or "")
         if not m:
             continue
 
@@ -464,13 +477,7 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
             print(f"  debug:      {json.dumps(dedup_result.debug, indent=4)}", file=sys.stderr)
         print(file=sys.stderr)
 
-    # Write dedup to temp file so _determine_action can read it
-    dedup_path = None
-    if dedup_result:
-        dedup_path = Path("/tmp/dedup_result.json")
-        dedup_path.write_text(dedup_result.to_json())
-
-    action, dedup = _determine_action(dedup_path)
+    action, dedup = _classify_dedup(dedup_result.to_dict() if dedup_result else None)
 
     # Read Claude analysis if provided
     variables = _build_template_variables(crash_info, args.var)

@@ -32,13 +32,11 @@ The following table lists the built-in dtypes in Vortex, each of which can be ma
 | `FixedSizeBinary` | Byte strings of one fixed length            |
 | `List`            | See [List](#list)                           |
 | `FixedSizeList`   | See [List](#list)                           |
+| `Map`             | See [Map](#map)                             |
 | `Struct`          | See [Struct](#struct)                       |
+| `Union`           | See [Union](#union)                         |
+| `Variant`         | See [Variant](#variant)                     |
 | `Extension`       | See [Extension](#extension)                 |
-
-:::{note}
-There are additional logical types that Vortex does not yet support, for example maps and variants.
-These may be added in future versions.
-:::
 
 ### Primitive
 
@@ -66,16 +64,31 @@ sequences of elements of that type.
 
 A `FixedSizeList` dtype is similar, but the length of each sequence is fixed.
 
+### Map
+
+A `Map` dtype represents key-value entries with non-nullable keys, a value logical dtype, and an optional
+`keys_sorted` assertion.
+
 ### Struct
 
 A `Struct` dtype is an ordered collection of named fields, each of which has its own logical dtype.
+
+### Union
+
+A `Union` dtype is a tagged sum type over one or more named variants, each with its own logical dtype, plus
+independent outer nullability.
+
+### Variant
+
+A `Variant` dtype represents dynamically typed values stored as Vortex scalars, optionally paired with typed shredded
+columns for selected paths.
 
 ### Extension
 
 An `Extension` dtype is a logical dtype with an `id`, a `storage` dtype, and a `metadata` field. The `id` and `metadata`
 fields together may implicitly restrict the domain of values of the `storage` dtype.
 
-For example, a `vortex.date` type is logically stored as a `U32` representing the number of days since the Unix epoch.
+For example, a `vortex.date` type is logically stored as an `I32` representing the number of days since the Unix epoch.
 
 ## Vs. Arrow
 

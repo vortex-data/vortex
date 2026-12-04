@@ -54,7 +54,8 @@ only when all of the following hold.
 
 - **The crash is gone.** Re-run the input yourself (use `-rss_limit_mb=2048` when the crash file
   starts with `oom-`, and `-rss_limit_mb=0` otherwise):
-  `cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none $target $crash_input -- -runs=1 -rss_limit_mb=$rss_limit_mb`.
+  `cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none $target $crash_input -- -runs=1 -rss_limit_mb=$rss_limit_mb
+  --corruption-files=fuzz/corruption_files`.
 - **The fix addresses the cause, not the symptom.** Find the code that creates the invalid value,
   and check that the fix is there, or explains why it can't be. These are signs of a symptom fix:
   catching or ignoring the panic; turning an error into a fallback (a null, an unknown or a default)

@@ -12,24 +12,35 @@ use vortex_array::ArrayContext;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
+use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::Patched;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::patched::float_patches_id;
+use vortex_array::arrays::patched::integer_patches_id;
 use vortex_array::assert_arrays_eq;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
 use vortex_array::session::ArraySessionExt;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
+use vortex_btrblocks::CompressionSessionExt;
+use vortex_btrblocks::Scheme;
+use vortex_btrblocks::SchemeExt;
+use vortex_btrblocks::schemes::float::ALPScheme;
 use vortex_btrblocks::schemes::integer::BitPackingScheme;
+use vortex_btrblocks::schemes::integer::FoRScheme;
+use vortex_btrblocks::schemes::integer::SparseScheme;
 use vortex_buffer::ByteBufferMut;
 use vortex_edition::EDITION_DECLARATIONS;
 use vortex_edition::EDITION_FAMILIES;
 use vortex_edition::EditionSession;
 use vortex_edition::EditionSessionExt;
+use vortex_edition::UNSTABLE;
 use vortex_edition::declarations::core::CORE_2026_08_3;
 use vortex_error::VortexResult;
 use vortex_fastlanes::bitpacked_v1_id;
 use vortex_fastlanes::bitpacked_v2_id;
+use vortex_fastlanes::for_v1_id;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
@@ -38,14 +49,15 @@ static BITPACKING_V1: BitPackingScheme = BitPackingScheme::v1();
 /// Registers the fastlanes encodings, and enables no editions.
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
+    vortex_alp::initialize(&session);
+    vortex_sparse::initialize(&session);
     session.arrays().register(Patched);
     vortex_fastlanes::initialize(&session);
     session
 });
 
-/// Like [`SESSION`], with the latest core edition enabled: it allows `fastlanes.bitpacked` but not
-/// `fastlanes.bitpacked.v2`.
-static CORE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+/// Registers the tested encodings and enables core and, optionally, unstable.
+fn writer_session(unstable: bool) -> VortexSession {
     let session = VortexSession::empty().with::<EditionSession>();
     for family in EDITION_FAMILIES {
         session
@@ -61,9 +73,17 @@ static CORE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     session
         .enable_edition(CORE_2026_08_3)
         .expect("core edition is registered");
+    if unstable {
+        session
+            .enable_edition(UNSTABLE)
+            .expect("unstable edition is registered");
+    }
+    vortex_alp::initialize(&session);
+    vortex_sparse::initialize(&session);
+    session.arrays().register(Patched);
     vortex_fastlanes::initialize(&session);
     session
-});
+}
 
 /// Values whose 1024-value blocks need 1 to 8 bits.
 fn drifting() -> ArrayRef {
@@ -153,7 +173,7 @@ fn nullable_drifting_roundtrip() -> VortexResult<()> {
 #[test]
 fn core_edition_keeps_global_width() -> VortexResult<()> {
     let ids = compress_roundtrip(
-        BtrBlocksCompressorBuilder::from_session(&CORE_SESSION),
+        BtrBlocksCompressorBuilder::from_session(&writer_session(false)),
         &drifting(),
     )?;
     assert!(!ids.contains(&bitpacked_v2_id()));
@@ -165,5 +185,67 @@ fn cuda_preset_keeps_global_width() -> VortexResult<()> {
     let ids = compress_roundtrip(bitpacking_only().only_cuda_compatible(), &drifting())?;
     assert!(ids.contains(&bitpacked_v1_id()));
     assert!(!ids.contains(&bitpacked_v2_id()));
+    Ok(())
+}
+
+#[rstest]
+#[case::bitpacking(&BITPACKING_V1, integer_patches_id())]
+#[case::for_residuals(&FoRScheme::v1(), integer_patches_id())]
+#[case::integer_sparse(&SparseScheme, integer_patches_id())]
+#[case::alp(&ALPScheme, float_patches_id())]
+fn edition_selects_patch_wire_format(
+    #[case] scheme: &dyn Scheme,
+    #[case] wire_id: ArrayId,
+    #[values(false, true)] unstable: bool,
+) -> VortexResult<()> {
+    let session = writer_session(unstable);
+    let others = session
+        .compression()
+        .schemes()
+        .into_iter()
+        .map(|s| s.id())
+        .filter(|id| {
+            *id != scheme.id() && !(scheme.id() == ALPScheme.id() && *id == BITPACKING_V1.id())
+        });
+    let builder = BtrBlocksCompressorBuilder::from_session(&session).exclude_schemes(others);
+    let is_for = scheme.id() == FoRScheme::v1().id();
+    let rows = 0..32_768u32;
+    let input = if wire_id == float_patches_id() {
+        PrimitiveArray::from_option_iter(rows.map(|i| {
+            (i % 317 != 0).then_some(if i % 509 == 0 {
+                std::f64::consts::PI
+            } else {
+                f64::from(i % 100) * 0.5
+            })
+        }))
+        .into_array()
+    } else {
+        PrimitiveArray::from_option_iter(rows.map(|i| {
+            (i % 317 != 0).then_some(if i % 509 == 0 {
+                (if is_for { 1 << 28 } else { 0 }) + 1_000_000 + i
+            } else if is_for {
+                (1 << 28) + i % 128
+            } else {
+                10_000
+            })
+        }))
+        .into_array()
+    };
+    let ids = compress_roundtrip(builder, &input)?;
+    let expected = if scheme.id() == ALPScheme.id() {
+        vortex_alp::ALP.id()
+    } else if scheme.id() == FoRScheme::v1().id() {
+        for_v1_id()
+    } else if scheme.id() == SparseScheme.id() {
+        if unstable {
+            wire_id.clone()
+        } else {
+            vortex_sparse::Sparse.id()
+        }
+    } else {
+        bitpacked_v1_id()
+    };
+    assert!(ids.contains(&expected), "{ids:?}");
+    assert_eq!(ids.contains(&wire_id), unstable, "{ids:?}");
     Ok(())
 }

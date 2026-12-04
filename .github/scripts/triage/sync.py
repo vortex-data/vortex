@@ -17,7 +17,7 @@ from functools import partial
 from typing import Any, Protocol
 
 from . import render
-from .commands import Invalid, Priority, Snooze, SnoozeUntil, Unsnooze, parse, snooze_end
+from .commands import Invalid, Priority, Reassign, Snooze, SnoozeUntil, Unsnooze, parse, snooze_end
 from .github import Ended, Item
 from .hours import (
     in_window,
@@ -25,7 +25,16 @@ from .hours import (
     window,
     working_days_between,
 )
-from .rules import FUZZER_LABEL, Owes, Tier, Verdict, assess, parse_time, verdict_context
+from .rules import (
+    FUZZER_LABEL,
+    Owes,
+    Tier,
+    Verdict,
+    assess,
+    owner_logins,
+    parse_time,
+    verdict_context,
+)
 from .slack import Identity, Message, SlackError, SlackUnknown
 from .state import (
     HELP_EVENT,
@@ -79,7 +88,7 @@ class Judgment:
 
 @dataclass(frozen=True)
 class Config:
-    # The Slack user ID of the on-call engineer, who owns every item without a known assignee.
+    # The Slack user ID of the on-call engineer, who owns every item with no other owner.
     oncall: str | None
     # Lowercase GitHub login to Slack user ID, for the people the bot may mention.
     users: dict[str, str]
@@ -501,6 +510,14 @@ class Run:
         elif isinstance(command, Priority):
             reply = render.prioritized(command.tier, user, state.priority is not None)
             state = replace(state, priority=command.tier, priority_by=user if command.tier else "")
+        elif isinstance(command, Reassign):
+            if command.users is None:
+                reply = render.reassigned(None, user, bool(state.owners))
+                state = replace(state, owners=(), owners_by="")
+            else:
+                owners = tuple(command.users or (user,))
+                reply = render.reassigned(owners, user, bool(state.owners))
+                state = replace(state, owners=owners, owners_by=user)
         else:
             assert isinstance(command, Invalid)
             reply = render.invalid(command.error)
@@ -614,9 +631,14 @@ class Run:
             self.slack.update(ts, message, data)
         return replace(state, waiting=ts, waiting_card=card)
 
-    def _owners(self, item: Item) -> list[str | None]:
+    def _owners(self, row: render.Row) -> list[str | None]:
+        if row.state is not None and row.state.owners:
+            return list(dict.fromkeys(row.state.owners))
+        logins = owner_logins(row.item, row.assessment.category)
         users = [
-            self.config.users[a.lower()] for a in item.assignees if a.lower() in self.config.users
+            self.config.users[login.lower()]
+            for login in logins
+            if login.lower() in self.config.users
         ]
         return list(dict.fromkeys(users)) or [self.config.oncall]
 
@@ -677,7 +699,7 @@ class Run:
         people: dict[str | None, list[render.Row]] = {}
         for section in render.SECTIONS:
             for row in grouped[section]:
-                for person in self._owners(row.item):
+                for person in self._owners(row):
                     people.setdefault(person, []).append(row)
         return people
 
@@ -741,8 +763,11 @@ class Run:
             # This run could not read the thread's new replies, which may hold today's reminder
             # from a run that stopped before it saved. The next run reads them and reminds.
             return
-        owners = self._owners(row.item)
-        on_call = not any(a.lower() in self.config.users for a in row.item.assignees)
+        owners = self._owners(row)
+        logins = owner_logins(row.item, row.assessment.category)
+        on_call = not root.state.owners and not any(
+            login.lower() in self.config.users for login in logins
+        )
         ended = self._snooze_ended(root.state)
         reminder = render.item_reminder(row, owners, on_call, ended, self.now)
         # The end of a snooze has its own key, because the item may already have today's reminder.

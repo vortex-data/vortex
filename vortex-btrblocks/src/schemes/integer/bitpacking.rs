@@ -47,13 +47,8 @@ enum BitPackingSchemeMode {
 pub(crate) static BITPACKING_V1: BitPackingScheme = BitPackingScheme::v1();
 
 /// The BitPacking scheme that may give each 1024-element block its own bit width.
+#[cfg(test)]
 pub(crate) static BITPACKING_V2: BitPackingScheme = BitPackingScheme::v2();
-
-/// [`BITPACKING_V1`] that stores its patches in a `Patched` array around the bit-packed array.
-static BITPACKING_V1_PATCHED: BitPackingScheme = BitPackingScheme::v1().with_patched_array();
-
-/// [`BITPACKING_V2`] that stores its patches in a `Patched` array around the bit-packed array.
-static BITPACKING_V2_PATCHED: BitPackingScheme = BitPackingScheme::v2().with_patched_array();
 
 /// BitPacking encoding for non-negative integers.
 ///
@@ -211,9 +206,9 @@ impl Scheme for BitPackingScheme {
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
         match (allowed(&bitpacked_v2_id()), allowed(&integer_patches_id())) {
             (false, false) => &BITPACKING_V1,
-            (false, true) => &BITPACKING_V1_PATCHED,
-            (true, false) => &BITPACKING_V2,
-            (true, true) => &BITPACKING_V2_PATCHED,
+            (false, true) => &const { Self::v1().with_patched_array() },
+            (true, false) => &const { Self::v2() },
+            (true, true) => &const { Self::v2().with_patched_array() },
         }
     }
 

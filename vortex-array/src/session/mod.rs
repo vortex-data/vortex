@@ -24,6 +24,7 @@ use crate::array::ArrayId;
 use crate::array::ArrayPlugin;
 use crate::array::ArrayPluginRef;
 use crate::array::ArraySerialization;
+use crate::array::VTable;
 use crate::arrays::Bool;
 use crate::arrays::Chunked;
 use crate::arrays::Constant;
@@ -45,6 +46,9 @@ use crate::arrays::VarBin;
 use crate::arrays::VarBinView;
 use crate::arrays::Variant;
 use crate::arrays::widen::WidenPlugin;
+use crate::optimizer::kernels::ArrayKernelsExt;
+use crate::scalar_fn::ScalarFnVTable;
+use crate::scalar_fn::session::ScalarFnSessionExt;
 
 /// Registry of array encodings.
 pub type ArrayRegistry = ArcSwapMap<Id, ArrayPluginRef>;
@@ -162,6 +166,37 @@ pub trait ArraySessionExt: SessionExt {
 }
 
 impl<S: SessionExt> ArraySessionExt for S {}
+
+/// Registers an array encoding or scalar function with every session registry it needs, so a
+/// session can both deserialize it and execute it.
+pub trait SessionRegisterExt: SessionExt {
+    /// Register an array encoding: `plugin` reads and writes its arrays, in
+    /// [`arrays`](ArraySessionExt::arrays), and `vtable`'s `execute` runs them, in
+    /// [`kernels`](ArrayKernelsExt::kernels).
+    ///
+    /// An encoding's vtable is usually its own plugin, so most callers pass it twice:
+    /// `session.register_array(Zstd, Zstd)`. A separate plugin, such as one that reads older
+    /// serialized ids, serializes the arrays of `vtable` under the same id.
+    fn register_array<P: ArrayPlugin, V: VTable>(&self, plugin: P, vtable: V) {
+        debug_assert_eq!(
+            plugin.id(),
+            vtable.id(),
+            "the plugin must serialize the arrays of the vtable"
+        );
+        self.arrays().register(plugin);
+        self.kernels().register_execute(vtable);
+    }
+
+    /// Register a scalar function: its vtable for lookup by id, in
+    /// [`scalar_fns`](ScalarFnSessionExt::scalar_fns), and its execution and its own `supports`,
+    /// in [`kernels`](ArrayKernelsExt::kernels).
+    fn register_scalar_fn<F: ScalarFnVTable>(&self, scalar_fn: F) {
+        self.scalar_fns().register(scalar_fn.clone());
+        self.kernels().register_scalar_fn(scalar_fn);
+    }
+}
+
+impl<S: SessionExt> SessionRegisterExt for S {}
 
 #[cfg(test)]
 mod tests;

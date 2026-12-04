@@ -66,29 +66,32 @@ mod tests {
     use crate::builtins::ArrayBuiltins;
     use crate::dtype::Nullability;
     use crate::dtype::extension::ExtDTypeRef;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::extension::tests::extension_dtype;
     use crate::scalar::Scalar;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
-    fn timestamp(nullability: Nullability) -> ExtDTypeRef {
-        Timestamp::new(TimeUnit::Milliseconds, nullability).erased()
+    fn foreign_extension(nullability: Nullability) -> ExtDTypeRef {
+        extension_dtype(
+            vec![0],
+            crate::dtype::DType::Primitive(crate::dtype::PType::I64, nullability),
+        )
+        .expect("build foreign extension dtype")
     }
 
-    /// Null timestamps take the fill timestamp, and the result has the fill's nullability.
+    /// Null extension values take the fill values, and the result has the fill's nullability.
     #[rstest]
     #[case::non_nullable_fill(Nullability::NonNullable)]
     #[case::nullable_fill(Nullability::Nullable)]
-    fn fill_null_timestamps(#[case] nullability: Nullability) -> VortexResult<()> {
+    fn fill_null_extension_values(#[case] nullability: Nullability) -> VortexResult<()> {
         let input = ExtensionArray::new(
-            timestamp(Nullability::Nullable),
+            foreign_extension(Nullability::Nullable),
             PrimitiveArray::from_option_iter([Some(10i64), None, Some(30), None]).into_array(),
         )
         .into_array();
         let fill = Scalar::extension_ref(
-            timestamp(nullability),
+            foreign_extension(nullability),
             Scalar::primitive(99i64, nullability),
         );
 
@@ -96,7 +99,7 @@ mod tests {
         let result = input.fill_null(fill)?;
 
         let expected = ExtensionArray::new(
-            timestamp(nullability),
+            foreign_extension(nullability),
             PrimitiveArray::new(buffer![10i64, 99, 30, 99], Validity::from(nullability))
                 .into_array(),
         );

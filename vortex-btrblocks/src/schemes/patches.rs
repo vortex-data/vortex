@@ -227,10 +227,6 @@ impl KeptPatches {
 /// Encodes `fill`, `len` times, with `patches` replacing some rows, as a [`Patched`] array around a
 /// constant: the `Patched` form of a Sparse array.
 ///
-/// When `compress_values` is set, the patch values are child 0 and the patch indices child 1, both
-/// compressed. Otherwise the patch indices are child 0, compressed, and the values child 1, kept.
-/// The chunk offsets are kept as child 2.
-///
 /// # Errors
 ///
 /// Returns an error if `patches` do not patch an array of `len` rows of `fill`'s type.
@@ -239,38 +235,19 @@ pub(crate) fn encode_patched_constant(
     fill: Scalar,
     len: usize,
     patches: &Patches,
-    compress_values: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Encoded> {
     let patched: PatchedArray =
         Patched::from_array_and_patches(ConstantArray::new(fill, len).into_array(), patches, ctx)?;
     let values = patched.patch_values().clone();
     let indices = patched.patch_indices().clone();
-    let (compress, mut keep) = if compress_values {
-        (
-            vec![
-                Child::new(scheme, 0, values),
-                Child::new(scheme, 1, indices),
-            ],
-            Vec::new(),
-        )
-    } else {
-        (
-            vec![Child::new(scheme, 0, indices)],
-            vec![Child::new(scheme, 1, values)],
-        )
-    };
-    keep.push(Child::new(scheme, 2, patched.lane_offsets().clone()));
-
+    let compress = vec![
+        Child::new(scheme, 0, values),
+        Child::new(scheme, 1, indices),
+    ];
+    let keep = vec![Child::new(scheme, 2, patched.lane_offsets().clone())];
     Ok(Encoded::new(compress, keep, move |children, _| {
-        let (patch_values, patch_indices) = if compress_values {
-            let [values, indices] = children.compressed()?;
-            (values, indices)
-        } else {
-            let [indices] = children.compressed()?;
-            let [values] = children.kept()?;
-            (values, indices)
-        };
+        let [patch_values, patch_indices] = children.compressed()?;
         let [lane_offsets] = children.kept()?;
         let slots = PatchedSlots {
             inner: patched.inner().clone(),

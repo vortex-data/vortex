@@ -6,6 +6,7 @@
 
 import argparse
 import asyncio
+import hashlib
 import os
 import shutil
 import signal
@@ -21,9 +22,11 @@ class Merge:
     directory: Path
     total: int
     processed: int = 0
+    started_inputs: int = 0
     offset: int = 0
     started: float = 0
     finished: bool = False
+    timed_out: bool = False
 
     @property
     def output(self) -> Path:
@@ -47,6 +50,7 @@ class Merge:
             while line := stream.readline():
                 if not line.endswith(b"\n"):
                     break
+                self.started_inputs += line.startswith(b"STARTED ")
                 self.processed += line.startswith(b"COV ")
                 self.offset = stream.tell()
 
@@ -84,14 +88,57 @@ def shard_corpus(files: list[Path], directory: Path, shards: int) -> list[Merge]
 
 
 DEADLINE = time.monotonic() + float(os.environ.get("MINIMIZE_DEADLINE", "inf"))
+UNIT_TIMEOUT = int(os.environ.get("UNIT_TIMEOUT", "10"))
+MAX_CORPUS_FILES = int(os.environ.get("MAX_CORPUS_FILES", "0"))
+CRASH_ARTIFACT_PREFIXES = ("crash-", "leak-", "timeout-", "oom-")
+ARTIFACT_PREFIXES = (*CRASH_ARTIFACT_PREFIXES, "slow-unit-")
 
 
 def drop_failing_inputs(corpus: Path, artifacts: Path) -> bool:
-    failing = [a.name.partition("-")[2] for a in artifacts.iterdir() if DEADLINE != float("inf")]
-    for name in failing:
-        (corpus / name).unlink(missing_ok=True)
-    print(f"Merge is incomplete, dropped {len(failing)} failing inputs from the corpus", flush=True)
-    return bool(failing)
+    if not artifacts.is_dir():
+        return False
+    dropped = 0
+    for artifact in artifacts.iterdir():
+        if not artifact.is_file() or not artifact.name.startswith(ARTIFACT_PREFIXES):
+            continue
+        name = artifact.name.rpartition("-")[2]
+        if not name:
+            continue
+        try:
+            (corpus / name).unlink()
+            dropped += 1
+        except FileNotFoundError:
+            pass
+    print(f"Merge is incomplete, dropped {dropped} failing inputs from the corpus", flush=True)
+    return dropped > 0 and bool(corpus_files(corpus))
+
+
+def cap_corpus(merge: Merge, limit: int) -> None:
+    lines = merge.control.read_text().splitlines()
+    names = lines[2 : 2 + int(lines[0])]
+    features = {}
+    for line in lines[2 + len(names) :]:
+        if line.startswith("FT "):
+            _, index, *found = line.split()
+            features[hashlib.sha1(Path(names[int(index)]).read_bytes()).hexdigest()] = len(found)
+    for path in sorted(corpus_files(merge.output), key=lambda path: -features.get(path.name, 0))[limit:]:
+        path.unlink()
+
+
+def replace_corpus(corpus: Path, source: Path) -> None:
+    corpus_path = corpus.resolve()
+    staged = corpus_path.parent / f".{corpus_path.name}.new"
+    backup = corpus_path.parent / f".{corpus_path.name}.old"
+    shutil.rmtree(staged, ignore_errors=True)
+    shutil.rmtree(backup, ignore_errors=True)
+    shutil.move(str(source), str(staged))
+    corpus_path.rename(backup)
+    try:
+        staged.rename(corpus_path)
+    except BaseException:
+        backup.rename(corpus_path)
+        raise
+    shutil.rmtree(backup)
 
 
 async def run_merge(merge: Merge, binary: Path, artifacts: Path, rss_limit_mb: int, env: dict[str, str]) -> bool:
@@ -108,6 +155,8 @@ async def run_merge(merge: Merge, binary: Path, artifacts: Path, rss_limit_mb: i
             f"-merge_control_file={merge.control}",
             f"-artifact_prefix={artifacts}/",
             f"-rss_limit_mb={rss_limit_mb}",
+            f"-timeout={UNIT_TIMEOUT}",
+            "--corruption-files=fuzz/corruption_files",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env=env,
@@ -148,7 +197,27 @@ async def run_phase(
             for merge in merges:
                 if not merge.finished:
                     merge.report()
+            if any(task.done() and not task.result() for task in tasks):
+                return False
             if pending and time.monotonic() > DEADLINE:
+                crash_artifacts = (
+                    sum(1 for a in artifacts.iterdir() if a.is_file() and a.name.startswith(CRASH_ARTIFACT_PREFIXES))
+                    if artifacts.is_dir()
+                    else 0
+                )
+                failed = max(
+                    crash_artifacts,
+                    sum(
+                        merge.failed if task.done() else max(0, merge.started_inputs - merge.processed - 1)
+                        for task, merge in zip(tasks, merges, strict=True)
+                    ),
+                )
+                if failed > max_failed:
+                    print(f"::error::{failed} inputs failed, the limit is {max_failed}")
+                    return False
+                for task, merge in zip(tasks, merges, strict=True):
+                    if not task.done():
+                        merge.timed_out = True
                 return False
         if not all(await asyncio.gather(*tasks)):
             return False
@@ -188,20 +257,28 @@ async def minimize(
     for assignment in os.environ.get("EXTRA_ENV", "").split():
         key, value = assignment.split("=", 1)
         env[key] = value
+    if MAX_CORPUS_FILES:
+        files = sorted(files, key=lambda path: path.stat().st_size)[: 4 * MAX_CORPUS_FILES]
     merges = shard_corpus(files, work_dir, shards)
     max_failed = int(len(files) * max_failed_fraction)
     if not await run_phase(merges, binary, artifacts, rss_limit_mb, max_failed, env):
-        return drop_failing_inputs(corpus, artifacts)
+        if any(merge.timed_out for merge in merges):
+            return drop_failing_inputs(corpus, artifacts)
+        return False
     failed = sum(merge.failed for merge in merges)
     if len(merges) > 1:
         inputs = [merge.output for merge in merges]
         final = Merge("final", inputs, work_dir / "final", sum(len(corpus_files(path)) for path in inputs))
-        if final.total == 0 or not await run_phase([final], binary, artifacts, rss_limit_mb, max_failed, env):
+        if final.total == 0 or not await run_phase([final], binary, artifacts, rss_limit_mb, max_failed - failed, env):
+            if final.timed_out:
+                return drop_failing_inputs(corpus, artifacts)
             print("::error::Final merge failed or all shards were empty; retaining original corpus")
             return False
         failed += final.failed
     else:
         final = merges[0]
+    if MAX_CORPUS_FILES:
+        cap_corpus(final, MAX_CORPUS_FILES)
     minimized = corpus_files(final.output)
     if not minimized:
         print("::error::Refusing to replace a non-empty corpus with an empty corpus")
@@ -218,8 +295,7 @@ async def minimize(
             output.write(f"### {corpus.name} corpus minimization\n\n{summary}\n")
     # Only publish a fully completed merge. The remote update still
     # uses the original ETag in checkpoint-fuzz-corpus.sh.
-    shutil.rmtree(corpus)
-    final.output.rename(corpus)
+    replace_corpus(corpus, final.output)
     return True
 
 

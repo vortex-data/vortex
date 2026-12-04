@@ -156,7 +156,7 @@ mod tests {
         }
     }
 
-    #[hegel::test]
+    #[vortex_hegel::test]
     #[cfg_attr(miri, ignore)]
     fn true_count(tc: TestCase) {
         let len = tc.draw(gs::integers::<usize>().max_value(MAX_LEN));

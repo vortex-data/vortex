@@ -56,8 +56,8 @@ pub trait ArbitraryWith<'a, C>: Sized {
 /// Configuration for arbitrary array generation.
 #[derive(Clone, Debug)]
 pub struct ArbitraryArrayConfig {
-    /// Fixed dtype, or `None` to generate one from [`Unstructured`].
-    pub dtype: Option<DType>,
+    /// Dtype of the generated array.
+    pub dtype: DType,
     /// Inclusive range for the total array length.
     pub len: RangeInclusive<usize>,
 }
@@ -71,17 +71,13 @@ impl<'a> ArbitraryWith<'a, ArbitraryArrayConfig> for ArbitraryArray {
             return Err(IncorrectFormat);
         }
 
-        let dtype = match &config.dtype {
-            Some(dtype) => dtype.clone(),
-            None => u.arbitrary()?,
-        };
         // When the input runs out, every value reads as zero. Rows past the remaining input
         // bytes are therefore not controlled by the input, so they only make each run slower.
         let min_len = *config.len.start();
         let max_len = (*config.len.end()).min(u.len()).max(min_len);
         let len = u.int_in_range(min_len..=max_len)?;
 
-        random_array(u, &dtype, Some(len)).map(ArbitraryArray)
+        random_array(u, &config.dtype, Some(len)).map(ArbitraryArray)
     }
 }
 
@@ -421,10 +417,10 @@ fn random_fixed_size_binary(
 ) -> Result<ArrayRef> {
     let len = len.map(Ok).unwrap_or_else(|| u.int_in_range(0..=100))?;
     let values_len = len.checked_mul(byte_width as usize).ok_or(NotEnoughData)?;
-    let values = u.bytes(values_len)?.to_vec();
+    let values = ByteBuffer::copy_from(u.bytes(values_len)?);
     let validity = random_validity(u, nullability, len)?;
     Ok(
-        FixedSizeBinaryArray::try_new(ByteBuffer::from(values), byte_width, validity, len)
+        FixedSizeBinaryArray::try_new(values, byte_width, validity, len)
             .vortex_expect("random fixed-size binary values match their length")
             .into_array(),
     )

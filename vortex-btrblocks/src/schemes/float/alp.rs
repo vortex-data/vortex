@@ -34,17 +34,10 @@ use crate::schemes::patches::KeptPatches;
 /// `vortex.patched.float` array that wraps it, which [`refine`](Scheme::refine) picks when that ID
 /// is allowed.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct ALPScheme {
-    patched: bool,
-}
+pub struct ALPScheme;
 
-/// The ALP scheme with patches inside the ALP array, the default.
-// A constant named like the type keeps `ALPScheme` usable as a value, as for a unit struct.
-#[allow(non_upper_case_globals)]
-pub const ALPScheme: ALPScheme = ALPScheme { patched: false };
-
-/// The ALP scheme with patches in a `Patched` array around the ALP array.
-static ALP_PATCHED: ALPScheme = ALPScheme { patched: true };
+#[derive(Debug)]
+struct PatchedALPScheme;
 
 impl Scheme for ALPScheme {
     fn scheme_name(&self) -> &'static str {
@@ -56,19 +49,15 @@ impl Scheme for ALPScheme {
     }
 
     fn produced_encodings(&self) -> Vec<ArrayId> {
-        if self.patched {
-            vec![ALP.id(), float_patches_id()]
-        } else {
-            // `compress_patches` stores constant patch values as a Constant array.
-            vec![ALP.id(), Constant.id()]
-        }
+        // `compress_patches` stores constant patch values as a Constant array.
+        vec![ALP.id(), Constant.id()]
     }
 
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
         if allowed(&float_patches_id()) {
-            &ALP_PATCHED
+            &PatchedALPScheme
         } else {
-            &ALPScheme
+            self
         }
     }
 
@@ -104,6 +93,17 @@ impl Scheme for ALPScheme {
         _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
+        self.encode_patches(data, exec_ctx, false)
+    }
+}
+
+impl ALPScheme {
+    fn encode_patches(
+        &self,
+        data: &ArrayAndStats,
+        exec_ctx: &mut ExecutionCtx,
+        patched: bool,
+    ) -> VortexResult<Encoded> {
         let alp_encoded = alp_encode(data.array_as_primitive(), None, exec_ctx)?;
         let alp_stats = alp_encoded.as_array().statistics().to_owned();
         let exponents = alp_encoded.exponents();
@@ -113,7 +113,7 @@ impl Scheme for ALPScheme {
             1,
             data.array(),
             alp_encoded.patches(),
-            self.patched,
+            patched,
             exec_ctx,
         )?;
         Ok(Encoded::new(
@@ -128,5 +128,39 @@ impl Scheme for ALPScheme {
                 Ok(array)
             },
         ))
+    }
+}
+
+impl Scheme for PatchedALPScheme {
+    fn scheme_name(&self) -> &'static str {
+        ALPScheme.scheme_name()
+    }
+    fn matches(&self, canonical: &Canonical) -> bool {
+        ALPScheme.matches(canonical)
+    }
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
+        ALPScheme.refine(allowed)
+    }
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        vec![ALP.id(), float_patches_id()]
+    }
+    fn num_children(&self) -> usize {
+        ALPScheme.num_children()
+    }
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        ALPScheme.expected_compression_ratio(data, ctx, exec_ctx)
+    }
+    fn encode(
+        &self,
+        data: &ArrayAndStats,
+        _ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        ALPScheme.encode_patches(data, exec_ctx, true)
     }
 }

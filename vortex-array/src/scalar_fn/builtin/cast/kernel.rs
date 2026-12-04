@@ -159,12 +159,12 @@ mod tests {
 
     use crate::dtype::DType;
     use crate::dtype::DecimalDType;
+    use crate::dtype::Nullability;
     use crate::dtype::Nullability::NonNullable;
     use crate::dtype::Nullability::Nullable;
     use crate::dtype::PType;
     use crate::dtype::StructFields;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::extension::tests::extension_dtype_with_id;
     use crate::optimizer::kernels::ArrayKernelsExt;
     use crate::optimizer::kernels::KernelSession;
     use crate::scalar_fn::ScalarFnVTableExt;
@@ -193,8 +193,11 @@ mod tests {
         DType::Struct(fields.into_iter().collect::<StructFields>(), NonNullable)
     }
 
-    fn timestamp(unit: TimeUnit) -> DType {
-        DType::Extension(Timestamp::new(unit, NonNullable).erased())
+    fn extension(id: &str, nullability: Nullability) -> DType {
+        DType::Extension(
+            extension_dtype_with_id(id, vec![], DType::Primitive(PType::I64, nullability))
+                .expect("build generic extension dtype"),
+        )
     }
 
     /// The casts the canonical cast kernels declare, matching what their `cast` executes.
@@ -238,10 +241,14 @@ mod tests {
         struct_([("a", int(PType::I64)), ("b", DType::Utf8(NonNullable))]),
         false
     )]
-    #[case::temporal(timestamp(TimeUnit::Seconds), timestamp(TimeUnit::Milliseconds), true)]
+    #[case::extension_type_change(
+        extension("test.source", NonNullable),
+        extension("test.target", NonNullable),
+        false
+    )]
     #[case::extension_nullability(
-        timestamp(TimeUnit::Seconds),
-        DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullable).erased()),
+        extension("test.generic", NonNullable),
+        extension("test.generic", Nullable),
         true
     )]
     fn cast_supports(#[case] source: DType, #[case] target: DType, #[case] supported: bool) {
