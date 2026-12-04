@@ -29,7 +29,7 @@ COLUMNS = [
     "fineweb/text",
     "tinystories/text",
 ]
-ENCODERS = ["onpair", "fsst"]
+ENCODERS = ["onpair", "fsst", "pivco"]
 
 
 def drop_os_caches() -> None:
