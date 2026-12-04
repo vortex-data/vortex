@@ -90,6 +90,8 @@ public final class NativeExpression {
 
     public static native long literalGeometry(byte[] wkb);
 
+    public static native long literalGeometryWithCrs(byte[] wkb, String crs);
+
     public static native long literalNull(byte dtypeTag);
 
     public static native long literalList(

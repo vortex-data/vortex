@@ -3,9 +3,13 @@
 
 //! Shared test helpers for the spatial extension types.
 
+#[cfg(test)]
+use geo::Geometry;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+#[cfg(test)]
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -19,6 +23,8 @@ use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
+#[cfg(test)]
+use wkb::writer::WriteOptions;
 
 use crate::extension::LineString;
 use crate::extension::MultiLineString;
@@ -31,6 +37,8 @@ use crate::extension::SpatialMetadata;
 use crate::extension::coordinate::Coordinate;
 use crate::extension::coordinate::Dimension;
 use crate::extension::coordinate::coordinate_from_struct;
+#[cfg(test)]
+use crate::extension::native_geometry_scalar_from_wkb;
 
 /// A fresh session with the spatial types, functions, and pruning rules registered.
 pub fn spatial_session() -> VortexSession {
@@ -42,6 +50,20 @@ pub fn spatial_session() -> VortexSession {
 /// The WGS 84 (`EPSG:4326`) metadata tagged onto the 2D test geometry columns.
 fn wgs84() -> SpatialMetadata {
     SpatialMetadata::new(Some("EPSG:4326".to_string())).with_dimension(Dimension::Xy)
+}
+
+/// A constant native geometry with the same CRS as the 2D test columns.
+#[cfg(test)]
+pub(crate) fn geometry_constant(geometry: &Geometry, len: usize) -> VortexResult<ArrayRef> {
+    let mut bytes = Vec::new();
+    wkb::writer::write_geometry(&mut bytes, geometry, &WriteOptions::default())
+        .map_err(|e| vortex_err!("writing WKB failed: {e}"))?;
+
+    let session = VortexSession::empty();
+    let scalar = native_geometry_scalar_from_wkb(&bytes, wgs84().get_crs(), &session)?
+        .ok_or_else(|| vortex_err!("unsupported geometry type"))?;
+
+    Ok(ConstantArray::new(scalar, len).into_array())
 }
 
 /// A coordinate `Struct<x, y>` over the parallel x/y buffers.

@@ -16,6 +16,7 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
+use crate::scalar_fn::row::ensure_eq_crs;
 use crate::scalar_fn::row::visit_binary_geo_predicate;
 
 /// OGC `ST_Contains` between two native geometry operands, each a column or a constant
@@ -57,9 +58,11 @@ impl RowFn for SpatialContains {
     fn dispatch<V: RowVisitor>(
         &self,
         _options: &Self::Options,
-        _args: &[DType],
+        args: &[DType],
         visitor: V,
     ) -> VortexResult<V::VisitResult> {
+        ensure_eq_crs(args)?;
+
         // Containment is not symmetric: `a` is always the container and `b` the contained. A
         // container's rect must cover the contained's rect (`Rect::contains` is the closed
         // test), so a contained rect poking outside proves the row false.
@@ -97,11 +100,10 @@ mod tests {
     use vortex_array::validity::Validity;
     use vortex_buffer::BitBuffer;
     use vortex_error::VortexResult;
-    use vortex_error::vortex_err;
     use vortex_session::VortexSession;
-    use wkb::writer::WriteOptions;
 
     use super::SpatialContains;
+    use crate::test_harness::geometry_constant;
     use crate::test_harness::linestring_column;
     use crate::test_harness::nullable_point_column;
     use crate::test_harness::point_column;
@@ -114,17 +116,6 @@ mod tests {
             LineString::from(vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]),
             vec![],
         )
-    }
-
-    /// A constant column of length `len`, every row the native form of `geometry`.
-    fn geometry_constant(geometry: &Geometry, len: usize) -> VortexResult<ArrayRef> {
-        let mut buf = Vec::new();
-        wkb::writer::write_geometry(&mut buf, geometry, &WriteOptions::default())
-            .map_err(|e| vortex_err!("writing WKB failed: {e}"))?;
-        let session = VortexSession::empty();
-        let scalar = crate::extension::native_geometry_scalar_from_wkb(&buf, None, &session)?
-            .ok_or_else(|| vortex_err!("unsupported geometry type"))?;
-        Ok(ConstantArray::new(scalar, len).into_array())
     }
 
     /// Materialize `array` so it is no longer a `Constant`, forcing the non-constant kernel

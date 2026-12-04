@@ -16,6 +16,7 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
+use crate::scalar_fn::row::ensure_eq_crs;
 use crate::scalar_fn::row::visit_binary_geo_predicate;
 
 /// OGC `ST_Intersects` (not disjoint; boundary contact counts) between two native geometry
@@ -56,9 +57,11 @@ impl RowFn for SpatialIntersects {
     fn dispatch<V: RowVisitor>(
         &self,
         _options: &Self::Options,
-        _args: &[DType],
+        args: &[DType],
         visitor: V,
     ) -> VortexResult<V::VisitResult> {
+        ensure_eq_crs(args)?;
+
         // Disjoint bounding rects prove the geometries disjoint; rect contact (closed test)
         // falls through to the exact test.
         visit_binary_geo_predicate(
@@ -96,11 +99,10 @@ mod tests {
     use vortex_array::validity::Validity;
     use vortex_buffer::BitBuffer;
     use vortex_error::VortexResult;
-    use vortex_error::vortex_err;
     use vortex_session::VortexSession;
-    use wkb::writer::WriteOptions;
 
     use super::SpatialIntersects;
+    use crate::test_harness::geometry_constant;
     use crate::test_harness::nullable_point_column;
     use crate::test_harness::point_column;
 
@@ -136,17 +138,6 @@ mod tests {
     /// [`donut_probes`]'s verdicts: interior and boundary contact intersect; exterior and
     /// in-hole do not.
     const DONUT_EXPECTED: [bool; 4] = [true, false, true, false];
-
-    /// A constant column of length `len`, every row the native form of `geometry`.
-    fn geometry_constant(geometry: &Geometry, len: usize) -> VortexResult<ArrayRef> {
-        let mut buf = Vec::new();
-        wkb::writer::write_geometry(&mut buf, geometry, &WriteOptions::default())
-            .map_err(|e| vortex_err!("writing WKB failed: {e}"))?;
-        let session = VortexSession::empty();
-        let scalar = crate::extension::native_geometry_scalar_from_wkb(&buf, None, &session)?
-            .ok_or_else(|| vortex_err!("unsupported geometry type"))?;
-        Ok(ConstantArray::new(scalar, len).into_array())
-    }
 
     /// Materialize `array` so it is no longer a `Constant`, forcing the non-constant kernel paths.
     fn materialize(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
