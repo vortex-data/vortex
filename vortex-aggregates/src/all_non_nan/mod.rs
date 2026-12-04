@@ -1,31 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_array::ArrayRef;
+use vortex_array::Columnar;
+use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::AggregateArgs;
+use vortex_array::aggregate_fn::AggregateFnId;
+use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::EmptyOptions;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-use crate::ArrayRef;
-use crate::Columnar;
-use crate::ExecutionCtx;
-use crate::aggregate_fn::AggregateArgs;
-use crate::aggregate_fn::AggregateFnId;
-use crate::aggregate_fn::AggregateFnVTable;
-use crate::aggregate_fn::EmptyOptions;
-use crate::aggregate_fn::fns::nan_count::columnar_nan_count;
-use crate::aggregate_fn::fns::nan_count::nan_count;
-use crate::dtype::DType;
-use crate::dtype::Nullability;
-use crate::scalar::Scalar;
+use vortex_array::aggregate_fn::fns::nan_count::columnar_nan_count;
+use vortex_array::aggregate_fn::fns::nan_count::nan_count;
 
 /// Compute whether every value in an array is not NaN.
 ///
 /// Like other `all` aggregates, this is vacuously true for empty input.
 ///
 /// This is a pruning aggregate, not just a convenience wrapper around
-/// [`NanCount`][crate::aggregate_fn::fns::nan_count::NanCount]. Pruning aggregates must prove a
+/// [`NanCount`][vortex_array::aggregate_fn::fns::nan_count::NanCount]. Pruning aggregates must prove a
 /// row-wise fact for every value in the scope, so their partials remain valid when a stats column is
-/// sliced or concatenated alongside the data. [`NanCount`][crate::aggregate_fn::fns::nan_count::NanCount]
+/// sliced or concatenated alongside the data. [`NanCount`][vortex_array::aggregate_fn::fns::nan_count::NanCount]
 /// carries cross-row count information instead, so it is useful as a legacy storage format but not
 /// as the pruning expression itself.
 #[derive(Clone, Debug)]
@@ -144,23 +144,28 @@ impl AggregateFnVTable for AllNonNan {
 
 #[cfg(test)]
 mod tests {
+
     use std::sync::LazyLock;
 
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::Accumulator;
+    use vortex_array::aggregate_fn::DynAccumulator;
+    use vortex_array::aggregate_fn::EmptyOptions;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
-    use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::aggregate_fn::Accumulator;
-    use crate::aggregate_fn::DynAccumulator;
-    use crate::aggregate_fn::EmptyOptions;
-    use crate::aggregate_fn::fns::all_non_nan::AllNonNan;
-    use crate::arrays::PrimitiveArray;
-    use crate::dtype::DType;
-    use crate::dtype::Nullability;
-    use crate::dtype::PType;
+    use crate::all_non_nan::AllNonNan;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
 
     #[test]
     fn all_non_nan_aggregate_fn() -> VortexResult<()> {

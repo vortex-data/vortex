@@ -1,34 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_array::ArrayRef;
+use vortex_array::Columnar;
+use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
+use vortex_array::aggregate_fn::AggregateArgs;
+use vortex_array::aggregate_fn::AggregateFnId;
+use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::EmptyOptions;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-use crate::ArrayRef;
-use crate::Columnar;
-use crate::ExecutionCtx;
-use crate::IntoArray;
-use crate::aggregate_fn::AggregateArgs;
-use crate::aggregate_fn::AggregateFnId;
-use crate::aggregate_fn::AggregateFnVTable;
-use crate::aggregate_fn::EmptyOptions;
-use crate::dtype::DType;
-use crate::dtype::Nullability;
-use crate::scalar::Scalar;
-
-/// Compute whether every value in an array is null.
+/// Compute whether every value in an array is non-null.
 ///
 /// Like other `all` aggregates, this is vacuously true for empty input.
 #[derive(Clone, Debug)]
-pub struct AllNull;
+pub struct AllNonNull;
 
-impl AggregateFnVTable for AllNull {
+impl AggregateFnVTable for AllNonNull {
     type Options = EmptyOptions;
     type Partial = bool;
 
     fn id(&self) -> AggregateFnId {
-        static ID: CachedId = CachedId::new("vortex.all_null");
+        static ID: CachedId = CachedId::new("vortex.all_non_null");
         *ID
     }
 
@@ -99,7 +98,7 @@ impl AggregateFnVTable for AllNull {
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
-        *state &= batch.invalid_count(ctx)? == batch.len();
+        *state &= batch.invalid_count(ctx)? == 0;
         Ok(true)
     }
 
@@ -113,11 +112,8 @@ impl AggregateFnVTable for AllNull {
         // Normal array dispatch is handled by `try_accumulate`, which always short-circuits.
         // Keep this fallback in sync for direct Columnar accumulation paths.
         *partial &= match batch {
-            Columnar::Constant(c) => c.is_empty() || c.scalar().is_null(),
-            Columnar::Canonical(c) => {
-                let array = c.clone().into_array();
-                array.invalid_count(ctx)? == array.len()
-            }
+            Columnar::Constant(c) => c.is_empty() || !c.scalar().is_null(),
+            Columnar::Canonical(c) => c.clone().into_array().invalid_count(ctx)? == 0,
         };
         Ok(())
     }
@@ -141,31 +137,36 @@ impl AggregateFnVTable for AllNull {
 
 #[cfg(test)]
 mod tests {
+
     use std::sync::LazyLock;
 
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::Accumulator;
+    use vortex_array::aggregate_fn::DynAccumulator;
+    use vortex_array::aggregate_fn::EmptyOptions;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
-    use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::aggregate_fn::Accumulator;
-    use crate::aggregate_fn::DynAccumulator;
-    use crate::aggregate_fn::EmptyOptions;
-    use crate::aggregate_fn::fns::all_null::AllNull;
-    use crate::arrays::PrimitiveArray;
-    use crate::dtype::DType;
-    use crate::dtype::Nullability;
-    use crate::dtype::PType;
+    use crate::all_non_null::AllNonNull;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
 
     #[test]
-    fn all_null_aggregate_fn() -> VortexResult<()> {
+    fn all_non_null_aggregate_fn() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let dtype = DType::Primitive(PType::I32, Nullability::Nullable);
-        let mut acc = Accumulator::try_new(AllNull, EmptyOptions, dtype)?;
+        let mut acc = Accumulator::try_new(AllNonNull, EmptyOptions, dtype)?;
 
-        let batch = PrimitiveArray::from_option_iter::<i32, _>([None, None, None]).into_array();
+        let batch = PrimitiveArray::from_option_iter([Some(1i32), Some(2), Some(3)]).into_array();
         acc.accumulate(&batch, &mut ctx)?;
 
         assert!(bool::try_from(&acc.finish()?)?);
@@ -173,10 +174,10 @@ mod tests {
     }
 
     #[test]
-    fn all_null_false_with_non_nulls() -> VortexResult<()> {
+    fn all_non_null_false_with_nulls() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let dtype = DType::Primitive(PType::I32, Nullability::Nullable);
-        let mut acc = Accumulator::try_new(AllNull, EmptyOptions, dtype)?;
+        let mut acc = Accumulator::try_new(AllNonNull, EmptyOptions, dtype)?;
 
         let batch = PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)]).into_array();
         acc.accumulate(&batch, &mut ctx)?;
@@ -186,10 +187,10 @@ mod tests {
     }
 
     #[test]
-    fn all_null_true_for_empty_input() -> VortexResult<()> {
+    fn all_non_null_true_for_empty_input() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let dtype = DType::Primitive(PType::I32, Nullability::Nullable);
-        let mut acc = Accumulator::try_new(AllNull, EmptyOptions, dtype)?;
+        let mut acc = Accumulator::try_new(AllNonNull, EmptyOptions, dtype)?;
 
         let batch = PrimitiveArray::empty::<i32>(Nullability::Nullable).into_array();
         acc.accumulate(&batch, &mut ctx)?;
