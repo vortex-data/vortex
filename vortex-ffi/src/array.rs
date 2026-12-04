@@ -16,12 +16,15 @@ use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::Bool;
 use vortex::array::arrays::BoolArray;
+use vortex::array::arrays::FixedSizeBinary;
+use vortex::array::arrays::FixedSizeBinaryArray;
 use vortex::array::arrays::NullArray;
 use vortex::array::arrays::Primitive;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::Struct;
 use vortex::array::arrays::VarBinView;
 use vortex::array::arrays::bool::BoolArrayExt;
+use vortex::array::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::validity::Validity;
 use vortex::buffer::BitBuffer;
@@ -39,7 +42,6 @@ use vortex::expr::ArrayExprExt;
 use vortex_arrow::ArrowSessionExt;
 
 use crate::box_wrapper;
-use crate::dtype::check_arrow_import_dtype;
 use crate::dtype::vx_dtype;
 use crate::dtype::vx_dtype_variant;
 use crate::error::try_or;
@@ -452,6 +454,44 @@ pub extern "C" fn vx_array_new_bool(
     })
 }
 
+/// Copy packed bytes into a fixed-size binary array.
+///
+/// Supply `len * byte_width` bytes, including bytes for null rows. At byte width zero,
+/// `values` is empty even when `len` is nonzero. On error, returns NULL and sets `error_out`.
+///
+/// # Safety
+///
+/// `values.ptr` must point to `values.len` readable bytes or be NULL for an empty view.
+/// Non-NULL `validity` and `error_out` must point to a live validity descriptor and a writable
+/// error slot, respectively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_array_new_fixed_size_binary(
+    values: vx_view,
+    byte_width: u32,
+    len: usize,
+    validity: *const vx_validity,
+    error_out: *mut *mut vx_error,
+) -> *const vx_array {
+    try_or_default(error_out, || {
+        vortex_ensure!(!validity.is_null(), "null validity");
+        vortex_ensure!(
+            values.len <= isize::MAX as usize,
+            "byte buffer length must fit in isize, got {}",
+            values.len
+        );
+
+        // SAFETY: The caller supplies a live validity descriptor.
+        let validity = Validity::try_from(unsafe { &*validity })?;
+        // SAFETY: The caller supplies a readable byte view whose length fits in isize.
+        let values = unsafe { values.as_bytes() }?;
+        let values =
+            Buffer::copy_from_aligned(values, FixedSizeBinaryArray::required_alignment(byte_width));
+        let array = FixedSizeBinaryArray::try_new(values, byte_width, validity, len)?;
+
+        Ok(vx_array::new(array.into_array()))
+    })
+}
+
 /// Create a Vortex array by importing an Arrow array via the Arrow C Data Interface.
 ///
 /// `array` and `schema` together describe a single Arrow array (the standard Arrow C Data
@@ -461,8 +501,6 @@ pub extern "C" fn vx_array_new_bool(
 ///
 /// `nullable` controls the top-level nullability of the resulting array's dtype. For an Arrow
 /// record batch (which has no top-level validity) pass `false`.
-///
-/// Plain FixedSizeBinary fields are not supported, including inside nested arrays.
 ///
 /// On error, returns NULL and sets `error_out`.
 ///
@@ -494,14 +532,12 @@ pub unsafe extern "C" fn vx_array_from_arrow(
         drop(ffi_schema);
         let arrow_array = make_array(array_data);
         let vortex_array = session.arrow().from_arrow_array(arrow_array, &field)?;
-        check_arrow_import_dtype(vortex_array.dtype())?;
-
         Ok(vx_array::new(vortex_array))
     })
 }
 
 /// SAFETY: "array" must be null or a valid "vx_array"
-unsafe fn varbinview_at(
+unsafe fn byte_view_at(
     array: *const vx_array,
     index: usize,
     want_utf8: bool,
@@ -510,6 +546,16 @@ unsafe fn varbinview_at(
     try_or(error_out, vx_view::null(), || {
         let array = unsafe { vx_array_ref(array) }?;
         vortex_ensure!(index < array.len(), "index {index} out of bounds");
+        if !want_utf8 && array.dtype().is_fixed_size_binary() {
+            let fixed = array.as_opt::<FixedSizeBinary>().ok_or_else(|| {
+                vortex_err!("expected a canonical array, got {}", array.encoding_id())
+            })?;
+            vortex_ensure!(
+                fixed.buffer_handle().as_host_opt().is_some(),
+                "fixed-size binary values must be on the host"
+            );
+            return Ok(vx_view::from_bytes(fixed.value(index)));
+        }
         let dtype_matches = if want_utf8 {
             matches!(array.dtype(), DType::Utf8(_))
         } else {
@@ -540,22 +586,23 @@ pub unsafe extern "C" fn vx_array_utf8_at(
     index: usize,
     error_out: *mut *mut vx_error,
 ) -> vx_view {
-    unsafe { varbinview_at(array, index, true, error_out) }
+    unsafe { byte_view_at(array, index, true, error_out) }
 }
 
-/// Return a binary string at "index" in a canonical Binary array.
+/// Return the bytes at `index` in a canonical Binary or FixedSizeBinary array.
 ///
 /// For invalid elements the returned value is unspecified, check validity via
 /// vx_array_get_validity.
 /// Returned view is valid as long as "array" is valid.
-/// Errors if index is out of bounds or array is not a canonical Binary array.
+/// Errors if the index is out of bounds, the array is not canonical, the type does not match,
+/// or the fixed-size binary values are not on the host.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_array_binary_at(
     array: *const vx_array,
     index: usize,
     error_out: *mut *mut vx_error,
 ) -> vx_view {
-    unsafe { varbinview_at(array, index, false, error_out) }
+    unsafe { byte_view_at(array, index, false, error_out) }
 }
 
 /// For a canonical Bool array, return bool at "index".
@@ -711,6 +758,12 @@ mod tests {
     use std::sync::Arc;
     use std::sync::LazyLock;
 
+    use arrow_array::Array as ArrowArray;
+    use arrow_array::FixedSizeBinaryArray as ArrowFixedSizeBinaryArray;
+    use arrow_array::StructArray as ArrowStructArray;
+    use arrow_array::ffi::to_ffi;
+    use arrow_schema::DataType;
+    use rstest::rstest;
     use vortex::array::IntoArray;
     use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::BoolArray;
@@ -726,12 +779,13 @@ mod tests {
     use vortex::session::VortexSession;
 
     use crate::array::*;
+    use crate::dtype::vx_dtype_fixed_size_binary_width;
     use crate::dtype::vx_dtype_free;
     use crate::dtype::vx_dtype_from_arrow_schema;
     use crate::dtype::vx_dtype_get_variant;
+    use crate::dtype::vx_dtype_to_arrow_schema;
     use crate::dtype::vx_dtype_variant;
     use crate::error::vx_error_free;
-    use crate::error::vx_error_message;
     use crate::expression::vx_expression_free;
     use crate::scalar::*;
     use crate::session::vx_session_free;
@@ -742,58 +796,77 @@ mod tests {
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
-    #[test]
+    #[rstest]
+    #[case::zero_width(b"")]
+    #[case::non_zero_width(b"abc")]
+    #[case::sixteen_bytes_is_not_uuid(b"0123456789abcdef")]
     #[cfg_attr(miri, ignore)]
-    fn test_arrow_import_rejects_nested_fixed_size_binary() -> VortexResult<()> {
-        let dtype = arrow_schema::DataType::Struct(
-            vec![Field::new(
-                "bytes",
-                arrow_schema::DataType::FixedSizeBinary(3),
-                false,
-            )]
-            .into(),
-        );
-        let array = arrow_array::new_empty_array(&dtype);
-        let (mut ffi_array, mut ffi_schema) = arrow_array::ffi::to_ffi(&array.to_data())?;
+    fn test_arrow_import_nested_fixed_size_binary(#[case] bytes: &[u8]) -> VortexResult<()> {
+        let width = i32::try_from(bytes.len())?;
+        let values = ArrowFixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [Some(bytes), Some(bytes), None].into_iter(),
+            width,
+        )?
+        .slice(1, 2);
+        let array = ArrowStructArray::try_new(
+            vec![Field::new("bytes", DataType::FixedSizeBinary(width), true)].into(),
+            vec![Arc::new(values)],
+            None,
+        )?;
+        let (mut ffi_array, mut ffi_schema) = to_ffi(&array.to_data())?;
+        let mut schema = FFI_ArrowSchema::try_from(array.data_type())?;
         let session = vx_session_new_with(|s| s);
         let mut error = ptr::null_mut();
 
-        // SAFETY: The session is live, both Arrow structs were exported together, and the error
-        // slot is writable.
-        let imported = unsafe {
-            vx_array_from_arrow(
+        // SAFETY: The Arrow array and schema match. Each owned handle is freed after its last use.
+        unsafe {
+            let imported = vx_array_from_arrow(
                 session,
                 &raw mut ffi_array,
                 &raw mut ffi_schema,
                 false,
                 &raw mut error,
-            )
-        };
-        assert!(imported.is_null());
-        assert!(ffi_array.is_released());
-        assert!(ffi_schema.release().is_none());
-        assert!(!error.is_null());
-        // SAFETY: The failed import returned a live error, and the message is used before freeing it.
-        let message = unsafe { vx_error_message(error).as_str() }?;
-        assert!(message.contains("FixedSizeBinary Arrow imports"));
-        // SAFETY: The import transferred ownership of this error to the test.
-        unsafe { vx_error_free(error) };
+            );
+            assert_no_error(error);
+            assert!(ffi_array.is_released());
+            assert!(ffi_schema.release().is_none());
 
-        let mut ffi_schema = FFI_ArrowSchema::try_from(&dtype)?;
-        let mut error = ptr::null_mut();
-        // SAFETY: The session is still live, the struct schema is valid, and the error slot is
-        // writable.
-        let imported =
-            unsafe { vx_dtype_from_arrow_schema(session, &raw mut ffi_schema, &raw mut error) };
-        assert!(imported.is_null());
-        assert!(ffi_schema.release().is_none());
-        assert!(!error.is_null());
-        // SAFETY: The failed import returned a live error, and the message is used before freeing it.
-        let message = unsafe { vx_error_message(error).as_str() }?;
-        assert!(message.contains("FixedSizeBinary Arrow imports"));
-        // SAFETY: The test owns both live handles and does not use them after freeing them.
-        unsafe {
-            vx_error_free(error);
+            let field = vx_array_get_field(imported, 0, &raw mut error);
+            assert_no_error(error);
+            assert_eq!(vx_array_len(field), 2);
+            let dtype = vx_array_dtype(field);
+            assert_eq!(
+                vx_dtype_get_variant(dtype),
+                vx_dtype_variant::DTYPE_FIXED_SIZE_BINARY
+            );
+            assert_eq!(
+                vx_dtype_fixed_size_binary_width(dtype) as usize,
+                bytes.len()
+            );
+            let value = vx_array_get_scalar(session, field, 0, &raw mut error);
+            assert_no_error(error);
+            assert!(!vx_scalar_is_null(value));
+            assert_eq!(vx_scalar_get_binary(value).as_bytes()?, bytes);
+            let null = vx_array_get_scalar(session, field, 1, &raw mut error);
+            assert_no_error(error);
+            assert!(vx_scalar_is_null(null));
+            vx_scalar_free(null);
+            vx_scalar_free(value);
+            vx_dtype_free(dtype);
+            vx_array_free(field);
+            vx_array_free(imported);
+
+            let dtype = vx_dtype_from_arrow_schema(session, &raw mut schema, &raw mut error);
+            assert_no_error(error);
+            assert!(schema.release().is_none());
+            let mut exported = FFI_ArrowSchema::empty();
+            assert_eq!(
+                vx_dtype_to_arrow_schema(session, dtype, &raw mut exported, &raw mut error),
+                0
+            );
+            assert_no_error(error);
+            assert_eq!(&DataType::try_from(&exported)?, array.data_type());
+            vx_dtype_free(dtype);
             vx_session_free(session);
         }
 

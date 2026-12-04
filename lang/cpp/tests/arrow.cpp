@@ -3,6 +3,7 @@
 #include <nanoarrow/nanoarrow.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <nanoarrow/nanoarrow.hpp>
 
 typedef struct ArrowSchema FFI_ArrowSchema;
@@ -10,6 +11,7 @@ typedef struct ArrowArray FFI_ArrowArray;
 typedef struct ArrowArrayStream FFI_ArrowArrayStream;
 #define USE_OWN_ARROW 1
 
+#include <algorithm>
 #include <vortex/data_source.hpp>
 
 #include "common.hpp"
@@ -130,5 +132,53 @@ TEST_CASE("Scan partition to ArrowArrayStream", "[arrow]") {
         rows += chunk->length;
     }
     REQUIRE(rows == vortex_test::SAMPLE_ROWS);
+}
+
+TEST_CASE("Fixed-size binary round trips through the Arrow C Data Interface", "[arrow]") {
+    const uint32_t width = GENERATE(0, 3);
+    Session session;
+    const std::byte packed[] = {
+        std::byte {0xff},
+        std::byte {0},
+        std::byte {4}, // Valid row.
+        std::byte {0},
+        std::byte {0},
+        std::byte {0}, // Null row.
+    };
+    const BinaryView values = BinaryView(packed).first(2 * width);
+    const uint8_t validity_bits[] = {0b01};
+    const Validity validity = Validity::from_array(Array::bool_array({validity_bits, 2, 0}));
+    const Array column = Array::fixed_size_binary(values, width, 2, validity);
+    const DataType type = dtype::struct_({{"bytes", dtype::fixed_size_binary(width, dtype::Nullable)}});
+    REQUIRE_THROWS_AS(Array::fixed_size_binary(values, width + 1, 2), VortexException);
+
+    TempPath path = TempPath::unique();
+    Writer writer = Writer::open(session, path.string(), type);
+    writer.push(make_struct({{"bytes", column}}));
+    writer.finish();
+    DataSource source = DataSource::open(session, {path.string()});
+    Scan scan = source.scan();
+    auto partition = scan.next_partition();
+    REQUIRE(partition.has_value());
+    ArrowStream stream = std::move(*partition).into_arrow_stream();
+
+    nanoarrow::UniqueSchema schema;
+    ArrowError error {};
+    REQUIRE(ArrowArrayStreamGetSchema(stream.raw(), schema.get(), &error) == NANOARROW_OK);
+    REQUIRE(schema->n_children == 1);
+    REQUIRE(std::string_view(schema->children[0]->format) == "w:" + std::to_string(width));
+    REQUIRE((schema->children[0]->flags & ARROW_FLAG_NULLABLE) != 0);
+
+    nanoarrow::UniqueArray batch;
+    REQUIRE(stream.raw()->get_next(stream.raw(), batch.get()) == NANOARROW_OK);
+    REQUIRE(batch->release != nullptr);
+    const Array restored = Array::from_arrow(session, batch.get(), schema.get(), false).field(0);
+    REQUIRE(restored.has_dtype(DataTypeVariant::FixedSizeBinary));
+    REQUIRE(restored.dtype().fixed_size_binary_width() == width);
+    const BytesView bytes = restored.bytes(session);
+    REQUIRE(bytes.size() == 2);
+    REQUIRE_FALSE(bytes.is_null(0));
+    REQUIRE(std::ranges::equal(bytes[0], values.first(width)));
+    REQUIRE(bytes.is_null(1));
 }
 } // namespace

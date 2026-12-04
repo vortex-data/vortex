@@ -174,8 +174,39 @@ pub unsafe extern "C" fn vx_scalar_new_binary(
     err: *mut *mut vx_error,
 ) -> *mut vx_scalar {
     try_or(err, ptr::null_mut(), || {
-        let bytes = bytes_from_raw(ptr, len, "binary")?;
+        // SAFETY: The caller supplies a readable byte range.
+        let bytes = unsafe { bytes_from_raw(ptr, len, "binary") }?;
         Ok(vx_scalar::new(Scalar::binary(
+            bytes.to_vec(),
+            Nullability::from(is_nullable),
+        )))
+    })
+}
+
+/// Copy `len` bytes into a fixed-size binary scalar whose byte width is `len`.
+///
+/// Returns NULL and sets `err` if the pointer is NULL with nonzero length or the width is too large.
+///
+/// # Safety
+///
+/// A non-NULL `ptr` must point to `len` readable bytes. A non-NULL `err` must point to a
+/// writable error slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_scalar_new_fixed_size_binary(
+    ptr: *const u8,
+    len: usize,
+    is_nullable: bool,
+    err: *mut *mut vx_error,
+) -> *mut vx_scalar {
+    try_or(err, ptr::null_mut(), || {
+        vortex_ensure!(
+            u32::try_from(len).is_ok() && len <= isize::MAX as usize,
+            "fixed-size binary scalar byte width must fit in both u32 and isize, got {len}"
+        );
+
+        // SAFETY: The caller supplies a readable byte range whose length fits in isize.
+        let bytes = unsafe { bytes_from_raw(ptr, len, "fixed-size binary") }?;
+        Ok(vx_scalar::new(Scalar::fixed_size_binary(
             bytes.to_vec(),
             Nullability::from(is_nullable),
         )))
@@ -196,11 +227,11 @@ pub unsafe extern "C" fn vx_scalar_get_utf8(scalar: *const vx_scalar) -> vx_view
     vx_view::from_str(value.as_str())
 }
 
-/// Return binary bytes stored in the scalar.
+/// Return the bytes of a Binary or FixedSizeBinary scalar.
 ///
 /// Returned view borrows scalar and is valid as long as "scalar" is valid.
 ///
-/// Panics if scalar is not a Binary scalar, or is null.
+/// Panics if the scalar is null or does not have either type.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_scalar_get_binary(scalar: *const vx_scalar) -> vx_view {
     let value = vx_scalar::as_ref(scalar)
@@ -467,11 +498,15 @@ fn scalar_values_from_raw(
         .collect()
 }
 
-fn bytes_from_raw<'a>(ptr: *const u8, len: usize, label: &str) -> VortexResult<&'a [u8]> {
+/// # Safety
+///
+/// A non-null pointer must point to a readable slice of `len` bytes for the returned lifetime.
+unsafe fn bytes_from_raw<'a>(ptr: *const u8, len: usize, label: &str) -> VortexResult<&'a [u8]> {
     if len == 0 {
         return Ok(&[]);
     }
     vortex_ensure!(!ptr.is_null(), "{label} data pointer is null");
+    // SAFETY: The caller guarantees the byte range is readable for the lifetime of the slice.
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 

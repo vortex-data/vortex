@@ -130,6 +130,10 @@ typedef enum {
      * Nested fixed-size list type.
      */
     DTYPE_FIXED_SIZE_LIST = 9,
+    /**
+     * Binary values with a fixed byte width.
+     */
+    DTYPE_FIXED_SIZE_BINARY = 10,
 } vx_dtype_variant;
 
 /**
@@ -731,6 +735,24 @@ const vx_array *vx_array_new_primitive(vx_ptype ptype,
 const vx_array *vx_array_new_bool(const vx_bool_view *view, const vx_validity *validity, vx_error **error);
 
 /**
+ * Copy packed bytes into a fixed-size binary array.
+ *
+ * Supply `len * byte_width` bytes, including bytes for null rows. At byte width zero,
+ * `values` is empty even when `len` is nonzero. On error, returns NULL and sets `error_out`.
+ *
+ * # Safety
+ *
+ * `values.ptr` must point to `values.len` readable bytes or be NULL for an empty view.
+ * Non-NULL `validity` and `error_out` must point to a live validity descriptor and a writable
+ * error slot, respectively.
+ */
+const vx_array *vx_array_new_fixed_size_binary(vx_view values,
+                                               uint32_t byte_width,
+                                               size_t len,
+                                               const vx_validity *validity,
+                                               vx_error **error_out);
+
+/**
  * Create a Vortex array by importing an Arrow array via the Arrow C Data Interface.
  *
  * `array` and `schema` together describe a single Arrow array (the standard Arrow C Data
@@ -740,8 +762,6 @@ const vx_array *vx_array_new_bool(const vx_bool_view *view, const vx_validity *v
  *
  * `nullable` controls the top-level nullability of the resulting array's dtype. For an Arrow
  * record batch (which has no top-level validity) pass `false`.
- *
- * Plain FixedSizeBinary fields are not supported, including inside nested arrays.
  *
  * On error, returns NULL and sets `error_out`.
  *
@@ -770,12 +790,13 @@ const vx_array *vx_array_from_arrow(const vx_session *session,
 vx_view vx_array_utf8_at(const vx_array *array, size_t index, vx_error **error_out);
 
 /**
- * Return a binary string at "index" in a canonical Binary array.
+ * Return the bytes at `index` in a canonical Binary or FixedSizeBinary array.
  *
  * For invalid elements the returned value is unspecified, check validity via
  * vx_array_get_validity.
  * Returned view is valid as long as "array" is valid.
- * Errors if index is out of bounds or array is not a canonical Binary array.
+ * Errors if the index is out of bounds, the array is not canonical, the type does not match,
+ * or the fixed-size binary values are not on the host.
  */
 vx_view vx_array_binary_at(const vx_array *array, size_t index, vx_error **error_out);
 
@@ -925,6 +946,11 @@ const vx_dtype *vx_dtype_new_utf8(bool is_nullable);
 const vx_dtype *vx_dtype_new_binary(bool is_nullable);
 
 /**
+ * Create a fixed-size binary data type. The byte width may be zero.
+ */
+const vx_dtype *vx_dtype_new_fixed_size_binary(uint32_t byte_width, bool is_nullable);
+
+/**
  * Create a new list data type.
  *
  * Takes ownership of "element".
@@ -1001,6 +1027,15 @@ const vx_dtype *vx_dtype_fixed_size_list_element(const vx_dtype *dtype);
 uint32_t vx_dtype_fixed_size_list_size(const vx_dtype *dtype);
 
 /**
+ * Return the byte width of a fixed-size binary data type.
+ *
+ * # Safety
+ *
+ * `dtype` must be a live fixed-size binary data type.
+ */
+uint32_t vx_dtype_fixed_size_binary_width(const vx_dtype *dtype);
+
+/**
  * Convert a dtype to ArrowSchema, resolving extension types through `session`'s Arrow
  * conversion registry.
  * You can use the dtype after conversion
@@ -1019,8 +1054,6 @@ int vx_dtype_to_arrow_schema(const vx_session *session,
  * *consumed*: its `release` callback is invoked by this function and the caller must not use or
  * release it afterwards. The returned dtype is a non-nullable struct, mirroring how Arrow record
  * batches map to Vortex arrays.
- *
- * Plain FixedSizeBinary fields are not supported, including inside nested fields.
  *
  * On error, returns NULL and sets `err`.
  */
@@ -1390,6 +1423,18 @@ vx_scalar *vx_scalar_new_utf8(vx_view value, bool is_nullable, vx_error **err);
 vx_scalar *vx_scalar_new_binary(const uint8_t *ptr, size_t len, bool is_nullable, vx_error **err);
 
 /**
+ * Copy `len` bytes into a fixed-size binary scalar whose byte width is `len`.
+ *
+ * Returns NULL and sets `err` if the pointer is NULL with nonzero length or the width is too large.
+ *
+ * # Safety
+ *
+ * A non-NULL `ptr` must point to `len` readable bytes. A non-NULL `err` must point to a
+ * writable error slot.
+ */
+vx_scalar *vx_scalar_new_fixed_size_binary(const uint8_t *ptr, size_t len, bool is_nullable, vx_error **err);
+
+/**
  * Return UTF-8 string stored in scalar.
  *
  * Returned view borrows the scalar and is valid as long as "scalar" is valid.
@@ -1399,11 +1444,11 @@ vx_scalar *vx_scalar_new_binary(const uint8_t *ptr, size_t len, bool is_nullable
 vx_view vx_scalar_get_utf8(const vx_scalar *scalar);
 
 /**
- * Return binary bytes stored in the scalar.
+ * Return the bytes of a Binary or FixedSizeBinary scalar.
  *
  * Returned view borrows scalar and is valid as long as "scalar" is valid.
  *
- * Panics if scalar is not a Binary scalar, or is null.
+ * Panics if the scalar is null or does not have either type.
  */
 vx_view vx_scalar_get_binary(const vx_scalar *scalar);
 
