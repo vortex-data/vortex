@@ -10,8 +10,6 @@ use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
-use vortex_array::scalar::ScalarValue;
-use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
 use vortex_btrblocks::BtrBlocksCompressor;
 use vortex_error::VortexResult;
@@ -146,7 +144,7 @@ impl LayoutStrategy for CompressingStrategy {
                         };
 
                     let compressed = compressor.compress_chunk(&chunk, &mut ctx)?;
-                    retain_sortedness(&chunk, &compressed);
+                    compressed.statistics().inherit_from(chunk.statistics());
                     let compressed_size = compressed.nbytes();
                     backpressure.record_ratio(uncompressed_size, compressed_size);
 
@@ -175,21 +173,6 @@ impl LayoutStrategy for CompressingStrategy {
     }
 }
 
-/// Copy exact sortedness from `chunk` onto its compressed form so it is persisted with the array.
-///
-/// Sortedness is a property of the values, so compression preserves it, but compressors build new
-/// arrays without the stats computed on their input. Readers rely on the persisted statistic to
-/// take sorted fast paths, such as binary search comparisons, without rescanning the values.
-fn retain_sortedness(chunk: &ArrayRef, compressed: &ArrayRef) {
-    for stat in [Stat::IsSorted, Stat::IsStrictSorted] {
-        if let Precision::Exact(value) = chunk.statistics().get_bool(stat) {
-            compressed
-                .statistics()
-                .set(stat, Precision::exact(ScalarValue::from(value)));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -206,6 +189,7 @@ mod tests {
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::stats::Precision;
     use vortex_array::stats::Stat;
+    use vortex_array::stats::StatsProviderExt;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
@@ -325,13 +309,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case::strict(buffer![1i64, 2, 3, 5].into_array(), true, true)]
-    #[case::sorted(buffer![1i64, 2, 2, 5].into_array(), true, false)]
-    #[case::unsorted(buffer![3i64, 1, 2, 5].into_array(), false, false)]
-    fn persists_sortedness(
+    #[case::strict(buffer![1i64, 2, 3, 5].into_array(), true, true, 1, 5, 11)]
+    #[case::sorted(buffer![1i64, 2, 2, 5].into_array(), true, false, 1, 5, 10)]
+    #[case::unsorted(buffer![3i64, 1, 2, 5].into_array(), false, false, 1, 5, 11)]
+    fn persists_stats(
         #[case] array: ArrayRef,
         #[case] sorted: bool,
         #[case] strict: bool,
+        #[case] min: i64,
+        #[case] max: i64,
+        #[case] sum: i64,
     ) -> VortexResult<()> {
         let result = round_trip(array)?;
         let stats = result.statistics();
@@ -339,6 +326,18 @@ mod tests {
         assert_eq!(
             stats.get_bool(Stat::IsStrictSorted),
             Precision::Exact(strict)
+        );
+        assert_eq!(
+            stats.get_as::<bool>(Stat::IsConstant),
+            Precision::Exact(false)
+        );
+        assert_eq!(stats.get_as::<i64>(Stat::Min), Precision::Exact(min));
+        assert_eq!(stats.get_as::<i64>(Stat::Max), Precision::Exact(max));
+        assert_eq!(stats.get_as::<i64>(Stat::Sum), Precision::Exact(sum));
+        assert_eq!(stats.get_as::<u64>(Stat::NullCount), Precision::Exact(0));
+        assert_eq!(
+            stats.get_as::<u64>(Stat::UncompressedSizeInBytes),
+            Precision::Exact(32)
         );
         Ok(())
     }
