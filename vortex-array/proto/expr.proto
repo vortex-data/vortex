@@ -163,13 +163,6 @@ message LikeOpts {
   bool case_insensitive = 2;
 }
 
-message ListContainsOpts {
-  bool sql_null_semantics = 1;
-  // How the needle and the elements compare. Options written before the mode existed have none,
-  // and compare in total order.
-  CompareMode compare_mode = 2;
-}
-
 message CastOpts {
   vortex.dtype.DType target = 1;
 }

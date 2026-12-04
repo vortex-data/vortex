@@ -350,15 +350,6 @@ pub struct LikeOpts {
     pub case_insensitive: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ListContainsOpts {
-    #[prost(bool, tag = "1")]
-    pub sql_null_semantics: bool,
-    /// How the needle and the elements compare. Options written before the mode existed have none,
-    /// and compare in total order.
-    #[prost(message, optional, tag = "2")]
-    pub compare_mode: ::core::option::Option<CompareMode>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CastOpts {
     #[prost(message, optional, tag = "1")]
     pub target: ::core::option::Option<super::dtype::DType>,
