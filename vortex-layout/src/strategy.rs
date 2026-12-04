@@ -13,6 +13,7 @@ use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::LayoutId;
 use crate::LayoutRef;
+use crate::layouts::compressed::PlanReuseScope;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -28,6 +29,7 @@ pub struct LayoutWriterContext {
     allowed_aggregates: Option<Arc<HashSet<AggregateFnId>>>,
     allowed_layouts: Option<Arc<HashSet<LayoutId>>>,
     backpressure: Backpressure,
+    plan_reuse_scope: Option<PlanReuseScope>,
 }
 
 impl LayoutWriterContext {
@@ -43,6 +45,7 @@ impl LayoutWriterContext {
             allowed_aggregates: None,
             allowed_layouts: None,
             backpressure,
+            plan_reuse_scope: None,
         }
     }
 
@@ -81,6 +84,17 @@ impl LayoutWriterContext {
         self.allowed_layouts
             .as_ref()
             .is_none_or(|allowed| allowed.contains(layout))
+    }
+
+    /// Makes the compressing strategies below this write share scheme decisions through `scope`,
+    /// for example across the runs of a dictionary layout.
+    pub(crate) fn with_plan_reuse_scope(mut self, scope: PlanReuseScope) -> Self {
+        self.plan_reuse_scope = Some(scope);
+        self
+    }
+
+    pub(crate) fn plan_reuse_scope(&self) -> Option<&PlanReuseScope> {
+        self.plan_reuse_scope.as_ref()
     }
 
     /// Returns the array serialization context.
