@@ -13,6 +13,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
+use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
 use vortex_array::vtable::validity_to_child;
 use vortex_error::VortexResult;
@@ -72,6 +73,7 @@ impl ArrayPlugin for Pco {
             children,
             ..
         } = parts;
+        let ptype = PType::try_from(dtype)?;
         let metadata = PcoMetadata::decode(metadata)?;
         let validity = if children.is_empty() {
             Validity::from(dtype.nullability())
@@ -105,8 +107,7 @@ impl ArrayPlugin for Pco {
         .into_slots();
         // SAFETY: `Array::try_from_parts`, which consumes these parts, validates the data before
         // publishing the array.
-        let data =
-            unsafe { PcoData::new_unchecked(chunk_metas, pages, dtype.as_ptype(), metadata, len) };
+        let data = unsafe { PcoData::new_unchecked(chunk_metas, pages, ptype, metadata, len) };
         Ok(Array::try_from_parts(ArrayParts::new(
             self.clone(),
             dtype.clone(),

@@ -223,7 +223,13 @@ pub(crate) fn number_type_from_dtype(dtype: &DType) -> NumberType {
 }
 
 pub(crate) fn number_type_from_ptype(ptype: PType) -> NumberType {
-    match ptype {
+    try_number_type_from_ptype(ptype)
+        .unwrap_or_else(|| unreachable!("PType not supported by Pco: {:?}", ptype))
+}
+
+/// Returns the Pco [`NumberType`] for `ptype`, or `None` if Pco cannot encode it.
+fn try_number_type_from_ptype(ptype: PType) -> Option<NumberType> {
+    Some(match ptype {
         PType::F16 => NumberType::F16,
         PType::F32 => NumberType::F32,
         PType::F64 => NumberType::F64,
@@ -233,8 +239,8 @@ pub(crate) fn number_type_from_ptype(ptype: PType) -> NumberType {
         PType::U16 => NumberType::U16,
         PType::U32 => NumberType::U32,
         PType::U64 => NumberType::U64,
-        _ => unreachable!("PType not supported by Pco: {:?}", ptype),
-    }
+        PType::U8 | PType::I8 => return None,
+    })
 }
 
 fn collect_valid(
@@ -347,8 +353,13 @@ impl Display for PcoData {
 impl PcoData {
     /// Validate dtype, validity, slice, and Pco component invariants.
     pub fn validate(&self, dtype: &DType, len: usize, validity: &Validity) -> VortexResult<()> {
-        let _ = number_type_from_ptype(self.ptype);
-        vortex_ensure_eq!(dtype.as_ptype(), self.ptype);
+        vortex_ensure!(
+            try_number_type_from_ptype(self.ptype).is_some(),
+            "Pco does not support ptype {}",
+            self.ptype
+        );
+        let dtype_ptype = PType::try_from(dtype)?;
+        vortex_ensure_eq!(dtype_ptype, self.ptype);
         vortex_ensure_eq!(dtype.nullability(), validity.nullability());
         vortex_ensure!(
             self.slice_start <= self.slice_stop && self.slice_stop <= self.unsliced_n_rows,
@@ -857,7 +868,7 @@ mod tests {
                 len,
                 &Validity::NonNullable,
             ),
-            "dtype.as_ptype() == self.ptype",
+            "dtype_ptype == self.ptype",
         );
 
         // Wrong nullability.
