@@ -206,18 +206,16 @@ async fn test_public_row_index_filtered_projection(
     let native: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(
         Arc::new(df_expr::Column::new("value", 0)),
         Operator::Gt,
-        Arc::new(df_expr::Literal::new(
-            datafusion_common::ScalarValue::Int32(Some(10)),
-        )),
+        Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(10)))),
     ));
     // The per-file adapter introduces an unsupported temporal cast only in residual cases.
     let temporal: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(
         Arc::new(df_expr::Column::new("ts", 1)),
         Operator::Eq,
         Arc::new(df_expr::Literal::new(if residual {
-            datafusion_common::ScalarValue::TimestampMicrosecond(Some(1_000_000), None)
+            ScalarValue::TimestampMicrosecond(Some(1_000_000), None)
         } else {
-            datafusion_common::ScalarValue::TimestampMillisecond(Some(1_000), None)
+            ScalarValue::TimestampMillisecond(Some(1_000), None)
         })),
     ));
     let source = source
@@ -368,16 +366,16 @@ async fn test_query_file(#[values(Some(1), None)] limit: Option<usize>) -> anyho
     for batch in &batches {
         assert_eq!(batch.num_columns(), 2);
         for row in 0..batch.num_rows() {
-            let number = datafusion_common::ScalarValue::try_from_array(batch.column(1), row)?;
-            let datafusion_common::ScalarValue::UInt32(Some(number)) = number else {
+            let number = ScalarValue::try_from_array(batch.column(1), row)?;
+            let ScalarValue::UInt32(Some(number)) = number else {
                 panic!("expected non-null UInt32");
             };
             assert!((1..=8).contains(&number));
             assert!(seen.insert(number), "duplicate row {number}");
             let expected = ["ab", "foo", "bar", "baz"][(number as usize - 1) % 4];
             assert_eq!(
-                datafusion_common::ScalarValue::try_from_array(batch.column(0), row)?,
-                datafusion_common::ScalarValue::Utf8View(Some(expected.to_owned()))
+                ScalarValue::try_from_array(batch.column(0), row)?,
+                ScalarValue::Utf8View(Some(expected.to_owned()))
             );
         }
     }
@@ -803,7 +801,7 @@ async fn test_repartitioned_scan_matches_non_repartitioned_for_uneven_splits(
 ) -> anyhow::Result<()> {
     let store = Arc::new(InMemory::new()) as _;
     let session = VortexSession::default();
-    let path = object_store::path::Path::parse("/split-aligned-repartition.vortex")?;
+    let path = Path::parse("/split-aligned-repartition.vortex")?;
 
     let chunk_1_len = 2_000;
     let chunk_2_len = 5_000;
@@ -908,7 +906,7 @@ async fn test_repartitioned_scan_matches_non_repartitioned_for_uneven_splits(
 async fn v2_inline_chunks_read_through_their_own_sessions() -> anyhow::Result<()> {
     let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
     let session = VortexSession::default();
-    let path = object_store::path::Path::parse("/inline-chunks.vortex")?;
+    let path = Path::parse("/inline-chunks.vortex")?;
 
     let chunk_len = 1_000_i32;
     let chunk_count = 4;
