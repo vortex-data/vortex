@@ -485,3 +485,6 @@ fn compression_ratio(before_nbytes: u64, after_nbytes: u64) -> f64 {
         before_nbytes as f64 / after_nbytes as f64
     }
 }
+
+#[cfg(test)]
+mod tests;
