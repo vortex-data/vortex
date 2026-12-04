@@ -34,12 +34,14 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::ScalarValue;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_expr::Expression;
+use vortex_expr::compare_with_mode;
 use vortex_expr::gt;
 use vortex_expr::gt_eq;
 use vortex_expr::lit;
@@ -326,7 +328,12 @@ fn float_min_max_stat_fn_requires_nan_count() {
     .unwrap();
     let ctx = &mut SESSION.create_execution_ctx();
 
-    let expr = gt(root(), lit(5.0f32));
+    let expr = compare_with_mode(
+        CompareOperator::Gt,
+        CompareMode::TOTAL_ORDER,
+        root(),
+        lit(5.0f32),
+    );
     let pruning_expr = falsify(&expr, PType::F32.into());
     let mask = zone_map.prune(&pruning_expr, &SESSION).unwrap();
     assert_arrays_eq!(
