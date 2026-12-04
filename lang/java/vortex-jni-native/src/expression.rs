@@ -30,6 +30,7 @@ use jni::sys::jint;
 use jni::sys::jlong;
 use jni::sys::jshort;
 use vortex::VortexSessionDefault;
+use vortex::buffer::ByteBuffer;
 use vortex::dtype::BigCast;
 use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
@@ -855,18 +856,9 @@ fn uuid_scalar(bytes: &[u8]) -> Result<Scalar, JNIError> {
             bytes.len()
         );
     }
-    let children: Vec<Scalar> = bytes
-        .iter()
-        .map(|&b| Scalar::primitive(b, Nullability::NonNullable))
-        .collect();
-    let storage = Scalar::fixed_size_list(
-        DType::Primitive(PType::U8, Nullability::NonNullable),
-        children,
-        Nullability::NonNullable,
-    );
     Ok(Scalar::try_new(
         uuid_dtype(Nullability::NonNullable)?,
-        storage.into_value(),
+        Some(ScalarValue::Binary(ByteBuffer::copy_from(bytes))),
     )?)
 }
 
@@ -1299,12 +1291,25 @@ mod tests {
     use super::bulk_list_element;
     use super::decimal_value_from_be_bytes;
     use super::expr_ref;
+    use super::uuid_scalar;
     use crate::errors::JNIError;
 
     #[test]
     fn test_expr_ref_rejects_invalid_sentinel_pointers() {
         assert!(unsafe { expr_ref(0) }.is_err());
         assert!(unsafe { expr_ref(-1) }.is_err());
+    }
+
+    #[test]
+    fn uuid_literal_preserves_bytes() -> Result<(), JNIError> {
+        let bytes = b"0123456789abcdef";
+        let scalar = uuid_scalar(bytes)?;
+        let storage = scalar.as_extension().to_storage_scalar();
+        assert_eq!(
+            storage.as_binary().value().map(|bytes| bytes.as_slice()),
+            Some(bytes.as_slice())
+        );
+        Ok(())
     }
 
     /// A bulk value for a temporal element is a count of its unit, which is the storage value.
