@@ -27,6 +27,7 @@ use vortex_buffer::Alignment;
 use vortex_buffer::BufferMut;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
+use vortex_buffer::ByteRepr;
 use vortex_compute::lane_kernels::IndexedSourceExt;
 use vortex_error::VortexExpect;
 use vortex_mask::Mask;
@@ -642,7 +643,7 @@ fn values_as_mut<T: IntegerValue>(values: &mut ByteBufferMut) -> &mut [T] {
 /// The operations that integer casts need, for every [`IntegerType`].
 ///
 /// Conversions truncate to the low bits, like `as`.
-pub(crate) trait IntegerValue: Copy + Default + PartialOrd + 'static {
+pub(crate) trait IntegerValue: ByteRepr + Default + PartialOrd {
     const IS_I256: bool = false;
 
     fn to_i128(self) -> i128;

@@ -20,6 +20,7 @@ use crate::BitBuffer;
 use crate::Buffer;
 use crate::BufferAllocatorRef;
 use crate::ByteBufferMut;
+use crate::ByteRepr;
 use crate::debug::TruncatedDebug;
 use crate::trusted_len::TrustedLen;
 
@@ -159,12 +160,25 @@ impl<T> BufferMut<T> {
     }
 
     /// Create a new zeroed `BufferMut`.
-    pub fn zeroed(len: usize) -> Self {
+    ///
+    /// ```compile_fail,E0277
+    /// use std::num::NonZeroU8;
+    /// use vortex_buffer::BufferMut;
+    ///
+    /// let _ = BufferMut::<NonZeroU8>::zeroed(1);
+    /// ```
+    pub fn zeroed(len: usize) -> Self
+    where
+        T: ByteRepr,
+    {
         Self::zeroed_in(len, BufferAllocatorRef::statically_allocated())
     }
 
     /// Create a new zeroed `BufferMut` with the requested allocator.
-    pub fn zeroed_in(len: usize, allocator: BufferAllocatorRef) -> Self {
+    pub fn zeroed_in(len: usize, allocator: BufferAllocatorRef) -> Self
+    where
+        T: ByteRepr,
+    {
         Self::zeroed_aligned_in(len, Alignment::of::<T>(), allocator)
     }
 
@@ -174,7 +188,10 @@ impl<T> BufferMut<T> {
     /// `alignment`. Use [`zeroed_preferred_aligned`] to control the over-alignment.
     ///
     /// [`zeroed_preferred_aligned`]: Self::zeroed_preferred_aligned
-    pub fn zeroed_aligned(len: usize, alignment: Alignment) -> Self {
+    pub fn zeroed_aligned(len: usize, alignment: Alignment) -> Self
+    where
+        T: ByteRepr,
+    {
         Self::zeroed_aligned_in(len, alignment, BufferAllocatorRef::statically_allocated())
     }
 
@@ -183,7 +200,10 @@ impl<T> BufferMut<T> {
         len: usize,
         alignment: Alignment,
         allocator: BufferAllocatorRef,
-    ) -> Self {
+    ) -> Self
+    where
+        T: ByteRepr,
+    {
         Self::zeroed_preferred_aligned_in(
             len,
             alignment,
@@ -200,7 +220,10 @@ impl<T> BufferMut<T> {
         len: usize,
         alignment: Alignment,
         preferred_alignment: Option<Alignment>,
-    ) -> Self {
+    ) -> Self
+    where
+        T: ByteRepr,
+    {
         Self::zeroed_preferred_aligned_in(
             len,
             alignment,
@@ -215,7 +238,10 @@ impl<T> BufferMut<T> {
         alignment: Alignment,
         preferred_alignment: Option<Alignment>,
         allocator: BufferAllocatorRef,
-    ) -> Self {
+    ) -> Self
+    where
+        T: ByteRepr,
+    {
         const { assert!(size_of::<T>() != 0, "ZSTs are not supported") };
         if !alignment.is_aligned_to(Alignment::of::<T>()) {
             misaligned_scalar_type(alignment, Alignment::of::<T>());
@@ -925,7 +951,10 @@ impl<T> BufferMut<T> {
     }
 
     /// Return the [`ByteBufferMut`] for this [`BufferMut`].
-    pub fn into_byte_buffer(self) -> ByteBufferMut {
+    pub fn into_byte_buffer(self) -> ByteBufferMut
+    where
+        T: ByteRepr,
+    {
         let capacity = self
             .capacity
             .checked_mul(size_of::<T>())
