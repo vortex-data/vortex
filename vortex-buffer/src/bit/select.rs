@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use fearless_simd::Level;
 use fearless_simd::Simd;
 use fearless_simd::dispatch;
 use fearless_simd::prelude::*;
@@ -12,6 +11,7 @@ use vortex_error::VortexExpect;
 
 use super::count_ones::align_offset_len;
 use crate::dispatch::CpuKernel;
+use crate::simd_level;
 
 /// Returns the position of the `nth` set bit (0-indexed) within the logical range
 /// `[offset, offset + len)` of the given byte slice.
@@ -142,7 +142,7 @@ fn scan_chunks<const UNSET: bool>(
     remaining: usize,
     pos: usize,
 ) -> (usize, usize, usize) {
-    dispatch!(Level::new(), simd => scan_chunks_simd::<_, UNSET>(simd, chunks, remaining, pos))
+    dispatch!(simd_level(), simd => scan_chunks_simd::<_, UNSET>(simd, chunks, remaining, pos))
 }
 
 #[simd]
@@ -254,7 +254,7 @@ fn scan_words_scalar<const UNSET: bool>(
 /// Position of the `nth` set bit, or unset bit with `UNSET`, inside a 64-byte chunk (0-indexed).
 #[inline]
 fn select_in_chunk<const UNSET: bool>(chunk: &[u8; 64], nth: usize) -> usize {
-    dispatch!(Level::new(), simd => select_in_chunk_simd::<_, UNSET>(simd, chunk, nth))
+    dispatch!(simd_level(), simd => select_in_chunk_simd::<_, UNSET>(simd, chunk, nth))
 }
 
 #[simd]
