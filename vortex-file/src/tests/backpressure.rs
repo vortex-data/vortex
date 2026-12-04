@@ -4,9 +4,12 @@
 use std::io;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures::poll;
+use futures::stream;
 use rstest::rstest;
 use tokio::sync::Semaphore;
 use vortex_array::ArrayRef;
@@ -19,6 +22,8 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::field_path;
+use vortex_array::stream::ArrayStreamAdapter;
+use vortex_array::stream::ArrayStreamExt;
 use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
@@ -296,5 +301,178 @@ async fn slow_sink_backpressures_pushes_and_limit_one_completes() -> VortexResul
     )
     .await
     .map_err(|_| vortex_err!("dictionary write deadlocked under 1-byte limit"))??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unlimited_backpressure_caps_queued_segments_for_slow_sink() -> VortexResult<()> {
+    let chunk = buffer![1u32, 2, 3, 4].into_array();
+    let budget = Backpressure::new();
+    // One permit lets the magic bytes through; the first segment then waits in the sink.
+    let permits = Arc::new(Semaphore::new(1));
+    let mut writer = SESSION
+        .write_options()
+        .with_strategy(Arc::new(ChunkedLayoutStrategy::new(
+            FlatLayoutStrategy::default(),
+        )))
+        .with_backpressure(budget.clone())
+        .writer(GatedWrite(Arc::clone(&permits)), chunk.dtype().clone());
+
+    // Two segments fill the post-collapse cap (one in `write_all` plus one queued).
+    writer.push(chunk.clone()).await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while budget.in_progress_bytes() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| vortex_err!("first segment did not reach the sink queue"))?;
+    let first_segment_bytes = budget.in_progress_bytes();
+
+    writer.push(chunk.clone()).await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while budget.in_progress_bytes() < 2 * first_segment_bytes {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| vortex_err!("second segment did not reach the sink queue"))?;
+
+    let mut ready = pin!(writer.ready());
+    assert!(poll!(ready.as_mut()).is_pending());
+    {
+        let mut third = pin!(writer.push(chunk.clone()));
+        assert!(poll!(third.as_mut()).is_pending());
+        permits.add_permits(Semaphore::MAX_PERMITS / 2);
+        third.await?;
+    }
+    let (summary, _) = tokio::time::timeout(Duration::from_secs(5), writer.finish())
+        .await
+        .map_err(|_| vortex_err!("finish hung with unlimited backpressure"))??;
+    assert!(poll!(ready.as_mut()).is_ready());
+    assert_eq!(summary.row_count(), 12);
+    assert_eq!(budget.buffered_bytes(), 0);
+    assert_eq!(budget.in_progress_bytes(), 0);
+
+    // Streaming many chunks to a stalled sink with `Backpressure::new()` must stop pulling
+    // input once the sink segment cap is reached rather than buffering the entire file.
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let stream_permits = Arc::new(Semaphore::new(1));
+    let stream_budget = Backpressure::new();
+    let total_chunks = 16usize;
+    let dtype = chunk.dtype().clone();
+    let chunk_for_stream = chunk.clone();
+    let pulled_clone = Arc::clone(&pulled);
+    let input = ArrayStreamExt::boxed(ArrayStreamAdapter::new(
+        dtype,
+        stream::unfold(0usize, move |index| {
+            let chunk = chunk_for_stream.clone();
+            let pulled = Arc::clone(&pulled_clone);
+            async move {
+                if index >= total_chunks {
+                    return None;
+                }
+                tokio::task::yield_now().await;
+                pulled.fetch_add(1, Ordering::SeqCst);
+                Some((Ok(chunk), index + 1))
+            }
+        }),
+    ));
+    let write_task = tokio::spawn({
+        let stream_budget = stream_budget.clone();
+        let stream_permits = Arc::clone(&stream_permits);
+        async move {
+            SESSION
+                .write_options()
+                .with_strategy(Arc::new(ChunkedLayoutStrategy::new(
+                    FlatLayoutStrategy::default(),
+                )))
+                .with_backpressure(stream_budget)
+                .write(GatedWrite(stream_permits), input)
+                .await
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while stream_budget.in_progress_bytes() < 2 * first_segment_bytes {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| vortex_err!("streamed write did not saturate slow-sink cap"))?;
+    // Give the spawned layout task a chance to pull more if it were unbounded.
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    let pulled_while_stalled = pulled.load(Ordering::SeqCst);
+    assert!(
+        pulled_while_stalled < total_chunks,
+        "unlimited backpressure pulled all {pulled_while_stalled}/{total_chunks} chunks into a stalled sink"
+    );
+
+    stream_permits.add_permits(Semaphore::MAX_PERMITS / 2);
+    let summary = tokio::time::timeout(Duration::from_secs(5), write_task)
+        .await
+        .map_err(|_| vortex_err!("streamed write hung after unblocking sink"))?
+        .map_err(|e| vortex_err!("streamed write task failed: {e}"))??;
+    assert_eq!(summary.row_count(), (total_chunks * 4) as u64);
+    assert_eq!(stream_budget.buffered_bytes(), 0);
+
+    // Held-back dictionary sequence IDs must still complete under `Backpressure::new()`.
+    let dict = ChunkedArray::from_iter([dictionary_batch(0)?, dictionary_batch(1)?]).into_array();
+    let mut buf = ByteBufferMut::empty();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        SESSION
+            .write_options()
+            .with_strategy(
+                WriteStrategyBuilder::from_session(&SESSION)
+                    .with_data_block_target_bytes(Some(1))
+                    .build(),
+            )
+            .with_backpressure(Backpressure::new())
+            .write(&mut buf, dict.to_array_stream()),
+    )
+    .await
+    .map_err(|_| vortex_err!("dictionary write deadlocked under Backpressure::new()"))??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn zero_limit_backpressure_pauses_slow_sink_and_completes() -> VortexResult<()> {
+    let chunk = buffer![1u32, 2, 3, 4].into_array();
+    let budget = Backpressure::with_limit(0);
+    assert_eq!(budget.limit(), Some(1));
+    let permits = Arc::new(Semaphore::new(1));
+    let mut writer = SESSION
+        .write_options()
+        .with_strategy(Arc::new(ChunkedLayoutStrategy::new(
+            FlatLayoutStrategy::default(),
+        )))
+        .with_backpressure(budget.clone())
+        .writer(GatedWrite(Arc::clone(&permits)), chunk.dtype().clone());
+
+    writer.push(chunk.clone()).await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while budget.in_progress_bytes() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| vortex_err!("segment did not count as in progress"))?;
+
+    let mut ready = pin!(writer.ready());
+    assert!(poll!(ready.as_mut()).is_pending());
+    {
+        let mut second = pin!(writer.push(chunk));
+        assert!(poll!(second.as_mut()).is_pending());
+        permits.add_permits(Semaphore::MAX_PERMITS / 2);
+        second.await?;
+    }
+    let (summary, _) = tokio::time::timeout(Duration::from_secs(5), writer.finish())
+        .await
+        .map_err(|_| vortex_err!("finish hung under Backpressure::with_limit(0)"))??;
+    assert_eq!(summary.row_count(), 8);
+    assert_eq!(budget.in_progress_bytes(), 0);
     Ok(())
 }

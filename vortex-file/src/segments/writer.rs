@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
+use std::task::Waker;
 
 use async_trait::async_trait;
 use futures::channel::mpsc::UnboundedReceiver;
@@ -22,6 +26,89 @@ use vortex_layout::sequence::SequenceId;
 
 use crate::footer::SegmentSpec;
 
+/// Maximum collapsed segments queued for a slow sink when [`Backpressure`] has no byte limit.
+///
+/// Allows one segment inside `VortexWrite::write_all` and one ready next segment, matching the
+/// previous `bounded(1)` segment channel while staying after `SequenceId::collapse` so held-back
+/// sequence IDs (such as dictionaries) can never deadlock.
+pub(crate) const UNLIMITED_MAX_QUEUED_SEGMENTS: usize = 2;
+
+/// Bounds how many collapsed segments may sit queued for the output sink when [`Backpressure`]
+/// has no byte limit.
+#[derive(Debug)]
+pub(crate) struct SegmentQueueGate {
+    limit: usize,
+    queued: AtomicUsize,
+    waiters: Mutex<Vec<Waker>>,
+}
+
+impl SegmentQueueGate {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            queued: AtomicUsize::new(0),
+            waiters: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn has_room(&self) -> bool {
+        self.queued.load(Ordering::Acquire) < self.limit
+    }
+
+    fn acquire(self: &Arc<Self>) -> QueuedSegmentPermit {
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        QueuedSegmentPermit {
+            gate: Arc::clone(self),
+        }
+    }
+
+    /// Waits until fewer than `limit` collapsed segments are queued for the output sink.
+    pub(crate) async fn ready(&self) {
+        poll_fn(|cx| {
+            if self.has_room() {
+                return Poll::Ready(());
+            }
+
+            let mut waiters = self.waiters.lock();
+            // A release before the lock was acquired did not see this waker.
+            if self.has_room() {
+                return Poll::Ready(());
+            }
+            if !waiters.iter().any(|waiter| waiter.will_wake(cx.waker())) {
+                waiters.push(cx.waker().clone());
+            }
+
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+/// Releases one queued-segment slot on [`SegmentQueueGate`] when dropped.
+pub(crate) struct QueuedSegmentPermit {
+    gate: Arc<SegmentQueueGate>,
+}
+
+impl Drop for QueuedSegmentPermit {
+    fn drop(&mut self) {
+        self.gate.queued.fetch_sub(1, Ordering::AcqRel);
+        if !self.gate.has_room() {
+            return;
+        }
+
+        let waiters = std::mem::take(&mut *self.gate.waiters.lock());
+        for waiter in waiters {
+            waiter.wake();
+        }
+    }
+}
+
+/// Holds the accounting and optional sink-queue permit for a [`QueuedSegment`] until written.
+pub(crate) struct QueuedSegmentGuard {
+    _reservation: BackpressureReservation,
+    _permit: Option<QueuedSegmentPermit>,
+}
+
 /// A serialized segment ordered and queued for writing to the output sink.
 ///
 /// The reservation counts the segment as buffered and in progress until the file writer finishes
@@ -30,16 +117,13 @@ use crate::footer::SegmentSpec;
 pub(crate) struct QueuedSegment {
     padding: Option<ByteBuffer>,
     buffers: Vec<ByteBuffer>,
-    reservation: BackpressureReservation,
+    guard: QueuedSegmentGuard,
 }
 
 impl QueuedSegment {
-    /// Returns the buffers to write in order and the reservation to drop once they are written.
-    pub(crate) fn into_parts(self) -> (impl Iterator<Item = ByteBuffer>, BackpressureReservation) {
-        (
-            self.padding.into_iter().chain(self.buffers),
-            self.reservation,
-        )
+    /// Returns the buffers to write in order and the guard to drop once they are written.
+    pub(crate) fn into_parts(self) -> (impl Iterator<Item = ByteBuffer>, QueuedSegmentGuard) {
+        (self.padding.into_iter().chain(self.buffers), self.guard)
     }
 }
 
@@ -50,12 +134,15 @@ pub(crate) struct BufferedSegmentSink {
     /// Counts the segments that the sink has not written yet, so that the writer's buffered bytes
     /// include them.
     backpressure: Backpressure,
+    /// Caps collapsed segments waiting on a slow sink when `backpressure` has no byte limit.
+    segment_gate: Option<Arc<SegmentQueueGate>>,
 }
 
 impl BufferedSegmentSink {
     pub(crate) fn new(
         byte_offset: u64,
         backpressure: Backpressure,
+        segment_gate: Option<Arc<SegmentQueueGate>>,
     ) -> (Self, UnboundedReceiver<QueuedSegment>) {
         let (segments, receiver) = unbounded();
         (
@@ -64,6 +151,7 @@ impl BufferedSegmentSink {
                 byte_offset: AtomicU64::new(byte_offset),
                 segment_specs: Default::default(),
                 backpressure,
+                segment_gate,
             },
             receiver,
         )
@@ -96,6 +184,7 @@ impl SegmentSink for BufferedSegmentSink {
         // From here the segment waits only on the output sink, so mark it in progress and enqueue
         // it synchronously so `sequence_id` drops immediately and lets ready successors queue too.
         let reservation = reservation.in_progress();
+        let permit = self.segment_gate.as_ref().map(SegmentQueueGate::acquire);
 
         let (segment_id, padding) = {
             let mut specs = self.segment_specs.lock();
@@ -132,11 +221,14 @@ impl SegmentSink for BufferedSegmentSink {
             (segment_id, padding)
         };
 
-        // A closed receiver drops the queued segment with its reservation.
+        // A closed receiver drops the queued segment with its reservation and sink-queue permit.
         drop(self.segments.unbounded_send(QueuedSegment {
             padding,
             buffers,
-            reservation,
+            guard: QueuedSegmentGuard {
+                _reservation: reservation,
+                _permit: permit,
+            },
         }));
         drop(sequence_id);
 
@@ -162,7 +254,7 @@ mod tests {
     #[tokio::test]
     async fn segments_count_in_progress_once_collapsed_until_written() -> VortexResult<()> {
         let tracker = Backpressure::new();
-        let (sink, mut recv) = BufferedSegmentSink::new(0, tracker.clone());
+        let (sink, mut recv) = BufferedSegmentSink::new(0, tracker.clone(), None);
 
         let mut pointer = SequenceId::root();
         let first = pointer.advance();
