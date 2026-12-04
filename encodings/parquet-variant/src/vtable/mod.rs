@@ -218,6 +218,8 @@ impl VTable for ParquetVariant {
 
 #[cfg(test)]
 mod tests {
+    mod shredding;
+
     use std::sync::Arc;
     use std::sync::LazyLock;
 
