@@ -60,6 +60,7 @@ use vortex::session::VortexSession;
 
 use super::AlpRdDictionary;
 use super::CudaDispatchPlan;
+use super::DispatchKernel;
 use super::MAX_PLAN_BYTES;
 use super::PTypeTag;
 use super::PTypeTag_PTYPE_F32;
@@ -637,6 +638,10 @@ impl FusedPlan {
     /// Sourced from the C header via bindgen.
     const FIXED_SHARED_MEM_BYTES: u32 = super::KERNEL_FIXED_SHARED_BYTES;
 
+    /// Input stages smaller than this are cheap to decode in every block, and
+    /// looping only slows them down.
+    const LOOP_RANGES_MIN_INPUT_LEN: u64 = 64;
+
     /// Build a plan by walking the encoding tree from root to leaf.
     ///
     /// During the walk, incompatible nodes are discovered and recorded in the
@@ -695,23 +700,35 @@ impl FusedPlan {
         false
     }
 
-    /// Yields `(output_rows, packed_bytes)` for each stage in execution order, output stage last.
+    /// Yields the packed bytes of each stage in execution order, output stage last.
     ///
-    /// `packed_bytes` counts the stage header, scalar ops, and any ALP-RD dictionary bytes in
-    /// the plan tail. It excludes the plan header and is not a shared-memory size. The planner
-    /// and packer use the same byte counts to check the plan limit and reserve space. The packer
-    /// sums `output_rows` for input stages only to determine how many rows each block preloads.
-    fn stage_layout(&self) -> impl ExactSizeIterator<Item = (u32, usize)> + '_ {
-        self.stages
-            .iter()
-            .map(|(stage, _, len)| (*len, stage.packed_bytes()))
+    /// Counts the stage header, scalar ops, and any ALP-RD dictionary bytes in the plan tail.
+    /// It excludes the plan header and is not a shared-memory size. The planner and packer use
+    /// the same byte counts to check the plan limit and reserve space.
+    fn stage_bytes(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        self.stages.iter().map(|(stage, ..)| stage.packed_bytes())
+    }
+
+    /// Selects the kernel entry point, which also determines the grid size.
+    fn kernel(&self) -> DispatchKernel {
+        let mut scalar_ops = self.stages.iter().flat_map(|(stage, ..)| &stage.scalar_ops);
+        if scalar_ops.any(|op| matches!(op, StageOp::Delta { .. })) {
+            return DispatchKernel::Delta;
+        }
+        // Each block preloads every stage but the last (output) stage.
+        let input_stages = &self.stages[..self.stages.len() - 1];
+        let input_stage_len: u64 = input_stages.iter().map(|(.., len)| u64::from(*len)).sum();
+        if input_stage_len >= Self::LOOP_RANGES_MIN_INPUT_LEN {
+            DispatchKernel::LoopRanges
+        } else {
+            DispatchKernel::SingleRange
+        }
     }
 
     /// Returns `true` if the packed plan does not fit the `DispatchPlanParam` kernel parameter,
     /// logging a trace message when it does not.
     fn exceeds_plan_size_limit(&self) -> bool {
-        let required =
-            size_of::<PlanHeader>() + self.stage_layout().map(|(_, bytes)| bytes).sum::<usize>();
+        let required = size_of::<PlanHeader>() + self.stage_bytes().sum::<usize>();
         if required > MAX_PLAN_BYTES as usize {
             trace!(
                 required,
@@ -726,7 +743,7 @@ impl FusedPlan {
     /// Copy source buffers to the device, producing a [`MaterializedPlan`].
     pub async fn materialize(self, ctx: &mut CudaExecutionCtx) -> VortexResult<MaterializedPlan> {
         let shared_mem_bytes = self.dynamic_shared_mem_bytes();
-        let mut packer = PlanPacker::new(self.output_ptype, self.stage_layout());
+        let mut packer = PlanPacker::new(self.output_ptype, self.kernel(), self.stage_bytes());
 
         let mut device_buffers = Vec::with_capacity(self.source_buffers.len());
         let mut source_ptrs = Vec::with_capacity(self.source_buffers.len());
