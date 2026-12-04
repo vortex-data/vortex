@@ -32,6 +32,7 @@ on:
 
 env:
   NIGHTLY_TOOLCHAIN: nightly-2026-11-13
+  VORTEX_EXPERIMENTAL_PATCHED_ARRAY: "1"
   # Renders review.json findings as a Markdown list.
   FINDINGS_JQ: >-
     .findings[]? | "- **\(.severity)** `\(.file)\(if .line then ":\(.line)" else "" end)`: \(.issue)"
@@ -430,6 +431,9 @@ jobs:
               --corruption-files=fuzz/corruption_files`
               no longer crashes.
             - The regression test passes with `cargo test -p <crate> <test name>`.
+              Fuzzers run with `VORTEX_EXPERIMENTAL_PATCHED_ARRAY=1`
+              If test fails only with this variable, write this in the pull
+              request
             - `cargo clippy -p <crate> --all-targets --all-features -- -D warnings` passes
               for each crate that you changed.
             - `cargo +$NIGHTLY_TOOLCHAIN fmt -p <crate>` leaves nothing to change.

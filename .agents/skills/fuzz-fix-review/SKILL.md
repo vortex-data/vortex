@@ -75,12 +75,18 @@ only when all of the following hold.
   follows the test conventions in `AGENTS.md`. It goes through the same path as the crash, such as
   the same scan, compute function or pruning expression, not a hand-built input that only reaches
   the changed line. Run it with `cargo test -p <crate> <test name>`.
+  Fuzzers run with `VORTEX_EXPERIMENTAL_PATCHED_ARRAY=1`.
+  If a test can be a unit test, don't write an integration test. If a test
+  doesn't need comparing values or executing, don't compare and execute.
 - **Clippy and rustfmt are clean** for each changed crate:
   `cargo clippy -p <crate> --all-targets --all-features -- -D warnings` and
   `cargo +$NIGHTLY_TOOLCHAIN fmt -p <crate> --check`.
 - **The diff holds only the fix.** No unrelated refactors, no new dependencies, no `Cargo.lock`
   change, no edited or removed existing assertions, and no added per-element cost in hot loops
   (`STYLE.md` lists the accessors with hidden costs).
+  Don't insert comments in changed code like "this was a regression, fixed here".
+  Aim for the reader to see the end goal without knowing the fix context or a
+  regression caused by previous version
 
 Use `git diff` and `git status` to see the change, including untracked new files, all of which will
 be committed. Read the callers of each changed function when the fix relies on an invariant they

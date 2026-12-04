@@ -17,6 +17,7 @@ permissions:
 
 env:
   NIGHTLY_TOOLCHAIN: nightly-2026-11-13
+  VORTEX_EXPERIMENTAL_PATCHED_ARRAY: "1"
 
 jobs:
   close-fixed:

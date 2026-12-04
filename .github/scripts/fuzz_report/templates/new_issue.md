@@ -32,7 +32,8 @@ commands from the repository root:
 unzip ~/Downloads/{{FUZZ_NAME}}-crash-artifacts.zip -d fuzz-artifacts
 {% if FUZZ_TARGET == "file_corruption" %}curl -fsSL \
   https://ci.vortex.dev/file_corruption_files.tar.zst | tar --zstd -x
-{% endif %}RUST_BACKTRACE=1 cargo +nightly fuzz run -D --sanitizer=none \
+{% endif %}VORTEX_EXPERIMENTAL_PATCHED_ARRAY=1 RUST_BACKTRACE=1 \
+  cargo +nightly fuzz run -D --sanitizer=none \
   {% if EXTRA_CARGO_ARGS %}{{EXTRA_CARGO_ARGS}} {% endif %}{{FUZZ_TARGET}} \
   fuzz-artifacts/{{FUZZ_NAME}}/{{CRASH_FILE}} \
   -- -rss_limit_mb={{RSS_LIMIT_MB}} --corruption-files=fuzz/corruption_files
