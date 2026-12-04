@@ -42,6 +42,7 @@ use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::UnionArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::arbitrary::ArbitraryArray;
 use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
@@ -56,6 +57,8 @@ use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::map::MapArrayExt;
 use vortex_array::arrays::primitive::NativeValue;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::union::UnionArrayExt;
+use vortex_array::arrays::union::UnionArraySlotsExt;
 use vortex_array::arrays::varbin::varbin_scalar;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
@@ -526,7 +529,12 @@ fn actions_for_dtype(dtype: &DType) -> HashSet<ActionType> {
         DType::Null | DType::FixedSizeBinary(..) | DType::Map(..) => {
             [Compress, Slice, Take, Filter, Mask, ScalarAt].into()
         }
-        DType::Union(..) => vortex_panic!("TODO(connor)[Union]: unimplemented"),
+        DType::Union(variants, _) => variants
+            .variants()
+            .map(|variant| actions_for_dtype(&variant))
+            .fold([Compress, Slice, Take, Filter].into(), |acc, actions| {
+                acc.intersection(&actions).copied().collect()
+            }),
         DType::Variant(_) => unreachable!("Variant dtype shouldn't be fuzzed"),
         DType::Extension(_) => {
             // Extension types delegate to storage dtype, support most operations
@@ -1597,7 +1605,13 @@ fn filter_canonical_array(
             }
             Ok(builder.finish())
         }
-        d @ (DType::Union(..) | DType::Variant(_) | DType::Extension(_)) => {
+        DType::Union(..) => {
+            let kept = (0..filter.len())
+                .filter(|&idx| filter[idx])
+                .collect::<Vec<_>>();
+            take_canonical_array_non_nullable_indices(array, &kept, ctx)
+        }
+        d @ (DType::Variant(_) | DType::Extension(_)) => {
             unreachable!("DType {d} not supported for fuzzing")
         }
     }
@@ -2140,7 +2154,12 @@ fn slice_canonical_array(
             }
             Ok(builder.finish())
         }
-        d @ (DType::Union(..) | DType::Variant(_) | DType::Extension(_)) => {
+        DType::Union(..) => take_canonical_array_non_nullable_indices(
+            array,
+            &(start..stop).collect::<Vec<_>>(),
+            ctx,
+        ),
+        d @ (DType::Variant(_) | DType::Extension(_)) => {
             unreachable!("DType {d} not supported for fuzzing")
         }
     }
@@ -2506,7 +2525,16 @@ fn take_canonical_array(
             }
             Ok(builder.finish())
         }
-        d @ (DType::Union(..) | DType::Variant(_) | DType::Extension(_)) => {
+        DType::Union(variants, _) => {
+            let union = array.clone().execute::<UnionArray>(ctx)?;
+            let type_ids = take_canonical_array(union.type_ids(), indices, ctx)?;
+            let children = union
+                .iter_children()
+                .map(|c| take_canonical_array_non_nullable_indices(c, indices_slice_non_opt, ctx))
+                .collect::<VortexResult<Vec<_>>>()?;
+            UnionArray::try_new(type_ids, variants.clone(), children).map(|a| a.into_array())
+        }
+        d @ (DType::Variant(_) | DType::Extension(_)) => {
             unreachable!("DType {d} not supported for fuzzing")
         }
     }
