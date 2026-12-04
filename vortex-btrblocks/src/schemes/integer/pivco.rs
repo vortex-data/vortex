@@ -238,14 +238,8 @@ fn min_overhead_bpv(total_len: usize, base_opts: PivcoOptions) -> f64 {
 
 fn pivco_ancestor_exclusions() -> Vec<AncestorExclusion> {
     vec![
-        AncestorExclusion {
-            ancestor: RunEndScheme.id(),
-            children: ChildSelection::One(1),
-        },
-        AncestorExclusion {
-            ancestor: BoolRunEndScheme.id(),
-            children: ChildSelection::One(0),
-        },
+        AncestorExclusion::any_ancestor(RunEndScheme.id(), ChildSelection::One(1)),
+        AncestorExclusion::any_ancestor(BoolRunEndScheme.id(), ChildSelection::One(0)),
     ]
 }
 
