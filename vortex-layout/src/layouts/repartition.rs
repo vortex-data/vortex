@@ -303,7 +303,7 @@ impl ChunksBuffer {
 
 /// The bytes a block's rows reference, or the bytes it holds for a dtype that cannot be
 /// measured, such as variant.
-fn exact_size(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<u64> {
+pub(super) fn exact_size(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<u64> {
     if !UncompressedSizeInBytes::supports_dtype(chunk.dtype()) {
         return Ok(chunk.nbytes());
     }
