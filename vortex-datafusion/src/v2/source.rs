@@ -120,6 +120,7 @@ use futures::lock::Mutex;
 use futures::stream;
 use futures::task::AtomicWaker;
 use tokio::sync::OnceCell;
+use vortex::array::VortexSessionExecute;
 use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
 use vortex::dtype::Nullability;
@@ -610,7 +611,7 @@ impl VortexDataSource {
                     let metrics = metrics.intermediate();
                     handle.spawn_cpu(move || {
                         let _timer = metrics.elapsed_compute().timer();
-                        to_record_batch(result?, &target_field, &session)
+                        to_record_batch(result?, &target_field, &mut session.create_execution_ctx())
                     })
                 })
                 .buffered(conversion_concurrency)

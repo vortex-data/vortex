@@ -291,10 +291,18 @@ pub(crate) struct Core {
     pub(crate) values: ValueCache,
 }
 
+/// An execution context that canonicalizes each of `values` once.
+fn execution_ctx(session: &VortexSession, values: &ValueCache) -> ExecutionCtx {
+    session
+        .create_execution_ctx()
+        .with_canonical_slots(values.canonical_slots().clone())
+}
+
 impl Core {
     fn new(session: VortexSession, row_offset: u64) -> Self {
+        let values = ValueCache::default();
         Self {
-            exec: session.create_execution_ctx(),
+            exec: execution_ctx(&session, &values),
             session,
             row_offset,
             arena: Arena::default(),
@@ -307,7 +315,7 @@ impl Core {
             dirty: Vec::new(),
             dirty_flags: Vec::new(),
             segments: Vec::new(),
-            values: ValueCache::default(),
+            values,
         }
     }
 
@@ -692,6 +700,7 @@ impl Scan {
 
     /// Shares whole values, such as dictionary values, with the other scans given `values`.
     pub fn with_value_cache(mut self, values: ValueCache) -> Self {
+        self.core.exec = execution_ctx(&self.core.session, &values);
         self.core.values = values;
         self
     }

@@ -4,13 +4,12 @@
 //! Looking codes up in dictionary values.
 
 use vortex_array::ArrayRef;
+use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::arrays::DictArray;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_error::VortexResult;
 
-use crate::arrays::shared::Shared;
-use crate::arrays::shared::SharedArrayExt;
 use crate::execution::operator::Cx;
 use crate::execution::operator::Input;
 use crate::execution::operator::Operator;
@@ -29,6 +28,8 @@ pub(crate) struct TakeSource {
     plan: TakePlan,
     /// The values, once their inlet has ended.
     values: Option<ArrayRef>,
+    /// The values decoded, once a dense take needed them.
+    canonical: Option<ArrayRef>,
     /// Where values joined from the inlet are kept for the split's later scans.
     cache: Option<ValueCache>,
 }
@@ -43,6 +44,7 @@ impl TakeSource {
         Self {
             plan,
             values,
+            canonical: None,
             cache,
         }
     }
@@ -79,7 +81,6 @@ impl Operator for TakeSource {
                 let values_plan = self.plan.values()?;
                 let values =
                     join_inlet(cx, VALUES, values_plan.dtype())?.optimize_ctx(cx.session())?;
-                let values = shared(values);
                 let values = match &self.cache {
                     Some(cache) => cache.insert(&values_plan, values),
                     None => values,
@@ -88,31 +89,28 @@ impl Operator for TakeSource {
                 values
             }
         };
-        Ok(match cx.inlet(CODES).take() {
-            Some(codes) => {
-                // A sparse string projection can gather encoded values without decoding the
-                // whole dictionary. Keep sharing decoded values for small or dense takes.
-                let values = if (values.dtype().is_utf8() || values.dtype().is_binary())
-                    && values.len() >= 1024
-                    && codes.len().saturating_mul(16) < values.len()
-                    && let Some(shared) = values.as_opt::<Shared>()
-                {
-                    shared.current_array_ref().clone()
-                } else {
-                    values
-                };
-                Step::Final(DictArray::try_new(codes, values)?.into_array())
+        let Some(codes) = cx.inlet(CODES).take() else {
+            return Ok(Step::End);
+        };
+        // A sparse string take gathers from the encoded values, so the take kernel decodes only
+        // the rows it takes. A dense take looks its codes up in the values decoded: they are
+        // registered with the scan's canonical slots, which the scan's context carries, so every
+        // batch and every scan sharing the slots decodes them once.
+        let values = if (values.dtype().is_utf8() || values.dtype().is_binary())
+            && values.len() >= 1024
+            && codes.len().saturating_mul(16) < values.len()
+        {
+            values
+        } else {
+            match &self.canonical {
+                Some(canonical) => canonical.clone(),
+                None => {
+                    let canonical = values.execute::<Canonical>(cx.exec())?.into_array();
+                    self.canonical = Some(canonical.clone());
+                    canonical
+                }
             }
-            None => Step::End,
-        })
-    }
-}
-
-/// `array` as a [`SharedArray`](crate::arrays::shared::SharedArray), so however many dictionaries use it, it is canonicalized once.
-fn shared(array: ArrayRef) -> ArrayRef {
-    if array.is::<Shared>() {
-        array
-    } else {
-        Shared::new(array).into_array()
+        };
+        Ok(Step::Final(DictArray::try_new(codes, values)?.into_array()))
     }
 }

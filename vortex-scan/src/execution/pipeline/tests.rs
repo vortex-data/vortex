@@ -8,6 +8,7 @@ use std::ops::Range;
 
 use rstest::rstest;
 use vortex_array::ArrayRef;
+use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
@@ -32,7 +33,6 @@ use vortex_expr::lit;
 use vortex_expr::root;
 use vortex_mask::Mask;
 
-use crate::arrays::shared::Shared;
 use crate::execution::pipeline::*;
 use crate::plan::ConcatPlan;
 use crate::plan::EvalPlan;
@@ -675,7 +675,7 @@ fn take_waits_for_whole_values_and_keeps_them(
 }
 
 /// A predicate over a dictionary and the projection of the same dictionary share its values: once
-/// the predicate's scan has decoded them, the projection's scan reads only the codes.
+/// the predicate's scan has read them, the projection's scan reads only the codes.
 #[test]
 fn predicate_and_projection_share_dictionary_values() -> VortexResult<()> {
     let store = Store::default();
@@ -720,7 +720,7 @@ fn predicate_and_projection_share_dictionary_values() -> VortexResult<()> {
     assert_eq!(
         reads(&projected.events),
         1,
-        "the projection reuses the values the predicate decoded"
+        "the projection reuses the values the predicate read"
     );
     let expected =
         VarBinViewArray::from_iter_str((0..ROWS).map(|row| ["a", "b", "c"][(row % 3) as usize]))
@@ -774,87 +774,25 @@ fn varbin_values(len: usize, dtype: DType) -> ArrayRef {
     .into_array()
 }
 
+/// A sparse string take carries the kept values bare, in their own encoding, so the take kernel
+/// decodes only the rows it takes. A dense take carries the values decoded once in the value
+/// cache's canonical slots, which every later batch and scan sharing the cache reuses.
 #[test]
-fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
-    let cases = [
-        // Below 1024 values threshold: stays Shared even with 1 code.
-        (1023, 1, DType::Utf8(Nullability::Nullable), false),
-        // At 1024 values, codes * 16 == 1024 (not strictly <): stays Shared.
-        (1024, 64, DType::Utf8(Nullability::Nullable), false),
-        // At 1024 values, codes * 16 == 1008 < 1024: unwraps Shared to raw encoded VarBin.
-        (1024, 63, DType::Utf8(Nullability::Nullable), true),
-        (1024, 63, DType::Binary(Nullability::Nullable), true),
-    ];
-
-    for (values_len, codes_len, dtype, expect_unwrapped) in cases {
-        let store = Store::default();
-        let values = varbin_values(values_len, dtype.clone());
-        let code_values = (0..codes_len)
-            .map(|i| Ok((i % 7 != 0).then_some(u32::try_from(i % values_len)?)))
-            .collect::<VortexResult<Vec<_>>>()?;
-        let codes = PrimitiveArray::from_option_iter(code_values).into_array();
-        let plan = dict(store.flat(&values)?, store.flat(&codes)?);
-        let mask = Mask::new_true(codes_len);
-
-        let result = run_with_values(
-            &store,
-            &plan,
-            0..codes_len as u64,
-            mask.clone(),
-            ValueCache::default(),
-            delivery(Delivery::Fifo),
-        )?;
-        assert_eq!(reads(&result.events), 2);
-        assert_eq!(result.arrays.len(), 1);
-
-        let dict_values = result.arrays[0].as_::<Dict>().values();
-        if expect_unwrapped {
-            assert!(dict_values.is::<VarBin>());
-            assert!(!dict_values.is::<Shared>());
-        } else {
-            assert!(dict_values.is::<Shared>());
-        }
-
-        let expected = VarBinArray::from_iter(
-            (0..codes_len).map(|i| {
-                let idx = i % values_len;
-                (i % 7 != 0 && idx != 1).then(|| format!("val-{idx}"))
-            }),
-            dtype,
-        )
-        .into_array();
-        assert_view(&expected, &(0..codes_len as u64), &mask, result.arrays)?;
-    }
-
-    // Primitive dictionaries stay Shared even when sparse.
-    let store = Store::default();
-    let prim_values = PrimitiveArray::from_iter(0..1024i32).into_array();
-    let prim_codes = PrimitiveArray::from_option_iter([Some(1023u32), None, Some(5)]).into_array();
-    let prim_plan = dict(store.flat(&prim_values)?, store.flat(&prim_codes)?);
-    let prim_mask = Mask::new_true(3);
-    let prim_run = run_with_values(
-        &store,
-        &prim_plan,
-        0..3,
-        prim_mask.clone(),
-        ValueCache::default(),
-        delivery(Delivery::Fifo),
-    )?;
-    assert!(prim_run.arrays[0].as_::<Dict>().values().is::<Shared>());
-    let prim_expected =
-        PrimitiveArray::from_option_iter([Some(1023i32), None, Some(5)]).into_array();
-    assert_view(&prim_expected, &(0..3), &prim_mask, prim_run.arrays)?;
-
-    // Mixed sparse and dense chunks reuse cached values while choosing different wrappers.
+fn dict_batches_share_registered_values() -> VortexResult<()> {
     let store = Store::default();
     let dtype = DType::Utf8(Nullability::Nullable);
     let values = varbin_values(1024, dtype.clone());
     let codes = PrimitiveArray::from_option_iter((0..68u32).map(|i| (i != 2).then_some(i % 1024)))
         .into_array();
-    let plan = dict(store.flat(&values)?, store.chunked(&codes, &[4, 64])?);
+    let plan = dict(
+        SharePlan::new(store.flat(&values)?).into_plan(),
+        store.chunked(&codes, &[4, 64])?,
+    );
     let cache = ValueCache::default();
+    let slots = cache.canonical_slots().clone();
 
-    let sparse_run = run_with_values(
+    // 4 codes * 16 < 1024 values: sparse.
+    let sparse = run_with_values(
         &store,
         &plan,
         0..4,
@@ -862,10 +800,37 @@ fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
         cache.clone(),
         delivery(Delivery::Fifo),
     )?;
-    assert_eq!(reads(&sparse_run.events), 2);
-    assert!(sparse_run.arrays[0].as_::<Dict>().values().is::<VarBin>());
+    assert_eq!(reads(&sparse.events), 2);
+    let registered = sparse.arrays[0].as_::<Dict>().values().clone();
+    assert!(registered.is::<VarBin>());
+    assert!(slots.is_registered(&registered));
+    // The dictionary's take kernel gathers from the encoded values and leaves the slot empty.
+    let mut ctx = SESSION
+        .create_execution_ctx()
+        .with_canonical_slots(slots.clone());
+    sparse.arrays[0].clone().execute::<Canonical>(&mut ctx)?;
+    assert!(slots.get(&registered).is_none());
 
-    let dense_run = run_with_values(
+    // 64 codes * 16 == 1024 values: dense, so the values are decoded into their slot.
+    let dense = run_with_values(
+        &store,
+        &plan,
+        4..68,
+        Mask::new_true(64),
+        cache.clone(),
+        delivery(Delivery::Fifo),
+    )?;
+    assert_eq!(reads(&dense.events), 1, "only the codes are read again");
+    let canonical = slots
+        .get(&registered)
+        .vortex_expect("the dense take decodes the values into their slot");
+    assert!(ArrayRef::ptr_eq(
+        dense.arrays[0].as_::<Dict>().values(),
+        &canonical
+    ));
+
+    // A later dense scan sharing the cache reuses the decoded values.
+    let again = run_with_values(
         &store,
         &plan,
         4..68,
@@ -873,8 +838,10 @@ fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
         cache,
         delivery(Delivery::Fifo),
     )?;
-    assert_eq!(reads(&dense_run.events), 1);
-    assert!(dense_run.arrays[0].as_::<Dict>().values().is::<Shared>());
+    assert!(ArrayRef::ptr_eq(
+        again.arrays[0].as_::<Dict>().values(),
+        &canonical
+    ));
 
     // Empty selection on a dictionary reads nothing and emits no batches.
     let empty_run = run_with_values(
@@ -893,8 +860,8 @@ fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
         dtype,
     )
     .into_array();
-    let mut combined = sparse_run.arrays;
-    combined.extend(dense_run.arrays);
+    let mut combined = sparse.arrays;
+    combined.extend(dense.arrays);
     assert_view(&expected, &(0..68), &Mask::new_true(68), combined)
 }
 

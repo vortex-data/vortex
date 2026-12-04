@@ -13,6 +13,7 @@ use std::sync::Weak;
 use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+use vortex_array::CanonicalSlots;
 use vortex_error::VortexResult;
 use vortex_expr::BoundExpression;
 
@@ -111,6 +112,14 @@ impl ScanCache {
 
     pub(crate) fn values(&self) -> ValueCache {
         self.0.values.clone()
+    }
+
+    /// The slots in which the scans sharing this cache canonicalize each kept dictionary value
+    /// once. An engine executes the scans' batches with an
+    /// [`ExecutionCtx`](vortex_array::ExecutionCtx) carrying them, so it reuses those canonical
+    /// forms and fills them for the scans.
+    pub fn canonical_slots(&self) -> CanonicalSlots {
+        self.0.values.canonical_slots().clone()
     }
 
     /// A handle that finds this cache while a scan holds it, without keeping it alive itself.

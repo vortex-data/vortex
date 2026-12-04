@@ -7,7 +7,6 @@ use std::sync::Arc;
 use bit_vec::BitVec;
 use parking_lot::Mutex;
 use rustc_hash::FxHashSet;
-use vortex_array::VortexSessionExecute;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar_fn::ScalarFnVTable;
@@ -422,9 +421,9 @@ pub(super) fn hint(
     }
 }
 
-/// Executes a scan's boolean piece to a mask, nulls as false.
-pub(super) fn piece_mask(session: &VortexSession, piece: Piece) -> VortexResult<Mask> {
-    let mut ctx = session.create_execution_ctx();
+/// Executes a boolean piece of `scan` to a mask, nulls as false.
+pub(super) fn piece_mask(scan: &PreparedScan, piece: Piece) -> VortexResult<Mask> {
+    let mut ctx = scan.create_execution_ctx();
     piece.array.fill_null(false)?.execute::<Mask>(&mut ctx)
 }
 
@@ -500,7 +499,7 @@ impl Planner for FilterPlanner {
                     AdaptorStep::Yield => PlannerOutput::Continue,
                     AdaptorStep::NeedsIO(batch) => PlannerOutput::NeedsIO(batch),
                     AdaptorStep::Piece(piece) => {
-                        self.pieces.push(piece_mask(&self.scan.session, piece)?);
+                        self.pieces.push(piece_mask(&self.scan, piece)?);
                         PlannerOutput::Continue
                     }
                 });

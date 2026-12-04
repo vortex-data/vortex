@@ -32,6 +32,8 @@ mod selection;
 use std::ops::Range;
 use std::sync::Arc;
 
+use vortex_array::ExecutionCtx;
+use vortex_array::VortexSessionExecute;
 use vortex_io::request::IoService;
 pub use vortex_io::segments::SegmentLocation;
 use vortex_mask::Mask;
@@ -72,7 +74,6 @@ pub struct PreparedScan {
     /// Fetches segment bytes by id.
     pub(crate) segments: Arc<dyn SegmentSource>,
     /// Held for the scan's life, so scans of the file that start meanwhile share it.
-    #[expect(dead_code, reason = "kept alive, never read")]
     pub(crate) cache: ScanCache,
     /// The location of every segment, indexed by segment id.
     pub(crate) locations: Arc<[SegmentLocation]>,
@@ -103,6 +104,16 @@ impl PreparedScan {
     /// The rows of [`rows`](Self::rows) the scan selects.
     pub fn selection(&self) -> &Selection {
         &self.selection
+    }
+
+    /// An execution context for the scan's batches. It carries the scan's
+    /// [`CanonicalSlots`](vortex_array::CanonicalSlots), shared by every scan of its
+    /// [`ScanCache`], so dictionary values the scan keeps are decoded once between them and the
+    /// engine executing their batches.
+    pub fn create_execution_ctx(&self) -> ExecutionCtx {
+        self.session
+            .create_execution_ctx()
+            .with_canonical_slots(self.cache.canonical_slots())
     }
 
     /// The filter's plans, when the scan has a filter.
