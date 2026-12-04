@@ -47,7 +47,7 @@ impl ArrayPlugin for Extension {
     fn deserialize(
         &self,
         parts: ArrayDeserialization<'_>,
-        _session: &VortexSession,
+        session: &VortexSession,
     ) -> VortexResult<ArrayRef> {
         vortex_ensure_eq!(
             parts.serialized_id,
@@ -73,7 +73,19 @@ impl ArrayPlugin for Extension {
         if children.len() != 1 {
             vortex_bail!("Expected 1 child, got {}", children.len());
         }
-        let storage = children.get(0, ext_dtype.storage_dtype(), len)?;
+
+        // The dtype reader has already normalized the schema, but the child may still be legacy.
+        let storage = match children.get(0, ext_dtype.storage_dtype(), len) {
+            Ok(storage) => storage,
+            Err(error) => {
+                let Some(legacy) = ext_dtype.legacy_storage() else {
+                    return Err(error);
+                };
+                let stored = children.get(0, &legacy.dtype, len).map_err(|_| error)?;
+                (legacy.upgrade_array)(stored, session)?
+            }
+        };
+
         Ok(Array::try_from_parts(ArrayParts::new(
             self.clone(),
             dtype.clone(),

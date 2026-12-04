@@ -5,18 +5,28 @@
 
 use std::sync::Arc;
 
+use vortex_array::ArrayRef;
+use vortex_array::IntoArray;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::FixedSizeBinaryArray;
+use vortex_array::arrays::FixedSizeListArray;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::extension::ExtId;
 use vortex_array::dtype::extension::ExtVTable;
+use vortex_array::dtype::extension::LegacyExtStorage;
 use vortex_array::scalar::PValue;
 use vortex_array::scalar::ScalarValue;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
+use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::Uuid;
@@ -24,7 +34,10 @@ use crate::UuidMetadata;
 use crate::metadata::u8_to_version;
 
 /// The number of bytes in a UUID.
-pub(crate) const UUID_BYTE_LEN: usize = 16;
+pub(crate) const UUID_WIDTH: u32 = 16;
+
+/// The number of bytes in a UUID, for indexing and allocation.
+pub(crate) const UUID_BYTE_LEN: usize = UUID_WIDTH as usize;
 
 impl ExtVTable for Uuid {
     type Metadata = UuidMetadata;
@@ -63,45 +76,78 @@ impl ExtVTable for Uuid {
         Ok(stored_metadata)
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "UUID_BYTE_LEN always fits u32"
-    )]
     fn storage_dtype(_metadata: &Self::Metadata) -> DType {
-        DType::FixedSizeList(
-            Arc::new(DType::Primitive(PType::U8, Nullability::NonNullable)),
-            UUID_BYTE_LEN as u32,
-            Nullability::NonNullable,
-        )
+        DType::FixedSizeBinary(UUID_WIDTH, Nullability::NonNullable)
+    }
+
+    fn legacy_storage(nullability: Nullability) -> Option<LegacyExtStorage> {
+        Some(LegacyExtStorage {
+            dtype: DType::FixedSizeList(
+                Arc::new(DType::Primitive(PType::U8, Nullability::NonNullable)),
+                UUID_WIDTH,
+                nullability,
+            ),
+            upgrade_array: upgrade_legacy_array,
+            upgrade_scalar: upgrade_legacy_scalar,
+        })
     }
 
     fn unpack_native<'a>(
         ext_dtype: &ExtDType<Self>,
         storage_value: &'a ScalarValue,
     ) -> VortexResult<Self::NativeValue<'a>> {
-        let elements = storage_value.as_list();
-        vortex_ensure_eq!(
-            elements.len(),
-            UUID_BYTE_LEN,
-            "UUID scalar byte length mismatch"
-        );
-
-        let mut bytes = [0u8; UUID_BYTE_LEN];
-        for (i, elem) in elements.iter().enumerate() {
-            let Some(scalar_value) = elem else {
-                vortex_bail!("UUID byte at index {i} must not be null");
-            };
-            let PValue::U8(b) = scalar_value.as_primitive() else {
-                vortex_bail!("UUID byte at index {i} must be U8");
-            };
-            bytes[i] = *b;
-        }
-
+        let ScalarValue::Binary(bytes) = storage_value else {
+            vortex_bail!("UUID storage requires a binary scalar, got {storage_value:?}");
+        };
+        let bytes = bytes.as_slice().try_into().map_err(|_| {
+            vortex_err!(
+                "UUID scalar requires {UUID_BYTE_LEN} bytes, got {}",
+                bytes.len()
+            )
+        })?;
         let parsed = uuid::Uuid::from_bytes(bytes);
-
         check_version(parsed, ext_dtype.metadata())?;
+
         Ok(parsed)
     }
+}
+
+/// Decodes legacy byte children and preserves the validity of the UUID rows.
+fn upgrade_legacy_array(array: ArrayRef, session: &VortexSession) -> VortexResult<ArrayRef> {
+    let mut ctx = session.create_execution_ctx();
+    let list = array.execute::<FixedSizeListArray>(&mut ctx)?;
+    let elements = list
+        .elements()
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    let bytes = elements.buffer_handle().try_to_host_sync()?;
+
+    Ok(
+        FixedSizeBinaryArray::try_new(bytes, UUID_WIDTH, list.validity()?, list.len())?
+            .into_array(),
+    )
+}
+
+/// Converts list-valued UUIDs embedded in constants and statistics.
+fn upgrade_legacy_scalar(value: ScalarValue) -> VortexResult<ScalarValue> {
+    let ScalarValue::Tuple(elements) = value else {
+        vortex_bail!("Legacy UUID storage requires a list scalar, got {value:?}");
+    };
+    vortex_ensure_eq!(
+        elements.len(),
+        UUID_BYTE_LEN,
+        "Legacy UUID scalar requires {UUID_BYTE_LEN} bytes"
+    );
+
+    let mut bytes = [0; UUID_BYTE_LEN];
+    for (i, (byte, element)) in bytes.iter_mut().zip(elements).enumerate() {
+        let Some(ScalarValue::Primitive(PValue::U8(value))) = element else {
+            vortex_bail!("Legacy UUID byte {i} must be non-null u8, got {element:?}");
+        };
+        *byte = value;
+    }
+
+    Ok(ScalarValue::Binary(ByteBuffer::copy_from(&bytes)))
 }
 
 /// Validate the optional version constraint shared by scalar and batch operations.
@@ -115,10 +161,6 @@ pub(crate) fn check_version(parsed: uuid::Uuid, metadata: &UuidMetadata) -> Vort
     Ok(())
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "UUID_BYTE_LEN always fits both usize and u32"
-)]
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -131,12 +173,16 @@ mod tests {
     use vortex_array::dtype::extension::ExtDType;
     use vortex_array::dtype::extension::ExtDTypePlugin;
     use vortex_array::dtype::extension::ExtVTable;
+    use vortex_array::proto::scalar as pb;
     use vortex_array::scalar::Scalar;
+    use vortex_array::scalar::ScalarValue;
+    use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
 
     use crate::Uuid;
     use crate::UuidMetadata;
-    use crate::vtable::UUID_BYTE_LEN;
+    use crate::vtable::UUID_WIDTH;
 
     #[rstest]
     #[case::no_version(None, &[])]
@@ -175,9 +221,9 @@ mod tests {
         assert_eq!(metadata.to_string(), "v7");
     }
 
-    /// A read fails unless the stored storage dtype is the declared one, including the
-    /// nullability of the bytes, and the error names both dtypes.
+    /// Neither the current nor the legacy storage accepts a different element type or width.
     #[rstest]
+    #[case::wrong_binary_size(DType::FixedSizeBinary(8, Nullability::NonNullable))]
     #[case::wrong_list_size(DType::FixedSizeList(
         Arc::new(DType::Primitive(PType::U8, Nullability::NonNullable)),
         8,
@@ -185,20 +231,47 @@ mod tests {
     ))]
     #[case::wrong_element_type(DType::FixedSizeList(
         Arc::new(DType::Primitive(PType::U64, Nullability::NonNullable)),
-        UUID_BYTE_LEN as u32,
+        UUID_WIDTH,
         Nullability::NonNullable,
     ))]
     #[case::nullable_elements(DType::FixedSizeList(
         Arc::new(DType::Primitive(PType::U8, Nullability::Nullable)),
-        UUID_BYTE_LEN as u32,
+        UUID_WIDTH,
         Nullability::NonNullable,
     ))]
-    #[case::non_fsl(DType::Primitive(PType::U8, Nullability::NonNullable))]
+    #[case::primitive(DType::Primitive(PType::U8, Nullability::NonNullable))]
     fn read_rejects_other_storage_dtype(#[case] storage_dtype: DType) {
-        let expected =
-            format!("vortex.uuid storage must be fixed_size_list(u8)[16], got {storage_dtype}");
+        let expected = format!(
+            "vortex.uuid storage must be {}, got {storage_dtype}",
+            Uuid::storage_dtype(&UuidMetadata::default())
+        );
         let result = Uuid.deserialize(&[], storage_dtype);
         assert!(result.is_err_and(|error| error.to_string().contains(&expected)));
+    }
+
+    #[test]
+    fn legacy_list_scalar_decodes_as_binary() -> VortexResult<()> {
+        let bytes = b"0123456789abcdef";
+        let old_value = ScalarValue::Tuple(
+            bytes
+                .iter()
+                .map(|&byte| Some(ScalarValue::Primitive(byte.into())))
+                .collect(),
+        );
+        let dtype =
+            ExtDType::try_with_vtable(Uuid, UuidMetadata::default(), Nullability::Nullable)?;
+
+        let decoded = ScalarValue::from_proto(
+            &pb::ScalarValue::from(&old_value),
+            &DType::Extension(dtype.erased()),
+            &VortexSession::empty(),
+        )?;
+
+        assert_eq!(
+            decoded,
+            Some(ScalarValue::Binary(ByteBuffer::copy_from(bytes)))
+        );
+        Ok(())
     }
 
     #[test]
@@ -216,14 +289,8 @@ mod tests {
             },
             Nullability::NonNullable,
         )?;
-        let children: Vec<Scalar> = v4_uuid
-            .as_bytes()
-            .iter()
-            .map(|&b| Scalar::primitive(b, Nullability::NonNullable))
-            .collect();
-        let storage_scalar = Scalar::fixed_size_list(
-            DType::Primitive(PType::U8, Nullability::NonNullable),
-            children,
+        let storage_scalar = Scalar::fixed_size_binary(
+            ByteBuffer::copy_from(v4_uuid.as_bytes()),
             Nullability::NonNullable,
         );
 

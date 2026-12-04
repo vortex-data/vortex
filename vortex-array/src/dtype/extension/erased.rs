@@ -19,6 +19,7 @@ use crate::dtype::Nullability;
 use crate::dtype::extension::ExtDType;
 use crate::dtype::extension::ExtId;
 use crate::dtype::extension::ExtVTable;
+use crate::dtype::extension::LegacyExtStorage;
 use crate::dtype::extension::Matcher;
 use crate::dtype::extension::typed::DynExtDType;
 use crate::scalar::ScalarValue;
@@ -46,6 +47,10 @@ impl ExtDTypeRef {
     /// Returns the storage dtype of the extension type.
     pub fn storage_dtype(&self) -> &DType {
         self.0.storage_dtype()
+    }
+
+    pub(crate) fn legacy_storage(&self) -> Option<LegacyExtStorage> {
+        self.0.legacy_storage()
     }
 
     pub(crate) fn claims(&self) -> Claims {

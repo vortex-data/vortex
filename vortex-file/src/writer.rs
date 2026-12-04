@@ -23,10 +23,12 @@ use itertools::Itertools;
 use parking_lot::Mutex;
 use vortex_array::ArrayContext;
 use vortex_array::ArrayId;
+use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::arrays::FixedSizeBinary;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_array::iter::ArrayIterator;
@@ -604,28 +606,36 @@ fn edition_filter(session: &VortexSession, kind: ComponentKind) -> HashSet<Id> {
     session.enabled_component_ids(kind).into_iter().collect()
 }
 
-/// Validate every extension dtype nested in the file schema against the enabled editions.
+/// Validate edition-gated dtypes nested in the file schema.
 fn validate_dtype_editions(session: &VortexSession, dtype: &DType) -> VortexResult<()> {
     let allowed = edition_filter(session, ComponentKind::DType);
+    // Even a constant may carry this dtype without using the FixedSizeBinary array encoding.
+    let allow_fixed_size_binary = session
+        .enabled_component_ids(ComponentKind::Array)
+        .contains(&ArrayPlugin::id(&FixedSizeBinary));
 
-    fn validate(dtype: &DType, allowed: &HashSet<Id>) -> VortexResult<()> {
+    fn validate(
+        dtype: &DType,
+        allowed: &HashSet<Id>,
+        allow_fixed_size_binary: bool,
+    ) -> VortexResult<()> {
         match dtype {
             DType::List(element, _) | DType::FixedSizeList(element, ..) => {
-                validate(element, allowed)
+                validate(element, allowed, allow_fixed_size_binary)
             }
             DType::Map(map, _) => {
-                validate(&map.key_dtype(), allowed)?;
-                validate(&map.value_dtype(), allowed)
+                validate(&map.key_dtype(), allowed, allow_fixed_size_binary)?;
+                validate(&map.value_dtype(), allowed, allow_fixed_size_binary)
             }
             DType::Struct(fields, _) => {
                 for field in fields.fields() {
-                    validate(&field, allowed)?;
+                    validate(&field, allowed, allow_fixed_size_binary)?;
                 }
                 Ok(())
             }
             DType::Union(variants, _) => {
                 for variant in variants.variants() {
-                    validate(&variant, allowed)?;
+                    validate(&variant, allowed, allow_fixed_size_binary)?;
                 }
                 Ok(())
             }
@@ -636,7 +646,10 @@ fn validate_dtype_editions(session: &VortexSession, dtype: &DType) -> VortexResu
                         extension.id()
                     );
                 }
-                validate(extension.storage_dtype(), allowed)
+                validate(extension.storage_dtype(), allowed, allow_fixed_size_binary)
+            }
+            DType::FixedSizeBinary(..) if !allow_fixed_size_binary => {
+                vortex_bail!("FixedSizeBinary DType not permitted by enabled editions")
             }
             DType::Null
             | DType::Bool(_)
@@ -649,7 +662,7 @@ fn validate_dtype_editions(session: &VortexSession, dtype: &DType) -> VortexResu
         }
     }
 
-    validate(dtype, &allowed)
+    validate(dtype, &allowed, allow_fixed_size_binary)
 }
 
 /// The context every layout in the file is interned through.

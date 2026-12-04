@@ -9,7 +9,7 @@
 
 //! UUID extension type for Vortex.
 //!
-//! Provides a UUID extension type backed by `FixedSizeList(Primitive(U8), 16)` storage. Each UUID
+//! Provides a UUID extension type backed by `FixedSizeBinary(16)` storage. Each UUID
 //! is stored as 16 bytes in big-endian (network) byte order, matching [RFC 4122] and Arrow's
 //! [canonical UUID extension].
 //!
@@ -75,22 +75,19 @@ mod tests {
     use vortex_array::aggregate_fn::fns::min_max::MinMaxResult;
     use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
     use vortex_array::arrays::ExtensionArray;
-    use vortex_array::arrays::FixedSizeListArray;
-    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::builtins::ArrayBuiltins;
-    use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
     use vortex_array::dtype::extension::ExtDType;
     use vortex_array::scalar::Scalar;
     use vortex_array::test_harness::ExpectedOutcome;
     use vortex_array::test_harness::assert_execution_paths;
-    use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use super::*;
+    use crate::vtable::UUID_WIDTH;
 
     fn uuid_session() -> VortexSession {
         let session = VortexSession::empty();
@@ -122,12 +119,12 @@ mod tests {
                 uuid
             })
             .collect::<Buffer<u8>>();
-        let storage = FixedSizeListArray::new(
-            PrimitiveArray::new(bytes, Validity::NonNullable).into_array(),
-            16,
+        let storage = FixedSizeBinaryArray::try_new(
+            bytes,
+            UUID_WIDTH,
             leading_bytes.iter().map(Option::is_some).collect(),
             leading_bytes.len(),
-        )
+        )?
         .into_array();
         let ext_dtype = ExtDType::try_with_vtable(
             Uuid,
@@ -188,14 +185,7 @@ mod tests {
         let uuid = |leading_byte: u8| {
             let mut bytes = [0u8; 16];
             bytes[0] = leading_byte;
-            Scalar::fixed_size_list(
-                DType::Primitive(PType::U8, Nullability::NonNullable),
-                bytes
-                    .into_iter()
-                    .map(|byte| Scalar::primitive(byte, Nullability::NonNullable))
-                    .collect(),
-                Nullability::NonNullable,
-            )
+            Scalar::fixed_size_binary(Buffer::copy_from(&bytes), Nullability::NonNullable)
         };
         assert_eq!(
             MinMaxResult::from_scalar(&acc.finish()?)?,

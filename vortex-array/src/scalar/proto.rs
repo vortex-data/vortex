@@ -258,16 +258,26 @@ impl ScalarValue {
         dtype: &DType,
         session: &VortexSession,
     ) -> VortexResult<Option<Self>> {
+        // Extension scalars are stored as their storage values, including in statistics.
+        if let DType::Extension(ext) = dtype {
+            return match Self::from_proto(value, ext.storage_dtype(), session) {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    let Some(legacy) = ext.legacy_storage() else {
+                        return Err(error);
+                    };
+                    Self::from_proto(value, &legacy.dtype, session)
+                        .map_err(|_| error)?
+                        .map(legacy.upgrade_scalar)
+                        .transpose()
+                }
+            };
+        }
+
         let kind = value
             .kind
             .as_ref()
             .ok_or_else(|| vortex_err!("Scalar value missing kind"))?;
-
-        // `DType::Extension` store their serialized values using the storage `DType`.
-        let dtype = match dtype {
-            DType::Extension(ext) => ext.storage_dtype(),
-            _ => dtype,
-        };
 
         Ok(match kind {
             Kind::NullValue(_) => None,

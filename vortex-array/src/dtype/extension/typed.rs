@@ -22,6 +22,7 @@ use crate::dtype::Nullability;
 use crate::dtype::extension::ExtDTypeRef;
 use crate::dtype::extension::ExtId;
 use crate::dtype::extension::ExtVTable;
+use crate::dtype::extension::LegacyExtStorage;
 use crate::scalar::ScalarValue;
 
 /// A typed extension data type, parameterized by a concrete [`ExtVTable`].
@@ -227,6 +228,7 @@ pub(super) trait DynExtDType: 'static + Send + Sync + super::sealed::Sealed {
     fn as_any(&self) -> &dyn Any;
     fn id(&self) -> ExtId;
     fn storage_dtype(&self) -> &DType;
+    fn legacy_storage(&self) -> Option<LegacyExtStorage>;
     fn claims(&self) -> Claims;
     fn metadata_any(&self) -> &dyn Any;
     fn metadata_debug(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
@@ -255,6 +257,10 @@ impl<V: ExtVTable> DynExtDType for ExtDType<V> {
 
     fn storage_dtype(&self) -> &DType {
         self.storage_dtype()
+    }
+
+    fn legacy_storage(&self) -> Option<LegacyExtStorage> {
+        V::legacy_storage(self.storage_dtype().nullability())
     }
 
     fn claims(&self) -> Claims {

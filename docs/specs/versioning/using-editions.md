@@ -31,7 +31,7 @@ Use the returned options' `write` method to write an array stream to an output. 
 file support from the `vortex` crate.
 
 The default session registers the standard implementations and edition declarations, and it
-currently enables `core2026.08.3`. Calling `enable_edition` replaces the enabled edition from the
+currently enables `core2026.12.0`. Calling `enable_edition` replaces the enabled edition from the
 same family. Set the selection before starting the write, because that is when the writer captures
 the permitted wire IDs.
 
