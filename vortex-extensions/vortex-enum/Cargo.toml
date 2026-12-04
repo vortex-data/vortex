@@ -16,6 +16,7 @@ version = { workspace = true }
 workspace = true
 
 [dependencies]
+prost = { workspace = true }
 vortex-array = { workspace = true }
 vortex-error = { workspace = true }
 vortex-session = { workspace = true }

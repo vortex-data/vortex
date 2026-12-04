@@ -18,7 +18,6 @@ use vortex_session::registry::CachedId;
 
 use crate::Enum;
 use crate::EnumMetadata;
-use crate::metadata;
 
 impl ExtVTable for Enum {
     type Metadata = EnumMetadata;
@@ -31,11 +30,11 @@ impl ExtVTable for Enum {
     }
 
     fn serialize_metadata(&self, metadata: &Self::Metadata) -> VortexResult<Vec<u8>> {
-        Ok(metadata.as_bytes().to_vec())
+        Ok(metadata.encode())
     }
 
     fn deserialize_metadata(&self, bytes: &[u8]) -> VortexResult<Self::StoredMetadata> {
-        EnumMetadata::try_from_bytes(bytes.to_vec())
+        EnumMetadata::decode(bytes)
     }
 
     fn metadata_from_storage(
@@ -55,7 +54,7 @@ impl ExtVTable for Enum {
     }
 
     fn validate_metadata(metadata: &Self::Metadata) -> VortexResult<()> {
-        metadata::validate(metadata.as_bytes())
+        metadata.validate()
     }
 
     fn unpack_native<'a>(
@@ -63,13 +62,12 @@ impl ExtVTable for Enum {
         storage_value: &'a ScalarValue,
     ) -> VortexResult<Self::NativeValue<'a>> {
         let code = usize::try_from(storage_value.as_primitive().cast::<u32>()?)?;
-        let mut variants = ext_dtype.metadata().variants();
-        let count = variants.len();
-
-        // A linear scan, since the metadata keeps only its serialized bytes. Scalar unpacking is
-        // not a per-element batch path.
-        variants.nth(code).ok_or_else(|| {
-            vortex_err!("enum code must be less than the variant count {count}, got {code}")
+        let metadata = ext_dtype.metadata();
+        metadata.get(code).ok_or_else(|| {
+            vortex_err!(
+                "enum code must be less than the variant count {}, got {code}",
+                metadata.len()
+            )
         })
     }
 }

@@ -11698,6 +11698,7 @@ name = "vortex-enum"
 version = "0.1.0"
 dependencies = [
  "hegeltest",
+ "prost 0.14.6",
  "rstest",
  "vortex-array",
  "vortex-error",
