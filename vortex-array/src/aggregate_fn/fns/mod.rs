@@ -2,8 +2,4 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 pub mod all_non_distinct;
-mod fixed_size_bytes;
 pub mod is_compound_sorted;
-pub mod is_constant;
-pub mod is_sorted;
-pub mod uncompressed_size_in_bytes;

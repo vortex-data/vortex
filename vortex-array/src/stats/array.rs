@@ -17,11 +17,6 @@ use super::StatsSetIntoIter;
 use super::TypedStatsSetRef;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
-use crate::aggregate_fn::fns::is_constant::is_constant;
-use crate::aggregate_fn::fns::is_constant::supports_is_constant;
-use crate::aggregate_fn::fns::is_sorted::is_sorted;
-use crate::aggregate_fn::fns::is_sorted::is_strict_sorted;
-use crate::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
@@ -263,12 +258,11 @@ impl StatsSetRef<'_> {
             return Ok(self.dyn_array_ref.invalid_count(ctx).ok().map(Into::into));
         }
 
-        // Use the session's registered stat hook when available; fall back to the built-in stats
-        // that still live in `vortex-array` until they move to `vortex-aggregates`.
-        if let Some(compute_stat) = ctx.session().aggregate_fns().compute_stat_fn() {
-            return compute_stat(self.dyn_array_ref, stat, ctx);
-        }
-        compute_uncached_builtin(self.dyn_array_ref, stat, ctx)
+        // The built-in aggregates compute all other statistics. A session without them cannot.
+        let Some(compute_stat) = ctx.session().aggregate_fns().compute_stat_fn() else {
+            return Ok(None);
+        };
+        compute_stat(self.dyn_array_ref, stat, ctx)
     }
 
     pub fn compute_all(&self, stats: &[Stat], ctx: &mut ExecutionCtx) -> VortexResult<StatsSet> {
@@ -282,32 +276,6 @@ impl StatsSetRef<'_> {
         }
         Ok(stats_set)
     }
-}
-
-pub(crate) fn compute_uncached_builtin(
-    array: &ArrayRef,
-    stat: Stat,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<Scalar>> {
-    Ok(match stat {
-        Stat::NullCount => array.invalid_count(ctx).ok().map(Into::into),
-        Stat::IsConstant => {
-            if array.is_empty() || !supports_is_constant(array.dtype()) {
-                None
-            } else {
-                Some(is_constant(array, ctx)?.into())
-            }
-        }
-        Stat::IsSorted => Some(is_sorted(array, ctx)?.into()),
-        Stat::IsStrictSorted => Some(is_strict_sorted(array, ctx)?.into()),
-        Stat::UncompressedSizeInBytes => Stat::UncompressedSizeInBytes
-            .dtype(array.dtype())
-            .is_some()
-            .then(|| uncompressed_size_in_bytes(array, ctx))
-            .transpose()?
-            .map(|s| s.into()),
-        Stat::Min | Stat::Max | Stat::Sum | Stat::NaNCount => None,
-    })
 }
 
 impl StatsSetRef<'_> {

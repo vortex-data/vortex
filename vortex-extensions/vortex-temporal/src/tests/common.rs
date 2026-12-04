@@ -22,6 +22,7 @@ use crate::datetime::Timestamp;
 pub(crate) static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     vortex_array::initialize(&session);
+    vortex_aggregates::initialize(&session);
     crate::initialize(&session);
     session
 });

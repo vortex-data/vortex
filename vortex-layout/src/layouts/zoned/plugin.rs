@@ -239,6 +239,7 @@ mod tests {
 
         let deserialized = ZonedMetadata::deserialize(&metadata.serialize())?;
         let session = VortexSession::empty().with::<AggregateFnSession>();
+        vortex_aggregates::initialize(&session);
         let aggregate_fns = try_aggregate_fns_from_specs(&deserialized.aggregate_specs, &session)?
             .expect("known aggregates resolve");
 
@@ -255,7 +256,9 @@ mod tests {
         let metadata = ZonedMetadata::deserialize(bytes)?;
         assert_eq!(metadata.zone_len, 8);
 
-        let aggregate_fns = try_aggregate_fns_from_specs(&metadata.aggregate_specs, &SESSION)?
+        let session = VortexSession::empty().with::<AggregateFnSession>();
+        vortex_aggregates::initialize(&session);
+        let aggregate_fns = try_aggregate_fns_from_specs(&metadata.aggregate_specs, &session)?
             .expect("known aggregates resolve");
         assert_eq!(
             aggregate_fns.as_ref(),

@@ -589,6 +589,7 @@ fn test_cuda_binary_zstd_follows_editions(
 
     // The CUDA preset enables both Zstd schemes; the edition filter must choose between them.
     let session = VortexSession::empty();
+    vortex_aggregates::initialize(&session);
     vortex_temporal::initialize(&session);
     vortex_zstd::initialize(&session);
     for family in EDITION_FAMILIES {

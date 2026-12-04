@@ -18,10 +18,6 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
-use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
-use vortex_array::aggregate_fn::fns::is_sorted::IsSortedOptions;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
@@ -53,6 +49,9 @@ use crate::bounded_min::BoundedMin;
 use crate::bounded_min::BoundedMinOptions;
 use crate::count::Count;
 use crate::first::First;
+use crate::is_constant::IsConstant;
+use crate::is_sorted::IsSorted;
+use crate::is_sorted::IsSortedOptions;
 use crate::last::Last;
 use crate::max::Max;
 use crate::min::Min;
@@ -61,6 +60,7 @@ use crate::min_max::make_minmax_dtype;
 use crate::null_count::NullCount;
 use crate::sum::Sum;
 use crate::sum_v2::SumV2;
+use crate::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 
 /// Every aggregate that applies to integers, and whether the `Widen` aggregate kernel serves it.
 fn aggregates() -> Vec<(AggregateFnRef, bool)> {
