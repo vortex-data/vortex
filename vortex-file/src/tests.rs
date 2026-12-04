@@ -2862,7 +2862,6 @@ async fn file_footer_contains_is_compound_sorted() -> VortexResult<()> {
         session.register_edition(declaration)?;
     }
     session.enable_edition(CORE_2026_08_3)?;
-    session.enable_edition(UNSTABLE)?;
 
     let numbers = [1u32, 2, 3, 4, 5];
     let array = StructArray::new(

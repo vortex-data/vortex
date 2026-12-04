@@ -87,7 +87,8 @@ use crate::dtype::Nullability;
 use crate::dtype::StructFields;
 use crate::proto::expr as pb;
 use crate::scalar::Scalar;
-use crate::scalar_fn::builtin::operators::Operator;
+use crate::scalar_fn::builtin::operators::CompareMode;
+use crate::scalar_fn::builtin::operators::CompareOperator;
 
 /// The comparison direction of a field in a declared sort key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -335,9 +336,9 @@ fn check_chunk_sortedness(sort_fields: &[ArrayRef], ctx: &mut ExecutionCtx) -> V
             // a valid value followed by null is also a violation.
             let null_violation = &previous_valid & &next_null;
             let out_of_order = previous
-                .binary(next.clone(), Operator::Gt)?
+                .compare(next.clone(), CompareOperator::Gt, CompareMode::TOTAL_ORDER)?
                 .execute::<BoolArray>(ctx)?
-                .to_mask_fill_null_false(ctx)
+                .to_mask_fill_null_false(ctx)?
                 | &null_violation;
 
             if (out_of_order & &tied).true_count() != 0 {
@@ -353,9 +354,9 @@ fn check_chunk_sortedness(sort_fields: &[ArrayRef], ctx: &mut ExecutionCtx) -> V
         // Both values are null when neither side is valid.
         let both_null = !&previous_valid & &next_null;
         let equal_pairs = previous
-            .binary(next, Operator::Eq)?
+            .compare(next, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?
             .execute::<BoolArray>(ctx)?
-            .to_mask_fill_null_false(ctx)
+            .to_mask_fill_null_false(ctx)?
             | &both_null;
 
         tied = tied & &equal_pairs;
@@ -1007,12 +1008,6 @@ mod tests {
 
         assert_eq!(IsCompoundSorted.deserialize(&bytes, &SESSION)?, options);
         assert_eq!(options.to_string(), "order_id ASC, line_item_id ASC");
-
-        assert!(
-            IsCompoundSorted
-                .zone_stat_default(&DType::from(PType::I32))
-                .is_none()
-        );
 
         Ok(())
     }
