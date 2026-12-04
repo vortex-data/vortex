@@ -462,6 +462,8 @@ pub extern "C" fn vx_array_new_bool(
 /// `nullable` controls the top-level nullability of the resulting array's dtype. For an Arrow
 /// record batch (which has no top-level validity) pass `false`.
 ///
+/// Plain FixedSizeBinary fields are not supported, including inside nested arrays.
+///
 /// On error, returns NULL and sets `error_out`.
 ///
 /// Example:
@@ -493,6 +495,7 @@ pub unsafe extern "C" fn vx_array_from_arrow(
         let arrow_array = make_array(array_data);
         let vortex_array = session.arrow().from_arrow_array(arrow_array, &field)?;
         check_arrow_import_dtype(vortex_array.dtype())?;
+
         Ok(vx_array::new(vortex_array))
     })
 }
@@ -754,6 +757,9 @@ mod tests {
         let (mut ffi_array, mut ffi_schema) = arrow_array::ffi::to_ffi(&array.to_data())?;
         let session = vx_session_new_with(|s| s);
         let mut error = ptr::null_mut();
+
+        // SAFETY: The session is live, both Arrow structs were exported together, and the error
+        // slot is writable.
         let imported = unsafe {
             vx_array_from_arrow(
                 session,
@@ -766,24 +772,31 @@ mod tests {
         assert!(imported.is_null());
         assert!(ffi_array.is_released());
         assert!(ffi_schema.release().is_none());
-        assert!(
-            unsafe { vx_error_message(error).as_str() }?.contains("FixedSizeBinary Arrow imports")
-        );
+        assert!(!error.is_null());
+        // SAFETY: The failed import returned a live error, and the message is used before freeing it.
+        let message = unsafe { vx_error_message(error).as_str() }?;
+        assert!(message.contains("FixedSizeBinary Arrow imports"));
+        // SAFETY: The import transferred ownership of this error to the test.
         unsafe { vx_error_free(error) };
 
         let mut ffi_schema = FFI_ArrowSchema::try_from(&dtype)?;
         let mut error = ptr::null_mut();
+        // SAFETY: The session is still live, the struct schema is valid, and the error slot is
+        // writable.
         let imported =
             unsafe { vx_dtype_from_arrow_schema(session, &raw mut ffi_schema, &raw mut error) };
         assert!(imported.is_null());
         assert!(ffi_schema.release().is_none());
-        assert!(
-            unsafe { vx_error_message(error).as_str() }?.contains("FixedSizeBinary Arrow imports")
-        );
+        assert!(!error.is_null());
+        // SAFETY: The failed import returned a live error, and the message is used before freeing it.
+        let message = unsafe { vx_error_message(error).as_str() }?;
+        assert!(message.contains("FixedSizeBinary Arrow imports"));
+        // SAFETY: The test owns both live handles and does not use them after freeing them.
         unsafe {
             vx_error_free(error);
             vx_session_free(session);
         }
+
         Ok(())
     }
 

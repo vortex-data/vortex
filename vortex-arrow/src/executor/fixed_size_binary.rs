@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Export fixed-size binary arrays to Arrow.
+//!
+//! An explicit row count preserves zero-width arrays, whose values buffer is empty.
+
 use std::sync::Arc;
 
 use arrow_array::ArrayRef as ArrowArrayRef;
@@ -16,9 +20,9 @@ use vortex_error::vortex_err;
 use crate::dtype::from_arrow_fixed_size_binary_width;
 use crate::executor::validity::to_arrow_null_buffer;
 
-pub(super) fn to_arrow_fixed_binary(
+pub(super) fn to_arrow_fixed_size_binary(
     array: ArrayRef,
-    width: i32,
+    arrow_width: i32,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrowArrayRef> {
     let byte_width = array.dtype().as_fixed_size_binary_opt().ok_or_else(|| {
@@ -29,16 +33,18 @@ pub(super) fn to_arrow_fixed_binary(
     })?;
     vortex_ensure_eq!(
         byte_width,
-        from_arrow_fixed_size_binary_width(width)?,
+        from_arrow_fixed_size_binary_width(arrow_width)?,
         "Vortex and Arrow FixedSizeBinary byte widths must match"
     );
 
     let array = array.execute::<FixedSizeBinaryArray>(ctx)?;
-    let nulls = to_arrow_null_buffer(array.validity()?, array.len(), ctx)?;
+    let row_count = array.len();
+    let nulls = to_arrow_null_buffer(array.validity()?, row_count, ctx)?;
+
     Ok(Arc::new(ArrowFixedSizeBinaryArray::try_new_with_len(
-        width,
+        arrow_width,
         array.values().into_arrow_buffer(),
         nulls,
-        array.len(),
+        row_count,
     )?))
 }

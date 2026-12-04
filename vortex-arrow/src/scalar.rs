@@ -88,8 +88,10 @@ pub fn from_arrow_datum(
     let (array, is_scalar) = datum.get();
     vortex_ensure!(
         is_scalar && array.len() == SCALAR_ARRAY_LEN,
-        "Expected an Arrow scalar datum"
+        "An Arrow scalar datum must mark exactly one row as scalar, got {} rows (scalar: {is_scalar})",
+        array.len()
     );
+
     from_arrow_dyn(array, nullable)?.execute_scalar(0, ctx)
 }
 
@@ -97,15 +99,15 @@ impl ToArrowDatum for Scalar {
     fn to_arrow_datum(&self) -> Result<Arc<dyn Datum>, VortexError> {
         let value = self;
         match value.dtype() {
-            DType::FixedSizeBinary(width, _) => {
-                fixed_size_binary_to_arrow(value.as_binary(), *width)
-            }
             DType::Null => Ok(Arc::new(NullArray::new(SCALAR_ARRAY_LEN))),
             DType::Bool(_) => bool_to_arrow(value.as_bool()),
             DType::Primitive(..) => primitive_to_arrow(value.as_primitive()),
             DType::Decimal(..) => decimal_to_arrow(value.as_decimal()),
             DType::Utf8(_) => utf8_to_arrow(value.as_utf8()),
             DType::Binary(_) => binary_to_arrow(value.as_binary()),
+            DType::FixedSizeBinary(width, _) => {
+                fixed_size_binary_to_arrow(value.as_binary(), *width)
+            }
             DType::List(..) => {
                 vortex_bail!("list scalar conversion is not supported")
             }
@@ -207,18 +209,19 @@ fn binary_to_arrow(scalar: BinaryScalar<'_>) -> Result<Arc<dyn Datum>, VortexErr
 
 fn fixed_size_binary_to_arrow(
     scalar: BinaryScalar<'_>,
-    width: u32,
+    byte_width: u32,
 ) -> VortexResult<Arc<dyn Datum>> {
-    let arrow_width = to_arrow_fixed_size_binary_width(width)?;
+    let arrow_width = to_arrow_fixed_size_binary_width(byte_width)?;
     let (values, nulls) = match scalar.value() {
         Some(bytes) => (bytes.clone().into_arrow_buffer(), None),
         None => (
-            ByteBuffer::zeroed(width as usize).into_arrow_buffer(),
+            ByteBuffer::zeroed(usize::try_from(byte_width)?).into_arrow_buffer(),
             Some(NullBuffer::new_null(SCALAR_ARRAY_LEN)),
         ),
     };
     let array =
         FixedSizeBinaryArray::try_new_with_len(arrow_width, values, nulls, SCALAR_ARRAY_LEN)?;
+
     Ok(Arc::new(ArrowScalar::new(array)))
 }
 

@@ -606,6 +606,7 @@ impl<'py> WriteInput<'py> {
                 .from_arrow_schema(&schema)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
             check_arrow_import_dtype(&dtype)?;
+
             return Ok(Self::Arrow(ob.clone(), dtype));
         }
 

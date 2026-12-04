@@ -42,6 +42,7 @@ pub(super) fn from_arrow(obj: &Borrowed<'_, '_, PyAny>) -> PyVortexResult<PyArra
             .arrow()
             .from_arrow_array(arrow_array, is_nullable)?;
         check_arrow_import_dtype(enc_array.dtype())?;
+
         Ok(PyArrayRef::from(enc_array))
     } else if obj.is_instance(chunked_array)? {
         let chunks: Vec<Bound<PyAny>> = obj.getattr(intern!(py, "chunks"))?.extract()?;
@@ -63,6 +64,7 @@ pub(super) fn from_arrow(obj: &Borrowed<'_, '_, PyAny>) -> PyVortexResult<PyArra
             .from_arrow_field(&Field::new("_", arrow_dtype, is_nullable))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         check_arrow_import_dtype(&dtype)?;
+
         let encoded_chunks = arrow_chunks
             .into_iter()
             .map(|arrow_array| -> PyVortexResult<_> {
@@ -93,6 +95,7 @@ pub(super) fn from_arrow(obj: &Borrowed<'_, '_, PyAny>) -> PyVortexResult<PyArra
             .from_arrow_schema(array_stream.schema().as_ref())
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         check_arrow_import_dtype(&dtype)?;
+
         let encoded_chunks = array_stream.into_iter().map(|b| {
             b.map_err(VortexError::from).and_then(|b| {
                 let schema = b.schema();

@@ -120,7 +120,7 @@ impl<'a> ConvertibleCtx<'a> {
             .arrow()
             .from_arrow_field(field)
             .ok()
-            .filter(pushdown_dtype_supported))
+            .filter(can_push_down_dtype))
     }
 
     /// Determine a converted expression's dtype in the current input or lambda scope.
@@ -245,8 +245,8 @@ impl<'a> ConvertibleCtx<'a> {
     }
 }
 
-pub(super) fn pushdown_dtype_supported(dtype: &DType) -> bool {
-    // Arrow transport support does not imply DataFusion pushdown support.
+/// Check the logical dtype independently of whether Arrow can transport it.
+pub(super) fn can_push_down_dtype(dtype: &DType) -> bool {
     !dtype.any_node(&DType::is_fixed_size_binary)
 }
 
