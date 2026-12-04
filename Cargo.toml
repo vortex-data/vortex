@@ -68,6 +68,7 @@ members = [
     "encodings/onpair",
     "encodings/elias-fano",
     # Extensions
+    "vortex-extensions/vortex-enum",
     "vortex-extensions/vortex-json",
     "vortex-extensions/vortex-spatial",
     "vortex-extensions/vortex-tensor",
@@ -139,7 +140,6 @@ cbindgen = "0.29.0"
 # `-Tp <file>` and puts `/WX-` before the file, so the Windows CI build of libmimalloc-sys fails.
 # Remove the pin when sccache supports `-Tp`.
 cc = "=1.8.0"
-cfg-if = "1.0.4"
 chrono = "0.4.45"
 clap = "4.5"
 criterion = { package = "codspeed-criterion-compat-walltime", version = "6.0.0" }
@@ -326,6 +326,7 @@ vortex-datetime-parts = { version = "0.1.0", path = "./encodings/datetime-parts"
 vortex-decimal-byte-parts = { version = "0.1.0", path = "encodings/decimal-byte-parts", default-features = false }
 vortex-edition = { version = "0.1.0", path = "./vortex-edition", default-features = false }
 vortex-elias-fano = { version = "0.1.0", path = "./encodings/elias-fano", default-features = false }
+vortex-enum = { version = "0.1.0", path = "./vortex-extensions/vortex-enum", default-features = false }
 vortex-error = { version = "0.1.0", path = "./vortex-error", default-features = false }
 vortex-expr = { version = "0.1.0", path = "./vortex-expr", default-features = false }
 vortex-fastlanes = { version = "0.1.0", path = "./encodings/fastlanes", default-features = false }

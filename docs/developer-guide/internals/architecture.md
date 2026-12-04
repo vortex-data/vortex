@@ -47,6 +47,7 @@ Concrete extension dtypes and their operations live in separate crates under `/v
 
 | Crate             | Role                                                        |
 | ----------------- | ----------------------------------------------------------- |
+| `vortex-enum`     | Enum extension dtype (`vortex.enum`)                        |
 | `vortex-json`     | JSON extension dtype (`vortex.json`)                        |
 | `vortex-spatial`  | GeoArrow / spatial extension dtypes                         |
 | `vortex-temporal` | Date, time, timestamp, and duration dtypes and operations   |

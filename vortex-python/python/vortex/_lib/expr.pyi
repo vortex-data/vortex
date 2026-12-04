@@ -115,10 +115,14 @@ def list_contains(
     child: IntoExpr,
     value: IntoExpr,
     *,
-    sql_null_semantics: bool = False,
     float_order: Literal["total_order", "zeros_equal", "canonical", "ieee754"] = "total_order",
 ) -> Expr: ...
-def in_list(value: IntoExpr, list: IntoExpr) -> Expr: ...
+def in_list(
+    value: IntoExpr,
+    list: IntoExpr,
+    *,
+    float_order: Literal["total_order", "zeros_equal", "canonical", "ieee754"] = "total_order",
+) -> Expr: ...
 def list_length(child: IntoExpr) -> Expr: ...
 def list_sum(child: IntoExpr, *, skip_nans: bool = True) -> Expr: ...
 

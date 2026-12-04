@@ -11,6 +11,7 @@ use vortex_array::VTable;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::patched::integer_patches_id;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::scalar::Scalar;
 use vortex_compressor::builtins::IntDictScheme;
@@ -32,10 +33,18 @@ use crate::Encoded;
 use crate::GenerateStatsOptions;
 use crate::Scheme;
 use crate::SchemeExt;
+use crate::schemes::patches::encode_patched_constant;
 
 /// Sparse encoding for single-value-dominated arrays.
+///
+/// The array is stored as its most frequent value with the other rows as patches: a Sparse array,
+/// or a `vortex.patched.integer` array around a constant, which [`refine`](Scheme::refine) picks
+/// when that ID is allowed.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct SparseScheme;
+
+#[derive(Debug)]
+struct PatchedSparseScheme;
 
 impl Scheme for SparseScheme {
     fn scheme_name(&self) -> &'static str {
@@ -48,6 +57,14 @@ impl Scheme for SparseScheme {
 
     fn produced_encodings(&self) -> Vec<ArrayId> {
         vec![Sparse.id(), Constant.id()]
+    }
+
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
+        if allowed(&integer_patches_id()) {
+            &PatchedSparseScheme
+        } else {
+            self
+        }
     }
 
     fn stats_options(&self) -> GenerateStatsOptions {
@@ -156,6 +173,17 @@ impl Scheme for SparseScheme {
         _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
+        self.encode_patches(data, exec_ctx, false)
+    }
+}
+
+impl SparseScheme {
+    fn encode_patches(
+        &self,
+        data: &ArrayAndStats,
+        exec_ctx: &mut ExecutionCtx,
+        patched: bool,
+    ) -> VortexResult<Encoded> {
         let len = data.array_len();
         let stats = data.integer_stats(exec_ctx);
         let array = data.array();
@@ -186,6 +214,16 @@ impl Scheme for SparseScheme {
             return Ok(Encoded::leaf(sparse_encoded));
         };
 
+        if patched {
+            return encode_patched_constant(
+                self,
+                sparse.fill_scalar().clone(),
+                len,
+                &sparse.patches(),
+                exec_ctx,
+            );
+        }
+
         let values = sparse
             .patches()
             .values()
@@ -210,6 +248,46 @@ impl Scheme for SparseScheme {
                 Sparse::try_new(indices, values, len, fill, exec_ctx).map(IntoArray::into_array)
             },
         ))
+    }
+}
+
+impl Scheme for PatchedSparseScheme {
+    fn scheme_name(&self) -> &'static str {
+        SparseScheme.scheme_name()
+    }
+    fn matches(&self, canonical: &Canonical) -> bool {
+        SparseScheme.matches(canonical)
+    }
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
+        SparseScheme.refine(allowed)
+    }
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        vec![integer_patches_id(), Constant.id()]
+    }
+    fn num_children(&self) -> usize {
+        SparseScheme.num_children()
+    }
+    fn stats_options(&self) -> GenerateStatsOptions {
+        SparseScheme.stats_options()
+    }
+    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
+        SparseScheme.descendant_exclusions()
+    }
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        SparseScheme.expected_compression_ratio(data, ctx, exec_ctx)
+    }
+    fn encode(
+        &self,
+        data: &ArrayAndStats,
+        _ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        SparseScheme.encode_patches(data, exec_ctx, true)
     }
 }
 

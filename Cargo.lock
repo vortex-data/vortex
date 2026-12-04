@@ -11065,6 +11065,7 @@ dependencies = [
  "vortex-decimal-byte-parts",
  "vortex-edition",
  "vortex-elias-fano",
+ "vortex-enum",
  "vortex-error",
  "vortex-expr",
  "vortex-fastlanes",
@@ -11127,7 +11128,6 @@ dependencies = [
  "arcref",
  "arrow-buffer 60.2.0",
  "bytes",
- "cfg-if",
  "codspeed-divan-compat",
  "enum-iterator",
  "fearless_simd",
@@ -11704,6 +11704,20 @@ dependencies = [
  "vortex-error",
  "vortex-fastlanes",
  "vortex-session",
+]
+
+[[package]]
+name = "vortex-enum"
+version = "0.1.0"
+dependencies = [
+ "hegeltest",
+ "prost 0.14.6",
+ "rstest",
+ "vortex-array",
+ "vortex-error",
+ "vortex-hegel",
+ "vortex-session",
+ "vortex-utils",
 ]
 
 [[package]]

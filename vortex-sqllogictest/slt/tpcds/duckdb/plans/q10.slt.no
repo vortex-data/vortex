@@ -898,7 +898,7 @@ logical_opt [
                                                                                                                                         "name": "READ_VORTEX",
                                                                                                                                         "children": [],
                                                                                                                                         "extra_info": {
-                                                                                                                                            "Filters": "vortex.list.contains([\"Dona Ana County\", \"Jefferson County\", \"La Porte County\", \"Rush County\", \"Toole County\"], $.ca_county, opts=sql_null_semantics)",
+                                                                                                                                            "Filters": "vortex.in_list($.ca_county, [\"Dona Ana County\", \"Jefferson County\", \"La Porte County\", \"Rush County\", \"Toole County\"])",
                                                                                                                                             "Function": "Vortex Scan",
                                                                                                                                             "Estimated Cardinality": "1000"
                                                                                                                                         }
@@ -1691,7 +1691,7 @@ physical_plan [
                                                                                                         "children": [],
                                                                                                         "extra_info": {
                                                                                                             "Function": "Vortex Scan",
-                                                                                                            "Filters": "vortex.list.contains([\"Dona Ana County\", \"Jefferson County\", \"La Porte County\", \"Rush County\", \"Toole County\"], $.ca_county, opts=sql_null_semantics)",
+                                                                                                            "Filters": "vortex.in_list($.ca_county, [\"Dona Ana County\", \"Jefferson County\", \"La Porte County\", \"Rush County\", \"Toole County\"])",
                                                                                                             "Projections": "ca_address_sk",
                                                                                                             "Estimated Cardinality": "1000"
                                                                                                         }

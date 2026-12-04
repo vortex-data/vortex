@@ -1410,7 +1410,7 @@ logical_opt [
                                                                                                                                         "children": [],
                                                                                                                                         "extra_info": {
                                                                                                                                             "Filters": [
-                                                                                                                                                "vortex.list.contains([\"burlywood\", \"floral\", \"indian\", \"medium\", \"purple\", \"spring\"], $.i_color, opts=sql_null_semantics)",
+                                                                                                                                                "vortex.in_list($.i_color, [\"burlywood\", \"floral\", \"indian\", \"medium\", \"purple\", \"spring\"])",
                                                                                                                                                 "(decimal128(6500, precision=7, scale=2) <= $.i_current_price <= decimal128(7400, precision=7, scale=2))"
                                                                                                                                             ],
                                                                                                                                             "Function": "Vortex Scan",
@@ -2224,7 +2224,7 @@ physical_plan [
                                                                                                                                         "extra_info": {
                                                                                                                                             "Function": "Vortex Scan",
                                                                                                                                             "Filters": [
-                                                                                                                                                "vortex.list.contains([\"burlywood\", \"floral\", \"indian\", \"medium\", \"purple\", \"spring\"], $.i_color, opts=sql_null_semantics)",
+                                                                                                                                                "vortex.in_list($.i_color, [\"burlywood\", \"floral\", \"indian\", \"medium\", \"purple\", \"spring\"])",
                                                                                                                                                 "(decimal128(6500, precision=7, scale=2) <= $.i_current_price <= decimal128(7400, precision=7, scale=2))"
                                                                                                                                             ],
                                                                                                                                             "Projections": [
