@@ -314,6 +314,8 @@ pub unsafe extern "C" fn vx_dtype_to_arrow_schema(
 /// release it afterwards. The returned dtype is a non-nullable struct, mirroring how Arrow record
 /// batches map to Vortex arrays.
 ///
+/// Plain FixedSizeBinary fields are not supported, including inside nested fields.
+///
 /// On error, returns NULL and sets `err`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_from_arrow_schema(
@@ -329,15 +331,18 @@ pub unsafe extern "C" fn vx_dtype_from_arrow_schema(
         drop(ffi_schema);
         let dtype = session.arrow().from_arrow_schema(&arrow_schema)?;
         check_arrow_import_dtype(&dtype)?;
+
         Ok(vx_dtype::new(dtype))
     })
 }
 
+/// Reject logical dtypes that the C ABI cannot expose after Arrow import.
 pub(crate) fn check_arrow_import_dtype(dtype: &DType) -> VortexResult<()> {
     vortex_ensure!(
         !dtype.any_node(&DType::is_fixed_size_binary),
         "FixedSizeBinary Arrow imports are not supported in FFI yet"
     );
+
     Ok(())
 }
 

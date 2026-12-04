@@ -10,6 +10,7 @@ use arrow_buffer::Buffer as ArrowBuffer;
 use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
 use arrow_schema::Field;
+use rstest::rstest;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ChunkedArray;
@@ -31,16 +32,20 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-#[test]
-fn test_fixed_size_binary_dtype_round_trip() -> VortexResult<()> {
+#[rstest]
+#[case::zero_width(0)]
+#[case::odd_width(3)]
+#[case::same_width_as_uuid(16)]
+#[case::maximum_arrow_width(i32::MAX)]
+fn test_fixed_size_binary_dtype_round_trip(#[case] width: i32) -> VortexResult<()> {
     let session = VortexSession::empty();
-    for width in [0, 3, 16, i32::MAX] {
-        let dtype = DType::FixedSizeBinary(u32::try_from(width)?, Nullability::Nullable);
-        let field = session.arrow().to_arrow_field("bytes", &dtype)?;
-        assert_eq!(field.data_type(), &DataType::FixedSizeBinary(width));
-        assert!(field.extension_type_name().is_none());
-        assert_eq!(session.arrow().from_arrow_field(&field)?, dtype);
-    }
+    let dtype = DType::FixedSizeBinary(u32::try_from(width)?, Nullability::Nullable);
+    let field = session.arrow().to_arrow_field("bytes", &dtype)?;
+
+    assert_eq!(field.data_type(), &DataType::FixedSizeBinary(width));
+    assert!(field.extension_type_name().is_none());
+    assert_eq!(session.arrow().from_arrow_field(&field)?, dtype);
+
     Ok(())
 }
 
@@ -90,6 +95,7 @@ fn test_fixed_size_binary_import_sliced_misaligned_values() -> VortexResult<()> 
     let imported = from_arrow_dyn(&arrow, false)?;
     let expected = FixedSizeBinaryArray::from_iter([b"\0\0\0\0", b"cccc"], 4);
     assert_arrays_eq!(imported, expected, ctx);
+
     Ok(())
 }
 
@@ -101,34 +107,41 @@ fn test_fixed_size_binary_aligned_values_share_storage() -> VortexResult<()> {
     let values = imported.as_::<FixedSizeBinary>().values();
     assert_eq!(values.as_ptr(), arrow.values().as_ptr());
     assert_eq!(values.as_slice(), b"abcd");
+
     let mut ctx = VortexSession::empty().create_execution_ctx();
     let exported = imported.execute_arrow(None, &mut ctx)?;
     assert_eq!(
         exported.as_fixed_size_binary().values().as_ptr(),
         values.as_ptr()
     );
+
     Ok(())
 }
 
-#[test]
-fn test_fixed_size_binary_zero_width_round_trip() -> VortexResult<()> {
+#[rstest]
+#[case::all_valid(None)]
+#[case::partially_valid(Some(NullBuffer::from(vec![false, true, false])))]
+fn test_fixed_size_binary_zero_width_round_trip(
+    #[case] nulls: Option<NullBuffer>,
+) -> VortexResult<()> {
     let session = VortexSession::empty();
     let ctx = &mut session.create_execution_ctx();
-    for nulls in [None, Some(NullBuffer::from(vec![false, true, false]))] {
-        let arrow = Arc::new(ArrowFixedSizeBinaryArray::try_new_with_len(
-            0,
-            ArrowBuffer::default(),
-            nulls,
-            3,
-        )?);
-        let arrow_ref = Arc::clone(&arrow);
-        let imported = session.arrow().from_arrow_array(arrow_ref, true)?;
-        let exported = imported.execute_arrow(None, ctx)?;
-        let exported = exported.as_fixed_size_binary();
-        assert_eq!(exported, arrow.as_ref());
-        assert_eq!(exported.len(), 3);
-        assert!(exported.values().is_empty());
-    }
+    let arrow = Arc::new(ArrowFixedSizeBinaryArray::try_new_with_len(
+        0,
+        ArrowBuffer::default(),
+        nulls,
+        3,
+    )?);
+
+    let arrow_ref = Arc::clone(&arrow);
+    let imported = session.arrow().from_arrow_array(arrow_ref, true)?;
+    let exported = imported.execute_arrow(None, ctx)?;
+    let exported = exported.as_fixed_size_binary();
+
+    assert_eq!(exported, arrow.as_ref());
+    assert_eq!(exported.len(), 3);
+    assert!(exported.values().is_empty());
+
     Ok(())
 }
 
@@ -149,6 +162,7 @@ fn test_fixed_size_binary_nested_chunked_round_trip() -> VortexResult<()> {
     assert!(child.is_null(1));
     let imported = session.arrow().from_arrow_array(arrow, &field)?;
     assert_arrays_eq!(imported, nested, ctx);
+
     Ok(())
 }
 
@@ -168,15 +182,18 @@ fn test_fixed_size_binary_rejects_different_target_width() {
 fn test_fixed_size_binary_scalar_round_trip() -> VortexResult<()> {
     let session = VortexSession::empty();
     let ctx = &mut session.create_execution_ctx();
+
     for width in [0, 3, 16] {
         let dtype = DType::FixedSizeBinary(width, Nullability::Nullable);
         let value = Scalar::fixed_size_binary(
-            ByteBuffer::copy_from(vec![0xff; width as usize]),
+            ByteBuffer::copy_from(vec![0xff; usize::try_from(width)?]),
             Nullability::Nullable,
         );
+
         for scalar in [value, Scalar::null(dtype)] {
             let datum = scalar.to_arrow_datum()?;
             let (arrow, is_scalar) = datum.get();
+
             assert!(is_scalar);
             assert_eq!(arrow.len(), 1);
             assert_eq!(
@@ -187,6 +204,18 @@ fn test_fixed_size_binary_scalar_round_trip() -> VortexResult<()> {
             assert_eq!(from_arrow_datum(datum.as_ref(), true, ctx)?, scalar);
         }
     }
+
+    Ok(())
+}
+
+#[test]
+fn test_from_arrow_datum_rejects_an_array_not_marked_scalar() -> VortexResult<()> {
+    let session = VortexSession::empty();
+    let ctx = &mut session.create_execution_ctx();
+    let array = ArrowFixedSizeBinaryArray::try_new(3, ArrowBuffer::from_slice_ref(b"abc"), None)?;
+
+    assert!(from_arrow_datum(&array, false, ctx).is_err());
+
     Ok(())
 }
 
@@ -205,21 +234,23 @@ mod property_tests {
     use vortex_session::VortexSession;
 
     fn round_trip(tc: &TestCase) -> VortexResult<()> {
-        let width = tc.draw(gs::integers::<i32>().min_value(0).max_value(32));
+        let width = tc.draw(gs::integers::<usize>().min_value(0).max_value(32));
         let bytes = gs::vecs(gs::integers::<u8>())
-            .min_size(width as usize)
-            .max_size(width as usize);
+            .min_size(width)
+            .max_size(width);
         let rows = tc.draw(gs::vecs(gs::optional(bytes)).max_size(32));
         let arrow = Arc::new(ArrowFixedSizeBinaryArray::try_from_sparse_iter_with_size(
             rows.into_iter(),
-            width,
+            i32::try_from(width)?,
         )?);
+
         let session = VortexSession::empty();
         let ctx = &mut session.create_execution_ctx();
         let arrow_ref = Arc::clone(&arrow);
         let imported = session.arrow().from_arrow_array(arrow_ref, true)?;
         let exported = imported.execute_arrow(None, ctx)?;
         assert_eq!(exported.as_fixed_size_binary(), arrow.as_ref());
+
         Ok(())
     }
 

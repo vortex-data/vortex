@@ -505,36 +505,47 @@ pub fn from_arrow_list_view<O: OffsetSizeTrait + NativePType>(
 /// Convert an Arrow fixed-size binary array, sharing its values whenever alignment and
 /// nullability permit.
 ///
-/// See the [import nullability rules](crate::ArrowSession::from_arrow_array).
+/// The result retains the row count even when the byte width is zero. See the
+/// [import nullability rules](crate::ArrowSession::from_arrow_array) for null rows.
+///
+/// # Errors
+///
+/// Returns an error if the byte width is negative or the total byte length exceeds
+/// [`usize::MAX`].
 pub fn from_arrow_fixed_size_binary(
     array: &ArrowFixedSizeBinaryArray,
     nullable: bool,
 ) -> VortexResult<ArrayRef> {
     let byte_width = from_arrow_fixed_size_binary_width(array.value_length())?;
-    let width = array.value_size();
-    let byte_len = array
-        .len()
-        .checked_mul(width)
-        .ok_or_else(|| vortex_err!("Arrow FixedSizeBinary values exceed usize"))?;
+    let bytes_per_row = array.value_size();
+    let row_count = array.len();
+    let byte_len = row_count.checked_mul(bytes_per_row).ok_or_else(|| {
+        vortex_err!(
+            "Arrow FixedSizeBinary byte length must fit in usize, got {row_count} rows of {byte_width} bytes"
+        )
+    })?;
+
     // Arrow can hold trailing bytes past the end of the last row.
     let values = array.values().slice_with_length(0, byte_len);
     let validity = level_validity(array.nulls(), nullable)?;
+
     let values = if !nullable
-        && width != 0
+        && bytes_per_row != 0
         && let Some(nulls) = array.nulls().filter(|nulls| nulls.null_count() != 0)
     {
         let alignment = FixedSizeBinaryArray::required_alignment(byte_width);
-        let mut filled = ByteBufferMut::zeroed_aligned(byte_len, alignment);
+        let mut filled_values = ByteBufferMut::zeroed_aligned(byte_len, alignment);
         for (start, stop) in nulls.valid_slices() {
-            let range = start * width..stop * width;
-            filled.as_mut_slice()[range.clone()].copy_from_slice(&values.as_slice()[range]);
+            let byte_range = start * bytes_per_row..stop * bytes_per_row;
+            filled_values.as_mut_slice()[byte_range.clone()]
+                .copy_from_slice(&values.as_slice()[byte_range]);
         }
-        filled.freeze()
+        filled_values.freeze()
     } else {
         ByteBuffer::from_arrow_buffer(values, Alignment::none())
     };
 
-    Ok(FixedSizeBinaryArray::try_new(values, byte_width, validity, array.len())?.into_array())
+    Ok(FixedSizeBinaryArray::try_new(values, byte_width, validity, row_count)?.into_array())
 }
 
 /// Convert an Arrow fixed-size list using its field to import the elements.
