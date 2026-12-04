@@ -45,7 +45,6 @@ use crate::classes::table_class;
 use crate::current_runtime;
 use crate::dataset::ProjectionColumn;
 use crate::dataset::open_dataset;
-use crate::dtype::check_arrow_import_dtype;
 use crate::error::PyVortexError;
 use crate::error::PyVortexResult;
 use crate::expr::PyExpr;
@@ -605,7 +604,6 @@ impl<'py> WriteInput<'py> {
                 .arrow()
                 .from_arrow_schema(&schema)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            check_arrow_import_dtype(&dtype)?;
 
             return Ok(Self::Arrow(ob.clone(), dtype));
         }
@@ -652,7 +650,6 @@ fn arrow_stream_to_iterator(
         .arrow()
         .from_arrow_schema(arrow_stream.schema().as_ref())
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    check_arrow_import_dtype(&dtype)?;
 
     // Convert Arrow RecordBatch stream to Vortex ArrayIterator
     let vortex_iter = arrow_stream

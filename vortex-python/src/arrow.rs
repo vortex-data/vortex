@@ -74,29 +74,6 @@ pub trait IntoPyArrow {
     fn into_pyarrow(self, py: Python) -> PyResult<Py<PyAny>>;
 }
 
-impl<'py> FromPyArrow<'_, 'py> for DataType {
-    fn from_pyarrow(value: &Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
-        let py = value.py();
-        if !value.hasattr(intern!(py, "__arrow_c_schema__"))? {
-            return Err(PyValueError::new_err(
-                "Expected __arrow_c_schema__ attribute to be set.",
-            ));
-        }
-
-        let capsule = value.getattr(intern!(py, "__arrow_c_schema__"))?.call0()?;
-        let capsule = capsule.cast::<PyCapsule>()?;
-
-        let schema_ptr = unsafe {
-            capsule
-                .pointer_checked(Some(SCHEMA_NAME))?
-                .cast::<FFI_ArrowSchema>()
-                .as_ref()
-        };
-
-        DataType::try_from(schema_ptr).map_err(to_py_err)
-    }
-}
-
 impl ToPyArrow for DataType {
     fn to_pyarrow(&self, py: Python) -> PyResult<Py<PyAny>> {
         let c_schema = FFI_ArrowSchema::try_from(self).map_err(to_py_err)?;
@@ -177,42 +154,49 @@ impl ToPyArrow for Schema {
     }
 }
 
-impl<'py> FromPyArrow<'_, 'py> for ArrayData {
-    fn from_pyarrow(value: &Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
-        let py = value.py();
-        if !value.hasattr(intern!(py, "__arrow_c_array__"))? {
-            return Err(PyValueError::new_err(
-                "Expected __arrow_c_array__ attribute to be set.",
-            ));
-        }
-
-        let tuple = value.getattr(intern!(py, "__arrow_c_array__"))?.call0()?;
-
-        if !tuple.is_instance_of::<PyTuple>() {
-            return Err(PyTypeError::new_err(
-                "Expected __arrow_c_array__ to return a tuple.",
-            ));
-        }
-
-        let schema_capsule = tuple.get_item(0)?;
-        let schema_capsule = schema_capsule.cast::<PyCapsule>()?;
-        let array_capsule = tuple.get_item(1)?;
-        let array_capsule = array_capsule.cast::<PyCapsule>()?;
-
-        let schema_ptr = unsafe {
-            schema_capsule
-                .pointer_checked(Some(SCHEMA_NAME))?
-                .cast::<FFI_ArrowSchema>()
-                .as_ref()
-        };
-        let array_ptr = array_capsule
-            .pointer_checked(Some(ARRAY_NAME))?
-            .cast::<FFI_ArrowArray>()
-            .as_ptr();
-
-        let array = unsafe { FFI_ArrowArray::from_raw(array_ptr) };
-        unsafe { ffi::from_ffi(array, schema_ptr) }.map_err(to_py_err)
+/// Import an Arrow array and its root field, including extension metadata and dictionary ordering.
+pub(crate) fn array_data_with_field_from_pyarrow(
+    value: &Borrowed<'_, '_, PyAny>,
+) -> PyResult<(ArrayData, Field)> {
+    let py = value.py();
+    if !value.hasattr(intern!(py, "__arrow_c_array__"))? {
+        return Err(PyValueError::new_err(
+            "Expected __arrow_c_array__ attribute to be set.",
+        ));
     }
+
+    let tuple = value.getattr(intern!(py, "__arrow_c_array__"))?.call0()?;
+
+    if !tuple.is_instance_of::<PyTuple>() {
+        return Err(PyTypeError::new_err(
+            "Expected __arrow_c_array__ to return a tuple.",
+        ));
+    }
+
+    let schema_capsule = tuple.get_item(0)?;
+    let schema_capsule = schema_capsule.cast::<PyCapsule>()?;
+    let array_capsule = tuple.get_item(1)?;
+    let array_capsule = array_capsule.cast::<PyCapsule>()?;
+
+    let schema_ptr = unsafe {
+        schema_capsule
+            .pointer_checked(Some(SCHEMA_NAME))?
+            .cast::<FFI_ArrowSchema>()
+            .as_ref()
+    };
+    let array_ptr = array_capsule
+        .pointer_checked(Some(ARRAY_NAME))?
+        .cast::<FFI_ArrowArray>()
+        .as_ptr();
+
+    let field = Field::try_from(schema_ptr).map_err(to_py_err)?;
+    // SAFETY: The array and field's data type come from the same PyArrow export.
+    let data = unsafe {
+        let array = FFI_ArrowArray::from_raw(array_ptr);
+        ffi::from_ffi_and_data_type(array, field.data_type().clone())
+    }
+    .map_err(to_py_err)?;
+    Ok((data, field))
 }
 
 impl ToPyArrow for ArrayData {
