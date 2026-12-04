@@ -76,6 +76,7 @@ pub(crate) fn compare_sorted_constant(
 
     let constant = constant_ref.scalar();
     if array.is::<Constant>()
+        || array.is_empty()
         || constant.is_null()
         || lhs.len() != rhs.len()
         || !array.dtype().eq_ignore_nullability(constant.dtype())
@@ -114,6 +115,10 @@ pub(crate) fn compare_sorted_constant(
 
     let len = array.len();
     let bounds = sorted_bounds(&search_array, &search_constant, strict, ctx)?;
+    // Guard against stale or corrupt cached sortedness stats violating `nulls <= lower <= upper <= len`.
+    if bounds.lower < bounds.nulls || bounds.upper < bounds.lower || bounds.upper > len {
+        return Ok(None);
+    }
 
     if let Some(value) = bounds.constant(op, len) {
         let scalar = match value {
@@ -151,6 +156,13 @@ fn sorted_bounds(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<SortedBounds> {
     let nulls = array.invalid_count(ctx)?;
+    if nulls == array.len() {
+        return Ok(SortedBounds {
+            nulls,
+            lower: nulls,
+            upper: nulls,
+        });
+    }
     // Both searchers order nulls before every valid value, matching the sorted null prefix.
     if let DType::Primitive(ptype, _) = array.dtype() {
         return match_each_integer_ptype!(*ptype, |T| {
@@ -483,6 +495,30 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let array = buffer![3i32, 1, 2].into_array();
         let constant = ConstantArray::new(2i32, 3).into_array();
+        assert!(
+            compare_sorted_constant(&array, &constant, CompareOperator::Lt, &mut ctx)?.is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_non_nullable_falls_through() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let array = PrimitiveArray::from_iter(std::iter::empty::<i32>()).into_array();
+        mark_sorted(&array, false);
+        let constant = ConstantArray::new(1i32, 0).into_array();
+        assert!(
+            compare_sorted_constant(&array, &constant, CompareOperator::Lt, &mut ctx)?.is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inconsistent_null_prefix_falls_through() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let array = PrimitiveArray::from_option_iter([Some(5i32), Some(5), None]).into_array();
+        mark_sorted(&array, false);
+        let constant = ConstantArray::new(0i32, array.len()).into_array();
         assert!(
             compare_sorted_constant(&array, &constant, CompareOperator::Lt, &mut ctx)?.is_none()
         );
