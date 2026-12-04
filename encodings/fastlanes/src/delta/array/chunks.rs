@@ -43,15 +43,9 @@ pub(crate) struct DeltaChunks<T, const LANES: usize> {
     deltas: Deltas<T>,
     num_chunks: usize,
     untranspose: TransposeKernel<T>,
-    /// Reused buffers for one chunk. A fresh stack buffer per chunk made decoding about 1.7x
-    /// slower.
-    scratch: RefCell<Box<Scratch<T>>>,
-}
-
-/// A transposed chunk, and a chunk in logical order for picking values out of.
-struct Scratch<T> {
-    transposed: [T; FL_CHUNK_SIZE],
-    logical: [MaybeUninit<T>; FL_CHUNK_SIZE],
+    /// Reused transposed buffer for one chunk. Keeping it across chunks avoids zeroing a fresh
+    /// 1024-element buffer on every call.
+    transposed: RefCell<Box<[T; FL_CHUNK_SIZE]>>,
 }
 
 enum Deltas<T> {
@@ -120,10 +114,7 @@ where
             deltas,
             num_chunks,
             untranspose: TransposeKernel::untranspose(Level::new()),
-            scratch: RefCell::new(Box::new(Scratch {
-                transposed: [T::default(); FL_CHUNK_SIZE],
-                logical: [const { MaybeUninit::uninit() }; FL_CHUNK_SIZE],
-            })),
+            transposed: RefCell::new(Box::new([T::default(); FL_CHUNK_SIZE])),
         })
     }
 
@@ -160,9 +151,9 @@ where
     }
 
     pub(crate) fn decode_into(&self, chunk: usize, output: &mut [T; FL_CHUNK_SIZE]) {
-        let transposed = &mut self.scratch.borrow_mut().transposed;
-        self.decode_transposed(chunk, transposed);
-        self.untranspose.apply(transposed, output);
+        let mut transposed = self.transposed.borrow_mut();
+        self.decode_transposed(chunk, &mut transposed);
+        self.untranspose.apply(&transposed, output);
     }
 
     /// Decode every chunk into a buffer of `num_chunks * 1024` values.
@@ -186,22 +177,17 @@ where
     T: NativePType + Delta,
 {
     fn decode_chunk(&self, chunk_idx: usize, dst: &mut [MaybeUninit<T>; FL_CHUNK_SIZE]) {
-        let transposed = &mut self.scratch.borrow_mut().transposed;
-        self.decode_transposed(chunk_idx, transposed);
-        self.untranspose.apply_uninit(transposed, dst);
+        let mut transposed = self.transposed.borrow_mut();
+        self.decode_transposed(chunk_idx, &mut transposed);
+        self.untranspose.apply_uninit(&transposed, dst);
     }
 
     fn decode_indices(&self, chunk_idx: usize, indices: &[usize], dst: &mut [MaybeUninit<T>]) {
         // A value depends on the earlier values of its lane, so the whole chunk is decoded.
-        let mut scratch = self.scratch.borrow_mut();
-        let Scratch {
-            transposed,
-            logical,
-        } = &mut **scratch;
-        self.decode_transposed(chunk_idx, transposed);
-        self.untranspose.apply_uninit(transposed, logical);
+        let mut logical = [const { MaybeUninit::uninit() }; FL_CHUNK_SIZE];
+        self.decode_chunk(chunk_idx, &mut logical);
         for (dst, &index) in dst.iter_mut().zip_eq(indices) {
-            // SAFETY: the untranspose initialized every value of the chunk.
+            // SAFETY: `decode_chunk` initialized every value of the chunk.
             dst.write(unsafe { logical[index].assume_init() });
         }
     }

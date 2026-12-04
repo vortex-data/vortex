@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::mem::MaybeUninit;
 use std::ops::Range;
 
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::Primitive;
 use vortex_array::block::BlockBuf;
+use vortex_array::block::BlockOut;
 use vortex_array::block::BlockSource;
 use vortex_array::block::BlockValidity;
+use vortex_array::block::OutputBlockSource;
 use vortex_array::block::SourceBlock;
+use vortex_array::block::Written;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::IntegerPType;
 use vortex_array::dtype::NativePType;
@@ -76,19 +80,14 @@ struct SparseSource<I, T> {
     next: usize,
 }
 
-impl<I: IntegerPType, T: NativePType> BlockSource for SparseSource<I, T> {
-    fn validity(&self) -> &Mask {
-        &self.validity
-    }
-
-    fn fill<'s>(
-        &'s mut self,
+impl<I: IntegerPType, T: NativePType> SparseSource<I, T> {
+    #[inline]
+    fn apply_patches(
+        &mut self,
         rows: Range<usize>,
-        scratch: &mut BlockBuf,
+        values: &mut [T],
         validity: &mut BlockValidity<'_>,
-    ) -> VortexResult<SourceBlock<'s>> {
-        let values = scratch.values_mut::<T>(rows.len());
-        values.fill(self.fill);
+    ) {
         while let Some(&index) = self.indices.get(self.next) {
             let row = index.as_() - self.offset;
             if row >= rows.end {
@@ -101,10 +100,44 @@ impl<I: IntegerPType, T: NativePType> BlockSource for SparseSource<I, T> {
             }
             self.next += 1;
         }
-        Ok(SourceBlock::Scratch {
-            offset: 0,
-            len: rows.len(),
-        })
+    }
+}
+
+impl<I: IntegerPType, T: NativePType> OutputBlockSource for SparseSource<I, T> {
+    fn fill_output<'a>(
+        &mut self,
+        rows: Range<usize>,
+        output: BlockOut<'a>,
+        validity: &mut BlockValidity<'_>,
+    ) -> VortexResult<Written<'a>> {
+        let fill = MaybeUninit::new(self.fill);
+        // SAFETY: `dst.fill` initializes every slot before `apply_patches` overwrites patched rows.
+        let mut written = unsafe { output.fill_with(|dst: &mut [MaybeUninit<T>]| dst.fill(fill)) };
+        self.apply_patches(rows, written.as_mut_slice::<T>(), validity);
+        Ok(written)
+    }
+}
+
+impl<I: IntegerPType, T: NativePType> BlockSource for SparseSource<I, T> {
+    fn output_source(&mut self) -> Option<&mut dyn OutputBlockSource> {
+        Some(self)
+    }
+
+    fn validity(&self) -> &Mask {
+        &self.validity
+    }
+
+    fn fill<'s>(
+        &'s mut self,
+        rows: Range<usize>,
+        scratch: &mut BlockBuf,
+        validity: &mut BlockValidity<'_>,
+    ) -> VortexResult<SourceBlock<'s>> {
+        let len = rows.len();
+        let values = scratch.values_mut::<T>(len);
+        values.fill(self.fill);
+        self.apply_patches(rows, values, validity);
+        Ok(SourceBlock::Scratch { offset: 0, len })
     }
 }
 

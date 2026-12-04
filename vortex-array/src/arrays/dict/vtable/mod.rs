@@ -145,9 +145,9 @@ impl VTable for Dict {
 
     fn block_source(
         array: ArrayView<'_, Self>,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Box<dyn BlockSource>>> {
-        Ok(super::block::source(array))
+        super::block::source(array, ctx)
     }
 
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
@@ -161,23 +161,24 @@ impl VTable for Dict {
         // The take kernel of primitive values declines these lookups, so a waiting spine parent
         // can fuse them. At the root, gather directly: the codes are non-nullable, so none of the
         // validity handling below applies.
-        if super::block::can_source(array.codes(), array.values()) {
-            let result = if array.codes().is::<Primitive>() {
-                <Primitive as TakeExecute>::take(
+        if super::block::can_defer_to_dict(array.codes(), array.values()) {
+            if array.codes().is::<Primitive>() {
+                let result = <Primitive as TakeExecute>::take(
                     array.values().as_::<Primitive>(),
                     array.codes(),
                     ctx,
                 )?
-                .vortex_expect("take primitive should not return None")
-            } else {
-                let source = super::block::source(array.as_view())
-                    .vortex_expect("can_source admits these codes");
-                BlockProgram::new(source, array.dtype().as_ptype(), array.len())
+                .vortex_expect("take primitive should not return None");
+                super::take::propagate_take_stats(array.values(), &result, array.codes())?;
+                return Ok(ExecutionResult::done(result));
+            }
+            if let Some(source) = super::block::source(array.as_view(), ctx)? {
+                let result = BlockProgram::new(source, array.dtype().as_ptype(), array.len())
                     .run(array.dtype().nullability(), ctx)?
-                    .into_array()
-            };
-            super::take::propagate_take_stats(array.values(), &result, array.codes())?;
-            return Ok(ExecutionResult::done(result));
+                    .into_array();
+                super::take::propagate_take_stats(array.values(), &result, array.codes())?;
+                return Ok(ExecutionResult::done(result));
+            }
         }
 
         let array = require_child!(array, array.codes(), DictSlots::CODES => Primitive);

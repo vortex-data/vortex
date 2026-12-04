@@ -6,6 +6,7 @@
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
+use smallvec::SmallVec;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -229,13 +230,35 @@ impl BlockProgram {
         validity: &Mask,
         changed: &mut OutputValidity,
     ) -> VortexResult<()> {
-        let in_place: Vec<bool> = (0..self.ops.len()).map(|i| self.in_place(i)).collect();
+        #[derive(Clone, Copy)]
+        struct StepMeta {
+            in_type: BlockType,
+            out_type: BlockType,
+            in_width: usize,
+            out_width: usize,
+            in_place: bool,
+        }
+
+        let steps: SmallVec<[StepMeta; 8]> = (0..self.ops.len())
+            .map(|i| {
+                let (in_type, out_type) = (self.types[i], self.types[i + 1]);
+                StepMeta {
+                    in_type,
+                    out_type,
+                    in_width: in_type.byte_width(),
+                    out_width: out_type.byte_width(),
+                    in_place: self.in_place(i),
+                }
+            })
+            .collect();
         let Self {
             source,
             ops,
             types,
             len,
         } = self;
+        let source_type = types[0];
+        let source_width = source_type.byte_width();
         let (len, last) = (*len, ops.len().checked_sub(1));
         let offset = match target {
             Target::Leaf(_) => 0,
@@ -276,14 +299,20 @@ impl BlockProgram {
                             n,
                             "block source emitted the wrong number of rows"
                         );
-                        vortex_ensure_eq!(block.ty, types[0]);
+                        vortex_ensure_eq!(block.ty, source_type);
                         (at, first, lent) = (At::Lent, 0, Some(block));
                     }
                 }
             }
-            for (i, op) in ops.iter_mut().enumerate() {
-                let (in_type, out_type) = (types[i], types[i + 1]);
-                let input_bytes = first * in_type.byte_width()..(first + n) * in_type.byte_width();
+            for (i, (op, &step)) in ops.iter_mut().zip(steps.iter()).enumerate() {
+                let StepMeta {
+                    in_type,
+                    out_type,
+                    in_width,
+                    out_width,
+                    in_place,
+                } = step;
+                let input_bytes = first * in_width..(first + n) * in_width;
                 let from = at;
                 // The scratch block the values are in, and the other one.
                 let [scratch0, scratch1] = &mut scratch;
@@ -293,7 +322,7 @@ impl BlockProgram {
                     _ => (scratch1, scratch0),
                 };
                 let to_output = Some(i) == last && matches!(target, Target::Output(_));
-                let values = if in_place[i] && at.writable() && !to_output {
+                let values = if in_place && at.writable() && !to_output {
                     let bytes = match (&mut target, at) {
                         (Target::Leaf(leaf), At::Leaf) => &mut leaf[input_bytes],
                         (_, At::Scratch(_)) => &mut scratch_bytes(here)?[input_bytes],
@@ -313,18 +342,17 @@ impl BlockProgram {
                             vortex_bail!("a block is copied only from the source or scratch")
                         }
                     };
-                    let width = out_type.byte_width();
                     let out = match &mut target {
                         Target::Output(dst) if to_output => {
                             at = At::Output;
-                            &mut dst[start * width..(start + n) * width]
+                            &mut dst[start * out_width..(start + n) * out_width]
                         }
                         _ => {
                             let to = At::Scratch(usize::from(at == At::Scratch(0)));
                             (at, first) = (to, 0);
                             let bytes = &mut other.get_or_insert_with(BlockBuf::take).0;
                             // SAFETY: a `BlockOut` writes only initialized values.
-                            unsafe { cast::as_uninit_mut(&mut bytes[..n * width]) }
+                            unsafe { cast::as_uninit_mut(&mut bytes[..n * out_width]) }
                         }
                     };
                     Values::Copy {
@@ -366,12 +394,12 @@ impl BlockProgram {
             }
             if let (None, Target::Output(dst)) = (last, &mut target) {
                 // With no ops the source's values are the output.
-                let width = types[0].byte_width();
                 let input = match at {
                     At::Lent => lent.vortex_expect("a lent block").bytes,
-                    _ => &scratch_bytes(&mut scratch[0])?[first * width..(first + n) * width],
+                    _ => &scratch_bytes(&mut scratch[0])?
+                        [first * source_width..(first + n) * source_width],
                 };
-                dst[start * width..(start + n) * width].write_copy_of_slice(input);
+                dst[start * source_width..(start + n) * source_width].write_copy_of_slice(input);
             }
             changed.push(validity, start, n, &window);
             start = rows.end;

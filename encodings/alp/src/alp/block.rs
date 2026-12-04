@@ -8,6 +8,7 @@ use fearless_simd::Level;
 use fearless_simd::Simd;
 use fearless_simd::dispatch;
 use fearless_simd_macros::simd;
+use num_traits::AsPrimitive;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::block::Block;
@@ -43,23 +44,30 @@ fn decode_op<F>(
 ) -> VortexResult<Box<dyn BlockOp>>
 where
     F: ALPFloat + NativePType,
-    F::ALPInt: NativePType,
+    F::ALPInt: NativePType + AsPrimitive<F>,
 {
     let patches = patches
         .map(|patches| BlockPatches::try_new(patches, ctx, |_, value: F| value))
         .transpose()?;
-    Ok(Box::new(Decode::<F> { exponents, patches }))
+    Ok(Box::new(Decode::<F> {
+        f10_f: F::F10[usize::from(exponents.f)],
+        if10_e: F::IF10[usize::from(exponents.e)],
+        level: Level::new(),
+        patches,
+    }))
 }
 
 struct Decode<F> {
-    exponents: Exponents,
+    f10_f: F,
+    if10_e: F,
+    level: Level,
     patches: Option<BlockPatches<F>>,
 }
 
 impl<F> BlockOp for Decode<F>
 where
     F: ALPFloat + NativePType,
-    F::ALPInt: NativePType,
+    F::ALPInt: NativePType + AsPrimitive<F>,
 {
     fn process<'a>(&mut self, block: Block<'a>) -> VortexResult<Written<'a>> {
         let start = block.start();
@@ -68,7 +76,7 @@ where
             mut validity,
             ..
         } = block;
-        let mut written = decode::<F>(Level::new(), values, self.exponents);
+        let mut written = decode::<F>(self.level, values, self.f10_f, self.if10_e);
         if let Some(patches) = &mut self.patches {
             patches.apply(start, written.as_mut_slice::<F>(), &mut validity);
         }
@@ -78,23 +86,23 @@ where
 
 /// Decodes a block's values, compiled for the SIMD `level` as the level-wise decode is.
 #[inline]
-fn decode<'a, F>(level: Level, values: Values<'a>, exponents: Exponents) -> Written<'a>
+fn decode<'a, F>(level: Level, values: Values<'a>, f10_f: F, if10_e: F) -> Written<'a>
 where
     F: ALPFloat + NativePType,
-    F::ALPInt: NativePType,
+    F::ALPInt: NativePType + AsPrimitive<F>,
 {
-    dispatch!(level, simd => decode_simd::<_, F>(simd, values, exponents))
+    dispatch!(level, simd => decode_simd::<_, F>(simd, values, f10_f, if10_e))
 }
 
 /// The decode loop is inlined into this body, so each level gets its own instantiation that LLVM
 /// vectorizes with that level's target features rather than the compilation baseline.
 #[simd]
-fn decode_simd<'a, S: Simd, F>(_: S, values: Values<'a>, exponents: Exponents) -> Written<'a>
+fn decode_simd<'a, S: Simd, F>(_: S, values: Values<'a>, f10_f: F, if10_e: F) -> Written<'a>
 where
     F: ALPFloat + NativePType,
-    F::ALPInt: NativePType,
+    F::ALPInt: NativePType + AsPrimitive<F>,
 {
-    values.map(|encoded: F::ALPInt| F::decode_single(encoded, exponents))
+    values.map(|encoded: F::ALPInt| encoded.as_() * f10_f * if10_e)
 }
 
 #[cfg(test)]
@@ -109,6 +117,7 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::NativePType;
     use vortex_array::match_each_integer_ptype;
     use vortex_array::scalar::Scalar;
@@ -240,6 +249,43 @@ block_op 0 copy {}->{} scratch0 -> output",
             !nullable,
             "{trace}"
         );
+        Ok(())
+    }
+
+    /// ALP over a dictionary with bit-packed codes streams code blocks into the dictionary gather,
+    /// writes gathered `i64` values directly into `output`, and decodes `i64 -> f64` in place.
+    #[rstest]
+    #[case::whole(None)]
+    #[case::sliced_mid_chunk(Some((517, 3601)))]
+    fn alp_over_bitpacked_dictionary_fuses_in_place(
+        #[case] rows: Option<(usize, usize)>,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let table = [125i64, 350, 875, 1025];
+        let raw_codes = PrimitiveArray::from_iter((0..LEN).map(|row| ((row * 7) % 4) as u16));
+        let packed_codes = bitpack_encode(&raw_codes, 2, None, &mut ctx)?.into_array();
+        let dict = DictArray::try_new(packed_codes, PrimitiveArray::from_iter(table).into_array())?;
+        let mut array =
+            ALP::try_new(dict.into_array(), crate::Exponents { e: 2, f: 0 }, None)?.into_array();
+        let range = rows.map_or(0..LEN, |(s, e)| s..e);
+        if rows.is_some() {
+            array = array.slice(range.clone())?;
+        }
+        let len = array.len();
+        assert_eq!(
+            fusion_trace(array.clone(), &SESSION)?,
+            format!(
+                "ExecuteSpine slot=0 parent=vortex.alp(f64, len={len}) \
+                 child=vortex.dict(i64, len={len})
+fuse start array=vortex.dict(i64, len={len})
+fuse extend parent=vortex.alp(f64, len={len}) ops=1
+drive ops=1 len={len}
+block_op 0 in_place i64->f64 output -> output"
+            )
+        );
+        let expected =
+            PrimitiveArray::from_iter(range.map(|row| table[(row * 7) % 4] as f64 * 0.01));
+        assert_arrays_eq!(array, expected, &mut ctx);
         Ok(())
     }
 
