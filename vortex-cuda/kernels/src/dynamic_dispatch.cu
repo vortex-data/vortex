@@ -571,99 +571,24 @@ __device__ inline void decode_batch(T *values,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Output stage — batch decode → streaming store
+// Shared stage helpers — smem decode & FastLanes delta execution
 // ═══════════════════════════════════════════════════════════════════════════
-//
-// BITUNPACK tiles at SMEM_TILE_SIZE: cooperative unpack → smem → sync →
-// batched read.  LOAD, SEQUENCE, and RUNEND need no smem scratch and
-// process the full block in a single outer iteration, tiled by tile_idx.
 
-/// How many elements to process in this BITUNPACK tile iteration.
-/// The first tile may be shorter due to `element_offset` alignment;
-/// the last tile may be shorter because we've reached `block_len`.
-__device__ inline uint32_t bitunpack_tile_len(const Stage &stage, uint32_t block_len, uint32_t tile_off) {
-    const uint32_t off = (tile_off == 0) ? stage.source.params.bitunpack.element_offset : 0;
-    return min(SMEM_TILE_SIZE - off, block_len - tile_off);
-}
+/// Whether any stage in the plan may execute a `ScalarOp::DELTA` chunk scan in shared memory.
+enum class DeltaMode {
+    /// Standard path with no delta support compiled in.
+    Disabled,
+    /// Delta-capable path supporting `ScalarOp::DELTA` in both input and output stages.
+    Enabled,
+};
 
-/// Process the final / output stage: decode source → apply scalar ops →
-/// streaming-store to global memory. Handles the full block, tiling through
-/// smem scratch for BITUNPACK.
-template <typename T>
-__device__ void execute_output_stage(T *__restrict output,
-                                     const Stage &stage,
-                                     char *__restrict smem,
-                                     uint64_t block_start,
-                                     uint32_t block_len) {
-    // Cap at 4 values per thread per tile to minimise register pressure.
-    constexpr uint32_t VALUES_PER_TILE = (32 / sizeof(T)) < 4 ? (32 / sizeof(T)) : 4;
-    const uint32_t tile_size = blockDim.x * VALUES_PER_TILE;
-
-    const auto &src = stage.source;
-
-    if (src.op_code == SourceOp::RUNEND) {
-        const T *ends = reinterpret_cast<const T *>(smem + src.params.runend.ends_smem_byte_offset);
-        runend_cursors[threadIdx.x] = upper_bound(ends,
-                                                  src.params.runend.num_runs,
-                                                  block_start + threadIdx.x + src.params.runend.offset);
-    }
-
-    for (uint32_t elem_idx = 0; elem_idx < block_len;) {
-        uint32_t chunk_len;
-        const T *smem_src = nullptr;
-
-        if (src.op_code == SourceOp::BITUNPACK) {
-            chunk_len = bitunpack_tile_len(stage, block_len, elem_idx);
-            T *scratch = reinterpret_cast<T *>(smem + stage.smem_byte_offset);
-            bitunpack_typed<T>(scratch,
-                               reinterpret_cast<const void *>(stage.input_ptr),
-                               block_start + elem_idx,
-                               chunk_len,
-                               src,
-                               stage.source_ptype);
-            const uint32_t align = (block_start + elem_idx + src.params.bitunpack.element_offset) % FL_CHUNK;
-            smem_src = scratch + align;
-        } else {
-            chunk_len = block_len;
-        }
-
-        const uint32_t tile_count = chunk_len / tile_size;
-        for (uint32_t tile_idx = 0; tile_idx < tile_count; ++tile_idx) {
-            const uint64_t tile_start = block_start + elem_idx + static_cast<uint64_t>(tile_idx) * tile_size;
-            T values[VALUES_PER_TILE];
-
-            decode_batch<T, VALUES_PER_TILE>(values, stage, smem_src, tile_idx * tile_size, tile_start, smem);
-
-#pragma unroll
-            for (uint32_t j = 0; j < VALUES_PER_TILE; ++j) {
-                // st.cs (cache streaming): marks this line for earliest
-                // eviction in L1 and L2. Output data is written once and
-                // never read again by this kernel, so keeping it cached
-                // would only compete with the packed input buffers and
-                // smem-resident dict/runend data that the next tiles still
-                // need to read. Evict-first lets those stay resident.
-                __stcs(&output[thread_pos<VALUES_PER_TILE>(tile_start, j)], values[j]);
-            }
-        }
-
-        const uint32_t rem = tile_count * tile_size;
-        for (uint32_t i = rem + threadIdx.x; i < chunk_len; i += blockDim.x) {
-            const uint64_t gpos = block_start + elem_idx + i;
-            T val;
-            decode_batch<T, 1>(&val, stage, smem_src, i, gpos, smem);
-            __stcs(&output[gpos], val);
-        }
-
-        if (src.op_code == SourceOp::BITUNPACK) {
-            // Read barrier: all threads finished reading scratch, safe to
-            // overwrite it with the next chunk's bitunpack.
-            __syncthreads();
-        }
-        elem_idx += chunk_len;
-    }
-
-    scatter_scalar_patches<T>(stage, output, block_start, block_len);
-}
+/// How `execute_delta_stage` writes its decoded elements to `dst`.
+enum class StoreMode {
+    /// Normal shared-memory store for input stages.
+    Shared,
+    /// Cache-streaming (`st.cs`) global-memory store for the output stage.
+    Streaming,
+};
 
 /// Maps an output index `output_idx` in `[0, FL_CHUNK)` to its index in the FastLanes transposed
 /// layout. `FL_ORDER` is its own inverse, so iterating in output order keeps global stores
@@ -793,9 +718,8 @@ __device__ inline cuda::std::optional<uint8_t> find_delta_op(const Stage &stage)
 
 /// Execute a stage containing `ScalarOp::DELTA` at `delta_idx`: decodes each 1024-element chunk
 /// of pre-delta values into `scratch`, undoes the FastLanes delta in place, then untransposes,
-/// applies post-delta scalar ops, and writes to `dst` (streaming-store for global output, normal
-/// store for shared-memory input stages).
-template <typename T, bool STREAMING_STORE>
+/// applies post-delta scalar ops, and writes to `dst`.
+template <typename T, StoreMode STORE_MODE>
 __device__ void execute_delta_stage(T *__restrict dst,
                                     const Stage &stage,
                                     uint8_t delta_idx,
@@ -823,7 +747,7 @@ __device__ void execute_delta_stage(T *__restrict dst,
             const uint64_t gpos = range_start + elem_idx + i;
             T val = scratch[fl_untranspose_index(smem_align + i)];
             apply_scalar_ops<T, 1>(&val, post_ops, num_post_ops, gpos, smem);
-            if constexpr (STREAMING_STORE) {
+            if constexpr (STORE_MODE == StoreMode::Streaming) {
                 __stcs(&dst[gpos], val);
             } else {
                 dst[gpos] = val;
@@ -834,6 +758,114 @@ __device__ void execute_delta_stage(T *__restrict dst,
     }
 
     scatter_scalar_patches<T>(stage, dst, range_start, range_len);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Output stage — batch decode → streaming store
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// BITUNPACK tiles at SMEM_TILE_SIZE: cooperative unpack → smem → sync →
+// batched read.  LOAD, SEQUENCE, and RUNEND need no smem scratch and
+// process the full block in a single outer iteration, tiled by tile_idx.
+
+/// How many elements to process in this BITUNPACK tile iteration.
+/// The first tile may be shorter due to `element_offset` alignment;
+/// the last tile may be shorter because we've reached `block_len`.
+__device__ inline uint32_t bitunpack_tile_len(const Stage &stage, uint32_t block_len, uint32_t tile_off) {
+    const uint32_t off = (tile_off == 0) ? stage.source.params.bitunpack.element_offset : 0;
+    return min(SMEM_TILE_SIZE - off, block_len - tile_off);
+}
+
+/// Process the final / output stage: decode source → apply scalar ops →
+/// streaming-store to global memory. Handles the full block, tiling through
+/// smem scratch for BITUNPACK.
+template <typename T, DeltaMode DELTA_MODE>
+__device__ void execute_output_stage(T *__restrict output,
+                                     const Stage &stage,
+                                     char *__restrict smem,
+                                     uint64_t block_start,
+                                     uint32_t block_len) {
+    if constexpr (DELTA_MODE == DeltaMode::Enabled) {
+        if (const auto delta_idx = find_delta_op(stage)) {
+            execute_delta_stage<T, StoreMode::Streaming>(output,
+                                                         stage,
+                                                         *delta_idx,
+                                                         reinterpret_cast<T *>(smem + stage.smem_byte_offset),
+                                                         smem,
+                                                         block_start,
+                                                         block_len);
+            return;
+        }
+    }
+
+    // Cap at 4 values per thread per tile to minimise register pressure.
+    constexpr uint32_t VALUES_PER_TILE = (32 / sizeof(T)) < 4 ? (32 / sizeof(T)) : 4;
+    const uint32_t tile_size = blockDim.x * VALUES_PER_TILE;
+
+    const auto &src = stage.source;
+
+    if (src.op_code == SourceOp::RUNEND) {
+        const T *ends = reinterpret_cast<const T *>(smem + src.params.runend.ends_smem_byte_offset);
+        runend_cursors[threadIdx.x] = upper_bound(ends,
+                                                  src.params.runend.num_runs,
+                                                  block_start + threadIdx.x + src.params.runend.offset);
+    }
+
+    for (uint32_t elem_idx = 0; elem_idx < block_len;) {
+        uint32_t chunk_len;
+        const T *smem_src = nullptr;
+
+        if (src.op_code == SourceOp::BITUNPACK) {
+            chunk_len = bitunpack_tile_len(stage, block_len, elem_idx);
+            T *scratch = reinterpret_cast<T *>(smem + stage.smem_byte_offset);
+            bitunpack_typed<T>(scratch,
+                               reinterpret_cast<const void *>(stage.input_ptr),
+                               block_start + elem_idx,
+                               chunk_len,
+                               src,
+                               stage.source_ptype);
+            const uint32_t align = (block_start + elem_idx + src.params.bitunpack.element_offset) % FL_CHUNK;
+            smem_src = scratch + align;
+        } else {
+            chunk_len = block_len;
+        }
+
+        const uint32_t tile_count = chunk_len / tile_size;
+        for (uint32_t tile_idx = 0; tile_idx < tile_count; ++tile_idx) {
+            const uint64_t tile_start = block_start + elem_idx + static_cast<uint64_t>(tile_idx) * tile_size;
+            T values[VALUES_PER_TILE];
+
+            decode_batch<T, VALUES_PER_TILE>(values, stage, smem_src, tile_idx * tile_size, tile_start, smem);
+
+#pragma unroll
+            for (uint32_t j = 0; j < VALUES_PER_TILE; ++j) {
+                // st.cs (cache streaming): marks this line for earliest
+                // eviction in L1 and L2. Output data is written once and
+                // never read again by this kernel, so keeping it cached
+                // would only compete with the packed input buffers and
+                // smem-resident dict/runend data that the next tiles still
+                // need to read. Evict-first lets those stay resident.
+                __stcs(&output[thread_pos<VALUES_PER_TILE>(tile_start, j)], values[j]);
+            }
+        }
+
+        const uint32_t rem = tile_count * tile_size;
+        for (uint32_t i = rem + threadIdx.x; i < chunk_len; i += blockDim.x) {
+            const uint64_t gpos = block_start + elem_idx + i;
+            T val;
+            decode_batch<T, 1>(&val, stage, smem_src, i, gpos, smem);
+            __stcs(&output[gpos], val);
+        }
+
+        if (src.op_code == SourceOp::BITUNPACK) {
+            // Read barrier: all threads finished reading scratch, safe to
+            // overwrite it with the next chunk's bitunpack.
+            __syncthreads();
+        }
+        elem_idx += chunk_len;
+    }
+
+    scatter_scalar_patches<T>(stage, output, block_start, block_len);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -849,9 +881,23 @@ __device__ void execute_delta_stage(T *__restrict dst,
 /// smem regions (e.g. DICT gathers by arbitrary code value), so the data
 /// must be fully resident. The smem limit check in the Rust plan builder
 /// ensures the stage fits; if it doesn't, the plan falls back to Unfused.
-template <typename T>
-__device__ void execute_input_stage(const Stage &stage, char *__restrict smem) {
+template <typename T, DeltaMode DELTA_MODE>
+__device__ void execute_input_stage(const Stage &stage,
+                                    char *__restrict smem,
+                                    [[maybe_unused]] uint32_t scratch_byte_offset) {
     T *smem_out = reinterpret_cast<T *>(smem + stage.smem_byte_offset);
+    if constexpr (DELTA_MODE == DeltaMode::Enabled) {
+        if (const auto delta_idx = find_delta_op(stage)) {
+            execute_delta_stage<T, StoreMode::Shared>(smem_out,
+                                                      stage,
+                                                      *delta_idx,
+                                                      reinterpret_cast<T *>(smem + scratch_byte_offset),
+                                                      smem,
+                                                      0,
+                                                      stage.len);
+            return;
+        }
+    }
     smem_out = decode_stage_to_smem<T>(stage, smem_out, 0, stage.len, smem);
     scatter_scalar_patches<T>(stage, smem_out, 0, stage.len);
 }
@@ -866,14 +912,6 @@ enum class LoopMode {
     SingleRange,
     /// Each block grid-stride loops across ranges, amortizing input-stage decodes into smem.
     LoopRanges,
-};
-
-/// Whether any stage in the plan may execute a `ScalarOp::DELTA` chunk scan in shared memory.
-enum class DeltaMode {
-    /// Standard path with no delta support compiled in.
-    Disabled,
-    /// Delta-capable path supporting `ScalarOp::DELTA` in both input and output stages.
-    Enabled,
 };
 
 /// Kernel entry point. Parses the packed plan, runs all input stages to
@@ -903,41 +941,14 @@ dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__rest
     }
 
     for (uint8_t i = 0; i < last; ++i) {
-        Stage input_stage = parse_stage(cursor);
-        if constexpr (DELTA_MODE == DeltaMode::Enabled) {
-            if (const auto delta_idx = find_delta_op(input_stage)) {
-                execute_delta_stage<T, false>(reinterpret_cast<T *>(smem + input_stage.smem_byte_offset),
-                                              input_stage,
-                                              *delta_idx,
-                                              reinterpret_cast<T *>(smem + scratch_byte_offset),
-                                              smem,
-                                              0,
-                                              input_stage.len);
-                continue;
-            }
-        }
-        execute_input_stage<T>(input_stage, smem);
+        execute_input_stage<T, DELTA_MODE>(parse_stage(cursor), smem, scratch_byte_offset);
     }
 
     Stage output_stage = parse_stage(cursor);
-    const cuda::std::optional<uint8_t> output_delta_idx =
-        (DELTA_MODE == DeltaMode::Enabled) ? find_delta_op(output_stage) : cuda::std::nullopt;
     auto run_range = [&](uint64_t block_start) {
         const uint64_t block_end = min(block_start + ELEMENTS_PER_BLOCK, array_len);
         const uint32_t block_len = static_cast<uint32_t>(block_end - block_start);
-        if constexpr (DELTA_MODE == DeltaMode::Enabled) {
-            if (output_delta_idx) {
-                execute_delta_stage<T, true>(output,
-                                             output_stage,
-                                             *output_delta_idx,
-                                             reinterpret_cast<T *>(smem + output_stage.smem_byte_offset),
-                                             smem,
-                                             block_start,
-                                             block_len);
-                return;
-            }
-        }
-        execute_output_stage<T>(output, output_stage, smem, block_start, block_len);
+        execute_output_stage<T, DELTA_MODE>(output, output_stage, smem, block_start, block_len);
     };
 
     if constexpr (LOOP_MODE == LoopMode::SingleRange) {
