@@ -803,8 +803,9 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn test_arrow_import_nested_fixed_size_binary(#[case] bytes: &[u8]) -> VortexResult<()> {
         let width = i32::try_from(bytes.len())?;
+        let prefix = vec![0; bytes.len()];
         let values = ArrowFixedSizeBinaryArray::try_from_sparse_iter_with_size(
-            [Some(bytes), Some(bytes), None].into_iter(),
+            [Some(prefix.as_slice()), Some(bytes), None].into_iter(),
             width,
         )?
         .slice(1, 2);
