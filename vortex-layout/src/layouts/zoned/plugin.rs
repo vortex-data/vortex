@@ -41,10 +41,31 @@ use crate::layouts::zoned::schema::try_aggregate_fns_from_specs;
 ///
 /// `zone_len` is the logical row length of each zone. `aggregate_specs` is the ordered list of
 /// aggregate functions stored in the auxiliary stats-table child.
+///
+/// `logical_stats` is true when the zone statistics describe the logical column. A field of a
+/// nullable struct stores a value even in the rows where the struct is null. With
+/// `logical_stats`, the statistics count those rows as null and exclude their stored values:
+///
+/// ```text
+/// struct validity:  [true, false, true]
+/// stored field:     [1,    99,    3   ]
+/// logical field:    [1,    null,  3   ]
+///
+/// logical_stats = true:   min 1, max 3,  null_count 1
+/// logical_stats = false:  min 1, max 99, null_count 0, or no zone map
+/// ```
+///
+/// In the same way, the statistics of a list's elements leave out the elements of null lists.
+///
+/// Files written before this field existed decode it as false. Their zone maps under a nullable
+/// struct either describe the stored values or are absent, so a reader must not use them to prune
+/// such a field. The flag does not change the statistics of a column without a nullable ancestor,
+/// which are the same with both semantics.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct ZonedMetadata {
     pub(super) zone_len: u32,
     pub(super) aggregate_specs: Arc<[pb::AggregateFn]>,
+    pub(super) logical_stats: bool,
 }
 
 /// Serialized metadata for legacy `vortex.stats` layouts.
@@ -62,6 +83,8 @@ struct ZonedMetadataProto {
     zone_len: u32,
     #[prost(message, repeated, tag = "2")]
     aggregate_specs: Vec<pb::AggregateFn>,
+    #[prost(bool, tag = "3")]
+    logical_stats: bool,
 }
 
 impl ZonedMetadata {
@@ -82,6 +105,7 @@ impl ZonedMetadata {
         Ok(Self {
             zone_len: proto.zone_len,
             aggregate_specs: proto.aggregate_specs.into(),
+            logical_stats: proto.logical_stats,
         })
     }
 }
@@ -92,6 +116,7 @@ impl ZonedMetadata {
         let proto = ZonedMetadataProto {
             zone_len: self.zone_len,
             aggregate_specs: self.aggregate_specs.to_vec(),
+            logical_stats: self.logical_stats,
         };
         let mut metadata = vec![ZONED_METADATA_PROTO_VERSION];
         metadata.extend(proto.encode_to_vec());
@@ -169,6 +194,7 @@ impl LayoutPlugin for Zoned {
                     vortex_panic!("Cannot serialize legacy stats schema as vortex.zoned")
                 }
             },
+            logical_stats: layout.logical_stats,
         };
         Ok(LayoutSerialization {
             serialized_id: LayoutPlugin::id(self),
@@ -203,6 +229,7 @@ impl LayoutPlugin for Zoned {
                 zone_len: 0,
                 zone_map_schema: ZoneMapSchema::AggregateFns(Arc::new([])),
                 stats_table_dtype: aggregate_stats_table_dtype(parts.dtype, &[]),
+                logical_stats: metadata.logical_stats,
             };
             return Ok(parts.into_layout(self, data));
         };
@@ -214,6 +241,7 @@ impl LayoutPlugin for Zoned {
             zone_len: metadata.zone_len as usize,
             zone_map_schema: ZoneMapSchema::AggregateFns(aggregate_fns),
             stats_table_dtype,
+            logical_stats: metadata.logical_stats,
         };
         Ok(parts.into_layout(self, data))
     }
@@ -282,6 +310,9 @@ impl LayoutPlugin for LegacyStats {
             zone_len: metadata.zone_len as usize,
             zone_map_schema: metadata.zone_map_schema,
             stats_table_dtype,
+            // Legacy metadata has no room to record it, so readers cannot trust its statistics
+            // under a nullable ancestor.
+            logical_stats: false,
         };
         Ok(parts.into_layout(self, data))
     }
@@ -336,6 +367,7 @@ mod tests {
     #[case(ZonedMetadata {
             zone_len: u32::MAX,
             aggregate_specs: Arc::new([]),
+            logical_stats: false,
         })]
     #[case::min_max(ZonedMetadata {
             zone_len: 314,
@@ -343,12 +375,14 @@ mod tests {
                 aggregate_spec(Max.bind(NumericalAggregateOpts::skip_nans())),
                 aggregate_spec(Min.bind(NumericalAggregateOpts::skip_nans())),
             ]),
+            logical_stats: true,
         })]
     #[case::bloom(ZonedMetadata {
             zone_len: 1,
             aggregate_specs: Arc::new([
                 aggregate_spec(BloomFilter.bind(BloomOptions::default())),
             ]),
+            logical_stats: true,
         })]
     fn test_metadata_serialization(#[case] metadata: ZonedMetadata) {
         let serialized = metadata.clone().serialize();
@@ -366,6 +400,7 @@ mod tests {
         let metadata = ZonedMetadata {
             zone_len: 314,
             aggregate_specs: Arc::new([aggregate_fn.serialize_proto()?]),
+            logical_stats: true,
         };
 
         let deserialized = ZonedMetadata::deserialize(&metadata.serialize())?;
@@ -385,6 +420,8 @@ mod tests {
         let bytes = b"\x01\x08\x08\x12\x0c\x0a\x0avortex.sum";
         let metadata = ZonedMetadata::deserialize(bytes)?;
         assert_eq!(metadata.zone_len, 8);
+        // Metadata written before `logical_stats` existed does not claim logical statistics.
+        assert!(!metadata.logical_stats);
 
         let aggregate_fns = try_aggregate_fns_from_specs(&metadata.aggregate_specs, &SESSION)?
             .expect("known aggregates resolve");
@@ -478,6 +515,7 @@ mod tests {
         let metadata = ZonedMetadata {
             zone_len: 3,
             aggregate_specs: Arc::new([]),
+            logical_stats: true,
         };
         let children = OwnedLayoutChildren::layout_children(vec![]);
         let build_read_ctx = ReadContext::new([]);
@@ -518,6 +556,7 @@ mod tests {
         let metadata = ZonedMetadata {
             zone_len: 8,
             aggregate_specs: Arc::new([unknown_aggregate_spec("vortex.test.unknown")]),
+            logical_stats: true,
         };
 
         let layout = build_from_metadata(
@@ -553,6 +592,7 @@ mod tests {
         let metadata = ZonedMetadata {
             zone_len: 8,
             aggregate_specs: Arc::new([unknown_aggregate_spec("vortex.test.unknown")]),
+            logical_stats: true,
         };
 
         let result = build_from_metadata(
