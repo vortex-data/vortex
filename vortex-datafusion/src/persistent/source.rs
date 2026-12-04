@@ -703,8 +703,10 @@ impl FileSource for VortexSource {
         let input_groups = pruned_groups.as_deref().unwrap_or(&config.file_groups);
         let file_count = input_groups.iter().map(FileGroup::len).sum::<usize>();
         let file_groups = if can_prune && has_pruned_inputs && file_count < target_partitions {
-            // Avoid splitting a small set of files retained by pruning. A static predicate
-            // alone does not justify reducing DataFusion's scan and exchange parallelism.
+            // V2 scans parallelize chunks within a file. When pruning leaves fewer files than
+            // target partitions, keep one group per retained file instead of repeating scan
+            // setup and dictionary decoding for many tiny byte ranges. A static predicate that
+            // excludes nothing does not justify less scan and exchange parallelism.
             if file_count == 0 {
                 vec![FileGroup::default()]
             } else {
@@ -737,10 +739,15 @@ impl FileSource for VortexSource {
             config.clone()
         };
         repartitioned.file_groups = file_groups;
-        let mut source = self.clone();
-        source.pruned_file_inputs = (can_prune && has_pruned_inputs)
+
+        let pruned_file_inputs = (can_prune && has_pruned_inputs)
             .then(|| Arc::new(PrunedFileInputs::new(&repartitioned)));
-        repartitioned.file_source = Arc::new(source);
+        if pruned_file_inputs.is_some() || self.pruned_file_inputs.is_some() {
+            let mut source = self.clone();
+            source.pruned_file_inputs = pruned_file_inputs;
+            repartitioned.file_source = Arc::new(source);
+        }
+
         Ok(Some(repartitioned))
     }
 
@@ -1145,10 +1152,9 @@ mod tests {
 
     #[test]
     fn repartition_preserves_ranges_when_crossing_target_threshold() -> anyhow::Result<()> {
-        let source = pruning_test_source();
         let mut config = FileScanConfigBuilder::new(
             ObjectStoreUrl::local_filesystem(),
-            Arc::new(source.clone()),
+            Arc::new(pruning_test_source()),
         )
         .with_file(pruning_test_file(
             "excluded",
@@ -1316,10 +1322,9 @@ mod tests {
 
     #[test]
     fn repartition_preserves_existing_ranges_across_repeated_calls() -> anyhow::Result<()> {
-        let source = pruning_test_source();
         let mut config = FileScanConfigBuilder::new(
             ObjectStoreUrl::local_filesystem(),
-            Arc::new(source.clone()),
+            Arc::new(pruning_test_source()),
         )
         .with_file_group(FileGroup::new(vec![
             pruning_test_file("excluded", Precision::Exact(ScalarValue::Int32(Some(1)))),
