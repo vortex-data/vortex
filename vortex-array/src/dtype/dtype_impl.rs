@@ -74,6 +74,15 @@ impl DType {
         }
     }
 
+    /// Whether changing the top-level nullability to non-nullable is supported.
+    pub(crate) fn has_non_nullable_form(&self) -> bool {
+        match self {
+            Null => false,
+            Extension(ext) => ext.has_non_nullable_form(),
+            _ => true,
+        }
+    }
+
     /// Get a new `DType` with [`Nullability::NonNullable`] (but otherwise the same as `self`)
     pub fn as_nonnullable(&self) -> Self {
         self.with_nullability(Nullability::NonNullable)
@@ -86,7 +95,9 @@ impl DType {
 
     /// Get a new DType with the given nullability (but otherwise the same as `self`).
     ///
-    /// Invoking .with_nullability(NonNullable) on DType::Null panics.
+    /// # Panics
+    ///
+    /// Panics if the dtype has no non-nullable form and `NonNullable` is requested.
     pub fn with_nullability(&self, nullability: Nullability) -> Self {
         match self {
             Null if nullability == Nullability::NonNullable => {
