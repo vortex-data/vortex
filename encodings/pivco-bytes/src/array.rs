@@ -708,20 +708,89 @@ impl PivcoBytes {
     }
 }
 
+/// Spreads each bit of a byte over a whole byte of a `u64`: bit `i` set gives byte `i` all ones.
+const BYTE_MASKS: [u64; 256] = {
+    let mut table = [0u64; 256];
+    let mut b = 0;
+    while b < 256 {
+        let mut i = 0;
+        while i < 8 {
+            if (b >> i) & 1 == 1 {
+                table[b] |= 0xFF << (8 * i);
+            }
+            i += 1;
+        }
+        b += 1;
+    }
+    table
+};
+
+/// Replaces every null slot of `out` with `fill`, eight bytes at a time.
+fn select_valid(out: &mut [u8], valid: &BitBuffer, fill: u8) {
+    let fill = u64::from_le_bytes([fill; 8]);
+    let select = |group: [u8; 8], keep: u64| {
+        ((u64::from_le_bytes(group) & keep) | (fill & !keep)).to_le_bytes()
+    };
+    let mut words = valid.chunks().iter_padded();
+    let (chunks, tail) = out.as_chunks_mut::<64>();
+    for (chunk, word) in chunks.iter_mut().zip(&mut words) {
+        if word == u64::MAX {
+            continue;
+        }
+        let (groups, _) = chunk.as_chunks_mut::<8>();
+        for (k, group) in groups.iter_mut().enumerate() {
+            let keep = BYTE_MASKS[((word >> (8 * k)) & 0xFF) as usize];
+            *group = select(*group, keep);
+        }
+    }
+    if let Some(word) = words.next() {
+        for (k, group) in tail.chunks_mut(8).enumerate() {
+            let keep = BYTE_MASKS[((word >> (8 * k)) & 0xFF) as usize];
+            let mut bytes = [0u8; 8];
+            bytes[..group.len()].copy_from_slice(group);
+            let len = group.len();
+            group.copy_from_slice(&select(bytes, keep)[..len]);
+        }
+    }
+}
+
 /// Copies `values`, replacing every null slot with the most common valid byte.
+///
+/// Zeroes the nulls first, eight bytes at a time, so the histogram can run over every byte
+/// without looking at validity: the zeroed nulls are then taken back off the count of `0`.
 fn fill_nulls(values: &[u8], valid: &BitBuffer) -> Vec<u8> {
-    let mut counts = [0u64; 256];
-    for (&v, is_valid) in values.iter().zip(valid.iter()) {
-        counts[usize::from(v)] += u64::from(is_valid);
+    debug_assert_eq!(values.len(), valid.len());
+    let null_count = (valid.len() - valid.true_count()) as u64;
+    let mut out = values.to_vec();
+    if null_count == 0 {
+        return out;
+    }
+    select_valid(&mut out, valid, 0);
+
+    // Four interleaved histograms break the store-to-load dependency on repeated bytes.
+    let mut counts = [[0u64; 256]; 4];
+    let (quads, rest) = out.as_chunks::<4>();
+    for q in quads {
+        counts[0][usize::from(q[0])] += 1;
+        counts[1][usize::from(q[1])] += 1;
+        counts[2][usize::from(q[2])] += 1;
+        counts[3][usize::from(q[3])] += 1;
+    }
+    for &v in rest {
+        counts[0][usize::from(v)] += 1;
     }
     let fill = (0..=u8::MAX)
-        .max_by_key(|&b| counts[usize::from(b)])
+        .max_by_key(|&b| {
+            let b = usize::from(b);
+            let total = counts[0][b] + counts[1][b] + counts[2][b] + counts[3][b];
+            if b == 0 { total - null_count } else { total }
+        })
         .unwrap_or_default();
-    values
-        .iter()
-        .zip(valid.iter())
-        .map(|(&v, is_valid)| if is_valid { v } else { fill })
-        .collect()
+
+    if fill != 0 {
+        select_valid(&mut out, valid, fill);
+    }
+    out
 }
 
 impl VTable for PivcoBytes {
@@ -817,5 +886,52 @@ impl OperationsVTable<PivcoBytes> for PivcoBytes {
         }
         let value = array.data().get(index)?;
         Ok(Scalar::primitive(value, array.dtype().nullability()))
+    }
+}
+
+#[cfg(test)]
+mod fill_nulls_tests {
+    use vortex_buffer::BitBuffer;
+
+    use super::fill_nulls;
+
+    /// Fills by the per-bit definition, to check the word-at-a-time version against.
+    fn reference(values: &[u8], valid: &BitBuffer) -> Vec<u8> {
+        let mut counts = [0u64; 256];
+        for (&v, ok) in values.iter().zip(valid.iter()) {
+            counts[usize::from(v)] += u64::from(ok);
+        }
+        let fill = (0..=u8::MAX)
+            .max_by_key(|&b| counts[usize::from(b)])
+            .unwrap_or_default();
+        values
+            .iter()
+            .zip(valid.iter())
+            .map(|(&v, ok)| if ok { v } else { fill })
+            .collect()
+    }
+
+    #[test]
+    fn matches_per_bit_fill() {
+        let len = 1000;
+        let values: Vec<u8> = (0..len + 13)
+            .map(|i| u8::try_from((i * 7) % 11).unwrap_or_default())
+            .collect();
+        let patterns: [fn(usize) -> bool; 4] = [
+            |i| i % 3 != 0,
+            |i| !(64..200).contains(&i),
+            |i| (64..128).contains(&i),
+            |_| true,
+        ];
+        for pattern in patterns {
+            let full = BitBuffer::from_iter((0..len + 13).map(pattern));
+            // A sliced buffer starts at a bit offset that is not a word boundary.
+            let sliced = full.slice(13..len + 13);
+            assert_eq!(fill_nulls(&values, &full), reference(&values, &full));
+            assert_eq!(
+                fill_nulls(&values[13..], &sliced),
+                reference(&values[13..], &sliced)
+            );
+        }
     }
 }
