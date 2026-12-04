@@ -249,7 +249,7 @@ impl WriteFlatBuffer for PostscriptSegment {
                 length: self.length,
                 alignment_exponent: self.alignment.exponent(),
                 _compression: None,
-                _encryption: None,
+                encryption: None,
             },
         ))
     }
