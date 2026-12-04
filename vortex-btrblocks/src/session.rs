@@ -73,6 +73,9 @@ impl Default for CompressionSession {
             &DELTA_SCHEME,
             // `u8` only, and only where the `unstable` edition permits `vortex.pivco_bytes`.
             &integer::PivcoBytesScheme,
+            // `u16` only, such as OnPair token codes, where the `unstable` edition permits
+            // `vortex.pivco_tokens`.
+            &integer::PivcoTokensScheme,
             #[cfg(feature = "pco")]
             &integer::PcoScheme,
             ////////////////////////////////////////////////////////////////////////////////////

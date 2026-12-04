@@ -19,6 +19,7 @@ arrays = [
     "vortex.patched.integer",
     "vortex.pivco_bytes",
     "vortex.pivco_string",
+    "vortex.pivco_tokens",
 ]
 layouts = []
 dtypes = [
@@ -36,6 +37,7 @@ arrays = [
     "vortex.patched.integer",
     "vortex.pivco_bytes",
     "vortex.pivco_string",
+    "vortex.pivco_tokens",
 ]
 layouts = []
 dtypes = [
