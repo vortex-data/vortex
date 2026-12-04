@@ -24,7 +24,6 @@ use vortex_expr::BoundExpression;
 use vortex_expr::ScalarFnExprExt;
 use vortex_expr::bound::and;
 use vortex_expr::bound::and_collect;
-use vortex_expr::bound::compare;
 use vortex_expr::bound::compare_with_mode;
 use vortex_expr::bound::eq;
 use vortex_expr::bound::gt;
@@ -110,8 +109,18 @@ impl StatsRewriteRule for BetweenStatsRewrite {
         let lower = expr.child(1).clone();
         let upper = expr.child(2).clone();
 
-        let lhs = compare(options.lower_strict.to_operator(), lower, arr.clone());
-        let rhs = compare(options.upper_strict.to_operator(), arr, upper);
+        let lhs = compare_with_mode(
+            options.lower_strict.to_operator(),
+            CompareMode::TOTAL_ORDER,
+            lower,
+            arr.clone(),
+        )?;
+        let rhs = compare_with_mode(
+            options.upper_strict.to_operator(),
+            CompareMode::TOTAL_ORDER,
+            arr,
+            upper,
+        )?;
         falsify(&and(lhs, rhs), session)
     }
 
@@ -125,8 +134,18 @@ impl StatsRewriteRule for BetweenStatsRewrite {
         let lower = expr.child(1).clone();
         let upper = expr.child(2).clone();
 
-        let lhs = compare(options.lower_strict.to_operator(), lower, arr.clone());
-        let rhs = compare(options.upper_strict.to_operator(), arr, upper);
+        let lhs = compare_with_mode(
+            options.lower_strict.to_operator(),
+            CompareMode::TOTAL_ORDER,
+            lower,
+            arr.clone(),
+        )?;
+        let rhs = compare_with_mode(
+            options.upper_strict.to_operator(),
+            CompareMode::TOTAL_ORDER,
+            arr,
+            upper,
+        )?;
         satisfy(&and(lhs, rhs), session)
     }
 }
@@ -146,7 +165,9 @@ impl StatsRewriteRule for IsNanNaNCountStatsRewrite {
         expr: &BoundExpression,
         session: &VortexSession,
     ) -> VortexResult<Option<BoundExpression>> {
-        Ok(nan_count(expr.child(0), session).map(|nan_count| eq(nan_count, lit(0u64))))
+        nan_count(expr.child(0), session)
+            .map(|nan_count| eq(nan_count, lit(0u64)))
+            .transpose()
     }
 
     fn satisfy(
@@ -154,7 +175,9 @@ impl StatsRewriteRule for IsNanNaNCountStatsRewrite {
         expr: &BoundExpression,
         session: &VortexSession,
     ) -> VortexResult<Option<BoundExpression>> {
-        Ok(nan_count(expr.child(0), session).map(|nan_count| eq(nan_count, row_count())))
+        nan_count(expr.child(0), session)
+            .map(|nan_count| eq(nan_count, row_count()))
+            .transpose()
     }
 }
 
@@ -222,29 +245,22 @@ impl StatsRewriteRule for LikeStatsRewrite {
         };
 
         let source = expr.child(0);
+        let Some((source_min, source_max)) = min(source, session).zip(max(source, session)) else {
+            return Ok(None);
+        };
         Ok(match LikeVariant::from_str(pattern) {
-            Some(LikeVariant::Exact(text)) => {
-                min(source, session)
-                    .zip(max(source, session))
-                    .map(|(source_min, source_max)| {
-                        or(
-                            gt(source_min, lit(text.as_ref())),
-                            lt(source_max, lit(text.as_ref())),
-                        )
-                    })
-            }
+            Some(LikeVariant::Exact(text)) => Some(or(
+                gt(source_min, lit(text.as_ref()))?,
+                lt(source_max, lit(text.as_ref()))?,
+            )),
             Some(LikeVariant::Prefix(prefix)) => {
                 let Some(successor) = prefix.to_string().increment().ok() else {
                     return Ok(None);
                 };
-                min(source, session)
-                    .zip(max(source, session))
-                    .map(|(source_min, source_max)| {
-                        or(
-                            gt_eq(source_min, lit(successor)),
-                            lt(source_max, lit(prefix.as_ref())),
-                        )
-                    })
+                Some(or(
+                    gt_eq(source_min, lit(successor))?,
+                    lt(source_max, lit(prefix.as_ref()))?,
+                ))
             }
             None => None,
         })
@@ -380,16 +396,20 @@ fn list_contains_falsify<P: NonNanProof>(
     };
 
     let cmp = |operator, a, b| compare_with_mode(operator, stat_compare_mode, a, b);
-    let per_element = || {
-        and_collect(elements.iter().map(|value| {
-            or(
-                cmp(CompareOperator::Lt, value_max.clone(), lit(value.clone())),
-                cmp(CompareOperator::Gt, value_min.clone(), lit(value.clone())),
-            )
-        }))
+    let per_element = || -> VortexResult<Option<BoundExpression>> {
+        let comparisons = elements
+            .iter()
+            .map(|value| {
+                Ok(or(
+                    cmp(CompareOperator::Lt, value_max.clone(), lit(value.clone()))?,
+                    cmp(CompareOperator::Gt, value_min.clone(), lit(value.clone()))?,
+                ))
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        Ok(and_collect(comparisons))
     };
     let value_predicate = if elements.len() <= MAX_LIST_ELEMENT_FALSIFICATIONS {
-        per_element()
+        per_element()?
     } else if stat_compare_mode.is_total_order()
         && SortedValues::supports(list.element_dtype())
         && [&value_min, &value_max]
@@ -400,11 +420,11 @@ fn list_contains_falsify<P: NonNanProof>(
         Some(SetDisjoint.try_new_bound_expr(values, [value_min.clone(), value_max.clone()])?)
     } else if let Some((low, high)) = non_null_bounds(&elements) {
         Some(or(
-            cmp(CompareOperator::Lt, value_max.clone(), lit(low.clone())),
-            cmp(CompareOperator::Gt, value_min.clone(), lit(high.clone())),
+            cmp(CompareOperator::Lt, value_max.clone(), lit(low.clone()))?,
+            cmp(CompareOperator::Gt, value_min.clone(), lit(high.clone()))?,
         ))
     } else {
-        per_element()
+        per_element()?
     };
     value_predicate
         .map(|value_predicate| with_non_nan_guards::<P>([needle], value_predicate, session))

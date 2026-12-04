@@ -216,7 +216,7 @@ fn bound_constructors_preserve_order_and_types() -> VortexResult<()> {
     let root = bound::root(scope.clone());
     let value = bound::get_item("value", root);
     let literal = bound::lit(5i32);
-    let condition = bound::gt(value.clone(), literal.clone());
+    let condition = bound::gt(value.clone(), literal.clone())?;
     assert_eq!(condition.dtype(), &DType::Bool(Nullability::NonNullable));
     assert_eq!(condition.children(), &[value.clone(), literal.clone()]);
 

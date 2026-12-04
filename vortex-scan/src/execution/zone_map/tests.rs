@@ -53,6 +53,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::Expression;
 use vortex_expr::cast;
+use vortex_expr::compare_with_mode;
 use vortex_expr::gt;
 use vortex_expr::gt_eq;
 use vortex_expr::is_not_null;
@@ -344,7 +345,12 @@ fn float_min_max_stat_fn_requires_nan_count() {
     .unwrap();
     let ctx = &mut SESSION.create_execution_ctx();
 
-    let expr = gt(root(), lit(5.0f32));
+    let expr = compare_with_mode(
+        CompareOperator::Gt,
+        CompareMode::TOTAL_ORDER,
+        root(),
+        lit(5.0f32),
+    );
     let pruning_expr = falsify(&expr, PType::F32.into());
     let mask = zone_map.prune(&pruning_expr, &SESSION).unwrap();
     assert_arrays_eq!(
