@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 
 use async_stream::try_stream;
@@ -310,30 +311,55 @@ impl ChunksBuffer {
     }
 }
 
-/// Halves the canonical `block`, which holds `nbytes` bytes, by rows until each part holds less
-/// than twice `target` bytes or is a single row. The parts are canonical too.
+/// Splits the canonical `block`, which holds `nbytes` bytes, into compacted canonical parts by
+/// halving it by rows until each part holds less than twice `target` bytes or is a single row.
 fn split_oversized(
     block: ArrayRef,
     nbytes: u64,
     target: Option<u64>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<ArrayRef>> {
-    let oversized = target.is_some_and(|target| nbytes >= target.saturating_mul(2));
-    if !oversized || block.len() <= 1 {
+    let Some(target) = target else {
+        return Ok(vec![block]);
+    };
+    let mut ranges = Vec::new();
+    halve_oversized(&block, 0..block.len(), nbytes, target, &mut ranges, ctx)?;
+    if ranges.len() == 1 {
         return Ok(vec![block]);
     }
-    let mid = block.len() / 2;
-    // Slices are lazy, and the child expects canonical blocks.
-    let left = block.slice(0..mid)?.execute::<Canonical>(ctx)?.into_array();
-    let right = block
-        .slice(mid..block.len())?
-        .execute::<Canonical>(ctx)?
-        .into_array();
-    let left_bytes = exact_size(&left, ctx)?;
+    // A slice still holds the buffers of the whole block, so compact each part to drop the bytes
+    // that its rows do not reference.
+    ranges
+        .into_iter()
+        .map(|range| {
+            block
+                .slice(range)?
+                .execute::<Canonical>(ctx)?
+                .compact(ctx)
+                .map(IntoArray::into_array)
+        })
+        .collect()
+}
+
+/// Appends to `ranges` the parts that halving `rows` of `block`, which hold `nbytes` bytes,
+/// leaves.
+fn halve_oversized(
+    block: &ArrayRef,
+    rows: Range<usize>,
+    nbytes: u64,
+    target: u64,
+    ranges: &mut Vec<Range<usize>>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    if nbytes < target.saturating_mul(2) || rows.len() <= 1 {
+        ranges.push(rows);
+        return Ok(());
+    }
+    let mid = rows.start + rows.len() / 2;
+    let left_bytes = exact_size(&block.slice(rows.start..mid)?, ctx)?;
     let right_bytes = nbytes.saturating_sub(left_bytes);
-    let mut parts = split_oversized(left, left_bytes, target, ctx)?;
-    parts.extend(split_oversized(right, right_bytes, target, ctx)?);
-    Ok(parts)
+    halve_oversized(block, rows.start..mid, left_bytes, target, ranges, ctx)?;
+    halve_oversized(block, mid..rows.end, right_bytes, target, ranges, ctx)
 }
 
 /// The bytes a block's rows reference, or the bytes it holds for a dtype that cannot be
@@ -385,6 +411,7 @@ mod tests {
     use crate::arrays::shared::Shared;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
@@ -705,26 +732,30 @@ mod tests {
         );
 
         let stream = array.to_array_stream().sequenced(ptr);
+        let sink = Arc::<TestSegments>::clone(&segments);
         let layout = block_on(|handle| async move {
             let session = new_session().with_handle(handle);
             strategy
-                .write_stream(
-                    ctx.into(),
-                    Arc::<TestSegments>::clone(&segments),
-                    stream,
-                    eof,
-                    &session,
-                )
+                .write_stream(ctx.into(), sink, stream, eof, &session)
                 .await
         })?;
 
         // Each row references a 16-byte view plus 64 KiB, so the 64 rows hold just over 4 MiB and
-        // halve twice: four parts of 16 rows.
+        // halve twice: four parts of 16 rows. Each part writes only the bytes of its own rows,
+        // rather than the buffers of the whole block.
         assert_eq!(layout.row_count(), NUM_ROWS as u64);
         assert_eq!(layout.nchildren(), 4);
         for i in 0..4 {
             let child = layout.slot(i)?.vortex_expect("chunk slot present");
             assert_eq!(child.row_count(), 16);
+            for id in child.segment_ids() {
+                let segment = block_on(|_| segments.request(id))?;
+                assert!(
+                    segment.len() < 2 << 20,
+                    "part {i} writes {} bytes",
+                    segment.len()
+                );
+            }
         }
         Ok(())
     }
