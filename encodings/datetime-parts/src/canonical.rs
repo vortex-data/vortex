@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::cell::Cell;
 use std::mem::MaybeUninit;
 
 use num_traits::AsPrimitive;
@@ -20,9 +21,11 @@ use vortex_compute::lane_kernels::IndexedSource;
 use vortex_compute::lane_kernels::IndexedSourceExt;
 use vortex_compute::lane_kernels::LaneZip;
 use vortex_compute::lane_kernels::Repeat;
-use vortex_error::VortexExpect as _;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
+use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
+use vortex_mask::Mask;
 use vortex_temporal::arrays::TemporalArray;
 use vortex_temporal::datetime::TimeUnit;
 use vortex_temporal::datetime::Timestamp;
@@ -66,6 +69,15 @@ pub fn decode_to_temporal(
     let mut values = BufferMut::<i64>::with_capacity_in(len, ctx.allocator().clone());
     let out = &mut values.spare_capacity_mut()[..len];
 
+    let mut mask_cache: Option<Mask> = None;
+    let is_valid = |idx: usize| -> VortexResult<bool> {
+        let mask = match &mask_cache {
+            Some(mask) => mask,
+            None => mask_cache.insert(validity.execute_mask(len, ctx)?),
+        };
+        Ok(mask.value(idx))
+    };
+
     match_each_integer_ptype!(days.ptype(), |D| {
         let days = days.as_slice::<D>();
         match (&seconds, &subseconds) {
@@ -75,6 +87,7 @@ pub fn decode_to_temporal(
                 Repeat::new(*subseconds, len),
                 divisor,
                 out,
+                is_valid,
             ),
             (TimePart::Constant(seconds), TimePart::Values(subseconds)) => combine_parts(
                 days,
@@ -82,6 +95,7 @@ pub fn decode_to_temporal(
                 subseconds.as_slice::<i32>(),
                 divisor,
                 out,
+                is_valid,
             ),
             (TimePart::Values(seconds), TimePart::Constant(subseconds)) => combine_parts(
                 days,
@@ -89,6 +103,7 @@ pub fn decode_to_temporal(
                 Repeat::new(*subseconds, len),
                 divisor,
                 out,
+                is_valid,
             ),
             (TimePart::Values(seconds), TimePart::Values(subseconds)) => combine_parts(
                 days,
@@ -96,10 +111,11 @@ pub fn decode_to_temporal(
                 subseconds.as_slice::<i32>(),
                 divisor,
                 out,
+                is_valid,
             ),
         }
-    });
-    // SAFETY: `combine_parts` writes every lane of `out`, which spans exactly `len` items.
+    })?;
+    // SAFETY: `combine_parts` initializes every lane of `out` even on error, and returned Ok.
     unsafe { values.set_len(len) };
 
     Ok(TemporalArray::new_timestamp(
@@ -120,12 +136,12 @@ enum TimePart {
 impl TimePart {
     fn try_new(part: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
         if let Some(constant) = part.as_constant() {
-            return Ok(Self::Constant(
-                constant
-                    .as_primitive()
-                    .as_::<i64>()
-                    .vortex_expect("non-nullable"),
-            ));
+            let value = constant
+                .as_primitive()
+                .as_opt::<i64>()
+                .flatten()
+                .ok_or_else(|| vortex_err!("DateTimeParts constant time part out of i64 range"))?;
+            return Ok(Self::Constant(value));
         }
 
         // `split_temporal` produces `i32` seconds and subseconds, so this cast is normally a no-op.
@@ -138,27 +154,72 @@ impl TimePart {
     }
 }
 
+#[inline]
+fn combine_timestamp_value<D: Copy + TryInto<i64>>(
+    day: D,
+    second: i64,
+    subsecond: i64,
+    day_scale: i64,
+    divisor: i64,
+) -> Option<i64> {
+    let day: i64 = day.try_into().ok()?;
+    day.checked_mul(day_scale)?
+        .checked_add(second.checked_mul(divisor)?)?
+        .checked_add(subsecond)
+}
+
 /// Writes `days * 86_400 * divisor + seconds * divisor + subseconds` for every lane of `out`.
+///
+/// Every element of `out` is always initialized (with `0` on overflow) so callers backed by
+/// uninitialized buffers remain sound even when an overflow error is returned.
 pub(crate) fn combine_parts<D, S, U>(
     days: &[D],
     seconds: S,
     subseconds: U,
     divisor: i64,
     out: &mut [MaybeUninit<i64>],
-) where
-    D: Copy + AsPrimitive<i64>,
-    S: IndexedSource,
+    mut is_valid: impl FnMut(usize) -> VortexResult<bool>,
+) -> VortexResult<()>
+where
+    D: Copy + TryInto<i64>,
+    S: IndexedSource + Copy,
     S::Item: AsPrimitive<i64>,
-    U: IndexedSource,
+    U: IndexedSource + Copy,
     U::Item: AsPrimitive<i64>,
 {
     let day_scale = SECONDS_PER_DAY * divisor;
+    let overflow = Cell::new(false);
     LaneZip::new(LaneZip::new(days, seconds), subseconds).map_into(
         out,
-        |((day, second), subsecond)| {
-            day.as_() * day_scale + second.as_() * divisor + subsecond.as_()
+        |((day, second), subsecond)| match combine_timestamp_value(
+            day,
+            second.as_(),
+            subsecond.as_(),
+            day_scale,
+            divisor,
+        ) {
+            Some(ts) => ts,
+            None => {
+                overflow.set(true);
+                0
+            }
         },
     );
+    if overflow.get() {
+        for (idx, &day) in days.iter().enumerate() {
+            if is_valid(idx)? {
+                // SAFETY: `LaneZip::new` checked that `seconds` and `subseconds` have length
+                // `days.len()`, and `idx < days.len()`.
+                let second = unsafe { seconds.get_unchecked(idx) }.as_();
+                // SAFETY: same length invariant checked by `LaneZip::new`.
+                let subsecond = unsafe { subseconds.get_unchecked(idx) }.as_();
+                if combine_timestamp_value(day, second, subsecond, day_scale, divisor).is_none() {
+                    vortex_bail!("Timestamp overflow when combining DateTimeParts");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -351,6 +412,107 @@ mod test {
             .into_array(),
             &mut ctx,
         )?;
+        assert_arrays_eq!(decoded, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::seconds(TimeUnit::Seconds, i64::MAX)]
+    #[case::milliseconds(TimeUnit::Milliseconds, i64::MAX / 86_400_000 + 1)]
+    #[case::microseconds(TimeUnit::Microseconds, i64::MAX / 86_400_000_000 + 1)]
+    #[case::nanoseconds(TimeUnit::Nanoseconds, i32::MAX as i64)]
+    fn decode_overflow_days_returns_error(
+        #[case] unit: TimeUnit,
+        #[case] days: i64,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = vortex_array::dtype::DType::Extension(
+            vortex_temporal::datetime::Timestamp::new(
+                unit,
+                vortex_array::dtype::Nullability::NonNullable,
+            )
+            .erased(),
+        );
+        let array = DateTimeParts::try_new(
+            dtype,
+            buffer![days].into_array(),
+            ConstantArray::new(0i32, 1).into_array(),
+            ConstantArray::new(0i32, 1).into_array(),
+        )?
+        .into_array();
+
+        let err = execute_storage(array, &mut ctx).unwrap_err();
+        assert!(err.to_string().contains("overflow"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn decode_overflow_constant_seconds_returns_error() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = vortex_array::dtype::DType::Extension(
+            vortex_temporal::datetime::Timestamp::new(
+                TimeUnit::Milliseconds,
+                vortex_array::dtype::Nullability::NonNullable,
+            )
+            .erased(),
+        );
+        let array = DateTimeParts::try_new(
+            dtype,
+            buffer![0i32, 0i32].into_array(),
+            ConstantArray::new(i64::MAX, 2).into_array(),
+            ConstantArray::new(0i32, 2).into_array(),
+        )?
+        .into_array();
+
+        let err = execute_storage(array, &mut ctx).unwrap_err();
+        assert!(err.to_string().contains("overflow"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn decode_overflow_u64_days_out_of_range_returns_error() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = vortex_array::dtype::DType::Extension(
+            vortex_temporal::datetime::Timestamp::new(
+                TimeUnit::Seconds,
+                vortex_array::dtype::Nullability::NonNullable,
+            )
+            .erased(),
+        );
+        let array = DateTimeParts::try_new(
+            dtype,
+            buffer![0u64, u64::MAX].into_array(),
+            ConstantArray::new(0i32, 2).into_array(),
+            ConstantArray::new(0i32, 2).into_array(),
+        )?
+        .into_array();
+
+        let err = execute_storage(array, &mut ctx).unwrap_err();
+        assert!(err.to_string().contains("overflow"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn decode_ignores_overflow_in_null_days() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let validity = Validity::from_iter([true, false]);
+        let dtype = vortex_array::dtype::DType::Extension(
+            vortex_temporal::datetime::Timestamp::new(
+                TimeUnit::Nanoseconds,
+                vortex_array::dtype::Nullability::Nullable,
+            )
+            .erased(),
+        );
+        let array = DateTimeParts::try_new(
+            dtype,
+            PrimitiveArray::new(buffer![1i64, i64::MAX], validity.clone()).into_array(),
+            ConstantArray::new(0i32, 2).into_array(),
+            ConstantArray::new(0i32, 2).into_array(),
+        )?
+        .into_array();
+
+        let decoded = execute_storage(array, &mut ctx)?;
+        let expected = PrimitiveArray::new(buffer![86_400_000_000_000i64, 0], validity);
         assert_arrays_eq!(decoded, expected, &mut ctx);
         Ok(())
     }

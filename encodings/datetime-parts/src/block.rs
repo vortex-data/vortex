@@ -8,6 +8,7 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 
 use num_traits::AsPrimitive;
+use num_traits::Bounded;
 use vortex_array::ArrayRef;
 use vortex_array::arrays::Primitive;
 use vortex_array::block::Block;
@@ -54,6 +55,20 @@ pub(crate) fn days_block_op(
     }))
 }
 
+fn time_range_fits_in_i64<T: Bounded + AsPrimitive<i64>>(
+    base: i64,
+    scale: i64,
+    suffix: i64,
+) -> bool {
+    let fits = |val: i64| {
+        val.checked_mul(scale)
+            .and_then(|scaled| base.checked_add(scaled))
+            .and_then(|sum| sum.checked_add(suffix))
+            .is_some()
+    };
+    fits(T::min_value().as_()) && fits(T::max_value().as_())
+}
+
 fn units_per_second(dtype: &DType) -> Option<i64> {
     let DType::Extension(ext) = dtype else {
         return None;
@@ -67,8 +82,8 @@ fn units_per_second(dtype: &DType) -> Option<i64> {
     })
 }
 
-/// Reconstruct a single-day batch while decoding either time component. Keep wider inputs on
-/// the usual checked cast to i32, which can fail on out-of-range values.
+/// Reconstruct a single-day batch while decoding either time component. Keep wider inputs or
+/// overflowing constant combinations on the level-wise decode path, which validates and errors.
 pub(crate) fn time_block_op(
     dtype: &DType,
     time: &DType,
@@ -77,23 +92,34 @@ pub(crate) fn time_block_op(
     streaming_seconds: bool,
 ) -> Option<Box<dyn BlockOp>> {
     let divisor = units_per_second(dtype)?;
-    let day = days.as_constant()?.as_primitive().as_::<i64>()?;
-    let other = other.as_constant()?.as_primitive().as_::<i64>()?;
-    let day_base = day * (SECONDS_PER_DAY * divisor);
+    let day = days
+        .as_constant()?
+        .as_primitive()
+        .as_opt::<i64>()
+        .flatten()?;
+    let other = other
+        .as_constant()?
+        .as_primitive()
+        .as_opt::<i64>()
+        .flatten()?;
+    let day_base = day.checked_mul(SECONDS_PER_DAY * divisor)?;
     let (base, scale, suffix) = if streaming_seconds {
         (day_base, divisor, other)
     } else {
-        (day_base + other * divisor, 1, 0)
+        (day_base.checked_add(other.checked_mul(divisor)?)?, 1, 0)
     };
     macro_rules! op {
-        ($T:ty) => {
+        ($T:ty) => {{
+            if !time_range_fits_in_i64::<$T>(base, scale, suffix) {
+                return None;
+            }
             Box::new(CombineTime::<$T> {
                 base,
                 scale,
                 suffix,
                 _input: PhantomData,
             })
-        };
+        }};
     }
     Some(match time.as_ptype() {
         PType::U8 => op!(u8),
@@ -118,7 +144,7 @@ impl<T: NativePType + AsPrimitive<i64>> BlockOp for CombineTime<T> {
     }
 }
 
-fn combine_op<D: NativePType + AsPrimitive<i64>>(
+fn combine_op<D: NativePType + TryInto<i64>>(
     seconds: TimeColumn,
     subseconds: TimeColumn,
     divisor: i64,
@@ -142,7 +168,11 @@ enum TimeColumn {
 impl TimeColumn {
     fn new(part: &ArrayRef) -> Option<Self> {
         if let Some(constant) = part.as_constant() {
-            return constant.as_primitive().as_::<i64>().map(Self::Constant);
+            return constant
+                .as_primitive()
+                .as_opt::<i64>()
+                .flatten()
+                .map(Self::Constant);
         }
         (part.dtype() == &DType::Primitive(PType::I32, Nullability::NonNullable))
             .then(|| {
@@ -162,47 +192,58 @@ struct CombineParts<D> {
     _days: PhantomData<fn(D)>,
 }
 
-impl<D: NativePType + AsPrimitive<i64>> BlockOp for CombineParts<D> {
+impl<D: NativePType + TryInto<i64>> BlockOp for CombineParts<D> {
     fn process<'a>(&mut self, block: Block<'a>) -> VortexResult<Written<'a>> {
         let start = block.start();
+        let validity = &block.validity;
         let Values::Copy { input, out } = block.values else {
             vortex_bail!("DateTimeParts combines days into a block of its own");
         };
         let days = input.as_slice::<D>();
         let (len, divisor) = (days.len(), self.divisor);
         let rows = start..start + len;
-        let combine = |values: &mut [MaybeUninit<i64>]| match (&self.seconds, &self.subseconds) {
-            (TimeColumn::Constant(seconds), TimeColumn::Constant(subseconds)) => combine_parts(
-                days,
-                Repeat::new(*seconds, len),
-                Repeat::new(*subseconds, len),
-                divisor,
-                values,
-            ),
-            (TimeColumn::Constant(seconds), TimeColumn::Values(subseconds)) => combine_parts(
-                days,
-                Repeat::new(*seconds, len),
-                &subseconds[rows],
-                divisor,
-                values,
-            ),
-            (TimeColumn::Values(seconds), TimeColumn::Constant(subseconds)) => combine_parts(
-                days,
-                &seconds[rows],
-                Repeat::new(*subseconds, len),
-                divisor,
-                values,
-            ),
-            (TimeColumn::Values(seconds), TimeColumn::Values(subseconds)) => combine_parts(
-                days,
-                &seconds[rows.clone()],
-                &subseconds[rows],
-                divisor,
-                values,
-            ),
+        let is_valid = |idx: usize| Ok(validity.is_valid(idx));
+        let mut combine_result = Ok(());
+        let combine = |values: &mut [MaybeUninit<i64>]| {
+            combine_result = match (&self.seconds, &self.subseconds) {
+                (TimeColumn::Constant(seconds), TimeColumn::Constant(subseconds)) => combine_parts(
+                    days,
+                    Repeat::new(*seconds, len),
+                    Repeat::new(*subseconds, len),
+                    divisor,
+                    values,
+                    is_valid,
+                ),
+                (TimeColumn::Constant(seconds), TimeColumn::Values(subseconds)) => combine_parts(
+                    days,
+                    Repeat::new(*seconds, len),
+                    &subseconds[rows],
+                    divisor,
+                    values,
+                    is_valid,
+                ),
+                (TimeColumn::Values(seconds), TimeColumn::Constant(subseconds)) => combine_parts(
+                    days,
+                    &seconds[rows],
+                    Repeat::new(*subseconds, len),
+                    divisor,
+                    values,
+                    is_valid,
+                ),
+                (TimeColumn::Values(seconds), TimeColumn::Values(subseconds)) => combine_parts(
+                    days,
+                    &seconds[rows.clone()],
+                    &subseconds[rows],
+                    divisor,
+                    values,
+                    is_valid,
+                ),
+            };
         };
-        // SAFETY: `combine_parts` writes every value it is handed.
-        Ok(unsafe { out.fill_with(combine) })
+        // SAFETY: `combine_parts` initializes every value in `values` even on error.
+        let written = unsafe { out.fill_with(combine) };
+        combine_result?;
+        Ok(written)
     }
 
     /// The op reads days as one width and writes timestamps as another.
@@ -498,6 +539,65 @@ block_op 0 copy {days_ptype}->i64 scratch0 -> output"
         )?
         .into_array();
         assert_eq!(fusion_trace(array, &SESSION)?, "");
+        Ok(())
+    }
+
+    #[test]
+    fn fused_days_overflow_returns_error() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let days = FoR::encode(
+            PrimitiveArray::from_iter((0i32..).take(LEN).map(|i| i32::MAX - (i % 16))),
+            &mut ctx,
+        )?
+        .into_array();
+        let dtype = DType::Extension(
+            vortex_temporal::datetime::Timestamp::new(
+                TimeUnit::Nanoseconds,
+                vortex_array::dtype::Nullability::NonNullable,
+            )
+            .erased(),
+        );
+        let array = DateTimeParts::try_new(
+            dtype,
+            days,
+            ConstantArray::new(0i32, LEN).into_array(),
+            ConstantArray::new(0i32, LEN).into_array(),
+        )?
+        .into_array();
+        let err = array
+            .execute::<vortex_array::Canonical>(&mut ctx)
+            .unwrap_err();
+        assert!(err.to_string().contains("overflow"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn fused_time_overflow_returns_error() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let max_ns_day = i64::MAX / (crate::timestamp::SECONDS_PER_DAY * 1_000_000_000);
+        let seconds = FoR::encode(
+            PrimitiveArray::from_iter((0i32..).take(LEN).map(|i| 100_000 + (i % 16))),
+            &mut ctx,
+        )?
+        .into_array();
+        let dtype = DType::Extension(
+            vortex_temporal::datetime::Timestamp::new(
+                TimeUnit::Nanoseconds,
+                vortex_array::dtype::Nullability::NonNullable,
+            )
+            .erased(),
+        );
+        let array = DateTimeParts::try_new(
+            dtype,
+            ConstantArray::new(max_ns_day, LEN).into_array(),
+            seconds,
+            ConstantArray::new(0i32, LEN).into_array(),
+        )?
+        .into_array();
+        let err = array
+            .execute::<vortex_array::Canonical>(&mut ctx)
+            .unwrap_err();
+        assert!(err.to_string().contains("overflow"), "{err}");
         Ok(())
     }
 }
