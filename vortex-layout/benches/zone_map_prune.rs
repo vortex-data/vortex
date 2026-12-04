@@ -31,11 +31,14 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::memory::MemorySession;
 use vortex_array::optimizer::kernels::KernelSession;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::test_harness::mark_optimized;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_expr::BoundExpression;
 use vortex_expr::Expression;
+use vortex_expr::compare_with_mode;
 use vortex_expr::eq;
 use vortex_expr::gt;
 use vortex_expr::is_not_null;
@@ -296,8 +299,17 @@ fn int_gt(bencher: Bencher, num_zones: usize) {
 /// stores `nan_count` they lower to the same expression.
 #[divan::bench(args = ZONE_COUNTS)]
 fn float_gt(bencher: Bencher, num_zones: usize) {
-    static PREDICATE: LazyLock<BoundExpression> =
-        LazyLock::new(|| falsify(gt(root(), lit(5_000f64)), &f64_dtype()));
+    static PREDICATE: LazyLock<BoundExpression> = LazyLock::new(|| {
+        falsify(
+            compare_with_mode(
+                CompareOperator::Gt,
+                CompareMode::TOTAL_ORDER,
+                root(),
+                lit(5_000f64),
+            ),
+            &f64_dtype(),
+        )
+    });
     run(
         bencher,
         numeric_zone_map(f64_dtype(), num_zones),
