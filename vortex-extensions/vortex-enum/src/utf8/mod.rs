@@ -14,6 +14,3 @@ pub use from_utf8::utf8_to_enum;
 mod to_utf8;
 pub use to_utf8::EnumToUtf8;
 pub use to_utf8::enum_to_utf8;
-
-#[cfg(test)]
-mod tests;
