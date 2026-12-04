@@ -2,7 +2,7 @@
 name = "vortex-pivco-bytes"
 authors = { workspace = true }
 categories = { workspace = true }
-description = "Vortex PIVCO-Huffman wavelet-tree byte array encoding for u8 columns"
+description = "Vortex PIVCO-Huffman wavelet-tree byte encodings for u8 and string columns"
 edition = { workspace = true }
 include = { workspace = true }
 keywords = { workspace = true }
@@ -16,11 +16,13 @@ version = { workspace = true }
 workspace = true
 
 [dependencies]
+num-traits = { workspace = true }
 pivco = { workspace = true }
 prost = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
+vortex-functions = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 

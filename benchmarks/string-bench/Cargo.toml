@@ -33,6 +33,7 @@ vortex-btrblocks = { workspace = true }
 vortex-cloud = { workspace = true, features = ["hf"] }
 vortex-fsst = { workspace = true }
 vortex-onpair = { workspace = true }
+vortex-pivco-bytes = { workspace = true }
 
 [[bin]]
 name = "string-bench"

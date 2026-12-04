@@ -89,6 +89,7 @@ impl CompressionMode {
                     binary::VarBinScheme.id(),
                     // No CUDA decoder for PIVCO wavelet trees yet.
                     integer::PivcoBytesScheme.id(),
+                    string::PivcoStringScheme.id(),
                 ]);
                 // Both binary Zstd schemes are kept. Buffer-level compression preserves binary
                 // arrays' buffer layout for zero-conversion GPU decompression, but belongs to the
@@ -649,8 +650,9 @@ mod tests {
         Ok(())
     }
 
-    /// `vortex.pivco_bytes` is a member of the `unstable` edition only, so the scheme is used only
-    /// when that edition is enabled, and never by the CUDA preset, which cannot decode it.
+    /// `vortex.pivco_bytes` and `vortex.pivco_string` are members of the `unstable` edition only,
+    /// so their schemes are used only when that edition is enabled, and never by the CUDA preset,
+    /// which cannot decode them.
     #[rstest]
     #[case::stable(false)]
     #[case::unstable(true)]
@@ -671,13 +673,17 @@ mod tests {
         }
 
         let builder = BtrBlocksCompressorBuilder::from_session(&session);
-        let pivco = integer::PivcoBytesScheme.id();
-        let has = |preset: &BtrBlocksCompressorBuilder| {
-            preset.allowed_schemes().iter().any(|s| s.id() == pivco)
-        };
-        assert_eq!(has(&builder), unstable);
-        assert_eq!(has(&builder.clone().with_compact()), unstable);
-        assert!(!has(&builder.only_cuda_compatible()));
+        for pivco in [
+            integer::PivcoBytesScheme.id(),
+            string::PivcoStringScheme.id(),
+        ] {
+            let has = |preset: &BtrBlocksCompressorBuilder| {
+                preset.allowed_schemes().iter().any(|s| s.id() == pivco)
+            };
+            assert_eq!(has(&builder), unstable);
+            assert_eq!(has(&builder.clone().with_compact()), unstable);
+            assert!(!has(&builder.clone().only_cuda_compatible()));
+        }
         Ok(())
     }
 

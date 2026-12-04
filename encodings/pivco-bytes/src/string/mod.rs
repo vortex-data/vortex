@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! [`PivcoString`]: `Utf8` and `Binary` arrays whose row bytes are a [`PivcoBytes`] child.
+//!
+//! The rows' bytes are stored back to back in a `u8` child, which [`PivcoString::encode`] codes
+//! with [`PivcoBytes`], and the row boundaries in an integer `offsets` child, which the cascading
+//! compressor compresses further. Null rows store no bytes.
+
+use std::fmt::Display;
+use std::fmt::Formatter;
+use std::hash::Hasher;
+use std::ops::Range;
+
+use num_traits::AsPrimitive;
+use vortex_array::Array;
+use vortex_array::ArrayEq;
+use vortex_array::ArrayHash;
+use vortex_array::ArrayId;
+use vortex_array::ArrayParts;
+use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
+use vortex_array::EqMode;
+use vortex_array::ExecutionCtx;
+use vortex_array::ExecutionResult;
+use vortex_array::IntoArray;
+use vortex_array::TypedArrayRef;
+use vortex_array::array_slots;
+use vortex_array::arrays::Primitive;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::VarBinViewArray;
+use vortex_array::buffer::BufferHandle;
+use vortex_array::builders::VarBinViewBuilder;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
+use vortex_array::match_each_integer_ptype;
+use vortex_array::require_child;
+use vortex_array::require_validity;
+use vortex_array::scalar::Scalar;
+use vortex_array::validity::Validity;
+use vortex_array::vtable::OperationsVTable;
+use vortex_array::vtable::VTable;
+use vortex_array::vtable::ValidityVTable;
+use vortex_array::vtable::child_to_validity;
+use vortex_array::vtable::validity_to_child;
+use vortex_buffer::Buffer;
+use vortex_buffer::ByteBuffer;
+use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
+use vortex_error::vortex_panic;
+use vortex_session::registry::CachedId;
+
+use crate::ByteOptions;
+use crate::PivcoBytes;
+
+mod compute;
+mod plugin;
+#[cfg(test)]
+mod tests;
+
+/// The serialized and in-memory [`ArrayId`] of [`PivcoString`] (`"vortex.pivco_string"`).
+pub fn pivco_string_id() -> ArrayId {
+    static ID: CachedId = CachedId::new("vortex.pivco_string");
+    *ID
+}
+
+/// Serialized protobuf metadata for a [`PivcoStringArray`].
+///
+/// Children are, in order, the `u8` bytes, the offsets and, when `has_validity` is set, the
+/// validity.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct PivcoStringMetadata {
+    /// Length of the `bytes` child.
+    #[prost(uint64, tag = "1")]
+    pub bytes_len: u64,
+    /// PType of the `offsets` child.
+    #[prost(enumeration = "PType", tag = "2")]
+    pub offsets_ptype: i32,
+    /// Whether a validity child follows the offsets.
+    #[prost(bool, tag = "3")]
+    pub has_validity: bool,
+}
+
+/// A [`PivcoString`]-encoded Vortex array.
+pub type PivcoStringArray = Array<PivcoString>;
+
+/// Child slots of a [`PivcoStringArray`].
+#[array_slots(PivcoString)]
+pub struct PivcoStringSlots {
+    /// The rows' bytes back to back: a non-nullable `u8` array, normally [`PivcoBytes`].
+    #[slot(0)]
+    pub bytes: ArrayRef,
+    /// `len + 1` non-nullable integer row boundaries into `bytes`.
+    #[slot(1)]
+    pub offsets: ArrayRef,
+    /// Optional validity bitmap child (`None` for `NonNullable` and `AllValid`).
+    #[slot(2)]
+    pub validity_child: Option<ArrayRef>,
+}
+
+/// Marker struct for the `vortex.pivco_string` encoding.
+#[derive(Clone, Debug)]
+pub struct PivcoString;
+
+/// A [`PivcoStringArray`] keeps everything in its children.
+#[derive(Clone, Debug, Default)]
+pub struct PivcoStringData;
+
+impl Display for PivcoStringData {
+    fn fmt(&self, _f: &mut Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
+}
+
+impl ArrayHash for PivcoStringData {
+    fn array_hash<H: Hasher>(&self, _state: &mut H, _accuracy: EqMode) {}
+}
+
+impl ArrayEq for PivcoStringData {
+    fn array_eq(&self, _other: &Self, _accuracy: EqMode) -> bool {
+        true
+    }
+}
+
+/// Typed accessors for [`PivcoStringArray`] and `ArrayView<'_, PivcoString>`.
+pub trait PivcoStringArrayExt: TypedArrayRef<PivcoString> {
+    /// The array's [`Validity`], read from its validity slot.
+    #[inline]
+    fn pivco_string_validity(&self) -> Validity {
+        child_to_validity(self.validity_child(), self.dtype().nullability())
+    }
+}
+
+impl<T: TypedArrayRef<PivcoString>> PivcoStringArrayExt for T {}
+
+impl PivcoString {
+    /// Constructs a validated [`PivcoStringArray`] from its children.
+    pub fn try_new(
+        dtype: DType,
+        bytes: ArrayRef,
+        offsets: ArrayRef,
+        validity: Validity,
+    ) -> VortexResult<PivcoStringArray> {
+        let len = offsets.len().saturating_sub(1);
+        let slots = PivcoStringSlots {
+            bytes,
+            offsets,
+            validity_child: validity_to_child(&validity, len),
+        }
+        .into_slots();
+        Array::try_from_parts(ArrayParts::new(
+            PivcoString,
+            dtype,
+            len,
+            PivcoStringData,
+            slots,
+        ))
+    }
+
+    /// Encodes a `Utf8` or `Binary` array, coding its bytes with [`PivcoBytes`].
+    pub fn encode(
+        array: &VarBinViewArray,
+        opts: ByteOptions,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<PivcoStringArray> {
+        let validity = array.validity()?;
+        let mask = validity.execute_mask(array.len(), ctx)?;
+        let mut bytes = Vec::new();
+        let mut ends = Vec::with_capacity(array.len() + 1);
+        ends.push(0usize);
+        for i in 0..array.len() {
+            if mask.value(i) {
+                bytes.extend_from_slice(array.bytes_at(i).as_slice());
+            }
+            ends.push(bytes.len());
+        }
+        let offsets = if u32::try_from(bytes.len()).is_ok() {
+            PrimitiveArray::new(
+                ends.iter()
+                    .map(|&e| u32::try_from(e))
+                    .collect::<Result<Buffer<u32>, _>>()?,
+                Validity::NonNullable,
+            )
+        } else {
+            PrimitiveArray::new(
+                ends.iter().map(|&e| e as u64).collect::<Buffer<u64>>(),
+                Validity::NonNullable,
+            )
+        };
+        let bytes = PrimitiveArray::new(Buffer::from(bytes), Validity::NonNullable);
+        let bytes = PivcoBytes::encode_with_options(bytes.as_view(), opts, ctx)?;
+        Self::try_new(
+            array.dtype().clone(),
+            bytes.into_array(),
+            offsets.into_array(),
+            validity,
+        )
+    }
+}
+
+fn validate_parts(dtype: &DType, len: usize, slots: &PivcoStringSlotsView<'_>) -> VortexResult<()> {
+    vortex_ensure!(
+        matches!(dtype, DType::Utf8(_) | DType::Binary(_)),
+        "PivcoStringArray requires a Utf8 or Binary dtype, got {dtype}"
+    );
+    vortex_ensure_eq!(
+        slots.bytes.dtype(),
+        &DType::Primitive(PType::U8, Nullability::NonNullable),
+        "PivcoStringArray bytes must be non-nullable u8"
+    );
+    vortex_ensure!(
+        slots.offsets.dtype().is_int() && !slots.offsets.dtype().is_nullable(),
+        "PivcoStringArray offsets must be non-nullable integers, got {}",
+        slots.offsets.dtype()
+    );
+    vortex_ensure_eq!(
+        slots.offsets.len(),
+        len + 1,
+        "PivcoStringArray offsets must hold len + 1 entries"
+    );
+    let validity = child_to_validity(slots.validity_child, dtype.nullability());
+    if let Some(validity_len) = validity.maybe_len() {
+        vortex_ensure_eq!(validity_len, len, "PivcoStringArray validity length");
+    }
+    Ok(())
+}
+
+impl VTable for PivcoString {
+    type TypedArrayData = PivcoStringData;
+    type OperationsVTable = Self;
+    type ValidityVTable = Self;
+
+    fn id(&self) -> ArrayId {
+        pivco_string_id()
+    }
+
+    fn validate(
+        &self,
+        _data: &Self::TypedArrayData,
+        dtype: &DType,
+        len: usize,
+        slots: &[Option<ArrayRef>],
+    ) -> VortexResult<()> {
+        vortex_ensure_eq!(slots.len(), PivcoStringSlots::COUNT);
+        validate_parts(dtype, len, &PivcoStringSlotsView::from_slots(slots))
+    }
+
+    fn nbuffers(_array: ArrayView<'_, Self>) -> usize {
+        0
+    }
+
+    fn buffer(_array: ArrayView<'_, Self>, idx: usize) -> BufferHandle {
+        vortex_panic!("PivcoStringArray buffer index {idx} out of bounds")
+    }
+
+    fn buffer_name(_array: ArrayView<'_, Self>, _idx: usize) -> Option<String> {
+        None
+    }
+
+    fn with_buffers(
+        &self,
+        array: ArrayView<'_, Self>,
+        buffers: &[BufferHandle],
+    ) -> VortexResult<ArrayParts<Self>> {
+        vortex_ensure!(buffers.is_empty(), "PivcoStringArray has no buffers");
+        Ok(ArrayParts::new(
+            self.clone(),
+            array.dtype().clone(),
+            array.len(),
+            PivcoStringData,
+            array.slots().iter().cloned().collect(),
+        ))
+    }
+
+    fn slot_name(_array: ArrayView<'_, Self>, idx: usize) -> String {
+        PivcoStringSlots::NAMES[idx].to_string()
+    }
+
+    fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
+        let array = require_child!(array, array.offsets(), PivcoStringSlots::OFFSETS => Primitive);
+        require_validity!(array, PivcoStringSlots::VALIDITY_CHILD);
+        let view = array.as_view();
+        let offsets = widen_offsets(view.offsets(), view.bytes().len(), ctx)?;
+        let first = offsets[0];
+        let last = offsets[offsets.len() - 1];
+        // Decodes only the blocks of the bytes the rows span.
+        let bytes = view
+            .bytes()
+            .slice(first..last)?
+            .execute::<PrimitiveArray>(ctx)?
+            .into_buffer::<u8>();
+        let mask = view.pivco_string_validity().execute_mask(view.len(), ctx)?;
+        let rebased: Vec<u64> = offsets.iter().map(|&o| (o - first) as u64).collect();
+        let mut builder = VarBinViewBuilder::with_capacity_in(
+            view.dtype().clone(),
+            view.len(),
+            ctx.allocator().clone(),
+        );
+        builder.append_buffer_with_offsets(bytes, &rebased, &mask);
+        Ok(ExecutionResult::done(
+            builder.finish_into_varbinview().into_array(),
+        ))
+    }
+}
+
+impl ValidityVTable<PivcoString> for PivcoString {
+    fn validity(array: ArrayView<'_, PivcoString>) -> VortexResult<Validity> {
+        Ok(array.pivco_string_validity())
+    }
+}
+
+impl OperationsVTable<PivcoString> for PivcoString {
+    type ProbeState = ();
+
+    fn scalar_at(
+        array: ArrayView<'_, PivcoString>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Scalar> {
+        let start = offset_at(array.offsets(), index, ctx)?;
+        let end = offset_at(array.offsets(), index + 1, ctx)?;
+        vortex_ensure!(
+            start <= end && end <= array.bytes().len(),
+            "PivcoStringArray row {index} spans {start}..{end}, outside {} bytes",
+            array.bytes().len()
+        );
+        // Slicing a `PivcoBytes` child keeps only the blocks the row spans, so only they decode.
+        let bytes = array
+            .bytes()
+            .slice(start..end)?
+            .execute::<PrimitiveArray>(ctx)?
+            .into_buffer::<u8>();
+        varbin_scalar(bytes, array.dtype())
+    }
+}
+
+/// Reads one entry of the `offsets` child.
+fn offset_at(offsets: &ArrayRef, index: usize, ctx: &mut ExecutionCtx) -> VortexResult<usize> {
+    offsets
+        .execute_scalar(index, ctx)?
+        .as_primitive()
+        .as_opt::<usize>()
+        .flatten()
+        .ok_or_else(|| vortex_err!("PivcoString offsets[{index}] is null, negative or too large"))
+}
+
+/// A `Utf8` or `Binary` scalar, rejecting bytes that are not UTF-8 for a `Utf8` dtype.
+fn varbin_scalar(bytes: ByteBuffer, dtype: &DType) -> VortexResult<Scalar> {
+    match dtype {
+        DType::Utf8(nullability) => Scalar::try_utf8(bytes, *nullability)
+            .map_err(|e| vortex_err!("PivcoString row is not UTF-8: {e}")),
+        DType::Binary(nullability) => Ok(Scalar::binary(bytes, *nullability)),
+        _ => vortex_bail!("PivcoString scalar of dtype {dtype}"),
+    }
+}
+
+/// Executes the `offsets` child and widens it, checking that the offsets do not decrease and stay
+/// within the `bytes_len` bytes of the `bytes` child.
+pub(crate) fn widen_offsets(
+    offsets: &ArrayRef,
+    bytes_len: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Vec<usize>> {
+    let offsets = offsets.clone().execute::<PrimitiveArray>(ctx)?;
+    let widened: Vec<usize> = match_each_integer_ptype!(offsets.ptype(), |P| {
+        offsets
+            .as_slice::<P>()
+            .iter()
+            .map(|&v| {
+                let v: i128 = v.as_();
+                usize::try_from(v).map_err(|_| vortex_err!("PivcoString offset {v} out of range"))
+            })
+            .collect::<VortexResult<_>>()?
+    });
+    let (Some(&first), Some(&last)) = (widened.first(), widened.last()) else {
+        vortex_bail!("PivcoString offsets must not be empty");
+    };
+    vortex_ensure!(widened.is_sorted(), "PivcoString offsets must not decrease");
+    vortex_ensure!(
+        first <= last && last <= bytes_len,
+        "PivcoString offset {last} exceeds the {bytes_len} bytes of its bytes child"
+    );
+    Ok(widened)
+}
+
+/// The byte range of every row.
+pub(crate) fn row_ranges(offsets: &[usize]) -> impl Iterator<Item = Range<usize>> + '_ {
+    offsets.windows(2).map(|w| w[0]..w[1])
+}
