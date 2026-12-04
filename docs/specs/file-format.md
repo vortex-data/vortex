@@ -96,6 +96,74 @@ For example, it contains the locations, compression schemes, encryption schemes,
 The footer is separated from the Data Type such that large schemas can be omitted from the file if they can be
 shared or fetched from an external source.
 
+## Encryption
+
+Vortex files support modular encryption, which operates on whole segments. It has two parts:
+
+- **File level.** The footer key encrypts the `DType`, layout, statistics, footer, and user metadata segments that the
+  postscript references. The postscript always remains in plaintext.
+- **Layout level.** A `vortex.encrypted` layout encrypts the data segments of its child's subtree with one key. The
+  writer inserts these layouts: with encryption, the root layout is a `vortex.encrypted` layout of the footer key.
+
+Encryption is described as follows:
+
+- Each `PostscriptSegment` carries its `EncryptionSpec` inline, so the footer can be decrypted without a prior lookup.
+- The footer's `encryption_specs` lists the spec of each key that encrypts data segments, the footer key's first. It is
+  empty if the file is not encrypted. Key metadata is thus stored once per key.
+- A `vortex.encrypted` layout has one child, with the same data type and row count, and owns no segments. Its metadata
+  is a protobuf message whose field 1, `spec`, a `uint32`, is the index of its key's spec in `encryption_specs`. The
+  default, 0, is the footer key. Readers ignore children after the first.
+- Readers decrypt the data segments of a `vortex.encrypted` layout's subtree as they read them, with the layout's key.
+  A `vortex.encrypted` layout nested in another one decrypts the segments of its own subtree with its own key: each data
+  segment is encrypted once, with the key of the nearest `vortex.encrypted` layout above it.
+- `SegmentSpec` stores no encryption, so files written before encryption existed remain valid.
+- The `vortex.encrypted` layout belongs to the `unstable` edition, so writers must enable that edition.
+- The postscript itself is not authenticated, so readers configured for decryption reject an encrypted file whose
+  `DType`, layout, statistics, or footer segment is not encrypted with the footer key's spec, or whose user metadata
+  segment is not encrypted with the footer key's spec. Otherwise an attacker could strip the protection of these
+  segments and forge their content. The footer, which is authenticated, records the `vortex.encrypted` layouts, so an
+  attacker cannot remove the encryption of data segments either.
+- Keys are never stored in the file. The opaque `key_metadata` of an `EncryptionSpec` identifies the key to the
+  reader, for example by a key management service key id.
+- AES-128, AES-192, and AES-256 are supported, selected by the length of the key.
+
+### Algorithm
+
+`AesGcm` encrypts every segment with AES-GCM, stored as `ciphertext || nonce || tag`, with a random 12-byte nonce and a
+16-byte tag. The ciphertext has the plaintext's length and starts at the segment's offset.
+
+The additional authenticated data (AAD) is the concatenation of these bytes:
+
+1. The length of the AAD prefix, as a little-endian `uint32`.
+2. The AAD prefix.
+3. The spec's random `aad_file_unique` bytes.
+4. One byte that identifies the role of the segment, followed by bytes that are specific to that role:
+
+   | Tag | Segment            | Bytes after the tag                                         |
+   | --- | ------------------ | ----------------------------------------------------------- |
+   | 0   | Data segment       | Its index in the segment map, as a little-endian `uint32`.  |
+   | 1   | `DType` segment    | None.                                                       |
+   | 2   | Layout segment     | None.                                                       |
+   | 3   | Statistics segment | None.                                                       |
+   | 4   | Footer segment     | The postscript binding, as given below.                     |
+   | 5   | Metadata segment   | The UTF-8 bytes of its key, without a length.               |
+
+A segment moved within or between files fails to decrypt.
+
+The postscript binding of the footer segment binds the postscript entries that the footer does not list. It is a byte
+whose bit 0 is set if the postscript has a `DType` segment and whose bit 1 is set if it has a statistics segment,
+followed by the number of metadata segments as a little-endian `uint64` and, for each in postscript order, the length
+of its key as a little-endian `uint64` and the key's UTF-8 bytes. An attacker who drops or reorders postscript entries
+therefore makes the footer fail to decrypt.
+
+The AAD prefix is optional and application-defined, such as the file's path, and binds the file to an identity the
+reader knows, so that it cannot be replaced by another file encrypted with the same key. It is never stored in the
+file: the writer sets `requires_aad_prefix`, and readers must supply the prefix to decrypt the file. Without a prefix,
+its length is 0.
+
+The footer is encrypted with the footer key, which hides the schema, layout, and statistics. Readers need the footer
+key to open the file.
+
 ## Reified File Example
 
 Since Vortex files are largely self-describing, many mainstays of other columnar file formats (e.g., whether or not to
