@@ -101,6 +101,16 @@ vx_scalar *make_binary(BinaryView value, bool nullable) {
 } // namespace detail
 
 namespace scalar {
+Scalar fixed_size_binary(BinaryView value, bool nullable) {
+    vx_error *error = nullptr;
+    vx_scalar *out = vx_scalar_new_fixed_size_binary(reinterpret_cast<const uint8_t *>(value.data()),
+                                                     value.size(),
+                                                     nullable,
+                                                     &error);
+    throw_on_error(error);
+    return Access::adopt<Scalar>(out);
+}
+
 Scalar null(const DataType &dtype) {
     vx_error *error = nullptr;
     vx_scalar *out = vx_scalar_new_null(Access::c_ptr(dtype), &error);
