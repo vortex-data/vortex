@@ -16,8 +16,7 @@ use vortex_array::dtype::FieldMask;
 use vortex_buffer::BitBufferMut;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
-use vortex_error::vortex_ensure;
-use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 use vortex_expr::BoundExpression;
 use vortex_expr::Expression;
 use vortex_mask::Mask;
@@ -25,6 +24,7 @@ use vortex_session::VortexSession;
 
 use crate::Layout;
 use crate::LayoutReader;
+use crate::LayoutReaderContext;
 use crate::LayoutReaderRef;
 use crate::LazyReaderChildren;
 use crate::RowSplits;
@@ -33,14 +33,18 @@ use crate::VTable;
 use crate::layouts::zoned::pruning::PruningState;
 use crate::segments::SegmentSource;
 
-/// How a [`ZonedReader`] reads the zones child of its layout as a zone map.
-pub(super) struct ZoneMapRead {
+/// A layout whose `zones` child holds per-zone aggregates of its `data` child.
+///
+/// [`ZonedReader`] reads every such layout: it prunes the data child with the zones child.
+pub(super) trait ZoneMapped: VTable {
     /// The number of rows in each zone. Only the final zone may be shorter.
-    pub(super) zone_len: usize,
-    /// The aggregates of the zone map, in field order.
-    pub(super) aggregate_fns: Arc<[AggregateFnRef]>,
-    /// Converts the zones child to the zone map schema of `aggregate_fns`.
-    pub(super) zones_projection: Expression,
+    fn zone_len(layout: &Layout<Self>) -> usize;
+
+    /// The aggregates to prune with, in the field order of their table.
+    fn aggregate_fns(layout: &Layout<Self>) -> Arc<[AggregateFnRef]>;
+
+    /// Reads the zones child as the table of [`Self::aggregate_fns`].
+    fn zones_projection(layout: &Layout<Self>) -> Expression;
 }
 
 pub struct ZonedReader {
@@ -53,63 +57,44 @@ pub struct ZonedReader {
 }
 
 impl ZonedReader {
-    pub(super) fn try_new<V: VTable>(
-        layout: Layout<V>,
-        zone_count: usize,
-        zone_map: ZoneMapRead,
+    /// Creates the reader of `layout`.
+    ///
+    /// A layout with a zero zone length or no aggregates has nothing to prune with, so its reader
+    /// is the reader of its data child.
+    pub(super) fn new_reader<V: ZoneMapped>(
+        layout: &Layout<V>,
         name: Arc<str>,
         segment_source: Arc<dyn SegmentSource>,
-        session: VortexSession,
-        ctx: crate::LayoutReaderContext,
-    ) -> VortexResult<Self> {
-        let ZoneMapRead {
-            zone_len,
-            aggregate_fns,
-            zones_projection,
-        } = zone_map;
-        let zones_dtype = V::child_dtype(&layout, 1)?;
-        let zones_projection = zones_projection.bind(&zones_dtype)?;
-        let dtypes = vec![layout.dtype().clone(), zones_dtype];
-        let names = vec![Arc::clone(&name), format!("{}.zones", name).into()];
+        session: &VortexSession,
+        ctx: &LayoutReaderContext,
+    ) -> VortexResult<LayoutReaderRef> {
+        let zone_len = V::zone_len(layout);
+        if zone_len == 0 || V::aggregate_fns(layout).is_empty() {
+            return layout
+                .slot(0)?
+                .ok_or_else(|| vortex_err!("Zoned layout has no data child"))?
+                .new_reader(name, segment_source, session, ctx);
+        }
+
+        let dtypes = vec![layout.dtype().clone(), V::child_dtype(layout, 1)?];
+        let names = vec![Arc::clone(&name), format!("{name}.zones").into()];
         let lazy_children = Arc::new(LazyReaderChildren::new(
             Arc::clone(layout.children()),
             dtypes,
             names,
-            Arc::clone(&segment_source),
+            segment_source,
             session.clone(),
-            ctx,
+            ctx.clone(),
         ));
-        let dtype = layout.dtype().clone();
-        let row_count = layout.row_count();
 
-        // A zone count that disagrees with `row_count` / `zone_len` would index past the mask.
-        vortex_ensure!(
-            zone_len > 0,
-            "zoned layout reader requires a non-zero zone length"
-        );
-        let expected_zones = row_count.div_ceil(zone_len as u64);
-        vortex_ensure_eq!(
-            zone_count as u64,
-            expected_zones,
-            "zoned layout zone count must cover {row_count} rows of {zone_len}-row zones"
-        );
-
-        Ok(Self {
-            pruning: PruningState::new(
-                layout,
-                zone_count,
-                zone_len,
-                aggregate_fns,
-                zones_projection,
-                Arc::clone(&lazy_children),
-                session,
-            ),
-            dtype,
-            row_count,
+        Ok(Arc::new(Self {
+            pruning: PruningState::try_new(layout, Arc::clone(&lazy_children), session.clone())?,
+            dtype: layout.dtype().clone(),
+            row_count: layout.row_count(),
             zone_len,
             name,
             lazy_children,
-        })
+        }))
     }
 
     fn data_child(&self) -> VortexResult<&LayoutReaderRef> {

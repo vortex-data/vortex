@@ -21,6 +21,8 @@ use vortex_array::dtype::DType;
 use vortex_error::SharedVortexResult;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
 use vortex_expr::BoundExpression;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_functions::dynamic::DynamicExprUpdates;
@@ -29,10 +31,10 @@ use vortex_session::VortexSession;
 
 use crate::Layout;
 use crate::LazyReaderChildren;
-use crate::VTable;
 use crate::expr_cache::WeakExprCache;
 use crate::layouts::SharedFutureSlot;
 use crate::layouts::is_shared_future_usable;
+use crate::layouts::zoned::reader::ZoneMapped;
 use crate::layouts::zoned::zone_map::ZoneMap;
 
 type SharedZoneMap = Shared<BoxFuture<'static, SharedVortexResult<ZoneMap>>>;
@@ -56,28 +58,40 @@ pub(super) struct PruningState {
 }
 
 impl PruningState {
-    pub(super) fn new<V: VTable>(
-        layout: Layout<V>,
-        zone_count: usize,
-        zone_len: usize,
-        aggregate_fns: Arc<[AggregateFnRef]>,
-        zones_projection: BoundExpression,
+    /// Creates the pruning state of `layout`, whose children `lazy_children` reads.
+    pub(super) fn try_new<V: ZoneMapped>(
+        layout: &Layout<V>,
         lazy_children: Arc<LazyReaderChildren>,
         session: VortexSession,
-    ) -> Self {
-        Self {
+    ) -> VortexResult<Self> {
+        let row_count = layout.row_count();
+        let zone_len = V::zone_len(layout) as u64;
+        let zone_count = usize::try_from(layout.children().child_row_count(1))?;
+
+        // A zone count that disagrees with `row_count` / `zone_len` would index past the mask.
+        vortex_ensure!(
+            zone_len > 0,
+            "zoned layout reader requires a non-zero zone length"
+        );
+        vortex_ensure_eq!(
+            zone_count as u64,
+            row_count.div_ceil(zone_len),
+            "zoned layout zone count must cover {row_count} rows of {zone_len}-row zones"
+        );
+
+        Ok(Self {
             zone_count,
-            row_count: layout.row_count(),
-            zone_len: zone_len as u64,
+            row_count,
+            zone_len,
             dtype: layout.dtype().clone(),
-            aggregate_fns,
-            zones_projection,
+            aggregate_fns: V::aggregate_fns(layout),
+            zones_projection: V::zones_projection(layout).bind(&V::child_dtype(layout, 1)?)?,
             lazy_children,
             session,
             pruning_result: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
             zone_map: Default::default(),
             pruning_predicates: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
-        }
+        })
     }
 
     pub(super) fn pruning_mask_future(

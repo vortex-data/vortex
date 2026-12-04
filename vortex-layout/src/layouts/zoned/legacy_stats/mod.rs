@@ -19,8 +19,9 @@ pub(crate) use builder::legacy_stat_values;
 pub use plugin::LegacyStatsMetadata;
 pub use schema::MAX_IS_TRUNCATED;
 pub use schema::MIN_IS_TRUNCATED;
-pub(crate) use schema::legacy_stats_table_dtype;
+use schema::legacy_stats_table_dtype;
 pub(crate) use schema::legacy_stats_to_aggregates;
+use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::stats::Stat;
 use vortex_error::VortexExpect;
@@ -28,6 +29,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
+use vortex_expr::Expression;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -40,7 +42,8 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
-use crate::layouts::zoned::reader::ZoneMapRead;
+use crate::layouts::zoned::present_aggregates;
+use crate::layouts::zoned::reader::ZoneMapped;
 use crate::layouts::zoned::reader::ZonedReader;
 use crate::lowering::LegacyStats as LegacyStatsPlanEncoding;
 use crate::lowering::slots_from_layout_slots;
@@ -61,6 +64,26 @@ pub struct LegacyStatsData {
     /// The stats the zone table stores, in [`Stat`] order.
     stats: Arc<[Stat]>,
     stats_table_dtype: DType,
+    /// The aggregates the zone table converts to, in the field order of the converted table.
+    aggregate_fns: Arc<[AggregateFnRef]>,
+    /// Converts the zone table to the table of `aggregate_fns`.
+    zones_projection: Expression,
+}
+
+impl LegacyStatsData {
+    /// The data of a layout whose zone table holds `stats` of a `column_dtype` column.
+    fn new(column_dtype: &DType, zone_len: usize, stats: Arc<[Stat]>) -> Self {
+        let stats_table_dtype = legacy_stats_table_dtype(column_dtype, &stats);
+        let (aggregate_fns, zones_projection) =
+            legacy_stats_to_aggregates(column_dtype, &stats_table_dtype, &stats);
+        Self {
+            zone_len,
+            stats,
+            stats_table_dtype,
+            aggregate_fns,
+            zones_projection,
+        }
+    }
 }
 
 impl std::fmt::Display for LegacyStatsData {
@@ -69,13 +92,30 @@ impl std::fmt::Display for LegacyStatsData {
             f,
             "zone_len: {}, aggregates: [{}]",
             self.zone_len,
-            present_aggregates(&self.stats).join(", ")
+            present_aggregates(&self.aggregate_fns).join(", ")
         )
     }
 }
 
 /// A legacy `vortex.stats` layout annotating a data child with per-zone statistics.
 pub type LegacyStatsLayout = Layout<LegacyStats>;
+
+impl ZoneMapped for LegacyStats {
+    /// Zero in some older files, which have no zone map to read.
+    fn zone_len(layout: &Layout<Self>) -> usize {
+        layout.zone_len
+    }
+
+    /// The zone table names its fields by [`Stat`], so the reader prunes with the aggregates it
+    /// converts to, as the scan plan does.
+    fn aggregate_fns(layout: &Layout<Self>) -> Arc<[AggregateFnRef]> {
+        Arc::clone(&layout.aggregate_fns)
+    }
+
+    fn zones_projection(layout: &Layout<Self>) -> Expression {
+        layout.zones_projection.clone()
+    }
+}
 
 impl VTable for LegacyStats {
     type LayoutData = LegacyStatsData;
@@ -108,7 +148,7 @@ impl VTable for LegacyStats {
         session: &VortexSession,
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
-        layout.zoned_reader(name, segment_source, session, ctx)
+        ZonedReader::new_reader(layout, name, segment_source, session, ctx)
     }
 
     /// Unoptimized, the plan reads only its data; the optimizer converts the zone table to the
@@ -148,12 +188,12 @@ impl LegacyStatsLayout {
         zone_len: NonZeroUsize,
         stats: Arc<[Stat]>,
     ) -> VortexResult<Self> {
-        let expected_dtype = legacy_stats_table_dtype(data.dtype(), &stats);
-        if zones.dtype() != &expected_dtype {
+        let layout_data = LegacyStatsData::new(data.dtype(), zone_len.get(), stats);
+        if zones.dtype() != &layout_data.stats_table_dtype {
             vortex_bail!(
                 "Invalid legacy zone map layout: zones dtype {} does not match expected dtype {}",
                 zones.dtype(),
-                expected_dtype
+                layout_data.stats_table_dtype
             );
         }
 
@@ -165,50 +205,9 @@ impl LegacyStatsLayout {
             row_count,
             Vec::new(),
             OwnedLayoutChildren::layout_children(vec![data, zones]),
-            LegacyStatsData {
-                zone_len: zone_len.get(),
-                stats,
-                stats_table_dtype: expected_dtype,
-            },
+            layout_data,
         )
         .into_typed())
-    }
-
-    /// Builds a reader for a legacy layout, bypassing [`ZonedReader`] and reading the data child
-    /// directly when there is nothing to prune with.
-    fn zoned_reader(
-        &self,
-        name: Arc<str>,
-        segment_source: Arc<dyn SegmentSource>,
-        session: &VortexSession,
-        ctx: &LayoutReaderContext,
-    ) -> VortexResult<LayoutReaderRef> {
-        // The zone table names its fields by `Stat`, so read it as the aggregates it converts to,
-        // as the scan plan does.
-        let (aggregate_fns, zones_projection) =
-            legacy_stats_to_aggregates(self.dtype(), &self.stats_table_dtype, &self.stats);
-        // Older files may record a zero zone length, and a table with no stat that converts to an
-        // aggregate has nothing to prune with.
-        if self.zone_len == 0 || aggregate_fns.is_empty() {
-            return self
-                .slot(0)?
-                .vortex_expect("LegacyStatsLayout always has a data child")
-                .new_reader(name, segment_source, session, ctx);
-        }
-
-        Ok(Arc::new(ZonedReader::try_new(
-            self.clone(),
-            self.nzones(),
-            ZoneMapRead {
-                zone_len: self.zone_len,
-                aggregate_fns,
-                zones_projection,
-            },
-            name,
-            segment_source,
-            session.clone(),
-            ctx.clone(),
-        )?))
     }
 
     pub fn nzones(&self) -> usize {
@@ -216,19 +215,10 @@ impl LegacyStatsLayout {
             .vortex_expect("Invalid number of zones, cannot handle more than usize zones")
     }
 
-    /// Returns display names for the zone-map aggregates stored by this layout.
+    /// Returns display names for the aggregates that the zone table of this layout converts to.
     pub fn present_aggregates(&self) -> Arc<[String]> {
-        present_aggregates(&self.stats)
+        present_aggregates(&self.aggregate_fns)
     }
-}
-
-/// Returns the display names of the aggregates that `stats` stand for.
-fn present_aggregates(stats: &[Stat]) -> Arc<[String]> {
-    stats
-        .iter()
-        .filter_map(Stat::aggregate_fn)
-        .map(|aggregate_fn| aggregate_fn.to_string())
-        .collect()
 }
 
 #[cfg(test)]

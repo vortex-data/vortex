@@ -13,7 +13,7 @@
 
 pub mod aggregates;
 mod builder;
-mod legacy_stats;
+pub(crate) mod legacy_stats;
 mod plugin;
 mod pruning;
 mod reader;
@@ -26,15 +26,12 @@ use std::sync::Arc;
 
 pub(crate) use builder::AggregateStatsAccumulator;
 pub use legacy_stats::LegacyStats;
-pub(crate) use legacy_stats::LegacyStatsAccumulator;
 pub use legacy_stats::LegacyStatsData;
 pub use legacy_stats::LegacyStatsLayout;
 pub use legacy_stats::LegacyStatsLayoutEncoding;
 pub use legacy_stats::LegacyStatsMetadata;
 pub use legacy_stats::MAX_IS_TRUNCATED;
 pub use legacy_stats::MIN_IS_TRUNCATED;
-pub(crate) use legacy_stats::legacy_stat_values;
-pub(crate) use legacy_stats::legacy_stats_to_aggregates;
 pub use plugin::ZonedMetadata;
 pub(crate) use schema::default_bounded_stat_max_bytes;
 use vortex_array::aggregate_fn::AggregateFnRef;
@@ -44,6 +41,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
+use vortex_expr::Expression;
 use vortex_expr::root;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
@@ -57,7 +55,7 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
-use crate::layouts::zoned::reader::ZoneMapRead;
+use crate::layouts::zoned::reader::ZoneMapped;
 use crate::layouts::zoned::reader::ZonedReader;
 use crate::layouts::zoned::schema::aggregate_specs_from_fns;
 use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
@@ -96,6 +94,21 @@ impl std::fmt::Display for ZonedData {
 /// A layout annotating a data child with per-zone statistics.
 pub type ZonedLayout = Layout<Zoned>;
 
+impl ZoneMapped for Zoned {
+    /// Zero when the session cannot reconstruct the aggregates, so that the zone map is not read.
+    fn zone_len(layout: &Layout<Self>) -> usize {
+        layout.zone_len
+    }
+
+    fn aggregate_fns(layout: &Layout<Self>) -> Arc<[AggregateFnRef]> {
+        layout.aggregate_fns()
+    }
+
+    fn zones_projection(_layout: &Layout<Self>) -> Expression {
+        root()
+    }
+}
+
 impl VTable for Zoned {
     type LayoutData = ZonedData;
 
@@ -127,7 +140,7 @@ impl VTable for Zoned {
         session: &VortexSession,
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
-        layout.zoned_reader(name, segment_source, session, ctx)
+        ZonedReader::new_reader(layout, name, segment_source, session, ctx)
     }
 
     /// Unoptimized, the plan reads only its data; the optimizer rewrites a statistics predicate
@@ -196,39 +209,6 @@ impl ZonedLayout {
     /// Returns display names for the zone-map aggregates stored by this layout.
     pub fn present_aggregates(&self) -> Arc<[String]> {
         present_aggregates(&self.aggregate_fns)
-    }
-
-    /// Builds a reader for a zoned layout, bypassing [`ZonedReader`] when the zone map is empty
-    /// (`zone_len == 0`) and reading the data child directly, since there is nothing to prune with.
-    /// This covers both legacy zero-length zones and layouts whose aggregates the session cannot
-    /// reconstruct.
-    fn zoned_reader(
-        &self,
-        name: Arc<str>,
-        segment_source: Arc<dyn SegmentSource>,
-        session: &VortexSession,
-        ctx: &LayoutReaderContext,
-    ) -> VortexResult<LayoutReaderRef> {
-        if self.zone_len == 0 {
-            return self
-                .slot(0)?
-                .vortex_expect("ZonedLayout always has a data child")
-                .new_reader(name, segment_source, session, ctx);
-        }
-
-        Ok(Arc::new(ZonedReader::try_new(
-            self.clone(),
-            self.nzones(),
-            ZoneMapRead {
-                zone_len: self.zone_len,
-                aggregate_fns: self.aggregate_fns(),
-                zones_projection: root(),
-            },
-            name,
-            segment_source,
-            session.clone(),
-            ctx.clone(),
-        )?))
     }
 
     pub fn nzones(&self) -> usize {

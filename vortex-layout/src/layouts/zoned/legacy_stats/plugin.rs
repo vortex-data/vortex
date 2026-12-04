@@ -27,7 +27,6 @@ use crate::LayoutPlugin;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::VTable;
-use crate::layouts::zoned::legacy_stats::schema::legacy_stats_table_dtype;
 
 /// Serialized metadata for legacy `vortex.stats` layouts.
 ///
@@ -112,14 +111,9 @@ impl LayoutPlugin for LegacyStats {
             2,
             "LegacyStatsLayout expects exactly 2 children (data, zones)"
         );
-        let stats_table_dtype = legacy_stats_table_dtype(parts.dtype, &metadata.stats);
+        let data = LegacyStatsData::new(parts.dtype, metadata.zone_len as usize, metadata.stats);
         parts.children.child(0, parts.dtype)?;
-        parts.children.child(1, &stats_table_dtype)?;
-        let data = LegacyStatsData {
-            zone_len: metadata.zone_len as usize,
-            stats: metadata.stats,
-            stats_table_dtype,
-        };
+        parts.children.child(1, &data.stats_table_dtype)?;
         Ok(parts.into_layout(self, data))
     }
 
@@ -141,6 +135,7 @@ mod tests {
     use crate::build_from_metadata;
     use crate::children::OwnedLayoutChildren;
     use crate::layouts::flat::FlatLayout;
+    use crate::layouts::zoned::legacy_stats::schema::legacy_stats_table_dtype;
     use crate::segments::SegmentId;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
