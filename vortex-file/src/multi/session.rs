@@ -105,6 +105,8 @@ impl MultiFileSession {
             file.metadata = None;
         }
 
+        // Compute the footer weight before Moka takes its per-key lock.
+        file.footer.projected_retained_bytes();
         self.footer_cache
             .entry(path.to_string())
             .and_upsert_with(|existing| match existing {
