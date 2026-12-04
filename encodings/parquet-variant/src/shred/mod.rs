@@ -16,6 +16,8 @@
 //! scale-zero decimal to occupy an integer column, which would change its type on an untyped read.
 
 mod infer;
+#[cfg(test)]
+mod tests;
 
 use std::sync::Arc;
 
