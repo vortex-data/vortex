@@ -165,6 +165,23 @@ pub fn has_duplicate_field_names(dtype: &DType) -> bool {
     }
 }
 
+/// Whether `dtype` contains a union.
+///
+/// No edition that the fuzz session enables declares the `vortex.union` array encoding, so the
+/// writer rejects union columns and the file fuzzers must not generate them.
+pub fn has_union(dtype: &DType) -> bool {
+    match dtype {
+        DType::Union(..) => true,
+        DType::Struct(fields, _) => fields.fields().any(|dtype| has_union(&dtype)),
+        DType::List(elem, _) | DType::FixedSizeList(elem, ..) => has_union(elem),
+        DType::Map(map_dtype, _) => {
+            has_union(&map_dtype.key_dtype()) || has_union(&map_dtype.value_dtype())
+        }
+        DType::Extension(ext) => has_union(ext.storage_dtype()),
+        _ => false,
+    }
+}
+
 fn struct_has_duplicate_names(struct_dtype: &StructFields) -> bool {
     HashSet::<_, DefaultHashBuilder>::from_iter(struct_dtype.names().iter()).len()
         != struct_dtype.names().len()

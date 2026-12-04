@@ -52,6 +52,7 @@ use crate::RUNTIME;
 use crate::SESSION;
 use crate::file::file_input;
 use crate::file::has_duplicate_field_names;
+use crate::file::has_union;
 use crate::variant::VariantRow;
 
 pub fn run_file_scan_expr<I: Iterator<Item = VortexResult<ArrayRef>>>(
@@ -74,7 +75,7 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
         return Ok(false);
     };
     let dtype = array.dtype();
-    if has_duplicate_field_names(dtype) {
+    if has_duplicate_field_names(dtype) || has_union(dtype) {
         return Ok(false);
     }
 

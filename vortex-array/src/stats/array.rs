@@ -19,6 +19,7 @@ use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::aggregate_fn::NumericalAggregateOpts;
 use crate::aggregate_fn::fns::is_constant::is_constant;
+use crate::aggregate_fn::fns::is_constant::supports_is_constant;
 use crate::aggregate_fn::fns::is_sorted::is_sorted;
 use crate::aggregate_fn::fns::is_sorted::is_strict_sorted;
 use crate::aggregate_fn::fns::min_max::MinMaxResult;
@@ -278,7 +279,9 @@ impl StatsSetRef<'_> {
             }
             Stat::NullCount => self.dyn_array_ref.invalid_count(ctx).ok().map(Into::into),
             Stat::IsConstant => {
-                if self.dyn_array_ref.is_empty() {
+                if self.dyn_array_ref.is_empty()
+                    || !supports_is_constant(self.dyn_array_ref.dtype())
+                {
                     None
                 } else {
                     Some(is_constant(self.dyn_array_ref, ctx)?.into())

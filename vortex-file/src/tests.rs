@@ -45,6 +45,7 @@ use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::UnionArray;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Widen;
@@ -64,6 +65,7 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::PType::I32;
 use vortex_array::dtype::StructFields;
+use vortex_array::dtype::UnionVariants;
 use vortex_array::dtype::i256;
 use vortex_array::field_path;
 use vortex_array::flatbuffers::WriteFlatBufferExt;
@@ -369,6 +371,34 @@ async fn test_fixed_size_binary_file_round_trip(
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let expected = StructArray::from_fields(&[("fsb", values.into_array())])?;
+
+    let actual = write_read_roundtrip(expected.clone().into_array()).await?;
+
+    assert_arrays_eq!(actual, expected, &mut ctx);
+    Ok(())
+}
+
+/// Union arrays have no constant check, so computing the writer's chunk statistics must skip
+/// `IsConstant` for them instead of failing the write. Regression test for fuzzer crash #12819.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_union_file_round_trip() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let decimal_dtype = DecimalDType::new(4, 3);
+    let values = DecimalArray::new(
+        (0i16..94).collect::<Buffer<_>>(),
+        decimal_dtype,
+        Validity::NonNullable,
+        &mut ctx,
+    );
+    let variants = UnionVariants::try_new(
+        ["v0"].into(),
+        vec![DType::Decimal(decimal_dtype, Nullability::NonNullable)],
+        vec![139],
+    )?;
+    let type_ids = PrimitiveArray::from_iter(iter::repeat_n(139u8, 94)).into_array();
+    let union = UnionArray::try_new(type_ids, variants, [values.into_array()])?;
+    let expected = StructArray::from_fields(&[("", union.into_array())])?;
 
     let actual = write_read_roundtrip(expected.clone().into_array()).await?;
 
