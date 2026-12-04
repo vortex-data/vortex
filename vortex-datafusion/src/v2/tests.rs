@@ -11,6 +11,7 @@ use arrow_array::Int32Array;
 use arrow_array::ListArray;
 use arrow_array::MapArray;
 use arrow_array::RecordBatch;
+use arrow_array::StringArray;
 use arrow_array::StructArray;
 use arrow_array::cast::AsArray;
 use arrow_array::record_batch as arrow_record_batch;
@@ -35,13 +36,19 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_datasource::source::DataSource;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_expr::Operator;
+use datafusion_expr::col;
+use datafusion_functions::core::expr_ext::FieldAccessor;
 use datafusion_functions::core::get_field;
+use datafusion_functions::string::expr_fn::upper;
 use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
+use datafusion_physical_expr::planner::logical2physical;
 use datafusion_physical_expr::projection::ProjectionExpr;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_plan::ExecutionPlan;
+use datafusion_physical_plan::displayable;
 use datafusion_physical_plan::expressions as df_expr;
 use datafusion_physical_plan::expressions::lit as df_lit;
 use datafusion_physical_plan::filter::FilterExec;
@@ -1206,5 +1213,74 @@ async fn dynamic_filter_uses_advisory_conversion_and_keeps_residual() -> anyhow:
     let exact = source.try_pushdown_filters(vec![df_lit(true)], &ConfigOptions::new())?;
     assert!(exact.updated_node.is_none());
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+/// A filter on a kept field converts against the narrowed scan output and reads the field through
+/// the narrowed struct.
+#[tokio::test]
+async fn test_filter_pushes_down_over_pruned_struct() -> anyhow::Result<()> {
+    let strings = |values: [&str; 2]| Arc::new(StringArray::from(values.to_vec())) as ArrayRef;
+    let utf8 = |name: &str| Field::new(name, DataType::Utf8, false);
+    let s = StructArray::try_new(
+        vec![utf8("a"), utf8("b")].into(),
+        vec![strings(["sa1", "sa2"]), strings(["sb1", "sb2"])],
+        None,
+    )?;
+    let t = StructArray::try_new(
+        vec![utf8("a"), utf8("x")].into(),
+        vec![strings(["ta1", "ta2"]), strings(["tx1", "tx2"])],
+        None,
+    )?;
+    let batch = RecordBatch::try_from_iter([
+        ("s", Arc::new(s) as ArrayRef),
+        ("t", Arc::new(t) as ArrayRef),
+    ])?;
+    let schema = batch.schema();
+    let source = vortex_source_from_batch(batch).await?;
+
+    let projection = ProjectionExprs::from(vec![
+        ProjectionExpr::new(logical2physical(&col("s").field("a"), &schema), "s_a"),
+        ProjectionExpr::new(
+            logical2physical(&upper(col("t").field("x")), &schema),
+            "upper_t_x",
+        ),
+    ]);
+    let projected = source
+        .try_swapping_with_projection(&projection)?
+        .ok_or_else(|| anyhow!("projection was not swapped"))?;
+    let filter: PhysicalExprRef = Arc::new(df_expr::BinaryExpr::new(
+        Arc::new(df_expr::Column::new("s_a", 0)),
+        Operator::Eq,
+        df_expr::lit("sa2"),
+    ));
+    let pushed = projected.try_pushdown_filters(vec![filter], &ConfigOptions::new())?;
+    assert!(matches!(pushed.filters.as_slice(), [PushedDown::Yes]));
+
+    let filtered = pushed
+        .updated_node
+        .ok_or_else(|| anyhow!("filter was not added to the source"))?;
+    let plan = Arc::new(DataSourceExec::new(filtered)) as Arc<dyn ExecutionPlan>;
+    let display = displayable(plan.as_ref()).one_line().to_string();
+    let batches = datafusion_physical_plan::collect(plan, SessionContext::new().task_ctx()).await?;
+
+    assert!(
+        display.contains(
+            "projection=pack(s: $.s{a}, t: $.t{x}), \
+             filter=(pack(s: $.s{a}, t: $.t{x}).s.a = \"sa2\")"
+        ),
+        "{display}"
+    );
+    assert_batches_eq!(
+        [
+            "+-----+-----------+",
+            "| s_a | upper_t_x |",
+            "+-----+-----------+",
+            "| sa2 | TX2       |",
+            "+-----+-----------+",
+        ],
+        &batches
+    );
+
     Ok(())
 }
