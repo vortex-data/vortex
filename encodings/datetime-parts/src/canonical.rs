@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::mem::MaybeUninit;
 
 use num_traits::AsPrimitive;
+use num_traits::Bounded;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -168,6 +169,132 @@ fn combine_timestamp_value<D: Copy + TryInto<i64>>(
         .checked_add(subsecond)
 }
 
+pub(crate) trait SourceBounds {
+    fn elem_bounds(&self) -> (i64, i64);
+}
+
+impl SourceBounds for Repeat<i64> {
+    #[inline]
+    fn elem_bounds(&self) -> (i64, i64) {
+        if IndexedSource::len(self) == 0 {
+            (0, 0)
+        } else {
+            // SAFETY: `len > 0` was just checked.
+            let v = unsafe { self.get_unchecked(0) };
+            (v, v)
+        }
+    }
+}
+
+impl SourceBounds for &[i32] {
+    #[inline]
+    fn elem_bounds(&self) -> (i64, i64) {
+        (i64::from(i32::MIN), i64::from(i32::MAX))
+    }
+}
+
+#[inline]
+fn div_ceil_pos(num: i128, denom: i128) -> i128 {
+    let (quot, rem) = (num / denom, num % denom);
+    if rem > 0 { quot + 1 } else { quot }
+}
+
+#[inline]
+fn div_floor_pos(num: i128, denom: i128) -> i128 {
+    let (quot, rem) = (num / denom, num % denom);
+    if rem < 0 { quot - 1 } else { quot }
+}
+
+fn safe_day_bounds(
+    day_scale: i64,
+    divisor: i64,
+    (s_min, s_max): (i64, i64),
+    (u_min, u_max): (i64, i64),
+) -> Option<(i64, i64)> {
+    let div = i128::from(divisor);
+    let scale = i128::from(day_scale);
+    let s_lo_mul = i128::from(s_min) * div;
+    let s_hi_mul = i128::from(s_max) * div;
+    if s_lo_mul < i128::from(i64::MIN) || s_hi_mul > i128::from(i64::MAX) {
+        return None;
+    }
+    let min_i64 = i128::from(i64::MIN);
+    let max_i64 = i128::from(i64::MAX);
+    let lo_base = min_i64
+        .max(min_i64 - s_lo_mul)
+        .max(min_i64 - s_lo_mul - i128::from(u_min));
+    let hi_base = max_i64
+        .min(max_i64 - s_hi_mul)
+        .min(max_i64 - s_hi_mul - i128::from(u_max));
+    if lo_base > hi_base {
+        return None;
+    }
+    let day_lo = i64::try_from(div_ceil_pos(lo_base, scale)).ok()?;
+    let day_hi = i64::try_from(div_floor_pos(hi_base, scale)).ok()?;
+    (day_lo <= day_hi).then_some((day_lo, day_hi))
+}
+
+fn type_always_in_bounds<D>(day_lo: i64, day_hi: i64) -> bool
+where
+    D: Bounded + TryInto<i64>,
+{
+    matches!(
+        (D::min_value().try_into(), D::max_value().try_into()),
+        (Ok(type_min), Ok(type_max)) if type_min >= day_lo && type_max <= day_hi
+    )
+}
+
+fn combine_wide_fast<D, S, U>(
+    days: &[D],
+    seconds: S,
+    subseconds: U,
+    (day_lo, day_hi): (i64, i64),
+    (day_scale, divisor): (i64, i64),
+    out: &mut [MaybeUninit<i64>],
+) -> bool
+where
+    D: Copy + Bounded + AsPrimitive<i64> + AsPrimitive<u64> + TryInto<i64>,
+    S: IndexedSource,
+    S::Item: AsPrimitive<i64>,
+    U: IndexedSource,
+    U::Item: AsPrimitive<i64>,
+{
+    let len = days.len();
+    assert_eq!(out.len(), len);
+    assert_eq!(seconds.len(), len);
+    assert_eq!(subseconds.len(), len);
+
+    let fits_i64 = D::min_value().try_into().is_ok() && D::max_value().try_into().is_ok();
+    let (lo, span) = if fits_i64 {
+        (day_lo as u64, day_hi.wrapping_sub(day_lo) as u64)
+    } else if day_hi >= 0 && day_lo.max(0) <= day_hi {
+        let lo_u64 = day_lo.max(0) as u64;
+        (lo_u64, (day_hi as u64) - lo_u64)
+    } else {
+        return false;
+    };
+
+    let mut oob = 0u64;
+    for (idx, (&day, slot)) in days.iter().zip(out.iter_mut()).enumerate() {
+        let day_bits = if fits_i64 {
+            <D as AsPrimitive<i64>>::as_(day) as u64
+        } else {
+            AsPrimitive::<u64>::as_(day)
+        };
+        oob |= u64::from(day_bits.wrapping_sub(lo) > span);
+        // SAFETY: `seconds.len() == days.len()` and `subseconds.len() == days.len()` asserted above.
+        let second = unsafe { seconds.get_unchecked(idx) }.as_();
+        // SAFETY: same length invariant asserted above.
+        let subsecond = unsafe { subseconds.get_unchecked(idx) }.as_();
+        let ts = <D as AsPrimitive<i64>>::as_(day)
+            .wrapping_mul(day_scale)
+            .wrapping_add(second.wrapping_mul(divisor))
+            .wrapping_add(subsecond);
+        slot.write(ts);
+    }
+    oob == 0
+}
+
 /// Writes `days * 86_400 * divisor + seconds * divisor + subseconds` for every lane of `out`.
 ///
 /// Every element of `out` is always initialized (with `0` on overflow) so callers backed by
@@ -181,13 +308,43 @@ pub(crate) fn combine_parts<D, S, U>(
     mut is_valid: impl FnMut(usize) -> VortexResult<bool>,
 ) -> VortexResult<()>
 where
-    D: Copy + TryInto<i64>,
-    S: IndexedSource + Copy,
+    D: Copy + Bounded + AsPrimitive<i64> + AsPrimitive<u64> + TryInto<i64>,
+    S: IndexedSource + SourceBounds + Copy,
     S::Item: AsPrimitive<i64>,
-    U: IndexedSource + Copy,
+    U: IndexedSource + SourceBounds + Copy,
     U::Item: AsPrimitive<i64>,
 {
     let day_scale = SECONDS_PER_DAY * divisor;
+    if let Some((day_lo, day_hi)) = safe_day_bounds(
+        day_scale,
+        divisor,
+        seconds.elem_bounds(),
+        subseconds.elem_bounds(),
+    ) {
+        if type_always_in_bounds::<D>(day_lo, day_hi) {
+            LaneZip::new(LaneZip::new(days, seconds), subseconds).map_into(
+                out,
+                |((day, second), subsecond)| {
+                    <D as AsPrimitive<i64>>::as_(day) * day_scale
+                        + second.as_() * divisor
+                        + subsecond.as_()
+                },
+            );
+            return Ok(());
+        }
+
+        if combine_wide_fast(
+            days,
+            seconds,
+            subseconds,
+            (day_lo, day_hi),
+            (day_scale, divisor),
+            out,
+        ) {
+            return Ok(());
+        }
+    }
+
     let overflow = Cell::new(false);
     LaneZip::new(LaneZip::new(days, seconds), subseconds).map_into(
         out,

@@ -144,7 +144,7 @@ impl<T: NativePType + AsPrimitive<i64>> BlockOp for CombineTime<T> {
     }
 }
 
-fn combine_op<D: NativePType + TryInto<i64>>(
+fn combine_op<D: NativePType + Bounded + AsPrimitive<i64> + AsPrimitive<u64> + TryInto<i64>>(
     seconds: TimeColumn,
     subseconds: TimeColumn,
     divisor: i64,
@@ -192,7 +192,9 @@ struct CombineParts<D> {
     _days: PhantomData<fn(D)>,
 }
 
-impl<D: NativePType + TryInto<i64>> BlockOp for CombineParts<D> {
+impl<D: NativePType + Bounded + AsPrimitive<i64> + AsPrimitive<u64> + TryInto<i64>> BlockOp
+    for CombineParts<D>
+{
     fn process<'a>(&mut self, block: Block<'a>) -> VortexResult<Written<'a>> {
         let start = block.start();
         let validity = &block.validity;
