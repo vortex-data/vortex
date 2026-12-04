@@ -46,6 +46,7 @@ pub use expression::*;
 pub use exprs::and;
 pub use exprs::and_collect;
 pub use exprs::binary;
+pub use exprs::binary_with_mode;
 pub use exprs::boolean;
 pub use exprs::bound;
 pub use exprs::cast;
