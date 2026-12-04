@@ -26,6 +26,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_expr::analysis::AnnotationFn;
+use vortex_expr::bound::cast;
 use vortex_expr::bound::get_item;
 use vortex_expr::bound::is_not_null;
 use vortex_expr::bound::mask;
@@ -307,12 +308,22 @@ fn expand_struct_root(
         Some(validity) => mask(expr, validity.clone()),
         None => expr,
     };
+    // `$.f` of a nullable struct is nullable, so expanding a struct-valued node widens its
+    // non-nullable fields. Cast the expansion back to the dtype of the node, or the optimizer
+    // drops a parent cast that widens those fields as a no-op.
+    let with_dtype = |expanded: BoundExpression, node: &BoundExpression| {
+        if expanded.dtype() == node.dtype() {
+            expanded
+        } else {
+            cast(expanded, node.dtype().clone())
+        }
+    };
 
     Ok(expr
         .transform_down(|node| {
             if node.is_root() {
                 return Ok(Transformed {
-                    value: expanded_root.clone(),
+                    value: with_dtype(expanded_root.clone(), &node),
                     changed: true,
                     order: TraversalOrder::Skip,
                 });
@@ -352,11 +363,9 @@ fn expand_struct_root(
                         packed.children()[idx].clone()
                     })
                     .collect();
+                let selected = pack(names.into_iter().zip(children), Nullability::NonNullable);
                 return Ok(Transformed {
-                    value: with_validity(pack(
-                        names.into_iter().zip(children),
-                        Nullability::NonNullable,
-                    )),
+                    value: with_dtype(with_validity(selected), &node),
                     changed: true,
                     order: TraversalOrder::Skip,
                 });
@@ -723,6 +732,7 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_expr::Expression;
     use vortex_expr::and;
+    use vortex_expr::cast;
     use vortex_expr::col;
     use vortex_expr::eq;
     use vortex_expr::get_item;
@@ -1768,6 +1778,43 @@ mod tests {
                 ("b", buffer![4i32, 5, 6].into_array()),
                 ("c", buffer![4i32, 5, 6].into_array()),
             ],
+            Validity::Array(BoolArray::from_iter([false, true, true]).into_array()),
+        )?;
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    /// Casting a nullable struct with non-nullable fields to nullable fields must not be dropped
+    /// when the struct root is expanded, as `$.a` is already nullable in the expansion.
+    #[rstest]
+    #[case::root(root(), &["a", "b", "c"])]
+    #[case::select(select(["a", "c"], root()), &["a", "c"])]
+    fn test_cast_to_nullable_fields_over_nullable_struct(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+        #[case] input: Expression,
+        #[case] names: &[&str],
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let i32_nullable = DType::Primitive(PType::I32, Nullability::Nullable);
+        let fields = names.iter().map(|&name| (name, i32_nullable.clone()));
+        let target = DType::struct_(fields, Nullability::Nullable);
+        let expr = cast(input, target.clone())
+            .bind(reader.dtype())?
+            .optimize_recursive()?;
+        let future = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        let result = block_on(|_| future)?;
+        assert_eq!(result.dtype(), &target);
+
+        let values = |name| match name {
+            "a" => [7i32, 2, 3],
+            _ => [4, 5, 6],
+        };
+        let expected = StructArray::try_from_iter_with_validity(
+            names.iter().map(|&name| {
+                let field = PrimitiveArray::from_option_iter(values(name).map(Some));
+                (name, field.into_array())
+            }),
             Validity::Array(BoolArray::from_iter([false, true, true]).into_array()),
         )?;
         assert_arrays_eq!(result, expected, &mut ctx);
