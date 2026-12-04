@@ -10,6 +10,8 @@
 //! **Note**: this is an unstable and experimental format that is expected to change. Using it may
 //! lead to unreadable files in the future.
 
+#[cfg(test)]
+mod tests;
 pub mod writer;
 
 use std::any::Any;
