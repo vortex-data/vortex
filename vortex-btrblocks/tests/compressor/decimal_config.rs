@@ -18,6 +18,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::Decimal;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::Dict;
+use vortex_array::arrays::Patched;
 use vortex_array::arrays::Widen;
 use vortex_array::arrays::widen::WidenArraySlotsExt;
 use vortex_array::assert_arrays_eq;
@@ -55,6 +56,8 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     vortex_decimal_byte_parts::initialize(&session);
     vortex_fastlanes::initialize(&session);
+    // The unrestricted builders store bit-packing patches in Patched arrays.
+    session.arrays().register(Patched);
     session
 });
 

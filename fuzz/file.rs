@@ -11,9 +11,7 @@ use arbitrary::Unstructured;
 use vortex::expr::Expression;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_array::ArrayRef;
-use vortex_array::arrays::arbitrary::ArbitraryArray;
-use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
-use vortex_array::arrays::arbitrary::ArbitraryWith;
+use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::StructFields;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
@@ -29,6 +27,7 @@ use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::FUZZ_FILE_ARRAY_MAX_LEN;
 use crate::SESSION;
+use crate::array::arbitrary_array;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WriteSettings {
@@ -123,20 +122,16 @@ impl<'a> Arbitrary<'a> for FuzzFileAction {
         let (array, write_settings) = file_input(u)?;
         let dtype = array.dtype().clone();
         Ok(FuzzFileAction {
-            array,
             projection_expr: projection_expr(u, &dtype)?,
-            filter_expr: filter_expr(u, &dtype)?,
+            filter_expr: filter_expr(u, &array, &mut SESSION.create_execution_ctx())?,
+            array,
             write_settings,
         })
     }
 }
 
 pub fn file_input(u: &mut Unstructured<'_>) -> arbitrary::Result<(ArrayRef, WriteSettings)> {
-    let config = ArbitraryArrayConfig {
-        dtype: None,
-        len: 0..=FUZZ_FILE_ARRAY_MAX_LEN,
-    };
-    let array = ArbitraryArray::arbitrary_with_config(u, &config)?.0;
+    let array = arbitrary_array(u, 0..=FUZZ_FILE_ARRAY_MAX_LEN)?;
     let mut write_settings = WriteSettings::arbitrary(u)?;
     write_settings.disable_editions = false;
     write_settings.unrestricted = false;
