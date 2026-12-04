@@ -16,6 +16,7 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
+use crate::scalar_fn::row::ensure_eq_crs;
 use crate::scalar_fn::row::visit_binary_geo_predicate;
 
 /// OGC `ST_Intersects` (not disjoint; boundary contact counts) between two native geometry
@@ -56,9 +57,10 @@ impl RowFn for SpatialIntersects {
     fn dispatch<V: RowVisitor>(
         &self,
         _options: &Self::Options,
-        _args: &[DType],
+        args: &[DType],
         visitor: V,
     ) -> VortexResult<V::VisitResult> {
+        ensure_eq_crs(args)?;
         // Disjoint bounding rects prove the geometries disjoint; rect contact (closed test)
         // falls through to the exact test.
         visit_binary_geo_predicate(
@@ -143,8 +145,10 @@ mod tests {
         wkb::writer::write_geometry(&mut buf, geometry, &WriteOptions::default())
             .map_err(|e| vortex_err!("writing WKB failed: {e}"))?;
         let session = VortexSession::empty();
-        let scalar = crate::extension::native_geometry_scalar_from_wkb(&buf, None, &session)?
-            .ok_or_else(|| vortex_err!("unsupported geometry type"))?;
+        // The CRS of the `test_harness` columns these constants are compared with.
+        let scalar =
+            crate::extension::native_geometry_scalar_from_wkb(&buf, Some("EPSG:4326"), &session)?
+                .ok_or_else(|| vortex_err!("unsupported geometry type"))?;
         Ok(ConstantArray::new(scalar, len).into_array())
     }
 
