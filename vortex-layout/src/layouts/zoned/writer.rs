@@ -726,7 +726,7 @@ mod tests {
 
         let mut names = Vec::new();
         let mut fields = Vec::new();
-        for aggregate_fn in zoned_layout.aggregate_fns().iter() {
+        for aggregate_fn in zoned_layout.zone_map.aggregate_fns().iter() {
             let dtype = aggregate_state_dtype(column_dtype, aggregate_fn)
                 .vortex_expect("kept state")
                 .as_nullable();

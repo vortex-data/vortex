@@ -64,8 +64,9 @@ impl PruningState {
         lazy_children: Arc<LazyReaderChildren>,
         session: VortexSession,
     ) -> VortexResult<Self> {
+        let zone_map = V::zone_map(layout);
         let row_count = layout.row_count();
-        let zone_len = V::zone_len(layout) as u64;
+        let zone_len = zone_map.zone_len() as u64;
         let zone_count = usize::try_from(layout.children().child_row_count(1))?;
 
         // A zone count that disagrees with `row_count` / `zone_len` would index past the mask.
@@ -84,7 +85,7 @@ impl PruningState {
             row_count,
             zone_len,
             dtype: layout.dtype().clone(),
-            aggregate_fns: V::aggregate_fns(layout),
+            aggregate_fns: Arc::clone(zone_map.aggregate_fns()),
             zones_projection: V::zones_projection(layout).bind(&V::child_dtype(layout, 1)?)?,
             lazy_children,
             session,

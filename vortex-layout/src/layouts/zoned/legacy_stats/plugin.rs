@@ -84,8 +84,9 @@ impl LayoutPlugin for LegacyStats {
                 LayoutPlugin::id(self)
             );
         };
+        let zone_len = layout.zone_map.zone_len();
         let metadata = LegacyStatsMetadata {
-            zone_len: u32::try_from(layout.zone_len).vortex_expect("Invalid zone length"),
+            zone_len: u32::try_from(zone_len).vortex_expect("Invalid zone length"),
             stats: Arc::clone(&layout.stats),
         };
         Ok(LayoutSerialization {
@@ -199,7 +200,7 @@ mod tests {
             &build_ctx,
         )?;
 
-        assert_eq!(layout.zone_len, 0);
+        assert_eq!(layout.zone_map.zone_len(), 0);
         Ok(())
     }
 }

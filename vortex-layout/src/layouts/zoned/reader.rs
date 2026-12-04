@@ -10,7 +10,6 @@ use itertools::Itertools;
 use tracing::trace;
 use vortex_array::ArrayRef;
 use vortex_array::MaskFuture;
-use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
 use vortex_buffer::BitBufferMut;
@@ -31,19 +30,17 @@ use crate::RowSplits;
 use crate::SplitRange;
 use crate::VTable;
 use crate::layouts::zoned::pruning::PruningState;
+use crate::layouts::zoned::spec::ZoneMapSpec;
 use crate::segments::SegmentSource;
 
 /// A layout whose `zones` child holds per-zone aggregates of its `data` child.
 ///
 /// [`ZonedReader`] reads every such layout: it prunes the data child with the zones child.
 pub(super) trait ZoneMapped: VTable {
-    /// The number of rows in each zone. Only the final zone may be shorter.
-    fn zone_len(layout: &Layout<Self>) -> usize;
+    /// The zone map to prune with.
+    fn zone_map(layout: &Layout<Self>) -> &ZoneMapSpec;
 
-    /// The aggregates to prune with, in the field order of their table.
-    fn aggregate_fns(layout: &Layout<Self>) -> Arc<[AggregateFnRef]>;
-
-    /// Reads the zones child as the table of [`Self::aggregate_fns`].
+    /// Reads the zones child as the table of [`Self::zone_map`].
     fn zones_projection(layout: &Layout<Self>) -> Expression;
 }
 
@@ -59,8 +56,8 @@ pub struct ZonedReader {
 impl ZonedReader {
     /// Creates the reader of `layout`.
     ///
-    /// A layout with a zero zone length or no aggregates has nothing to prune with, so its reader
-    /// is the reader of its data child.
+    /// A layout whose zone map is not [readable](ZoneMapSpec::is_readable) has nothing to prune
+    /// with, so its reader is the reader of its data child.
     pub(super) fn try_new<V: ZoneMapped>(
         layout: &Layout<V>,
         name: Arc<str>,
@@ -68,8 +65,8 @@ impl ZonedReader {
         session: &VortexSession,
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
-        let zone_len = V::zone_len(layout);
-        if zone_len == 0 || V::aggregate_fns(layout).is_empty() {
+        let zone_map = V::zone_map(layout);
+        if !zone_map.is_readable() {
             return layout
                 .slot(0)?
                 .ok_or_else(|| vortex_err!("Zoned layout has no data child"))?
@@ -91,7 +88,7 @@ impl ZonedReader {
             pruning: PruningState::try_new(layout, Arc::clone(&lazy_children), session.clone())?,
             dtype: layout.dtype().clone(),
             row_count: layout.row_count(),
-            zone_len,
+            zone_len: zone_map.zone_len(),
             name,
             lazy_children,
         }))
@@ -479,7 +476,7 @@ mod test {
             layout.slot(0).unwrap().vortex_expect("data child"),
             layout.slot(1).unwrap().vortex_expect("zones child"),
             NonZeroUsize::new(zone_len).vortex_expect("non zero"),
-            layout.as_::<Zoned>().aggregate_fns(),
+            Arc::clone(layout.as_::<Zoned>().zone_map.aggregate_fns()),
         )
         .unwrap()
         .into_layout();

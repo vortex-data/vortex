@@ -18,6 +18,7 @@ mod plugin;
 mod pruning;
 mod reader;
 mod schema;
+mod spec;
 pub mod writer;
 pub mod zone_map;
 
@@ -58,7 +59,7 @@ use crate::children::OwnedLayoutChildren;
 use crate::layouts::zoned::reader::ZoneMapped;
 use crate::layouts::zoned::reader::ZonedReader;
 use crate::layouts::zoned::schema::aggregate_specs_from_fns;
-use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
+use crate::layouts::zoned::spec::ZoneMapSpec;
 use crate::lowering::slots_from_layout_slots;
 use crate::plan::physical::PlanRef;
 use crate::plan::physical::ZonedPlan;
@@ -71,13 +72,10 @@ pub struct Zoned;
 /// Backwards-compatible plugin name.
 pub use Zoned as ZonedLayoutEncoding;
 
-/// Zoned-layout-specific data.
+/// Zoned-layout-specific data: the zone map of the layout.
 #[derive(Clone, Debug)]
 pub struct ZonedData {
-    zone_len: usize,
-    /// The aggregates the zone table stores, in field order.
-    aggregate_fns: Arc<[AggregateFnRef]>,
-    stats_table_dtype: DType,
+    zone_map: ZoneMapSpec,
 }
 
 impl std::fmt::Display for ZonedData {
@@ -85,8 +83,8 @@ impl std::fmt::Display for ZonedData {
         write!(
             f,
             "zone_len: {}, aggregates: [{}]",
-            self.zone_len,
-            present_aggregates(&self.aggregate_fns).join(", ")
+            self.zone_map.zone_len(),
+            present_aggregates(self.zone_map.aggregate_fns()).join(", ")
         )
     }
 }
@@ -95,13 +93,8 @@ impl std::fmt::Display for ZonedData {
 pub type ZonedLayout = Layout<Zoned>;
 
 impl ZoneMapped for Zoned {
-    /// Zero when the session cannot reconstruct the aggregates, so that the zone map is not read.
-    fn zone_len(layout: &Layout<Self>) -> usize {
-        layout.zone_len
-    }
-
-    fn aggregate_fns(layout: &Layout<Self>) -> Arc<[AggregateFnRef]> {
-        layout.aggregate_fns()
+    fn zone_map(layout: &Layout<Self>) -> &ZoneMapSpec {
+        &layout.zone_map
     }
 
     fn zones_projection(_layout: &Layout<Self>) -> Expression {
@@ -120,7 +113,7 @@ impl VTable for Zoned {
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
         match idx {
             0 => Ok(layout.dtype().clone()),
-            1 => Ok(layout.stats_table_dtype.clone()),
+            1 => Ok(layout.zone_map.table_dtype().clone()),
             _ => vortex_bail!("Invalid child index: {idx}"),
         }
     }
@@ -146,11 +139,12 @@ impl VTable for Zoned {
     /// Unoptimized, the plan reads only its data; the optimizer rewrites a statistics predicate
     /// over it into a pruning plan. Without zones or statistics it plans the data child directly.
     fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
-        let no_stats = layout
-            .stats_table_dtype
+        let zone_map = &layout.zone_map;
+        let no_stats = zone_map
+            .table_dtype()
             .as_struct_fields_opt()
             .is_none_or(|fields| fields.nfields() == 0);
-        if layout.zone_len == 0 || no_stats {
+        if zone_map.zone_len() == 0 || no_stats {
             let data = layout
                 .slot(0)?
                 .ok_or_else(|| vortex_err!("Zoned layout has no data child"))?;
@@ -161,8 +155,8 @@ impl VTable for Zoned {
             layout.dtype().clone(),
             layout.row_count(),
             slots,
-            u64::try_from(layout.zone_len)?,
-            Arc::clone(&layout.aggregate_fns),
+            u64::try_from(zone_map.zone_len())?,
+            Arc::clone(zone_map.aggregate_fns()),
         )
         .into_plan())
     }
@@ -177,13 +171,13 @@ impl ZonedLayout {
         zone_len: NonZeroUsize,
         aggregate_fns: Arc<[AggregateFnRef]>,
     ) -> VortexResult<Self> {
-        let expected_dtype = aggregate_stats_table_dtype(data.dtype(), &aggregate_fns);
-        if zones.dtype() != &expected_dtype {
+        let zone_map = ZoneMapSpec::new(data.dtype(), zone_len.get(), aggregate_fns);
+        if zones.dtype() != zone_map.table_dtype() {
             vortex_bail!("Invalid zone map layout: zones dtype does not match expected dtype");
         }
 
         // Verify that every aggregate is serializable.
-        aggregate_specs_from_fns(&aggregate_fns)?;
+        aggregate_specs_from_fns(zone_map.aggregate_fns())?;
 
         let dtype = data.dtype().clone();
         let row_count = data.row_count();
@@ -193,33 +187,23 @@ impl ZonedLayout {
             row_count,
             Vec::new(),
             OwnedLayoutChildren::layout_children(vec![data, zones]),
-            ZonedData {
-                zone_len: zone_len.get(),
-                aggregate_fns,
-                stats_table_dtype: expected_dtype,
-            },
+            ZonedData { zone_map },
         )
         .into_typed())
     }
 
     pub fn zone_len(&self) -> usize {
-        self.zone_len
+        self.zone_map.zone_len()
     }
 
     /// Returns display names for the zone-map aggregates stored by this layout.
     pub fn present_aggregates(&self) -> Arc<[String]> {
-        present_aggregates(&self.aggregate_fns)
+        present_aggregates(self.zone_map.aggregate_fns())
     }
 
     pub fn nzones(&self) -> usize {
         usize::try_from(self.children().child_row_count(1))
             .vortex_expect("Invalid number of zones, cannot handle more than usize zones")
-    }
-}
-
-impl ZonedData {
-    pub(crate) fn aggregate_fns(&self) -> Arc<[AggregateFnRef]> {
-        Arc::clone(&self.aggregate_fns)
     }
 }
 

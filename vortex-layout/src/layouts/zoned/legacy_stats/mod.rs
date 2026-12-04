@@ -21,7 +21,6 @@ pub use schema::MAX_IS_TRUNCATED;
 pub use schema::MIN_IS_TRUNCATED;
 use schema::legacy_stats_table_dtype;
 pub(crate) use schema::legacy_stats_to_aggregates;
-use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::stats::Stat;
 use vortex_error::VortexExpect;
@@ -45,6 +44,7 @@ use crate::children::OwnedLayoutChildren;
 use crate::layouts::zoned::present_aggregates;
 use crate::layouts::zoned::reader::ZoneMapped;
 use crate::layouts::zoned::reader::ZonedReader;
+use crate::layouts::zoned::spec::ZoneMapSpec;
 use crate::lowering::LegacyStats as LegacyStatsPlanEncoding;
 use crate::lowering::slots_from_layout_slots;
 use crate::plan::physical::PlanRef;
@@ -60,13 +60,12 @@ pub use LegacyStats as LegacyStatsLayoutEncoding;
 /// Legacy-stats-layout-specific data.
 #[derive(Clone, Debug)]
 pub struct LegacyStatsData {
-    zone_len: usize,
     /// The stats the zone table stores, in [`Stat`] order.
     stats: Arc<[Stat]>,
     stats_table_dtype: DType,
-    /// The aggregates the zone table converts to, in the field order of the converted table.
-    aggregate_fns: Arc<[AggregateFnRef]>,
-    /// Converts the zone table to the table of `aggregate_fns`.
+    /// The zone map that the zone table converts to.
+    zone_map: ZoneMapSpec,
+    /// Converts the zone table to the table of `zone_map`.
     zones_projection: Expression,
 }
 
@@ -77,10 +76,9 @@ impl LegacyStatsData {
         let (aggregate_fns, zones_projection) =
             legacy_stats_to_aggregates(column_dtype, &stats_table_dtype, &stats);
         Self {
-            zone_len,
             stats,
             stats_table_dtype,
-            aggregate_fns,
+            zone_map: ZoneMapSpec::new(column_dtype, zone_len, aggregate_fns),
             zones_projection,
         }
     }
@@ -91,8 +89,8 @@ impl std::fmt::Display for LegacyStatsData {
         write!(
             f,
             "zone_len: {}, aggregates: [{}]",
-            self.zone_len,
-            present_aggregates(&self.aggregate_fns).join(", ")
+            self.zone_map.zone_len(),
+            present_aggregates(self.zone_map.aggregate_fns()).join(", ")
         )
     }
 }
@@ -101,15 +99,10 @@ impl std::fmt::Display for LegacyStatsData {
 pub type LegacyStatsLayout = Layout<LegacyStats>;
 
 impl ZoneMapped for LegacyStats {
-    /// Zero in some older files, which have no zone map to read.
-    fn zone_len(layout: &Layout<Self>) -> usize {
-        layout.zone_len
-    }
-
-    /// The zone table names its fields by [`Stat`], so the reader prunes with the aggregates it
+    /// The zone table names its fields by [`Stat`], so the reader prunes with the zone map it
     /// converts to, as the scan plan does.
-    fn aggregate_fns(layout: &Layout<Self>) -> Arc<[AggregateFnRef]> {
-        Arc::clone(&layout.aggregate_fns)
+    fn zone_map(layout: &Layout<Self>) -> &ZoneMapSpec {
+        &layout.zone_map
     }
 
     fn zones_projection(layout: &Layout<Self>) -> Expression {
@@ -159,7 +152,7 @@ impl VTable for LegacyStats {
             .stats_table_dtype
             .as_struct_fields_opt()
             .is_none_or(|fields| fields.nfields() == 0);
-        if layout.zone_len == 0 || no_stats {
+        if layout.zone_map.zone_len() == 0 || no_stats {
             let data = layout
                 .slot(0)?
                 .ok_or_else(|| vortex_err!("Legacy stats layout has no data child"))?;
@@ -170,7 +163,7 @@ impl VTable for LegacyStats {
             layout.dtype().clone(),
             layout.row_count(),
             slots,
-            u64::try_from(layout.zone_len)?,
+            u64::try_from(layout.zone_map.zone_len())?,
             Arc::clone(&layout.stats),
         )
         .into_plan())
@@ -217,7 +210,7 @@ impl LegacyStatsLayout {
 
     /// Returns display names for the aggregates that the zone table of this layout converts to.
     pub fn present_aggregates(&self) -> Arc<[String]> {
-        present_aggregates(&self.aggregate_fns)
+        present_aggregates(self.zone_map.aggregate_fns())
     }
 }
 
@@ -307,10 +300,7 @@ mod tests {
                 legacy.row_count(),
                 vec![],
                 Arc::clone(legacy.children()),
-                LegacyStatsData {
-                    zone_len,
-                    ..legacy.data().clone()
-                },
+                LegacyStatsData::new(legacy.dtype(), zone_len, Arc::clone(&legacy.stats)),
             )
             .into_layout();
 
