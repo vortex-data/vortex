@@ -28,6 +28,8 @@ use crate::Child;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
+use crate::SchemeExt;
+use crate::schemes::string::OnPairScheme;
 
 /// Arrays shorter than this stay with the lighter-weight schemes.
 const MIN_LEN: usize = 1024;
@@ -40,6 +42,8 @@ const ENTROPY_OVERHEAD: f64 = 1.04;
 /// Estimated bytes of one group's tree and block header, per distinct low byte in the group.
 const TREE_BYTES_PER_SYMBOL: usize = 2;
 const TREE_BYTES_PER_GROUP: usize = 24;
+/// OnPair's token codes are its child 1.
+const ONPAIR_CODES_CHILD: usize = 1;
 /// PIVCO decodes slower than bit-packing, so it must save at least this fraction of the bits.
 const MIN_SAVING: f64 = 0.05;
 
@@ -49,6 +53,10 @@ const MIN_SAVING: f64 = 0.05;
 /// byte, which approaches the order-0 entropy of the values. It is meant for the token codes of
 /// substring dictionaries such as OnPair, whose skewed 12- and 16-bit codes bit-pack to their full
 /// width.
+///
+/// It is only tried on OnPair's codes. Other `u16` columns, such as narrowed integers and
+/// dictionary codes, would often code smaller too, but decode several times slower than
+/// bit-packed.
 ///
 /// Splitting a small sample 256 ways would leave every group too short to code, so the estimate
 /// histograms a larger sample instead and compares its entropy, plus the trees, with
@@ -77,10 +85,12 @@ impl Scheme for PivcoTokensScheme {
     fn expected_compression_ratio(
         &self,
         data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
+        compress_ctx: CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
-        if data.array_len() < MIN_LEN {
+        let under_onpair_codes = compress_ctx.cascade_history().last()
+            == Some(&(OnPairScheme::default().id(), ONPAIR_CODES_CHILD));
+        if !under_onpair_codes || data.array_len() < MIN_LEN {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         }
         CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
@@ -211,10 +221,14 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
+    use vortex_onpair::OnPair;
+    use vortex_onpair::OnPairArraySlotsExt;
     use vortex_pivco_bytes::PivcoTokens;
     use vortex_session::VortexSession;
 
@@ -222,15 +236,18 @@ mod tests {
     use crate::CascadingCompressor;
     use crate::schemes::integer::BitPackingScheme;
     use crate::schemes::integer::FOR_V1;
+    use crate::schemes::string::OnPairScheme;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
         vortex_fastlanes::initialize(&session);
         vortex_pivco_bytes::initialize(&session);
+        vortex_onpair::initialize(&session);
         session
     });
 
     static BITPACKING: BitPackingScheme = BitPackingScheme::v1();
+    static ONPAIR: LazyLock<OnPairScheme> = LazyLock::new(OnPairScheme::default);
 
     /// Skewed 12-bit token ids, as a substring dictionary produces.
     fn tokens(len: usize) -> PrimitiveArray {
@@ -244,17 +261,48 @@ mod tests {
         PrimitiveArray::new(values, Validity::NonNullable)
     }
 
+    /// Text drawn from a skewed vocabulary, so OnPair's token codes are skewed too.
+    fn skewed_text(len: usize) -> VarBinViewArray {
+        let mut rng = StdRng::seed_from_u64(3);
+        let words: Vec<String> = (0..20_000).map(|i| format!("w{i:x}q")).collect();
+        let rows = (0..len).map(|_| {
+            let line: Vec<&str> = (0..6)
+                .map(|_| {
+                    let r: u64 = rng.random_range(0..20_000);
+                    words[usize::try_from(r * r * r / (20_000 * 20_000)).unwrap_or(0)].as_str()
+                })
+                .collect();
+            Some(line.join(" "))
+        });
+        VarBinViewArray::from_iter_nullable_str(rows)
+    }
+
     #[test]
-    fn beats_bitpacking_on_skewed_tokens() -> VortexResult<()> {
+    fn codes_onpair_tokens() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let compressor =
+            CascadingCompressor::new(vec![&*ONPAIR, &PivcoTokensScheme, &FOR_V1, &BITPACKING]);
+        let input = skewed_text(32_768).into_array();
+        let compressed = compressor.compress(&input, &mut ctx)?;
+        let onpair_array = compressed
+            .as_opt::<OnPair>()
+            .ok_or_else(|| vortex_err!("expected OnPair, got {}", compressed.display_tree()))?;
+        assert!(
+            onpair_array.codes().is::<PivcoTokens>(),
+            "expected vortex.pivco_tokens codes, got {}",
+            compressed.display_tree()
+        );
+        assert_arrays_eq!(compressed, input, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn skips_other_u16_columns() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let compressor = CascadingCompressor::new(vec![&PivcoTokensScheme, &FOR_V1, &BITPACKING]);
         let input = tokens(65_536).into_array();
         let compressed = compressor.compress(&input, &mut ctx)?;
-        assert!(
-            compressed.is::<PivcoTokens>(),
-            "expected vortex.pivco_tokens, got {}",
-            compressed.display_tree()
-        );
+        assert!(!compressed.is::<PivcoTokens>());
         assert_arrays_eq!(compressed, input, &mut ctx);
         Ok(())
     }
