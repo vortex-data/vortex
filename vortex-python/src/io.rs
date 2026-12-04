@@ -601,8 +601,7 @@ impl<'py> WriteInput<'py> {
             let schema_obj = ob.getattr(intern!(py, "schema"))?;
             let schema = Schema::from_pyarrow(&schema_obj.as_borrowed())?;
             if schema_has_ordered_dictionary(&schema) {
-                // An ordered dictionary's variants only live in its batches, so read the first
-                // batch here to infer the dtype before opening or truncating the output file.
+                // Resolve the ordered dictionary's variants before opening the destination.
                 return Ok(Self::Iter(arrow_stream_to_iterator(&ob.as_borrowed())?));
             }
             let dtype = session()

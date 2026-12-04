@@ -61,11 +61,18 @@ def lazy_frame(
         limit = n_rows if pl_predicate is None else None
 
         reader = read(with_columns, vx_predicate, limit)
+        reader_schema = reader.schema
+        # Every batch shares the same Vortex dtype, including its enum variants.
+        empty_batch = empty.select(reader_schema.names)
+        schema = empty_batch.schema
+        annotate_enums = not reader_schema.equals(schema, check_metadata=True)
 
         remaining = n_rows
         try:
             for batch in reader:
-                df = pl.DataFrame(_with_polars_enums(batch))
+                if annotate_enums:
+                    batch = pa.RecordBatch.from_arrays(batch.columns, schema=schema)
+                df = pl.DataFrame(batch)
                 if pl_predicate is not None:
                     df = df.filter(pl_predicate)
                 if remaining is not None:
@@ -81,7 +88,7 @@ def lazy_frame(
             raise pl.exceptions.ComputeError(str(e)) from e
 
         # Make sure we always yield at least one empty DataFrame
-        yield pl.DataFrame(empty.select(reader.schema.names))
+        yield pl.DataFrame(empty_batch)
 
     # https://github.com/pola-rs/polars/pull/24125
     return register_io_source(_io_source, schema=empty.schema)  # ty: ignore[invalid-argument-type]

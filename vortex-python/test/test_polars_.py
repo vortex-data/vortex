@@ -19,7 +19,7 @@ from polars.testing import assert_frame_equal
 
 import vortex as vx
 import vortex.expr as ve
-from vortex.polars_ import decompose_predicate, polars_to_vortex
+from vortex.polars_ import decompose_predicate, lazy_frame, polars_to_vortex
 
 
 @pytest.mark.parametrize(
@@ -653,6 +653,22 @@ def test_polars_enum_round_trip(tmp_path):
 
 
 @_NEEDS_ORDERED_POLARS_ENUM
+def test_polars_enum_projection_across_batches():
+    frame = enum_frame()
+    array = vx.array(frame.to_arrow())
+    arrow = array.to_arrow_array(arrow_type=array.dtype.to_arrow_type(), combine_chunks=True)
+    assert isinstance(arrow, pa.StructArray)
+    table = pa.Table.from_batches([pa.RecordBatch.from_struct_array(arrow)])
+
+    def read(columns: list[str] | None, _predicate: ve.Expr | None, _limit: int | None) -> pa.RecordBatchReader:
+        projected = table if columns is None else table.select(columns)
+        return projected.to_reader(max_chunksize=2)
+
+    actual = lazy_frame(array.dtype, read).select("list", "e").collect()
+    assert_frame_equal(actual, frame.select("list", "e"))
+
+
+@_NEEDS_ORDERED_POLARS_ENUM
 def test_polars_enum_in_map_round_trip(tmp_path):
     path = str(tmp_path / "map.vortex")
     items = pl.Series(["b", "a"], dtype=pl.Enum(["b", "a"])).to_arrow()
@@ -661,15 +677,6 @@ def test_polars_enum_in_map_round_trip(tmp_path):
 
     frame = vx.open(path).to_polars().collect()
     assert frame.schema["m"] == pl.Map(pl.String, pl.Enum(["b", "a"]))
-
-
-@_NEEDS_ORDERED_POLARS_ENUM
-def test_enum_array_exports_ordered_dictionary():
-    column = pl.Series(["b", "a"], dtype=pl.Enum(["b", "a", "c"])).to_arrow()
-    exported = vx.array(column).to_arrow_array()
-    assert isinstance(exported, pa.DictionaryArray)
-    assert exported.type.ordered
-    assert exported.dictionary.to_pylist() == ["b", "a", "c"]
 
 
 @_NEEDS_ORDERED_POLARS_ENUM
@@ -706,11 +713,50 @@ def test_write_enum_needs_unstable_edition(tmp_path):
 
 
 @_NEEDS_ORDERED_POLARS_ENUM
-def test_write_empty_enum_fails(tmp_path):
-    # The variants of an ordered dictionary are in its batches, not its schema.
-    table = enum_frame().to_arrow().schema.empty_table()
-    with pytest.raises(ValueError, match="variants are only known from the dictionary values"):
-        vx.io.write(table, str(tmp_path / "enum.vortex"), edition=UNSTABLE_EDITION)
+@pytest.mark.parametrize("variants", [["d", "é;z", ""], []], ids=["with-variants", "no-variants"])
+def test_polars_empty_enum_round_trip(tmp_path, variants):
+    path = str(tmp_path / "enum.vortex")
+    column = pl.Series("e", ["d"] if variants else [None], dtype=pl.Enum(variants))
+    frame = pl.DataFrame([column]).with_columns(struct=pl.struct("e"), list=pl.concat_list("e")).head(0)
+    table = frame.to_arrow()
+    assert table.to_batches() == []
+
+    vx.io.write(table, path, edition=UNSTABLE_EDITION)
+
+    file = vx.open(path)
+    assert b"_PL_ENUM_VALUES2" not in (file.to_arrow().schema.field("e").metadata or {})
+    lazy = file.to_polars()
+    assert lazy.collect_schema() == frame.schema
+    assert_frame_equal(lazy.collect(), frame)
+    assert_frame_equal(lazy.select("list", "e").collect(), frame.select("list", "e"))
+
+
+@pytest.mark.parametrize("metadata", [None, b"1;\xc3\xa9"], ids=["missing", "mid-code-point"])
+def test_write_empty_ordered_dictionary_requires_valid_enum_metadata(tmp_path, metadata):
+    field = pa.field("e", pa.dictionary(pa.uint8(), pa.string(), ordered=True))
+    if metadata is not None:
+        field = field.with_metadata({b"_PL_ENUM_VALUES2": metadata})
+    reader = pa.RecordBatchReader.from_batches(pa.schema([field]), [])
+    path = tmp_path / "enum.vortex"
+
+    with pytest.raises(ValueError, match="_PL_ENUM_VALUES2"):
+        vx.io.write(reader, str(path), edition=UNSTABLE_EDITION)
+    assert not path.exists()
+
+
+def test_write_uses_dictionary_values_when_stream_has_an_empty_batch(tmp_path):
+    path = str(tmp_path / "enum.vortex")
+    column = pa.DictionaryArray.from_arrays(pa.array([], type=pa.uint8()), pa.array(["z", "a"]), ordered=True)
+    field = pa.field("e", column.type, metadata={b"_PL_ENUM_VALUES2": b"invalid"})
+    schema = pa.schema([field])
+    batch = pa.RecordBatch.from_arrays([column], schema=schema)
+    reader = pa.RecordBatchReader.from_batches(schema, [batch])
+
+    vx.io.write(reader, path, edition=UNSTABLE_EDITION)
+
+    actual = vx.open(path).to_polars().collect()
+    expected = pl.DataFrame(schema={"e": pl.Enum(["z", "a"])})
+    assert_frame_equal(actual, expected)
 
 
 @_NEEDS_ORDERED_POLARS_ENUM
