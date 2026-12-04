@@ -623,13 +623,25 @@ def test_to_polars_with_predicate_vortex_rejects(tmp_path, predicate):
     assert_frame_equal(actual, expected)
 
 
+_POLARS_ENUM = pl.Series("e", ["d", "a", "d"], dtype=pl.Enum(["d", "c", "b", "a"])).to_arrow()
+
+
 @pytest.mark.parametrize(
     "column",
     [
-        pl.Series("e", ["d", "a", "d"], dtype=pl.Enum(["d", "c", "b", "a"])).to_arrow(),
-        pa.array(["d", "a", "d"]).dictionary_encode().cast(pa.dictionary(pa.int32(), pa.string(), ordered=True)),
+        pytest.param(
+            _POLARS_ENUM,
+            marks=pytest.mark.skipif(
+                not isinstance(_POLARS_ENUM.type, pa.DictionaryType) or not _POLARS_ENUM.type.ordered,
+                reason="Polars before 2.x exports Enum as an unordered Arrow dictionary",
+            ),
+            id="polars_enum",
+        ),
+        pytest.param(
+            pa.array(["d", "a", "d"]).dictionary_encode().cast(pa.dictionary(pa.int32(), pa.string(), ordered=True)),
+            id="ordered_dictionary",
+        ),
     ],
-    ids=["polars_enum", "ordered_dictionary"],
 )
 def test_write_ordered_dictionary_fails(tmp_path, column: pa.Array[Any]):
     # Vortex can't keep the order of an ordered dictionary's values, so writing one as strings
