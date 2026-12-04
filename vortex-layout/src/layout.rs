@@ -198,21 +198,6 @@ impl<V: VTable> Layout<V> {
         }
     }
 
-    fn slot_without_caching(&self, slot: usize) -> VortexResult<Option<LayoutRef>> {
-        match V::slot_to_child(self, slot) {
-            Some(idx) => self
-                .inner
-                .children
-                .child_without_caching(idx, &V::child_dtype(self, slot)?)
-                .map(Some),
-            None => Ok(None),
-        }
-    }
-
-    fn leaf_slot_segment_ids(&self, slot: usize) -> Option<Vec<SegmentId>> {
-        V::slot_to_child(self, slot).and_then(|idx| self.inner.children.leaf_child_segment_ids(idx))
-    }
-
     /// Returns the relationship of the child in logical `slot` to this layout, or `None` if the
     /// slot is absent.
     pub fn slot_type(&self, slot: usize) -> Option<LayoutChildType> {
@@ -267,7 +252,11 @@ impl<V: VTable> Layout<V> {
                         continue;
                     };
                     if children.cached_child_view(child_idx).is_none() {
-                        child_dtypes[child_idx] = V::child_dtype(self, slot).ok();
+                        child_dtypes[child_idx] = if encoding_id == Struct.id() {
+                            Some(inner.dtype.clone())
+                        } else {
+                            V::child_dtype(self, slot).ok()
+                        };
                     }
                 }
                 let child_dtype_bytes = {
@@ -354,16 +343,6 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
     /// Materializes the child in logical `slot`, or `None` if the slot is absent.
     fn dyn_slot(&self, slot: usize) -> VortexResult<Option<LayoutRef>>;
 
-    /// Materializes a child without retaining it in the lazy child cache.
-    fn dyn_slot_without_caching(&self, slot: usize) -> VortexResult<Option<LayoutRef>> {
-        self.dyn_slot(slot)
-    }
-
-    /// Returns segment IDs without decoding a serialized leaf.
-    fn dyn_leaf_slot_segment_ids(&self, _slot: usize) -> Option<Vec<SegmentId>> {
-        None
-    }
-
     /// Returns the relationship of the child in logical `slot`, or `None` if the slot is absent.
     fn dyn_slot_type(&self, slot: usize) -> Option<LayoutChildType>;
 
@@ -435,14 +414,6 @@ impl<V: VTable> DynLayout for Layout<V> {
         Layout::slot(self, slot)
     }
 
-    fn dyn_slot_without_caching(&self, slot: usize) -> VortexResult<Option<LayoutRef>> {
-        Layout::slot_without_caching(self, slot)
-    }
-
-    fn dyn_leaf_slot_segment_ids(&self, slot: usize) -> Option<Vec<SegmentId>> {
-        Layout::leaf_slot_segment_ids(self, slot)
-    }
-
     fn dyn_slot_type(&self, slot: usize) -> Option<LayoutChildType> {
         Layout::slot_type(self, slot)
     }
@@ -510,31 +481,6 @@ impl LayoutChildType {
         }
     }
 }
-
-/// A layout that `visit_layouts` passes to its visitor.
-#[derive(Clone, Copy, Debug)]
-pub struct VisitedLayout<'a> {
-    // The fields are private, so a new field does not break callers.
-    path: &'a [LayoutChildType],
-    segment_ids: &'a [SegmentId],
-}
-
-impl<'a> VisitedLayout<'a> {
-    /// Returns the child types from the layout that the walk started at to this layout, one per
-    /// level (e.g. `[Field("a"), Auxiliary("zones")]`). Empty for the layout that the walk
-    /// started at.
-    pub fn path(&self) -> &'a [LayoutChildType] {
-        self.path
-    }
-
-    /// Returns the segment IDs that this layout references directly.
-    pub fn segment_ids(&self) -> &'a [SegmentId] {
-        self.segment_ids
-    }
-}
-
-/// The visitor that `visit_layouts` passes down its walk.
-type LayoutVisitor<'a> = dyn FnMut(VisitedLayout<'_>) -> VortexResult<()> + 'a;
 
 /// Visits the retained state of a layout and its owned descendants.
 pub fn visit_layout_retained<'a>(layout: &'a LayoutRef, size: &mut RetainedSize<'a>) {
@@ -632,59 +578,6 @@ impl dyn DynLayout + '_ {
     /// Returns all child row offsets.
     pub fn child_row_offsets(&self) -> impl Iterator<Item = Option<u64>> + '_ {
         self.child_types().map(|child| child.row_offset())
-    }
-
-    /// Visits this layout and every layout below it, depth first in slot order.
-    ///
-    /// For each layout, `visit` receives a [`VisitedLayout`] with the path from this layout to it
-    /// and the segment IDs that the layout references directly. The walk stops at the first error,
-    /// from `visit` or from materializing a child, and returns it.
-    ///
-    /// Unlike `children` and `depth_first_traversal`, the walk caches no layout, so
-    /// a walk over the layout of a cached footer does not grow the footer. For a layout read from a
-    /// file, the walk takes the segment IDs of each leaf without deserializing or validating the
-    /// leaf, so it does not detect a corrupt leaf.
-    pub fn visit_layouts(
-        &self,
-        mut visit: impl FnMut(VisitedLayout<'_>) -> VortexResult<()>,
-    ) -> VortexResult<()> {
-        visit(VisitedLayout {
-            path: &[],
-            segment_ids: &self.segment_ids(),
-        })?;
-        self.visit_children(&mut Vec::new(), &mut visit)
-    }
-
-    fn visit_children(
-        &self,
-        path: &mut Vec<LayoutChildType>,
-        visit: &mut LayoutVisitor<'_>,
-    ) -> VortexResult<()> {
-        for slot in 0..self.nslots() {
-            // An absent slot, such as the validity of a non-nullable struct, has no type.
-            let Some(child_type) = self.slot_type(slot) else {
-                continue;
-            };
-            path.push(child_type);
-            // The walk caches nothing, so each walk materializes its layouts again. Most layouts
-            // are leaves, one for each chunk of a column, so the walk takes a leaf's segment IDs
-            // from its parent when the parent can give them. It drops any other child after the
-            // child's subtree.
-            if let Some(segment_ids) = self.dyn_leaf_slot_segment_ids(slot) {
-                visit(VisitedLayout {
-                    path,
-                    segment_ids: &segment_ids,
-                })?;
-            } else if let Some(child) = self.dyn_slot_without_caching(slot)? {
-                visit(VisitedLayout {
-                    path,
-                    segment_ids: &child.segment_ids(),
-                })?;
-                child.visit_children(path, visit)?;
-            }
-            path.pop();
-        }
-        Ok(())
     }
 
     /// Returns whether this layout uses vtable `V`.

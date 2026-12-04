@@ -37,18 +37,8 @@ pub trait LayoutChildren: 'static + Send + Sync {
 
     fn child(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef>;
 
-    /// Materializes a child without retaining it in this adapter's cache.
-    fn child_without_caching(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
-        self.child(idx, dtype)
-    }
-
     /// Returns a child already held by this adapter.
     fn cached_child_view(&self, _idx: usize) -> Option<&LayoutRef> {
-        None
-    }
-
-    /// Returns segment IDs without decoding a serialized leaf.
-    fn leaf_child_segment_ids(&self, _idx: usize) -> Option<Vec<SegmentId>> {
         None
     }
 
@@ -105,16 +95,8 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
         self.as_ref().child(idx, dtype)
     }
 
-    fn child_without_caching(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
-        self.as_ref().child_without_caching(idx, dtype)
-    }
-
     fn cached_child_view(&self, idx: usize) -> Option<&LayoutRef> {
         self.as_ref().cached_child_view(idx)
-    }
-
-    fn leaf_child_segment_ids(&self, idx: usize) -> Option<Vec<SegmentId>> {
-        self.as_ref().leaf_child_segment_ids(idx)
     }
 
     fn serialized_child_view(&self, idx: usize, dtype: &DType) -> Option<SerializedLayoutView<'_>> {
@@ -398,13 +380,6 @@ impl LayoutChildren for ViewedLayoutChildren {
         Ok(Arc::clone(layout_ref))
     }
 
-    fn child_without_caching(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
-        if idx >= self.nchildren() {
-            vortex_bail!("Child index out of bounds: {} of {}", idx, self.nchildren());
-        }
-        self.deserialize_child(idx, dtype)
-    }
-
     fn child_row_count(&self, idx: usize) -> u64 {
         // Efficiently get the row count of the child at the given index, without a full
         // deserialization.
@@ -425,31 +400,6 @@ impl LayoutChildren for ViewedLayoutChildren {
 
     fn cached_child_view(&self, idx: usize) -> Option<&LayoutRef> {
         self.cache.get(idx)?.get()
-    }
-
-    fn leaf_child_segment_ids(&self, idx: usize) -> Option<Vec<SegmentId>> {
-        if idx >= self.nchildren() {
-            return None;
-        }
-
-        let fb_child = self.flatbuffer().children().unwrap_or_default().get(idx);
-        if !fb_child.children().unwrap_or_default().is_empty() {
-            return None;
-        }
-
-        let encoding_id = self.layout_read_ctx.resolve(fb_child.encoding())?;
-        if !self.allow_unknown && !self.layouts.contains_key(&encoding_id) {
-            return None;
-        }
-
-        Some(
-            fb_child
-                .segments()
-                .unwrap_or_default()
-                .iter()
-                .map(SegmentId::from)
-                .collect_vec(),
-        )
     }
 
     fn serialized_child_view(&self, idx: usize, dtype: &DType) -> Option<SerializedLayoutView<'_>> {

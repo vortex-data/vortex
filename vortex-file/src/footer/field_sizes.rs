@@ -42,16 +42,9 @@ impl CompressedFieldSizes {
         let mut sizes = HashMap::<FieldPath, u64>::default();
         sizes.insert(FieldPath::root(), 0);
 
-        root.visit_layouts(|layout| {
-            let mut path = FieldPath::root();
-            for child_type in layout.path() {
-                if let LayoutChildType::Field(name) = child_type {
-                    path = path.push(name.clone());
-                    sizes.entry(path.clone()).or_insert(0);
-                }
-            }
-
-            for segment_id in layout.segment_ids().iter().cloned() {
+        let mut stack = vec![(LayoutRef::clone(root), FieldPath::root())];
+        while let Some((layout, path)) = stack.pop() {
+            for segment_id in layout.segment_ids() {
                 match attribution.entry(segment_id) {
                     Entry::Occupied(mut entry) => {
                         let ancestor = common_prefix(entry.get(), &path);
@@ -62,8 +55,19 @@ impl CompressedFieldSizes {
                     }
                 }
             }
-            Ok(())
-        })?;
+
+            for (child, child_type) in layout.children()?.into_iter().zip(layout.child_types()) {
+                let child_path = match child_type {
+                    LayoutChildType::Field(name) => {
+                        let child_path = path.clone().push(name);
+                        sizes.entry(child_path.clone()).or_insert(0);
+                        child_path
+                    }
+                    _ => path.clone(),
+                };
+                stack.push((child, child_path));
+            }
+        }
 
         for (segment_id, path) in attribution {
             let segment = segments.get(*segment_id as usize).ok_or_else(|| {

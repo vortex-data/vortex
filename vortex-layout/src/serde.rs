@@ -65,7 +65,7 @@ static LAYOUT_VERIFIER: LazyLock<VerifierOptions> = LazyLock::new(|| {
 });
 
 /// A serialized layout node borrowed from its parent adapter.
-/// Opaque plugin-owned state is omitted.
+/// Opaque plugin state and lazy struct child dtypes are omitted.
 pub struct SerializedLayoutView<'a> {
     flatbuffer: &'a FlatBuffer,
     flatbuffer_loc: usize,
@@ -734,15 +734,6 @@ mod tests {
     #[test]
     fn lazy_children_project_even_when_buffer_is_shared() -> VortexResult<()> {
         let (layout_buffer, root) = chunked_with_two_lazy_flat_children()?;
-        let mut segment_count = 0;
-        root.visit_layouts(|layout| {
-            if !layout.segment_ids().is_empty() {
-                segment_count += 1;
-            }
-            Ok(())
-        })?;
-        assert_eq!(segment_count, 2);
-
         let typed = root.as_any().downcast_ref::<Layout<Chunked>>().unwrap();
         let children = typed.children();
         assert!(children.cached_child_view(0).is_none());
@@ -762,9 +753,10 @@ mod tests {
         let mut with_children = RetainedSize::new();
         with_children.visit_buffer(layout_buffer.as_ref());
         children.visit_retained_with_dtypes(&mut with_children, &child_dtypes);
-        let cache_bytes = 2 * size_of::<std::cell::OnceCell<LayoutRef>>();
-        assert!(
-            with_children.total_bytes() - without_children.total_bytes() >= cache_bytes + expected
+        let cache_bytes = 2 * size_of::<once_cell::sync::OnceCell<LayoutRef>>();
+        assert_eq!(
+            with_children.total_bytes() - without_children.total_bytes() - cache_bytes,
+            expected
         );
         assert!(children.cached_child_view(0).is_none());
         assert!(children.cached_child_view(1).is_none());

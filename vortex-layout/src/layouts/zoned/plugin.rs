@@ -456,7 +456,7 @@ mod tests {
     fn test_metadata_serialization_preserves_aggregate_options() -> VortexResult<()> {
         let aggregate_fn = BoundedMax.bind(BoundedMaxOptions {
             // SAFETY: 128 is non-zero.
-            max_bytes: unsafe { NonZeroUsize::new_unchecked(128) },
+            max_bytes: NonZeroUsize::new(128).unwrap(),
         });
         let metadata = ZonedMetadata {
             zone_len: 314,
@@ -478,7 +478,7 @@ mod tests {
         let session = VortexSession::empty().with::<AggregateFnSession>();
         let aggregate_fn = BoundedMax.bind(BoundedMaxOptions {
             // SAFETY: 128 is non-zero.
-            max_bytes: unsafe { NonZeroUsize::new_unchecked(128) },
+            max_bytes: NonZeroUsize::new(128).unwrap(),
         });
         let zoned = ZonedMetadata {
             zone_len: 8,
