@@ -27,12 +27,11 @@ use vortex_functions::dynamic::DynamicExprUpdates;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use crate::Layout;
 use crate::LazyReaderChildren;
-use crate::VTable;
 use crate::expr_cache::WeakExprCache;
 use crate::layouts::SharedFutureSlot;
 use crate::layouts::is_shared_future_usable;
+use crate::layouts::zoned::reader::ZoneMapRead;
 use crate::layouts::zoned::zone_map::ZoneMap;
 
 type SharedZoneMap = Shared<BoxFuture<'static, SharedVortexResult<ZoneMap>>>;
@@ -56,28 +55,35 @@ pub(super) struct PruningState {
 }
 
 impl PruningState {
-    pub(super) fn new<V: VTable>(
-        layout: Layout<V>,
+    /// Prunes a column of `dtype` and `row_count` rows with the `zone_count` zones that
+    /// `zone_map` reads from the zones child of `lazy_children`, whose dtype is `zones_dtype`.
+    pub(super) fn try_new(
+        dtype: DType,
+        row_count: u64,
         zone_count: usize,
-        zone_len: usize,
-        aggregate_fns: Arc<[AggregateFnRef]>,
-        zones_projection: BoundExpression,
+        zone_map: ZoneMapRead,
+        zones_dtype: &DType,
         lazy_children: Arc<LazyReaderChildren>,
         session: VortexSession,
-    ) -> Self {
-        Self {
-            zone_count,
-            row_count: layout.row_count(),
-            zone_len: zone_len as u64,
-            dtype: layout.dtype().clone(),
+    ) -> VortexResult<Self> {
+        let ZoneMapRead {
+            zone_len,
             aggregate_fns,
             zones_projection,
+        } = zone_map;
+        Ok(Self {
+            zone_count,
+            row_count,
+            zone_len: zone_len as u64,
+            dtype,
+            aggregate_fns,
+            zones_projection: zones_projection.bind(zones_dtype)?,
             lazy_children,
             session,
             pruning_result: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
             zone_map: Default::default(),
             pruning_predicates: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
-        }
+        })
     }
 
     pub(super) fn pruning_mask_future(

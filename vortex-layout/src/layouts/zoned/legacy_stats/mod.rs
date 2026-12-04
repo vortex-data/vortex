@@ -40,7 +40,7 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
-use crate::layouts::zoned::reader::ZoneMapSpec;
+use crate::layouts::zoned::reader::ZoneMapRead;
 use crate::layouts::zoned::reader::ZonedReader;
 use crate::lowering::LegacyStats as LegacyStatsPlanEncoding;
 use crate::lowering::slots_from_layout_slots;
@@ -199,7 +199,7 @@ impl LegacyStatsLayout {
         Ok(Arc::new(ZonedReader::try_new(
             self.clone(),
             self.nzones(),
-            ZoneMapSpec {
+            ZoneMapRead {
                 zone_len: self.zone_len,
                 aggregate_fns,
                 zones_projection,

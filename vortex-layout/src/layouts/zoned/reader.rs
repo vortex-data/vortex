@@ -34,7 +34,7 @@ use crate::layouts::zoned::pruning::PruningState;
 use crate::segments::SegmentSource;
 
 /// How a [`ZonedReader`] reads the zones child of its layout as a zone map.
-pub(super) struct ZoneMapSpec {
+pub(super) struct ZoneMapRead {
     /// The number of rows in each zone. Only the final zone may be shorter.
     pub(super) zone_len: usize,
     /// The aggregates of the zone map, in field order.
@@ -56,20 +56,14 @@ impl ZonedReader {
     pub(super) fn try_new<V: VTable>(
         layout: Layout<V>,
         zone_count: usize,
-        spec: ZoneMapSpec,
+        zone_map: ZoneMapRead,
         name: Arc<str>,
         segment_source: Arc<dyn SegmentSource>,
         session: VortexSession,
         ctx: crate::LayoutReaderContext,
     ) -> VortexResult<Self> {
-        let ZoneMapSpec {
-            zone_len,
-            aggregate_fns,
-            zones_projection,
-        } = spec;
         let zones_dtype = V::child_dtype(&layout, 1)?;
-        let zones_projection = zones_projection.bind(&zones_dtype)?;
-        let dtypes = vec![layout.dtype().clone(), zones_dtype];
+        let dtypes = vec![layout.dtype().clone(), zones_dtype.clone()];
         let names = vec![Arc::clone(&name), format!("{}.zones", name).into()];
         let lazy_children = Arc::new(LazyReaderChildren::new(
             Arc::clone(layout.children()),
@@ -81,6 +75,7 @@ impl ZonedReader {
         ));
         let dtype = layout.dtype().clone();
         let row_count = layout.row_count();
+        let zone_len = zone_map.zone_len;
 
         // A zone count that disagrees with `row_count` / `zone_len` would index past the mask.
         vortex_ensure!(
@@ -95,15 +90,15 @@ impl ZonedReader {
         );
 
         Ok(Self {
-            pruning: PruningState::new(
-                layout,
+            pruning: PruningState::try_new(
+                dtype.clone(),
+                row_count,
                 zone_count,
-                zone_len,
-                aggregate_fns,
-                zones_projection,
+                zone_map,
+                &zones_dtype,
                 Arc::clone(&lazy_children),
                 session,
-            ),
+            )?,
             dtype,
             row_count,
             zone_len,

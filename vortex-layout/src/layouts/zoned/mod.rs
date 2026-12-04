@@ -57,7 +57,7 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
-use crate::layouts::zoned::reader::ZoneMapSpec;
+use crate::layouts::zoned::reader::ZoneMapRead;
 use crate::layouts::zoned::reader::ZonedReader;
 use crate::layouts::zoned::schema::aggregate_specs_from_fns;
 use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
@@ -219,7 +219,7 @@ impl ZonedLayout {
         Ok(Arc::new(ZonedReader::try_new(
             self.clone(),
             self.nzones(),
-            ZoneMapSpec {
+            ZoneMapRead {
                 zone_len: self.zone_len,
                 aggregate_fns: self.aggregate_fns(),
                 zones_projection: root(),
