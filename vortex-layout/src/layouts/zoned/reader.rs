@@ -258,6 +258,10 @@ mod test {
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::stats::Stat;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
@@ -278,15 +282,20 @@ mod test {
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
+    use vortex_session::registry::ReadContext;
 
     use crate::LayoutRef;
     use crate::LayoutStrategy;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
+    use crate::layouts::flat::FlatLayout;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::ZonedLayout;
+    use crate::layouts::zoned::reader::ZonedReader;
+    use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
+    use crate::plan::physical::Zoned as ZonedPlanEncoding;
     use crate::scan::metrics::ScanUsage;
     use crate::scan::scan_builder::ScanBuilder;
     use crate::segments::SegmentSource;
@@ -483,6 +492,44 @@ mod test {
             invalid_layout.new_reader("".into(), segments, &session, &Default::default())
         })
         .unwrap();
+    }
+
+    /// A zone map none of whose aggregates has a state for the column has nothing to prune with,
+    /// so the layout reads and plans its data child directly.
+    #[test]
+    fn stateless_aggregates_read_data_child() -> VortexResult<()> {
+        // An integer column has no NaN count.
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let aggregate_fns = Arc::from([Stat::NaNCount
+            .aggregate_fn()
+            .vortex_expect("NaN count aggregate")]);
+        let read_ctx = ReadContext::new([]);
+        let data = FlatLayout::new(9, dtype.clone(), SegmentId::from(0), read_ctx.clone());
+        let zones = FlatLayout::new(
+            3,
+            aggregate_stats_table_dtype(&dtype, &aggregate_fns),
+            SegmentId::from(1),
+            read_ctx,
+        );
+        let layout = ZonedLayout::try_new(
+            data.into_layout(),
+            zones.into_layout(),
+            NonZeroUsize::new(3).vortex_expect("non zero"),
+            aggregate_fns,
+        )?
+        .into_layout();
+
+        assert!(!layout.new_plan()?.is::<ZonedPlanEncoding>());
+
+        let session = VortexSession::empty().with::<LayoutSession>();
+        let reader = layout.new_reader(
+            "".into(),
+            Arc::new(TestSegments::default()),
+            &session,
+            &Default::default(),
+        )?;
+        assert!(!reader.as_any().is::<ZonedReader>());
+        Ok(())
     }
 
     #[rstest]

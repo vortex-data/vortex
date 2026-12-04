@@ -61,6 +61,8 @@ pub use LegacyStats as LegacyStatsLayoutEncoding;
 pub struct LegacyStatsData {
     /// The stats the zone table stores, in [`Stat`] order.
     stats: Arc<[Stat]>,
+    /// The dtype of the zone table as the file stores it: the fields of `stats`, named by
+    /// [`Stat`]. The table of `zone_map` is what it converts to.
     stats_table_dtype: DType,
     /// The zone map that the zone table converts to.
     zone_map: ZoneMapSpec,
@@ -216,6 +218,8 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
     use vortex_buffer::buffer;
     use vortex_expr::gt;
     use vortex_expr::lit;
@@ -224,19 +228,57 @@ mod tests {
     use vortex_io::session::RuntimeSession;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
+    use vortex_session::registry::ReadContext;
     use vortex_utils::aliases::hash_set::HashSet;
 
     use super::*;
     use crate::LayoutStrategy;
     use crate::LayoutWriterContext;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
+    use crate::layouts::flat::FlatLayout;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
+    use crate::segments::SegmentId;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
     use crate::session::LayoutSession;
+
+    /// A zone table none of whose stats converts to an aggregate has nothing to prune with, so
+    /// the layout reads and plans its data child directly.
+    #[test]
+    fn unconvertible_stats_read_data_child() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let stats: Arc<[Stat]> = Arc::new([Stat::IsConstant]);
+        let read_ctx = ReadContext::new([]);
+        let data = FlatLayout::new(9, dtype.clone(), SegmentId::from(0), read_ctx.clone());
+        let zones = FlatLayout::new(
+            3,
+            legacy_stats_table_dtype(&dtype, &stats),
+            SegmentId::from(1),
+            read_ctx,
+        );
+        let layout = LegacyStatsLayout::try_new(
+            data.into_layout(),
+            zones.into_layout(),
+            NonZeroUsize::new(3).vortex_expect("non zero"),
+            stats,
+        )?
+        .into_layout();
+
+        assert!(!layout.new_plan()?.is::<LegacyStatsPlanEncoding>());
+
+        let session = VortexSession::empty().with::<LayoutSession>();
+        let reader = layout.new_reader(
+            "".into(),
+            Arc::new(TestSegments::default()),
+            &session,
+            &Default::default(),
+        )?;
+        assert!(!reader.as_any().is::<ZonedReader>());
+        Ok(())
+    }
 
     /// A legacy `vortex.stats` layout prunes with its zone table, unless the file records a zero
     /// zone length, as older files may.

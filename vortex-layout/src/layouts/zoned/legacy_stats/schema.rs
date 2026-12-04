@@ -108,11 +108,50 @@ pub(crate) fn legacy_stats_to_aggregates(
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+    use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::PType;
     use vortex_temporal::datetime::Date;
     use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
 
     use super::*;
+
+    /// The stats that pruning reads from a legacy zone table.
+    const PRUNING_STATS: &[Stat] = &[Stat::Max, Stat::Min, Stat::NullCount, Stat::NaNCount];
+
+    /// Converting a legacy zone table keeps every stat that pruning reads, so a legacy layout
+    /// prunes with all that its table stores.
+    #[rstest]
+    #[case::int(DType::Primitive(PType::I32, Nullability::NonNullable))]
+    #[case::float(DType::Primitive(PType::F32, Nullability::Nullable))]
+    #[case::utf8(DType::Utf8(Nullability::Nullable))]
+    #[case::binary(DType::Binary(Nullability::NonNullable))]
+    #[case::bool(DType::Bool(Nullability::Nullable))]
+    #[case::decimal(DType::Decimal(DecimalDType::new(10, 2), Nullability::Nullable))]
+    #[case::date(DType::Extension(Date::new(TimeUnit::Days, Nullability::Nullable).erased()))]
+    #[case::timestamp(DType::Extension(
+        Timestamp::new(TimeUnit::Microseconds, Nullability::NonNullable).erased()
+    ))]
+    #[case::list(DType::List(
+        Arc::new(DType::Primitive(PType::I32, Nullability::Nullable)),
+        Nullability::Nullable
+    ))]
+    fn conversion_keeps_every_pruning_stat(#[case] column_dtype: DType) {
+        let table_dtype = legacy_stats_table_dtype(&column_dtype, PRUNING_STATS);
+        let fields = table_dtype.as_struct_fields();
+        let stored: Vec<_> = PRUNING_STATS
+            .iter()
+            .filter(|stat| fields.field(stat.name()).is_some())
+            .filter_map(Stat::aggregate_fn)
+            .collect();
+
+        let (aggregate_fns, _) =
+            legacy_stats_to_aggregates(&column_dtype, &table_dtype, PRUNING_STATS);
+
+        assert!(stored.len() >= 3, "max, min and null count are stored");
+        assert_eq!(aggregate_fns.as_ref(), stored);
+    }
 
     #[test]
     fn stats_table_dtype_adds_truncation_flags() {
