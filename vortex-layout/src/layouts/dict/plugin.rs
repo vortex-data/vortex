@@ -138,6 +138,35 @@ impl LayoutPlugin for Dict {
         Ok(parts.into_layout(self, data))
     }
 
+    fn child_dtypes_from_serialized(
+        &self,
+        serialized_id: LayoutId,
+        dtype: &DType,
+        metadata: &[u8],
+        child_count: usize,
+        _session: &VortexSession,
+    ) -> Option<Vec<DType>> {
+        if serialized_id != LayoutPlugin::id(self) || child_count != 2 {
+            return None;
+        }
+        let metadata = DictLayoutMetadata::decode(metadata).ok()?;
+        let codes_ptype = metadata.get_codes_ptype().ok()?;
+        if !codes_ptype.is_int() {
+            return None;
+        }
+        let codes_nullability = metadata
+            .is_nullable_codes
+            .map(Nullability::from)
+            .unwrap_or_else(|| dtype.nullability());
+        if codes_nullability.is_nullable() && !dtype.is_nullable() {
+            return None;
+        }
+        Some(vec![
+            dtype.clone(),
+            DType::Primitive(codes_ptype, codes_nullability),
+        ])
+    }
+
     fn is_indivisible(&self) -> bool {
         VTable::is_indivisible(self)
     }

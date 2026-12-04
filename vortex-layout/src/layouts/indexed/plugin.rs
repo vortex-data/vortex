@@ -279,6 +279,30 @@ impl LayoutPlugin for Indexed {
         Ok(parts.into_layout(self, data))
     }
 
+    fn child_dtypes_from_serialized(
+        &self,
+        serialized_id: LayoutId,
+        dtype: &DType,
+        metadata: &[u8],
+        child_count: usize,
+        session: &VortexSession,
+    ) -> Option<Vec<DType>> {
+        if serialized_id != LayoutPlugin::id(self) {
+            return None;
+        }
+        let metadata = IndexedMetadata::deserialize(metadata).ok()?;
+        if child_count != metadata.indexes.len() + 1 {
+            return None;
+        }
+        let mut child_dtypes = Vec::with_capacity(child_count);
+        child_dtypes.push(dtype.clone());
+        for spec in metadata.indexes.iter() {
+            let proto = spec.index_dtype.as_ref()?;
+            child_dtypes.push(DType::from_proto(proto, session).ok()?);
+        }
+        Some(child_dtypes)
+    }
+
     fn is_indivisible(&self) -> bool {
         VTable::is_indivisible(self)
     }

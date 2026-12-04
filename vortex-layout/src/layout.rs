@@ -36,7 +36,6 @@ use crate::layouts::zoned::Zoned;
 use crate::plan::physical::PlanRef;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
-use crate::serde::SerializedLayoutView;
 use crate::vtable::LayoutRef;
 use crate::vtable::VTable;
 
@@ -118,6 +117,13 @@ pub(crate) fn core_layout_allocation_bytes(encoding_id: LayoutId) -> Option<usiz
     } else {
         None
     }
+}
+
+pub(crate) fn core_layout_child_dtype_is_metadata(encoding_id: LayoutId, slot: usize) -> bool {
+    slot > 0
+        && (encoding_id == Indexed.id()
+            || encoding_id == Zoned.id()
+            || encoding_id == LegacyStats.id())
 }
 
 impl<V: VTable> Layout<V> {
@@ -203,18 +209,8 @@ impl<V: VTable> Layout<V> {
         }
     }
 
-    fn cached_slot(&self, slot: usize) -> Option<&LayoutRef> {
-        V::slot_to_child(self, slot).and_then(|idx| self.inner.children.cached_child_view(idx))
-    }
-
     fn leaf_slot_segment_ids(&self, slot: usize) -> Option<Vec<SegmentId>> {
         V::slot_to_child(self, slot).and_then(|idx| self.inner.children.leaf_child_segment_ids(idx))
-    }
-
-    fn serialized_slot_view(&self, slot: usize) -> Option<SerializedLayoutView<'_>> {
-        let idx = V::slot_to_child(self, slot)?;
-        let dtype = V::child_dtype(self, slot).ok()?;
-        self.inner.children.serialized_child_view(idx, &dtype)
     }
 
     /// Returns the relationship of the child in logical `slot` to this layout, or `None` if the
@@ -254,7 +250,7 @@ impl<V: VTable> Layout<V> {
         V::new_plan(self)
     }
 
-    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>, local: bool) {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
         size.visit_arc(&self.inner, |inner, size| {
             inner.dtype.visit_retained(size);
             size.add_bytes(
@@ -264,11 +260,34 @@ impl<V: VTable> Layout<V> {
                     .saturating_mul(size_of::<SegmentId>()),
             );
             size.visit_arc(&inner.children, |children, size| {
-                if local {
-                    children.visit_retained_local(size);
-                } else {
-                    children.visit_retained(size);
+                let mut child_dtypes = vec![None; children.nchildren()];
+                let encoding_id = inner.vtable.id();
+                for slot in 0..V::nslots(self) {
+                    let Some(child_idx) = V::slot_to_child(self, slot) else {
+                        continue;
+                    };
+                    if children.cached_child_view(child_idx).is_none() {
+                        child_dtypes[child_idx] = V::child_dtype(self, slot).ok();
+                    }
                 }
+                let child_dtype_bytes = {
+                    let mut local = RetainedSize::new();
+                    inner.dtype.visit_retained(&mut local);
+                    let baseline = local.total_bytes();
+                    for slot in 0..V::nslots(self) {
+                        let Some(child_idx) = V::slot_to_child(self, slot) else {
+                            continue;
+                        };
+                        if !core_layout_child_dtype_is_metadata(encoding_id, slot)
+                            && let Some(dtype) = child_dtypes[child_idx].as_ref()
+                        {
+                            dtype.visit_retained(&mut local);
+                        }
+                    }
+                    local.total_bytes().saturating_sub(baseline)
+                };
+                size.add_bytes(child_dtype_bytes);
+                children.visit_retained_with_dtypes(size, &child_dtypes);
             });
             V::visit_retained(&inner.data, size);
         });
@@ -340,18 +359,8 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
         self.dyn_slot(slot)
     }
 
-    /// Returns a child already held by this layout.
-    fn dyn_cached_slot(&self, _slot: usize) -> Option<&LayoutRef> {
-        None
-    }
-
     /// Returns segment IDs without decoding a serialized leaf.
     fn dyn_leaf_slot_segment_ids(&self, _slot: usize) -> Option<Vec<SegmentId>> {
-        None
-    }
-
-    /// Returns a borrowed view of an unmaterialized serialized child.
-    fn dyn_serialized_slot_view(&self, _slot: usize) -> Option<SerializedLayoutView<'_>> {
         None
     }
 
@@ -391,11 +400,6 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
 
     /// Visits heap-owned state reachable from this layout.
     fn dyn_visit_retained<'a>(&'a self, _size: &mut RetainedSize<'a>) {}
-
-    /// Visits heap-owned state without retaining identities for temporary decoded layouts.
-    fn dyn_visit_retained_local<'a>(&'a self, size: &mut RetainedSize<'a>) {
-        self.dyn_visit_retained(size);
-    }
 }
 
 impl<V: VTable> DynLayout for Layout<V> {
@@ -435,16 +439,8 @@ impl<V: VTable> DynLayout for Layout<V> {
         Layout::slot_without_caching(self, slot)
     }
 
-    fn dyn_cached_slot(&self, slot: usize) -> Option<&LayoutRef> {
-        Layout::cached_slot(self, slot)
-    }
-
     fn dyn_leaf_slot_segment_ids(&self, slot: usize) -> Option<Vec<SegmentId>> {
         Layout::leaf_slot_segment_ids(self, slot)
-    }
-
-    fn dyn_serialized_slot_view(&self, slot: usize) -> Option<SerializedLayoutView<'_>> {
-        Layout::serialized_slot_view(self, slot)
     }
 
     fn dyn_slot_type(&self, slot: usize) -> Option<LayoutChildType> {
@@ -478,11 +474,7 @@ impl<V: VTable> DynLayout for Layout<V> {
     }
 
     fn dyn_visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
-        Layout::visit_retained(self, size, false);
-    }
-
-    fn dyn_visit_retained_local<'a>(&'a self, size: &mut RetainedSize<'a>) {
-        Layout::visit_retained(self, size, true);
+        Layout::visit_retained(self, size);
     }
 }
 
@@ -519,219 +511,34 @@ impl LayoutChildType {
     }
 }
 
-/// The retained-size source for one visited layout node.
-pub struct LayoutView<'a> {
-    source: LayoutViewSource<'a>,
+/// A layout that `visit_layouts` passes to its visitor.
+#[derive(Clone, Copy, Debug)]
+pub struct VisitedLayout<'a> {
+    // The fields are private, so a new field does not break callers.
+    path: &'a [LayoutChildType],
+    segment_ids: &'a [SegmentId],
 }
 
-enum LayoutViewSource<'a> {
-    Cached(&'a LayoutRef),
-    Serialized(SerializedLayoutView<'a>),
-    Borrowed(&'a dyn DynLayout),
-    Projected(usize),
-}
-
-impl<'a> LayoutView<'a> {
-    pub(crate) fn cached(layout: &'a LayoutRef) -> Self {
-        Self {
-            source: LayoutViewSource::Cached(layout),
-        }
-    }
-
-    pub(crate) fn serialized(layout: SerializedLayoutView<'a>) -> Self {
-        Self {
-            source: LayoutViewSource::Serialized(layout),
-        }
-    }
-
-    fn borrowed(layout: &'a dyn DynLayout) -> Self {
-        Self {
-            source: LayoutViewSource::Borrowed(layout),
-        }
-    }
-
-    fn projected(bytes: usize) -> Self {
-        Self {
-            source: LayoutViewSource::Projected(bytes),
-        }
-    }
-
-    /// Returns whether this node is still represented by serialized bytes.
-    pub fn is_serialized(&self) -> bool {
-        matches!(&self.source, LayoutViewSource::Serialized(_))
-    }
-
-    fn segment_ids(&self, layout: &dyn DynLayout) -> Vec<SegmentId> {
-        match &self.source {
-            LayoutViewSource::Serialized(view) => view.segment_ids(),
-            _ => layout.dyn_segment_ids(),
-        }
-    }
-
-    /// Projects retained state from this node view.
-    pub(crate) fn visit_retained<'size>(&self, size: &mut RetainedSize<'size>)
-    where
-        'a: 'size,
-    {
-        match &self.source {
-            LayoutViewSource::Cached(layout) => {
-                size.visit_arc(layout, |layout, size| layout.dyn_visit_retained(size));
-            }
-            LayoutViewSource::Serialized(view) => view.visit_retained(size),
-            LayoutViewSource::Borrowed(layout) => {
-                let mut local = RetainedSize::new();
-                layout.dyn_visit_retained_local(&mut local);
-                size.add_bytes(local.total_bytes());
-            }
-            LayoutViewSource::Projected(bytes) => size.add_bytes(*bytes),
-        }
-    }
-}
-
-/// A layout view and its path from the traversal root.
-pub struct VisitedLayout<'path, 'view> {
-    path: &'path [LayoutChildType],
-    segment_ids: Vec<SegmentId>,
-    view: LayoutView<'view>,
-}
-
-impl<'path, 'view> VisitedLayout<'path, 'view> {
-    /// Returns the path from the root to this layout.
-    pub fn path(&self) -> &[LayoutChildType] {
+impl<'a> VisitedLayout<'a> {
+    /// Returns the child types from the layout that the walk started at to this layout, one per
+    /// level (e.g. `[Field("a"), Auxiliary("zones")]`). Empty for the layout that the walk
+    /// started at.
+    pub fn path(&self) -> &'a [LayoutChildType] {
         self.path
     }
 
-    /// Returns the segments directly referenced by this layout.
-    pub fn segment_ids(&self) -> &[SegmentId] {
-        &self.segment_ids
-    }
-
-    /// Returns the node's cached-or-serialized view.
-    pub fn view(&self) -> &LayoutView<'view> {
-        &self.view
+    /// Returns the segment IDs that this layout references directly.
+    pub fn segment_ids(&self) -> &'a [SegmentId] {
+        self.segment_ids
     }
 }
 
-fn projected_layout_bytes(layout: &LayoutRef) -> usize {
-    let mut local = RetainedSize::new();
-    local.visit_arc(layout, |layout, size| layout.dyn_visit_retained_local(size));
-    local.total_bytes()
-}
+/// The visitor that `visit_layouts` passes down its walk.
+type LayoutVisitor<'a> = dyn FnMut(VisitedLayout<'_>) -> VortexResult<()> + 'a;
 
-fn visit_layouts_inner<'view>(
-    layout: &'view dyn DynLayout,
-    view: LayoutView<'view>,
-    path: &mut Vec<LayoutChildType>,
-    visitor: &mut impl for<'path> FnMut(VisitedLayout<'path, 'view>) -> VortexResult<()>,
-) -> VortexResult<()> {
-    let segment_ids = view.segment_ids(layout);
-    visitor(VisitedLayout {
-        path: path.as_slice(),
-        segment_ids,
-        view,
-    })?;
-
-    for slot in 0..layout.dyn_nslots() {
-        let Some(child_type) = layout.dyn_slot_type(slot) else {
-            continue;
-        };
-        path.push(child_type);
-
-        if let Some(child) = layout.dyn_cached_slot(slot) {
-            visit_layouts_inner(child.as_ref(), LayoutView::cached(child), path, visitor)?;
-        } else if let Some(segment_ids) = layout.dyn_leaf_slot_segment_ids(slot) {
-            let view = layout
-                .dyn_serialized_slot_view(slot)
-                .map(LayoutView::serialized)
-                .unwrap_or_else(|| LayoutView::projected(0));
-            visitor(VisitedLayout {
-                path: path.as_slice(),
-                segment_ids,
-                view,
-            })?;
-        } else {
-            let serialized = layout.dyn_serialized_slot_view(slot);
-            if let Some(child) = layout.dyn_slot_without_caching(slot)? {
-                let view = serialized
-                    .filter(SerializedLayoutView::projects_builtin_or_foreign)
-                    .map(LayoutView::serialized)
-                    .unwrap_or_else(|| LayoutView::projected(projected_layout_bytes(&child)));
-                visit_layouts_temporary(child.as_ref(), view, path, visitor)?;
-            }
-        }
-
-        path.pop();
-    }
-
-    Ok(())
-}
-
-/// Visits a layout tree into a shared retained-size accumulator.
-///
-/// Returns an error when a child cannot be decoded.
-pub fn visit_layout_retained<'a>(
-    layout: &'a LayoutRef,
-    size: &mut RetainedSize<'a>,
-) -> VortexResult<()> {
-    let mut visitor = |visited: VisitedLayout<'_, 'a>| {
-        visited.view.visit_retained(size);
-        Ok(())
-    };
-    visit_layouts_inner(
-        layout.as_ref(),
-        LayoutView::cached(layout),
-        &mut Vec::new(),
-        &mut visitor,
-    )
-}
-
-fn visit_layouts_temporary<'view>(
-    layout: &dyn DynLayout,
-    view: LayoutView<'view>,
-    path: &mut Vec<LayoutChildType>,
-    visitor: &mut impl for<'path> FnMut(VisitedLayout<'path, 'view>) -> VortexResult<()>,
-) -> VortexResult<()> {
-    let segment_ids = view.segment_ids(layout);
-    visitor(VisitedLayout {
-        path: path.as_slice(),
-        segment_ids,
-        view,
-    })?;
-
-    for slot in 0..layout.dyn_nslots() {
-        let Some(child_type) = layout.dyn_slot_type(slot) else {
-            continue;
-        };
-        path.push(child_type);
-
-        if let Some(child) = layout.dyn_cached_slot(slot) {
-            let view = LayoutView::projected(projected_layout_bytes(child));
-            visit_layouts_temporary(child.as_ref(), view, path, visitor)?;
-        } else if let Some(segment_ids) = layout.dyn_leaf_slot_segment_ids(slot) {
-            let view = layout
-                .dyn_serialized_slot_view(slot)
-                .map(|view| LayoutView::projected(view.projected_bytes()))
-                .unwrap_or_else(|| LayoutView::projected(0));
-            visitor(VisitedLayout {
-                path: path.as_slice(),
-                segment_ids,
-                view,
-            })?;
-        } else {
-            let serialized = layout.dyn_serialized_slot_view(slot);
-            if let Some(child) = layout.dyn_slot_without_caching(slot)? {
-                let view = serialized
-                    .filter(SerializedLayoutView::projects_builtin_or_foreign)
-                    .map(|view| LayoutView::projected(view.projected_bytes()))
-                    .unwrap_or_else(|| LayoutView::projected(projected_layout_bytes(&child)));
-                visit_layouts_temporary(child.as_ref(), view, path, visitor)?;
-            }
-        }
-
-        path.pop();
-    }
-
-    Ok(())
+/// Visits the retained state of a layout and its owned descendants.
+pub fn visit_layout_retained<'a>(layout: &'a LayoutRef, size: &mut RetainedSize<'a>) {
+    size.visit_arc(layout, |layout, size| layout.dyn_visit_retained(size));
 }
 
 impl dyn DynLayout + '_ {
@@ -827,17 +634,57 @@ impl dyn DynLayout + '_ {
         self.child_types().map(|child| child.row_offset())
     }
 
-    /// Visits layouts in depth-first order without populating lazy child caches.
-    pub fn visit_layouts<'view>(
-        &'view self,
-        mut visitor: impl for<'path> FnMut(VisitedLayout<'path, 'view>) -> VortexResult<()>,
+    /// Visits this layout and every layout below it, depth first in slot order.
+    ///
+    /// For each layout, `visit` receives a [`VisitedLayout`] with the path from this layout to it
+    /// and the segment IDs that the layout references directly. The walk stops at the first error,
+    /// from `visit` or from materializing a child, and returns it.
+    ///
+    /// Unlike `children` and `depth_first_traversal`, the walk caches no layout, so
+    /// a walk over the layout of a cached footer does not grow the footer. For a layout read from a
+    /// file, the walk takes the segment IDs of each leaf without deserializing or validating the
+    /// leaf, so it does not detect a corrupt leaf.
+    pub fn visit_layouts(
+        &self,
+        mut visit: impl FnMut(VisitedLayout<'_>) -> VortexResult<()>,
     ) -> VortexResult<()> {
-        visit_layouts_inner(
-            self,
-            LayoutView::borrowed(self),
-            &mut Vec::new(),
-            &mut visitor,
-        )
+        visit(VisitedLayout {
+            path: &[],
+            segment_ids: &self.segment_ids(),
+        })?;
+        self.visit_children(&mut Vec::new(), &mut visit)
+    }
+
+    fn visit_children(
+        &self,
+        path: &mut Vec<LayoutChildType>,
+        visit: &mut LayoutVisitor<'_>,
+    ) -> VortexResult<()> {
+        for slot in 0..self.nslots() {
+            // An absent slot, such as the validity of a non-nullable struct, has no type.
+            let Some(child_type) = self.slot_type(slot) else {
+                continue;
+            };
+            path.push(child_type);
+            // The walk caches nothing, so each walk materializes its layouts again. Most layouts
+            // are leaves, one for each chunk of a column, so the walk takes a leaf's segment IDs
+            // from its parent when the parent can give them. It drops any other child after the
+            // child's subtree.
+            if let Some(segment_ids) = self.dyn_leaf_slot_segment_ids(slot) {
+                visit(VisitedLayout {
+                    path,
+                    segment_ids: &segment_ids,
+                })?;
+            } else if let Some(child) = self.dyn_slot_without_caching(slot)? {
+                visit(VisitedLayout {
+                    path,
+                    segment_ids: &child.segment_ids(),
+                })?;
+                child.visit_children(path, visit)?;
+            }
+            path.pop();
+        }
+        Ok(())
     }
 
     /// Returns whether this layout uses vtable `V`.

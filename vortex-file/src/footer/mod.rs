@@ -232,16 +232,14 @@ impl Footer {
     }
 
     /// Estimates retained heap bytes reachable from this footer.
-    ///
-    /// Returns an error if a child cannot be decoded.
-    pub fn projected_retained_bytes(&self) -> VortexResult<usize> {
+    pub fn projected_retained_bytes(&self) -> usize {
         if let Some(bytes) = self.projected_retained_bytes.get() {
-            return Ok(*bytes);
+            return *bytes;
         }
 
         let mut size = RetainedSize::new();
         size.add_bytes(size_of::<Self>());
-        visit_layout_retained(&self.root_layout, &mut size)?;
+        visit_layout_retained(&self.root_layout, &mut size);
         self.array_read_ctx.visit_retained(&mut size);
         if let Some(statistics) = &self.statistics {
             statistics.visit_retained(&mut size);
@@ -255,7 +253,7 @@ impl Footer {
         size.visit_arc(&self.segments_with_metadata, |_, _| {});
         size.visit_arc(&self.projected_retained_bytes, |_, _| {});
         let bytes = size.total_bytes();
-        Ok(*self.projected_retained_bytes.get_or_init(|| bytes))
+        *self.projected_retained_bytes.get_or_init(|| bytes)
     }
 
     pub(crate) fn segment_specs_with_metadata(&self) -> Arc<[SegmentSpec]> {
@@ -445,6 +443,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "test-only id")]
     fn projected_retained_bytes_tracks_metadata_updates() -> VortexResult<()> {
         let make_footer = |ctx: ReadContext| {
             let layout = FlatLayout::new(
@@ -456,23 +455,23 @@ mod tests {
             .into_layout();
             Footer::new(layout, Arc::from([segment(0, 100)]), None, ctx)
         };
-        let empty_context_bytes = make_footer(ReadContext::new([])).projected_retained_bytes()?;
+        let empty_context_bytes = make_footer(ReadContext::new([])).projected_retained_bytes();
         let context = ReadContext::new([Id::new_static("vortex.test.retained_size")]);
         let footer = make_footer(context);
         assert_eq!(
-            footer.projected_retained_bytes()? - empty_context_bytes,
+            footer.projected_retained_bytes() - empty_context_bytes,
             size_of::<Id>()
         );
-        let before = footer.projected_retained_bytes()?;
-        assert_eq!(footer.projected_retained_bytes()?, before);
+        let before = footer.projected_retained_bytes();
+        assert_eq!(footer.projected_retained_bytes(), before);
 
         let footer = footer.with_metadata_segments(Arc::from([(
             "retained-size-metadata".to_string(),
             segment(100, 5),
         )]));
-        let after = footer.projected_retained_bytes()?;
+        let after = footer.projected_retained_bytes();
         assert!(after > before);
-        assert_eq!(footer.projected_retained_bytes()?, after);
+        assert_eq!(footer.projected_retained_bytes(), after);
         Ok(())
     }
 

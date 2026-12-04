@@ -78,8 +78,12 @@ pub trait LayoutChildren: 'static + Send + Sync {
     /// Visits this adapter's retained state, without visiting child layouts.
     fn visit_retained<'a>(&'a self, _size: &mut RetainedSize<'a>) {}
 
-    /// Visits adapter state in a local scope that does not retain allocation identities.
-    fn visit_retained_local<'a>(&'a self, size: &mut RetainedSize<'a>) {
+    /// Visits this adapter and its children with the dtypes of unmaterialized children.
+    fn visit_retained_with_dtypes<'a>(
+        &'a self,
+        size: &mut RetainedSize<'a>,
+        _child_dtypes: &[Option<DType>],
+    ) {
         self.visit_retained(size);
     }
 }
@@ -133,8 +137,12 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
         self.as_ref().visit_retained(size);
     }
 
-    fn visit_retained_local<'a>(&'a self, size: &mut RetainedSize<'a>) {
-        self.as_ref().visit_retained_local(size);
+    fn visit_retained_with_dtypes<'a>(
+        &'a self,
+        size: &mut RetainedSize<'a>,
+        child_dtypes: &[Option<DType>],
+    ) {
+        self.as_ref().visit_retained_with_dtypes(size, child_dtypes);
     }
 }
 
@@ -188,6 +196,17 @@ impl LayoutChildren for OwnedLayoutChildren {
 
     fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
         size.add_bytes(self.0.capacity().saturating_mul(size_of::<LayoutRef>()));
+    }
+
+    fn visit_retained_with_dtypes<'a>(
+        &'a self,
+        size: &mut RetainedSize<'a>,
+        _child_dtypes: &[Option<DType>],
+    ) {
+        self.visit_retained(size);
+        for child in &self.0 {
+            crate::visit_layout_retained(child, size);
+        }
     }
 }
 
@@ -322,6 +341,7 @@ impl ViewedLayoutChildren {
         Some(SerializedLayoutView::new(
             &self.flatbuffer,
             fb_child._tab.loc(),
+            &self.array_read_ctx,
             &self.layout_read_ctx,
             &self.layouts,
             &self.session,
@@ -437,15 +457,28 @@ impl LayoutChildren for ViewedLayoutChildren {
     }
 
     fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
-        size.visit_arc(&self.cache, |_, _| {});
         size.visit_arc(&self.indivisible, |_, _| {});
         self.array_read_ctx.visit_retained(size);
         self.layout_read_ctx.visit_retained(size);
         size.visit_buffer(self.flatbuffer.as_ref());
     }
 
-    fn visit_retained_local<'a>(&'a self, size: &mut RetainedSize<'a>) {
-        size.visit_arc(&self.cache, |_, _| {});
-        size.visit_arc(&self.indivisible, |_, _| {});
+    fn visit_retained_with_dtypes<'a>(
+        &'a self,
+        size: &mut RetainedSize<'a>,
+        child_dtypes: &[Option<DType>],
+    ) {
+        self.visit_retained(size);
+        size.visit_arc(&self.cache, |cache, size| {
+            for (idx, child) in cache.iter().enumerate() {
+                if let Some(child) = child.get() {
+                    crate::visit_layout_retained(child, size);
+                } else if let Some(dtype) = child_dtypes.get(idx).and_then(Option::as_ref)
+                    && let Some(view) = self.serialized_child_view(idx, dtype)
+                {
+                    view.visit_retained(size);
+                }
+            }
+        });
     }
 }

@@ -154,6 +154,34 @@ impl LayoutPlugin for List {
         Ok(parts.into_layout(self, ListData { offsets_ptype }))
     }
 
+    fn child_dtypes_from_serialized(
+        &self,
+        serialized_id: LayoutId,
+        dtype: &DType,
+        metadata: &[u8],
+        child_count: usize,
+        _session: &VortexSession,
+    ) -> Option<Vec<DType>> {
+        if serialized_id != LayoutPlugin::id(self) {
+            return None;
+        }
+        let metadata = ListLayoutMetadata::decode(metadata).ok()?;
+        let offsets_ptype = metadata.get_offsets_ptype().ok()?;
+        let elements_dtype = dtype.as_list_element_opt()?.as_ref().clone();
+        let mut child_dtypes = vec![
+            elements_dtype,
+            DType::Primitive(offsets_ptype, Nullability::NonNullable),
+        ];
+        if dtype.is_nullable() {
+            child_dtypes.push(DType::Bool(Nullability::NonNullable));
+        }
+        if child_count < child_dtypes.len() {
+            return None;
+        }
+        child_dtypes.resize(child_count, dtype.clone());
+        Some(child_dtypes)
+    }
+
     fn is_indivisible(&self) -> bool {
         VTable::is_indivisible(self)
     }

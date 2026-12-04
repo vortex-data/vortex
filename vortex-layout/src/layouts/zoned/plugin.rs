@@ -83,13 +83,15 @@ impl ZonedMetadata {
         };
         let stats_table_dtype = aggregate_stats_table_dtype(column_dtype, &aggregate_fns);
         let mut local = RetainedSize::new();
+        column_dtype.visit_retained(&mut local);
+        let baseline = local.total_bytes();
         local.visit_arc(&aggregate_fns, |functions, size| {
             for function in functions.iter() {
                 function.visit_retained(size);
             }
         });
         stats_table_dtype.visit_retained(&mut local);
-        local.total_bytes()
+        local.total_bytes().saturating_sub(baseline)
     }
 }
 
@@ -103,9 +105,11 @@ impl LegacyStatsMetadata {
         };
         let stats_table_dtype = legacy_stats_table_dtype(column_dtype, &stats);
         let mut local = RetainedSize::new();
+        column_dtype.visit_retained(&mut local);
+        let baseline = local.total_bytes();
         local.visit_arc(&stats, |_, _| {});
         stats_table_dtype.visit_retained(&mut local);
-        local.total_bytes()
+        local.total_bytes().saturating_sub(baseline)
     }
 }
 
@@ -263,6 +267,29 @@ impl LayoutPlugin for Zoned {
         Ok(parts.into_layout(self, data))
     }
 
+    fn child_dtypes_from_serialized(
+        &self,
+        serialized_id: LayoutId,
+        dtype: &DType,
+        metadata: &[u8],
+        child_count: usize,
+        session: &VortexSession,
+    ) -> Option<Vec<DType>> {
+        if serialized_id != LayoutPlugin::id(self) || child_count != 2 {
+            return None;
+        }
+        let metadata = ZonedMetadata::deserialize(metadata).ok()?;
+        let aggregate_fns =
+            match try_aggregate_fns_from_specs(&metadata.aggregate_specs, session).ok()? {
+                Some(functions) => functions,
+                None => Arc::new([]),
+            };
+        Some(vec![
+            dtype.clone(),
+            aggregate_stats_table_dtype(dtype, &aggregate_fns),
+        ])
+    }
+
     fn is_indivisible(&self) -> bool {
         VTable::is_indivisible(self)
     }
@@ -329,6 +356,27 @@ impl LayoutPlugin for LegacyStats {
             stats_table_dtype,
         };
         Ok(parts.into_layout(self, data))
+    }
+
+    fn child_dtypes_from_serialized(
+        &self,
+        serialized_id: LayoutId,
+        dtype: &DType,
+        metadata: &[u8],
+        child_count: usize,
+        _session: &VortexSession,
+    ) -> Option<Vec<DType>> {
+        if serialized_id != LayoutPlugin::id(self) || child_count != 2 {
+            return None;
+        }
+        let metadata = LegacyStatsMetadata::deserialize(metadata).ok()?;
+        let stats_table_dtype = match metadata.zone_map_schema {
+            ZoneMapSchema::LegacyStats(stats) => legacy_stats_table_dtype(dtype, &stats),
+            ZoneMapSchema::AggregateFns(functions) => {
+                aggregate_stats_table_dtype(dtype, &functions)
+            }
+        };
+        Some(vec![dtype.clone(), stats_table_dtype])
     }
 
     fn is_indivisible(&self) -> bool {

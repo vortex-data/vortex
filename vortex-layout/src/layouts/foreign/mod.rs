@@ -176,10 +176,6 @@ impl DynLayout for ForeignLayout {
         Ok(self.children.get(slot).cloned())
     }
 
-    fn dyn_cached_slot(&self, slot: usize) -> Option<&LayoutRef> {
-        self.children.get(slot)
-    }
-
     fn dyn_slot_type(&self, slot: usize) -> Option<LayoutChildType> {
         (slot < self.children.len()).then(|| LayoutChildType::Auxiliary(format!("[{slot}]").into()))
     }
@@ -202,6 +198,9 @@ impl DynLayout for ForeignLayout {
                 .capacity()
                 .saturating_mul(size_of::<LayoutRef>()),
         );
+        for child in &self.children {
+            crate::visit_layout_retained(child, size);
+        }
     }
 
     /// A foreign layout cannot interpret its metadata, so it shows only the size.
