@@ -42,7 +42,6 @@ use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
 use crate::layouts::zoned::present_aggregates;
-use crate::layouts::zoned::reader::ZoneMapped;
 use crate::layouts::zoned::reader::ZonedReader;
 use crate::layouts::zoned::spec::ZoneMapSpec;
 use crate::lowering::LegacyStats as LegacyStatsPlanEncoding;
@@ -98,18 +97,6 @@ impl std::fmt::Display for LegacyStatsData {
 /// A legacy `vortex.stats` layout annotating a data child with per-zone statistics.
 pub type LegacyStatsLayout = Layout<LegacyStats>;
 
-impl ZoneMapped for LegacyStats {
-    /// The zone table names its fields by [`Stat`], so the reader prunes with the zone map it
-    /// converts to, as the scan plan does.
-    fn zone_map(layout: &Layout<Self>) -> &ZoneMapSpec {
-        &layout.zone_map
-    }
-
-    fn zones_projection(layout: &Layout<Self>) -> Expression {
-        layout.zones_projection.clone()
-    }
-}
-
 impl VTable for LegacyStats {
     type LayoutData = LegacyStatsData;
 
@@ -141,18 +128,24 @@ impl VTable for LegacyStats {
         session: &VortexSession,
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
-        ZonedReader::try_new(layout, name, segment_source, session, ctx)
+        // The zone table names its fields by `Stat`, so the reader prunes with the zone map it
+        // converts to, as the scan plan does.
+        ZonedReader::new_reader(
+            layout,
+            &layout.zone_map,
+            layout.zones_projection.clone(),
+            name,
+            segment_source,
+            session,
+            ctx,
+        )
     }
 
     /// Unoptimized, the plan reads only its data; the optimizer converts the zone table to the
     /// aggregate schema and rewrites a statistics predicate over it into a pruning plan. Without
     /// zones or statistics it plans the data child directly.
     fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
-        let no_stats = layout
-            .stats_table_dtype
-            .as_struct_fields_opt()
-            .is_none_or(|fields| fields.nfields() == 0);
-        if layout.zone_map.zone_len() == 0 || no_stats {
+        if !layout.zone_map.is_readable() {
             let data = layout
                 .slot(0)?
                 .ok_or_else(|| vortex_err!("Legacy stats layout has no data child"))?;

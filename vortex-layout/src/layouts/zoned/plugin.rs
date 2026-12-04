@@ -25,7 +25,6 @@ use crate::LayoutPlugin;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::VTable;
-use crate::layouts::zoned::schema::aggregate_specs_from_fns;
 use crate::layouts::zoned::schema::try_aggregate_fns_from_specs;
 use crate::layouts::zoned::spec::ZoneMapSpec;
 
@@ -104,12 +103,10 @@ impl LayoutPlugin for Zoned {
                 LayoutPlugin::id(self)
             );
         };
-        let zone_map = &layout.zone_map;
-        let aggregate_specs = aggregate_specs_from_fns(zone_map.aggregate_fns())
-            .vortex_expect("aggregate functions should be validated as serializable during build");
         let metadata = ZonedMetadata {
-            zone_len: u32::try_from(zone_map.zone_len()).vortex_expect("Invalid zone length"),
-            aggregate_specs,
+            zone_len: u32::try_from(layout.zone_map.zone_len())
+                .vortex_expect("Invalid zone length"),
+            aggregate_specs: Arc::clone(&layout.aggregate_specs),
         };
         Ok(LayoutSerialization {
             serialized_id: LayoutPlugin::id(self),
@@ -138,16 +135,24 @@ impl LayoutPlugin for Zoned {
         let Some(aggregate_fns) =
             try_aggregate_fns_from_specs(&metadata.aggregate_specs, ctx.session)?
         else {
-            // The session does not know one of the aggregates, so the zone map cannot be read.
+            // The session does not know one of the aggregates, so there is no zone map to prune
+            // with: an empty table stands in for the zone table, which is never read. The layout
+            // keeps what the file stores, so writing it again loses nothing.
             parts.children.child(0, parts.dtype)?;
-            let zone_map = ZoneMapSpec::unreadable(parts.dtype);
-            return Ok(parts.into_layout(self, ZonedData { zone_map }));
+            let data = ZonedData {
+                zone_map: ZoneMapSpec::new(parts.dtype, metadata.zone_len as usize, Arc::new([])),
+                aggregate_specs: metadata.aggregate_specs,
+            };
+            return Ok(parts.into_layout(self, data));
         };
-        aggregate_specs_from_fns(&aggregate_fns)?;
         let zone_map = ZoneMapSpec::new(parts.dtype, metadata.zone_len as usize, aggregate_fns);
         parts.children.child(0, parts.dtype)?;
         parts.children.child(1, zone_map.table_dtype())?;
-        Ok(parts.into_layout(self, ZonedData { zone_map }))
+        let data = ZonedData {
+            zone_map,
+            aggregate_specs: metadata.aggregate_specs,
+        };
+        Ok(parts.into_layout(self, data))
     }
 
     fn is_indivisible(&self) -> bool {
@@ -313,19 +318,28 @@ mod tests {
             aggregate_specs: Arc::new([unknown_aggregate_spec("vortex.test.unknown")]),
         };
 
+        let serialized = metadata.serialize();
         let layout = build_from_metadata(
             &ZonedLayoutEncoding,
             &dtype,
             0,
-            &metadata.serialize(),
+            &serialized,
             vec![],
             children.as_ref(),
             &build_ctx,
         )?;
 
-        // An unknown aggregate disables zoned pruning (`zone_len == 0`) while leaving the data
-        // child readable, so the index is ignored rather than turned into a hard read error.
-        assert_eq!(layout.zone_len(), 0);
+        // An unknown aggregate disables zoned pruning while leaving the data child readable, so
+        // the index is ignored rather than turned into a hard read error.
+        assert!(!layout.zone_map.is_readable());
+
+        // The layout keeps what the file stores, so writing it again gives a session that knows
+        // the aggregate the same zone map.
+        assert_eq!(layout.zone_len(), 8);
+        assert_eq!(
+            LayoutPlugin::serialize(&ZonedLayoutEncoding, &layout, &session)?.metadata,
+            serialized
+        );
         Ok(())
     }
 

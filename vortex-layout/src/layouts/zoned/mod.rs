@@ -37,12 +37,12 @@ pub use plugin::ZonedMetadata;
 pub(crate) use schema::default_bounded_stat_max_bytes;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
+use vortex_array::proto::expr as pb;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
-use vortex_expr::Expression;
 use vortex_expr::root;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
@@ -56,7 +56,6 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
-use crate::layouts::zoned::reader::ZoneMapped;
 use crate::layouts::zoned::reader::ZonedReader;
 use crate::layouts::zoned::schema::aggregate_specs_from_fns;
 use crate::layouts::zoned::spec::ZoneMapSpec;
@@ -75,7 +74,12 @@ pub use Zoned as ZonedLayoutEncoding;
 /// Zoned-layout-specific data: the zone map of the layout.
 #[derive(Clone, Debug)]
 pub struct ZonedData {
+    /// The zone map to prune with. It has no aggregates when the session does not know one of
+    /// `aggregate_specs`.
     zone_map: ZoneMapSpec,
+    /// The aggregates of the zone table as the metadata stores them, which is how the layout
+    /// writes them back.
+    aggregate_specs: Arc<[pb::AggregateFn]>,
 }
 
 impl std::fmt::Display for ZonedData {
@@ -91,16 +95,6 @@ impl std::fmt::Display for ZonedData {
 
 /// A layout annotating a data child with per-zone statistics.
 pub type ZonedLayout = Layout<Zoned>;
-
-impl ZoneMapped for Zoned {
-    fn zone_map(layout: &Layout<Self>) -> &ZoneMapSpec {
-        &layout.zone_map
-    }
-
-    fn zones_projection(_layout: &Layout<Self>) -> Expression {
-        root()
-    }
-}
 
 impl VTable for Zoned {
     type LayoutData = ZonedData;
@@ -133,18 +127,23 @@ impl VTable for Zoned {
         session: &VortexSession,
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
-        ZonedReader::try_new(layout, name, segment_source, session, ctx)
+        // The zone table already has the schema of the zone map, so it is read as it is.
+        ZonedReader::new_reader(
+            layout,
+            &layout.zone_map,
+            root(),
+            name,
+            segment_source,
+            session,
+            ctx,
+        )
     }
 
     /// Unoptimized, the plan reads only its data; the optimizer rewrites a statistics predicate
     /// over it into a pruning plan. Without zones or statistics it plans the data child directly.
     fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
         let zone_map = &layout.zone_map;
-        let no_stats = zone_map
-            .table_dtype()
-            .as_struct_fields_opt()
-            .is_none_or(|fields| fields.nfields() == 0);
-        if zone_map.zone_len() == 0 || no_stats {
+        if !zone_map.is_readable() {
             let data = layout
                 .slot(0)?
                 .ok_or_else(|| vortex_err!("Zoned layout has no data child"))?;
@@ -176,8 +175,8 @@ impl ZonedLayout {
             vortex_bail!("Invalid zone map layout: zones dtype does not match expected dtype");
         }
 
-        // Verify that every aggregate is serializable.
-        aggregate_specs_from_fns(zone_map.aggregate_fns())?;
+        // Every aggregate must be serializable.
+        let aggregate_specs = aggregate_specs_from_fns(zone_map.aggregate_fns())?;
 
         let dtype = data.dtype().clone();
         let row_count = data.row_count();
@@ -187,7 +186,10 @@ impl ZonedLayout {
             row_count,
             Vec::new(),
             OwnedLayoutChildren::layout_children(vec![data, zones]),
-            ZonedData { zone_map },
+            ZonedData {
+                zone_map,
+                aggregate_specs,
+            },
         )
         .into_typed())
     }

@@ -494,6 +494,7 @@ mod tests {
     fn write_zones(ctx: LayoutWriterContext) -> VortexResult<Vec<String>> {
         Ok(write_layout(ctx)?
             .as_::<Zoned>()
+            .zone_map
             .aggregate_fns()
             .iter()
             .map(|aggregate_fn| aggregate_fn.id().to_string())

@@ -33,17 +33,6 @@ use crate::layouts::zoned::pruning::PruningState;
 use crate::layouts::zoned::spec::ZoneMapSpec;
 use crate::segments::SegmentSource;
 
-/// A layout whose `zones` child holds per-zone aggregates of its `data` child.
-///
-/// [`ZonedReader`] reads every such layout: it prunes the data child with the zones child.
-pub(super) trait ZoneMapped: VTable {
-    /// The zone map to prune with.
-    fn zone_map(layout: &Layout<Self>) -> &ZoneMapSpec;
-
-    /// Reads the zones child as the table of [`Self::zone_map`].
-    fn zones_projection(layout: &Layout<Self>) -> Expression;
-}
-
 pub struct ZonedReader {
     dtype: DType,
     row_count: u64,
@@ -54,18 +43,20 @@ pub struct ZonedReader {
 }
 
 impl ZonedReader {
-    /// Creates the reader of `layout`.
+    /// Creates the reader of `layout`, whose zones child holds `zone_map` once it is read through
+    /// `zones_projection`.
     ///
     /// A layout whose zone map is not [readable](ZoneMapSpec::is_readable) has nothing to prune
     /// with, so its reader is the reader of its data child.
-    pub(super) fn try_new<V: ZoneMapped>(
+    pub(super) fn new_reader<V: VTable>(
         layout: &Layout<V>,
+        zone_map: &ZoneMapSpec,
+        zones_projection: Expression,
         name: Arc<str>,
         segment_source: Arc<dyn SegmentSource>,
         session: &VortexSession,
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
-        let zone_map = V::zone_map(layout);
         if !zone_map.is_readable() {
             return layout
                 .slot(0)?
@@ -85,7 +76,13 @@ impl ZonedReader {
         ));
 
         Ok(Arc::new(Self {
-            pruning: PruningState::try_new(layout, Arc::clone(&lazy_children), session.clone())?,
+            pruning: PruningState::try_new(
+                layout,
+                zone_map,
+                zones_projection,
+                Arc::clone(&lazy_children),
+                session.clone(),
+            )?,
             dtype: layout.dtype().clone(),
             row_count: layout.row_count(),
             zone_len: zone_map.zone_len(),
@@ -100,7 +97,7 @@ impl ZonedReader {
 
     /// Get the range of zone IDs containing a row range.
     pub(crate) fn zone_range(&self, row_range: &Range<u64>) -> Range<u64> {
-        // Callers rely on `zone_len > 0`. `try_new` never constructs a `ZonedReader` for a
+        // Callers rely on `zone_len > 0`. `new_reader` never constructs a `ZonedReader` for a
         // zero-length zone map (it reads the data child directly), so this holds by construction.
         debug_assert!(self.zone_len > 0, "zone_len must be > 0");
 

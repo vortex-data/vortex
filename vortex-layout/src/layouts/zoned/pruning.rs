@@ -24,6 +24,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_expr::BoundExpression;
+use vortex_expr::Expression;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_functions::dynamic::DynamicExprUpdates;
 use vortex_mask::Mask;
@@ -31,10 +32,11 @@ use vortex_session::VortexSession;
 
 use crate::Layout;
 use crate::LazyReaderChildren;
+use crate::VTable;
 use crate::expr_cache::WeakExprCache;
 use crate::layouts::SharedFutureSlot;
 use crate::layouts::is_shared_future_usable;
-use crate::layouts::zoned::reader::ZoneMapped;
+use crate::layouts::zoned::spec::ZoneMapSpec;
 use crate::layouts::zoned::zone_map::ZoneMap;
 
 type SharedZoneMap = Shared<BoxFuture<'static, SharedVortexResult<ZoneMap>>>;
@@ -58,13 +60,15 @@ pub(super) struct PruningState {
 }
 
 impl PruningState {
-    /// Creates the pruning state of `layout`, whose children `lazy_children` reads.
-    pub(super) fn try_new<V: ZoneMapped>(
+    /// Creates the pruning state of `layout`, whose children `lazy_children` reads and whose
+    /// zones child holds `zone_map` once it is read through `zones_projection`.
+    pub(super) fn try_new<V: VTable>(
         layout: &Layout<V>,
+        zone_map: &ZoneMapSpec,
+        zones_projection: Expression,
         lazy_children: Arc<LazyReaderChildren>,
         session: VortexSession,
     ) -> VortexResult<Self> {
-        let zone_map = V::zone_map(layout);
         let row_count = layout.row_count();
         let zone_len = zone_map.zone_len() as u64;
         let zone_count = usize::try_from(layout.children().child_row_count(1))?;
@@ -86,7 +90,7 @@ impl PruningState {
             zone_len,
             dtype: layout.dtype().clone(),
             aggregate_fns: Arc::clone(zone_map.aggregate_fns()),
-            zones_projection: V::zones_projection(layout).bind(&V::child_dtype(layout, 1)?)?,
+            zones_projection: zones_projection.bind(&V::child_dtype(layout, 1)?)?,
             lazy_children,
             session,
             pruning_result: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
