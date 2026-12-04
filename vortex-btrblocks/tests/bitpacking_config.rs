@@ -5,6 +5,7 @@
 
 #![cfg(test)]
 
+use std::f64::consts::PI;
 use std::sync::LazyLock;
 
 use rstest::rstest;
@@ -213,7 +214,7 @@ fn edition_selects_patch_wire_format(
     let input = if wire_id == float_patches_id() {
         PrimitiveArray::from_option_iter(rows.map(|i| {
             (i % 317 != 0).then_some(if i % 509 == 0 {
-                std::f64::consts::PI
+                PI
             } else {
                 f64::from(i % 100) * 0.5
             })
@@ -238,7 +239,7 @@ fn edition_selects_patch_wire_format(
         for_v1_id()
     } else if scheme.id() == SparseScheme.id() {
         if unstable {
-            wire_id.clone()
+            wire_id
         } else {
             vortex_sparse::Sparse.id()
         }
