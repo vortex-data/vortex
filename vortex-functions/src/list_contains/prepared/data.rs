@@ -28,7 +28,7 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_panic;
 
-use crate::list_contains::ListContainsOptions;
+use crate::list_contains::MembershipOptions;
 use crate::list_contains::haystack::ArrayHaystack;
 use crate::list_contains::normalize::FloatNormalization;
 use crate::list_contains::normalize::Side;
@@ -166,7 +166,7 @@ impl PreparedSetData {
     fn lookup(
         &self,
         needles: &ArrayRef,
-        options: &ListContainsOptions,
+        options: &MembershipOptions,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<(BitBuffer, Validity)> {
         let normalization =
@@ -193,7 +193,7 @@ impl PreparedSetData {
     /// Whether each of `needles` is an element of the list, under `options`.
     ///
     /// The needles must have the dtype of the list's elements, ignoring nullability. The result
-    /// has one row per needle, and the nullability that [`ListContainsOptions::result_nullability`]
+    /// has one row per needle, and the nullability that [`MembershipOptions::result_nullability`]
     /// declares. A null needle gives `null`. The exception is an empty list off SQL null
     /// semantics, which gives `false` for every needle. Under SQL null semantics, a list that holds
     /// a null element gives `null` for a needle that matches no element.
@@ -206,7 +206,7 @@ impl PreparedSetData {
     pub fn contains(
         &self,
         needles: &ArrayRef,
-        options: &ListContainsOptions,
+        options: &MembershipOptions,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         if let Some(needle) = needles.as_constant() {
@@ -230,7 +230,7 @@ impl PreparedSetData {
     pub fn contains_scalar(
         &self,
         needle: &Scalar,
-        options: &ListContainsOptions,
+        options: &MembershipOptions,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         self.check_needle_dtype(needle.dtype())?;
@@ -256,7 +256,7 @@ impl PreparedSetData {
         bits: BitBuffer,
         needle_validity: Validity,
         needle_dtype: &DType,
-        options: &ListContainsOptions,
+        options: &MembershipOptions,
     ) -> VortexResult<ArrayRef> {
         self.check_needle_dtype(needle_dtype)?;
         if let Some(len) = needle_validity.maybe_len() {

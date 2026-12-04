@@ -52,13 +52,18 @@ impl FilterReduce for Bool {
 fn early_word_extraction() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        std::arch::is_x86_feature_detected!("bmi2")
+        has_pext_kernel()
     }
 
     #[cfg(not(target_arch = "x86_64"))]
     {
         true
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_pext_kernel() -> bool {
+    std::arch::is_x86_feature_detected!("bmi2") && std::arch::is_x86_feature_detected!("popcnt")
 }
 
 fn filter_sparse(src: &BitBuffer, mask_values: &MaskValues, true_count: usize) -> BitBuffer {
@@ -114,7 +119,7 @@ pub fn filter_bitbuffer_by_mask(
     static KERNEL: CpuKernel<FilterKernel> = CpuKernel::new(|| {
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("bmi2") {
+            if has_pext_kernel() {
                 return filter_pext_bmi2;
             }
         }

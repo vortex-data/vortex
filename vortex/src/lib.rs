@@ -343,6 +343,12 @@ pub mod encodings {
         pub use vortex_elias_fano::*;
     }
 
+    /// Enum extension dtype: an ordered, fixed variant list over `u32` codes.
+    pub mod enums {
+        #[doc(no_inline)]
+        pub use vortex_enum::*;
+    }
+
     /// FastLanes integer encodings: bit-packing, delta, frame-of-reference, and RLE.
     pub mod fastlanes {
         #[doc(no_inline)]
@@ -441,6 +447,7 @@ impl VortexSessionDefault for VortexSession {
         #[cfg(feature = "parquet-variant")]
         vortex_parquet_variant::initialize(&session);
         vortex_uuid::initialize(&session);
+        vortex_enum::initialize(&session);
         vortex_elias_fano::initialize(&session);
         editions::register_default_editions(&session);
         editions::enable_default_editions(&session);

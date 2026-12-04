@@ -22,7 +22,7 @@ use fearless_simd_macros::simd;
 /// are emulated.
 macro_rules! dispatch_byte_lookup {
     ($simd:ident => $body:expr) => {{
-        let level = ::fearless_simd::Level::new();
+        let level = $crate::simd_level();
 
         #[allow(unused_mut, unused_assignments)]
         let mut result = None;

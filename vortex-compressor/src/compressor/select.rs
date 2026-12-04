@@ -239,10 +239,7 @@ impl CascadingCompressor {
 
         // Pull rules: Check if we have excluded ourselves because of our ancestors.
         for rule in candidate.ancestor_exclusions() {
-            if history
-                .iter()
-                .any(|(sid, cidx)| *sid == rule.ancestor && rule.children.contains(*cidx))
-            {
+            if rule.matches(history) {
                 return true;
             }
         }

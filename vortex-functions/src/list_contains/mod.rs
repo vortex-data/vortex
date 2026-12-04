@@ -1,21 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! List membership predicates and their shared lookup kernels.
+//!
+//! [`ListContains`] and [`InList`] interpret nulls differently. Both can prepare a literal list
+//! once and look up needles directly in encoded arrays.
+
 mod chunked;
 mod dict;
 mod haystack;
-mod kernel;
 mod normalize;
-mod prepared;
 mod runend;
 
-use std::fmt::Display;
+mod in_list;
+pub use in_list::InList;
+
+mod kernel;
+pub use kernel::*;
+
+mod prepared;
 use std::fmt::Formatter;
 use std::hash::Hash;
 use std::iter;
 use std::ops::BitOr;
 
-pub use kernel::*;
 use num_traits::Zero;
 pub use prepared::PreparedSet;
 pub use prepared::PreparedSetData;
@@ -59,6 +67,7 @@ use vortex_array::scalar_fn::builtin::compare::comparable;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::scalar_fn::display::ExprDisplay;
 use vortex_array::scalar_fn::is_not_null_node;
 use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
@@ -74,10 +83,10 @@ use vortex_session::registry::CachedId;
 
 use crate::list_contains::normalize::FloatNormalization;
 
-/// Registers [`ListContains`], [`PreparedSet`] and the element rules of [`ListContains`] for
-/// chunked, dictionary and run-end needles.
+/// Registers the membership predicates and their rules for chunked, dictionary, and run-end needles.
 pub(crate) fn initialize(session: &VortexSession) {
     session.register_scalar_fn(ListContains);
+    session.register_scalar_fn(InList);
     session.register_scalar_fn(PreparedSet);
 
     let kernels = session.kernels();
@@ -96,60 +105,77 @@ pub(crate) fn initialize(session: &VortexSession) {
         RunEnd,
         const { &ListContainsElementReduceAdaptor(RunEnd) },
     );
+    kernels.register_reduce_parent_rule(
+        InList,
+        Chunked,
+        const { &ListContainsElementReduceAdaptor(Chunked) },
+    );
+    kernels.register_reduce_parent_rule(
+        InList,
+        Dict,
+        const { &ListContainsElementReduceAdaptor(Dict) },
+    );
+    kernels.register_reduce_parent_rule(
+        InList,
+        RunEnd,
+        const { &ListContainsElementReduceAdaptor(RunEnd) },
+    );
 }
 
+/// Tests ordinary membership in a list.
+///
+/// Null elements never match. A null needle yields null for a nonempty list and `false` for an
+/// empty list. A null list yields null.
 #[derive(Clone)]
 pub struct ListContains;
 
-/// Options for [`ListContains`].
+/// Null and float-comparison policy shared by [`ListContains`] and [`InList`] kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ListContainsOptions {
-    /// Whether a null list element is SQL's unknown value.
-    ///
-    /// Off, the default, a null element is never equal to anything: a needle that matches no
-    /// element yields `false`, and a needle that matches some element yields `true`. On, the
-    /// comparison against a null element is unknown, so a needle that matches no element yields
-    /// `null` when the list holds a null — the three-valued semantics of SQL `IN`, under which
-    /// `x NOT IN (1, NULL)` is never true.
-    ///
-    /// A null needle yields `null` against a list with elements either way. Against an empty list
-    /// there is nothing to compare it to: off, that is `false`; on, a null needle is `null` against
-    /// any list, which makes [`ListContains`] strict.
+pub struct MembershipOptions {
+    /// Whether to use [`InList`]'s SQL null semantics.
     pub sql_null_semantics: bool,
     /// How the needle and the elements compare floats, at the top level and in nested values.
-    ///
-    /// The default options compare in [`CompareMode::TOTAL_ORDER`], which compares the bits of
-    /// floats.
     pub compare_mode: CompareMode,
 }
 
-impl Default for ListContainsOptions {
-    fn default() -> Self {
+impl MembershipOptions {
+    /// Policy for ordinary list membership ([`ListContains`]).
+    pub const fn list_contains(compare_mode: CompareMode) -> Self {
         Self {
             sql_null_semantics: false,
-            compare_mode: CompareMode::TOTAL_ORDER,
+            compare_mode,
         }
     }
-}
 
-impl Display for ListContainsOptions {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    /// Policy for SQL three-valued membership ([`InList`]).
+    pub const fn in_list(compare_mode: CompareMode) -> Self {
+        Self {
+            sql_null_semantics: true,
+            compare_mode,
+        }
+    }
+
+    /// Constructs the lazy [`ListContains`] or [`InList`] array matching this policy.
+    pub fn try_new_array(self, list: ArrayRef, needle: ArrayRef) -> VortexResult<ScalarFnArray> {
         if self.sql_null_semantics {
-            write!(f, "sql_null_semantics")?;
+            InList::try_new_with_mode(needle, list, self.compare_mode)
+        } else {
+            ListContains::try_new_with_mode(list, needle, self.compare_mode)
         }
-        if !self.compare_mode.is_total_order() {
-            if self.sql_null_semantics {
-                write!(f, ", ")?;
-            }
-            write!(f, "{}", self.compare_mode)?;
-        }
-        Ok(())
     }
-}
 
-impl ListContainsOptions {
-    /// The declared nullability of a `list_contains` result: a null list or needle can yield
-    /// null, and under [`sql_null_semantics`](Self::sql_null_semantics) so can a null element.
+    /// Constructs a reduced [`ListContains`] or [`InList`] node in the function's child order.
+    fn new_node<T: ReduceNode>(self, node: &T, list: T, needle: T) -> VortexResult<T> {
+        if self.sql_null_semantics {
+            node.new_node(InList.bind(self.compare_mode), &[needle, list])
+        } else {
+            node.new_node(ListContains.bind(self.compare_mode), &[list, needle])
+        }
+    }
+
+    /// The declared nullability of a membership result.
+    ///
+    /// A null list or needle can yield null. Under SQL null semantics, a null element can too.
     pub fn result_nullability(&self, list_dtype: &DType, needle_dtype: &DType) -> Nullability {
         let mut nullability = list_dtype.nullability().bitor(needle_dtype.nullability());
         if self.sql_null_semantics
@@ -157,10 +183,11 @@ impl ListContainsOptions {
         {
             nullability |= element_dtype.nullability();
         }
+
         nullability
     }
 
-    /// Builds a `list_contains` result from precomputed membership `bits` and needle validity,
+    /// Builds a membership result from precomputed membership `bits` and needle validity,
     /// applying the null semantics of a constant list with `is_empty` and `has_null_element`.
     pub fn result_from_bits(
         &self,
@@ -184,7 +211,7 @@ impl ListContainsOptions {
         Ok(BoolArray::new(bits, validity.union_nullability(nullability)).into_array())
     }
 
-    /// Builds a `list_contains` result when no valid needle row can match any list element.
+    /// Builds a membership result when no valid needle row can match any list element.
     pub fn all_false_result(
         &self,
         len: usize,
@@ -219,108 +246,77 @@ impl ListContainsOptions {
 }
 
 impl ListContains {
-    /// Creates a lazy list membership check for `needle` in `list`, with a null element that
-    /// never matches.
+    /// Creates a lazy list membership check for `needle` in `list` using total-order float
+    /// comparisons.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if the children have different lengths, `list` is not a list array,
-    /// or its element dtype differs from the needle's dtype ignoring nullability.
+    /// See [`Self::try_new_with_mode`] for input requirements and error conditions.
     pub fn try_new(list: ArrayRef, needle: ArrayRef) -> VortexResult<ScalarFnArray> {
-        Self::try_new_opts(list, needle, ListContainsOptions::default())
+        Self::try_new_with_mode(list, needle, CompareMode::TOTAL_ORDER)
     }
 
-    /// Creates a lazy list membership check for `needle` in `list` with explicit
-    /// [`ListContainsOptions`].
+    /// Creates a lazy list membership check for `needle` in `list` using `compare_mode` to
+    /// compare elements.
     ///
     /// # Errors
     ///
-    /// Returns an error if the children have different lengths, `list` is not a list array,
-    /// or its element dtype differs from the needle's dtype ignoring nullability.
-    pub fn try_new_opts(
+    /// Returns an error if the children have different lengths, `list` is not a list array, or its
+    /// element dtype differs from the needle's dtype ignoring nullability.
+    pub fn try_new_with_mode(
         list: ArrayRef,
         needle: ArrayRef,
-        options: ListContainsOptions,
+        compare_mode: CompareMode,
     ) -> VortexResult<ScalarFnArray> {
-        ScalarFnArray::try_new(ListContains.bind(options), [list, needle])
+        ScalarFnArray::try_new(ListContains.bind(compare_mode), [list, needle])
     }
 }
 
 impl ScalarFnVTable for ListContains {
-    type Options = ListContainsOptions;
+    type Options = CompareMode;
 
     fn id(&self) -> ScalarFnId {
         static ID: CachedId = CachedId::new("vortex.list.contains");
         *ID
     }
 
-    fn serialize(&self, instance: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
-        // The default encodes to no bytes, which is also what every file written before the
-        // option existed carries.
-        Ok(Some(
-            pb::ListContainsOpts {
-                sql_null_semantics: instance.sql_null_semantics,
-                compare_mode: Some(instance.compare_mode.into()),
-            }
-            .encode_to_vec(),
-        ))
+    fn serialize(&self, compare_mode: &CompareMode) -> VortexResult<Option<Vec<u8>>> {
+        serialize_compare_mode(compare_mode)
     }
 
-    fn deserialize(
-        &self,
-        metadata: &[u8],
-        _session: &VortexSession,
-    ) -> VortexResult<Self::Options> {
-        let opts = pb::ListContainsOpts::decode(metadata)?;
-
-        // Options written before the mode existed have no mode. They compare in total order.
-        let compare_mode = opts
-            .compare_mode
-            .map(CompareMode::try_from)
-            .transpose()?
-            .unwrap_or(CompareMode::TOTAL_ORDER);
-
-        Ok(ListContainsOptions {
-            sql_null_semantics: opts.sql_null_semantics,
-            compare_mode,
-        })
+    fn deserialize(&self, metadata: &[u8], _: &VortexSession) -> VortexResult<CompareMode> {
+        deserialize_compare_mode(metadata)
     }
 
-    fn arity(&self, _options: &Self::Options) -> Arity {
+    fn arity(&self, _: &CompareMode) -> Arity {
         Arity::Exact(2)
     }
 
-    fn child_name(&self, _instance: &Self::Options, child_idx: usize) -> ChildName {
+    fn child_name(&self, _: &CompareMode, child_idx: usize) -> ChildName {
         match child_idx {
             0 => ChildName::from("list"),
             1 => ChildName::from("needle"),
-            _ => unreachable!(
-                "Invalid child index {} for ListContains expression",
-                child_idx
-            ),
+            _ => unreachable!("Invalid child index {child_idx} for ListContains"),
         }
     }
-    fn return_dtype(&self, options: &Self::Options, arg_dtypes: &[DType]) -> VortexResult<DType> {
-        let list_dtype = &arg_dtypes[0];
-        let needle_dtype = &arg_dtypes[1];
 
-        let DType::List(element_dtype, _) = list_dtype else {
-            vortex_bail!(
-                "First argument to ListContains must be a List, got {:?}",
-                list_dtype
-            );
-        };
-        if !element_dtype.eq_ignore_nullability(needle_dtype) {
-            vortex_bail!(
-                "Element type {} of list does not match search value {}",
-                element_dtype,
-                needle_dtype,
-            );
-        }
+    fn fmt_sql(
+        &self,
+        compare_mode: &CompareMode,
+        expr: &dyn ExprDisplay,
+        f: &mut Formatter<'_>,
+    ) -> std::fmt::Result {
+        fmt_membership(self.id(), *compare_mode, expr, f)
+    }
 
-        Ok(DType::Bool(
-            options.result_nullability(list_dtype, needle_dtype),
-        ))
+    fn return_dtype(
+        &self,
+        compare_mode: &CompareMode,
+        arg_dtypes: &[DType],
+    ) -> VortexResult<DType> {
+        membership_dtype(
+            &MembershipOptions::list_contains(*compare_mode),
+            &arg_dtypes[0],
+            &arg_dtypes[1],
+        )
     }
 
     fn supports(
@@ -330,118 +326,206 @@ impl ScalarFnVTable for ListContains {
         args: &[DType],
     ) -> bool {
         match args {
-            [DType::List(element, _), needle] => {
-                element.eq_ignore_nullability(needle) && comparable(element)
-            }
+            [list, needle] => membership_supports(list, needle),
             _ => false,
         }
     }
 
     fn execute(
         &self,
-        options: &Self::Options,
+        compare_mode: &CompareMode,
         args: &dyn ExecutionArgs,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let list_array = args.get(0)?;
-        let value_array = args.get(1)?;
+        let list = args.get(0)?;
+        let needle = args.get(1)?;
 
-        // Borrow the list: a constant list scalar owns every element, so cloning it is not free.
-        // Scalar equality compares the bits of floats, so a compare mode that normalizes them
-        // takes the lookup below.
-        if let Some(value_scalar) = value_array.as_constant()
-            && let Some(list) = constant_list(&list_array)
-            && FloatNormalization::try_new(options.compare_mode, value_scalar.dtype())?
-                .is_identity()
-        {
-            let result = compute_contains_scalar(list, value_scalar, options)?;
-            return Ok(ConstantArray::new(result, args.row_count()).into_array());
-        }
-
-        compute_list_contains(&list_array, &value_array, options, ctx)
+        execute_membership(
+            &MembershipOptions::list_contains(*compare_mode),
+            list,
+            needle,
+            args.row_count(),
+            ctx,
+        )
     }
 
-    /// A constant list and a constant needle fold to their constant answer, in expression and
-    /// array trees alike. Otherwise a constant list becomes a [`PreparedSet`], so that every
-    /// batch, and every part of the needle that the set is pushed into, looks up its needles in
-    /// one shared set rather than preparing the list again.
-    fn reduce<T: ReduceNode>(&self, options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
+    fn reduce<T: ReduceNode>(
+        &self,
+        compare_mode: &CompareMode,
+        node: &T,
+    ) -> VortexResult<Option<T>> {
         let list = node.child(0);
         let needle = node.child(1);
 
-        if let Some(needle) = needle.as_constant()
-            && let Some(list) = constant_list_node(&list)
-            && FloatNormalization::try_new(options.compare_mode, needle.dtype())?.is_identity()
-        {
-            let result = compute_contains_scalar(list, needle, options)?;
-            return Ok(Some(node.new_constant(result)));
-        }
-
-        let Some(set) = prepare_constant_list(&list, &needle)? else {
-            return Ok(None);
-        };
-
-        let set = node.new_node(PreparedSet.bind(set), &[])?;
-        Ok(Some(
-            node.new_node(ListContains.bind(*options), &[set, needle])?,
-        ))
+        reduce_membership(
+            &MembershipOptions::list_contains(*compare_mode),
+            node,
+            list,
+            needle,
+        )
     }
 
-    /// The validity of `needle IN list` for a literal list, decided without a lookup.
-    ///
-    /// Off SQL null semantics only a null needle gives null, unless the list is empty, which
-    /// answers `false` for every needle. Under them a null element can give null too, by leaving
-    /// a non-match unknown, so only a list without one is decided from the needle alone. A null
-    /// list gives null for every needle.
-    ///
-    /// Without this the validity of a node over a constant list would execute the node, which
-    /// prepares the list as a set only to read the validity off the result.
     fn validity<T: ReduceNode>(
         &self,
-        options: &Self::Options,
+        _: &CompareMode,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
         let list = node.child(0);
-        let Some(list) = constant_list_node(&list) else {
-            return Ok(ReduceNodeValidity::Irreducible);
-        };
-        if !matches!(list.dtype(), DType::List(..)) {
-            return Ok(ReduceNodeValidity::Irreducible);
-        }
-        let Some(elements) = list.as_list().element_values() else {
-            return Ok(ReduceNodeValidity::Reduced(node.new_constant(false.into())));
-        };
+        let needle = node.child(1);
 
-        if options.sql_null_semantics && elements.iter().any(Option::is_none) {
-            return Ok(ReduceNodeValidity::Irreducible);
-        }
-        if elements.is_empty() && !options.sql_null_semantics {
-            return Ok(ReduceNodeValidity::Reduced(node.new_constant(true.into())));
-        }
-        Ok(ReduceNodeValidity::Reduced(is_not_null_node(
-            &node.child(1),
-        )?))
+        membership_validity(false, node, &list, &needle)
     }
 
-    // Off SQL null semantics an empty list answers `false` even for a null needle; on them a null
-    // needle is null against any list, as a null list always is.
-    fn is_strict(&self, options: &Self::Options) -> bool {
-        options.sql_null_semantics
-    }
-
-    fn is_infallible(&self, _options: &Self::Options) -> bool {
+    fn is_infallible(&self, _: &CompareMode) -> bool {
         true
     }
+}
+
+fn serialize_compare_mode(compare_mode: &CompareMode) -> VortexResult<Option<Vec<u8>>> {
+    Ok(Some(pb::CompareMode::from(*compare_mode).encode_to_vec()))
+}
+
+fn deserialize_compare_mode(metadata: &[u8]) -> VortexResult<CompareMode> {
+    CompareMode::try_from(pb::CompareMode::decode(metadata)?)
+}
+
+/// Writes both children in child order, then the compare mode when it is not total order.
+fn fmt_membership(
+    id: ScalarFnId,
+    compare_mode: CompareMode,
+    expr: &dyn ExprDisplay,
+    f: &mut Formatter<'_>,
+) -> std::fmt::Result {
+    write!(
+        f,
+        "{id}({}, {}",
+        expr.display_child(0),
+        expr.display_child(1)
+    )?;
+    if !compare_mode.is_total_order() {
+        write!(f, ", opts={compare_mode}")?;
+    }
+
+    write!(f, ")")
+}
+
+fn membership_dtype(
+    options: &MembershipOptions,
+    list_dtype: &DType,
+    needle_dtype: &DType,
+) -> VortexResult<DType> {
+    let DType::List(element_dtype, _) = list_dtype else {
+        vortex_bail!("Expected a List for the membership check, got {list_dtype}");
+    };
+    if !element_dtype.eq_ignore_nullability(needle_dtype) {
+        vortex_bail!(
+            "Element type {} of list does not match search value {}",
+            element_dtype,
+            needle_dtype,
+        );
+    }
+
+    Ok(DType::Bool(
+        options.result_nullability(list_dtype, needle_dtype),
+    ))
+}
+
+fn membership_supports(list_dtype: &DType, needle_dtype: &DType) -> bool {
+    match list_dtype {
+        DType::List(element, _) => {
+            element.eq_ignore_nullability(needle_dtype) && comparable(element)
+        }
+        _ => false,
+    }
+}
+
+fn execute_membership(
+    options: &MembershipOptions,
+    list_array: ArrayRef,
+    value_array: ArrayRef,
+    row_count: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    // Borrow the list: a constant list scalar owns every element, so cloning it is not free.
+    // Scalar equality compares the bits of floats, so a compare mode that normalizes them
+    // takes the lookup below.
+    if let Some(value_scalar) = value_array.as_constant()
+        && let Some(list) = constant_list(&list_array)
+        && FloatNormalization::try_new(options.compare_mode, value_scalar.dtype())?.is_identity()
+    {
+        let result = compute_contains_scalar(list, value_scalar, options)?;
+        return Ok(ConstantArray::new(result, row_count).into_array());
+    }
+
+    compute_list_contains(&list_array, &value_array, options, ctx)
+}
+
+/// A constant list and a constant needle fold to their constant answer, in expression and
+/// array trees alike. Otherwise a constant list becomes a [`PreparedSet`], so that every
+/// batch, and every part of the needle that the set is pushed into, looks up its needles in
+/// one shared set rather than preparing the list again.
+fn reduce_membership<T: ReduceNode>(
+    options: &MembershipOptions,
+    node: &T,
+    list: T,
+    needle: T,
+) -> VortexResult<Option<T>> {
+    if let Some(needle) = needle.as_constant()
+        && let Some(list) = constant_list_node(&list)
+        && FloatNormalization::try_new(options.compare_mode, needle.dtype())?.is_identity()
+    {
+        let result = compute_contains_scalar(list, needle, options)?;
+        return Ok(Some(node.new_constant(result)));
+    }
+
+    let Some(set) = prepare_constant_list(&list, &needle)? else {
+        return Ok(None);
+    };
+
+    let set = node.new_node(PreparedSet.bind(set), &[])?;
+
+    Ok(Some(options.new_node(node, set, needle)?))
+}
+
+/// Derives validity of a constant-list predicate without preparing or searching the list.
+///
+/// A null list always gives null. For SQL membership, a null element makes validity depend on
+/// whether a needle matches, so the predicate must be evaluated. Ordinary membership can
+/// decide validity for an empty list without looking at the needle.
+fn membership_validity<T: ReduceNode>(
+    sql_null_semantics: bool,
+    node: &T,
+    list: &T,
+    needle: &T,
+) -> VortexResult<ReduceNodeValidity<T>> {
+    let Some(list) = constant_list_node(list) else {
+        return Ok(ReduceNodeValidity::Irreducible);
+    };
+    if !matches!(list.dtype(), DType::List(..)) {
+        return Ok(ReduceNodeValidity::Irreducible);
+    }
+    let Some(elements) = list.as_list().element_values() else {
+        return Ok(ReduceNodeValidity::Reduced(node.new_constant(false.into())));
+    };
+
+    if sql_null_semantics && elements.iter().any(Option::is_none) {
+        return Ok(ReduceNodeValidity::Irreducible);
+    }
+    if elements.is_empty() && !sql_null_semantics {
+        return Ok(ReduceNodeValidity::Reduced(node.new_constant(true.into())));
+    }
+
+    Ok(ReduceNodeValidity::Reduced(is_not_null_node(needle)?))
 }
 
 fn compute_contains_scalar(
     list: &Scalar,
     needle: &Scalar,
-    options: &ListContainsOptions,
+    options: &MembershipOptions,
 ) -> VortexResult<Scalar> {
     if !matches!(list.dtype(), DType::List(..)) {
         vortex_bail!(
-            "First argument to ListContains must be a List, got {}",
+            "Expected a List for the membership check, got {}",
             list.dtype()
         );
     }
@@ -474,7 +558,7 @@ fn compute_contains_scalar(
 fn compute_list_contains(
     array: &ArrayRef,
     value: &ArrayRef,
-    options: &ListContainsOptions,
+    options: &MembershipOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let DType::List(elem_dtype, _) = array.dtype() else {
@@ -572,7 +656,7 @@ fn list_contains_scalar(
     array: &ArrayRef,
     value: &Scalar,
     nullability: Nullability,
-    options: &ListContainsOptions,
+    options: &MembershipOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     // If the list array is constant, we perform a single comparison.
@@ -667,7 +751,7 @@ fn lists_contain_needles(
     array: &ArrayRef,
     values: &ArrayRef,
     nullability: Nullability,
-    options: &ListContainsOptions,
+    options: &MembershipOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let list_array = array.clone().execute::<ListViewArray>(ctx)?;
