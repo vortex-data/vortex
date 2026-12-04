@@ -15,6 +15,7 @@ use vortex_error::vortex_err;
 
 use crate::segments::SegmentFuture;
 use crate::segments::SegmentId;
+use crate::segments::SegmentSeal;
 use crate::segments::SegmentSink;
 use crate::segments::SegmentSource;
 use crate::sequence::SequenceId;
@@ -54,6 +55,21 @@ impl SegmentSink for TestSegments {
         let segment_id =
             SegmentId::from(u32::try_from(segments.len()).vortex_expect("Too many segments"));
         segments.push(buffer.freeze());
+
+        Ok(segment_id)
+    }
+
+    async fn write_sealed(
+        &self,
+        _sequence_id: SequenceId,
+        buffers: Vec<ByteBuffer>,
+        seal: SegmentSeal,
+    ) -> VortexResult<SegmentId> {
+        // Hold the lock while sealing, so that the id stays assigned to this segment.
+        let mut segments = self.segments.lock();
+        let segment_id =
+            SegmentId::from(u32::try_from(segments.len()).vortex_expect("Too many segments"));
+        segments.push(seal(segment_id, buffers)?);
 
         Ok(segment_id)
     }
