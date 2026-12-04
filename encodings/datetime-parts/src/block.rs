@@ -27,6 +27,7 @@ use vortex_error::vortex_bail;
 use vortex_temporal::datetime::TimeUnit;
 use vortex_temporal::datetime::Timestamp;
 
+use crate::canonical::DayBoundsCheck;
 use crate::canonical::combine_parts;
 use crate::timestamp::SECONDS_PER_DAY;
 
@@ -144,15 +145,18 @@ impl<T: NativePType + AsPrimitive<i64>> BlockOp for CombineTime<T> {
     }
 }
 
-fn combine_op<D: NativePType + Bounded + AsPrimitive<i64> + AsPrimitive<u64> + TryInto<i64>>(
+fn combine_op<D: NativePType + Bounded + AsPrimitive<i64> + TryInto<i64>>(
     seconds: TimeColumn,
     subseconds: TimeColumn,
     divisor: i64,
 ) -> Box<dyn BlockOp> {
+    let bounds_check =
+        DayBoundsCheck::for_parts::<D>(divisor, seconds.bounds(), subseconds.bounds());
     Box::new(CombineParts::<D> {
         seconds,
         subseconds,
         divisor,
+        bounds_check,
         _days: PhantomData,
     })
 }
@@ -166,6 +170,14 @@ enum TimeColumn {
 }
 
 impl TimeColumn {
+    #[inline]
+    fn bounds(&self) -> (i64, i64) {
+        match self {
+            Self::Constant(v) => (*v, *v),
+            Self::Values(_) => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        }
+    }
+
     fn new(part: &ArrayRef) -> Option<Self> {
         if let Some(constant) = part.as_constant() {
             return constant
@@ -189,12 +201,11 @@ struct CombineParts<D> {
     seconds: TimeColumn,
     subseconds: TimeColumn,
     divisor: i64,
+    bounds_check: DayBoundsCheck,
     _days: PhantomData<fn(D)>,
 }
 
-impl<D: NativePType + Bounded + AsPrimitive<i64> + AsPrimitive<u64> + TryInto<i64>> BlockOp
-    for CombineParts<D>
-{
+impl<D: NativePType + AsPrimitive<i64> + TryInto<i64>> BlockOp for CombineParts<D> {
     fn process<'a>(&mut self, block: Block<'a>) -> VortexResult<Written<'a>> {
         let start = block.start();
         let validity = &block.validity;
@@ -202,7 +213,7 @@ impl<D: NativePType + Bounded + AsPrimitive<i64> + AsPrimitive<u64> + TryInto<i6
             vortex_bail!("DateTimeParts combines days into a block of its own");
         };
         let days = input.as_slice::<D>();
-        let (len, divisor) = (days.len(), self.divisor);
+        let (len, divisor, bounds_check) = (days.len(), self.divisor, self.bounds_check);
         let rows = start..start + len;
         let is_valid = |idx: usize| Ok(validity.is_valid(idx));
         let mut combine_result = Ok(());
@@ -213,6 +224,7 @@ impl<D: NativePType + Bounded + AsPrimitive<i64> + AsPrimitive<u64> + TryInto<i6
                     Repeat::new(*seconds, len),
                     Repeat::new(*subseconds, len),
                     divisor,
+                    bounds_check,
                     values,
                     is_valid,
                 ),
@@ -221,6 +233,7 @@ impl<D: NativePType + Bounded + AsPrimitive<i64> + AsPrimitive<u64> + TryInto<i6
                     Repeat::new(*seconds, len),
                     &subseconds[rows],
                     divisor,
+                    bounds_check,
                     values,
                     is_valid,
                 ),
@@ -229,6 +242,7 @@ impl<D: NativePType + Bounded + AsPrimitive<i64> + AsPrimitive<u64> + TryInto<i6
                     &seconds[rows],
                     Repeat::new(*subseconds, len),
                     divisor,
+                    bounds_check,
                     values,
                     is_valid,
                 ),
@@ -237,6 +251,7 @@ impl<D: NativePType + Bounded + AsPrimitive<i64> + AsPrimitive<u64> + TryInto<i6
                     &seconds[rows.clone()],
                     &subseconds[rows],
                     divisor,
+                    bounds_check,
                     values,
                     is_valid,
                 ),
@@ -267,6 +282,7 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::extension::ExtensionArrayExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::match_each_integer_ptype;
@@ -600,6 +616,50 @@ block_op 0 copy {days_ptype}->i64 scratch0 -> output"
             .execute::<vortex_array::Canonical>(&mut ctx)
             .unwrap_err();
         assert!(err.to_string().contains("overflow"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn fused_ignores_overflow_in_null_day_past_first_block() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let null_idx = 1500usize;
+        let days_prim = PrimitiveArray::new(
+            Buffer::from_iter((0..LEN).map(|i| {
+                if i == null_idx {
+                    i32::MAX
+                } else {
+                    i32::try_from(i % 16).unwrap()
+                }
+            })),
+            vortex_array::validity::Validity::from_iter((0..LEN).map(|i| i != null_idx)),
+        );
+        let days = FoR::encode(days_prim, &mut ctx)?.into_array();
+        let dtype = DType::Extension(
+            vortex_temporal::datetime::Timestamp::new(
+                TimeUnit::Nanoseconds,
+                vortex_array::dtype::Nullability::Nullable,
+            )
+            .erased(),
+        );
+        let array = DateTimeParts::try_new(
+            dtype,
+            days,
+            ConstantArray::new(0i32, LEN).into_array(),
+            ConstantArray::new(0i32, LEN).into_array(),
+        )?
+        .into_array();
+
+        let decoded = array
+            .execute::<vortex_array::Canonical>(&mut ctx)?
+            .into_extension()
+            .storage_array()
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        let expected =
+            PrimitiveArray::from_option_iter((0..LEN).map(|i| {
+                (i != null_idx).then(|| i64::try_from(i % 16).unwrap() * 86_400_000_000_000)
+            }));
+        assert_arrays_eq!(decoded, expected, &mut ctx);
         Ok(())
     }
 }

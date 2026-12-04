@@ -80,6 +80,8 @@ pub fn decode_to_temporal(
     };
 
     match_each_integer_ptype!(days.ptype(), |D| {
+        let bounds_check =
+            DayBoundsCheck::for_parts::<D>(divisor, seconds.bounds(), subseconds.bounds());
         let days = days.as_slice::<D>();
         match (&seconds, &subseconds) {
             (TimePart::Constant(seconds), TimePart::Constant(subseconds)) => combine_parts(
@@ -87,6 +89,7 @@ pub fn decode_to_temporal(
                 Repeat::new(*seconds, len),
                 Repeat::new(*subseconds, len),
                 divisor,
+                bounds_check,
                 out,
                 is_valid,
             ),
@@ -95,6 +98,7 @@ pub fn decode_to_temporal(
                 Repeat::new(*seconds, len),
                 subseconds.as_slice::<i32>(),
                 divisor,
+                bounds_check,
                 out,
                 is_valid,
             ),
@@ -103,6 +107,7 @@ pub fn decode_to_temporal(
                 seconds.as_slice::<i32>(),
                 Repeat::new(*subseconds, len),
                 divisor,
+                bounds_check,
                 out,
                 is_valid,
             ),
@@ -111,6 +116,7 @@ pub fn decode_to_temporal(
                 seconds.as_slice::<i32>(),
                 subseconds.as_slice::<i32>(),
                 divisor,
+                bounds_check,
                 out,
                 is_valid,
             ),
@@ -153,6 +159,14 @@ impl TimePart {
             .execute::<PrimitiveArray>(ctx)?;
         Ok(Self::Values(values))
     }
+
+    #[inline]
+    fn bounds(&self) -> (i64, i64) {
+        match self {
+            Self::Constant(v) => (*v, *v),
+            Self::Values(_) => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        }
+    }
 }
 
 #[inline]
@@ -169,38 +183,25 @@ fn combine_timestamp_value<D: Copy + TryInto<i64>>(
         .checked_add(subsecond)
 }
 
-pub(crate) trait SourceBounds {
-    fn elem_bounds(&self) -> (i64, i64);
-}
-
-impl SourceBounds for Repeat<i64> {
-    #[inline]
-    fn elem_bounds(&self) -> (i64, i64) {
-        if IndexedSource::len(self) == 0 {
-            (0, 0)
-        } else {
-            // SAFETY: `len > 0` was just checked.
-            let v = unsafe { self.get_unchecked(0) };
-            (v, v)
-        }
-    }
-}
-
-impl SourceBounds for &[i32] {
-    #[inline]
-    fn elem_bounds(&self) -> (i64, i64) {
-        (i64::from(i32::MIN), i64::from(i32::MAX))
-    }
+/// Precomputed overflow check strategy for [`combine_parts`].
+#[derive(Clone, Copy)]
+pub(crate) enum DayBoundsCheck {
+    /// Day integer type `D` fits unconditionally; no per-row bounds check needed.
+    AlwaysSafe,
+    /// Bitwise OR-reduction fast path: every day with `(day.as_() as u64 & oob_mask) == 0` is safe.
+    BitMask { oob_mask: u64 },
+    /// Fall back directly to element-wise checked validation.
+    Checked,
 }
 
 #[inline]
-fn div_ceil_pos(num: i128, denom: i128) -> i128 {
+fn div_ceil_pos_i64(num: i64, denom: i64) -> i64 {
     let (quot, rem) = (num / denom, num % denom);
     if rem > 0 { quot + 1 } else { quot }
 }
 
 #[inline]
-fn div_floor_pos(num: i128, denom: i128) -> i128 {
+fn div_floor_pos_i64(num: i64, denom: i64) -> i64 {
     let (quot, rem) = (num / denom, num % denom);
     if rem < 0 { quot - 1 } else { quot }
 }
@@ -211,26 +212,31 @@ fn safe_day_bounds(
     (s_min, s_max): (i64, i64),
     (u_min, u_max): (i64, i64),
 ) -> Option<(i64, i64)> {
-    let div = i128::from(divisor);
-    let scale = i128::from(day_scale);
-    let s_lo_mul = i128::from(s_min) * div;
-    let s_hi_mul = i128::from(s_max) * div;
-    if s_lo_mul < i128::from(i64::MIN) || s_hi_mul > i128::from(i64::MAX) {
-        return None;
-    }
     let min_i64 = i128::from(i64::MIN);
     let max_i64 = i128::from(i64::MAX);
-    let lo_base = min_i64
-        .max(min_i64 - s_lo_mul)
-        .max(min_i64 - s_lo_mul - i128::from(u_min));
-    let hi_base = max_i64
-        .min(max_i64 - s_hi_mul)
-        .min(max_i64 - s_hi_mul - i128::from(u_max));
+    let div = i128::from(divisor);
+    let s_lo_mul = i128::from(s_min) * div;
+    let s_hi_mul = i128::from(s_max) * div;
+    if s_lo_mul < min_i64 || s_hi_mul > max_i64 {
+        return None;
+    }
+    let lo_base = i64::try_from(
+        min_i64
+            .max(min_i64 - s_lo_mul)
+            .max(min_i64 - s_lo_mul - i128::from(u_min)),
+    )
+    .ok()?;
+    let hi_base = i64::try_from(
+        max_i64
+            .min(max_i64 - s_hi_mul)
+            .min(max_i64 - s_hi_mul - i128::from(u_max)),
+    )
+    .ok()?;
     if lo_base > hi_base {
         return None;
     }
-    let day_lo = i64::try_from(div_ceil_pos(lo_base, scale)).ok()?;
-    let day_hi = i64::try_from(div_floor_pos(hi_base, scale)).ok()?;
+    let day_lo = div_ceil_pos_i64(lo_base, day_scale);
+    let day_hi = div_floor_pos_i64(hi_base, day_scale);
     (day_lo <= day_hi).then_some((day_lo, day_hi))
 }
 
@@ -244,16 +250,45 @@ where
     )
 }
 
-fn combine_wide_fast<D, S, U>(
+impl DayBoundsCheck {
+    pub(crate) fn for_parts<D>(
+        divisor: i64,
+        seconds_bounds: (i64, i64),
+        subseconds_bounds: (i64, i64),
+    ) -> Self
+    where
+        D: Bounded + TryInto<i64>,
+    {
+        let day_scale = SECONDS_PER_DAY * divisor;
+        let Some((day_lo, day_hi)) =
+            safe_day_bounds(day_scale, divisor, seconds_bounds, subseconds_bounds)
+        else {
+            return Self::Checked;
+        };
+        if type_always_in_bounds::<D>(day_lo, day_hi) {
+            return Self::AlwaysSafe;
+        }
+        if day_lo <= 0 && day_hi >= 0 {
+            let hi = day_hi as u64;
+            let k = u64::BITS - (hi + 1).leading_zeros() - 1;
+            return Self::BitMask {
+                oob_mask: !((1u64 << k) - 1),
+            };
+        }
+        Self::Checked
+    }
+}
+
+fn combine_with_oob_mask<D, S, U>(
     days: &[D],
     seconds: S,
     subseconds: U,
-    (day_lo, day_hi): (i64, i64),
+    oob_mask: u64,
     (day_scale, divisor): (i64, i64),
     out: &mut [MaybeUninit<i64>],
 ) -> bool
 where
-    D: Copy + Bounded + AsPrimitive<i64> + AsPrimitive<u64> + TryInto<i64>,
+    D: Copy + AsPrimitive<i64>,
     S: IndexedSource,
     S::Item: AsPrimitive<i64>,
     U: IndexedSource,
@@ -264,87 +299,40 @@ where
     assert_eq!(seconds.len(), len);
     assert_eq!(subseconds.len(), len);
 
-    let fits_i64 = D::min_value().try_into().is_ok() && D::max_value().try_into().is_ok();
-    let (lo, span) = if fits_i64 {
-        (day_lo as u64, day_hi.wrapping_sub(day_lo) as u64)
-    } else if day_hi >= 0 && day_lo.max(0) <= day_hi {
-        let lo_u64 = day_lo.max(0) as u64;
-        (lo_u64, (day_hi as u64) - lo_u64)
-    } else {
-        return false;
-    };
-
-    let mut oob = 0u64;
+    let mut or_acc = 0u64;
     for (idx, (&day, slot)) in days.iter().zip(out.iter_mut()).enumerate() {
-        let day_bits = if fits_i64 {
-            <D as AsPrimitive<i64>>::as_(day) as u64
-        } else {
-            AsPrimitive::<u64>::as_(day)
-        };
-        oob |= u64::from(day_bits.wrapping_sub(lo) > span);
+        let day_i64 = day.as_();
+        or_acc |= day_i64 as u64;
         // SAFETY: `seconds.len() == days.len()` and `subseconds.len() == days.len()` asserted above.
         let second = unsafe { seconds.get_unchecked(idx) }.as_();
         // SAFETY: same length invariant asserted above.
         let subsecond = unsafe { subseconds.get_unchecked(idx) }.as_();
-        let ts = <D as AsPrimitive<i64>>::as_(day)
+        let ts = day_i64
             .wrapping_mul(day_scale)
             .wrapping_add(second.wrapping_mul(divisor))
             .wrapping_add(subsecond);
         slot.write(ts);
     }
-    oob == 0
+    (or_acc & oob_mask) == 0
 }
 
-/// Writes `days * 86_400 * divisor + seconds * divisor + subseconds` for every lane of `out`.
-///
-/// Every element of `out` is always initialized (with `0` on overflow) so callers backed by
-/// uninitialized buffers remain sound even when an overflow error is returned.
-pub(crate) fn combine_parts<D, S, U>(
+#[cold]
+#[inline(never)]
+fn combine_parts_checked<D, S, U>(
     days: &[D],
     seconds: S,
     subseconds: U,
-    divisor: i64,
+    (day_scale, divisor): (i64, i64),
     out: &mut [MaybeUninit<i64>],
     mut is_valid: impl FnMut(usize) -> VortexResult<bool>,
 ) -> VortexResult<()>
 where
-    D: Copy + Bounded + AsPrimitive<i64> + AsPrimitive<u64> + TryInto<i64>,
-    S: IndexedSource + SourceBounds + Copy,
+    D: Copy + TryInto<i64>,
+    S: IndexedSource + Copy,
     S::Item: AsPrimitive<i64>,
-    U: IndexedSource + SourceBounds + Copy,
+    U: IndexedSource + Copy,
     U::Item: AsPrimitive<i64>,
 {
-    let day_scale = SECONDS_PER_DAY * divisor;
-    if let Some((day_lo, day_hi)) = safe_day_bounds(
-        day_scale,
-        divisor,
-        seconds.elem_bounds(),
-        subseconds.elem_bounds(),
-    ) {
-        if type_always_in_bounds::<D>(day_lo, day_hi) {
-            LaneZip::new(LaneZip::new(days, seconds), subseconds).map_into(
-                out,
-                |((day, second), subsecond)| {
-                    <D as AsPrimitive<i64>>::as_(day) * day_scale
-                        + second.as_() * divisor
-                        + subsecond.as_()
-                },
-            );
-            return Ok(());
-        }
-
-        if combine_wide_fast(
-            days,
-            seconds,
-            subseconds,
-            (day_lo, day_hi),
-            (day_scale, divisor),
-            out,
-        ) {
-            return Ok(());
-        }
-    }
-
     let overflow = Cell::new(false);
     LaneZip::new(LaneZip::new(days, seconds), subseconds).map_into(
         out,
@@ -377,6 +365,62 @@ where
         }
     }
     Ok(())
+}
+
+/// Writes `days * 86_400 * divisor + seconds * divisor + subseconds` for every lane of `out`.
+///
+/// Every element of `out` is always initialized (with `0` on overflow) so callers backed by
+/// uninitialized buffers remain sound even when an overflow error is returned.
+pub(crate) fn combine_parts<D, S, U>(
+    days: &[D],
+    seconds: S,
+    subseconds: U,
+    divisor: i64,
+    bounds_check: DayBoundsCheck,
+    out: &mut [MaybeUninit<i64>],
+    is_valid: impl FnMut(usize) -> VortexResult<bool>,
+) -> VortexResult<()>
+where
+    D: Copy + AsPrimitive<i64> + TryInto<i64>,
+    S: IndexedSource + Copy,
+    S::Item: AsPrimitive<i64>,
+    U: IndexedSource + Copy,
+    U::Item: AsPrimitive<i64>,
+{
+    let day_scale = SECONDS_PER_DAY * divisor;
+    match bounds_check {
+        DayBoundsCheck::AlwaysSafe => {
+            LaneZip::new(LaneZip::new(days, seconds), subseconds).map_into(
+                out,
+                |((day, second), subsecond)| {
+                    day.as_() * day_scale + second.as_() * divisor + subsecond.as_()
+                },
+            );
+            return Ok(());
+        }
+        DayBoundsCheck::BitMask { oob_mask } => {
+            if combine_with_oob_mask(
+                days,
+                seconds,
+                subseconds,
+                oob_mask,
+                (day_scale, divisor),
+                out,
+            ) {
+                return Ok(());
+            }
+        }
+        DayBoundsCheck::Checked => {}
+    }
+
+    combine_parts_checked(
+        days,
+        seconds,
+        subseconds,
+        (day_scale, divisor),
+        out,
+        is_valid,
+    )
 }
 
 #[cfg(test)]
@@ -670,6 +714,37 @@ mod test {
 
         let decoded = execute_storage(array, &mut ctx)?;
         let expected = PrimitiveArray::new(buffer![86_400_000_000_000i64, 0], validity);
+        assert_arrays_eq!(decoded, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_valid_u64_days_succeeds() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = vortex_array::dtype::DType::Extension(
+            vortex_temporal::datetime::Timestamp::new(
+                TimeUnit::Nanoseconds,
+                vortex_array::dtype::Nullability::NonNullable,
+            )
+            .erased(),
+        );
+        let array = DateTimeParts::try_new(
+            dtype,
+            buffer![0u64, 1u64, 20_000u64].into_array(),
+            buffer![0i32, 1i32, 2i32].into_array(),
+            ConstantArray::new(5i32, 3).into_array(),
+        )?
+        .into_array();
+
+        let decoded = execute_storage(array, &mut ctx)?;
+        let expected = PrimitiveArray::new(
+            buffer![
+                5i64,
+                86_400_000_000_000i64 + 1_000_000_000 + 5,
+                20_000i64 * 86_400_000_000_000 + 2_000_000_000 + 5,
+            ],
+            Validity::NonNullable,
+        );
         assert_arrays_eq!(decoded, expected, &mut ctx);
         Ok(())
     }
