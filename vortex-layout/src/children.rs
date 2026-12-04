@@ -268,56 +268,6 @@ impl ViewedLayoutChildren {
         unsafe { fbl::Layout::follow(self.flatbuffer.as_ref(), self.flatbuffer_loc) }
     }
 
-    fn deserialize_child(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
-        let fb_child = self.flatbuffer().children().unwrap_or_default().get(idx);
-        // SAFETY: this child offset belongs to the verified flatbuffer held by `self`.
-        let viewed_children = unsafe {
-            ViewedLayoutChildren::new_unchecked(
-                self.flatbuffer.clone(),
-                fb_child._tab.loc(),
-                self.array_read_ctx.clone(),
-                self.layout_read_ctx.clone(),
-                self.layouts.clone(),
-                self.allow_unknown,
-                self.session.clone(),
-            )
-        };
-        let encoding_id = self
-            .layout_read_ctx
-            .resolve(fb_child.encoding())
-            .ok_or_else(|| vortex_err!("Unknown layout encoding index: {}", fb_child.encoding()))?;
-        let Some(encoding) = self.layouts.get(&encoding_id) else {
-            if self.allow_unknown {
-                return viewed_children.foreign_layout_from_fb(fb_child, dtype);
-            }
-            vortex_bail!("Unknown layout encoding: {encoding_id}");
-        };
-
-        let build_ctx = LayoutBuildContext {
-            session: &self.session,
-            array_read_ctx: &self.array_read_ctx,
-        };
-        encoding.deserialize(
-            LayoutDeserialization {
-                serialized_id: encoding_id,
-                dtype,
-                row_count: fb_child.row_count(),
-                metadata: fb_child
-                    .metadata()
-                    .map(|metadata| metadata.bytes())
-                    .unwrap_or_default(),
-                segment_ids: fb_child
-                    .segments()
-                    .unwrap_or_default()
-                    .iter()
-                    .map(SegmentId::from)
-                    .collect_vec(),
-                children: &viewed_children,
-            },
-            &build_ctx,
-        )
-    }
-
     fn raw_child_view(&self, idx: usize, dtype: &DType) -> Option<SerializedLayoutView<'_>> {
         let fb_child = self.flatbuffer().children().unwrap_or_default().get(idx);
         Some(SerializedLayoutView::new(
@@ -376,7 +326,60 @@ impl LayoutChildren for ViewedLayoutChildren {
         if idx >= self.nchildren() {
             vortex_bail!("Child index out of bounds: {} of {}", idx, self.nchildren());
         }
-        let layout_ref = self.cache[idx].get_or_try_init(|| self.deserialize_child(idx, dtype))?;
+        let layout_ref = self.cache[idx].get_or_try_init(|| {
+            let fb_child = self.flatbuffer().children().unwrap_or_default().get(idx);
+
+            // SAFETY: same validated flatbuffer; fb_child._tab.loc() is a valid offset
+            // We need this to avoid re-initializing cache here
+            let viewed_children = unsafe {
+                ViewedLayoutChildren::new_unchecked(
+                    self.flatbuffer.clone(),
+                    fb_child._tab.loc(),
+                    self.array_read_ctx.clone(),
+                    self.layout_read_ctx.clone(),
+                    self.layouts.clone(),
+                    self.allow_unknown,
+                    self.session.clone(),
+                )
+            };
+
+            let encoding_id = self
+                .layout_read_ctx
+                .resolve(fb_child.encoding())
+                .ok_or_else(|| {
+                    vortex_err!("Unknown layout encoding index: {}", fb_child.encoding())
+                })?;
+            let Some(encoding) = self.layouts.get(&encoding_id) else {
+                if self.allow_unknown {
+                    return viewed_children.foreign_layout_from_fb(fb_child, dtype);
+                }
+                vortex_bail!("Unknown layout encoding: {encoding_id}");
+            };
+
+            let build_ctx = LayoutBuildContext {
+                session: &self.session,
+                array_read_ctx: &self.array_read_ctx,
+            };
+            encoding.deserialize(
+                LayoutDeserialization {
+                    serialized_id: encoding_id,
+                    dtype,
+                    row_count: fb_child.row_count(),
+                    metadata: fb_child
+                        .metadata()
+                        .map(|m| m.bytes())
+                        .unwrap_or_else(|| &[]),
+                    segment_ids: fb_child
+                        .segments()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(SegmentId::from)
+                        .collect_vec(),
+                    children: &viewed_children,
+                },
+                &build_ctx,
+            )
+        })?;
         Ok(Arc::clone(layout_ref))
     }
 
