@@ -12,6 +12,7 @@
 mod bench_config;
 mod timed_launch_strategy;
 
+use std::iter;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -178,28 +179,20 @@ fn benchmark_delta_compositions(c: &mut Criterion) {
         );
 
         // Multi-stage output Delta: Delta(deltas = Dict(codes = BitPacked, values = Primitive))
-        let delta = make_delta_array::<u32>(len);
-        let deltas_prim = delta
-            .deltas()
-            .clone()
-            .execute::<PrimitiveArray>(&mut ctx)
-            .unwrap();
+        let padded_len = len.next_multiple_of(1024);
+        let bases =
+            PrimitiveArray::from_iter(iter::repeat_n(0u32, (padded_len / 1024) * 32)).into_array();
+        let codes =
+            PrimitiveArray::from_iter((0..padded_len).map(|i| u32::try_from(i % 256).unwrap()))
+                .into_array();
+        let bp_codes = BitPacked::encode(&codes, 8, &mut ctx).unwrap().into_array();
         let dict_vals = PrimitiveArray::from_iter(0..256u32).into_array();
-        let bp_codes = BitPacked::encode(&deltas_prim.into_array(), 8, &mut ctx)
-            .unwrap()
-            .into_array();
         let dict_deltas = DictArray::try_new(bp_codes, dict_vals)
             .unwrap()
             .into_array();
-        let delta_dict = Delta::try_new(
-            delta.bases().clone(),
-            dict_deltas,
-            Validity::NonNullable,
-            0,
-            len,
-        )
-        .unwrap()
-        .into_array();
+        let delta_dict = Delta::try_new(bases, dict_deltas, Validity::NonNullable, 0, len)
+            .unwrap()
+            .into_array();
         bench_array_modes(
             &mut group,
             "cuda/delta_dict_bp8bw/u32",
