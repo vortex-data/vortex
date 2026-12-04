@@ -7,7 +7,6 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use flatbuffers::Follow;
-use itertools::Itertools;
 use once_cell::sync::OnceCell;
 use vortex_array::dtype::DType;
 use vortex_array::flatbuffers::FlatBuffer;
@@ -23,9 +22,10 @@ use crate::LayoutBuildContext;
 use crate::LayoutDeserialization;
 use crate::LayoutRef;
 use crate::flatbuffers::layout as fbl;
-use crate::layouts::foreign::new_foreign_layout;
 use crate::segments::SegmentId;
 use crate::serde::SerializedLayoutProjection;
+use crate::serde::deserialize_segment_ids;
+use crate::serde::foreign_layout_from_fb;
 use crate::session::LayoutRegistry;
 
 /// Abstract way of accessing the children of a layout.
@@ -303,7 +303,7 @@ impl ViewedLayoutChildren {
             .ok_or_else(|| vortex_err!("Unknown layout encoding index: {}", fb_child.encoding()))?;
         let Some(encoding) = self.layouts.get(&encoding_id) else {
             if self.allow_unknown {
-                return viewed_children.foreign_layout_from_fb(fb_child, dtype);
+                return foreign_layout_from_fb(fb_child, dtype, &self.layout_read_ctx);
             }
             vortex_bail!("Unknown layout encoding: {encoding_id}");
         };
@@ -321,51 +321,11 @@ impl ViewedLayoutChildren {
                     .metadata()
                     .map(|m| m.bytes())
                     .unwrap_or_else(|| &[]),
-                segment_ids: fb_child
-                    .segments()
-                    .unwrap_or_default()
-                    .iter()
-                    .map(SegmentId::from)
-                    .collect_vec(),
+                segment_ids: deserialize_segment_ids(fb_child),
                 children: &viewed_children,
             },
             &build_ctx,
         )
-    }
-
-    fn foreign_layout_from_fb(
-        &self,
-        fb_layout: fbl::Layout<'_>,
-        dtype: &DType,
-    ) -> VortexResult<LayoutRef> {
-        let encoding_id = self
-            .layout_read_ctx
-            .resolve(fb_layout.encoding())
-            .ok_or_else(|| vortex_err!("Encoding not found: {}", fb_layout.encoding()))?;
-
-        let children = fb_layout
-            .children()
-            .unwrap_or_default()
-            .iter()
-            .map(|child| self.foreign_layout_from_fb(child, dtype))
-            .collect::<VortexResult<Vec<_>>>()?;
-
-        Ok(new_foreign_layout(
-            encoding_id,
-            dtype.clone(),
-            fb_layout.row_count(),
-            fb_layout
-                .metadata()
-                .map(|m| m.bytes().to_vec())
-                .unwrap_or_default(),
-            fb_layout
-                .segments()
-                .unwrap_or_default()
-                .iter()
-                .map(SegmentId::from)
-                .collect_vec(),
-            children,
-        ))
     }
 }
 

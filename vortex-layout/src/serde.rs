@@ -281,12 +281,7 @@ impl VerifiedLayout {
                     .metadata()
                     .map(|m| m.bytes())
                     .unwrap_or_else(|| &[]),
-                segment_ids: fb_layout
-                    .segments()
-                    .unwrap_or_default()
-                    .iter()
-                    .map(SegmentId::from)
-                    .collect(),
+                segment_ids: deserialize_segment_ids(fb_layout),
                 children: &viewed_children,
             },
             &build_ctx,
@@ -294,7 +289,14 @@ impl VerifiedLayout {
     }
 }
 
-fn foreign_layout_from_fb(
+pub(crate) fn deserialize_segment_ids(node: layout::Layout<'_>) -> Vec<SegmentId> {
+    let segments = node.segments().unwrap_or_default();
+    let mut ids = Vec::with_capacity(segments.len());
+    ids.extend(segments.iter().map(SegmentId::from));
+    ids
+}
+
+pub(crate) fn foreign_layout_from_fb(
     fb_layout: layout::Layout<'_>,
     dtype: &DType,
     layout_ctx: &ReadContext,
@@ -318,12 +320,7 @@ fn foreign_layout_from_fb(
             .metadata()
             .map(|m| m.bytes().to_vec())
             .unwrap_or_default(),
-        fb_layout
-            .segments()
-            .unwrap_or_default()
-            .iter()
-            .map(SegmentId::from)
-            .collect(),
+        deserialize_segment_ids(fb_layout),
         children,
     ))
 }
