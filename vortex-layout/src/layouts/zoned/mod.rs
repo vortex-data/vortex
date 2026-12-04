@@ -320,11 +320,6 @@ pub(crate) enum ZoneMapSchema {
     AggregateFns(Arc<[AggregateFnRef]>),
 }
 
-/// Estimates zone-map state when aggregate plugins expose no serialized sizing hook.
-pub(crate) fn projected_zone_map_state_bytes(aggregate_count: usize) -> usize {
-    256usize.saturating_add(aggregate_count.saturating_mul(256))
-}
-
 impl ZonedLayout {
     /// Create a zoned layout from a data child, a zone-map child, a zone length, and the aggregate
     /// functions stored in the zone map.

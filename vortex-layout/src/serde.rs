@@ -28,7 +28,7 @@ use crate::LayoutRef;
 use crate::VTable;
 use crate::children::ViewedLayoutChildren;
 use crate::flatbuffers::layout;
-use crate::layout::max_core_layout_allocation_bytes;
+use crate::layout::core_layout_allocation_bytes;
 use crate::layouts::chunked::Chunked;
 use crate::layouts::flat::Flat;
 use crate::layouts::flat::FlatLayoutMetadata;
@@ -62,28 +62,34 @@ static LAYOUT_VERIFIER: LazyLock<VerifierOptions> = LazyLock::new(|| {
     }
 });
 
-/// A serialized layout node backed by its original flatbuffer.
-#[derive(Clone)]
-pub struct SerializedLayoutView {
-    flatbuffer: FlatBuffer,
+/// A serialized layout node borrowed from its parent adapter.
+/// Unmaterialized custom leaves omit plugin-owned state.
+pub struct SerializedLayoutView<'a> {
+    flatbuffer: &'a FlatBuffer,
     flatbuffer_loc: usize,
-    layout_ctx: ReadContext,
-    layouts: LayoutRegistry,
+    layout_ctx: &'a ReadContext,
+    layouts: &'a LayoutRegistry,
+    session: &'a VortexSession,
+    dtype: DType,
 }
 
-impl SerializedLayoutView {
+impl<'a> SerializedLayoutView<'a> {
     /// Creates a view for a verified node at `flatbuffer_loc`.
     pub(crate) fn new(
-        flatbuffer: FlatBuffer,
+        flatbuffer: &'a FlatBuffer,
         flatbuffer_loc: usize,
-        layout_ctx: ReadContext,
-        layouts: LayoutRegistry,
+        layout_ctx: &'a ReadContext,
+        layouts: &'a LayoutRegistry,
+        session: &'a VortexSession,
+        dtype: DType,
     ) -> Self {
         Self {
             flatbuffer,
             flatbuffer_loc,
             layout_ctx,
             layouts,
+            session,
+            dtype,
         }
     }
 
@@ -101,8 +107,33 @@ impl SerializedLayoutView {
             .collect()
     }
 
-    pub(crate) fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
-        projected_layout_bytes([self.layout()], &self.layout_ctx, &self.layouts, size);
+    pub(crate) fn projects_builtin_or_foreign(&self) -> bool {
+        self.layout_ctx
+            .resolve(self.layout().encoding())
+            .is_none_or(|id| {
+                self.layouts.get(&id).is_none() || core_layout_allocation_bytes(id).is_some()
+            })
+    }
+
+    pub(crate) fn projected_bytes(&self) -> usize {
+        let mut local = RetainedSize::new();
+        projected_layout_node_bytes(
+            self.layout(),
+            self.layout_ctx,
+            self.layouts,
+            self.session,
+            &self.dtype,
+            &mut local,
+        );
+        local.total_bytes()
+    }
+
+    pub(crate) fn visit_retained<'size>(&self, size: &mut RetainedSize<'size>)
+    where
+        'a: 'size,
+    {
+        size.visit_buffer(self.flatbuffer.as_ref());
+        size.add_bytes(self.projected_bytes());
     }
 }
 
@@ -117,61 +148,61 @@ pub fn layout_from_flatbuffer(
     layout_from_flatbuffer_with_options(flatbuffer, dtype, layout_ctx, ctx, session, false)
 }
 
-/// Projects serialized nodes without materializing their lazy children.
-pub(crate) fn projected_layout_bytes<'a>(
-    roots: impl IntoIterator<Item = layout::Layout<'a>>,
+fn projected_layout_node_bytes(
+    node: layout::Layout<'_>,
     layout_ctx: &ReadContext,
     layouts: &LayoutRegistry,
-    size: &mut RetainedSize<'a>,
+    session: &VortexSession,
+    dtype: &DType,
+    size: &mut RetainedSize<'_>,
 ) {
     let chunked_id = Chunked.id();
     let indexed_id = Indexed.id();
     let zoned_id = Zoned.id();
     let legacy_stats_id = LegacyStats.id();
-    let mut pending: Vec<_> = roots.into_iter().map(|root| (root, false)).collect();
+    let children = node.children().unwrap_or_default();
+    let child_count = children.len();
+    let segments = node.segments().unwrap_or_default();
+    let metadata = node.metadata().map_or(&[][..], |metadata| metadata.bytes());
+    let encoding_id = layout_ctx.resolve(node.encoding());
+    let is_foreign = encoding_id
+        .as_ref()
+        .is_none_or(|id| layouts.get(id).is_none());
 
-    while let Some((node, parent_is_foreign)) = pending.pop() {
-        let children = node.children().unwrap_or_default();
-        let child_count = children.len();
-        let segments = node.segments().unwrap_or_default();
-        let metadata = node.metadata().map_or(&[][..], |metadata| metadata.bytes());
-        let encoding_id = layout_ctx.resolve(node.encoding());
-        let is_foreign = parent_is_foreign
-            || encoding_id
-                .as_ref()
-                .is_some_and(|id| layouts.get(id).is_none());
+    if is_foreign {
+        size.add_bytes(size_of::<ForeignLayout>());
+        size.add_bytes(size_of::<ForeignLayoutEncoding>());
+        size.add_bytes(metadata.len());
+        size.add_bytes(segments.len().saturating_mul(size_of::<SegmentId>()));
+        size.add_bytes(child_count.saturating_mul(size_of::<LayoutRef>()));
+        return;
+    }
 
-        if is_foreign {
-            size.add_bytes(size_of::<ForeignLayout>());
-            size.add_bytes(size_of::<ForeignLayoutEncoding>());
-            size.add_bytes(metadata.len());
-            size.add_bytes(segments.len().saturating_mul(size_of::<SegmentId>()));
-            size.add_bytes(child_count.saturating_mul(size_of::<LayoutRef>()));
-        } else {
-            size.add_bytes(max_core_layout_allocation_bytes());
-            size.add_bytes(ViewedLayoutChildren::projected_bytes(child_count));
-            size.add_bytes(segments.len().saturating_mul(size_of::<SegmentId>()));
+    let Some(encoding_id) = encoding_id else {
+        return;
+    };
+    if let Some(layout_bytes) = core_layout_allocation_bytes(encoding_id) {
+        size.add_bytes(layout_bytes);
+    }
+    size.add_bytes(ViewedLayoutChildren::projected_bytes(child_count));
+    size.add_bytes(segments.len().saturating_mul(size_of::<SegmentId>()));
 
-            if encoding_id == Some(indexed_id) {
-                IndexedMetadata::visit_projected_state(metadata, size);
-            } else if encoding_id == Some(zoned_id) {
-                size.add_bytes(ZonedMetadata::projected_state_bytes(metadata));
-            } else if encoding_id == Some(legacy_stats_id) {
-                size.add_bytes(LegacyStatsMetadata::projected_state_bytes(metadata));
-            } else if encoding_id == Some(Flat.id()) {
-                size.add_bytes(FlatLayoutMetadata::projected_array_tree_bytes(metadata));
-            }
-
-            if encoding_id == Some(chunked_id) {
-                size.add_bytes(
-                    child_count
-                        .saturating_add(1)
-                        .saturating_mul(size_of::<u64>()),
-                );
-            }
-        }
-
-        pending.extend(children.iter().map(|child| (child, is_foreign)));
+    if encoding_id == indexed_id {
+        IndexedMetadata::visit_projected_state(metadata, size);
+    } else if encoding_id == zoned_id {
+        size.add_bytes(ZonedMetadata::projected_state_bytes(
+            metadata, dtype, session,
+        ));
+    } else if encoding_id == legacy_stats_id {
+        size.add_bytes(LegacyStatsMetadata::projected_state_bytes(metadata, dtype));
+    } else if encoding_id == Flat.id() {
+        size.add_bytes(FlatLayoutMetadata::projected_array_tree_bytes(metadata));
+    } else if encoding_id == chunked_id {
+        size.add_bytes(
+            child_count
+                .saturating_add(1)
+                .saturating_mul(size_of::<u64>()),
+        );
     }
 }
 

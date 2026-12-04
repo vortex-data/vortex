@@ -7,7 +7,6 @@ use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
-use std::mem::size_of;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -184,9 +183,7 @@ impl ReadContext {
 
 impl ProjectRetainedSize for ReadContext {
     fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
-        size.visit_arc(&self.ids, |ids, size| {
-            size.add_bytes(ids.len().saturating_mul(size_of::<Id>()));
-        });
+        size.visit_arc(&self.ids, |_, _| {});
     }
 }
 

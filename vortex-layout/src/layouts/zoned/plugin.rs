@@ -4,10 +4,10 @@
 //! [`LayoutPlugin`] implementations for [`Zoned`] and [`LegacyStats`]: the wire format of the layout.
 
 use std::any::Any;
-use std::mem::size_of;
 use std::sync::Arc;
 
 use prost::Message;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::TryFromBytes;
 use vortex_array::proto::expr as pb;
 use vortex_array::stats::Stat;
@@ -20,6 +20,8 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_panic;
 use vortex_session::VortexSession;
+use vortex_utils::retained_size::ProjectRetainedSize;
+use vortex_utils::retained_size::RetainedSize;
 
 use super::LegacyStats;
 use super::ZoneMapSchema;
@@ -66,24 +68,44 @@ struct ZonedMetadataProto {
 }
 
 impl ZonedMetadata {
-    /// Estimates zone-map state without resolving aggregate plugins.
-    pub(crate) fn projected_state_bytes(metadata: &[u8]) -> usize {
-        let aggregate_count = metadata
-            .split_first()
-            .filter(|(version, _)| **version == ZONED_METADATA_PROTO_VERSION)
-            .and_then(|(_, bytes)| ZonedMetadataProto::decode(bytes).ok())
-            .map_or(0, |proto| proto.aggregate_specs.len());
-        super::projected_zone_map_state_bytes(aggregate_count)
+    pub(crate) fn projected_state_bytes(
+        metadata: &[u8],
+        column_dtype: &DType,
+        session: &VortexSession,
+    ) -> usize {
+        let Ok(metadata) = Self::deserialize(metadata) else {
+            return 0;
+        };
+        let aggregate_fns = match try_aggregate_fns_from_specs(&metadata.aggregate_specs, session) {
+            Ok(Some(aggregate_fns)) => aggregate_fns,
+            Ok(None) => Arc::new([]),
+            Err(_) => return 0,
+        };
+        let stats_table_dtype = aggregate_stats_table_dtype(column_dtype, &aggregate_fns);
+        let mut local = RetainedSize::new();
+        local.visit_arc(&aggregate_fns, |functions, size| {
+            for function in functions.iter() {
+                function.visit_retained(size);
+            }
+        });
+        stats_table_dtype.visit_retained(&mut local);
+        local.total_bytes()
     }
 }
 
 impl LegacyStatsMetadata {
-    /// Estimates legacy zone-map state from its stored stat bitset.
-    pub(crate) fn projected_state_bytes(metadata: &[u8]) -> usize {
-        let stat_count = metadata
-            .get(4..)
-            .map_or(0, |bytes| stats_from_bitset_bytes(bytes).len());
-        stat_count.saturating_mul(size_of::<Stat>())
+    pub(crate) fn projected_state_bytes(metadata: &[u8], column_dtype: &DType) -> usize {
+        let Ok(metadata) = Self::deserialize(metadata) else {
+            return 0;
+        };
+        let ZoneMapSchema::LegacyStats(stats) = metadata.zone_map_schema else {
+            return 0;
+        };
+        let stats_table_dtype = legacy_stats_table_dtype(column_dtype, &stats);
+        let mut local = RetainedSize::new();
+        local.visit_arc(&stats, |_, _| {});
+        stats_table_dtype.visit_retained(&mut local);
+        local.total_bytes()
     }
 }
 
@@ -333,6 +355,8 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::stats::as_stat_bitset_bytes;
+    use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
     use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
 
@@ -397,6 +421,53 @@ mod tests {
             .expect("known aggregates resolve");
 
         assert_eq!(aggregate_fns.as_ref(), std::slice::from_ref(&aggregate_fn));
+        Ok(())
+    }
+
+    #[test]
+    fn projected_state_uses_zoned_and_legacy_metadata() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let session = VortexSession::empty().with::<AggregateFnSession>();
+        let aggregate_fn = BoundedMax.bind(BoundedMaxOptions {
+            // SAFETY: 128 is non-zero.
+            max_bytes: unsafe { NonZeroUsize::new_unchecked(128) },
+        });
+        let zoned = ZonedMetadata {
+            zone_len: 8,
+            aggregate_specs: Arc::new([aggregate_fn.serialize_proto()?]),
+        };
+        let aggregate_fns = try_aggregate_fns_from_specs(&zoned.aggregate_specs, &session)?
+            .ok_or_else(|| vortex_err!("registered aggregate did not resolve"))?;
+        let mut expected = RetainedSize::new();
+        expected.visit_arc(&aggregate_fns, |functions, size| {
+            for function in functions.iter() {
+                function.visit_retained(size);
+            }
+        });
+        let stats_table_dtype = aggregate_stats_table_dtype(&dtype, &aggregate_fns);
+        stats_table_dtype.visit_retained(&mut expected);
+        assert_eq!(
+            ZonedMetadata::projected_state_bytes(&zoned.serialize(), &dtype, &session),
+            expected.total_bytes()
+        );
+
+        let present_stats = [Stat::IsSorted, Stat::Max];
+        let mut legacy = 8u32.to_le_bytes().to_vec();
+        legacy.extend(as_stat_bitset_bytes(&present_stats));
+        let metadata = LegacyStatsMetadata::deserialize(&legacy)?;
+        let ZoneMapSchema::LegacyStats(stats) = metadata.zone_map_schema else {
+            return Err(vortex_err!(
+                "legacy metadata did not decode its stat bitset"
+            ));
+        };
+        let mut expected = RetainedSize::new();
+        expected.visit_arc(&stats, |_, _| {});
+        let stats_table_dtype = legacy_stats_table_dtype(&dtype, &stats);
+        stats_table_dtype.visit_retained(&mut expected);
+        assert_eq!(
+            LegacyStatsMetadata::projected_state_bytes(&legacy, &dtype),
+            expected.total_bytes()
+        );
         Ok(())
     }
 

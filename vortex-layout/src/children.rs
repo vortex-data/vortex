@@ -23,7 +23,6 @@ use crate::LayoutBuildContext;
 use crate::LayoutDeserialization;
 use crate::LayoutRef;
 use crate::flatbuffers::layout as fbl;
-use crate::layout::LayoutView;
 use crate::layouts::foreign::new_foreign_layout;
 use crate::segments::SegmentId;
 use crate::serde::SerializedLayoutView;
@@ -43,8 +42,22 @@ pub trait LayoutChildren: 'static + Send + Sync {
         self.child(idx, dtype)
     }
 
-    /// Returns a serialized view when the child is still lazy.
-    fn serialized_child_view(&self, _idx: usize) -> Option<SerializedLayoutView> {
+    /// Returns a child already held by this adapter.
+    fn cached_child_view(&self, _idx: usize) -> Option<&LayoutRef> {
+        None
+    }
+
+    /// Returns segment IDs without decoding a serialized leaf.
+    fn leaf_child_segment_ids(&self, _idx: usize) -> Option<Vec<SegmentId>> {
+        None
+    }
+
+    /// Returns a borrowed serialized view when the child is still lazy.
+    fn serialized_child_view(
+        &self,
+        _idx: usize,
+        _dtype: &DType,
+    ) -> Option<SerializedLayoutView<'_>> {
         None
     }
 
@@ -62,13 +75,12 @@ pub trait LayoutChildren: 'static + Send + Sync {
         false
     }
 
-    /// Visits heap-owned child state.
+    /// Visits this adapter's retained state, without visiting child layouts.
     fn visit_retained<'a>(&'a self, _size: &mut RetainedSize<'a>) {}
-}
 
-impl ProjectRetainedSize for Arc<dyn LayoutChildren> {
-    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
-        size.visit_arc(self, |children, size| children.visit_retained(size));
+    /// Visits adapter state in a local scope that does not retain allocation identities.
+    fn visit_retained_local<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        self.visit_retained(size);
     }
 }
 
@@ -93,8 +105,16 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
         self.as_ref().child_without_caching(idx, dtype)
     }
 
-    fn serialized_child_view(&self, idx: usize) -> Option<SerializedLayoutView> {
-        self.as_ref().serialized_child_view(idx)
+    fn cached_child_view(&self, idx: usize) -> Option<&LayoutRef> {
+        self.as_ref().cached_child_view(idx)
+    }
+
+    fn leaf_child_segment_ids(&self, idx: usize) -> Option<Vec<SegmentId>> {
+        self.as_ref().leaf_child_segment_ids(idx)
+    }
+
+    fn serialized_child_view(&self, idx: usize, dtype: &DType) -> Option<SerializedLayoutView<'_>> {
+        self.as_ref().serialized_child_view(idx, dtype)
     }
 
     fn child_row_count(&self, idx: usize) -> u64 {
@@ -107,6 +127,14 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
 
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.as_ref().child_is_indivisible(idx)
+    }
+
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        self.as_ref().visit_retained(size);
+    }
+
+    fn visit_retained_local<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        self.as_ref().visit_retained_local(size);
     }
 }
 
@@ -154,11 +182,12 @@ impl LayoutChildren for OwnedLayoutChildren {
         self.0[idx].dyn_is_indivisible()
     }
 
+    fn cached_child_view(&self, idx: usize) -> Option<&LayoutRef> {
+        self.0.get(idx)
+    }
+
     fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
         size.add_bytes(self.0.capacity().saturating_mul(size_of::<LayoutRef>()));
-        for child in &self.0 {
-            LayoutView::cached(child).visit_retained(size);
-        }
     }
 }
 
@@ -288,13 +317,15 @@ impl ViewedLayoutChildren {
         )
     }
 
-    fn raw_child_view(&self, idx: usize) -> Option<SerializedLayoutView> {
+    fn raw_child_view(&self, idx: usize, dtype: &DType) -> Option<SerializedLayoutView<'_>> {
         let fb_child = self.flatbuffer().children().unwrap_or_default().get(idx);
         Some(SerializedLayoutView::new(
-            self.flatbuffer.clone(),
+            &self.flatbuffer,
             fb_child._tab.loc(),
-            self.layout_read_ctx.clone(),
-            self.layouts.clone(),
+            &self.layout_read_ctx,
+            &self.layouts,
+            &self.session,
+            dtype.clone(),
         ))
     }
 
@@ -372,30 +403,49 @@ impl LayoutChildren for ViewedLayoutChildren {
         self.indivisible.get(idx).copied().unwrap_or(false)
     }
 
-    fn serialized_child_view(&self, idx: usize) -> Option<SerializedLayoutView> {
-        if self.cache.get(idx)?.get().is_some() {
+    fn cached_child_view(&self, idx: usize) -> Option<&LayoutRef> {
+        self.cache.get(idx)?.get()
+    }
+
+    fn leaf_child_segment_ids(&self, idx: usize) -> Option<Vec<SegmentId>> {
+        if idx >= self.nchildren() {
             return None;
         }
-        self.raw_child_view(idx)
+
+        let fb_child = self.flatbuffer().children().unwrap_or_default().get(idx);
+        if !fb_child.children().unwrap_or_default().is_empty() {
+            return None;
+        }
+
+        let encoding_id = self.layout_read_ctx.resolve(fb_child.encoding())?;
+        if !self.allow_unknown && !self.layouts.contains_key(&encoding_id) {
+            return None;
+        }
+
+        Some(
+            fb_child
+                .segments()
+                .unwrap_or_default()
+                .iter()
+                .map(SegmentId::from)
+                .collect_vec(),
+        )
+    }
+
+    fn serialized_child_view(&self, idx: usize, dtype: &DType) -> Option<SerializedLayoutView<'_>> {
+        self.raw_child_view(idx, dtype)
     }
 
     fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
-        size.visit_arc(&self.cache, |cache, size| {
-            let cached: Vec<_> = cache.iter().map(|child| child.get().cloned()).collect();
-            for child in cached.iter().flatten() {
-                LayoutView::cached(child).visit_retained(size);
-            }
-            for (idx, child) in cached.iter().enumerate() {
-                if child.is_none() {
-                    if let Some(view) = self.raw_child_view(idx) {
-                        LayoutView::serialized(view).visit_retained(size);
-                    }
-                }
-            }
-        });
+        size.visit_arc(&self.cache, |_, _| {});
         size.visit_arc(&self.indivisible, |_, _| {});
         self.array_read_ctx.visit_retained(size);
         self.layout_read_ctx.visit_retained(size);
         size.visit_buffer(self.flatbuffer.as_ref());
+    }
+
+    fn visit_retained_local<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.visit_arc(&self.cache, |_, _| {});
+        size.visit_arc(&self.indivisible, |_, _| {});
     }
 }
