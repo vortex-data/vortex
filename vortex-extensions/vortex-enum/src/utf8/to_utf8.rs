@@ -12,6 +12,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::dtype::DType;
@@ -39,6 +40,7 @@ use crate::Enum;
 /// The input **must** have an [`Enum`] extension dtype, or binding fails. Nulls stay null, and the
 /// output keeps the input's nullability. The result is a [`DictArray`] whose codes are the enum's
 /// storage codes and whose values are the variants, so no row is decoded to a string here.
+/// A non-null code outside the variant list returns an error when the expression is evaluated.
 ///
 /// A generic `cast` cannot do this, because casts never change an extension type. Cast the result
 /// to change its nullability.
@@ -116,11 +118,21 @@ impl ScalarFnVTable for EnumToUtf8 {
             .ext_dtype()
             .metadata_opt::<Enum>()
             .vortex_expect("`return_dtype` above accepts only `Enum` extensions");
-        let variants = VarBinViewArray::from_iter_str(metadata.variants()).into_array();
+        let codes = input
+            .storage_array()
+            .clone()
+            .execute::<PrimitiveArray>(ctx)?;
+        let mask = codes.validity()?.execute_mask(codes.len(), ctx)?;
+        let variant_count = metadata.len();
+        for (&code, valid) in codes.as_slice::<u32>().iter().zip(mask.iter()) {
+            vortex_ensure!(
+                !valid || (code as usize) < variant_count,
+                "enum code must be less than the variant count {variant_count}, got {code}"
+            );
+        }
 
-        // Like any enum array, the storage codes must each name a variant. This is not checked
-        // here, since that would cost a pass over the codes.
-        Ok(DictArray::try_new(input.storage_array().clone(), variants)?.into_array())
+        let variants = VarBinViewArray::from_iter_str(metadata.variants()).into_array();
+        Ok(DictArray::try_new(codes.into_array(), variants)?.into_array())
     }
 
     fn is_strict(&self, _: &Self::Options) -> bool {

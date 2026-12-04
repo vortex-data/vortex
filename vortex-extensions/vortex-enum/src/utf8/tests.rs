@@ -10,6 +10,8 @@ use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::assert_arrays_eq;
+use vortex_array::validity::Validity;
+use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
@@ -69,6 +71,44 @@ fn check_round_trip(tc: &TestCase) -> VortexResult<()> {
 #[vortex_hegel::test(test_cases = 100, print_blob = true)]
 fn test_enum_utf8_round_trip(tc: TestCase) {
     check_round_trip(&tc).vortex_expect("enum values must round-trip through UTF-8 text");
+}
+
+#[test]
+fn test_enum_to_utf8_rejects_invalid_code() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = enum_array(&["red", "green"], &[Some(0), Some(2)])?;
+
+    let result = input
+        .apply(&enum_to_utf8(root()))?
+        .execute::<VarBinViewArray>(&mut ctx);
+    assert!(result.is_err_and(|error| {
+        error
+            .to_string()
+            .contains("enum code must be less than the variant count 2, got 2")
+    }));
+    Ok(())
+}
+
+#[test]
+fn test_enum_to_utf8_ignores_null_codes() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let storage = PrimitiveArray::new(
+        buffer![0u32, u32::MAX, 1],
+        Validity::from_iter([true, false, true]),
+    );
+    let input = ExtensionArray::try_new_from_vtable(
+        Enum,
+        EnumMetadata::try_new(["red", "green"])?,
+        storage.into_array(),
+    )?
+    .into_array();
+
+    assert_arrays_eq!(
+        input.apply(&enum_to_utf8(root()))?,
+        VarBinViewArray::from_iter_nullable_str([Some("red"), None, Some("green")]),
+        &mut ctx
+    );
+    Ok(())
 }
 
 #[test]
