@@ -11,6 +11,8 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
+use vortex_utils::ProjectRetainedSize;
+use vortex_utils::RetainedSize;
 
 use crate::dtype::DType;
 use crate::dtype::NativeDType;
@@ -20,6 +22,15 @@ use crate::dtype::half::f16;
 use crate::scalar::PValue;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
+
+impl ProjectRetainedSize for Scalar {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        self.dtype.visit_retained(size);
+        if let Some(value) = &self.value {
+            value.visit_retained(size);
+        }
+    }
+}
 
 impl Scalar {
     // Constructors for null scalars.

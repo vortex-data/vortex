@@ -81,11 +81,13 @@ use super::structural;
 use crate::builtins::FloatDictScheme;
 use crate::builtins::IntDictScheme;
 use crate::builtins::StringDictScheme;
+use crate::scheme::AncestorExclusion;
 use crate::scheme::Child;
 use crate::scheme::ChildDecision;
 use crate::scheme::ChildKind;
 use crate::scheme::ChildPolicy;
 use crate::scheme::ChildRequest;
+use crate::scheme::ChildSelection;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::DeferredEstimate;
@@ -546,6 +548,131 @@ fn test_no_exclusion_without_history() {
 
     // No history means no exclusions.
     assert!(!c.is_excluded(&IntDictScheme, &ctx));
+}
+
+#[derive(Debug)]
+struct PullExcludedScheme {
+    name: &'static str,
+    exclusion: AncestorExclusion,
+}
+
+impl Scheme for PullExcludedScheme {
+    fn scheme_name(&self) -> &'static str {
+        self.name
+    }
+
+    fn matches(&self, _canonical: &Canonical) -> bool {
+        true
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        Vec::new()
+    }
+
+    fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
+        vec![self.exclusion]
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        CompressionEstimate::Verdict(EstimateVerdict::Skip)
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        unreachable!("test helper should never be selected for compression")
+    }
+}
+
+#[test]
+fn test_ancestor_exclusion_any_ancestor_is_transitive() {
+    let c = compressor();
+    let scheme = PullExcludedScheme {
+        name: "test.pull.any_ancestor",
+        exclusion: AncestorExclusion::any_ancestor(IntDictScheme.id(), ChildSelection::One(1)),
+    };
+
+    let empty = CompressorContext::new();
+    let direct_codes = CompressorContext::new().descend_with_scheme(IntDictScheme.id(), 1);
+    let direct_values = CompressorContext::new().descend_with_scheme(IntDictScheme.id(), 0);
+    let non_last_match = CompressorContext::new()
+        .descend_with_scheme(IntDictScheme.id(), 1)
+        .descend_with_scheme(FloatDictScheme.id(), 1);
+    let immediate_parent_match = CompressorContext::new()
+        .descend_with_scheme(FloatDictScheme.id(), 0)
+        .descend_with_scheme(IntDictScheme.id(), 1);
+
+    assert!(!c.is_excluded(&scheme, &empty));
+    assert!(c.is_excluded(&scheme, &direct_codes));
+    assert!(!c.is_excluded(&scheme, &direct_values));
+    assert!(c.is_excluded(&scheme, &non_last_match));
+    assert!(c.is_excluded(&scheme, &immediate_parent_match));
+}
+
+#[test]
+fn test_ancestor_exclusion_direct_parent_is_not_transitive() {
+    let c = compressor();
+    let scheme = PullExcludedScheme {
+        name: "test.pull.direct_parent",
+        exclusion: AncestorExclusion::direct_parent(IntDictScheme.id(), ChildSelection::One(1)),
+    };
+
+    let empty = CompressorContext::new();
+    let direct_codes = CompressorContext::new().descend_with_scheme(IntDictScheme.id(), 1);
+    let direct_values = CompressorContext::new().descend_with_scheme(IntDictScheme.id(), 0);
+    let non_last_match = CompressorContext::new()
+        .descend_with_scheme(IntDictScheme.id(), 1)
+        .descend_with_scheme(FloatDictScheme.id(), 1);
+    let immediate_parent_match = CompressorContext::new()
+        .descend_with_scheme(FloatDictScheme.id(), 0)
+        .descend_with_scheme(IntDictScheme.id(), 1);
+
+    assert!(!c.is_excluded(&scheme, &empty));
+    assert!(c.is_excluded(&scheme, &direct_codes));
+    assert!(!c.is_excluded(&scheme, &direct_values));
+    assert!(!c.is_excluded(&scheme, &non_last_match));
+    assert!(c.is_excluded(&scheme, &immediate_parent_match));
+}
+
+#[test]
+fn test_ancestor_exclusion_child_selections() {
+    let c = compressor();
+    let all_children = PullExcludedScheme {
+        name: "test.pull.direct_parent.all",
+        exclusion: AncestorExclusion::direct_parent(IntDictScheme.id(), ChildSelection::All),
+    };
+    let many_children = PullExcludedScheme {
+        name: "test.pull.direct_parent.many",
+        exclusion: AncestorExclusion::direct_parent(
+            IntDictScheme.id(),
+            ChildSelection::Many(&[1, 2]),
+        ),
+    };
+
+    let child0 = CompressorContext::new().descend_with_scheme(IntDictScheme.id(), 0);
+    let child1 = CompressorContext::new().descend_with_scheme(IntDictScheme.id(), 1);
+    let child2 = CompressorContext::new().descend_with_scheme(IntDictScheme.id(), 2);
+    let deeper = CompressorContext::new()
+        .descend_with_scheme(IntDictScheme.id(), 1)
+        .descend_with_scheme(FloatDictScheme.id(), 0);
+
+    assert!(c.is_excluded(&all_children, &child0));
+    assert!(c.is_excluded(&all_children, &child1));
+    assert!(!c.is_excluded(&all_children, &deeper));
+
+    assert!(!c.is_excluded(&many_children, &child0));
+    assert!(c.is_excluded(&many_children, &child1));
+    assert!(c.is_excluded(&many_children, &child2));
+    assert!(!c.is_excluded(&many_children, &deeper));
 }
 
 /// Without other candidates, the default wins without being sampled: its `compress` panics.

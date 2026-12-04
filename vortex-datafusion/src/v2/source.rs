@@ -78,7 +78,9 @@ use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 
+use arrow_schema::DataType;
 use arrow_schema::Field;
+use arrow_schema::Fields;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
 use datafusion_common::ColumnStatistics;
@@ -123,7 +125,9 @@ use tokio::sync::OnceCell;
 use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
 use vortex::dtype::Nullability;
+use vortex::dtype::StructFields;
 use vortex::error::VortexError;
+use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::expr::Expression;
@@ -208,7 +212,8 @@ impl VortexDataSourceBuilder {
     ///
     /// [`Self::build`] checks extension identities and supported Arrow layouts before applying the
     /// initial projection. A schema cannot label a plain column as an extension or erase an existing
-    /// extension's identity.
+    /// extension's identity. Every field that the schema names, including struct children at any
+    /// depth, **must** exist in the source, because nothing fills a missing field with nulls.
     ///
     /// [`ArrowSession::to_arrow_schema`]: vortex_arrow::ArrowSession::to_arrow_schema
     pub fn with_arrow_schema(mut self, arrow_schema: SchemaRef) -> Self {
@@ -270,8 +275,13 @@ impl VortexDataSourceBuilder {
             Some(schema) => {
                 // Validate before projection can hide an incompatible column. Keep the supplied
                 // schema because each scan derives its own physical schema after projection.
-                calculate_physical_schema(self.data_source.dtype(), &schema, &self.session.arrow())
+                let dtype = self.data_source.dtype();
+                calculate_physical_schema(dtype, &schema, &self.session.arrow())
                     .map_err(VortexError::external)?;
+                let stored_fields = dtype
+                    .as_struct_fields_opt()
+                    .vortex_expect("calculate_physical_schema rejects a non-struct dtype");
+                ensure_declared_fields_stored(schema.fields(), stored_fields, None)?;
 
                 schema
             }
@@ -356,6 +366,107 @@ impl VortexDataSourceBuilder {
             ordered: self.output_ordering.is_some(),
             target_parallelism: get_available_parallelism().unwrap_or(1),
         })
+    }
+}
+
+/// Check that the source stores every field in `declared`, the fields of the declared Arrow schema.
+///
+/// [`calculate_physical_schema`] walks the stored fields only, so it never reports a declared field
+/// that the source lacks. DataFusion plans against the declared schema, and this source has no
+/// adapter that fills a missing field with nulls, so reading such a field would fail during the
+/// scan.
+///
+/// `parent` is the dotted path of the containing field, or `None` for top-level columns.
+fn ensure_declared_fields_stored(
+    declared: &Fields,
+    stored: &StructFields,
+    parent: Option<&str>,
+) -> VortexResult<()> {
+    for declared_field in declared {
+        let path = match parent {
+            Some(parent) => format!("{parent}.{}", declared_field.name()),
+            None => declared_field.name().clone(),
+        };
+        let Some(stored_dtype) = stored.field(declared_field.name()) else {
+            let stored_names = stored
+                .names()
+                .iter()
+                .map(|name| name.as_ref())
+                .collect::<Vec<_>>()
+                .join(", ");
+            vortex_bail!(
+                "Arrow field {path} must be stored in the Vortex data source, got stored fields [{stored_names}]"
+            );
+        };
+
+        ensure_declared_children_stored(declared_field.data_type(), &stored_dtype, &path)?;
+    }
+
+    Ok(())
+}
+
+/// Apply [`ensure_declared_fields_stored`] to the nested fields of `declared`, the declared type of
+/// the field at `path`, whose stored dtype is `stored`.
+///
+/// The walk follows the stored dtype through extension storage, and the values of run-end and
+/// dictionary types, which Vortex dtypes do not encode. A Variant has no stored fields to compare
+/// against, since its exported Arrow struct depends on how its values are shredded. A declared
+/// type whose shape differs from the stored dtype has nothing to check here, because
+/// [`calculate_physical_schema`] already rejected it.
+fn ensure_declared_children_stored(
+    declared: &DataType,
+    stored: &DType,
+    path: &str,
+) -> VortexResult<()> {
+    let mut stored = stored;
+    while let DType::Extension(ext) = stored {
+        stored = ext.storage_dtype();
+    }
+
+    match (declared, stored) {
+        (DataType::RunEndEncoded(_, values), _) => {
+            ensure_declared_children_stored(values.data_type(), stored, path)
+        }
+        (DataType::Dictionary(_, values), _) => {
+            ensure_declared_children_stored(values, stored, path)
+        }
+        (DataType::Struct(declared), DType::Struct(stored, _)) => {
+            ensure_declared_fields_stored(declared, stored, Some(path))
+        }
+        (
+            DataType::List(element)
+            | DataType::LargeList(element)
+            | DataType::ListView(element)
+            | DataType::LargeListView(element)
+            | DataType::FixedSizeList(element, _),
+            DType::List(stored_element, _) | DType::FixedSizeList(stored_element, ..),
+        ) => ensure_declared_children_stored(
+            element.data_type(),
+            stored_element,
+            &format!("{path}.{}", element.name()),
+        ),
+        (DataType::Map(entries, _), DType::Map(stored_map, _)) => {
+            // Map entries pair the key and value by position, and the names are labels that can
+            // even repeat, so look the two children up by position.
+            let DataType::Struct(entry_fields) = entries.data_type() else {
+                return Ok(());
+            };
+            let [key, value] = entry_fields.as_ref() else {
+                return Ok(());
+            };
+            let entries_path = format!("{path}.{}", entries.name());
+            ensure_declared_children_stored(
+                key.data_type(),
+                &stored_map.key_dtype(),
+                &format!("{entries_path}.{}", key.name()),
+            )?;
+            ensure_declared_children_stored(
+                value.data_type(),
+                &stored_map.value_dtype(),
+                &format!("{entries_path}.{}", value.name()),
+            )
+        }
+        _ => Ok(()),
     }
 }
 

@@ -78,12 +78,11 @@ impl ViewedDType {
 
     /// Looks up a serialized extension's plugin without decoding its metadata.
     pub(crate) fn extension_plugin(&self, id: &str) -> Option<ExtDTypePluginRef> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "interning a serialized extension ID"
-        )]
-        let id = ExtId::new(id);
-        self.session.dtypes().registry().get(&id)
+        self.session.dtypes().registry().get(&ExtId::lookup(id)?)
+    }
+
+    pub(crate) fn allows_unknown(&self) -> bool {
+        self.session.allows_unknown()
     }
 }
 

@@ -73,15 +73,6 @@ impl ProjectRetainedSize for ScalarValue {
     }
 }
 
-impl ProjectRetainedSize for Scalar {
-    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
-        self.dtype().visit_retained(size);
-        if let Some(value) = self.value() {
-            value.visit_retained(size);
-        }
-    }
-}
-
 impl ScalarValue {
     /// Returns the zero / identity value for the given [`DType`].
     pub(super) fn zero_value(dtype: &DType) -> Self {

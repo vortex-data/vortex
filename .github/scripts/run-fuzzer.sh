@@ -36,14 +36,13 @@ checkpoint_loop() {
 checkpoint_loop &
 trap "kill $! 2>/dev/null || true" EXIT
 
-# A scheduled run must finish before the next cron slot, however late GitHub
-# started it, so cap the budget at the time left until 10 minutes before that slot.
+# Scheduled run must finish before the next run however late GitHub started it.
 MIN_FUZZ_TIME=900
 if [ "${CYCLE_HOURS:-0}" -gt 0 ]; then
   CYCLE_SECS=$((CYCLE_HOURS * 3600))
   NOW=$(date -u +%s)
   NEXT_SLOT=$(((NOW / CYCLE_SECS + 1) * CYCLE_SECS))
-  REMAINING=$((NEXT_SLOT - NOW - 600))
+  REMAINING=$((NEXT_SLOT - NOW - 1100))
   if [ "$REMAINING" -lt "$MAX_TIME" ]; then
     if [ "$REMAINING" -lt "$MIN_FUZZ_TIME" ]; then
       echo "::warning::Skipping $FUZZ_NAME: ${REMAINING}s left before the next scheduled run"

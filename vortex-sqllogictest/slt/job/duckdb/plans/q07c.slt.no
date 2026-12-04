@@ -474,7 +474,7 @@ logical_opt [
                                                                                 "children": [],
                                                                                 "extra_info": {
                                                                                     "Filters": [
-                                                                                        "vortex.list.contains([\"featured in\", \"features\", \"referenced in\", \"references\"], $.link, opts=sql_null_semantics)",
+                                                                                        "vortex.in_list($.link, [\"featured in\", \"features\", \"referenced in\", \"references\"])",
                                                                                         "($.id <= 15i32)"
                                                                                     ],
                                                                                     "Function": "Vortex Scan",
@@ -697,7 +697,7 @@ physical_plan [
                                                                         "extra_info": {
                                                                             "Function": "Vortex Scan",
                                                                             "Filters": [
-                                                                                "vortex.list.contains([\"featured in\", \"features\", \"referenced in\", \"references\"], $.link, opts=sql_null_semantics)",
+                                                                                "vortex.in_list($.link, [\"featured in\", \"features\", \"referenced in\", \"references\"])",
                                                                                 "($.id <= 15i32)"
                                                                             ],
                                                                             "Projections": "id",

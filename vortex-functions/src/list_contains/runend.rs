@@ -11,9 +11,8 @@ use vortex_array::arrays::runend::RunEndArraySlotsExt;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_error::VortexResult;
 
-use crate::list_contains::ListContains;
 use crate::list_contains::ListContainsElementReduce;
-use crate::list_contains::ListContainsOptions;
+use crate::list_contains::MembershipOptions;
 use crate::list_contains::PreparedSet;
 
 /// Pushes `list_contains` of a prepared set into the values of run-end encoded needles.
@@ -21,7 +20,7 @@ impl ListContainsElementReduce for RunEnd {
     fn list_contains(
         list: &ArrayRef,
         needles: ArrayView<'_, RunEnd>,
-        options: &ListContainsOptions,
+        options: &MembershipOptions,
     ) -> VortexResult<Option<ArrayRef>> {
         let Some(set) = PreparedSet::set_of(list) else {
             return Ok(None);
@@ -32,7 +31,7 @@ impl ListContainsElementReduce for RunEnd {
         let values = needles.values();
         let set = ScalarFnArray::try_new_with_len(PreparedSet.bind(set.clone()), [], values.len())?
             .into_array();
-        let values = ListContains::try_new_opts(set, values.clone(), *options)?.into_array();
+        let values = options.try_new_array(set, values.clone())?.into_array();
 
         // SAFETY: the ends are unchanged, and the values have one result for each run.
         Ok(Some(

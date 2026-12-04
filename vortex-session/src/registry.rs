@@ -45,6 +45,11 @@ impl Id {
         Self(INTERNER.get_or_intern_static(s))
     }
 
+    /// Looks up an ID without growing the global interner.
+    pub fn lookup(s: &str) -> Option<Self> {
+        INTERNER.get(s).map(Self)
+    }
+
     /// Returns the id's index in the global interner.
     ///
     /// Ids are interned densely from zero, so the index can address a `Vec` with one slot per id.

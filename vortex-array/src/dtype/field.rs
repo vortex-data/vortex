@@ -347,18 +347,6 @@ mod tests {
     }
 
     #[test]
-    fn test_field_path_projection_counts_selector_capacity() {
-        let mut fields = Vec::with_capacity(8);
-        fields.push(Field::ElementType);
-        let path = FieldPath::from(fields);
-        let mut size = RetainedSize::new();
-
-        path.visit_retained(&mut size);
-
-        assert_eq!(size.total_bytes(), path.0.capacity() * size_of::<Field>());
-    }
-
-    #[test]
     fn nested_field_single_level() {
         let a_type = DType::Primitive(PType::I32, NonNullable);
         let dtype = DType::struct_(

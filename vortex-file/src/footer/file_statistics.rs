@@ -70,7 +70,8 @@ pub struct FileStatistics {
 }
 
 impl FileStatistics {
-    /// Returns the complete retained-size estimate for this statistics value.
+    /// Estimates the bytes retained by these statistics, including lazy dtype expansion.
+    /// Heap allocations inside bound aggregate options are omitted.
     pub fn projected_retained_bytes(&self) -> usize {
         let mut size = RetainedSize::new();
         size.add_bytes(size_of::<Self>());
@@ -705,8 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn test_projected_retained_bytes_counts_complete_scalar_and_path_payloads() -> VortexResult<()>
-    {
+    fn test_projected_retained_bytes_counts_scalar_and_path_payloads() -> VortexResult<()> {
         let short = file_statistics_with_value("x", "p")?;
         let long = file_statistics_with_value("abcdefgh", "longname")?;
 

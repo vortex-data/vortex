@@ -62,117 +62,87 @@ static LAYOUT_VERIFIER: LazyLock<VerifierOptions> = LazyLock::new(|| {
     }
 });
 
-/// A serialized layout node borrowed from its parent adapter.
-/// Opaque custom-layout state is omitted.
-pub struct SerializedLayoutView<'a> {
-    flatbuffer: &'a FlatBuffer,
-    flatbuffer_loc: usize,
-    array_read_ctx: &'a ReadContext,
+pub(crate) struct SerializedLayoutProjection<'a> {
     layout_ctx: &'a ReadContext,
     layouts: &'a LayoutRegistry,
     session: &'a VortexSession,
-    dtype: DType,
+    allow_unknown: bool,
 }
 
-impl<'a> SerializedLayoutView<'a> {
-    /// Creates a view for a verified node at `flatbuffer_loc`.
+impl<'a> SerializedLayoutProjection<'a> {
     pub(crate) fn new(
-        flatbuffer: &'a FlatBuffer,
-        flatbuffer_loc: usize,
-        array_read_ctx: &'a ReadContext,
         layout_ctx: &'a ReadContext,
         layouts: &'a LayoutRegistry,
         session: &'a VortexSession,
-        dtype: DType,
+        allow_unknown: bool,
     ) -> Self {
         Self {
-            flatbuffer,
-            flatbuffer_loc,
-            array_read_ctx,
             layout_ctx,
             layouts,
             session,
-            dtype,
+            allow_unknown,
         }
     }
 
-    fn layout(&self) -> layout::Layout<'_> {
-        // SAFETY: the location comes from a validated table in this immutable buffer.
-        unsafe { layout::Layout::follow(self.flatbuffer.as_ref(), self.flatbuffer_loc) }
-    }
-
-    pub(crate) fn projected_bytes(&self) -> usize {
-        let mut pending = vec![(self.flatbuffer_loc, self.dtype.clone())];
-        let mut total = 0usize;
-
-        while let Some((flatbuffer_loc, dtype)) = pending.pop() {
-            let view = Self::new(
-                self.flatbuffer,
-                flatbuffer_loc,
-                self.array_read_ctx,
-                self.layout_ctx,
-                self.layouts,
-                self.session,
-                dtype.clone(),
-            );
-            let node = view.layout();
-            let mut local = RetainedSize::new();
-            projected_layout_node_bytes(
-                node,
-                self.layout_ctx,
-                self.layouts,
-                self.session,
-                &dtype,
-                &mut local,
-            );
-            total = total.saturating_add(local.total_bytes());
-
+    pub(crate) fn projected_bytes(&self, node: layout::Layout<'_>, dtype: DType) -> usize {
+        let mut pending = vec![(node, dtype, false)];
+        let mut size = RetainedSize::new();
+        while let Some((node, dtype, foreign_parent)) = pending.pop() {
+            let Some(encoding_id) = self.layout_ctx.resolve(node.encoding()) else {
+                continue;
+            };
+            let plugin = self.layouts.get(&encoding_id);
             let children = node.children().unwrap_or_default();
-            let child_dtypes = view.child_dtypes(children.len());
-            for (idx, child) in children.iter().enumerate() {
-                let child_dtype = child_dtypes
-                    .get(idx)
-                    .and_then(Option::as_ref)
-                    .cloned()
-                    .unwrap_or_else(|| dtype.clone());
-                pending.push((child._tab.loc(), child_dtype));
+            let metadata = node.metadata().map_or(&[][..], |metadata| metadata.bytes());
+            let segment_count = node.segments().unwrap_or_default().len();
+
+            if foreign_parent || (plugin.is_none() && self.allow_unknown) {
+                // A foreign node decodes its whole subtree as foreign layouts.
+                size.add_bytes(size_of::<ForeignLayout>() + size_of::<ForeignLayoutEncoding>());
+                size.add_bytes(metadata.len());
+                size.add_bytes(segment_count.saturating_mul(size_of::<SegmentId>()));
+                size.add_bytes(children.len().saturating_mul(size_of::<LayoutRef>()));
+                pending.extend(children.iter().map(|child| (child, dtype.clone(), true)));
+                continue;
+            }
+            let Some(plugin) = plugin else {
+                continue;
+            };
+            project_builtin_layout(
+                encoding_id,
+                metadata,
+                children.len(),
+                segment_count,
+                &dtype,
+                self.session,
+                &mut size,
+            );
+
+            if children.is_empty() {
+                continue;
+            }
+            let child_dtypes = plugin
+                .child_dtypes_from_serialized(
+                    encoding_id,
+                    &dtype,
+                    metadata,
+                    children.len(),
+                    self.session,
+                )
+                .filter(|dtypes| dtypes.len() == children.len());
+            if let Some(child_dtypes) = child_dtypes {
+                pending.extend(
+                    children
+                        .iter()
+                        .zip(child_dtypes)
+                        .map(|(child, dtype)| (child, dtype, false)),
+                );
+            } else {
+                pending.extend(children.iter().map(|child| (child, dtype.clone(), false)));
             }
         }
 
-        total
-    }
-
-    pub(crate) fn visit_retained<'size>(&self, size: &mut RetainedSize<'size>)
-    where
-        'a: 'size,
-    {
-        size.visit_buffer(self.flatbuffer.as_ref());
-        size.add_bytes(self.projected_bytes());
-    }
-
-    fn child_dtypes(&self, child_count: usize) -> Vec<Option<DType>> {
-        let child_dtypes = vec![Some(self.dtype.clone()); child_count];
-        let Some(encoding_id) = self.layout_ctx.resolve(self.layout().encoding()) else {
-            return child_dtypes;
-        };
-        let Some(plugin) = self.layouts.get(&encoding_id) else {
-            return child_dtypes;
-        };
-        let node = self.layout();
-        let metadata = node.metadata().map_or(&[][..], |metadata| metadata.bytes());
-        let Some(derived) = plugin.child_dtypes_from_serialized(
-            encoding_id,
-            &self.dtype,
-            metadata,
-            child_count,
-            self.session,
-        ) else {
-            return child_dtypes;
-        };
-        if derived.len() != child_count {
-            return child_dtypes;
-        }
-        derived.into_iter().map(Some).collect()
+        size.total_bytes()
     }
 }
 
@@ -187,56 +157,33 @@ pub fn layout_from_flatbuffer(
     layout_from_flatbuffer_with_options(flatbuffer, dtype, layout_ctx, ctx, session, false)
 }
 
-fn projected_layout_node_bytes(
-    node: layout::Layout<'_>,
-    layout_ctx: &ReadContext,
-    layouts: &LayoutRegistry,
-    session: &VortexSession,
+fn project_builtin_layout(
+    encoding_id: LayoutId,
+    metadata: &[u8],
+    child_count: usize,
+    segment_count: usize,
     dtype: &DType,
+    session: &VortexSession,
     size: &mut RetainedSize<'_>,
 ) {
-    let chunked_id = Chunked.id();
-    let indexed_id = Indexed.id();
-    let zoned_id = Zoned.id();
-    let legacy_stats_id = LegacyStats.id();
-    let children = node.children().unwrap_or_default();
-    let child_count = children.len();
-    let segments = node.segments().unwrap_or_default();
-    let metadata = node.metadata().map_or(&[][..], |metadata| metadata.bytes());
-    let encoding_id = layout_ctx.resolve(node.encoding());
-    let is_foreign = encoding_id
-        .as_ref()
-        .is_none_or(|id| layouts.get(id).is_none() || core_layout_allocation_bytes(*id).is_none());
-
-    if is_foreign {
-        size.add_bytes(size_of::<ForeignLayout>());
-        size.add_bytes(size_of::<ForeignLayoutEncoding>());
-        size.add_bytes(metadata.len());
-        size.add_bytes(segments.len().saturating_mul(size_of::<SegmentId>()));
-        size.add_bytes(child_count.saturating_mul(size_of::<LayoutRef>()));
-        return;
-    }
-
-    let Some(encoding_id) = encoding_id else {
+    let Some(layout_bytes) = core_layout_allocation_bytes(encoding_id) else {
         return;
     };
-    if let Some(layout_bytes) = core_layout_allocation_bytes(encoding_id) {
-        size.add_bytes(layout_bytes);
-    }
+    size.add_bytes(layout_bytes);
     size.add_bytes(ViewedLayoutChildren::projected_bytes(child_count));
-    size.add_bytes(segments.len().saturating_mul(size_of::<SegmentId>()));
+    size.add_bytes(segment_count.saturating_mul(size_of::<SegmentId>()));
 
-    if encoding_id == indexed_id {
+    if encoding_id == Indexed.id() {
         IndexedMetadata::visit_projected_state(metadata, session, size);
-    } else if encoding_id == zoned_id {
+    } else if encoding_id == Zoned.id() {
         size.add_bytes(ZonedMetadata::projected_state_bytes(
             metadata, dtype, session,
         ));
-    } else if encoding_id == legacy_stats_id {
+    } else if encoding_id == LegacyStats.id() {
         size.add_bytes(LegacyStatsMetadata::projected_state_bytes(metadata, dtype));
     } else if encoding_id == Flat.id() {
         size.add_bytes(FlatLayoutMetadata::projected_array_tree_bytes(metadata));
-    } else if encoding_id == chunked_id {
+    } else if encoding_id == Chunked.id() {
         size.add_bytes(
             child_count
                 .saturating_add(1)
@@ -476,12 +423,15 @@ mod tests {
     use std::sync::LazyLock;
 
     use flatbuffers::FlatBufferBuilder;
+    use rstest::rstest;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::flatbuffers::FlatBuffer;
     use vortex_array::flatbuffers::WriteFlatBufferExt;
+    use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
     use vortex_session::VortexSession;
     use vortex_session::registry::CachedId;
     use vortex_session::registry::ReadContext;
@@ -493,6 +443,7 @@ mod tests {
     use crate::DynLayout;
     use crate::Layout;
     use crate::LayoutBuildContext;
+    use crate::LayoutChildType;
     use crate::LayoutContext;
     use crate::LayoutDeserialization;
     use crate::LayoutId;
@@ -501,7 +452,6 @@ mod tests {
     use crate::LayoutRef;
     use crate::LayoutSerialization;
     use crate::VTable;
-    use crate::children::LayoutChildren;
     use crate::children::layout_children;
     use crate::flatbuffers::layout as fbl;
     use crate::layouts::chunked::Chunked;
@@ -667,7 +617,7 @@ mod tests {
     static SESSION: LazyLock<VortexSession> =
         LazyLock::new(|| VortexSession::empty().with::<LayoutSession>());
 
-    fn chunked_with_two_lazy_flat_children() -> VortexResult<(FlatBuffer, LayoutRef)> {
+    fn chunked_with_two_lazy_flat_children() -> VortexResult<LayoutRef> {
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
         let layout: LayoutRef = ChunkedLayout::new(
             6,
@@ -685,52 +635,34 @@ mod tests {
             .as_ref()
             .flatbuffer_writer(&layout_ctx, &SESSION)
             .write_flatbuffer_bytes()?;
-        let root = layout_from_flatbuffer(
-            layout_buffer.clone(),
+        layout_from_flatbuffer(
+            layout_buffer,
             &dtype,
             &ReadContext::new(layout_ctx.to_ids()),
             &ReadContext::new([]),
             &SESSION,
-        )?;
-
-        Ok((layout_buffer, root))
+        )
     }
 
     #[test]
     fn lazy_children_project_even_when_buffer_is_shared() -> VortexResult<()> {
-        let (layout_buffer, root) = chunked_with_two_lazy_flat_children()?;
-        let typed = root.as_any().downcast_ref::<Layout<Chunked>>().unwrap();
-        let children = typed.children();
-        assert!(children.cached_child_view(0).is_none());
-        assert!(children.cached_child_view(1).is_none());
-        let child_dtypes = [Some(root.dtype().clone()), Some(root.dtype().clone())];
-        let first = children
-            .serialized_child_view(0, child_dtypes[0].as_ref().unwrap())
-            .unwrap();
-        let second = children
-            .serialized_child_view(1, child_dtypes[1].as_ref().unwrap())
-            .unwrap();
-        let expected = first.projected_bytes() + second.projected_bytes();
+        let root = chunked_with_two_lazy_flat_children()?;
+        let children = root.as_::<Chunked>().children();
+        let mut lazy = RetainedSize::new();
+        crate::visit_layout_retained(&root, &mut lazy);
+        assert!(!children.child_is_cached(0));
+        assert!(!children.child_is_cached(1));
 
-        let mut without_children = RetainedSize::new();
-        without_children.visit_buffer(layout_buffer.as_ref());
-        children.visit_retained(&mut without_children);
-        let mut with_children = RetainedSize::new();
-        with_children.visit_buffer(layout_buffer.as_ref());
-        children.visit_retained_with_dtypes(&mut with_children, &child_dtypes);
-        let cache_bytes = 2 * size_of::<once_cell::sync::OnceCell<LayoutRef>>();
-        assert_eq!(
-            with_children.total_bytes() - without_children.total_bytes() - cache_bytes,
-            expected
-        );
-        assert!(children.cached_child_view(0).is_none());
-        assert!(children.cached_child_view(1).is_none());
+        root.children()?;
+        let mut materialized = RetainedSize::new();
+        crate::visit_layout_retained(&root, &mut materialized);
+        assert_eq!(lazy.total_bytes(), materialized.total_bytes());
         Ok(())
     }
 
     #[test]
     fn shared_layout_inner_projects_descendants_once() -> VortexResult<()> {
-        let (_, serialized) = chunked_with_two_lazy_flat_children()?;
+        let serialized = chunked_with_two_lazy_flat_children()?;
         let shared = serialized
             .as_any()
             .downcast_ref::<Layout<Chunked>>()
@@ -790,8 +722,7 @@ mod tests {
         );
         fbb.finish_minimal(root);
         let (buf, start) = fbb.collapse();
-        let layout_buffer =
-            FlatBuffer::align_from(vortex_buffer::ByteBuffer::from(buf).slice(start..));
+        let layout_buffer = FlatBuffer::align_from(ByteBuffer::from(buf).slice(start..));
 
         let layout_ctx = ReadContext::new([
             LayoutId::new("vortex.test.foreign_layout"),
@@ -822,5 +753,134 @@ mod tests {
             "vortex.test.foreign_child_layout"
         );
         assert_eq!(foreign_metadata(&child), vec![9]);
+    }
+
+    fn unknown_leaf_id() -> LayoutId {
+        static ID: CachedId = CachedId::new("vortex.test.unknown_leaf");
+        *ID
+    }
+
+    /// The index of `vortex.test.unknown_leaf` in the layout context of `chunked_layout`.
+    const UNKNOWN_LEAF: u16 = 1;
+    /// An index past the end of the layout context of `chunked_layout`.
+    const OUT_OF_RANGE: u16 = 2;
+
+    /// Reads a chunked layout with one leaf chunk for each index in `leaf_encodings`. An index
+    /// refers to the layout context `[vortex.chunked, vortex.test.unknown_leaf]`. Chunk `i` has
+    /// one row and references segment `i`.
+    fn chunked_layout(leaf_encodings: &[u16], allow_unknown: bool) -> VortexResult<LayoutRef> {
+        let mut fbb = FlatBufferBuilder::new();
+        let leaves = leaf_encodings
+            .iter()
+            .zip(0u32..)
+            .map(|(&encoding, segment)| {
+                let segments = fbb.create_vector(&[segment]);
+                fbl::Layout::create(
+                    &mut fbb,
+                    &fbl::LayoutArgs {
+                        encoding,
+                        row_count: 1,
+                        metadata: None,
+                        children: None,
+                        segments: Some(segments),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let children = fbb.create_vector(&leaves);
+        let root = fbl::Layout::create(
+            &mut fbb,
+            &fbl::LayoutArgs {
+                encoding: 0,
+                row_count: u64::try_from(leaves.len())?,
+                metadata: None,
+                children: Some(children),
+                segments: None,
+            },
+        );
+        fbb.finish_minimal(root);
+        let (buf, start) = fbb.collapse();
+        layout_from_flatbuffer_with_options(
+            FlatBuffer::align_from(ByteBuffer::from(buf).slice(start..)),
+            &DType::Primitive(PType::I32, Nullability::NonNullable),
+            &ReadContext::new([VTable::id(&Chunked), unknown_leaf_id()]),
+            &ReadContext::new([]),
+            &SESSION,
+            allow_unknown,
+        )
+    }
+
+    #[test]
+    fn visit_layouts_reads_an_allowed_unknown_leaf_as_slot_does() -> VortexResult<()> {
+        let layout = chunked_layout(&[UNKNOWN_LEAF], true)?;
+        let mut visits = Vec::new();
+        layout.visit_layouts(|visited| {
+            visits.push((visited.path().to_vec(), visited.segment_ids().to_vec()));
+            Ok(())
+        })?;
+
+        let leaf = layout.slot(0)?.expect("the chunk is present");
+        assert_eq!(leaf.encoding_id().as_ref(), "vortex.test.unknown_leaf");
+        assert_eq!(
+            visits,
+            [
+                (vec![], vec![]),
+                (vec![LayoutChildType::Chunk((0, 0))], leaf.segment_ids()),
+            ]
+        );
+        Ok(())
+    }
+
+    // `allow_unknown` admits an encoding that the session does not know, but not an index that
+    // names no encoding.
+    #[rstest]
+    #[case::unknown_leaf(
+        UNKNOWN_LEAF,
+        false,
+        "Unknown layout encoding: vortex.test.unknown_leaf"
+    )]
+    #[case::out_of_range_leaf(OUT_OF_RANGE, true, "Unknown layout encoding index: 2")]
+    fn visit_layouts_rejects_a_leaf_that_slot_rejects(
+        #[case] leaf_encoding: u16,
+        #[case] allow_unknown: bool,
+        #[case] message: &str,
+    ) -> VortexResult<()> {
+        let layout = chunked_layout(&[leaf_encoding], allow_unknown)?;
+        let Err(walk_error) = layout.visit_layouts(|_| Ok(())) else {
+            panic!("the walk accepts the leaf");
+        };
+        let Err(slot_error) = layout.slot(0) else {
+            panic!("`slot` accepts the leaf");
+        };
+        for error in [walk_error, slot_error] {
+            assert!(
+                error.to_string().contains(message),
+                "unexpected error: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn visit_layouts_stops_at_the_first_error_from_the_visitor() -> VortexResult<()> {
+        let layout = chunked_layout(&[UNKNOWN_LEAF, UNKNOWN_LEAF], true)?;
+        let mut paths = Vec::new();
+        let Err(error) = layout.visit_layouts(|visited| {
+            paths.push(visited.path().to_vec());
+            if visited.path().is_empty() {
+                Ok(())
+            } else {
+                Err(vortex_err!("stop at the first chunk"))
+            }
+        }) else {
+            panic!("the walk ignores the error from the visitor");
+        };
+        assert!(
+            error.to_string().contains("stop at the first chunk"),
+            "unexpected error: {error}"
+        );
+        // The walk visits the root and the first chunk, but not the second chunk.
+        assert_eq!(paths, [vec![], vec![LayoutChildType::Chunk((0, 0))]]);
+        Ok(())
     }
 }

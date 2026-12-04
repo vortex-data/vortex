@@ -102,7 +102,7 @@ impl LayoutPlugin for Struct {
             child_dtypes.push(DType::Bool(Nullability::NonNullable));
         }
         for index in 0..fields.nfields() {
-            child_dtypes.push(fields.field_by_index_without_caching(index)?);
+            child_dtypes.push(fields.try_field_by_index_without_caching(index).ok()??);
         }
         Some(child_dtypes)
     }
