@@ -3,6 +3,9 @@
 
 use std::sync::LazyLock;
 
+use half::f16;
+use hegel::TestCase;
+use hegel::generators as gs;
 use rstest::rstest;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
@@ -12,18 +15,208 @@ use vortex_session::VortexSession;
 
 use super::*;
 use crate::Canonical;
+use crate::EmptyMetadata;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
+use crate::arrays::ConstantArray;
 use crate::arrays::ListViewArray;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::RunEnd;
 use crate::assert_arrays_eq;
+use crate::builders::builder_with_capacity_in;
+use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
+use crate::dtype::DecimalDType;
+use crate::dtype::MapDType;
 use crate::dtype::Nullability;
+use crate::dtype::PType;
+use crate::dtype::StructFields;
+use crate::extension::tests::Opaque;
 use crate::scalar::Scalar;
+use crate::scalar::ScalarValue;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+fn draw_constant(tc: &TestCase) -> Scalar {
+    let nullable = if tc.draw(gs::booleans()) {
+        Nullability::Nullable
+    } else {
+        Nullability::NonNullable
+    };
+    let kind = tc.draw(gs::integers::<u8>().max_value(19));
+    let scalar = match kind {
+        0 => tc.draw(gs::integers::<i8>()).into(),
+        1 => tc.draw(gs::integers::<i16>()).into(),
+        2 => tc.draw(gs::integers::<i32>()).into(),
+        3 => tc.draw(gs::integers::<i64>()).into(),
+        4 => tc.draw(gs::integers::<u8>()).into(),
+        5 => tc.draw(gs::integers::<u16>()).into(),
+        6 => tc.draw(gs::integers::<u32>()).into(),
+        7 => tc.draw(gs::integers::<u64>()).into(),
+        8 => f16::from_bits(tc.draw(gs::integers::<u16>())).into(),
+        9 => f32::from_bits(tc.draw(gs::integers::<u32>())).into(),
+        10 => f64::from_bits(tc.draw(gs::integers::<u64>())).into(),
+        11 => tc.draw(gs::booleans()).into(),
+        12 => Scalar::utf8(tc.draw(gs::text().max_size(64)), nullable),
+        13 => Scalar::binary(
+            tc.draw(gs::vecs(gs::integers::<u8>()).max_size(64)),
+            nullable,
+        ),
+        14 => Scalar::decimal(
+            tc.draw(gs::integers::<i64>()).into(),
+            DecimalDType::new(
+                19,
+                tc.draw(gs::integers::<i8>().min_value(-19).max_value(19)),
+            ),
+            nullable,
+        ),
+        15 | 16 => {
+            let children: Vec<Scalar> = tc
+                .draw(gs::vecs(gs::integers::<i32>()).max_size(8))
+                .into_iter()
+                .map(|v| Scalar::from(Some(v)))
+                .chain([Scalar::from(None::<i32>)])
+                .collect();
+            let element = DType::Primitive(PType::I32, Nullability::Nullable);
+            if kind == 15 {
+                Scalar::list(element, children, nullable)
+            } else {
+                Scalar::fixed_size_list(element, children, nullable)
+            }
+        }
+        17 => Scalar::try_new(
+            DType::Struct(
+                StructFields::new(
+                    ["value"].into(),
+                    vec![DType::Primitive(PType::I64, nullable)],
+                ),
+                nullable,
+            ),
+            Some(ScalarValue::Tuple(vec![
+                Scalar::from(tc.draw(gs::integers::<i64>())).into_value(),
+            ])),
+        )
+        .unwrap(),
+        18 => Scalar::extension::<Opaque>(EmptyMetadata, tc.draw(gs::integers::<i64>()).into()),
+        _ => Scalar::map(
+            DType::Map(
+                MapDType::try_new(
+                    DType::Primitive(PType::I32, Nullability::NonNullable),
+                    DType::Primitive(PType::I64, Nullability::Nullable),
+                    false,
+                )
+                .unwrap(),
+                nullable,
+            ),
+            [(
+                Scalar::from(tc.draw(gs::integers::<i32>())),
+                Scalar::from(Some(tc.draw(gs::integers::<i64>()))),
+            )],
+        ),
+    };
+    scalar
+        .cast(&scalar.dtype().with_nullability(nullable))
+        .unwrap()
+}
+
+#[hegel::test(test_cases = 2048)]
+fn masked_constant_matches_row_model(tc: TestCase) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let scalar = draw_constant(&tc);
+    let lengths = tc.draw(gs::vecs(gs::integers::<u8>().min_value(1).max_value(16)).max_size(12));
+    let run_values = tc.draw(
+        gs::vecs(gs::booleans())
+            .min_size(lengths.len())
+            .max_size(lengths.len()),
+    );
+    let mut bits = Vec::new();
+    let mut ends = Vec::new();
+    for (&length, &valid) in lengths.iter().zip(&run_values) {
+        bits.extend(std::iter::repeat_n(valid, usize::from(length)));
+        ends.push(u64::try_from(bits.len()).unwrap());
+    }
+    let ends_type = [PType::U8, PType::U16, PType::U32, PType::U64]
+        [tc.draw(gs::integers::<usize>().max_value(3))];
+    let ends = PrimitiveArray::from_iter(ends)
+        .into_array()
+        .cast(DType::Primitive(ends_type, Nullability::NonNullable))
+        .unwrap();
+    let mut values = BoolArray::from_iter(run_values).into_array();
+    if tc.draw(gs::booleans()) {
+        values = RunEnd::encode(values, &mut ctx).unwrap().into_array();
+    }
+    let runs = RunEnd::try_new(ends, values, &mut ctx)
+        .unwrap()
+        .into_array();
+    let end = tc.draw(gs::integers::<usize>().max_value(bits.len()));
+    let start = tc.draw(gs::integers::<usize>().max_value(end));
+    let inner_end = tc.draw(gs::integers::<usize>().max_value(end - start));
+    let inner_start = tc.draw(gs::integers::<usize>().max_value(inner_end));
+    let selected = &bits[start + inner_start..start + inner_end];
+    let dtype = scalar.dtype().as_nullable();
+    let mut expected = builder_with_capacity_in(&dtype, selected.len(), ctx.allocator());
+    for &valid in selected {
+        if valid {
+            expected
+                .append_scalar(&scalar.cast(&dtype).unwrap())
+                .unwrap();
+        } else {
+            expected.append_null();
+        }
+    }
+    let expected = expected.finish();
+    for validity in [
+        runs,
+        BoolArray::from_iter(bits.iter().copied()).into_array(),
+    ] {
+        let input = MaskedArray::try_new(
+            ConstantArray::new(scalar.clone(), end - start).into_array(),
+            Validity::Array(validity.slice(start..end).unwrap()),
+            &mut ctx,
+        )
+        .unwrap()
+        .into_array()
+        .slice(inner_start..inner_end)
+        .unwrap();
+        assert_arrays_eq!(input, expected, &mut ctx);
+    }
+}
+
+#[hegel::test(test_cases = 2048)]
+fn masked_nonconstant_matches_row_model(tc: TestCase) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = tc.draw(gs::vecs(gs::integers::<i64>()).max_size(192));
+    let bits = tc.draw(
+        gs::vecs(gs::booleans())
+            .min_size(values.len())
+            .max_size(values.len()),
+    );
+    let end = tc.draw(gs::integers::<usize>().max_value(values.len()));
+    let start = tc.draw(gs::integers::<usize>().max_value(end));
+    let validity = RunEnd::encode(
+        BoolArray::from_iter(bits.iter().copied()).into_array(),
+        &mut ctx,
+    )
+    .unwrap();
+    let input = MaskedArray::try_new(
+        PrimitiveArray::from_iter(values.iter().copied()).into_array(),
+        Validity::Array(validity.into_array()),
+        &mut ctx,
+    )
+    .unwrap()
+    .into_array()
+    .slice(start..end)
+    .unwrap();
+    let expected = PrimitiveArray::from_option_iter(
+        values[start..end]
+            .iter()
+            .zip(&bits[start..end])
+            .map(|(&v, &valid)| valid.then_some(v)),
+    );
+    assert_arrays_eq!(input, expected, &mut ctx);
+}
 
 #[test]
 fn test_repeated_probe_preserves_masked_nulls() -> VortexResult<()> {
@@ -57,10 +250,7 @@ fn test_dtype_nullability(#[case] validity: Validity, #[case] expected: Nullabil
     let child = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
     let array = MaskedArray::try_new(child, validity, &mut ctx).unwrap();
 
-    assert_eq!(
-        array.dtype(),
-        &DType::Primitive(crate::dtype::PType::I32, expected)
-    );
+    assert_eq!(array.dtype(), &DType::Primitive(PType::I32, expected));
 }
 
 #[test]

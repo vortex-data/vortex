@@ -24,13 +24,19 @@ use arrow_schema::Field;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::Chunked;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Masked;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::RunEndArray;
+use vortex_array::arrays::Slice;
+use vortex_array::arrays::masked::MaskedArraySlotsExt;
 use vortex_array::arrays::runend::RunEndArrayExt;
 use vortex_array::arrays::runend::RunEndArraySlotsExt;
+use vortex_array::arrays::slice::SliceArraySlotsExt;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::UnsignedPType;
 use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::matcher::Matcher;
@@ -43,6 +49,8 @@ use crate::ArrowExportOptions;
 use crate::ExecuteArrowExt;
 use crate::executor::execute_arrow_naive;
 
+mod chunked;
+
 /// Matches the encodings [`to_arrow_run_end`] requires for export.
 struct ArrowRunEndExportable;
 
@@ -52,6 +60,50 @@ impl Matcher for ArrowRunEndExportable {
     fn try_match(array: &ArrayRef) -> Option<Self::Match<'_>> {
         (array.is::<RunEnd>() || array.is::<Constant>()).then_some(array)
     }
+}
+
+struct ArrowRunEndInput;
+
+impl Matcher for ArrowRunEndInput {
+    type Match<'a> = &'a ArrayRef;
+
+    fn try_match(array: &ArrayRef) -> Option<Self::Match<'_>> {
+        (ArrowRunEndExportable::matches(array) || array.is::<Chunked>() || array.is::<Masked>())
+            .then_some(array)
+    }
+}
+
+fn execute_preserving_runs(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    let array = array.execute_until::<ArrowRunEndInput>(ctx)?;
+    let Some(masked) = array.as_opt::<Masked>() else {
+        return Ok(array);
+    };
+    if let Some(constant) = masked.child().as_opt::<Constant>()
+        && let Some(validity) = masked.validity_child()
+        && without_slices(validity).is::<RunEnd>()
+    {
+        let validity = validity
+            .clone()
+            .execute_until::<ArrowRunEndExportable>(ctx)?;
+        if let Some(runs) = validity.as_opt::<RunEnd>() {
+            let values = ConstantArray::new(constant.scalar().clone(), runs.values().len())
+                .into_array()
+                .mask(runs.values().clone())?;
+            // SAFETY: Ends, offset, length and physical value count are preserved from the validity runs.
+            return Ok(unsafe {
+                RunEnd::new_unchecked(runs.ends().clone(), values, runs.offset(), masked.len())
+            }
+            .into_array());
+        }
+    }
+    array.execute_until::<ArrowRunEndExportable>(ctx)
+}
+
+fn without_slices(mut array: &ArrayRef) -> &ArrayRef {
+    while let Some(slice) = array.as_opt::<Slice>() {
+        array = slice.child();
+    }
+    array
 }
 
 pub(super) fn to_arrow_run_end(
@@ -89,7 +141,18 @@ fn build_run_end_array(
     options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrowArrayRef> {
-    let array = array.execute_until::<ArrowRunEndExportable>(ctx)?;
+    let array = execute_preserving_runs(array, ctx)?;
+    let array = match array.try_downcast::<Chunked>() {
+        Ok(chunks) => {
+            if chunked::has_multirow_encoded_chunks(&chunks) {
+                return chunked::combine_runs(chunks, ends_type, values_field, options, ctx);
+            }
+            chunks
+                .into_array()
+                .execute_until::<ArrowRunEndExportable>(ctx)?
+        }
+        Err(array) => array,
+    };
 
     let array = match array.try_downcast::<Constant>() {
         Ok(constant) => {
@@ -161,29 +224,33 @@ where
 {
     let run_ends = ends.as_slice::<E>();
     let length = E::try_from(len)?;
-
-    if offset == 0
-        && run_ends.first().is_some_and(|&end| end > E::zero())
-        && run_ends.last() == Some(&length)
-    {
-        return Ok((0..run_ends.len(), ends.clone().into_array()));
-    }
-
     let offset = E::try_from(offset)?;
-
-    // A run ending at the offset contributes no rows. Retaining it would give Arrow a
-    // zero end, and retaining trailing runs would give duplicate ends after clamping.
-    let start = run_ends.partition_point(|&end| end <= offset);
-    let end = start + run_ends[start..].partition_point(|&end| end - offset < length);
-    let end = (end + 1).min(run_ends.len());
+    let range = run_end_range(run_ends, offset, length);
+    if offset == E::zero() && range.start == 0 && run_ends.last() == Some(&length) {
+        return Ok((range, ends.clone().into_array()));
+    }
     let adjusted = PrimitiveArray::from_iter(
-        run_ends[start..end]
+        run_ends[range.clone()]
             .iter()
             .map(|&end| (end - offset).min(length)),
     )
     .into_array();
 
-    Ok((start..end, adjusted))
+    Ok((range, adjusted))
+}
+
+fn run_end_range<E: UnsignedPType>(run_ends: &[E], offset: E, length: E) -> Range<usize> {
+    if offset == E::zero()
+        && run_ends.first().is_some_and(|&end| end > E::zero())
+        && run_ends.last() == Some(&length)
+    {
+        return 0..run_ends.len();
+    }
+
+    // A run ending at the offset contributes no rows; trailing runs would duplicate the clipped end.
+    let start = run_ends.partition_point(|&end| end <= offset);
+    let end = start + run_ends[start..].partition_point(|&end| end - offset < length);
+    start..(end + 1).min(run_ends.len())
 }
 
 /// Convert a constant array to a run-end encoded array with a single run.

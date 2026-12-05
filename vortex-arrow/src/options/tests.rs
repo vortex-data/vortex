@@ -23,6 +23,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListArray;
@@ -201,6 +202,7 @@ enum Shape {
     ListView,
     FixedSizeList,
     RunEnd,
+    ChunkedRunEnd,
     Struct,
     ListOfStruct,
     Dictionary,
@@ -249,6 +251,14 @@ impl Shape {
                     field,
                 ),
             ),
+            Shape::ChunkedRunEnd => {
+                let (runs, target) = Shape::RunEnd.wrap(leaf, leaf_type, ctx)?;
+                let chunks = ChunkedArray::try_new(
+                    vec![runs.slice(0..1)?, runs.slice(1..3)?],
+                    runs.dtype().clone(),
+                )?;
+                (chunks.into_array(), target)
+            }
             Shape::Struct => (
                 StructArray::try_new(
                     FieldNames::from(["item"]),
@@ -277,7 +287,7 @@ impl Shape {
             Shape::List => Arc::clone(arrow.as_list::<i32>().values()),
             Shape::ListView => Arc::clone(arrow.as_list_view::<i32>().values()),
             Shape::FixedSizeList => Arc::clone(arrow.as_fixed_size_list().values()),
-            Shape::RunEnd => Arc::clone(
+            Shape::RunEnd | Shape::ChunkedRunEnd => Arc::clone(
                 arrow
                     .as_any()
                     .downcast_ref::<RunArray<Int32Type>>()
@@ -299,6 +309,7 @@ fn compaction_option_reaches_nested_views(
         Shape::ListView,
         Shape::FixedSizeList,
         Shape::RunEnd,
+        Shape::ChunkedRunEnd,
         Shape::Struct,
         Shape::ListOfStruct,
         Shape::Dictionary
