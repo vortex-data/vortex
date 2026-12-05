@@ -385,19 +385,22 @@ impl StatsAccumulator {
             }
         };
 
+        // Columns beneath a nullable ancestor may receive undefined rows (which become null), so
+        // construct nullable accumulators; nullable accumulators also accept non-nullable batches.
+        let acc_dtype = dtype.as_nullable();
         let mut aggregates = Vec::new();
         for aggregate_fn in stats.iter().filter(|aggregate_fn| allowed(aggregate_fn)) {
             // A dtype that doesn't support a given aggregate is silently skipped, matching this
             // stat's absence from the result. Check the dtypes first: a failed `accumulator` call
             // builds an error, and an error captures a backtrace, which is expensive for wide
             // schemas.
-            if aggregate_fn.return_dtype(dtype).is_none()
-                || aggregate_fn.state_dtype(dtype).is_none()
+            if aggregate_fn.return_dtype(&acc_dtype).is_none()
+                || aggregate_fn.state_dtype(&acc_dtype).is_none()
             {
                 continue;
             }
 
-            if let Ok(accumulator) = aggregate_fn.accumulator(dtype) {
+            if let Ok(accumulator) = aggregate_fn.accumulator(&acc_dtype) {
                 aggregates.push((aggregate_fn.clone(), accumulator));
             }
         }
@@ -412,9 +415,9 @@ impl StatsAccumulator {
         defined: &Definedness,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        let mut batch = DefinedBatch::try_new(array, defined)?;
+        let batch = DefinedBatch::try_new(array, defined)?;
         for (_, accumulator) in &mut self.aggregates {
-            accumulator.accumulate_defined(&mut batch, ctx)?;
+            accumulator.accumulate_defined(&batch, ctx)?;
         }
         Ok(())
     }
