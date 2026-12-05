@@ -26,6 +26,7 @@ use vortex::layout::LayoutWriterContext;
 use vortex::layout::segments::SegmentSinkRef;
 use vortex::layout::sequence::SendableSequentialStream;
 use vortex::layout::sequence::SequencePointer;
+use vortex::layout::sequence::SequentialChunk;
 use vortex::layout::sequence::SequentialStream;
 use vortex::layout::sequence::SequentialStreamAdapter;
 use vortex::layout::sequence::SequentialStreamExt;
@@ -54,7 +55,7 @@ impl LayoutStrategy for InferredWriter {
         let writer_session = session.clone();
         let mut schema = None;
         let mapped = stream.map(move |item| {
-            let (id, chunk) = item?;
+            let (id, chunk, defined) = item?.into_parts();
             let mut exec = writer_session.create_execution_ctx();
             let table = chunk.execute::<StructArray>(&mut exec)?;
             let column = table.unmasked_field_by_name("data")?;
@@ -64,13 +65,13 @@ impl LayoutStrategy for InferredWriter {
                 schema = Some(infer_schema(&variants)?);
             }
             let Some(Some(schema)) = &schema else {
-                return Ok((id, table.into_array()));
+                return SequentialChunk::try_new(id, table.into_array(), defined);
             };
             let shredded = shred_variant(&variants, schema)?;
             let value = ParquetVariant::from_arrow_variant(&shredded, &writer_session.arrow())?
                 .cast(column.dtype().clone())?;
             let table = StructArray::from_fields(&[("data", value)])?;
-            Ok((id, table.into_array()))
+            SequentialChunk::try_new(id, table.into_array(), defined)
         });
         self.0
             .write_stream(
