@@ -8,9 +8,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use futures::stream;
-use vortex_array::ArrayRef;
+use smallvec::SmallVec;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::aggregate_fn::fns::is_constant::is_constant;
 use vortex_array::aggregate_fn::fns::is_constant::supports_is_constant;
 use vortex_array::arrays::ConstantArray;
@@ -25,6 +26,7 @@ use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequenceId;
 use crate::sequence::SequencePointer;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
@@ -63,13 +65,28 @@ struct ConstantRun {
     /// The sequence ID of the most recent chunk in the run.
     sequence_id: SequenceId,
     scalar: Scalar,
-    len: usize,
+    defined: SmallVec<[Definedness; 1]>,
 }
 
 impl ConstantRun {
-    fn into_item(self) -> (SequenceId, ArrayRef) {
-        let array = ConstantArray::new(self.scalar, self.len).into_array();
-        (self.sequence_id, array)
+    fn extend(&mut self, sequence_id: SequenceId, defined: Definedness) {
+        self.sequence_id = sequence_id;
+        // Adjacent fully defined chunks need only a row count.
+        match self.defined.last_mut() {
+            Some(last) if last.all_true() && defined.all_true() => {
+                *last = Definedness::new_true(last.len() + defined.len());
+            }
+            _ => self.defined.push(defined),
+        }
+    }
+
+    fn into_item(self) -> VortexResult<SequentialChunk> {
+        let defined = match self.defined.as_slice() {
+            [defined] => defined.clone(),
+            _ => Definedness::concat(self.defined.iter())?,
+        };
+        let array = ConstantArray::new(self.scalar, defined.len()).into_array();
+        SequentialChunk::try_new(self.sequence_id, array, defined)
     }
 }
 
@@ -97,7 +114,7 @@ impl LayoutStrategy for ConstantStrategy {
         let mut mismatch = None;
 
         while let Some(item) = stream.next().await {
-            let (sequence_id, chunk) = item?;
+            let (sequence_id, chunk, defined) = item?.into_parts();
 
             // An empty chunk adds no rows. Drop its sequence ID now.
             if chunk.is_empty() {
@@ -105,7 +122,7 @@ impl LayoutStrategy for ConstantStrategy {
             }
 
             if !is_constant(&chunk, &mut exec_ctx)? {
-                mismatch = Some((sequence_id, chunk));
+                mismatch = Some((sequence_id, chunk, defined));
                 break;
             }
 
@@ -120,23 +137,22 @@ impl LayoutStrategy for ConstantStrategy {
                     run = Some(ConstantRun {
                         sequence_id,
                         scalar,
-                        len: chunk.len(),
+                        defined: SmallVec::from_buf([defined]),
                     });
                 }
                 Some(current) if current.scalar == scalar => {
                     ctx.backpressure().record_constant(chunk.nbytes());
                     // Replacing the sequence ID drops the earlier one.
-                    current.sequence_id = sequence_id;
-                    current.len += chunk.len();
+                    current.extend(sequence_id, defined);
                 }
                 Some(_) => {
-                    mismatch = Some((sequence_id, chunk));
+                    mismatch = Some((sequence_id, chunk, defined));
                     break;
                 }
             }
         }
 
-        let Some((sequence_id, chunk)) = mismatch else {
+        let Some((sequence_id, chunk, defined)) = mismatch else {
             // The stream ended, and all of its rows hold the same value.
             let Some(run) = run else {
                 return self
@@ -146,7 +162,7 @@ impl LayoutStrategy for ConstantStrategy {
             };
 
             let constant_stream =
-                SequentialStreamAdapter::new(dtype, stream::iter([Ok(run.into_item())])).sendable();
+                SequentialStreamAdapter::new(dtype, stream::iter([run.into_item()])).sendable();
 
             return self
                 .constant
@@ -159,8 +175,7 @@ impl LayoutStrategy for ConstantStrategy {
         let prefix = run
             .map(ConstantRun::into_item)
             .into_iter()
-            .chain([(sequence_id, chunk)])
-            .map(Ok);
+            .chain([SequentialChunk::try_new(sequence_id, chunk, defined)]);
         let replayed =
             SequentialStreamAdapter::new(dtype, stream::iter(prefix).chain(stream)).sendable();
 
@@ -176,6 +191,7 @@ mod tests {
     use std::sync::Arc;
 
     use vortex_array::ArrayContext;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
@@ -196,6 +212,7 @@ mod tests {
     use vortex_expr::root;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
+    use vortex_mask::Mask;
 
     use super::*;
     use crate::layouts::chunked::Chunked;
@@ -210,6 +227,40 @@ mod tests {
     use crate::test::new_session;
 
     const BLOCK_LEN: usize = 8192;
+
+    #[test]
+    fn constant_run_preserves_definedness_across_chunks() -> VortexResult<()> {
+        let mut sequence = SequenceId::root();
+        let mut run = ConstantRun {
+            sequence_id: sequence.advance(),
+            scalar: Scalar::from(42i64),
+            defined: SmallVec::from_buf([Definedness::new_true(2)]),
+        };
+        run.extend(sequence.advance(), Definedness::new_true(1));
+        run.extend(
+            sequence.advance(),
+            Definedness::try_new(Mask::new_true(1), Mask::new_false(1))?,
+        );
+        run.extend(
+            sequence.advance(),
+            Definedness::try_new(Mask::new_false(2), Mask::new_true(2))?,
+        );
+        run.extend(
+            sequence.advance(),
+            Definedness::try_new(Mask::new_true(2), Mask::from_iter([true, false]))?,
+        );
+
+        let (_, array, defined) = run.into_item()?.into_parts();
+        assert_eq!(array.len(), 8);
+        assert_eq!(
+            defined,
+            Definedness::try_new(
+                Mask::from_iter([true, true, true, true, false, false, true, true]),
+                Mask::from_iter([true, true, true, false, true, true, true, false]),
+            )?
+        );
+        Ok(())
+    }
 
     /// Writes `chunks` with a [`ConstantStrategy`] in front of an 8K row repartition, reads the
     /// layout back, and checks that it holds the same rows.
