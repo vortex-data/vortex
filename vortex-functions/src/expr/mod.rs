@@ -203,6 +203,59 @@ pub fn bound_nested_case_when(
         .vortex_expect("case expressions must have boolean conditions and matching branch dtypes")
 }
 
+/// Creates a COALESCE expression: the first non-null value of `values` per row.
+///
+/// The result is one flat n-ary CASE WHEN, so the tree depth stays at one however many values
+/// there are. Prefer this over folding `case_when(is_null(acc), value, acc)` over the values,
+/// which nests one level per value and walks and executes `acc` twice per level.
+///
+/// `CASE WHEN is_not_null(v_0) THEN v_0 ... WHEN is_not_null(v_{n-2}) THEN v_{n-2} ELSE v_{n-1} END`
+///
+/// The last value is the ELSE branch. The result dtype follows CASE WHEN: it is nullable when any
+/// value is nullable. A single value is returned as is.
+///
+/// # Panics
+///
+/// Panics when `values` is empty.
+pub fn coalesce(values: impl IntoIterator<Item = Expression>) -> Expression {
+    let (pairs, else_value) = coalesce_branches(values, vortex_expr::is_not_null);
+    if pairs.is_empty() {
+        return else_value;
+    }
+    nested_case_when(pairs, Some(else_value))
+}
+
+/// Creates a bound COALESCE expression. See [`coalesce`].
+///
+/// # Panics
+///
+/// Panics when `values` is empty.
+pub fn bound_coalesce(values: impl IntoIterator<Item = BoundExpression>) -> BoundExpression {
+    let (pairs, else_value) = coalesce_branches(values, vortex_expr::bound::is_not_null);
+    if pairs.is_empty() {
+        return else_value;
+    }
+    bound_nested_case_when(pairs, Some(else_value))
+}
+
+/// Splits the values of a COALESCE into WHEN/THEN pairs, each value guarded by `is_not_null`, and
+/// the last value as the ELSE branch.
+fn coalesce_branches<E: Clone>(
+    values: impl IntoIterator<Item = E>,
+    is_not_null: impl Fn(E) -> E,
+) -> (Vec<(E, E)>, E) {
+    let mut values: Vec<E> = values.into_iter().collect();
+    let Some(else_value) = values.pop() else {
+        vortex_panic!("coalesce requires at least one value");
+    };
+
+    let pairs = values
+        .into_iter()
+        .map(|value| (is_not_null(value.clone()), value))
+        .collect();
+    (pairs, else_value)
+}
+
 /// Creates an expression that merges struct expressions into a single struct.
 ///
 /// Combines fields from all input expressions. If field names are duplicated,
@@ -971,6 +1024,7 @@ pub mod bound {
     pub use super::bound_byte_length as byte_length;
     pub use super::bound_case_when as case_when;
     pub use super::bound_case_when_no_else as case_when_no_else;
+    pub use super::bound_coalesce as coalesce;
     pub use super::bound_dynamic as dynamic;
     pub use super::bound_dynamic_expression as dynamic_expression;
     pub use super::bound_dynamic_with_options as dynamic_with_options;
