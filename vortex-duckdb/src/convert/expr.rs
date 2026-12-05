@@ -51,7 +51,6 @@ use vortex::functions::like::LikeOptions;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex::scalar::Scalar;
 use vortex::scalar_fn::EmptyOptions as ScalarEmptyOptions;
-use vortex::scalar_fn::builtin::compare::Compare;
 use vortex::scalar_fn::builtin::literal::Literal;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
 use vortex_spatial::extension::LineString;
@@ -244,9 +243,11 @@ fn try_from_spatial_function(
                 return Ok(None);
             };
             let spatial_distance = SpatialDistance.new_expr(ScalarEmptyOptions, operands);
-            Compare.new_expr(
-                CompareOperator::Lte.into(),
-                [spatial_distance, lit(distance)],
+            compare(
+                CompareOperator::Lte,
+                &operand_dtype(children[2]),
+                spatial_distance,
+                lit(distance),
             )
         }
         "st_distance" => {
@@ -811,7 +812,7 @@ fn try_from_between(
 
     let dtype = operand_dtype(between.input);
     let mode = compare_mode(&dtype);
-    if !mode.is_total_order() {
+    if !mode.agrees_with_total_order(CompareOperator::Lte, &dtype, None) {
         return Ok(Some(between_with_mode(
             mode,
             array,

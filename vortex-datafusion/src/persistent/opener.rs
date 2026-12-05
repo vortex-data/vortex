@@ -982,6 +982,7 @@ mod tests {
     use vortex::dtype::PType;
     use vortex::dtype::StructFields;
     use vortex::expr::byte_length;
+    use vortex::expr::compare_with_mode;
     use vortex::expr::eq;
     use vortex::expr::get_item;
     use vortex::expr::gt;
@@ -995,6 +996,7 @@ mod tests {
     use vortex::layout::scan::metrics::ScanMetrics;
     use vortex::metrics::DefaultMetricsRegistry;
     use vortex::metrics::MetricValue;
+    use vortex::scalar_fn::builtin::operators::CompareMode;
     use vortex::scan::selection::Selection;
     use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
     use vortex::session::VortexSession;
@@ -2633,7 +2635,15 @@ mod tests {
     // Reading a column is cheap.
     #[case::plain_column(get_item("s", root()), eq(get_item("s", root()), vx_lit("a")))]
     // `0.0 = -0.0`, so an equal float is not necessarily the same value.
-    #[case::float(get_item("f", root()), eq(get_item("f", root()), vx_lit(0.0f64)))]
+    #[case::float(
+        get_item("f", root()),
+        compare_with_mode(
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+            get_item("f", root()),
+            vx_lit(0.0f64)
+        )
+    )]
     fn keeps_other_expressions(#[case] expr: Expression, #[case] filter: Expression) {
         let folded = fold_filter_equalities(projection(expr.clone()), &[filter], &scope());
 
