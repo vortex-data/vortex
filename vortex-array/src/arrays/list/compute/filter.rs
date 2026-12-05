@@ -4,12 +4,10 @@
 use std::ops::Range;
 
 use num_traits::Zero;
-use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
-use vortex_mask::MaskIter;
 use vortex_mask::MaskValuesRef;
 
 use crate::ArrayRef;
@@ -23,16 +21,10 @@ use crate::arrays::ListArray;
 use crate::arrays::filter::FilterKernel;
 use crate::arrays::list::ListArrayExt;
 use crate::arrays::list::ListArraySlotsExt;
+use crate::arrays::list::element_mask_from_offsets;
 use crate::dtype::IntegerPType;
 use crate::match_each_integer_ptype;
 use crate::validity::Validity;
-
-/// Density threshold for choosing between indices and slices representation when expanding masks.
-///
-/// When the mask density is below this threshold, we use indices. Otherwise, we use slices.
-///
-/// Note that this is somewhat arbitrarily chosen...
-const MASK_EXPANSION_DENSITY_THRESHOLD: f64 = 0.05;
 
 /// Crop when at least `1 / threshold` of referenced elements are unselected.
 const PERCENTAGE_REFERENCED_UNSELECTED_ELEMENTS_THRESHOLD: usize = 20;
@@ -70,67 +62,6 @@ fn element_range_from_offsets<O: IntegerPType>(
         (selected_elements_range, true)
     } else {
         (referenced_elements_range, false)
-    }
-}
-
-/// Construct an element mask relative to `element_range` from contiguous list offsets and an
-/// outer-row selection mask.
-pub fn element_mask_from_offsets<O: IntegerPType>(
-    offsets: &[O],
-    selection: &MaskValuesRef,
-    element_range: &Range<usize>,
-) -> Mask {
-    let first_offset = element_range.start;
-    let len = element_range.end - first_offset;
-
-    let mut mask_builder = BitBufferMut::with_capacity(len);
-
-    match selection.threshold_iter(MASK_EXPANSION_DENSITY_THRESHOLD) {
-        MaskIter::Slices(slices) => {
-            // Dense iteration: process ranges of consecutive selected lists.
-            for &(start, end) in slices {
-                // Optimization: for dense ranges, we can process the elements mask more efficiently.
-                let elems_start = offsets[start].as_() - first_offset;
-                let elems_end = offsets[end].as_() - first_offset;
-
-                // Process the entire range of elements at once.
-                process_element_range(elems_start, elems_end, &mut mask_builder);
-            }
-        }
-        MaskIter::Indices(indices) => {
-            // Sparse iteration: process individual selected lists.
-            for &idx in indices {
-                let list_start = offsets[idx].as_() - first_offset;
-                let list_end = offsets[idx + 1].as_() - first_offset;
-
-                // Process the elements for this list.
-                process_element_range(list_start, list_end, &mut mask_builder);
-            }
-        }
-    }
-
-    // Pad to full length if necessary.
-    mask_builder.append_n(false, len - mask_builder.len());
-
-    Mask::from_buffer(mask_builder.freeze())
-}
-
-/// Process a range of elements for filtering.
-fn process_element_range(
-    elems_start: usize,
-    elems_end: usize,
-    new_mask_builder: &mut BitBufferMut,
-) {
-    let elems_len = elems_end - elems_start;
-
-    // Only process if there are elements to mark.
-    if elems_len > 0 {
-        // Fill any gaps before this range.
-        if elems_start > new_mask_builder.len() {
-            new_mask_builder.append_n(false, elems_start - new_mask_builder.len());
-        }
-        // Keep all elements in this range.
-        new_mask_builder.append_n(true, elems_len);
     }
 }
 
@@ -179,8 +110,7 @@ impl FilterKernel for List {
                 //  and instead we should construct a view against the unfiltered elements.
                 let (element_range, range_is_subinterval) =
                     element_range_from_offsets::<O>(offsets, selection);
-                let element_mask =
-                    element_mask_from_offsets::<O>(offsets, selection, &element_range);
+                let element_mask = element_mask_from_offsets(offsets, mask, element_range.clone());
 
                 (
                     new_offsets.freeze().into_array(),
@@ -224,7 +154,8 @@ mod tests {
 
         let offsets = [10u32, 20010, 40010, 60010, 80010, 100010];
         let (range, range_is_subinterval) = element_range_from_offsets(&offsets, &selection);
-        let element_mask = element_mask_from_offsets(&offsets, &selection, &range);
+        let element_mask =
+            element_mask_from_offsets(&offsets, &Mask::Values(selection), range.clone());
 
         assert_eq!(range, 40010..60010);
         assert!(range_is_subinterval);
@@ -241,7 +172,8 @@ mod tests {
 
         let offsets = [10u32, 20010, 40010, 60010, 80010, 100010];
         let (range, range_is_subinterval) = element_range_from_offsets(&offsets, &selection);
-        let element_mask = element_mask_from_offsets(&offsets, &selection, &range);
+        let element_mask =
+            element_mask_from_offsets(&offsets, &Mask::Values(selection), range.clone());
 
         assert_eq!(range, 20010..80010);
         assert!(range_is_subinterval);
@@ -262,7 +194,8 @@ mod tests {
 
         let offsets = [10u32, 20, 30, 40, 50, 60];
         let (range, range_is_subinterval) = element_range_from_offsets(&offsets, &selection);
-        let element_mask = element_mask_from_offsets(&offsets, &selection, &range);
+        let element_mask =
+            element_mask_from_offsets(&offsets, &Mask::Values(selection), range.clone());
 
         assert_eq!(range, 10..60);
         assert!(!range_is_subinterval);
@@ -322,7 +255,8 @@ mod tests {
 
         let offsets = [10u32, 20010, 40010, 60010, 80010, 100010];
         let (range, range_is_subinterval) = element_range_from_offsets(&offsets, &selection);
-        let element_mask = element_mask_from_offsets(&offsets, &selection, &range);
+        let element_mask =
+            element_mask_from_offsets(&offsets, &Mask::Values(selection), range.clone());
 
         assert_eq!(range, 10..100010);
         assert!(!range_is_subinterval);
