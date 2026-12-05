@@ -11,7 +11,6 @@ use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 use vortex_buffer::BufferString;
 use vortex_buffer::ByteBuffer;
-use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -520,6 +519,10 @@ fn constant_canonical_fixed_size_binary(
     validity: Validity,
     allocator: &BufferAllocatorRef,
 ) -> VortexResult<FixedSizeBinaryArray> {
+    if byte_width == 0 {
+        return FixedSizeBinaryArray::try_new(ByteBuffer::empty(), byte_width, validity, len);
+    }
+
     // BufferMut reserves extra bytes to align the allocation.
     let max_bytes = isize::MAX as usize - Alignment::DEFAULT_ALIGNMENT.as_usize();
     let total_bytes = len
@@ -530,7 +533,9 @@ fn constant_canonical_fixed_size_binary(
                 "fixed-size binary buffer is too large to allocate, got {len} rows of {byte_width} bytes"
             )
         })?;
-    let mut values = ByteBufferMut::with_capacity_in(total_bytes, allocator.clone());
+    let mut values =
+        FixedSizeBinaryArray::allocate_values(total_bytes, byte_width, allocator.clone());
+
     match value {
         Some(value) => {
             for _ in 0..len {
@@ -539,6 +544,7 @@ fn constant_canonical_fixed_size_binary(
         }
         None => values.push_n(0, total_bytes),
     }
+
     FixedSizeBinaryArray::try_new(values.freeze(), byte_width, validity, len)
 }
 
