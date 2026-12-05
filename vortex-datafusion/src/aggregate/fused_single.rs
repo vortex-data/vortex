@@ -29,6 +29,7 @@ use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Formatter;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
@@ -58,6 +59,7 @@ use datafusion_execution::TaskContext;
 use datafusion_expr::Operator as DFOperator;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions as df_expr;
+use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_plan::DisplayAs;
 use datafusion_physical_plan::DisplayFormatType;
 use datafusion_physical_plan::ExecutionPlan;
@@ -80,6 +82,12 @@ use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
+use vortex::array::aggregate_fn::AggregateFnVTableExt;
+use vortex::array::aggregate_fn::EmptyOptions;
+use vortex::array::aggregate_fn::NumericalAggregateOpts;
+use vortex::array::aggregate_fn::fns::max::Max as MaxAgg;
+use vortex::array::aggregate_fn::fns::min::Min as MinAgg;
+use vortex::array::aggregate_fn::fns::null_count::NullCount as NullCountAgg;
 use vortex::array::arrays::Chunked;
 use vortex::array::arrays::Constant;
 use vortex::array::arrays::Filter;
@@ -93,7 +101,16 @@ use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::match_each_integer_ptype;
 use vortex::array::validity::Validity;
 use vortex::buffer::Buffer;
+use vortex::dtype::DType;
+use vortex::dtype::FieldPath;
+use vortex::dtype::PType;
+use vortex::expr::Expression;
+use vortex::functions::variant_get::VariantGet;
+use vortex::functions::variant_get::VariantPathElement;
+use vortex::layout::scan::v2::partition_row_range;
 use vortex::mask::Mask;
+use vortex::scalar_fn::builtin::cast::Cast;
+use vortex::scalar_fn::builtin::get_item::GetItem;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use super::AggSpec;
@@ -112,7 +129,6 @@ use super::match_column_opt;
 use super::merge_single_slot;
 use super::try_unwrap_dict;
 use crate::VortexSource;
-use crate::persistent::opener::FileI64Bounds;
 use crate::persistent::opener::ScanChunk;
 use crate::persistent::opener::VortexOpener;
 
@@ -789,8 +805,7 @@ impl ExecutionPlan for VortexFusedSingleAggExec {
                             let probe_col = mode.col_idx();
                             let mut local_probed = Vec::with_capacity(files.len());
                             for file in files {
-                                let bounds = opener
-                                    .read_i64_col_bounds(&file, probe_col)
+                                let bounds = read_i64_col_bounds(&opener, &file, probe_col)
                                     .await
                                     .ok()
                                     .flatten();
@@ -914,6 +929,154 @@ impl ExecutionPlan for VortexFusedSingleAggExec {
             Arc::clone(&self.schema),
             s,
         )))
+    }
+}
+
+/// Exact non-null `i64` range of a projected column within a file, resolved from footer
+/// `FileStatistics` or `FileStatsLayout` segments without reading data or zone segments.
+#[derive(Debug, Clone, Copy)]
+enum FileI64Bounds {
+    /// Every row in the file is null (or the file has zero rows).
+    Empty,
+    /// Exact inclusive `[min, max]` over all non-null values in the file.
+    Range { min: i64, max: i64 },
+}
+
+async fn read_i64_col_bounds(
+    opener: &VortexOpener,
+    file: &PartitionedFile,
+    col_idx: usize,
+) -> DFResult<Option<FileI64Bounds>> {
+    if !opener.scan_v2
+        || opener.limit.is_some()
+        || !opener.table_schema.table_partition_cols().is_empty()
+        || !opener.projection_pushdown
+    {
+        return Ok(None);
+    }
+    let Some(proj_expr) = opener.projection.as_ref().get(col_idx) else {
+        return Ok(None);
+    };
+
+    let vxf = opener.open_vortex_file(file).await?;
+    let row_count = vxf.row_count();
+    if row_count == 0 {
+        return Ok(Some(FileI64Bounds::Empty));
+    }
+
+    let row_range = match &file.range {
+        Some(range) => {
+            let byte_range = Range {
+                start: u64::try_from(range.start)
+                    .map_err(|_| exec_datafusion_err!("Vortex file range start is negative"))?,
+                end: u64::try_from(range.end)
+                    .map_err(|_| exec_datafusion_err!("Vortex file range end is negative"))?,
+            };
+            let rows = partition_row_range(byte_range, file.object_meta.size, row_count);
+            if rows.is_empty() {
+                return Ok(Some(FileI64Bounds::Empty));
+            }
+            rows
+        }
+        None => 0..row_count,
+    };
+
+    // File-level statistics cover the whole file; decline partial byte-range splits.
+    if row_range != (0..row_count) {
+        return Ok(None);
+    }
+
+    let unified_file_schema = Arc::clone(opener.table_schema.file_schema());
+    let this_file_schema = opener.file_physical_schema(file, &vxf)?;
+
+    let expr_adapter = opener
+        .expr_adapter_factory
+        .create(unified_file_schema, Arc::clone(&this_file_schema))?;
+    let simplifier = PhysicalExprSimplifier::new(&this_file_schema);
+    let adapted = simplifier.simplify(expr_adapter.rewrite(Arc::clone(&proj_expr.expr))?)?;
+    let Ok(Some(vortex_expr)) = opener
+        .expression_converter
+        .try_convert(&adapted, &this_file_schema)
+    else {
+        return Ok(None);
+    };
+
+    let Some(field_path) = extract_i64_stats_path(&vortex_expr) else {
+        return Ok(None);
+    };
+    let Some((aggregates, field_dtype)) = vxf.field_stats(&field_path).await.ok().flatten() else {
+        return Ok(None);
+    };
+    if !matches!(field_dtype, DType::Primitive(PType::I64, _)) {
+        return Ok(None);
+    }
+
+    let min_agg = MinAgg.bind(NumericalAggregateOpts::skip_nans());
+    let max_agg = MaxAgg.bind(NumericalAggregateOpts::skip_nans());
+    let min_val = aggregates
+        .get(&min_agg)
+        .as_exact()
+        .and_then(|s| s.as_primitive().as_::<i64>());
+    let max_val = aggregates
+        .get(&max_agg)
+        .as_exact()
+        .and_then(|s| s.as_primitive().as_::<i64>());
+    if let (Some(min), Some(max)) = (min_val, max_val) {
+        return Ok(Some(FileI64Bounds::Range { min, max }));
+    }
+
+    let null_count_agg = NullCountAgg.bind(EmptyOptions);
+    if aggregates
+        .get(&null_count_agg)
+        .as_exact()
+        .and_then(|s| s.as_primitive().as_::<u64>())
+        == Some(row_count)
+    {
+        return Ok(Some(FileI64Bounds::Empty));
+    }
+
+    Ok(None)
+}
+
+/// Resolves a rooted struct / shredded-Variant `i64` column expression to its stats [`FieldPath`].
+fn extract_i64_stats_path(expr: &Expression) -> Option<FieldPath> {
+    let mut rev_names = Vec::new();
+    let mut cur = expr;
+    loop {
+        if cur.is_root() {
+            rev_names.reverse();
+            let mut path = FieldPath::root();
+            for name in rev_names {
+                path = path.push(name);
+            }
+            return Some(path);
+        }
+        let scalar_fn = cur.as_scalar()?;
+        if let Some(field_name) = scalar_fn.as_opt::<GetItem>() {
+            rev_names.push(field_name.clone());
+            cur = cur.child(0);
+            continue;
+        }
+        if let Some(opts) = scalar_fn.as_opt::<VariantGet>() {
+            if !matches!(opts.dtype(), Some(DType::Primitive(PType::I64, _))) {
+                return None;
+            }
+            for elem in opts.path().elements().iter().rev() {
+                match elem {
+                    VariantPathElement::Field(name) => rev_names.push(name.clone()),
+                    VariantPathElement::Index(_) => return None,
+                }
+            }
+            cur = cur.child(0);
+            continue;
+        }
+        if let Some(target_dt) = scalar_fn.as_opt::<Cast>()
+            && matches!(target_dt, DType::Primitive(PType::I64, _))
+        {
+            cur = cur.child(0);
+            continue;
+        }
+        return None;
     }
 }
 

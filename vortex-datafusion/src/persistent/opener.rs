@@ -49,15 +49,7 @@ use futures::stream::BoxStream;
 use object_store::ObjectMeta;
 use tracing::Instrument;
 use vortex::array::ArrayRef;
-use vortex::array::aggregate_fn::AggregateFnVTableExt;
-use vortex::array::aggregate_fn::EmptyOptions;
-use vortex::array::aggregate_fn::NumericalAggregateOpts;
-use vortex::array::aggregate_fn::fns::max::Max as MaxAgg;
-use vortex::array::aggregate_fn::fns::min::Min as MinAgg;
-use vortex::array::aggregate_fn::fns::null_count::NullCount as NullCountAgg;
 use vortex::dtype::DType;
-use vortex::dtype::FieldPath;
-use vortex::dtype::PType;
 use vortex::error::VortexError;
 use vortex::error::VortexExpect;
 use vortex::expr::Expression;
@@ -66,8 +58,6 @@ use vortex::expr::lit;
 use vortex::expr::transform::replace;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
-use vortex::functions::variant_get::VariantGet;
-use vortex::functions::variant_get::VariantPathElement;
 use vortex::io::InstrumentedReadAt;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::LayoutReader;
@@ -78,7 +68,6 @@ use vortex::layout::scan::v2::partition_row_range;
 use vortex::layout::segments::SegmentSource;
 use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
-use vortex::scalar_fn::builtin::cast::Cast;
 use vortex::scalar_fn::builtin::compare::Compare;
 use vortex::scalar_fn::builtin::get_item::GetItem;
 use vortex::scalar_fn::builtin::literal::Literal;
@@ -724,16 +713,6 @@ pub(crate) enum ScanChunk {
 
 pub(crate) type VortexChunkStream = BoxStream<'static, DFResult<ScanChunk>>;
 
-/// Exact non-null `i64` range of a projected column within a file, read directly from footer
-/// `FileStatistics` without scanning data or zone segments.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum FileI64Bounds {
-    /// Every row in the file is null (or the file has zero rows).
-    Empty,
-    /// Exact inclusive `[min, max]` over all non-null values in the file.
-    Range { min: i64, max: i64 },
-}
-
 impl VortexOpener {
     /// Opens a [`PartitionedFile`] and streams raw Vortex chunks when the V2 scan can evaluate all
     /// filters and projections natively, falling back to Arrow [`RecordBatch`]es otherwise.
@@ -1074,28 +1053,9 @@ impl VortexOpener {
         .boxed())
     }
 
-    /// Reads exact non-null `[min, max]` bounds for projected output column `col_idx` in `file`
-    /// using only `Zoned` zone-map statistics (no data segments are read).
-    ///
-    /// Returns `Ok(None)` whenever exact bounds cannot be proven from zone metadata (for example,
-    /// non-`i64` columns, unshredded or incomplete Variant columns, or layouts lacking `Zoned`
-    /// min/max stats).
-    pub(crate) async fn read_i64_col_bounds(
-        &self,
-        file: &PartitionedFile,
-        col_idx: usize,
-    ) -> DFResult<Option<FileI64Bounds>> {
-        if !self.scan_v2
-            || self.limit.is_some()
-            || !self.table_schema.table_partition_cols().is_empty()
-            || !self.projection_pushdown
-        {
-            return Ok(None);
-        }
-        let Some(proj_expr) = self.projection.as_ref().get(col_idx) else {
-            return Ok(None);
-        };
-
+    /// Opens a [`PartitionedFile`] as a [`VortexFile`], reusing cached footer metadata and the
+    /// opener's shared segment source.
+    pub(crate) async fn open_vortex_file(&self, file: &PartitionedFile) -> DFResult<VortexFile> {
         let labels = vec![
             Label::new(PATH_LABEL, file.path().to_string()),
             Label::new(PARTITION_LABEL, self.partition.to_string()),
@@ -1149,157 +1109,44 @@ impl VortexOpener {
             );
         }
 
-        let row_count = vxf.row_count();
-        if row_count == 0 {
-            return Ok(Some(FileI64Bounds::Empty));
-        }
-
-        let row_range = match &file.range {
-            Some(range) => {
-                let byte_range = Range {
-                    start: u64::try_from(range.start)
-                        .map_err(|_| exec_datafusion_err!("Vortex file range start is negative"))?,
-                    end: u64::try_from(range.end)
-                        .map_err(|_| exec_datafusion_err!("Vortex file range end is negative"))?,
-                };
-                let rows = partition_row_range(byte_range, file.object_meta.size, row_count);
-                if rows.is_empty() {
-                    return Ok(Some(FileI64Bounds::Empty));
-                }
-                rows
-            }
-            None => 0..row_count,
-        };
-
-        // Footer file / VariantLayout statistics cover the whole file; decline partial byte-range splits.
-        if row_range != (0..row_count) {
-            return Ok(None);
-        }
-
-        let unified_file_schema = Arc::clone(self.table_schema.file_schema());
-        let this_file_schema = if let Some(entry) =
-            self.file_schemas.get(&file.object_meta.location)
-            && entry.value().0.matches_meta(&file.object_meta)
-        {
-            Arc::clone(&entry.value().1)
-        } else {
-            let schema = Arc::new(
-                calculate_physical_schema(vxf.dtype(), &unified_file_schema, &self.session.arrow())
-                    .map_err(|e| {
-                        exec_datafusion_err!(
-                            "Failed to compute the physical schema of {}: {e}",
-                            file.path()
-                        )
-                    })?,
-            );
-            self.file_schemas.insert(
-                file.object_meta.location.clone(),
-                (
-                    ObjectGeneration::from_meta(&file.object_meta),
-                    Arc::clone(&schema),
-                ),
-            );
-            schema
-        };
-
-        let expr_adapter = self
-            .expr_adapter_factory
-            .create(unified_file_schema, Arc::clone(&this_file_schema))?;
-        let simplifier = PhysicalExprSimplifier::new(&this_file_schema);
-        let adapted = simplifier.simplify(expr_adapter.rewrite(Arc::clone(&proj_expr.expr))?)?;
-        let Ok(Some(vortex_expr)) = self
-            .expression_converter
-            .try_convert(&adapted, &this_file_schema)
-        else {
-            return Ok(None);
-        };
-
-        let Some(field_path) = extract_i64_stats_path(&vortex_expr) else {
-            return Ok(None);
-        };
         let segment_source = shared_segment_source(
             &self.segment_sources,
             &file.object_meta,
             vxf.segment_source(),
         );
-        let vxf = vxf.with_segment_source(segment_source);
-        let Some((aggregates, field_dtype)) = vxf.field_stats(&field_path).await.ok().flatten()
-        else {
-            return Ok(None);
-        };
-        if !matches!(field_dtype, DType::Primitive(PType::I64, _)) {
-            return Ok(None);
-        }
-
-        let min_agg = MinAgg.bind(NumericalAggregateOpts::skip_nans());
-        let max_agg = MaxAgg.bind(NumericalAggregateOpts::skip_nans());
-        let min_val = aggregates
-            .get(&min_agg)
-            .as_exact()
-            .and_then(|s| s.as_primitive().as_::<i64>());
-        let max_val = aggregates
-            .get(&max_agg)
-            .as_exact()
-            .and_then(|s| s.as_primitive().as_::<i64>());
-        if let (Some(min), Some(max)) = (min_val, max_val) {
-            return Ok(Some(FileI64Bounds::Range { min, max }));
-        }
-
-        let null_count_agg = NullCountAgg.bind(EmptyOptions);
-        if aggregates
-            .get(&null_count_agg)
-            .as_exact()
-            .and_then(|s| s.as_primitive().as_::<u64>())
-            == Some(row_count)
-        {
-            return Ok(Some(FileI64Bounds::Empty));
-        }
-
-        Ok(None)
+        Ok(vxf.with_segment_source(segment_source))
     }
-}
 
-/// Resolves a rooted struct / shredded-Variant `i64` column expression to its `FileStatistics`
-/// [`FieldPath`]. Returns `None` for any expression whose value range cannot be bounded by the
-/// leaf field's stats.
-fn extract_i64_stats_path(expr: &Expression) -> Option<FieldPath> {
-    let mut rev_names = Vec::new();
-    let mut cur = expr;
-    loop {
-        if cur.is_root() {
-            rev_names.reverse();
-            let mut path = FieldPath::root();
-            for name in rev_names {
-                path = path.push(name);
-            }
-            return Some(path);
-        }
-        let scalar_fn = cur.as_scalar()?;
-        if let Some(field_name) = scalar_fn.as_opt::<GetItem>() {
-            rev_names.push(field_name.clone());
-            cur = cur.child(0);
-            continue;
-        }
-        if let Some(opts) = scalar_fn.as_opt::<VariantGet>() {
-            if !matches!(opts.dtype(), Some(DType::Primitive(PType::I64, _))) {
-                return None;
-            }
-            for elem in opts.path().elements().iter().rev() {
-                match elem {
-                    VariantPathElement::Field(name) => rev_names.push(name.clone()),
-                    VariantPathElement::Index(_) => return None,
-                }
-            }
-            cur = cur.child(0);
-            continue;
-        }
-        if let Some(target_dt) = scalar_fn.as_opt::<Cast>()
-            && matches!(target_dt, DType::Primitive(PType::I64, _))
+    /// Returns the cached physical Arrow schema for `file`, computing and caching it on first use.
+    pub(crate) fn file_physical_schema(
+        &self,
+        file: &PartitionedFile,
+        vxf: &VortexFile,
+    ) -> DFResult<SchemaRef> {
+        if let Some(entry) = self.file_schemas.get(&file.object_meta.location)
+            && entry.value().0.matches_meta(&file.object_meta)
         {
-            cur = cur.child(0);
-            continue;
+            return Ok(Arc::clone(&entry.value().1));
         }
-        return None;
+
+        let unified_file_schema = self.table_schema.file_schema();
+        let schema = Arc::new(
+            calculate_physical_schema(vxf.dtype(), unified_file_schema, &self.session.arrow())
+                .map_err(|e| {
+                    exec_datafusion_err!(
+                        "Failed to compute the physical schema of {}: {e}",
+                        file.path()
+                    )
+                })?,
+        );
+        self.file_schemas.insert(
+            file.object_meta.location.clone(),
+            (
+                ObjectGeneration::from_meta(&file.object_meta),
+                Arc::clone(&schema),
+            ),
+        );
+        Ok(schema)
     }
 }
 
