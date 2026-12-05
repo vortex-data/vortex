@@ -158,6 +158,32 @@ fn compare_constant(#[case] operator: CompareOperator, #[case] needle: &str) -> 
     Ok(())
 }
 
+fn serialized_len(array: &ArrayRef) -> VortexResult<usize> {
+    let array = array.optimize_ctx(&*SESSION)?;
+    let buffers = array.serialize(
+        &ArrayContext::empty(),
+        &SESSION,
+        &SerializeOptions::default(),
+    )?;
+    Ok(buffers.iter().map(|buf| buf.len()).sum())
+}
+
+/// A short slice serializes only the bytes its rows span.
+#[test]
+fn sliced_serialization_writes_only_its_bytes() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = strings(10_000, DType::Utf8(Nullability::Nullable));
+    let encoded = encode(&input, SMALL_BLOCKS)?;
+    let sliced = encoded.slice(5_000..5_002)?;
+    assert!(serialized_len(&sliced)? * 20 < serialized_len(&encoded)?);
+    assert_arrays_eq!(
+        serde_roundtrip(&sliced)?,
+        input.slice(5_000..5_002)?,
+        &mut ctx
+    );
+    Ok(())
+}
+
 /// Sparse filters and takes decode only the rows they keep, including null and repeated indices.
 #[test]
 fn sparse_filter_and_take() -> VortexResult<()> {
