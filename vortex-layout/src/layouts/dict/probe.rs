@@ -97,7 +97,7 @@ pub(super) fn probe_dictionary(
     constraints: &DictConstraints,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<DictProbe> {
-    if sample.is_empty() || constraints.max_len == 0 || constraints.max_bytes == 0 {
+    if sample.is_empty() {
         return Ok(DictProbe::reject(0, 0));
     }
 
@@ -106,7 +106,7 @@ pub(super) fn probe_dictionary(
     let uncompressed_bytes = u64::try_from(uncompressed_size_in_bytes(&canonical_array, ctx)?)
         .map_err(|e| vortex_err!("probe size does not fit in u64: {e}"))?;
 
-    if canonical_array.len() < 2 {
+    if canonical_array.len() < 2 || constraints.max_len == 0 || constraints.max_bytes == 0 {
         return Ok(DictProbe::reject(uncompressed_bytes, uncompressed_bytes));
     }
 
@@ -790,6 +790,21 @@ mod tests {
         let result = probe(PrimitiveArray::from_iter(0i64..4096).into_array())?;
         assert!(result.accepted.is_none());
         assert_eq!(result.estimated_bytes, 0);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::zero_max_len(DictConstraints { max_bytes: 1024, max_len: 0 })]
+    #[case::zero_max_bytes(DictConstraints { max_bytes: 0, max_len: 1024 })]
+    fn zero_constraints_preserve_byte_accounting(
+        #[case] constraints: DictConstraints,
+    ) -> VortexResult<()> {
+        let sample =
+            VarBinViewArray::from_iter_str((0..64).map(|i| ["alpha", "beta"][i % 2])).into_array();
+        let result = probe_dictionary(&sample, &constraints, &mut SESSION.create_execution_ctx())?;
+        assert!(result.accepted.is_none());
+        assert!(result.uncompressed_bytes > 0);
+        assert_eq!(result.estimated_bytes, result.uncompressed_bytes);
         Ok(())
     }
 }
