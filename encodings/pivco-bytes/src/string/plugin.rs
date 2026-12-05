@@ -3,18 +3,27 @@
 
 //! [`ArrayPlugin`] implementation for [`PivcoString`].
 
+use std::ops::Range;
+
+use num_traits::AsPrimitive;
 use prost::Message;
 use vortex_array::ArrayDeserialization;
 use vortex_array::ArrayId;
 use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
+use vortex_array::ArrayView;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::match_each_integer_ptype;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::validity::Validity;
+use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
@@ -22,6 +31,7 @@ use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
 use super::PivcoString;
+use super::PivcoStringArrayExt;
 use super::PivcoStringArraySlotsExt;
 use super::PivcoStringMetadata;
 use super::pivco_string_id;
@@ -34,7 +44,7 @@ impl ArrayPlugin for PivcoString {
     fn serialize(
         &self,
         array: &ArrayRef,
-        _session: &VortexSession,
+        session: &VortexSession,
     ) -> VortexResult<Option<ArraySerialization>> {
         let view = array.as_opt::<PivcoString>().ok_or_else(|| {
             vortex_err!(
@@ -42,6 +52,12 @@ impl ArrayPlugin for PivcoString {
                 array.encoding_id()
             )
         })?;
+        // A sliced array keeps the whole bytes child; write only the bytes its rows span.
+        let trimmed = trim_bytes(view, session)?;
+        let view = trimmed
+            .as_ref()
+            .and_then(|array| array.as_opt::<PivcoString>())
+            .unwrap_or(view);
         let metadata = PivcoStringMetadata {
             bytes_len: view.bytes().len() as u64,
             offsets_ptype: view.offsets().dtype().as_ptype().into(),
@@ -122,4 +138,44 @@ impl ArrayPlugin for PivcoString {
         };
         Ok(PivcoString::try_new(dtype.clone(), bytes, offsets, validity)?.into_array())
     }
+}
+
+/// Returns the array with its bytes child sliced to the span of its rows and its offsets rebased
+/// to start at `0`, or `None` when the rows already span the whole child.
+fn trim_bytes(
+    view: ArrayView<'_, PivcoString>,
+    session: &VortexSession,
+) -> VortexResult<Option<ArrayRef>> {
+    let mut ctx = session.create_execution_ctx();
+    let offsets = view.offsets().clone().execute::<PrimitiveArray>(&mut ctx)?;
+    let Some((span, rebased)) = rebase_offsets(&offsets, view.bytes().len()) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        PivcoString::try_new(
+            view.dtype().clone(),
+            view.bytes().slice(span)?.optimize_ctx(session)?,
+            rebased,
+            view.pivco_string_validity(),
+        )?
+        .into_array(),
+    ))
+}
+
+/// Returns the byte span of `offsets` and the offsets rebased to start at `0`, or `None` when
+/// they already span all `bytes_len` bytes.
+fn rebase_offsets(offsets: &PrimitiveArray, bytes_len: usize) -> Option<(Range<usize>, ArrayRef)> {
+    match_each_integer_ptype!(offsets.ptype(), |P| {
+        let values = offsets.as_slice::<P>();
+        let (&first, &last) = (values.first()?, values.last()?);
+        let span: Range<usize> = first.as_()..last.as_();
+        if span == (0..bytes_len) {
+            return None;
+        }
+        let rebased: Buffer<P> = values.iter().map(|&offset| offset - first).collect();
+        Some((
+            span,
+            PrimitiveArray::new(rebased, Validity::NonNullable).into_array(),
+        ))
+    })
 }
