@@ -190,7 +190,7 @@ impl AggregateFnVTable for UncompressedSizeInBytes {
         &self,
         _args: AggregateArgs<'_, Self::Options>,
         partial: &mut Self::Partial,
-        batch: &mut DefinedBatch<'_>,
+        batch: &DefinedBatch<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
         let size = uncompressed_size_in_bytes_u64(batch.stored(), ctx)?;

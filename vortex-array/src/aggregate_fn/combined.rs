@@ -323,7 +323,7 @@ impl<T: BinaryCombined> AggregateFnVTable for Combined<T> {
         &self,
         _args: AggregateArgs<'_, Self::Options>,
         state: &mut Self::Partial,
-        batch: &mut DefinedBatch<'_>,
+        batch: &DefinedBatch<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
         state.0.accumulate_defined(batch, ctx)?;

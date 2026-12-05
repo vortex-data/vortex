@@ -94,13 +94,14 @@ fn masked_field() -> ArrayRef {
 
 fn run(aggregate_fn: &AggregateFnRef, batch: &ArrayRef, defined: Option<&Definedness>) -> Scalar {
     let mut ctx = SESSION.create_execution_ctx();
-    let mut acc = aggregate_fn.accumulator(batch.dtype()).unwrap();
+    let dtype = match defined {
+        Some(_) => batch.dtype().as_nullable(),
+        None => batch.dtype().clone(),
+    };
+    let mut acc = aggregate_fn.accumulator(&dtype).unwrap();
     match defined {
         Some(defined) => acc
-            .accumulate_defined(
-                &mut DefinedBatch::try_new(batch, defined).unwrap(),
-                &mut ctx,
-            )
+            .accumulate_defined(&DefinedBatch::try_new(batch, defined).unwrap(), &mut ctx)
             .unwrap(),
         None => acc.accumulate(batch, &mut ctx).unwrap(),
     }
@@ -113,7 +114,7 @@ fn run(aggregate_fn: &AggregateFnRef, batch: &ArrayRef, defined: Option<&Defined
 /// every aggregate. The null count counts the field's own nulls and the rows the struct nulls out.
 fn check_results() {
     let (field, defined) = (field(), definedness());
-    let definedness = Definedness::from_defined(defined.clone());
+    let definedness = Definedness::try_new(Mask::new_true(defined.len()), defined.clone()).unwrap();
     for name in AGGREGATES {
         let aggregate_fn = aggregate(name);
         assert_eq!(
@@ -140,23 +141,23 @@ fn check_results() {
 #[divan::bench(args = AGGREGATES)]
 fn defined(bencher: Bencher, name: &str) {
     let aggregate_fn = aggregate(name);
-    let defined = Definedness::from_defined(definedness());
+    let mask = definedness();
+    let defined = Definedness::try_new(Mask::new_true(mask.len()), mask).unwrap();
     bencher
         .with_inputs(|| {
             let batch = field();
             mark_optimized(&batch, &SESSION).unwrap();
             (
-                aggregate_fn.accumulator(batch.dtype()).unwrap(),
+                aggregate_fn
+                    .accumulator(&batch.dtype().as_nullable())
+                    .unwrap(),
                 batch,
                 SESSION.create_execution_ctx(),
             )
         })
         .bench_values(|(mut acc, batch, mut ctx)| {
-            acc.accumulate_defined(
-                &mut DefinedBatch::try_new(&batch, &defined).unwrap(),
-                &mut ctx,
-            )
-            .unwrap();
+            acc.accumulate_defined(&DefinedBatch::try_new(&batch, &defined).unwrap(), &mut ctx)
+                .unwrap();
             acc.flush().unwrap()
         });
 }

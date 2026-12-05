@@ -14,7 +14,7 @@ pub use vtable::ListArray;
 pub(crate) mod compute;
 
 mod element_mask;
-pub use element_mask::element_mask_from_offsets;
+pub(crate) use element_mask::element_mask_from_offsets;
 
 mod rebuild;
 pub(crate) use rebuild::drop_unreferenced_elements;

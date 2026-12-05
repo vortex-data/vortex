@@ -12,7 +12,7 @@ use crate::dtype::IntegerPType;
 ///
 /// The list offsets must be monotonic, with one more offset than rows. The element range must
 /// contain every selected list's elements, and may include unreferenced elements at either end.
-pub fn element_mask_from_offsets<O: IntegerPType>(
+pub(crate) fn element_mask_from_offsets<O: IntegerPType>(
     offsets: &[O],
     lists: &Mask,
     elements: Range<usize>,

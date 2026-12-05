@@ -480,12 +480,13 @@ mod tests {
     #[test]
     fn definedness_preserves_aabb_dtype() -> VortexResult<()> {
         let points = point_column(vec![1.0, 3.0], vec![2.0, 4.0])?;
-        let mut acc = Accumulator::try_new(GeometryAabb, EmptyOptions, points.dtype().clone())?;
+        let mut acc =
+            Accumulator::try_new(GeometryAabb, EmptyOptions, points.dtype().as_nullable())?;
         let expected = aabb_dtype();
         let mut ctx = SESSION.create_execution_ctx();
         for defined in [Mask::from_iter([true, false]), Mask::new_false(2)] {
-            let defined = Definedness::from_defined(defined);
-            acc.accumulate_defined(&mut DefinedBatch::try_new(&points, &defined)?, &mut ctx)?;
+            let defined = Definedness::try_new(Mask::new_true(defined.len()), defined)?;
+            acc.accumulate_defined(&DefinedBatch::try_new(&points, &defined)?, &mut ctx)?;
             assert_eq!(acc.partial_scalar()?.dtype(), &expected);
             assert_eq!(acc.finish()?.dtype(), &expected);
         }

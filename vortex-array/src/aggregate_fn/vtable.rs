@@ -256,22 +256,24 @@ pub trait AggregateFnVTable: 'static + Sized + Clone + Send + Sync {
     /// read the stored batch with the masks and so avoid the copy, for example a sum that skips the
     /// rows that are absent or undefined.
     ///
-    /// The logical column has the input dtype made nullable when some present row is undefined.
-    /// An aggregate that does not override this must therefore have the same partial and return
-    /// dtypes for a nullable input as for the non-nullable input. An aggregate whose result is not
-    /// a function of the logical values, such as the size of the stored array, overrides this to
+    /// The logical column has the input dtype made nullable when some present row is undefined, so
+    /// callers that may encounter undefined rows construct a nullable accumulator (nullable
+    /// accumulators accept non-nullable batches as well). An aggregate whose result is not a
+    /// function of the logical values, such as the size of the stored array, overrides this to
     /// define its own semantics.
     fn try_accumulate_defined(
         &self,
         _args: AggregateArgs<'_, Self::Options>,
         _state: &mut Self::Partial,
-        _batch: &mut DefinedBatch<'_>,
+        _batch: &DefinedBatch<'_>,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
         Ok(false)
     }
 
     /// Accumulate a new canonical array into the partial state.
+    ///
+    /// When `args.dtype` is nullable, `batch` may still have the corresponding non-nullable dtype.
     fn accumulate(
         &self,
         args: AggregateArgs<'_, Self::Options>,
