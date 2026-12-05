@@ -92,14 +92,17 @@ impl<'a> BlockGather<'a> {
             return Ok(());
         };
         let block = first / block_size;
-        let block_bytes = self
-            .decoder
-            .decode_block_slice(
-                self.view.block_tree(block),
-                self.view.block_payload(block),
-                self.view.block_len(block),
-            )
-            .map_err(map_pivco_err)?;
+        let block_bytes = if self.view.block_is_raw(block) {
+            self.view.block_payload(block)
+        } else {
+            self.decoder
+                .decode_block_slice(
+                    self.view.block_tree(block),
+                    self.view.block_payload(block),
+                    self.view.block_len(block),
+                )
+                .map_err(map_pivco_err)?
+        };
         let base = block * block_size;
         out.extend(positions.by_ref().map(|pos| block_bytes[pos - base]));
         Ok(())
