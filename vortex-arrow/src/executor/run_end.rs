@@ -143,7 +143,14 @@ fn build_run_end_array(
 ) -> VortexResult<ArrowArrayRef> {
     let array = execute_preserving_runs(array, ctx)?;
     let array = match array.try_downcast::<Chunked>() {
-        Ok(chunks) => chunked::combine_runs(chunks, ends_type, ctx)?,
+        Ok(chunks) => {
+            if chunked::has_multirow_encoded_chunks(&chunks) {
+                return chunked::combine_runs(chunks, ends_type, values_field, options, ctx);
+            }
+            chunks
+                .into_array()
+                .execute_until::<ArrowRunEndExportable>(ctx)?
+        }
         Err(array) => array,
     };
 
