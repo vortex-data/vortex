@@ -56,6 +56,7 @@ use vortex_layout::LayoutContext;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::LayoutWriterContext;
 use vortex_layout::layouts::file_stats::FileStatsSelection;
+use vortex_layout::layouts::file_stats::FileStatsStrategy;
 use vortex_layout::layouts::file_stats::accumulate_stats;
 use vortex_layout::sequence::SequenceId;
 use vortex_layout::sequence::SequentialChunk;
@@ -97,6 +98,7 @@ pub struct VortexWriteOptions {
     file_statistics: FileStatsSelection,
     write_nested_statistics: bool,
     write_legacy_statistics: bool,
+    write_file_stats_layout: bool,
     metadata: HashMap<String, ByteBuffer>,
     deferred_metadata: DeferredMetadata,
 }
@@ -122,6 +124,7 @@ impl VortexWriteOptions {
             file_statistics: FileStatsSelection::new(),
             write_nested_statistics: false,
             write_legacy_statistics: true,
+            write_file_stats_layout: false,
             metadata: HashMap::default(),
             deferred_metadata: DeferredMetadata::default(),
         }
@@ -225,6 +228,17 @@ impl VortexWriteOptions {
     /// [`Stat`](vortex_array::stats::Stat), aggregates without one are not recorded.
     pub fn include_nested_statistics(mut self) -> Self {
         self.write_nested_statistics = true;
+        self
+    }
+
+    /// Wrap the file's top-level layout in a
+    /// [`FileStatsLayout`](vortex_layout::layouts::file_stats::FileStatsLayout) (`vortex.file_stats`)
+    /// so file-level statistics live in the layout tree rather than only in the footer sidecar.
+    ///
+    /// Combine with [`Self::exclude_legacy_statistics`] to omit the footer `FileStatistics`
+    /// segment completely.
+    pub fn with_file_stats_layout(mut self) -> Self {
+        self.write_file_stats_layout = true;
         self
     }
 
@@ -378,6 +392,14 @@ impl VortexWriteOptions {
                     .with_btrblocks_builder(compressor)
                     .build()
             }
+        };
+        let strategy: Arc<dyn LayoutStrategy> = if self.write_file_stats_layout {
+            Arc::new(FileStatsStrategy::with_selection(
+                strategy,
+                self.file_statistics.clone(),
+            ))
+        } else {
+            strategy
         };
         let dtype = stream.dtype().clone();
         if enforce_editions {

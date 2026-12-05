@@ -19,6 +19,7 @@ use crate::LayoutPluginRef;
 use crate::LayoutSerialization;
 use crate::layouts::chunked::Chunked;
 use crate::layouts::dict::Dict;
+use crate::layouts::file_stats::FileStats;
 use crate::layouts::flat::Flat;
 use crate::layouts::foreign::foreign_serialization;
 use crate::layouts::indexed::Indexed;
@@ -83,6 +84,7 @@ impl Default for LayoutSession {
         this.register(&Flat as &dyn LayoutPlugin);
         this.register(&Struct as &dyn LayoutPlugin);
         this.register(&Variant as &dyn LayoutPlugin);
+        this.register(&FileStats as &dyn LayoutPlugin);
         this.register(&Zoned as &dyn LayoutPlugin);
         this.register(&LegacyStats as &dyn LayoutPlugin);
         this.register(&Dict as &dyn LayoutPlugin);

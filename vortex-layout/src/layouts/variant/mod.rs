@@ -11,7 +11,6 @@
 //! lead to unreadable files in the future.
 
 mod sample;
-pub mod stats;
 #[cfg(test)]
 mod tests;
 pub mod writer;
@@ -22,10 +21,6 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use prost::Message;
-pub use stats::VariantShreddedStats;
-use stats::VariantShreddedStatsMetadata;
-pub use stats::layout_has_variant_shredded_stats;
-pub use stats::resolve_variant_field_stats;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::expr::BoundExpression;
@@ -58,6 +53,7 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::VTable;
+use crate::children::OwnedLayoutChildren;
 use crate::layouts::columnar::ColumnarReader;
 use crate::layouts::columnar::Columns;
 use crate::layouts::columnar::validate_child_rows;
@@ -85,7 +81,6 @@ pub struct VariantData {
     /// The dtype of the stored struct.
     storage_dtype: DType,
     metadata: VariantLayoutMetadata,
-    shredded_stats: Option<VariantShreddedStats>,
 }
 
 impl Display for VariantData {
@@ -99,41 +94,24 @@ impl Display for VariantData {
 }
 
 impl VariantData {
-    /// Stores a Variant of `dtype`, shredded as `shredded`, with optional column statistics over
-    /// `shredded` (only permitted when `complete == true`).
+    /// Stores a Variant of `dtype`, shredded as `shredded`.
     ///
     /// # Errors
     ///
-    /// Returns an error if `dtype` is not a Variant or if `shredded_stats` is set while
-    /// `!complete`.
-    fn try_new(
-        dtype: &DType,
-        shredded: DType,
-        complete: bool,
-        shredded_stats: Option<VariantShreddedStats>,
-    ) -> VortexResult<Self> {
+    /// Returns an error if `dtype` is not a Variant.
+    fn try_new(dtype: &DType, shredded: DType, complete: bool) -> VortexResult<Self> {
         vortex_ensure!(
             dtype.is_variant(),
             "Variant layout requires a Variant dtype, found {dtype}"
         );
-        vortex_ensure!(
-            shredded_stats.is_none() || complete,
-            "shredded_stats requires a complete Variant layout"
-        );
-        let stats_meta = shredded_stats
-            .as_ref()
-            .map(VariantShreddedStats::to_metadata)
-            .transpose()?;
         let metadata = VariantLayoutMetadata {
             shredded_dtype: pb::DType::try_from(&shredded)?.encode_to_vec(),
             complete,
             shredded_is_masked: complete && dtype.is_nullable() && shredded.is_nullable(),
-            shredded_stats: stats_meta,
         };
         Ok(Self {
             storage_dtype: storage_dtype(dtype, shredded),
             metadata,
-            shredded_stats,
         })
     }
 
@@ -150,19 +128,9 @@ impl VariantData {
                 || (metadata.complete && dtype.is_nullable() && shredded.is_nullable()),
             "shredded_is_masked requires a complete nullable Variant layout with a nullable shredded child"
         );
-        vortex_ensure!(
-            metadata.shredded_stats.is_none() || metadata.complete,
-            "shredded_stats requires a complete Variant layout"
-        );
-        let shredded_stats = metadata
-            .shredded_stats
-            .as_ref()
-            .map(|meta| VariantShreddedStats::from_metadata(meta, &shredded, session))
-            .transpose()?;
         Ok(Self {
             storage_dtype: storage_dtype(dtype, shredded),
             metadata: metadata.clone(),
-            shredded_stats,
         })
     }
 
@@ -193,9 +161,6 @@ pub struct VariantLayoutMetadata {
     /// Whether every SQL-null core row is also null in the shredded child.
     #[prost(bool, tag = "3")]
     shredded_is_masked: bool,
-    /// Optional logical column statistics over `shredded_dtype` (only present when `complete`).
-    #[prost(message, optional, tag = "4")]
-    shredded_stats: Option<VariantShreddedStatsMetadata>,
 }
 
 /// Layout vtable for a shredded Variant.
@@ -255,26 +220,13 @@ impl VTable for Variant {
 
 impl VariantLayout {
     /// Reuse the two child layouts produced by the ordinary struct writer.
-    #[cfg(test)]
     fn from_storage(
         dtype: DType,
         shredded: DType,
         storage: &LayoutRef,
         complete: bool,
     ) -> VortexResult<Self> {
-        Self::from_storage_with_stats(dtype, shredded, storage, complete, None)
-    }
-
-    /// Reuse the two child layouts produced by the ordinary struct writer, attaching optional
-    /// logical column statistics over `shredded`.
-    fn from_storage_with_stats(
-        dtype: DType,
-        shredded: DType,
-        storage: &LayoutRef,
-        complete: bool,
-        shredded_stats: Option<VariantShreddedStats>,
-    ) -> VortexResult<Self> {
-        let data = VariantData::try_new(&dtype, shredded, complete, shredded_stats)?;
+        let data = VariantData::try_new(&dtype, shredded, complete)?;
         let storage = storage
             .as_opt::<Struct>()
             .ok_or_else(|| vortex_err!("Variant storage writer must produce a struct layout"))?;
@@ -294,6 +246,39 @@ impl VariantLayout {
         .into_typed())
     }
 
+    /// Construct a [`VariantLayout`] directly from its `core` and `shredded` child layouts
+    /// (for example when `shredded` is wrapped in a
+    /// [`FileStatsLayout`](crate::layouts::file_stats::FileStatsLayout)).
+    fn from_children(
+        dtype: DType,
+        shredded: DType,
+        core_child: LayoutRef,
+        shredded_child: LayoutRef,
+        complete: bool,
+    ) -> VortexResult<Self> {
+        vortex_ensure_eq!(
+            core_child.row_count(),
+            shredded_child.row_count(),
+            "Variant core and shredded row counts must match"
+        );
+        vortex_ensure_eq!(
+            shredded_child.dtype(),
+            &shredded,
+            "Variant shredded child dtype mismatch"
+        );
+        let row_count = core_child.row_count();
+        let data = VariantData::try_new(&dtype, shredded, complete)?;
+        Ok(LayoutParts::new(
+            Variant,
+            dtype,
+            row_count,
+            Vec::new(),
+            OwnedLayoutChildren::layout_children(vec![core_child, shredded_child]),
+            data,
+        )
+        .into_typed())
+    }
+
     /// Whether the shredded child holds every value without any residuals in `core`.
     pub fn is_complete(&self) -> bool {
         self.data().metadata.complete
@@ -306,11 +291,6 @@ impl VariantLayout {
             .as_struct_fields()
             .field_by_index(1)
             .vortex_expect("Variant storage dtype has shredded field at index 1")
-    }
-
-    /// Logical column statistics for the shredded fields, when present (only for complete runs).
-    pub fn shredded_stats(&self) -> Option<&VariantShreddedStats> {
-        self.data().shredded_stats.as_ref()
     }
 
     fn columns(&self) -> Columns<'_> {

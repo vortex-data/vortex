@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+mod layout;
+
 use std::hash::Hash;
 use std::sync::Arc;
 
 use futures::StreamExt;
 use itertools::Itertools;
+pub use layout::FileStats;
+pub use layout::FileStatsData;
+pub use layout::FileStatsLayout;
+pub use layout::FileStatsStrategy;
+pub use layout::FileStatsTable;
+pub use layout::is_falsified_by_layout_stats;
+pub use layout::resolve_layout_field_stats;
 use parking_lot::Mutex;
 use prost::encoding::decode_varint;
 use prost::encoding::encode_varint;
@@ -930,7 +939,17 @@ impl FileStatsAccumulator {
         dtype: &DType,
         writer_ctx: &LayoutWriterContext,
     ) -> VortexResult<Self> {
-        Self::try_new(dtype, FileStatsSelection::new(), true, false, writer_ctx)
+        Self::try_new_nested_with_selection(dtype, FileStatsSelection::new(), writer_ctx)
+    }
+
+    /// Creates a nested-only accumulator with an explicit [`FileStatsSelection`] filtered by
+    /// `writer_ctx`, used by [`FileStatsStrategy`].
+    pub(crate) fn try_new_nested_with_selection(
+        dtype: &DType,
+        selection: FileStatsSelection,
+        writer_ctx: &LayoutWriterContext,
+    ) -> VortexResult<Self> {
+        Self::try_new(dtype, selection, true, false, writer_ctx)
     }
 
     /// Pushes one chunk directly into this accumulator in stream order.

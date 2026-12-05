@@ -22,8 +22,8 @@ use vortex_expr::BoundExpression;
 use vortex_expr::Expression;
 use vortex_layout::LayoutReader;
 use vortex_layout::layouts::file_stats::AggregateStats;
-use vortex_layout::layouts::variant::layout_has_variant_shredded_stats;
-use vortex_layout::layouts::variant::resolve_variant_field_stats;
+use vortex_layout::layouts::file_stats::is_falsified_by_layout_stats;
+use vortex_layout::layouts::file_stats::resolve_layout_field_stats;
 use vortex_layout::scan::layout::LayoutReaderDataSource;
 use vortex_layout::scan::metrics::ScanUsage;
 use vortex_layout::scan::scan_builder::ScanBuilder;
@@ -85,14 +85,9 @@ fn layout_reader(
         .new_reader("".into(), segment_source, session, &Default::default())?;
 
     Ok(if let Some(stats) = footer.statistics().cloned() {
-        Arc::new(
-            FileStatsLayoutReader::new(root_reader, stats, session.clone())
-                .with_layout(Arc::clone(footer.layout())),
-        )
-    } else if layout_has_variant_shredded_stats(footer.layout())? {
-        Arc::new(FileStatsLayoutReader::from_layout(
+        Arc::new(FileStatsLayoutReader::new(
             root_reader,
-            Arc::clone(footer.layout()),
+            stats,
             session.clone(),
         ))
     } else {
@@ -301,9 +296,13 @@ impl VortexFile {
     }
 
     /// Resolves file-level aggregate statistics for `path`, checking footer [`FileStatistics`]
-    /// first and then propagating shredded column statistics stored on
-    /// [`VariantLayout`](vortex_layout::layouts::variant::VariantLayout) nodes.
-    pub fn field_stats(&self, path: &FieldPath) -> VortexResult<Option<(AggregateStats, DType)>> {
+    /// first and then propagating statistics stored in
+    /// [`FileStatsLayout`](vortex_layout::layouts::file_stats::FileStatsLayout) segments beneath
+    /// the layout tree.
+    pub async fn field_stats(
+        &self,
+        path: &FieldPath,
+    ) -> VortexResult<Option<(AggregateStats, DType)>> {
         if let Some((aggs, dtype)) = self
             .footer
             .statistics()
@@ -311,7 +310,13 @@ impl VortexFile {
         {
             return Ok(Some((aggs.clone(), dtype.clone())));
         }
-        resolve_variant_field_stats(self.footer.layout(), path)
+        resolve_layout_field_stats(
+            self.footer.layout(),
+            path,
+            &self.segment_source,
+            &self.session,
+        )
+        .await
     }
 
     /// Returns `true` if file-level statistics prove the expression cannot
@@ -320,11 +325,14 @@ impl VortexFile {
     /// Row-count-aware pruning predicates are evaluated with the file's total
     /// row count as their scope.
     pub fn can_prune(&self, filter: &Expression) -> VortexResult<bool> {
+        let Some(stats) = self.footer.statistics() else {
+            return Ok(false);
+        };
+
         is_falsified_by_file_stats(
             &filter.bind(self.footer.dtype())?,
             self.footer.row_count(),
-            self.footer.statistics(),
-            Some(self.footer.layout()),
+            stats,
             &self.session,
         )
     }
@@ -336,13 +344,27 @@ impl VortexFile {
             filter.is_root_bound_to(self.dtype()),
             "File pruning predicate is bound to a different dtype"
         );
-        is_falsified_by_file_stats(
+        let Some(stats) = self.footer.statistics() else {
+            return Ok(false);
+        };
+        is_falsified_by_file_stats(filter, self.row_count(), stats, &self.session)
+    }
+
+    /// Like [`Self::can_prune_bound`], also reading segment-backed
+    /// [`FileStatsLayout`](vortex_layout::layouts::file_stats::FileStatsLayout) statistics
+    /// beneath the layout tree (such as shredded Variant column statistics).
+    pub async fn can_prune_bound_async(&self, filter: &BoundExpression) -> VortexResult<bool> {
+        if self.can_prune_bound(filter)? {
+            return Ok(true);
+        }
+        is_falsified_by_layout_stats(
             filter,
             self.row_count(),
-            self.footer.statistics(),
-            Some(self.footer.layout()),
+            self.footer.layout(),
+            &self.segment_source,
             &self.session,
         )
+        .await
     }
 
     /// Return the file's natural row splits as root-coordinate ranges.

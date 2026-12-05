@@ -40,7 +40,6 @@ use super::CORE;
 use super::SHREDDED;
 use super::Variant;
 use super::VariantLayout;
-use super::VariantShreddedStats;
 use super::sample::MAX_BUFFERED_BYTES;
 use super::sample::sample_prefix;
 use crate::LayoutRef;
@@ -48,7 +47,11 @@ use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
 use crate::VTable;
 use crate::layouts::chunked::ChunkedLayout;
+use crate::layouts::file_stats::FileStats;
 use crate::layouts::file_stats::FileStatsAccumulator;
+use crate::layouts::file_stats::FileStatsLayout;
+use crate::layouts::file_stats::FileStatsTable;
+use crate::layouts::struct_::Struct;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -184,14 +187,16 @@ impl LayoutStrategy for VariantStrategy {
                         Some(Shredding {
                             dtype: shredded_dtype,
                             complete: true,
-                        }) if ctx.allows_aggregate(&Min.id()) => {
+                        }) if ctx.allows_layout(&FileStats.id())
+                            && ctx.allows_aggregate(&Min.id()) =>
+                        {
                             Some(FileStatsAccumulator::try_new_nested(shredded_dtype, &ctx)?)
                         }
                         _ => None,
                     };
                     let ctx = ctx.clone();
                     let sink = Arc::clone(&segment_sink);
-                    let run_eof = eof.split_off();
+                    let mut run_eof = eof.split_off();
                     let session = session.clone();
                     let dtype = dtype.clone();
                     let schema = shredding.clone();
@@ -199,31 +204,43 @@ impl LayoutStrategy for VariantStrategy {
                     // A run may write statistics at EOF. Keep it running while later runs consume
                     // their input sequence IDs so an earlier writer can finish.
                     writers.push(session.handle().spawn_nested(move |_| async move {
+                        let data_eof = run_eof.split_off();
                         let layout = writer
-                            .write_stream(ctx, sink, input, run_eof, &session)
+                            .write_stream(ctx, Arc::clone(&sink), input, data_eof, &session)
                             .await?;
                         match schema {
                             Some(Shredding {
                                 dtype: shredded,
                                 complete,
                             }) => {
-                                let shredded_stats = writer_stats
-                                    .as_ref()
-                                    .map(|acc| {
-                                        VariantShreddedStats::try_new(
-                                            acc.aggregate_stats()?,
-                                            &shredded,
-                                        )
-                                    })
-                                    .transpose()?;
-                                Ok(VariantLayout::from_storage_with_stats(
-                                    dtype,
-                                    shredded,
-                                    &layout,
-                                    complete,
-                                    shredded_stats,
-                                )?
-                                .into_layout())
+                                if let Some(acc) = writer_stats.as_ref()
+                                    && let Some(st) = layout.as_opt::<Struct>()
+                                    && let (Some(core_child), Some(shredded_child)) =
+                                        (st.slot(1)?, st.slot(2)?)
+                                {
+                                    let table =
+                                        FileStatsTable::try_new(acc.aggregate_stats()?, &shredded)?;
+                                    let stats_buf = table.encode_segment()?;
+                                    let stats_segment =
+                                        sink.write(run_eof.advance(), vec![stats_buf]).await?;
+                                    let wrapped_shredded =
+                                        FileStatsLayout::new(shredded_child, stats_segment)
+                                            .into_layout();
+                                    return Ok(VariantLayout::from_children(
+                                        dtype,
+                                        shredded,
+                                        core_child,
+                                        wrapped_shredded,
+                                        complete,
+                                    )?
+                                    .into_layout());
+                                }
+                                Ok(
+                                    VariantLayout::from_storage(
+                                        dtype, shredded, &layout, complete,
+                                    )?
+                                    .into_layout(),
+                                )
                             }
                             None => VortexResult::Ok(layout),
                         }

@@ -41,6 +41,7 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
         EditionMember::array(&"vortex.pivco_bytes"),
         EditionMember::array(&"vortex.pivco_string"),
         EditionMember::dtype(&"vortex.duration"),
+        EditionMember::layout(&"vortex.file_stats"),
         EditionMember::layout(&"vortex.variant"),
     ],
 };

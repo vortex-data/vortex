@@ -21,6 +21,7 @@ arrays = [
     "vortex.pivco_string",
 ]
 layouts = [
+    "vortex.file_stats",
     "vortex.variant",
 ]
 dtypes = [
@@ -40,6 +41,7 @@ arrays = [
     "vortex.pivco_string",
 ]
 layouts = [
+    "vortex.file_stats",
     "vortex.variant",
 ]
 dtypes = [

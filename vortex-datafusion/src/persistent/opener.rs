@@ -1217,7 +1217,14 @@ impl VortexOpener {
         let Some(field_path) = extract_i64_stats_path(&vortex_expr) else {
             return Ok(None);
         };
-        let Some((aggregates, field_dtype)) = vxf.field_stats(&field_path).ok().flatten() else {
+        let segment_source = shared_segment_source(
+            &self.segment_sources,
+            &file.object_meta,
+            vxf.segment_source(),
+        );
+        let vxf = vxf.with_segment_source(segment_source);
+        let Some((aggregates, field_dtype)) = vxf.field_stats(&field_path).await.ok().flatten()
+        else {
             return Ok(None);
         };
         if !matches!(field_dtype, DType::Primitive(PType::I64, _)) {

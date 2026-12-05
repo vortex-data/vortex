@@ -4530,7 +4530,8 @@ async fn test_shredded_variant_nested_file_statistics_and_pruning() -> VortexRes
 
     let time_path = FieldPath::from_name("data").push("time_us");
     let (time_aggs, time_dtype) = file
-        .field_stats(&time_path)?
+        .field_stats(&time_path)
+        .await?
         .expect("shredded Variant field `data.time_us` should propagate across chunked runs");
     assert_eq!(
         time_dtype,
@@ -4555,11 +4556,12 @@ async fn test_shredded_variant_nested_file_statistics_and_pruning() -> VortexRes
 
     // A field shredded in only one run must not report partial file-wide stats.
     assert!(
-        file.field_stats(&FieldPath::from_name("data").push("only_c1"))?
+        file.field_stats(&FieldPath::from_name("data").push("only_c1"))
+            .await?
             .is_none()
     );
 
-    // VariantGet pruning via VariantLayout-propagated stats (zero segment I/O).
+    // VariantGet pruning via FileStatsLayout segments (without reading data or zone segments).
     let vg_time_i64 = VariantGet.new_expr(
         VariantGetOptions::new(
             VariantPath::field("time_us"),
@@ -4570,14 +4572,12 @@ async fn test_shredded_variant_nested_file_statistics_and_pruning() -> VortexRes
     let pruned_below = lt(vg_time_i64.clone(), lit(500i64))
         .bind(file.dtype())?
         .optimize_recursive()?;
-    assert!(file.can_prune_bound(&pruned_below)?);
-    assert!(file.layout_reader()?.can_prune_file(&pruned_below)?);
+    assert!(file.can_prune_bound_async(&pruned_below).await?);
 
     let kept_in_range = lt_eq(vg_time_i64, lit(500i64))
         .bind(file.dtype())?
         .optimize_recursive()?;
-    assert!(!file.can_prune_bound(&kept_in_range)?);
-    assert!(!file.layout_reader()?.can_prune_file(&kept_in_range)?);
+    assert!(!file.can_prune_bound_async(&kept_in_range).await?);
 
     // Mismatched target type on VariantGet must not prune via i64 stats.
     let vg_time_utf8 = VariantGet.new_expr(
@@ -4590,7 +4590,7 @@ async fn test_shredded_variant_nested_file_statistics_and_pruning() -> VortexRes
     let mismatched = lt(vg_time_utf8, lit("0"))
         .bind(file.dtype())?
         .optimize_recursive()?;
-    assert!(!file.can_prune_bound(&mismatched)?);
+    assert!(!file.can_prune_bound_async(&mismatched).await?);
 
     // Unshredded Variant must round-trip cleanly with no shredded stats.
     let unshredded_core = ConstantArray::new(Scalar::variant(Scalar::from(42i64)), 4).into_array();
@@ -4605,6 +4605,151 @@ async fn test_shredded_variant_nested_file_statistics_and_pruning() -> VortexRes
         .write(&mut unshredded_buf, unshredded_table.to_array_stream())
         .await?;
     let unshredded_file = SESSION.open_options().open_buffer(unshredded_buf)?;
-    assert!(unshredded_file.field_stats(&time_path)?.is_none());
+    assert!(unshredded_file.field_stats(&time_path).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_top_level_file_stats_layout_with_variant_and_regular_columns() -> VortexResult<()> {
+    use vortex_array::aggregate_fn::EmptyOptions;
+    use vortex_array::aggregate_fn::fns::max::Max;
+    use vortex_array::aggregate_fn::fns::min::Min;
+    use vortex_array::aggregate_fn::fns::null_count::NullCount;
+    use vortex_array::dtype::FieldPath;
+    use vortex_array::dtype::StructFields;
+    use vortex_array::validity::Validity;
+    use vortex_expr::ScalarFnExprExt;
+    use vortex_functions::variant_get::VariantGet;
+    use vortex_functions::variant_get::VariantGetOptions;
+    use vortex_functions::variant_get::VariantPath;
+    use vortex_layout::layouts::file_stats::FileStats;
+    use vortex_mask::Mask;
+
+    let empty_obj = Scalar::struct_(
+        DType::Struct(StructFields::empty(), Nullability::NonNullable),
+        Vec::<Scalar>::new(),
+    );
+    let core = ConstantArray::new(Scalar::variant(empty_obj), 4).into_array();
+    let shredded = StructArray::try_new(
+        FieldNames::from(["time_us"]),
+        vec![
+            PrimitiveArray::from_option_iter([Some(100i64), None, Some(250), Some(900)])
+                .into_array(),
+        ],
+        4,
+        Validity::AllValid,
+    )?
+    .into_array();
+    let table = StructArray::from_fields(&[
+        (
+            "id",
+            PrimitiveArray::from_option_iter([Some(10i64), Some(20), Some(30), None]).into_array(),
+        ),
+        (
+            "data",
+            VariantArray::try_new(core, Some(shredded))?.into_array(),
+        ),
+    ])?
+    .into_array();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .exclude_legacy_statistics()
+        .with_file_stats_layout()
+        .write(&mut buf, table.to_array_stream())
+        .await?;
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+    // Stats live in the top-level FileStatsLayout (and nested Variant shredded FileStatsLayout),
+    // with no footer FileStatistics sidecar at all.
+    assert!(file.file_stats().is_none());
+    assert!(file.footer().layout().is::<FileStats>());
+
+    // Regular column `id` resolves from the top-level FileStatsLayout.
+    let (id_stats, id_dtype) = file
+        .field_stats(&FieldPath::from_name("id"))
+        .await?
+        .expect("top-level FileStatsLayout should provide `id` stats");
+    assert_eq!(
+        id_dtype,
+        DType::Primitive(PType::I64, Nullability::Nullable)
+    );
+    assert_eq!(
+        id_stats
+            .get(&Min.bind(NumericalAggregateOpts::skip_nans()))
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<i64>()),
+        Some(10)
+    );
+    assert_eq!(
+        id_stats
+            .get(&Max.bind(NumericalAggregateOpts::skip_nans()))
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<i64>()),
+        Some(30)
+    );
+    assert_eq!(
+        id_stats
+            .get(&NullCount.bind(EmptyOptions))
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<u64>()),
+        Some(1)
+    );
+
+    // Shredded Variant field `data.time_us` resolves through top-level FileStatsLayout -> Struct
+    // -> Variant -> shredded FileStatsLayout.
+    let (ts_stats, ts_dtype) = file
+        .field_stats(&FieldPath::from_name("data").push("time_us"))
+        .await?
+        .expect("nested FileStatsLayout should provide `data.time_us` stats");
+    assert_eq!(
+        ts_dtype,
+        DType::Primitive(PType::I64, Nullability::Nullable)
+    );
+    assert_eq!(
+        ts_stats
+            .get(&Min.bind(NumericalAggregateOpts::skip_nans()))
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<i64>()),
+        Some(100)
+    );
+    assert_eq!(
+        ts_stats
+            .get(&Max.bind(NumericalAggregateOpts::skip_nans()))
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<i64>()),
+        Some(900)
+    );
+
+    // Pruning works for both regular columns and shredded Variant fields.
+    let id_out = gt(col("id"), lit(30i64))
+        .bind(file.dtype())?
+        .optimize_recursive()?;
+    assert!(file.can_prune_bound_async(&id_out).await?);
+    assert!(
+        file.layout_reader()?
+            .pruning_evaluation(&(0..4), &id_out, Mask::new_true(4))?
+            .await?
+            .all_false()
+    );
+
+    let vg_out = lt(
+        VariantGet.new_expr(
+            VariantGetOptions::new(
+                VariantPath::field("time_us"),
+                Some(DType::Primitive(PType::I64, Nullability::Nullable)),
+            ),
+            [col("data")],
+        ),
+        lit(100i64),
+    )
+    .bind(file.dtype())?
+    .optimize_recursive()?;
+    assert!(file.can_prune_bound_async(&vg_out).await?);
+
+    // Full scan reads back all 4 rows cleanly through the top-level FileStatsLayout.
+    let read_back = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_eq!(read_back.len(), 4);
     Ok(())
 }
