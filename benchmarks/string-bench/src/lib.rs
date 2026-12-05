@@ -63,6 +63,7 @@ use vortex_onpair::Config;
 use vortex_onpair::DEFAULT_CONFIG;
 use vortex_onpair::MaxDictBits;
 use vortex_onpair::OnPair;
+use vortex_pivco_bytes::PivcoString;
 
 mod codec;
 pub use codec::ColumnResult;
@@ -103,6 +104,9 @@ pub enum StringEncoder {
     /// The FSST encoder.
     #[value(name = "fsst")]
     Fsst,
+    /// The PIVCO-Huffman byte codec (`vortex.pivco_string`, unstable edition).
+    #[value(name = "pivco")]
+    Pivco,
 }
 
 impl StringEncoder {
@@ -111,6 +115,7 @@ impl StringEncoder {
         match self {
             Self::OnPair => "onpair",
             Self::Fsst => "fsst",
+            Self::Pivco => "pivco",
         }
     }
 
@@ -120,6 +125,7 @@ impl StringEncoder {
         match self {
             Self::OnPair => array.as_opt::<OnPair>().is_some(),
             Self::Fsst => array.as_opt::<FSST>().is_some(),
+            Self::Pivco => array.as_opt::<PivcoString>().is_some(),
         }
     }
 }
@@ -138,6 +144,8 @@ pub enum Candidate {
     OnPair(Config),
     /// FSST (no configuration).
     Fsst,
+    /// PIVCO-Huffman with adaptive skewed-bitmap coding (`PHA`), as the compressor scheme uses.
+    Pivco,
 }
 
 impl Candidate {
@@ -161,6 +169,7 @@ impl Candidate {
         match self {
             Self::OnPair(_) => StringEncoder::OnPair,
             Self::Fsst => StringEncoder::Fsst,
+            Self::Pivco => StringEncoder::Pivco,
         }
     }
 
@@ -172,6 +181,7 @@ impl Candidate {
         match self {
             Self::OnPair(config) => onpair_label(config),
             Self::Fsst => StringEncoder::Fsst.label().to_string(),
+            Self::Pivco => StringEncoder::Pivco.label().to_string(),
         }
     }
 }

@@ -71,6 +71,8 @@ impl Default for CompressionSession {
             &integer::SequenceScheme,
             &integer::IntRLEScheme,
             &DELTA_SCHEME,
+            // `u8` only, and only where the `unstable` edition permits `vortex.pivco_bytes`.
+            &integer::PivcoBytesScheme,
             #[cfg(feature = "pco")]
             &integer::PcoScheme,
             ////////////////////////////////////////////////////////////////////////////////////
@@ -91,6 +93,8 @@ impl Default for CompressionSession {
             // selector keeps whichever is smaller per column.
             &string::FSSTScheme,
             &ONPAIR_SCHEME,
+            // Only where the `unstable` edition permits `vortex.pivco_string`.
+            &string::PivcoStringScheme,
             &string::NullDominatedSparseScheme,
             #[cfg(feature = "zstd")]
             &string::ZstdScheme,
