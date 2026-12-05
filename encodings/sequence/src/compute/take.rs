@@ -19,7 +19,7 @@ use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 use vortex_compute::lane_kernels::IndexedSourceExt;
 use vortex_error::VortexResult;
-use vortex_error::vortex_panic;
+use vortex_error::vortex_bail;
 use vortex_mask::AllOr;
 use vortex_mask::Mask;
 
@@ -51,7 +51,7 @@ fn take_inner<T: UnsignedPType, O: SequenceValue + UnsignedPType>(
     let validity = match indices_mask.bit_buffer() {
         AllOr::All => {
             if let Err(position) = indices.try_map_into(out, value_at) {
-                vortex_panic!(
+                vortex_bail!(
                     "index {} out of bounds from {} to {}",
                     indices[position].as_(),
                     0,
@@ -69,7 +69,7 @@ fn take_inner<T: UnsignedPType, O: SequenceValue + UnsignedPType>(
         }
         AllOr::Some(bits) => {
             if let Err(position) = indices.try_map_masked_into(bits, out, value_at) {
-                vortex_panic!(
+                vortex_bail!(
                     "index {} out of bounds from {} to {}",
                     indices[position].as_(),
                     0,
@@ -139,7 +139,9 @@ mod test {
     use vortex_array::ArrayRef;
     use vortex_array::Canonical;
     use vortex_array::IntoArray;
+    use vortex_array::RecursiveCanonical;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::DictArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::compute::conformance::hegel::draw_validity;
@@ -241,27 +243,29 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "out of bounds")]
-    fn test_bounds_check() {
-        let array = Sequence::try_new_typed(0i32, 1i32, Nullability::NonNullable, 10).unwrap();
+    fn test_bounds_check() -> VortexResult<()> {
+        let array = Sequence::try_new_typed(0i32, 1i32, Nullability::NonNullable, 10)?;
         let indices = PrimitiveArray::from_iter([0i32, 20]);
-        let _array = array
-            .take(indices.into_array())
-            .unwrap()
+        let error = array
+            .take(indices.into_array())?
             .execute::<Canonical>(&mut SESSION.create_execution_ctx())
-            .unwrap();
+            .err()
+            .vortex_expect("out-of-bounds index must fail");
+        assert!(error.to_string().contains("out of bounds"), "{error}");
+        Ok(())
     }
 
     #[test]
-    #[should_panic(expected = "out of bounds")]
-    fn test_negative_index_out_of_bounds() {
-        let array = Sequence::try_new_typed(0i32, 1i32, Nullability::NonNullable, 10).unwrap();
+    fn test_negative_index_out_of_bounds() -> VortexResult<()> {
+        let array = Sequence::try_new_typed(0i32, 1i32, Nullability::NonNullable, 10)?;
         let indices = PrimitiveArray::from_iter([0i32, -1]);
-        let _array = array
-            .take(indices.into_array())
-            .unwrap()
+        let error = array
+            .take(indices.into_array())?
             .execute::<Canonical>(&mut SESSION.create_execution_ctx())
-            .unwrap();
+            .err()
+            .vortex_expect("negative index must fail");
+        assert!(error.to_string().contains("out of bounds"), "{error}");
+        Ok(())
     }
 
     #[test]
@@ -276,6 +280,29 @@ mod test {
             taken,
             PrimitiveArray::from_option_iter([Some(1i32), None, Some(-5)]),
             &mut SESSION.create_execution_ctx()
+        );
+        Ok(())
+    }
+
+    /// A corrupted file can hold dictionary codes past the end of its values. Decoding the
+    /// dictionary must report them as an error rather than panic.
+    #[test]
+    fn dict_code_out_of_bounds_is_error() -> VortexResult<()> {
+        let values = Sequence::try_new_typed(0u32, 1u32, Nullability::NonNullable, 4)?;
+        let dict = DictArray::try_new(
+            PrimitiveArray::from_iter([0u8, 1, 146, 3]).into_array(),
+            values.into_array(),
+        )?;
+        let error = dict
+            .into_array()
+            .execute::<RecursiveCanonical>(&mut SESSION.create_execution_ctx())
+            .err()
+            .vortex_expect("out-of-bounds dictionary code must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("index 146 out of bounds from 0 to 4"),
+            "{error}"
         );
         Ok(())
     }
