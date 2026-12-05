@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Fixed-size lists of non-nullable `u8`, which order lexicographically by byte.
+//! Fixed-width byte strings, which order lexicographically by unsigned byte.
 //!
-//! This is the storage of byte-string extension types such as UUID, so order-based aggregates can
-//! support it without implementing general list comparison.
+//! Order-based aggregates can use the same byte slices for fixed-size binary values and
+//! fixed-size lists of non-nullable bytes, without implementing general list comparison.
 
 use vortex_error::VortexResult;
 
@@ -48,7 +48,16 @@ impl FixedSizeBytes {
 
     /// Every value in order, including the values of null lists.
     pub(crate) fn values(&self) -> impl Iterator<Item = &[u8]> {
-        let bytes = self.elements.as_slice::<u8>();
-        (0..self.len).map(move |index| &bytes[index * self.size..(index + 1) * self.size])
+        byte_rows(self.elements.as_slice::<u8>(), self.len, self.size)
     }
+}
+
+/// Iterates over exactly `len` rows, even when all row slices are empty.
+///
+/// The caller must supply at least `len * width` bytes.
+pub(crate) fn byte_rows(bytes: &[u8], len: usize, width: usize) -> impl Iterator<Item = &[u8]> {
+    (0..len).map(move |index| {
+        let start = index * width;
+        &bytes[start..start + width]
+    })
 }

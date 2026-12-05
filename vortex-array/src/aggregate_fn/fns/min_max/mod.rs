@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Extrema aggregates that ignore null values.
+
 mod bool;
 mod decimal;
 pub use decimal::valid_range;
 mod extension;
+mod fixed_size_binary;
 mod fixed_size_list;
 mod primitive;
 mod varbinview;
@@ -20,7 +23,8 @@ use vortex_session::registry::CachedId;
 use self::bool::accumulate_bool;
 use self::decimal::accumulate_decimal;
 use self::extension::accumulate_extension;
-use self::fixed_size_list::accumulate_fixed_size_bytes;
+use self::fixed_size_binary::accumulate_fixed_size_binary;
+use self::fixed_size_list::accumulate_fixed_size_list;
 use self::primitive::accumulate_primitive;
 use self::varbinview::accumulate_varbinview;
 use crate::ArrayRef;
@@ -58,6 +62,8 @@ static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "
 /// and updated. With `skip_nans=false`, any NaN value in a float array poisons both extrema to
 /// NaN; an exact `Stat::NaNCount` statistic shortcircuits the NaN scan in either direction. The
 /// same applies to extension arrays stored as floats.
+///
+/// Fixed-size binary values are compared lexicographically by unsigned byte.
 ///
 /// The result scalars have the non-nullable version of the array dtype.
 /// This will update the stats set of the array as a side effect.
@@ -318,6 +324,7 @@ fn minmax_supported_dtype(input_dtype: &DType) -> bool {
         | DType::Decimal(..)
         | DType::Utf8(..)
         | DType::Binary(..)
+        | DType::FixedSizeBinary(..)
         | DType::Extension(..) => true,
         DType::List(element_dtype, _) => minmax_supported_dtype(element_dtype),
         DType::FixedSizeList(element_dtype, ..) => minmax_supported_dtype(element_dtype),
@@ -339,6 +346,7 @@ fn minmax_compute_supported_dtype(input_dtype: &DType) -> bool {
             | DType::Decimal(..)
             | DType::Utf8(..)
             | DType::Binary(..)
+            | DType::FixedSizeBinary(..)
             | DType::Extension(..)
     ) || is_fixed_size_bytes(input_dtype)
 }
@@ -503,8 +511,11 @@ impl AggregateFnVTable for MinMax {
                 Canonical::VarBinView(v) => accumulate_varbinview(args, partial, v, ctx),
                 Canonical::Decimal(d) => accumulate_decimal(args, partial, d, ctx),
                 Canonical::Extension(e) => accumulate_extension(args, partial, e, ctx),
+                Canonical::FixedSizeBinary(f) => {
+                    accumulate_fixed_size_binary(args, partial, f, ctx)
+                }
                 Canonical::FixedSizeList(f) if is_fixed_size_bytes(f.dtype()) => {
-                    accumulate_fixed_size_bytes(args, partial, f, ctx)
+                    accumulate_fixed_size_list(args, partial, f, ctx)
                 }
                 Canonical::Null(_) => Ok(()),
                 Canonical::Union(_) => {
@@ -514,7 +525,6 @@ impl AggregateFnVTable for MinMax {
                 | Canonical::List(_)
                 | Canonical::Map(_)
                 | Canonical::FixedSizeList(_)
-                | Canonical::FixedSizeBinary(_)
                 | Canonical::Variant(_) => {
                     vortex_bail!("Unsupported canonical type for min_max: {}", batch.dtype())
                 }
@@ -537,6 +547,25 @@ impl AggregateFnVTable for MinMax {
     ) -> VortexResult<Scalar> {
         self.to_scalar(args, partial)
     }
+}
+
+fn byte_extrema<'a>(
+    rows: impl Iterator<Item = &'a [u8]>,
+    validity: impl Iterator<Item = bool>,
+) -> Option<(&'a [u8], &'a [u8])> {
+    let mut valid_rows = rows
+        .zip(validity)
+        .filter_map(|(value, valid)| valid.then_some(value));
+    let first = valid_rows.next()?;
+    let mut min = first;
+    let mut max = first;
+
+    for value in valid_rows {
+        min = min.min(value);
+        max = max.max(value);
+    }
+
+    Some((min, max))
 }
 
 #[cfg(test)]

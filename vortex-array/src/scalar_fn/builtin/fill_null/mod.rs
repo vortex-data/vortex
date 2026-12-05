@@ -22,6 +22,7 @@ use crate::arrays::Bool;
 use crate::arrays::Constant;
 use crate::arrays::Decimal;
 use crate::arrays::Extension;
+use crate::arrays::FixedSizeBinary;
 use crate::arrays::Primitive;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::VarBinView;
@@ -228,12 +229,10 @@ impl ScalarFnVTable for FillNull {
     }
 }
 
-/// Returns whether `dtype` is or contains a dtype that fill_null does not support: a union, a
-/// variant or a fixed-size binary.
+/// Returns whether `dtype` is or contains a union or variant, which fill_null does not support.
 fn contains_unsupported_dtype(dtype: &DType) -> bool {
     match dtype {
-        // TODO(FixedSizeBinary): support once fixed-size binary arrays have a fill_null kernel.
-        DType::FixedSizeBinary(..) | DType::Union(..) | DType::Variant(_) => true,
+        DType::Union(..) | DType::Variant(_) => true,
         DType::List(element, _) | DType::FixedSizeList(element, ..) => {
             contains_unsupported_dtype(element)
         }
@@ -250,7 +249,8 @@ fn contains_unsupported_dtype(dtype: &DType) -> bool {
         | DType::Primitive(..)
         | DType::Decimal(..)
         | DType::Utf8(_)
-        | DType::Binary(_) => false,
+        | DType::Binary(_)
+        | DType::FixedSizeBinary(..) => false,
     }
 }
 
@@ -286,6 +286,10 @@ fn fill_null_canonical(
             <Extension as FillNullKernel>::fill_null(a, fill_value, ctx)?
                 .ok_or_else(|| vortex_err!("FillNullKernel for ExtensionArray returned None"))
         }
+        CanonicalView::FixedSizeBinary(a) => {
+            <FixedSizeBinary as FillNullKernel>::fill_null(a, fill_value, ctx)?
+                .ok_or_else(|| vortex_err!("FillNullKernel for FixedSizeBinaryArray returned None"))
+        }
         CanonicalView::Struct(_)
         | CanonicalView::List(_)
         | CanonicalView::FixedSizeList(_)
@@ -295,10 +299,7 @@ fn fill_null_canonical(
                 arr.dtype()
             )
         }
-        CanonicalView::Null(_)
-        | CanonicalView::FixedSizeBinary(_)
-        | CanonicalView::Union(_)
-        | CanonicalView::Variant(_) => {
+        CanonicalView::Null(_) | CanonicalView::Union(_) | CanonicalView::Variant(_) => {
             vortex_bail!("fill_null is not supported for {} arrays", arr.dtype())
         }
     }
@@ -314,10 +315,10 @@ mod tests {
     use crate::dtype::PType;
 
     #[rstest]
-    #[case::fixed_size_binary(DType::FixedSizeBinary(16, Nullable), false)]
+    #[case::fixed_size_binary(DType::FixedSizeBinary(16, Nullable), true)]
     #[case::nested_fixed_size_binary(
         DType::struct_([("a", DType::FixedSizeBinary(16, Nullable))], Nullable),
-        false
+        true
     )]
     #[case::binary(DType::Binary(Nullable), true)]
     #[case::primitive(DType::Primitive(PType::I32, Nullable), true)]
