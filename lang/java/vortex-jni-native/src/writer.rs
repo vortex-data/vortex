@@ -49,6 +49,7 @@ use vortex::error::VortexError;
 use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
+use vortex::file::ContentDefinedChunkingOptions;
 use vortex::file::DeferredMetadata;
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
@@ -128,19 +129,26 @@ fn write_queue(
     (tx, ArrayStreamAdapter::new(write_schema, rx))
 }
 
-/// Write options for `session`: its defaults, or the compact strategy, which trades read throughput
-/// for file size as Python's `VortexWriteOptions.compact()` does.
-fn session_write_options(session: &VortexSession, compact: bool) -> VortexWriteOptions {
+/// Write options for `session`: its defaults, or customized with compact compression and/or
+/// content-defined chunking.
+fn session_write_options(
+    session: &VortexSession,
+    compact: bool,
+    content_defined_chunking: bool,
+) -> VortexWriteOptions {
     let options = session.write_options();
-    if !compact {
+    if !compact && !content_defined_chunking {
         return options;
     }
-    let compressor = BtrBlocksCompressorBuilder::from_session(session).with_compact();
-    options.with_strategy(
-        WriteStrategyBuilder::from_session(session)
-            .with_btrblocks_builder(compressor)
-            .build(),
-    )
+    let mut builder = WriteStrategyBuilder::from_session(session);
+    if compact {
+        let compressor = BtrBlocksCompressorBuilder::from_session(session).with_compact();
+        builder = builder.with_btrblocks_builder(compressor);
+    }
+    if content_defined_chunking {
+        builder = builder.with_content_defined_chunking(ContentDefinedChunkingOptions::default());
+    }
+    options.with_strategy(builder.build())
 }
 
 /// Native writer holding a write-task handle and a sender that Java pushes batches into.
@@ -297,7 +305,7 @@ fn write_summary_to_java<'local>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
+pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createWithOptions(
     mut env: EnvUnowned,
     _class: JClass,
     session_ptr: jlong,
@@ -306,6 +314,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
     options: JObject,
     metadata: JObject,
     compact: jboolean,
+    content_defined_chunking: jboolean,
 ) -> jlong {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
@@ -323,8 +332,8 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
         let properties: HashMap<String, String> = extract_properties(env, &options)?;
         let metadata = extract_metadata(env, &metadata)?;
         let resolved = resolve_store(&file_path, &properties)?;
-        let write_options =
-            session_write_options(session, compact).with_metadata_segments(metadata);
+        let write_options = session_write_options(session, compact, content_defined_chunking)
+            .with_metadata_segments(metadata);
         // The same check runs inside `write`, but only once the write task is under way, where
         // it would surface as an opaque send failure on the first batch.
         write_options.validate_metadata()?;
@@ -363,7 +372,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
 /// driving the write task. The Java caller owns the underlying stream and must close
 /// it after `NativeWriter.close` returns; the native side only flushes.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStream(
+pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStreamWithOptions(
     mut env: EnvUnowned,
     _class: JClass,
     session_ptr: jlong,
@@ -371,6 +380,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStream(
     arrow_schema_addr: jlong,
     metadata: JObject,
     compact: jboolean,
+    content_defined_chunking: jboolean,
 ) -> jlong {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
@@ -390,8 +400,8 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStream(
         let metadata = extract_metadata(env, &metadata)?;
         let vm = env.get_java_vm()?;
         let writable = Arc::new(env.new_global_ref(&writable)?);
-        let write_options =
-            session_write_options(session, compact).with_metadata_segments(metadata);
+        let write_options = session_write_options(session, compact, content_defined_chunking)
+            .with_metadata_segments(metadata);
         // See the note in `create`: validate before the write task can start.
         write_options.validate_metadata()?;
 
