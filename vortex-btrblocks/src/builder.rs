@@ -75,17 +75,15 @@ impl CompressionMode {
             }
             Self::Cuda => {
                 // Keep ALP-RD, which has a CUDA decoder; FSST, which has a CUDA decoder and direct
-                // Arrow offset-based export; and string dictionaries, which the CUDA dictionary
-                // gather decodes into views over the decoded values. Other string fragmentation
-                // schemes, binary dictionaries, and standalone VarBin still require unsupported
-                // decode paths.
+                // Arrow offset-based export; string dictionaries, which the CUDA dictionary gather
+                // decodes into views over the decoded values; and integer and float sparse arrays,
+                // which have a CUDA decoder. Other string fragmentation schemes, binary
+                // dictionaries, and standalone VarBin still require unsupported decode paths.
                 excluded.extend([
                     boolean::BoolRunEndScheme.id(),
                     boolean::BoolSparseScheme.id(),
-                    integer::SparseScheme.id(),
                     integer::IntRLEScheme.id(),
                     float::FloatRLEScheme.id(),
-                    float::NullDominatedSparseScheme.id(),
                     string::NullDominatedSparseScheme.id(),
                     fixed_size_list::FixedSizeListSparseScheme.id(),
                     binary::BinaryDictScheme.id(),
