@@ -12,7 +12,7 @@ plugins {
 
 spotless {
     java {
-        target(fileTree("vortex-spark/common") { include("**/*.java") })
+        target(fileTree("vortex-spark") { include("common/src/**/*.java", "spark4/src/**/*.java") })
         palantirJavaFormat().formatJavadoc(true)
         licenseHeaderFile("${rootProject.projectDir}/.spotless/java-license-header.txt")
         removeUnusedImports()
@@ -24,7 +24,7 @@ spotless {
         targetExcludeIfContentContains("// spotless:disabled")
     }
     scala {
-        target(fileTree("vortex-spark/common") { include("**/*.scala") })
+        target(fileTree("vortex-spark") { include("common/src/**/*.scala", "spark4/src/**/*.scala") })
         scalafmt("3.9.10")
         licenseHeaderFile(
             "${rootProject.projectDir}/.spotless/java-license-header.txt",
