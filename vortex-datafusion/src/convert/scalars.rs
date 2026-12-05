@@ -907,13 +907,8 @@ mod tests {
         let id = scalar.as_struct().field("id").vortex_expect("id field");
         assert_eq!(
             id.as_extension().to_storage_scalar(),
-            Scalar::fixed_size_list(
-                DType::Primitive(PType::U8, Nullability::NonNullable),
-                b"0123456789abcdef"
-                    .iter()
-                    .copied()
-                    .map(Scalar::from)
-                    .collect(),
+            Scalar::fixed_size_binary(
+                ByteBuffer::copy_from(b"0123456789abcdef"),
                 Nullability::NonNullable,
             )
         );

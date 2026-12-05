@@ -29,13 +29,13 @@ pub trait ExtDTypePlugin: 'static + Send + Sync + Debug {
     /// Reconstructs an extension dtype from serialized metadata and its stored storage dtype.
     ///
     /// The blanket implementation for [`ExtVTable`] reconstructs and validates the metadata, then
-    /// checks the declared storage against `storage_dtype`. The returned dtype has exactly that
-    /// storage dtype, including top-level and nested nullability.
+    /// checks the declared storage against `storage_dtype`. An exact match to an explicitly
+    /// supported historical representation also decodes to the current storage dtype.
     ///
     /// # Errors
     ///
     /// Returns an error if metadata reconstruction or validation fails, or if the declaration with
-    /// the stored top-level nullability differs from `storage_dtype`.
+    /// the stored top-level nullability differs from `storage_dtype` and no migration matches.
     fn deserialize(&self, data: &[u8], storage_dtype: DType) -> VortexResult<ExtDTypeRef>;
 }
 
@@ -46,6 +46,16 @@ impl<V: ExtVTable> ExtDTypePlugin for V {
 
     fn deserialize(&self, data: &[u8], storage_dtype: DType) -> VortexResult<ExtDTypeRef> {
         let stored_metadata = ExtVTable::deserialize_metadata(self, data)?;
+
+        if let Some(legacy) = V::legacy_storage(storage_dtype.nullability())
+            && legacy.dtype == storage_dtype
+        {
+            let metadata =
+                self.metadata_from_storage(stored_metadata, &storage_dtype.as_nullable())?;
+            let dtype =
+                ExtDType::try_with_vtable(self.clone(), metadata, storage_dtype.nullability())?;
+            return Ok(dtype.erased());
+        }
 
         Ok(
             ExtDType::try_from_storage_with_vtable(self.clone(), stored_metadata, storage_dtype)?

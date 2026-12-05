@@ -8,9 +8,7 @@ use jni::objects::JClass;
 use jni::objects::JString;
 use jni::sys::jlong;
 use vortex::VortexSessionDefault;
-use vortex::editions::CORE_2026_08_3;
 use vortex::editions::EditionSessionExt;
-use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
@@ -26,9 +24,6 @@ use crate::errors::try_or_throw;
 /// an opaque pointer that Java must pass to [`Java_dev_vortex_jni_NativeSession_free`].
 pub(crate) fn new_session() -> Box<VortexSession> {
     let session = VortexSession::default().with_handle(RUNTIME.handle());
-    session
-        .enable_edition(CORE_2026_08_3)
-        .vortex_expect("JNI-supported draft core edition is registered");
     vortex_parquet_variant::initialize(&session);
     vortex_spatial::initialize(&session);
     Box::new(session)

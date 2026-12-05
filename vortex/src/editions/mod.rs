@@ -15,7 +15,7 @@
 //! rejects an ID that is not permitted unless the writer explicitly disables edition enforcement.
 //!
 //! The default file writer resolves the session's enabled editions at write time. The facade
-//! enables the newest frozen `core` edition, [`crate::editions::CORE_2026_08_3`]. Other editions
+//! enables [`crate::editions::DEFAULT_CORE_EDITION`]. Other editions
 //! must be enabled explicitly or by initializing their owning plugin.
 
 #[cfg(test)]
@@ -43,6 +43,7 @@ pub use vortex_edition::declarations::core::CORE_2026_08_0;
 pub use vortex_edition::declarations::core::CORE_2026_08_1;
 pub use vortex_edition::declarations::core::CORE_2026_08_2;
 pub use vortex_edition::declarations::core::CORE_2026_08_3;
+pub use vortex_edition::declarations::core::CORE_2026_12_0;
 pub use vortex_edition::declarations::preview;
 pub use vortex_edition::declarations::preview::PREVIEW_2026_08_0;
 pub use vortex_edition::declarations::preview::PREVIEW_2026_11_0;
@@ -69,8 +70,7 @@ pub fn register_default_editions(session: &VortexSession) {
 
 /// Enable the default Vortex editions for writing.
 ///
-/// This selects the newest frozen `core` edition. All declarations must have been registered
-/// first with [`register_default_editions`].
+/// All declarations must have been registered first with [`register_default_editions`].
 pub fn enable_default_editions(session: &VortexSession) {
     session
         .enable_edition(DEFAULT_CORE_EDITION)

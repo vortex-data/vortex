@@ -583,7 +583,6 @@ fn can_push_projection_aggregate(
         return false;
     }
 
-    // UUID is backed by FixedSizeList which aggregations can't compute over
     if dtype.as_extension_opt().is_some_and(|ext| ext.is::<Uuid>())
         && !matches!(aggregate, PushedAggregate::Count)
     {

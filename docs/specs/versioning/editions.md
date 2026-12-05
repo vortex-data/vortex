@@ -72,6 +72,13 @@ freezes, its members can change or be removed. Except for `UNSTABLE`, Vortex-mai
 formats are expected to remain compatible unless a defect blocks promotion into `core`, while
 independent plugin projects state their own policy.
 
+### `core2026.12.0`
+
+- `array`: `vortex.fixed_size_binary`
+
+New UUID files use this edition or another enabled edition that permits FixedSizeBinary. Readers
+still accept the FixedSizeList storage used by earlier UUID files.
+
 ### `unstable`
 
 `UNSTABLE` is a draft edition that never freezes. It holds formats whose contracts are still
@@ -120,7 +127,7 @@ four kinds of component:
 | ------------------- | -------------------------------------------------------------------------------------- |
 | Arrays              | Check the serializer's returned wire ID and every serialized child recursively.        |
 | Layouts             | Check every serialized layout ID. The writing strategy must use permitted layouts.     |
-| Extension dtypes    | Check all extension dtypes in the schema, including nested ones, before writing bytes. |
+| Dtypes              | Check extension dtypes and FixedSizeBinary in the schema, including nested dtypes, before writing bytes. |
 | Aggregate functions | Check every function stored in a zone map against the edition and its format contract. |
 
 A forbidden zone-map aggregate causes the write to fail. Silently omitting it would change which
