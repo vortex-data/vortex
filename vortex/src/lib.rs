@@ -484,6 +484,7 @@ mod test {
     use vortex_expr::gt;
     use vortex_expr::lit;
     use vortex_expr::root;
+    use vortex_file::ContentDefinedChunkingOptions;
     use vortex_file::OpenOptionsSessionExt;
     use vortex_file::WriteOptionsSessionExt;
     use vortex_file::WriteStrategyBuilder;
@@ -626,6 +627,44 @@ mod test {
             .await?;
 
         // [compact read]
+        let recovered_array = session
+            .open_options()
+            .open_path(path.clone())
+            .await?
+            .scan()?
+            .into_array_stream()?
+            .read_all()
+            .await?;
+
+        assert_arrays_eq!(recovered_array, array, &mut session.create_execution_ctx());
+
+        std::fs::remove_file(&path)?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cdc_read_write() -> VortexResult<()> {
+        let session = VortexSession::default();
+
+        // [cdc write]
+        let array = PrimitiveArray::new(buffer![0u64, 1, 2, 3, 4], Validity::NonNullable);
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("example_cdc.vortex");
+
+        session
+            .write_options()
+            .with_strategy(
+                WriteStrategyBuilder::from_session(&session)
+                    .with_content_defined_chunking(ContentDefinedChunkingOptions::default())
+                    .build(),
+            )
+            .write(
+                &mut tokio::fs::File::create(&path).await?,
+                array.clone().into_array().to_array_stream(),
+            )
+            .await?;
+        // [cdc write]
+
         let recovered_array = session
             .open_options()
             .open_path(path.clone())
