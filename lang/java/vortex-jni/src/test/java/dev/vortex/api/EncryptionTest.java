@@ -268,7 +268,7 @@ public final class EncryptionTest {
                 2,
                 NativeFiles.readStatistics(session, uri, Map.of(), decryption).size());
 
-        try (DataSource ds = DataSource.open(session, uri, decryption)) {
+        try (DataSource ds = DataSource.open(session, uri, Map.of(), decryption)) {
             assertEquals(List.of("1:one", "2:two"), readRows(ds, alloc, ScanOptions.of()));
         }
         assertEquals(3, calls.get());
@@ -276,7 +276,7 @@ public final class EncryptionTest {
         FileDecryption failing = FileDecryption.of(metadata -> {
             throw new IOException("kms unavailable");
         });
-        assertThrows(RuntimeException.class, () -> DataSource.open(session, uri, failing));
+        assertThrows(RuntimeException.class, () -> DataSource.open(session, uri, Map.of(), failing));
     }
 
     @Test
