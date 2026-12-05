@@ -1,14 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::fmt;
+use std::hash::Hash;
+use std::hash::Hasher;
+use std::mem::discriminant;
 use std::sync::Arc;
+#[cfg(feature = "object_store")]
+use std::sync::Weak;
 use std::time::Instant;
 
 use futures::FutureExt;
 use futures::StreamExt;
+use futures::future;
 use futures::future::BoxFuture;
 use futures::stream;
 use futures::stream::BoxStream;
+#[cfg(feature = "object_store")]
+use object_store::ObjectStore;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
@@ -21,6 +30,8 @@ use vortex_metrics::Label;
 use vortex_metrics::MetricBuilder;
 use vortex_metrics::MetricsRegistry;
 use vortex_metrics::Timer;
+
+use crate::filesystem::FileGeneration;
 
 /// Configuration for coalescing nearby I/O requests into single operations.
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +89,78 @@ impl CoalesceConfig {
     }
 }
 
+/// Identifies the backing storage scope of a [`VortexReadAt`] source for cross-file caches.
+///
+/// Two sources with the same relative path (for example `"data/part-0.vortex"` in two different
+/// buckets or `InMemory` object stores) receive distinct [`CacheScope`] values so they never
+/// collide in a session-wide cache.
+#[derive(Clone)]
+pub enum CacheScope {
+    /// The process's local OS filesystem.
+    LocalFileSystem,
+    /// A specific [`ObjectStore`] instance, identified by its heap allocation.
+    ///
+    /// Holding a [`Weak`] reference keeps the allocation's address reserved until the cache entry
+    /// is evicted, so a newly created store cannot reuse the address of a dropped store's entry.
+    #[cfg(feature = "object_store")]
+    ObjectStore(Weak<dyn ObjectStore>),
+    /// Caller-scoped named namespace (for example in-memory buffers or custom readables whose
+    /// caller-supplied keys already distinguish distinct files).
+    Named,
+}
+
+impl CacheScope {
+    /// Returns a [`CacheScope`] scoped to `store`.
+    #[cfg(feature = "object_store")]
+    pub fn object_store(store: &Arc<dyn ObjectStore>) -> Self {
+        Self::ObjectStore(Arc::downgrade(store))
+    }
+
+    #[cfg(feature = "object_store")]
+    fn object_store_addr(store: &Weak<dyn ObjectStore>) -> usize {
+        store.as_ptr().cast::<()>().addr()
+    }
+}
+
+impl fmt::Debug for CacheScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocalFileSystem => f.write_str("LocalFileSystem"),
+            #[cfg(feature = "object_store")]
+            Self::ObjectStore(store) => f
+                .debug_tuple("ObjectStore")
+                .field(&Self::object_store_addr(store))
+                .finish(),
+            Self::Named => f.write_str("Named"),
+        }
+    }
+}
+
+impl PartialEq for CacheScope {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::LocalFileSystem, Self::LocalFileSystem) | (Self::Named, Self::Named) => true,
+            #[cfg(feature = "object_store")]
+            (Self::ObjectStore(a), Self::ObjectStore(b)) => {
+                Self::object_store_addr(a) == Self::object_store_addr(b)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for CacheScope {}
+
+impl Hash for CacheScope {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        discriminant(self).hash(state);
+        #[cfg(feature = "object_store")]
+        if let Self::ObjectStore(store) = self {
+            Self::object_store_addr(store).hash(state);
+        }
+    }
+}
+
 /// The unified read trait for Vortex I/O sources.
 ///
 /// This trait provides async positional reads to underlying storage and is used by the vortex-file
@@ -86,6 +169,14 @@ pub trait VortexReadAt: Send + Sync + 'static {
     /// URI for debugging/logging. Returns `None` for anonymous sources.
     fn uri(&self) -> Option<&Arc<str>> {
         None
+    }
+
+    /// Storage scope for cross-file caches (such as the session footer cache).
+    ///
+    /// Defaults to [`CacheScope::Named`]. Implementations backed by a shared storage system
+    /// override this so identical relative paths in different stores never collide.
+    fn cache_scope(&self) -> CacheScope {
+        CacheScope::Named
     }
 
     /// Configuration for merging nearby I/O requests into fewer, larger reads.
@@ -107,6 +198,16 @@ pub trait VortexReadAt: Send + Sync + 'static {
 
     /// Asynchronously get the number of bytes of the underlying source.
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>>;
+
+    /// Asynchronously get the [`FileGeneration`] of the underlying source, which cross-file
+    /// caches use to detect a file that was replaced at the same path.
+    ///
+    /// Defaults to `None`, for sources that cannot change or whose callers supply a key that
+    /// already identifies their contents. A generation that holds a size lets the caller skip a
+    /// separate [`VortexReadAt::size`] request.
+    fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+        future::ready(Ok(None)).boxed()
+    }
 
     /// Request an asynchronous positional read. Results will be returned as a [`BufferHandle`].
     ///
@@ -144,6 +245,10 @@ impl VortexReadAt for Arc<dyn VortexReadAt> {
         self.as_ref().uri()
     }
 
+    fn cache_scope(&self) -> CacheScope {
+        self.as_ref().cache_scope()
+    }
+
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
         self.as_ref().coalesce_config()
     }
@@ -154,6 +259,10 @@ impl VortexReadAt for Arc<dyn VortexReadAt> {
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
         self.as_ref().size()
+    }
+
+    fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+        self.as_ref().generation()
     }
 
     fn read_at(
@@ -175,6 +284,10 @@ impl<R: VortexReadAt> VortexReadAt for Arc<R> {
         self.as_ref().uri()
     }
 
+    fn cache_scope(&self) -> CacheScope {
+        self.as_ref().cache_scope()
+    }
+
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
         self.as_ref().coalesce_config()
     }
@@ -185,6 +298,10 @@ impl<R: VortexReadAt> VortexReadAt for Arc<R> {
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
         self.as_ref().size()
+    }
+
+    fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+        self.as_ref().generation()
     }
 
     fn read_at(
@@ -340,6 +457,10 @@ impl<T: VortexReadAt + Clone> VortexReadAt for InstrumentedReadAt<T> {
         self.read.uri()
     }
 
+    fn cache_scope(&self) -> CacheScope {
+        self.read.cache_scope()
+    }
+
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
         self.read.coalesce_config()
     }
@@ -350,6 +471,10 @@ impl<T: VortexReadAt + Clone> VortexReadAt for InstrumentedReadAt<T> {
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
         self.read.size()
+    }
+
+    fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+        self.read.generation()
     }
 
     fn read_at(

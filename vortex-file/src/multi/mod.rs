@@ -7,12 +7,17 @@ mod session;
 mod uri;
 
 use std::sync::Arc;
+#[cfg(feature = "object_store")]
+use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream;
+#[cfg(feature = "object_store")]
+use object_store::ObjectStore;
 use session::CachedFile;
+use session::FooterCacheKey;
 pub use session::MultiFileSession;
 use session::MultiFileSessionExt;
 use tracing::debug;
@@ -21,8 +26,13 @@ use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_io::VortexReadAt;
+use vortex_io::filesystem::FileGeneration;
 use vortex_io::filesystem::FileListing;
 use vortex_io::filesystem::FileSystemRef;
+#[cfg(feature = "object_store")]
+use vortex_io::object_store::ObjectStoreFileSystem;
+#[cfg(feature = "object_store")]
+use vortex_io::session::RuntimeSessionExt;
 use vortex_layout::LayoutReaderRef;
 use vortex_layout::scan::multi::LayoutReaderFactory;
 use vortex_layout::scan::multi::MultiLayoutDataSource;
@@ -209,11 +219,13 @@ impl MultiFileDataSource {
 //  coalescing and concurrency configs, so we need to re-tune for local disk.
 #[cfg(feature = "object_store")]
 fn create_local_filesystem(session: &VortexSession) -> VortexResult<FileSystemRef> {
-    use vortex_io::object_store::ObjectStoreFileSystem;
-    use vortex_io::session::RuntimeSessionExt;
+    static LOCAL_STORE: LazyLock<Arc<dyn ObjectStore>> =
+        LazyLock::new(|| Arc::new(object_store::local::LocalFileSystem::default()));
 
-    let store = Arc::new(object_store::local::LocalFileSystem::default());
-    let fs: FileSystemRef = Arc::new(ObjectStoreFileSystem::new(store, session.handle()));
+    let fs: FileSystemRef = Arc::new(ObjectStoreFileSystem::new(
+        Arc::clone(&LOCAL_STORE),
+        session.handle(),
+    ));
     Ok(fs)
 }
 
@@ -236,21 +248,30 @@ async fn open_file(
 
     let source = fs.open_read(&file.path).await?;
     let key = source.uri().is_none().then_some(file.path.as_str());
-    open_cached(session, key, source, file.size, open_options_fn).await
+    let generation = file
+        .generation
+        .clone()
+        .or_else(|| file.size.map(FileGeneration::from_size));
+    open_cached(session, key, source, generation, open_options_fn).await
 }
 
 /// Open a Vortex file and cache its footer on the session.
-/// Subsequent calls to this function will reuse the footer from cache. When the options include
-/// user-defined metadata, the metadata is cached too, and later opens that include it do not
-/// read it again.
 ///
-/// "key" is the optional cache key provided by user. If it's not found,
-/// source.uri() is probed. If there's no uri(), open_cached errors.
+/// Subsequent calls for the same storage scope, path, and [`FileGeneration`] reuse the cached
+/// footer. When the options include user-defined metadata, the metadata is cached too, and later
+/// opens of the same generation that include it do not read it again.
+///
+/// `key` is the optional cache key provided by the caller. If `None`, `source.uri()` is used; if
+/// neither is present, `open_cached` returns an error.
+///
+/// `generation` is the generation the caller already knows, for example from a listing. If
+/// `None`, it is read from [`VortexReadAt::generation`], and its size then replaces the separate
+/// size request of the open.
 pub async fn open_cached(
     session: &VortexSession,
     mut key: Option<&str>,
     source: Arc<dyn VortexReadAt>,
-    file_size: Option<u64>,
+    generation: Option<FileGeneration>,
     open_options_fn: &(dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync),
 ) -> VortexResult<VortexFile> {
     let uri = source.uri().cloned();
@@ -261,18 +282,31 @@ pub async fn open_cached(
         vortex_bail!("Missing cache key");
     };
 
+    let cache_key = FooterCacheKey {
+        scope: source.cache_scope(),
+        path: key.to_string(),
+    };
+
+    let generation = match generation {
+        Some(generation) => Some(generation),
+        None => source.generation().await?,
+    };
+
     let mut options = open_options_fn(session.open_options());
-    if let Some(size) = file_size {
+    if let Some(size) = generation.as_ref().and_then(|g| g.size) {
         options = options.with_file_size(size);
     }
 
     let wants_metadata = options.includes_metadata();
-    let cached = session.multi_file().get_file(key);
+    let cached = session
+        .multi_file()
+        .get_file(&cache_key, generation.as_ref());
     let Some(cached) = cached else {
         let file = options.open(source).await?;
         session.multi_file().put_file(
-            key,
+            cache_key,
             CachedFile {
+                generation,
                 footer: file.footer().clone(),
                 metadata: wants_metadata.then(|| Arc::clone(file.metadata())),
             },
@@ -292,8 +326,9 @@ pub async fn open_cached(
 
     let file = options.open(source).await?;
     session.multi_file().put_file(
-        key,
+        cache_key,
         CachedFile {
+            generation,
             footer: cached.footer,
             metadata: Some(Arc::clone(file.metadata())),
         },
@@ -328,16 +363,31 @@ impl LayoutReaderFactory for VortexFileReaderFactory {
 mod tests {
     use std::fmt;
     use std::ops::Range;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
+    #[cfg(feature = "object_store")]
+    use object_store::ObjectStoreExt;
+    #[cfg(feature = "object_store")]
+    use object_store::PutPayload;
+    #[cfg(feature = "object_store")]
+    use object_store::memory::InMemory;
+    #[cfg(feature = "object_store")]
+    use object_store::path::Path as ObjectPath;
+    use futures::FutureExt;
+    use futures::future::BoxFuture;
     use rstest::rstest;
     use vortex_array::IntoArray;
+    use vortex_array::buffer::BufferHandle;
     use vortex_array::dtype::Nullability;
     use vortex_array::stats::Precision;
+    use vortex_buffer::Alignment;
     use vortex_buffer::ByteBuffer;
     use vortex_buffer::ByteBufferMut;
     use vortex_buffer::buffer;
     use vortex_expr::Expression;
     use vortex_expr::pack;
+    use vortex_io::CacheScope;
     use vortex_io::VortexReadAt;
     use vortex_io::filesystem::FileSystem;
     use vortex_io::session::RuntimeSession;
@@ -411,8 +461,12 @@ mod tests {
 
         // A concurrent footer-only open can finish after the metadata open.
         session.multi_file().put_file(
-            "file",
+            FooterCacheKey {
+                scope: CacheScope::Named,
+                path: "file".to_string(),
+            },
             CachedFile {
+                generation: None,
                 footer: file.footer().clone(),
                 metadata: None,
             },
@@ -429,7 +483,13 @@ mod tests {
         let bytes = write_metadata_file(&session, expected.clone()).await?;
         let file = open_cached_file(&session, bytes, true).await?;
         assert_eq!(file.metadata_segment("key"), Some(&expected));
-        let cached = session.multi_file().get_file("file");
+        let cached = session.multi_file().get_file(
+            &FooterCacheKey {
+                scope: CacheScope::Named,
+                path: "file".to_string(),
+            },
+            None,
+        );
         assert!(cached.is_some_and(|file| file.metadata.is_none()));
         Ok(())
     }
@@ -457,10 +517,7 @@ mod tests {
                 "b.vortex" => self.b.len(),
                 _ => return Ok(None),
             };
-            Ok(Some(FileListing {
-                path: path.to_string(),
-                size: Some(size as u64),
-            }))
+            Ok(Some(FileListing::new(path, Some(size as u64))))
         }
 
         async fn open_read(&self, path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
@@ -506,14 +563,8 @@ mod tests {
         });
         let include = |options: VortexOpenOptions| options.include_metadata();
 
-        let a_listing = FileListing {
-            path: "a.vortex".to_string(),
-            size: None,
-        };
-        let b_listing = FileListing {
-            path: "b.vortex".to_string(),
-            size: None,
-        };
+        let a_listing = FileListing::new("a.vortex", None);
+        let b_listing = FileListing::new("b.vortex", None);
         let fa = open_file(&fs, &a_listing, &session, &include).await?;
         let fb = open_file(&fs, &b_listing, &session, &include).await?;
 
@@ -585,6 +636,275 @@ mod tests {
             )
             .await?;
         assert_eq!(actual_rows, expected_rows);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn generation_change_invalidates_cached_footer_and_metadata() -> VortexResult<()> {
+        let session = metadata_session();
+        let meta_v1 = ByteBuffer::copy_from(b"meta-v1");
+        let meta_v2 = ByteBuffer::copy_from(b"meta-v2");
+        let bytes_v1 = write_metadata_file(&session, meta_v1.clone()).await?;
+        let bytes_v2 = write_metadata_file(&session, meta_v2.clone()).await?;
+        assert_eq!(bytes_v1.len(), bytes_v2.len());
+
+        let gen_v1 = FileGeneration {
+            size: Some(bytes_v1.len() as u64),
+            last_modified: Some((1_700_000_000, 0)),
+            e_tag: Some("\"1\"".to_string()),
+            version: None,
+        };
+        let gen_v2 = FileGeneration {
+            e_tag: Some("\"2\"".to_string()),
+            ..gen_v1.clone()
+        };
+
+        let first = open_cached(
+            &session,
+            Some("same.vortex"),
+            Arc::new(bytes_v1),
+            Some(gen_v1.clone()),
+            &|opts| opts.with_include_metadata(true),
+        )
+        .await?;
+        assert_eq!(first.metadata_segment("key"), Some(&meta_v1));
+
+        // Unchanged generation hits cache even when the source is empty.
+        let cached = open_cached(
+            &session,
+            Some("same.vortex"),
+            Arc::new(ByteBuffer::empty()),
+            Some(gen_v1),
+            &|opts| opts.with_include_metadata(true),
+        )
+        .await?;
+        assert_eq!(cached.metadata_segment("key"), Some(&meta_v1));
+
+        // Same size and timestamp but different ETag invalidates both footer and metadata.
+        let second_footer_only = open_cached(
+            &session,
+            Some("same.vortex"),
+            Arc::new(bytes_v2.clone()),
+            Some(gen_v2.clone()),
+            &|opts| opts.with_include_metadata(false),
+        )
+        .await?;
+        assert_eq!(second_footer_only.metadata_segment("key"), None);
+
+        // A footer-only insert for the new generation must not retain v1's cached metadata.
+        let second_with_meta = open_cached(
+            &session,
+            Some("same.vortex"),
+            Arc::new(bytes_v2),
+            Some(gen_v2),
+            &|opts| opts.with_include_metadata(true),
+        )
+        .await?;
+        assert_eq!(second_with_meta.metadata_segment("key"), Some(&meta_v2));
+        Ok(())
+    }
+
+    /// Reads from a buffer and counts the metadata requests that an open sends.
+    struct MetadataCountingRead {
+        bytes: ByteBuffer,
+        generation: FileGeneration,
+        size_calls: Arc<AtomicUsize>,
+        generation_calls: Arc<AtomicUsize>,
+    }
+
+    impl VortexReadAt for MetadataCountingRead {
+        fn concurrency(&self) -> usize {
+            1
+        }
+
+        fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
+            self.size_calls.fetch_add(1, Ordering::Relaxed);
+            self.bytes.size()
+        }
+
+        fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+            self.generation_calls.fetch_add(1, Ordering::Relaxed);
+            let generation = self.generation.clone();
+            async move { Ok(Some(generation)) }.boxed()
+        }
+
+        fn read_at(
+            &self,
+            offset: u64,
+            length: usize,
+            alignment: Alignment,
+        ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
+            self.bytes.read_at(offset, length, alignment)
+        }
+    }
+
+    #[tokio::test]
+    async fn source_generation_replaces_size_request() -> VortexResult<()> {
+        let session = metadata_session();
+        let bytes = write_metadata_file(&session, ByteBuffer::copy_from(b"meta")).await?;
+        let size_calls = Arc::new(AtomicUsize::new(0));
+        let generation_calls = Arc::new(AtomicUsize::new(0));
+
+        let open = || {
+            let source = MetadataCountingRead {
+                generation: FileGeneration {
+                    e_tag: Some("\"1\"".to_string()),
+                    ..FileGeneration::from_size(bytes.len() as u64)
+                },
+                bytes: bytes.clone(),
+                size_calls: Arc::clone(&size_calls),
+                generation_calls: Arc::clone(&generation_calls),
+            };
+            open_cached(&session, Some("counted"), Arc::new(source), None, &|opts| opts)
+        };
+
+        // A miss and then a hit each send one generation request and no size request.
+        open().await?;
+        open().await?;
+
+        assert_eq!(generation_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(size_calls.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "object_store")]
+    #[tokio::test]
+    async fn object_store_replacement_invalidates_open_without_listing() -> VortexResult<()> {
+        let session = metadata_session();
+        let meta_v1 = ByteBuffer::copy_from(b"rev-1");
+        let meta_v2 = ByteBuffer::copy_from(b"rev-2");
+        let bytes_v1 = write_metadata_file(&session, meta_v1.clone()).await?;
+        let bytes_v2 = write_metadata_file(&session, meta_v2.clone()).await?;
+        assert_eq!(bytes_v1.len(), bytes_v2.len());
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let fs = ObjectStoreFileSystem::new(Arc::clone(&store), session.handle());
+        let path = ObjectPath::from("replaced.vortex");
+
+        // Opens without a generation, as DuckDB, Python and JNI do, read it from the source.
+        let open = || async {
+            let source = fs.open_read("replaced.vortex").await?;
+            open_cached(&session, None, source, None, &|opts| {
+                opts.with_include_metadata(true)
+            })
+            .await
+        };
+
+        store
+            .put(&path, PutPayload::from_bytes(bytes_v1.into_bytes()))
+            .await?;
+        assert_eq!(open().await?.metadata_segment("key"), Some(&meta_v1));
+
+        store
+            .put(&path, PutPayload::from_bytes(bytes_v2.into_bytes()))
+            .await?;
+        assert_eq!(open().await?.metadata_segment("key"), Some(&meta_v2));
+        Ok(())
+    }
+
+    #[cfg(feature = "object_store")]
+    #[tokio::test]
+    async fn object_store_scope_isolates_identical_relative_paths() -> VortexResult<()> {
+        let session = metadata_session();
+        let meta_a = ByteBuffer::copy_from(b"store-a");
+        let meta_b = ByteBuffer::copy_from(b"store-b");
+        let bytes_a = write_metadata_file(&session, meta_a.clone()).await?;
+        let bytes_b = write_metadata_file(&session, meta_b.clone()).await?;
+        assert_eq!(bytes_a.len(), bytes_b.len());
+        let size = bytes_a.len() as u64;
+
+        let store_a: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store_b: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        store_a
+            .put(
+                &ObjectPath::from("part.vortex"),
+                PutPayload::from_bytes(bytes_a.into_bytes()),
+            )
+            .await?;
+        store_b
+            .put(
+                &ObjectPath::from("part.vortex"),
+                PutPayload::from_bytes(bytes_b.into_bytes()),
+            )
+            .await?;
+
+        let fs_a: FileSystemRef = Arc::new(ObjectStoreFileSystem::new(
+            Arc::clone(&store_a),
+            session.handle(),
+        ));
+        let fs_b: FileSystemRef = Arc::new(ObjectStoreFileSystem::new(
+            Arc::clone(&store_b),
+            session.handle(),
+        ));
+
+        // Use identical size-only listings so only the backing store distinguishes the two files.
+        let listing = FileListing::new("part.vortex", Some(size));
+        let include = |opts: VortexOpenOptions| opts.include_metadata();
+
+        let file_a = open_file(&fs_a, &listing, &session, &include).await?;
+        let file_b = open_file(&fs_b, &listing, &session, &include).await?;
+
+        assert_eq!(file_a.metadata_segment("key"), Some(&meta_a));
+        assert_eq!(file_b.metadata_segment("key"), Some(&meta_b));
+        assert!(
+            session
+                .multi_file()
+                .get_footer(
+                    &CacheScope::object_store(&store_a),
+                    "part.vortex",
+                    listing.generation.as_ref(),
+                )
+                .is_some()
+        );
+        assert!(
+            session
+                .multi_file()
+                .get_footer(
+                    &CacheScope::object_store(&store_b),
+                    "part.vortex",
+                    listing.generation.as_ref(),
+                )
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "object_store")]
+    #[tokio::test]
+    async fn object_store_replacement_invalidates_multi_file_cache() -> VortexResult<()> {
+        let session = metadata_session();
+        let meta_v1 = ByteBuffer::copy_from(b"rev-1");
+        let meta_v2 = ByteBuffer::copy_from(b"rev-2");
+        let bytes_v1 = write_metadata_file(&session, meta_v1.clone()).await?;
+        let bytes_v2 = write_metadata_file(&session, meta_v2.clone()).await?;
+        assert_eq!(bytes_v1.len(), bytes_v2.len());
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let fs: FileSystemRef = Arc::new(ObjectStoreFileSystem::new(
+            Arc::clone(&store),
+            session.handle(),
+        ));
+        let include = |opts: VortexOpenOptions| opts.include_metadata();
+
+        store
+            .put(
+                &ObjectPath::from("replaced.vortex"),
+                PutPayload::from_bytes(bytes_v1.into_bytes()),
+            )
+            .await?;
+        let listing_v1 = fs.head("replaced.vortex").await?.expect("v1 exists");
+        let file_v1 = open_file(&fs, &listing_v1, &session, &include).await?;
+        assert_eq!(file_v1.metadata_segment("key"), Some(&meta_v1));
+
+        store
+            .put(
+                &ObjectPath::from("replaced.vortex"),
+                PutPayload::from_bytes(bytes_v2.into_bytes()),
+            )
+            .await?;
+        let listing_v2 = fs.head("replaced.vortex").await?.expect("v2 exists");
+        let file_v2 = open_file(&fs, &listing_v2, &session, &include).await?;
+        assert_eq!(file_v2.metadata_segment("key"), Some(&meta_v2));
         Ok(())
     }
 }

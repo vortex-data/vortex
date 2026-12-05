@@ -325,21 +325,16 @@ impl FileSystem for JavaFileSystem {
             .files
             .iter()
             .filter(|(path, _)| path.starts_with(prefix))
-            .map(|(path, entry)| {
-                Ok(FileListing {
-                    path: path.clone(),
-                    size: Some(entry.size),
-                })
-            })
+            .map(|(path, entry)| Ok(FileListing::new(path.clone(), Some(entry.size))))
             .collect();
         stream::iter(listings).boxed()
     }
 
     async fn head(&self, path: &str) -> VortexResult<Option<FileListing>> {
-        Ok(self.files.get(path).map(|entry| FileListing {
-            path: path.to_string(),
-            size: Some(entry.size),
-        }))
+        Ok(self
+            .files
+            .get(path)
+            .map(|entry| FileListing::new(path, Some(entry.size))))
     }
 
     async fn open_read(&self, path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {

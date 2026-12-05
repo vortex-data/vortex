@@ -119,10 +119,7 @@ mod tests {
             Self {
                 files: files
                     .iter()
-                    .map(|&(path, size)| FileListing {
-                        path: path.to_string(),
-                        size: Some(size),
-                    })
+                    .map(|&(path, size)| FileListing::new(path, Some(size)))
                     .collect(),
             }
         }
@@ -277,12 +274,7 @@ mod tests {
                         p.starts_with(prefix)
                     }
                 })
-                .map(|p| {
-                    Ok(FileListing {
-                        path: (*p).to_string(),
-                        size: Some(1),
-                    })
-                })
+                .map(|p| Ok(FileListing::new(*p, Some(1))))
                 .collect();
             stream::iter(items).boxed()
         }

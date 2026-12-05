@@ -7,6 +7,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
+use futures::StreamExt;
+use futures::stream;
 use object_store::registry::ObjectStoreRegistry;
 use url::Url;
 use vortex::array::ArrayRef;
@@ -26,7 +28,10 @@ use vortex::file::multi::open_cached;
 use vortex::file::multi::parse_uri_or_path;
 use vortex::file::v2::FileStatsLayoutReader;
 use vortex::functions::dynamic::DynamicExprUpdates;
+use vortex::io::CacheScope;
+use vortex::io::VortexReadAt;
 use vortex::io::compat::Compat;
+use vortex::io::filesystem::FileGeneration;
 use vortex::io::filesystem::FileSystemRef;
 use vortex::io::object_store::ObjectStoreFileSystem;
 use vortex::io::runtime::BlockingRuntime as _;
@@ -76,7 +81,7 @@ use crate::table_function::convert_result;
 // After this, still in planning phase, one thread calls the following chain on
 // all files to try and replace scanning with metadata answer:
 //
-// `can_get_partition_stats` -> `footer_get_cached` -> `footer_get_statistics`.
+// `can_get_partition_stats` -> `footers_get_cached` -> `footer_get_statistics`.
 //
 // Then there's query runtime phase, called for all files in scan:
 //
@@ -85,6 +90,9 @@ use crate::table_function::convert_result;
 //
 // `reader_get_progress_in_file` is called during `reader_scan` calls from a
 // separate thread.
+
+/// The most file generations that one partition statistics lookup reads at the same time.
+const GENERATION_LOOKUP_CONCURRENCY: usize = 64;
 
 fn resolve_filesystem(url: &Url) -> VortexResult<(FileSystemRef, String)> {
     // Compat makes us use tokio which is very bad for local reads on
@@ -102,13 +110,22 @@ fn resolve_filesystem(url: &Url) -> VortexResult<(FileSystemRef, String)> {
 
     let (object_store, path) = REGISTRY.resolve(url)?;
 
+    // Compat wraps the file system and not the store, so that readers keep the registry's store
+    // and its footer cache scope stays the same from one open to the next.
     Ok((
-        Arc::new(ObjectStoreFileSystem::new(
-            Arc::new(Compat::new(object_store)),
+        Arc::new(Compat::new(ObjectStoreFileSystem::new(
+            object_store,
             RUNTIME.handle(),
-        )),
+        ))),
         path.to_string(),
     ))
+}
+
+/// Opens the source of a DuckDB file path, and returns it with its path in its file system.
+async fn open_source(path: &str) -> VortexResult<(Arc<dyn VortexReadAt>, String)> {
+    let (fs, fs_path) = resolve_filesystem(&parse_uri_or_path(path)?)?;
+    let source = fs.open_read(&fs_path).await?;
+    Ok((source, fs_path))
 }
 
 pub struct OpenFileReader {
@@ -138,10 +155,12 @@ pub struct FileScanState {
 }
 
 impl OpenFileReader {
-    async fn open(path: String) -> VortexResult<Self> {
-        let (fs, fs_path) = resolve_filesystem(&parse_uri_or_path(&path)?)?;
-        let source = fs.open_read(&fs_path).await?;
-        let file = open_cached(&SESSION, Some(&path), source, None, &|options| options).await?;
+    /// Opens `path`. `generation` is the generation that the partition statistics lookup read,
+    /// if any; without it, the open reads the generation from the source.
+    async fn open(path: &str, generation: Option<FileGeneration>) -> VortexResult<Self> {
+        let (source, fs_path) = open_source(path).await?;
+        let file =
+            open_cached(&SESSION, Some(&fs_path), source, generation, &|options| options).await?;
         let mut scan_file = file.scan_file();
         scan_file.cache.get_or_insert_default();
         Ok(OpenFileReader {
@@ -186,9 +205,11 @@ impl OpenFileReader {
 }
 
 /// Called once per file while initializing the scan under file-local lock.
-/// Files are opened lazily.
-pub fn reader_open(file_path: &str) -> VortexResult<OpenFileReader> {
-    RUNTIME.block_on(OpenFileReader::open(file_path.to_owned()))
+/// Files are opened lazily. `bind` is `None` when the scan has no bind state yet, which is the
+/// case for the file that the bind reads its schema from.
+pub fn reader_open(bind: Option<&BindState>, file_path: &str) -> VortexResult<OpenFileReader> {
+    let generation = bind.and_then(|bind| bind.file_generations.lock().remove(file_path));
+    RUNTIME.block_on(OpenFileReader::open(file_path, generation))
 }
 
 /// Called once per scan with first file without locks. Populates "result"
@@ -211,6 +232,7 @@ pub fn reader_bind(file: &OpenFileReader, result: &mut BindResultRef) -> VortexR
         has_non_optional_filter: AtomicBool::new(false),
         aggregates: vec![],
         no_footer_caches: false,
+        file_generations: Arc::default(),
     })
 }
 
@@ -480,17 +502,86 @@ pub fn can_get_partition_stats(bind: &BindState) -> bool {
         && bind.filters.is_empty()
 }
 
-/// Called by one thread for every file. When we open files, we cache footers
-/// in MultiFileSession so this function retrieves the cached data if present.
-/// If any footer is not present, it sets a flag in BindState so we won't try
+/// Called by one thread in planning phase with every file of the scan. When we open files, we
+/// cache footers in MultiFileSession so this function retrieves the cached data if present.
+///
+/// It first checks, before any I/O, that a footer is cached for every file. Then it reads the
+/// generation of each file concurrently, so that a file that was replaced since it was cached is
+/// not used. It keeps the object store generations in BindState, so that the first open of each
+/// file does not send a second HEAD. Local files read their generation again from the open file,
+/// which costs only an fstat.
+///
+/// If any footer is not present, it returns `None` and sets a flag in BindState so we won't try
 /// again.
-pub fn footer_get_cached(bind: &mut BindState, path: &str) -> VortexResult<Option<Footer>> {
-    let footer = SESSION
+pub fn footers_get_cached(
+    bind: &mut BindState,
+    paths: &[&str],
+) -> VortexResult<Option<Vec<Footer>>> {
+    let session = SESSION
         .get_opt::<MultiFileSession>()
-        .vortex_expect("MultiFileSession not found")
-        .get_footer(path);
-    bind.no_footer_caches |= footer.is_none();
-    Ok(footer)
+        .vortex_expect("MultiFileSession not found");
+
+    let sources = RUNTIME.block_on(async {
+        let mut sources = Vec::with_capacity(paths.len());
+        for path in paths {
+            let Ok((source, fs_path)) = open_source(path).await else {
+                return None;
+            };
+            if !session.has_footer(&source.cache_scope(), &fs_path) {
+                return None;
+            }
+            sources.push((source, fs_path));
+        }
+        Some(sources)
+    });
+    let Some(sources) = sources else {
+        bind.no_footer_caches = true;
+        return Ok(None);
+    };
+
+    let lookups: Vec<(Option<Footer>, Option<FileGeneration>)> = RUNTIME.block_on(
+        stream::iter(
+            sources
+                .iter()
+                .map(|(source, fs_path)| cached_footer(&session, source, fs_path)),
+        )
+        .buffered(GENERATION_LOOKUP_CONCURRENCY)
+        .collect(),
+    );
+
+    let mut generations = bind.file_generations.lock();
+    let mut footers = Vec::with_capacity(paths.len());
+    for (path, ((footer, generation), (source, _))) in
+        paths.iter().zip(lookups.into_iter().zip(&sources))
+    {
+        if let Some(generation) = generation
+            && source.cache_scope() != CacheScope::LocalFileSystem
+        {
+            generations.insert((*path).to_string(), generation);
+        }
+        footers.push(footer);
+    }
+    drop(generations);
+
+    let footers = footers.into_iter().collect::<Option<Vec<_>>>();
+    bind.no_footer_caches |= footers.is_none();
+    Ok(footers)
+}
+
+/// Reads the current generation of `source`, and looks up its cached footer for that generation.
+///
+/// An I/O error, such as a deleted file, gives neither: the open of the scan reports it.
+async fn cached_footer(
+    session: &MultiFileSession,
+    source: &Arc<dyn VortexReadAt>,
+    fs_path: &str,
+) -> (Option<Footer>, Option<FileGeneration>) {
+    let Ok(generation) = source.generation().await else {
+        return (None, None);
+    };
+
+    let footer = session.get_footer(&source.cache_scope(), fs_path, generation.as_ref());
+    (footer, generation)
 }
 
 /// Called by one thread for every footer in planning phase
