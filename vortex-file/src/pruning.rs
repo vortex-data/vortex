@@ -23,6 +23,8 @@ use vortex_expr::stats::bind::bind_stats;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_functions::variant_get::VariantGet;
 use vortex_functions::variant_get::VariantPathElement;
+use vortex_layout::LayoutRef;
+use vortex_layout::layouts::variant::resolve_variant_field_stats;
 use vortex_session::VortexSession;
 
 use crate::FileStatistics;
@@ -30,35 +32,44 @@ use crate::FileStatistics;
 pub(crate) fn is_falsified_by_file_stats(
     expr: &BoundExpression,
     row_count: u64,
-    file_stats: &FileStatistics,
+    file_stats: Option<&FileStatistics>,
+    layout: Option<&LayoutRef>,
     session: &VortexSession,
 ) -> VortexResult<bool> {
+    if file_stats.is_none() && layout.is_none() {
+        return Ok(false);
+    }
     let Some(pruning_expr) = expr.falsify(session)? else {
         return Ok(false);
     };
 
-    evaluate_file_stats_proof(pruning_expr, row_count, file_stats, session)
+    evaluate_file_stats_proof(pruning_expr, row_count, file_stats, layout, session)
 }
 
 pub(crate) fn is_satisfied_by_file_stats(
     expr: &BoundExpression,
     row_count: u64,
-    file_stats: &FileStatistics,
+    file_stats: Option<&FileStatistics>,
+    layout: Option<&LayoutRef>,
     session: &VortexSession,
 ) -> VortexResult<bool> {
+    if file_stats.is_none() && layout.is_none() {
+        return Ok(false);
+    }
     let Some(proof) = expr.satisfy(session)? else {
         return Ok(false);
     };
-    evaluate_file_stats_proof(proof, row_count, file_stats, session)
+    evaluate_file_stats_proof(proof, row_count, file_stats, layout, session)
 }
 
 fn evaluate_file_stats_proof(
     pruning_expr: BoundExpression,
     row_count: u64,
-    file_stats: &FileStatistics,
+    file_stats: Option<&FileStatistics>,
+    layout: Option<&LayoutRef>,
     session: &VortexSession,
 ) -> VortexResult<bool> {
-    let binder = FileStatsBinder { file_stats };
+    let binder = FileStatsBinder { file_stats, layout };
     let pruning_expr = bind_stats(pruning_expr, &binder)?;
 
     if let Some(result) = pruning_expr.as_opt::<Literal>() {
@@ -80,7 +91,8 @@ fn evaluate_file_stats_proof(
 }
 
 struct FileStatsBinder<'a> {
-    file_stats: &'a FileStatistics,
+    file_stats: Option<&'a FileStatistics>,
+    layout: Option<&'a LayoutRef>,
 }
 
 impl StatBinder for FileStatsBinder<'_> {
@@ -112,16 +124,22 @@ impl FileStatsBinder<'_> {
         aggregate_fn: &AggregateFnRef,
         stat_dtype: &DType,
     ) -> Option<BoundExpression> {
-        let (aggregates, field_dtype) = self.file_stats.get_by_path(field_path)?;
-        // VariantGet returns NULL rather than casting on a type mismatch, so only bind shredded
-        // Variant stats when the extracted dtype matches the stored shredded field's base dtype.
-        if let Some(expected_dtype) = variant_output_dtype
-            && expected_dtype.with_nullability(Nullability::Nullable)
+        let value = if let Some(expected_dtype) = variant_output_dtype {
+            let layout = self.layout?;
+            let (aggregates, field_dtype) =
+                resolve_variant_field_stats(layout, field_path).ok()??;
+            // VariantGet returns NULL rather than casting on a type mismatch, so only bind
+            // shredded Variant stats when the extracted dtype matches the shredded field's base dtype.
+            if expected_dtype.with_nullability(Nullability::Nullable)
                 != field_dtype.with_nullability(Nullability::Nullable)
-        {
-            return None;
-        }
-        let value = aggregates.get(aggregate_fn).into_inner()?;
+            {
+                return None;
+            }
+            aggregates.get(aggregate_fn).into_inner()?
+        } else {
+            let (aggregates, _) = self.file_stats?.get_by_path(field_path)?;
+            aggregates.get(aggregate_fn).into_inner()?
+        };
         let value = if value.dtype() == stat_dtype {
             value
         } else {

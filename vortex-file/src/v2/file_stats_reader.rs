@@ -19,6 +19,7 @@ use vortex_functions::dynamic::DynamicExprUpdates;
 use vortex_layout::ArrayFuture;
 use vortex_layout::LayoutReader;
 use vortex_layout::LayoutReaderRef;
+use vortex_layout::LayoutRef;
 use vortex_layout::RowSplits;
 use vortex_layout::SplitRange;
 use vortex_layout::expr_cache::WeakExprCache;
@@ -41,6 +42,7 @@ use crate::pruning::is_satisfied_by_file_stats;
 pub struct FileStatsLayoutReader {
     child: LayoutReaderRef,
     file_stats: FileStatistics,
+    layout: Option<LayoutRef>,
     session: VortexSession,
     prune_cache: Arc<WeakExprCache<CachedProof>>,
     satisfaction_cache: Arc<WeakExprCache<CachedProof>>,
@@ -52,10 +54,29 @@ impl FileStatsLayoutReader {
         Self {
             child,
             file_stats,
+            layout: None,
             session,
             prune_cache: Arc::new(WeakExprCache::with_shard_amount(8)),
             satisfaction_cache: Arc::new(WeakExprCache::with_shard_amount(8)),
         }
+    }
+
+    /// Attaches the root layout so shredded [`VariantLayout`](vortex_layout::layouts::variant::VariantLayout)
+    /// statistics stored in the layout tree propagate into file-level pruning.
+    pub fn with_layout(mut self, layout: LayoutRef) -> Self {
+        self.layout = Some(layout);
+        self
+    }
+
+    /// Creates a `FileStatsLayoutReader` backed only by layout-propagated statistics (e.g.
+    /// shredded Variant stats when footer `FileStatistics` are absent).
+    pub fn from_layout(child: LayoutReaderRef, layout: LayoutRef, session: VortexSession) -> Self {
+        Self::new(
+            child,
+            FileStatistics::new(Arc::from([]), Arc::from([]), Arc::from([])),
+            session,
+        )
+        .with_layout(layout)
     }
 
     /// Returns the file-level statistics used by this reader.
@@ -82,6 +103,7 @@ impl LayoutReader for FileStatsLayoutReader {
             &self.prune_cache,
             &self.child,
             &self.file_stats,
+            self.layout.as_ref(),
             &self.session,
             expr,
         )
@@ -117,12 +139,20 @@ impl LayoutReader for FileStatsLayoutReader {
     ) -> VortexResult<MaskFuture> {
         let child = Arc::clone(&self.child);
         let file_stats = self.file_stats.clone();
+        let layout = self.layout.clone();
         let session = self.session.clone();
         let cache = Arc::clone(&self.prune_cache);
         let expr = expr.clone();
         let row_range = row_range.clone();
         Ok(MaskFuture::new(mask.len(), async move {
-            if is_falsified_cached(&cache, &child, &file_stats, &session, &expr)? {
+            if is_falsified_cached(
+                &cache,
+                &child,
+                &file_stats,
+                layout.as_ref(),
+                &session,
+                &expr,
+            )? {
                 Ok(Mask::new_false(mask.len()))
             } else {
                 child.pruning_evaluation(&row_range, &expr, mask)?.await
@@ -138,6 +168,7 @@ impl LayoutReader for FileStatsLayoutReader {
     ) -> VortexResult<MaskFuture> {
         let child = Arc::clone(&self.child);
         let file_stats = self.file_stats.clone();
+        let layout = self.layout.clone();
         let session = self.session.clone();
         let cache = Arc::clone(&self.satisfaction_cache);
         let expr = expr.clone();
@@ -148,7 +179,13 @@ impl LayoutReader for FileStatsLayoutReader {
                 return Ok(mask);
             }
             let satisfied = evaluate_cached(&cache, &expr, || {
-                is_satisfied_by_file_stats(&expr, child.row_count(), &file_stats, &session)
+                is_satisfied_by_file_stats(
+                    &expr,
+                    child.row_count(),
+                    Some(&file_stats),
+                    layout.as_ref(),
+                    &session,
+                )
             })
             .unwrap_or(false);
             if satisfied {
@@ -180,11 +217,12 @@ fn is_falsified_cached(
     cache: &WeakExprCache<CachedProof>,
     child: &LayoutReaderRef,
     file_stats: &FileStatistics,
+    layout: Option<&LayoutRef>,
     session: &VortexSession,
     expr: &BoundExpression,
 ) -> VortexResult<bool> {
     evaluate_cached(cache, expr, || {
-        is_falsified_by_file_stats(expr, child.row_count(), file_stats, session)
+        is_falsified_by_file_stats(expr, child.row_count(), Some(file_stats), layout, session)
     })
 }
 

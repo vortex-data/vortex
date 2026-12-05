@@ -6,36 +6,25 @@
 //! File statistics provide metadata about the data in the file, such as min/max values,
 //! null counts, and other statistical information that can be used for query optimization
 //! and data exploration.
-use std::hash::Hash;
 use std::sync::Arc;
 
 use flatbuffers::FlatBufferBuilder;
 use flatbuffers::WIPOffset;
 use itertools::Itertools;
-use prost::encoding::decode_varint;
-use prost::encoding::encode_varint;
-use vortex_array::aggregate_fn::AggregateFnId;
-use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_array::flatbuffers::FlatBufferRoot;
 use vortex_array::flatbuffers::WriteFlatBuffer;
 use vortex_array::flatbuffers::array::ArrayStats;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar::ScalarValue;
 use vortex_array::stats::StatsSet;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
-use vortex_error::vortex_err;
-use vortex_layout::LayoutRef;
 use vortex_layout::layouts::file_stats::AggregateStat;
 use vortex_layout::layouts::file_stats::AggregateStats;
+use vortex_layout::layouts::file_stats::EncodedAggregateStats;
 use vortex_layout::layouts::file_stats::postorder_stats_layout;
-use vortex_layout::layouts::file_stats::postorder_stats_layout_for_layout;
-use vortex_layout::layouts::file_stats::try_postorder_stats_layout;
-use vortex_layout::layouts::file_stats::try_postorder_stats_layout_for_layout;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -151,35 +140,6 @@ impl FileStatistics {
         )
     }
 
-    /// Creates a new [`FileStatistics`] from nested aggregates matching
-    /// [`postorder_stats_layout_for_layout`] for `(file_dtype, root_layout)`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `aggregates.len()` doesn't match the post-order stats layout.
-    pub fn new_with_layout(
-        aggregates: Arc<[AggregateStats]>,
-        legacy_aggregates: Arc<[AggregateStats]>,
-        file_dtype: &DType,
-        root_layout: &LayoutRef,
-    ) -> Self {
-        let layout = postorder_stats_layout_for_layout(file_dtype, Some(root_layout));
-        assert_eq!(
-            aggregates.len(),
-            layout.len(),
-            "aggregates length must match the post-order stats layout for the file dtype and layout"
-        );
-
-        let (paths, dtypes): (Vec<FieldPath>, Vec<DType>) = layout.into_iter().unzip();
-        Self::from_parts(
-            aggregates,
-            dtypes.into(),
-            paths.into(),
-            legacy_aggregates,
-            true,
-        )
-    }
-
     /// Creates a new [`FileStatistics`] that only serializes the legacy top-level-only layout
     /// (`field_stats`), omitting the nested layout.
     ///
@@ -223,77 +183,35 @@ impl FileStatistics {
         file_dtype: &DType,
         session: &VortexSession,
     ) -> VortexResult<Self> {
-        Self::from_flatbuffer_with_layout(fb, file_dtype, None, session)
-    }
-
-    /// Like [`Self::from_flatbuffer`], also consulting `root_layout` so completely shredded
-    /// `VariantLayout` columns resolve their nested shredded field statistics.
-    pub fn from_flatbuffer_with_layout<'a>(
-        fb: &fb::FileStatistics<'a>,
-        file_dtype: &DType,
-        root_layout: Option<&LayoutRef>,
-        session: &VortexSession,
-    ) -> VortexResult<Self> {
         if let Some(entry_sets) = fb.entry_sets() {
-            let aggregate_fns: Vec<Option<AggregateFnRef>> = fb
+            let specs: Vec<(&str, &[u8])> = fb
                 .aggregate_specs()
                 .iter()
                 .flat_map(|specs| specs.iter())
-                .map(|spec| aggregate_fn_from_spec(&spec, session))
-                .try_collect()?;
-            let aggregate_sets: Vec<Vec<u16>> = fb
+                .map(|spec| {
+                    (
+                        spec.id(),
+                        spec.options().map(|o| o.bytes()).unwrap_or_default(),
+                    )
+                })
+                .collect();
+            let sets: Vec<Vec<u16>> = fb
                 .aggregate_sets()
                 .iter()
                 .flat_map(|sets| sets.iter())
-                .map(|set| {
-                    set.specs()
-                        .iter()
-                        .map(|spec| {
-                            vortex_ensure!(
-                                usize::from(spec) < aggregate_fns.len(),
-                                "aggregate spec index {spec} out of range for {} specs",
-                                aggregate_fns.len()
-                            );
-                            Ok(spec)
-                        })
-                        .collect()
-                })
-                .try_collect()?;
-            let layout = if root_layout.is_some() {
-                let with_layout = try_postorder_stats_layout_for_layout(file_dtype, root_layout)?;
-                if with_layout.len() == entry_sets.len() {
-                    with_layout
-                } else {
-                    try_postorder_stats_layout(file_dtype)?
-                }
-            } else {
-                try_postorder_stats_layout(file_dtype)?
-            };
-            vortex_ensure_eq!(entry_sets.len(), layout.len());
+                .map(|set| set.specs().iter().collect())
+                .collect();
+            let entry_sets: Vec<u16> = entry_sets.iter().collect();
+            let partials = fb.partials().map(|p| p.bytes()).unwrap_or_default();
 
-            let mut partials =
-                PartialsReader::new(fb.partials().map(|p| p.bytes()).unwrap_or_default());
-            let mut aggregates = Vec::with_capacity(layout.len());
-            let mut dtypes = Vec::with_capacity(layout.len());
-            let mut paths = Vec::with_capacity(layout.len());
-            for (set, (path, dtype)) in entry_sets.iter().zip(layout) {
-                let set = aggregate_sets.get(usize::from(set)).ok_or_else(|| {
-                    vortex_err!(
-                        "aggregate set index {set} out of range for {} sets",
-                        aggregate_sets.len()
-                    )
-                })?;
-                aggregates.push(aggregate_stats_from_partials(
-                    set,
-                    &aggregate_fns,
-                    &mut partials,
-                    &dtype,
-                    session,
-                )?);
-                dtypes.push(dtype);
-                paths.push(path);
-            }
-            partials.finish()?;
+            let (paths, dtypes, aggregates) = EncodedAggregateStats::decode(
+                &specs,
+                &sets,
+                &entry_sets,
+                partials,
+                file_dtype,
+                session,
+            )?;
 
             return Ok(Self::from_parts(
                 aggregates.into(),
@@ -412,120 +330,6 @@ fn aggregates_from_array_stats(
     ))
 }
 
-/// Resolves an [`fb::AggregateSpec`]'s aggregate function, or `None` if the session doesn't
-/// know it.
-fn aggregate_fn_from_spec(
-    spec: &fb::AggregateSpec<'_>,
-    session: &VortexSession,
-) -> VortexResult<Option<AggregateFnRef>> {
-    #[expect(clippy::disallowed_methods, reason = "interning a dynamic id")]
-    let id = AggregateFnId::new(spec.id());
-    let options = spec
-        .options()
-        .map(|options| options.bytes())
-        .unwrap_or_default();
-    AggregateFnRef::from_parts(id, options, session)
-}
-
-/// Reads one entry's partial states, one per spec in `set`, from `partials`.
-///
-/// `set`'s spec indices must already be checked against `aggregate_fns`.
-fn aggregate_stats_from_partials(
-    set: &[u16],
-    aggregate_fns: &[Option<AggregateFnRef>],
-    partials: &mut PartialsReader<'_>,
-    dtype: &DType,
-    session: &VortexSession,
-) -> VortexResult<AggregateStats> {
-    let mut aggregates = Vec::with_capacity(set.len());
-    for &spec in set {
-        // Read the partial even for an unknown aggregate, to stay in step with the stream.
-        let bytes = partials.next_partial()?;
-        let Some(aggregate_fn) = &aggregate_fns[usize::from(spec)] else {
-            continue;
-        };
-        let partial_dtype = aggregate_fn.state_dtype(dtype).ok_or_else(|| {
-            vortex_err!("aggregate {aggregate_fn} does not support field dtype {dtype}")
-        })?;
-        let partial = ScalarValue::from_proto_bytes(bytes, &partial_dtype, session)?;
-        let partial = Scalar::try_new(partial_dtype, partial)?;
-        aggregates.push(AggregateStat::try_from_partial(
-            aggregate_fn.clone(),
-            partial,
-            dtype,
-        )?);
-    }
-    Ok(AggregateStats::new(aggregates))
-}
-
-/// Reads the length-prefixed partial states of `FileStatistics.partials` in order.
-struct PartialsReader<'a> {
-    remaining: &'a [u8],
-}
-
-impl<'a> PartialsReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { remaining: bytes }
-    }
-
-    /// Returns the bytes of the next partial state.
-    fn next_partial(&mut self) -> VortexResult<&'a [u8]> {
-        let len = decode_varint(&mut self.remaining)
-            .map_err(|error| vortex_err!("file statistics partial length: {error}"))?;
-        let len = usize::try_from(len)
-            .ok()
-            .filter(|&len| len <= self.remaining.len())
-            .ok_or_else(|| {
-                vortex_err!(
-                    "file statistics partial of {len} bytes exceeds the {} remaining bytes",
-                    self.remaining.len()
-                )
-            })?;
-        let (partial, rest) = self.remaining.split_at(len);
-        self.remaining = rest;
-        Ok(partial)
-    }
-
-    /// Fails unless every partial state has been read.
-    fn finish(self) -> VortexResult<()> {
-        vortex_ensure!(
-            self.remaining.is_empty(),
-            "{} unread bytes after the last file statistics partial",
-            self.remaining.len()
-        );
-        Ok(())
-    }
-}
-
-/// Assigns each distinct value a `u16` index in order of first appearance.
-struct Dictionary<K> {
-    values: Vec<K>,
-    indices: HashMap<K, u16>,
-    kind: &'static str,
-}
-
-impl<K: Clone + Eq + Hash> Dictionary<K> {
-    fn new(kind: &'static str) -> Self {
-        Self {
-            values: Vec::new(),
-            indices: HashMap::default(),
-            kind,
-        }
-    }
-
-    fn intern(&mut self, value: K) -> VortexResult<u16> {
-        if let Some(&index) = self.indices.get(&value) {
-            return Ok(index);
-        }
-        let index = u16::try_from(self.values.len()).map_err(|_| {
-            vortex_err!("file statistics exceed {} distinct {}", u16::MAX, self.kind)
-        })?;
-        self.values.push(value.clone());
-        self.indices.insert(value, index);
-        Ok(index)
-    }
-}
-
 impl<'a> IntoIterator for &'a FileStatistics {
     type Item = (&'a AggregateStats, &'a DType);
     type IntoIter =
@@ -564,46 +368,26 @@ impl WriteFlatBuffer for FileStatistics {
             ));
         }
 
-        // Aggregate functions and the lists of them recorded per entry are dictionary-encoded, so
-        // each distinct function and list is written once however many entries use it.
-        let mut specs = Dictionary::<&AggregateFnRef>::new("aggregate functions");
-        let mut sets = Dictionary::<Vec<u16>>::new("aggregate sets");
-        let mut entry_sets = Vec::with_capacity(self.aggregates.len());
-        let mut partials = Vec::new();
-        for field_aggregates in self.aggregates.iter() {
-            let mut set = Vec::new();
-            // Values without a partial state (e.g. from legacy statistics) can't be written.
-            for stat in field_aggregates.iter() {
-                let Some(partial) = stat.partial() else {
-                    continue;
-                };
-                set.push(specs.intern(stat.aggregate_fn())?);
-                let partial = ScalarValue::to_proto_bytes::<Vec<u8>>(partial.value());
-                encode_varint(partial.len() as u64, &mut partials);
-                partials.extend_from_slice(&partial);
-            }
-            entry_sets.push(sets.intern(set)?);
-        }
-
-        let aggregate_specs = specs
-            .values
+        let encoded = EncodedAggregateStats::encode(&self.aggregates)?;
+        let aggregate_specs = encoded
+            .specs
             .into_iter()
-            .map(|aggregate_fn| {
-                let options = aggregate_fn.serialize_options()?;
-                let id = fbb.create_string(aggregate_fn.id().as_ref());
-                let options = (!options.is_empty()).then(|| fbb.create_vector(options.as_slice()));
-                Ok(fb::AggregateSpec::create(
+            .map(|spec| {
+                let id = fbb.create_string(spec.id.as_str());
+                let options =
+                    (!spec.options.is_empty()).then(|| fbb.create_vector(spec.options.as_slice()));
+                fb::AggregateSpec::create(
                     fbb,
                     &fb::AggregateSpecArgs {
                         id: Some(id),
                         options,
                     },
-                ))
+                )
             })
-            .collect::<VortexResult<Vec<_>>>()?;
+            .collect::<Vec<_>>();
         let aggregate_specs = fbb.create_vector(aggregate_specs.as_slice());
-        let aggregate_sets = sets
-            .values
+        let aggregate_sets = encoded
+            .sets
             .iter()
             .map(|set| {
                 let specs = fbb.create_vector(set.as_slice());
@@ -611,8 +395,8 @@ impl WriteFlatBuffer for FileStatistics {
             })
             .collect::<Vec<_>>();
         let aggregate_sets = fbb.create_vector(aggregate_sets.as_slice());
-        let entry_sets = fbb.create_vector(entry_sets.as_slice());
-        let partials = fbb.create_vector(partials.as_slice());
+        let entry_sets = fbb.create_vector(encoded.entry_sets.as_slice());
+        let partials = fbb.create_vector(encoded.partials.as_slice());
 
         Ok(fb::FileStatistics::create(
             fbb,
@@ -632,9 +416,11 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use flatbuffers::FlatBufferBuilder;
+    use prost::encoding::encode_varint;
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::AggregateFnRef;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::EmptyOptions;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;

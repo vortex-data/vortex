@@ -14,6 +14,8 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -38,6 +40,7 @@ use super::CORE;
 use super::SHREDDED;
 use super::Variant;
 use super::VariantLayout;
+use super::VariantShreddedStats;
 use super::sample::MAX_BUFFERED_BYTES;
 use super::sample::sample_prefix;
 use crate::LayoutRef;
@@ -45,6 +48,7 @@ use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
 use crate::VTable;
 use crate::layouts::chunked::ChunkedLayout;
+use crate::layouts::file_stats::FileStatsAccumulator;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -163,23 +167,10 @@ impl LayoutStrategy for VariantStrategy {
                 }
             }
             let (shredding, array, shredded_for_stats) = storage_chunk(chunk, &variant, &mut exec)?;
-            if let Some(collector) = ctx.variant_file_stats() {
-                if let (Some(shredding), Some(shredded)) = (&shredding, &shredded_for_stats)
-                    && shredding.complete
-                {
-                    collector.push_shredded(
-                        ctx.field_path(),
-                        &shredding.dtype,
-                        shredded,
-                        &defined,
-                        &mut exec,
-                    )?;
-                } else {
-                    collector.mark_incomplete(ctx.field_path());
+            let (sender, run_stats) = match &mut active {
+                Some((previous, sender, run_stats)) if previous == &shredding => {
+                    (sender, run_stats)
                 }
-            }
-            let sender = match &active {
-                Some((previous, sender)) if previous == &shredding => sender,
                 _ => {
                     let (sender, receiver) = bounded(1);
                     let input =
@@ -189,12 +180,22 @@ impl LayoutStrategy for VariantStrategy {
                     } else {
                         &self.fallback
                     });
-                    let ctx = ctx.clone().without_variant_file_stats();
+                    let run_stats = match &shredding {
+                        Some(Shredding {
+                            dtype: shredded_dtype,
+                            complete: true,
+                        }) if ctx.allows_aggregate(&Min.id()) => {
+                            Some(FileStatsAccumulator::try_new_nested(shredded_dtype, &ctx)?)
+                        }
+                        _ => None,
+                    };
+                    let ctx = ctx.clone();
                     let sink = Arc::clone(&segment_sink);
                     let run_eof = eof.split_off();
                     let session = session.clone();
                     let dtype = dtype.clone();
                     let schema = shredding.clone();
+                    let writer_stats = run_stats.clone();
                     // A run may write statistics at EOF. Keep it running while later runs consume
                     // their input sequence IDs so an earlier writer can finish.
                     writers.push(session.handle().spawn_nested(move |_| async move {
@@ -205,16 +206,35 @@ impl LayoutStrategy for VariantStrategy {
                             Some(Shredding {
                                 dtype: shredded,
                                 complete,
-                            }) => Ok(VariantLayout::from_storage(
-                                dtype, shredded, &layout, complete,
-                            )?
-                            .into_layout()),
+                            }) => {
+                                let shredded_stats = writer_stats
+                                    .as_ref()
+                                    .map(|acc| {
+                                        VariantShreddedStats::try_new(
+                                            acc.aggregate_stats()?,
+                                            &shredded,
+                                        )
+                                    })
+                                    .transpose()?;
+                                Ok(VariantLayout::from_storage_with_stats(
+                                    dtype,
+                                    shredded,
+                                    &layout,
+                                    complete,
+                                    shredded_stats,
+                                )?
+                                .into_layout())
+                            }
                             None => VortexResult::Ok(layout),
                         }
                     }));
-                    &active.insert((shredding, sender)).1
+                    let (_, sender, run_stats) = active.insert((shredding, sender, run_stats));
+                    (sender, run_stats)
                 }
             };
+            if let (Some(acc), Some(shredded)) = (run_stats.as_ref(), shredded_for_stats.as_ref()) {
+                acc.push_chunk(shredded, &defined, &mut exec)?;
+            }
             if sender
                 .send(SequentialChunk::try_new(id, array, defined))
                 .await

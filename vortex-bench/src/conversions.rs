@@ -352,14 +352,11 @@ fn write_options_for(
         builder = builder.with_field_writer(FieldPath::from_name(name), no_dict_layout());
     }
     let strategy = builder.build();
-    SESSION
-        .write_options()
-        .include_nested_statistics()
-        .with_strategy(if infer_variants {
-            Arc::new(InferredWriter(strategy))
-        } else {
-            strategy
-        })
+    SESSION.write_options().with_strategy(if infer_variants {
+        Arc::new(InferredWriter(strategy))
+    } else {
+        strategy
+    })
 }
 
 /// A chunked + compressed layout that skips dictionary encoding for opaque `Binary` blobs.

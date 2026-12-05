@@ -1171,14 +1171,10 @@ impl VortexOpener {
             None => 0..row_count,
         };
 
-        // Footer file statistics cover the whole file; decline partial byte-range splits.
+        // Footer file / VariantLayout statistics cover the whole file; decline partial byte-range splits.
         if row_range != (0..row_count) {
             return Ok(None);
         }
-
-        let Some(file_stats) = vxf.file_stats() else {
-            return Ok(None);
-        };
 
         let unified_file_schema = Arc::clone(self.table_schema.file_schema());
         let this_file_schema = if let Some(entry) =
@@ -1221,7 +1217,7 @@ impl VortexOpener {
         let Some(field_path) = extract_i64_stats_path(&vortex_expr) else {
             return Ok(None);
         };
-        let Some((aggregates, field_dtype)) = file_stats.get_by_path(&field_path) else {
+        let Some((aggregates, field_dtype)) = vxf.field_stats(&field_path).ok().flatten() else {
             return Ok(None);
         };
         if !matches!(field_dtype, DType::Primitive(PType::I64, _)) {

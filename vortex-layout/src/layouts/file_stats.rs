@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::hash::Hash;
 use std::sync::Arc;
 
 use futures::StreamExt;
 use itertools::Itertools;
 use parking_lot::Mutex;
+use prost::encoding::decode_varint;
+use prost::encoding::encode_varint;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AccumulatorRef;
+use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnSatisfaction;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
@@ -35,6 +39,7 @@ use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar::ScalarValue;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
 use vortex_array::stats::StatsSet;
@@ -42,16 +47,15 @@ use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::parallelism::get_available_parallelism;
 
-use crate::LayoutRef;
 use crate::LayoutWriterContext;
-use crate::layouts::chunked::Chunked;
-use crate::layouts::struct_::Struct;
-use crate::layouts::variant::Variant;
 use crate::layouts::zoned::default_bounded_stat_max_bytes;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequentialChunk;
@@ -325,6 +329,35 @@ impl AggregateStats {
         non_null(approximate)
     }
 
+    /// Combines partial states of aggregates present in both `self` and `other` for a field of
+    /// `dtype`. Aggregates missing a partial state or absent from either side are dropped.
+    pub fn merge_partials(&self, other: &Self, dtype: &DType) -> VortexResult<Self> {
+        let mut merged = Vec::with_capacity(self.aggregates.len().min(other.aggregates.len()));
+        for left in &self.aggregates {
+            let Some(left_partial) = left.partial() else {
+                continue;
+            };
+            let Some(right) = other
+                .aggregates
+                .iter()
+                .find(|r| r.aggregate_fn() == left.aggregate_fn())
+            else {
+                continue;
+            };
+            let Some(right_partial) = right.partial() else {
+                continue;
+            };
+            let mut acc = left.aggregate_fn().accumulator(dtype)?;
+            acc.combine_partials(left_partial)?;
+            acc.combine_partials(right_partial)?;
+            merged.push(AggregateStat::from_accumulator(
+                left.aggregate_fn().clone(),
+                &acc,
+            )?);
+        }
+        Ok(Self::new(merged))
+    }
+
     /// Returns the recorded aggregates as a [`StatsSet`], for consumers keyed by [`Stat`].
     pub fn to_stats_set(&self) -> StatsSet {
         let mut stats_set = StatsSet::default();
@@ -537,137 +570,28 @@ pub fn try_postorder_stats_layout(dtype: &DType) -> VortexResult<Vec<(FieldPath,
     Ok(out)
 }
 
-/// Like [`postorder_stats_layout`], but also inspects `layout` so completely shredded
-/// `VariantLayout` columns with a uniform shredded schema contribute post-order entries for their
-/// shredded fields beneath the Variant column's [`FieldPath`].
-pub fn postorder_stats_layout_for_layout(
+fn postorder_stats_layout_into(
     dtype: &DType,
-    layout: Option<&LayoutRef>,
-) -> Vec<(FieldPath, DType)> {
-    try_postorder_stats_layout_for_layout(dtype, layout).vortex_expect("field DType must be valid")
-}
-
-/// Like [`try_postorder_stats_layout`], but also inspects `layout` for completely shredded
-/// `VariantLayout` columns.
-pub fn try_postorder_stats_layout_for_layout(
-    dtype: &DType,
-    layout: Option<&LayoutRef>,
-) -> VortexResult<Vec<(FieldPath, DType)>> {
-    let mut out = Vec::new();
-    let layouts: Vec<LayoutRef> = layout.into_iter().cloned().collect();
-    postorder_stats_layout_into_with_layouts(dtype, &layouts, FieldPath::root(), &mut out)?;
-    Ok(out)
-}
-
-fn collect_non_empty_leaves(layout: &LayoutRef, out: &mut Vec<LayoutRef>) -> VortexResult<()> {
-    if layout.row_count() == 0 {
-        return Ok(());
-    }
-    if layout.is::<Chunked>() {
-        for child in layout.children()? {
-            collect_non_empty_leaves(&child, out)?;
-        }
-        return Ok(());
-    }
-    out.push(Arc::clone(layout));
-    Ok(())
-}
-
-/// If every non-empty leaf in `layouts` is a complete `VariantLayout` sharing the same shredded
-/// schema, returns that shredded [`DType`].
-pub(crate) fn uniform_complete_shredded_dtype(
-    layouts: &[LayoutRef],
-) -> VortexResult<Option<DType>> {
-    let mut leaves = Vec::new();
-    for layout in layouts {
-        collect_non_empty_leaves(layout, &mut leaves)?;
-    }
-    if leaves.is_empty() {
-        return Ok(None);
-    }
-    let mut expected: Option<DType> = None;
-    for leaf in &leaves {
-        let Some(var) = leaf.as_opt::<Variant>() else {
-            return Ok(None);
-        };
-        if !var.is_complete() {
-            return Ok(None);
-        }
-        let shredded = var.shredded_dtype();
-        match &expected {
-            None => expected = Some(shredded),
-            Some(prev) if prev == &shredded => {}
-            Some(_) => return Ok(None),
-        }
-    }
-    Ok(expected)
-}
-
-fn struct_field_layouts(layouts: &[LayoutRef], field_idx: usize) -> VortexResult<Vec<LayoutRef>> {
-    let mut leaves = Vec::new();
-    for layout in layouts {
-        collect_non_empty_leaves(layout, &mut leaves)?;
-    }
-    if leaves.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut children = Vec::with_capacity(leaves.len());
-    for leaf in &leaves {
-        let Some(st) = leaf.as_opt::<Struct>() else {
-            return Ok(Vec::new());
-        };
-        // StructLayout uses pack slot convention: slot 0 is validity, fields start at slot 1.
-        let Some(child) = st.slot(field_idx + 1)? else {
-            return Ok(Vec::new());
-        };
-        children.push(child);
-    }
-    Ok(children)
-}
-
-fn postorder_stats_layout_into_with_layouts(
-    dtype: &DType,
-    layouts: &[LayoutRef],
     path: FieldPath,
     out: &mut Vec<(FieldPath, DType)>,
 ) -> VortexResult<()> {
     match dtype.as_struct_fields_opt() {
         Some(struct_fields) => {
-            for (idx, (name, field_dtype)) in struct_fields
+            for (name, field_dtype) in struct_fields
                 .names()
                 .iter()
                 .zip(struct_fields.try_fields()?)
-                .enumerate()
             {
-                let child_layouts = struct_field_layouts(layouts, idx)?;
-                postorder_stats_layout_into_with_layouts(
-                    &field_dtype,
-                    &child_layouts,
-                    path.clone().push(name.clone()),
-                    out,
-                )?;
+                postorder_stats_layout_into(&field_dtype, path.clone().push(name.clone()), out)?;
             }
             if dtype.nullability() == Nullability::Nullable {
                 out.push((path, dtype.clone()));
-            }
-        }
-        None if dtype.is_variant() => {
-            if let Some(shredded_dtype) = uniform_complete_shredded_dtype(layouts)? {
-                postorder_stats_layout_into_with_layouts(&shredded_dtype, &[], path, out)?;
             }
         }
         None if !supports_file_stats(dtype) => {}
         None => out.push((path, dtype.clone())),
     }
     Ok(())
-}
-
-fn postorder_stats_layout_into(
-    dtype: &DType,
-    path: FieldPath,
-    out: &mut Vec<(FieldPath, DType)>,
-) -> VortexResult<()> {
-    postorder_stats_layout_into_with_layouts(dtype, &[], path, out)
 }
 
 /// A node in the tree of accumulators mirroring [`postorder_stats_layout`]'s walk of a `DType`.
@@ -905,67 +829,6 @@ impl StatsNode {
         }
     }
 
-    fn collect_aggregate_stats_with_layouts(
-        &self,
-        dtype: &DType,
-        layouts: &[LayoutRef],
-        path: FieldPath,
-        variant_stats: Option<&HashMap<FieldPath, VariantStatsEntry>>,
-        allowed: &impl Fn(&AggregateFnRef) -> bool,
-        out: &mut Vec<AggregateStats>,
-    ) -> VortexResult<()> {
-        match self {
-            Self::Skipped if dtype.is_variant() => {
-                if let Some(shredded_dtype) = uniform_complete_shredded_dtype(layouts)? {
-                    let Some(VariantStatsEntry::Complete {
-                        shredded_dtype: recorded_dtype,
-                        node,
-                    }) = variant_stats.and_then(|map| map.get(&path))
-                    else {
-                        vortex_bail!(
-                            "Missing collected shredded Variant file statistics for {path}"
-                        );
-                    };
-                    if recorded_dtype != &shredded_dtype {
-                        vortex_bail!(
-                            "Collected Variant file statistics dtype mismatch for {path}: \
-                             expected {shredded_dtype}, got {recorded_dtype}"
-                        );
-                    }
-                    node.collect_aggregate_stats(allowed, out)?;
-                }
-                Ok(())
-            }
-            Self::Skipped | Self::LegacyOnly(_) => Ok(()),
-            Self::Leaf(acc) => {
-                out.push(acc.aggregate_stats(allowed)?);
-                Ok(())
-            }
-            Self::Container { children, own } => {
-                let struct_fields = dtype.as_struct_fields();
-                for (idx, ((field, child), field_dtype)) in children
-                    .iter()
-                    .zip_eq(struct_fields.try_fields()?)
-                    .enumerate()
-                {
-                    let Field::Name(name) = field else {
-                        vortex_bail!("Expected named struct field in file statistics");
-                    };
-                    let child_layouts = struct_field_layouts(layouts, idx)?;
-                    child.collect_aggregate_stats_with_layouts(
-                        &field_dtype,
-                        &child_layouts,
-                        path.clone().push(name.clone()),
-                        variant_stats,
-                        allowed,
-                        out,
-                    )?;
-                }
-                own.collect_aggregate_stats(allowed, out)
-            }
-        }
-    }
-
     /// Returns this node's stats over its own, undecomposed dtype, as the legacy layout records
     /// them for a top-level field, leaving out the aggregates `allowed` rejects.
     fn legacy_aggregate_stats(
@@ -977,95 +840,6 @@ impl StatsNode {
             Self::Leaf(acc) | Self::LegacyOnly(acc) => acc.aggregate_stats(allowed),
             Self::Container { own, .. } => own.legacy_aggregate_stats(allowed),
         }
-    }
-}
-
-enum VariantStatsEntry {
-    Complete {
-        shredded_dtype: DType,
-        node: StatsNode,
-    },
-    Incomplete,
-}
-
-/// Collects file-level statistics for completely shredded `Variant` columns during layout writing.
-///
-/// Attached to [`LayoutWriterContext`] when nested file statistics are enabled so
-/// [`VariantStrategy`](crate::layouts::variant::VariantStrategy) can record logical aggregates over
-/// the shredded schema after schema inference and shredding run.
-#[derive(Clone)]
-pub struct VariantFileStatsCollector {
-    entries: Arc<Mutex<HashMap<FieldPath, VariantStatsEntry>>>,
-    selection: Arc<SelectionNode>,
-    writer_ctx: Arc<LayoutWriterContext>,
-}
-
-impl VariantFileStatsCollector {
-    fn selection_for_path<'a>(&'a self, path: &FieldPath) -> Option<&'a [AggregateFnRef]> {
-        let mut node = self.selection.as_ref();
-        let mut inherited = node.stats.as_deref();
-        for part in path.parts() {
-            let Field::Name(name) = part else {
-                return inherited;
-            };
-            let Some(child) = node.child(name) else {
-                return inherited;
-            };
-            node = child;
-            if node.stats.is_some() {
-                inherited = node.stats.as_deref();
-            }
-        }
-        inherited
-    }
-
-    /// Accumulates a complete shredded Variant chunk at `path`.
-    ///
-    /// If `path` later sees a different shredded schema or an incomplete/unshredded chunk, it is
-    /// downgraded to [`VariantStatsEntry::Incomplete`] and omitted from file statistics.
-    pub fn push_shredded(
-        &self,
-        path: &FieldPath,
-        shredded_dtype: &DType,
-        shredded: &ArrayRef,
-        defined: &Definedness,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<()> {
-        let mut entries = self.entries.lock();
-        match entries.get_mut(path) {
-            Some(VariantStatsEntry::Incomplete) => Ok(()),
-            Some(VariantStatsEntry::Complete {
-                shredded_dtype: existing_dtype,
-                node,
-            }) => {
-                if existing_dtype != shredded_dtype {
-                    entries.insert(path.clone(), VariantStatsEntry::Incomplete);
-                    return Ok(());
-                }
-                node.push_chunk(shredded, defined, ctx)
-            }
-            None => {
-                let inherited = self.selection_for_path(path);
-                let allowed = |agg: &AggregateFnRef| self.writer_ctx.allows_aggregate(&agg.id());
-                let mut node = StatsNode::build(shredded_dtype, inherited, None, &allowed);
-                node.push_chunk(shredded, defined, ctx)?;
-                entries.insert(
-                    path.clone(),
-                    VariantStatsEntry::Complete {
-                        shredded_dtype: shredded_dtype.clone(),
-                        node,
-                    },
-                );
-                Ok(())
-            }
-        }
-    }
-
-    /// Marks `path` as unshredded or incompletely shredded so it records no file statistics.
-    pub fn mark_incomplete(&self, path: &FieldPath) {
-        self.entries
-            .lock()
-            .insert(path.clone(), VariantStatsEntry::Incomplete);
     }
 }
 
@@ -1086,7 +860,6 @@ pub struct FileStatsAccumulator {
     write_nested_stats: bool,
     write_legacy_stats: bool,
     writer_ctx: LayoutWriterContext,
-    variant_collector: Option<VariantFileStatsCollector>,
 }
 
 impl FileStatsAccumulator {
@@ -1131,7 +904,7 @@ impl FileStatsAccumulator {
             }
         }
 
-        let selection = Arc::new(stats.resolve(dtype)?);
+        let selection = stats.resolve(dtype)?;
         let root = StatsNode::build_root(
             dtype,
             &selection,
@@ -1139,27 +912,35 @@ impl FileStatsAccumulator {
             write_nested_stats,
             write_legacy_stats,
         );
-        let variant_collector = write_nested_stats.then(|| VariantFileStatsCollector {
-            entries: Arc::new(Mutex::new(HashMap::new())),
-            selection: Arc::clone(&selection),
-            writer_ctx: Arc::new(writer_ctx.clone()),
-        });
 
         Ok(Self {
             root: Arc::new(Mutex::new(root)),
             dtype: dtype.clone(),
-            selection,
+            selection: Arc::new(selection),
             write_nested_stats,
             write_legacy_stats,
             writer_ctx: writer_ctx.clone(),
-            variant_collector,
         })
     }
 
-    /// Returns the collector to attach to [`LayoutWriterContext`] so shredded Variant columns
-    /// record nested file statistics when nested stats are enabled.
-    pub fn variant_collector(&self) -> Option<VariantFileStatsCollector> {
-        self.variant_collector.clone()
+    /// Creates a nested-only accumulator with default per-dtype aggregates filtered by
+    /// `writer_ctx`, used by [`VariantStrategy`](crate::layouts::variant::VariantStrategy) to
+    /// accumulate logical statistics for a complete shredded run.
+    pub(crate) fn try_new_nested(
+        dtype: &DType,
+        writer_ctx: &LayoutWriterContext,
+    ) -> VortexResult<Self> {
+        Self::try_new(dtype, FileStatsSelection::new(), true, false, writer_ctx)
+    }
+
+    /// Pushes one chunk directly into this accumulator in stream order.
+    pub(crate) fn push_chunk(
+        &self,
+        chunk: &ArrayRef,
+        defined: &Definedness,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
+        self.root.lock().push_chunk(chunk, defined, ctx)
     }
 
     /// Computes the stats of one chunk into a new tree of accumulators, to [merge](Self::merge)
@@ -1232,30 +1013,6 @@ impl FileStatsAccumulator {
         Ok(out)
     }
 
-    /// Like [`Self::aggregate_stats`], but also includes collected shredded Variant field stats
-    /// matching [`postorder_stats_layout_for_layout`] for `layout`.
-    pub fn aggregate_stats_for_layout(
-        &self,
-        layout: &LayoutRef,
-    ) -> VortexResult<Vec<AggregateStats>> {
-        if !self.write_nested_stats {
-            vortex_bail!("File stats were accumulated without nested stats");
-        }
-        let allowed =
-            |aggregate_fn: &AggregateFnRef| self.writer_ctx.allows_aggregate(&aggregate_fn.id());
-        let variant_entries = self.variant_collector.as_ref().map(|c| c.entries.lock());
-        let mut out = Vec::new();
-        self.root.lock().collect_aggregate_stats_with_layouts(
-            &self.dtype,
-            std::slice::from_ref(layout),
-            FieldPath::root(),
-            variant_entries.as_deref(),
-            &allowed,
-            &mut out,
-        )?;
-        Ok(out)
-    }
-
     /// Returns the legacy top-level-fields-only aggregates (one per top-level struct field, or a
     /// single entry for a non-struct root dtype), leaving out the aggregates the writer context
     /// forbids. Without nested stats, an aggregate that fills a legacy stat slot is kept although the
@@ -1288,6 +1045,219 @@ impl FileStatsAccumulator {
                 }
             })
             .collect()
+    }
+}
+
+/// Dictionary entry identifying an aggregate function and its serialized options.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EncodedAggregateSpec {
+    /// Globally unique aggregate function ID (resolved via the session's aggregate registry).
+    pub id: String,
+    /// Serialized aggregate options bytes (empty when options serialize to nothing).
+    pub options: Vec<u8>,
+}
+
+/// Dictionary-encoded post-order aggregate statistics representation shared by layout-level
+/// statistics (such as [`VariantLayout`](crate::layouts::variant::VariantLayout)) and file-level
+/// footer statistics.
+#[derive(Clone, Debug)]
+pub struct EncodedAggregateStats {
+    /// Distinct `(id, options)` pairs used across entries, up to `u16::MAX`.
+    pub specs: Vec<EncodedAggregateSpec>,
+    /// Distinct ordered lists of `specs` indices used by entries, up to `u16::MAX`.
+    pub sets: Vec<Vec<u16>>,
+    /// One index into `sets` per post-order entry of the target [`DType`].
+    pub entry_sets: Vec<u16>,
+    /// Concatenated varint-length-prefixed protobuf `vortex.scalar.ScalarValue` partials.
+    pub partials: Vec<u8>,
+}
+
+/// Decoded post-order aggregate statistics entries: `(paths, dtypes, aggregates)`.
+pub type DecodedAggregateStats = (Vec<FieldPath>, Vec<DType>, Vec<AggregateStats>);
+
+impl EncodedAggregateStats {
+    /// Dictionary-encodes post-order `entries` into `specs`, `sets`, `entry_sets`, and `partials`.
+    ///
+    /// Aggregates without a partial state (for example, values recovered from legacy statistics)
+    /// are omitted.
+    pub fn encode(entries: &[AggregateStats]) -> VortexResult<Self> {
+        let mut specs = StatsDictionary::<&AggregateFnRef>::new("aggregate functions");
+        let mut sets = StatsDictionary::<Vec<u16>>::new("aggregate sets");
+        let mut entry_sets = Vec::with_capacity(entries.len());
+        let mut partials = Vec::new();
+
+        for field_aggregates in entries {
+            let mut set = Vec::new();
+            for stat in field_aggregates.iter() {
+                let Some(partial) = stat.partial() else {
+                    continue;
+                };
+                set.push(specs.intern(stat.aggregate_fn())?);
+                let partial = ScalarValue::to_proto_bytes::<Vec<u8>>(partial.value());
+                encode_varint(partial.len() as u64, &mut partials);
+                partials.extend_from_slice(&partial);
+            }
+            entry_sets.push(sets.intern(set)?);
+        }
+
+        let specs = specs
+            .values
+            .into_iter()
+            .map(|aggregate_fn| {
+                Ok(EncodedAggregateSpec {
+                    id: aggregate_fn.id().to_string(),
+                    options: aggregate_fn.serialize_options()?,
+                })
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+
+        Ok(Self {
+            specs,
+            sets: sets.values,
+            entry_sets,
+            partials,
+        })
+    }
+
+    /// Decodes dictionary-encoded post-order statistics for `dtype`.
+    ///
+    /// Aggregates unrecognized by `session` are skipped using their length prefix so unknown
+    /// aggregates never desynchronize the partial stream.
+    pub fn decode(
+        specs: &[(&str, &[u8])],
+        sets: &[Vec<u16>],
+        entry_sets: &[u16],
+        partials: &[u8],
+        dtype: &DType,
+        session: &VortexSession,
+    ) -> VortexResult<DecodedAggregateStats> {
+        let aggregate_fns: Vec<Option<AggregateFnRef>> = specs
+            .iter()
+            .map(|&(id, options)| {
+                #[expect(clippy::disallowed_methods, reason = "interning a dynamic id")]
+                let id = AggregateFnId::new(id);
+                AggregateFnRef::from_parts(id, options, session)
+            })
+            .try_collect()?;
+
+        for set in sets {
+            for &spec in set {
+                vortex_ensure!(
+                    usize::from(spec) < aggregate_fns.len(),
+                    "aggregate spec index {spec} out of range for {} specs",
+                    aggregate_fns.len()
+                );
+            }
+        }
+
+        let layout = try_postorder_stats_layout(dtype)?;
+        vortex_ensure_eq!(entry_sets.len(), layout.len());
+
+        let mut reader = PartialsReader::new(partials);
+        let mut aggregates = Vec::with_capacity(layout.len());
+        let mut dtypes = Vec::with_capacity(layout.len());
+        let mut paths = Vec::with_capacity(layout.len());
+
+        for (&set_idx, (path, field_dtype)) in entry_sets.iter().zip(layout) {
+            let set = sets.get(usize::from(set_idx)).ok_or_else(|| {
+                vortex_err!(
+                    "aggregate set index {set_idx} out of range for {} sets",
+                    sets.len()
+                )
+            })?;
+            let mut field_aggs = Vec::with_capacity(set.len());
+            for &spec in set {
+                // Read the partial even for an unknown aggregate, to stay in step with the stream.
+                let bytes = reader.next_partial()?;
+                let Some(aggregate_fn) = &aggregate_fns[usize::from(spec)] else {
+                    continue;
+                };
+                let partial_dtype = aggregate_fn.state_dtype(&field_dtype).ok_or_else(|| {
+                    vortex_err!(
+                        "aggregate {aggregate_fn} does not support field dtype {field_dtype}"
+                    )
+                })?;
+                let partial = ScalarValue::from_proto_bytes(bytes, &partial_dtype, session)?;
+                let partial = Scalar::try_new(partial_dtype, partial)?;
+                field_aggs.push(AggregateStat::try_from_partial(
+                    aggregate_fn.clone(),
+                    partial,
+                    &field_dtype,
+                )?);
+            }
+            aggregates.push(AggregateStats::new(field_aggs));
+            dtypes.push(field_dtype);
+            paths.push(path);
+        }
+        reader.finish()?;
+
+        Ok((paths, dtypes, aggregates))
+    }
+}
+
+/// Reads the length-prefixed partial states of an [`EncodedAggregateStats`] stream in order.
+struct PartialsReader<'a> {
+    remaining: &'a [u8],
+}
+
+impl<'a> PartialsReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { remaining: bytes }
+    }
+
+    fn next_partial(&mut self) -> VortexResult<&'a [u8]> {
+        let len = decode_varint(&mut self.remaining)
+            .map_err(|error| vortex_err!("file statistics partial length: {error}"))?;
+        let len = usize::try_from(len)
+            .ok()
+            .filter(|&len| len <= self.remaining.len())
+            .ok_or_else(|| {
+                vortex_err!(
+                    "file statistics partial of {len} bytes exceeds the {} remaining bytes",
+                    self.remaining.len()
+                )
+            })?;
+        let (partial, rest) = self.remaining.split_at(len);
+        self.remaining = rest;
+        Ok(partial)
+    }
+
+    fn finish(self) -> VortexResult<()> {
+        vortex_ensure!(
+            self.remaining.is_empty(),
+            "{} unread bytes after the last file statistics partial",
+            self.remaining.len()
+        );
+        Ok(())
+    }
+}
+
+/// Assigns each distinct value a `u16` index in order of first appearance.
+struct StatsDictionary<K> {
+    values: Vec<K>,
+    indices: HashMap<K, u16>,
+    kind: &'static str,
+}
+
+impl<K: Clone + Eq + Hash> StatsDictionary<K> {
+    fn new(kind: &'static str) -> Self {
+        Self {
+            values: Vec::new(),
+            indices: HashMap::default(),
+            kind,
+        }
+    }
+
+    fn intern(&mut self, value: K) -> VortexResult<u16> {
+        if let Some(&index) = self.indices.get(&value) {
+            return Ok(index);
+        }
+        let index = u16::try_from(self.values.len()).map_err(|_| {
+            vortex_err!("file statistics exceed {} distinct {}", u16::MAX, self.kind)
+        })?;
+        self.values.push(value.clone());
+        self.indices.insert(value, index);
+        Ok(index)
     }
 }
 

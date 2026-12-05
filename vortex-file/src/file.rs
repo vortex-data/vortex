@@ -14,12 +14,16 @@ use itertools::Itertools;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
+use vortex_array::dtype::FieldPath;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_expr::BoundExpression;
 use vortex_expr::Expression;
 use vortex_layout::LayoutReader;
+use vortex_layout::layouts::file_stats::AggregateStats;
+use vortex_layout::layouts::variant::layout_has_variant_shredded_stats;
+use vortex_layout::layouts::variant::resolve_variant_field_stats;
 use vortex_layout::scan::layout::LayoutReaderDataSource;
 use vortex_layout::scan::metrics::ScanUsage;
 use vortex_layout::scan::scan_builder::ScanBuilder;
@@ -81,9 +85,14 @@ fn layout_reader(
         .new_reader("".into(), segment_source, session, &Default::default())?;
 
     Ok(if let Some(stats) = footer.statistics().cloned() {
-        Arc::new(FileStatsLayoutReader::new(
+        Arc::new(
+            FileStatsLayoutReader::new(root_reader, stats, session.clone())
+                .with_layout(Arc::clone(footer.layout())),
+        )
+    } else if layout_has_variant_shredded_stats(footer.layout())? {
+        Arc::new(FileStatsLayoutReader::from_layout(
             root_reader,
-            stats,
+            Arc::clone(footer.layout()),
             session.clone(),
         ))
     } else {
@@ -291,20 +300,31 @@ impl VortexFile {
         }
     }
 
+    /// Resolves file-level aggregate statistics for `path`, checking footer [`FileStatistics`]
+    /// first and then propagating shredded column statistics stored on
+    /// [`VariantLayout`](vortex_layout::layouts::variant::VariantLayout) nodes.
+    pub fn field_stats(&self, path: &FieldPath) -> VortexResult<Option<(AggregateStats, DType)>> {
+        if let Some((aggs, dtype)) = self
+            .footer
+            .statistics()
+            .and_then(|stats| stats.get_by_path(path))
+        {
+            return Ok(Some((aggs.clone(), dtype.clone())));
+        }
+        resolve_variant_field_stats(self.footer.layout(), path)
+    }
+
     /// Returns `true` if file-level statistics prove the expression cannot
     /// match any rows in this file.
     ///
     /// Row-count-aware pruning predicates are evaluated with the file's total
     /// row count as their scope.
     pub fn can_prune(&self, filter: &Expression) -> VortexResult<bool> {
-        let Some(stats) = self.footer.statistics() else {
-            return Ok(false);
-        };
-
         is_falsified_by_file_stats(
             &filter.bind(self.footer.dtype())?,
             self.footer.row_count(),
-            stats,
+            self.footer.statistics(),
+            Some(self.footer.layout()),
             &self.session,
         )
     }
@@ -316,10 +336,13 @@ impl VortexFile {
             filter.is_root_bound_to(self.dtype()),
             "File pruning predicate is bound to a different dtype"
         );
-        let Some(stats) = self.footer.statistics() else {
-            return Ok(false);
-        };
-        is_falsified_by_file_stats(filter, self.row_count(), stats, &self.session)
+        is_falsified_by_file_stats(
+            filter,
+            self.row_count(),
+            self.footer.statistics(),
+            Some(self.footer.layout()),
+            &self.session,
+        )
     }
 
     /// Return the file's natural row splits as root-coordinate ranges.

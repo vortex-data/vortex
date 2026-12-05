@@ -243,6 +243,7 @@ fn variant_rejects_invalid_shredded_dtype() -> VortexResult<()> {
         shredded_dtype: vec![0xff],
         complete: false,
         shredded_is_masked: false,
+        shredded_stats: None,
     };
     let err = read(
         Variant.id(),

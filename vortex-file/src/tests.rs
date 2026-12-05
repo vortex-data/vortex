@@ -4474,54 +4474,67 @@ async fn test_shredded_variant_nested_file_statistics_and_pruning() -> VortexRes
     use vortex_functions::variant_get::VariantGetOptions;
     use vortex_functions::variant_get::VariantPath;
 
-    // Build a completely shredded Variant column `data` with nested struct `{ time_us, did }`.
     let empty_obj = Scalar::struct_(
         DType::Struct(StructFields::empty(), Nullability::NonNullable),
         Vec::<Scalar>::new(),
     );
-    let core = ConstantArray::new(Scalar::variant(empty_obj), 4).into_array();
-    let time_us =
-        PrimitiveArray::from_option_iter([Some(1_000i64), None, Some(2_500), Some(5_000)])
-            .into_array();
-    let did = VarBinViewArray::from_iter(
-        [
-            Some("did:plc:a"),
-            Some("did:plc:b"),
-            None,
-            Some("did:plc:c"),
+
+    // Chunk 1: shredded { time_us: [1_000, NULL, 2_500], only_c1: [10, 20, 30] }
+    let core1 = ConstantArray::new(Scalar::variant(empty_obj.clone()), 3).into_array();
+    let shredded1 = StructArray::try_new(
+        FieldNames::from(["time_us", "only_c1"]),
+        vec![
+            PrimitiveArray::from_option_iter([Some(1_000i64), None, Some(2_500)]).into_array(),
+            PrimitiveArray::from_iter([10i64, 20, 30]).into_array(),
         ],
-        DType::Utf8(Nullability::Nullable),
-    )
-    .into_array();
-    let shredded = StructArray::try_new(
-        FieldNames::from(["time_us", "did"]),
-        vec![time_us, did],
-        4,
+        3,
         Validity::AllValid,
     )?
     .into_array();
-    let variant_col = VariantArray::try_new(core, Some(shredded))?.into_array();
-    let table = StructArray::from_fields(&[("data", variant_col)])?.into_array();
+    let chunk1 = StructArray::from_fields(&[(
+        "data",
+        VariantArray::try_new(core1, Some(shredded1))?.into_array(),
+    )])?
+    .into_array();
 
+    // Chunk 2: different shredded schema { time_us: [5_000, 500], only_c2: ["a", "b"] }
+    let core2 = ConstantArray::new(Scalar::variant(empty_obj), 2).into_array();
+    let shredded2 = StructArray::try_new(
+        FieldNames::from(["time_us", "only_c2"]),
+        vec![
+            PrimitiveArray::from_option_iter([Some(5_000i64), Some(500)]).into_array(),
+            VarBinViewArray::from_iter([Some("a"), Some("b")], DType::Utf8(Nullability::Nullable))
+                .into_array(),
+        ],
+        2,
+        Validity::AllValid,
+    )?
+    .into_array();
+    let chunk2 = StructArray::from_fields(&[(
+        "data",
+        VariantArray::try_new(core2, Some(shredded2))?.into_array(),
+    )])?
+    .into_array();
+
+    let table = ChunkedArray::from_iter([chunk1, chunk2]).into_array();
+
+    // Default write options (no include_nested_statistics needed): VariantLayout stores its own
+    // shredded column stats, and readers propagate & merge them across chunked runs.
     let mut buf = ByteBufferMut::empty();
     SESSION
         .write_options()
-        .include_nested_statistics()
         .write(&mut buf, table.to_array_stream())
         .await?;
 
     let file = SESSION.open_options().open_buffer(buf)?;
-    let stats = file
-        .file_stats()
-        .expect("file should contain nested FileStatistics");
 
     let time_path = FieldPath::from_name("data").push("time_us");
-    let (time_aggs, time_dtype) = stats
-        .get_by_path(&time_path)
-        .expect("shredded Variant field `data.time_us` should have FileStatistics");
+    let (time_aggs, time_dtype) = file
+        .field_stats(&time_path)?
+        .expect("shredded Variant field `data.time_us` should propagate across chunked runs");
     assert_eq!(
         time_dtype,
-        &DType::Primitive(PType::I64, Nullability::Nullable)
+        DType::Primitive(PType::I64, Nullability::Nullable)
     );
 
     let min_val = time_aggs
@@ -4536,11 +4549,17 @@ async fn test_shredded_variant_nested_file_statistics_and_pruning() -> VortexRes
         .get(&NullCount.bind(EmptyOptions))
         .as_exact()
         .and_then(|s| s.as_primitive().as_::<u64>());
-    assert_eq!(min_val, Some(1_000));
+    assert_eq!(min_val, Some(500));
     assert_eq!(max_val, Some(5_000));
     assert_eq!(null_count, Some(1));
 
-    // VariantGet pruning via footer FileStatistics (zero segment I/O).
+    // A field shredded in only one run must not report partial file-wide stats.
+    assert!(
+        file.field_stats(&FieldPath::from_name("data").push("only_c1"))?
+            .is_none()
+    );
+
+    // VariantGet pruning via VariantLayout-propagated stats (zero segment I/O).
     let vg_time_i64 = VariantGet.new_expr(
         VariantGetOptions::new(
             VariantPath::field("time_us"),
@@ -4548,15 +4567,17 @@ async fn test_shredded_variant_nested_file_statistics_and_pruning() -> VortexRes
         ),
         [col("data")],
     );
-    let pruned_below = lt(vg_time_i64.clone(), lit(1_000i64))
+    let pruned_below = lt(vg_time_i64.clone(), lit(500i64))
         .bind(file.dtype())?
         .optimize_recursive()?;
     assert!(file.can_prune_bound(&pruned_below)?);
+    assert!(file.layout_reader()?.can_prune_file(&pruned_below)?);
 
-    let kept_in_range = lt_eq(vg_time_i64, lit(1_000i64))
+    let kept_in_range = lt_eq(vg_time_i64, lit(500i64))
         .bind(file.dtype())?
         .optimize_recursive()?;
     assert!(!file.can_prune_bound(&kept_in_range)?);
+    assert!(!file.layout_reader()?.can_prune_file(&kept_in_range)?);
 
     // Mismatched target type on VariantGet must not prune via i64 stats.
     let vg_time_utf8 = VariantGet.new_expr(
@@ -4571,7 +4592,7 @@ async fn test_shredded_variant_nested_file_statistics_and_pruning() -> VortexRes
         .optimize_recursive()?;
     assert!(!file.can_prune_bound(&mismatched)?);
 
-    // Unshredded Variant written with nested stats must still round-trip cleanly with no shredded entries.
+    // Unshredded Variant must round-trip cleanly with no shredded stats.
     let unshredded_core = ConstantArray::new(Scalar::variant(Scalar::from(42i64)), 4).into_array();
     let unshredded_table = StructArray::from_fields(&[(
         "data",
@@ -4581,15 +4602,9 @@ async fn test_shredded_variant_nested_file_statistics_and_pruning() -> VortexRes
     let mut unshredded_buf = ByteBufferMut::empty();
     SESSION
         .write_options()
-        .include_nested_statistics()
         .write(&mut unshredded_buf, unshredded_table.to_array_stream())
         .await?;
     let unshredded_file = SESSION.open_options().open_buffer(unshredded_buf)?;
-    assert!(
-        unshredded_file
-            .file_stats()
-            .and_then(|s| s.get_by_path(&time_path))
-            .is_none()
-    );
+    assert!(unshredded_file.field_stats(&time_path)?.is_none());
     Ok(())
 }
