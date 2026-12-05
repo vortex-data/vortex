@@ -5,8 +5,8 @@
 //!
 //! [`row_digests`] walks a canonical array and returns a [`RowDigest`] for every row: a 64-bit
 //! digest of the row's logical content, and the number of bytes that content would occupy
-//! serialized. [`RollingCutter`](super::RollingCutter) rolls the digests through its GEAR hash to
-//! place chunk boundaries, and spends the widths as its chunk size budget.
+//! serialized. A rolling cutter rolls the digests through its GEAR hash to place chunk boundaries,
+//! and spends the widths as its chunk size budget.
 //!
 //! Rows are reduced to digests rather than hashed from their encoded bytes because a digest must
 //! depend only on the row's own logical values: identical rows then digest identically wherever
