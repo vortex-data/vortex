@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use arbitrary::Arbitrary;
 use arbitrary::Error::IncorrectFormat;
 use arbitrary::Result as AResult;
 use arbitrary::Unstructured;
