@@ -161,7 +161,7 @@ pub fn run_file_corruption(fuzz: FuzzFileCorruption, read: ReadCorrupted) -> Vor
         seed,
         write_settings,
     } = fuzz;
-    if has_duplicate_field_names(array.dtype()) {
+    if has_duplicate_field_names(array.dtype()) || !write_settings.can_write(array.dtype()) {
         return Ok(false);
     }
 

@@ -92,7 +92,6 @@ workspace = true
 
 [lib]
 path = "lib.rs"
-test = false
 
 [[bin]]
 bench = false
