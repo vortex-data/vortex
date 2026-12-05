@@ -55,6 +55,26 @@ use crate::trusted_len::TrustedLen;
 /// use vortex_buffer::{Alignment, Buffer};
 /// let _ = Buffer::<()>::from_bytes_aligned(Bytes::new(), Alignment::none());
 /// ```
+///
+/// Elements that borrow data and implement `Drop` cannot outlive the borrowed data:
+///
+/// ```compile_fail,E0597
+/// use vortex_buffer::{Buffer, BufferMut};
+///
+/// struct ReadOnDrop<'a>(&'a str);
+/// impl Drop for ReadOnDrop<'_> {
+///     fn drop(&mut self) {
+///         let _ = self.0.len();
+///     }
+/// }
+///
+/// let mut buf = Buffer::empty();
+/// let s = String::from("hello");
+/// let mut mut_buf = BufferMut::with_capacity(1);
+/// mut_buf.push(ReadOnDrop(&s));
+/// buf = mut_buf.freeze();
+/// let _ = &buf;
+/// ```
 pub struct Buffer<T> {
     /// The first element in this view; may dangle for an empty buffer.
     pub(crate) ptr: NonNull<T>,
@@ -64,6 +84,9 @@ pub struct Buffer<T> {
     pub(crate) alignment: Alignment,
     /// Shared ownership of the storage containing `ptr`, if any; `Buffer::empty` has no backing.
     pub(crate) backing: Option<Arc<BufferBacking>>,
+    /// Marks the buffer as logically owning values of `T` for drop checking, since `backing`
+    /// erases `T` behind a drop function pointer.
+    pub(crate) _marker: PhantomData<T>,
 }
 
 impl<T> Clone for Buffer<T> {
@@ -74,6 +97,7 @@ impl<T> Clone for Buffer<T> {
             length: self.length,
             alignment: self.alignment,
             backing: self.backing.clone(),
+            _marker: PhantomData,
         }
     }
 }
@@ -91,6 +115,7 @@ impl<T> Default for Buffer<T> {
             length: 0,
             alignment: Alignment::of::<T>(),
             backing: None,
+            _marker: PhantomData,
         }
     }
 }
@@ -139,6 +164,7 @@ impl<T> Buffer<T> {
             length,
             alignment,
             backing: Some(Arc::new(BufferBacking::Owned(allocation))),
+            _marker: PhantomData,
         }
     }
 
@@ -166,6 +192,7 @@ impl<T> Buffer<T> {
             length,
             alignment,
             backing: Some(Arc::new(BufferBacking::Dropped(Box::new(dropped)))),
+            _marker: PhantomData,
         }
     }
 
@@ -184,6 +211,7 @@ impl<T> Buffer<T> {
             length,
             alignment,
             backing: Some(Arc::new(BufferBacking::Bytes(bytes))),
+            _marker: PhantomData,
         }
     }
 
@@ -203,6 +231,7 @@ impl<T> Buffer<T> {
             length,
             alignment,
             backing: Some(Arc::new(BufferBacking::Arrow(arrow))),
+            _marker: PhantomData,
         }
     }
 
@@ -327,6 +356,7 @@ impl<T> Buffer<T> {
             length: 0,
             alignment,
             backing: None,
+            _marker: PhantomData,
         }
     }
 
@@ -400,6 +430,7 @@ impl<T> Buffer<T> {
             length: buffer.length / size_of::<T>(),
             alignment,
             backing: buffer.backing,
+            _marker: PhantomData,
         }
     }
 
@@ -601,6 +632,7 @@ impl<T> Buffer<T> {
             length: end - begin,
             alignment,
             backing: self.backing.clone(),
+            _marker: PhantomData,
         }
     }
 
@@ -662,6 +694,7 @@ impl<T> Buffer<T> {
             length: subset.len(),
             alignment,
             backing: self.backing.clone(),
+            _marker: PhantomData,
         }
     }
 
@@ -707,6 +740,7 @@ impl<T> Buffer<T> {
             length: self.length * size_of::<T>(),
             alignment: self.alignment,
             backing: self.backing,
+            _marker: PhantomData,
         }
     }
 
@@ -717,6 +751,7 @@ impl<T> Buffer<T> {
             length,
             alignment,
             backing,
+            _marker: _,
         } = self;
         let Some(backing) = backing else {
             return Ok(BufferMut::empty_aligned(alignment));
@@ -730,6 +765,7 @@ impl<T> Buffer<T> {
                 length,
                 alignment,
                 backing: Some(backing),
+                _marker: PhantomData,
             });
         }
         match Arc::try_unwrap(backing) {
@@ -755,6 +791,7 @@ impl<T> Buffer<T> {
                 length,
                 alignment,
                 backing: Some(backing),
+                _marker: PhantomData,
             }),
         }
     }
@@ -784,6 +821,7 @@ impl<T> Buffer<T> {
                 length,
                 alignment,
                 backing: Some(backing),
+                _marker: PhantomData,
             });
         }
         let dropped = match Arc::try_unwrap(backing) {
@@ -795,6 +833,7 @@ impl<T> Buffer<T> {
                     length,
                     alignment,
                     backing: Some(backing),
+                    _marker: PhantomData,
                 });
             }
         };
@@ -929,6 +968,7 @@ impl<T> Buffer<T> {
             length: self.length,
             alignment: self.alignment,
             backing: self.backing,
+            _marker: PhantomData,
         }
     }
 }
