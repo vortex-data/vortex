@@ -12,6 +12,7 @@ use arrow_buffer::OffsetBuffer;
 use arrow_data::transform::MutableArrayData;
 use arrow_schema::Field;
 use arrow_schema::Fields;
+use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::i256;
@@ -23,13 +24,18 @@ use vortex_array::scalar::MapScalar;
 use vortex_array::scalar::PrimitiveScalar;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::Utf8Scalar;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexError;
+use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_temporal::datetime::AnyTemporal;
 use vortex_temporal::datetime::TemporalMetadata;
 use vortex_temporal::datetime::TimeUnit;
 
+use crate::convert::from_arrow_dyn;
+use crate::dtype::to_arrow_fixed_size_binary_width;
 use crate::dtype::to_data_type_naive;
 
 /// Arrow represents scalars as single-element arrays. This constant is the length of those arrays.
@@ -66,17 +72,42 @@ pub trait ToArrowDatum {
     fn to_arrow_datum(&self) -> Result<Arc<dyn Datum>, VortexError>;
 }
 
+/// Convert an Arrow scalar datum into a Vortex scalar using the canonical Arrow type mapping.
+///
+/// A datum carries no field metadata. `nullable` sets the scalar's nullability using the
+/// [array import rules](crate::ArrowSession::from_arrow_array).
+///
+/// # Errors
+///
+/// Returns an error if the datum is not scalar or its Arrow type cannot be imported.
+pub fn from_arrow_datum(
+    datum: &dyn Datum,
+    nullable: bool,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Scalar> {
+    let (array, is_scalar) = datum.get();
+    vortex_ensure!(
+        is_scalar && array.len() == SCALAR_ARRAY_LEN,
+        "An Arrow scalar datum must mark exactly one row as scalar, got {} rows (scalar: {is_scalar})",
+        array.len()
+    );
+
+    from_arrow_dyn(array, nullable)?.execute_scalar(0, ctx)
+}
+
 impl ToArrowDatum for Scalar {
     fn to_arrow_datum(&self) -> Result<Arc<dyn Datum>, VortexError> {
         let value = self;
         match value.dtype() {
-            DType::FixedSizeBinary(..) => vortex_bail!("FixedSizeBinary is not supported yet"),
             DType::Null => Ok(Arc::new(NullArray::new(SCALAR_ARRAY_LEN))),
             DType::Bool(_) => bool_to_arrow(value.as_bool()),
             DType::Primitive(..) => primitive_to_arrow(value.as_primitive()),
             DType::Decimal(..) => decimal_to_arrow(value.as_decimal()),
             DType::Utf8(_) => utf8_to_arrow(value.as_utf8()),
             DType::Binary(_) => binary_to_arrow(value.as_binary()),
+            DType::FixedSizeBinary(width, _) => {
+                fixed_size_binary_to_arrow(value.as_binary(), *width)
+            }
             DType::List(..) => {
                 vortex_bail!("list scalar conversion is not supported")
             }
@@ -174,6 +205,24 @@ fn utf8_to_arrow(scalar: Utf8Scalar<'_>) -> Result<Arc<dyn Datum>, VortexError> 
 /// Convert a [`BinaryScalar`] to an Arrow [`Datum`].
 fn binary_to_arrow(scalar: BinaryScalar<'_>) -> Result<Arc<dyn Datum>, VortexError> {
     value_to_arrow_scalar!(scalar.value(), BinaryViewArray)
+}
+
+fn fixed_size_binary_to_arrow(
+    scalar: BinaryScalar<'_>,
+    byte_width: u32,
+) -> VortexResult<Arc<dyn Datum>> {
+    let arrow_width = to_arrow_fixed_size_binary_width(byte_width)?;
+    let (values, nulls) = match scalar.value() {
+        Some(bytes) => (bytes.clone().into_arrow_buffer(), None),
+        None => (
+            ByteBuffer::zeroed(usize::try_from(byte_width)?).into_arrow_buffer(),
+            Some(NullBuffer::new_null(SCALAR_ARRAY_LEN)),
+        ),
+    };
+    let array =
+        FixedSizeBinaryArray::try_new_with_len(arrow_width, values, nulls, SCALAR_ARRAY_LEN)?;
+
+    Ok(Arc::new(ArrowScalar::new(array)))
 }
 
 /// Convert a [`MapScalar`] to an Arrow [`Datum`].

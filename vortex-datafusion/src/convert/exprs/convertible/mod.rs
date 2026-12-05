@@ -113,9 +113,14 @@ impl<'a> ConvertibleCtx<'a> {
         }
     }
 
-    /// Resolve an Arrow field through the session registry; unknown types are unsupported.
+    /// Resolve an Arrow field through the session registry for native pushdown.
     pub fn arrow_dtype(&self, field: &Field) -> DFResult<Option<DType>> {
-        Ok(self.session.arrow().from_arrow_field(field).ok())
+        Ok(self
+            .session
+            .arrow()
+            .from_arrow_field(field)
+            .ok()
+            .filter(can_push_down_dtype))
     }
 
     /// Determine a converted expression's dtype in the current input or lambda scope.
@@ -238,6 +243,11 @@ impl<'a> ConvertibleCtx<'a> {
                 ))
             })
     }
+}
+
+/// Check the logical dtype independently of whether Arrow can transport it.
+pub(super) fn can_push_down_dtype(dtype: &DType) -> bool {
+    !dtype.any_node(&DType::is_fixed_size_binary)
 }
 
 /// The inputs and construction state of a recognized expression.
