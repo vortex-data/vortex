@@ -8116,8 +8116,8 @@ dependencies = [
 
 [[package]]
 name = "pivco"
-version = "0.0.1"
-source = "git+https://github.com/spiraldb/pivco?rev=cdb816b22a5a431538c536063f93d954987e6154#cdb816b22a5a431538c536063f93d954987e6154"
+version = "0.1.0-unstable.1"
+source = "git+https://github.com/spiraldb/pivco?rev=58ce3fd9acda64d71deab47c4c8153e950ba3d39#58ce3fd9acda64d71deab47c4c8153e950ba3d39"
 dependencies = [
  "num-traits",
 ]
