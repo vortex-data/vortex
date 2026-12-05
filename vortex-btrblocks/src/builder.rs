@@ -92,6 +92,7 @@ impl CompressionMode {
                     binary::VarBinScheme.id(),
                     // No CUDA decoder for PIVCO wavelet trees yet.
                     integer::PivcoBytesScheme.id(),
+                    integer::PivcoTokensScheme.id(),
                     string::PivcoStringScheme.id(),
                 ]);
                 // Both binary Zstd schemes are kept. Buffer-level compression preserves binary
@@ -674,7 +675,7 @@ mod tests {
         Ok(())
     }
 
-    /// `vortex.pivco_bytes` and `vortex.pivco_string` are members of the `unstable` edition only,
+    /// `vortex.pivco_bytes`, `vortex.pivco_string` and `vortex.pivco_tokens` are members of the `unstable` edition only,
     /// so their schemes are used only when that edition is enabled, and never by the CUDA preset,
     /// which cannot decode them.
     #[rstest]
@@ -699,6 +700,7 @@ mod tests {
         let builder = BtrBlocksCompressorBuilder::from_session(&session);
         for pivco in [
             integer::PivcoBytesScheme.id(),
+            integer::PivcoTokensScheme.id(),
             string::PivcoStringScheme.id(),
         ] {
             let has = |preset: &BtrBlocksCompressorBuilder| {
