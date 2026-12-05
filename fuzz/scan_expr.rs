@@ -35,6 +35,7 @@ use vortex_array::dtype::PType;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::arbitrary::random_scalar;
+use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
@@ -225,7 +226,11 @@ fn build(mut node: Node<'_>, goal: &DType) -> AResult<BoundExpression> {
     {
         let (shape, args) = rule(&mut node, goal);
         if supports(&shape, &args) {
-            let children = args.iter().map(|arg| node.arg(arg));
+            let fill_null = shape.as_scalar().is_some_and(|f| f.is::<FillNull>());
+            let children = args.iter().enumerate().map(|(index, arg)| match index {
+                1 if fill_null => fill_value(&mut node, arg),
+                _ => node.arg(arg),
+            });
             if let Some(expr) = call(&shape, children.collect::<AResult<_>>()?) {
                 return Ok(expr);
             }
@@ -250,6 +255,20 @@ fn build(mut node: Node<'_>, goal: &DType) -> AResult<BoundExpression> {
     }
     let literal = vx::lit(node.draw(|u| random_scalar(u, goal))?);
     call(&literal, vec![]).ok_or(IncorrectFormat)
+}
+
+/// Builds the fill of a `fill_null` call: a non-null literal, whose dtype is `goal` with either
+/// nullability.
+///
+/// `fill_null` fails on a null fill and on a fill that is not constant, and the optimized scan can
+/// remove a failing call that the plain scan evaluates. Other fills would make the scans differ.
+fn fill_value(node: &mut Node<'_>, goal: &DType) -> AResult<BoundExpression> {
+    let value = node.draw(|u| random_scalar(u, &goal.as_nonnullable()))?;
+    let nullability = node.nullable();
+    let value = value
+        .cast(&goal.with_nullability(nullability))
+        .map_err(|_| IncorrectFormat)?;
+    call(&vx::lit(value), vec![]).ok_or(IncorrectFormat)
 }
 
 fn supports(shape: &Expression, args: &[DType]) -> bool {
@@ -582,4 +601,30 @@ fn variant_get(node: &mut Node<'_>, goal: &DType) -> Call {
     let dtype = (!goal.is_variant()).then(|| goal.as_nullable());
     let variant = DType::Variant(Nullability::Nullable);
     (vx::variant_get(hole(), path, dtype), vec![variant])
+}
+
+#[cfg(test)]
+mod tests {
+    use libfuzzer_sys::Corpus;
+
+    use super::run_file_scan_expr;
+    use crate::RUNTIME;
+
+    /// Fuzz crash #12858: `fill_null` filled with `CASE WHEN true THEN null END`, in a `zip` branch
+    /// that the optimized scan removed and the plain scan evaluated on the dictionary values.
+    #[test]
+    fn fill_null_fill_is_a_non_null_literal() {
+        let data = [
+            0x49, 0x0a, 0xa1, 0x0a, 0x5d, 0xa1, 0x73, 0x7e, 0xff, 0x40, 0x40, 0x40, 0x40, 0x40,
+            0x40, 0x3d, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x08, 0xff, 0xff, 0xf1,
+            0xf1, 0x11, 0xf1,
+        ];
+        let corpus = run_file_scan_expr(&data, |file, projection, filter| {
+            file.scan()?
+                .with_projection(projection)
+                .with_some_filter(filter)
+                .into_array_iter(&*RUNTIME)
+        });
+        assert!(matches!(corpus, Corpus::Keep));
+    }
 }
