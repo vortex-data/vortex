@@ -9,7 +9,6 @@ use std::sync::OnceLock;
 use parking_lot::RwLock;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
-use vortex_error::vortex_panic;
 
 use super::MutTypedStatsSetRef;
 use super::StatsSet;
@@ -276,7 +275,7 @@ impl StatsSetRef<'_> {
                     })
                     .transpose()?
             }
-            Stat::NullCount => self.dyn_array_ref.invalid_count(ctx).ok().map(Into::into),
+            Stat::NullCount => Some(self.dyn_array_ref.invalid_count(ctx)?.into()),
             Stat::IsConstant => {
                 if self.dyn_array_ref.is_empty() {
                     None
@@ -320,25 +319,23 @@ impl StatsSetRef<'_> {
 }
 
 impl StatsSetRef<'_> {
+    /// Computes `stat` and converts it into `U`, returning `Ok(None)` if the stat is unavailable.
     pub fn compute_as<U: for<'a> TryFrom<&'a Scalar, Error = VortexError>>(
         &self,
         stat: Stat,
         ctx: &mut ExecutionCtx,
-    ) -> Option<U> {
-        self.compute_stat(stat, ctx)
-            .inspect_err(|e| tracing::warn!("Failed to compute stat {stat}: {e}"))
-            .ok()
-            .flatten()
-            .map(|s| U::try_from(&s))
-            .transpose()
-            .unwrap_or_else(|err| {
-                vortex_panic!(
-                    err,
-                    "Failed to compute stat {} as {}",
-                    stat,
-                    std::any::type_name::<U>()
-                )
+    ) -> VortexResult<Option<U>> {
+        self.compute_stat(stat, ctx)?
+            .map(|s| {
+                U::try_from(&s).map_err(|err| {
+                    err.with_context(format!(
+                        "Failed to compute stat {} as {}",
+                        stat,
+                        std::any::type_name::<U>()
+                    ))
+                })
             })
+            .transpose()
     }
 
     pub fn set(&self, stat: Stat, value: Precision<ScalarValue>) {
@@ -352,54 +349,57 @@ impl StatsSetRef<'_> {
     pub fn compute_min<U: for<'a> TryFrom<&'a Scalar, Error = VortexError>>(
         &self,
         ctx: &mut ExecutionCtx,
-    ) -> Option<U> {
+    ) -> VortexResult<Option<U>> {
         self.compute_as(Stat::Min, ctx)
     }
 
     pub fn compute_max<U: for<'a> TryFrom<&'a Scalar, Error = VortexError>>(
         &self,
         ctx: &mut ExecutionCtx,
-    ) -> Option<U> {
+    ) -> VortexResult<Option<U>> {
         self.compute_as(Stat::Max, ctx)
     }
 
-    pub fn compute_is_sorted(&self, ctx: &mut ExecutionCtx) -> Option<bool> {
+    pub fn compute_is_sorted(&self, ctx: &mut ExecutionCtx) -> VortexResult<Option<bool>> {
         self.compute_bool(Stat::IsSorted, ctx)
     }
 
-    pub fn compute_is_strict_sorted(&self, ctx: &mut ExecutionCtx) -> Option<bool> {
+    pub fn compute_is_strict_sorted(&self, ctx: &mut ExecutionCtx) -> VortexResult<Option<bool>> {
         self.compute_bool(Stat::IsStrictSorted, ctx)
     }
 
-    pub fn compute_is_constant(&self, ctx: &mut ExecutionCtx) -> Option<bool> {
+    pub fn compute_is_constant(&self, ctx: &mut ExecutionCtx) -> VortexResult<Option<bool>> {
         self.compute_bool(Stat::IsConstant, ctx)
     }
 
-    pub fn compute_null_count(&self, ctx: &mut ExecutionCtx) -> Option<usize> {
+    pub fn compute_null_count(&self, ctx: &mut ExecutionCtx) -> VortexResult<Option<usize>> {
         self.compute_usize(Stat::NullCount, ctx)
     }
 
-    pub fn compute_uncompressed_size_in_bytes(&self, ctx: &mut ExecutionCtx) -> Option<usize> {
+    pub fn compute_uncompressed_size_in_bytes(
+        &self,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<usize>> {
         self.compute_usize(Stat::UncompressedSizeInBytes, ctx)
     }
 
     /// Like [`Self::compute_as`], but reads a cached exact value without building a [`Scalar`].
-    fn compute_bool(&self, stat: Stat, ctx: &mut ExecutionCtx) -> Option<bool> {
+    fn compute_bool(&self, stat: Stat, ctx: &mut ExecutionCtx) -> VortexResult<Option<bool>> {
         // Bind the cached value first, so the read lock is released before any computation.
-        let cached = self.array_stats.read(|stats| stats.get_bool(stat));
+        let cached = self.array_stats.read(|stats| stats.get_bool(stat))?;
         if let Precision::Exact(value) = cached {
-            return Some(value);
+            return Ok(Some(value));
         }
 
         self.compute_as(stat, ctx)
     }
 
     /// Like [`Self::compute_as`], but reads a cached exact value without building a [`Scalar`].
-    fn compute_usize(&self, stat: Stat, ctx: &mut ExecutionCtx) -> Option<usize> {
+    fn compute_usize(&self, stat: Stat, ctx: &mut ExecutionCtx) -> VortexResult<Option<usize>> {
         // Bind the cached value first, so the read lock is released before any computation.
-        let cached = self.array_stats.read(|stats| stats.get_usize(stat));
+        let cached = self.array_stats.read(|stats| stats.get_usize(stat))?;
         if let Precision::Exact(value) = cached {
-            return Some(value);
+            return Ok(Some(value));
         }
 
         self.compute_as(stat, ctx)
@@ -419,14 +419,25 @@ impl StatsProvider for StatsSetRef<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
 
     use super::ArrayStats;
     use super::StatsSet;
     use crate::IntoArray;
+    use crate::VortexSessionExecute;
+    use crate::arrays::BoolArray;
+    use crate::builtins::ArrayBuiltins;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability;
     use crate::scalar::ScalarValue;
     use crate::stats::Precision;
     use crate::stats::Stat;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[test]
     fn empty_stats() {
@@ -513,5 +524,56 @@ mod tests {
 
         assert!(source.statistics().array_stats.inner.get().is_none());
         assert!(target.statistics().array_stats.inner.get().is_none());
+    }
+
+    #[test]
+    fn compute_as_returns_conversion_error() {
+        let array = buffer![-1i32, 2, 3].into_array();
+        let mut ctx = SESSION.create_execution_ctx();
+
+        assert!(array.statistics().compute_min::<u32>(&mut ctx).is_err());
+        assert!(
+            array
+                .statistics()
+                .compute_as::<bool>(Stat::Max, &mut ctx)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn compute_cached_wrong_type_returns_error() {
+        let array = buffer![1i32, 2, 3].into_array();
+        let mut ctx = SESSION.create_execution_ctx();
+
+        array
+            .statistics()
+            .set(Stat::IsSorted, Precision::exact(ScalarValue::from(1i32)));
+        assert!(array.statistics().compute_is_sorted(&mut ctx).is_err());
+
+        array
+            .statistics()
+            .set(Stat::NullCount, Precision::exact(ScalarValue::from(true)));
+        assert!(array.statistics().compute_null_count(&mut ctx).is_err());
+    }
+
+    #[test]
+    fn compute_propagates_computation_errors() -> VortexResult<()> {
+        let failing = BoolArray::from_iter([Some(true), None])
+            .into_array()
+            .cast(DType::Bool(Nullability::NonNullable))?;
+        let mut ctx = SESSION.create_execution_ctx();
+
+        assert!(failing.statistics().compute_min::<bool>(&mut ctx).is_err());
+        assert!(failing.statistics().compute_is_sorted(&mut ctx).is_err());
+        assert!(failing.statistics().compute_is_constant(&mut ctx).is_err());
+
+        let failing_validity = buffer![1i32, 2].into_array().mask(failing)?;
+        assert!(
+            failing_validity
+                .statistics()
+                .compute_null_count(&mut ctx)
+                .is_err()
+        );
+        Ok(())
     }
 }

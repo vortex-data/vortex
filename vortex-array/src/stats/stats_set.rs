@@ -119,26 +119,33 @@ impl StatsSet {
     }
 
     /// Get the value for a count stat, such as [`Stat::NullCount`], without building a [`Scalar`].
-    pub(super) fn get_usize(&self, stat: Stat) -> Precision<usize> {
-        self.get_ref(stat).map(|v| {
-            usize::try_from(v).unwrap_or_else(|err| {
-                vortex_panic!(
-                    err,
-                    "Failed to get stat {} as {}",
-                    stat,
-                    type_name::<usize>()
-                )
+    pub(super) fn get_usize(&self, stat: Stat) -> VortexResult<Precision<usize>> {
+        self.get_ref(stat)
+            .map(|v| {
+                usize::try_from(v).map_err(|err| {
+                    err.with_context(format!(
+                        "Failed to get stat {} as {}",
+                        stat,
+                        type_name::<usize>()
+                    ))
+                })
             })
-        })
+            .transpose()
     }
 
     /// Get the value for a boolean stat, such as [`Stat::IsSorted`], without building a
     /// [`Scalar`].
-    pub(super) fn get_bool(&self, stat: Stat) -> Precision<bool> {
-        self.get_ref(stat).map(|v| match v {
-            ScalarValue::Bool(b) => *b,
-            _ => vortex_panic!("Failed to get stat {} as bool, found {}", stat, v),
-        })
+    pub(super) fn get_bool(&self, stat: Stat) -> VortexResult<Precision<bool>> {
+        self.get_ref(stat)
+            .map(|v| match v {
+                ScalarValue::Bool(b) => Ok(*b),
+                _ => Err(vortex_err!(
+                    "Failed to get stat {} as bool, found {}",
+                    stat,
+                    v
+                )),
+            })
+            .transpose()
     }
 
     /// Length of the stats set
@@ -506,8 +513,14 @@ impl MutTypedStatsSetRef<'_, '_> {
     }
 
     fn merge_is_constant(&mut self, other: &TypedStatsSetRef) {
-        let self_const = self.values.get_bool(Stat::IsConstant);
-        let other_const = other.values.get_bool(Stat::IsConstant);
+        let self_const = self
+            .values
+            .get_bool(Stat::IsConstant)
+            .vortex_expect("IsConstant stat must be bool");
+        let other_const = other
+            .values
+            .get_bool(Stat::IsConstant)
+            .vortex_expect("IsConstant stat must be bool");
 
         match (self_const, other_const) {
             // A non-constant part makes the whole array non-constant.
@@ -549,7 +562,15 @@ impl MutTypedStatsSetRef<'_, '_> {
         cmp: F,
     ) {
         if (Precision::Exact(true), Precision::Exact(true))
-            == (self.values.get_bool(stat), other.values.get_bool(stat))
+            == (
+                self.values
+                    .get_bool(stat)
+                    .vortex_expect("sortedness stat must be bool"),
+                other
+                    .values
+                    .get_bool(stat)
+                    .vortex_expect("sortedness stat must be bool"),
+            )
         {
             // There might be no stat because it was dropped, or it doesn't exist
             // (e.g. an all null array).
@@ -566,15 +587,23 @@ impl MutTypedStatsSetRef<'_, '_> {
                     // float ordering).
                     let other_no_nulls = !other.dtype.is_nullable()
                         || matches!(
-                            other.values.get_usize(Stat::NullCount),
+                            other
+                                .values
+                                .get_usize(Stat::NullCount)
+                                .vortex_expect("NullCount stat must be usize"),
                             Precision::Exact(0) | Precision::Inexact(0)
                         );
                     let no_nans = !(has_nan_values(self.dtype) || has_nan_values(other.dtype))
                         || (matches!(
-                            self.values.get_usize(Stat::NaNCount),
+                            self.values
+                                .get_usize(Stat::NaNCount)
+                                .vortex_expect("NaNCount stat must be usize"),
                             Precision::Exact(0) | Precision::Inexact(0)
                         ) && matches!(
-                            other.values.get_usize(Stat::NaNCount),
+                            other
+                                .values
+                                .get_usize(Stat::NaNCount)
+                                .vortex_expect("NaNCount stat must be usize"),
                             Precision::Exact(0) | Precision::Inexact(0)
                         ));
                     if other_no_nulls && no_nans {
@@ -606,7 +635,13 @@ impl MutTypedStatsSetRef<'_, '_> {
         let merged = self
             .values
             .get_usize(stat)
-            .zip(other.values.get_usize(stat))
+            .vortex_expect("count stat must be usize")
+            .zip(
+                other
+                    .values
+                    .get_usize(stat)
+                    .vortex_expect("count stat must be usize"),
+            )
             .map(|(l, r)| ScalarValue::from(l + r));
 
         if merged.is_absent() {

@@ -272,7 +272,7 @@ mod tests {
             assert!(stats.compute_stat(stat, &mut ctx)?.is_none(), "{stat}");
         }
         stats.set(Stat::Min, Precision::exact(-4i64));
-        assert_eq!(stats.compute_min::<i64>(&mut ctx), Some(-4));
+        assert_eq!(stats.compute_min::<i64>(&mut ctx)?, Some(-4));
         Ok(())
     }
 

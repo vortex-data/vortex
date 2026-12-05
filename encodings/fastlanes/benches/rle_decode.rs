@@ -72,7 +72,7 @@ enum Indices {
 const INDICES: &[Indices] = &[Indices::BitPackedU8, Indices::DeltaU8];
 
 fn bit_width(array: &PrimitiveArray, ctx: &mut ExecutionCtx) -> u8 {
-    let max = array.statistics().compute_max::<u64>(ctx).unwrap();
+    let max = array.statistics().compute_max::<u64>(ctx).unwrap().unwrap();
     u8::try_from(u64::BITS - max.leading_zeros()).unwrap()
 }
 

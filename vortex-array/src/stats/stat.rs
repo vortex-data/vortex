@@ -262,6 +262,7 @@ mod test {
     use std::sync::LazyLock;
 
     use enum_iterator::all;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::VortexSessionExecute;
@@ -271,12 +272,13 @@ mod test {
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[test]
-    fn min_of_nulls_is_not_panic() {
+    fn min_of_nulls_is_not_panic() -> VortexResult<()> {
         let min = PrimitiveArray::from_option_iter::<i32, _>([None, None, None, None])
             .statistics()
-            .compute_as::<i64>(Stat::Min, &mut SESSION.create_execution_ctx());
+            .compute_as::<i64>(Stat::Min, &mut SESSION.create_execution_ctx())?;
 
         assert_eq!(min, None);
+        Ok(())
     }
 
     #[test]

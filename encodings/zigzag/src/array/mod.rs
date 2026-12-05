@@ -314,16 +314,16 @@ mod test {
         let zigzag = zigzag_encode(array.as_view())?;
 
         assert_eq!(
-            zigzag.statistics().compute_max::<i32>(&mut ctx),
-            array.statistics().compute_max::<i32>(&mut ctx)
+            zigzag.statistics().compute_max::<i32>(&mut ctx)?,
+            array.statistics().compute_max::<i32>(&mut ctx)?
         );
         assert_eq!(
-            zigzag.statistics().compute_null_count(&mut ctx),
-            array.statistics().compute_null_count(&mut ctx)
+            zigzag.statistics().compute_null_count(&mut ctx)?,
+            array.statistics().compute_null_count(&mut ctx)?
         );
         assert_eq!(
-            zigzag.statistics().compute_is_constant(&mut ctx),
-            array.statistics().compute_is_constant(&mut ctx)
+            zigzag.statistics().compute_is_constant(&mut ctx)?,
+            array.statistics().compute_is_constant(&mut ctx)?
         );
 
         let sliced = zigzag.slice(0..2)?.optimize_ctx(&SESSION)?;
@@ -334,16 +334,16 @@ mod test {
         );
 
         assert_eq!(
-            sliced.statistics().compute_min::<i32>(&mut ctx),
-            array.statistics().compute_min::<i32>(&mut ctx)
+            sliced.statistics().compute_min::<i32>(&mut ctx)?,
+            array.statistics().compute_min::<i32>(&mut ctx)?
         );
         assert_eq!(
-            sliced.statistics().compute_null_count(&mut ctx),
-            array.statistics().compute_null_count(&mut ctx)
+            sliced.statistics().compute_null_count(&mut ctx)?,
+            array.statistics().compute_null_count(&mut ctx)?
         );
         assert_eq!(
-            sliced.statistics().compute_is_constant(&mut ctx),
-            array.statistics().compute_is_constant(&mut ctx)
+            sliced.statistics().compute_is_constant(&mut ctx)?,
+            array.statistics().compute_is_constant(&mut ctx)?
         );
         Ok(())
     }

@@ -236,11 +236,11 @@ fn delta_stats_include_null_slot_residuals() -> VortexResult<()> {
     );
     let delta = check_roundtrip(&source, &mut ctx)?;
     let deltas = delta.deltas().clone().execute::<PrimitiveArray>(&mut ctx)?;
-    assert_eq!(deltas.statistics().compute_min::<u32>(&mut ctx), Some(0));
+    assert_eq!(deltas.statistics().compute_min::<u32>(&mut ctx)?, Some(0));
     // The leading null takes the first valid value, so no residual jumps from zero to 1001.
-    assert_eq!(deltas.statistics().compute_max::<u32>(&mut ctx), Some(2));
-    assert_eq!(delta.statistics().compute_min::<u32>(&mut ctx), Some(1001));
-    assert_eq!(delta.statistics().compute_max::<u32>(&mut ctx), Some(2023));
+    assert_eq!(deltas.statistics().compute_max::<u32>(&mut ctx)?, Some(2));
+    assert_eq!(delta.statistics().compute_min::<u32>(&mut ctx)?, Some(1001));
+    assert_eq!(delta.statistics().compute_max::<u32>(&mut ctx)?, Some(2023));
     Ok(())
 }
 

@@ -124,7 +124,7 @@ fn with_layout(
                 .execute::<PrimitiveArray>(ctx)?
                 .into_array()
                 .statistics()
-                .compute_max::<u64>(ctx)
+                .compute_max::<u64>(ctx)?
                 .unwrap_or(0);
             let width = u8::try_from(u64::BITS - max.leading_zeros())?.max(2);
             let width = if matches!(layout, Layout::PatchedBitPacked) {

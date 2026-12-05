@@ -170,7 +170,7 @@ fn test_uncompressed_size_in_bytes() -> VortexResult<()> {
         .nbytes();
     let uncompressed_size = struct_array
         .statistics()
-        .compute_uncompressed_size_in_bytes(&mut SESSION.create_execution_ctx());
+        .compute_uncompressed_size_in_bytes(&mut SESSION.create_execution_ctx())?;
 
     assert_eq!(canonical_size, 2);
     assert_eq!(uncompressed_size, Some(4000));
