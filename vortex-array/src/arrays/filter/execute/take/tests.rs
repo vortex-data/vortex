@@ -13,6 +13,7 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
+use crate::Canonical;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
@@ -26,21 +27,27 @@ use crate::arrays::ListArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::StructArray;
+use crate::arrays::UnionArray;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::decimal::DecimalArrayExt;
 use crate::arrays::dict::TakeExecuteAdaptor;
 use crate::assert_arrays_eq;
 use crate::buffer::BufferHandle;
 use crate::dtype::BigCast;
+use crate::dtype::DType;
 use crate::dtype::DecimalDType;
 use crate::dtype::DecimalType;
 use crate::dtype::FieldNames;
 use crate::dtype::NativeDecimalType;
+use crate::dtype::Nullability;
+use crate::dtype::PType;
+use crate::dtype::UnionVariants;
 use crate::dtype::half::f16;
 use crate::dtype::i256;
 use crate::executor::ExecutionCtx;
 use crate::kernel::ExecuteParentKernel;
 use crate::match_each_decimal_value_type;
+use crate::scalar::Scalar;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -382,6 +389,57 @@ fn test_take_execute_kernel_handles_nullable_primitive_filter_child() -> VortexR
         PrimitiveArray::from_option_iter([Some(40i32), Some(10), None]).into_array(),
         &mut ctx
     );
+    Ok(())
+}
+
+/// Nullable codes without nulls over a filtered non-nullable union must yield a nullable union.
+/// The slice and filter fast paths widen their result with a cast, which a union does not support.
+#[rstest]
+#[case::contiguous(Mask::from_slices(4, vec![(1, 3)]), [(9, true.into()), (5, 30i32.into())])]
+#[case::sequential(Mask::from_iter([true, false, true, true]), [(5, 10i32.into()), (5, 30i32.into())])]
+fn test_take_execute_kernel_widens_nullability_of_union_child(
+    #[case] filter_mask: Mask,
+    #[case] expected: [(u8, Scalar); 2],
+) -> VortexResult<()> {
+    let variants = UnionVariants::try_new(
+        ["number", "flag"].into(),
+        vec![
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            DType::Bool(Nullability::NonNullable),
+        ],
+        vec![5, 9],
+    )?;
+    let union = UnionArray::try_new(
+        buffer![5u8, 9, 5, 9].into_array(),
+        variants.clone(),
+        vec![
+            buffer![10i32, 0, 30, 0].into_array(),
+            BoolArray::from_iter([false, true, false, false]).into_array(),
+        ],
+    )?;
+    let filter = FilterArray::new(union.into_array(), filter_mask).into_array();
+    let codes = PrimitiveArray::new(buffer![0u64, 1], Validity::AllValid).into_array();
+    let taken = DictArray::try_new(codes, filter.clone())?.into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+
+    // The kernel itself, and the full execution that reaches it through the dictionary.
+    let via_kernel = execute_parent(&filter, &taken, 1, &mut ctx)?
+        .expect("filter child should execute its take parent")
+        .execute::<Canonical>(&mut ctx)?
+        .into_array();
+    let via_execute = taken.execute::<Canonical>(&mut ctx)?.into_array();
+
+    let dtype = DType::Union(variants.clone(), Nullability::Nullable);
+    for result in [via_kernel, via_execute] {
+        assert_eq!(result.dtype(), &dtype);
+        assert_eq!(result.len(), expected.len());
+        for (row, (type_id, value)) in expected.iter().cloned().enumerate() {
+            assert_eq!(
+                result.execute_scalar(row, &mut ctx)?,
+                Scalar::union(variants.clone(), type_id, value, Nullability::Nullable)?
+            );
+        }
+    }
     Ok(())
 }
 
