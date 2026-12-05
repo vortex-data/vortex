@@ -94,6 +94,7 @@ impl CompressionMode {
                     integer::PivcoBytesScheme.id(),
                     integer::PivcoTokensScheme.id(),
                     string::PivcoStringScheme.id(),
+                    string::PivcoFsstScheme.id(),
                 ]);
                 // Both binary Zstd schemes are kept. Buffer-level compression preserves binary
                 // arrays' buffer layout for zero-conversion GPU decompression, but belongs to the
@@ -675,7 +676,8 @@ mod tests {
         Ok(())
     }
 
-    /// `vortex.pivco_bytes`, `vortex.pivco_string` and `vortex.pivco_tokens` are members of the `unstable` edition only,
+    /// `vortex.pivco_bytes`, `vortex.pivco_string`, `vortex.pivco_tokens` and `vortex.pivco_fsst`
+    /// are members of the `unstable` edition only,
     /// so their schemes are used only when that edition is enabled, and never by the CUDA preset,
     /// which cannot decode them.
     #[rstest]
@@ -702,6 +704,7 @@ mod tests {
             integer::PivcoBytesScheme.id(),
             integer::PivcoTokensScheme.id(),
             string::PivcoStringScheme.id(),
+            string::PivcoFsstScheme.id(),
         ] {
             let has = |preset: &BtrBlocksCompressorBuilder| {
                 preset.allowed_schemes().iter().any(|s| s.id() == pivco)

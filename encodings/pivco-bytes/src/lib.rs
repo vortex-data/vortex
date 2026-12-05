@@ -33,7 +33,10 @@
 //! grouped by their high byte into one [`PivcoBytesArray`] child each, so that every group gets a
 //! tree of its own.
 //!
-//! All three encodings are members of the `unstable` edition: their wire formats may change. Register
+//! [`PivcoFsst`] keeps FSST's symbol table and codes FSST's one-byte codes with a
+//! [`PivcoBytesArray`] child, which removes most of the order-0 redundancy FSST leaves.
+//!
+//! All four encodings are members of the `unstable` edition: their wire formats may change. Register
 //! them with [`initialize`]:
 //!
 //! ```rust
@@ -52,6 +55,7 @@
 
 mod array;
 mod compute;
+mod fsst;
 mod plugin;
 mod string;
 mod tokens;
@@ -64,6 +68,13 @@ pub use array::PivcoBytesData;
 pub use array::PivcoBytesMetadata;
 pub use array::PivcoBytesSlots;
 pub use array::pivco_bytes_id;
+pub use fsst::PivcoFsst;
+pub use fsst::PivcoFsstArray;
+pub use fsst::PivcoFsstArrayExt;
+pub use fsst::PivcoFsstData;
+pub use fsst::PivcoFsstMetadata;
+pub use fsst::PivcoFsstParts;
+pub use fsst::pivco_fsst_id;
 pub use pivco::ByteOptions;
 pub use pivco::PivcoTreeMode;
 pub use pivco::estimate_byte_compressed_bits;
@@ -101,7 +112,8 @@ use vortex_functions::byte_length::ByteLength;
 use vortex_functions::byte_length::ByteLengthExecuteAdaptor;
 use vortex_session::VortexSession;
 
-/// Registers the `vortex.pivco_bytes`, `vortex.pivco_string` and `vortex.pivco_tokens` encodings, their slice and cast
+/// Registers the `vortex.pivco_bytes`, `vortex.pivco_string`, `vortex.pivco_tokens` and
+/// `vortex.pivco_fsst` encodings, their slice and cast
 /// rules and their filter, take, compare and byte length kernels with the session.
 pub fn initialize(session: &VortexSession) {
     session.register_array(PivcoBytes, PivcoBytes);
@@ -152,6 +164,7 @@ pub fn initialize(session: &VortexSession) {
     );
 
     session.register_array(PivcoTokens, PivcoTokens);
+    session.register_array(PivcoFsst, PivcoFsst);
 }
 
 #[cfg(test)]
