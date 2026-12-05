@@ -51,25 +51,29 @@ const AAD_FILE_UNIQUE_LEN: usize = 16;
 #[derive(Clone)]
 pub struct EncryptionKey(Box<[u8]>);
 
+fn validate_key_len(len: usize) -> VortexResult<()> {
+    if !KEY_LENGTHS.contains(&len) {
+        vortex_bail!("Encryption key must be 16, 24, or 32 bytes, but got {len} bytes");
+    }
+    Ok(())
+}
+
 impl EncryptionKey {
     /// Create a key from a slice of 16, 24, or 32 bytes.
     pub fn try_from_slice(key: &[u8]) -> VortexResult<Self> {
-        if !KEY_LENGTHS.contains(&key.len()) {
-            vortex_bail!(
-                "Encryption key must be 16, 24, or 32 bytes, but got {} bytes",
-                key.len()
-            );
-        }
+        validate_key_len(key.len())?;
         Ok(Self(key.into()))
     }
 
     /// Generate a random key of `len` bytes, which must be 16, 24, or 32.
     pub fn generate(len: usize) -> VortexResult<Self> {
-        let mut key = vec![0u8; len];
-        fill_random(&mut key)?;
-        let result = Self::try_from_slice(&key);
-        key.zeroize();
-        result
+        validate_key_len(len)?;
+        let mut key = vec![0u8; len].into_boxed_slice();
+        if let Err(err) = fill_random(&mut key) {
+            key.zeroize();
+            return Err(err);
+        }
+        Ok(Self(key))
     }
 
     /// The raw key bytes, e.g. to wrap the key with a key management service.
@@ -348,7 +352,6 @@ impl FileDecryption {
         self.allow_plaintext_files = true;
         self
     }
-
 }
 
 impl Debug for FileDecryption {
@@ -459,3 +462,26 @@ pub(crate) fn fill_random(bytes: &mut [u8]) -> VortexResult<()> {
     getrandom::fill(bytes).map_err(|e| vortex_err!("Failed to generate random bytes: {e}"))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_validates_key_length_before_allocating() -> VortexResult<()> {
+        for len in KEY_LENGTHS {
+            let key = EncryptionKey::generate(len)?;
+            assert_eq!(key.as_bytes().len(), len);
+        }
+
+        for invalid in [0, 15, 17, 33, usize::MAX] {
+            let err = EncryptionKey::generate(invalid).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Encryption key must be 16, 24, or 32 bytes"),
+                "unexpected error for len {invalid}: {err}"
+            );
+        }
+
+        Ok(())
+    }
+}
