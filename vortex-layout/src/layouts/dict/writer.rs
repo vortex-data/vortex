@@ -482,7 +482,8 @@ impl DictStreamState {
             BitBufferMut::new_unset(self.constraints.max_len),
         );
         referenced.truncate(len);
-        Definedness::from_present(Mask::from_buffer(referenced.freeze()))
+        Definedness::try_new(Mask::from_buffer(referenced.freeze()), Mask::new_true(len))
+            .vortex_expect("referenced mask matches values length")
     }
 }
 
@@ -1079,7 +1080,7 @@ mod tests {
         );
         assert_eq!(
             values.definedness(),
-            &Definedness::from_present(Mask::from_iter([true, false, false]))
+            &Definedness::try_new(Mask::from_iter([true, false, false]), Mask::new_true(3))?
         );
         Ok(())
     }
