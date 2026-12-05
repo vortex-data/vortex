@@ -16,10 +16,12 @@ use super::slices::take_slices_constant_length;
 use super::take_values;
 use crate::ArrayRef;
 use crate::IntoArray;
+use crate::RecursiveCanonical;
 use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
+use crate::arrays::DictArray;
 use crate::arrays::PiecewiseSequenceArray;
 use crate::arrays::PrimitiveArray;
 use crate::assert_arrays_eq;
@@ -135,6 +137,30 @@ fn take_constant_length_slices() -> VortexResult<()> {
     let values = buffer![10u8, 11, 12, 13, 14].into_byte_buffer();
     let taken = take_slices_constant_length(&values, 1, 5, &[0u32, 3], 2, 4, &allocator())?;
     assert_eq!(taken.as_slice(), &[10, 11, 13, 14]);
+    Ok(())
+}
+
+/// Dictionary codes are read from files without validation, so a corrupted code must fail the
+/// take with an error. These are the codes of a fuzzed file where one code was changed to 63.
+#[test]
+fn dictionary_code_out_of_bounds_is_an_error() -> VortexResult<()> {
+    let codes = buffer![
+        12u8, 2, 0, 2, 0, 2, 0, 2, 0, 15, 4, 3, 5, 4, 1, 8, 5, 6, 0, 9, 3, 13, 4, 10, 8, 6, 9, 7,
+        0, 3, 7, 1, 11, 5, 1, 7, 6, 0, 3, 10, 5, 11, 1, 14, 63, 1, 0
+    ];
+    let values = Buffer::from_iter(0i16..16);
+    let dict = DictArray::try_new(codes.into_array(), values.into_array())?.into_array();
+
+    let error = dict
+        .execute::<RecursiveCanonical>(&mut SESSION.create_execution_ctx())
+        .map(|_| ())
+        .expect_err("code 63 is out of bounds for 16 values");
+    assert!(
+        error
+            .to_string()
+            .contains("take index 63 out of bounds for length 16"),
+        "{error}"
+    );
     Ok(())
 }
 
