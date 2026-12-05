@@ -43,8 +43,8 @@ To prioritize a small file instead, write with the compact options of
 
    >>> vx.io.VortexWriteOptions.compact().write(people, "people-compact.vortex")
 
-To partition columns at content-defined chunk boundaries so edited dataset revisions deduplicate
-well on content-addressed storage such as Hugging Face Xet, call
+For better deduplication across dataset revisions on content-addressed storage (such as Hugging
+Face Xet), enable content-defined chunking with
 :meth:`~vortex.io.VortexWriteOptions.with_content_defined_chunking`:
 
 .. doctest::
