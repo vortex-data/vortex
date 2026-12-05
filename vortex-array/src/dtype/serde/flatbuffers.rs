@@ -30,6 +30,7 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::StructFields;
 use crate::dtype::UnionVariants;
+use crate::dtype::extension::ExtDTypePluginRef;
 use crate::dtype::extension::ExtId;
 use crate::dtype::extension::ForeignExtDType;
 use crate::dtype::flatbuffers as fb;
@@ -63,13 +64,25 @@ impl ViewedDType {
     }
 
     /// The viewed [`fbd::DType`] instance.
-    fn flatbuffer(&self) -> fbd::DType<'_> {
+    pub(crate) fn flatbuffer(&self) -> fbd::DType<'_> {
+        // SAFETY: Production offsets come from `verify_dtype`'s verified root or its child tables.
+        // Test offsets come from `flatbuffers::root`, which verifies the constructed table. This
+        // view owns the buffer, so the table remains valid for this borrow.
         unsafe { fbd::DType::follow(self.flatbuffer.as_ref(), self.flatbuffer_loc) }
     }
 
     /// Returns the underlying shared buffer
-    fn buffer(&self) -> &FlatBuffer {
+    pub(crate) fn buffer(&self) -> &FlatBuffer {
         &self.flatbuffer
+    }
+
+    /// Looks up a serialized extension's plugin without decoding its metadata.
+    pub(crate) fn extension_plugin(&self, id: &str) -> Option<ExtDTypePluginRef> {
+        self.session.dtypes().registry().get(&ExtId::lookup(id)?)
+    }
+
+    pub(crate) fn allows_unknown(&self) -> bool {
+        self.session.allows_unknown()
     }
 }
 
