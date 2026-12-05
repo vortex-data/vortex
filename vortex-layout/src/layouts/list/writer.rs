@@ -33,6 +33,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_io::session::RuntimeSessionExt;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::LayoutRef;
@@ -170,9 +171,9 @@ impl LayoutStrategy for ListLayoutStrategy {
             (None, None)
         };
 
-        // The elements are normalised to those of the lists its ancestors define and that are
-        // valid, so every element written belongs to the logical elements column, and every row
-        // of every child is defined.
+        // Stored elements of null or absent lists are preserved physically while each child
+        // stream carries its derived `Definedness` so downstream statistics track logical
+        // reachability without copying or dropping elements.
         // Transpose the list column into its child sub-streams and rebase offsets to global
         // positions. Kept joined with the child writers below so producer errors surface rather
         // than being hidden as an early channel close.
@@ -301,7 +302,8 @@ async fn transpose_list_column(
                 .execute_mask(row_count, &mut exec_ctx)?
                 .into_array();
             // The validity column is absent where the lists are absent.
-            let validity_definedness = Definedness::from_present(defined.present().clone());
+            let validity_definedness =
+                Definedness::try_new(defined.present().clone(), Mask::new_true(defined.len()))?;
             if validity_tx
                 .send(SequentialChunk::try_new(
                     sp.advance(),

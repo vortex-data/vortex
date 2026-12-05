@@ -33,6 +33,7 @@ use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_io::session::RuntimeSessionExt;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::DefaultHashBuilder;
 use vortex_utils::aliases::hash_map::HashMap;
@@ -157,7 +158,7 @@ impl LayoutStrategy for StructStrategy {
                 columns.push(SequentialChunk::try_new(
                     sequence_pointer.advance(),
                     visible.clone().into_array(),
-                    Definedness::from_present(defined.present().clone()),
+                    Definedness::try_new(defined.present().clone(), Mask::new_true(defined.len()))?,
                 )?);
             }
             for field in struct_chunk.iter_unmasked_fields() {
