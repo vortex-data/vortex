@@ -162,7 +162,22 @@ impl LayoutStrategy for VariantStrategy {
                             .execute::<VariantArray>(&mut exec)?;
                 }
             }
-            let (shredding, array) = storage_chunk(chunk, &variant, &mut exec)?;
+            let (shredding, array, shredded_for_stats) = storage_chunk(chunk, &variant, &mut exec)?;
+            if let Some(collector) = ctx.variant_file_stats() {
+                if let (Some(shredding), Some(shredded)) = (&shredding, &shredded_for_stats)
+                    && shredding.complete
+                {
+                    collector.push_shredded(
+                        ctx.field_path(),
+                        &shredding.dtype,
+                        shredded,
+                        &defined,
+                        &mut exec,
+                    )?;
+                } else {
+                    collector.mark_incomplete(ctx.field_path());
+                }
+            }
             let sender = match &active {
                 Some((previous, sender)) if previous == &shredding => sender,
                 _ => {
@@ -174,7 +189,7 @@ impl LayoutStrategy for VariantStrategy {
                     } else {
                         &self.fallback
                     });
-                    let ctx = ctx.clone();
+                    let ctx = ctx.clone().without_variant_file_stats();
                     let sink = Arc::clone(&segment_sink);
                     let run_eof = eof.split_off();
                     let session = session.clone();
@@ -238,9 +253,9 @@ fn storage_chunk(
     chunk: ArrayRef,
     variant: &VariantArray,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<(Option<Shredding>, ArrayRef)> {
+) -> VortexResult<(Option<Shredding>, ArrayRef, Option<ArrayRef>)> {
     let Some(shredded) = variant.shredded() else {
-        return Ok((None, chunk));
+        return Ok((None, chunk, None));
     };
     let core = variant.core_storage();
     let complete = is_complete(core, shredded, ctx)?;
@@ -255,8 +270,8 @@ fn storage_chunk(
         dtype: shredded.dtype().clone(),
         complete,
     };
-    let storage = StructArray::from_fields(&[(CORE, core.clone()), (SHREDDED, shredded)])?;
-    Ok((Some(schema), storage.into_array()))
+    let storage = StructArray::from_fields(&[(CORE, core.clone()), (SHREDDED, shredded.clone())])?;
+    Ok((Some(schema), storage.into_array(), Some(shredded)))
 }
 
 /// Prove that a direct typed read cannot miss a residual value. Nested containers may

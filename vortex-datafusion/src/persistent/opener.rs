@@ -49,40 +49,28 @@ use futures::stream::BoxStream;
 use object_store::ObjectMeta;
 use tracing::Instrument;
 use vortex::array::ArrayRef;
-use vortex::array::MaskFuture;
-use vortex::array::VortexSessionExecute;
 use vortex::array::aggregate_fn::AggregateFnVTableExt;
+use vortex::array::aggregate_fn::EmptyOptions;
 use vortex::array::aggregate_fn::NumericalAggregateOpts;
 use vortex::array::aggregate_fn::fns::max::Max as MaxAgg;
 use vortex::array::aggregate_fn::fns::min::Min as MinAgg;
-use vortex::array::arrays::PrimitiveArray;
-use vortex::array::arrays::StructArray;
-use vortex::array::arrays::struct_::StructArrayExt;
+use vortex::array::aggregate_fn::fns::null_count::NullCount as NullCountAgg;
 use vortex::dtype::DType;
-use vortex::dtype::Nullability;
+use vortex::dtype::FieldPath;
 use vortex::dtype::PType;
 use vortex::error::VortexError;
 use vortex::error::VortexExpect;
 use vortex::expr::Expression;
 use vortex::expr::and_collect;
-use vortex::expr::dynamic;
 use vortex::expr::lit;
-use vortex::expr::root;
 use vortex::expr::transform::replace;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
 use vortex::functions::variant_get::VariantGet;
 use vortex::functions::variant_get::VariantPathElement;
-use vortex::functions::variant_pack::VariantPack;
 use vortex::io::InstrumentedReadAt;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::LayoutReader;
-use vortex::layout::LayoutReaderContext;
-use vortex::layout::LayoutRef;
-use vortex::layout::layouts::chunked::Chunked as ChunkedLayout;
-use vortex::layout::layouts::struct_::Struct as StructLayout;
-use vortex::layout::layouts::variant::Variant as VariantLayout;
-use vortex::layout::layouts::zoned::Zoned as ZonedLayout;
 use vortex::layout::scan::metrics::ScanMetrics;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
@@ -90,7 +78,6 @@ use vortex::layout::scan::v2::partition_row_range;
 use vortex::layout::segments::SegmentSource;
 use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
-use vortex::scalar::ScalarValue as VortexScalarValue;
 use vortex::scalar_fn::builtin::cast::Cast;
 use vortex::scalar_fn::builtin::compare::Compare;
 use vortex::scalar_fn::builtin::get_item::GetItem;
@@ -98,7 +85,6 @@ use vortex::scalar_fn::builtin::literal::Literal;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
 use vortex::scan::execution::driver::ChunkBudget;
 use vortex::scan::execution::driver::ScanDriver;
-use vortex::scan::plan::Eval as ScanEval;
 use vortex::scan::prepare::ScanCache;
 use vortex::scan::prepare::WeakScanCache;
 use vortex::session::VortexSession;
@@ -738,25 +724,14 @@ pub(crate) enum ScanChunk {
 
 pub(crate) type VortexChunkStream = BoxStream<'static, DFResult<ScanChunk>>;
 
-/// Exact non-null `i64` range of a projected column within a file (or byte range), derived
-/// strictly from `Zoned` zone-map statistics without scanning data segments.
+/// Exact non-null `i64` range of a projected column within a file, read directly from footer
+/// `FileStatistics` without scanning data or zone segments.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum FileI64Bounds {
-    /// Every row in the file's range is null (or the file has zero rows).
+    /// Every row in the file is null (or the file has zero rows).
     Empty,
-    /// Exact inclusive `[min, max]` over all non-null values in the file's range.
+    /// Exact inclusive `[min, max]` over all non-null values in the file.
     Range { min: i64, max: i64 },
-}
-
-/// Dynamic `i64` range predicate pushed onto a projected output column during raw Vortex scans.
-#[derive(Clone)]
-pub(crate) struct DynamicI64ColFilter {
-    /// Index of the target column in the opener's output projection.
-    pub(crate) col_idx: usize,
-    /// Comparison operator (`Lte` for `MIN ASC`, `Gte` for `MAX DESC`).
-    pub(crate) op: CompareOperator,
-    /// Returns the current cutoff bound, or `None` when unfiltered.
-    pub(crate) bound: Arc<dyn Fn() -> Option<i64> + Send + Sync>,
 }
 
 impl VortexOpener {
@@ -765,16 +740,6 @@ impl VortexOpener {
     pub(crate) fn open_vortex_chunks(
         &self,
         file: PartitionedFile,
-    ) -> DFResult<BoxFuture<'static, DFResult<VortexChunkStream>>> {
-        self.open_vortex_chunks_with_filter(file, None)
-    }
-
-    /// Like [`open_vortex_chunks`](Self::open_vortex_chunks), with an optional dynamic `i64`
-    /// comparison predicate pushed onto one of the projected output columns for zone-map pruning.
-    pub(crate) fn open_vortex_chunks_with_filter(
-        &self,
-        file: PartitionedFile,
-        extra_filter: Option<DynamicI64ColFilter>,
     ) -> DFResult<BoxFuture<'static, DFResult<VortexChunkStream>>> {
         if !self.scan_v2 || self.limit.is_some() {
             let fut = FileOpener::open(self, file)?;
@@ -981,25 +946,6 @@ impl VortexOpener {
             }
 
             let exact_filters = native_filters.clone();
-            if let Some(extra) = extra_filter
-                && let Some(proj_expr) = projection.as_ref().get(extra.col_idx)
-                && let Ok(Some(col_vortex_expr)) =
-                    expr_converter.try_convert(&proj_expr.expr, &this_file_schema)
-                && let Ok(bound_col) = col_vortex_expr.clone().bind(vxf.dtype())
-                && matches!(bound_col.dtype(), DType::Primitive(PType::I64, _))
-            {
-                let bound_fn = extra.bound;
-                native_filters.insert(
-                    0,
-                    dynamic(
-                        extra.op,
-                        move || bound_fn().map(VortexScalarValue::from),
-                        DType::Primitive(PType::I64, Nullability::Nullable),
-                        true,
-                        col_vortex_expr,
-                    ),
-                );
-            }
             native_filters.extend(
                 dynamic_filters
                     .iter()
@@ -1225,6 +1171,15 @@ impl VortexOpener {
             None => 0..row_count,
         };
 
+        // Footer file statistics cover the whole file; decline partial byte-range splits.
+        if row_range != (0..row_count) {
+            return Ok(None);
+        }
+
+        let Some(file_stats) = vxf.file_stats() else {
+            return Ok(None);
+        };
+
         let unified_file_schema = Arc::clone(self.table_schema.file_schema());
         let this_file_schema = if let Some(entry) =
             self.file_schemas.get(&file.object_meta.location)
@@ -1263,170 +1218,62 @@ impl VortexOpener {
             return Ok(None);
         };
 
-        let Some(steps) = extract_bounds_path(&vortex_expr) else {
+        let Some(field_path) = extract_i64_stats_path(&vortex_expr) else {
             return Ok(None);
         };
-
-        let mut stats_leaves: Vec<(LayoutRef, Range<u64>)> = Vec::new();
-        if !collect_zoned_i64_leaves(
-            Arc::clone(vxf.footer().layout()),
-            row_range,
-            &steps,
-            &mut stats_leaves,
-        ) {
+        let Some((aggregates, field_dtype)) = file_stats.get_by_path(&field_path) else {
+            return Ok(None);
+        };
+        if !matches!(field_dtype, DType::Primitive(PType::I64, _)) {
             return Ok(None);
         }
-        if stats_leaves.is_empty() {
+
+        let min_agg = MinAgg.bind(NumericalAggregateOpts::skip_nans());
+        let max_agg = MaxAgg.bind(NumericalAggregateOpts::skip_nans());
+        let min_val = aggregates
+            .get(&min_agg)
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<i64>());
+        let max_val = aggregates
+            .get(&max_agg)
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<i64>());
+        if let (Some(min), Some(max)) = (min_val, max_val) {
+            return Ok(Some(FileI64Bounds::Range { min, max }));
+        }
+
+        let null_count_agg = NullCountAgg.bind(EmptyOptions);
+        if aggregates
+            .get(&null_count_agg)
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<u64>())
+            == Some(row_count)
+        {
             return Ok(Some(FileI64Bounds::Empty));
         }
 
-        let segment_source = shared_segment_source(
-            &self.segment_sources,
-            &file.object_meta,
-            vxf.segment_source(),
-        );
-        let min_agg_name = MinAgg.bind(NumericalAggregateOpts::skip_nans()).to_string();
-        let max_agg_name = MaxAgg.bind(NumericalAggregateOpts::skip_nans()).to_string();
-        let mut ctx = self.session.create_execution_ctx();
-        let mut global_min = i64::MAX;
-        let mut global_max = i64::MIN;
-        let mut any_non_null = false;
-
-        for (leaf, local_range) in stats_leaves {
-            let Some(zoned) = leaf.as_opt::<ZonedLayout>() else {
-                return Ok(None);
-            };
-            let Ok(Some(zones_layout)) = zoned.slot(1) else {
-                return Ok(None);
-            };
-            let nzones = zoned.nzones() as u64;
-            let zone_len = zoned.zone_len() as u64;
-            if zone_len == 0 || nzones == 0 {
-                return Ok(None);
-            }
-            let (z_start, z_end) = if local_range.start == 0 && local_range.end == leaf.row_count()
-            {
-                (0, nzones)
-            } else {
-                (
-                    local_range.start / zone_len,
-                    local_range.end.div_ceil(zone_len).min(nzones),
-                )
-            };
-            if z_start >= z_end {
-                continue;
-            }
-            let Ok(zones_reader) = zones_layout.new_reader(
-                Arc::from("zones"),
-                Arc::clone(&segment_source),
-                &self.session,
-                &LayoutReaderContext::default(),
-            ) else {
-                return Ok(None);
-            };
-            let Ok(bound_root) = root().bind(zones_layout.dtype()) else {
-                return Ok(None);
-            };
-            let z_count = usize::try_from(z_end - z_start).unwrap_or(0);
-            let Ok(fut) = zones_reader.projection_evaluation(
-                &(z_start..z_end),
-                &bound_root,
-                MaskFuture::new_true(z_count),
-            ) else {
-                return Ok(None);
-            };
-            let Ok(zones_arr) = fut.await else {
-                return Ok(None);
-            };
-            let Ok(zones_struct) = zones_arr.execute::<StructArray>(&mut ctx) else {
-                return Ok(None);
-            };
-            let fields = zones_struct.struct_fields();
-            let (Some(min_idx), Some(max_idx)) = (
-                fields.find(min_agg_name.as_str()),
-                fields.find(max_agg_name.as_str()),
-            ) else {
-                return Ok(None);
-            };
-
-            let Ok(min_prim) = zones_struct
-                .unmasked_field(min_idx)
-                .clone()
-                .execute::<PrimitiveArray>(&mut ctx)
-            else {
-                return Ok(None);
-            };
-            let Ok(max_prim) = zones_struct
-                .unmasked_field(max_idx)
-                .clone()
-                .execute::<PrimitiveArray>(&mut ctx)
-            else {
-                return Ok(None);
-            };
-            if min_prim.ptype() != PType::I64 || max_prim.ptype() != PType::I64 {
-                return Ok(None);
-            }
-            let Ok(min_valid) = min_prim
-                .validity()
-                .and_then(|v| v.execute_mask(min_prim.len(), &mut ctx))
-            else {
-                return Ok(None);
-            };
-            let Ok(max_valid) = max_prim
-                .validity()
-                .and_then(|v| v.execute_mask(max_prim.len(), &mut ctx))
-            else {
-                return Ok(None);
-            };
-            let min_slice = min_prim.as_slice::<i64>();
-            let max_slice = max_prim.as_slice::<i64>();
-            for i in 0..min_slice.len() {
-                let mv = min_valid.value(i);
-                let xv = max_valid.value(i);
-                if mv != xv {
-                    return Ok(None);
-                }
-                if mv {
-                    any_non_null = true;
-                    if min_slice[i] < global_min {
-                        global_min = min_slice[i];
-                    }
-                    if max_slice[i] > global_max {
-                        global_max = max_slice[i];
-                    }
-                }
-            }
-        }
-
-        if any_non_null {
-            Ok(Some(FileI64Bounds::Range {
-                min: global_min,
-                max: global_max,
-            }))
-        } else {
-            Ok(Some(FileI64Bounds::Empty))
-        }
+        Ok(None)
     }
 }
 
-enum BoundsPathStep {
-    StructField(vortex::dtype::FieldName),
-    VariantFields(Vec<vortex::dtype::FieldName>),
-}
-
-/// Decomposes a Vortex column expression into a rooted sequence of struct/variant field accesses.
-/// Returns `None` for any expression whose value range cannot be bounded by the leaf column's stats.
-fn extract_bounds_path(expr: &Expression) -> Option<Vec<BoundsPathStep>> {
-    let mut rev_steps = Vec::new();
+/// Resolves a rooted struct / shredded-Variant `i64` column expression to its `FileStatistics`
+/// [`FieldPath`]. Returns `None` for any expression whose value range cannot be bounded by the
+/// leaf field's stats.
+fn extract_i64_stats_path(expr: &Expression) -> Option<FieldPath> {
+    let mut rev_names = Vec::new();
     let mut cur = expr;
     loop {
         if cur.is_root() {
-            rev_steps.reverse();
-            return Some(rev_steps);
+            rev_names.reverse();
+            let mut path = FieldPath::root();
+            for name in rev_names {
+                path = path.push(name);
+            }
+            return Some(path);
         }
         let scalar_fn = cur.as_scalar()?;
         if let Some(field_name) = scalar_fn.as_opt::<GetItem>() {
-            rev_steps.push(BoundsPathStep::StructField(field_name.clone()));
+            rev_names.push(field_name.clone());
             cur = cur.child(0);
             continue;
         }
@@ -1434,14 +1281,12 @@ fn extract_bounds_path(expr: &Expression) -> Option<Vec<BoundsPathStep>> {
             if !matches!(opts.dtype(), Some(DType::Primitive(PType::I64, _))) {
                 return None;
             }
-            let mut fields = Vec::with_capacity(opts.path().elements().len());
-            for elem in opts.path().elements() {
+            for elem in opts.path().elements().iter().rev() {
                 match elem {
-                    VariantPathElement::Field(name) => fields.push(name.clone()),
+                    VariantPathElement::Field(name) => rev_names.push(name.clone()),
                     VariantPathElement::Index(_) => return None,
                 }
             }
-            rev_steps.push(BoundsPathStep::VariantFields(fields));
             cur = cur.child(0);
             continue;
         }
@@ -1453,142 +1298,6 @@ fn extract_bounds_path(expr: &Expression) -> Option<Vec<BoundsPathStep>> {
         }
         return None;
     }
-}
-
-fn is_complete_variant_layout(variant: &vortex::layout::Layout<VariantLayout>) -> bool {
-    let Ok(plan) = variant.to_layout().new_plan() else {
-        return false;
-    };
-    plan.as_opt::<ScanEval>()
-        .and_then(|eval| eval.expression().as_scalar())
-        .and_then(|s| s.as_opt::<VariantPack>())
-        .is_some_and(|opts| opts.complete())
-}
-
-/// Walks `layout` along `steps` and collects every leaf `Zoned` `i64` layout overlapping
-/// `row_range`. Returns `false` if any branch lacks complete shredded storage or `Zoned` stats.
-fn collect_zoned_i64_leaves(
-    layout: LayoutRef,
-    row_range: Range<u64>,
-    steps: &[BoundsPathStep],
-    out: &mut Vec<(LayoutRef, Range<u64>)>,
-) -> bool {
-    if row_range.is_empty() {
-        return true;
-    }
-    if layout.as_opt::<ChunkedLayout>().is_some() {
-        let Ok(children) = layout.children() else {
-            return false;
-        };
-        let mut offset = 0u64;
-        for child in children {
-            let len = child.row_count();
-            let end = offset + len;
-            if end > row_range.start && offset < row_range.end {
-                let sub = row_range.start.saturating_sub(offset)..row_range.end.min(end) - offset;
-                if !collect_zoned_i64_leaves(child, sub, steps, out) {
-                    return false;
-                }
-            }
-            offset = end;
-        }
-        return true;
-    }
-
-    if steps.is_empty() {
-        if !matches!(layout.dtype(), DType::Primitive(PType::I64, _)) {
-            return false;
-        }
-        if layout.as_opt::<ZonedLayout>().is_some() {
-            out.push((layout, row_range));
-            return true;
-        }
-        return false;
-    }
-
-    match &steps[0] {
-        BoundsPathStep::StructField(name) => {
-            let Some(st) = layout.as_opt::<StructLayout>() else {
-                return false;
-            };
-            let Some(idx) = st.struct_fields().find(name.as_ref()) else {
-                return false;
-            };
-            // StructLayout uses pack slot convention: slot 0 is validity, fields start at slot 1.
-            let Ok(Some(child)) = st.slot(idx + 1) else {
-                return false;
-            };
-            collect_zoned_i64_leaves(child, row_range, &steps[1..], out)
-        }
-        BoundsPathStep::VariantFields(fields) => {
-            let Some(var) = layout.as_opt::<VariantLayout>() else {
-                return false;
-            };
-            if !is_complete_variant_layout(var) {
-                return false;
-            }
-            // VariantLayout uses pack slot convention: slot 0 validity, slot 1 core, slot 2 shredded.
-            let Ok(Some(shredded)) = var.slot(2) else {
-                return false;
-            };
-            if fields.is_empty() {
-                return collect_zoned_i64_leaves(shredded, row_range, &steps[1..], out);
-            }
-            collect_variant_shredded_fields(shredded, row_range, fields, &steps[1..], out)
-        }
-    }
-}
-
-fn collect_variant_shredded_fields(
-    layout: LayoutRef,
-    row_range: Range<u64>,
-    fields: &[vortex::dtype::FieldName],
-    rest: &[BoundsPathStep],
-    out: &mut Vec<(LayoutRef, Range<u64>)>,
-) -> bool {
-    if row_range.is_empty() {
-        return true;
-    }
-    if layout.as_opt::<ChunkedLayout>().is_some() {
-        let Ok(children) = layout.children() else {
-            return false;
-        };
-        let mut offset = 0u64;
-        for child in children {
-            let len = child.row_count();
-            let end = offset + len;
-            if end > row_range.start && offset < row_range.end {
-                let sub = row_range.start.saturating_sub(offset)..row_range.end.min(end) - offset;
-                if !collect_variant_shredded_fields(child, sub, fields, rest, out) {
-                    return false;
-                }
-            }
-            offset = end;
-        }
-        return true;
-    }
-    if let Some(var) = layout.as_opt::<VariantLayout>() {
-        if !is_complete_variant_layout(var) {
-            return false;
-        }
-        let Ok(Some(shredded)) = var.slot(2) else {
-            return false;
-        };
-        return collect_variant_shredded_fields(shredded, row_range, fields, rest, out);
-    }
-    if fields.is_empty() {
-        return collect_zoned_i64_leaves(layout, row_range, rest, out);
-    }
-    let Some(st) = layout.as_opt::<StructLayout>() else {
-        return false;
-    };
-    let Some(idx) = st.struct_fields().find(fields[0].as_ref()) else {
-        return false;
-    };
-    let Ok(Some(child)) = st.slot(idx + 1) else {
-        return false;
-    };
-    collect_variant_shredded_fields(child, row_range, &fields[1..], rest, out)
 }
 
 /// A file's natural split boundaries plus the precomputed byte each split is assigned to,

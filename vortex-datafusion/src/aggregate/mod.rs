@@ -3596,6 +3596,7 @@ mod tests {
             let mut f = tokio::fs::File::create(&path).await.unwrap();
             session
                 .write_options()
+                .include_nested_statistics()
                 .write(&mut f, chunk.to_array_stream())
                 .await
                 .unwrap();

@@ -25,6 +25,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::expr::BoundExpression;
 use vortex_array::proto::dtype as pb;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -242,6 +243,20 @@ impl VariantLayout {
             data,
         )
         .into_typed())
+    }
+
+    /// Whether the shredded child holds every value without any residuals in `core`.
+    pub fn is_complete(&self) -> bool {
+        self.data().metadata.complete
+    }
+
+    /// The dtype of the shredded child column.
+    pub fn shredded_dtype(&self) -> DType {
+        self.data()
+            .storage_dtype
+            .as_struct_fields()
+            .field_by_index(1)
+            .vortex_expect("Variant storage dtype has shredded field at index 1")
     }
 
     fn columns(&self) -> Columns<'_> {

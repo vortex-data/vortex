@@ -6,6 +6,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use vortex_array::ArrayContext;
 use vortex_array::aggregate_fn::AggregateFnId;
+use vortex_array::dtype::FieldName;
+use vortex_array::dtype::FieldPath;
 use vortex_error::VortexResult;
 use vortex_io::Backpressure;
 use vortex_session::VortexSession;
@@ -13,6 +15,7 @@ use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::LayoutId;
 use crate::LayoutRef;
+use crate::layouts::file_stats::VariantFileStatsCollector;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -28,6 +31,8 @@ pub struct LayoutWriterContext {
     allowed_aggregates: Option<Arc<HashSet<AggregateFnId>>>,
     allowed_layouts: Option<Arc<HashSet<LayoutId>>>,
     backpressure: Backpressure,
+    field_path: FieldPath,
+    variant_file_stats: Option<VariantFileStatsCollector>,
 }
 
 impl LayoutWriterContext {
@@ -43,6 +48,8 @@ impl LayoutWriterContext {
             allowed_aggregates: None,
             allowed_layouts: None,
             backpressure,
+            field_path: FieldPath::root(),
+            variant_file_stats: None,
         }
     }
 
@@ -104,6 +111,35 @@ impl LayoutWriterContext {
     /// after it. A strategy that compresses data records the compression ratio here.
     pub fn backpressure(&self) -> &Backpressure {
         &self.backpressure
+    }
+
+    /// Returns a child context scoped to struct field `name`.
+    pub fn with_field(mut self, name: FieldName) -> Self {
+        self.field_path = self.field_path.push(name);
+        self
+    }
+
+    /// The logical field path from the file root to the stream being written.
+    pub fn field_path(&self) -> &FieldPath {
+        &self.field_path
+    }
+
+    /// Attaches a collector for shredded Variant file-level statistics.
+    pub fn with_variant_file_stats(mut self, collector: VariantFileStatsCollector) -> Self {
+        self.variant_file_stats = Some(collector);
+        self
+    }
+
+    /// Detaches any Variant file-statistics collector when descending into opaque or internal
+    /// child streams (such as list elements, validity masks, or Variant storage columns).
+    pub fn without_variant_file_stats(mut self) -> Self {
+        self.variant_file_stats = None;
+        self
+    }
+
+    /// Returns the Variant file-statistics collector, if nested file stats are being recorded.
+    pub fn variant_file_stats(&self) -> Option<&VariantFileStatsCollector> {
+        self.variant_file_stats.as_ref()
     }
 }
 

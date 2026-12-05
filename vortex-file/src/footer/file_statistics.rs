@@ -29,10 +29,13 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
+use vortex_layout::LayoutRef;
 use vortex_layout::layouts::file_stats::AggregateStat;
 use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::file_stats::postorder_stats_layout;
+use vortex_layout::layouts::file_stats::postorder_stats_layout_for_layout;
 use vortex_layout::layouts::file_stats::try_postorder_stats_layout;
+use vortex_layout::layouts::file_stats::try_postorder_stats_layout_for_layout;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -148,6 +151,35 @@ impl FileStatistics {
         )
     }
 
+    /// Creates a new [`FileStatistics`] from nested aggregates matching
+    /// [`postorder_stats_layout_for_layout`] for `(file_dtype, root_layout)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `aggregates.len()` doesn't match the post-order stats layout.
+    pub fn new_with_layout(
+        aggregates: Arc<[AggregateStats]>,
+        legacy_aggregates: Arc<[AggregateStats]>,
+        file_dtype: &DType,
+        root_layout: &LayoutRef,
+    ) -> Self {
+        let layout = postorder_stats_layout_for_layout(file_dtype, Some(root_layout));
+        assert_eq!(
+            aggregates.len(),
+            layout.len(),
+            "aggregates length must match the post-order stats layout for the file dtype and layout"
+        );
+
+        let (paths, dtypes): (Vec<FieldPath>, Vec<DType>) = layout.into_iter().unzip();
+        Self::from_parts(
+            aggregates,
+            dtypes.into(),
+            paths.into(),
+            legacy_aggregates,
+            true,
+        )
+    }
+
     /// Creates a new [`FileStatistics`] that only serializes the legacy top-level-only layout
     /// (`field_stats`), omitting the nested layout.
     ///
@@ -191,6 +223,17 @@ impl FileStatistics {
         file_dtype: &DType,
         session: &VortexSession,
     ) -> VortexResult<Self> {
+        Self::from_flatbuffer_with_layout(fb, file_dtype, None, session)
+    }
+
+    /// Like [`Self::from_flatbuffer`], also consulting `root_layout` so completely shredded
+    /// `VariantLayout` columns resolve their nested shredded field statistics.
+    pub fn from_flatbuffer_with_layout<'a>(
+        fb: &fb::FileStatistics<'a>,
+        file_dtype: &DType,
+        root_layout: Option<&LayoutRef>,
+        session: &VortexSession,
+    ) -> VortexResult<Self> {
         if let Some(entry_sets) = fb.entry_sets() {
             let aggregate_fns: Vec<Option<AggregateFnRef>> = fb
                 .aggregate_specs()
@@ -216,7 +259,16 @@ impl FileStatistics {
                         .collect()
                 })
                 .try_collect()?;
-            let layout = try_postorder_stats_layout(file_dtype)?;
+            let layout = if root_layout.is_some() {
+                let with_layout = try_postorder_stats_layout_for_layout(file_dtype, root_layout)?;
+                if with_layout.len() == entry_sets.len() {
+                    with_layout
+                } else {
+                    try_postorder_stats_layout(file_dtype)?
+                }
+            } else {
+                try_postorder_stats_layout(file_dtype)?
+            };
             vortex_ensure_eq!(entry_sets.len(), layout.len());
 
             let mut partials =

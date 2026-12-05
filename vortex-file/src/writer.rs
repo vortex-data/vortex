@@ -435,7 +435,10 @@ impl VortexWriteOptions {
 
         // We spawn the layout future so it is driven in the background while we write the
         // buffer stream, so we don't need to poll it until all buffers have been drained.
-        let ctx2 = ctx.clone();
+        let ctx2 = match file_stats.variant_collector() {
+            Some(collector) => ctx.clone().with_variant_file_stats(collector),
+            None => ctx.clone(),
+        };
         let session = self.session.clone();
         let layout_fut = self.session.handle().spawn_nested(move |_| async move {
             let layout = strategy
@@ -473,10 +476,11 @@ impl VortexWriteOptions {
         let statistics = if omit_statistics {
             None
         } else if write_nested_statistics {
-            Some(FileStatistics::new_with_dtype(
-                file_stats.aggregate_stats()?.into(),
+            Some(FileStatistics::new_with_layout(
+                file_stats.aggregate_stats_for_layout(&layout)?.into(),
                 file_stats.legacy_aggregate_stats()?.into(),
                 &dtype,
+                &layout,
             ))
         } else {
             Some(FileStatistics::new_legacy_only(

@@ -94,7 +94,6 @@ use vortex::array::match_each_integer_ptype;
 use vortex::array::validity::Validity;
 use vortex::buffer::Buffer;
 use vortex::mask::Mask;
-use vortex::scalar_fn::builtin::operators::CompareOperator;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use super::AggSpec;
@@ -113,7 +112,6 @@ use super::match_column_opt;
 use super::merge_single_slot;
 use super::try_unwrap_dict;
 use crate::VortexSource;
-use crate::persistent::opener::DynamicI64ColFilter;
 use crate::persistent::opener::FileI64Bounds;
 use crate::persistent::opener::ScanChunk;
 use crate::persistent::opener::VortexOpener;
@@ -680,9 +678,15 @@ impl ExecutionPlan for VortexFusedSingleAggExec {
         let (run, tx_opt, rx, dynamic_cutoff) = {
             let mut guard = self.active_run.lock();
             let run = Arc::clone(guard.get_or_insert_with(|| {
-                let cutoff = dynamic_cfg.map(|(_, is_max)| {
+                let cutoff = dynamic_cfg.map(|(agg_col_idx, is_max)| {
                     let fetch = self.top_k.as_ref().map_or(1, |tk| tk.fetch);
-                    Arc::new(DynamicTopKCutoff::new(fetch, is_max))
+                    let col_expr = self
+                        .vortex_source
+                        .projection
+                        .as_ref()
+                        .get(agg_col_idx)
+                        .map(|p| Arc::clone(&p.expr));
+                    Arc::new(DynamicTopKCutoff::new(fetch, is_max, col_expr))
                 });
                 Arc::new(FusedSingleRun::new(
                     self.num_scanners,
@@ -707,11 +711,24 @@ impl ExecutionPlan for VortexFusedSingleAggExec {
             let object_store = context
                 .runtime_env()
                 .object_store(&self.file_scan_config.object_store_url)?;
-            let opener = self.vortex_source.create_vortex_opener(
+            let mut opener = self.vortex_source.create_vortex_opener(
                 object_store,
                 &self.file_scan_config,
                 partition,
             )?;
+            if let Some(dyn_expr) = dynamic_cutoff
+                .as_ref()
+                .and_then(|dc| dc.dynamic_filter_expr())
+            {
+                opener.filter = Some(match opener.filter.take() {
+                    Some(existing) => Arc::new(df_expr::BinaryExpr::new(
+                        existing,
+                        DFOperator::And,
+                        dyn_expr,
+                    )),
+                    None => dyn_expr,
+                });
+            }
             let files: Vec<PartitionedFile> = self
                 .file_scan_config
                 .file_groups
@@ -719,22 +736,7 @@ impl ExecutionPlan for VortexFusedSingleAggExec {
                 .map(|fg| fg.files().to_vec())
                 .unwrap_or_default();
             let ctx = self.vortex_source.session.create_execution_ctx();
-            let extra_filter =
-                dynamic_cfg
-                    .zip(dynamic_cutoff.clone())
-                    .map(|((agg_col_idx, is_max), dc)| {
-                        let op = if is_max {
-                            CompareOperator::Gte
-                        } else {
-                            CompareOperator::Lte
-                        };
-                        DynamicI64ColFilter {
-                            col_idx: agg_col_idx,
-                            op,
-                            bound: Arc::new(move || dc.current()),
-                        }
-                    });
-            Some((opener, files, ctx, txs, extra_filter))
+            Some((opener, files, ctx, txs))
         } else {
             None
         };
@@ -765,7 +767,7 @@ impl ExecutionPlan for VortexFusedSingleAggExec {
 
         let fut = async move {
             let scan_fut = async {
-                if let Some((opener, files, mut ctx, txs, extra_filter)) = scanner_setup {
+                if let Some((opener, files, mut ctx, txs)) = scanner_setup {
                     let mut scanner = SingleScannerState::new(
                         col_idx,
                         output_type.clone(),
@@ -778,18 +780,11 @@ impl ExecutionPlan for VortexFusedSingleAggExec {
                     match prune_mode {
                         None => {
                             for file in files {
-                                scan_single_file(
-                                    &opener,
-                                    file,
-                                    extra_filter.clone(),
-                                    &mut scanner,
-                                    &mut ctx,
-                                )
-                                .await?;
+                                scan_single_file(&opener, file, &mut scanner, &mut ctx).await?;
                             }
                         }
                         Some(mode) => {
-                            // Step 1: Probe exact Zoned [min, max] bounds for assigned files in
+                            // Step 1: Probe exact footer [min, max] bounds for assigned files in
                             // parallel across all scanners.
                             let probe_col = mode.col_idx();
                             let mut local_probed = Vec::with_capacity(files.len());
@@ -813,18 +808,12 @@ impl ExecutionPlan for VortexFusedSingleAggExec {
                                     // Wave 1: scan the first extreme file (plus any unbounded
                                     // files) to establish an exact tight cutoff.
                                     while let Some(pf) = run_scan.pop_wave1() {
-                                        scan_single_file(
-                                            &opener,
-                                            pf.file,
-                                            extra_filter.clone(),
-                                            &mut scanner,
-                                            &mut ctx,
-                                        )
-                                        .await?;
+                                        scan_single_file(&opener, pf.file, &mut scanner, &mut ctx)
+                                            .await?;
                                     }
                                     run_scan.wave1_scan_barrier.wait().await;
 
-                                    // Wave 2: drain remaining files, skipping any whose zone
+                                    // Wave 2: drain remaining files, skipping any whose footer
                                     // bounds prove no row can enter the Top-K.
                                     while let Some(pf) = run_scan.pop_wave2() {
                                         if let Some(dc) = &dynamic_cutoff
@@ -833,14 +822,8 @@ impl ExecutionPlan for VortexFusedSingleAggExec {
                                         {
                                             continue;
                                         }
-                                        scan_single_file(
-                                            &opener,
-                                            pf.file,
-                                            extra_filter.clone(),
-                                            &mut scanner,
-                                            &mut ctx,
-                                        )
-                                        .await?;
+                                        scan_single_file(&opener, pf.file, &mut scanner, &mut ctx)
+                                            .await?;
                                     }
                                 }
                                 BoundPruneMode::Span { .. } => {
@@ -848,14 +831,8 @@ impl ExecutionPlan for VortexFusedSingleAggExec {
                                     // in parallel, flush to shards, and synchronize to compute
                                     // the exact global K-th span S_K across all shards.
                                     while let Some(pf) = run_scan.pop_wave1() {
-                                        scan_single_file(
-                                            &opener,
-                                            pf.file,
-                                            None,
-                                            &mut scanner,
-                                            &mut ctx,
-                                        )
-                                        .await?;
+                                        scan_single_file(&opener, pf.file, &mut scanner, &mut ctx)
+                                            .await?;
                                     }
                                     let use_wave_barrier = run_scan.span_wave_active();
                                     if use_wave_barrier {
@@ -876,14 +853,8 @@ impl ExecutionPlan for VortexFusedSingleAggExec {
                                         {
                                             continue;
                                         }
-                                        scan_single_file(
-                                            &opener,
-                                            pf.file,
-                                            None,
-                                            &mut scanner,
-                                            &mut ctx,
-                                        )
-                                        .await?;
+                                        scan_single_file(&opener, pf.file, &mut scanner, &mut ctx)
+                                            .await?;
                                     }
                                 }
                             }
@@ -949,13 +920,10 @@ impl ExecutionPlan for VortexFusedSingleAggExec {
 async fn scan_single_file(
     opener: &VortexOpener,
     file: PartitionedFile,
-    extra_filter: Option<DynamicI64ColFilter>,
     scanner: &mut SingleScannerState,
     ctx: &mut ExecutionCtx,
 ) -> DFResult<()> {
-    let mut file_stream = opener
-        .open_vortex_chunks_with_filter(file, extra_filter)?
-        .await?;
+    let mut file_stream = opener.open_vortex_chunks(file)?.await?;
     while let Some(chunk) = file_stream.try_next().await? {
         match chunk {
             ScanChunk::Vortex {
@@ -976,25 +944,44 @@ async fn scan_single_file(
 /// (or `ORDER BY MAX(x) DESC NULLS LAST LIMIT K`).
 ///
 /// Tracks the `K` distinct keys with the best observed `x` values and publishes the `K`-th value
-/// into an atomic bound. Any row strictly worse than the published bound can never affect the
-/// global Top-K result (ties are retained via `<=` / `>=`).
+/// into an atomic bound (and optional DataFusion [`DynamicFilterPhysicalExpr`]). Any row strictly
+/// worse than the published bound can never affect the global Top-K result (ties are retained via
+/// `<=` / `>=`).
 struct DynamicTopKCutoff {
     fetch: usize,
     is_max: bool,
     has_cutoff: AtomicBool,
     cutoff: AtomicI64,
     inner: Mutex<Vec<(Option<Vec<u8>>, i64)>>,
+    df_filter: Option<(
+        Arc<df_expr::DynamicFilterPhysicalExpr>,
+        Arc<dyn PhysicalExpr>,
+    )>,
 }
 
 impl DynamicTopKCutoff {
-    fn new(fetch: usize, is_max: bool) -> Self {
+    fn new(fetch: usize, is_max: bool, col_expr: Option<Arc<dyn PhysicalExpr>>) -> Self {
+        let df_filter = col_expr.map(|expr| {
+            let filter = Arc::new(df_expr::DynamicFilterPhysicalExpr::new(
+                vec![Arc::clone(&expr)],
+                df_expr::lit(true),
+            ));
+            (filter, expr)
+        });
         Self {
             fetch,
             is_max,
             has_cutoff: AtomicBool::new(false),
             cutoff: AtomicI64::new(if is_max { i64::MIN } else { i64::MAX }),
             inner: Mutex::new(Vec::with_capacity(fetch + 1)),
+            df_filter,
         }
+    }
+
+    fn dynamic_filter_expr(&self) -> Option<Arc<dyn PhysicalExpr>> {
+        self.df_filter
+            .as_ref()
+            .map(|(f, _)| Arc::clone(f) as Arc<dyn PhysicalExpr>)
     }
 
     #[inline]
@@ -1059,8 +1046,24 @@ impl DynamicTopKCutoff {
         }
         if entries.len() == self.fetch {
             let new_cutoff = entries[self.fetch - 1].1;
+            let prev_has = self.has_cutoff.load(AtomicOrdering::Relaxed);
+            let prev_cutoff = self.cutoff.load(AtomicOrdering::Relaxed);
             self.cutoff.store(new_cutoff, AtomicOrdering::Relaxed);
             self.has_cutoff.store(true, AtomicOrdering::Release);
+            if (!prev_has || new_cutoff != prev_cutoff)
+                && let Some((df_filter, col_expr)) = &self.df_filter
+            {
+                let op = if self.is_max {
+                    DFOperator::GtEq
+                } else {
+                    DFOperator::LtEq
+                };
+                drop(df_filter.update(Arc::new(df_expr::BinaryExpr::new(
+                    Arc::clone(col_expr),
+                    op,
+                    df_expr::lit(new_cutoff),
+                ))));
+            }
         }
     }
 }

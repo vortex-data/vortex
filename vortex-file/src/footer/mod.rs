@@ -29,6 +29,7 @@ use vortex_array::ArrayId;
 use vortex_array::dtype::DType;
 use vortex_array::flatbuffers::FlatBuffer;
 use vortex_buffer::ByteBuffer;
+use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
@@ -106,7 +107,7 @@ impl Footer {
         footer_bytes: &[u8],
         layout_bytes: FlatBuffer,
         dtype: DType,
-        statistics: Option<FileStatistics>,
+        statistics_bytes: Option<&[u8]>,
         metadata: Arc<[(String, SegmentSpec)]>,
         session: &VortexSession,
     ) -> VortexResult<Self> {
@@ -145,6 +146,24 @@ impl Footer {
             session,
             session.allows_unknown(),
         )?;
+
+        // File statistics are optional, so ones that can't be read are dropped rather than
+        // failing the open. Parsed after `root_layout` so shredded Variant layouts can map their
+        // nested file statistics.
+        let statistics = statistics_bytes.and_then(|bytes| {
+            root::<fb::FileStatistics>(bytes)
+                .map_err(VortexError::from)
+                .and_then(|fb| {
+                    FileStatistics::from_flatbuffer_with_layout(
+                        &fb,
+                        &dtype,
+                        Some(&root_layout),
+                        session,
+                    )
+                })
+                .inspect_err(|error| tracing::warn!(%error, "ignoring unreadable file statistics"))
+                .ok()
+        });
 
         let segments: Arc<[SegmentSpec]> = fb_footer
             .segment_specs()

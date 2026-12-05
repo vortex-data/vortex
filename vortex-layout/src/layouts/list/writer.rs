@@ -204,7 +204,7 @@ impl LayoutStrategy for ListLayoutStrategy {
             .map(|(child_dtype, strategy, rx)| {
                 let child_stream = SequentialStreamAdapter::new(child_dtype, rx.boxed()).sendable();
                 let child_eof = eof.split_off();
-                let ctx = ctx.clone();
+                let ctx = ctx.clone().without_variant_file_stats();
                 let segment_sink = Arc::clone(&segment_sink);
                 let session = session.clone();
                 handle.spawn_nested(move |_| async move {
