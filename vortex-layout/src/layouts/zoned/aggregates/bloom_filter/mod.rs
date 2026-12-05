@@ -480,13 +480,16 @@ pub(in crate::layouts::zoned::aggregates::bloom_filter) mod test_utils {
     #[test]
     fn definedness_preserves_bloom_dtype() -> VortexResult<()> {
         let batch = buffer![1i32, 2].into_array();
-        let mut acc =
-            Accumulator::try_new(BloomFilter, BloomOptions::default(), batch.dtype().clone())?;
+        let mut acc = Accumulator::try_new(
+            BloomFilter,
+            BloomOptions::default(),
+            batch.dtype().as_nullable(),
+        )?;
         let expected = DType::Binary(Nullability::NonNullable);
         let mut ctx = setup()?;
         for defined in [Mask::from_iter([true, false]), Mask::new_false(2)] {
-            let defined = Definedness::from_defined(defined);
-            acc.accumulate_defined(&mut DefinedBatch::try_new(&batch, &defined)?, &mut ctx)?;
+            let defined = Definedness::try_new(Mask::new_true(defined.len()), defined)?;
+            acc.accumulate_defined(&DefinedBatch::try_new(&batch, &defined)?, &mut ctx)?;
             assert_eq!(acc.partial_scalar()?.dtype(), &expected);
             assert_eq!(acc.finish()?.dtype(), &expected);
         }

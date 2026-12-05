@@ -125,10 +125,13 @@ impl AggregateStatsAccumulator {
             .map(|builder| builder.aggregate_fn.clone())
             .collect();
 
-        let open = empty_accumulators(&aggregate_fns, dtype)?;
+        // Columns beneath a nullable ancestor may receive undefined rows (which become null), so
+        // construct nullable accumulators; nullable accumulators also accept non-nullable batches.
+        let acc_dtype = dtype.as_nullable();
+        let open = empty_accumulators(&aggregate_fns, &acc_dtype)?;
 
         Ok(Self {
-            dtype: dtype.clone(),
+            dtype: acc_dtype,
             zone_len,
             aggregate_fns,
             table: Arc::new(Mutex::new(ZoneTable {
@@ -179,11 +182,11 @@ impl AggregateStatsAccumulator {
             (chunk.slice(range.clone())?, defined.slice(range))
         };
 
-        let mut batch = DefinedBatch::try_new(&rows, &defined)?;
+        let batch = DefinedBatch::try_new(&rows, &defined)?;
         let mut accumulators = empty_accumulators(&self.aggregate_fns, &self.dtype)?;
 
         for accumulator in &mut accumulators {
-            accumulator.accumulate_defined(&mut batch, ctx)?;
+            accumulator.accumulate_defined(&batch, ctx)?;
         }
 
         Ok(ZonePiece {

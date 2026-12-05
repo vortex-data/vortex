@@ -15,6 +15,7 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
 use vortex_array::aggregate_fn::fns::bounded_max::BoundedMaxOptions;
 use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
@@ -265,13 +266,12 @@ impl ZonedStrategy {
                     // The legacy stats all describe the logical values: the present rows, null where
                     // they are undefined. The logical chunk is temporary, so the stats it caches
                     // are not cached on the stored chunk.
-                    let logical = if defined.all_true() {
-                        chunk.clone()
-                    } else {
-                        defined.apply(&chunk)?
-                    };
-                    let values =
-                        legacy_stat_values(&logical, &stats, &mut session.create_execution_ctx())?;
+                    let batch = DefinedBatch::try_new(&chunk, &defined)?;
+                    let values = legacy_stat_values(
+                        batch.logical()?,
+                        &stats,
+                        &mut session.create_execution_ctx(),
+                    )?;
                     Ok::<_, VortexError>((sequence_id, chunk, defined, values))
                 })
             })
@@ -578,11 +578,11 @@ mod tests {
                 ),
                 (
                     PrimitiveArray::from_option_iter([Some(-40), None, Some(6)]).into_array(),
-                    Definedness::from_defined(Mask::from_iter([false, true, true])),
+                    Definedness::try_new(Mask::new_true(3), Mask::from_iter([false, true, true]))?,
                 ),
                 (
                     PrimitiveArray::from_option_iter([Some(7), Some(80), None]).into_array(),
-                    Definedness::from_defined(Mask::from_iter([true, false, false])),
+                    Definedness::try_new(Mask::new_true(3), Mask::from_iter([true, false, false]))?,
                 ),
             ],
         )?;
@@ -630,11 +630,11 @@ mod tests {
                 ),
                 (
                     PrimitiveArray::from_option_iter([Some(-40), None, Some(6)]).into_array(),
-                    Definedness::from_defined(Mask::from_iter([false, true, true])),
+                    Definedness::try_new(Mask::new_true(3), Mask::from_iter([false, true, true]))?,
                 ),
                 (
                     PrimitiveArray::from_option_iter([Some(7), Some(80), None]).into_array(),
-                    Definedness::from_defined(Mask::from_iter([true, false, false])),
+                    Definedness::try_new(Mask::new_true(3), Mask::from_iter([true, false, false]))?,
                 ),
             ],
         )?;
