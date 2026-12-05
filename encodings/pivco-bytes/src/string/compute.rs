@@ -228,15 +228,25 @@ fn gather(
     // Read the rows in byte order, so the reader decodes each block at most once however the
     // requested rows jump between blocks, then lay them out in the requested order.
     let mut by_start: Vec<usize> = (0..n).filter(|&i| rows[i].is_some()).collect();
-    by_start.sort_by_key(|&i| rows[i].map_or(0, |row| offsets[row]));
+    by_start.sort_by_key(|&i| rows[i].map(|row| (offsets[row], row)));
     let (scratch, spans) = with_reader(array.bytes(), ctx, |read| {
         let mut scratch = Vec::new();
         let mut spans = vec![0..0; n];
+        // Sorting puts repeats of a row next to each other: read each distinct row once and
+        // reuse its span, since a re-read would restart at the row's first block.
+        let mut last: Option<(usize, Range<usize>)> = None;
         for &i in &by_start {
             if let Some(row) = rows[i] {
-                let start = scratch.len();
-                read(offsets[row]..offsets[row + 1], &mut scratch)?;
-                spans[i] = start..scratch.len();
+                let span = match &last {
+                    Some((prev, span)) if *prev == row => span.clone(),
+                    _ => {
+                        let start = scratch.len();
+                        read(offsets[row]..offsets[row + 1], &mut scratch)?;
+                        start..scratch.len()
+                    }
+                };
+                spans[i] = span.clone();
+                last = Some((row, span));
             }
         }
         Ok((scratch, spans))
