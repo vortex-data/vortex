@@ -431,26 +431,20 @@ impl PyVortexWriteOptions {
         })
     }
 
-    /// Return a copy of these options that partitions columns at content-defined boundaries.
+    /// Return a copy of these options with content-defined chunking enabled.
     ///
-    /// Boundaries are chosen by a rolling hash over each column's values rather than fixed row
-    /// counts, so files written from edited versions of the same dataset stay mostly
-    /// byte-identical and deduplicate well on content-addressed storage such as Hugging Face Xet.
-    ///
-    /// This is an experimental write mode that trades cross-chunk dictionary encoding and block
-    /// coalescing for deduplication-friendly output. Zone maps and per-chunk compression still
-    /// apply, and any Vortex reader can open the resulting file.
+    /// Uses a rolling hash over column values to pick chunk boundaries so edited dataset revisions
+    /// deduplicate well on content-addressed storage such as Hugging Face Xet. Experimental; trades
+    /// cross-chunk dictionary encoding and block coalescing for deduplication.
     ///
     /// Parameters
     /// ----------
     /// min_chunk_bytes : int | None
-    ///     Minimum serialized value bytes per chunk before rolling-hash cut candidates are
-    ///     accepted. Defaults to 128 KiB.
+    ///     Minimum value bytes per chunk before accepting a boundary. Defaults to 128 KiB.
     /// max_chunk_bytes : int | None
-    ///     Maximum serialized value bytes per chunk before forcing a cut. Defaults to 1 MiB.
+    ///     Maximum value bytes per chunk before forcing a cut. Defaults to 1 MiB.
     /// boundary_mask_bits : int | None
-    ///     Number of leading rolling-hash zero bits required for a boundary candidate (`1..=63`).
-    ///     Defaults to ``15``.
+    ///     Leading rolling-hash zero bits required for a boundary (``1..=63``). Defaults to ``15``.
     ///
     /// Raises
     /// ------
