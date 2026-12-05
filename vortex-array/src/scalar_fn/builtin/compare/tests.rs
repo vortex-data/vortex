@@ -1430,8 +1430,8 @@ fn compare_options_round_trip(#[case] options: CompareOptions) -> VortexResult<(
     Ok(())
 }
 
-/// Options written before the mode existed have no mode. They compare in total order, including
-/// over floats.
+/// Legacy options written before the `mode` field existed (`mode: None`) compare in total order,
+/// including over floats.
 #[test]
 fn compare_options_without_mode_use_total_order() -> VortexResult<()> {
     let bytes = pb::CompareOpts {
@@ -1449,6 +1449,41 @@ fn compare_options_without_mode_use_total_order() -> VortexResult<()> {
     assert_eq!(
         Compare.return_dtype(&options, &[float.clone(), float])?,
         DType::Bool(Nullability::NonNullable)
+    );
+    Ok(())
+}
+
+/// An explicit empty `CompareMode` deserializes as [`CompareMode::UNSPECIFIED`], allowing
+/// non-float comparisons while rejecting float comparisons.
+#[test]
+fn compare_options_with_empty_mode_reject_float_comparisons() -> VortexResult<()> {
+    let bytes = pb::CompareOpts {
+        op: pb::compare_opts::CompareOp::Lt.into(),
+        mode: Some(pb::CompareMode { orders: vec![] }),
+    }
+    .encode_to_vec();
+
+    let options = Compare.deserialize(&bytes, &SESSION)?;
+    assert_eq!(
+        options,
+        CompareOptions::new(CompareOperator::Lt, CompareMode::UNSPECIFIED)
+    );
+
+    let int = DType::Primitive(PType::I64, Nullability::NonNullable);
+    assert_eq!(
+        Compare.return_dtype(&options, &[int.clone(), int])?,
+        DType::Bool(Nullability::NonNullable)
+    );
+
+    let float = DType::Primitive(PType::F64, Nullability::NonNullable);
+    let error = Compare
+        .return_dtype(&options, &[float.clone(), float])
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires an explicit float order"),
+        "{error}"
     );
     Ok(())
 }
