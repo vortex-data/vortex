@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use async_channel::Sender;
 use async_trait::async_trait;
+use futures::channel::mpsc::UnboundedReceiver;
+use futures::channel::mpsc::UnboundedSender;
+use futures::channel::mpsc::unbounded;
 use parking_lot::Mutex;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
@@ -20,25 +22,29 @@ use vortex_layout::sequence::SequenceId;
 
 use crate::footer::SegmentSpec;
 
-/// A buffer of a segment on its way to the file.
+/// A serialized segment ordered and queued for writing to the output sink.
 ///
-/// The last buffer of each segment carries the reservation that counts the segment as buffered.
-/// The writer drops it after it writes the buffer, so the bytes of a segment are always in the
-/// buffered bytes or in the bytes written.
-pub struct SegmentBuffer {
-    buffer: ByteBuffer,
-    reservation: Option<BackpressureReservation>,
+/// The reservation counts the segment as buffered and in progress until the file writer finishes
+/// writing all of its buffers, so every segment waiting on slow I/O counts toward the
+/// [`Backpressure`] limit.
+pub(crate) struct QueuedSegment {
+    padding: Option<ByteBuffer>,
+    buffers: Vec<ByteBuffer>,
+    reservation: BackpressureReservation,
 }
 
-impl SegmentBuffer {
-    /// Returns the buffer and the reservation to drop after the buffer is written.
-    pub fn into_parts(self) -> (ByteBuffer, Option<BackpressureReservation>) {
-        (self.buffer, self.reservation)
+impl QueuedSegment {
+    /// Returns the buffers to write in order and the reservation to drop once they are written.
+    pub(crate) fn into_parts(self) -> (impl Iterator<Item = ByteBuffer>, BackpressureReservation) {
+        (
+            self.padding.into_iter().chain(self.buffers),
+            self.reservation,
+        )
     }
 }
 
-pub struct BufferedSegmentSink {
-    buffers: Sender<SegmentBuffer>,
+pub(crate) struct BufferedSegmentSink {
+    segments: UnboundedSender<QueuedSegment>,
     byte_offset: AtomicU64,
     segment_specs: Mutex<Vec<SegmentSpec>>,
     /// Counts the segments that the sink has not written yet, so that the writer's buffered bytes
@@ -47,17 +53,24 @@ pub struct BufferedSegmentSink {
 }
 
 impl BufferedSegmentSink {
-    pub fn new(send: Sender<SegmentBuffer>, byte_offset: u64, backpressure: Backpressure) -> Self {
-        Self {
-            buffers: send,
-            byte_offset: AtomicU64::new(byte_offset),
-            segment_specs: Default::default(),
-            backpressure,
-        }
+    pub(crate) fn new(
+        byte_offset: u64,
+        backpressure: Backpressure,
+    ) -> (Self, UnboundedReceiver<QueuedSegment>) {
+        let (segments, receiver) = unbounded();
+        (
+            Self {
+                segments,
+                byte_offset: AtomicU64::new(byte_offset),
+                segment_specs: Default::default(),
+                backpressure,
+            },
+            receiver,
+        )
     }
 
-    /// Close the sink, returning the segment specs and the final byte offset.
-    pub fn segment_specs(&self) -> Arc<[SegmentSpec]> {
+    /// Returns the recorded segment specs in segment ID order.
+    pub(crate) fn segment_specs(&self) -> Arc<[SegmentSpec]> {
         let specs = self.segment_specs.lock();
         specs.clone().into()
     }
@@ -70,17 +83,21 @@ impl SegmentSink for BufferedSegmentSink {
         mut sequence_id: SequenceId,
         buffers: Vec<ByteBuffer>,
     ) -> VortexResult<SegmentId> {
-        // Segments reach the file in sequence order. A layout that holds an early sequence ID,
-        // such as a dictionary that writes its values last, can hold back every later segment
-        // until the end of the file. Count the segment as buffered until the writer writes it.
+        // Segments reach the file in sequence order. While an earlier sequence ID is still held
+        // upstream, later segments wait here as buffered bytes without counting as in progress.
         let segment_bytes: usize = buffers.iter().map(|buffer| buffer.len()).sum();
         let reservation = self.backpressure.reserve_buffered(segment_bytes as u64);
 
-        // We wait for all segment IDs before this one to be dropped. Then while we hold a strong
-        // reference to this one, we essentially have an exclusive lock on the segment writer.
+        // Wait for all sequence IDs before this one to drop. While `sequence_id` stays live below,
+        // no later segment can pass `collapse`, giving exclusive access to `segment_specs` and the
+        // FIFO output queue.
         sequence_id.collapse().await;
 
-        let (segment_id, padding_buffer) = {
+        // From here the segment waits only on the output sink, so mark it in progress and enqueue
+        // it synchronously so `sequence_id` drops immediately and lets ready successors queue too.
+        let reservation = reservation.in_progress();
+
+        let (segment_id, padding) = {
             let mut specs = self.segment_specs.lock();
             let segment_id = SegmentId::from(
                 u32::try_from(specs.len())
@@ -95,7 +112,7 @@ impl SegmentSink for BufferedSegmentSink {
                 .first()
                 .map(|buffer| buffer.alignment())
                 .unwrap_or_else(Alignment::none);
-            let length = u32::try_from(buffers.iter().map(|buffer| buffer.len()).sum::<usize>())
+            let length = u32::try_from(segment_bytes)
                 .map_err(|_| vortex_err!("segment buffer length exceeds maximum u32"))?;
 
             // Add any padding required to align the segment.
@@ -111,34 +128,17 @@ impl SegmentSink for BufferedSegmentSink {
             self.byte_offset
                 .store(byte_offset + padding + u64::from(length), Ordering::Relaxed);
 
-            // Send the buffers to the stream.
-            if padding > 0 {
-                (segment_id, Some(ByteBuffer::zeroed(padding as usize)))
-            } else {
-                (segment_id, None)
-            }
+            let padding = (padding > 0).then(|| ByteBuffer::zeroed(padding as usize));
+            (segment_id, padding)
         };
 
-        let buffers: Vec<ByteBuffer> = padding_buffer.into_iter().chain(buffers).collect();
-        let last = buffers.len().saturating_sub(1);
-        let mut reservation = Some(reservation);
-
-        // A failed send drops the buffer with its reservation.
-        for (index, buffer) in buffers.into_iter().enumerate() {
-            let reservation = if index == last {
-                reservation.take()
-            } else {
-                None
-            };
-            drop(
-                self.buffers
-                    .send(SegmentBuffer {
-                        buffer,
-                        reservation,
-                    })
-                    .await,
-            );
-        }
+        // A closed receiver drops the queued segment with its reservation.
+        drop(self.segments.unbounded_send(QueuedSegment {
+            padding,
+            buffers,
+            reservation,
+        }));
+        drop(sequence_id);
 
         Ok(segment_id)
     }
@@ -148,7 +148,7 @@ impl SegmentSink for BufferedSegmentSink {
 mod tests {
     use std::pin::pin;
 
-    use async_channel::bounded;
+    use futures::StreamExt;
     use futures::poll;
     use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
@@ -160,10 +160,9 @@ mod tests {
     use super::BufferedSegmentSink;
 
     #[tokio::test]
-    async fn segments_count_as_buffered_until_written() -> VortexResult<()> {
+    async fn segments_count_in_progress_once_collapsed_until_written() -> VortexResult<()> {
         let tracker = Backpressure::new();
-        let (send, recv) = bounded(4);
-        let sink = BufferedSegmentSink::new(send, 0, tracker.clone());
+        let (sink, mut recv) = BufferedSegmentSink::new(0, tracker.clone());
 
         let mut pointer = SequenceId::root();
         let first = pointer.advance();
@@ -173,22 +172,23 @@ mod tests {
         let mut write = pin!(sink.write(second, vec![ByteBuffer::zeroed(24)]));
         assert!(poll!(write.as_mut()).is_pending());
         assert_eq!(tracker.buffered_bytes(), 24);
+        assert_eq!(tracker.in_progress_bytes(), 0);
 
-        // A sent segment counts until the writer drops its reservation.
+        // Once collapsed, the segment queues as work in progress until its reservation drops.
         drop(first);
         write.await?;
         assert_eq!(tracker.buffered_bytes(), 24);
+        assert_eq!(tracker.in_progress_bytes(), 24);
 
-        let (buffer, reservation) = recv
-            .recv()
+        let (buffers, reservation) = recv
+            .next()
             .await
-            .map_err(|e| vortex_err!("The sink sent no segment: {e}"))?
+            .ok_or_else(|| vortex_err!("The sink sent no segment"))?
             .into_parts();
-        assert_eq!(buffer.len(), 24);
-        assert_eq!(tracker.buffered_bytes(), 24);
-
+        assert_eq!(buffers.map(|buf| buf.len()).sum::<usize>(), 24);
         drop(reservation);
         assert_eq!(tracker.buffered_bytes(), 0);
+        assert_eq!(tracker.in_progress_bytes(), 0);
 
         Ok(())
     }
