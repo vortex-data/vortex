@@ -231,7 +231,6 @@ impl Backpressure {
     /// replaces the probe for this scope and its unsampled descendants.
     pub fn record_probe(&self, uncompressed: u64, compressed: u64) {
         self.scope.probe.record(uncompressed, compressed);
-        self.write.overall.record(uncompressed, compressed);
     }
 
     /// Records that `uncompressed` bytes of a chunk were written as a constant, which takes no
@@ -341,12 +340,20 @@ mod tests {
 
     #[test]
     fn measured_chunks_replace_probe_estimates() {
-        let scope = Backpressure::new();
+        let root = Backpressure::new();
+        let scope = root.child();
+        let sibling = root.child();
         let _pending = scope.child().reserve_pending(1000);
+        let _sibling_pending = sibling.reserve_pending(1000);
+
         scope.record_probe(100, 50);
-        assert_eq!(scope.estimated_pending_bytes(), 500);
+        // Probe only affects this scope and its descendants, not overall or sibling scopes.
+        assert_eq!(root.compression_ratio(), 1.0);
+        assert_eq!(root.estimated_pending_bytes(), 500 + 1000);
+
         scope.record_ratio(100, 10);
-        assert_eq!(scope.estimated_pending_bytes(), 100);
+        assert_eq!(root.compression_ratio(), 0.1);
+        assert_eq!(root.estimated_pending_bytes(), 100 + 100);
     }
 
     #[test]
