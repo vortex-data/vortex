@@ -12,7 +12,6 @@ use vortex_array::arrays::Chunked;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::Masked;
-use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
@@ -22,6 +21,8 @@ use vortex_array::arrays::runend::RunEndArraySlotsExt;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::UnsignedPType;
 use vortex_array::match_each_unsigned_integer_ptype;
+use vortex_array::validity::Validity;
+use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -29,7 +30,7 @@ use vortex_error::vortex_err;
 
 use super::ArrowRunEndExportable;
 use super::execute_preserving_runs;
-use super::relative_run_ends;
+use super::run_end_range;
 use super::without_slices;
 
 #[cfg(test)]
@@ -62,7 +63,8 @@ pub(super) fn combine_runs(
         .rev()
         .map(|i| chunks.chunk(i).clone())
         .collect();
-    let mut resolved = Vec::with_capacity(chunks.nchunks());
+    let mut ends = BufferMut::<u64>::with_capacity_in(0, ctx.allocator().clone());
+    let mut values = builder_with_capacity_in(chunks.dtype(), 0, ctx.allocator());
     while let Some(chunk) = pending.pop() {
         if chunk.is_empty() {
             continue;
@@ -70,34 +72,31 @@ pub(super) fn combine_runs(
         let chunk = execute_preserving_runs(chunk, ctx)?;
         if let Some(nested) = chunk.as_opt::<Chunked>() {
             pending.extend((0..nested.nchunks()).rev().map(|i| nested.chunk(i).clone()));
-        } else {
-            resolved.push(chunk);
+            continue;
         }
-    }
-
-    let mut ends = Vec::with_capacity(resolved.len());
-    let mut values = builder_with_capacity_in(chunks.dtype(), resolved.len(), ctx.allocator());
-    for chunk in resolved {
         let base = ends.last().copied().unwrap_or(0);
         if let Some(constant) = chunk.as_opt::<Constant>() {
             ends.push(base + u64::try_from(constant.len())?);
+            values.reserve_exact(1);
             values.append_scalar(constant.scalar())?;
         } else if let Some(runs) = chunk.as_opt::<RunEnd>() {
             let physical_ends = runs.ends().clone().execute::<PrimitiveArray>(ctx)?;
             let range = match_each_unsigned_integer_ptype!(physical_ends.ptype(), |E| {
                 append_ends::<E>(&physical_ends, runs.offset(), runs.len(), base, &mut ends)?
             });
+            values.reserve_exact(range.len());
             runs.values()
                 .slice(range)?
                 .append_to_builder(values.as_mut(), ctx)?;
         } else {
             // Single-row runs retain arbitrary values without comparing or expanding neighboring runs.
-            ends.extend((1..=u64::try_from(chunk.len())?).map(|end| base + end));
+            ends.extend_trusted((1..=u64::try_from(chunk.len())?).map(|end| base + end));
+            values.reserve_exact(chunk.len());
             chunk.append_to_builder(values.as_mut(), ctx)?;
         }
     }
     Ok(RunEnd::try_new(
-        PrimitiveArray::from_iter(ends).into_array(),
+        PrimitiveArray::new(ends.freeze(), Validity::NonNullable).into_array(),
         values.finish(),
         ctx,
     )?
@@ -138,17 +137,20 @@ fn append_ends<E>(
     offset: usize,
     len: usize,
     base: u64,
-    ends: &mut Vec<u64>,
+    ends: &mut BufferMut<u64>,
 ) -> VortexResult<std::ops::Range<usize>>
 where
     E: UnsignedPType + TryFrom<usize, Error = TryFromIntError> + AsPrimitive<u64>,
 {
-    let (range, relative) = relative_run_ends::<E>(physical, offset, len)?;
-    for &end in relative.as_::<Primitive>().as_slice::<E>() {
-        ends.push(
-            base.checked_add(end.as_())
-                .ok_or_else(|| vortex_err!("Combined run end overflow"))?,
-        );
-    }
+    let length = E::try_from(len)?;
+    let offset = E::try_from(offset)?;
+    base.checked_add(length.as_())
+        .ok_or_else(|| vortex_err!("Combined run end overflow"))?;
+    let physical = physical.as_slice::<E>();
+    let range = run_end_range(physical, offset, length);
+    ends.extend_trusted(physical[range.clone()].iter().map(|&end| {
+        let relative: u64 = (end - offset).min(length).as_();
+        relative + base
+    }));
     Ok(range)
 }

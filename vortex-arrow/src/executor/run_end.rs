@@ -217,29 +217,33 @@ where
 {
     let run_ends = ends.as_slice::<E>();
     let length = E::try_from(len)?;
-
-    if offset == 0
-        && run_ends.first().is_some_and(|&end| end > E::zero())
-        && run_ends.last() == Some(&length)
-    {
-        return Ok((0..run_ends.len(), ends.clone().into_array()));
-    }
-
     let offset = E::try_from(offset)?;
-
-    // A run ending at the offset contributes no rows. Retaining it would give Arrow a
-    // zero end, and retaining trailing runs would give duplicate ends after clamping.
-    let start = run_ends.partition_point(|&end| end <= offset);
-    let end = start + run_ends[start..].partition_point(|&end| end - offset < length);
-    let end = (end + 1).min(run_ends.len());
+    let range = run_end_range(run_ends, offset, length);
+    if offset == E::zero() && range.start == 0 && run_ends.last() == Some(&length) {
+        return Ok((range, ends.clone().into_array()));
+    }
     let adjusted = PrimitiveArray::from_iter(
-        run_ends[start..end]
+        run_ends[range.clone()]
             .iter()
             .map(|&end| (end - offset).min(length)),
     )
     .into_array();
 
-    Ok((start..end, adjusted))
+    Ok((range, adjusted))
+}
+
+fn run_end_range<E: UnsignedPType>(run_ends: &[E], offset: E, length: E) -> Range<usize> {
+    if offset == E::zero()
+        && run_ends.first().is_some_and(|&end| end > E::zero())
+        && run_ends.last() == Some(&length)
+    {
+        return 0..run_ends.len();
+    }
+
+    // A run ending at the offset contributes no rows; trailing runs would duplicate the clipped end.
+    let start = run_ends.partition_point(|&end| end <= offset);
+    let end = start + run_ends[start..].partition_point(|&end| end - offset < length);
+    start..(end + 1).min(run_ends.len())
 }
 
 /// Convert a constant array to a run-end encoded array with a single run.
