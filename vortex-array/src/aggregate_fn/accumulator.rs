@@ -53,7 +53,16 @@ impl<V: AggregateFnVTable> Accumulator<V> {
     /// them again for every batch.
     pub fn from_dtypes(vtable: V, options: V::Options, dtypes: AggregateDTypes) -> Self {
         let aggregate_fn = AggregateFn::new(vtable.clone(), options.clone()).erased();
+        Self::from_bound(vtable, options, aggregate_fn, dtypes)
+    }
 
+    /// Build an accumulator reusing an already-bound [`AggregateFnRef`].
+    pub(super) fn from_bound(
+        vtable: V,
+        options: V::Options,
+        aggregate_fn: AggregateFnRef,
+        dtypes: AggregateDTypes,
+    ) -> Self {
         Self {
             vtable,
             options,
@@ -63,8 +72,13 @@ impl<V: AggregateFnVTable> Accumulator<V> {
         }
     }
 
+    /// The input, partial, and result dtypes this accumulator was resolved with.
+    pub fn dtypes(&self) -> &AggregateDTypes {
+        &self.dtypes
+    }
+
     /// The state of a group with no accumulated values.
-    pub(crate) fn empty_partial(&self) -> VortexResult<V::Partial> {
+    pub fn empty_partial(&self) -> VortexResult<V::Partial> {
         self.vtable.empty_partial(self.dtypes.args(&self.options))
     }
 
@@ -82,7 +96,8 @@ impl<V: AggregateFnVTable> Accumulator<V> {
         Ok(())
     }
 
-    pub(crate) fn fold_partial(&mut self, other: V::Partial) -> VortexResult<()> {
+    /// Merge a typed partial state into this accumulator.
+    pub fn fold_partial(&mut self, other: V::Partial) -> VortexResult<()> {
         self.partial = Some(match self.partial.take() {
             // The empty state is the identity of the merge.
             None => other,
