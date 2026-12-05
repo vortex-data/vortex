@@ -2026,11 +2026,16 @@ fn execute_i64_aggs(
     column_indices: &[usize],
     ctx: &mut ExecutionCtx,
 ) -> DFResult<Vec<Option<(PrimitiveArray, Mask)>>> {
-    let mut result = Vec::with_capacity(aggs.len());
+    let mut result: Vec<Option<(PrimitiveArray, Mask)>> = Vec::with_capacity(aggs.len());
+    let mut executed_cols: Vec<(usize, usize)> = Vec::with_capacity(aggs.len());
     for agg in aggs {
         match agg {
             AggSpec::CountAll => result.push(None),
             AggSpec::MinI64 { col_idx, .. } | AggSpec::MaxI64 { col_idx, .. } => {
+                if let Some(&(_, prev_idx)) = executed_cols.iter().find(|&&(c, _)| c == *col_idx) {
+                    result.push(result[prev_idx].clone());
+                    continue;
+                }
                 let prim = struct_arr
                     .unmasked_field(column_indices[*col_idx])
                     .clone()
@@ -2040,6 +2045,7 @@ fn execute_i64_aggs(
                     .validity()
                     .and_then(|v| v.execute_mask(prim.len(), ctx))
                     .map_err(|e| exec_datafusion_err!("{e}"))?;
+                executed_cols.push((*col_idx, result.len()));
                 result.push(Some((prim, valid)));
             }
         }
@@ -3276,6 +3282,7 @@ mod tests {
     use datafusion_physical_plan::ExecutionPlan;
     use datafusion_physical_plan::aggregates::AggregateExec;
     use datafusion_physical_plan::displayable;
+    use datafusion_physical_plan::sorts::sort::SortExec;
     use tempfile::TempDir;
     use vortex::VortexSessionDefault;
     use vortex::array::ArrayRef;
@@ -3324,6 +3331,11 @@ mod tests {
                         if let Some(fused) = VortexDistinctCountExec::try_from_aggregate(agg)? {
                             return Ok(Transformed::yes(fused));
                         }
+                    }
+                    if let Some(sort) = node.downcast_ref::<SortExec>()
+                        && let Some(updated) = VortexFusedSingleAggExec::try_push_top_k(sort)?
+                    {
+                        return Ok(Transformed::yes(updated));
                     }
                     Ok(Transformed::no(node))
                 })?
@@ -3553,6 +3565,153 @@ mod tests {
                 format_batches(&expected),
                 "Mismatch on query {idx}: {sql}"
             );
+        }
+    }
+
+    type EventRow<'a> = (Option<&'a str>, Option<&'a str>, Option<i64>);
+
+    async fn write_multifile_events(dir: &TempDir, files: &[Vec<EventRow<'_>>]) -> String {
+        let session = VortexSession::default();
+        for (file_idx, rows) in files.iter().enumerate() {
+            let col0 = VarBinViewArray::from_iter(
+                rows.iter().map(|r| r.0),
+                DType::Utf8(Nullability::Nullable),
+            )
+            .into_array();
+            let col1 = VarBinViewArray::from_iter(
+                rows.iter().map(|r| r.1),
+                DType::Utf8(Nullability::Nullable),
+            )
+            .into_array();
+            let col2 = PrimitiveArray::from_option_iter(rows.iter().map(|r| r.2)).into_array();
+            let chunk = StructArray::try_new(
+                FieldNames::from(["collection", "did", "time_us"]),
+                vec![col0, col1, col2],
+                rows.len(),
+                Validity::NonNullable,
+            )
+            .unwrap()
+            .into_array();
+            let path = dir.path().join(format!("part_{file_idx:04}.vortex"));
+            let mut f = tokio::fs::File::create(&path).await.unwrap();
+            session
+                .write_options()
+                .write(&mut f, chunk.to_array_stream())
+                .await
+                .unwrap();
+        }
+        dir.path().to_string_lossy().to_string()
+    }
+
+    #[tokio::test]
+    async fn test_fused_single_top_k_and_bound_pruning_matches_datafusion() {
+        let long_key = "did:plc:very-long-identifier-exceeding-thirty-six-bytes-inline-limit";
+
+        // 5 sorted files with boundary ties, nulls, and >36-byte keys.
+        let sorted_files: Vec<Vec<EventRow<'_>>> = vec![
+            // File 0: earliest timestamps [1_000 .. 2_000]
+            vec![
+                (Some("post"), Some("did:plc:u1"), Some(1_000)),
+                (Some("post"), Some("did:plc:u2"), Some(1_000)), // tie on MIN with u1
+                (Some("post"), Some("did:plc:u3"), Some(1_500)),
+                (Some("post"), Some(long_key), Some(1_200)),
+                (Some("post"), None, Some(1_100)),
+            ],
+            // File 1: [2_000 .. 3_000] — contains a tie at 2_000 and another earlier-tie user
+            vec![
+                (Some("post"), Some("did:plc:u4"), Some(2_000)),
+                (Some("post"), Some("did:plc:u1"), Some(2_500)),
+                (Some("post"), Some("did:plc:u5"), None),
+                (Some("like"), Some("did:plc:u9"), Some(2_100)),
+            ],
+            // File 2: middle file [4_000 .. 6_000] — prunable for both Q3 (MIN) and Q4 (Span)
+            vec![
+                (Some("post"), Some("did:plc:mid1"), Some(4_000)),
+                (Some("post"), Some("did:plc:mid2"), Some(5_000)),
+                (Some("post"), Some("did:plc:mid1"), Some(6_000)),
+                (Some("post"), Some("did:plc:u2"), Some(5_500)),
+            ],
+            // File 3: [7_000 .. 8_000] — prunable middle file
+            vec![
+                (Some("post"), Some("did:plc:mid3"), Some(7_000)),
+                (Some("post"), Some("did:plc:mid3"), Some(8_000)),
+                (Some("post"), Some(long_key), Some(7_500)),
+            ],
+            // File 4: latest timestamps [9_000 .. 10_000] — boundary file for Q4 Span
+            vec![
+                (Some("post"), Some("did:plc:u1"), Some(10_000)), // span 9_000
+                (Some("post"), Some("did:plc:u2"), Some(10_000)), // span 9_000 (tie with u1)
+                (Some("post"), Some(long_key), Some(9_200)),      // span 8_000
+                (Some("post"), Some("did:plc:u3"), Some(9_500)),  // span 8_000 (tie with long_key)
+                (Some("post"), Some("did:plc:late"), Some(9_900)),
+            ],
+        ];
+
+        // 4 overlapping / unsorted files to verify non-pruning fallback exactness.
+        let unsorted_files: Vec<Vec<EventRow<'_>>> = vec![
+            vec![
+                (Some("post"), Some("did:plc:a"), Some(5_000)),
+                (Some("post"), Some("did:plc:b"), Some(1_000)),
+                (Some("post"), Some(long_key), Some(9_000)),
+            ],
+            vec![
+                (Some("post"), Some("did:plc:a"), Some(1_000)),
+                (Some("post"), Some("did:plc:c"), Some(8_000)),
+                (Some("post"), Some("did:plc:b"), Some(9_000)),
+            ],
+            vec![
+                (Some("post"), Some("did:plc:c"), Some(2_000)),
+                (Some("post"), Some(long_key), Some(1_000)),
+                (Some("post"), Some("did:plc:d"), None),
+            ],
+            vec![
+                (Some("post"), Some("did:plc:a"), Some(9_500)),
+                (Some("post"), Some("did:plc:e"), Some(3_000)),
+                (Some("post"), None, Some(500)),
+            ],
+        ];
+
+        let queries = [
+            // Q3 shape: MIN ASC NULLS LAST LIMIT 3 (exercises SingleExtreme + ties)
+            "SELECT did, MIN(to_timestamp_micros(time_us)) AS first_ts \
+             FROM events WHERE collection = 'post' \
+             GROUP BY did ORDER BY first_ts ASC NULLS LAST, did ASC NULLS FIRST LIMIT 3",
+            // MAX DESC NULLS LAST LIMIT 3 (reverse SingleExtreme)
+            "SELECT did, MAX(time_us) AS last_ts \
+             FROM events WHERE collection = 'post' \
+             GROUP BY did ORDER BY last_ts DESC NULLS LAST, did ASC NULLS FIRST LIMIT 3",
+            // Q4 shape: scaled MAX/1000 - MIN/1000 DESC NULLS LAST LIMIT 3 (exercises Span + ties)
+            "SELECT did, MAX(time_us) / 1000 - MIN(time_us) / 1000 AS span \
+             FROM events WHERE collection = 'post' \
+             GROUP BY did ORDER BY span DESC NULLS LAST, did ASC NULLS FIRST LIMIT 3",
+            // Unscaled span with LIMIT 2
+            "SELECT did, MAX(time_us) - MIN(time_us) AS span \
+             FROM events WHERE collection = 'post' \
+             GROUP BY did ORDER BY span DESC NULLS LAST, did ASC NULLS FIRST LIMIT 2",
+        ];
+
+        for (dataset_name, files) in [("sorted", &sorted_files), ("unsorted", &unsorted_files)] {
+            let dir = TempDir::new().unwrap();
+            let dir_str = write_multifile_events(&dir, files).await;
+            let baseline = make_ctx(&dir_str, false).await;
+            let pushed = make_ctx(&dir_str, true).await;
+
+            for (idx, sql) in queries.iter().enumerate() {
+                let df_pushed = pushed.sql(sql).await.unwrap();
+                let plan = df_pushed.clone().create_physical_plan().await.unwrap();
+                let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+                assert!(
+                    plan_str.contains("VortexFusedSingleAggExec"),
+                    "[{dataset_name}] Query {idx} did not use VortexFusedSingleAggExec:\n{plan_str}"
+                );
+                let expected = baseline.sql(sql).await.unwrap().collect().await.unwrap();
+                let actual = df_pushed.collect().await.unwrap();
+                assert_eq!(
+                    format_batches(&actual),
+                    format_batches(&expected),
+                    "[{dataset_name}] Mismatch on query {idx}: {sql}"
+                );
+            }
         }
     }
 }

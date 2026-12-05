@@ -24,6 +24,7 @@ use datafusion_common::GetExt;
 use datafusion_common::Result as DFResult;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::aggregates::AggregateExec;
+use datafusion_physical_plan::sorts::sort::SortExec;
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
 use object_store::gcp::GoogleCloudStorageBuilder;
@@ -68,6 +69,11 @@ impl PhysicalOptimizerRule for VortexAggregatePushdown {
                     if let Some(fused) = VortexDistinctCountExec::try_from_aggregate(agg)? {
                         return Ok(Transformed::yes(fused));
                     }
+                }
+                if let Some(sort) = node.downcast_ref::<SortExec>()
+                    && let Some(pushed) = VortexFusedSingleAggExec::try_push_top_k(sort)?
+                {
+                    return Ok(Transformed::yes(pushed));
                 }
                 Ok(Transformed::no(node))
             })?

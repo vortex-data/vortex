@@ -49,7 +49,7 @@ pub struct FilterExpr {
     selectivity_quantile: f64,
 }
 
-fn bound_conjuncts(expr: &BoundExpression) -> Vec<BoundExpression> {
+pub(crate) fn bound_conjuncts(expr: &BoundExpression) -> Vec<BoundExpression> {
     let mut conjuncts = Vec::new();
     let mut pending = vec![expr];
 
@@ -141,7 +141,11 @@ impl FilterExpr {
     /// Splits a bound predicate into conjuncts, groups them into units and initializes their
     /// ordering.
     pub fn new(expr: BoundExpression) -> Self {
-        let members = group_conjuncts(bound_conjuncts(&expr));
+        Self::from_members(group_conjuncts(bound_conjuncts(&expr)))
+    }
+
+    /// Initializes a [`FilterExpr`] from pre-grouped conjunct units.
+    pub(crate) fn from_members(members: Vec<Vec<BoundExpression>>) -> Self {
         let conjuncts = members
             .iter()
             .map(|members| {
