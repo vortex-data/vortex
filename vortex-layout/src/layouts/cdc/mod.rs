@@ -316,3 +316,6 @@ impl RollingCutter {
         cuts
     }
 }
+
+#[cfg(test)]
+mod tests;
