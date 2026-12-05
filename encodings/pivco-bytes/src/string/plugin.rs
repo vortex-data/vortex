@@ -148,7 +148,7 @@ fn trim_bytes(
 ) -> VortexResult<Option<ArrayRef>> {
     let mut ctx = session.create_execution_ctx();
     let offsets = view.offsets().clone().execute::<PrimitiveArray>(&mut ctx)?;
-    let Some((span, rebased)) = rebase_offsets(&offsets, view.bytes().len()) else {
+    let Some((span, rebased)) = rebase_offsets(&offsets, view.bytes().len())? else {
         return Ok(None);
     };
     Ok(Some(
@@ -164,18 +164,46 @@ fn trim_bytes(
 
 /// Returns the byte span of `offsets` and the offsets rebased to start at `0`, or `None` when
 /// they already span all `bytes_len` bytes.
-fn rebase_offsets(offsets: &PrimitiveArray, bytes_len: usize) -> Option<(Range<usize>, ArrayRef)> {
+fn rebase_offsets(
+    offsets: &PrimitiveArray,
+    bytes_len: usize,
+) -> VortexResult<Option<(Range<usize>, ArrayRef)>> {
     match_each_integer_ptype!(offsets.ptype(), |P| {
         let values = offsets.as_slice::<P>();
-        let (&first, &last) = (values.first()?, values.last()?);
-        let span: Range<usize> = first.as_()..last.as_();
+        let Some(span) = offsets_span(values, bytes_len)? else {
+            return Ok(None);
+        };
+        let first = values[0];
         if span == (0..bytes_len) {
-            return None;
+            return Ok(None);
         }
         let rebased: Buffer<P> = values.iter().map(|&offset| offset - first).collect();
-        Some((
+        Ok(Some((
             span,
             PrimitiveArray::new(rebased, Validity::NonNullable).into_array(),
-        ))
+        )))
     })
+}
+
+/// Returns the byte range that `offsets` span, or `None` when there are none.
+///
+/// Fails when the offsets are negative, decrease, or run past `bytes_len`.
+fn offsets_span<P>(offsets: &[P], bytes_len: usize) -> VortexResult<Option<Range<usize>>>
+where
+    P: Copy + Default + PartialOrd + AsPrimitive<usize>,
+{
+    let (Some(&first), Some(&last)) = (offsets.first(), offsets.last()) else {
+        return Ok(None);
+    };
+    vortex_ensure!(
+        first >= P::default() && offsets.is_sorted(),
+        "PivcoString offsets must be non-negative and non-decreasing"
+    );
+    let span: Range<usize> = first.as_()..last.as_();
+    vortex_ensure!(
+        span.end <= bytes_len,
+        "PivcoString offsets end at {} past {bytes_len} bytes",
+        span.end
+    );
+    Ok(Some(span))
 }
