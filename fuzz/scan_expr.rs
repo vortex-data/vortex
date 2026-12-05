@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use arbitrary::Arbitrary;
 use arbitrary::Error::IncorrectFormat;
 use arbitrary::Result as AResult;
 use arbitrary::Unstructured;
@@ -27,6 +28,7 @@ use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::StructArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::FieldName;
@@ -48,8 +50,11 @@ use vortex_file::VortexFile;
 use vortex_file::VortexWriteOptions;
 use vortex_file::WriteOptionsSessionExt;
 
+use crate::FUZZ_FILE_ARRAY_MAX_LEN;
 use crate::RUNTIME;
 use crate::SESSION;
+use crate::enums::EnumInput;
+use crate::file::WriteSettings;
 use crate::file::file_input;
 use crate::file::has_duplicate_field_names;
 use crate::variant::VariantRow;
@@ -168,6 +173,20 @@ fn input(u: &mut Unstructured<'_>) -> AResult<(ArrayRef, VortexWriteOptions)> {
     if u.peek_bytes(1) == Some(&[0xff]) {
         u.bytes(1)?;
         return Ok((VariantRow::file_array(u)?, SESSION.write_options()));
+    }
+    if u.peek_bytes(1) == Some(&[0xfe]) {
+        u.bytes(1)?;
+        let len = u.int_in_range(0..=FUZZ_FILE_ARRAY_MAX_LEN)?;
+        let nullable = u.arbitrary()?;
+        let enums = EnumInput::arbitrary(u, len, nullable)?.encoded(u)?;
+        let array = StructArray::from_fields(&[("enum", enums)])
+            .vortex_expect("one enum field defines a valid struct")
+            .into_array();
+        let mut settings = WriteSettings::arbitrary(u)?;
+        // Enum is registered in the session but is not yet part of an edition.
+        settings.disable_editions = true;
+
+        return Ok((array, settings.write_options()));
     }
     let (array, write_settings) = file_input(u)?;
     Ok((array, write_settings.write_options()))
