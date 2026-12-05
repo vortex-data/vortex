@@ -191,6 +191,9 @@
     "pco_decode": 1,
     "scalar": 4
   },
+  "vortex-pivco": {
+    "pivco_compress": 32
+  },
   "vortex-pivco-bytes": {
     "pivco_bytes": 4
   },

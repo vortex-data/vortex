@@ -374,6 +374,12 @@ pub mod encodings {
         pub use vortex_pco::*;
     }
 
+    /// Pow2-Bin + PIVCO wavelet-tree integer encoding (`unstable` edition).
+    pub mod pivco {
+        #[doc(no_inline)]
+        pub use vortex_pivco::*;
+    }
+
     /// PIVCO-Huffman wavelet-tree byte encoding for `u8` columns (`unstable` edition).
     pub mod pivco_bytes {
         #[doc(no_inline)]

@@ -33,6 +33,8 @@ static DELTA_SCHEME: integer::DeltaScheme = integer::DeltaScheme::new(1.25);
 static ONPAIR_SCHEME: string::OnPairScheme =
     string::OnPairScheme::new(DEFAULT_CONFIG.max_dict_bits);
 
+static PIVCO_SCHEME: integer::PivcoScheme = integer::PivcoScheme::auto();
+
 type SchemeRegistration = (SchemeId, &'static dyn Scheme);
 type SchemeRegistry = Arc<RwLock<Vec<SchemeRegistration>>>;
 
@@ -73,6 +75,8 @@ impl Default for CompressionSession {
             &DELTA_SCHEME,
             // `u8` only, and only where the `unstable` edition permits `vortex.pivco_bytes`.
             &integer::PivcoBytesScheme,
+            // Integers, only where the `unstable` edition permits `vortex.pivco`.
+            &PIVCO_SCHEME,
             #[cfg(feature = "pco")]
             &integer::PcoScheme,
             ////////////////////////////////////////////////////////////////////////////////////

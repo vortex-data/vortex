@@ -72,6 +72,10 @@ impl CompressionMode {
             Self::Compact => {
                 #[cfg(feature = "zstd")]
                 excluded.push(binary::ZstdBuffersScheme.id());
+                // Pco compresses integers smaller than PIVCO, but PIVCO's sampled estimate can
+                // still win the selection (statpopgen grows by 15% when it does).
+                #[cfg(feature = "pco")]
+                excluded.push(integer::PivcoScheme::default().id());
             }
             Self::Cuda => {
                 // Keep ALP-RD, which has a CUDA decoder; FSST, which has a CUDA decoder and direct
@@ -92,6 +96,7 @@ impl CompressionMode {
                     binary::VarBinScheme.id(),
                     // No CUDA decoder for PIVCO wavelet trees yet.
                     integer::PivcoBytesScheme.id(),
+                    integer::PivcoScheme::default().id(),
                     string::PivcoStringScheme.id(),
                 ]);
                 // Both binary Zstd schemes are kept. Buffer-level compression preserves binary
