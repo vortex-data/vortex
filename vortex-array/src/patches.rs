@@ -35,6 +35,7 @@ use crate::EncodingProbeState;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::ProbeState;
+use crate::aggregate_fn::fns::is_sorted::is_strict_sorted;
 use crate::arrays::PiecewiseSequence;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
@@ -338,14 +339,12 @@ impl Patches {
                 "Patch indices {max:?}, offset {offset} are longer than the array length {array_len}"
             );
 
-            #[cfg(debug_assertions)]
-            {
-                use crate::aggregate_fn::fns::is_sorted::is_strict_sorted;
-                assert!(
-                    is_strict_sorted(&indices, ctx).unwrap_or(false),
-                    "Patch indices must be strictly increasing"
-                );
-            }
+            // Lookups binary-search the indices, so validate them here: deserialized patches
+            // reach this constructor with indices read from the file.
+            vortex_ensure!(
+                is_strict_sorted(&indices, ctx)?,
+                "Patch indices must be strictly increasing"
+            );
         }
 
         Ok(Self {
@@ -2025,12 +2024,10 @@ mod test {
         Ok(())
     }
 
-    #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "Patch indices must be strictly increasing")]
     fn test_new_rejects_repeated_indices() {
         let mut ctx = SESSION.create_execution_ctx();
-        Patches::new(
+        let error = Patches::new(
             5,
             0,
             buffer![1u32, 1].into_array(),
@@ -2038,7 +2035,12 @@ mod test {
             None,
             &mut ctx,
         )
-        .unwrap();
+        .expect_err("repeated patch indices must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("Patch indices must be strictly increasing")
+        );
     }
 
     #[test]
