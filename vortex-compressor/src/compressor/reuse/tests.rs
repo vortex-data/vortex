@@ -448,7 +448,7 @@ fn concurrent_waves_are_deterministic_across_schedules() -> VortexResult<()> {
     let inputs: Vec<ArrayRef> = (0..25usize)
         .map(|i| {
             if (6..14).contains(&i) {
-                high_cardinality(i as i64)
+                unique()
             } else {
                 low_cardinality(i as i64)
             }
@@ -469,11 +469,14 @@ fn concurrent_waves_are_deterministic_across_schedules() -> VortexResult<()> {
         Concurrent,
     }
 
-    let run_schedule = |schedule: Schedule| -> VortexResult<(
-        Vec<usize>,
-        Vec<(ArrayId, u64)>,
-        Option<super::Decision>,
-    )> {
+    #[derive(Debug, PartialEq)]
+    struct ScheduleOutcome {
+        challenges: Vec<usize>,
+        results: Vec<(ArrayId, u64)>,
+        final_root: Option<super::Decision>,
+    }
+
+    let run_schedule = |schedule: Schedule| -> VortexResult<ScheduleOutcome> {
         let reuse = PlanReuse::try_new(options)?;
         let mut challenges = Vec::new();
         let mut results: Vec<(ArrayId, u64)> = Vec::with_capacity(inputs.len());
@@ -484,7 +487,7 @@ fn concurrent_waves_are_deterministic_across_schedules() -> VortexResult<()> {
             let chunk0 = wave0.next_chunk();
             let mut ctx = SESSION.create_execution_ctx();
             let compressed = compressor.compress_reusing(&inputs[0], &chunk0, &mut ctx)?;
-            assert_arrays_eq!(compressed.clone(), inputs[0], &mut ctx);
+            assert_arrays_eq!(compressed, inputs[0], &mut ctx);
             results.push((compressed.encoding_id(), compressed.nbytes()));
             wave0.commit(&reuse, [chunk0]);
         }
@@ -527,32 +530,31 @@ fn concurrent_waves_are_deterministic_across_schedules() -> VortexResult<()> {
                         let mut ctx = SESSION.create_execution_ctx();
                         let compressed =
                             compressor.compress_reusing(&inputs[*chunk_idx], detached, &mut ctx)?;
-                        assert_arrays_eq!(compressed.clone(), inputs[*chunk_idx], &mut ctx);
+                        assert_arrays_eq!(compressed, inputs[*chunk_idx], &mut ctx);
                         wave_outputs[pos] = Some((compressed.encoding_id(), compressed.nbytes()));
                     }
                 }
                 Schedule::Concurrent => {
-                    let outputs: Vec<VortexResult<(ArrayId, u64)>> =
-                        std::thread::scope(|scope| {
-                            let handles: Vec<_> = wave_chunks
-                                .iter()
-                                .map(|(chunk_idx, detached)| {
-                                    let input = &inputs[*chunk_idx];
-                                    let compressor = &compressor;
-                                    scope.spawn(move || {
-                                        let mut ctx = SESSION.create_execution_ctx();
-                                        let compressed =
-                                            compressor.compress_reusing(input, detached, &mut ctx)?;
-                                        assert_arrays_eq!(compressed.clone(), input, &mut ctx);
-                                        Ok((compressed.encoding_id(), compressed.nbytes()))
-                                    })
+                    let outputs: Vec<VortexResult<(ArrayId, u64)>> = std::thread::scope(|scope| {
+                        let handles: Vec<_> = wave_chunks
+                            .iter()
+                            .map(|(chunk_idx, detached)| {
+                                let input = &inputs[*chunk_idx];
+                                let compressor = &compressor;
+                                scope.spawn(move || {
+                                    let mut ctx = SESSION.create_execution_ctx();
+                                    let compressed =
+                                        compressor.compress_reusing(input, detached, &mut ctx)?;
+                                    assert_arrays_eq!(compressed, input, &mut ctx);
+                                    Ok((compressed.encoding_id(), compressed.nbytes()))
                                 })
-                                .collect();
-                            handles
-                                .into_iter()
-                                .map(|h| h.join().expect("worker thread panicked"))
-                                .collect()
-                        });
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("worker thread panicked"))
+                            .collect()
+                    });
                     for (pos, output) in outputs.into_iter().enumerate() {
                         wave_outputs[pos] = Some(output?);
                     }
@@ -568,11 +570,18 @@ fn concurrent_waves_are_deterministic_across_schedules() -> VortexResult<()> {
             super::PlanReuseMode::Shared(Some(cached)) => cached.plan.root_decision(),
             _ => None,
         };
-        Ok((challenges, results, final_root))
+        Ok(ScheduleOutcome {
+            challenges,
+            results,
+            final_root,
+        })
     };
 
     let baseline = run_schedule(Schedule::Forward)?;
-    assert!(!baseline.0.is_empty(), "expected periodic challenges");
+    assert!(
+        !baseline.challenges.is_empty(),
+        "expected periodic challenges"
+    );
     assert_eq!(run_schedule(Schedule::Reverse)?, baseline);
     assert_eq!(run_schedule(Schedule::Interleaved)?, baseline);
     assert_eq!(run_schedule(Schedule::Concurrent)?, baseline);
