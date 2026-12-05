@@ -327,5 +327,20 @@ fn rejects_malformed_input() -> VortexResult<()> {
     )?
     .into_array();
     assert!(bad.execute::<VarBinViewArray>(&mut ctx).is_err());
+
+    // Serializing malformed offsets fails rather than rebasing them.
+    for offsets in [[5u32, 3, 10], [0, 5, u32::MAX]] {
+        let bad = PivcoString::try_new(
+            input.dtype().clone(),
+            string.bytes().clone(),
+            PrimitiveArray::from_iter(offsets).into_array(),
+            vortex_array::validity::Validity::NonNullable,
+        )?
+        .into_array();
+        assert!(
+            serialized_len(&bad).is_err(),
+            "{offsets:?} must not serialize"
+        );
+    }
     Ok(())
 }
