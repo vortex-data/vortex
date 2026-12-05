@@ -71,6 +71,7 @@ use crate::variant_get::VariantPath;
 use crate::variant_get::VariantPathElement;
 use crate::variant_get::convert_to_decimal;
 use crate::variant_pack::VariantPack;
+use crate::variant_pack::VariantPackOptions;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -1526,6 +1527,36 @@ fn complete_pack_respects_both_validities() -> VortexResult<()> {
             .apply(&expr)?
             .optimize_ctx(&ctx)?
             .execute::<ArrayRef>(&mut ctx)?,
+        PrimitiveArray::from_option_iter([None, None, Some(9i32)]),
+        &mut ctx
+    );
+    Ok(())
+}
+
+#[test]
+fn masked_shredded_complete_pack_skips_nullable_core() -> VortexResult<()> {
+    let core = variant_rows([
+        Scalar::null(DType::Variant(Nullability::Nullable)),
+        Scalar::variant(variant_object([])),
+        Scalar::variant(variant_object([])),
+    ])?;
+    assert!(core.dtype().is_nullable());
+    let unreadable_core =
+        ScalarFnArray::try_new(Unreadable.bind(EmptyOptions), [core])?.into_array();
+    let fields = StructArray::from_fields(&[("a", buffer![7i32, 8, 9].into_array())])?.into_array();
+    // Row 0 mirrors the SQL-null core row; row 1 is null in the shredded child itself.
+    let validity = BoolArray::from_iter([false, false, true]).into_array();
+    let packed = ScalarFnArray::try_new(
+        VariantPack.bind(VariantPackOptions::new(true).with_masked_shredded()),
+        [unreadable_core, fields.mask(validity)?],
+    )?
+    .into_array();
+
+    let expr = variant_get(root(), VariantPath::field("a"), Some(nullable(PType::I32)));
+    let mut ctx = SESSION.create_execution_ctx();
+    let reduced = packed.apply(&expr)?.optimize_ctx(&ctx)?;
+    assert_arrays_eq!(
+        reduced,
         PrimitiveArray::from_option_iter([None, None, Some(9i32)]),
         &mut ctx
     );
