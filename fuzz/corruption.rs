@@ -19,6 +19,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_file::EOF_SIZE;
+use vortex_file::OpenOptionsSessionExt;
 use vortex_file::POSTSCRIPT_LEN_BYTES;
 use vortex_file::VERSION_BYTES;
 use vortex_file::flatbuffers::footer as fb;
@@ -153,7 +154,7 @@ thread_local! {
         const { Cell::new([None; MAX_CORRUPTIONS]) };
 }
 
-pub type ReadCorrupted = fn(&mut ExecutionCtx, Vec<u8>) -> VortexResult<()>;
+pub type ReadCorrupted = fn(&mut ExecutionCtx, Vec<u8>, u64) -> VortexResult<()>;
 
 pub fn run_file_corruption(fuzz: FuzzFileCorruption, read: ReadCorrupted) -> VortexResult<bool> {
     let FuzzFileCorruption {
@@ -165,6 +166,7 @@ pub fn run_file_corruption(fuzz: FuzzFileCorruption, read: ReadCorrupted) -> Vor
         return Ok(false);
     }
 
+    let row_count = array.len() as u64;
     let mut file = Vec::new();
     write_settings
         .write_options()
@@ -172,11 +174,11 @@ pub fn run_file_corruption(fuzz: FuzzFileCorruption, read: ReadCorrupted) -> Vor
         .write(&mut file, array.to_array_iterator())?;
 
     let targets = Targets::new(&file).vortex_expect("written file has a footer");
-    read_corruption_sets(&file, &targets, u64::from(seed), read);
+    read_corruption_sets(&file, &targets, row_count, u64::from(seed), read);
     Ok(true)
 }
 
-static FILES: LazyLock<Vec<(Vec<u8>, Targets)>> = LazyLock::new(|| {
+static FILES: LazyLock<Vec<(Vec<u8>, Targets, u64)>> = LazyLock::new(|| {
     let dir = env::args()
         .find_map(|arg| arg.strip_prefix("--corruption-files=").map(str::to_owned))
         .vortex_expect("--corruption-files=<directory> is passed");
@@ -190,7 +192,12 @@ static FILES: LazyLock<Vec<(Vec<u8>, Targets)>> = LazyLock::new(|| {
         .map(|path| {
             let file = fs::read(path).vortex_expect("corruption file is readable");
             let targets = Targets::new(&file).vortex_expect("corruption file has a footer");
-            (file, targets)
+            let row_count = SESSION
+                .open_options()
+                .open_buffer(file.clone())
+                .vortex_expect("corruption file opens")
+                .row_count();
+            (file, targets, row_count)
         })
         .collect()
 });
@@ -205,11 +212,17 @@ pub fn run_prepared_corruption(data: &[u8], read: ReadCorrupted) {
         return;
     }
     let (selector, seed): (u16, u64) = Unstructured::new(data).arbitrary().unwrap_or_default();
-    let (file, targets) = &FILES[usize::from(selector) % FILES.len()];
-    read_corruption_sets(file, targets, seed, read);
+    let (file, targets, row_count) = &FILES[usize::from(selector) % FILES.len()];
+    read_corruption_sets(file, targets, *row_count, seed, read);
 }
 
-fn read_corruption_sets(file: &[u8], targets: &Targets, seed: u64, read: ReadCorrupted) {
+fn read_corruption_sets(
+    file: &[u8],
+    targets: &Targets,
+    row_count: u64,
+    seed: u64,
+    read: ReadCorrupted,
+) {
     report_on_panic(|| {
         for (position, corruption) in CURRENT_SET.get().into_iter().flatten() {
             eprintln!("corruption {position} {corruption:?}");
@@ -235,7 +248,7 @@ fn read_corruption_sets(file: &[u8], targets: &Targets, seed: u64, read: ReadCor
             *slot = corruption.and_then(|corruption| targets.apply(&mut corrupted, corruption));
         }
         CURRENT_SET.set(applied);
-        read(&mut ctx, corrupted).ok();
+        read(&mut ctx, corrupted, row_count).ok();
     }
     CURRENT_SET.set([None; MAX_CORRUPTIONS]);
 }

@@ -18,7 +18,6 @@ use futures::ready;
 use futures::stream;
 use futures::stream::BoxStream;
 use itertools::Either;
-use itertools::Itertools;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_array::iter::ArrayIterator;
@@ -32,6 +31,8 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_expr::BoundExpression;
 use vortex_io::runtime::BlockingRuntime;
+use vortex_io::runtime::Handle;
+use vortex_io::runtime::Task;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_scan::row_mask::RowMask;
 use vortex_scan::selection::Selection;
@@ -114,6 +115,9 @@ impl<A: 'static + Send> RepeatedScan<A> {
     ///
     /// No tasks are spawned. Each future returns the mapped split, or `None` when its split is
     /// filtered out. The futures may be polled independently in any order.
+    ///
+    /// The result holds one future for each split, so its size follows the row count of the file.
+    /// [`Self::execute_stream`] prepares its splits as it advances instead.
     ///
     /// Scans with row limits must use [`Self::execute_stream`] so the scan can coordinate the
     /// limit across splits.
@@ -200,7 +204,13 @@ impl<A: 'static + Send> RepeatedScan<A> {
         })
     }
 
-    fn split_ranges(&self, row_range: Option<Range<u64>>) -> Vec<Range<u64>> {
+    /// The row ranges of the splits within `row_range`, in split order.
+    ///
+    /// The number of natural splits follows the row count of the file, so they are not collected.
+    fn split_ranges(
+        &self,
+        row_range: Option<Range<u64>>,
+    ) -> impl Iterator<Item = Range<u64>> + Send + use<A> {
         let selection_range: Option<Range<u64>> = match &self.selection {
             Selection::IncludeByIndex(buf) if !buf.is_empty() => {
                 Some(buf[0]..buf[buf.len() - 1] + 1)
@@ -214,58 +224,34 @@ impl<A: 'static + Send> RepeatedScan<A> {
         let row_range = intersect_ranges(row_range.as_ref(), selection_range);
 
         match &self.splits {
-            Splits::Natural(vec) => {
-                debug_assert!(vec.is_sorted());
-                let splits_iter = match row_range {
-                    None => Either::Left(vec.iter().copied()),
-                    Some(range) => {
-                        if range.is_empty() {
-                            return Vec::new();
-                        }
-                        let lo = vec.partition_point(|&x| x <= range.start);
-                        let hi = vec.partition_point(|&x| x < range.end);
-                        Either::Right(
-                            iter::once(range.start)
-                                .chain(vec[lo..hi].iter().copied())
-                                .chain(iter::once(range.end)),
-                        )
-                    }
-                };
-
-                splits_iter
-                    .tuple_windows()
-                    .map(|(start, end)| start..end)
-                    .collect()
-            }
-            Splits::Ranges(ranges) => match row_range {
-                None => ranges.to_vec(),
-                Some(range) => {
-                    if range.is_empty() {
-                        return Vec::new();
-                    }
-                    ranges
+            Splits::Natural(splits) => Either::Left(splits.ranges(row_range)),
+            Splits::Ranges(ranges) => Either::Right(
+                match row_range {
+                    None => ranges.clone(),
+                    Some(range) => ranges
                         .iter()
-                        .filter_map(move |r| {
+                        .filter_map(|r| {
                             let start = cmp::max(r.start, range.start);
                             let end = cmp::min(r.end, range.end);
                             (start < end).then_some(start..end)
                         })
-                        .collect()
+                        .collect(),
                 }
-            },
+                .into_iter(),
+            ),
         }
     }
 
     /// The non-empty row masks of the splits within `row_range`, in split order.
     fn split_masks(&self, row_range: Option<Range<u64>>) -> impl Iterator<Item = RowMask> + '_ {
         self.split_ranges(row_range)
-            .into_iter()
             .filter_map(|range| selected_mask(&self.selection, &range))
     }
 
     /// Execute the scan over `row_range` as a stream of the mapped split arrays.
     ///
-    /// The stream ends after yielding its first error.
+    /// The stream ends after yielding its first error. A split that cannot be prepared yields its
+    /// error in the place of its array.
     pub fn execute_stream(
         &self,
         row_range: Option<Range<u64>>,
@@ -279,7 +265,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
             return Ok(stream::empty().boxed());
         }
         let ctx = self.task_context();
-        let mut ranges = self.split_ranges(row_range).into_iter();
+        let mut ranges = self.split_ranges(row_range);
         let first_mask = ranges
             .by_ref()
             .find_map(|range| selected_mask(&self.selection, &range));
@@ -339,24 +325,39 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 buffer(mapped, ordered, concurrency)
             }
             limit => {
-                // Build eagerly to register I/O up front. Without a filter, selected row counts
-                // are exact, so a limit can also be reserved here in split order.
-                let mut tasks = Vec::new();
-                for row_mask in iter::once(first_mask)
-                    .chain(ranges.filter_map(|range| selected_mask(&self.selection, &range)))
-                {
-                    let row_mask = match &limit {
-                        Some(limit) if limit.is_exhausted() => break,
-                        Some(limit) => RowMask::new(
-                            row_mask.row_range().start,
-                            limit.limit(row_mask.mask().clone()),
-                        ),
-                        None => row_mask,
-                    };
-                    tasks.push(map_split(split_exec(&ctx, row_mask)?, map_fn));
-                }
+                // Without a filter, selected row counts are exact, so each task reserves its
+                // rows from a limit as it is prepared, in split order.
+                let selection = self.selection.clone();
+                let map_fn = Arc::clone(map_fn);
+                let mut failed = false;
+                let tasks = iter::once(first_mask)
+                    .chain(ranges.filter_map(move |range| selected_mask(&selection, &range)))
+                    .map_while(move |row_mask| {
+                        if failed {
+                            return None;
+                        }
+
+                        let row_mask = match &limit {
+                            Some(limit) if limit.is_exhausted() => return None,
+                            Some(limit) => RowMask::new(
+                                row_mask.row_range().start,
+                                limit.limit(row_mask.mask().clone()),
+                            ),
+                            None => row_mask,
+                        };
+
+                        // An error ends the stream, so no later split needs a task.
+                        Some(match split_exec(&ctx, row_mask) {
+                            Ok(task) => map_split(task, &map_fn),
+                            Err(error) => {
+                                failed = true;
+                                future::ready(Err(error)).boxed()
+                            }
+                        })
+                    });
+
                 buffer(
-                    stream::iter(tasks).map(move |task| handle.spawn(task)),
+                    prepare_tasks(handle.clone(), tasks).map(move |task| handle.spawn(task)),
                     ordered,
                     concurrency,
                 )
@@ -367,6 +368,51 @@ impl<A: 'static + Send> RepeatedScan<A> {
 
         Ok(stop_on_error(arrays))
     }
+}
+
+/// The number of split tasks prepared per batch.
+///
+/// Up to two batches are kept prepared ahead of the consumer (the current batch and one background
+/// refill). Preparing a task registers its I/O so nearby reads can coalesce, while the bounded
+/// window keeps memory independent of the file's declared row count (see [`NaturalSplits`]).
+///
+/// [`NaturalSplits`]: crate::scan::splits::NaturalSplits
+pub(crate) const SPLIT_PREPARE_BATCH: usize = 512;
+
+/// Prepare split tasks in bounded batches, running refills in CPU tasks off the polling thread.
+///
+/// The first batch runs on the calling thread, and each subsequent batch is spawned on a CPU task
+/// as soon as the previous batch starts draining so layout walks stay off the polling thread.
+fn prepare_tasks<I>(handle: Handle, mut tasks: I) -> impl Stream<Item = I::Item> + Send + 'static
+where
+    I: Iterator + Send + 'static,
+    I::Item: Send + 'static,
+{
+    let first: Vec<_> = tasks.by_ref().take(SPLIT_PREPARE_BATCH).collect();
+    let next = (first.len() == SPLIT_PREPARE_BATCH).then(|| spawn_prepare_batch(&handle, tasks));
+
+    let rest = stream::unfold((next, handle), |(next, handle)| async move {
+        let (batch, remaining) = next?.await;
+        let next = remaining.map(|tasks| spawn_prepare_batch(&handle, tasks));
+
+        Some((stream::iter(batch), (next, handle)))
+    })
+    .flatten();
+
+    stream::iter(first).chain(rest)
+}
+
+fn spawn_prepare_batch<I>(handle: &Handle, mut tasks: I) -> Task<(Vec<I::Item>, Option<I>)>
+where
+    I: Iterator + Send + 'static,
+    I::Item: Send + 'static,
+{
+    handle.spawn_cpu(move || {
+        let batch: Vec<_> = tasks.by_ref().take(SPLIT_PREPARE_BATCH).collect();
+        let remaining = (batch.len() == SPLIT_PREPARE_BATCH).then_some(tasks);
+
+        (batch, remaining)
+    })
 }
 
 /// This function returns `None` if the selection excludes every row in `range`.
@@ -504,21 +550,63 @@ fn can_prune_conjuncts(filter: &FilterExpr, reader: &dyn LayoutReader) -> Vortex
 mod tests {
     use std::num::NonZeroUsize;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::task::Context;
     use std::task::Poll;
 
     use futures::FutureExt;
     use futures::StreamExt;
     use futures::stream;
+    use futures::task::noop_waker_ref;
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
+    use vortex_io::runtime::single::block_on;
 
+    use super::SPLIT_PREPARE_BATCH;
     use super::SplitConcurrency;
     use super::limit_rows;
+    use super::prepare_tasks;
     use super::stop_on_error;
     use crate::scan::limit::RowLimit;
+
+    /// The single-thread runtime runs a CPU task only while it is driven, so a refill cannot run
+    /// during a manual poll. A task that the poll prepared itself would show in `prepared`.
+    #[test]
+    fn prepare_tasks_refills_off_the_poller() {
+        block_on(|handle| async move {
+            let prepared = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&prepared);
+            let tasks = (0..).inspect(move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            });
+            let mut tasks = Box::pin(prepare_tasks(handle, tasks));
+            assert_eq!(prepared.load(Ordering::Relaxed), SPLIT_PREPARE_BATCH);
+
+            let mut cx = Context::from_waker(noop_waker_ref());
+            for task in 0..SPLIT_PREPARE_BATCH {
+                assert_eq!(tasks.poll_next_unpin(&mut cx), Poll::Ready(Some(task)));
+            }
+            assert_eq!(tasks.poll_next_unpin(&mut cx), Poll::Pending);
+            assert_eq!(prepared.load(Ordering::Relaxed), SPLIT_PREPARE_BATCH);
+
+            assert_eq!(tasks.next().await, Some(SPLIT_PREPARE_BATCH));
+            assert!(prepared.load(Ordering::Relaxed) <= 2 * SPLIT_PREPARE_BATCH);
+        });
+    }
+
+    #[rstest]
+    #[case::empty(0)]
+    #[case::within_a_batch(3)]
+    #[case::exact_batch(SPLIT_PREPARE_BATCH)]
+    #[case::several_batches(3 * SPLIT_PREPARE_BATCH + 7)]
+    fn prepare_tasks_yields_every_task_in_order(#[case] tasks: usize) {
+        let taken = block_on(|handle| prepare_tasks(handle, 0..tasks).collect::<Vec<_>>());
+        assert_eq!(taken, (0..tasks).collect::<Vec<_>>());
+    }
 
     #[test]
     fn split_cap_handles_oversized_per_worker_concurrency() {
