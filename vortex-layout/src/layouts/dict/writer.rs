@@ -220,8 +220,8 @@ impl LayoutStrategy for DictStrategy {
         mut eof: SequencePointer,
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
-        // Fallback if dtype is not supported or disabled.
-        if !self.options.types.supports(stream.dtype()) {
+        // Fallback if dtype is not supported, disabled, or probing is disabled (`probe_len == 0`).
+        if !self.options.types.supports(stream.dtype()) || self.options.probe_len == 0 {
             return self
                 .fallback
                 .write_stream(ctx, segment_sink, stream, eof, session)
@@ -1169,6 +1169,49 @@ mod tests {
         })?;
 
         assert_eq!(layout.is::<Dict>(), utf8_enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn dict_strategy_zero_probe_len_forwards_to_fallback() -> VortexResult<()> {
+        let strategy = DictStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            DictLayoutOptions {
+                probe_len: 0,
+                ..Default::default()
+            },
+        );
+
+        let values = VarBinArray::from(
+            (0..256)
+                .map(|i| ["books", "toys", "garden"][i % 3])
+                .collect::<Vec<_>>(),
+        )
+        .into_array();
+        let dtype = values.dtype().clone();
+        let (mut sequence_id, eof) = SequenceId::root().split();
+        let input: Vec<VortexResult<_>> = vec![Ok((sequence_id.advance(), values.clone()))];
+        drop(sequence_id);
+
+        let segments = Arc::new(TestSegments::default());
+        let segments_ref = Arc::clone(&segments);
+        let layout = block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            strategy
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    segments_ref,
+                    SequentialStreamAdapter::new(dtype, futures::stream::iter(input)).sendable(),
+                    eof,
+                    &session,
+                )
+                .await
+        })?;
+
+        assert!(!layout.is::<Dict>());
+        assert_eq!(layout.row_count(), values.len() as u64);
         Ok(())
     }
 
