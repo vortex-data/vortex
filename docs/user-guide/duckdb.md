@@ -53,6 +53,14 @@ at those integers as infinities, and `COPY` writes DuckDB infinities as those fi
 example, `pandas.Timestamp.max` (`2262-04-11 23:47:16.854775807`) reads as `infinity`.
 :::
 
+:::{note}
+DuckDB's `TIMESTAMPTZ` and `TIMESTAMP_TZ_NS` types do not store a per-column time zone. When
+reading a Vortex file into DuckDB, any zoned Vortex timestamp column (`Timestamp(unit, Some(tz))`)
+has its time zone metadata erased to DuckDB's zone-less UTC instant representation, while the
+underlying UTC instant is preserved. Writing that data back with `COPY` always produces `"UTC"`
+timestamps rather than the original column time zone.
+:::
+
 ## Python client
 
 ```python

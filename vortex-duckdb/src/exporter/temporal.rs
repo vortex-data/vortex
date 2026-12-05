@@ -26,6 +26,11 @@ impl ColumnExporter for TemporalExporter {
     }
 }
 
+/// Exports a Vortex temporal array into a DuckDB vector.
+///
+/// For zoned timestamps, this exports the underlying UTC epoch counts directly into DuckDB's
+/// zone-less `TIMESTAMP_TZ` or `TIMESTAMP_TZ_NS` vector, erasing the Vortex column's time zone
+/// metadata.
 // TODO(joe): into_parts
 pub(crate) fn new_exporter(
     array: TemporalArray,

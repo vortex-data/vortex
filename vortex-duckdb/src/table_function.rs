@@ -488,7 +488,7 @@ pub fn pushdown_complex_filter(
     bind_data: &mut BindState,
     expr: &ExpressionRef,
 ) -> VortexResult<bool> {
-    let Some(expr) = try_from_bound_expression(expr, &bind_data.columns)? else {
+    let Some(expr) = try_from_bound_expression(expr, &bind_data.columns, &bind_data.dtype)? else {
         return Ok(false);
     };
 

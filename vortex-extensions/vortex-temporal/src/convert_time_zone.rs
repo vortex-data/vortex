@@ -14,11 +14,19 @@ use prost::Message;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
+use vortex_array::aggregate_fn::fns::all_null::AllNull;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::dtype::DType;
+use vortex_array::expr::BoundExpression;
 use vortex_array::kernel::SupportsFn;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
@@ -29,6 +37,9 @@ use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_panic;
+use vortex_expr::ScalarFnExprExt;
+use vortex_expr::stats::derive::StatDerivation;
+use vortex_expr::stats::derive::stat_expr;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -148,6 +159,52 @@ impl ScalarFnVTable for ConvertTimeZone {
     }
 }
 
+/// Derives statistics of `convert_time_zone(input, tz)` from the statistics of `input`.
+///
+/// Re-tagging the time zone is infallible, strict, and keeps every stored UTC instant unchanged,
+/// so min and max convert directly and null statistics pass through unchanged.
+#[derive(Debug)]
+pub(crate) struct ConvertTimeZoneStatDerivation;
+
+impl StatDerivation for ConvertTimeZoneStatDerivation {
+    fn scalar_fn_id(&self) -> ScalarFnId {
+        ConvertTimeZone.id()
+    }
+
+    fn derive_stat(
+        &self,
+        expr: &BoundExpression,
+        aggregate_fn: &AggregateFnRef,
+        session: &VortexSession,
+    ) -> Option<BoundExpression> {
+        let scalar_fn = expr.as_scalar()?;
+        let input = expr.child(0);
+
+        if !session
+            .kernels()
+            .supports(scalar_fn, std::slice::from_ref(input.dtype()))
+        {
+            return None;
+        }
+
+        if aggregate_fn.is::<Min>() || aggregate_fn.is::<Max>() {
+            let stat = stat_expr(input, aggregate_fn, session)?;
+            let options = expr.as_::<ConvertTimeZone>().clone();
+
+            return ConvertTimeZone.try_new_bound_expr(options, [stat]).ok();
+        }
+
+        if aggregate_fn.is::<NullCount>()
+            || aggregate_fn.is::<AllNull>()
+            || aggregate_fn.is::<AllNonNull>()
+        {
+            return stat_expr(input, aggregate_fn, session);
+        }
+
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use hegel::Generator;
@@ -156,6 +213,14 @@ mod tests {
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::AggregateFnVTableExt;
+    use vortex_array::aggregate_fn::EmptyOptions as AggEmpty;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
+    use vortex_array::aggregate_fn::fns::all_null::AllNull;
+    use vortex_array::aggregate_fn::fns::max::Max;
+    use vortex_array::aggregate_fn::fns::min::Min;
+    use vortex_array::aggregate_fn::fns::null_count::NullCount;
     use vortex_array::arrays::Dict;
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::ExtensionArray;
@@ -163,8 +228,11 @@ mod tests {
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
     use vortex_array::dtype::extension::ExtDTypeRef;
     use vortex_array::optimizer::kernels::ArrayKernelsExt;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::scalar::ScalarValue;
     use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::test_harness::ExpectedOutcome;
     use vortex_array::test_harness::assert_execution_paths;
@@ -173,14 +241,19 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::Expression;
+    use vortex_expr::gt_eq;
+    use vortex_expr::lit;
     use vortex_expr::proto::ExprSerializeProtoExt;
     use vortex_expr::root;
+    use vortex_expr::stats::derive::stat_expr;
+    use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 
     use super::ConvertTimeZone;
     use super::ConvertTimeZoneOptions;
     use crate::datetime::Date;
     use crate::datetime::TimeUnit;
     use crate::datetime::Timestamp;
+    use crate::datetime::TimestampOptions;
     use crate::expr::convert_time_zone;
     use crate::hegel::nullable_values;
     use crate::hegel::sub_day_time_units;
@@ -297,6 +370,51 @@ mod tests {
             PrimitiveArray::from_option_iter([Some(0i64), None, Some(0)]).into_array(),
         )?;
         assert_arrays_eq!(result, expected.into_array(), &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_convert_time_zone_derives_stats_for_pruning() -> VortexResult<()> {
+        let scope = DType::Extension(zoned("America/New_York", Nullability::Nullable));
+        let utc = DType::Extension(zoned("UTC", Nullability::Nullable));
+        let bound_root = root().bind(&scope)?;
+        let converted = convert_time_zone(root(), "UTC").bind(&scope)?;
+
+        for agg in [
+            Min.bind(NumericalAggregateOpts::skip_nans()),
+            Max.bind(NumericalAggregateOpts::skip_nans()),
+        ] {
+            let derived = stat_expr(&converted, &agg, &SESSION)
+                .vortex_expect("convert_time_zone must derive min/max stats");
+            assert_eq!(derived.dtype(), &utc);
+        }
+
+        for agg in [
+            NullCount.bind(AggEmpty),
+            AllNull.bind(AggEmpty),
+            AllNonNull.bind(AggEmpty),
+        ] {
+            assert_eq!(
+                stat_expr(&converted, &agg, &SESSION),
+                stat_expr(&bound_root, &agg, &SESSION),
+            );
+        }
+
+        let target = Scalar::extension::<Timestamp>(
+            TimestampOptions {
+                unit: TimeUnit::Seconds,
+                tz: Some("UTC".into()),
+            },
+            Scalar::try_new(
+                DType::Primitive(PType::I64, Nullability::Nullable),
+                Some(ScalarValue::from(100i64)),
+            )?,
+        );
+        let cmp_falsifier = gt_eq(convert_time_zone(root(), "UTC"), lit(target))
+            .bind(&scope)?
+            .falsify(&SESSION)?;
+        assert!(cmp_falsifier.is_some());
+
         Ok(())
     }
 }
