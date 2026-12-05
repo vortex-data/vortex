@@ -7,6 +7,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use prost::Message;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::TryFromBytes;
 use vortex_array::proto::expr as pb;
 use vortex_array::stats::Stat;
@@ -19,6 +20,8 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_panic;
 use vortex_session::VortexSession;
+use vortex_utils::retained_size::ProjectRetainedSize;
+use vortex_utils::retained_size::RetainedSize;
 
 use super::LegacyStats;
 use super::ZoneMapSchema;
@@ -62,6 +65,52 @@ struct ZonedMetadataProto {
     zone_len: u32,
     #[prost(message, repeated, tag = "2")]
     aggregate_specs: Vec<pb::AggregateFn>,
+}
+
+impl ZonedMetadata {
+    pub(crate) fn projected_state_bytes(
+        metadata: &[u8],
+        column_dtype: &DType,
+        session: &VortexSession,
+    ) -> usize {
+        let Ok(metadata) = Self::deserialize(metadata) else {
+            return 0;
+        };
+        let aggregate_fns = match try_aggregate_fns_from_specs(&metadata.aggregate_specs, session) {
+            Ok(Some(aggregate_fns)) => aggregate_fns,
+            Ok(None) => Arc::new([]),
+            Err(_) => return 0,
+        };
+        let stats_table_dtype = aggregate_stats_table_dtype(column_dtype, &aggregate_fns);
+        let mut local = RetainedSize::new();
+        column_dtype.visit_retained(&mut local);
+        let baseline = local.total_bytes();
+        local.visit_arc(&aggregate_fns, |functions, size| {
+            for function in functions.iter() {
+                function.visit_retained(size);
+            }
+        });
+        stats_table_dtype.visit_retained(&mut local);
+        local.total_bytes().saturating_sub(baseline)
+    }
+}
+
+impl LegacyStatsMetadata {
+    pub(crate) fn projected_state_bytes(metadata: &[u8], column_dtype: &DType) -> usize {
+        let Ok(metadata) = Self::deserialize(metadata) else {
+            return 0;
+        };
+        let ZoneMapSchema::LegacyStats(stats) = metadata.zone_map_schema else {
+            return 0;
+        };
+        let stats_table_dtype = legacy_stats_table_dtype(column_dtype, &stats);
+        let mut local = RetainedSize::new();
+        column_dtype.visit_retained(&mut local);
+        let baseline = local.total_bytes();
+        local.visit_arc(&stats, |_, _| {});
+        stats_table_dtype.visit_retained(&mut local);
+        local.total_bytes().saturating_sub(baseline)
+    }
 }
 
 impl ZonedMetadata {
@@ -218,6 +267,29 @@ impl LayoutPlugin for Zoned {
         Ok(parts.into_layout(self, data))
     }
 
+    fn child_dtypes_from_serialized(
+        &self,
+        serialized_id: LayoutId,
+        dtype: &DType,
+        metadata: &[u8],
+        child_count: usize,
+        session: &VortexSession,
+    ) -> Option<Vec<DType>> {
+        if serialized_id != LayoutPlugin::id(self) || child_count != 2 {
+            return None;
+        }
+        let metadata = ZonedMetadata::deserialize(metadata).ok()?;
+        let aggregate_fns =
+            match try_aggregate_fns_from_specs(&metadata.aggregate_specs, session).ok()? {
+                Some(functions) => functions,
+                None => Arc::new([]),
+            };
+        Some(vec![
+            dtype.clone(),
+            aggregate_stats_table_dtype(dtype, &aggregate_fns),
+        ])
+    }
+
     fn is_indivisible(&self) -> bool {
         VTable::is_indivisible(self)
     }
@@ -286,6 +358,27 @@ impl LayoutPlugin for LegacyStats {
         Ok(parts.into_layout(self, data))
     }
 
+    fn child_dtypes_from_serialized(
+        &self,
+        serialized_id: LayoutId,
+        dtype: &DType,
+        metadata: &[u8],
+        child_count: usize,
+        _session: &VortexSession,
+    ) -> Option<Vec<DType>> {
+        if serialized_id != LayoutPlugin::id(self) || child_count != 2 {
+            return None;
+        }
+        let metadata = LegacyStatsMetadata::deserialize(metadata).ok()?;
+        let stats_table_dtype = match metadata.zone_map_schema {
+            ZoneMapSchema::LegacyStats(stats) => legacy_stats_table_dtype(dtype, &stats),
+            ZoneMapSchema::AggregateFns(functions) => {
+                aggregate_stats_table_dtype(dtype, &functions)
+            }
+        };
+        Some(vec![dtype.clone(), stats_table_dtype])
+    }
+
     fn is_indivisible(&self) -> bool {
         VTable::is_indivisible(self)
     }
@@ -309,22 +402,94 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::flatbuffers::WriteFlatBufferExt;
     use vortex_array::stats::as_stat_bitset_bytes;
+    use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
     use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
 
     use super::*;
+    use crate::Layout;
     use crate::LayoutBuildContext;
+    use crate::LayoutContext;
     use crate::build_from_metadata;
     use crate::children::OwnedLayoutChildren;
+    use crate::children::layout_children;
+    use crate::layouts::chunked::Chunked;
+    use crate::layouts::flat::Flat;
     use crate::layouts::flat::FlatLayout;
+    use crate::layouts::struct_::Struct;
     use crate::layouts::zoned::LegacyStatsLayoutEncoding;
     use crate::layouts::zoned::ZonedLayoutEncoding;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomFilter;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomOptions;
+    use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
     use crate::layouts::zoned::schema::try_aggregate_fns_from_specs;
     use crate::layouts::zoned::schema::unknown_aggregate_spec;
     use crate::segments::SegmentId;
+    use crate::session::LayoutSession;
+
+    fn nested_struct_zoned_layout(
+        dtype: &DType,
+        field_dtype: &DType,
+        aggregate_fns: Arc<[AggregateFnRef]>,
+        chunked_root: bool,
+    ) -> VortexResult<LayoutRef> {
+        let data = Layout::<Flat>::new(
+            3,
+            field_dtype.clone(),
+            SegmentId::from(0),
+            ReadContext::new([]),
+        )
+        .into_layout();
+        let zones = Layout::<Flat>::new(
+            1,
+            aggregate_stats_table_dtype(field_dtype, &aggregate_fns),
+            SegmentId::from(1),
+            ReadContext::new([]),
+        )
+        .into_layout();
+        let zoned =
+            Layout::<Zoned>::try_new(data, zones, NonZeroUsize::new(3).unwrap(), aggregate_fns)?
+                .into_layout();
+        let struct_layout = Layout::<Struct>::new(3, dtype.clone(), vec![zoned]).into_layout();
+        if chunked_root {
+            Ok(
+                Layout::<Chunked>::new(3, dtype.clone(), layout_children(vec![struct_layout]))
+                    .into_layout(),
+            )
+        } else {
+            Ok(struct_layout)
+        }
+    }
+
+    fn retained_nested_layout(
+        layout: &LayoutRef,
+        dtype: &DType,
+        layout_ctx: &LayoutContext,
+        session: &VortexSession,
+    ) -> VortexResult<(usize, usize)> {
+        let buffer = layout
+            .as_ref()
+            .flatbuffer_writer(layout_ctx, session)
+            .write_flatbuffer_bytes()?;
+        let buffer_bytes = {
+            let mut buffer_size = RetainedSize::new();
+            buffer_size.visit_buffer(buffer.as_ref());
+            buffer_size.total_bytes()
+        };
+        let root = crate::layout_from_flatbuffer(
+            buffer,
+            dtype,
+            &ReadContext::new(layout_ctx.to_ids()),
+            &ReadContext::new([]),
+            session,
+        )?;
+        let mut retained_size = RetainedSize::new();
+        crate::visit_layout_retained(&root, &mut retained_size);
+        Ok((retained_size.total_bytes(), buffer_bytes))
+    }
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -360,8 +525,7 @@ mod tests {
     #[test]
     fn test_metadata_serialization_preserves_aggregate_options() -> VortexResult<()> {
         let aggregate_fn = BoundedMax.bind(BoundedMaxOptions {
-            // SAFETY: 128 is non-zero.
-            max_bytes: unsafe { NonZeroUsize::new_unchecked(128) },
+            max_bytes: NonZeroUsize::new(128).unwrap(),
         });
         let metadata = ZonedMetadata {
             zone_len: 314,
@@ -374,6 +538,118 @@ mod tests {
             .expect("known aggregates resolve");
 
         assert_eq!(aggregate_fns.as_ref(), std::slice::from_ref(&aggregate_fn));
+        Ok(())
+    }
+
+    #[test]
+    fn projected_state_uses_zoned_and_legacy_metadata() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let session = VortexSession::empty().with::<AggregateFnSession>();
+        let aggregate_fn = BoundedMax.bind(BoundedMaxOptions {
+            max_bytes: NonZeroUsize::new(128).unwrap(),
+        });
+        let zoned = ZonedMetadata {
+            zone_len: 8,
+            aggregate_specs: Arc::new([aggregate_fn.serialize_proto()?]),
+        };
+        let aggregate_fns = try_aggregate_fns_from_specs(&zoned.aggregate_specs, &session)?
+            .ok_or_else(|| vortex_err!("registered aggregate did not resolve"))?;
+        let mut expected = RetainedSize::new();
+        expected.visit_arc(&aggregate_fns, |functions, size| {
+            for function in functions.iter() {
+                function.visit_retained(size);
+            }
+        });
+        let stats_table_dtype = aggregate_stats_table_dtype(&dtype, &aggregate_fns);
+        stats_table_dtype.visit_retained(&mut expected);
+        assert_eq!(
+            ZonedMetadata::projected_state_bytes(&zoned.serialize(), &dtype, &session),
+            expected.total_bytes()
+        );
+
+        let present_stats = [Stat::IsSorted, Stat::Max];
+        let mut legacy = 8u32.to_le_bytes().to_vec();
+        legacy.extend(as_stat_bitset_bytes(&present_stats));
+        let metadata = LegacyStatsMetadata::deserialize(&legacy)?;
+        let ZoneMapSchema::LegacyStats(stats) = metadata.zone_map_schema else {
+            return Err(vortex_err!(
+                "legacy metadata did not decode its stat bitset"
+            ));
+        };
+        let mut expected = RetainedSize::new();
+        expected.visit_arc(&stats, |_, _| {});
+        let stats_table_dtype = legacy_stats_table_dtype(&dtype, &stats);
+        stats_table_dtype.visit_retained(&mut expected);
+        assert_eq!(
+            LegacyStatsMetadata::projected_state_bytes(&legacy, &dtype),
+            expected.total_bytes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_struct_field_projects_nested_zoned_metadata() -> VortexResult<()> {
+        let field_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let dtype = DType::struct_([("value", field_dtype.clone())], Nullability::NonNullable);
+        let session = VortexSession::empty()
+            .with::<LayoutSession>()
+            .with::<AggregateFnSession>();
+        let dtype_buffer = dtype.write_flatbuffer_bytes()?;
+        let lazy_dtype = DType::from_flatbuffer(dtype_buffer, &session)?;
+
+        let empty_metadata = ZonedMetadata {
+            zone_len: 3,
+            aggregate_specs: Arc::new([]),
+        }
+        .serialize();
+        let aggregate_fn = BoundedMax.bind(BoundedMaxOptions {
+            max_bytes: NonZeroUsize::new(8).unwrap(),
+        });
+        let metadata = ZonedMetadata {
+            zone_len: 3,
+            aggregate_specs: Arc::new([aggregate_fn.serialize_proto()?]),
+        }
+        .serialize();
+        let expected_state_bytes =
+            ZonedMetadata::projected_state_bytes(&metadata, &field_dtype, &session)
+                .checked_sub(ZonedMetadata::projected_state_bytes(
+                    &empty_metadata,
+                    &field_dtype,
+                    &session,
+                ))
+                .expect("aggregate state projection should not shrink");
+        let wrong_state_bytes =
+            ZonedMetadata::projected_state_bytes(&metadata, &lazy_dtype, &session)
+                .checked_sub(ZonedMetadata::projected_state_bytes(
+                    &empty_metadata,
+                    &lazy_dtype,
+                    &session,
+                ))
+                .expect("aggregate state projection should not shrink");
+        assert_ne!(expected_state_bytes, wrong_state_bytes);
+
+        for chunked_root in [false, true] {
+            let layout_ctx = LayoutContext::default();
+            let empty_layout =
+                nested_struct_zoned_layout(&dtype, &field_dtype, Arc::new([]), chunked_root)?;
+            let aggregate_layout = nested_struct_zoned_layout(
+                &dtype,
+                &field_dtype,
+                Arc::new([aggregate_fn.clone()]),
+                chunked_root,
+            )?;
+            let (empty_total, empty_buffer) =
+                retained_nested_layout(&empty_layout, &lazy_dtype, &layout_ctx, &session)?;
+            let (total, buffer) =
+                retained_nested_layout(&aggregate_layout, &lazy_dtype, &layout_ctx, &session)?;
+            let total_delta = total
+                .checked_sub(empty_total)
+                .expect("aggregate layout projection should not shrink");
+            let buffer_delta = buffer
+                .checked_sub(empty_buffer)
+                .expect("aggregate metadata buffer should not shrink");
+            assert_eq!(total_delta, buffer_delta + expected_state_bytes);
+        }
         Ok(())
     }
 

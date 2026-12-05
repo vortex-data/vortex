@@ -5,6 +5,7 @@ mod plugin;
 pub(crate) mod reader;
 pub mod writer;
 
+use std::mem::size_of;
 use std::sync::Arc;
 
 use vortex_array::dtype::DType;
@@ -13,6 +14,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
+use vortex_utils::retained_size::RetainedSize;
 
 use crate::Layout;
 use crate::LayoutChildType;
@@ -106,6 +108,14 @@ impl VTable for Chunked {
             )
         };
         Ok(plan.into_plan())
+    }
+
+    fn visit_retained<'a>(data: &'a Self::LayoutData, size: &mut RetainedSize<'a>) {
+        size.add_bytes(
+            data.chunk_offsets
+                .capacity()
+                .saturating_mul(size_of::<u64>()),
+        );
     }
 }
 

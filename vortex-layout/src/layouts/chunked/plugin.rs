@@ -5,6 +5,7 @@
 
 use std::any::Any;
 
+use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -71,6 +72,18 @@ impl LayoutPlugin for Chunked {
             vortex_bail!("Chunked child row counts do not add up to parent row count");
         }
         Ok(parts.into_layout(self, ChunkedData { chunk_offsets }))
+    }
+
+    fn child_dtypes_from_serialized(
+        &self,
+        serialized_id: LayoutId,
+        dtype: &DType,
+        metadata: &[u8],
+        child_count: usize,
+        _session: &VortexSession,
+    ) -> Option<Vec<DType>> {
+        (serialized_id == LayoutPlugin::id(self) && metadata.is_empty())
+            .then(|| vec![dtype.clone(); child_count])
     }
 
     fn is_indivisible(&self) -> bool {

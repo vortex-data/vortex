@@ -10,6 +10,7 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
+use vortex_utils::retained_size::RetainedSize;
 
 use crate::DynLayout;
 use crate::Layout;
@@ -105,4 +106,7 @@ pub trait VTable: 'static + Clone + Send + Sync + Debug {
     fn is_indivisible(&self) -> bool {
         false
     }
+
+    /// Visits heap-owned state in this layout's data.
+    fn visit_retained<'a>(_data: &'a Self::LayoutData, _size: &mut RetainedSize<'a>) {}
 }

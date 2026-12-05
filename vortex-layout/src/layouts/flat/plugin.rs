@@ -89,3 +89,13 @@ impl LayoutPlugin for Flat {
         VTable::is_indivisible(self)
     }
 }
+
+impl FlatLayoutMetadata {
+    /// Returns the retained bytes copied into flat layout state.
+    pub(crate) fn projected_array_tree_bytes(metadata: &[u8]) -> usize {
+        Self::decode(metadata)
+            .ok()
+            .and_then(|metadata| metadata.array_encoding_tree)
+            .map_or(0, |tree| tree.len())
+    }
+}

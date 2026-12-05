@@ -5,6 +5,8 @@
 
 use std::any::Any;
 
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -77,6 +79,32 @@ impl LayoutPlugin for Struct {
             );
         }
         Ok(parts.into_layout(self, EmptyLayoutData))
+    }
+
+    fn child_dtypes_from_serialized(
+        &self,
+        serialized_id: LayoutId,
+        dtype: &DType,
+        metadata: &[u8],
+        child_count: usize,
+        _session: &VortexSession,
+    ) -> Option<Vec<DType>> {
+        if serialized_id != LayoutPlugin::id(self) || !metadata.is_empty() {
+            return None;
+        }
+        let fields = dtype.as_struct_fields_opt()?;
+        if child_count != fields.nfields() + usize::from(dtype.is_nullable()) {
+            return None;
+        }
+        let mut child_dtypes =
+            Vec::with_capacity(fields.nfields() + usize::from(dtype.is_nullable()));
+        if dtype.is_nullable() {
+            child_dtypes.push(DType::Bool(Nullability::NonNullable));
+        }
+        for index in 0..fields.nfields() {
+            child_dtypes.push(fields.try_field_by_index_without_caching(index).ok()??);
+        }
+        Some(child_dtypes)
     }
 
     fn is_indivisible(&self) -> bool {

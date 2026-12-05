@@ -19,6 +19,8 @@ use parking_lot::RwLock;
 use vortex_error::VortexExpect;
 use vortex_utils::aliases::DefaultHashBuilder;
 use vortex_utils::aliases::hash_set::HashSet;
+use vortex_utils::retained_size::ProjectRetainedSize;
+use vortex_utils::retained_size::RetainedSize;
 
 /// Global string interner for [`Id`] values.
 static INTERNER: LazyLock<ThreadedRodeo<Spur, DefaultHashBuilder>> =
@@ -181,6 +183,12 @@ impl ReadContext {
 
     pub fn ids(&self) -> &[Id] {
         &self.ids
+    }
+}
+
+impl ProjectRetainedSize for ReadContext {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.visit_arc(&self.ids, |_, _| {});
     }
 }
 

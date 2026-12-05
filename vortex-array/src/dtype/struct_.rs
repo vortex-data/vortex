@@ -122,6 +122,16 @@ impl FieldDType {
         self.inner.value()
     }
 
+    fn value_without_caching(&self) -> VortexResult<DType> {
+        match &self.inner {
+            FieldDTypeInner::Owned(dtype) => Ok(dtype.clone()),
+            FieldDTypeInner::View(view, lock) => match lock.get() {
+                Some(dtype) => Ok(dtype.clone()),
+                None => DType::try_from(view.clone()),
+            },
+        }
+    }
+
     /// Returns an owned or cached dtype without parsing a lazy field.
     pub(crate) fn parsed(&self) -> Option<&DType> {
         match &self.inner {
@@ -468,6 +478,15 @@ impl StructFields {
         )
     }
 
+    /// Gets a field dtype without caching it, propagating any decode error.
+    pub fn try_field_by_index_without_caching(&self, index: usize) -> VortexResult<Option<DType>> {
+        self.0
+            .dtypes
+            .get(index)
+            .map(FieldDType::value_without_caching)
+            .transpose()
+    }
+
     /// Returns an ordered iterator over the fields.
     pub fn fields(&self) -> impl ExactSizeIterator<Item = DType> + '_ {
         self.0
@@ -596,7 +615,6 @@ mod tests {
 
     use insta::assert_snapshot;
     use itertools::Itertools;
-    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
     use vortex_session::VortexSession;
@@ -715,6 +733,7 @@ mod tests {
             reason = "constructing a test extension ID"
         )]
         let id = ExtId::new("test.unknown-retained-size");
+
         let session = VortexSession::empty();
         session.allow_unknown();
         let parse = |metadata| {
@@ -737,6 +756,8 @@ mod tests {
         };
         let field = &fields.0.dtypes[0];
         assert!(field.parsed().is_none());
+        let uncached = fields.try_field_by_index_without_caching(0)?;
+        assert!(field.parsed().is_none());
 
         let lazy_estimate = parsed.projected_retained_bytes();
 
@@ -746,10 +767,9 @@ mod tests {
             4096,
         );
 
-        let _resolved = fields
-            .field_by_index(0)
-            .vortex_expect("foreign extension field must deserialize");
+        let resolved = fields.field_by_index(0);
         assert!(field.parsed().is_some());
+        assert_eq!(uncached, resolved);
         assert_eq!(lazy_estimate, parsed.projected_retained_bytes());
         Ok(())
     }

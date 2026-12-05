@@ -18,6 +18,8 @@ use vortex_error::vortex_panic;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 use vortex_session::registry::ReadContext;
+use vortex_utils::retained_size::ProjectRetainedSize;
+use vortex_utils::retained_size::RetainedSize;
 
 use crate::Layout;
 use crate::LayoutChildType;
@@ -115,6 +117,13 @@ impl VTable for Flat {
         );
         // TODO(ji): remove the Filter from the flat layout plan and return the segment scan.
         Ok(FilterPlan::new(scan.into_plan()).into_plan())
+    }
+
+    fn visit_retained<'a>(data: &'a Self::LayoutData, size: &mut RetainedSize<'a>) {
+        data.ctx.visit_retained(size);
+        if let Some(array_tree) = &data.array_tree {
+            size.visit_buffer(array_tree.as_ref());
+        }
     }
 }
 
