@@ -104,10 +104,17 @@ where
 mod tests {
     use std::sync::LazyLock;
 
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::generate::primitive_arrays;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
+    use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
+    use vortex_array::dtype::PType;
+    use vortex_array::optimizer::ArrayOptimizer;
     use vortex_session::VortexSession;
 
     use super::*;
@@ -115,6 +122,7 @@ mod tests {
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
+        vortex_array::initialize(&session);
         crate::initialize(&session);
         session
     });
@@ -190,5 +198,66 @@ mod tests {
         }
         assert_arrays_eq!(decoded, expected, &mut ctx);
         Ok(())
+    }
+
+    #[vortex_hegel::test(test_cases = 30, print_blob = true)]
+    fn test_zigzag_hegel_encoding_harness(tc: TestCase) {
+        let mut ctx = SESSION.create_execution_ctx();
+        let prim = tc.draw(primitive_arrays(
+            &[PType::I8, PType::I16, PType::I32, PType::I64],
+            140,
+        ));
+        let len = prim.len();
+
+        // Exercise owned in-place decode (#12048) on a uniquely owned encoded buffer.
+        let owned_encoded = zigzag_encode(prim.as_view()).vortex_expect("zigzag_encode");
+        let encoded_ptr = owned_encoded
+            .encoded()
+            .as_::<Primitive>()
+            .buffer_handle()
+            .to_host_sync()
+            .as_ptr() as usize;
+        let owned_decoded = owned_encoded
+            .into_array()
+            .execute::<PrimitiveArray>(&mut ctx)
+            .vortex_expect("owned zigzag decode");
+        if !prim.is_empty() {
+            assert_eq!(
+                owned_decoded.buffer_handle().to_host_sync().as_ptr() as usize,
+                encoded_ptr,
+                "uniquely owned ZigZagArray should decode in place"
+            );
+        }
+        assert_arrays_eq!(owned_decoded, &prim, &mut ctx);
+
+        // Exercise shared Arc out-of-place decode, slicing, serde, compare, and chained ops.
+        let encoded = zigzag_encode(prim.as_view())
+            .vortex_expect("zigzag_encode")
+            .into_array();
+        let canonical = prim.into_array();
+        let (encoded, canonical) = if len > 0 && tc.draw(gs::booleans()) {
+            let a = tc.draw(gs::integers::<usize>().max_value(len));
+            let b = tc.draw(gs::integers::<usize>().max_value(len));
+            let range = a.min(b)..a.max(b);
+            (
+                encoded
+                    .slice(range.clone())
+                    .vortex_expect("slice zigzag")
+                    .optimize_ctx(&SESSION)
+                    .vortex_expect("optimize sliced zigzag"),
+                canonical.slice(range).vortex_expect("slice canonical"),
+            )
+        } else {
+            (encoded, canonical)
+        };
+
+        check_encoding_roundtrip_and_ops(
+            &tc,
+            &encoded,
+            &canonical,
+            &EncodingCheckOptions::default(),
+            &mut ctx,
+        )
+        .vortex_expect("ZigZag harness check");
     }
 }

@@ -4,6 +4,8 @@
 
 use std::sync::LazyLock;
 
+use hegel::TestCase;
+use hegel::generators as gs;
 use prost::Message;
 use rstest::rstest;
 use vortex_array::ArrayContext;
@@ -16,15 +18,23 @@ use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::generate::bool_patterns;
+use vortex_array::arrays::generate::primitive_arrays;
+use vortex_array::arrays::generate::validities;
+use vortex_array::arrays::generate::varbinview_arrays;
 use vortex_array::assert_arrays_eq;
 use vortex_array::assert_nth_scalar;
 use vortex_array::builders::VarBinBuilder;
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
+use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::optimizer::ArrayOptimizer;
@@ -38,10 +48,12 @@ use vortex_array::test_harness::trace::TraceResolution;
 use vortex_array::test_harness::trace::trace_op_with;
 use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
+use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -49,6 +61,7 @@ use vortex_session::registry::ReadContext;
 
 use crate::Zstd;
 use crate::ZstdArray;
+use crate::ZstdBuffers;
 use crate::ZstdData;
 use crate::ZstdFrameMetadata;
 use crate::ZstdMetadata;
@@ -92,153 +105,6 @@ fn test_zstd_compress_decompress() {
         PrimitiveArray::from_iter(Vec::<i32>::new()),
         &mut ctx
     );
-}
-
-#[test]
-fn test_zstd_empty() {
-    let mut ctx = SESSION.create_execution_ctx();
-    let data: Vec<i32> = vec![];
-    let array = PrimitiveArray::new(
-        data.iter().cloned().collect::<Buffer<_>>(),
-        Validity::NonNullable,
-    );
-
-    let compressed = Zstd::from_primitive(&array, 3, 100, &mut ctx).unwrap();
-
-    assert_arrays_eq!(compressed, PrimitiveArray::from_iter(data), &mut ctx);
-}
-
-#[test]
-fn test_zstd_with_validity_and_multi_frame() {
-    let mut ctx = SESSION.create_execution_ctx();
-    let data: Vec<i32> = (0..200).collect();
-    let mut validity: Vec<bool> = vec![false; 200];
-    validity[3] = true;
-    validity[177] = true;
-    let array = PrimitiveArray::new(
-        Buffer::from(data),
-        Validity::Array(BoolArray::from_iter(validity).into_array()),
-    );
-
-    let compressed = Zstd::from_primitive(&array, 0, 30, &mut ctx).unwrap();
-    assert!(compressed.dictionary.is_none());
-    assert_nth_scalar!(compressed, 0, None::<i32>, &mut ctx);
-    assert_nth_scalar!(compressed, 3, 3, &mut ctx);
-    assert_nth_scalar!(compressed, 10, None::<i32>, &mut ctx);
-    assert_nth_scalar!(compressed, 177, 177, &mut ctx);
-
-    let decompressed = Zstd::decompress(&compressed, &mut ctx)
-        .unwrap()
-        .execute::<PrimitiveArray>(&mut ctx)
-        .unwrap();
-    let decompressed_values = decompressed.as_slice::<i32>();
-    assert_eq!(decompressed_values[3], 3);
-    assert_eq!(decompressed_values[177], 177);
-    assert!(
-        decompressed
-            .validity()
-            .unwrap()
-            .mask_eq(&array.validity().unwrap(), decompressed.len(), &mut ctx)
-            .unwrap()
-    );
-
-    // check slicing works
-    let slice = compressed.slice(176..179).unwrap();
-    let primitive = slice.execute::<PrimitiveArray>(&mut ctx).unwrap();
-    assert_eq!(
-        i32::try_from(&primitive.execute_scalar(1, &mut ctx).unwrap()).unwrap(),
-        177
-    );
-    assert!(
-        primitive
-            .validity()
-            .unwrap()
-            .mask_eq(
-                &Validity::Array(BoolArray::from_iter(vec![false, true, false]).into_array()),
-                primitive.len(),
-                &mut ctx
-            )
-            .unwrap()
-    );
-}
-
-#[test]
-fn test_zstd_with_dict() {
-    let mut ctx = SESSION.create_execution_ctx();
-    let data: Vec<i32> = (0..200).collect();
-    let array = PrimitiveArray::new(
-        data.iter().cloned().collect::<Buffer<_>>(),
-        Validity::NonNullable,
-    );
-
-    let compressed = Zstd::from_primitive(&array, 0, 16, &mut ctx).unwrap();
-    assert!(compressed.dictionary.is_some());
-    assert_nth_scalar!(compressed, 0, 0, &mut ctx);
-    assert_nth_scalar!(compressed, 199, 199, &mut ctx);
-
-    let decompressed = Zstd::decompress(&compressed, &mut ctx).unwrap();
-    assert_arrays_eq!(decompressed, PrimitiveArray::from_iter(data), &mut ctx);
-
-    // check slicing works
-    let slice = compressed.slice(176..179).unwrap();
-    assert_arrays_eq!(slice, PrimitiveArray::from_iter([176, 177, 178]), &mut ctx);
-}
-
-#[test]
-fn test_validity_vtable() {
-    let mut ctx = SESSION.create_execution_ctx();
-    let mask_bools = vec![false, true, true, false, true];
-    let array = PrimitiveArray::new(
-        (0..5).collect::<Buffer<_>>(),
-        Validity::Array(BoolArray::from_iter(mask_bools.clone()).into_array()),
-    );
-    let compressed = Zstd::from_primitive(&array, 3, 0, &mut ctx).unwrap();
-    let arr = compressed.as_array();
-    assert_eq!(
-        arr.validity()
-            .unwrap()
-            .execute_mask(arr.len(), &mut SESSION.create_execution_ctx())
-            .unwrap(),
-        Mask::from_iter(mask_bools)
-    );
-    let sliced = compressed.slice(1..4).unwrap();
-    assert_eq!(
-        sliced
-            .validity()
-            .unwrap()
-            .execute_mask(sliced.len(), &mut SESSION.create_execution_ctx())
-            .unwrap(),
-        Mask::from_iter(vec![true, true, false])
-    );
-}
-
-#[test]
-fn test_zstd_var_bin_view() {
-    let mut ctx = SESSION.create_execution_ctx();
-    let data: [Option<&'static [u8]>; 5] = [
-        Some(b"foo"),
-        Some(b"bar"),
-        None,
-        Some(b"Lorem ipsum dolor sit amet"),
-        Some(b"baz"),
-    ];
-    let array = VarBinViewArray::from_iter(data, DType::Utf8(Nullability::Nullable));
-
-    let compressed = Zstd::from_var_bin_view(&array, 0, 3, &mut ctx).unwrap();
-    assert!(compressed.dictionary.is_none());
-    assert_nth_scalar!(compressed, 0, "foo", &mut ctx);
-    assert_nth_scalar!(compressed, 1, "bar", &mut ctx);
-    assert_nth_scalar!(compressed, 2, None::<String>, &mut ctx);
-    assert_nth_scalar!(compressed, 3, "Lorem ipsum dolor sit amet", &mut ctx);
-    assert_nth_scalar!(compressed, 4, "baz", &mut ctx);
-
-    let decompressed = Zstd::decompress(&compressed, &mut ctx).unwrap();
-    assert_arrays_eq!(decompressed, array, &mut ctx);
-
-    let sliced = compressed.slice(1..4).unwrap();
-    assert_nth_scalar!(sliced, 0, "bar", &mut ctx);
-    assert_nth_scalar!(sliced, 1, None::<String>, &mut ctx);
-    assert_nth_scalar!(sliced, 2, "Lorem ipsum dolor sit amet", &mut ctx);
 }
 
 #[test]
@@ -531,85 +397,6 @@ fn test_zstd_rejects_mismatched_frame_content_size() {
     assert!(error.to_string().contains("metadata declares"));
 }
 
-#[rstest]
-#[case::non_nullable(false)]
-#[case::nullable(true)]
-fn test_zstd_var_bin_view_multi_frame_with_dictionary(#[case] nullable: bool) -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    // >= 8 frames of structured strings so zstd trains a shared dictionary (MIN_SAMPLES_FOR_DICTIONARY = 8).
-    let rows: Vec<Option<String>> = (0..160)
-        .map(|i| {
-            if nullable && i % 7 == 0 {
-                None
-            } else if i % 5 == 0 {
-                // Short enough to inline (<= 12 bytes).
-                Some(format!("id_{i:04}"))
-            } else {
-                Some(format!(
-                    "https://cdn.example.com/v2/assets/category_{}/item_{i:05}.json?region=us-east-1",
-                    i % 6
-                ))
-            }
-        })
-        .collect();
-
-    let array = VarBinViewArray::from_iter(
-        rows.iter().map(|s| s.as_deref()),
-        DType::Utf8(if nullable {
-            Nullability::Nullable
-        } else {
-            Nullability::NonNullable
-        }),
-    );
-
-    // 10 values per frame -> >= 13 frames even with nulls, guaranteeing dictionary training.
-    let compressed = Zstd::from_var_bin_view(&array, 3, 10, &mut ctx)?;
-    assert!(
-        compressed.frames.len() >= 8,
-        "expected >= 8 frames, got {}",
-        compressed.frames.len()
-    );
-    assert!(
-        compressed.dictionary.is_some(),
-        "expected trained Zstd dictionary for >= 8 frames"
-    );
-
-    // Full decompression.
-    let decompressed = Zstd::decompress(&compressed, &mut ctx)?;
-    assert_arrays_eq!(decompressed, array.clone(), &mut ctx);
-
-    // Cross-frame slicing.
-    let sliced = compressed.slice(23..97)?;
-    assert_arrays_eq!(sliced, array.clone().into_array().slice(23..97)?, &mut ctx);
-
-    // Both builder append paths on a cross-frame slice.
-    let mut varbin_builder = VarBinBuilder::<i32>::with_capacity_in(
-        sliced.dtype().clone(),
-        sliced.len(),
-        BufferAllocatorRef::static_ref(),
-    );
-    sliced.append_to_builder(&mut varbin_builder, &mut ctx)?;
-    assert_arrays_eq!(
-        varbin_builder.finish_into_varbin(),
-        array.clone().into_array().slice(23..97)?,
-        &mut ctx
-    );
-
-    let mut view_builder = VarBinViewBuilder::with_capacity_in(
-        sliced.dtype().clone(),
-        sliced.len(),
-        BufferAllocatorRef::statically_allocated(),
-    );
-    sliced.append_to_builder(&mut view_builder, &mut ctx)?;
-    assert_arrays_eq!(
-        view_builder.finish_into_varbinview(),
-        array.into_array().slice(23..97)?,
-        &mut ctx
-    );
-
-    Ok(())
-}
-
 fn assert_err_contains(result: VortexResult<()>, expected: &str) {
     let err = result.expect_err("expected validation failure").to_string();
     assert!(
@@ -826,6 +613,92 @@ fn test_zstd_empty_single_frame() -> VortexResult<()> {
     );
 
     Ok(())
+}
+const ZSTD_PTYPES: [PType; 5] = [PType::U8, PType::I32, PType::U64, PType::F32, PType::F64];
+
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
+fn test_zstd_hegel_encoding_harness(tc: TestCase) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values_per_frame = tc.draw(gs::sampled_from(&[0usize, 8, 25]));
+    let with_dict = tc.draw(gs::booleans());
+
+    let (encoded, canonical) = if tc.draw(gs::booleans()) {
+        let prim = tc.draw(primitive_arrays(&ZSTD_PTYPES, 180));
+        let encoded = if with_dict {
+            Zstd::from_primitive(&prim, 0, values_per_frame, &mut ctx)
+        } else {
+            ZstdData::from_primitive_without_dict(&prim, 0, values_per_frame, &mut ctx)
+                .and_then(|data| Zstd::try_new(prim.dtype().clone(), data, prim.validity()?))
+        }
+        .vortex_expect("Zstd::from_primitive")
+        .into_array();
+        (encoded, prim.into_array())
+    } else {
+        let vbv = tc.draw(varbinview_arrays(tc.draw(gs::booleans()), 120));
+        let encoded = if with_dict {
+            Zstd::from_var_bin_view(&vbv, 0, values_per_frame, &mut ctx)
+        } else {
+            Zstd::from_var_bin_view_without_dict(&vbv, 0, values_per_frame, &mut ctx)
+        }
+        .vortex_expect("Zstd::from_var_bin_view")
+        .into_array();
+        (encoded, vbv.into_array())
+    };
+
+    check_encoding_roundtrip_and_ops(
+        &tc,
+        &encoded,
+        &canonical,
+        &EncodingCheckOptions::default(),
+        &mut ctx,
+    )
+    .vortex_expect("Zstd harness check");
+}
+
+#[vortex_hegel::test(test_cases = 25, print_blob = true)]
+fn test_zstd_buffers_hegel_encoding_harness(tc: TestCase) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let canonical: ArrayRef = match tc.draw(gs::integers::<u8>().max_value(3)) {
+        0 => tc.draw(primitive_arrays(&ZSTD_PTYPES, 180)).into_array(),
+        1 => tc
+            .draw(varbinview_arrays(tc.draw(gs::booleans()), 120))
+            .into_array(),
+        2 => {
+            let len = tc.draw(gs::integers::<usize>().max_value(64));
+            let validity = tc.draw(validities(Nullability::from(tc.draw(gs::booleans())), len));
+            let bits = BitBuffer::from_iter(tc.draw(bool_patterns(len)));
+            BoolArray::new(bits, validity).into_array()
+        }
+        _ => {
+            let len = tc.draw(gs::integers::<usize>().max_value(48));
+            let validity = tc.draw(validities(Nullability::from(tc.draw(gs::booleans())), len));
+            let values: Vec<i32> = tc.draw(
+                gs::vecs(gs::integers::<i32>().min_value(-999_999).max_value(999_999))
+                    .min_size(len)
+                    .max_size(len),
+            );
+            DecimalArray::new(
+                Buffer::from(values),
+                DecimalDType::new(9, 2),
+                validity,
+                &mut ctx,
+            )
+            .into_array()
+        }
+    };
+
+    let encoded = ZstdBuffers::compress(&canonical, 0, &SESSION)
+        .vortex_expect("ZstdBuffers::compress")
+        .into_array();
+
+    check_encoding_roundtrip_and_ops(
+        &tc,
+        &encoded,
+        &canonical,
+        &EncodingCheckOptions::default(),
+        &mut ctx,
+    )
+    .vortex_expect("ZstdBuffers harness check");
 }
 
 /// `x > 5 AND x < 10`, with both comparisons over the same `x`.

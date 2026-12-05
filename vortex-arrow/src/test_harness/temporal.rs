@@ -23,6 +23,7 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::generate::validities;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::validity::Validity;
@@ -40,7 +41,6 @@ mod tests {
     use crate::test_harness::StorageCase;
     use crate::test_harness::check_arrow;
     use crate::test_harness::check_generated;
-    use crate::test_harness::generate::draw_validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -134,7 +134,7 @@ mod tests {
                 365 * 50 * 86_400 * units_per_second,
             ),
         };
-        let validity = draw_validity(tc, dtype.nullability(), len);
+        let validity = tc.draw(validities(dtype.nullability(), len));
         let mask = validity.execute_mask(len, &mut ctx)?;
         let nulls = dtype
             .is_nullable()

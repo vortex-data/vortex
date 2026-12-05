@@ -3,9 +3,6 @@
 
 //! Regression tests for bounded variable-width dictionary selection.
 
-#![cfg(test)]
-#![allow(clippy::tests_outside_test_module)]
-
 use std::sync::LazyLock;
 
 use rstest::rstest;
@@ -83,7 +80,7 @@ fn test_dict_compressed_with_more_values_than_sample(
         "expected Dict, got {}",
         compressed.encoding_id()
     );
-    assert_arrays_eq!(&array, &compressed, &mut ctx);
+    assert_arrays_eq!(&compressed, &array, &mut ctx);
     Ok(())
 }
 
@@ -106,7 +103,7 @@ fn test_unique_strings_with_common_prefix_not_dict_compressed() -> VortexResult<
         "expected a non-Dict encoding, got {}",
         compressed.encoding_id()
     );
-    assert_arrays_eq!(&array, &compressed, &mut ctx);
+    assert_arrays_eq!(&compressed, &array, &mut ctx);
     Ok(())
 }
 
@@ -130,7 +127,7 @@ fn test_sample_fallback_can_select_dict() -> VortexResult<()> {
         "expected Dict, got {}",
         compressed.encoding_id()
     );
-    assert_arrays_eq!(&array, &compressed, &mut ctx);
+    assert_arrays_eq!(&compressed, &array, &mut ctx);
     Ok(())
 }
 
@@ -161,7 +158,7 @@ fn test_binary_dict_compressed_with_more_values_than_sample() -> VortexResult<()
         "expected Dict, got {}",
         compressed.encoding_id()
     );
-    assert_arrays_eq!(&array, &compressed, &mut ctx);
+    assert_arrays_eq!(&compressed, &array, &mut ctx);
     Ok(())
 }
 

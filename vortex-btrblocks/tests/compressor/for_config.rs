@@ -3,8 +3,6 @@
 
 //! FoR scheme refinement by allowed serialized IDs, and per-chunk references.
 
-#![cfg(test)]
-
 use std::sync::LazyLock;
 
 use rstest::rstest;
@@ -21,11 +19,6 @@ use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::schemes::integer::BitPackingScheme;
 use vortex_btrblocks::schemes::integer::FoRScheme;
 use vortex_buffer::ByteBufferMut;
-use vortex_edition::EDITION_DECLARATIONS;
-use vortex_edition::EDITION_FAMILIES;
-use vortex_edition::EditionSession;
-use vortex_edition::EditionSessionExt;
-use vortex_edition::declarations::core::CORE_2026_08_3;
 use vortex_error::VortexResult;
 use vortex_fastlanes::bitpacked_v2_id;
 use vortex_fastlanes::for_v1_id;
@@ -46,21 +39,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 /// Like [`SESSION`], with the latest core edition enabled: it allows `fastlanes.for` but not
 /// `fastlanes.for.v2`.
 static CORE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let session = VortexSession::empty().with::<EditionSession>();
-    for family in EDITION_FAMILIES {
-        session
-            .editions()
-            .declare_family(family)
-            .expect("first-party edition family");
-    }
-    for declaration in EDITION_DECLARATIONS {
-        session
-            .register_edition(declaration)
-            .expect("first-party edition");
-    }
-    session
-        .enable_edition(CORE_2026_08_3)
-        .expect("core edition is registered");
+    let session = crate::core_2026_08_3_session();
     vortex_fastlanes::initialize(&session);
     session
 });
@@ -93,7 +72,7 @@ fn compress_roundtrip(
 ) -> VortexResult<Vec<ArrayId>> {
     let mut ctx = SESSION.create_execution_ctx();
     let compressed = builder.build().compress(array, &mut ctx)?;
-    assert_arrays_eq!(array, compressed, &mut ctx);
+    assert_arrays_eq!(compressed, array, &mut ctx);
 
     let array_ctx = ArrayContext::empty();
     let mut bytes = ByteBufferMut::empty();
@@ -106,7 +85,7 @@ fn compress_roundtrip(
         &ReadContext::new(array_ctx.to_ids()),
         &SESSION,
     )?;
-    assert_arrays_eq!(array, read, &mut ctx);
+    assert_arrays_eq!(read, array, &mut ctx);
     Ok(array_ctx.to_ids())
 }
 

@@ -3,8 +3,6 @@
 
 //! BitPacking scheme refinement by allowed serialized IDs, and per-block bit widths.
 
-#![cfg(test)]
-
 use std::f64::consts::PI;
 use std::sync::LazyLock;
 
@@ -32,12 +30,9 @@ use vortex_btrblocks::schemes::integer::BitPackingScheme;
 use vortex_btrblocks::schemes::integer::FoRScheme;
 use vortex_btrblocks::schemes::integer::SparseScheme;
 use vortex_buffer::ByteBufferMut;
-use vortex_edition::EDITION_DECLARATIONS;
-use vortex_edition::EDITION_FAMILIES;
-use vortex_edition::EditionSession;
 use vortex_edition::EditionSessionExt;
 use vortex_edition::UNSTABLE;
-use vortex_edition::declarations::core::CORE_2026_08_3;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_fastlanes::bitpacked_v1_id;
 use vortex_fastlanes::bitpacked_v2_id;
@@ -59,25 +54,11 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 
 /// Registers the tested encodings and enables core and, optionally, unstable.
 fn writer_session(unstable: bool) -> VortexSession {
-    let session = VortexSession::empty().with::<EditionSession>();
-    for family in EDITION_FAMILIES {
-        session
-            .editions()
-            .declare_family(family)
-            .expect("first-party edition family");
-    }
-    for declaration in EDITION_DECLARATIONS {
-        session
-            .register_edition(declaration)
-            .expect("first-party edition");
-    }
-    session
-        .enable_edition(CORE_2026_08_3)
-        .expect("core edition is registered");
+    let session = crate::core_2026_08_3_session();
     if unstable {
         session
             .enable_edition(UNSTABLE)
-            .expect("unstable edition is registered");
+            .vortex_expect("unstable edition is registered");
     }
     vortex_alp::initialize(&session);
     vortex_sparse::initialize(&session);
@@ -103,7 +84,7 @@ fn compress_roundtrip(
 ) -> VortexResult<Vec<ArrayId>> {
     let mut ctx = SESSION.create_execution_ctx();
     let compressed = builder.build().compress(array, &mut ctx)?;
-    assert_arrays_eq!(array, compressed, &mut ctx);
+    assert_arrays_eq!(compressed, array, &mut ctx);
 
     let array_ctx = ArrayContext::empty();
     let mut bytes = ByteBufferMut::empty();
@@ -116,7 +97,7 @@ fn compress_roundtrip(
         &ReadContext::new(array_ctx.to_ids()),
         &SESSION,
     )?;
-    assert_arrays_eq!(array, read, &mut ctx);
+    assert_arrays_eq!(read, array, &mut ctx);
     Ok(array_ctx.to_ids())
 }
 

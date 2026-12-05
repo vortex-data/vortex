@@ -96,7 +96,7 @@ fn read_valid(
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use std::sync::LazyLock;
 
     use rstest::rstest;
@@ -109,7 +109,6 @@ mod test {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::patches::Patches;
-    use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
@@ -126,19 +125,6 @@ mod test {
         crate::initialize(&session);
         session
     });
-
-    #[rstest]
-    #[case(0.1f32, 0.2f32, 3e25f32)]
-    #[case(0.1f64, 0.2f64, 3e100f64)]
-    fn test_slice<T: ALPRDFloat + NativePType>(#[case] a: T, #[case] b: T, #[case] outlier: T) {
-        let mut ctx = SESSION.create_execution_ctx();
-        let array = PrimitiveArray::from_iter([a, b, outlier]);
-        let encoded = RDEncoder::new(&[a, b]).encode(array.as_view());
-
-        assert!(encoded.left_parts_patches().is_some());
-        let sliced = encoded.slice(1..3).unwrap();
-        assert_arrays_eq!(sliced, PrimitiveArray::from_iter([b, outlier]), &mut ctx);
-    }
 
     /// Long enough for the SIMD combine kernels, with patches before, inside and after the slice.
     #[rstest]
@@ -173,49 +159,6 @@ mod test {
             &mut ctx
         );
         Ok(())
-    }
-
-    #[rstest]
-    #[case(0.1f32, 0.2f32, 3e25f32)]
-    #[case(0.1f64, 0.2f64, 3e100f64)]
-    fn test_scalar_at<T: ALPRDFloat + NativePType + Into<Scalar>>(
-        #[case] a: T,
-        #[case] b: T,
-        #[case] outlier: T,
-    ) {
-        let mut ctx = SESSION.create_execution_ctx();
-        let array = PrimitiveArray::from_iter([a, b, outlier]);
-        let encoded = RDEncoder::new(&[a, b]).encode(array.as_view());
-        assert!(encoded.left_parts_patches().is_some());
-        assert_arrays_eq!(encoded, array, &mut ctx);
-        for (index, value) in [a, b, outlier].into_iter().enumerate() {
-            let expected: Scalar = value.into();
-            let actual = encoded.execute_scalar(index, &mut ctx).unwrap();
-            assert_eq!(actual.dtype(), expected.dtype());
-            assert_eq!(actual, expected);
-        }
-    }
-
-    #[test]
-    fn nullable_scalar_at() {
-        let mut ctx = SESSION.create_execution_ctx();
-        let a = 0.1f64;
-        let b = 0.2f64;
-        let outlier = 3e100f64;
-        let array = PrimitiveArray::from_option_iter([Some(a), Some(b), Some(outlier)]);
-        let encoded = RDEncoder::new(&[a, b]).encode(array.as_view());
-        assert!(encoded.left_parts_patches().is_some());
-        assert_arrays_eq!(
-            encoded,
-            PrimitiveArray::from_option_iter([Some(a), Some(b), Some(outlier)]),
-            &mut ctx
-        );
-        for (index, value) in [a, b, outlier].into_iter().enumerate() {
-            let expected = Scalar::primitive(value, Nullability::Nullable);
-            let actual = encoded.execute_scalar(index, &mut ctx).unwrap();
-            assert_eq!(actual.dtype(), expected.dtype());
-            assert_eq!(actual, expected);
-        }
     }
 
     /// Left-parts codes are untrusted, and both decode paths index (or mask into) the

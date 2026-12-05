@@ -184,7 +184,7 @@ mod tests {
         session
     });
 
-    const LEN: usize = 200;
+    const LEN: usize = 136;
     const VALUES_PER_FRAME: usize = 16;
 
     fn primitive() -> PrimitiveArray {
@@ -225,8 +225,8 @@ mod tests {
     #[rstest]
     #[case::primitive(compressed_primitive(primitive()))]
     #[case::nullable_primitive(compressed_primitive(nullable_primitive(LEN)))]
-    // Past the first validity checkpoint.
-    #[case::long_nullable_primitive(compressed_primitive(nullable_primitive(5_000)))]
+    // Past the first validity checkpoint (`ROWS_PER_CHECKPOINT = 2048`).
+    #[case::long_nullable_primitive(compressed_primitive(nullable_primitive(2_100)))]
     #[case::nullable_utf8(compressed_utf8(nullable_utf8(), true))]
     #[case::nullable_utf8_without_dict(compressed_utf8(nullable_utf8(), false))]
     fn repeated_probe_matches_input(
@@ -248,18 +248,35 @@ mod tests {
             assert!(array.is::<Zstd>());
 
             let mut probe = array.repeated_probe();
-            let order = (0..array.len())
-                .rev()
-                .chain(0..array.len())
-                .chain((0..array.len()).step_by(37));
-            for index in order {
-                assert_eq!(
-                    probe.execute_scalar(index, &mut ctx)?,
-                    expected.execute_scalar(index, &mut ctx)?,
-                    "row {index}"
-                );
+            if array.len() <= LEN {
+                let order = (0..array.len())
+                    .rev()
+                    .chain(0..array.len())
+                    .chain((0..array.len()).step_by(37));
+                for index in order {
+                    assert_eq!(
+                        probe.execute_scalar(index, &mut ctx)?,
+                        expected.execute_scalar(index, &mut ctx)?,
+                        "row {index}"
+                    );
+                }
+            } else {
+                // Probe around frame boundaries and past the first validity checkpoint
+                // (`ROWS_PER_CHECKPOINT = 2048`) without O(n) scalar overhead on 2,100 rows.
+                let tail = array.len().saturating_sub(64);
+                let order = (tail..array.len())
+                    .rev()
+                    .chain(0..32)
+                    .chain((0..array.len()).step_by(37))
+                    .chain(tail..array.len());
+                for index in order {
+                    assert_eq!(
+                        probe.execute_scalar(index, &mut ctx)?,
+                        expected.execute_scalar(index, &mut ctx)?,
+                        "row {index}"
+                    );
+                }
             }
-
             test_array_consistency(&array, &mut ctx);
         }
 

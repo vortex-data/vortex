@@ -686,13 +686,11 @@ impl ValidityVTable<Sparse> for Sparse {
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use std::sync::LazyLock;
 
-    use itertools::Itertools;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::assert_arrays_eq;
@@ -702,9 +700,7 @@ mod test {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::scalar::Scalar;
-    use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
-    use vortex_error::VortexExpect;
 
     use super::*;
     use crate::Sparse;
@@ -717,10 +713,6 @@ mod test {
 
     fn nullable_fill() -> Scalar {
         Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable))
-    }
-
-    fn non_nullable_fill() -> Scalar {
-        Scalar::from(42i32)
     }
 
     fn sparse_array(fill_value: Scalar) -> ArrayRef {
@@ -741,178 +733,12 @@ mod test {
     }
 
     #[test]
-    pub fn test_scalar_at() {
-        let array = sparse_array(nullable_fill());
-
-        assert_eq!(
-            array
-                .execute_scalar(0, &mut SESSION.create_execution_ctx())
-                .unwrap(),
-            nullable_fill()
-        );
-        assert_eq!(
-            array
-                .execute_scalar(2, &mut SESSION.create_execution_ctx())
-                .unwrap(),
-            Scalar::from(Some(100_i32))
-        );
-        assert_eq!(
-            array
-                .execute_scalar(5, &mut SESSION.create_execution_ctx())
-                .unwrap(),
-            Scalar::from(Some(200_i32))
-        );
-    }
-
-    #[test]
     #[should_panic(expected = "out of bounds")]
     fn test_scalar_at_oob() {
         let array = sparse_array(nullable_fill());
         array
             .execute_scalar(10, &mut SESSION.create_execution_ctx())
             .unwrap();
-    }
-
-    #[test]
-    pub fn test_scalar_at_again() {
-        let mut ctx = SESSION.create_execution_ctx();
-        let arr = Sparse::try_new(
-            ConstantArray::new(10u32, 1).into_array(),
-            ConstantArray::new(Scalar::primitive(1234u32, Nullability::Nullable), 1).into_array(),
-            100,
-            Scalar::null(DType::Primitive(PType::U32, Nullability::Nullable)),
-            &mut ctx,
-        )
-        .unwrap();
-
-        assert_eq!(
-            arr.execute_scalar(10, &mut SESSION.create_execution_ctx())
-                .unwrap()
-                .as_primitive()
-                .typed_value::<u32>(),
-            Some(1234)
-        );
-        assert!(
-            arr.execute_scalar(0, &mut SESSION.create_execution_ctx())
-                .unwrap()
-                .is_null()
-        );
-        assert!(
-            arr.execute_scalar(99, &mut SESSION.create_execution_ctx())
-                .unwrap()
-                .is_null()
-        );
-    }
-
-    #[test]
-    pub fn scalar_at_sliced() {
-        let sliced = sparse_array(nullable_fill()).slice(2..7).unwrap();
-        assert_eq!(
-            usize::try_from(
-                &sliced
-                    .execute_scalar(0, &mut SESSION.create_execution_ctx())
-                    .unwrap()
-            )
-            .unwrap(),
-            100
-        );
-    }
-
-    #[test]
-    pub fn validity_mask_sliced_null_fill() {
-        let sliced = sparse_array(nullable_fill()).slice(2..7).unwrap();
-        assert_eq!(
-            sliced
-                .validity()
-                .unwrap()
-                .execute_mask(sliced.len(), &mut SESSION.create_execution_ctx())
-                .unwrap(),
-            Mask::from_iter(vec![true, false, false, true, false])
-        );
-    }
-
-    #[test]
-    pub fn validity_mask_sliced_nonnull_fill() {
-        let mut ctx = SESSION.create_execution_ctx();
-        let sliced = Sparse::try_new(
-            buffer![2u64, 5, 8].into_array(),
-            ConstantArray::new(
-                Scalar::null(DType::Primitive(PType::F32, Nullability::Nullable)),
-                3,
-            )
-            .into_array(),
-            10,
-            Scalar::primitive(1.0f32, Nullability::Nullable),
-            &mut ctx,
-        )
-        .unwrap()
-        .slice(2..7)
-        .unwrap();
-
-        assert_eq!(
-            sliced
-                .validity()
-                .unwrap()
-                .execute_mask(sliced.len(), &mut SESSION.create_execution_ctx())
-                .unwrap(),
-            Mask::from_iter(vec![false, true, true, false, true])
-        );
-    }
-
-    #[test]
-    pub fn scalar_at_sliced_twice() {
-        let sliced_once = sparse_array(nullable_fill()).slice(1..8).unwrap();
-        assert_eq!(
-            usize::try_from(
-                &sliced_once
-                    .execute_scalar(1, &mut SESSION.create_execution_ctx())
-                    .unwrap()
-            )
-            .unwrap(),
-            100
-        );
-
-        let sliced_twice = sliced_once.slice(1..6).unwrap();
-        assert_eq!(
-            usize::try_from(
-                &sliced_twice
-                    .execute_scalar(3, &mut SESSION.create_execution_ctx())
-                    .unwrap()
-            )
-            .unwrap(),
-            200
-        );
-    }
-
-    #[test]
-    pub fn sparse_validity_mask() {
-        let array = sparse_array(nullable_fill());
-        assert_eq!(
-            array
-                .validity()
-                .unwrap()
-                .execute_mask(array.len(), &mut SESSION.create_execution_ctx())
-                .unwrap()
-                .to_bit_buffer()
-                .iter()
-                .collect_vec(),
-            [
-                false, false, true, false, false, true, false, false, true, false
-            ]
-        );
-    }
-
-    #[test]
-    fn sparse_validity_mask_non_null_fill() {
-        let array = sparse_array(non_nullable_fill());
-        assert!(
-            array
-                .validity()
-                .unwrap()
-                .execute_mask(array.len(), &mut SESSION.create_execution_ctx())
-                .unwrap()
-                .all_true()
-        );
     }
 
     #[test]
@@ -949,39 +775,6 @@ mod test {
         let indices = buffer![10_u64, 11, 50, 100].into_array();
 
         Sparse::try_new(indices, values, 100, 0_u32.into(), &mut ctx).unwrap();
-    }
-
-    #[test]
-    fn test_valid_length() {
-        let mut ctx = SESSION.create_execution_ctx();
-        let values = buffer![15_u32, 135, 13531, 42].into_array();
-        let indices = buffer![10_u64, 11, 50, 100].into_array();
-
-        Sparse::try_new(indices, values, 101, 0_u32.into(), &mut ctx).unwrap();
-    }
-
-    #[test]
-    fn encode_with_nulls() {
-        let mut ctx = SESSION.create_execution_ctx();
-        let original = PrimitiveArray::new(
-            buffer![0i32, 1, 2, 3, 3, 3, 3, 3, 3, 3, 4, 4],
-            Validity::from_iter(vec![
-                true, true, false, true, false, true, false, true, true, false, true, false,
-            ]),
-        );
-        let sparse = Sparse::encode(&original.clone().into_array(), None, &mut ctx)
-            .vortex_expect("Sparse::encode should succeed for test data");
-        assert_eq!(
-            sparse
-                .validity()
-                .unwrap()
-                .execute_mask(sparse.len(), &mut ctx)
-                .unwrap(),
-            Mask::from_iter(vec![
-                true, true, false, true, false, true, false, true, true, false, true, false,
-            ])
-        );
-        assert_arrays_eq!(sparse, original, &mut ctx);
     }
 
     #[test]

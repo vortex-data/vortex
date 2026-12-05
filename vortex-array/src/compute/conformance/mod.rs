@@ -5,7 +5,7 @@ pub mod binary_numeric;
 pub mod cast;
 pub mod consistency;
 pub mod filter;
-#[cfg(feature = "_test-harness-hegel")]
+#[cfg(any(test, feature = "_test-harness-hegel"))]
 pub mod hegel;
 pub mod mask;
 pub mod search_sorted;

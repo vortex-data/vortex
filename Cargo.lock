@@ -11293,6 +11293,7 @@ version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
  "enum-iterator",
+ "hegeltest",
  "insta",
  "itertools 0.14.0",
  "mimalloc",
@@ -11311,6 +11312,7 @@ dependencies = [
  "vortex-error",
  "vortex-fastlanes",
  "vortex-fsst",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-onpair",
  "vortex-parquet-variant",
@@ -11354,6 +11356,7 @@ name = "vortex-bytebool"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
  "mimalloc",
  "num-traits",
  "rstest",
@@ -11361,6 +11364,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-compute",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -11424,6 +11428,7 @@ name = "vortex-compressor"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
  "mimalloc",
  "num-traits",
  "parking_lot 0.12.5",
@@ -11435,6 +11440,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-compute",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-temporal",
@@ -11587,6 +11593,7 @@ name = "vortex-datetime-parts"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
  "mimalloc",
  "num-traits",
  "prost 0.14.6",
@@ -11598,6 +11605,7 @@ dependencies = [
  "vortex-error",
  "vortex-fastlanes",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-sparse",
@@ -11680,6 +11688,7 @@ name = "vortex-elias-fano"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
  "mimalloc",
  "num-traits",
  "prost 0.14.6",
@@ -11689,6 +11698,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-fastlanes",
+ "vortex-hegel",
  "vortex-session",
 ]
 
@@ -12161,6 +12171,7 @@ name = "vortex-onpair"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
  "mimalloc",
  "num-traits",
  "onpair",
@@ -12170,6 +12181,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -12214,6 +12226,7 @@ name = "vortex-pco"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
  "mimalloc",
  "pco",
  "prost 0.14.6",
@@ -12223,6 +12236,7 @@ dependencies = [
  "vortex-arrow",
  "vortex-buffer",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-zigzag",
@@ -12367,6 +12381,7 @@ name = "vortex-sparse"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
  "itertools 0.14.0",
  "mimalloc",
  "num-traits",
@@ -12378,6 +12393,7 @@ dependencies = [
  "vortex-compute",
  "vortex-error",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-temporal",
@@ -12609,14 +12625,15 @@ name = "vortex-zigzag"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
  "mimalloc",
- "num-traits",
  "rstest",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
  "vortex-error",
  "vortex-fastlanes",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "zigzag",
@@ -12626,6 +12643,7 @@ dependencies = [
 name = "vortex-zstd"
 version = "0.1.0"
 dependencies = [
+ "hegeltest",
  "itertools 0.14.0",
  "num-traits",
  "prost 0.14.6",
@@ -12634,6 +12652,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-edition",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "zstd 0.14.5",
