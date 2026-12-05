@@ -3,7 +3,8 @@
 
 //! A single-worker driver for the protocol.
 //!
-//! A [`Run`] drives any number of root planners, each with its own IO session, and hands their
+//! A [`Run`] drives any number of root steps through one IO session, each root's demand under an
+//! IO scope of its own, and hands their
 //! batches to its caller as they are produced. Runnable items are prioritised in DFS preorder,
 //! with roots ordered by admission and children by emission. Each visit takes at most one CPU
 //! step. A parent's continuation follows its emitted child's entire subtree. Waiting work is
@@ -12,9 +13,8 @@
 //! not global row order. An earlier runnable branch can starve later branches.
 //!
 //! A run never blocks: [`Run::advance`] returns [`Progress::Waiting`] when every live item waits
-//! for IO, and the caller decides how to wait, by awaiting [`Run::poll_completion`] or by handing
-//! a completion it took from a source to [`Run::complete`]. [`Driver::run`] is the blocking
-//! convenience for one root.
+//! for IO, and the caller decides how to wait: it has the scheduler's reads performed, then
+//! awaits [`Run::poll_completion`].
 //!
 //! A root admitted with [`Run::admit_with_liveness`] also reports which rows its live work may
 //! still touch, so values pinned to those rows are dropped once no work needs them. See
@@ -27,6 +27,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
+use std::task::Waker;
 
 pub use liveness::Lifetime;
 pub use liveness::Liveness;
@@ -42,7 +43,10 @@ use vortex_io::request::IoConsumer;
 use vortex_io::request::IoIntent;
 use vortex_io::request::IoOwnerId;
 use vortex_io::request::IoRequestId;
-use vortex_io::request::IoSource;
+use vortex_io::request::IoScheduler;
+use vortex_io::request::IoScope;
+use vortex_io::request::IoSession;
+use vortex_io::request::ObjectId;
 use vortex_utils::aliases::hash_map::Entry;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::aliases::hash_set::HashSet;
@@ -72,13 +76,13 @@ pub struct Batch {
 pub enum Progress {
     /// A morsel's batch. One morsel's batches arrive in the order it emitted them.
     Batch(Batch),
-    /// Every item descended from the root has retired, and its IO session was cleared.
+    /// Every item descended from the root has retired, and its IO scope was dropped.
     RootDone(RootId),
     /// A planner declared this child independent. The run has not queued it: the owner runs it,
     /// on this run as another root through [`Run::admit`] or on a run of its own elsewhere.
     Spawn(WorkScope, Box<dyn Planner>),
-    /// Every live item waits for IO. Await [`Run::poll_completion`], or pass the next completion
-    /// to [`Run::complete`].
+    /// Every live item waits for IO. Have the scheduler's reads performed and await
+    /// [`Run::poll_completion`].
     Waiting,
     /// Nothing is live: every admitted root has finished.
     Idle,
@@ -213,19 +217,25 @@ impl ReadyQueue {
 /// Poll IO even when one high-priority branch keeps producing CPU work.
 const IO_POLL_INTERVAL: usize = 64;
 
-/// One admitted root: the session its descendants read through, how many of them are live, and
-/// the liveness their claims report to.
+/// One admitted root: the object its descendants read, the scope their demand lives under, how
+/// many of them are live, and the liveness their claims report to.
 struct Root {
-    io: Arc<dyn IoSource>,
+    object: ObjectId,
+    /// Dropping it removes the root's demand from the scheduler.
+    io: IoScope,
     live: usize,
     liveness: Option<Liveness>,
 }
 
 /// A set of root planners advanced by its caller on one thread at a time.
 ///
-/// Dropping a run clears the IO session of every root still live, even when it ends in an error.
-#[derive(Default)]
+/// Dropping a run drops its session and the scope of every root still live, even when it ends
+/// in an error, which removes all of their demand.
 pub struct Run {
+    scheduler: Arc<IoScheduler>,
+    session: IoSession,
+    /// Completions taken from the session and not yet delivered.
+    completions: Vec<Completion>,
     roots: HashMap<RootId, Root>,
     next_root: u64,
     next_owner: u64,
@@ -233,24 +243,34 @@ pub struct Run {
     parked: HashMap<IoOwnerId, Box<Work>>,
     /// Batches and finished roots not yet returned by [`advance`](Self::advance).
     events: VecDeque<Progress>,
-    /// Visits left before the sources are polled for completions again.
+    /// Visits left before the session is polled for completions again.
     visits_until_poll: usize,
     step_limit: Option<usize>,
     steps: usize,
 }
 
-impl Drop for Run {
-    fn drop(&mut self) {
-        for root in self.roots.values() {
-            root.io.clear();
+impl Run {
+    /// Creates a run with nothing admitted, reading through a session of `scheduler`.
+    pub fn new(scheduler: &Arc<IoScheduler>) -> Self {
+        Self {
+            scheduler: Arc::clone(scheduler),
+            session: scheduler.session(),
+            completions: Vec::new(),
+            roots: HashMap::default(),
+            next_root: 0,
+            next_owner: 0,
+            queue: ReadyQueue::default(),
+            parked: HashMap::default(),
+            events: VecDeque::new(),
+            visits_until_poll: 0,
+            step_limit: None,
+            steps: 0,
         }
     }
-}
 
-impl Run {
-    /// Creates a run with nothing admitted.
-    pub fn new() -> Self {
-        Self::default()
+    /// The scheduler the run submits its reads to.
+    pub fn scheduler(&self) -> &Arc<IoScheduler> {
+        &self.scheduler
     }
 
     /// Fails with an error naming the limit if more than `steps` visits are needed. Tests use it
@@ -260,17 +280,12 @@ impl Run {
         self
     }
 
-    /// Admits `root` and everything it spawns, reading through `io`.
+    /// Admits `root` and everything it spawns, reading byte ranges of `object`.
     ///
-    /// The session belongs to the root: the run submits the requests of every descendant to it,
-    /// and clears it once they have all retired or the root is cancelled.
-    pub fn admit(
-        &mut self,
-        root: Box<dyn Planner>,
-        scope: WorkScope,
-        io: Arc<dyn IoSource>,
-    ) -> RootId {
-        self.admit_root(root, scope, io, None)
+    /// The root's demand lives under a scope of its own, dropped once every descendant has
+    /// retired or the root is cancelled.
+    pub fn admit(&mut self, root: Box<dyn Planner>, scope: WorkScope, object: ObjectId) -> RootId {
+        self.admit_root(root, scope, object, None)
     }
 
     /// Admits `root` like [`admit`](Self::admit), and has the root and every item descended from
@@ -281,17 +296,17 @@ impl Run {
         &mut self,
         root: Box<dyn Planner>,
         scope: WorkScope,
-        io: Arc<dyn IoSource>,
+        object: ObjectId,
         liveness: Liveness,
     ) -> RootId {
-        self.admit_root(root, scope, io, Some(liveness))
+        self.admit_root(root, scope, object, Some(liveness))
     }
 
     fn admit_root(
         &mut self,
         root: Box<dyn Planner>,
         scope: WorkScope,
-        io: Arc<dyn IoSource>,
+        object: ObjectId,
         liveness: Option<Liveness>,
     ) -> RootId {
         let id = RootId(self.next_root);
@@ -299,7 +314,8 @@ impl Run {
         self.roots.insert(
             id,
             Root {
-                io,
+                object,
+                io: self.scheduler.scope(),
                 live: 0,
                 liveness,
             },
@@ -308,15 +324,25 @@ impl Run {
         id
     }
 
-    /// Drops every live item descended from `root` and clears its session. Batches the root
-    /// already produced are still returned, followed by no [`Progress::RootDone`].
+    /// Drops every live item descended from `root` and its demand. Batches the root already
+    /// produced are still returned, followed by no [`Progress::RootDone`].
     pub fn cancel(&mut self, root: RootId) {
-        let Some(cancelled) = self.roots.remove(&root) else {
+        if self.roots.remove(&root).is_none() {
             return;
-        };
+        }
+        let owners: Vec<IoOwnerId> = self
+            .queue
+            .work
+            .values()
+            .chain(self.parked.values())
+            .filter(|work| work.root == root)
+            .map(|work| work.id)
+            .collect();
+        for owner in owners {
+            self.session.release(owner);
+        }
         self.queue.cancel(root);
         self.parked.retain(|_, work| work.root != root);
-        cancelled.io.clear();
     }
 
     /// The number of admitted roots that have not finished.
@@ -327,6 +353,14 @@ impl Run {
     /// Runs ready work, taking completions the sources already have, until there is something to
     /// hand back or everything left waits for IO. Never blocks.
     pub fn advance(&mut self) -> VortexResult<Progress> {
+        let progress = self.advance_inner()?;
+        // The pass's submits and releases reach the scheduler before the caller has its reads
+        // performed.
+        self.session.flush()?;
+        Ok(progress)
+    }
+
+    fn advance_inner(&mut self) -> VortexResult<Progress> {
         loop {
             if let Some(event) = self.events.pop_front() {
                 return Ok(event);
@@ -356,14 +390,14 @@ impl Run {
         }
     }
 
-    /// Delivers a completion taken from the session of one of the run's roots.
-    pub fn complete(&mut self, completion: Completion) -> VortexResult<()> {
+    /// Delivers a completion taken from the run's session.
+    fn complete(&mut self, completion: Completion) -> VortexResult<()> {
         let Completion {
             owner,
             request,
             result,
         } = completion;
-        let result = result?;
+        let result = result?.bytes;
         if let Entry::Occupied(mut parked) = self.parked.entry(owner) {
             let work = parked.get_mut();
             work.deliver(request, result)?;
@@ -386,62 +420,40 @@ impl Run {
         work.deliver(request, result)
     }
 
-    /// Waits for a completion from any root's session, registering `cx` to be woken by the next
+    /// Waits for completions from the run's session, registering `cx` to be woken by the next
     /// one, and delivers every completion that is ready.
     ///
     /// Call it after [`advance`](Self::advance) returned [`Progress::Waiting`].
     pub fn poll_completion(&mut self, cx: &mut Context<'_>) -> Poll<VortexResult<()>> {
-        let sources: Vec<_> = self
-            .roots
-            .values()
-            .map(|root| Arc::clone(&root.io))
-            .collect();
-        if sources.is_empty() {
+        if self.roots.is_empty() {
             return Poll::Ready(Err(vortex_err!(
                 "the run is waiting for IO with no live root"
             )));
         }
-        let mut delivered = false;
-        for io in sources {
-            match io.poll_completion(cx) {
-                Poll::Ready(Ok(completion)) => {
-                    if let Err(error) = self.complete(completion) {
-                        return Poll::Ready(Err(error));
-                    }
-                    delivered = true;
-                }
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => {}
-            }
-        }
-        if delivered {
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Pending
+        match self.session.poll_completions(cx, &mut self.completions) {
+            Poll::Ready(Ok(())) => Poll::Ready(self.deliver_completions()),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
         }
     }
 
-    /// Delivers the completions every root's session has ready, without blocking.
+    /// Delivers the completions the session has ready, without blocking.
     fn take_completions(&mut self) -> VortexResult<()> {
-        if self.roots.len() == 1 {
-            // The common case, without collecting the sessions.
-            let Some(io) = self.roots.values().next().map(|root| Arc::clone(&root.io)) else {
-                return Ok(());
-            };
-            while let Some(completion) = io.poll()? {
-                self.complete(completion)?;
-            }
-            return Ok(());
+        let mut cx = Context::from_waker(Waker::noop());
+        match self
+            .session
+            .poll_completions(&mut cx, &mut self.completions)
+        {
+            Poll::Ready(Ok(())) => self.deliver_completions(),
+            Poll::Ready(Err(error)) => Err(error),
+            Poll::Pending => Ok(()),
         }
-        let sources: Vec<_> = self
-            .roots
-            .values()
-            .map(|root| Arc::clone(&root.io))
-            .collect();
-        for io in sources {
-            while let Some(completion) = io.poll()? {
-                self.complete(completion)?;
-            }
+    }
+
+    fn deliver_completions(&mut self) -> VortexResult<()> {
+        let completions = std::mem::take(&mut self.completions);
+        for completion in completions {
+            self.complete(completion)?;
         }
         Ok(())
     }
@@ -475,10 +487,10 @@ impl Run {
         let Entry::Occupied(mut root) = self.roots.entry(work.root) else {
             return;
         };
-        root.get().io.release(work.id);
+        self.session.release(work.id);
         root.get_mut().live -= 1;
         if root.get().live == 0 {
-            root.remove().io.clear();
+            root.remove();
             self.events.push_back(Progress::RootDone(work.root));
         }
     }
@@ -568,8 +580,8 @@ impl Run {
         Ok(())
     }
 
-    /// Registers the requests an item published with its root's session.
-    fn submit(&mut self, work: &mut Work, batch: IoBatch) -> VortexResult<()> {
+    /// Submits the requests an item published under its root's scope.
+    fn submit(&mut self, work: &mut Work, mut batch: IoBatch) -> VortexResult<()> {
         if batch.is_empty() {
             vortex_bail!("compute() published an empty batch");
         }
@@ -585,59 +597,8 @@ impl Run {
         let Some(root) = self.roots.get(&work.root) else {
             vortex_bail!("work {:?} outlived its root {:?}", work.id, work.root);
         };
-        root.io.submit(work.id, batch)
-    }
-}
-
-/// Drives one root to completion on the calling thread, blocking while it waits for IO.
-pub struct Driver {
-    io: Arc<dyn IoSource>,
-    step_limit: Option<usize>,
-}
-
-impl Driver {
-    /// Creates a driver that submits every request to `io`.
-    pub fn new(io: Arc<dyn IoSource>) -> Self {
-        Self {
-            io,
-            step_limit: None,
-        }
-    }
-
-    /// Fails with an error naming the limit if more than `steps` visits are needed. Tests use it
-    /// to catch loops.
-    pub fn with_step_limit(self, steps: usize) -> Self {
-        Self {
-            step_limit: Some(steps),
-            ..self
-        }
-    }
-
-    /// Runs a single `root` to completion, returning batches in emission order.
-    ///
-    /// Returns an error if `root` spawns an independent root; use
-    /// [`ScanDriver`](crate::execution::driver::ScanDriver) or drive [`Run`] directly with a
-    /// separate [`IoSource`] per root instead.
-    pub fn run(&self, root: Box<dyn Planner>) -> VortexResult<Vec<Batch>> {
-        let mut run = Run::new();
-        run.step_limit = self.step_limit;
-        let scope = WorkScope {
-            file_ordinal: 0,
-            rows: 0..0,
-        };
-        run.admit(root, scope, Arc::clone(&self.io));
-        let mut batches = Vec::new();
-        loop {
-            match run.advance()? {
-                Progress::Batch(batch) => batches.push(batch),
-                Progress::Spawn(..) => vortex_bail!(
-                    "Driver only supports a single root; use ScanDriver or drive Run directly \
-                     with a separate IoSource per root"
-                ),
-                Progress::RootDone(_) | Progress::Idle => return Ok(batches),
-                Progress::Waiting => run.complete(self.io.wait()?)?,
-            }
-        }
+        self.session
+            .submit(&root.io, root.object, work.id, &mut batch)
     }
 }
 

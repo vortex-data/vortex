@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Scripted planners, morsels, and a recording IO source for driver tests.
+//! Scripted planners, morsels, and a recording IO pump for driver tests.
 //!
 //! A scripted object follows its script exactly and panics when the driver calls it against the
 //! protocol, so a driver bug becomes a test failure that names the script position.
@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::task::Context;
 use std::task::Poll;
+use std::task::Waker;
 
 use parking_lot::Mutex;
 use vortex_array::ArrayRef;
@@ -21,20 +22,23 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
-use vortex_io::request::Completion;
+use vortex_io::request::ByteRead;
 use vortex_io::request::IoBatch;
 use vortex_io::request::IoConsumer;
-use vortex_io::request::IoIntent;
-use vortex_io::request::IoOwnerId;
-use vortex_io::request::IoRequest;
 use vortex_io::request::IoRequestId;
-use vortex_io::request::IoSource;
-use vortex_io::request::IoTarget;
-use vortex_io::segments::SegmentId;
+use vortex_io::request::IoScheduler;
+use vortex_io::request::ObjectId;
+use vortex_io::request::ObjectIdentity;
+use vortex_io::request::ObjectSpec;
+use vortex_io::request::ReadResult;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
+use crate::planning::driver::Batch;
+use crate::planning::driver::Progress;
+use crate::planning::driver::Run;
 use crate::planning::morsel::Morsel;
 use crate::planning::morsel::MorselOutput;
 use crate::planning::planner::Planner;
@@ -271,118 +275,132 @@ impl Morsel for ScriptedMorsel {
     }
 }
 
+#[derive(Clone)]
 enum Canned {
     Bytes(ByteBuffer),
     Fail(String),
 }
 
-/// Which submitted request `wait` completes first.
+/// The order in which [`RecordingIo::pump`] completes the reads it takes.
 #[derive(Clone, Copy, Default)]
 pub enum Order {
-    /// Oldest submission first.
+    /// Oldest demand first.
     #[default]
     Fifo,
-    /// Newest submission first, so a batch and concurrently parked items complete in reverse.
+    /// Newest demand first, so a batch and concurrently parked items complete in reverse.
     Lifo,
 }
 
-/// An [`IoSource`] answering from canned buffers. Every submission is resolved at once and
-/// held until `wait`, which hands completions back in the configured [`Order`]. It records the
-/// targets in submission order, and how often it was cleared.
-#[derive(Default)]
-pub struct RecordingIoSource {
-    canned: Mutex<HashMap<IoTarget, Canned>>,
-    performed: Mutex<Vec<IoTarget>>,
-    ready: Mutex<Vec<Completion>>,
+/// A scheduler with one object, whose reads a test performs synchronously from canned buffers
+/// keyed by offset. It records the reads it performs, in the order the scheduler formed them.
+pub struct RecordingIo {
+    scheduler: Arc<IoScheduler>,
+    object: ObjectId,
+    canned: Mutex<HashMap<u64, Canned>>,
+    performed: Mutex<Vec<ByteRead>>,
     order: Order,
-    submissions: Mutex<Vec<(IoOwnerId, IoRequest)>>,
-    clears: Mutex<usize>,
 }
 
-impl RecordingIoSource {
+impl Default for RecordingIo {
+    fn default() -> Self {
+        Self::with_order(Order::Fifo)
+    }
+}
+
+impl RecordingIo {
     pub fn lifo() -> Self {
+        Self::with_order(Order::Lifo)
+    }
+
+    fn with_order(order: Order) -> Self {
+        let scheduler = IoScheduler::new();
+        let object = scheduler.register(ObjectSpec {
+            identity: ObjectIdentity::unique("recording"),
+            open: None,
+            concurrency: usize::MAX,
+            coalesce: None,
+            len: None,
+        });
         Self {
-            order: Order::Lifo,
-            ..Default::default()
+            scheduler,
+            object,
+            canned: Mutex::default(),
+            performed: Mutex::default(),
+            order,
         }
     }
 
-    /// Answers segment `id` with `bytes`.
-    pub fn canned_bytes(&self, id: u32, bytes: ByteBuffer) {
+    pub fn scheduler(&self) -> &Arc<IoScheduler> {
+        &self.scheduler
+    }
+
+    pub fn object(&self) -> ObjectId {
+        self.object
+    }
+
+    /// Answers a read at `offset` with `bytes`.
+    pub fn canned_bytes(&self, offset: u64, bytes: ByteBuffer) {
+        self.canned.lock().insert(offset, Canned::Bytes(bytes));
+    }
+
+    pub fn fail(&self, offset: u64, message: &str) {
         self.canned
             .lock()
-            .insert(IoTarget::segment(SegmentId::from(id)), Canned::Bytes(bytes));
+            .insert(offset, Canned::Fail(message.to_string()));
     }
 
-    pub fn fail(&self, target: IoTarget, message: &str) {
-        self.canned
-            .lock()
-            .insert(target, Canned::Fail(message.to_string()));
-    }
-
-    pub fn submissions(&self) -> Vec<(IoOwnerId, IoRequest)> {
-        self.submissions.lock().clone()
-    }
-
-    pub fn performed(&self) -> Vec<IoTarget> {
+    pub fn performed(&self) -> Vec<ByteRead> {
         self.performed.lock().clone()
     }
 
-    /// How many times the source was cleared.
-    pub fn clears(&self) -> usize {
-        *self.clears.lock()
-    }
-}
-
-impl IoSource for RecordingIoSource {
-    fn submit(&self, work: IoOwnerId, batch: Vec<IoRequest>) -> VortexResult<()> {
-        for request in batch {
-            self.submissions.lock().push((work, request));
-            if request.intent != IoIntent::Fetch {
-                continue;
-            }
-            self.performed.lock().push(request.target);
-            let result = match self.canned.lock().get(&request.target) {
-                Some(Canned::Bytes(bytes)) => Ok(BufferHandle::new_host(bytes.clone())),
-                Some(Canned::Fail(message)) => Err(vortex_err!("{message}")),
-                None => Err(vortex_err!("no canned answer for {:?}", request.target)),
-            };
-            self.ready.lock().push(Completion {
-                owner: work,
-                request: request.request,
-                result,
-            });
-        }
-        Ok(())
-    }
-
-    fn poll(&self) -> VortexResult<Option<Completion>> {
-        Ok(None)
-    }
-
-    fn poll_completion(&self, _cx: &mut Context<'_>) -> Poll<VortexResult<Completion>> {
-        Poll::Ready(self.wait())
-    }
-
-    fn release(&self, work: IoOwnerId) {
-        self.ready
+    /// Performs every read the scheduler forms now, and returns how many.
+    pub fn pump(&self) -> usize {
+        let mut reads = Vec::new();
+        self.scheduler.take_reads(usize::MAX, &mut reads);
+        self.performed
             .lock()
-            .retain(|completion| completion.owner != work);
+            .extend(reads.iter().map(|read| read.read));
+        if matches!(self.order, Order::Lifo) {
+            reads.reverse();
+        }
+        let count = reads.len();
+        for read in reads {
+            let offset = match read.read {
+                ByteRead::Range { offset, .. } => Some(offset),
+                ByteRead::Suffix { .. } => None,
+            };
+            let result = match offset.and_then(|offset| self.canned.lock().get(&offset).cloned()) {
+                Some(Canned::Bytes(bytes)) => Ok(ReadResult::bytes(BufferHandle::new_host(bytes))),
+                Some(Canned::Fail(message)) => Err(vortex_err!("{message}")),
+                None => Err(vortex_err!("no canned answer for {:?}", read.read)),
+            };
+            self.scheduler.complete(read.id, result);
+        }
+        count
     }
 
-    fn clear(&self) {
-        *self.clears.lock() += 1;
-        self.ready.lock().clear();
+    /// Performs the reads `run` waits for and delivers their completions.
+    pub fn wait(&self, run: &mut Run) -> VortexResult<()> {
+        self.pump();
+        match run.poll_completion(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Err(vortex_err!("the run waits with nothing to read")),
+        }
     }
 
-    fn wait(&self) -> VortexResult<Completion> {
-        let mut ready = self.ready.lock();
-        let completion = match self.order {
-            Order::Fifo if !ready.is_empty() => Some(ready.remove(0)),
-            Order::Fifo => None,
-            Order::Lifo => ready.pop(),
-        };
-        completion.ok_or_else(|| vortex_err!("RecordingIoSource: wait with nothing outstanding"))
+    /// Runs a single `root` to completion, returning batches in emission order.
+    pub fn run(&self, root: Box<dyn Planner>, step_limit: usize) -> VortexResult<Vec<Batch>> {
+        let mut run = Run::new(&self.scheduler).with_step_limit(step_limit);
+        run.admit(root, scope(0..0), self.object);
+        let mut batches = Vec::new();
+        loop {
+            match run.advance()? {
+                Progress::Batch(batch) => batches.push(batch),
+                Progress::Spawn(..) => vortex_bail!("a single-root run cannot take a spawned root"),
+                Progress::RootDone(_) | Progress::Idle => return Ok(batches),
+                Progress::Waiting => self.wait(&mut run)?,
+            }
+        }
     }
 }
 

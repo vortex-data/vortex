@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Opening a table's files.
+//! Opening objects for positional reads.
 //!
-//! A scan asks for an [`Openable`] for each file it plans and awaits the opens together. Opening
+//! A scan asks for an [`Openable`] for each object it reads and awaits the opens together. Opening
 //! is async because the stores that need it most, object stores and completion-based local IO
 //! such as io_uring, are async. A source that is open already is ready at once, through
 //! [`ReadAtOpenable`].
@@ -15,8 +15,9 @@ use futures::FutureExt;
 use futures::future;
 use futures::future::BoxFuture;
 use vortex_error::VortexResult;
-use vortex_io::VortexReadAt;
-use vortex_io::filesystem::FileSystemRef;
+
+use crate::VortexReadAt;
+use crate::filesystem::FileSystemRef;
 
 /// A byte source that can be opened for positional reads, such as one file of a table.
 pub trait Openable: Send + Sync + fmt::Debug + 'static {
@@ -61,7 +62,7 @@ impl Openable for ReadAtOpenable {
     }
 }
 
-/// A path on a [`FileSystem`](vortex_io::filesystem::FileSystem), local or an object store.
+/// A path on a [`FileSystem`](crate::filesystem::FileSystem), local or an object store.
 #[derive(Clone)]
 pub struct FileSystemOpenable {
     fs: FileSystemRef,

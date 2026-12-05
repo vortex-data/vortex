@@ -30,6 +30,7 @@ use super::*;
 use crate::execution::driver::ScanDriver;
 use crate::plan::LazyPlanRef;
 use crate::row_idx::row_idx;
+use crate::source::ScanSource;
 use crate::test::NoSegments;
 use crate::test::SESSION;
 use crate::test::Store;
@@ -97,8 +98,8 @@ fn prepare_defaults_row_range_to_full_root_and_caches_lazy_root() -> VortexResul
                 inits.fetch_add(1, Ordering::SeqCst);
                 Ok(plan.clone())
             }),
+            source: ScanSource::segments(Arc::new(NoSegments), &[]),
             locations: Arc::clone(&base.locations),
-            segments: Arc::new(NoSegments),
             cache: Some(cache.clone()),
         }
     };
@@ -117,8 +118,8 @@ fn prepare_propagates_lazy_root_and_dtype_mismatch_errors() -> VortexResult<()> 
     let failing_input = ScanInput {
         dtype,
         root: LazyPlanRef::lazy(|| Err(vortex_err!("corrupt footer"))),
+        source: ScanSource::segments(Arc::new(NoSegments), &[]),
         locations: Arc::new([]),
-        segments: Arc::new(NoSegments),
         cache: None,
     };
     let err = ScanBuilder::new(SESSION.clone(), failing_input)
@@ -190,8 +191,8 @@ fn unfiltered_chunk_rows_scales_only_for_identity_projection() -> VortexResult<(
     let make_input = || ScanInput {
         dtype: dtype.clone(),
         root: LazyPlanRef::ready(root_plan.clone()),
+        source: ScanSource::segments(Arc::new(NoSegments), &[]),
         locations: Arc::clone(&locations),
-        segments: Arc::new(NoSegments),
         cache: None,
     };
 

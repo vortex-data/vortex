@@ -6,20 +6,15 @@
 //! Each scan owns its retained segments, so a later scan of the file reads them again.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use futures::FutureExt;
-use futures::TryFutureExt;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use vortex_array::buffer::BufferHandle;
 
-use crate::source::SegmentFuture;
 use crate::source::SegmentId;
-use crate::source::SegmentSource;
 
 /// The host bytes of recently read segments, evicting segments that have gone unused the longest
 /// once past a budget.
@@ -37,7 +32,7 @@ use crate::source::SegmentSource;
 /// which approximates least-recently-used order without a hit ever waiting for another. The
 /// budget is shared: an insert evicts from its own shard until the retained bytes of all shards
 /// fit, and when its shard cannot give up enough, from the other shards, one lock at a time.
-pub(super) struct RetainedSegments {
+pub(crate) struct RetainedSegments {
     budget: u64,
     /// The retained bytes of every shard.
     bytes: AtomicU64,
@@ -86,7 +81,7 @@ impl RetainedSegments {
         &self.shards[*id as usize % self.shards.len()]
     }
 
-    fn get(&self, id: SegmentId) -> Option<BufferHandle> {
+    pub(crate) fn get(&self, id: SegmentId) -> Option<BufferHandle> {
         let state = self.shard(id).read();
         let retained = state.segments.get(&id)?;
         // Skip the store when already set, so hits on a shared segment do not keep writing to it.
@@ -96,7 +91,7 @@ impl RetainedSegments {
         Some(retained.buffer.clone())
     }
 
-    fn insert(&self, id: SegmentId, buffer: &BufferHandle) {
+    pub(crate) fn insert(&self, id: SegmentId, buffer: &BufferHandle) {
         let len = buffer.len() as u64;
         if !buffer.is_on_host() || len > self.budget / 4 {
             return;
@@ -151,26 +146,6 @@ impl RetainedSegments {
                     .fetch_sub(evicted.buffer.len() as u64, Ordering::Relaxed);
             }
         }
-    }
-}
-
-/// Serves segments from [`RetainedSegments`] before reading them from `inner`, and retains
-/// what it reads.
-pub(super) struct RetainingSegmentSource {
-    pub(super) inner: Arc<dyn SegmentSource>,
-    pub(super) retained: Arc<RetainedSegments>,
-}
-
-impl SegmentSource for RetainingSegmentSource {
-    fn request(&self, id: SegmentId) -> SegmentFuture {
-        if let Some(buffer) = self.retained.get(id) {
-            return futures::future::ready(Ok(buffer)).boxed();
-        }
-        let retained = Arc::clone(&self.retained);
-        self.inner
-            .request(id)
-            .inspect_ok(move |buffer| retained.insert(id, buffer))
-            .boxed()
     }
 }
 

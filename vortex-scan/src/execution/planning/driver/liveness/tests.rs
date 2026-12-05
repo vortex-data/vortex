@@ -7,12 +7,11 @@ use vortex_array::buffer::BufferHandle;
 use vortex_error::VortexResult;
 use vortex_io::request::IoConsumer;
 use vortex_io::request::IoRequestId;
-use vortex_io::request::IoSource;
 
 use super::*;
 use crate::execution::planning::tests::scripted;
 use crate::execution::planning::tests::scripted::MorselStep;
-use crate::execution::planning::tests::scripted::RecordingIoSource;
+use crate::execution::planning::tests::scripted::RecordingIo;
 use crate::execution::planning::tests::scripted::ScriptedMorsel;
 use crate::execution::planning::tests::scripted::array_of;
 use crate::execution::planning::tests::scripted::scope;
@@ -182,18 +181,15 @@ fn chunker(liveness: &Liveness, events: &Events) -> Box<dyn Planner> {
     })
 }
 
-fn io() -> Arc<dyn IoSource> {
-    Arc::new(RecordingIoSource::default())
-}
-
 #[test]
 fn the_driver_drops_each_chunks_values_once_its_morsel_retires() -> VortexResult<()> {
     let (liveness, events) = (Liveness::new(), Events::default());
-    let mut run = Run::new().with_step_limit(100);
+    let io = RecordingIo::default();
+    let mut run = Run::new(io.scheduler()).with_step_limit(100);
     run.admit_with_liveness(
         chunker(&liveness, &events),
         scope(0..12),
-        io(),
+        io.object(),
         liveness.clone(),
     );
     loop {
@@ -222,11 +218,12 @@ fn the_driver_drops_each_chunks_values_once_its_morsel_retires() -> VortexResult
 #[test]
 fn cancelling_a_root_drops_the_values_its_work_held() -> VortexResult<()> {
     let (liveness, events) = (Liveness::new(), Events::default());
-    let mut run = Run::new().with_step_limit(100);
+    let io = RecordingIo::default();
+    let mut run = Run::new(io.scheduler()).with_step_limit(100);
     let root = run.admit_with_liveness(
         chunker(&liveness, &events),
         scope(0..12),
-        io(),
+        io.object(),
         liveness.clone(),
     );
     assert!(matches!(run.advance()?, Progress::Batch(_)));
@@ -242,11 +239,12 @@ fn a_scan_claim_keeps_values_after_the_work_finishes() -> VortexResult<()> {
     let (liveness, events) = (Liveness::new(), Events::default());
     let scan = liveness.claim(0..12);
     assert!(liveness.pin(Lifetime::File, Tracked("dictionary", events.clone())));
-    let mut run = Run::new().with_step_limit(100);
+    let io = RecordingIo::default();
+    let mut run = Run::new(io.scheduler()).with_step_limit(100);
     run.admit_with_liveness(
         chunker(&liveness, &events),
         scope(0..12),
-        io(),
+        io.object(),
         liveness.clone(),
     );
     while !matches!(run.advance()?, Progress::Idle) {}
@@ -283,8 +281,14 @@ impl Planner for Widening {
 
 #[test]
 fn remaining_rows_outside_the_claim_are_rejected() {
-    let mut run = Run::new().with_step_limit(100);
-    run.admit_with_liveness(Box::new(Widening), scope(0..8), io(), Liveness::new());
+    let io = RecordingIo::default();
+    let mut run = Run::new(io.scheduler()).with_step_limit(100);
+    run.admit_with_liveness(
+        Box::new(Widening),
+        scope(0..8),
+        io.object(),
+        Liveness::new(),
+    );
     let error = run.advance().err().vortex_expect("widening must fail");
     assert!(
         error.to_string().contains("outside its claim"),

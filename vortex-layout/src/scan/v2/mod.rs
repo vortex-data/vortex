@@ -22,11 +22,11 @@ pub use vortex_scan::prepare::SegmentLocation;
 pub use vortex_scan::prepare::WeakScanCache;
 use vortex_scan::selection::Selection;
 use vortex_scan::source::ScanInput;
+pub use vortex_scan::source::ScanSource;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
 
 use crate::LayoutRef;
-use crate::segments::SegmentSource;
 
 // Match the scan executor's row grid so byte partitions and scan chunks stay aligned.
 const ROW_BLOCK_SIZE: usize = 8192;
@@ -54,8 +54,8 @@ pub struct ScanFile {
     pub layout: LayoutRef,
     /// The location of every segment, indexed by segment id.
     pub locations: Arc<[SegmentLocation]>,
-    /// Fetches segment bytes by id.
-    pub segments: Arc<dyn SegmentSource>,
+    /// Where the segments' bytes are read.
+    pub source: ScanSource,
     /// State shared by every scan of this file, or `None` to rebuild it for each scan.
     pub cache: Option<ScanCache>,
 }
@@ -66,7 +66,7 @@ impl From<ScanFile> for ScanInput {
             dtype: file.layout.dtype().clone(),
             root: LazyPlanRef::lazy(move || file.layout.new_plan()),
             locations: file.locations,
-            segments: file.segments,
+            source: file.source,
             cache: file.cache,
         }
     }

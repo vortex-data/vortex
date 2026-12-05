@@ -38,6 +38,7 @@ use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
 use vortex::expr::col;
 use vortex::expr::proto::ExprSerializeProtoExt;
+use vortex::io::session::IoSchedulerSessionExt;
 #[cfg(target_os = "linux")]
 use vortex::metrics::tracing::get_global_labels;
 use vortex::proto::expr as expr_pb;
@@ -438,7 +439,7 @@ pub fn init_local(bind_data: &BindState, global: &GlobalState) -> LocalState {
         split: None,
         file: None,
         retired_files: Vec::new(),
-        run: Run::new(),
+        run: Run::new(&SESSION.io_scheduler()),
         pending: Vec::new(),
         finished: false,
     }

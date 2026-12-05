@@ -8,11 +8,8 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use futures::FutureExt;
-use futures::SinkExt;
 use futures::StreamExt;
-use futures::channel::mpsc;
 use futures::future::BoxFuture;
-use futures::stream;
 use object_store::GetOptions;
 use object_store::GetRange;
 use object_store::GetResultPayload;
@@ -30,8 +27,6 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 
 use crate::CoalesceConfig;
-use crate::ReadAtRequest;
-use crate::ReadAtStream;
 use crate::VortexReadAt;
 use crate::runtime::Handle;
 #[cfg(not(target_arch = "wasm32"))]
@@ -102,19 +97,26 @@ impl ObjectStoreReadAt {
     }
 }
 
+/// The bytes one `read_at` asks for.
+struct RangeRead {
+    offset: u64,
+    length: usize,
+    alignment: Alignment,
+}
+
 async fn read_object_store_range(
     store: Arc<dyn ObjectStore>,
     path: ObjectPath,
     io_handle: Handle,
     allocator: BufferAllocatorRef,
-    request: ReadAtRequest,
+    read: RangeRead,
     #[cfg(not(target_arch = "wasm32"))] local_file: Arc<OnceLock<Arc<File>>>,
 ) -> VortexResult<BufferHandle> {
-    let ReadAtRequest {
+    let RangeRead {
         offset,
         length,
         alignment,
-    } = request;
+    } = read;
     let range = offset..(offset + length as u64);
     let mut buffer = allocator.with_capacity_aligned::<u8>(length, alignment);
     // SAFETY: each return path checks that every byte was initialized.
@@ -233,70 +235,15 @@ impl VortexReadAt for ObjectStoreReadAt {
                 path,
                 io_handle,
                 allocator,
-                ReadAtRequest::new(offset, length, alignment),
+                RangeRead {
+                    offset,
+                    length,
+                    alignment,
+                },
                 #[cfg(not(target_arch = "wasm32"))]
                 Arc::clone(&self.local_file),
             ))
             .boxed()
-    }
-
-    fn read_ranges(&self, requests: Arc<[ReadAtRequest]>) -> ReadAtStream {
-        if requests.is_empty() {
-            return stream::empty().boxed();
-        }
-
-        let store = Arc::clone(&self.store);
-        let path = self.path.clone();
-        let handle = self.handle.clone();
-        let allocator = self.allocator.clone();
-        let concurrency = self.concurrency.max(1);
-        let (mut send, recv) = mpsc::channel(concurrency);
-        let io_handle = handle.clone();
-        #[cfg(not(target_arch = "wasm32"))]
-        let local_file = Arc::clone(&self.local_file);
-
-        // A single runtime task drives all GETs, avoiding one spawn per range. Do not use
-        // ObjectStore::get_ranges here: it returns one Vec after every range completes, whereas
-        // VortexReadAt::read_ranges must expose each result as soon as it is ready.
-        let task = handle.spawn_io(async move {
-            let reads = requests.iter().copied().map(|request| {
-                let store = Arc::clone(&store);
-                let path = path.clone();
-                let io_handle = io_handle.clone();
-                let allocator = allocator.clone();
-                #[cfg(not(target_arch = "wasm32"))]
-                let local_file = Arc::clone(&local_file);
-                async move {
-                    let result = read_object_store_range(
-                        store,
-                        path,
-                        io_handle,
-                        allocator,
-                        request,
-                        #[cfg(not(target_arch = "wasm32"))]
-                        local_file,
-                    )
-                    .await;
-                    (request, result)
-                }
-            });
-
-            let mut reads = stream::iter(reads).buffer_unordered(concurrency);
-            while let Some(result) = reads.next().await {
-                if send.send(result).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        async_stream::stream! {
-            let mut recv = recv;
-            while let Some(result) = recv.next().await {
-                yield result;
-            }
-            task.await;
-        }
-        .boxed()
     }
 }
 
@@ -382,47 +329,9 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn read_ranges_uses_one_io_task() -> anyhow::Result<()> {
-        let executor = Arc::new(CountingExecutor::default());
-        let runtime = Arc::clone(&executor) as Arc<dyn Executor>;
-        let handle = Handle::new(Arc::downgrade(&runtime));
-
-        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
-        let path = ObjectPath::from("test.bin");
-        store.put(&path, PutPayload::from_static(TEST_DATA)).await?;
-
-        let reader = ObjectStoreReadAt::new(store, path, handle);
-        let requests: Arc<[ReadAtRequest]> = Arc::from([
-            ReadAtRequest::new(0, 6, Alignment::new(1)),
-            ReadAtRequest::new(7, 5, Alignment::new(1)),
-            ReadAtRequest::new(18, 4, Alignment::new(1)),
-        ]);
-        let results = reader.read_ranges(requests).collect::<Vec<_>>().await;
-
-        assert_eq!(results.len(), 3);
-        let mut ranges = Vec::new();
-        for (request, result) in results {
-            ranges.push((request.offset, request.length));
-            let buffer = result?;
-            let offset = usize::try_from(request.offset)?;
-            assert_eq!(buffer.len(), request.length);
-            assert_eq!(
-                buffer.to_host().await.as_slice(),
-                &TEST_DATA[offset..offset + request.length]
-            );
-        }
-        ranges.sort_unstable();
-        assert_eq!(ranges, [(0, 6), (7, 5), (18, 4)]);
-        assert_eq!(executor.spawn_io_count.load(Ordering::SeqCst), 1);
-        assert_eq!(executor.spawn_count.load(Ordering::SeqCst), 0);
-
-        Ok(())
-    }
-
     #[cfg(unix)]
     #[tokio::test]
-    async fn local_ranges_keep_the_opened_file() -> VortexResult<()> {
+    async fn local_reads_keep_the_opened_file() -> VortexResult<()> {
         let directory = tempdir()?;
         let file_path = directory.path().join("test.bin");
         fs::write(&file_path, TEST_DATA)?;
@@ -436,20 +345,14 @@ mod tests {
         fs::rename(&file_path, directory.path().join("old.bin"))?;
         fs::write(&file_path, b"replacement")?;
 
-        let requests: Arc<[ReadAtRequest]> = Arc::from([
-            ReadAtRequest::new(18, 4, Alignment::new(64)),
-            ReadAtRequest::new(0, 6, Alignment::new(64)),
-            ReadAtRequest::new(7, 5, Alignment::new(64)),
-        ]);
-        let results = reader.read_ranges(requests).collect::<Vec<_>>().await;
-        assert_eq!(results.len(), 3);
-        for (request, result) in results {
-            let buffer = result?.to_host().await;
-            let offset = usize::try_from(request.offset)?;
-            assert_eq!(
-                buffer.as_slice(),
-                &TEST_DATA[offset..offset + request.length]
-            );
+        for (offset, length) in [(18, 4), (0, 6), (7, 5)] {
+            let buffer = reader
+                .read_at(offset, length, Alignment::new(64))
+                .await?
+                .to_host()
+                .await;
+            let offset = usize::try_from(offset)?;
+            assert_eq!(buffer.as_slice(), &TEST_DATA[offset..offset + length]);
             assert_eq!(buffer.as_ptr() as usize % 64, 0);
         }
 

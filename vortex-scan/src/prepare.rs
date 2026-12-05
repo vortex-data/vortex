@@ -9,6 +9,7 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
+use vortex_io::session::IoSchedulerSessionExt;
 use vortex_session::VortexSession;
 
 use crate::analysis::referenced_field_paths;
@@ -23,6 +24,8 @@ use crate::execution::ROW_BLOCK_SIZE;
 pub use crate::execution::SegmentLocation;
 pub use crate::execution::cache::ScanCache;
 pub use crate::execution::cache::WeakScanCache;
+use crate::execution::io::ScanObject;
+use crate::execution::io::ScanSegments;
 use crate::execution::rows_per_chunk;
 use crate::plan::optimize;
 use crate::plan::plan_row_idx_expression;
@@ -161,13 +164,18 @@ impl ScanBuilder {
             MAX_ROWS_PER_CHUNK
         };
         let values = cache.values();
+        let object = ScanObject::register(self.session.io_scheduler(), file.source.object);
         Ok(PreparedScan {
             session: self.session,
             rows: self.row_range.unwrap_or(0..row_count),
             selection: self.selection,
-            segments: cache.retaining(file.segments),
+            segments: Arc::new(ScanSegments::new(
+                file.locations,
+                file.source.resident,
+                cache.scan_retained(),
+            )),
+            object,
             cache,
-            locations: file.locations,
             projection,
             filter,
             row_offset: self.row_offset,

@@ -102,9 +102,10 @@ impl ZonePruning {
                 &mut self.next_hint,
                 IoIntent::Prefetch,
                 &segments,
+                &scan.segments,
                 &mut seen,
                 &mut batch,
-            );
+            )?;
             if !batch.is_empty() {
                 return Ok(PruneStep::Output(PlannerOutput::NeedsIO(batch)));
             }
@@ -150,7 +151,7 @@ impl ZonePruning {
         )?
         .with_row_offset(scan.row_offset)
         .with_value_cache(scan.values.clone());
-        self.active = Some(ScanAdaptor::new(pruning, Arc::clone(&scan.locations)));
+        self.active = Some(ScanAdaptor::new(pruning, Arc::clone(&scan.segments)));
         Ok(PruneStep::Output(PlannerOutput::Continue))
     }
 }

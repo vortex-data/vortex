@@ -1,51 +1,133 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! IO requests and their results.
+//! Declarative reads, and the scheduler that forms them into physical reads.
 //!
-//! A request names a segment. Where a segment's bytes live is construction-time data the service
-//! holds, so a read keeps its name from the operator that asks for it to the source that serves it.
+//! A request names bytes of an object, a [`ByteRead`], never a format's segment. A worker submits
+//! requests through its [`IoSession`] under an [`IoScope`], naming the [`ObjectId`] the scheduler
+//! gave the object, and [flushes](IoSession::flush) them before it yields. The [`IoScheduler`]
+//! performs no I/O: a host drains
+//! [`take_reads`](IoScheduler::take_reads) after every poll and every completion, performs each
+//! [`PhysicalRead`], and hands the result back with [`complete`](IoScheduler::complete).
 
-use std::sync::Arc;
-use std::task::Context;
-use std::task::Poll;
+mod coalesce;
+mod object;
+mod scheduler;
 
+use std::hash::Hash;
+use std::hash::Hasher;
+
+pub use coalesce::coalesce;
+pub use object::ObjectId;
+pub use object::ObjectIdentity;
+pub use object::ObjectSpec;
+pub use scheduler::IoScheduler;
+pub use scheduler::IoScope;
+pub use scheduler::IoSession;
+pub use scheduler::ObjectRegistration;
+pub use scheduler::PhysicalRead;
+pub use scheduler::PhysicalReadId;
 use vortex_array::buffer::BufferHandle;
+use vortex_buffer::Alignment;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
-
-use crate::segments::SegmentId;
 
 /// Consumer-chosen label for one request, unique within the issuing object.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IoRequestId(pub u32);
 
-/// What to fetch: one segment, whole.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct IoTarget {
-    /// The segment to read.
-    pub segment: SegmentId,
+/// What storage needs to return bytes, and nothing else. `Eq` and `Hash` ignore `alignment`.
+#[derive(Copy, Clone, Debug)]
+pub enum ByteRead {
+    /// `len` bytes from `offset`.
+    Range {
+        /// The first byte.
+        offset: u64,
+        /// The number of bytes.
+        len: u32,
+        /// The alignment of the delivered buffer.
+        alignment: Alignment,
+    },
+    /// The last `len` bytes. The result carries the object's length.
+    Suffix {
+        /// The number of bytes.
+        len: u32,
+    },
 }
 
-impl IoTarget {
-    /// The whole of `segment`.
-    pub fn segment(segment: SegmentId) -> Self {
-        Self { segment }
+impl ByteRead {
+    /// `len` bytes from `offset`, delivered at `alignment`.
+    pub fn range(offset: u64, len: u32, alignment: Alignment) -> Self {
+        Self::Range {
+            offset,
+            len,
+            alignment,
+        }
+    }
+
+    /// The number of bytes the read returns.
+    pub fn len(&self) -> u32 {
+        match self {
+            Self::Range { len, .. } | Self::Suffix { len } => *len,
+        }
+    }
+
+    /// Whether the read returns no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
-/// A stage's reason for registering bytes. Optional hints may be declined by the service.
+impl PartialEq for ByteRead {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Range { offset, len, .. },
+                Self::Range {
+                    offset: other_offset,
+                    len: other_len,
+                    ..
+                },
+            ) => offset == other_offset && len == other_len,
+            (Self::Suffix { len }, Self::Suffix { len: other_len }) => len == other_len,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ByteRead {}
+
+impl Hash for ByteRead {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Range { offset, len, .. } => (0u8, offset, len).hash(state),
+            Self::Suffix { len } => (1u8, len).hash(state),
+        }
+    }
+}
+
+/// A read of one object: the demand entry, and the key equal requests share.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ReadTarget {
+    /// The object read.
+    pub object: ObjectId,
+    /// The bytes read.
+    pub read: ByteRead,
+}
+
+/// A stage's reason for registering bytes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum IoIntent {
-    /// Required bytes, delivered to the requesting object.
+    /// Required bytes, delivered to the requesting owner.
     Fetch,
-    /// Optional bytes eligible for an independent background read.
+    /// Optional bytes a later fetch of the same scope is expected to need.
     Prefetch,
-    /// Coalescing interest only; never starts an independent read.
+    /// Coalescing interest only; never starts a read of its own.
     Announce,
 }
 
-/// One request: a consumer-chosen id and the target it names.
+/// One request: a consumer-chosen id and the bytes it names. The object is the requesting
+/// chain's, added by the worker on submission.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IoRequest {
     /// Required delivery, background prefetch, or coalescing-only interest.
@@ -53,15 +135,34 @@ pub struct IoRequest {
     /// Identifies the request within the issuing object.
     pub request: IoRequestId,
     /// What to fetch.
-    pub target: IoTarget,
+    pub read: ByteRead,
 }
 
 /// Requests an object publishes together, each exactly once.
 pub type IoBatch = Vec<IoRequest>;
 
-/// Opaque owner identity chosen by the caller, unique within a registration scope.
+/// Opaque owner identity chosen by the caller, unique within an [`IoSession`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IoOwnerId(pub u64);
+
+/// The bytes of one read.
+#[derive(Clone, Debug)]
+pub struct ReadResult {
+    /// The bytes, possibly not yet resident on the host.
+    pub bytes: BufferHandle,
+    /// The object's length. Set for `Suffix`, also when it was issued as a `Range`.
+    pub object_len: Option<u64>,
+}
+
+impl ReadResult {
+    /// The bytes of a read that does not report the object's length.
+    pub fn bytes(bytes: BufferHandle) -> Self {
+        Self {
+            bytes,
+            object_len: None,
+        }
+    }
+}
 
 /// One finished request: its owner, its request identity, and the answer.
 pub struct Completion {
@@ -69,44 +170,8 @@ pub struct Completion {
     pub owner: IoOwnerId,
     /// The request's consumer-chosen id.
     pub request: IoRequestId,
-    /// The segment's bytes, possibly not yet resident on the host, or the read error, which
-    /// fails the registration scope.
-    pub result: VortexResult<BufferHandle>,
-}
-
-/// IO registration and dispatch for one registration scope, such as the work descended from one
-/// root planner. Services may decline optional hints. Accepted optional work belongs to the
-/// source, not to the publishing stage, and lives until the source is cleared or dropped.
-pub trait IoSource: Send + Sync {
-    /// Registers a whole batch before any of its reads become eligible for dispatch.
-    /// Registration does not perform IO and never blocks.
-    fn submit(&self, owner: IoOwnerId, batch: IoBatch) -> VortexResult<()>;
-
-    /// Advances eligible IO without blocking and returns a required completion if ready.
-    /// Optional successes stay in the source; any read failure fails the run.
-    fn poll(&self) -> VortexResult<Option<Completion>>;
-
-    /// Like [`poll`](Self::poll), registering `cx` to be woken when a required completion is
-    /// ready. Fails when no fetch is in flight, since nothing would ever wake the caller.
-    fn poll_completion(&self, cx: &mut Context<'_>) -> Poll<VortexResult<Completion>>;
-
-    /// Blocks until a required completion is available or a read fails.
-    fn wait(&self) -> VortexResult<Completion>;
-
-    /// Releases a retired object's fetch subscriptions, preserving optional announcements.
-    fn release(&self, owner: IoOwnerId);
-
-    /// Cancels the scope's registrations and drops retained bytes and pending completions.
-    fn clear(&self);
-}
-
-/// A byte source's IO service, shared by everything that reads the source.
-///
-/// Each registration scope reads through its own [`IoSource`], and the service is free to share
-/// and coalesce the reads of all of them.
-pub trait IoService: Send + Sync {
-    /// A fresh source for one registration scope.
-    fn session(&self) -> Arc<dyn IoSource>;
+    /// The bytes, or the read error, which fails the scope.
+    pub result: VortexResult<ReadResult>,
 }
 
 /// Receives fulfilled requests. Implementations only store; they never compute here.
@@ -130,16 +195,16 @@ pub struct IoSlot {
 }
 
 impl IoSlot {
-    /// Issues a request for `target` with a fresh id. Panics if one is already outstanding or
-    /// its result has not been taken, since that is a bug in the owner.
-    pub fn issue(&mut self, target: IoTarget) -> IoBatch {
+    /// Issues a fetch of `read` with a fresh id. Panics if one is already outstanding or its
+    /// result has not been taken, since that is a bug in the owner.
+    pub fn issue(&mut self, read: ByteRead) -> IoBatch {
         if self.request.is_some() || self.result.is_some() {
             vortex_panic!("IoSlot: issue while a request is outstanding");
         }
         let request = IoRequest {
             intent: IoIntent::Fetch,
             request: IoRequestId(self.next_id),
-            target,
+            read,
         };
         self.next_id += 1;
         self.request = Some(request);

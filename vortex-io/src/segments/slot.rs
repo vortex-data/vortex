@@ -13,22 +13,20 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
-use futures::FutureExt;
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 use vortex_array::buffer::BufferHandle;
 use vortex_error::SharedVortexResult;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
-use super::SegmentFuture;
+use super::file::ReadHooks;
 
 struct Slot {
     result: OnceLock<SharedVortexResult<BufferHandle>>,
     /// Told of the waiters until the read completes.
-    hooks: Mutex<Option<Box<dyn FillHooks>>>,
+    hooks: Mutex<Option<ReadHooks>>,
     polled: AtomicBool,
-    /// Whether the completer was dropped without completing the read.
-    abandoned: AtomicBool,
     wakers: Mutex<Wakers>,
     /// Increments each time `wakers` is emptied.
     generation: AtomicU64,
@@ -36,9 +34,10 @@ struct Slot {
 
 /// The wakers of the waiters parked on a read. A dropped waiter leaves its index free for the
 /// next waiter, so the list holds at most as many entries as there have been waiters at once.
+/// Most reads have one waiter, whose waker the list holds inline.
 #[derive(Default)]
 struct Wakers {
-    list: Vec<Option<Waker>>,
+    list: SmallVec<[Option<Waker>; 1]>,
     free: Vec<usize>,
 }
 
@@ -66,17 +65,6 @@ impl Drop for Slot {
     }
 }
 
-/// Told of the waiters of a slot that a [`Completer`] fills.
-pub(crate) trait FillHooks: Send + Sync {
-    /// A waiter polled the read for the first time while it was pending.
-    fn polled(&self);
-    /// Every waiter was dropped before the read completed.
-    fn dropped(&self);
-    /// The completer was dropped without completing the read. Each waiter awaits a future from
-    /// here instead.
-    fn abandoned(&self) -> SegmentFuture;
-}
-
 /// Fills a [`SharedRead`] created by [`SharedRead::new`]. It doesn't keep the read's
 /// waiters alive, so the read is cancelled once they have all gone.
 pub(crate) struct Completer {
@@ -85,14 +73,13 @@ pub(crate) struct Completer {
 }
 
 impl Completer {
-    /// Whether every waiter has been dropped.
-    pub(crate) fn is_canceled(&self) -> bool {
-        self.slot.strong_count() == 0
-    }
-
     /// Completes the read, waking every waiter.
     pub(crate) fn complete(mut self, result: VortexResult<BufferHandle>) {
         self.done = true;
+        self.finish(result);
+    }
+
+    fn finish(&self, result: VortexResult<BufferHandle>) {
         if let Some(slot) = self.slot.upgrade() {
             drop(slot.result.set(result.map_err(Arc::new)));
             drop(slot.hooks.lock().take());
@@ -103,17 +90,8 @@ impl Completer {
 
 impl Drop for Completer {
     fn drop(&mut self) {
-        if self.done {
-            return;
-        }
-        if let Some(slot) = self.slot.upgrade() {
-            if slot.hooks.lock().is_none() {
-                drop(slot.result.set(Err(Arc::new(vortex_err!(
-                    "Segment read dropped before it completed"
-                )))));
-            }
-            slot.abandoned.store(true, Ordering::Release);
-            slot.wake_all();
+        if !self.done {
+            self.finish(Err(vortex_err!("Segment read dropped before it completed")));
         }
     }
 }
@@ -134,8 +112,6 @@ pub(crate) struct SharedRead {
     /// Where this waiter's waker is in the slot's list, if it has registered one since the list
     /// was last emptied.
     parked: Option<Parked>,
-    /// What this waiter awaits instead once the completer has been dropped.
-    abandoned: Option<SegmentFuture>,
 }
 
 /// A registered waker: its index in the slot's list, the list's generation, and a copy of the
@@ -148,12 +124,11 @@ struct Parked {
 
 impl SharedRead {
     /// A read that the returned [`Completer`] fills, with `hooks` told of its waiters.
-    pub(crate) fn new(hooks: Option<Box<dyn FillHooks>>) -> (Self, Completer) {
+    pub(crate) fn new(hooks: Option<ReadHooks>) -> (Self, Completer) {
         let slot = Arc::new(Slot {
             result: OnceLock::new(),
             hooks: Mutex::new(hooks),
             polled: AtomicBool::new(false),
-            abandoned: AtomicBool::new(false),
             wakers: Mutex::new(Wakers::default()),
             generation: AtomicU64::new(0),
         });
@@ -165,11 +140,7 @@ impl SharedRead {
     }
 
     fn waiter(slot: Arc<Slot>) -> Self {
-        Self {
-            slot,
-            parked: None,
-            abandoned: None,
-        }
+        Self { slot, parked: None }
     }
 
     /// A weak handle to the read.
@@ -181,9 +152,6 @@ impl SharedRead {
         if let Some(result) = self.slot.result.get() {
             return Poll::Ready(result.clone());
         }
-        if let Some(abandoned) = &mut self.abandoned {
-            return abandoned.poll_unpin(cx).map_err(Arc::new);
-        }
         if !self.slot.polled.load(Ordering::Relaxed)
             && !self.slot.polled.swap(true, Ordering::Relaxed)
             && let Some(hooks) = &*self.slot.hooks.lock()
@@ -191,25 +159,10 @@ impl SharedRead {
             hooks.polled();
         }
         self.park(cx.waker());
-        if let Some(result) = self.slot.result.get() {
-            return Poll::Ready(result.clone());
+        match self.slot.result.get() {
+            Some(result) => Poll::Ready(result.clone()),
+            None => Poll::Pending,
         }
-        if self.slot.abandoned.load(Ordering::Acquire) {
-            let abandoned = self
-                .slot
-                .hooks
-                .lock()
-                .as_ref()
-                .map(|hooks| hooks.abandoned());
-            if let Some(abandoned) = abandoned {
-                return self
-                    .abandoned
-                    .insert(abandoned)
-                    .poll_unpin(cx)
-                    .map_err(Arc::new);
-            }
-        }
-        Poll::Pending
     }
 
     /// Registers this waiter's waker unless it has already registered one that wakes the same
@@ -223,10 +176,10 @@ impl SharedRead {
         }
 
         let mut wakers = self.slot.wakers.lock();
-        // The completer publishes the result, or marks the read abandoned, before it empties the
-        // list, so checking here under the lock means a waker is never added to a list that has
-        // already been emptied for the last time.
-        if self.slot.result.get().is_some() || self.slot.abandoned.load(Ordering::Acquire) {
+        // The completer publishes the result before it empties the list, so checking here under
+        // the lock means a waker is never added to a list that has already been emptied for the
+        // last time.
+        if self.slot.result.get().is_some() {
             return;
         }
         let generation = self.slot.generation.load(Ordering::Relaxed);
@@ -380,7 +333,7 @@ mod tests {
 
     #[test]
     fn dropping_every_waiter_cancels_the_read() {
-        let (shared, completer) = SharedRead::new(None);
+        let (shared, _completer) = SharedRead::new(None);
         let weak = shared.downgrade();
         let mut waiter = shared.clone();
         assert!(
@@ -389,9 +342,8 @@ mod tests {
                 .is_pending()
         );
         drop(shared);
-        assert!(!completer.is_canceled());
+        assert!(weak.upgrade().is_some());
         drop(waiter);
-        assert!(completer.is_canceled());
         assert!(weak.upgrade().is_none());
     }
 

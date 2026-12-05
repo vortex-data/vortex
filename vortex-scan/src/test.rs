@@ -66,6 +66,7 @@ use crate::plan::PlanSlots;
 use crate::plan::PlanVTable;
 use crate::plan::TakePlan;
 use crate::source::ScanInput;
+use crate::source::ScanSource;
 use crate::source::SegmentFuture;
 use crate::source::SegmentId;
 use crate::source::SegmentSource;
@@ -343,12 +344,12 @@ impl Store {
                 offset += u64::from(length);
                 location
             })
-            .collect();
+            .collect::<Arc<[SegmentLocation]>>();
         ScanInput {
             dtype: plan.dtype().clone(),
             root: LazyPlanRef::ready(plan),
+            source: ScanSource::segments(Arc::clone(self) as Arc<dyn SegmentSource>, &locations),
             locations,
-            segments: Arc::clone(self) as Arc<dyn SegmentSource>,
             cache: None,
         }
     }
