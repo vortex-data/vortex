@@ -37,11 +37,11 @@ use crate::LayoutWriterContext;
 use crate::VTable;
 use crate::layouts::zoned::AggregateStatsAccumulator;
 use crate::layouts::zoned::LegacyStats;
-use crate::layouts::zoned::LegacyStatsAccumulator;
 use crate::layouts::zoned::LegacyStatsLayout;
 use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::ZonedLayout;
-use crate::layouts::zoned::legacy_stat_values;
+use crate::layouts::zoned::legacy_stats::LegacyStatsAccumulator;
+use crate::layouts::zoned::legacy_stats::legacy_stat_values;
 use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
@@ -494,6 +494,7 @@ mod tests {
     fn write_zones(ctx: LayoutWriterContext) -> VortexResult<Vec<String>> {
         Ok(write_layout(ctx)?
             .as_::<Zoned>()
+            .zone_map
             .aggregate_fns()
             .iter()
             .map(|aggregate_fn| aggregate_fn.id().to_string())
@@ -726,7 +727,7 @@ mod tests {
 
         let mut names = Vec::new();
         let mut fields = Vec::new();
-        for aggregate_fn in zoned_layout.aggregate_fns().iter() {
+        for aggregate_fn in zoned_layout.zone_map.aggregate_fns().iter() {
             let dtype = aggregate_state_dtype(column_dtype, aggregate_fn)
                 .vortex_expect("kept state")
                 .as_nullable();
