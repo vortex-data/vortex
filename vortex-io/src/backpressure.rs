@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
+use std::task::Waker;
 
 use parking_lot::Mutex;
 
@@ -16,7 +19,7 @@ use crate::VortexWrite;
 /// first measurement does not underestimate the file.
 const DEFAULT_COMPRESSION_RATIO: f64 = 1.0;
 
-/// The byte accounting of one write.
+/// The byte accounting of one write, and the limit on its work in progress.
 ///
 /// Each byte that a write accepted is in one of three states:
 ///
@@ -31,6 +34,18 @@ const DEFAULT_COMPRESSION_RATIO: f64 = 1.0;
 /// scope has its own pending count and its own ratio. A scope without a sample uses the ratio of
 /// its nearest ancestor with a sample, then the ratio over all the samples, then one.
 ///
+/// # Limit
+///
+/// The limit applies to work in progress: work that completes without more input, such as a chunk
+/// in compression or a segment whose turn to be written came. See [`Self::in_progress_bytes`]. A
+/// holder marks a reservation with [`BackpressureReservation::in_progress`]; bytes that can wait
+/// for more input must not be marked.
+///
+/// A write takes the next chunk from its input while [`Self::in_progress_bytes`] is below the
+/// limit; see [`Self::ready`]. Because the limit is at least one byte, a write with no work in
+/// progress always admits the next chunk, even while a layout holds buffered bytes waiting for
+/// later input.
+///
 /// Clones share the same counts, so a handle can be captured before the write begins and polled
 /// while it runs.
 #[derive(Clone, Debug)]
@@ -39,9 +54,18 @@ pub struct Backpressure {
     scope: Arc<Scope>,
 }
 
+/// A limit and the bytes in progress of one write.
+#[derive(Debug)]
+struct Limit {
+    limit: u64,
+    in_progress: AtomicU64,
+    waiters: Mutex<Vec<Waker>>,
+}
+
 /// The counts of one write.
 #[derive(Debug)]
 struct WriteState {
+    limit: Limit,
     written: Arc<AtomicU64>,
     buffered: AtomicU64,
     scopes: Mutex<Vec<Arc<Scope>>>,
@@ -96,6 +120,33 @@ impl Scope {
     }
 }
 
+impl Limit {
+    fn new(limit: u64) -> Self {
+        Self {
+            // A limit of zero would never admit a chunk.
+            limit: limit.max(1),
+            in_progress: AtomicU64::new(0),
+            waiters: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn has_room(&self) -> bool {
+        self.in_progress.load(Ordering::Acquire) < self.limit
+    }
+
+    fn release(&self, bytes: u64) {
+        self.in_progress.fetch_sub(bytes, Ordering::AcqRel);
+        if !self.has_room() {
+            return;
+        }
+
+        let waiters = std::mem::take(&mut *self.waiters.lock());
+        for waiter in waiters {
+            waiter.wake();
+        }
+    }
+}
+
 impl Default for Backpressure {
     fn default() -> Self {
         Self::new()
@@ -103,12 +154,18 @@ impl Default for Backpressure {
 }
 
 impl Backpressure {
-    /// Creates the accounting of a write.
+    /// Creates the accounting of a write that never waits.
     pub fn new() -> Self {
+        Self::with_limit(u64::MAX)
+    }
+
+    /// Creates the accounting of a write that waits while `limit` or more bytes are in progress.
+    pub fn with_limit(limit: u64) -> Self {
         let scope = Arc::new(Scope::default());
 
         Self {
             write: Arc::new(WriteState {
+                limit: Limit::new(limit),
                 written: Arc::default(),
                 buffered: AtomicU64::new(0),
                 scopes: Mutex::new(vec![Arc::clone(&scope)]),
@@ -157,6 +214,11 @@ impl Backpressure {
             .iter()
             .map(|scope| scope.pending.load(Ordering::Relaxed))
             .sum()
+    }
+
+    /// Returns the bytes of the work in progress.
+    pub fn in_progress_bytes(&self) -> u64 {
+        self.write.limit.in_progress.load(Ordering::Acquire)
     }
 
     /// Returns the compressed bytes divided by the uncompressed bytes over all the samples of the
@@ -237,11 +299,35 @@ impl Backpressure {
         self.reservation(State::Buffered, bytes)
     }
 
+    /// Waits until [`Self::in_progress_bytes`] falls below the limit.
+    pub async fn ready(&self) {
+        let limit = &self.write.limit;
+
+        poll_fn(|cx| {
+            if limit.has_room() {
+                return Poll::Ready(());
+            }
+
+            let mut waiters = limit.waiters.lock();
+            // A release before the lock was acquired did not see this waker.
+            if limit.has_room() {
+                return Poll::Ready(());
+            }
+            if !waiters.iter().any(|waiter| waiter.will_wake(cx.waker())) {
+                waiters.push(cx.waker().clone());
+            }
+
+            Poll::Pending
+        })
+        .await
+    }
+
     fn reservation(&self, state: State, bytes: u64) -> BackpressureReservation {
         BackpressureReservation {
             backpressure: self.clone(),
             state,
             bytes,
+            in_progress: false,
         }
     }
 }
@@ -258,6 +344,7 @@ pub struct BackpressureReservation {
     backpressure: Backpressure,
     state: State,
     bytes: u64,
+    in_progress: bool,
 }
 
 impl BackpressureReservation {
@@ -265,19 +352,43 @@ impl BackpressureReservation {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+
+    /// Also counts these bytes as work in progress until the reservation is dropped.
+    ///
+    /// Call this only for work that completes without more input. See [`Backpressure`].
+    pub fn in_progress(mut self) -> Self {
+        if !self.in_progress {
+            self.backpressure
+                .write
+                .limit
+                .in_progress
+                .fetch_add(self.bytes, Ordering::AcqRel);
+            self.in_progress = true;
+        }
+
+        self
+    }
 }
 
 impl Drop for BackpressureReservation {
     fn drop(&mut self) {
         match self.state {
             State::Pending => {
-                let pending = &self.backpressure.scope.pending;
-                pending.fetch_sub(self.bytes, Ordering::Relaxed);
+                self.backpressure
+                    .scope
+                    .pending
+                    .fetch_sub(self.bytes, Ordering::Relaxed);
             }
             State::Buffered => {
-                let buffered = &self.backpressure.write.buffered;
-                buffered.fetch_sub(self.bytes, Ordering::Relaxed);
+                self.backpressure
+                    .write
+                    .buffered
+                    .fetch_sub(self.bytes, Ordering::Relaxed);
             }
+        }
+
+        if self.in_progress && self.bytes > 0 {
+            self.backpressure.write.limit.release(self.bytes);
         }
     }
 }
@@ -285,9 +396,16 @@ impl Drop for BackpressureReservation {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::pin::pin;
     use std::sync::Barrier;
+    use std::task::Context;
 
     use super::*;
+
+    fn admits(backpressure: &Backpressure) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        pin!(backpressure.ready()).poll(&mut cx).is_ready()
+    }
 
     #[tokio::test]
     async fn reservations_and_successful_writes_count_toward_size() -> std::io::Result<()> {
@@ -387,5 +505,29 @@ mod tests {
         });
 
         assert_eq!(root.estimated_pending_bytes(), 400);
+    }
+
+    #[tokio::test]
+    async fn ready_waits_for_in_progress_bytes_below_limit() -> Result<(), tokio::task::JoinError> {
+        let backpressure = Backpressure::with_limit(10);
+        let _pending = backpressure.reserve_pending(100);
+        let buffered = backpressure.reserve_buffered(12);
+        let compressing = backpressure.reserve_pending(6).in_progress();
+        assert!(admits(&backpressure));
+
+        let writing = buffered.in_progress();
+        assert!(!admits(&backpressure));
+
+        let waiter = tokio::spawn({
+            let backpressure = backpressure.clone();
+            async move { backpressure.ready().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        drop((compressing, writing));
+        waiter.await?;
+        assert_eq!(backpressure.in_progress_bytes(), 0);
+        Ok(())
     }
 }
