@@ -239,15 +239,15 @@ mod tests {
         run.extend(sequence.advance(), Definedness::new_true(1));
         run.extend(
             sequence.advance(),
-            Definedness::from_defined(Mask::new_false(1)),
+            Definedness::try_new(Mask::new_true(1), Mask::new_false(1))?,
         );
         run.extend(
             sequence.advance(),
-            Definedness::from_present(Mask::new_false(2)),
+            Definedness::try_new(Mask::new_false(2), Mask::new_true(2))?,
         );
         run.extend(
             sequence.advance(),
-            Definedness::from_defined(Mask::from_iter([true, false])),
+            Definedness::try_new(Mask::new_true(2), Mask::from_iter([true, false]))?,
         );
 
         let (_, array, defined) = run.into_item()?.into_parts();

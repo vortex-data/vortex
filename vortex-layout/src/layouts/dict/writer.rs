@@ -1002,7 +1002,8 @@ mod tests {
         let big = "x".repeat(49);
         let chunk = VarBinArray::from(vec!["a", big.as_str(), "b"]).into_array();
         let mut labeler = DictChunkLabeler::new(SequenceId::root().advance());
-        let defined = Definedness::from_defined(Mask::from_iter([true, false, true]));
+        let defined =
+            Definedness::try_new(Mask::new_true(3), Mask::from_iter([true, false, true]))?;
         let encoded = state.encode(
             &mut labeler,
             chunk,
@@ -1020,7 +1021,7 @@ mod tests {
             masks,
             [
                 Definedness::new_true(1),
-                Definedness::from_defined(Mask::new_false(1)),
+                Definedness::try_new(Mask::new_true(1), Mask::new_false(1))?,
                 Definedness::new_true(1),
             ]
         );

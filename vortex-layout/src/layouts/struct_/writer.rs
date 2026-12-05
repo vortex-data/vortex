@@ -129,10 +129,9 @@ impl LayoutStrategy for StructStrategy {
         // StructLayout.
         if struct_dtype.nfields() == 0 && !is_nullable {
             let row_count = stream
-                .try_fold(
-                    0u64,
-                    |acc, chunk| async move { Ok(acc + chunk.array().len() as u64) },
-                )
+                .try_fold(0u64, |acc, chunk| async move {
+                    Ok(acc + chunk.array().len() as u64)
+                })
                 .await?;
             return Ok(StructLayout::new(row_count, dtype, vec![]).into_layout());
         }

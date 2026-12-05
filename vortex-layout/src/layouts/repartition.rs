@@ -752,12 +752,15 @@ mod tests {
         let mut buf = ChunksBuffer::new(0, 3, Backpressure::new());
         buf.push_back(
             buffer![1i32, 2].into_array(),
-            Definedness::from_present(Mask::from_iter([true, false])),
+            Definedness::try_new(Mask::from_iter([true, false]), Mask::new_true(2))?,
             &mut ctx,
         )?;
         buf.push_back(
             buffer![3i32, 4, 5, 6].into_array(),
-            Definedness::from_present(Mask::from_iter([false, true, true, false])),
+            Definedness::try_new(
+                Mask::from_iter([false, true, true, false]),
+                Mask::new_true(4),
+            )?,
             &mut ctx,
         )?;
 
@@ -765,7 +768,10 @@ mod tests {
         let defined_masks: Vec<_> = blocks.iter().map(|(_, defined)| defined.clone()).collect();
         assert_eq!(
             Definedness::concat(defined_masks.iter())?,
-            Definedness::from_present(Mask::from_iter([true, false, false, true, true, false]))
+            Definedness::try_new(
+                Mask::from_iter([true, false, false, true, true, false]),
+                Mask::new_true(6),
+            )?
         );
         assert!(
             blocks
@@ -784,12 +790,15 @@ mod tests {
         let mut buf = ChunksBuffer::new(0, 4, tracker.clone());
         buf.push_back(
             buffer![1i32, 2].into_array(),
-            Definedness::from_present(Mask::from_iter([true, false])),
+            Definedness::try_new(Mask::from_iter([true, false]), Mask::new_true(2))?,
             &mut ctx,
         )?;
         buf.push_back(
             buffer![3i32, 4, 5, 6].into_array(),
-            Definedness::from_present(Mask::from_iter([false, true, true, false])),
+            Definedness::try_new(
+                Mask::from_iter([false, true, true, false]),
+                Mask::new_true(4),
+            )?,
             &mut ctx,
         )?;
         assert_eq!(tracker.pending_bytes(), 24);
@@ -798,7 +807,10 @@ mod tests {
         let defined_masks: Vec<_> = blocks.iter().map(|(_, defined)| defined.clone()).collect();
         assert_eq!(
             Definedness::concat(defined_masks.iter())?,
-            Definedness::from_present(Mask::from_iter([true, false, false, true]))
+            Definedness::try_new(
+                Mask::from_iter([true, false, false, true]),
+                Mask::new_true(4),
+            )?
         );
         assert_eq!(tracker.pending_bytes(), 32);
 
@@ -811,7 +823,7 @@ mod tests {
         assert_arrays_eq!(remainder, buffer![5i32, 6].into_array(), &mut ctx);
         assert_eq!(
             defined,
-            Definedness::from_present(Mask::from_iter([true, false]))
+            Definedness::try_new(Mask::from_iter([true, false]), Mask::new_true(2))?
         );
 
         drop(reservation);
