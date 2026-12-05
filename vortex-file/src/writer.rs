@@ -74,6 +74,8 @@ use crate::footer::FileStatistics;
 use crate::footer::MAX_METADATA_KEY_BYTES;
 use crate::footer::MAX_METADATA_SEGMENTS;
 use crate::segments::writer::BufferedSegmentSink;
+use crate::segments::writer::SegmentQueueGate;
+use crate::segments::writer::UNLIMITED_MAX_QUEUED_SEGMENTS;
 
 /// Default limit on in-progress compression and segment-write bytes per file write (128 MiB).
 const DEFAULT_BACKPRESSURE_LIMIT: u64 = 128 * 1024 * 1024;
@@ -156,7 +158,9 @@ impl VortexWriteOptions {
     /// Use `backpressure` as the byte accounting and in-progress limit of the write.
     ///
     /// By default, a write waits while 128 MiB or more are in progress. Pass
-    /// [`Backpressure::with_limit`] for a custom limit or [`Backpressure::new`] for no limit.
+    /// [`Backpressure::with_limit`] for a custom byte limit (`0` is clamped to 1 byte) or
+    /// [`Backpressure::new`] to disable the byte limit while still capping collapsed segments
+    /// queued for a slow output sink.
     pub fn with_backpressure(mut self, backpressure: Backpressure) -> Self {
         self.backpressure = backpressure;
         self
@@ -354,7 +358,8 @@ impl VortexWriteOptions {
         write: W,
         stream: S,
     ) -> VortexResult<WriteSummary> {
-        self.write_internal(write, ArrayStreamExt::boxed(stream))
+        let segment_gate = sink_segment_gate(&self.backpressure);
+        self.write_internal(write, ArrayStreamExt::boxed(stream), segment_gate)
             .await
     }
 
@@ -362,6 +367,7 @@ impl VortexWriteOptions {
         self,
         write: W,
         stream: SendableArrayStream,
+        segment_gate: Option<Arc<SegmentQueueGate>>,
     ) -> VortexResult<WriteSummary> {
         validate_metadata_segments(&self.metadata)?;
 
@@ -395,21 +401,21 @@ impl VortexWriteOptions {
 
         let (mut ptr, eof) = SequenceId::root().split();
 
-        // Take a chunk from the input only while the bytes in progress are below the limit. The
-        // second check uses the counts from after the wait for the chunk while keeping it counted
-        // as pending.
+        // Take a chunk from the input only while work in progress is below the limit (and, when
+        // no byte limit is set, while the slow-sink segment queue has room). The second check
+        // uses the counts from after the wait for the chunk while keeping it counted as pending.
         let stream = unfold(
-            (stream, self.backpressure.clone()),
-            |(mut stream, backpressure)| async move {
-                backpressure.ready().await;
+            (stream, self.backpressure.clone(), segment_gate.clone()),
+            |(mut stream, backpressure, segment_gate)| async move {
+                wait_for_headroom(&backpressure, segment_gate.as_deref()).await;
                 let chunk = stream.next().await?;
                 let pending = chunk
                     .as_ref()
                     .ok()
                     .map(|array| backpressure.reserve_pending(array.nbytes()));
-                backpressure.ready().await;
+                wait_for_headroom(&backpressure, segment_gate.as_deref()).await;
                 drop(pending);
-                Some((chunk, (stream, backpressure)))
+                Some((chunk, (stream, backpressure, segment_gate)))
             },
         );
 
@@ -450,7 +456,7 @@ impl VortexWriteOptions {
         write.write_all(ByteBuffer::copy_from(MAGIC_BYTES)).await?;
 
         let (segments, mut recv_stream) =
-            BufferedSegmentSink::new(write.position(), self.backpressure.clone());
+            BufferedSegmentSink::new(write.position(), self.backpressure.clone(), segment_gate);
         let segments = Arc::new(segments);
 
         // We spawn the layout future so it is driven in the background while we write the
@@ -564,6 +570,8 @@ impl VortexWriteOptions {
         let arrays = ArrayStreamExt::boxed(ArrayStreamAdapter::new(dtype, arrays_recv));
 
         let backpressure = self.backpressure.clone();
+        let segment_gate = sink_segment_gate(&self.backpressure);
+        let task_segment_gate = segment_gate.clone();
         let deferred_metadata = self.deferred_metadata.clone();
 
         let (abort, aborted) = oneshot::channel::<()>();
@@ -571,7 +579,9 @@ impl VortexWriteOptions {
         let task = self.session.handle().spawn(async move {
             let write_fut = async move {
                 let mut write = write;
-                let summary = self.write(&mut write, arrays).await?;
+                let summary = self
+                    .write_internal(&mut write, arrays, task_segment_gate)
+                    .await?;
                 Ok((summary, write))
             };
             pin_mut!(write_fut);
@@ -589,6 +599,7 @@ impl VortexWriteOptions {
             arrays: Some(arrays_send),
             terminal_error: None,
             backpressure,
+            segment_gate,
             deferred_metadata,
         }
     }
@@ -745,6 +756,8 @@ pub struct Writer<W> {
     terminal_error: Option<VortexError>,
     // The byte accounting shared with the write task and the layout strategies.
     backpressure: Backpressure,
+    // Caps collapsed segments queued for a slow sink when `backpressure` has no byte limit.
+    segment_gate: Option<Arc<SegmentQueueGate>>,
     // The metadata segments that the write adds to the footer after the last chunk.
     deferred_metadata: DeferredMetadata,
 }
@@ -756,8 +769,9 @@ impl<W> Writer<W> {
         &self.backpressure
     }
 
-    /// Waits until the bytes in progress fall below the limit of [`Self::backpressure`], or
-    /// returns immediately if the write task has already stopped.
+    /// Waits until the bytes in progress fall below the limit of [`Self::backpressure`] (or, when
+    /// no byte limit is set, until the slow-sink segment queue has room), or returns immediately
+    /// if the write task has already stopped.
     ///
     /// A caller can wait here before it produces the next chunk, so that it does not hold a chunk
     /// while the writer is full.
@@ -765,12 +779,13 @@ impl<W> Writer<W> {
         let stopped = self.terminal_error.is_some();
         let arrays = self.arrays.clone();
         let backpressure = self.backpressure.clone();
+        let segment_gate = self.segment_gate.clone();
 
         async move {
             let Some(arrays) = arrays.filter(|_| !stopped) else {
                 return;
             };
-            let ready_fut = backpressure.ready();
+            let ready_fut = wait_for_headroom(&backpressure, segment_gate.as_deref());
             let closed_fut = arrays.closed();
             pin_mut!(ready_fut, closed_fut);
             let _ = select(ready_fut, closed_fut).await;
@@ -883,7 +898,7 @@ impl<W> Writer<W> {
         let reservation = self.backpressure.reserve_pending(bytes);
         let send_failed = {
             let arrays = self.arrays.as_ref().vortex_expect("missing arrays sender");
-            let ready_fut = self.backpressure.ready();
+            let ready_fut = wait_for_headroom(&self.backpressure, self.segment_gate.as_deref());
             let closed_fut = arrays.closed();
             pin_mut!(ready_fut, closed_fut);
             if matches!(select(ready_fut, closed_fut).await, Either::Right(_)) {
@@ -910,6 +925,20 @@ impl<W> Writer<W> {
         };
         drop(self.arrays.take());
         self.terminal_error.insert(err).clone()
+    }
+}
+
+fn sink_segment_gate(backpressure: &Backpressure) -> Option<Arc<SegmentQueueGate>> {
+    backpressure
+        .limit()
+        .is_none()
+        .then(|| Arc::new(SegmentQueueGate::new(UNLIMITED_MAX_QUEUED_SEGMENTS)))
+}
+
+async fn wait_for_headroom(backpressure: &Backpressure, segment_gate: Option<&SegmentQueueGate>) {
+    backpressure.ready().await;
+    if let Some(gate) = segment_gate {
+        gate.ready().await;
     }
 }
 
