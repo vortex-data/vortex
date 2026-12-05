@@ -50,11 +50,6 @@ public final class DataSource implements AutoCloseable {
         return open(session, uri, Collections.emptyMap(), null);
     }
 
-    /** Open a single URI with optional {@code decryption} (may be {@code null} for plaintext files). */
-    public static DataSource open(Session session, String uri, FileDecryption decryption) {
-        return open(session, uri, Collections.emptyMap(), decryption);
-    }
-
     /**
      * Open one or more URIs or globs. When a glob is used, the first match is opened eagerly; subsequent matches are
      * opened lazily on scan.
