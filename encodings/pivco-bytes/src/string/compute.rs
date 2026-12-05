@@ -282,13 +282,17 @@ fn with_reader<R>(
                 let b = pos / block_size;
                 if cached != Some(b) {
                     cached = None;
-                    let decoded = decoder
-                        .decode_block_slice(
-                            view.block_tree(b),
-                            view.block_payload(b),
-                            view.block_len(b),
-                        )
-                        .map_err(map_pivco_err)?;
+                    let decoded = if view.block_is_raw(b) {
+                        view.block_payload(b)
+                    } else {
+                        decoder
+                            .decode_block_slice(
+                                view.block_tree(b),
+                                view.block_payload(b),
+                                view.block_len(b),
+                            )
+                            .map_err(map_pivco_err)?
+                    };
                     block.clear();
                     block.extend_from_slice(decoded);
                     cached = Some(b);

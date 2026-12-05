@@ -175,14 +175,26 @@ impl ArrayEq for PivcoBytesData {
     }
 }
 
-/// Little-endian `u32` at word `i` of `words`.
+/// Bit 31 of block offset `b + 1` marks block `b` as stored raw, as PIVCO's format specifies.
+const RAW_BLOCK_BIT: u32 = 1 << 31;
+/// The payload offset bits of a block offset entry.
+const BLOCK_OFFSET_MASK: u32 = !RAW_BLOCK_BIT;
+
+/// Little-endian `u32` entry `i` of `words`.
 #[inline]
-fn le_u32_at(words: &[u8], i: usize) -> VortexResult<usize> {
+fn le_u32_entry(words: &[u8], i: usize) -> VortexResult<u32> {
     let bytes = words
         .get(4 * i..4 * i + 4)
         .ok_or_else(|| vortex_err!("PivcoBytes block offset {i} out of bounds"))?;
-    let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    Ok(usize::try_from(word)?)
+    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// The payload offset in entry `i` of `words`, without its raw-block flag.
+#[inline]
+fn le_u32_at(words: &[u8], i: usize) -> VortexResult<usize> {
+    Ok(usize::try_from(
+        le_u32_entry(words, i)? & BLOCK_OFFSET_MASK,
+    )?)
 }
 
 fn empty_aligned_buffer() -> BufferHandle {
@@ -471,11 +483,11 @@ impl PivcoBytesData {
         let mut rebased =
             ByteBufferMut::with_capacity_aligned(offsets.len(), Alignment::of::<u32>());
         for word in offsets.as_slice().as_chunks::<4>().0 {
-            let off = u32::from_le_bytes(*word);
-            let rel = off
+            let entry = u32::from_le_bytes(*word);
+            let rel = (entry & BLOCK_OFFSET_MASK)
                 .checked_sub(base)
                 .ok_or_else(|| vortex_err!("PivcoBytesArray block offsets are not monotonic"))?;
-            rebased.extend_from_slice(&rel.to_le_bytes());
+            rebased.extend_from_slice(&(rel | (entry & RAW_BLOCK_BIT)).to_le_bytes());
         }
         let payload = self.payload.try_to_host_sync()?;
         let trimmed =
@@ -508,6 +520,12 @@ impl PivcoBytesData {
             .as_slice()
             .get(lo..hi)
             .ok_or_else(|| vortex_err!("PivcoBytesArray block {block} out of payload bounds"))?;
+        if le_u32_entry(offsets.as_slice(), block + 1)? & RAW_BLOCK_BIT != 0 {
+            return wire
+                .get(pos % self.block_size)
+                .copied()
+                .ok_or_else(|| vortex_err!("PivcoBytesArray raw block {block} is too short"));
+        }
         let block_len = if block + 1 == num_blocks {
             self.last_block_len
         } else {
