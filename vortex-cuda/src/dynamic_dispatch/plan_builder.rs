@@ -38,6 +38,9 @@ use vortex::encodings::alp::Exponents;
 use vortex::encodings::fastlanes::BitPacked;
 use vortex::encodings::fastlanes::BitPackedArrayExt;
 use vortex::encodings::fastlanes::BitWidthsView;
+use vortex::encodings::fastlanes::Delta;
+use vortex::encodings::fastlanes::DeltaArrayExt;
+use vortex::encodings::fastlanes::DeltaArraySlotsExt;
 use vortex::encodings::fastlanes::FoR;
 use vortex::encodings::fastlanes::FoRArrayExt;
 use vortex::encodings::fastlanes::FoRArraySlotsExt;
@@ -57,6 +60,7 @@ use vortex::session::VortexSession;
 
 use super::AlpRdDictionary;
 use super::CudaDispatchPlan;
+use super::DispatchKernel;
 use super::MAX_PLAN_BYTES;
 use super::PTypeTag;
 use super::PTypeTag_PTYPE_F32;
@@ -154,6 +158,7 @@ fn is_dyn_dispatch_compatible(array: &ArrayRef) -> bool {
         return is_dyn_dispatch_widen_compatible(array);
     }
     (id == FoR.id() && array.as_::<FoR>().references().is_global())
+        || id == Delta.id()
         || id == ZigZag.id()
         || id == Primitive.id()
         || id == Slice.id()
@@ -316,6 +321,11 @@ enum StageOp {
         dictionary: AlpRdDictionary,
         patches: Option<PlanPatches>,
     },
+    Delta {
+        bases_buffer_index: usize,
+        offset: u16,
+        output_ptype: PTypeTag,
+    },
 }
 
 impl From<ScalarOp> for StageOp {
@@ -331,7 +341,7 @@ impl StageOp {
         size_of::<ScalarOp>()
             + match self {
                 Self::AlpRd { .. } => size_of::<AlpRdDictionary>(),
-                Self::Ready(_) | Self::Alp { .. } => 0,
+                Self::Ready(_) | Self::Alp { .. } | Self::Delta { .. } => 0,
             }
     }
 
@@ -339,7 +349,9 @@ impl StageOp {
     fn output_ptype(&self) -> PTypeTag {
         match self {
             Self::Ready(op) => op.output_ptype,
-            Self::Alp { output_ptype, .. } | Self::AlpRd { output_ptype, .. } => *output_ptype,
+            Self::Alp { output_ptype, .. }
+            | Self::AlpRd { output_ptype, .. }
+            | Self::Delta { output_ptype, .. } => *output_ptype,
         }
     }
 
@@ -394,6 +406,11 @@ impl StageOp {
                     },
                 }
             }
+            Self::Delta {
+                bases_buffer_index,
+                offset,
+                output_ptype,
+            } => ScalarOp::delta(source_ptrs[bases_buffer_index], offset, output_ptype),
         };
         packer.push(&op);
         Ok(())
@@ -621,6 +638,10 @@ impl FusedPlan {
     /// Sourced from the C header via bindgen.
     const FIXED_SHARED_MEM_BYTES: u32 = super::KERNEL_FIXED_SHARED_BYTES;
 
+    /// Input stages smaller than this are cheap to decode in every block, and
+    /// looping only slows them down.
+    const LOOP_RANGES_MIN_INPUT_LEN: u64 = 64;
+
     /// Build a plan by walking the encoding tree from root to leaf.
     ///
     /// During the walk, incompatible nodes are discovered and recorded in the
@@ -679,23 +700,35 @@ impl FusedPlan {
         false
     }
 
-    /// Yields `(output_rows, packed_bytes)` for each stage in execution order, output stage last.
+    /// Yields the packed bytes of each stage in execution order, output stage last.
     ///
-    /// `packed_bytes` counts the stage header, scalar ops, and any ALP-RD dictionary bytes in
-    /// the plan tail. It excludes the plan header and is not a shared-memory size. The planner
-    /// and packer use the same byte counts to check the plan limit and reserve space. The packer
-    /// sums `output_rows` for input stages only to determine how many rows each block preloads.
-    fn stage_layout(&self) -> impl ExactSizeIterator<Item = (u32, usize)> + '_ {
-        self.stages
-            .iter()
-            .map(|(stage, _, len)| (*len, stage.packed_bytes()))
+    /// Counts the stage header, scalar ops, and any ALP-RD dictionary bytes in the plan tail.
+    /// It excludes the plan header and is not a shared-memory size. The planner and packer use
+    /// the same byte counts to check the plan limit and reserve space.
+    fn stage_bytes(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        self.stages.iter().map(|(stage, ..)| stage.packed_bytes())
+    }
+
+    /// Selects the kernel entry point, which also determines the grid size.
+    fn kernel(&self) -> DispatchKernel {
+        let mut scalar_ops = self.stages.iter().flat_map(|(stage, ..)| &stage.scalar_ops);
+        if scalar_ops.any(|op| matches!(op, StageOp::Delta { .. })) {
+            return DispatchKernel::Delta;
+        }
+        // Each block preloads every stage but the last (output) stage.
+        let input_stages = &self.stages[..self.stages.len() - 1];
+        let input_stage_len: u64 = input_stages.iter().map(|(.., len)| u64::from(*len)).sum();
+        if input_stage_len >= Self::LOOP_RANGES_MIN_INPUT_LEN {
+            DispatchKernel::LoopRanges
+        } else {
+            DispatchKernel::SingleRange
+        }
     }
 
     /// Returns `true` if the packed plan does not fit the `DispatchPlanParam` kernel parameter,
     /// logging a trace message when it does not.
     fn exceeds_plan_size_limit(&self) -> bool {
-        let required =
-            size_of::<PlanHeader>() + self.stage_layout().map(|(_, bytes)| bytes).sum::<usize>();
+        let required = size_of::<PlanHeader>() + self.stage_bytes().sum::<usize>();
         if required > MAX_PLAN_BYTES as usize {
             trace!(
                 required,
@@ -710,7 +743,7 @@ impl FusedPlan {
     /// Copy source buffers to the device, producing a [`MaterializedPlan`].
     pub async fn materialize(self, ctx: &mut CudaExecutionCtx) -> VortexResult<MaterializedPlan> {
         let shared_mem_bytes = self.dynamic_shared_mem_bytes();
-        let mut packer = PlanPacker::new(self.output_ptype, self.stage_layout());
+        let mut packer = PlanPacker::new(self.output_ptype, self.kernel(), self.stage_bytes());
 
         let mut device_buffers = Vec::with_capacity(self.source_buffers.len());
         let mut source_ptrs = Vec::with_capacity(self.source_buffers.len());
@@ -788,6 +821,8 @@ impl FusedPlan {
 
         if id == BitPacked.id() {
             self.walk_bitpacked(array)
+        } else if id == Delta.id() {
+            self.walk_delta(array, pending_subtrees)
         } else if id == FoR.id() {
             self.walk_for(array, pending_subtrees)
         } else if id == ZigZag.id() {
@@ -898,6 +933,56 @@ impl FusedPlan {
             self.push_source_buffer(prim.buffer_handle().clone()),
             ptype_to_tag(prim.ptype()),
         ))
+    }
+
+    /// Plans FastLanes delta decoding as a `StageOp::Delta` appended to its deltas pipeline.
+    fn walk_delta(
+        &mut self,
+        array: ArrayRef,
+        pending_subtrees: &mut Vec<ArrayRef>,
+    ) -> VortexResult<Stage> {
+        let delta = array.as_::<Delta>();
+        let delta_ptype = PType::try_from(delta.dtype())?;
+        if delta_ptype.byte_width() as u32 != self.output_elem_bytes {
+            vortex_bail!(
+                "Delta {delta_ptype} cannot be fused into a plan with a different output width"
+            );
+        }
+
+        let mut bases = delta.bases().clone();
+        if let Some(slice) = bases.as_opt::<Slice>()
+            && let Some(reduced) = PLAN_SESSION
+                .kernels()
+                .reduce_parent(slice.child(), &bases, 0)?
+        {
+            bases = reduced;
+        }
+        let bases_buffer_index = match bases.as_opt::<Primitive>() {
+            Some(prim) => self.push_source_buffer(prim.buffer_handle().clone()),
+            None => {
+                let idx = self.source_buffers.len();
+                self.source_buffers.push(None);
+                pending_subtrees.push(bases);
+                idx
+            }
+        };
+
+        let pipeline = self.walk_child(delta.deltas().clone(), pending_subtrees)?;
+        let has_nested_delta = pipeline
+            .scalar_ops
+            .iter()
+            .any(|op| matches!(op, StageOp::Delta { .. }));
+        if has_nested_delta || pipeline.bitunpack_element_offset().unwrap_or(0) != 0 {
+            vortex_bail!(
+                "Delta deltas cannot be nested Delta or have a sub-chunk BITUNPACK offset"
+            );
+        }
+
+        Ok(pipeline.then(StageOp::Delta {
+            bases_buffer_index,
+            offset: u16::try_from(delta.offset())?,
+            output_ptype: ptype_to_tag(delta_ptype),
+        }))
     }
 
     fn walk_bitpacked(&mut self, array: ArrayRef) -> VortexResult<Stage> {
@@ -1262,6 +1347,7 @@ mod tests {
     use vortex::array::arrays::DictArray;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::SliceArray;
+    use vortex::array::arrays::WidenArray;
     use vortex::array::builtins::ArrayBuiltins;
     use vortex::buffer::Buffer;
     use vortex::buffer::ByteBuffer;
@@ -1451,6 +1537,79 @@ mod tests {
             DispatchPlan::new(&dict_shifted, CudaDispatchMode::DynDispatchOnly)?,
             DispatchPlan::Unfused
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_delta_plan_fusion_boundaries() -> VortexResult<()> {
+        let mut ctx = PLAN_SESSION.create_execution_ctx();
+        let prim = PrimitiveArray::from_iter((0..2048u32).map(|i| i * 3));
+        let delta = Delta::try_from_primitive_array(&prim, &mut ctx)?;
+        let bases = delta.bases().clone();
+
+        let bp_deltas = BitPacked::encode(delta.deltas(), 4, &mut ctx)?.into_array();
+        let fused = Delta::try_new(
+            bases.clone(),
+            bp_deltas.clone(),
+            Validity::NonNullable,
+            0,
+            2048,
+        )?
+        .into_array();
+        assert!(matches!(
+            DispatchPlan::new(&fused, CudaDispatchMode::DynDispatchOnly)?,
+            DispatchPlan::Fused(_)
+        ));
+
+        let bp_bases = BitPacked::encode(&bases, 14, &mut ctx)?.into_array();
+        let partial =
+            Delta::try_new(bp_bases, bp_deltas, Validity::NonNullable, 0, 2048)?.into_array();
+        assert!(matches!(
+            DispatchPlan::new(&partial, CudaDispatchMode::DynDispatchOnly)?,
+            DispatchPlan::PartiallyFused { pending_subtrees, .. } if pending_subtrees.len() == 1
+        ));
+
+        // Nested Delta -> Unfused.
+        let inner = Delta::try_from_primitive_array(
+            &delta.deltas().clone().execute::<PrimitiveArray>(&mut ctx)?,
+            &mut ctx,
+        )?
+        .into_array();
+        let nested =
+            Delta::try_new(bases.clone(), inner, Validity::NonNullable, 0, 2048)?.into_array();
+        assert!(matches!(
+            DispatchPlan::new(&nested, CudaDispatchMode::DynDispatchOnly)?,
+            DispatchPlan::Unfused
+        ));
+
+        // Width mismatch (Widen<u32>(Delta<u16>)) -> Unfused.
+        let delta_u16 =
+            Delta::try_from_primitive_array(&PrimitiveArray::from_iter(0..1024u16), &mut ctx)?
+                .into_array();
+        let widened = WidenArray::try_new(
+            delta_u16,
+            DType::Primitive(PType::U32, Nullability::NonNullable),
+        )?
+        .into_array();
+        assert!(matches!(
+            DispatchPlan::new(&widened, CudaDispatchMode::DynDispatchOnly)?,
+            DispatchPlan::Unfused
+        ));
+
+        // Sub-chunk BitPacked offset inside deltas -> Unfused.
+        let longer = PrimitiveArray::from_iter((0..3072u32).map(|i| i % 8)).into_array();
+        let shifted = SliceArray::new(
+            BitPacked::encode(&longer, 3, &mut ctx)?.into_array(),
+            5..2053,
+        )
+        .into_array();
+        let unaligned =
+            Delta::try_new(bases, shifted, Validity::NonNullable, 0, 2048)?.into_array();
+        assert!(matches!(
+            DispatchPlan::new(&unaligned, CudaDispatchMode::DynDispatchOnly)?,
+            DispatchPlan::Unfused
+        ));
+
         Ok(())
     }
 }
