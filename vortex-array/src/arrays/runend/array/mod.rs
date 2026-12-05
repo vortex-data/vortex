@@ -57,6 +57,7 @@ use crate::arrays::runend::ops::find_slice_end_index;
 use crate::buffer::BufferHandle;
 use crate::dtype::DType;
 use crate::dtype::PType;
+use crate::match_each_unsigned_integer_ptype;
 use crate::require_child;
 use crate::validity::Validity;
 use crate::vtable::VTable;
@@ -338,26 +339,18 @@ impl RunEndData {
             return Ok(());
         }
 
-        #[cfg(debug_assertions)]
-        {
-            // Run ends must be strictly sorted for binary search to work correctly.
-            let pre_validation = ends.statistics().to_owned();
-
-            let is_sorted = ends
-                .statistics()
-                .compute_is_strict_sorted(ctx)
-                .unwrap_or(false);
-
-            // Preserve the original statistics since compute_is_strict_sorted may have mutated them.
-            // We don't want to run with different stats in debug mode and outside.
-            ends.statistics().inherit(pre_validation.iter());
-            debug_assert!(is_sorted);
-        }
-
         // Skip host-only validation when ends are not host-resident.
         if !ends.is_host() {
             return Ok(());
         }
+
+        // Run ends must be strictly increasing for binary search and decoding to work correctly.
+        // Read the run ends and do not use the statistics of `ends`. Statistics can come from
+        // untrusted input, for example a serialized file.
+        let primitive_ends = ends.clone().execute::<PrimitiveArray>(ctx)?;
+        match_each_unsigned_integer_ptype!(primitive_ends.ptype(), |E| {
+            Self::validate_strictly_increasing(primitive_ends.as_slice::<E>())
+        })?;
 
         let first_run_end = if offset == 0 {
             0
@@ -393,6 +386,20 @@ impl RunEndData {
 
         // Zero-length logical slices may retain run metadata from the source array.
         Ok(length != 0)
+    }
+
+    /// Validates that each run end is greater than the one before it.
+    fn validate_strictly_increasing<E: PartialOrd + Display>(ends: &[E]) -> VortexResult<()> {
+        if let Some(idx) = ends.windows(2).position(|w| w[0] >= w[1]) {
+            vortex_bail!(
+                "run ends must be strictly increasing, but run end {} at index {idx} is not less \
+                 than run end {} at index {}",
+                ends[idx],
+                ends[idx + 1],
+                idx + 1
+            );
+        }
+        Ok(())
     }
 
     /// Validates that the first and last run ends cover `offset..offset + length`.
@@ -586,6 +593,8 @@ mod tests {
     use std::sync::LazyLock;
 
     use prost::Message;
+    use rstest::rstest;
+    use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
@@ -979,6 +988,38 @@ mod tests {
         };
         assert_eq!(known.get_ends_ptype()?, PType::U32);
 
+        Ok(())
+    }
+
+    // A corrupted file can hold run ends that are not strictly increasing. Deserializing them used
+    // to panic on a debug assertion, and decoding them panics in release builds.
+    #[rstest]
+    #[case::decreasing(buffer![4u32, 2, 6])]
+    #[case::repeated(buffer![2u32, 2, 6])]
+    fn test_deserialize_rejects_unsorted_ends(#[case] ends: Buffer<u32>) -> VortexResult<()> {
+        let metadata = RunEndMetadata {
+            ends_ptype: PType::U32 as i32,
+            num_runs: 3,
+            offset: 0,
+        }
+        .encode_to_vec();
+        let children = vec![ends.into_array(), buffer![1i32, 2, 3].into_array()];
+        let result = ArrayPlugin::deserialize(
+            &RunEnd,
+            ArrayDeserialization::new(
+                VTable::id(&RunEnd),
+                &DType::Primitive(PType::I32, Nullability::NonNullable),
+                6,
+                &metadata,
+                &[],
+                &children,
+            ),
+            &SESSION,
+        );
+        assert!(result.is_err_and(|err| {
+            err.to_string()
+                .contains("run ends must be strictly increasing")
+        }));
         Ok(())
     }
 
