@@ -35,8 +35,8 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 
-use crate::layouts::zoned::schema::MAX_IS_TRUNCATED;
-use crate::layouts::zoned::schema::MIN_IS_TRUNCATED;
+use crate::layouts::legacy_stats::MAX_IS_TRUNCATED;
+use crate::layouts::legacy_stats::MIN_IS_TRUNCATED;
 
 /// The stats that a legacy zone table records.
 ///

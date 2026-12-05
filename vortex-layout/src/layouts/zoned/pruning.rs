@@ -22,7 +22,6 @@ use vortex_error::SharedVortexResult;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::BoundExpression;
-use vortex_expr::root;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_functions::dynamic::DynamicExprUpdates;
 use vortex_mask::Mask;
@@ -34,7 +33,6 @@ use crate::VTable;
 use crate::expr_cache::WeakExprCache;
 use crate::layouts::SharedFutureSlot;
 use crate::layouts::is_shared_future_usable;
-use crate::layouts::zoned::ZonedData;
 use crate::layouts::zoned::zone_map::ZoneMap;
 
 type SharedZoneMap = Shared<BoxFuture<'static, SharedVortexResult<ZoneMap>>>;
@@ -48,6 +46,8 @@ pub(super) struct PruningState {
     zone_len: u64,
     dtype: DType,
     aggregate_fns: Arc<[AggregateFnRef]>,
+    /// Reads the zones child as the zone map of `aggregate_fns`.
+    zones_projection: BoundExpression,
     lazy_children: Arc<LazyReaderChildren>,
     session: VortexSession,
     pruning_result: LazyLock<WeakExprCache<Option<SharedPruningResult>>>,
@@ -56,22 +56,22 @@ pub(super) struct PruningState {
 }
 
 impl PruningState {
-    pub(super) fn new<V>(
+    pub(super) fn new<V: VTable>(
         layout: Layout<V>,
         zone_count: usize,
+        zone_len: usize,
         aggregate_fns: Arc<[AggregateFnRef]>,
+        zones_projection: BoundExpression,
         lazy_children: Arc<LazyReaderChildren>,
         session: VortexSession,
-    ) -> Self
-    where
-        V: VTable<LayoutData = ZonedData>,
-    {
+    ) -> Self {
         Self {
             zone_count,
             row_count: layout.row_count(),
-            zone_len: layout.zone_len as u64,
+            zone_len: zone_len as u64,
             dtype: layout.dtype().clone(),
             aggregate_fns,
+            zones_projection,
             lazy_children,
             session,
             pruning_result: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
@@ -154,13 +154,10 @@ impl PruningState {
                 .lazy_children
                 .get(1)
                 .vortex_expect("failed to get zone child");
-            let root = root()
-                .bind(zones_reader.dtype())
-                .vortex_expect("root must bind against the zone-map dtype");
             let zones_eval = zones_reader
                 .projection_evaluation(
                     &(0..zone_count as u64),
-                    &root,
+                    &self.zones_projection,
                     MaskFuture::new_true(zone_count),
                 )
                 .vortex_expect("Failed construct zone map evaluation");
@@ -173,11 +170,7 @@ impl PruningState {
             async move {
                 let mut ctx = session.create_execution_ctx();
                 let zones_array = zones_eval.await?.execute::<StructArray>(&mut ctx)?;
-                // SAFETY: zoned layout validation checked that this zones child was
-                // written from the same column dtype and aggregate stats-table schema.
-                Ok(unsafe {
-                    ZoneMap::new_unchecked(dtype, zones_array, aggregate_fns, zone_len, row_count)
-                })
+                ZoneMap::try_new(dtype, zones_array, aggregate_fns, zone_len, row_count)
             }
             .map_err(Arc::new)
             .boxed()
