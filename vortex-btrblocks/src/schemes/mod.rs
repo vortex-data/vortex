@@ -267,6 +267,8 @@ pub(crate) fn null_dominated_sparse_estimate(
 #[cfg(all(test, feature = "pco"))]
 pub(crate) mod test_utils {
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     use vortex_array::ArrayId;
     use vortex_array::ArrayRef;
@@ -338,10 +340,29 @@ pub(crate) mod test_utils {
         }
     }
 
-    /// Reports a fixed ratio verdict and returns the input unchanged on `compress`.
-    #[derive(Debug, Copy, Clone)]
+    /// Reports a fixed ratio verdict for integer arrays and returns the input unchanged on
+    /// `compress`, recording that it was tried.
+    ///
+    /// The compressor rejects the unchanged output and falls back to the next-best candidate, so
+    /// [`was_tried`](Self::was_tried) tells whether this scheme outranked the others.
+    #[derive(Debug)]
     pub(crate) struct TargetRatioScheme {
-        pub(crate) ratio: f64,
+        ratio: f64,
+        tried: AtomicBool,
+    }
+
+    impl TargetRatioScheme {
+        pub(crate) fn new(ratio: f64) -> Self {
+            Self {
+                ratio,
+                tried: AtomicBool::new(false),
+            }
+        }
+
+        /// Whether the compressor compressed with this scheme, i.e. it ranked first.
+        pub(crate) fn was_tried(&self) -> bool {
+            self.tried.load(Ordering::Relaxed)
+        }
     }
 
     impl Scheme for TargetRatioScheme {
@@ -349,8 +370,8 @@ pub(crate) mod test_utils {
             "test.target_ratio"
         }
 
-        fn matches(&self, _canonical: &Canonical) -> bool {
-            true
+        fn matches(&self, canonical: &Canonical) -> bool {
+            canonical.dtype().is_int()
         }
 
         fn produced_encodings(&self) -> Vec<ArrayId> {
@@ -373,6 +394,7 @@ pub(crate) mod test_utils {
             _compress_ctx: CompressorContext,
             _exec_ctx: &mut ExecutionCtx,
         ) -> VortexResult<ArrayRef> {
+            self.tried.store(true, Ordering::Relaxed);
             Ok(data.array().clone())
         }
     }

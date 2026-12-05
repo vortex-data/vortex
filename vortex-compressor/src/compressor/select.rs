@@ -39,42 +39,90 @@ impl WinnerEstimate {
     }
 }
 
-/// The scheme chosen by [`CascadingCompressor::choose_best_scheme_with_output`].
+/// A candidate ranked by [`CascadingCompressor::rank_schemes_with_output`].
 pub(super) struct SelectedScheme {
-    /// Winning scheme selected for the array.
+    /// Scheme ranked for the array.
     pub(super) scheme: &'static dyn Scheme,
-    /// Estimate that justified selecting `scheme`.
+    /// Estimate that ranked `scheme`.
     pub(super) estimate: WinnerEstimate,
     /// Compressed output already produced during a nested sample trial over the full `data`,
     /// which `choose_and_compress` can reuse instead of running the scheme a second time.
     pub(super) output: Option<ArrayRef>,
 }
 
-/// Returns `true` if `score` beats the current best estimate.
-fn is_better_score(
+/// A candidate with a valid estimate, and the output its sample trial produced, if any.
+type Ranked = (&'static dyn Scheme, EstimateScore, Option<ArrayRef>);
+
+/// Records a valid `score` as a candidate and as the running best if it beats it.
+fn push_score(
+    best: &mut Option<EstimateScore>,
+    ranked: &mut Vec<Ranked>,
+    scheme: &'static dyn Scheme,
     score: EstimateScore,
-    best: Option<&(&'static dyn Scheme, EstimateScore, Option<ArrayRef>)>,
-) -> bool {
-    score.is_valid() && best.is_none_or(|(_, best_score, _)| score.beats(*best_score))
+    output: Option<ArrayRef>,
+) {
+    if !score.is_valid() {
+        return;
+    }
+    if best.is_none_or(|best| score.beats(best)) {
+        *best = Some(score);
+    }
+    ranked.push((scheme, score, output));
+}
+
+/// Orders `ranked` best first, keeping evaluation order among equal scores, and resolves each
+/// entry into a [`SelectedScheme`].
+fn into_selected(mut ranked: Vec<Ranked>) -> Vec<SelectedScheme> {
+    // Every ranked score is valid, so it has a finite ratio greater than one.
+    ranked.sort_by(|(_, a, _), (_, b, _)| {
+        let a = a.finite_ratio().unwrap_or(f64::NEG_INFINITY);
+        let b = b.finite_ratio().unwrap_or(f64::NEG_INFINITY);
+        b.total_cmp(&a)
+    });
+    ranked
+        .into_iter()
+        .map(|(scheme, score, output)| SelectedScheme {
+            scheme,
+            estimate: WinnerEstimate::Score(score),
+            output,
+        })
+        .collect()
+}
+
+/// Puts an [`EstimateVerdict::AlwaysUse`] scheme ahead of the candidates ranked before it.
+fn always_use_first(scheme: &'static dyn Scheme, ranked: Vec<Ranked>) -> Vec<SelectedScheme> {
+    std::iter::once(SelectedScheme {
+        scheme,
+        estimate: WinnerEstimate::AlwaysUse,
+        output: None,
+    })
+    .chain(into_selected(ranked))
+    .collect()
 }
 
 impl CascadingCompressor {
     #[cfg(test)]
-    pub(super) fn choose_best_scheme(
+    pub(super) fn rank_schemes(
         &self,
         schemes: &[&'static dyn Scheme],
         data: &ArrayAndStats,
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<(&'static dyn Scheme, WinnerEstimate)>> {
+    ) -> VortexResult<Vec<(&'static dyn Scheme, WinnerEstimate)>> {
         Ok(self
-            .choose_best_scheme_with_output(schemes, data, compress_ctx, exec_ctx)?
-            .map(|selected| (selected.scheme, selected.estimate)))
+            .rank_schemes_with_output(schemes, data, compress_ctx, exec_ctx)?
+            .into_iter()
+            .map(|selected| (selected.scheme, selected.estimate))
+            .collect())
     }
 
-    /// Calls [`expected_compression_ratio`] on each candidate and returns the winning scheme, its
-    /// resolved winner estimate, and—when already in sample mode—the compressed output produced
-    /// during the winning sample trial so the caller can reuse it.
+    /// Calls [`expected_compression_ratio`] on each candidate and returns every scheme expected
+    /// to beat the canonical encoding, best first, with its resolved winner estimate and—when
+    /// already in sample mode—the compressed output produced during its sample trial so the
+    /// caller can reuse it. The list is empty if no scheme is expected to beat it.
+    ///
+    /// The caller compresses with the first scheme and falls back to the next one when an
+    /// estimate turns out to be too optimistic, so the order matters beyond the first entry.
     ///
     /// Selection runs in two passes. Pass 1 evaluates every immediate
     /// [`CompressionEstimate::Verdict`] and tracks the running best. [`Scheme`]s returning
@@ -83,25 +131,31 @@ impl CascadingCompressor {
     ///
     /// The first scheme returning [`EstimateVerdict::AlwaysUse`] in pass 1 is the default. It wins
     /// at once when every other candidate skips. Otherwise it is sampled in pass 2 like a
-    /// [`DeferredEstimate::Sample`], and it is also chosen when no candidate has a valid estimate.
+    /// [`DeferredEstimate::Sample`] and ranked by that estimate. If its sample is not a valid
+    /// estimate, it is ranked last, so it is still tried when every other candidate fails.
     ///
     /// Pass 2 evaluates the deferred work. Every [`DeferredEstimate::Sample`] runs before any
     /// [`DeferredEstimate::Callback`], and each callback receives the current best
     /// [`EstimateScore`] as an early-exit hint so it can return [`EstimateVerdict::Skip`] without
-    /// doing expensive work when it cannot beat the threshold.
+    /// doing expensive work when it cannot beat the threshold. A callback that skips is not
+    /// ranked, so it is never a fallback.
+    ///
+    /// A callback returning [`EstimateVerdict::AlwaysUse`] stops evaluation: that scheme comes
+    /// first, followed by the schemes ranked before it. Remaining schemes are not evaluated.
     ///
     /// Ties are broken by evaluation order: immediate verdicts, then samples, then the default, then
     /// callbacks, each in registration order.
     ///
     /// [`expected_compression_ratio`]: Scheme::expected_compression_ratio
-    pub(super) fn choose_best_scheme_with_output(
+    pub(super) fn rank_schemes_with_output(
         &self,
         schemes: &[&'static dyn Scheme],
         data: &ArrayAndStats,
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<SelectedScheme>> {
-        let mut best: Option<(&'static dyn Scheme, EstimateScore, Option<ArrayRef>)> = None;
+    ) -> VortexResult<Vec<SelectedScheme>> {
+        let mut best: Option<EstimateScore> = None;
+        let mut ranked: Vec<Ranked> = Vec::new();
         let mut deferred: Vec<(&'static dyn Scheme, DeferredEstimate)> = Vec::new();
         // The first `AlwaysUse` scheme is the default, which the other candidates have to beat.
         let mut default: Option<&'static dyn Scheme> = None;
@@ -117,11 +171,13 @@ impl CascadingCompressor {
                         default.get_or_insert(scheme);
                     }
                     CompressionEstimate::Verdict(EstimateVerdict::Ratio(ratio)) => {
-                        let score = EstimateScore::FiniteCompression(ratio);
-
-                        if is_better_score(score, best.as_ref()) {
-                            best = Some((scheme, score, None));
-                        }
+                        push_score(
+                            &mut best,
+                            &mut ranked,
+                            scheme,
+                            EstimateScore::FiniteCompression(ratio),
+                            None,
+                        );
                     }
                     CompressionEstimate::Deferred(deferred_estimate) => {
                         deferred.push((scheme, deferred_estimate));
@@ -132,12 +188,12 @@ impl CascadingCompressor {
 
         if let Some(default) = default {
             // Without other candidates, the default wins without being estimated.
-            if best.is_none() && deferred.is_empty() {
-                return Ok(Some(SelectedScheme {
+            if ranked.is_empty() && deferred.is_empty() {
+                return Ok(vec![SelectedScheme {
                     scheme: default,
                     estimate: WinnerEstimate::AlwaysUse,
                     output: None,
-                }));
+                }]);
             }
             // Otherwise it competes on a sample, after the candidates that already have scores, so
             // that it has to beat them.
@@ -149,7 +205,6 @@ impl CascadingCompressor {
         deferred.sort_by_key(|(_, estimate)| matches!(estimate, DeferredEstimate::Callback(_)));
         for (scheme, deferred_estimate) in deferred {
             let _span = trace::scheme_eval_span(scheme.id()).entered();
-            let threshold: Option<EstimateScore> = best.as_ref().map(|(_, score, _)| *score);
             match deferred_estimate {
                 DeferredEstimate::Sample => {
                     let (score, output) =
@@ -157,47 +212,42 @@ impl CascadingCompressor {
                     if default.is_some_and(|d| d.id() == scheme.id()) {
                         default_output = output.clone();
                     }
-
-                    if is_better_score(score, best.as_ref()) {
-                        best = Some((scheme, score, output));
-                    }
+                    push_score(&mut best, &mut ranked, scheme, score, output);
                 }
                 DeferredEstimate::Callback(callback) => {
+                    let threshold = best;
                     match callback(self, data, threshold, compress_ctx.clone(), exec_ctx)? {
                         EstimateVerdict::Skip => {}
                         EstimateVerdict::AlwaysUse => {
-                            return Ok(Some(SelectedScheme {
-                                scheme,
-                                estimate: WinnerEstimate::AlwaysUse,
-                                output: None,
-                            }));
+                            return Ok(always_use_first(scheme, ranked));
                         }
                         EstimateVerdict::Ratio(ratio) => {
-                            let score = EstimateScore::FiniteCompression(ratio);
-
-                            if is_better_score(score, best.as_ref()) {
-                                best = Some((scheme, score, None));
-                            }
+                            push_score(
+                                &mut best,
+                                &mut ranked,
+                                scheme,
+                                EstimateScore::FiniteCompression(ratio),
+                                None,
+                            );
                         }
                     }
                 }
             }
         }
 
-        // The default is used when no candidate has a valid estimate, e.g. when every sample holds
-        // only nulls.
-        Ok(match best {
-            Some((scheme, score, output)) => Some(SelectedScheme {
-                scheme,
-                estimate: WinnerEstimate::Score(score),
-                output,
-            }),
-            None => default.map(|scheme| SelectedScheme {
-                scheme,
+        let mut selected = into_selected(ranked);
+        // A default without a valid estimate, e.g. because every sample holds only nulls, is the
+        // last resort, and the only candidate when nothing else has a valid estimate.
+        if let Some(default) = default
+            && !selected.iter().any(|s| s.scheme.id() == default.id())
+        {
+            selected.push(SelectedScheme {
+                scheme: default,
                 estimate: WinnerEstimate::AlwaysUse,
                 output: default_output,
-            }),
-        })
+            });
+        }
+        Ok(selected)
     }
 
     // TODO(connor): Lots of room for optimization here.
