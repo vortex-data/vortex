@@ -101,7 +101,10 @@ fn sliced_chunks_preserve_values_and_metadata(#[case] scalar: Scalar) -> VortexR
         vec![
             source.slice(1..5)?,
             chunks(vec![source.slice(5..5)?, source.slice(5..10)?], &dtype)?,
-            source.slice(10..11)?,
+            source
+                .slice(10..11)?
+                .execute::<vortex_array::Canonical>(&mut ctx)?
+                .into_array(),
         ],
         &dtype,
     )?;
@@ -145,7 +148,8 @@ fn index_capacity_is_checked_before_materializing(
             let input = chunks(
                 vec![
                     ConstantArray::new(scalar.clone(), len - 1).into_array(),
-                    ConstantArray::new(scalar.clone(), 1).into_array(),
+                    PrimitiveArray::from_option_iter([(!scalar.is_null()).then_some(3i32)])
+                        .into_array(),
                 ],
                 &dtype,
             )?;
@@ -220,7 +224,10 @@ fn chunk_boundaries_retain_runs() -> VortexResult<()> {
 #[rstest]
 #[case(false)]
 #[case(true)]
-fn nested_mixed_chunks_keep_order_on_fallback(#[case] dictionary: bool) -> VortexResult<()> {
+fn nested_mixed_chunks_keep_order(
+    #[case] dictionary: bool,
+    #[values(0, 1, 2)] rotation: usize,
+) -> VortexResult<()> {
     let session = VortexSession::empty();
     let mut ctx = session.create_execution_ctx();
     let dtype = DType::Primitive(PType::I32, Nullable);
@@ -237,29 +244,23 @@ fn nested_mixed_chunks_keep_order_on_fallback(#[case] dictionary: bool) -> Vorte
         &mut ctx,
     )?
     .into_array();
-    let input = chunks(
-        vec![
-            first,
-            chunks(vec![SliceArray::new(fallback, 0..3).into_array()], &dtype)?,
-            ConstantArray::new(Scalar::from(Some(19i32)), 2).into_array(),
-        ],
-        &dtype,
-    )?;
+    let mut parts = vec![
+        first,
+        chunks(vec![SliceArray::new(fallback, 0..3).into_array()], &dtype)?,
+        ConstantArray::new(Scalar::from(Some(19i32)), 2).into_array(),
+    ];
+    parts.rotate_left(rotation);
+    let input = chunks(parts, &dtype)?;
     let target = field(Field::new("values", DataType::Int32, true), DataType::Int32);
     let output = input.execute_arrow(Some(&target), &mut ctx)?;
     let imported = session.arrow().from_arrow_array(output, &target)?;
-    let expected = PrimitiveArray::from_option_iter([
-        Some(3i32),
-        Some(3),
-        None,
-        None,
-        None,
-        Some(-7),
-        Some(11),
-        None,
-        Some(19),
-        Some(19),
-    ]);
+    let mut rows = vec![
+        vec![Some(3i32), Some(3), None, None, None],
+        vec![Some(-7), Some(11), None],
+        vec![Some(19), Some(19)],
+    ];
+    rows.rotate_left(rotation);
+    let expected = PrimitiveArray::from_option_iter(rows.into_iter().flatten());
     vortex_array::assert_arrays_eq!(imported, expected, &mut ctx);
     Ok(())
 }
