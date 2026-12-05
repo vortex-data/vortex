@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use async_stream::try_stream;
 use async_trait::async_trait;
+use futures::FutureExt as _;
 use futures::StreamExt as _;
 use futures::channel::oneshot;
+use futures::future::Shared;
 use parking_lot::Mutex;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -24,6 +26,7 @@ use vortex_error::vortex_err;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
+use vortex_utils::aliases::hash_set::HashSet;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::LayoutRef;
@@ -101,48 +104,63 @@ impl CompressorPlugin for BtrBlocksCompressor {
 #[derive(Debug, Default)]
 pub(crate) struct PlanReuseScopeQueue {
     reuse: Arc<Mutex<HashMap<DType, Arc<PlanReuse>>>>,
-    prev_wait: Option<oneshot::Receiver<()>>,
+    prev_wait: Option<Shared<oneshot::Receiver<()>>>,
 }
 
 impl PlanReuseScopeQueue {
     pub(crate) fn next_run(&mut self) -> PlanReuseScope {
         let (release, next_wait) = oneshot::channel();
-        let wait = self.prev_wait.replace(next_wait);
+        let wait = self.prev_wait.replace(next_wait.shared());
         PlanReuseScope {
             reuse: Arc::clone(&self.reuse),
-            turn: Arc::new(Mutex::new(Some(PlanReuseTurn {
-                wait,
-                release: Some(release),
-            }))),
+            claimed: Arc::new(Mutex::new(HashSet::new())),
+            wait,
+            release: Arc::new(release),
         }
     }
 }
 
-/// Shares one [`PlanReuse`] per dtype between the streams below a writer context.
+/// Shares one [`PlanReuse`] per dtype across sequential runs below a writer context.
+///
+/// Every stream in a run awaits the previous run's completion through the shared `wait` handle,
+/// and the next run waits until every clone of `release` in this run has dropped. If a child
+/// strategy spawns multiple concurrent streams of the same dtype within a single run, only the
+/// first claims the shared [`PlanReuse`]; additional streams use an isolated [`PlanReuse`] so
+/// they cannot race on shared plan state.
 #[derive(Debug, Clone)]
 pub(crate) struct PlanReuseScope {
     reuse: Arc<Mutex<HashMap<DType, Arc<PlanReuse>>>>,
-    turn: Arc<Mutex<Option<PlanReuseTurn>>>,
+    claimed: Arc<Mutex<HashSet<DType>>>,
+    wait: Option<Shared<oneshot::Receiver<()>>>,
+    release: Arc<oneshot::Sender<()>>,
 }
 
 #[derive(Debug)]
 struct PlanReuseTurn {
-    wait: Option<oneshot::Receiver<()>>,
-    release: Option<oneshot::Sender<()>>,
+    wait: Option<Shared<oneshot::Receiver<()>>>,
+    _release: Arc<oneshot::Sender<()>>,
 }
 
 impl PlanReuseScope {
-    fn get_or_create(&self, dtype: &DType, initial: PlanReuse) -> Arc<PlanReuse> {
-        Arc::clone(
+    fn acquire(
+        &self,
+        dtype: &DType,
+        initial: PlanReuse,
+    ) -> (Arc<PlanReuse>, Option<PlanReuseTurn>) {
+        if !self.claimed.lock().insert(dtype.clone()) {
+            return (Arc::new(initial), None);
+        }
+        let reuse = Arc::clone(
             self.reuse
                 .lock()
                 .entry(dtype.clone())
                 .or_insert_with(|| Arc::new(initial)),
-        )
-    }
-
-    fn take_turn(&self) -> Option<PlanReuseTurn> {
-        self.turn.lock().take()
+        );
+        let turn = PlanReuseTurn {
+            wait: self.wait.clone(),
+            _release: Arc::clone(&self.release),
+        };
+        (reuse, Some(turn))
     }
 }
 
@@ -291,7 +309,7 @@ impl LayoutStrategy for CompressingStrategy {
 
         let initial = PlanReuse::try_new(options)?;
         let (reuse, turn) = match ctx.plan_reuse_scope() {
-            Some(scope) => (scope.get_or_create(&dtype, initial), scope.take_turn()),
+            Some(scope) => scope.acquire(&dtype, initial),
             None => (Arc::new(initial), None),
         };
         let concurrency = self.concurrency.max(1);
@@ -303,7 +321,7 @@ impl LayoutStrategy for CompressingStrategy {
                     if let Some(wait) = turn.wait {
                         let _ = wait.await;
                     }
-                    turn.release
+                    Some(turn._release)
                 }
                 None => None,
             };
@@ -316,13 +334,14 @@ impl LayoutStrategy for CompressingStrategy {
                 // afterward so plan snapshots and commits do not depend on `concurrency`.
                 let wave_limit = if first_wave { 1 } else { PLAN_REUSE_WAVE_SIZE };
                 first_wave = false;
+                let mut wave_state = reuse.begin_wave();
                 let mut wave_commits = Vec::with_capacity(wave_limit);
                 let mut yielded = 0usize;
 
                 let mut wave = stream
                     .by_ref()
                     .take(wave_limit)
-                    .map(|chunk| spawn_chunk(chunk, Some(reuse.next_chunk())))
+                    .map(|chunk| spawn_chunk(chunk, Some(wave_state.next_chunk())))
                     .buffered(concurrency);
 
                 while let Some(result) = wave.next().await {
@@ -337,9 +356,8 @@ impl LayoutStrategy for CompressingStrategy {
                     yield (sequence_id, compressed);
                 }
 
-                for chunk_reuse in wave_commits {
-                    reuse.commit(chunk_reuse);
-                }
+                drop(wave);
+                wave_state.commit(&reuse, wave_commits);
 
                 if yielded < wave_limit {
                     break;
@@ -374,6 +392,10 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_btrblocks::PlanReuse;
     use vortex_btrblocks::PlanReuseOptions;
     use vortex_buffer::Buffer;
     use vortex_error::VortexResult;
@@ -387,6 +409,7 @@ mod tests {
     use crate::LayoutWriterContext;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::compressed::CompressingStrategy;
+    use crate::layouts::compressed::PlanReuseScopeQueue;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::segments::SegmentSinkRef;
     use crate::segments::TestSegments;
@@ -532,6 +555,52 @@ mod tests {
         .await
         .expect("compression write stalled")?;
         assert_eq!(layout.row_count(), 10);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_reuse_scope_gates_all_streams_and_isolates_duplicate_dtypes() -> VortexResult<()>
+    {
+        let u64_dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
+        let i64_dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+
+        let mut queue = PlanReuseScopeQueue::default();
+        let run1 = queue.next_run();
+        let run2 = queue.next_run();
+
+        // Run 1 starts two concurrent streams of distinct dtypes, plus a second stream of the
+        // same dtype (e.g. a zone-map stat column).
+        let (r1_u64, t1_u64) = run1.acquire(&u64_dtype, PlanReuse::default());
+        let (r1_i64, t1_i64) = run1.acquire(&i64_dtype, PlanReuse::default());
+        let (r1_u64_dup, t1_u64_dup) = run1.acquire(&u64_dtype, PlanReuse::default());
+        drop(run1);
+
+        assert!(t1_u64.is_some());
+        assert!(t1_i64.is_some());
+        // The duplicate dtype in the same run gets an isolated PlanReuse and no shared turn.
+        assert!(t1_u64_dup.is_none());
+        assert!(!Arc::ptr_eq(&r1_u64, &r1_u64_dup));
+
+        // Run 2 acquires both dtypes and shares the same PlanReuse instances as run 1's primaries.
+        let (r2_u64, t2_u64) = run2.acquire(&u64_dtype, PlanReuse::default());
+        let (r2_i64, t2_i64) = run2.acquire(&i64_dtype, PlanReuse::default());
+        drop(run2);
+        assert!(Arc::ptr_eq(&r1_u64, &r2_u64));
+        assert!(Arc::ptr_eq(&r1_i64, &r2_i64));
+
+        let mut wait_u64 = t2_u64.expect("run2 u64 turn").wait.expect("run2 u64 wait");
+        let mut wait_i64 = t2_i64.expect("run2 i64 turn").wait.expect("run2 i64 wait");
+
+        // Dropping only one stream of run 1 must NOT release either stream of run 2.
+        drop(t1_u64);
+        assert!(futures::poll!(&mut wait_u64).is_pending());
+        assert!(futures::poll!(&mut wait_i64).is_pending());
+
+        // Dropping the remaining stream of run 1 releases both streams of run 2.
+        drop(t1_i64);
+        let _ = wait_u64.await;
+        let _ = wait_i64.await;
+
         Ok(())
     }
 }
