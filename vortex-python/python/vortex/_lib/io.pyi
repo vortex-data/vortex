@@ -41,11 +41,18 @@ class VortexWriteOptions:
     @staticmethod
     def compact() -> VortexWriteOptions: ...
     def with_edition(self, edition: str) -> VortexWriteOptions: ...
-    @staticmethod
+    def with_content_defined_chunking(
+        self,
+        *,
+        min_chunk_bytes: int | None = None,
+        max_chunk_bytes: int | None = None,
+        boundary_mask_bits: int | None = None,
+    ) -> VortexWriteOptions: ...
     def write(
+        self,
         iter: IntoArrayIterator,
         path: str,
         *,
         store: ObjectStore | None = None,
-    ) -> VortexWriteOptions: ...
+    ) -> None: ...
     def write_to(self, iter: IntoArrayIterator, output: _BinaryOutput) -> None: ...
