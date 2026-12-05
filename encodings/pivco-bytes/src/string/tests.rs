@@ -203,6 +203,24 @@ fn sparse_filter_and_take() -> VortexResult<()> {
     Ok(())
 }
 
+/// Takes that repeat rows spanning several blocks return every copy, in the requested order.
+#[test]
+fn take_repeats_multi_block_rows() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = VarBinArray::from_iter(
+        (0..50).map(|i| Some(format!("{i:03}-").repeat(40 + i % 5))),
+        DType::Utf8(Nullability::NonNullable),
+    )
+    .into_array();
+    let encoded = encode(&input, SMALL_BLOCKS)?;
+
+    let indices = PrimitiveArray::from_iter([7u32, 30, 7, 2, 30, 7, 49]).into_array();
+    let actual = DictArray::try_new(indices.clone(), encoded)?.into_array();
+    let expected = DictArray::try_new(indices, input)?.into_array();
+    assert_arrays_eq!(actual, expected, &mut ctx);
+    Ok(())
+}
+
 #[test]
 fn byte_length_reads_offsets() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
