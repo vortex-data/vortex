@@ -17,7 +17,7 @@ use vortex_functions::builtins::ArrayFunctions;
 use vortex_mask::Mask;
 
 /// Removes redundant validity beneath null struct rows before writing a field on its own.
-pub(super) fn normalize_field(
+pub(in crate::layouts) fn normalize_field(
     array: ArrayRef,
     visible: &Mask,
     ctx: &mut ExecutionCtx,
