@@ -62,6 +62,11 @@ impl ExtDTypeRef {
         self.nullability().is_nullable()
     }
 
+    /// Whether both metadata and storage permit non-nullable values.
+    pub(crate) fn has_non_nullable_form(&self) -> bool {
+        self.0.has_non_nullable_form()
+    }
+
     /// Returns a new [`ExtDTypeRef`] with the given nullability.
     pub fn with_nullability(&self, nullability: Nullability) -> Self {
         if self.nullability() == nullability {

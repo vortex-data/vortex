@@ -13,6 +13,8 @@ use vortex_session::VortexSession;
 pub mod array;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod corruption;
+#[cfg(feature = "native")]
+pub mod enums;
 pub mod error;
 // File module only available for native builds (requires vortex-file which uses tokio)
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]

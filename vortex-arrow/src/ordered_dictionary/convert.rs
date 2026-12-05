@@ -84,19 +84,10 @@ pub(crate) fn import_ordered_dictionary(
         ))
     })?;
 
-    // A non-nullable import fills null keys with code zero, which must name a variant.
-    let keys = dict.keys();
-    vortex_ensure!(
-        field.is_nullable() || keys.is_empty() || !metadata.is_empty(),
-        "non-nullable Arrow field {:?} must have a variant for its {} rows, got none",
-        field.name(),
-        keys.len()
-    );
-
     let nullability = Nullability::from(field.is_nullable());
-    let codes = from_arrow_dyn(keys, field.is_nullable())?
-        .cast(DType::Primitive(PType::U32, nullability))?;
     let ext_dtype = ExtDType::<Enum>::try_new(metadata, nullability)?.erased();
+    let codes = from_arrow_dyn(dict.keys(), field.is_nullable())?
+        .cast(DType::Primitive(PType::U32, nullability))?;
 
     Ok(ExtensionArray::try_new(ext_dtype, codes)?.into_array())
 }
@@ -267,6 +258,20 @@ mod tests {
             .arrow()
             .from_arrow_array(dict, &field);
         assert!(result.is_err_and(|err| err.to_string().contains(message)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_rejects_non_nullable_empty_enum() -> VortexResult<()> {
+        let dict = Arc::new(DictionaryArray::try_new(
+            UInt32Array::from(Vec::<u32>::new()),
+            Arc::new(StringArray::from(Vec::<&str>::new())),
+        )?);
+        let field = Field::new("e", dict.data_type().clone(), false).with_dict_is_ordered(true);
+        let result = VortexSession::empty()
+            .arrow()
+            .from_arrow_array(dict, &field);
+        assert!(result.is_err_and(|err| err.to_string().contains("must be nullable")));
         Ok(())
     }
 

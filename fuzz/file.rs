@@ -28,6 +28,7 @@ use vortex_utils::aliases::hash_set::HashSet;
 use crate::FUZZ_FILE_ARRAY_MAX_LEN;
 use crate::SESSION;
 use crate::array::arbitrary_array;
+use crate::enums::EnumInput;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WriteSettings {
@@ -119,6 +120,24 @@ pub struct FuzzFileAction {
 
 impl<'a> Arbitrary<'a> for FuzzFileAction {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        if u.peek_bytes(1) == Some(&[0xff]) {
+            u.bytes(1)?;
+            let len = u.int_in_range(0..=FUZZ_FILE_ARRAY_MAX_LEN)?;
+            let nullable = u.arbitrary()?;
+            let array = EnumInput::arbitrary(u, len, nullable)?.array();
+            let mut write_settings = WriteSettings::arbitrary(u)?;
+
+            // Enum is registered in the session but is not yet part of an edition.
+            write_settings.disable_editions = true;
+
+            return Ok(Self {
+                array,
+                projection_expr: None,
+                filter_expr: None,
+                write_settings,
+            });
+        }
+
         let (array, write_settings) = file_input(u)?;
         let dtype = array.dtype().clone();
         Ok(FuzzFileAction {
