@@ -24,6 +24,7 @@ use crate::BufferAllocatorRef;
 use crate::BufferBacking;
 use crate::BufferMut;
 use crate::ByteBuffer;
+use crate::Owner;
 use crate::debug::TruncatedDebug;
 use crate::trusted_len::TrustedLen;
 
@@ -51,23 +52,35 @@ use crate::trusted_len::TrustedLen;
 /// use vortex_buffer::{Alignment, Buffer};
 /// let _ = Buffer::<()>::from_bytes_aligned(Bytes::new(), Alignment::none());
 /// ```
+///
+/// A buffer is a shared handle: every clone hands out `&[T]` to the same elements. Like `Arc<T>`,
+/// it can only cross threads when `T` can be shared between them, so a `Cell` cannot be raced:
+///
+/// ```compile_fail
+/// use std::cell::Cell;
+/// use vortex_buffer::BufferMut;
+/// let a = BufferMut::<Cell<u8>>::empty().freeze();
+/// let b = a.clone();
+/// std::thread::spawn(move || drop(b));
+/// ```
 #[derive(Clone)]
 pub struct Buffer<T> {
     /// The first element in this view; may dangle for an empty buffer.
     pub(crate) ptr: NonNull<T>,
     /// The number of initialized `T` values visible from `ptr`.
     pub(crate) length: usize,
-    /// The minimum alignment promised for `ptr` and preserved by aligned slices.
+    /// The alignment declared for `ptr`. Slicing lowers it to what the new start satisfies.
     pub(crate) alignment: Alignment,
     /// Shared ownership of the storage containing `ptr`, if any; `Buffer::empty` has no backing.
     pub(crate) backing: Option<Arc<BufferBacking>>,
 }
 
-// SAFETY: Buffer is an immutable view over backing memory. Its pointer remains valid while the
-// backing is live, and sharing elements follows the same bounds as sharing a slice.
-unsafe impl<T: Send> Send for Buffer<T> {}
+// SAFETY: Buffer is an immutable view over backing memory whose pointer remains valid while the
+// backing is live. It is a shared handle, so it follows `Arc<[T]>`: sending one clone to another
+// thread shares the elements with every other clone, which needs `T: Sync` as well as `T: Send`.
+unsafe impl<T: Send + Sync> Send for Buffer<T> {}
 // SAFETY: see the Send implementation above.
-unsafe impl<T: Sync> Sync for Buffer<T> {}
+unsafe impl<T: Send + Sync> Sync for Buffer<T> {}
 
 impl<T> Default for Buffer<T> {
     fn default() -> Self {
@@ -117,6 +130,10 @@ impl<T> Buffer<T> {
         length: usize,
         alignment: Alignment,
     ) -> Self {
+        if allocation.size() == 0 && allocation.allocator().is_statically_allocated() {
+            debug_assert_eq!(length, 0);
+            return Self::empty_aligned(alignment);
+        }
         // SAFETY: BufferMut keeps offset within allocation, including for empty buffers.
         let ptr = unsafe { allocation.ptr().add(offset).cast() };
         Self {
@@ -161,12 +178,10 @@ impl<T> Buffer<T> {
         }
     }
 
-    /// Returns a new `Buffer<T>` copied from the provided `Vec<T>`, `&[T]`, etc.
+    /// Returns a new `Buffer<T>` copied from the provided slice.
     ///
-    /// Due to our underlying usage of `bytes::Bytes`, we are unable to take zero-copy ownership
-    /// of the provided `Vec<T>` while maintaining the ability to convert it back into a mutable
-    /// buffer. We could fix this by forking `Bytes`, or in many other complex ways, but for now
-    /// callers should prefer to construct `Buffer<T>` from a `BufferMut<T>`.
+    /// Prefer `Buffer::from(vec)` or [`Buffer::from_owner`] to adopt an existing allocation
+    /// without copying.
     pub fn copy_from(values: impl AsRef<[T]>) -> Self
     where
         T: Copy,
@@ -277,6 +292,40 @@ impl<T> Buffer<T> {
         T: Copy,
     {
         BufferMut::full_in(item, len, allocator).freeze()
+    }
+
+    /// Adopt the values `owner` holds without copying them, keeping `owner` alive until the last
+    /// buffer reading them is dropped.
+    ///
+    /// The buffer only ever reads `owner.as_ref()`, so [`try_into_mut`](Self::try_into_mut) will
+    /// not hand it out for writing. Adopt with [`BufferMut::from_owner`] to write in place.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use vortex_buffer::Buffer;
+    ///
+    /// let shared: Arc<[i32]> = Arc::from(vec![1, 2, 3]);
+    /// let buffer = Buffer::from_owner(Arc::clone(&shared));
+    /// assert_eq!(buffer.as_ptr(), shared.as_ptr());
+    /// ```
+    pub fn from_owner<O>(owner: O) -> Self
+    where
+        O: AsRef<[T]> + Send + 'static,
+    {
+        const { assert!(size_of::<T>() != 0, "ZSTs are not supported") };
+        if owner.as_ref().is_empty() {
+            return Self::empty();
+        }
+        let (owner, (ptr, length)) = Owner::new(owner, |owner| {
+            let values = owner.as_ref();
+            (NonNull::from(values).cast::<T>(), values.len())
+        });
+        Self {
+            ptr,
+            length,
+            alignment: Alignment::of::<T>(),
+            backing: Some(Arc::new(BufferBacking::External(owner))),
+        }
     }
 
     /// Create a `Buffer<T>` zero-copy from a `ByteBuffer`.
@@ -429,26 +478,32 @@ impl<T> Buffer<T> {
 
     /// Returns a slice of self for the provided range.
     ///
+    /// The slice reports the largest alignment that both this buffer's alignment and its own start
+    /// satisfy, which is never less than `T`'s. Cutting at an offset that does not preserve the
+    /// buffer's alignment lowers it rather than failing; use
+    /// [`slice_with_alignment`](Self::slice_with_alignment) to require one.
+    ///
     /// # Panics
     ///
     /// Requires that `begin <= end` and `end <= self.len()`.
-    /// Also requires that both `begin` and `end` are aligned to the buffer's required alignment.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub fn slice(&self, range: impl RangeBounds<usize>) -> Self {
-        self.slice_with_alignment(range, self.alignment)
-    }
-
-    /// Returns a slice of self for the provided range, with no guarantees about the resulting
-    /// alignment.
-    ///
-    /// # Panics
-    ///
-    /// Requires that `begin <= end` and `end <= self.len()`.
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    pub fn slice_unaligned(&self, range: impl RangeBounds<usize>) -> Self {
-        self.slice_with_alignment(range, Alignment::of::<u8>())
+        let (begin, end) = self.resolve_range(range);
+        if end == begin {
+            // We prefer to return a new empty buffer instead of sharing this one and creating a
+            // strong reference just to hold an empty slice.
+            return Self::empty_aligned(self.alignment);
+        }
+        Self {
+            // SAFETY: begin is in bounds.
+            ptr: unsafe { self.ptr.add(begin) },
+            length: end - begin,
+            alignment: self
+                .alignment
+                .min(Alignment::of_offset(begin * size_of::<T>())),
+            backing: self.backing.clone(),
+        }
     }
 
     /// Returns a slice of self for the provided range, ensuring the resulting slice has the
@@ -456,13 +511,37 @@ impl<T> Buffer<T> {
     ///
     /// # Panics
     ///
-    /// Requires that `begin <= end` and `end <= self.len()`.
-    /// Also requires that both `begin` and `end` are aligned to the given alignment.
+    /// Requires that `begin <= end` and `end <= self.len()`, that `alignment` is at least `T`'s,
+    /// and that the slice starts at an address aligned to `alignment`.
     pub fn slice_with_alignment(
         &self,
         range: impl RangeBounds<usize>,
         alignment: Alignment,
     ) -> Self {
+        if !alignment.is_aligned_to(Alignment::of::<T>()) {
+            vortex_panic!("Slice alignment must at least align to type T")
+        }
+        let (begin, end) = self.resolve_range(range);
+        if end == begin {
+            return Self::empty_aligned(alignment);
+        }
+        // SAFETY: begin is in bounds.
+        let ptr = unsafe { self.ptr.add(begin) };
+        if !alignment.is_ptr_aligned(ptr.as_ptr()) {
+            slice_start_misaligned(alignment, begin * size_of::<T>());
+        }
+        Self {
+            ptr,
+            length: end - begin,
+            alignment,
+            backing: self.backing.clone(),
+        }
+    }
+
+    /// Resolve `range` to element indices `begin..end`, checked against the length.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn resolve_range(&self, range: impl RangeBounds<usize>) -> (usize, usize) {
         let len = self.len();
         let begin = match range.start_bound() {
             Bound::Included(&n) => n,
@@ -481,28 +560,7 @@ impl<T> Buffer<T> {
         if end > len {
             slice_range_out_of_bounds(end, len);
         }
-
-        if end == begin {
-            // We prefer to return a new empty buffer instead of sharing this one and creating a
-            // strong reference just to hold an empty slice.
-            return Self::empty_aligned(alignment);
-        }
-
-        let begin_byte = begin * size_of::<T>();
-        if !alignment.is_offset_aligned(begin_byte) {
-            slice_start_misaligned(alignment, begin_byte);
-        }
-        if !alignment.is_aligned_to(Alignment::of::<T>()) {
-            vortex_panic!("Slice alignment must at least align to type T")
-        }
-
-        Self {
-            // SAFETY: begin is in bounds and the alignment check applies to the new pointer.
-            ptr: unsafe { self.ptr.add(begin) },
-            length: end - begin,
-            alignment,
-            backing: self.backing.clone(),
-        }
+        (begin, end)
     }
 
     /// Returns a slice of self that is equivalent to the given subset.
@@ -513,10 +571,21 @@ impl<T> Buffer<T> {
     ///
     /// # Panics:
     /// Requires that the given sub slice is in fact contained within the Bytes buffer; otherwise this function will panic.
+    ///
+    /// Like [`slice`](Self::slice), the result reports the largest alignment that both this
+    /// buffer's alignment and the subset's start satisfy.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub fn slice_ref(&self, subset: &[T]) -> Self {
-        self.slice_ref_with_alignment(subset, Alignment::of::<T>())
+        let alignment = if subset.is_empty() {
+            self.alignment
+        } else {
+            // A subset outside the buffer wraps to a meaningless offset, which only lowers the
+            // alignment asked for; `slice_ref_with_alignment` rejects the subset itself.
+            let offset = subset.as_ptr().addr().wrapping_sub(self.as_ptr().addr());
+            self.alignment.min(Alignment::of_offset(offset))
+        };
+        self.slice_ref_with_alignment(subset, alignment)
     }
 
     /// Returns a slice of self that is equivalent to the given subset.
@@ -648,6 +717,71 @@ impl<T> Buffer<T> {
                 backing: Some(backing),
             }),
         }
+    }
+
+    /// Hand the buffer over as a `Vec<T>` without copying, if it is the only handle to its memory
+    /// and that memory is exactly what a `Vec<T>` would free. See [`BufferMut::try_into_vec`].
+    ///
+    /// ```
+    /// use vortex_buffer::Buffer;
+    ///
+    /// let values = vec![1i64, 2, 3];
+    /// let ptr = values.as_ptr();
+    /// let buffer = Buffer::from(values);
+    /// let values = buffer.try_into_vec().expect("adopted from a Vec and not shared");
+    /// assert_eq!(values.as_ptr(), ptr);
+    /// ```
+    pub fn try_into_vec(self) -> Result<Vec<T>, Self> {
+        let Some(backing) = self.backing.as_deref() else {
+            debug_assert_eq!(self.length, 0);
+            return Ok(Vec::new());
+        };
+        let BufferBacking::Owned(allocation) = backing else {
+            return Err(self);
+        };
+        if allocation.size() == 0 {
+            debug_assert_eq!(self.length, 0);
+            return Ok(Vec::new());
+        }
+        if !allocation.can_into_vec(self.ptr) {
+            return Err(self);
+        }
+
+        let Self {
+            ptr,
+            length,
+            alignment,
+            backing,
+        } = self;
+        let Some(backing) = backing else {
+            unreachable!()
+        };
+        match Arc::try_unwrap(backing) {
+            Ok(BufferBacking::Owned(allocation)) => {
+                // SAFETY: `can_into_vec` verified layout/alignment/offset, and the first `length`
+                // elements at `ptr` are initialized.
+                Ok(unsafe { allocation.into_vec_unchecked(length) })
+            }
+            Ok(_) => unreachable!(),
+            Err(backing) => Err(Self {
+                ptr,
+                length,
+                alignment,
+                backing: Some(backing),
+            }),
+        }
+    }
+
+    /// Convert the buffer into a `Vec<T>`, without copying where [`try_into_vec`] can and with a
+    /// copy otherwise.
+    ///
+    /// [`try_into_vec`]: Self::try_into_vec
+    pub fn into_vec(self) -> Vec<T>
+    where
+        T: Copy,
+    {
+        self.try_into_vec()
+            .unwrap_or_else(|buffer| buffer.as_slice().to_vec())
     }
 
     /// Convert self into `BufferMut<T>`, cloning the data if there are multiple strong references.
@@ -824,24 +958,12 @@ where
 {
     fn from(value: Vec<T>) -> Self {
         const { assert!(size_of::<T>() != 0, "ZSTs are not supported") };
-        let length = value.len();
-        let alignment = Alignment::of::<T>();
         if std::mem::needs_drop::<T>() {
-            if length == 0 {
-                return Self::empty_aligned(alignment);
-            }
             // Keep the typed owner so its elements are dropped.
-            Self {
-                ptr: NonNull::new(value.as_ptr().cast_mut())
-                    .vortex_expect("a Vec always has a non-null pointer"),
-                length,
-                alignment,
-                backing: Some(Arc::new(BufferBacking::External {
-                    _owner: Box::new(value),
-                })),
-            }
+            Self::from_owner(value)
         } else {
-            Self::from_allocation(Allocation::from_vec(value), 0, length, alignment)
+            let length = value.len();
+            Self::from_allocation(Allocation::from_vec(value), 0, length, Alignment::of::<T>())
         }
     }
 }
@@ -873,16 +995,10 @@ impl Buf for ByteBuffer {
             *self = Self::empty_aligned(self.alignment);
             return;
         }
-        if !self.alignment.is_offset_aligned(cnt) {
-            vortex_panic!(
-                "Cannot advance buffer by {} items, resulting alignment is not {}",
-                cnt,
-                self.alignment
-            );
-        }
         // SAFETY: cnt is within the initialized byte range.
         self.ptr = unsafe { self.ptr.add(cnt) };
         self.length -= cnt;
+        self.alignment = self.alignment.min(Alignment::of_offset(cnt));
     }
 }
 
@@ -918,9 +1034,9 @@ pub struct BufferIterator<T: Copy> {
 }
 
 // SAFETY: `BufferIterator` is a `Buffer<T>` plus two cursors into it, so it can safely be
-// `Send`/`Sync` exactly when `Buffer<T>` is. Same bounds as `std::vec::IntoIter`.
-unsafe impl<T: Copy + Send> Send for BufferIterator<T> {}
-unsafe impl<T: Copy + Sync> Sync for BufferIterator<T> {}
+// `Send`/`Sync` exactly when `Buffer<T>` is.
+unsafe impl<T: Copy + Send + Sync> Send for BufferIterator<T> {}
+unsafe impl<T: Copy + Send + Sync> Sync for BufferIterator<T> {}
 
 impl<T: Copy> Iterator for BufferIterator<T> {
     type Item = T;
@@ -1089,23 +1205,57 @@ mod test {
     }
 
     #[test]
-    fn slice_unaligned() {
-        let buf = buffer![0i32, 1, 2, 3, 4].into_byte_buffer();
-        // With a regular slice, this would panic. See [`slice_bad_alignment`].
-        let sliced = buf.slice_unaligned(1..2);
-        // Verify the slice has the expected length (1 byte from index 1 to 2).
-        assert_eq!(sliced.len(), 1);
-        // The original buffer has i32 values [0, 1, 2, 3, 4].
-        // In little-endian bytes, 0i32 = [0, 0, 0, 0], so byte at index 1 is 0.
-        assert_eq!(sliced.as_slice(), &[0]);
+    fn slicing_off_the_alignment_lowers_it() {
+        let buf = Buffer::<u8>::copy_from_aligned([0u8; 128], Alignment::new(64));
+        assert_eq!(buf.alignment(), Alignment::new(64));
+
+        // A cut on a multiple of the alignment keeps it, and one elsewhere lowers it to what the
+        // offset still satisfies, never above the buffer's own.
+        assert_eq!(buf.slice(64..).alignment(), Alignment::new(64));
+        assert_eq!(buf.slice(0..8).alignment(), Alignment::new(64));
+        assert_eq!(buf.slice(16..32).alignment(), Alignment::new(16));
+        assert_eq!(buf.slice(1..2).alignment(), Alignment::none());
+
+        // Whatever it reports, the address satisfies.
+        for begin in 0..64 {
+            let slice = buf.slice(begin..);
+            assert!(slice.alignment().is_ptr_aligned(slice.as_ptr()));
+        }
     }
 
     #[test]
-    #[should_panic]
-    fn slice_bad_alignment() {
+    fn typed_slices_never_drop_below_the_element_alignment() {
+        let buf = Buffer::<u32>::copy_from_aligned([0u32; 32], Alignment::new(64));
+        assert_eq!(buf.slice(1..).alignment(), Alignment::of::<u32>());
+        assert_eq!(buf.slice(2..).alignment(), Alignment::new(8));
+    }
+
+    #[test]
+    fn slice_ref_and_advance_lower_the_alignment_too() {
+        let mut buf = Buffer::<u8>::copy_from_aligned([0u8; 128], Alignment::new(64));
+        assert_eq!(buf.slice_ref(&buf[32..40]).alignment(), Alignment::new(32));
+
+        buf.advance(64);
+        assert_eq!(buf.alignment(), Alignment::new(64));
+        buf.advance(4);
+        assert_eq!(buf.alignment(), Alignment::new(4));
+        assert!(buf.alignment().is_ptr_aligned(buf.as_ptr()));
+    }
+
+    #[test]
+    #[should_panic(expected = "range start must be aligned")]
+    fn slice_with_alignment_still_asserts() {
         let buf = buffer![0i32, 1, 2, 3, 4].into_byte_buffer();
-        // We should only be able to slice this buffer on 4-byte (i32) boundaries.
-        buf.slice(1..2);
+        buf.slice_with_alignment(1..2, Alignment::of::<i32>());
+    }
+
+    #[test]
+    #[should_panic(expected = "range start must be aligned")]
+    fn slice_with_alignment_checks_the_address_when_raising() {
+        let buf = Buffer::<u8>::copy_from_aligned([0u8; 128], Alignment::new(64));
+        let promised_less = buf.slice_with_alignment(8.., Alignment::new(8));
+        // The offset 64 is a multiple of 64, but it lands 72 bytes into a 64-aligned buffer.
+        promised_less.slice_with_alignment(64.., Alignment::new(64));
     }
 
     #[test]
@@ -1254,6 +1404,23 @@ mod test {
     }
 
     #[test]
+    fn failed_try_into_vec_preserves_backing_arc() {
+        let buffer = Buffer::<u32>::copy_from([1, 2, 3]);
+        let Some(original_backing) = buffer.backing.as_ref() else {
+            panic!("non-empty buffer has no backing")
+        };
+        let backing_ptr = Arc::as_ptr(original_backing);
+
+        let Err(buffer) = buffer.try_into_vec() else {
+            panic!("over-aligned Vortex allocation cannot become a Vec")
+        };
+        let Some(new_backing) = buffer.backing.as_ref() else {
+            panic!("buffer lost backing on failed try_into_vec")
+        };
+        assert_eq!(Arc::as_ptr(new_backing), backing_ptr);
+    }
+
+    #[test]
     fn from_u8_vec_preserves_capacity() {
         let mut vec = Vec::with_capacity(16);
         vec.extend([1u8, 2, 3]);
@@ -1339,7 +1506,7 @@ mod test {
     }
 
     #[test]
-    fn test_slice_unaligned_end_pos() {
+    fn slice_end_need_not_be_aligned() {
         let data = vec![0u8; 2];
         // Overalign the u8 vector.
         let aligned_buffer = Buffer::copy_from_aligned(&data, Alignment::new(8));
@@ -1519,8 +1686,7 @@ mod test {
         );
         assert_panics_with(
             || {
-                let bytes = ByteBuffer::copy_from_aligned([0u8; 8], Alignment::new(4))
-                    .slice_unaligned(1..5);
+                let bytes = ByteBuffer::copy_from_aligned([0u8; 8], Alignment::new(4)).slice(1..5);
                 drop(Buffer::<u32>::from_byte_buffer(bytes));
             },
             "Buffer must align to the requested alignment",
@@ -1658,7 +1824,7 @@ mod test {
         assert_eq!(ensured.as_ptr(), ptr);
         assert_eq!(ensured.alignment(), Alignment::new(8));
 
-        let unaligned = buf.slice_unaligned(1..5);
+        let unaligned = buf.slice(1..5);
         let unaligned_ptr = unaligned.as_ptr();
         let realigned = unaligned.aligned(Alignment::new(4));
         assert_ne!(realigned.as_ptr(), unaligned_ptr);
@@ -1684,18 +1850,11 @@ mod test {
     fn ensure_aligned_and_advance_invalid_inputs_panic() {
         assert_panics_with(
             || {
-                let unaligned = ByteBuffer::copy_from_aligned([0u8; 8], Alignment::new(8))
-                    .slice_unaligned(1..5);
+                let unaligned =
+                    ByteBuffer::copy_from_aligned([0u8; 8], Alignment::new(8)).slice(1..5);
                 drop(unaligned.ensure_aligned(Alignment::new(4)));
             },
             "Buffer is not aligned to requested alignment 4",
-        );
-        assert_panics_with(
-            || {
-                let mut buf = ByteBuffer::copy_from_aligned([0u8; 8], Alignment::new(4));
-                buf.advance(1);
-            },
-            "Cannot advance buffer by 1 items, resulting alignment is not 4",
         );
         assert_panics_with(
             || {
@@ -1763,7 +1922,7 @@ mod test {
     #[case::align_64(Alignment::new(64))]
     fn test_from_byte_buffer_aligned_empty_unaligned_drops_backing(#[case] alignment: Alignment) {
         let base = ByteBuffer::copy_from_aligned([0u8; 8], Alignment::new(8));
-        let mut empty_unaligned = base.slice_unaligned(1..5);
+        let mut empty_unaligned = base.slice(1..5);
         empty_unaligned.clear();
         assert_eq!(Arc::strong_count(base.backing.as_ref().unwrap()), 2);
 
