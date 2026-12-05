@@ -8,6 +8,7 @@ mod consistency;
 mod nested;
 mod nullability;
 mod primitives;
+mod retained_size;
 mod round_trip;
 
 use std::sync::LazyLock;

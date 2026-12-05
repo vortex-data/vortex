@@ -5,12 +5,15 @@
 
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::mem::size_of;
 
 use itertools::Itertools;
 use vortex_buffer::BufferString;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
 use vortex_error::vortex_panic;
+use vortex_utils::ProjectRetainedSize;
+use vortex_utils::RetainedSize;
 
 use crate::dtype::DType;
 use crate::scalar::DecimalValue;
@@ -42,6 +45,32 @@ pub enum ScalarValue {
     Union(UnionValue),
     /// A row-specific scalar wrapped by `DType::Variant`.
     Variant(Box<Scalar>),
+}
+
+impl ProjectRetainedSize for ScalarValue {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        match self {
+            Self::Utf8(value) => size.visit_buffer(value.inner().as_ref()),
+            Self::Binary(value) => size.visit_buffer(value.as_ref()),
+            Self::Tuple(values) => {
+                size.add_bytes(values.capacity().saturating_mul(size_of::<Option<Self>>()));
+                for value in values.iter().flatten() {
+                    value.visit_retained(size);
+                }
+            }
+            Self::Union(value) => {
+                if let Some(value) = value.child_value() {
+                    size.add_bytes(size_of::<Self>());
+                    value.visit_retained(size);
+                }
+            }
+            Self::Variant(value) => {
+                size.add_bytes(size_of::<Scalar>());
+                value.visit_retained(size);
+            }
+            Self::Bool(_) | Self::Primitive(_) | Self::Decimal(_) => {}
+        }
+    }
 }
 
 impl ScalarValue {

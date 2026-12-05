@@ -10,9 +10,12 @@
 use core::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use itertools::Itertools;
+use vortex_utils::ProjectRetainedSize;
+use vortex_utils::RetainedSize;
 use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::dtype::DType;
@@ -209,6 +212,17 @@ impl FieldPath {
     pub fn overlap(&self, other: &FieldPath) -> bool {
         let min_len = self.0.len().min(other.0.len());
         self.0.iter().take(min_len).eq(other.0.iter().take(min_len))
+    }
+}
+
+impl ProjectRetainedSize for FieldPath {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.add_bytes(self.0.capacity().saturating_mul(size_of::<Field>()));
+        for field in &self.0 {
+            if let Field::Name(name) = field {
+                name.visit_retained(size);
+            }
+        }
     }
 }
 
