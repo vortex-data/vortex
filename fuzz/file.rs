@@ -124,7 +124,7 @@ impl<'a> Arbitrary<'a> for FuzzFileAction {
             u.bytes(1)?;
             let len = u.int_in_range(0..=FUZZ_FILE_ARRAY_MAX_LEN)?;
             let nullable = u.arbitrary()?;
-            let array = EnumInput::arbitrary(u, len, nullable)?.array();
+            let array = EnumInput::arbitrary(u, len, nullable)?.encoded(u)?;
 
             return Ok(Self {
                 array,

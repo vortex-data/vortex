@@ -4,9 +4,9 @@
 //! Fuzzer target for testing compressed encoding canonicalization and BtrBlocks round-trips.
 //!
 //! Generates arbitrary standalone compressed encodings (`Dict`, `Constant`, `RunEnd`) as well as
-//! `BtrBlocksCompressor` outputs with random scheme exclusions (and optional compact preset), then
-//! verifies `RecursiveCanonical`, `slice`, `take`, and `filter` equivalence against canonical
-//! reference execution.
+//! enum arrays with encoded codes, and `BtrBlocksCompressor` outputs with random scheme exclusions
+//! (and optional compact preset), then verifies `RecursiveCanonical`, `slice`, `take`, and
+//! `filter` equivalence against canonical reference execution.
 
 #![no_main]
 
@@ -33,6 +33,7 @@ use vortex_fuzz::SESSION;
 use vortex_fuzz::array::FUZZ_ARRAY_MAX_LEN;
 use vortex_fuzz::array::arbitrary_array;
 use vortex_fuzz::array::assert_array_eq;
+use vortex_fuzz::enums::EnumInput;
 use vortex_fuzz::error::Backtrace;
 use vortex_fuzz::error::VortexFuzzError;
 use vortex_fuzz::error::VortexFuzzResult;
@@ -48,15 +49,17 @@ enum EncodingKind {
     Constant,
     RunEnd,
     BtrBlocksExcluded,
+    Enum,
 }
 
 impl<'a> Arbitrary<'a> for EncodingKind {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        match u.int_in_range(0..=3)? {
+        match u.int_in_range(0..=4)? {
             0 => Ok(EncodingKind::Dict),
             1 => Ok(EncodingKind::Constant),
             2 => Ok(EncodingKind::RunEnd),
             3 => Ok(EncodingKind::BtrBlocksExcluded),
+            4 => Ok(EncodingKind::Enum),
             _ => unreachable!(),
         }
     }
@@ -107,6 +110,11 @@ impl<'a> Arbitrary<'a> for FuzzCompressRoundtrip {
             EncodingKind::RunEnd => {
                 CompressTarget::Encoded(ArbitraryRunEndArray::arbitrary(u)?.0.into_array())
             }
+            EncodingKind::Enum => {
+                let len = u.int_in_range(0..=FUZZ_ARRAY_MAX_LEN)?;
+                let nullable = u.arbitrary()?;
+                CompressTarget::Encoded(EnumInput::arbitrary(u, len, nullable)?.encoded(u)?)
+            }
             EncodingKind::BtrBlocksExcluded => {
                 let scheme_mask: u32 = u.arbitrary()?;
                 let compact: bool = u.arbitrary()?;
@@ -151,6 +159,12 @@ impl<'a> Arbitrary<'a> for FuzzCompressRoundtrip {
 }
 
 fn arbitrary_btrblocks_input(u: &mut Unstructured<'_>) -> arbitrary::Result<ArrayRef> {
+    if u.peek_bytes(1) == Some(&[0xff]) {
+        u.bytes(1)?;
+        let len = u.int_in_range(0..=FUZZ_ARRAY_MAX_LEN)?;
+        let nullable = u.arbitrary()?;
+        return Ok(EnumInput::arbitrary(u, len, nullable)?.array());
+    }
     arbitrary_array(u, 0..=FUZZ_ARRAY_MAX_LEN)
 }
 

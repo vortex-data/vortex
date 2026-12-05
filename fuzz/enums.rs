@@ -9,13 +9,21 @@
 use arbitrary::Unstructured;
 use vortex::encodings::enums::Enum;
 use vortex::encodings::enums::EnumMetadata;
+use vortex::encodings::fastlanes::BitPacked;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::DictArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::RunEnd;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::extension::ExtDType;
+use vortex_array::scalar::Scalar;
 use vortex_error::VortexExpect;
+
+use crate::SESSION;
 
 /// Ordered variants and nullable row codes for one enum array.
 #[derive(Debug)]
@@ -60,6 +68,41 @@ impl EnumInput {
     /// Wrap the original codes as primitive storage.
     pub fn array(&self) -> ArrayRef {
         self.wrap(self.primitive_codes())
+    }
+
+    /// Select a code encoding, including a constant based on the first row's code.
+    pub fn encoded(&self, u: &mut Unstructured<'_>) -> arbitrary::Result<ArrayRef> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let count = u32::try_from(self.variants.len()).vortex_expect("variant count fits u32");
+        let codes = match u.int_in_range(0u8..=3)? {
+            0 => RunEnd::encode(self.primitive_codes(), &mut ctx)
+                .vortex_expect("enum codes are primitive")
+                .into_array(),
+            1 => BitPacked::encode(
+                &self.primitive_codes(),
+                u8::try_from(count.saturating_sub(1).max(1).ilog2() + 1)
+                    .vortex_expect("bit width fits u8"),
+                &mut ctx,
+            )
+            .vortex_expect("enum codes fit the bit width")
+            .into_array(),
+            2 => DictArray::new(
+                self.primitive_codes(),
+                PrimitiveArray::from_iter(0..count).into_array(),
+            )
+            .into_array(),
+            3 => {
+                let code = self.codes.first().copied().flatten();
+                let scalar = match self.nullability {
+                    Nullability::Nullable => Scalar::from(code),
+                    Nullability::NonNullable => Scalar::from(code.unwrap_or(0)),
+                };
+                ConstantArray::new(scalar, self.codes.len()).into_array()
+            }
+            _ => unreachable!(),
+        };
+
+        Ok(self.wrap(codes))
     }
 
     fn primitive_codes(&self) -> ArrayRef {
