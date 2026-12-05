@@ -82,9 +82,9 @@ impl Default for PlanReuse {
 enum PlanReuseMode {
     /// Shared mode: `next_step` and `replace`/`keep` mutate the cached plan directly.
     Shared(Option<CachedPlan>),
-    /// Detached single-chunk mode created by [`PlanReuse::next_chunk`]: replays a pre-decided
+    /// Detached single-chunk mode created by [`PlanReuseWave::next_chunk`]: replays a pre-decided
     /// [`Step`] without mutating the parent and records any [`PlanUpdate`] for
-    /// [`PlanReuse::commit`] to apply in chunk order.
+    /// [`PlanReuseWave::commit`] to apply in chunk order.
     Detached {
         /// The pre-decided step reserved for this chunk.
         step: Option<Step>,
@@ -144,6 +144,105 @@ enum Step {
     Challenge(CachedPlan),
 }
 
+/// A reserved wave of chunks sharing a single [`PlanReuse`] snapshot.
+///
+/// Reserving every chunk in a wave through [`next_chunk`](Self::next_chunk) before calling
+/// [`commit`](Self::commit) guarantees that concurrent compression within the wave never observes
+/// partial updates from earlier chunks in the same wave, and committing the wave's chunks in
+/// stream order applies plan updates deterministically before the next wave begins.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PlanReuseWave {
+    options: PlanReuseOptions,
+    snapshot: Option<CachedPlan>,
+}
+
+impl PlanReuseWave {
+    /// Reserves the step for the next chunk in stream order within this wave and returns a
+    /// detached [`PlanReuse`] for compressing that chunk concurrently.
+    pub fn next_chunk(&mut self) -> PlanReuse {
+        let step = step_from_cached(&mut self.snapshot, self.options);
+        PlanReuse {
+            options: self.options,
+            state: Mutex::new(PlanReuseMode::Detached {
+                step: Some(step),
+                update: None,
+            }),
+        }
+    }
+
+    /// Commits all detached chunks from this wave onto `reuse` in stream order.
+    ///
+    /// Consuming `self` ensures no further chunks can be reserved in this wave after its updates
+    /// become visible.
+    pub fn commit(self, reuse: &PlanReuse, chunks: impl IntoIterator<Item = PlanReuse>) {
+        let mut state = reuse.state.lock();
+        let PlanReuseMode::Shared(cached) = &mut *state else {
+            return;
+        };
+        if let (Some(entry), Some(snapshot)) = (cached.as_mut(), &self.snapshot) {
+            entry.replays = snapshot.replays;
+        }
+        for chunk in chunks {
+            let PlanReuseMode::Detached { update, .. } = chunk.state.into_inner() else {
+                continue;
+            };
+            match update {
+                Some(PlanUpdate::Replace { plan, ratio }) => {
+                    if matches!(plan.root_decision(), Some(Decision::Scheme(_))) {
+                        let replays = cached.as_ref().map_or(0, |entry| entry.replays);
+                        *cached = Some(CachedPlan {
+                            plan: Arc::new(plan),
+                            ratio,
+                            replays,
+                        });
+                    }
+                }
+                Some(PlanUpdate::Keep {
+                    expected,
+                    plan,
+                    ratio,
+                }) => {
+                    if let Some(entry) = cached.as_mut()
+                        && Arc::ptr_eq(&entry.plan, &expected)
+                    {
+                        if let Some(plan) = plan {
+                            entry.plan = Arc::new(plan);
+                        }
+                        entry.ratio = ratio;
+                    }
+                }
+                Some(PlanUpdate::UpdatePlan { expected, plan }) => {
+                    if let Some(entry) = cached.as_mut()
+                        && Arc::ptr_eq(&entry.plan, &expected)
+                    {
+                        entry.plan = Arc::new(plan);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+/// Computes the next [`Step`] from `cached` and advances its replay counter.
+fn step_from_cached(cached: &mut Option<CachedPlan>, options: PlanReuseOptions) -> Step {
+    let Some(entry) = cached.as_mut() else {
+        return Step::Select;
+    };
+
+    if options
+        .challenge_after
+        .is_some_and(|limit| entry.replays >= limit)
+    {
+        entry.replays = 0;
+        return Step::Challenge(entry.clone());
+    }
+
+    entry.replays += 1;
+    Step::Replay(entry.clone())
+}
+
 impl PlanReuse {
     /// Creates an empty plan cache with the given options.
     ///
@@ -172,41 +271,19 @@ impl PlanReuse {
         }
     }
 
-    /// Reserves the step for the next chunk in stream order and returns a detached `PlanReuse`
-    /// for compressing that chunk concurrently.
+    /// Snapshots the current plan to begin a fixed-size wave of concurrent chunk compressions.
     ///
-    /// Pass the detached value to [`commit`](Self::commit) in chunk order after compression
-    /// finishes so plan replacements and ratio updates happen deterministically.
+    /// Reserve each chunk in the wave with [`PlanReuseWave::next_chunk`] and apply all updates in
+    /// chunk order with [`PlanReuseWave::commit`] before beginning the next wave.
     #[doc(hidden)]
-    pub fn next_chunk(&self) -> Self {
-        let step = self.next_step();
-        Self {
-            options: self.options,
-            state: Mutex::new(PlanReuseMode::Detached {
-                step: Some(step),
-                update: None,
-            }),
-        }
-    }
-
-    /// Applies the plan update recorded by a detached `PlanReuse` from
-    /// [`next_chunk`](Self::next_chunk).
-    #[doc(hidden)]
-    pub fn commit(&self, chunk: Self) {
-        let PlanReuseMode::Detached { update, .. } = chunk.state.into_inner() else {
-            return;
+    pub fn begin_wave(&self) -> PlanReuseWave {
+        let snapshot = match &*self.state.lock() {
+            PlanReuseMode::Shared(cached) => cached.clone(),
+            PlanReuseMode::Detached { .. } => None,
         };
-        match update {
-            // Detached commits preserve the parent's replay counter because `next_chunk` already
-            // reset it on `Challenge` and later chunks in the same wave already incremented it.
-            Some(PlanUpdate::Replace { plan, ratio }) => self.apply_replace(plan, ratio, true),
-            Some(PlanUpdate::Keep {
-                expected,
-                plan,
-                ratio,
-            }) => self.apply_keep(&expected, plan, ratio, true),
-            Some(PlanUpdate::UpdatePlan { expected, plan }) => self.update_plan(&expected, plan),
-            None => {}
+        PlanReuseWave {
+            options: self.options,
+            snapshot,
         }
     }
 
@@ -214,23 +291,7 @@ impl PlanReuse {
     fn next_step(&self) -> Step {
         let mut state = self.state.lock();
         match &mut *state {
-            PlanReuseMode::Shared(cached) => {
-                let Some(entry) = cached.as_mut() else {
-                    return Step::Select;
-                };
-
-                if self
-                    .options
-                    .challenge_after
-                    .is_some_and(|limit| entry.replays >= limit)
-                {
-                    entry.replays = 0;
-                    return Step::Challenge(entry.clone());
-                }
-
-                entry.replays += 1;
-                Step::Replay(entry.clone())
-            }
+            PlanReuseMode::Shared(cached) => step_from_cached(cached, self.options),
             PlanReuseMode::Detached { step, .. } => step.take().unwrap_or(Step::Select),
         }
     }
@@ -238,11 +299,6 @@ impl PlanReuse {
     /// Replaces the cached plan. A plan without a scheme at the root, such as the plan of a
     /// constant chunk, tells nothing about the next chunk, so it is ignored.
     fn replace(&self, plan: CompressionPlan, ratio: f64) {
-        self.apply_replace(plan, ratio, false);
-    }
-
-    /// Replaces the cached plan, optionally preserving `replays` for detached wave commits.
-    fn apply_replace(&self, plan: CompressionPlan, ratio: f64, preserve_replays: bool) {
         if !matches!(plan.root_decision(), Some(Decision::Scheme(_))) {
             return;
         }
@@ -250,15 +306,10 @@ impl PlanReuse {
         let mut state = self.state.lock();
         match &mut *state {
             PlanReuseMode::Shared(cached) => {
-                let replays = if preserve_replays {
-                    cached.as_ref().map_or(0, |entry| entry.replays)
-                } else {
-                    0
-                };
                 *cached = Some(CachedPlan {
                     plan: Arc::new(plan),
                     ratio,
-                    replays,
+                    replays: 0,
                 });
             }
             PlanReuseMode::Detached { update, .. } => {
@@ -275,17 +326,6 @@ impl PlanReuse {
         updated_plan: Option<CompressionPlan>,
         ratio: f64,
     ) {
-        self.apply_keep(expected, updated_plan, ratio, false);
-    }
-
-    /// Keeps the cached plan, optionally preserving `replays` for detached wave commits.
-    fn apply_keep(
-        &self,
-        expected: &Arc<CompressionPlan>,
-        updated_plan: Option<CompressionPlan>,
-        ratio: f64,
-        preserve_replays: bool,
-    ) {
         let mut state = self.state.lock();
         match &mut *state {
             PlanReuseMode::Shared(cached) => {
@@ -296,9 +336,7 @@ impl PlanReuse {
                         entry.plan = Arc::new(plan);
                     }
                     entry.ratio = ratio;
-                    if !preserve_replays {
-                        entry.replays = 0;
-                    }
+                    entry.replays = 0;
                 }
             }
             PlanReuseMode::Detached { update, .. } => {
@@ -447,4 +485,3 @@ fn compression_ratio(before_nbytes: u64, after_nbytes: u64) -> f64 {
         before_nbytes as f64 / after_nbytes as f64
     }
 }
-

@@ -71,6 +71,8 @@ mod compressor;
 pub use compressor::CascadingCompressor;
 pub use compressor::PlanReuse;
 pub use compressor::PlanReuseOptions;
+#[doc(hidden)]
+pub use compressor::PlanReuseWave;
 pub use compressor::sample_aligned_chunks;
 
 mod trace;

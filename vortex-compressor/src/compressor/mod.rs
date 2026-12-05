@@ -18,6 +18,8 @@ pub(crate) use cascade::TrialOutput;
 pub(crate) use cascade::exact_uncompressed_size;
 pub use reuse::PlanReuse;
 pub use reuse::PlanReuseOptions;
+#[doc(hidden)]
+pub use reuse::PlanReuseWave;
 pub(crate) use sample::estimate_compression_ratio_with_sampling;
 pub use sample::sample_aligned_chunks;
 pub(crate) use sample::sample_slices;
