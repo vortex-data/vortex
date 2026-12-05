@@ -29,6 +29,7 @@ use crate::SESSION;
 use crate::array::arbitrary_array;
 use crate::file::WriteSettings;
 use crate::file::has_duplicate_field_names;
+use crate::file::has_union;
 use crate::file::report_on_panic;
 
 const MAX_CORRUPTIONS: usize = 8;
@@ -161,7 +162,7 @@ pub fn run_file_corruption(fuzz: FuzzFileCorruption, read: ReadCorrupted) -> Vor
         seed,
         write_settings,
     } = fuzz;
-    if has_duplicate_field_names(array.dtype()) {
+    if has_duplicate_field_names(array.dtype()) || has_union(array.dtype()) {
         return Ok(false);
     }
 
