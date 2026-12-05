@@ -4,8 +4,9 @@ Vortex has two Java libraries:
 
 - `dev.vortex:vortex-jni` writes and scans Vortex files as
   [Apache Arrow](https://arrow.apache.org/docs/java/) record batches.
-- `dev.vortex:vortex-spark-3.5_2.12`, `dev.vortex:vortex-spark-3.5_2.13`, and
-  `dev.vortex:vortex-spark-4.0_2.13` read and write Vortex files from Spark.
+- `dev.vortex:vortex-spark-3.5_2.12`, `dev.vortex:vortex-spark-3.5_2.13`,
+  `dev.vortex:vortex-spark-4.0_2.13`, `dev.vortex:vortex-spark-4.1_2.13`, and
+  `dev.vortex:vortex-spark-4.2_2.13` read and write Vortex files from Spark.
 
 ## Install
 
@@ -310,8 +311,9 @@ which bundles its dependencies, to Spark:
 spark-shell --jars https://repo1.maven.org/maven2/dev/vortex/vortex-spark-4.0_2.13/0.93.0/vortex-spark-4.0_2.13-0.93.0-all.jar
 ```
 
-Use `vortex-spark-3.5_2.12` or `vortex-spark-3.5_2.13` for Spark 3.5, and `vortex-spark-4.0_2.13`
-for Spark 4.0 to 4.3. The connector registers the format name `vortex`:
+Use `vortex-spark-3.5_2.12` or `vortex-spark-3.5_2.13` for Spark 3.5, and
+`vortex-spark-4.0_2.13`, `vortex-spark-4.1_2.13`, or `vortex-spark-4.2_2.13` for Spark 4.x. The
+connector registers the format name `vortex`:
 
 ```java
 import org.apache.spark.sql.Dataset;
