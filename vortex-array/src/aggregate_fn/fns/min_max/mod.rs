@@ -331,7 +331,7 @@ fn minmax_supported_dtype(input_dtype: &DType) -> bool {
 /// extrema have a defined output dtype for aggregate expression lowering, but the accumulator does
 /// not yet implement lexicographic list comparison. Fixed-size lists of non-nullable `u8` are the
 /// exception: they compare by byte.
-fn minmax_compute_supported_dtype(input_dtype: &DType) -> bool {
+pub(crate) fn minmax_compute_supported_dtype(input_dtype: &DType) -> bool {
     matches!(
         input_dtype,
         DType::Bool(_)

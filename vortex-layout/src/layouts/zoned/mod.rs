@@ -4,9 +4,11 @@
 //! - a transparent `data` child containing the underlying column data
 //! - an auxiliary `zones` child containing one row of aggregate statistics per zone
 //!
-//! Metadata stores the logical zone length in rows plus the aggregate functions present in the
-//! auxiliary table. During scans, pruning first evaluates a falsification predicate against the
-//! `zones` child and only forwards surviving rows to the underlying `data` child.
+//! Metadata stores the logical zone length in rows, the aggregate functions present in the
+//! auxiliary table, and whether the zone statistics describe the logical column under nullable
+//! ancestors (see [`ZonedMetadata`]). During scans, pruning first evaluates a falsification
+//! predicate against the `zones` child and only forwards surviving rows to the underlying `data`
+//! child.
 
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
@@ -81,6 +83,7 @@ pub struct ZonedData {
     zone_len: usize,
     zone_map_schema: ZoneMapSchema,
     stats_table_dtype: DType,
+    logical_stats: bool,
 }
 
 impl std::fmt::Display for ZonedData {
@@ -250,6 +253,7 @@ impl LegacyStatsLayout {
                 zone_len: zone_len.get(),
                 zone_map_schema: ZoneMapSchema::LegacyStats(stats),
                 stats_table_dtype: expected_dtype,
+                logical_stats: false,
             },
         )
         .into_typed())
@@ -299,6 +303,11 @@ pub(crate) enum ZoneMapSchema {
 impl ZonedLayout {
     /// Create a zoned layout from a data child, a zone-map child, a zone length, and the aggregate
     /// functions stored in the zone map.
+    ///
+    /// The zone map must describe the logical column: rows that a nullable ancestor nulls out
+    /// count as null, as [`ZonedStrategy`] writes them. The layout records this in its metadata.
+    ///
+    /// [`ZonedStrategy`]: crate::layouts::zoned::writer::ZonedStrategy
     pub fn try_new(
         data: LayoutRef,
         zones: LayoutRef,
@@ -325,6 +334,7 @@ impl ZonedLayout {
                 zone_len: zone_len.get(),
                 zone_map_schema: ZoneMapSchema::AggregateFns(aggregate_fns),
                 stats_table_dtype: expected_dtype,
+                logical_stats: true,
             },
         )
         .into_typed())

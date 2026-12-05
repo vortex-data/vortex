@@ -18,10 +18,12 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use vortex_array::ArrayRef;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::dtype::DType;
 use vortex_array::stream::ArrayStream;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure_eq;
 use vortex_utils::aliases::hash_map::HashMap;
 
 /// A hierarchical sequence identifier that exists within a shared universe.
@@ -285,7 +287,78 @@ impl Drop for WaitSequenceFuture<'_> {
     }
 }
 
-pub trait SequentialStream: Stream<Item = VortexResult<(SequenceId, ArrayRef)>> {
+/// A chunk of a [`SequentialStream`]: its position, its stored rows, and the
+/// [`Definedness`] on those rows.
+///
+/// Container writers store their children unmasked: a struct field holds a value even in rows
+/// where the struct is null, and a list holds elements for its null lists. The definedness tells
+/// writers that record statistics which logical column to aggregate (see
+/// [`DynAccumulator::accumulate_defined`]). It is never written. It has the length of the chunk,
+/// and is all true unless an ancestor nulls out rows.
+///
+/// [`DynAccumulator::accumulate_defined`]: vortex_array::aggregate_fn::DynAccumulator::accumulate_defined
+#[derive(Debug)]
+pub struct SequentialChunk {
+    sequence_id: SequenceId,
+    array: ArrayRef,
+    definedness: Definedness,
+}
+
+impl SequentialChunk {
+    /// A chunk of `array` at `sequence_id`. `definedness` must have one row for each row of
+    /// `array`.
+    pub fn try_new(
+        sequence_id: SequenceId,
+        array: ArrayRef,
+        definedness: Definedness,
+    ) -> VortexResult<Self> {
+        vortex_ensure_eq!(
+            definedness.len(),
+            array.len(),
+            "Definedness has {} rows for a chunk of length {}",
+            definedness.len(),
+            array.len()
+        );
+
+        Ok(Self {
+            sequence_id,
+            array,
+            definedness,
+        })
+    }
+
+    /// A chunk of `array` at `sequence_id`, whose every row is present and defined.
+    pub fn fully_defined(sequence_id: SequenceId, array: ArrayRef) -> Self {
+        let definedness = Definedness::new_true(array.len());
+        Self {
+            sequence_id,
+            array,
+            definedness,
+        }
+    }
+
+    /// The position of the chunk in the stream.
+    pub fn sequence_id(&self) -> &SequenceId {
+        &self.sequence_id
+    }
+
+    /// The stored rows.
+    pub fn array(&self) -> &ArrayRef {
+        &self.array
+    }
+
+    /// The definedness on the rows.
+    pub fn definedness(&self) -> &Definedness {
+        &self.definedness
+    }
+
+    /// The position, the stored rows and the definedness on the rows.
+    pub fn into_parts(self) -> (SequenceId, ArrayRef, Definedness) {
+        (self.sequence_id, self.array, self.definedness)
+    }
+}
+
+pub trait SequentialStream: Stream<Item = VortexResult<SequentialChunk>> {
     fn dtype(&self) -> &DType;
 }
 
@@ -325,7 +398,7 @@ impl<S> SequentialStreamAdapter<S> {
 
 impl<S> SequentialStream for SequentialStreamAdapter<S>
 where
-    S: Stream<Item = VortexResult<(SequenceId, ArrayRef)>>,
+    S: Stream<Item = VortexResult<SequentialChunk>>,
 {
     fn dtype(&self) -> &DType {
         &self.dtype
@@ -334,19 +407,19 @@ where
 
 impl<S> Stream for SequentialStreamAdapter<S>
 where
-    S: Stream<Item = VortexResult<(SequenceId, ArrayRef)>>,
+    S: Stream<Item = VortexResult<SequentialChunk>>,
 {
-    type Item = VortexResult<(SequenceId, ArrayRef)>;
+    type Item = VortexResult<SequentialChunk>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.project();
         let array = futures::ready!(this.inner.poll_next(cx));
-        if let Some(Ok((_, array))) = array.as_ref() {
+        if let Some(Ok(chunk)) = array.as_ref() {
             assert_eq!(
-                array.dtype(),
+                chunk.array().dtype(),
                 this.dtype,
                 "Sequential stream of {} got chunk of {}.",
-                array.dtype(),
+                chunk.array().dtype(),
                 this.dtype
             );
         }
@@ -368,10 +441,36 @@ pub trait SequentialArrayStreamExt: ArrayStream {
         Box::pin(SequentialStreamAdapter::new(
             self.dtype().clone(),
             StreamExt::map(self, move |item| {
-                item.map(|array| (pointer.advance(), array))
+                item.map(|array| SequentialChunk::fully_defined(pointer.advance(), array))
             }),
         ))
     }
 }
 
 impl<S: ArrayStream> SequentialArrayStreamExt for S {}
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::IntoArray;
+    use vortex_array::arrays::ConstantArray;
+    use vortex_error::VortexResult;
+
+    use super::*;
+
+    #[test]
+    fn chunk_rejects_definedness_of_another_length() -> VortexResult<()> {
+        let array = ConstantArray::new(42i32, 3).into_array();
+        let error = SequentialChunk::try_new(
+            SequenceId::root().advance(),
+            array,
+            Definedness::new_true(2),
+        )
+        .expect_err("definedness too short");
+        assert!(
+            error
+                .to_string()
+                .contains("Definedness has 2 rows for a chunk of length 3")
+        );
+        Ok(())
+    }
+}

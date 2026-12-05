@@ -9,6 +9,7 @@ use futures::stream;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
@@ -17,6 +18,7 @@ use vortex_io::Backpressure;
 
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
@@ -27,6 +29,7 @@ pub(super) const MAX_BUFFERED_BYTES: u64 = 1 << 20;
 /// Called only when the first unshredded chunk fits in the buffer and has fewer than `rows` rows.
 pub(super) async fn sample_prefix(
     first: ArrayRef,
+    first_defined: Definedness,
     rows: usize,
     mut input: SendableSequentialStream,
     eof: SequencePointer,
@@ -37,14 +40,15 @@ pub(super) async fn sample_prefix(
     let mut remaining = rows - first.len();
     let mut sample = vec![first.clone()];
     let mut bytes = first.nbytes();
-    let mut buffered = vec![(first, backpressure.reserve_pending(bytes))];
+    let mut buffered = vec![(first, first_defined, backpressure.reserve_pending(bytes))];
 
     let mut ids = loop {
-        let Some((id, chunk)) = input.try_next().await? else {
+        let Some(seq_chunk) = input.try_next().await? else {
             // The exhausted producer may still own a sequence pointer preceding `eof`.
             input = SequentialStreamAdapter::new(dtype.clone(), stream::empty()).sendable();
             break eof;
         };
+        let (id, chunk, defined) = seq_chunk.into_parts();
         if !chunk.is_empty() {
             let variant = chunk.clone().execute::<VariantArray>(ctx)?;
             if variant.shredded().is_none() {
@@ -58,7 +62,7 @@ pub(super) async fn sample_prefix(
         bytes = bytes
             .saturating_add(size)
             .saturating_add(size_of::<ArrayRef>() as u64);
-        buffered.push((chunk, backpressure.reserve_pending(size)));
+        buffered.push((chunk, defined, backpressure.reserve_pending(size)));
         if remaining == 0 || bytes >= MAX_BUFFERED_BYTES {
             break id.descend();
         }
@@ -69,7 +73,9 @@ pub(super) async fn sample_prefix(
     let replay = stream::iter(
         buffered
             .into_iter()
-            .map(move |(chunk, _reservation)| Ok((ids.advance(), chunk))),
+            .map(move |(chunk, defined, _reservation)| {
+                SequentialChunk::try_new(ids.advance(), chunk, defined)
+            }),
     );
     let input = SequentialStreamAdapter::new(dtype, replay.chain(input)).sendable();
     Ok((sample, input))

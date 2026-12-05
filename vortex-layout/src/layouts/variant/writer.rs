@@ -48,6 +48,7 @@ use crate::layouts::chunked::ChunkedLayout;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
@@ -117,7 +118,8 @@ impl LayoutStrategy for VariantStrategy {
         let mut writers = Vec::new();
         let mut active = None;
         let mut all_sent = true;
-        while let Some((id, chunk)) = stream.try_next().await? {
+        while let Some(seq_chunk) = stream.try_next().await? {
+            let (id, chunk, defined) = seq_chunk.into_parts();
             if chunk.is_empty() {
                 continue;
             }
@@ -138,6 +140,7 @@ impl LayoutStrategy for VariantStrategy {
                         let sample_eof = eof.split_off();
                         let (sample, replay) = sample_prefix(
                             chunk,
+                            defined,
                             rows,
                             stream,
                             sample_eof,
@@ -197,7 +200,11 @@ impl LayoutStrategy for VariantStrategy {
                     &active.insert((shredding, sender)).1
                 }
             };
-            if sender.send(Ok((id, array))).await.is_err() {
+            if sender
+                .send(SequentialChunk::try_new(id, array, defined))
+                .await
+                .is_err()
+            {
                 all_sent = false;
                 break;
             }

@@ -12,6 +12,7 @@ use vortex_array::ArrayContext;
 use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VariantArray;
@@ -57,6 +58,7 @@ use crate::plan::physical::EvalPlan;
 use crate::segments::SegmentId;
 use crate::segments::TestSegments;
 use crate::sequence::SequenceId;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 use crate::session::LayoutSession;
@@ -265,11 +267,13 @@ async fn sample_releases_input_sequence_ids_before_polling_and_replay() -> Vorte
         let mut id = producer.advance();
         // A sibling can finish its preceding writes before delivering this batch.
         assert!(id.collapse().now_or_never().is_some());
-        Ok((id, chunk))
+        Ok(SequentialChunk::fully_defined(id, chunk))
     });
     let input = SequentialStreamAdapter::new(chunk.dtype().clone(), tail).sendable();
+    let first_defined = Definedness::new_true(chunk.len());
     let (sample, mut replay) = sample_prefix(
         chunk,
+        first_defined,
         10,
         input,
         eof,
@@ -279,7 +283,8 @@ async fn sample_releases_input_sequence_ids_before_polling_and_replay() -> Vorte
     .await?;
     assert_eq!(sample.len(), 3);
     let mut count = 0;
-    while let Some((mut id, _)) = replay.try_next().await? {
+    while let Some(seq_chunk) = replay.try_next().await? {
+        let (mut id, ..) = seq_chunk.into_parts();
         // Even an exhausted producer can hold an earlier sequence pointer until dropped.
         assert!(id.collapse().now_or_never().is_some());
         count += 1;
@@ -331,11 +336,11 @@ fn alternating_completeness_writes_separate_runs() -> VortexResult<()> {
     let mut chunks = Vec::new();
     for (idx, complete) in [true, true, false, true].into_iter().enumerate() {
         if idx == 1 {
-            chunks.push((ids.advance(), empty.clone()));
+            chunks.push(SequentialChunk::fully_defined(ids.advance(), empty.clone()));
         }
         let shredded =
             PrimitiveArray::from_option_iter([Some(9i32), complete.then_some(9)]).into_array();
-        chunks.push((
+        chunks.push(SequentialChunk::fully_defined(
             ids.advance(),
             VariantArray::try_new(core.clone(), Some(shredded))?.into_array(),
         ));
