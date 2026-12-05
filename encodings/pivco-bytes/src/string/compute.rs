@@ -223,19 +223,31 @@ fn gather(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let offsets = widen_offsets(array.offsets(), array.bytes().len(), ctx)?;
+    let rows: Vec<Option<usize>> = rows.collect();
     let n = rows.len();
-    let (bytes, ends) = with_reader(array.bytes(), ctx, |read| {
-        let mut bytes = Vec::new();
-        let mut ends = Vec::with_capacity(n + 1);
-        ends.push(0u64);
-        for row in rows {
-            if let Some(row) = row {
-                read(offsets[row]..offsets[row + 1], &mut bytes)?;
+    // Read the rows in byte order, so the reader decodes each block at most once however the
+    // requested rows jump between blocks, then lay them out in the requested order.
+    let mut by_start: Vec<usize> = (0..n).filter(|&i| rows[i].is_some()).collect();
+    by_start.sort_by_key(|&i| rows[i].map_or(0, |row| offsets[row]));
+    let (scratch, spans) = with_reader(array.bytes(), ctx, |read| {
+        let mut scratch = Vec::new();
+        let mut spans = vec![0..0; n];
+        for &i in &by_start {
+            if let Some(row) = rows[i] {
+                let start = scratch.len();
+                read(offsets[row]..offsets[row + 1], &mut scratch)?;
+                spans[i] = start..scratch.len();
             }
-            ends.push(bytes.len() as u64);
         }
-        Ok((bytes, ends))
+        Ok((scratch, spans))
     })?;
+    let mut bytes = Vec::with_capacity(scratch.len());
+    let mut ends = Vec::with_capacity(n + 1);
+    ends.push(0u64);
+    for span in spans {
+        bytes.extend_from_slice(&scratch[span]);
+        ends.push(bytes.len() as u64);
+    }
     let mask = validity.execute_mask(n, ctx)?;
     let mut builder = VarBinViewBuilder::with_capacity_in(dtype, n, ctx.allocator().clone());
     builder.append_buffer_with_offsets(ByteBuffer::from(bytes), &ends, &mask);
