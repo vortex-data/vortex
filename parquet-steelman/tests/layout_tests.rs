@@ -19,16 +19,20 @@ mod tests {
     use arrow_array::Decimal128Array;
     use arrow_array::DictionaryArray;
     use arrow_array::FixedSizeBinaryArray;
+    use arrow_array::FixedSizeListArray;
     use arrow_array::Float32Array;
     use arrow_array::Float64Array;
     use arrow_array::Int32Array;
     use arrow_array::Int64Array;
+    use arrow_array::ListArray;
     use arrow_array::RecordBatch;
     use arrow_array::StringArray;
     use arrow_array::StringViewArray;
     use arrow_array::StructArray;
     use arrow_array::TimestampNanosecondArray;
     use arrow_array::UInt16Array;
+    use arrow_array::builder::Int64Builder;
+    use arrow_array::builder::ListBuilder;
     use arrow_array::types::Int32Type;
     use arrow_schema::DataType;
     use arrow_schema::Field;
@@ -59,6 +63,7 @@ mod tests {
     use parquet_steelman::cluster_batches_zorder;
     use parquet_steelman::common_sorting_columns;
     use parquet_steelman::detect_sorting_columns;
+    use parquet_steelman::estimate_column_cardinalities;
     use parquet_steelman::hilbert_decode_grid;
     use parquet_steelman::hilbert_encode;
     use parquet_steelman::hilbert_encode_grid;
@@ -69,6 +74,7 @@ mod tests {
     use parquet_steelman::plan_bloom_filters_for_batches;
     use parquet_steelman::remap_sort_specs_for_swizzle;
     use parquet_steelman::sort_batches_lex;
+    use parquet_steelman::sort_batches_with_spec;
     use parquet_steelman::sorting_columns_for_specs;
     use parquet_steelman::swizzle_columns;
     use rand::RngExt;
@@ -1166,11 +1172,11 @@ mod tests {
             .column(0)
             .statistics()
             .expect("chunk statistics present");
-        let Statistics::ByteArray(ba_stats) = rg_stats else {
+        let Statistics::ByteArray(byte_array_stats) = rg_stats else {
             panic!("expected ByteArray statistics");
         };
-        let chunk_min = ba_stats.min_bytes_opt().expect("min present");
-        let chunk_max = ba_stats.max_bytes_opt().expect("max present");
+        let chunk_min = byte_array_stats.min_bytes_opt().expect("min present");
+        let chunk_max = byte_array_stats.max_bytes_opt().expect("max present");
         assert!(chunk_min.len() <= 64);
         assert!(chunk_max.len() <= 64);
         assert!(chunk_min <= long_strings[0].as_bytes());
@@ -1532,6 +1538,197 @@ mod tests {
             assert!(stats.max_bytes_opt().unwrap().len() <= 32);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_sort_batches_with_spec_resolves_column_name() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("first", DataType::Int64, false),
+            Field::new("second", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+                Arc::new(Int64Array::from(vec![300, 100, 400, 200])),
+            ],
+        )?;
+
+        // SortColumnSpec::ascending("second") leaves column_index == 0; sort_batches_with_spec
+        // must resolve by column_name ("second", index 1) rather than sorting by column 0.
+        let sorted = sort_batches_with_spec(
+            slice::from_ref(&batch),
+            &[SortColumnSpec::ascending("second")],
+        )?;
+        let first_vals = sorted[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .values();
+        let second_vals = sorted[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .values();
+        assert_eq!(second_vals, &[100, 200, 300, 400]);
+        assert_eq!(first_vals, &[20, 40, 10, 30]);
+
+        assert!(
+            sort_batches_with_spec(&[batch], &[SortColumnSpec::ascending("does_not_exist")])
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_detect_sorting_columns_signed_zero_and_wide_table() -> Result<()> {
+        let two_col_schema = Arc::new(Schema::new(vec![
+            Field::new("flt", DataType::Float64, false),
+            Field::new("tie", DataType::Int64, false),
+        ]));
+
+        // 1. [-0.0, +0.0] and [+0.0, -0.0] alone must NOT be reported as strictly sorted.
+        let neg_pos = RecordBatch::try_new(
+            Arc::clone(&two_col_schema),
+            vec![
+                Arc::new(Float64Array::from(vec![-0.0, 0.0])),
+                Arc::new(Int64Array::from(vec![100, 5])),
+            ],
+        )?;
+        assert_eq!(
+            detect_sorting_columns(&[neg_pos]),
+            Some(vec![SortingColumn {
+                column_idx: 1,
+                descending: true,
+                nulls_first: false,
+            }])
+        );
+
+        let pos_neg_single = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "flt",
+                DataType::Float64,
+                false,
+            )])),
+            vec![Arc::new(Float64Array::from(vec![0.0, -0.0]))],
+        )?;
+        assert_eq!(detect_sorting_columns(&[pos_neg_single]), None);
+
+        // 2. [-1.0, +0.0, -0.0, 1.0] violates Parquet TypeDefinedOrder (-0.0 < +0.0) -> None.
+        let bad_zero_order = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "flt",
+                DataType::Float64,
+                false,
+            )])),
+            vec![Arc::new(Float64Array::from(vec![-1.0, 0.0, -0.0, 1.0]))],
+        )?;
+        assert_eq!(detect_sorting_columns(&[bad_zero_order]), None);
+
+        // 3. [-1.0, -0.0, +0.0, 1.0, 1.0] with tie col [1, 100, 5, 1, 2]:
+        //    -0.0 and +0.0 must be treated as a SQL tie, so `tie` sees [100, 5] (desc) in the
+        //    zero run and [1, 2] (asc) in the 1.0 run -> `tie` is rejected, emitting ONLY col 0.
+        let mixed_tie = RecordBatch::try_new(
+            Arc::clone(&two_col_schema),
+            vec![
+                Arc::new(Float64Array::from(vec![-1.0, -0.0, 0.0, 1.0, 1.0])),
+                Arc::new(Int64Array::from(vec![1, 100, 5, 1, 2])),
+            ],
+        )?;
+        assert_eq!(
+            detect_sorting_columns(&[mixed_tie]),
+            Some(vec![SortingColumn {
+                column_idx: 0,
+                descending: false,
+                nulls_first: false,
+            }])
+        );
+
+        // 4. Wide 64-column table where column 0 has ties and column 12 is sorted: probing is
+        //    capped to leading columns so wide tables never scan all columns.
+        let mut fields = Vec::with_capacity(64);
+        let mut cols: Vec<ArrayRef> = Vec::with_capacity(64);
+        let rows = 512usize;
+        for col_idx in 0..64usize {
+            fields.push(Field::new(format!("c{col_idx}"), DataType::Int64, false));
+            let values: Vec<i64> = if col_idx == 0 {
+                (0..rows).map(|row| (row / 8) as i64).collect()
+            } else if col_idx == 12 {
+                (0..rows).map(|row| row as i64).collect()
+            } else {
+                (0..rows)
+                    .map(|row| ((row * 37 + col_idx * 13) % 97) as i64)
+                    .collect()
+            };
+            cols.push(Arc::new(Int64Array::from(values)));
+        }
+        let wide_batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?;
+        assert_eq!(
+            detect_sorting_columns(&[wide_batch]),
+            Some(vec![SortingColumn {
+                column_idx: 0,
+                descending: false,
+                nulls_first: false,
+            }])
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_bloom_estimate_cardinalities_sliced_nested_lists() -> Result<()> {
+        // Build a 100-row batch with a List<Int64> and FixedSizeList<Int32> where rows 0..10 and
+        // 20..100 contain 50 distinct values, while sliced rows 10..20 contain ONLY 3 distinct
+        // values (1000, 1001, 1002).
+        let mut list_builder = ListBuilder::new(Int64Builder::new());
+        let mut fsl_values = Vec::with_capacity(200);
+        for row in 0..100usize {
+            if (10..20).contains(&row) {
+                let val = 1000 + (row % 3) as i64;
+                list_builder.values().append_value(val);
+                list_builder.values().append_value(val);
+                list_builder.append(true);
+                fsl_values.push(1000 + (row % 3) as i32);
+                fsl_values.push(1000 + (row % 3) as i32);
+            } else {
+                let val = (row % 50) as i64;
+                list_builder.values().append_value(val);
+                list_builder.values().append_value(val + 100);
+                list_builder.append(true);
+                fsl_values.push((row % 50) as i32);
+                fsl_values.push((row % 50) as i32 + 100);
+            }
+        }
+        let list_arr: ListArray = list_builder.finish();
+        let fsl_field = Arc::new(Field::new("item", DataType::Int32, true));
+        let fsl_arr = FixedSizeListArray::try_new(
+            Arc::clone(&fsl_field),
+            2,
+            Arc::new(Int32Array::from(fsl_values)),
+            None,
+        )?;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("items", list_arr.data_type().clone(), true),
+            Field::new("pair", DataType::FixedSizeList(fsl_field, 2), true),
+        ]));
+        let full_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(list_arr), Arc::new(fsl_arr)],
+        )?;
+        let sliced = full_batch.slice(10, 10);
+
+        let cards = estimate_column_cardinalities(&schema, &[sliced])?;
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].non_null_count, 20);
+        assert_eq!(cards[0].estimated_ndv, 3);
+        assert!(cards[0].is_exact);
+        assert_eq!(cards[1].non_null_count, 20);
+        assert_eq!(cards[1].estimated_ndv, 3);
+        assert!(cards[1].is_exact);
         Ok(())
     }
 }

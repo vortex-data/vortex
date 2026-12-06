@@ -1325,7 +1325,7 @@ mod tests {
             "expected ~150_000, got {est_150k}"
         );
 
-        // High i.i.d. uniform (true NDV = 400_000, e.g. Bimbo:Cliente_ID).
+        // High i.i.d. uniform (true NDV = 400_000, e.g. Bimbo client ID).
         let est_400k = estimate_row_group_ndv(2_043, 4_075, 4_096, 4_096, 1_000_000);
         assert!(
             (360_000..=440_000).contains(&est_400k),

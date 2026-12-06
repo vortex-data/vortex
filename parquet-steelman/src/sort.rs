@@ -53,6 +53,7 @@ use parquet::file::properties::DEFAULT_MAX_ROW_GROUP_ROW_COUNT;
 use rustc_hash::FxBuildHasher;
 use rustc_hash::FxHasher;
 
+use crate::clustering::resolve_sort_column_index;
 use crate::error::Result;
 use crate::error::SteelmanError;
 use crate::profile::estimate_row_group_ndv;
@@ -269,13 +270,20 @@ pub fn sort_batches_with_spec(
     batches: &[RecordBatch],
     specs: &[SortColumnSpec],
 ) -> Result<Vec<RecordBatch>> {
-    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-    if total_rows <= 1 || specs.is_empty() {
-        return Ok(batches.to_vec());
-    }
     let Some(schema) = batches.first().map(RecordBatch::schema) else {
         return Ok(Vec::new());
     };
+    if specs.is_empty() {
+        return Ok(batches.to_vec());
+    }
+    for spec in specs {
+        let _ = resolve_sort_column_index(&schema, spec)?;
+    }
+
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if total_rows <= 1 {
+        return Ok(batches.to_vec());
+    }
     let combined = if batches.len() == 1 {
         batches[0].clone()
     } else {
@@ -292,16 +300,12 @@ fn sort_record_batch_by_specs(
         return Ok(batch.clone());
     }
 
+    let schema = batch.schema();
     let mut sort_fields = Vec::with_capacity(specs.len());
     let mut sort_arrays = Vec::with_capacity(specs.len());
     for spec in specs {
-        let column = batch.columns().get(spec.column_index).ok_or_else(|| {
-            SteelmanError::InvalidArgument(format!(
-                "sort column index {} out of bounds for schema with {} columns",
-                spec.column_index,
-                batch.num_columns()
-            ))
-        })?;
+        let col_idx = resolve_sort_column_index(&schema, spec)?;
+        let column = batch.column(col_idx);
         sort_fields.push(SortField::new_with_options(
             column.data_type().clone(),
             SortOptions {

@@ -11,7 +11,6 @@
 
 use std::hash::Hash;
 use std::hash::Hasher;
-use std::sync::Arc;
 
 use arrow_array::Array;
 use arrow_array::ArrayRef;
@@ -47,11 +46,11 @@ use arrow_array::types::UInt16Type;
 use arrow_array::types::UInt32Type;
 use arrow_array::types::UInt64Type;
 use arrow_schema::DataType;
-use arrow_schema::Field;
 use arrow_schema::Schema;
 use arrow_schema::TimeUnit;
 use hashbrown::HashMap;
 use hashbrown::HashSet;
+use parquet::arrow::ArrowSchemaConverter;
 use parquet::file::properties::WriterPropertiesBuilder;
 use parquet::schema::types::ColumnPath;
 use rustc_hash::FxBuildHasher;
@@ -59,6 +58,8 @@ use rustc_hash::FxHasher;
 
 use crate::error::Result;
 use crate::error::SteelmanError;
+use crate::schema::SchemaPlan;
+use crate::schema::extract_leaf_arrays;
 
 /// Default target false-positive probability for [`BloomFilterConfig::Auto`].
 pub const DEFAULT_AUTO_BLOOM_FPP: f64 = 0.01;
@@ -346,26 +347,35 @@ pub fn apply_bloom_filters(
 /// Estimate leaf-column cardinalities directly from a row group's `RecordBatch`es.
 ///
 /// Counts exact distinct values when the row group has at most 16,384 rows, and uses evenly
-/// spaced sampling with Chao1 distinct estimation for larger row groups.
+/// spaced sampling with Chao1 distinct estimation for larger row groups. Reuses [`SchemaPlan`]
+/// and [`extract_leaf_arrays`] so nested list/map batches (including sliced batches) match exact
+/// Parquet leaf paths and active value spans.
 pub fn estimate_column_cardinalities(
     schema: &Schema,
     batches: &[RecordBatch],
 ) -> Result<Vec<ColumnCardinality>> {
-    let mut leaf_descriptors = Vec::new();
-    for field in schema.fields() {
-        let mut path = vec![field.name().clone()];
-        collect_leaf_descriptors(field, field.name(), &mut path, &mut leaf_descriptors);
+    let parquet_schema = ArrowSchemaConverter::new().convert(schema)?;
+    let schema_plan = SchemaPlan::try_new(schema, &parquet_schema)?;
+    let num_leaves = schema_plan.leaves.len();
+
+    let mut leaf_top_level_names = Vec::with_capacity(num_leaves);
+    for field_plan in &schema_plan.top_level_fields {
+        let name = field_plan.field.name();
+        for _ in field_plan.leaf_start..field_plan.leaf_end {
+            leaf_top_level_names.push(name.clone());
+        }
     }
 
-    let num_leaves = leaf_descriptors.len();
     let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     if num_leaves == 0 || total_rows == 0 {
-        return Ok(leaf_descriptors
+        return Ok(schema_plan
+            .leaves
             .into_iter()
-            .map(|desc| ColumnCardinality {
-                column_path: desc.column_path,
-                top_level_name: desc.top_level_name,
-                data_type: desc.data_type,
+            .zip(leaf_top_level_names)
+            .map(|(leaf, top_level_name)| ColumnCardinality {
+                column_path: leaf.column_path,
+                top_level_name,
+                data_type: leaf.arrow_type,
                 non_null_count: 0,
                 estimated_ndv: 0,
                 is_exact: true,
@@ -379,10 +389,7 @@ pub fn estimate_column_cardinalities(
         if batch.num_rows() == 0 {
             continue;
         }
-        let mut batch_leaves = Vec::with_capacity(num_leaves);
-        for column in batch.columns() {
-            collect_leaf_arrays(column, &mut batch_leaves)?;
-        }
+        let batch_leaves = extract_leaf_arrays(batch)?;
         if batch_leaves.len() != num_leaves {
             return Err(SteelmanError::InvalidArgument(format!(
                 "batch produced {} leaf columns, expected {num_leaves}",
@@ -395,12 +402,17 @@ pub fn estimate_column_cardinalities(
     }
 
     let mut out = Vec::with_capacity(num_leaves);
-    for (desc, arrays) in leaf_descriptors.into_iter().zip(per_leaf_arrays) {
+    for ((leaf, top_level_name), arrays) in schema_plan
+        .leaves
+        .into_iter()
+        .zip(leaf_top_level_names)
+        .zip(per_leaf_arrays)
+    {
         let (non_null_count, estimated_ndv, is_exact) = estimate_leaf_ndv(&arrays);
         out.push(ColumnCardinality {
-            column_path: desc.column_path,
-            top_level_name: desc.top_level_name,
-            data_type: desc.data_type,
+            column_path: leaf.column_path,
+            top_level_name,
+            data_type: leaf.arrow_type,
             non_null_count,
             estimated_ndv,
             is_exact,
@@ -429,97 +441,6 @@ fn validate_fpp(fpp: f64) -> Result<()> {
         return Err(SteelmanError::InvalidArgument(format!(
             "bloom filter fpp ({fpp}) must be finite and strictly within (0.0, 1.0)"
         )));
-    }
-    Ok(())
-}
-
-struct LeafDescriptor {
-    column_path: ColumnPath,
-    top_level_name: String,
-    data_type: DataType,
-}
-
-fn collect_leaf_descriptors(
-    field: &Field,
-    top_level_name: &str,
-    path: &mut Vec<String>,
-    out: &mut Vec<LeafDescriptor>,
-) {
-    match field.data_type() {
-        DataType::Struct(children) => {
-            for child in children {
-                path.push(child.name().clone());
-                collect_leaf_descriptors(child, top_level_name, path, out);
-                path.pop();
-            }
-        }
-        DataType::List(child)
-        | DataType::LargeList(child)
-        | DataType::FixedSizeList(child, _)
-        | DataType::ListView(child)
-        | DataType::LargeListView(child) => {
-            path.push("list".to_string());
-            path.push(child.name().clone());
-            collect_leaf_descriptors(child, top_level_name, path, out);
-            path.pop();
-            path.pop();
-        }
-        DataType::Map(entries, _) => {
-            if let DataType::Struct(children) = entries.data_type() {
-                path.push(entries.name().clone());
-                for child in children {
-                    path.push(child.name().clone());
-                    collect_leaf_descriptors(child, top_level_name, path, out);
-                    path.pop();
-                }
-                path.pop();
-            }
-        }
-        DataType::RunEndEncoded(_, value_field) => {
-            collect_leaf_descriptors(value_field, top_level_name, path, out);
-        }
-        other => {
-            out.push(LeafDescriptor {
-                column_path: ColumnPath::new(path.clone()),
-                top_level_name: top_level_name.to_string(),
-                data_type: other.clone(),
-            });
-        }
-    }
-}
-
-fn collect_leaf_arrays(array: &ArrayRef, out: &mut Vec<ArrayRef>) -> Result<()> {
-    match array.data_type() {
-        DataType::Struct(_) => {
-            for child in array.as_struct().columns() {
-                collect_leaf_arrays(child, out)?;
-            }
-        }
-        DataType::List(_) => collect_leaf_arrays(array.as_list::<i32>().values(), out)?,
-        DataType::LargeList(_) => collect_leaf_arrays(array.as_list::<i64>().values(), out)?,
-        DataType::FixedSizeList(..) => {
-            collect_leaf_arrays(array.as_fixed_size_list().values(), out)?;
-        }
-        DataType::ListView(_) => collect_leaf_arrays(array.as_list_view::<i32>().values(), out)?,
-        DataType::LargeListView(_) => {
-            collect_leaf_arrays(array.as_list_view::<i64>().values(), out)?;
-        }
-        DataType::Map(..) => {
-            let entries = array.as_map().entries();
-            collect_leaf_arrays(entries.column(0), out)?;
-            collect_leaf_arrays(entries.column(1), out)?;
-        }
-        DataType::RunEndEncoded(..) => {
-            let data = array.to_data();
-            let values_data = data.child_data().get(1).ok_or_else(|| {
-                SteelmanError::InvalidArgument(
-                    "RunEndEncoded array missing values child array".to_string(),
-                )
-            })?;
-            let values_array = arrow_array::make_array(values_data.clone());
-            collect_leaf_arrays(&values_array, out)?;
-        }
-        _ => out.push(Arc::clone(array)),
     }
     Ok(())
 }

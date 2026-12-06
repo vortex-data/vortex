@@ -67,6 +67,13 @@ pub const MAX_CLUSTER_COLUMNS: usize = 8;
 /// Maximum number of columns emitted by opportunistic [`detect_sorting_columns`].
 const MAX_DETECTED_SORTING_COLUMNS: usize = 4;
 
+/// Maximum number of leading single-leaf columns probed by opportunistic [`detect_sorting_columns`]
+/// so wide tables (e.g. 1,000+ columns) incur near-zero overhead during `RowOrder::Preserve`.
+const MAX_LEADING_PROBE_COLUMNS: usize = 8;
+
+/// Maximum number of candidate tie-breaker columns probed after a primary sorted column is found.
+const MAX_TIE_BREAKER_PROBE_COLUMNS: usize = 8;
+
 /// Number of evenly-spaced sample points used to construct piecewise-linear quantile coordinates.
 const QUANTILE_SAMPLE_SIZE: usize = 512;
 
@@ -1302,16 +1309,12 @@ pub fn common_sorting_columns(
 /// Opportunistically detect sorted leading/monotone columns across `batches` and return Parquet
 /// [`SortingColumn`] metadata.
 ///
-/// Uses an `O(n)` scan with immediate early exit on unsorted columns and verifies exact null
-/// ordering (`nulls_first` vs `nulls_last`) and sort direction (`ascending` vs `descending`).
-/// When the primary sorted column contains ties, detects up to 3 additional lexicographic
-/// tie-breaker columns sorted within each equal-key run.
+/// Probes up to 8 leading single-leaf columns using an `O(1)` distant-pair pre-check followed by
+/// an exact `O(n)` scan with immediate early exit on unsorted columns. Verifies exact null
+/// ordering (`nulls_first` vs `nulls_last`), sort direction (`ascending` vs `descending`), and
+/// SQL/Parquet signed-zero consistency. When the primary sorted column contains ties, probes
+/// leading tie-breaker columns directly over the sparse tie runs (skipping singleton rows).
 pub fn detect_sorting_columns(batches: &[RecordBatch]) -> Option<Vec<SortingColumn>> {
-    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-    if total_rows < 2 {
-        return None;
-    }
-    let schema = batches.first()?.schema();
     let non_empty_batches: Vec<&RecordBatch> = batches
         .iter()
         .filter(|batch| batch.num_rows() > 0)
@@ -1320,14 +1323,25 @@ pub fn detect_sorting_columns(batches: &[RecordBatch]) -> Option<Vec<SortingColu
         return None;
     }
 
+    let batch_index = BatchIndex::from_batches(&non_empty_batches);
+    if batch_index.total_rows < 2 {
+        return None;
+    }
+
+    let schema = non_empty_batches[0].schema();
     let leaf_spans = top_level_leaf_spans(&schema);
     let mut primary: Option<(usize, SortingColumn, bool)> = None;
+    let mut probed_primary = 0usize;
 
     for (field_idx, field) in schema.fields().iter().enumerate() {
+        if probed_primary >= MAX_LEADING_PROBE_COLUMNS {
+            break;
+        }
         let (leaf_start, leaf_end) = leaf_spans[field_idx];
         if leaf_end != leaf_start + 1 || !is_order_detectable_type(field.data_type()) {
             continue;
         }
+        probed_primary += 1;
         let Ok(leaf_i32) = i32::try_from(leaf_start) else {
             continue;
         };
@@ -1335,7 +1349,7 @@ pub fn detect_sorting_columns(batches: &[RecordBatch]) -> Option<Vec<SortingColu
             .iter()
             .map(|batch| batch.column(field_idx))
             .collect();
-        if let Some(detected) = detect_single_column_order(&columns, None) {
+        if let Some(detected) = detect_single_column_order(&columns, &batch_index, None) {
             primary = Some((
                 field_idx,
                 SortingColumn {
@@ -1349,27 +1363,33 @@ pub fn detect_sorting_columns(batches: &[RecordBatch]) -> Option<Vec<SortingColu
         }
     }
 
-    let (primary_field_idx, primary_sorting, mut has_ties) = primary?;
+    let (primary_field_idx, primary_sorting, has_ties) = primary?;
     let mut result = vec![primary_sorting];
     if !has_ties {
         return Some(result);
     }
 
-    // Track boolean boundary markers where the prefix key changes between consecutive rows.
-    let mut boundaries = compute_equal_run_boundaries(
-        &non_empty_batches
-            .iter()
-            .map(|batch| batch.column(primary_field_idx))
-            .collect::<Vec<_>>(),
-        total_rows,
-    );
+    // Track only contiguous equal-key spans of length >= 2 (avoiding O(n) bool masks and skipping
+    // all singleton rows when probing tie-breaker candidates).
+    let primary_cols: Vec<&ArrayRef> = non_empty_batches
+        .iter()
+        .map(|batch| batch.column(primary_field_idx))
+        .collect();
+    let mut tie_runs = refine_tie_runs(&primary_cols, &batch_index, &[(0, batch_index.total_rows)]);
+    if tie_runs.is_empty() {
+        return Some(result);
+    }
 
     let mut used_fields =
         FxHashSet::with_capacity_and_hasher(MAX_DETECTED_SORTING_COLUMNS, FxBuildHasher);
     used_fields.insert(primary_field_idx);
 
+    let mut probed_tie_breakers = 0usize;
     for (field_idx, field) in schema.fields().iter().enumerate() {
-        if result.len() >= MAX_DETECTED_SORTING_COLUMNS || !has_ties {
+        if result.len() >= MAX_DETECTED_SORTING_COLUMNS
+            || tie_runs.is_empty()
+            || probed_tie_breakers >= MAX_TIE_BREAKER_PROBE_COLUMNS
+        {
             break;
         }
         if used_fields.contains(&field_idx) {
@@ -1379,6 +1399,7 @@ pub fn detect_sorting_columns(batches: &[RecordBatch]) -> Option<Vec<SortingColu
         if leaf_end != leaf_start + 1 || !is_order_detectable_type(field.data_type()) {
             continue;
         }
+        probed_tie_breakers += 1;
         let Ok(leaf_i32) = i32::try_from(leaf_start) else {
             continue;
         };
@@ -1386,18 +1407,89 @@ pub fn detect_sorting_columns(batches: &[RecordBatch]) -> Option<Vec<SortingColu
             .iter()
             .map(|batch| batch.column(field_idx))
             .collect();
-        if let Some(detected) = detect_single_column_order(&columns, Some(&boundaries)) {
+        if let Some(detected) = detect_single_column_order(&columns, &batch_index, Some(&tie_runs))
+        {
             result.push(SortingColumn {
                 column_idx: leaf_i32,
                 descending: detected.descending,
                 nulls_first: detected.nulls_first,
             });
             used_fields.insert(field_idx);
-            has_ties = refine_boundaries(&columns, &mut boundaries);
+            tie_runs = refine_tie_runs(&columns, &batch_index, &tie_runs);
         }
     }
 
     Some(result)
+}
+
+/// Cumulative row-offset table mapping global row indices across multiple non-empty batches.
+struct BatchIndex {
+    starts: Vec<usize>,
+    total_rows: usize,
+}
+
+impl BatchIndex {
+    fn from_batches(batches: &[&RecordBatch]) -> Self {
+        let mut starts = Vec::with_capacity(batches.len() + 1);
+        let mut cursor = 0usize;
+        for batch in batches {
+            starts.push(cursor);
+            cursor += batch.num_rows();
+        }
+        starts.push(cursor);
+        Self {
+            starts,
+            total_rows: cursor,
+        }
+    }
+
+    /// Map a global row index in `0..total_rows` to `(batch_idx, local_row)`.
+    fn locate(&self, global_row: usize) -> (usize, usize) {
+        if self.starts.len() == 2 {
+            return (0, global_row);
+        }
+        let next = self.starts.partition_point(|&start| start <= global_row);
+        let batch_idx = next.saturating_sub(1);
+        (batch_idx, global_row - self.starts[batch_idx])
+    }
+
+    /// Iterate contiguous `(batch_idx, local_start, local_end)` slices covering `start..end`.
+    fn for_each_slice(
+        &self,
+        start: usize,
+        end: usize,
+        mut visitor: impl FnMut(usize, usize, usize) -> bool,
+    ) -> bool {
+        if start >= end {
+            return true;
+        }
+        let (mut batch_idx, mut local_start) = self.locate(start);
+        let mut cursor = start;
+        while cursor < end {
+            let batch_end = self.starts[batch_idx + 1];
+            let chunk_end = end.min(batch_end);
+            let local_end = local_start + (chunk_end - cursor);
+            if !visitor(batch_idx, local_start, local_end) {
+                return false;
+            }
+            cursor = chunk_end;
+            batch_idx += 1;
+            local_start = 0;
+        }
+        true
+    }
+}
+
+/// Distant probe positions used for an `O(1)` monotonicity pre-check before full-scanning.
+fn probe_positions(total_rows: usize) -> [usize; 6] {
+    [
+        0,
+        1,
+        2,
+        total_rows / 3,
+        (total_rows / 3) * 2,
+        total_rows - 1,
+    ]
 }
 
 fn is_order_detectable_type(data_type: &DataType) -> bool {
@@ -1502,6 +1594,14 @@ impl OrderAccumulator {
     }
 
     fn push_value_cmp(&mut self, cmp_with_prev: Option<Ordering>) -> bool {
+        self.push_order_step(cmp_with_prev.map(|ord| (ord, false)))
+    }
+
+    /// Push a comparison step where `is_tie_under_sql` is `true` for signed-zero pairs (`-0.0` vs
+    /// `+0.0`): bit order still constrains `can_be_asc`/`can_be_desc` for Parquet
+    /// `TypeDefinedOrder`, while marking `has_ties` instead of `has_strict_change` so SQL engines
+    /// that treat `-0.0 == +0.0` never see a broken secondary order or spurious sort direction.
+    fn push_order_step(&mut self, step: Option<(Ordering, bool)>) -> bool {
         match self.seg_state {
             SegmentNullState::Empty => {
                 self.seg_state = SegmentNullState::Values;
@@ -1519,15 +1619,23 @@ impl OrderAccumulator {
                 return false;
             }
             SegmentNullState::Values => {
-                if let Some(ord) = cmp_with_prev {
+                if let Some((ord, is_tie_under_sql)) = step {
                     match ord {
                         Ordering::Less => {
                             self.can_be_desc = false;
-                            self.has_strict_change = true;
+                            if is_tie_under_sql {
+                                self.has_ties = true;
+                            } else {
+                                self.has_strict_change = true;
+                            }
                         }
                         Ordering::Greater => {
                             self.can_be_asc = false;
-                            self.has_strict_change = true;
+                            if is_tie_under_sql {
+                                self.has_ties = true;
+                            } else {
+                                self.has_strict_change = true;
+                            }
                         }
                         Ordering::Equal => {
                             self.has_ties = true;
@@ -1567,119 +1675,172 @@ impl OrderAccumulator {
 
 fn detect_single_column_order(
     columns: &[&ArrayRef],
-    boundaries: Option<&[bool]>,
+    batch_index: &BatchIndex,
+    tie_runs: Option<&[(usize, usize)]>,
 ) -> Option<DetectedOrder> {
     let data_type = columns.first()?.data_type();
     match data_type {
-        DataType::Boolean => check_order_bool(columns, boundaries),
-        DataType::Int8 => check_order_ord_prim::<Int8Type>(columns, boundaries),
-        DataType::Int16 => check_order_ord_prim::<Int16Type>(columns, boundaries),
-        DataType::Int32 => check_order_ord_prim::<Int32Type>(columns, boundaries),
-        DataType::Int64 => check_order_ord_prim::<Int64Type>(columns, boundaries),
-        DataType::UInt8 => check_order_ord_prim::<UInt8Type>(columns, boundaries),
-        DataType::UInt16 => check_order_ord_prim::<UInt16Type>(columns, boundaries),
-        DataType::UInt32 => check_order_ord_prim::<UInt32Type>(columns, boundaries),
-        DataType::UInt64 => check_order_ord_prim::<UInt64Type>(columns, boundaries),
-        DataType::Date32 => check_order_ord_prim::<Date32Type>(columns, boundaries),
-        DataType::Date64 => check_order_ord_prim::<Date64Type>(columns, boundaries),
+        DataType::Boolean => check_order_bool(columns, batch_index, tie_runs),
+        DataType::Int8 => check_order_ord_prim::<Int8Type>(columns, batch_index, tie_runs),
+        DataType::Int16 => check_order_ord_prim::<Int16Type>(columns, batch_index, tie_runs),
+        DataType::Int32 => check_order_ord_prim::<Int32Type>(columns, batch_index, tie_runs),
+        DataType::Int64 => check_order_ord_prim::<Int64Type>(columns, batch_index, tie_runs),
+        DataType::UInt8 => check_order_ord_prim::<UInt8Type>(columns, batch_index, tie_runs),
+        DataType::UInt16 => check_order_ord_prim::<UInt16Type>(columns, batch_index, tie_runs),
+        DataType::UInt32 => check_order_ord_prim::<UInt32Type>(columns, batch_index, tie_runs),
+        DataType::UInt64 => check_order_ord_prim::<UInt64Type>(columns, batch_index, tie_runs),
+        DataType::Date32 => check_order_ord_prim::<Date32Type>(columns, batch_index, tie_runs),
+        DataType::Date64 => check_order_ord_prim::<Date64Type>(columns, batch_index, tie_runs),
         DataType::Time32(TimeUnit::Second) => {
-            check_order_ord_prim::<Time32SecondType>(columns, boundaries)
+            check_order_ord_prim::<Time32SecondType>(columns, batch_index, tie_runs)
         }
         DataType::Time32(TimeUnit::Millisecond) => {
-            check_order_ord_prim::<Time32MillisecondType>(columns, boundaries)
+            check_order_ord_prim::<Time32MillisecondType>(columns, batch_index, tie_runs)
         }
         DataType::Time64(TimeUnit::Microsecond) => {
-            check_order_ord_prim::<Time64MicrosecondType>(columns, boundaries)
+            check_order_ord_prim::<Time64MicrosecondType>(columns, batch_index, tie_runs)
         }
         DataType::Time64(TimeUnit::Nanosecond) => {
-            check_order_ord_prim::<Time64NanosecondType>(columns, boundaries)
+            check_order_ord_prim::<Time64NanosecondType>(columns, batch_index, tie_runs)
         }
         DataType::Timestamp(TimeUnit::Second, _) => {
-            check_order_ord_prim::<TimestampSecondType>(columns, boundaries)
+            check_order_ord_prim::<TimestampSecondType>(columns, batch_index, tie_runs)
         }
         DataType::Timestamp(TimeUnit::Millisecond, _) => {
-            check_order_ord_prim::<TimestampMillisecondType>(columns, boundaries)
+            check_order_ord_prim::<TimestampMillisecondType>(columns, batch_index, tie_runs)
         }
         DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            check_order_ord_prim::<TimestampMicrosecondType>(columns, boundaries)
+            check_order_ord_prim::<TimestampMicrosecondType>(columns, batch_index, tie_runs)
         }
         DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-            check_order_ord_prim::<TimestampNanosecondType>(columns, boundaries)
+            check_order_ord_prim::<TimestampNanosecondType>(columns, batch_index, tie_runs)
         }
         DataType::Duration(TimeUnit::Second) => {
-            check_order_ord_prim::<DurationSecondType>(columns, boundaries)
+            check_order_ord_prim::<DurationSecondType>(columns, batch_index, tie_runs)
         }
         DataType::Duration(TimeUnit::Millisecond) => {
-            check_order_ord_prim::<DurationMillisecondType>(columns, boundaries)
+            check_order_ord_prim::<DurationMillisecondType>(columns, batch_index, tie_runs)
         }
         DataType::Duration(TimeUnit::Microsecond) => {
-            check_order_ord_prim::<DurationMicrosecondType>(columns, boundaries)
+            check_order_ord_prim::<DurationMicrosecondType>(columns, batch_index, tie_runs)
         }
         DataType::Duration(TimeUnit::Nanosecond) => {
-            check_order_ord_prim::<DurationNanosecondType>(columns, boundaries)
+            check_order_ord_prim::<DurationNanosecondType>(columns, batch_index, tie_runs)
         }
-        DataType::Decimal32(..) => check_order_ord_prim::<Decimal32Type>(columns, boundaries),
-        DataType::Decimal64(..) => check_order_ord_prim::<Decimal64Type>(columns, boundaries),
-        DataType::Decimal128(..) => check_order_ord_prim::<Decimal128Type>(columns, boundaries),
-        DataType::Float16 => check_order_float(columns, boundaries, |arr, row| {
-            arr.as_primitive::<Float16Type>().value(row).to_f32() as f64
+        DataType::Decimal32(..) => {
+            check_order_ord_prim::<Decimal32Type>(columns, batch_index, tie_runs)
+        }
+        DataType::Decimal64(..) => {
+            check_order_ord_prim::<Decimal64Type>(columns, batch_index, tie_runs)
+        }
+        DataType::Decimal128(..) => {
+            check_order_ord_prim::<Decimal128Type>(columns, batch_index, tie_runs)
+        }
+        DataType::Float16 => check_order_float(columns, batch_index, tie_runs, |arr, row| {
+            f64::from(arr.as_primitive::<Float16Type>().value(row).to_f32())
         }),
-        DataType::Float32 => check_order_float(columns, boundaries, |arr, row| {
+        DataType::Float32 => check_order_float(columns, batch_index, tie_runs, |arr, row| {
             f64::from(arr.as_primitive::<Float32Type>().value(row))
         }),
-        DataType::Float64 => check_order_float(columns, boundaries, |arr, row| {
+        DataType::Float64 => check_order_float(columns, batch_index, tie_runs, |arr, row| {
             arr.as_primitive::<Float64Type>().value(row)
         }),
-        DataType::Utf8 => check_order_bytes(columns, boundaries, |arr, row| {
+        DataType::Utf8 => check_order_bytes(columns, batch_index, tie_runs, |arr, row| {
             arr.as_string::<i32>().value(row).as_bytes()
         }),
-        DataType::LargeUtf8 => check_order_bytes(columns, boundaries, |arr, row| {
+        DataType::LargeUtf8 => check_order_bytes(columns, batch_index, tie_runs, |arr, row| {
             arr.as_string::<i64>().value(row).as_bytes()
         }),
-        DataType::Utf8View => check_order_bytes(columns, boundaries, |arr, row| {
+        DataType::Utf8View => check_order_bytes(columns, batch_index, tie_runs, |arr, row| {
             arr.as_string_view().value(row).as_bytes()
         }),
-        DataType::Binary => check_order_bytes(columns, boundaries, |arr, row| {
+        DataType::Binary => check_order_bytes(columns, batch_index, tie_runs, |arr, row| {
             arr.as_binary::<i32>().value(row)
         }),
-        DataType::LargeBinary => check_order_bytes(columns, boundaries, |arr, row| {
+        DataType::LargeBinary => check_order_bytes(columns, batch_index, tie_runs, |arr, row| {
             arr.as_binary::<i64>().value(row)
         }),
-        DataType::BinaryView => check_order_bytes(columns, boundaries, |arr, row| {
+        DataType::BinaryView => check_order_bytes(columns, batch_index, tie_runs, |arr, row| {
             arr.as_binary_view().value(row)
         }),
-        DataType::FixedSizeBinary(_) => check_order_bytes(columns, boundaries, |arr, row| {
-            arr.as_fixed_size_binary().value(row)
-        }),
+        DataType::FixedSizeBinary(_) => {
+            check_order_bytes(columns, batch_index, tie_runs, |arr, row| {
+                arr.as_fixed_size_binary().value(row)
+            })
+        }
         _ => None,
     }
 }
 
-fn check_order_bool(columns: &[&ArrayRef], boundaries: Option<&[bool]>) -> Option<DetectedOrder> {
+fn precheck_ord<V: Ord + Copy>(
+    columns: &[&ArrayRef],
+    batch_index: &BatchIndex,
+    get_value: impl Fn(&ArrayRef, usize) -> V,
+) -> bool {
+    if batch_index.total_rows < 8 {
+        return true;
+    }
     let mut acc = OrderAccumulator::new();
-    let mut prev: Option<bool> = None;
-    let mut global_row = 0usize;
+    let mut prev: Option<V> = None;
+    let mut last_idx = None;
+    for global_row in probe_positions(batch_index.total_rows) {
+        if last_idx == Some(global_row) {
+            continue;
+        }
+        last_idx = Some(global_row);
+        let (batch_idx, local_row) = batch_index.locate(global_row);
+        let col = columns[batch_idx];
+        if col.is_null(local_row) {
+            if !acc.push_null() {
+                return false;
+            }
+        } else {
+            let current = get_value(col, local_row);
+            if !acc.push_value_cmp(prev.map(|prior| prior.cmp(&current))) {
+                return false;
+            }
+            prev = Some(current);
+        }
+    }
+    !acc.invalid
+}
 
-    for col in columns {
-        let bools = col.as_boolean();
-        for row in 0..bools.len() {
-            if boundaries.is_some_and(|flags| flags[global_row]) {
-                acc.reset_segment();
-                prev = None;
-            }
-            if bools.is_null(row) {
-                if !acc.push_null() {
-                    return None;
+fn check_order_bool(
+    columns: &[&ArrayRef],
+    batch_index: &BatchIndex,
+    tie_runs: Option<&[(usize, usize)]>,
+) -> Option<DetectedOrder> {
+    if tie_runs.is_none()
+        && !precheck_ord(columns, batch_index, |col, row| col.as_boolean().value(row))
+    {
+        return None;
+    }
+    let whole = [(0, batch_index.total_rows)];
+    let runs = tie_runs.unwrap_or(&whole);
+
+    let mut acc = OrderAccumulator::new();
+    for &(run_start, run_end) in runs {
+        acc.reset_segment();
+        let mut prev: Option<bool> = None;
+        let ok = batch_index.for_each_slice(run_start, run_end, |batch_idx, lo, hi| {
+            let bools = columns[batch_idx].as_boolean();
+            for row in lo..hi {
+                if bools.is_null(row) {
+                    if !acc.push_null() {
+                        return false;
+                    }
+                } else {
+                    let current = bools.value(row);
+                    if !acc.push_value_cmp(prev.map(|prior| prior.cmp(&current))) {
+                        return false;
+                    }
+                    prev = Some(current);
                 }
-            } else {
-                let current = bools.value(row);
-                let ord = prev.map(|prior| prior.cmp(&current));
-                if !acc.push_value_cmp(ord) {
-                    return None;
-                }
-                prev = Some(current);
             }
-            global_row += 1;
+            true
+        });
+        if !ok {
+            return None;
         }
     }
     acc.finish()
@@ -1687,37 +1848,47 @@ fn check_order_bool(columns: &[&ArrayRef], boundaries: Option<&[bool]>) -> Optio
 
 fn check_order_ord_prim<T>(
     columns: &[&ArrayRef],
-    boundaries: Option<&[bool]>,
+    batch_index: &BatchIndex,
+    tie_runs: Option<&[(usize, usize)]>,
 ) -> Option<DetectedOrder>
 where
     T: ArrowPrimitiveType,
     T::Native: Ord + Copy,
 {
-    let mut acc = OrderAccumulator::new();
-    let mut prev: Option<T::Native> = None;
-    let mut global_row = 0usize;
+    if tie_runs.is_none()
+        && !precheck_ord(columns, batch_index, |col, row| {
+            col.as_primitive::<T>().value(row)
+        })
+    {
+        return None;
+    }
+    let whole = [(0, batch_index.total_rows)];
+    let runs = tie_runs.unwrap_or(&whole);
 
-    for col in columns {
-        let prim = col.as_primitive::<T>();
-        let values = prim.values();
-        for row in 0..prim.len() {
-            if boundaries.is_some_and(|flags| flags[global_row]) {
-                acc.reset_segment();
-                prev = None;
-            }
-            if prim.is_null(row) {
-                if !acc.push_null() {
-                    return None;
+    let mut acc = OrderAccumulator::new();
+    for &(run_start, run_end) in runs {
+        acc.reset_segment();
+        let mut prev: Option<T::Native> = None;
+        let ok = batch_index.for_each_slice(run_start, run_end, |batch_idx, lo, hi| {
+            let prim = columns[batch_idx].as_primitive::<T>();
+            let values = prim.values();
+            for row in lo..hi {
+                if prim.is_null(row) {
+                    if !acc.push_null() {
+                        return false;
+                    }
+                } else {
+                    let current = values[row];
+                    if !acc.push_value_cmp(prev.map(|prior| prior.cmp(&current))) {
+                        return false;
+                    }
+                    prev = Some(current);
                 }
-            } else {
-                let current = values[row];
-                let ord = prev.map(|prior| prior.cmp(&current));
-                if !acc.push_value_cmp(ord) {
-                    return None;
-                }
-                prev = Some(current);
             }
-            global_row += 1;
+            true
+        });
+        if !ok {
+            return None;
         }
     }
     acc.finish()
@@ -1725,36 +1896,76 @@ where
 
 fn check_order_float(
     columns: &[&ArrayRef],
-    boundaries: Option<&[bool]>,
+    batch_index: &BatchIndex,
+    tie_runs: Option<&[(usize, usize)]>,
     get_value: impl Fn(&ArrayRef, usize) -> f64,
 ) -> Option<DetectedOrder> {
-    let mut acc = OrderAccumulator::new();
-    let mut prev: Option<f64> = None;
-    let mut global_row = 0usize;
-
-    for col in columns {
-        for row in 0..col.len() {
-            if boundaries.is_some_and(|flags| flags[global_row]) {
-                acc.reset_segment();
-                prev = None;
+    if tie_runs.is_none() && batch_index.total_rows >= 8 {
+        let mut pre_acc = OrderAccumulator::new();
+        let mut prev: Option<f64> = None;
+        let mut last_idx = None;
+        for global_row in probe_positions(batch_index.total_rows) {
+            if last_idx == Some(global_row) {
+                continue;
             }
-            if col.is_null(row) {
-                if !acc.push_null() {
+            last_idx = Some(global_row);
+            let (batch_idx, local_row) = batch_index.locate(global_row);
+            let col = columns[batch_idx];
+            if col.is_null(local_row) {
+                if !pre_acc.push_null() {
                     return None;
                 }
             } else {
-                let current = get_value(col, row);
-                // NaN ordering varies across Parquet readers; never emit SortingColumn if NaN appears.
+                let current = get_value(col, local_row);
                 if current.is_nan() {
                     return None;
                 }
-                let ord = prev.map(|prior| prior.total_cmp(&current));
-                if !acc.push_value_cmp(ord) {
+                let step = prev.map(|prior| {
+                    let is_signed_zero = prior == 0.0 && current == 0.0;
+                    (prior.total_cmp(&current), is_signed_zero)
+                });
+                if !pre_acc.push_order_step(step) {
                     return None;
                 }
                 prev = Some(current);
             }
-            global_row += 1;
+        }
+    }
+
+    let whole = [(0, batch_index.total_rows)];
+    let runs = tie_runs.unwrap_or(&whole);
+
+    let mut acc = OrderAccumulator::new();
+    for &(run_start, run_end) in runs {
+        acc.reset_segment();
+        let mut prev: Option<f64> = None;
+        let ok = batch_index.for_each_slice(run_start, run_end, |batch_idx, lo, hi| {
+            let col = columns[batch_idx];
+            for row in lo..hi {
+                if col.is_null(row) {
+                    if !acc.push_null() {
+                        return false;
+                    }
+                } else {
+                    let current = get_value(col, row);
+                    // NaN ordering varies across Parquet readers; never emit SortingColumn if NaN appears.
+                    if current.is_nan() {
+                        return false;
+                    }
+                    let step = prev.map(|prior| {
+                        let is_signed_zero = prior == 0.0 && current == 0.0;
+                        (prior.total_cmp(&current), is_signed_zero)
+                    });
+                    if !acc.push_order_step(step) {
+                        return false;
+                    }
+                    prev = Some(current);
+                }
+            }
+            true
+        });
+        if !ok {
+            return None;
         }
     }
     acc.finish()
@@ -1762,225 +1973,297 @@ fn check_order_float(
 
 fn check_order_bytes<'a>(
     columns: &'a [&'a ArrayRef],
-    boundaries: Option<&[bool]>,
+    batch_index: &BatchIndex,
+    tie_runs: Option<&[(usize, usize)]>,
     get_bytes: impl Fn(&'a ArrayRef, usize) -> &'a [u8],
 ) -> Option<DetectedOrder> {
-    let mut acc = OrderAccumulator::new();
-    let mut prev: Option<&'a [u8]> = None;
-    let mut global_row = 0usize;
-
-    for col in columns {
-        for row in 0..col.len() {
-            if boundaries.is_some_and(|flags| flags[global_row]) {
-                acc.reset_segment();
-                prev = None;
+    if tie_runs.is_none() && batch_index.total_rows >= 8 {
+        let mut pre_acc = OrderAccumulator::new();
+        let mut prev: Option<&'a [u8]> = None;
+        let mut last_idx = None;
+        for global_row in probe_positions(batch_index.total_rows) {
+            if last_idx == Some(global_row) {
+                continue;
             }
-            if col.is_null(row) {
-                if !acc.push_null() {
+            last_idx = Some(global_row);
+            let (batch_idx, local_row) = batch_index.locate(global_row);
+            let col = columns[batch_idx];
+            if col.is_null(local_row) {
+                if !pre_acc.push_null() {
                     return None;
                 }
             } else {
-                let current = get_bytes(col, row);
-                let ord = prev.map(|prior| prior.cmp(current));
-                if !acc.push_value_cmp(ord) {
+                let current = get_bytes(col, local_row);
+                if !pre_acc.push_value_cmp(prev.map(|prior| prior.cmp(current))) {
                     return None;
                 }
                 prev = Some(current);
             }
-            global_row += 1;
+        }
+    }
+
+    let whole = [(0, batch_index.total_rows)];
+    let runs = tie_runs.unwrap_or(&whole);
+
+    let mut acc = OrderAccumulator::new();
+    for &(run_start, run_end) in runs {
+        acc.reset_segment();
+        let mut prev: Option<&'a [u8]> = None;
+        let ok = batch_index.for_each_slice(run_start, run_end, |batch_idx, lo, hi| {
+            let col = columns[batch_idx];
+            for row in lo..hi {
+                if col.is_null(row) {
+                    if !acc.push_null() {
+                        return false;
+                    }
+                } else {
+                    let current = get_bytes(col, row);
+                    if !acc.push_value_cmp(prev.map(|prior| prior.cmp(current))) {
+                        return false;
+                    }
+                    prev = Some(current);
+                }
+            }
+            true
+        });
+        if !ok {
+            return None;
         }
     }
     acc.finish()
 }
 
-fn compute_equal_run_boundaries(columns: &[&ArrayRef], total_rows: usize) -> Vec<bool> {
-    let mut boundaries = vec![false; total_rows];
-    if total_rows > 0 {
-        boundaries[0] = true;
-    }
-    refine_boundaries(columns, &mut boundaries);
-    boundaries
-}
-
-/// Mark every row where `columns` differs from the immediately preceding row as a segment boundary.
-/// Returns `true` if any adjacent rows still belong to the same equal-key run.
-fn refine_boundaries(columns: &[&ArrayRef], boundaries: &mut [bool]) -> bool {
+/// Partition each `(start, end)` span in `runs` into contiguous equal-value sub-runs of length
+/// `>= 2`. Drops all singleton runs so tie-breaker detection never scans non-tied rows.
+fn refine_tie_runs(
+    columns: &[&ArrayRef],
+    batch_index: &BatchIndex,
+    runs: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
     let Some(data_type) = columns.first().map(|col| col.data_type()) else {
-        return false;
+        return Vec::new();
     };
     match data_type {
-        DataType::Boolean => {
-            refine_boundaries_by(columns, boundaries, |lhs_arr, lhs_row, rhs_arr, rhs_row| {
+        DataType::Boolean => refine_tie_runs_by(
+            columns,
+            batch_index,
+            runs,
+            |lhs_arr, lhs_row, rhs_arr, rhs_row| {
                 lhs_arr.as_boolean().value(lhs_row) == rhs_arr.as_boolean().value(rhs_row)
-            })
-        }
-        DataType::Int8 => refine_boundaries_prim::<Int8Type>(columns, boundaries),
-        DataType::Int16 => refine_boundaries_prim::<Int16Type>(columns, boundaries),
-        DataType::Int32 => refine_boundaries_prim::<Int32Type>(columns, boundaries),
-        DataType::Int64 => refine_boundaries_prim::<Int64Type>(columns, boundaries),
-        DataType::UInt8 => refine_boundaries_prim::<UInt8Type>(columns, boundaries),
-        DataType::UInt16 => refine_boundaries_prim::<UInt16Type>(columns, boundaries),
-        DataType::UInt32 => refine_boundaries_prim::<UInt32Type>(columns, boundaries),
-        DataType::UInt64 => refine_boundaries_prim::<UInt64Type>(columns, boundaries),
-        DataType::Date32 => refine_boundaries_prim::<Date32Type>(columns, boundaries),
-        DataType::Date64 => refine_boundaries_prim::<Date64Type>(columns, boundaries),
+            },
+        ),
+        DataType::Int8 => refine_tie_runs_prim::<Int8Type>(columns, batch_index, runs),
+        DataType::Int16 => refine_tie_runs_prim::<Int16Type>(columns, batch_index, runs),
+        DataType::Int32 => refine_tie_runs_prim::<Int32Type>(columns, batch_index, runs),
+        DataType::Int64 => refine_tie_runs_prim::<Int64Type>(columns, batch_index, runs),
+        DataType::UInt8 => refine_tie_runs_prim::<UInt8Type>(columns, batch_index, runs),
+        DataType::UInt16 => refine_tie_runs_prim::<UInt16Type>(columns, batch_index, runs),
+        DataType::UInt32 => refine_tie_runs_prim::<UInt32Type>(columns, batch_index, runs),
+        DataType::UInt64 => refine_tie_runs_prim::<UInt64Type>(columns, batch_index, runs),
+        DataType::Date32 => refine_tie_runs_prim::<Date32Type>(columns, batch_index, runs),
+        DataType::Date64 => refine_tie_runs_prim::<Date64Type>(columns, batch_index, runs),
         DataType::Time32(TimeUnit::Second) => {
-            refine_boundaries_prim::<Time32SecondType>(columns, boundaries)
+            refine_tie_runs_prim::<Time32SecondType>(columns, batch_index, runs)
         }
         DataType::Time32(TimeUnit::Millisecond) => {
-            refine_boundaries_prim::<Time32MillisecondType>(columns, boundaries)
+            refine_tie_runs_prim::<Time32MillisecondType>(columns, batch_index, runs)
         }
         DataType::Time64(TimeUnit::Microsecond) => {
-            refine_boundaries_prim::<Time64MicrosecondType>(columns, boundaries)
+            refine_tie_runs_prim::<Time64MicrosecondType>(columns, batch_index, runs)
         }
         DataType::Time64(TimeUnit::Nanosecond) => {
-            refine_boundaries_prim::<Time64NanosecondType>(columns, boundaries)
+            refine_tie_runs_prim::<Time64NanosecondType>(columns, batch_index, runs)
         }
         DataType::Timestamp(TimeUnit::Second, _) => {
-            refine_boundaries_prim::<TimestampSecondType>(columns, boundaries)
+            refine_tie_runs_prim::<TimestampSecondType>(columns, batch_index, runs)
         }
         DataType::Timestamp(TimeUnit::Millisecond, _) => {
-            refine_boundaries_prim::<TimestampMillisecondType>(columns, boundaries)
+            refine_tie_runs_prim::<TimestampMillisecondType>(columns, batch_index, runs)
         }
         DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            refine_boundaries_prim::<TimestampMicrosecondType>(columns, boundaries)
+            refine_tie_runs_prim::<TimestampMicrosecondType>(columns, batch_index, runs)
         }
         DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-            refine_boundaries_prim::<TimestampNanosecondType>(columns, boundaries)
+            refine_tie_runs_prim::<TimestampNanosecondType>(columns, batch_index, runs)
         }
         DataType::Duration(TimeUnit::Second) => {
-            refine_boundaries_prim::<DurationSecondType>(columns, boundaries)
+            refine_tie_runs_prim::<DurationSecondType>(columns, batch_index, runs)
         }
         DataType::Duration(TimeUnit::Millisecond) => {
-            refine_boundaries_prim::<DurationMillisecondType>(columns, boundaries)
+            refine_tie_runs_prim::<DurationMillisecondType>(columns, batch_index, runs)
         }
         DataType::Duration(TimeUnit::Microsecond) => {
-            refine_boundaries_prim::<DurationMicrosecondType>(columns, boundaries)
+            refine_tie_runs_prim::<DurationMicrosecondType>(columns, batch_index, runs)
         }
         DataType::Duration(TimeUnit::Nanosecond) => {
-            refine_boundaries_prim::<DurationNanosecondType>(columns, boundaries)
+            refine_tie_runs_prim::<DurationNanosecondType>(columns, batch_index, runs)
         }
-        DataType::Decimal32(..) => refine_boundaries_prim::<Decimal32Type>(columns, boundaries),
-        DataType::Decimal64(..) => refine_boundaries_prim::<Decimal64Type>(columns, boundaries),
-        DataType::Decimal128(..) => refine_boundaries_prim::<Decimal128Type>(columns, boundaries),
-        DataType::Float16 => {
-            refine_boundaries_by(columns, boundaries, |lhs_arr, lhs_row, rhs_arr, rhs_row| {
+        DataType::Decimal32(..) => {
+            refine_tie_runs_prim::<Decimal32Type>(columns, batch_index, runs)
+        }
+        DataType::Decimal64(..) => {
+            refine_tie_runs_prim::<Decimal64Type>(columns, batch_index, runs)
+        }
+        DataType::Decimal128(..) => {
+            refine_tie_runs_prim::<Decimal128Type>(columns, batch_index, runs)
+        }
+        // Floating-point equality (`==`) intentionally treats `-0.0 == +0.0` as ties so secondary
+        // tie-breaker columns remain valid under SQL equality semantics (DuckDB / DataFusion).
+        DataType::Float16 => refine_tie_runs_by(
+            columns,
+            batch_index,
+            runs,
+            |lhs_arr, lhs_row, rhs_arr, rhs_row| {
                 lhs_arr
                     .as_primitive::<Float16Type>()
                     .value(lhs_row)
-                    .to_bits()
+                    .to_f32()
                     == rhs_arr
                         .as_primitive::<Float16Type>()
                         .value(rhs_row)
-                        .to_bits()
-            })
-        }
-        DataType::Float32 => {
-            refine_boundaries_by(columns, boundaries, |lhs_arr, lhs_row, rhs_arr, rhs_row| {
-                lhs_arr
-                    .as_primitive::<Float32Type>()
-                    .value(lhs_row)
-                    .to_bits()
-                    == rhs_arr
-                        .as_primitive::<Float32Type>()
-                        .value(rhs_row)
-                        .to_bits()
-            })
-        }
-        DataType::Float64 => {
-            refine_boundaries_by(columns, boundaries, |lhs_arr, lhs_row, rhs_arr, rhs_row| {
-                lhs_arr
-                    .as_primitive::<Float64Type>()
-                    .value(lhs_row)
-                    .to_bits()
-                    == rhs_arr
-                        .as_primitive::<Float64Type>()
-                        .value(rhs_row)
-                        .to_bits()
-            })
-        }
-        DataType::Utf8 => {
-            refine_boundaries_by(columns, boundaries, |lhs_arr, lhs_row, rhs_arr, rhs_row| {
+                        .to_f32()
+            },
+        ),
+        DataType::Float32 => refine_tie_runs_by(
+            columns,
+            batch_index,
+            runs,
+            |lhs_arr, lhs_row, rhs_arr, rhs_row| {
+                lhs_arr.as_primitive::<Float32Type>().value(lhs_row)
+                    == rhs_arr.as_primitive::<Float32Type>().value(rhs_row)
+            },
+        ),
+        DataType::Float64 => refine_tie_runs_by(
+            columns,
+            batch_index,
+            runs,
+            |lhs_arr, lhs_row, rhs_arr, rhs_row| {
+                lhs_arr.as_primitive::<Float64Type>().value(lhs_row)
+                    == rhs_arr.as_primitive::<Float64Type>().value(rhs_row)
+            },
+        ),
+        DataType::Utf8 => refine_tie_runs_by(
+            columns,
+            batch_index,
+            runs,
+            |lhs_arr, lhs_row, rhs_arr, rhs_row| {
                 lhs_arr.as_string::<i32>().value(lhs_row)
                     == rhs_arr.as_string::<i32>().value(rhs_row)
-            })
-        }
-        DataType::LargeUtf8 => {
-            refine_boundaries_by(columns, boundaries, |lhs_arr, lhs_row, rhs_arr, rhs_row| {
+            },
+        ),
+        DataType::LargeUtf8 => refine_tie_runs_by(
+            columns,
+            batch_index,
+            runs,
+            |lhs_arr, lhs_row, rhs_arr, rhs_row| {
                 lhs_arr.as_string::<i64>().value(lhs_row)
                     == rhs_arr.as_string::<i64>().value(rhs_row)
-            })
-        }
-        DataType::Utf8View => {
-            refine_boundaries_by(columns, boundaries, |lhs_arr, lhs_row, rhs_arr, rhs_row| {
+            },
+        ),
+        DataType::Utf8View => refine_tie_runs_by(
+            columns,
+            batch_index,
+            runs,
+            |lhs_arr, lhs_row, rhs_arr, rhs_row| {
                 lhs_arr.as_string_view().value(lhs_row) == rhs_arr.as_string_view().value(rhs_row)
-            })
-        }
-        DataType::Binary => {
-            refine_boundaries_by(columns, boundaries, |lhs_arr, lhs_row, rhs_arr, rhs_row| {
+            },
+        ),
+        DataType::Binary => refine_tie_runs_by(
+            columns,
+            batch_index,
+            runs,
+            |lhs_arr, lhs_row, rhs_arr, rhs_row| {
                 lhs_arr.as_binary::<i32>().value(lhs_row)
                     == rhs_arr.as_binary::<i32>().value(rhs_row)
-            })
-        }
-        DataType::LargeBinary => {
-            refine_boundaries_by(columns, boundaries, |lhs_arr, lhs_row, rhs_arr, rhs_row| {
+            },
+        ),
+        DataType::LargeBinary => refine_tie_runs_by(
+            columns,
+            batch_index,
+            runs,
+            |lhs_arr, lhs_row, rhs_arr, rhs_row| {
                 lhs_arr.as_binary::<i64>().value(lhs_row)
                     == rhs_arr.as_binary::<i64>().value(rhs_row)
-            })
-        }
-        DataType::BinaryView => {
-            refine_boundaries_by(columns, boundaries, |lhs_arr, lhs_row, rhs_arr, rhs_row| {
+            },
+        ),
+        DataType::BinaryView => refine_tie_runs_by(
+            columns,
+            batch_index,
+            runs,
+            |lhs_arr, lhs_row, rhs_arr, rhs_row| {
                 lhs_arr.as_binary_view().value(lhs_row) == rhs_arr.as_binary_view().value(rhs_row)
-            })
-        }
-        DataType::FixedSizeBinary(_) => {
-            refine_boundaries_by(columns, boundaries, |lhs_arr, lhs_row, rhs_arr, rhs_row| {
+            },
+        ),
+        DataType::FixedSizeBinary(_) => refine_tie_runs_by(
+            columns,
+            batch_index,
+            runs,
+            |lhs_arr, lhs_row, rhs_arr, rhs_row| {
                 lhs_arr.as_fixed_size_binary().value(lhs_row)
                     == rhs_arr.as_fixed_size_binary().value(rhs_row)
-            })
-        }
-        _ => false,
+            },
+        ),
+        _ => Vec::new(),
     }
 }
 
-fn refine_boundaries_prim<T>(columns: &[&ArrayRef], boundaries: &mut [bool]) -> bool
+fn refine_tie_runs_prim<T>(
+    columns: &[&ArrayRef],
+    batch_index: &BatchIndex,
+    runs: &[(usize, usize)],
+) -> Vec<(usize, usize)>
 where
     T: ArrowPrimitiveType,
     T::Native: PartialEq + Copy,
 {
-    refine_boundaries_by(columns, boundaries, |lhs_arr, lhs_row, rhs_arr, rhs_row| {
-        lhs_arr.as_primitive::<T>().value(lhs_row) == rhs_arr.as_primitive::<T>().value(rhs_row)
-    })
+    refine_tie_runs_by(
+        columns,
+        batch_index,
+        runs,
+        |lhs_arr, lhs_row, rhs_arr, rhs_row| {
+            lhs_arr.as_primitive::<T>().value(lhs_row) == rhs_arr.as_primitive::<T>().value(rhs_row)
+        },
+    )
 }
 
-fn refine_boundaries_by(
+fn refine_tie_runs_by(
     columns: &[&ArrayRef],
-    boundaries: &mut [bool],
+    batch_index: &BatchIndex,
+    runs: &[(usize, usize)],
     values_eq: impl Fn(&ArrayRef, usize, &ArrayRef, usize) -> bool,
-) -> bool {
-    let mut prev: Option<(usize, usize)> = None;
-    let mut global_row = 0usize;
-    let mut has_remaining_ties = false;
-
-    for (batch_idx, col) in columns.iter().enumerate() {
-        for row in 0..col.len() {
-            if let Some((prev_batch, prev_row)) = prev
-                && !boundaries[global_row]
-            {
-                let prev_arr = columns[prev_batch];
-                let both_null = prev_arr.is_null(prev_row) && col.is_null(row);
-                let both_valid_eq = !prev_arr.is_null(prev_row)
-                    && !col.is_null(row)
-                    && values_eq(prev_arr, prev_row, col, row);
-                if both_null || both_valid_eq {
-                    has_remaining_ties = true;
-                } else {
-                    boundaries[global_row] = true;
+) -> Vec<(usize, usize)> {
+    let mut next_runs = Vec::new();
+    for &(run_start, run_end) in runs {
+        if run_end.saturating_sub(run_start) < 2 {
+            continue;
+        }
+        let mut sub_start = run_start;
+        let mut prev: Option<(usize, usize)> = None;
+        let mut global_row = run_start;
+        batch_index.for_each_slice(run_start, run_end, |batch_idx, lo, hi| {
+            let col = columns[batch_idx];
+            for row in lo..hi {
+                if let Some((prev_batch, prev_row)) = prev {
+                    let prev_arr = columns[prev_batch];
+                    let both_null = prev_arr.is_null(prev_row) && col.is_null(row);
+                    let both_valid_eq = !prev_arr.is_null(prev_row)
+                        && !col.is_null(row)
+                        && values_eq(prev_arr, prev_row, col, row);
+                    if !both_null && !both_valid_eq {
+                        if global_row - sub_start >= 2 {
+                            next_runs.push((sub_start, global_row));
+                        }
+                        sub_start = global_row;
+                    }
                 }
+                prev = Some((batch_idx, row));
+                global_row += 1;
             }
-            prev = Some((batch_idx, row));
-            global_row += 1;
+            true
+        });
+        if run_end - sub_start >= 2 {
+            next_runs.push((sub_start, run_end));
         }
     }
-    has_remaining_ties
+    next_runs
 }
