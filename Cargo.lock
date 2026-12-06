@@ -7938,6 +7938,7 @@ name = "parquet-steelman"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
+ "arrow-ord 60.2.0",
  "arrow-row 60.2.0",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",

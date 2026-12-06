@@ -76,7 +76,7 @@ const NULL_HASH_SENTINEL: u64 = 0x9e37_79b9_7f4a_7c15;
 type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 type FxHashSet<T> = HashSet<T, FxBuildHasher>;
 
-/// A single column in a learned lexicographic sort key.
+/// A single column in a lexicographic sort specification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SortColumnSpec {
     /// Zero-based top-level Arrow column index.
@@ -91,6 +91,44 @@ pub struct SortColumnSpec {
     pub estimated_ndv: usize,
     /// Heuristic utility score used to select this column.
     pub score: f64,
+}
+
+impl SortColumnSpec {
+    /// Create an ascending (`nulls_first = false`) sort specification referencing a column by name.
+    pub fn ascending(column_name: impl Into<String>) -> Self {
+        Self {
+            column_index: 0,
+            column_name: column_name.into(),
+            descending: false,
+            nulls_first: false,
+            estimated_ndv: 0,
+            score: 0.0,
+        }
+    }
+
+    /// Create a descending (`nulls_first = false`) sort specification referencing a column by name.
+    pub fn descending(column_name: impl Into<String>) -> Self {
+        Self {
+            column_index: 0,
+            column_name: column_name.into(),
+            descending: true,
+            nulls_first: false,
+            estimated_ndv: 0,
+            score: 0.0,
+        }
+    }
+
+    /// Set whether NULL values sort before non-NULL values.
+    pub fn with_nulls_first(mut self, nulls_first: bool) -> Self {
+        self.nulls_first = nulls_first;
+        self
+    }
+
+    /// Set the explicit top-level column index fallback.
+    pub fn with_column_index(mut self, column_index: usize) -> Self {
+        self.column_index = column_index;
+        self
+    }
 }
 
 #[derive(Debug)]

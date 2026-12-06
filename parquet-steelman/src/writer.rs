@@ -17,11 +17,23 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_writer::ArrowColumnChunk;
 use parquet::arrow::arrow_writer::ArrowRowGroupWriterFactory;
 use parquet::arrow::arrow_writer::compute_leaves;
+use parquet::file::metadata::SortingColumn;
 use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use tokio::runtime::Handle;
 
+use crate::bloom::BloomFilterConfig;
+use crate::bloom::ColumnBloomFilterSpec;
+use crate::bloom::apply_bloom_filters;
+use crate::bloom::plan_bloom_filters;
+use crate::clustering::cluster_batches_hilbert;
+use crate::clustering::cluster_batches_zorder;
+use crate::clustering::common_sorting_columns;
+use crate::clustering::detect_sorting_columns;
+use crate::clustering::resolve_sort_column_index;
+use crate::clustering::sort_batches_lex;
+use crate::clustering::sorting_columns_for_specs;
 use crate::compact::select_row_group_recipes;
 use crate::error::Result;
 use crate::error::SteelmanError;
@@ -33,7 +45,11 @@ use crate::options::RowOrder;
 use crate::options::SteelmanOptions;
 use crate::options::WriteReport;
 use crate::schema::SchemaPlan;
+use crate::sort::SortColumnSpec;
 use crate::sort::sort_single_window;
+use crate::stats::StatisticsConfig;
+use crate::swizzle::remap_sort_specs_for_swizzle;
+use crate::swizzle::swizzle_columns;
 
 /// Output bytes buffered before being moved out of the shared buffer.
 const BUFFER_FLUSH_BYTES: usize = 1024 * 1000;
@@ -69,9 +85,16 @@ impl SteelmanWriter {
     }
 }
 
+struct PreparedRowGroup {
+    batches: Vec<RecordBatch>,
+    num_rows: usize,
+    sort_columns: Vec<SortColumnSpec>,
+    sorting_columns: Option<Vec<SortingColumn>>,
+}
+
 /// Write `batches` to `buf` as one standards-compliant Parquet file using `options`, returning a
-/// [`WriteReport`] detailing total bytes written and the per-column recipes chosen for every
-/// row group.
+/// [`WriteReport`] detailing total bytes written, per-column recipes, Bloom filters, and detected
+/// or applied `SortingColumn` metadata for every row group.
 pub async fn write_parquet_async(
     schema: Arc<Schema>,
     batches: Vec<RecordBatch>,
@@ -80,33 +103,44 @@ pub async fn write_parquet_async(
 ) -> Result<WriteReport> {
     options.validate()?;
 
-    let file_props = build_file_writer_properties(options)?;
+    let original_schema = Arc::clone(&schema);
+    let (schema, batches) = if options.priority_columns.is_empty() {
+        (schema, batches)
+    } else {
+        swizzle_columns(&schema, &batches, &options.priority_columns)?
+    };
+
+    let prepared_groups = prepare_row_groups(&original_schema, &schema, batches, options)?;
+    let per_rg_sorting: Vec<Option<Vec<SortingColumn>>> = prepared_groups
+        .iter()
+        .map(|rg| rg.sorting_columns.clone())
+        .collect();
+    let file_sorting_columns = common_sorting_columns(&per_rg_sorting);
+
+    let file_props = build_file_writer_properties(options, file_sorting_columns.clone())?;
     let output = SharedBuffer::default();
     let (mut file_writer, _base_factory) =
         ArrowWriter::try_new(output.clone(), Arc::clone(&schema), Some(file_props))?
             .into_serialized_writer()?;
     let schema_plan = Arc::new(SchemaPlan::try_new(&schema, file_writer.schema_descr())?);
+    validate_bloom_columns_against_schema(&options.bloom_filters, &schema_plan)?;
 
-    let row_group_windows = split_row_groups(batches, options.max_row_group_row_count);
     let mut parts = Vec::new();
-    let mut reports = Vec::with_capacity(row_group_windows.len());
+    let mut reports = Vec::with_capacity(prepared_groups.len());
 
-    for (row_group_index, window) in row_group_windows.into_iter().enumerate() {
-        let (rg_batches, sort_columns) = match options.row_order {
-            RowOrder::Preserve => (window, Vec::new()),
-            RowOrder::LearnedSort => sort_single_window(&schema, &window)?,
+    for (row_group_index, rg) in prepared_groups.into_iter().enumerate() {
+        let (recipes, cardinalities) =
+            select_row_group_recipes(&schema_plan, &rg.batches, options).await?;
+        let bloom_specs = if options.bloom_filters.is_off() {
+            Vec::new()
+        } else {
+            plan_bloom_filters(&options.bloom_filters, &cardinalities)?
         };
-        let num_rows: usize = rg_batches.iter().map(RecordBatch::num_rows).sum();
-        if num_rows == 0 {
-            continue;
-        }
-
-        let recipes = select_row_group_recipes(&schema_plan, &rg_batches, options).await?;
-        let rg_props = build_row_group_writer_properties(&recipes, options);
+        let rg_props = build_row_group_writer_properties(&recipes, &bloom_specs, options);
         let chunks = encode_row_group_parallel(
             Arc::clone(&schema),
             Arc::clone(&schema_plan),
-            Arc::new(rg_batches),
+            Arc::new(rg.batches),
             rg_props,
             row_group_index,
         )
@@ -124,8 +158,10 @@ pub async fn write_parquet_async(
 
         reports.push(RowGroupReport {
             row_group_index,
-            num_rows,
-            sort_columns,
+            num_rows: rg.num_rows,
+            sort_columns: rg.sort_columns,
+            sorting_columns: file_sorting_columns.clone(),
+            bloom_filters: bloom_specs,
             column_recipes: recipes,
             column_compressed_bytes,
         });
@@ -144,6 +180,154 @@ pub async fn write_parquet_async(
         bytes_written,
         row_groups: reports,
     })
+}
+
+fn prepare_row_groups(
+    original_schema: &Schema,
+    schema: &Arc<Schema>,
+    batches: Vec<RecordBatch>,
+    options: &SteelmanOptions,
+) -> Result<Vec<PreparedRowGroup>> {
+    match &options.row_order {
+        RowOrder::Preserve => {
+            let windows = split_row_groups(batches, options.max_row_group_row_count);
+            let mut groups = Vec::with_capacity(windows.len());
+            for window in windows {
+                let num_rows: usize = window.iter().map(RecordBatch::num_rows).sum();
+                if num_rows == 0 {
+                    continue;
+                }
+                let sorting_columns = detect_sorting_columns(&window);
+                groups.push(PreparedRowGroup {
+                    batches: window,
+                    num_rows,
+                    sort_columns: Vec::new(),
+                    sorting_columns,
+                });
+            }
+            Ok(groups)
+        }
+        RowOrder::LearnedSort => {
+            let windows = split_row_groups(batches, options.max_row_group_row_count);
+            let mut groups = Vec::with_capacity(windows.len());
+            for window in windows {
+                let (rg_batches, sort_columns) = sort_single_window(schema, &window)?;
+                let num_rows: usize = rg_batches.iter().map(RecordBatch::num_rows).sum();
+                if num_rows == 0 {
+                    continue;
+                }
+                let sorting_columns = if sort_columns.is_empty() {
+                    detect_sorting_columns(&rg_batches)
+                } else {
+                    sorting_columns_for_specs(schema, &sort_columns)?
+                };
+                groups.push(PreparedRowGroup {
+                    batches: rg_batches,
+                    num_rows,
+                    sort_columns,
+                    sorting_columns,
+                });
+            }
+            Ok(groups)
+        }
+        RowOrder::Sort(specs) => {
+            let effective_specs = if options.priority_columns.is_empty() {
+                specs.clone()
+            } else {
+                remap_sort_specs_for_swizzle(original_schema, schema, specs)?
+            };
+            for spec in &effective_specs {
+                let _ = resolve_sort_column_index(schema, spec)?;
+            }
+            let sorted_batches = sort_batches_lex(&batches, &effective_specs)?;
+            let sorting_columns = sorting_columns_for_specs(schema, &effective_specs)?;
+            let windows = split_row_groups(sorted_batches, options.max_row_group_row_count);
+            let mut groups = Vec::with_capacity(windows.len());
+            for window in windows {
+                let num_rows: usize = window.iter().map(RecordBatch::num_rows).sum();
+                if num_rows == 0 {
+                    continue;
+                }
+                groups.push(PreparedRowGroup {
+                    batches: window,
+                    num_rows,
+                    sort_columns: effective_specs.clone(),
+                    sorting_columns: sorting_columns.clone(),
+                });
+            }
+            Ok(groups)
+        }
+        RowOrder::ZOrder(columns) => {
+            validate_cluster_columns_against_schema(schema, columns)?;
+            let clustered = cluster_batches_zorder(&batches, columns)?;
+            Ok(wrap_clustered_windows(
+                clustered,
+                options.max_row_group_row_count,
+            ))
+        }
+        RowOrder::Hilbert(columns) => {
+            validate_cluster_columns_against_schema(schema, columns)?;
+            let clustered = cluster_batches_hilbert(&batches, columns)?;
+            Ok(wrap_clustered_windows(
+                clustered,
+                options.max_row_group_row_count,
+            ))
+        }
+    }
+}
+
+fn wrap_clustered_windows(
+    batches: Vec<RecordBatch>,
+    max_row_group_row_count: usize,
+) -> Vec<PreparedRowGroup> {
+    split_row_groups(batches, max_row_group_row_count)
+        .into_iter()
+        .filter_map(|window| {
+            let num_rows: usize = window.iter().map(RecordBatch::num_rows).sum();
+            (num_rows > 0).then_some(PreparedRowGroup {
+                batches: window,
+                num_rows,
+                sort_columns: Vec::new(),
+                sorting_columns: None,
+            })
+        })
+        .collect()
+}
+
+fn validate_cluster_columns_against_schema(schema: &Schema, columns: &[String]) -> Result<()> {
+    for name in columns {
+        let _ = schema.index_of(name).map_err(|_| {
+            SteelmanError::InvalidArgument(format!(
+                "clustering column '{name}' not found in schema"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_bloom_columns_against_schema(
+    config: &BloomFilterConfig,
+    schema_plan: &SchemaPlan,
+) -> Result<()> {
+    let BloomFilterConfig::Columns { columns, .. } = config else {
+        return Ok(());
+    };
+    for name in columns {
+        let matched_leaf = schema_plan
+            .leaves
+            .iter()
+            .any(|leaf| leaf.column_path.string() == *name);
+        let matched_top = schema_plan
+            .top_level_fields
+            .iter()
+            .any(|field_plan| field_plan.field.name() == name);
+        if !matched_leaf && !matched_top {
+            return Err(SteelmanError::InvalidArgument(format!(
+                "bloom filter column '{name}' not found in schema"
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn encode_row_group_parallel(
@@ -222,17 +406,25 @@ async fn encode_row_group_parallel(
     Ok(chunks)
 }
 
-fn build_file_writer_properties(options: &SteelmanOptions) -> Result<WriterProperties> {
+fn build_file_writer_properties(
+    options: &SteelmanOptions,
+    sorting_columns: Option<Vec<SortingColumn>>,
+) -> Result<WriterProperties> {
     let default_compression = options.active_zstd_compression()?;
-    let mut builder = WriterProperties::builder()
-        .set_writer_version(options.writer_version)
-        .set_compression(default_compression)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_statistics_truncate_length(options.statistics_truncate_length)
-        .set_column_index_truncate_length(options.column_index_truncate_length)
-        .set_data_page_row_count_limit(FAST_DATA_PAGE_ROW_COUNT_LIMIT)
-        .set_data_page_size_limit(FAST_DATA_PAGE_SIZE_LIMIT)
-        .set_max_row_group_row_count(Some(options.max_row_group_row_count));
+    let stats_cfg = StatisticsConfig {
+        statistics_truncate_length: options.statistics_truncate_length,
+        column_index_truncate_length: options.column_index_truncate_length,
+    };
+    let mut builder = stats_cfg.apply(
+        WriterProperties::builder()
+            .set_writer_version(options.writer_version)
+            .set_compression(default_compression)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_data_page_row_count_limit(FAST_DATA_PAGE_ROW_COUNT_LIMIT)
+            .set_data_page_size_limit(FAST_DATA_PAGE_SIZE_LIMIT)
+            .set_max_row_group_row_count(Some(options.max_row_group_row_count))
+            .set_sorting_columns(sorting_columns),
+    );
 
     if let Some(kv) = &options.key_value_metadata {
         builder = builder.set_key_value_metadata(Some(kv.clone()));
@@ -243,14 +435,19 @@ fn build_file_writer_properties(options: &SteelmanOptions) -> Result<WriterPrope
 
 fn build_row_group_writer_properties(
     recipes: &[ColumnRecipe],
+    bloom_specs: &[ColumnBloomFilterSpec],
     options: &SteelmanOptions,
 ) -> Arc<WriterProperties> {
-    let mut builder = WriterProperties::builder()
-        .set_writer_version(options.writer_version)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_statistics_truncate_length(options.statistics_truncate_length)
-        .set_column_index_truncate_length(options.column_index_truncate_length)
-        .set_max_row_group_row_count(Some(options.max_row_group_row_count));
+    let stats_cfg = StatisticsConfig {
+        statistics_truncate_length: options.statistics_truncate_length,
+        column_index_truncate_length: options.column_index_truncate_length,
+    };
+    let mut builder = stats_cfg.apply(
+        WriterProperties::builder()
+            .set_writer_version(options.writer_version)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_max_row_group_row_count(Some(options.max_row_group_row_count)),
+    );
 
     for recipe in recipes {
         let path = recipe.column_path.clone();
@@ -264,6 +461,7 @@ fn build_row_group_writer_properties(
             .set_column_statistics_enabled(path, recipe.statistics_enabled);
     }
 
+    builder = apply_bloom_filters(builder, bloom_specs);
     Arc::new(builder.build())
 }
 

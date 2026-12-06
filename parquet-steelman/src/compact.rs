@@ -34,6 +34,7 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::TypePtr;
 use tokio::runtime::Handle;
 
+use crate::bloom::ColumnCardinality;
 use crate::error::Result;
 use crate::error::SteelmanError;
 use crate::options::COMPACT_DATA_PAGE_ROW_COUNT_LIMIT;
@@ -105,16 +106,17 @@ struct TrialOutcome {
     sample_uncompressed_bytes: u64,
 }
 
-/// Select per-leaf-column recipes for a row group in parallel on the current Tokio runtime.
+/// Select per-leaf-column recipes and leaf cardinality profiles for a row group in parallel on
+/// the current Tokio runtime.
 pub(crate) async fn select_row_group_recipes(
     schema_plan: &Arc<SchemaPlan>,
     batches: &[RecordBatch],
     options: &SteelmanOptions,
-) -> Result<Vec<ColumnRecipe>> {
+) -> Result<(Vec<ColumnRecipe>, Vec<ColumnCardinality>)> {
     let num_leaves = schema_plan.leaves.len();
     let num_fields = schema_plan.top_level_fields.len();
     if num_leaves == 0 || num_fields == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let params = build_profile_params(options, num_leaves)?;
@@ -123,13 +125,15 @@ pub(crate) async fn select_row_group_recipes(
     let num_workers = Handle::current().metrics().num_workers().max(1);
     if num_fields <= 4 || num_workers <= 1 {
         let mut all_recipes = Vec::with_capacity(num_leaves);
+        let mut all_cardinalities = Vec::with_capacity(num_leaves);
         for field_plan in &schema_plan.top_level_fields {
             let field_leaves = &schema_plan.leaves[field_plan.leaf_start..field_plan.leaf_end];
-            let mut recipes =
+            let (mut recipes, mut cardinalities) =
                 select_field_recipes(field_plan, field_leaves, &sample, options, params)?;
             all_recipes.append(&mut recipes);
+            all_cardinalities.append(&mut cardinalities);
         }
-        return Ok(all_recipes);
+        return Ok((all_recipes, all_cardinalities));
     }
 
     let target_tasks = num_workers.min(num_fields).max(1);
@@ -142,7 +146,7 @@ pub(crate) async fn select_row_group_recipes(
         let opts = options.clone();
         let next_field = Arc::clone(&next_field);
         handles.push(tokio::spawn(async move {
-            let mut worker_recipes = Vec::new();
+            let mut worker_results = Vec::new();
             loop {
                 let field_idx = next_field.fetch_add(1, Ordering::Relaxed);
                 if field_idx >= num_fields {
@@ -150,27 +154,30 @@ pub(crate) async fn select_row_group_recipes(
                 }
                 let field_plan = &plan.top_level_fields[field_idx];
                 let field_leaves = &plan.leaves[field_plan.leaf_start..field_plan.leaf_end];
-                let field_recipes =
+                let field_result =
                     select_field_recipes(field_plan, field_leaves, &sample, &opts, params)?;
-                worker_recipes.push((field_idx, field_recipes));
+                worker_results.push((field_idx, field_result));
             }
-            Result::Ok(worker_recipes)
+            Result::Ok(worker_results)
         }));
     }
 
-    let mut ordered: Vec<Option<Vec<ColumnRecipe>>> = (0..num_fields).map(|_| None).collect();
+    let mut ordered: Vec<Option<(Vec<ColumnRecipe>, Vec<ColumnCardinality>)>> =
+        (0..num_fields).map(|_| None).collect();
     for handle in handles {
-        let worker_recipes = handle.await.map_err(SteelmanError::TaskJoin)??;
-        for (field_idx, field_recipes) in worker_recipes {
-            ordered[field_idx] = Some(field_recipes);
+        let worker_results = handle.await.map_err(SteelmanError::TaskJoin)??;
+        for (field_idx, field_result) in worker_results {
+            ordered[field_idx] = Some(field_result);
         }
     }
 
     let mut all_recipes = Vec::with_capacity(num_leaves);
-    for field_recipes in ordered.into_iter().flatten() {
+    let mut all_cardinalities = Vec::with_capacity(num_leaves);
+    for (field_recipes, field_cardinalities) in ordered.into_iter().flatten() {
         all_recipes.extend(field_recipes);
+        all_cardinalities.extend(field_cardinalities);
     }
-    Ok(all_recipes)
+    Ok((all_recipes, all_cardinalities))
 }
 
 fn build_profile_params(options: &SteelmanOptions, num_leaves: usize) -> Result<ProfileParams> {
@@ -220,15 +227,28 @@ fn select_field_recipes(
     sample: &RowGroupSample,
     options: &SteelmanOptions,
     params: ProfileParams,
-) -> Result<Vec<ColumnRecipe>> {
+) -> Result<(Vec<ColumnRecipe>, Vec<ColumnCardinality>)> {
     if field_leaves.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
+    let top_level_name = field_plan.field.name();
     if sample.sampled_rows == 0 {
-        return Ok(field_leaves
+        let recipes = field_leaves
             .iter()
             .map(|meta| default_recipe(meta, params))
-            .collect());
+            .collect();
+        let cardinalities = field_leaves
+            .iter()
+            .map(|meta| ColumnCardinality {
+                column_path: meta.column_path.clone(),
+                top_level_name: top_level_name.clone(),
+                data_type: meta.arrow_type.clone(),
+                non_null_count: 0,
+                estimated_ndv: 0,
+                is_exact: true,
+            })
+            .collect();
+        return Ok((recipes, cardinalities));
     }
 
     let single_schema = Arc::new(Schema::new(vec![Arc::clone(&field_plan.field)]));
@@ -281,12 +301,27 @@ fn select_field_recipes(
         profiles.push(profile);
     }
 
+    let is_exact_sample = sample.sampled_rows == sample.total_rows;
+    let cardinalities: Vec<ColumnCardinality> = field_leaves
+        .iter()
+        .zip(profiles.iter())
+        .map(|(meta, profile)| ColumnCardinality {
+            column_path: meta.column_path.clone(),
+            top_level_name: top_level_name.clone(),
+            data_type: meta.arrow_type.clone(),
+            non_null_count: u64::try_from(profile.estimated_total_non_null).unwrap_or(u64::MAX),
+            estimated_ndv: u64::try_from(profile.estimated_ndv).unwrap_or(u64::MAX),
+            is_exact: is_exact_sample,
+        })
+        .collect();
+
     if !needs_any_trial {
-        return Ok(fast_path_recipes
+        let recipes = fast_path_recipes
             .into_iter()
             .zip(field_leaves.iter())
             .map(|(maybe, meta)| maybe.unwrap_or_else(|| default_recipe(meta, params)))
-            .collect());
+            .collect();
+        return Ok((recipes, cardinalities));
     }
 
     let parquet_schema = ArrowSchemaConverter::new().convert(&single_schema)?;
@@ -343,7 +378,7 @@ fn select_field_recipes(
             ));
         }
     }
-    Ok(recipes)
+    Ok((recipes, cardinalities))
 }
 
 /// Fast-path decisions that need zero sample encoding trials.

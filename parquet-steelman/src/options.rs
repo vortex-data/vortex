@@ -8,14 +8,19 @@ use parquet::basic::Encoding;
 use parquet::basic::Type as PhysicalType;
 use parquet::basic::ZstdLevel;
 use parquet::file::metadata::KeyValue;
+use parquet::file::metadata::SortingColumn;
 use parquet::file::properties::DEFAULT_MAX_ROW_GROUP_ROW_COUNT;
 use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterVersion;
 use parquet::schema::types::ColumnPath;
 
+use crate::bloom::BloomFilterConfig;
+use crate::bloom::ColumnBloomFilterSpec;
+use crate::clustering::MAX_CLUSTER_COLUMNS;
 use crate::error::Result;
 use crate::error::SteelmanError;
 use crate::sort::SortColumnSpec;
+use crate::stats::StatisticsConfig;
 
 /// Default maximum rows per data page in [`CompressionProfile::Fast`], matching standard
 /// point-lookup-friendly Parquet guardrails.
@@ -60,14 +65,20 @@ pub enum CompressionProfile {
     Compact,
 }
 
-/// Controls whether input row ordering is preserved or reordered for better compression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Controls whether input row ordering is preserved, sorted, or multi-dimensionally clustered.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum RowOrder {
     /// Preserve the exact input row order.
     #[default]
     Preserve,
     /// Reorder rows within each row group using a learned multi-column lexicographic sort key.
     LearnedSort,
+    /// Reorder rows using an explicit multi-column lexicographic sort specification.
+    Sort(Vec<SortColumnSpec>),
+    /// Cluster rows across `1..=8` columns along a Morton Z-order space-filling curve.
+    ZOrder(Vec<String>),
+    /// Cluster rows across `1..=8` columns along a multi-dimensional Hilbert space-filling curve.
+    Hilbert(Vec<String>),
 }
 
 /// Configuration for writing Parquet files with `parquet-steelman`.
@@ -75,7 +86,7 @@ pub enum RowOrder {
 pub struct SteelmanOptions {
     /// Compression profile (`Fast` or `Compact`).
     pub profile: CompressionProfile,
-    /// Row ordering policy (`Preserve` or `LearnedSort`).
+    /// Row ordering or multi-dimensional clustering policy.
     pub row_order: RowOrder,
     /// Maximum rows per row group.
     pub max_row_group_row_count: usize,
@@ -91,6 +102,11 @@ pub struct SteelmanOptions {
     pub statistics_truncate_length: Option<usize>,
     /// Optional truncation length in bytes for column-index min/max values.
     pub column_index_truncate_length: Option<usize>,
+    /// NDV-aware Split-Block Bloom Filter configuration (defaults to [`BloomFilterConfig::Off`]).
+    pub bloom_filters: BloomFilterConfig,
+    /// Optional hot filter/projected column names moved to the front of the Parquet schema and
+    /// row groups via column swizzling for improved range-read coalescing.
+    pub priority_columns: Vec<String>,
     /// Optional custom file-level key-value metadata.
     pub key_value_metadata: Option<Vec<KeyValue>>,
 }
@@ -114,6 +130,8 @@ impl SteelmanOptions {
             max_dictionary_page_size_limit: FAST_MAX_DICTIONARY_PAGE_SIZE_LIMIT,
             statistics_truncate_length: DEFAULT_STATISTICS_TRUNCATE_LENGTH,
             column_index_truncate_length: DEFAULT_STATISTICS_TRUNCATE_LENGTH,
+            bloom_filters: BloomFilterConfig::Off,
+            priority_columns: Vec::new(),
             key_value_metadata: None,
         }
     }
@@ -130,6 +148,8 @@ impl SteelmanOptions {
             max_dictionary_page_size_limit: COMPACT_MAX_DICTIONARY_PAGE_SIZE_LIMIT,
             statistics_truncate_length: DEFAULT_STATISTICS_TRUNCATE_LENGTH,
             column_index_truncate_length: DEFAULT_STATISTICS_TRUNCATE_LENGTH,
+            bloom_filters: BloomFilterConfig::Off,
+            priority_columns: Vec::new(),
             key_value_metadata: None,
         }
     }
@@ -182,6 +202,28 @@ impl SteelmanOptions {
         self
     }
 
+    /// Apply a [`StatisticsConfig`] controlling both `Statistics` and `ColumnIndex` truncation.
+    pub fn with_statistics_config(mut self, config: StatisticsConfig) -> Self {
+        self.statistics_truncate_length = config.statistics_truncate_length;
+        self.column_index_truncate_length = config.column_index_truncate_length;
+        self
+    }
+
+    /// Set the NDV-aware Split-Block Bloom Filter configuration.
+    pub fn with_bloom_filters(mut self, bloom_filters: BloomFilterConfig) -> Self {
+        self.bloom_filters = bloom_filters;
+        self
+    }
+
+    /// Set hot filter/projected columns to move to the front of the Parquet schema and row groups.
+    pub fn with_priority_columns(
+        mut self,
+        columns: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.priority_columns = columns.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Set custom file-level key-value metadata.
     pub fn with_key_value_metadata(mut self, metadata: Option<Vec<KeyValue>>) -> Self {
         self.key_value_metadata = metadata;
@@ -201,17 +243,24 @@ impl SteelmanOptions {
                 self.max_dictionary_page_size_limit
             )));
         }
-        if self.statistics_truncate_length == Some(0) {
-            return Err(SteelmanError::InvalidArgument(
-                "statistics_truncate_length cannot be Some(0); use None to disable truncation"
-                    .to_string(),
-            ));
+        StatisticsConfig {
+            statistics_truncate_length: self.statistics_truncate_length,
+            column_index_truncate_length: self.column_index_truncate_length,
         }
-        if self.column_index_truncate_length == Some(0) {
-            return Err(SteelmanError::InvalidArgument(
-                "column_index_truncate_length cannot be Some(0); use None to disable truncation"
-                    .to_string(),
-            ));
+        .validate()?;
+        self.bloom_filters.validate()?;
+        if let RowOrder::ZOrder(cols) | RowOrder::Hilbert(cols) = &self.row_order {
+            if cols.is_empty() || cols.len() > MAX_CLUSTER_COLUMNS {
+                return Err(SteelmanError::InvalidArgument(format!(
+                    "space-filling curve clustering requires 1..={MAX_CLUSTER_COLUMNS} columns, got {}",
+                    cols.len()
+                )));
+            }
+            if cols.iter().any(String::is_empty) {
+                return Err(SteelmanError::InvalidArgument(
+                    "clustering column name must not be empty".to_string(),
+                ));
+            }
         }
         ZstdLevel::try_new(self.fast_zstd_level)?;
         ZstdLevel::try_new(self.compact_zstd_level)?;
@@ -258,8 +307,12 @@ pub struct RowGroupReport {
     pub row_group_index: usize,
     /// Number of rows written to this row group.
     pub num_rows: usize,
-    /// Learned sort keys applied to this row group (empty for [`RowOrder::Preserve`]).
+    /// Explicit or learned sort keys applied to this row group.
     pub sort_columns: Vec<SortColumnSpec>,
+    /// Parquet `SortingColumn` metadata detected or emitted for this row group.
+    pub sorting_columns: Option<Vec<SortingColumn>>,
+    /// NDV-sized Split-Block Bloom Filters written for this row group.
+    pub bloom_filters: Vec<ColumnBloomFilterSpec>,
     /// Selected recipe for each leaf column in schema order.
     pub column_recipes: Vec<ColumnRecipe>,
     /// Compressed bytes written for each leaf column chunk in schema order.
