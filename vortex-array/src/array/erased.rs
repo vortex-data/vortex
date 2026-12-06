@@ -501,7 +501,10 @@ impl ArrayRef {
         self.as_opt::<Constant>().map(|a| a.data().scalar())
     }
 
-    /// Total size of the array in bytes, including all children and buffers.
+    /// Total length of the buffers in this array tree, including all children.
+    ///
+    /// This counts buffer payload bytes only. Array metadata, type information and in-memory
+    /// struct sizes are not included, so an encoding with no buffers may return zero.
     pub fn nbytes(&self) -> u64 {
         let mut nbytes = 0;
         for array in self.depth_first_traversal() {

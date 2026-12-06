@@ -628,7 +628,9 @@ impl<V: VTable> Array<V> {
         self.inner.all_invalid(ctx)
     }
 
-    /// Returns the estimated physical bytes owned or referenced by this array tree.
+    /// Returns the total buffer payload length in this array tree, including all children.
+    ///
+    /// Metadata, type information and in-memory struct sizes are not included.
     pub fn nbytes(&self) -> u64 {
         self.inner.nbytes()
     }
