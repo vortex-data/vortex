@@ -10,10 +10,14 @@ use vortex::expr::Expression;
 use vortex::expr::and_collect;
 use vortex::expr::binary;
 use vortex::expr::get_item;
+use vortex::expr::ilike;
 use vortex::expr::is_null;
+use vortex::expr::like;
 use vortex::expr::list_contains;
 use vortex::expr::lit;
 use vortex::expr::not;
+use vortex::expr::not_ilike;
+use vortex::expr::not_like;
 use vortex::expr::or_collect;
 use vortex::expr::root;
 use vortex::expr::select;
@@ -331,6 +335,34 @@ pub unsafe extern "C" fn vx_expression_get_item(
     vx_expression::new(get_item(item, child.clone()))
 }
 
+/// Create a SQL LIKE expression: `child LIKE pattern`.
+///
+/// `pattern` is an expression producing the pattern string, usually a UTF-8 literal.
+/// `negated` gives NOT LIKE and `case_insensitive` gives ILIKE.
+///
+/// Returns NULL if `child` or `pattern` is NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_expression_like(
+    child: *const vx_expression,
+    pattern: *const vx_expression,
+    negated: bool,
+    case_insensitive: bool,
+) -> *mut vx_expression {
+    let (Ok(child), Ok(pattern)) = (
+        vx_expression::try_as_ref(child),
+        vx_expression::try_as_ref(pattern),
+    ) else {
+        return ptr::null_mut();
+    };
+    let (child, pattern) = (child.clone(), pattern.clone());
+    vx_expression::new(match (negated, case_insensitive) {
+        (false, false) => like(child, pattern),
+        (false, true) => ilike(child, pattern),
+        (true, false) => not_like(child, pattern),
+        (true, true) => not_ilike(child, pattern),
+    })
+}
+
 /// Create an expression that checks if a value is contained in a list.
 ///
 /// Returns a boolean array indicating whether the value appears in each list.
@@ -379,6 +411,7 @@ mod tests {
     use crate::expression::vx_expression_free;
     use crate::expression::vx_expression_get_item;
     use crate::expression::vx_expression_is_null;
+    use crate::expression::vx_expression_like;
     use crate::expression::vx_expression_list_contains;
     use crate::expression::vx_expression_literal;
     use crate::expression::vx_expression_not;
@@ -387,6 +420,7 @@ mod tests {
     use crate::expression::vx_expression_select;
     use crate::scalar::vx_scalar_free;
     use crate::scalar::vx_scalar_new_i32;
+    use crate::scalar::vx_scalar_new_utf8;
     use crate::string::vx_view;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -643,6 +677,87 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_like() {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = VarBinViewArray::from_iter_nullable_str([
+            Some("Alice"),
+            Some("Bob"),
+            None,
+            Some("Charlie"),
+        ]);
+
+        // Expected per row for (negated, case_insensitive); the null row stays null.
+        let cases = [
+            (
+                "%li%",
+                false,
+                false,
+                [Some(true), Some(false), None, Some(true)],
+            ),
+            (
+                "%li%",
+                true,
+                false,
+                [Some(false), Some(true), None, Some(false)],
+            ),
+            (
+                "%LI%",
+                false,
+                false,
+                [Some(false), Some(false), None, Some(false)],
+            ),
+            (
+                "%LI%",
+                false,
+                true,
+                [Some(true), Some(false), None, Some(true)],
+            ),
+            (
+                "%LI%",
+                true,
+                true,
+                [Some(false), Some(true), None, Some(false)],
+            ),
+            (
+                "_ob",
+                false,
+                false,
+                [Some(false), Some(true), None, Some(false)],
+            ),
+        ];
+        for (pattern, negated, case_insensitive, expected) in cases {
+            unsafe {
+                let root = vx_expression_root();
+                let array = vx_array::new(values.clone().into_array());
+                let mut error = ptr::null_mut();
+                let scalar = vx_scalar_new_utf8(vx_view::from_str(pattern), false, &raw mut error);
+                assert!(error.is_null());
+                let literal = vx_expression_literal(scalar, &raw mut error);
+                assert!(error.is_null());
+                vx_scalar_free(scalar);
+
+                let expression = vx_expression_like(root, literal, negated, case_insensitive);
+                assert!(!expression.is_null());
+                let applied = vx_array_apply(array, expression, &raw mut error);
+                assert!(error.is_null());
+                assert!(!applied.is_null());
+                assert_arrays_eq!(
+                    vx_array::as_ref(applied),
+                    BoolArray::from_iter(expected),
+                    &mut ctx
+                );
+
+                vx_array_free(applied);
+                vx_expression_free(expression);
+                vx_expression_free(literal);
+                vx_array_free(array);
+                vx_expression_free(root);
+            }
+        }
+    }
+
+    #[test]
     fn test_and_or_null_pointer_with_nonzero_len() {
         unsafe {
             assert!(vx_expression_and(ptr::null(), 2).is_null());
@@ -671,6 +786,8 @@ mod tests {
             );
             assert!(vx_expression_list_contains(ptr::null(), root).is_null());
             assert!(vx_expression_list_contains(root, ptr::null()).is_null());
+            assert!(vx_expression_like(ptr::null(), root, false, false).is_null());
+            assert!(vx_expression_like(root, ptr::null(), true, true).is_null());
 
             let name = vx_view::from_str("a");
             assert!(vx_expression_select(&raw const name, 1, ptr::null()).is_null());
