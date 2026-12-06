@@ -5,6 +5,7 @@
 
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::io::sink;
 use std::sync::Arc;
 
 use arrow_array::Array;
@@ -49,7 +50,15 @@ use arrow_schema::SortOptions;
 use arrow_schema::TimeUnit;
 use hashbrown::HashMap;
 use hashbrown::HashSet;
+use parquet::arrow::ArrowSchemaConverter;
+use parquet::arrow::ArrowWriter;
+use parquet::basic::Compression;
+use parquet::basic::Encoding;
+use parquet::basic::Type as PhysicalType;
+use parquet::basic::ZstdLevel;
 use parquet::file::properties::DEFAULT_MAX_ROW_GROUP_ROW_COUNT;
+use parquet::file::properties::EnabledStatistics;
+use parquet::file::properties::WriterProperties;
 use rustc_hash::FxBuildHasher;
 use rustc_hash::FxHasher;
 
@@ -58,9 +67,16 @@ use crate::error::Result;
 use crate::error::SteelmanError;
 use crate::profile::estimate_row_group_ndv;
 use crate::profile::sample_row_group;
+use crate::schema::SchemaPlan;
 
-/// Maximum rows sampled when learning sort keys.
+/// Maximum rows sampled when learning sort keys on narrow/medium schemas (`<= 128` columns).
 const SORT_SAMPLE_ROWS: usize = 4_096;
+
+/// Maximum rows sampled when learning sort keys on medium-wide schemas (`129..=512` columns).
+const SORT_SAMPLE_ROWS_MEDIUM: usize = 2_048;
+
+/// Maximum rows sampled when learning sort keys on wide schemas (`> 512` columns).
+const SORT_SAMPLE_ROWS_WIDE: usize = 1_024;
 
 /// Minimum rows required before attempting row reordering.
 const MIN_ROWS_TO_SORT: usize = 32;
@@ -68,8 +84,19 @@ const MIN_ROWS_TO_SORT: usize = 32;
 /// Maximum number of low/medium-cardinality grouping columns in a learned sort key.
 const MAX_GROUPING_KEYS: usize = 6;
 
-/// Minimum relative byte-weighted run reduction required to justify sorting a row group.
+/// Minimum relative byte-weighted run reduction required before running the sample-compression
+/// gate.
 const MIN_WEIGHTED_RUN_SAVINGS_RATIO: f64 = 0.05;
+
+/// Minimum relative Parquet-compressed sample byte savings required to accept a learned sort key,
+/// rejecting sorts that scramble pre-existing time-series or primary-key locality.
+const MIN_COMPRESSED_SAVINGS_RATIO: f64 = 0.03;
+
+/// Monotonicity threshold for measuring `DELTA_BINARY_PACKED` in the sort validation gate.
+const GATE_MONOTONIC_DBP_THRESHOLD: f64 = 0.95;
+
+/// Sample NDV ratio threshold below which the sort validation gate enables dictionary encoding.
+const GATE_DICT_NDV_RATIO: f64 = 0.70;
 
 /// Fixed sentinel hash for NULL entries in sample hash vectors.
 const NULL_HASH_SENTINEL: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -161,7 +188,12 @@ pub fn learn_sort_columns(batches: &[RecordBatch]) -> Vec<SortColumnSpec> {
         return Vec::new();
     };
 
-    let sample = sample_row_group(batches, SORT_SAMPLE_ROWS);
+    let sample_budget = match schema.fields().len() {
+        0..=128 => SORT_SAMPLE_ROWS,
+        129..=512 => SORT_SAMPLE_ROWS_MEDIUM,
+        _ => SORT_SAMPLE_ROWS_WIDE,
+    };
+    let sample = sample_row_group(batches, sample_budget);
     if sample.sampled_rows < MIN_ROWS_TO_SORT || sample.batches.is_empty() {
         return Vec::new();
     }
@@ -185,8 +217,8 @@ pub fn learn_sort_columns(batches: &[RecordBatch]) -> Vec<SortColumnSpec> {
         return Vec::new();
     }
 
-    // Validate on the sample that sorting actually yields a net byte-weighted run reduction.
-    if !sample_sort_improves_runs(&sample_batch, &candidates, &chosen_indices) {
+    // Validate on the sample that sorting improves both run structure and actual compressed size.
+    if !sample_sort_improves_compression(&sample_batch, &candidates, &chosen_indices) {
         return Vec::new();
     }
 
@@ -547,7 +579,7 @@ fn select_sort_key_indices(candidates: &[CandidateColumn], sample_len: usize) ->
     chosen
 }
 
-fn sample_sort_improves_runs(
+fn sample_sort_improves_compression(
     sample_batch: &RecordBatch,
     candidates: &[CandidateColumn],
     chosen: &[usize],
@@ -594,7 +626,190 @@ fn sample_sort_improves_runs(
         return false;
     }
     let relative_gain = (weighted_before - weighted_after) / weighted_before;
-    relative_gain >= MIN_WEIGHTED_RUN_SAVINGS_RATIO
+    if relative_gain < MIN_WEIGHTED_RUN_SAVINGS_RATIO {
+        return false;
+    }
+
+    // Measure actual compressed Parquet bytes across ALL columns before vs after sorting the
+    // sample so pre-sorted time-series / primary-key tables are not scrambled for marginal key
+    // run savings.
+    let take_indices = UInt32Array::from_iter_values(
+        perm.iter()
+            .map(|&idx| u32::try_from(idx).unwrap_or(u32::MAX)),
+    );
+    let Ok(sorted_sample) = arrow_select::take::take_record_batch(sample_batch, &take_indices)
+    else {
+        return false;
+    };
+
+    let (Some(unsorted_bytes), Some(sorted_bytes)) = (
+        measure_sample_parquet_bytes(sample_batch, candidates),
+        measure_sample_parquet_bytes(&sorted_sample, candidates),
+    ) else {
+        return true;
+    };
+
+    unsorted_bytes > 0
+        && (sorted_bytes as f64) <= (unsorted_bytes as f64) * (1.0 - MIN_COMPRESSED_SAVINGS_RATIO)
+}
+
+/// Encode `batch` into a null sink with fast `ZSTD(1)` + type-appropriate Parquet encodings and
+/// return the sum of compressed column-chunk bytes.
+fn measure_sample_parquet_bytes(
+    batch: &RecordBatch,
+    candidates: &[CandidateColumn],
+) -> Option<u64> {
+    let schema = batch.schema();
+    let parquet_schema = ArrowSchemaConverter::new().convert(&schema).ok()?;
+    let schema_plan = SchemaPlan::try_new(&schema, &parquet_schema).ok()?;
+    let codec = Compression::ZSTD(ZstdLevel::try_new(1).ok()?);
+    let num_rows = batch.num_rows().max(1) as f64;
+
+    let cand_by_col: FxHashMap<usize, &CandidateColumn> = candidates
+        .iter()
+        .map(|cand| (cand.column_index, cand))
+        .collect();
+
+    let mut builder = WriterProperties::builder()
+        .set_compression(codec)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .set_offset_index_disabled(true)
+        .set_dictionary_enabled(false)
+        .set_encoding(Encoding::PLAIN);
+
+    for field_plan in &schema_plan.top_level_fields {
+        if field_plan.leaf_end - field_plan.leaf_start != 1 {
+            continue;
+        }
+        let Some(&cand) = cand_by_col.get(&field_plan.field_index) else {
+            continue;
+        };
+        let leaf = &schema_plan.leaves[field_plan.leaf_start];
+        let path = leaf.column_path.clone();
+        let ndv_ratio = cand.distinct_with_null as f64 / num_rows;
+
+        if matches!(
+            leaf.physical_type,
+            PhysicalType::INT32 | PhysicalType::INT64
+        ) && compute_int_monotonic_fraction(batch.column(field_plan.field_index))
+            >= GATE_MONOTONIC_DBP_THRESHOLD
+        {
+            builder = builder
+                .set_column_dictionary_enabled(path.clone(), false)
+                .set_column_encoding(path, Encoding::DELTA_BINARY_PACKED);
+        } else if leaf.physical_type != PhysicalType::BOOLEAN && ndv_ratio < GATE_DICT_NDV_RATIO {
+            builder = builder
+                .set_column_dictionary_enabled(path.clone(), true)
+                .set_column_encoding(path, Encoding::PLAIN);
+        } else if matches!(
+            leaf.physical_type,
+            PhysicalType::FLOAT | PhysicalType::DOUBLE
+        ) {
+            builder = builder
+                .set_column_dictionary_enabled(path.clone(), false)
+                .set_column_encoding(path, Encoding::BYTE_STREAM_SPLIT);
+        }
+    }
+
+    let props = builder.build();
+    let mut writer = ArrowWriter::try_new(sink(), schema, Some(props)).ok()?;
+    writer.write(batch).ok()?;
+    let file_meta = writer.close().ok()?;
+    let total_compressed: u64 = file_meta
+        .row_groups()
+        .iter()
+        .flat_map(|rg| rg.columns().iter())
+        .map(|col| u64::try_from(col.compressed_size()).unwrap_or(0))
+        .sum();
+    Some(total_compressed)
+}
+
+fn compute_int_monotonic_fraction(array: &ArrayRef) -> f64 {
+    if let Some(dict) = array.as_any_dictionary_opt() {
+        return arrow_select::take::take(dict.values(), dict.keys(), None)
+            .map(|materialized| compute_int_monotonic_fraction(&materialized))
+            .unwrap_or(0.0);
+    }
+
+    match array.data_type() {
+        DataType::Int8 => ord_bidirectional_monotonic::<Int8Type>(array),
+        DataType::Int16 => ord_bidirectional_monotonic::<Int16Type>(array),
+        DataType::Int32 => ord_bidirectional_monotonic::<Int32Type>(array),
+        DataType::Int64 => ord_bidirectional_monotonic::<Int64Type>(array),
+        DataType::UInt8 => ord_bidirectional_monotonic::<UInt8Type>(array),
+        DataType::UInt16 => ord_bidirectional_monotonic::<UInt16Type>(array),
+        DataType::UInt32 => ord_bidirectional_monotonic::<UInt32Type>(array),
+        DataType::UInt64 => ord_bidirectional_monotonic::<UInt64Type>(array),
+        DataType::Date32 => ord_bidirectional_monotonic::<Date32Type>(array),
+        DataType::Date64 => ord_bidirectional_monotonic::<Date64Type>(array),
+        DataType::Time32(TimeUnit::Second) => {
+            ord_bidirectional_monotonic::<Time32SecondType>(array)
+        }
+        DataType::Time32(TimeUnit::Millisecond) => {
+            ord_bidirectional_monotonic::<Time32MillisecondType>(array)
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            ord_bidirectional_monotonic::<Time64MicrosecondType>(array)
+        }
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            ord_bidirectional_monotonic::<Time64NanosecondType>(array)
+        }
+        DataType::Timestamp(TimeUnit::Second, _) => {
+            ord_bidirectional_monotonic::<TimestampSecondType>(array)
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            ord_bidirectional_monotonic::<TimestampMillisecondType>(array)
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            ord_bidirectional_monotonic::<TimestampMicrosecondType>(array)
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+            ord_bidirectional_monotonic::<TimestampNanosecondType>(array)
+        }
+        DataType::Duration(TimeUnit::Second) => {
+            ord_bidirectional_monotonic::<DurationSecondType>(array)
+        }
+        DataType::Duration(TimeUnit::Millisecond) => {
+            ord_bidirectional_monotonic::<DurationMillisecondType>(array)
+        }
+        DataType::Duration(TimeUnit::Microsecond) => {
+            ord_bidirectional_monotonic::<DurationMicrosecondType>(array)
+        }
+        DataType::Duration(TimeUnit::Nanosecond) => {
+            ord_bidirectional_monotonic::<DurationNanosecondType>(array)
+        }
+        DataType::Decimal32(..) => ord_bidirectional_monotonic::<Decimal32Type>(array),
+        DataType::Decimal64(..) => ord_bidirectional_monotonic::<Decimal64Type>(array),
+        _ => 0.0,
+    }
+}
+
+fn ord_bidirectional_monotonic<T>(array: &ArrayRef) -> f64
+where
+    T: arrow_array::ArrowPrimitiveType,
+    T::Native: Ord,
+{
+    let prim = array.as_primitive::<T>();
+    let mut non_dec = 0usize;
+    let mut non_inc = 0usize;
+    let mut pairs = 0usize;
+    let mut prev: Option<T::Native> = None;
+    for idx in 0..prim.len() {
+        if prim.is_valid(idx) {
+            let val = prim.value(idx);
+            if let Some(last) = prev {
+                pairs += 1;
+                if val >= last {
+                    non_dec += 1;
+                }
+                if val <= last {
+                    non_inc += 1;
+                }
+            }
+            prev = Some(val);
+        }
+    }
+    ratio_or_one(non_dec.max(non_inc), pairs)
 }
 
 fn is_sortable_data_type(data_type: &DataType) -> bool {

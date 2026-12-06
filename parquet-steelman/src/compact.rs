@@ -6,11 +6,14 @@
 //! Both [`CompressionProfile::Fast`] and [`CompressionProfile::Compact`] measure real Parquet
 //! encoding + Zstd byte sizes on a stratified sample of each row group rather than guessing by
 //! physical type alone:
-//! - `Fast` runs 4K-row `ZSTD(1)` micro-trials (2K on wide tables) while strictly preserving
-//!   query-friendly page bounds (`20,000` rows / `1 MiB`) and `EnabledStatistics::Page`, emitting
-//!   `ZSTD(3)` (or `UNCOMPRESSED` when Zstd saves `< 0.5%`).
+//! - `Fast` runs `8K`-row `ZSTD(3)` micro-trials on narrow/medium schemas (`<= 64` leaves),
+//!   `4K`-row `ZSTD(1)` on `65..=256` leaves, and `2K`-row `ZSTD(1)` on wide schemas (`> 256`
+//!   leaves), while strictly preserving query-friendly page bounds (`20,000` rows / `1 MiB`) and
+//!   `EnabledStatistics::Page`, emitting `ZSTD(3)` (or `UNCOMPRESSED` on incompressible non-dict
+//!   columns when Zstd saves `< 0.5%`).
 //! - `Compact` runs 16K-row `ZSTD(3)` trials (4K on wide tables) with relaxed page bounds
-//!   (`1M` rows / `64 MiB`), emitting `ZSTD(9)` (or `UNCOMPRESSED` when Zstd saves `< 1%`).
+//!   (`1M` rows / `64 MiB`), emitting `ZSTD(9)` (or `UNCOMPRESSED` on incompressible non-dict
+//!   columns when Zstd saves `< 1%`).
 
 use std::io::sink;
 use std::sync::Arc;
@@ -55,11 +58,22 @@ use crate::schema::SchemaPlan;
 use crate::schema::TopLevelFieldPlan;
 use crate::schema::extract_leaf_arrays;
 
-/// Stratified sample rows for [`CompressionProfile::Fast`].
-const FAST_SAMPLE_ROWS: usize = 4_096;
+/// Stratified sample rows for [`CompressionProfile::Fast`] on narrow/medium schemas (`<= 64`
+/// leaves), using `ZSTD(3)` trials so cross-byte LZ77 matches are measured accurately.
+const FAST_NARROW_SAMPLE_ROWS: usize = 8_192;
+
+/// Leaf count threshold for [`CompressionProfile::Fast`] narrow-table `8K / ZSTD(3)` trials.
+const FAST_NARROW_LEAF_THRESHOLD: usize = 64;
+
+/// Stratified sample rows for [`CompressionProfile::Fast`] on medium-wide schemas (`65..=256`).
+const FAST_MEDIUM_SAMPLE_ROWS: usize = 4_096;
 
 /// Reduced sample rows for [`CompressionProfile::Fast`] on wide tables (`> 256` leaves).
 const FAST_WIDE_SAMPLE_ROWS: usize = 2_048;
+
+/// Minimum adaptive dictionary page size floor (2 MiB) when dictionary encoding wins a trial,
+/// preventing mid-row-group spills without costing any bytes on smaller dictionaries.
+const WINNING_DICT_MIN_HEADROOM_LIMIT: usize = 2 * 1024 * 1024;
 
 /// Stratified sample rows for [`CompressionProfile::Compact`].
 const COMPACT_SAMPLE_ROWS: usize = 16_384;
@@ -185,14 +199,16 @@ fn build_profile_params(options: &SteelmanOptions, num_leaves: usize) -> Result<
     let final_compression = options.active_zstd_compression()?;
     match options.profile {
         CompressionProfile::Fast => {
-            let trial_level = options.fast_zstd_level.min(1);
+            let (sample_rows, trial_level) = if num_leaves <= FAST_NARROW_LEAF_THRESHOLD {
+                (FAST_NARROW_SAMPLE_ROWS, options.fast_zstd_level.min(3))
+            } else if wide {
+                (FAST_WIDE_SAMPLE_ROWS, options.fast_zstd_level.min(1))
+            } else {
+                (FAST_MEDIUM_SAMPLE_ROWS, options.fast_zstd_level.min(1))
+            };
             let trial_compression = Compression::ZSTD(ZstdLevel::try_new(trial_level)?);
             Ok(ProfileParams {
-                sample_rows: if wide {
-                    FAST_WIDE_SAMPLE_ROWS
-                } else {
-                    FAST_SAMPLE_ROWS
-                },
+                sample_rows,
                 trial_compression,
                 final_compression,
                 page_row_limit: FAST_DATA_PAGE_ROW_COUNT_LIMIT,
@@ -281,7 +297,7 @@ fn select_field_recipes(
             sample.sampled_rows,
             sample.num_strata,
         )?;
-        if let Some(shortcut) = try_shortcut_recipe(meta, &profile, params) {
+        if let Some(shortcut) = try_shortcut_recipe(meta, &profile, options, params) {
             fast_path_recipes[offset] = Some(shortcut);
         } else {
             let candidates = build_candidates(meta, &profile, options, params);
@@ -385,6 +401,7 @@ fn select_field_recipes(
 fn try_shortcut_recipe(
     meta: &LeafColumnMeta,
     profile: &ColumnProfile,
+    options: &SteelmanOptions,
     params: ProfileParams,
 ) -> Option<ColumnRecipe> {
     if profile.non_null_sampled == 0 {
@@ -397,7 +414,7 @@ fn try_shortcut_recipe(
             column_path: meta.column_path.clone(),
             physical_type: meta.physical_type,
             dictionary_enabled: true,
-            dictionary_page_size_limit: MIN_DICTIONARY_PAGE_SIZE_LIMIT,
+            dictionary_page_size_limit: adaptive_dictionary_limit(profile, options),
             encoding: Encoding::PLAIN,
             compression: params.final_compression,
             data_page_row_count_limit: params.page_row_limit,
@@ -714,13 +731,28 @@ fn finalize_recipe(
         return default_recipe(meta, params);
     };
 
-    // If dictionary won, select the best non-dictionary trial encoding as its fallback in case a
-    // row group's tail pushes the dictionary over the adaptive size limit.
-    let best_non_dict_encoding = outcomes
+    // If dictionary won, keep PLAIN as the fallback unless another non-dictionary encoding beat
+    // PLAIN by a clear margin (>= 3%), avoiding a noisy trial flip on rare mid-row-group spills.
+    let plain_non_dict_bytes = outcomes
+        .iter()
+        .find(|outcome| {
+            !outcome.candidate.dictionary_enabled && outcome.candidate.encoding == Encoding::PLAIN
+        })
+        .map(|outcome| outcome.projected_bytes);
+    let best_non_dict = outcomes
         .iter()
         .filter(|outcome| !outcome.candidate.dictionary_enabled)
-        .min_by(|lhs, rhs| lhs.projected_bytes.total_cmp(&rhs.projected_bytes))
-        .map_or(Encoding::PLAIN, |outcome| outcome.candidate.encoding);
+        .min_by(|lhs, rhs| lhs.projected_bytes.total_cmp(&rhs.projected_bytes));
+    let best_non_dict_encoding = match (best_non_dict, plain_non_dict_bytes) {
+        (Some(winner), Some(plain_bytes))
+            if winner.candidate.encoding != Encoding::PLAIN
+                && winner.projected_bytes < plain_bytes * 0.97 =>
+        {
+            winner.candidate.encoding
+        }
+        (Some(winner), None) => winner.candidate.encoding,
+        _ => Encoding::PLAIN,
+    };
 
     let encoding = if best.candidate.dictionary_enabled {
         best_non_dict_encoding
@@ -728,9 +760,11 @@ fn finalize_recipe(
         best.candidate.encoding
     };
 
-    // Bypass Zstd when the winning encoding is already incompressible (saves both compress and
-    // decompress CPU while keeping equal or smaller size).
-    let compression = if best.sample_uncompressed_bytes >= 1_024
+    // Bypass Zstd only on non-dictionary encodings that are already incompressible. Dictionary
+    // trials compress tiny sample dictionaries where Zstd frame overhead can mask large savings
+    // on the full row group's dictionary page (e.g. CMSprovider:NPI).
+    let compression = if !best.candidate.dictionary_enabled
+        && best.sample_uncompressed_bytes >= 1_024
         && (best.sample_compressed_bytes as f64)
             >= (best.sample_uncompressed_bytes as f64) * params.uncompressed_ratio_threshold
     {
@@ -740,10 +774,7 @@ fn finalize_recipe(
     };
 
     let dictionary_page_size_limit = if best.candidate.dictionary_enabled {
-        profile.estimated_dict_page_bytes().saturating_mul(2).clamp(
-            MIN_DICTIONARY_PAGE_SIZE_LIMIT,
-            options.max_dictionary_page_size_limit,
-        )
+        adaptive_dictionary_limit(profile, options)
     } else {
         MIN_DICTIONARY_PAGE_SIZE_LIMIT
     };
@@ -769,10 +800,7 @@ fn recipe_from_single_candidate(
     params: ProfileParams,
 ) -> ColumnRecipe {
     let dictionary_page_size_limit = if candidate.dictionary_enabled {
-        profile.estimated_dict_page_bytes().saturating_mul(2).clamp(
-            MIN_DICTIONARY_PAGE_SIZE_LIMIT,
-            options.max_dictionary_page_size_limit,
-        )
+        adaptive_dictionary_limit(profile, options)
     } else {
         MIN_DICTIONARY_PAGE_SIZE_LIMIT
     };
@@ -788,6 +816,18 @@ fn recipe_from_single_candidate(
         data_page_size_limit: params.page_size_limit,
         statistics_enabled: EnabledStatistics::Page,
     }
+}
+
+/// Compute a generous dictionary page size limit (8x estimated dictionary bytes with a 2 MiB floor,
+/// bounded by `options.max_dictionary_page_size_limit`) so winning dictionary columns avoid
+/// mid-row-group spills without costing any extra bytes on small dictionaries.
+fn adaptive_dictionary_limit(profile: &ColumnProfile, options: &SteelmanOptions) -> usize {
+    let max_limit = options.max_dictionary_page_size_limit;
+    let floor = WINNING_DICT_MIN_HEADROOM_LIMIT.min(max_limit);
+    profile
+        .estimated_dict_page_bytes()
+        .saturating_mul(8)
+        .clamp(floor, max_limit)
 }
 
 fn default_recipe(meta: &LeafColumnMeta, params: ProfileParams) -> ColumnRecipe {

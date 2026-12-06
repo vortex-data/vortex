@@ -56,6 +56,7 @@ use bytes::Bytes;
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::Compression;
 use parquet::basic::Encoding;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::EnabledStatistics;
@@ -814,6 +815,169 @@ async fn test_invalid_options_rejected() {
 
     let bad_zstd = SteelmanOptions::fast().with_fast_zstd_level(999);
     assert!(SteelmanWriter::new(bad_zstd).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_winning_dict_headroom_and_no_uncompressed_dict() -> Result<()> {
+    let rows = 20_000usize;
+    let mut rng = StdRng::seed_from_u64(314);
+
+    // Column 0: 200 distinct random strings repeated ~100x -> dictionary wins and gets generous
+    // >= 2 MiB headroom (not a tight 2x estimate that risks mid-RG spills).
+    let str_vocab: Vec<String> = (0..200)
+        .map(|idx| format!("provider-{idx:04}-{:016x}", rng.random::<u64>()))
+        .collect();
+    let str_col = StringArray::from_iter_values(
+        (0..rows).map(|_| str_vocab[rng.random_range(0..str_vocab.len())].as_str()),
+    );
+
+    // Column 1: 64 high-entropy 64-bit identifiers (like NPI) where a tiny sample dictionary
+    // might not shrink under Zstd frame overhead -> must NEVER pair dictionary with UNCOMPRESSED.
+    let id_vocab: Vec<i64> = (0..64).map(|_| rng.random::<i64>()).collect();
+    let id_col = Int64Array::from_iter_values(
+        (0..rows).map(|_| id_vocab[rng.random_range(0..id_vocab.len())]),
+    );
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("provider", DataType::Utf8, false),
+        Field::new("npi", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(str_col), Arc::new(id_col)],
+    )?;
+
+    let mut buf = Vec::new();
+    let report = write_parquet_async(
+        Arc::clone(&schema),
+        vec![batch],
+        &SteelmanOptions::fast(),
+        &mut buf,
+    )
+    .await?;
+
+    for recipe in &report.row_groups[0].column_recipes {
+        assert!(
+            recipe.dictionary_enabled,
+            "expected dictionary to win for {}, got {recipe:?}",
+            recipe.column_path
+        );
+        assert!(
+            recipe.dictionary_page_size_limit >= 2 * 1024 * 1024,
+            "expected >= 2 MiB dictionary headroom for {}, got {}",
+            recipe.column_path,
+            recipe.dictionary_page_size_limit
+        );
+        assert_ne!(
+            recipe.compression,
+            Compression::UNCOMPRESSED,
+            "winning dictionary must never pair with UNCOMPRESSED for {}",
+            recipe.column_path
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_locally_clustered_strata_avoids_dict_collapse() -> Result<()> {
+    // Models stackoverflow-postlinks CreationDate/PostId: values repeat ~4x locally inside each
+    // stratum with zero overlap across distant strata. Naive half/full NDV collapses to ~2k,
+    // whereas stratified cross-stratum NDV detects ~12,500 distinct values and skips dictionary.
+    let rows = 50_000usize;
+    let clustered_strings = StringArray::from_iter_values((0..rows).map(|row| {
+        let block = row / 4;
+        format!("2026-01-01T00:00:{block:08}-clustered-payload-value-{block:012}")
+    }));
+
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "creation_date",
+        DataType::Utf8,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(clustered_strings)])?;
+
+    let mut buf = Vec::new();
+    let report = write_parquet_async(
+        Arc::clone(&schema),
+        vec![batch.clone()],
+        &SteelmanOptions::fast(),
+        &mut buf,
+    )
+    .await?;
+
+    let recipe = &report.row_groups[0].column_recipes[0];
+    assert!(
+        !recipe.dictionary_enabled,
+        "clustered disjoint-stratum strings should avoid dictionary blow-up, got {recipe:?}"
+    );
+    let read = read_all_batches(Bytes::from(buf))?;
+    let actual = arrow_select::concat::concat_batches(&schema, &read)?;
+    assert_eq!(actual, batch);
+    Ok(())
+}
+
+#[test]
+fn test_learned_sort_rejects_presorted_timeseries_and_pk_tables() -> Result<()> {
+    let rows = 10_000usize;
+    let mut rng = StdRng::seed_from_u64(2026);
+
+    let mut order_ids = Vec::with_capacity(rows);
+    let mut timestamps = Vec::with_capacity(rows);
+    let mut sensor_a = Vec::with_capacity(rows);
+    let mut sensor_b = Vec::with_capacity(rows);
+    let mut sensor_c = Vec::with_capacity(rows);
+    let mut status = Vec::with_capacity(rows);
+    let mut channel = Vec::with_capacity(rows);
+
+    let mut val_a = 10_000i64;
+    let mut val_b = 50_000i64;
+    let mut val_c = 1_000.0f64;
+    let statuses = ["new", "paid", "shipped", "done", "cancelled"];
+    let channels = [
+        "web", "ios", "android", "api", "store", "phone", "b2b", "pos",
+    ];
+
+    for idx in 0..rows {
+        order_ids.push(1_000_000 + idx as i64);
+        timestamps.push(1_700_000_000 + (idx as i64) * 60);
+        val_a += rng.random_range(-2..=2);
+        val_b += rng.random_range(-3..=3);
+        val_c += rng.random_range(-1..=1) as f64 * 0.05;
+        sensor_a.push(val_a);
+        sensor_b.push(val_b);
+        sensor_c.push(val_c);
+        status.push(statuses[rng.random_range(0..statuses.len())]);
+        channel.push(channels[rng.random_range(0..channels.len())]);
+    }
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("order_id", DataType::Int64, false),
+        Field::new("unix_ts", DataType::Int64, false),
+        Field::new("sensor_a", DataType::Int64, false),
+        Field::new("sensor_b", DataType::Int64, false),
+        Field::new("sensor_c", DataType::Float64, false),
+        Field::new("status", DataType::Utf8, false),
+        Field::new("channel", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(order_ids)),
+            Arc::new(Int64Array::from(timestamps)),
+            Arc::new(Int64Array::from(sensor_a)),
+            Arc::new(Int64Array::from(sensor_b)),
+            Arc::new(Float64Array::from(sensor_c)),
+            Arc::new(StringArray::from(status)),
+            Arc::new(StringArray::from(channel)),
+        ],
+    )?;
+
+    let learned = learn_sort_columns(&[batch]);
+    assert!(
+        learned.is_empty(),
+        "expected sample-compression gate to reject scrambling pre-sorted time-series/PK table, got {learned:?}"
+    );
+    Ok(())
 }
 
 fn row_multiset(batch: &RecordBatch) -> BTreeMap<(String, String, String, i64, i64), usize> {
