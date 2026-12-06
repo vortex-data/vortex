@@ -2093,6 +2093,7 @@ dependencies = [
  "mimalloc",
  "parking_lot 0.12.5",
  "parquet 60.2.0",
+ "parquet-steelman",
  "regex",
  "rstest",
  "serde",
@@ -7930,6 +7931,25 @@ dependencies = [
  "tokio",
  "twox-hash",
  "zstd 0.14.5",
+]
+
+[[package]]
+name = "parquet-steelman"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-row 60.2.0",
+ "arrow-schema 60.2.0",
+ "arrow-select 60.2.0",
+ "bytes",
+ "hashbrown 0.17.2",
+ "parking_lot 0.12.5",
+ "parquet 60.2.0",
+ "rand 0.10.4",
+ "rstest",
+ "rustc-hash",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

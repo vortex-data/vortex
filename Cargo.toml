@@ -70,6 +70,8 @@ members = [
     "vortex-extensions/vortex-spatial",
     "vortex-extensions/vortex-tensor",
     "vortex-extensions/vortex-uuid",
+    # Standalone tools
+    "parquet-steelman",
     # Benchmarks
     "benchmarks/bench-support",
     "benchmarks/lance-bench",
@@ -352,6 +354,7 @@ vortex-zstd = { version = "0.1.0", path = "./encodings/zstd", default-features =
 # END crates published by this project
 
 # No version constraints for unpublished crates.
+parquet-steelman = { path = "./parquet-steelman" }
 vortex-bench = { path = "./vortex-bench", default-features = false }
 vortex-bench-support = { path = "./benchmarks/bench-support" }
 vortex-cuda = { path = "./vortex-cuda", default-features = false }

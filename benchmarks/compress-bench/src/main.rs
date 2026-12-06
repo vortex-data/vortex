@@ -18,6 +18,9 @@ use compress_bench::gpu::compressor as gpu_compressor;
 use compress_bench::parquet::ParquetCompressor;
 use compress_bench::parquet::arrow_uncompressed_size;
 use compress_bench::parquet::snappy_parquet_size;
+use compress_bench::steelman::PARQUET_STEELMAN_COMPACT_FORMAT;
+use compress_bench::steelman::ParquetSteelmanCompressor;
+use compress_bench::steelman::parquet_steelman_compact_size;
 use compress_bench::vortex::VortexCompressor;
 use compress_bench::vortex::vortex_compact_size;
 use futures::FutureExt;
@@ -142,6 +145,10 @@ struct Args {
     /// `json` emits one JSON object per event, suitable for piping into `jq`.
     #[arg(long, value_enum, default_value_t = LogFormat::Text)]
     log_format: LogFormat,
+    /// Use `parquet-steelman` (`Fast`, `RowOrder::Preserve`) for Parquet compression benchmarks
+    /// and additionally emit `parquet-steelman-compact` size records.
+    #[arg(long, default_value_t = false)]
+    parquet_steelman: bool,
 }
 
 #[global_allocator]
@@ -170,6 +177,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
     if args.gpu_decompress && !cfg!(feature = "cuda") {
         anyhow::bail!("--gpu-decompress requires building compress-bench with --features cuda");
     }
+    if args.gpu_decompress && args.parquet_steelman {
+        anyhow::bail!("--parquet-steelman cannot be combined with --gpu-decompress");
+    }
 
     let mode = if args.gpu_decompress {
         BenchMode::Gpu(GpuOptions {
@@ -178,7 +188,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
             direct_io: args.gpu_direct_io,
         })
     } else {
-        BenchMode::Cpu
+        BenchMode::Cpu {
+            parquet_steelman: args.parquet_steelman,
+        }
     };
 
     let (formats, ops) = if mode.is_gpu() {
@@ -214,7 +226,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
 #[derive(Clone, Copy, Debug)]
 enum BenchMode {
     /// The ordinary host suite.
-    Cpu,
+    Cpu { parquet_steelman: bool },
     /// Device decompression, configured by the `--gpu-*` flags.
     Gpu(GpuOptions),
 }
@@ -223,6 +235,16 @@ impl BenchMode {
     /// Whether this run measures the GPU.
     fn is_gpu(self) -> bool {
         matches!(self, BenchMode::Gpu(_))
+    }
+
+    /// Whether `--parquet-steelman` was enabled on the host suite.
+    fn uses_parquet_steelman(self) -> bool {
+        matches!(
+            self,
+            BenchMode::Cpu {
+                parquet_steelman: true
+            }
+        )
     }
 }
 
@@ -235,7 +257,13 @@ fn get_compressor(format: Format, mode: BenchMode) -> anyhow::Result<Box<dyn Com
     Ok(match format {
         Format::ArrowIpc => Box::new(ArrowIpcCompressor),
         Format::OnDiskVortex => Box::new(VortexCompressor),
-        Format::Parquet => Box::new(ParquetCompressor::new()),
+        Format::Parquet => {
+            if mode.uses_parquet_steelman() {
+                Box::new(ParquetSteelmanCompressor::new())
+            } else {
+                Box::new(ParquetCompressor::new())
+            }
+        }
         #[cfg(feature = "lance")]
         Format::Lance => Box::new(LanceCompressor),
         _ => anyhow::bail!("Compress bench not implemented for {format}"),
@@ -487,6 +515,18 @@ async fn size_only_records(
             snappy_size,
             uncompressed_size,
         ));
+        if mode.uses_parquet_steelman() {
+            let compact_size = parquet_steelman_compact_size(&input)
+                .await
+                .with_context(|| format!("writing {bench_name} as compact Steelman Parquet"))?;
+            records.push(v3::named_compression_size_record(
+                v3_dataset,
+                v3_variant,
+                PARQUET_STEELMAN_COMPACT_FORMAT,
+                compact_size,
+                uncompressed_size,
+            ));
+        }
     }
     if formats.contains(&Format::OnDiskVortex) {
         let input = get_compressor(Format::OnDiskVortex, mode)?
@@ -652,7 +692,7 @@ async fn run_benchmark_for_dataset(
         BenchMode::Gpu(options) => {
             push_gpu_ratio(&measurements_map, options, bench_name, &mut ratios)
         }
-        BenchMode::Cpu => calculate_ratios(
+        BenchMode::Cpu { .. } => calculate_ratios(
             &measurements_map,
             &compressed_sizes,
             bench_name,
