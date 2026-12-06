@@ -25,6 +25,7 @@ use crate::arrays::Extension;
 use crate::arrays::Primitive;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::VarBinView;
+use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::kernel::SupportsFn;
 use crate::optimizer::ArrayOptimizer;
@@ -133,6 +134,12 @@ impl ScalarFnVTable for FillNull {
     ) -> VortexResult<ArrayRef> {
         let input = args.get(0)?;
         let fill_value = args.get(1)?;
+        // A non-nullable input has no nulls to fill, so the fill value is never evaluated, as in
+        // `simplify` and `ArrayBuiltins::fill_null`. Evaluating it could fail, for example on a
+        // cast of nulls to a non-nullable dtype.
+        if !input.dtype().is_nullable() {
+            return input.cast(Self::output_dtype(input.dtype(), fill_value.dtype())?);
+        }
         // Parent kernels decline a fill that is not already constant. Materialize it here so a
         // lazy scalar, such as a literal `ScalarFnArray`, can still fill nulls.
         let fill_was_lazy = !fill_value.is::<Constant>();
@@ -306,12 +313,44 @@ fn fill_null_canonical(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use rstest::rstest;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
 
     use super::FillNull;
+    use crate::IntoArray;
+    use crate::VortexSessionExecute;
+    use crate::arrays::VarBinViewArray;
+    use crate::assert_arrays_eq;
+    use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
+    use crate::dtype::Nullability::NonNullable;
     use crate::dtype::Nullability::Nullable;
     use crate::dtype::PType;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    /// A non-nullable input has no nulls to fill, so executing fill_null must not evaluate the
+    /// fill value. `simplify` drops the fill for such an input, so evaluating it would make an
+    /// unoptimized expression fail where the optimized one succeeds.
+    #[test]
+    fn non_nullable_input_does_not_evaluate_fill() -> VortexResult<()> {
+        let binary = DType::Binary(NonNullable);
+        let input = VarBinViewArray::from_iter([Some(b"a".as_slice()), Some(b"b")], binary.clone())
+            .into_array();
+        // Casting an array with a null to a non-nullable dtype fails only when it is executed, as
+        // the lazy fill of the fuzzer crash in #12859 did.
+        let fill =
+            VarBinViewArray::from_iter([Some(b"c".as_slice()), None], DType::Binary(Nullable))
+                .into_array()
+                .cast(binary)?;
+        let mut ctx = SESSION.create_execution_ctx();
+        let filled = FillNull::try_new(input.clone(), fill)?.into_array();
+        assert_arrays_eq!(filled, input, &mut ctx);
+        Ok(())
+    }
 
     #[rstest]
     #[case::fixed_size_binary(DType::FixedSizeBinary(16, Nullable), false)]
