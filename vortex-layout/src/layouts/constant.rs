@@ -39,7 +39,7 @@ mod row;
 /// segments and zone maps that have no use.
 ///
 /// If all rows have the same value, the `constant` strategy writes one chunk.
-/// A dictionary can store one nested row and keep its child arrays compressed.
+/// A single run can repeat a nested row with compressed child arrays.
 /// If a row has a different value, the `child` strategy receives the rows in the input sequence.
 ///
 /// While it reads, the strategy keeps only the sequence ID of the most recent chunk. It drops the

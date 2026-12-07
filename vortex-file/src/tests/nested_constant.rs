@@ -13,6 +13,8 @@ use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::NullArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::RunEnd;
+use vortex_array::arrays::runend::RunEndArraySlotsExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::validity::Validity;
@@ -104,6 +106,7 @@ async fn repeated_integer_lists(#[case] change_last_element: bool) -> VortexResu
     .into_array();
     let (size, result) = write_and_read(&input, SESSION.write_options()).await?;
     if !change_last_element {
+        assert_eq!(result.as_::<RunEnd>().values().len(), 1);
         assert!(size < 16 * 1024, "The file contains {size} bytes.");
     }
     assert_arrays_eq!(result, input, &mut SESSION.create_execution_ctx());
