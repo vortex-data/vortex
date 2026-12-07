@@ -27,9 +27,7 @@ PANIC = re.compile(
     re.S,
 )
 SANITIZER = re.compile(r"ERROR: ()(\w+: [^\n]+)")
-HARNESS = re.compile(
-    r"^Running: [^\n]*\n(.*?)^(?:thread |=+$|==\d+==)", re.M | re.S
-)
+HARNESS = re.compile(r"^Running: [^\n]*\n(.*?)^(?:thread |=+$|==\d+==)", re.M | re.S)
 META = re.compile(r"<!-- fuzz (\{.*\}) -->")
 SEEN = "<!-- fuzzer-recurrence-tracker -->"
 FIX_STATE = re.compile(r"<!-- fuzzer-fix-state: (\w+) -->")
@@ -39,18 +37,14 @@ MESSAGE_LIMIT = 20000
 
 def gh(command: str, *args: str) -> str:
     command = ["gh", *command.split(), *args]
-    return subprocess.run(
-        command, check=True, text=True, capture_output=True
-    ).stdout
+    return subprocess.run(command, check=True, text=True, capture_output=True).stdout
 
 
 def function_name(frame: str) -> str:
     previous = None
     while previous != frame:
         previous, frame = frame, re.sub(r"<[^<>]*>", "", frame)
-    parts = [
-        part for part in frame.split("::") if part and not part.startswith("{")
-    ]
+    parts = [part for part in frame.split("::") if part and not part.startswith("{")]
     return parts[-1].strip() if parts else ""
 
 
@@ -96,19 +90,13 @@ def read_meta(body: str) -> dict | None:
 
 
 def comments(issue: int) -> list[dict]:
-    pages = json.loads(
-        gh(f"api repos/{REPO}/issues/{issue}/comments --paginate --slurp")
-    )
+    pages = json.loads(gh(f"api repos/{REPO}/issues/{issue}/comments --paginate --slurp"))
     return [comment for page in pages for comment in page]
 
 
 def count_recurrence(issue: int, existing: list[dict]) -> None:
-    comment = next(
-        (comment for comment in existing if SEEN in comment["body"]), None
-    )
-    seen = (
-        re.search(r"Seen \*\*(\d+)\*\*", comment["body"]) if comment else None
-    )
+    comment = next((comment for comment in existing if SEEN in comment["body"]), None)
+    seen = re.search(r"Seen \*\*(\d+)\*\*", comment["body"]) if comment else None
     count = int(seen[1]) + 1 if seen else 1
     body = f"Seen **{count}** time{'s' if count != 1 else ''}\n\n{SEEN}"
     if comment:
@@ -128,9 +116,7 @@ def fix_attempt_due(existing: list[dict]) -> bool:
             continue
         if state[1] != "retry":
             return False
-        updated = datetime.fromisoformat(
-            comment["updated_at"].replace("Z", "+00:00")
-        )
+        updated = datetime.fromisoformat(comment["updated_at"].replace("Z", "+00:00"))
         return datetime.now(timezone.utc) - updated >= FIX_RETRY_INTERVAL
     return True
 
@@ -145,9 +131,7 @@ def render(crash: dict[str, str]) -> str:
         "artifact": int(artifact[9]),
     }
     template = Path(__file__).with_name("new-issue.md").read_text()
-    environment = Environment(
-        keep_trailing_newline=True, trim_blocks=True, lstrip_blocks=True
-    )
+    environment = Environment(keep_trailing_newline=True, trim_blocks=True, lstrip_blocks=True)
     return environment.from_string(template).render(
         crash=crash,
         meta=json.dumps(meta),
