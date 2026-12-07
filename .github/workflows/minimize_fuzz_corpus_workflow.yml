@@ -156,6 +156,6 @@ jobs:
           path: |
             fuzz-minimize.log
             fuzz/minimize/${{ env.FUZZ_NAME }}/**/*.log
-            fuzz/artifacts/${{ env.FUZZ_NAME }}/
+            fuzz/minimize/${{ env.FUZZ_NAME }}/artifacts/
           if-no-files-found: ignore
           retention-days: 14
