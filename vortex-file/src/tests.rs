@@ -606,6 +606,54 @@ async fn rejected_decimal_keeps_nested_int_dict() -> VortexResult<()> {
     Ok(())
 }
 
+/// Regression test for <https://github.com/vortex-data/vortex/issues/3853>: the default strategy
+/// splits a block of wide binary rows into segments bounded near the compressed segment target,
+/// rather than writing the whole block as one segment.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn wide_binary_rows_are_written_in_bounded_segments() -> VortexResult<()> {
+    const ROW_BYTES: usize = 128 << 10;
+    const NUM_ROWS: usize = 128;
+
+    // Random bytes so compression leaves each segment near its uncompressed size (~16 MiB total).
+    let mut rng = StdRng::seed_from_u64(0);
+    let rows = (0..NUM_ROWS)
+        .map(|_| (0..ROW_BYTES).map(|_| rng.random()).collect::<Vec<u8>>())
+        .collect::<Vec<_>>();
+    let array =
+        StructArray::from_fields(&[("wide", VarBinViewArray::from_iter_bin(&rows).into_array())])?
+            .into_array();
+
+    let mut buffer = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .write(&mut buffer, array.clone().to_array_stream())
+        .await?;
+    // With the default 4 MiB compressed target (split ceiling 8 MiB), the 16 MiB block halves
+    // twice into four 32-row segments of ~4 MiB each.
+    let largest = summary
+        .footer()
+        .segment_map()
+        .iter()
+        .map(|segment| segment.length)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        largest < 8 << 20,
+        "the largest segment holds {largest} bytes"
+    );
+
+    let actual = SESSION
+        .open_options()
+        .open_buffer(buffer)?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn test_round_trip_many_types() {
