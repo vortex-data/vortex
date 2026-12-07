@@ -58,6 +58,10 @@ pub fn initialize(session: &VortexSession) {
 #[cfg(test)]
 mod arrow_properties;
 #[cfg(any(test, feature = "_test-harness-hegel"))]
+#[allow(
+    clippy::missing_docs_in_private_items,
+    reason = "hegel::composite generates fields without documentation"
+)]
 pub mod hegel;
 
 #[cfg(test)]

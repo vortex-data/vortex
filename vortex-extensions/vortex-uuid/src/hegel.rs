@@ -16,6 +16,7 @@ use crate::Uuid;
 use crate::UuidMetadata;
 use crate::vtable::UUID_BYTE_LEN;
 
+/// possible UUID options
 const VERSIONS: [Version; 10] = [
     Version::Nil,
     Version::Mac,
@@ -30,6 +31,7 @@ const VERSIONS: [Version; 10] = [
 ];
 
 /// "bytes" with version and variant bits
+/// "version" is the UUID version.
 pub fn with_version(bytes: [u8; UUID_BYTE_LEN], version: Version) -> [u8; UUID_BYTE_LEN] {
     match version {
         Version::Nil => [0; UUID_BYTE_LEN],
@@ -63,7 +65,7 @@ pub fn uuid_dtypes(tc: &TestCase) -> ExtDType<Uuid> {
     ExtDType::try_new(metadata, nullability).vortex_expect("every UUID metadata value is valid")
 }
 
-/// Hegel UUID with a version or any 16 bytes if version is None.
+/// Hegel UUID with a version.
 #[hegel::composite]
 pub fn uuid_values(tc: &TestCase, version: Option<Version>) -> uuid::Uuid {
     let drawn = tc.draw(gs::binary().min_size(UUID_BYTE_LEN).max_size(UUID_BYTE_LEN));
