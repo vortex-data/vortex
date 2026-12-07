@@ -196,10 +196,11 @@ impl LayoutStrategy for ListLayoutStrategy {
 
         let layout_futures: Vec<_> = child_specs
             .into_iter()
-            .map(|(child_dtype, strategy, rx)| {
+            .enumerate()
+            .map(|(index, (child_dtype, strategy, rx))| {
                 let child_stream = SequentialStreamAdapter::new(child_dtype, rx.boxed()).sendable();
                 let child_eof = eof.split_off();
-                let ctx = ctx.clone();
+                let ctx = ctx.with_plan_reuse_branch(index as u64);
                 let segment_sink = Arc::clone(&segment_sink);
                 let session = session.clone();
                 handle.spawn_nested(move |_| async move {

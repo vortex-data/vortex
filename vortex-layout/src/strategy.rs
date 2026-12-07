@@ -112,6 +112,24 @@ impl LayoutWriterContext {
         self
     }
 
+    /// Derives a child context scoped to a deterministic logical sub-stream `branch`, so sibling
+    /// streams with the same dtype each keep their own plan reuse history across runs.
+    pub(crate) fn with_plan_reuse_branch(&self, branch: u64) -> Self {
+        let mut child = self.clone();
+        child.plan_reuse_scope = child
+            .plan_reuse_scope
+            .as_ref()
+            .map(|scope| scope.child(branch));
+        child
+    }
+
+    /// Returns a context detached from any parent plan reuse scope (for strategies that split a
+    /// stream into independent per-chunk child writes).
+    pub(crate) fn without_plan_reuse_scope(mut self) -> Self {
+        self.plan_reuse_scope = None;
+        self
+    }
+
     pub(crate) fn plan_reuse_scope(&self) -> Option<&PlanReuseScope> {
         self.plan_reuse_scope.as_ref()
     }

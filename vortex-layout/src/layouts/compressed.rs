@@ -99,11 +99,15 @@ impl CompressorPlugin for BtrBlocksCompressor {
     }
 }
 
-/// Produces sequential [`PlanReuseScope`] turns that share one [`PlanReuse`] per dtype across
-/// runs of a column (for example, the runs of a dictionary layout) without racing.
+/// Stable logical stream identity within a [`PlanReuseScopeQueue`]: the deterministic branch path
+/// from the scope root plus the stream's [`DType`].
+type PlanReuseKey = (Vec<u64>, DType);
+
+/// Produces sequential [`PlanReuseScope`] turns that share one [`PlanReuse`] per logical stream
+/// across runs of a column (for example, the runs of a dictionary layout) without racing.
 #[derive(Debug, Default)]
 pub(crate) struct PlanReuseScopeQueue {
-    reuse: Arc<Mutex<HashMap<DType, Arc<PlanReuse>>>>,
+    reuse: Arc<Mutex<HashMap<PlanReuseKey, Arc<PlanReuse>>>>,
     prev_wait: Option<Shared<oneshot::Receiver<()>>>,
 }
 
@@ -112,6 +116,7 @@ impl PlanReuseScopeQueue {
         let (release, next_wait) = oneshot::channel();
         let wait = self.prev_wait.replace(next_wait.shared());
         PlanReuseScope {
+            path: Vec::new(),
             reuse: Arc::clone(&self.reuse),
             claimed: Arc::new(Mutex::new(HashSet::new())),
             wait,
@@ -120,17 +125,20 @@ impl PlanReuseScopeQueue {
     }
 }
 
-/// Shares one [`PlanReuse`] per dtype across sequential runs below a writer context.
+/// Shares one [`PlanReuse`] per logical stream across sequential runs below a writer context.
 ///
-/// Every stream in a run awaits the previous run's completion through the shared `wait` handle,
-/// and the next run waits until every clone of `release` in this run has dropped. If a child
-/// strategy spawns multiple concurrent streams of the same dtype within a single run, only the
-/// first claims the shared [`PlanReuse`]; additional streams use an isolated [`PlanReuse`] so
-/// they cannot race on shared plan state.
+/// Composite strategies that fan out into multiple child streams derive a deterministic child
+/// scope with [`PlanReuseScope::child`] so sibling streams of the same [`DType`] each keep their
+/// own persistent plan history regardless of task scheduling order. Every stream in a run awaits
+/// the previous run's completion through the shared `wait` handle, and the next run waits until
+/// every clone of `release` in this run has dropped. If a strategy still spawns duplicate streams
+/// under the exact same path and [`DType`] within a single run, only the first claims the shared
+/// [`PlanReuse`] and later claimants use an isolated [`PlanReuse`].
 #[derive(Debug, Clone)]
 pub(crate) struct PlanReuseScope {
-    reuse: Arc<Mutex<HashMap<DType, Arc<PlanReuse>>>>,
-    claimed: Arc<Mutex<HashSet<DType>>>,
+    path: Vec<u64>,
+    reuse: Arc<Mutex<HashMap<PlanReuseKey, Arc<PlanReuse>>>>,
+    claimed: Arc<Mutex<HashSet<PlanReuseKey>>>,
     wait: Option<Shared<oneshot::Receiver<()>>>,
     release: Arc<oneshot::Sender<()>>,
 }
@@ -142,18 +150,34 @@ struct PlanReuseTurn {
 }
 
 impl PlanReuseScope {
+    /// Derives a deterministic child scope for a logical sub-stream (such as a struct field or
+    /// list child) within the same run.
+    pub(crate) fn child(&self, branch: u64) -> Self {
+        let mut path = Vec::with_capacity(self.path.len() + 1);
+        path.extend_from_slice(&self.path);
+        path.push(branch);
+        Self {
+            path,
+            reuse: Arc::clone(&self.reuse),
+            claimed: Arc::clone(&self.claimed),
+            wait: self.wait.clone(),
+            release: Arc::clone(&self.release),
+        }
+    }
+
     fn acquire(
         &self,
         dtype: &DType,
         initial: PlanReuse,
     ) -> (Arc<PlanReuse>, Option<PlanReuseTurn>) {
-        if !self.claimed.lock().insert(dtype.clone()) {
+        let key = (self.path.clone(), dtype.clone());
+        if !self.claimed.lock().insert(key.clone()) {
             return (Arc::new(initial), None);
         }
         let reuse = Arc::clone(
             self.reuse
                 .lock()
-                .entry(dtype.clone())
+                .entry(key)
                 .or_insert_with(|| Arc::new(initial)),
         );
         let turn = PlanReuseTurn {
@@ -600,6 +624,45 @@ mod tests {
         drop(t1_i64);
         let _ = wait_u64.await;
         let _ = wait_i64.await;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_reuse_scope_branches_keep_distinct_histories_across_task_orders()
+    -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let mut queue = PlanReuseScopeQueue::default();
+        let run1 = queue.next_run();
+        let run2 = queue.next_run();
+
+        // Run 1 acquires branch 0 then branch 1 with the same dtype.
+        let (r1_b0, t1_b0) = run1.child(0).acquire(&dtype, PlanReuse::default());
+        let (r1_b1, t1_b1) = run1.child(1).acquire(&dtype, PlanReuse::default());
+        drop(run1);
+
+        assert!(t1_b0.is_some());
+        assert!(t1_b1.is_some());
+        assert!(!Arc::ptr_eq(&r1_b0, &r1_b1));
+
+        // Run 2 acquires branch 1 BEFORE branch 0 (opposite scheduling order) and must still bind
+        // each branch to its own prior PlanReuse history.
+        let (r2_b1, t2_b1) = run2.child(1).acquire(&dtype, PlanReuse::default());
+        let (r2_b0, t2_b0) = run2.child(0).acquire(&dtype, PlanReuse::default());
+        drop(run2);
+
+        assert!(Arc::ptr_eq(&r1_b0, &r2_b0));
+        assert!(Arc::ptr_eq(&r1_b1, &r2_b1));
+
+        let mut wait_b0 = t2_b0.expect("run2 branch 0 turn").wait.expect("wait");
+        let mut wait_b1 = t2_b1.expect("run2 branch 1 turn").wait.expect("wait");
+        drop(t1_b0);
+        assert!(futures::poll!(&mut wait_b0).is_pending());
+        assert!(futures::poll!(&mut wait_b1).is_pending());
+
+        drop(t1_b1);
+        let _ = wait_b0.await;
+        let _ = wait_b1.await;
 
         Ok(())
     }

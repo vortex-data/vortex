@@ -226,9 +226,10 @@ impl LayoutStrategy for StructStrategy {
                 // behind its own validity. Tell the field writers so they omit statistics that
                 // those hidden values would corrupt.
                 let ctx = if is_nullable && !is_validity {
-                    ctx.clone().with_nullable_ancestor()
+                    ctx.with_plan_reuse_branch(index as u64)
+                        .with_nullable_ancestor()
                 } else {
-                    ctx.clone()
+                    ctx.with_plan_reuse_branch(index as u64)
                 };
                 let segment_sink = Arc::clone(&segment_sink);
                 handle.spawn_nested(move |_| {
