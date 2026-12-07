@@ -85,11 +85,6 @@ impl ArraySession {
         }
     }
 
-    /// The result is `true` if this session has a serializer for the array encoding with this ID.
-    pub fn has_serializer(&self, id: &ArrayId) -> bool {
-        self.serializers.get(id).is_some()
-    }
-
     fn serializer(&self, id: &ArrayId) -> Option<ArrayPluginRef> {
         self.serializers.get(id)
     }

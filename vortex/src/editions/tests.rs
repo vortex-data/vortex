@@ -10,6 +10,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
@@ -603,6 +604,25 @@ async fn list_layout_follows_enabled_editions() -> VortexResult<()> {
     // Permitted: the default writer emits it.
     let written = written_layout_ids(&session, write_with(&session, array).await?)?;
     assert!(written.contains(&list_layout), "{written:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn core_2025_05_0_writes_repeated_lists() -> VortexResult<()> {
+    let session = VortexSession::default();
+    session.enable_edition(CORE_2025_05_0)?;
+    let elements = buffer![1i32, 2, 1, 2].into_array();
+    let fixed = FixedSizeListArray::try_new(elements.clone(), 2, Validity::NonNullable, 2)?;
+    let variable = ListArray::try_new(
+        elements,
+        buffer![0u32, 2, 4].into_array(),
+        Validity::NonNullable,
+        &mut session.create_execution_ctx(),
+    )?;
+    for rows in [fixed.into_array(), variable.into_array()] {
+        let file = write_with(&session, rows.clone()).await?;
+        assert_written_values(&session, file, rows).await?;
+    }
     Ok(())
 }
 

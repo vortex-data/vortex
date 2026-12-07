@@ -20,7 +20,6 @@ use rstest::rstest;
 use vortex_alp::ALP;
 use vortex_alp::ALPArrayExt;
 use vortex_alp::ALPArraySlotsExt;
-use vortex_array::ArrayContext;
 use vortex_array::ArrayId;
 #[cfg(feature = "zstd")]
 use vortex_array::ArrayPlugin;
@@ -53,10 +52,6 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::serde::SerializeOptions;
-use vortex_array::session::ArraySessionExt;
-use vortex_array::stats::Stat;
-use vortex_array::stats::StatsProvider;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
@@ -82,7 +77,7 @@ use vortex_fastlanes::BitPacked;
 use vortex_fastlanes::Delta;
 use vortex_onpair::DEFAULT_CONFIG;
 use vortex_onpair::OnPair;
-use vortex_sequence::Sequence;
+#[cfg(feature = "zstd")]
 use vortex_session::VortexSession;
 use vortex_sparse::Sparse;
 use vortex_temporal::arrays::TemporalArray;
@@ -95,7 +90,6 @@ use crate::ChildPolicy;
 use crate::ChildRequest;
 use crate::SESSION;
 use crate::Scheme;
-use crate::compress_constant_row;
 #[cfg(feature = "zstd")]
 use crate::schemes::binary;
 use crate::schemes::binary::VarBinScheme;
@@ -123,49 +117,6 @@ fn assert_roundtrip(compressor: &BtrBlocksCompressor, input: &ArrayRef) -> Vorte
     assert_arrays_eq!(&compressed, input, &mut ctx);
 
     Ok(compressed)
-}
-
-#[test]
-fn constant_row_keeps_a_permitted_sequence() -> VortexResult<()> {
-    const WIDTH: u8 = 200;
-    let session = VortexSession::empty();
-    session.arrays().register(Sequence);
-    let mut ctx = session.create_execution_ctx();
-    let elements = Sequence::try_new_typed(0u8, 1, Nullability::NonNullable, WIDTH as usize)?;
-    let row = FixedSizeListArray::try_new(
-        elements.into_array(),
-        u32::from(WIDTH),
-        Validity::NonNullable,
-        1,
-    )?
-    .into_array();
-    assert!(
-        row.statistics()
-            .compute_stat(Stat::Min, &mut ctx)?
-            .is_some()
-    );
-    let compressor = CascadingCompressor::new(vec![]);
-    let compressed =
-        compress_constant_row(&row, Some(&compressor), &mut ctx, &ArrayContext::empty())?;
-    assert_eq!(compressed.nbytes(), 0);
-    let wire = compressed.serialize(
-        &ArrayContext::empty(),
-        &session,
-        &SerializeOptions::default(),
-    )?;
-    assert!(wire.iter().map(|buffer| buffer.len()).sum::<usize>() < 512);
-    assert!(row.statistics().get(Stat::Min).is_exact());
-    assert_arrays_eq!(compressed, row, &mut ctx);
-
-    let primitive = PrimitiveArray::from_iter(0..WIDTH).into_array();
-    let allowed = [row.encoding_id(), primitive.encoding_id()]
-        .into_iter()
-        .collect();
-    let ctx_ids = ArrayContext::empty().with_allowed_ids(allowed);
-    let compressed = compress_constant_row(&row, Some(&compressor), &mut ctx, &ctx_ids)?;
-    assert_eq!(compressed.nbytes(), primitive.nbytes());
-    assert_arrays_eq!(compressed, row, &mut ctx);
-    Ok(())
 }
 
 #[rstest]
