@@ -1390,3 +1390,94 @@ fn prune_planner_handles_unprunable_scans_and_prefetches_all_zone_maps() -> Vort
     assert_ne!(batch[0].target, batch[1].target);
     Ok(())
 }
+
+/// After a selective chunk finishes filtering, subsequent chunks skip announcing projection
+/// segments completely instead of registering them in the segment source.
+#[tokio::test]
+async fn selective_filter_skips_projection_announcements_on_later_chunks() -> VortexResult<()> {
+    let (scan, store) =
+        zoned_two_column_scan(Some(gt(get_item("a", root()), lit(100i32))), false, None)?;
+    let filter_plans = scan.filter().expect("scan has a filter");
+
+    // Chunk 0 (selectivity unobserved): `a` is prefetched, small `b` is speculatively announced.
+    let mut first = FilterPlanner::new(
+        Arc::clone(&scan),
+        SelectedRows {
+            scope: WorkScope {
+                file_ordinal: 0,
+                rows: 0..4,
+            },
+            mask: Mask::new_true(4),
+        },
+    );
+    let PlannerOutput::NeedsIO(first_batch) = first.compute()? else {
+        vortex_bail!("expected IO hints on first compute");
+    };
+    assert!(
+        first_batch
+            .iter()
+            .any(|req| req.intent == IoIntent::Announce),
+        "small projection segment should be speculatively announced before selectivity is known"
+    );
+
+    // Run a selective chunk (0 matches) so `FilterPlans` records 0% selectivity.
+    let rows = run_rows(&scan, 0..4).await?;
+    assert!(rows.is_empty());
+    assert_eq!(store.requests(), 2); // chunk 0 fetched `a` and announced `b`
+
+    // Chunk 1 (observed selectivity = 0.0 < 0.25): only `a` is prefetched; `b` is not announced.
+    let mut second = FilterPlanner::new(
+        Arc::clone(&scan),
+        SelectedRows {
+            scope: WorkScope {
+                file_ordinal: 0,
+                rows: 4..8,
+            },
+            mask: Mask::new_true(4),
+        },
+    );
+    let PlannerOutput::NeedsIO(second_batch) = second.compute()? else {
+        vortex_bail!("expected predicate prefetch on second chunk");
+    };
+    assert!(
+        second_batch
+            .iter()
+            .all(|req| req.intent == IoIntent::Prefetch),
+        "selective filter must not announce projection segments: {second_batch:?}"
+    );
+    assert!(filter_plans.pruning().count() == 0);
+    Ok(())
+}
+
+/// Even when a filter keeps only a small fraction of rows per chunk, chunks that still have
+/// surviving rows must continue announcing projection segments so IO coalescing is preserved.
+#[tokio::test]
+async fn surviving_chunks_keep_announcing_projection_segments() -> VortexResult<()> {
+    // Only 1 row of 4 survives in 0..4 (25% row selectivity, 100% chunk survival).
+    let (scan, _store) =
+        zoned_two_column_scan(Some(gt(get_item("a", root()), lit(2i32))), false, None)?;
+
+    let rows = run_rows(&scan, 0..4).await?;
+    assert_eq!(rows.len(), 1);
+
+    let mut second = FilterPlanner::new(
+        Arc::clone(&scan),
+        SelectedRows {
+            scope: WorkScope {
+                file_ordinal: 0,
+                rows: 4..8,
+            },
+            mask: Mask::new_true(4),
+        },
+    );
+    let PlannerOutput::NeedsIO(second_batch) = second.compute()? else {
+        vortex_bail!("expected IO hints on second chunk");
+    };
+    assert!(
+        second_batch
+            .iter()
+            .any(|req| req.intent == IoIntent::Announce),
+        "filter with surviving chunks should keep announcing projection segments: {second_batch:?}"
+    );
+    Ok(())
+}

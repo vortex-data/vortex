@@ -3,6 +3,8 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use bit_vec::BitVec;
 use parking_lot::Mutex;
@@ -31,6 +33,7 @@ use vortex_session::VortexSession;
 
 use super::FILTERED_ROWS_PER_CHUNK;
 use super::PreparedScan;
+use super::SegmentLocation;
 use super::SelectedRows;
 use super::adaptor::AdaptorStep;
 use super::adaptor::Piece;
@@ -59,11 +62,29 @@ const UNSELECTIVE_DYNAMIC_SELECTIVITY: f64 = 0.99;
 /// unselective dynamic conjuncts stops evaluating one until its dynamic values change.
 const UNSELECTIVE_DYNAMIC_SPLITS: u32 = 4;
 
+/// Minimum observed fraction of chunks with at least one surviving row at which projection
+/// segments are announced alongside predicate reads.
+///
+/// Segment reads are all-or-nothing per chunk: even a 1–20% row filter still reads every
+/// projection segment when most chunks have surviving rows, so gating on chunk survival rather
+/// than row selectivity preserves IO coalescing while skipping projection work on empty-chunk
+/// filters.
+const ANNOUNCE_PROJECTION_MIN_CHUNK_SURVIVAL: f64 = 0.25;
+
+/// Maximum size of a single projection segment announced speculatively before any chunk outcome
+/// has been observed. Bounds cold-start announcements to normal columns without pulling multi-MiB
+/// wide string/binary/list segments into selective filter reads.
+const MAX_SPECULATIVE_ANNOUNCE_SEGMENT_BYTES: u64 = 1 << 20;
+
 /// Plans and adaptive conjunct ordering shared by every chunk of a scan.
 pub struct FilterPlans {
     /// Orders the conjuncts, static and dynamic together, by their observed selectivity.
     expression: FilterExpr,
     conjuncts: Vec<Conjunct>,
+    /// Total chunks that finished evaluating this filter.
+    evaluated_chunks: AtomicU64,
+    /// Finished chunks with at least one row surviving all conjuncts.
+    surviving_chunks: AtomicU64,
 }
 
 /// One conjunct of a filter: its plan, its pruning plans, and what is known of its dynamic values.
@@ -158,7 +179,27 @@ impl FilterPlans {
         Ok(Self {
             expression,
             conjuncts,
+            evaluated_chunks: AtomicU64::new(0),
+            surviving_chunks: AtomicU64::new(0),
         })
+    }
+
+    /// Records whether a finished chunk kept at least one surviving row.
+    fn record_chunk_outcome(&self, survived: bool) {
+        self.evaluated_chunks.fetch_add(1, Ordering::Relaxed);
+        if survived {
+            self.surviving_chunks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Observed fraction of finished chunks with at least one surviving row, or `None` before any
+    /// chunk completes.
+    fn chunk_survival_rate(&self) -> Option<f64> {
+        let evaluated = self.evaluated_chunks.load(Ordering::Relaxed);
+        if evaluated == 0 {
+            return None;
+        }
+        Some(self.surviving_chunks.load(Ordering::Relaxed) as f64 / evaluated as f64)
     }
 
     /// The current version of the conjunct's dynamic values, `None` for a static conjunct.
@@ -278,8 +319,8 @@ fn metadata_only(plan: &PlanRef) -> VortexResult<bool> {
 /// row at its current values, neither reading nor evaluating it.
 ///
 /// The first compute starts the reads of every conjunct's segments for the selected rows and
-/// announces the projection's, so the conjuncts run back to back and the projection's reads
-/// coalesce with them.
+/// selectively announces projection segments so nearby small or unselective reads still coalesce
+/// without pulling large projection segments into selective filter reads.
 pub(super) struct FilterPlanner {
     scan: Arc<PreparedScan>,
     selected: Option<SelectedRows>,
@@ -423,6 +464,34 @@ pub(super) fn hint(
     }
 }
 
+/// Publishes speculative projection announcements for segments up to the per-segment byte cap.
+fn hint_speculative_projection(
+    next_hint: &mut u32,
+    segments: &[SegmentId],
+    locations: &[SegmentLocation],
+    seen: &mut FxHashSet<SegmentId>,
+    batch: &mut IoBatch,
+) {
+    for &segment in segments {
+        if seen.contains(&segment) {
+            continue;
+        }
+        let len = locations
+            .get(*segment as usize)
+            .map_or(u64::MAX, |location| u64::from(location.length));
+        if len > MAX_SPECULATIVE_ANNOUNCE_SEGMENT_BYTES {
+            continue;
+        }
+        seen.insert(segment);
+        batch.push(IoRequest {
+            intent: IoIntent::Announce,
+            request: IoRequestId(*next_hint),
+            target: IoTarget::segment(segment),
+        });
+        *next_hint -= 1;
+    }
+}
+
 /// Executes a scan's boolean piece to a mask, nulls as false.
 pub(super) fn piece_mask(session: &VortexSession, piece: Piece) -> VortexResult<Mask> {
     let mut ctx = session.create_execution_ctx();
@@ -469,12 +538,6 @@ impl Planner for FilterPlanner {
                 rows.clone(),
                 &selected.mask,
             )?;
-            let projection = segments_read(
-                session,
-                std::iter::once(&self.scan.projection),
-                rows,
-                &selected.mask,
-            )?;
             let mut batch = Vec::new();
             let mut seen = FxHashSet::default();
             hint(
@@ -484,13 +547,39 @@ impl Planner for FilterPlanner {
                 &mut seen,
                 &mut batch,
             );
-            hint(
-                &mut self.next_hint,
-                IoIntent::Announce,
-                &projection,
-                &mut seen,
-                &mut batch,
-            );
+            match self.filter.chunk_survival_rate() {
+                Some(rate) if rate < ANNOUNCE_PROJECTION_MIN_CHUNK_SURVIVAL => {}
+                Some(_) => {
+                    let projection = segments_read(
+                        session,
+                        std::iter::once(&self.scan.projection),
+                        rows,
+                        &selected.mask,
+                    )?;
+                    hint(
+                        &mut self.next_hint,
+                        IoIntent::Announce,
+                        &projection,
+                        &mut seen,
+                        &mut batch,
+                    );
+                }
+                None => {
+                    let projection = segments_read(
+                        session,
+                        std::iter::once(&self.scan.projection),
+                        rows,
+                        &selected.mask,
+                    )?;
+                    hint_speculative_projection(
+                        &mut self.next_hint,
+                        &projection,
+                        &self.scan.locations,
+                        &mut seen,
+                        &mut batch,
+                    );
+                }
+            }
             if !batch.is_empty() {
                 return Ok(PlannerOutput::NeedsIO(batch));
             }
@@ -524,6 +613,7 @@ impl Planner for FilterPlanner {
             self.report(&evaluation, output as f64 / input as f64);
             self.pieces.clear();
             if output == 0 {
+                self.filter.record_chunk_outcome(false);
                 self.selected = None;
                 return Ok(PlannerOutput::Done);
             }
@@ -532,6 +622,8 @@ impl Planner for FilterPlanner {
             return Ok(PlannerOutput::Continue);
         }
         let selected = self.selected.take().vortex_expect("selected rows exist");
+        self.filter
+            .record_chunk_outcome(selected.mask.true_count() > 0);
         Ok(PlannerOutput::Planner(
             selected.scope.clone(),
             Box::new(ProjectionPlanner::new(Arc::clone(&self.scan), selected)),
@@ -541,8 +633,64 @@ impl Planner for FilterPlanner {
 
 #[cfg(test)]
 mod tests {
+    use rustc_hash::FxHashSet;
+    use vortex_buffer::Alignment;
+    use vortex_io::request::IoIntent;
+    use vortex_io::request::IoTarget;
+
     use super::DynamicConjunct;
+    use super::MAX_SPECULATIVE_ANNOUNCE_SEGMENT_BYTES;
+    use super::SegmentLocation;
     use super::UNSELECTIVE_DYNAMIC_SPLITS;
+    use super::hint_speculative_projection;
+    use crate::source::SegmentId;
+
+    fn location(length: u32) -> SegmentLocation {
+        SegmentLocation {
+            offset: 0,
+            length,
+            alignment: Alignment::none(),
+        }
+    }
+
+    #[test]
+    fn speculative_projection_announce_skips_only_wide_segments() {
+        let normal = u32::try_from(MAX_SPECULATIVE_ANNOUNCE_SEGMENT_BYTES).unwrap();
+        let wide = normal + 1;
+        let locations = vec![
+            location(normal), // 0: already seen (predicate segment)
+            location(wide),   // 1: oversized -> skipped
+            location(normal), // 2: announced
+            location(normal), // 3: announced
+            location(normal), // 4: announced
+            location(normal), // 5: announced
+            location(normal), // 6: announced (no cumulative cap starving wide tables)
+        ];
+        let segments: Vec<SegmentId> = (0..u32::try_from(locations.len()).unwrap())
+            .map(SegmentId::from)
+            .collect();
+        let mut seen = FxHashSet::default();
+        seen.insert(SegmentId::from(0));
+        let mut next_hint = u32::MAX;
+        let mut batch = Vec::new();
+
+        hint_speculative_projection(&mut next_hint, &segments, &locations, &mut seen, &mut batch);
+
+        let announced: Vec<(IoIntent, IoTarget)> = batch
+            .into_iter()
+            .map(|req| (req.intent, req.target))
+            .collect();
+        assert_eq!(
+            announced,
+            vec![
+                (IoIntent::Announce, IoTarget::segment(SegmentId::from(2))),
+                (IoIntent::Announce, IoTarget::segment(SegmentId::from(3))),
+                (IoIntent::Announce, IoTarget::segment(SegmentId::from(4))),
+                (IoIntent::Announce, IoTarget::segment(SegmentId::from(5))),
+                (IoIntent::Announce, IoTarget::segment(SegmentId::from(6))),
+            ]
+        );
+    }
 
     #[test]
     fn becomes_unselective_after_streak_until_version_changes() {
