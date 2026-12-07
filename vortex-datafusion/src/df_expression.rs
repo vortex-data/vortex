@@ -116,7 +116,8 @@ pub(crate) fn raw_expression(
         .as_ref()
         .clone()
         .with_nullable(field.is_nullable() || expression.nullable(schema)?);
-    if contains_decimal(output.data_type()) || (advisory && output.data_type() != &DataType::Boolean)
+    if contains_decimal(output.data_type())
+        || (advisory && output.data_type() != &DataType::Boolean)
     {
         return Ok(None);
     }
@@ -563,11 +564,12 @@ mod tests {
         let id: ArrowArrayRef = Arc::new(Int64Array::from(vec![3, 7]));
         let input_schema = Arc::new(schema.project(&[2])?);
         let batch = RecordBatch::try_new(Arc::clone(&input_schema), vec![Arc::clone(&id)])?;
-        let input = session.arrow().from_arrow_record_batch(batch, &input_schema)?;
-        let actual = input.apply(&expression)?.execute_arrow(
-            Some(schema.field(2)),
-            &mut session.create_execution_ctx(),
-        )?;
+        let input = session
+            .arrow()
+            .from_arrow_record_batch(batch, &input_schema)?;
+        let actual = input
+            .apply(&expression)?
+            .execute_arrow(Some(schema.field(2)), &mut session.create_execution_ctx())?;
         assert_eq!(&actual, &id);
         Ok(())
     }
@@ -619,6 +621,7 @@ mod tests {
                 .into_array_of_size(batch.num_rows())?;
             let wrapped = df_expression(expression, &schema, &session)?.unwrap();
             let actual = input
+                .clone()
                 .apply(&wrapped)?
                 .execute_arrow(Some(&output), &mut session.create_execution_ctx())?;
             assert_eq!(&actual, &expected);
@@ -694,7 +697,9 @@ mod tests {
 
         let batch = batch.project(&[0, 2])?;
         let input_schema = batch.schema();
-        let input = session.arrow().from_arrow_record_batch(batch, &input_schema)?;
+        let input = session
+            .arrow()
+            .from_arrow_record_batch(batch, &input_schema)?;
         let actual = input
             .apply(&expression)?
             .execute_arrow(Some(&output), &mut session.create_execution_ctx())?;
