@@ -31,6 +31,7 @@ use vortex_array::arrays::primitive::PrimitiveSlots;
 use vortex_array::arrays::varbinview::VarBinViewSlots;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::session::ArraySessionExt;
+use vortex_array::stats::StatsSet;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -300,7 +301,9 @@ impl CascadingCompressor {
         array: &ArrayRef,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        compress_slots(array, |child| self.compress(child, exec_ctx))
+        let slots = compressed_slots(array, |child| self.compress(child, exec_ctx))?;
+        // SAFETY: Compression preserves the values in each slot and the parent statistics.
+        unsafe { array.clone().with_slots(slots) }
     }
 }
 
@@ -327,6 +330,7 @@ pub fn compress_constant_row(
     compress_row_node(row, compressor, ctx, array_ctx)
 }
 
+/// Compress the leaves of this array, or use their canonical form if there is no compressor.
 fn compress_row_node(
     array: &ArrayRef,
     compressor: Option<&CascadingCompressor>,
@@ -337,9 +341,12 @@ fn compress_row_node(
     if array.dtype().is_nested() {
         // Keep only the list elements that the rows reference before compression of the children.
         let parent = array.execute::<Canonical>(ctx)?.compact(ctx)?.into_array();
-        return compress_slots(&parent, |child| {
+        let slots = compressed_slots(&parent, |child| {
             compress_row_node(child, compressor, ctx, array_ctx)
-        });
+        })?;
+        // A cached minimum or maximum can contain a copy of the entire row.
+        // SAFETY: Compression preserves the values in each slot.
+        return unsafe { parent.with_slots_and_stats(slots, StatsSet::default()) };
     }
     match compressor {
         Some(_) if keep_encoded_leaf(&array, ctx, array_ctx) => Ok(array),
@@ -352,6 +359,7 @@ fn compress_row_node(
     }
 }
 
+/// Return true if the writer can keep the compressed leaf without an increase in buffer length.
 fn keep_encoded_leaf(array: &ArrayRef, ctx: &ExecutionCtx, array_ctx: &ArrayContext) -> bool {
     if array.is_canonical() || !array_ctx.permits(&array.encoding_id()) {
         return false;
@@ -376,15 +384,14 @@ fn keep_encoded_leaf(array: &ArrayRef, ctx: &ExecutionCtx, array_ctx: &ArrayCont
     }) && array.nbytes() < dense_bytes as u64
 }
 
-fn compress_slots(
+/// Compress each child in its original slot. Keep each empty slot.
+fn compressed_slots(
     array: &ArrayRef,
     mut compress: impl FnMut(&ArrayRef) -> VortexResult<ArrayRef>,
-) -> VortexResult<ArrayRef> {
-    let slots = array
+) -> VortexResult<ArraySlots> {
+    array
         .slots()
         .iter()
         .map(|slot| slot.as_ref().map(&mut compress).transpose())
-        .collect::<VortexResult<ArraySlots>>()?;
-    // SAFETY: Each caller preserves the values in each slot. The parent keeps the same statistics.
-    unsafe { array.clone().with_slots(slots) }
+        .collect()
 }

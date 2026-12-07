@@ -26,6 +26,7 @@ use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::executor::ExecutionResult;
 use crate::scalar::Scalar;
+use crate::stats::StatsSet;
 use crate::validity::Validity;
 
 mod data_ref;
@@ -175,7 +176,12 @@ pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
     fn dyn_array_eq(&self, other: &ArrayRef, accuracy: crate::EqMode) -> bool;
 
     /// Returns a new array with the given slots.
-    fn with_slots(&self, this: &ArrayRef, slots: ArraySlots) -> VortexResult<ArrayRef>;
+    fn with_slots(
+        &self,
+        this: &ArrayRef,
+        slots: ArraySlots,
+        stats: StatsSet,
+    ) -> VortexResult<ArrayRef>;
 
     /// Returns a new array with the given buffers.
     fn with_buffers(&self, this: &ArrayRef, buffers: Vec<BufferHandle>) -> VortexResult<ArrayRef>;
@@ -422,8 +428,12 @@ impl<V: VTable> DynArrayData for ArrayData<V> {
             .is_some_and(|other_inner| self.data.array_eq(&other_inner.data, accuracy))
     }
 
-    fn with_slots(&self, this: &ArrayRef, slots: ArraySlots) -> VortexResult<ArrayRef> {
-        let stats = this.statistics().to_owned();
+    fn with_slots(
+        &self,
+        this: &ArrayRef,
+        slots: ArraySlots,
+        stats: StatsSet,
+    ) -> VortexResult<ArrayRef> {
         Ok(Array::<V>::try_from_parts(ArrayParts::new(
             self.vtable.clone(),
             this.dtype().clone(),

@@ -53,7 +53,10 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::serde::SerializeOptions;
 use vortex_array::session::ArraySessionExt;
+use vortex_array::stats::Stat;
+use vortex_array::stats::StatsProvider;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
@@ -124,17 +127,34 @@ fn assert_roundtrip(compressor: &BtrBlocksCompressor, input: &ArrayRef) -> Vorte
 
 #[test]
 fn constant_row_keeps_a_permitted_sequence() -> VortexResult<()> {
-    const WIDTH: u32 = 1024;
+    const WIDTH: u8 = 200;
     let session = VortexSession::empty();
     session.arrays().register(Sequence);
     let mut ctx = session.create_execution_ctx();
-    let elements = Sequence::try_new_typed(0u32, 1, Nullability::NonNullable, WIDTH as usize)?;
-    let row = FixedSizeListArray::try_new(elements.into_array(), WIDTH, Validity::NonNullable, 1)?
-        .into_array();
+    let elements = Sequence::try_new_typed(0u8, 1, Nullability::NonNullable, WIDTH as usize)?;
+    let row = FixedSizeListArray::try_new(
+        elements.into_array(),
+        u32::from(WIDTH),
+        Validity::NonNullable,
+        1,
+    )?
+    .into_array();
+    assert!(
+        row.statistics()
+            .compute_stat(Stat::Min, &mut ctx)?
+            .is_some()
+    );
     let compressor = CascadingCompressor::new(vec![]);
     let compressed =
         compress_constant_row(&row, Some(&compressor), &mut ctx, &ArrayContext::empty())?;
     assert_eq!(compressed.nbytes(), 0);
+    let wire = compressed.serialize(
+        &ArrayContext::empty(),
+        &session,
+        &SerializeOptions::default(),
+    )?;
+    assert!(wire.iter().map(|buffer| buffer.len()).sum::<usize>() < 512);
+    assert!(row.statistics().get(Stat::Min).is_exact());
     assert_arrays_eq!(compressed, row, &mut ctx);
 
     let primitive = PrimitiveArray::from_iter(0..WIDTH).into_array();

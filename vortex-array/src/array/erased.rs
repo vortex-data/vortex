@@ -56,6 +56,7 @@ use crate::scalar::ScalarValue;
 use crate::stats::Precision;
 use crate::stats::Stat;
 use crate::stats::StatsProviderExt;
+use crate::stats::StatsSet;
 use crate::stats::StatsSetRef;
 use crate::validity::Validity;
 
@@ -622,7 +623,9 @@ impl ArrayRef {
 
         let mut slots: ArraySlots = self.slots().iter().cloned().collect();
         slots[slot_idx] = Some(replacement);
-        self.0.data.with_slots(&self, slots)
+        self.0
+            .data
+            .with_slots(&self, slots, self.statistics().to_owned())
     }
 
     /// Returns a new array with the provided slots.
@@ -636,6 +639,22 @@ impl ArrayRef {
     /// same logical values as the original slot. Only physical representation may change. Existing
     /// parent statistics are preserved and must remain valid.
     pub unsafe fn with_slots(self, slots: ArraySlots) -> VortexResult<ArrayRef> {
+        let stats = self.statistics().to_owned();
+        // SAFETY: The caller preserves the logical values, so the existing statistics remain valid.
+        unsafe { self.with_slots_and_stats(slots, stats) }
+    }
+
+    /// Replace the slots and set the statistics of the new array.
+    ///
+    /// # Safety
+    ///
+    /// Each replacement must have the same logical values as the original slot.
+    /// The supplied statistics must be valid for these values.
+    pub unsafe fn with_slots_and_stats(
+        self,
+        slots: ArraySlots,
+        stats: StatsSet,
+    ) -> VortexResult<ArrayRef> {
         let old_slots = self.slots();
         vortex_ensure_eq!(
             old_slots.len(),
@@ -664,7 +683,7 @@ impl ArrayRef {
                 );
             }
         }
-        self.0.data.with_slots(&self, slots)
+        self.0.data.with_slots(&self, slots, stats)
     }
 
     /// Returns a new array with the provided top-level buffer handles.
