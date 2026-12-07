@@ -36,8 +36,8 @@ use vortex_expr::stats::stat_fn::StatFn;
 use vortex_session::VortexSession;
 
 use crate::dynamic_expression::DynamicExpression;
-use crate::dynamic_expression::DynamicExpressionOptions;
 use crate::dynamic_expression::DynamicExpressionSource;
+use crate::dynamic_expression::DynamicPredicate;
 use crate::dynamic_expression::input_field_name;
 
 /// Which stats proof a rewrite builds.
@@ -53,6 +53,10 @@ pub(crate) enum StatsProof {
 /// dynamic expression changes. Thus the proof is itself a dynamic expression. Its children are
 /// the statistics of the inputs that a proof can use, and the row count, so lowering binds them
 /// to the stats of each zone. Each generation proves the current predicate again.
+///
+/// The scans of a query each bind their own copy of the predicate, so the predicate keeps its
+/// proofs: every copy gets the same proof, which proves each generation once for all of them,
+/// with the rules of the session that asked for it first.
 pub(crate) fn dynamic_stats_proof(
     expr: &BoundExpression,
     session: &VortexSession,
@@ -77,17 +81,18 @@ pub(crate) fn dynamic_stats_proof(
     }
     children.push(RowCount.try_new_bound_expr(EmptyOptions, [])?);
 
-    let source = StatsProofSource {
-        predicate: options.clone(),
-        input_dtypes,
-        stats,
-        proof,
-        session: session.clone(),
-    };
-    Ok(Some(DynamicExpression.try_new_bound_expr(
-        DynamicExpressionOptions::new(Arc::new(source)),
-        children,
-    )?))
+    let proof_options = options.stats_proof(proof, &input_dtypes, |predicate| {
+        Arc::new(StatsProofSource {
+            predicate,
+            input_dtypes: input_dtypes.clone(),
+            stats,
+            proof,
+            session: session.clone(),
+        })
+    });
+    Ok(Some(
+        DynamicExpression.try_new_bound_expr(proof_options, children)?,
+    ))
 }
 
 /// The statistics a proof of a dynamic expression can read.
@@ -107,7 +112,7 @@ fn proof_aggregates() -> Vec<AggregateFnRef> {
 /// The source of a dynamic stats proof, see [`dynamic_stats_proof`].
 #[derive(Debug)]
 struct StatsProofSource {
-    predicate: DynamicExpressionOptions,
+    predicate: DynamicPredicate,
     input_dtypes: Vec<DType>,
     /// The input and aggregate of each statistic child, in child order. The row count follows.
     stats: Vec<(usize, AggregateFnRef)>,
@@ -314,6 +319,31 @@ mod tests {
         drop(predicate);
 
         assert_eq!(Arc::strong_count(&threshold), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn copies_of_a_predicate_share_its_proofs() -> VortexResult<()> {
+        let session = VortexSession::empty().with::<StatsSession>();
+        crate::initialize(&session);
+        let predicate = dynamic_expression(
+            Arc::new(Threshold::default()) as Arc<dyn DynamicExpressionSource>,
+            [col("a")],
+        );
+        let bind = |nullability| {
+            predicate.bind(&DType::struct_(
+                [("a", DType::Primitive(PType::U64, nullability))],
+                Nullability::NonNullable,
+            ))
+        };
+        let first = bind(Nullability::NonNullable)?;
+        let copy = bind(Nullability::NonNullable)?;
+        let nullable = bind(Nullability::Nullable)?;
+
+        let proof = first.falsify(&session)?;
+        assert_eq!(copy.falsify(&session)?, proof);
+        assert_ne!(nullable.falsify(&session)?, proof);
+        assert_ne!(first.satisfy(&session)?, proof);
         Ok(())
     }
 

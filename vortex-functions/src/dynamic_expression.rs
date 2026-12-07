@@ -34,6 +34,8 @@ use vortex_error::vortex_ensure;
 use vortex_expr::ArrayExprExt;
 use vortex_session::registry::CachedId;
 
+use crate::pruning::StatsProof;
+
 /// A source of a predicate that can change while a query runs, such as the build-side bounds of
 /// a hash join or the threshold of a top-N operator in a compute engine.
 pub trait DynamicExpressionSource: Debug + Display + Send + Sync + 'static {
@@ -85,7 +87,7 @@ impl ScalarFnVTable for DynamicExpression {
         expr: &dyn ExprDisplay,
         f: &mut Formatter<'_>,
     ) -> std::fmt::Result {
-        write!(f, "dynamic({}", options.source)?;
+        write!(f, "dynamic({}", options.source())?;
         for idx in 0..expr.display_children_count() {
             write!(f, ", ")?;
             Display::fmt(expr.display_child(idx), f)?;
@@ -131,9 +133,21 @@ impl ScalarFnVTable for DynamicExpression {
     }
 }
 
-/// The options of a [`DynamicExpression`]: its source, and the predicate last bound from it.
+/// The options of a [`DynamicExpression`]: its predicate, and the stats proofs made from it.
 #[derive(Clone)]
 pub struct DynamicExpressionOptions {
+    predicate: DynamicPredicate,
+    /// The stats proofs of the predicate for each kind of proof and input dtypes. Every copy of
+    /// the options shares them, so that the scans of a query prove each generation once.
+    proofs: Arc<RwLock<Vec<StatsProofOptions>>>,
+}
+
+/// The options of a stats proof, with the kind of proof and the input dtypes they were made for.
+type StatsProofOptions = (StatsProof, Vec<DType>, DynamicExpressionOptions);
+
+/// A source, and the predicate last bound from it.
+#[derive(Clone)]
+pub(crate) struct DynamicPredicate {
     source: Arc<dyn DynamicExpressionSource>,
     bound: Arc<RwLock<BoundPredicates>>,
 }
@@ -152,20 +166,65 @@ impl DynamicExpressionOptions {
     /// Create options that read predicates from `source`.
     pub fn new(source: Arc<dyn DynamicExpressionSource>) -> Self {
         Self {
-            source,
-            bound: Arc::new(RwLock::new(BoundPredicates::default())),
+            predicate: DynamicPredicate {
+                source,
+                bound: Arc::new(RwLock::new(BoundPredicates::default())),
+            },
+            proofs: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
     /// The source of the predicates.
     pub fn source(&self) -> &Arc<dyn DynamicExpressionSource> {
-        &self.source
+        &self.predicate.source
     }
 
     /// The current predicate of the source, bound against `scope`.
     ///
     /// A predicate is bound once for each generation of the source and scope.
     pub fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+        self.predicate.current(scope)
+    }
+
+    /// The options of the `proof` stats proof of this predicate over inputs of `input_dtypes`.
+    ///
+    /// `make` builds the source of the proof from the predicate on the first call. Later calls
+    /// return the same options, which keep the proof of the current generation. `make` gets the
+    /// predicate without the proofs, so a proof cannot keep itself alive.
+    pub(crate) fn stats_proof(
+        &self,
+        proof: StatsProof,
+        input_dtypes: &[DType],
+        make: impl FnOnce(DynamicPredicate) -> Arc<dyn DynamicExpressionSource>,
+    ) -> Self {
+        let find = |proofs: &[StatsProofOptions]| {
+            proofs
+                .iter()
+                .find(|(kind, dtypes, _)| *kind == proof && dtypes.as_slice() == input_dtypes)
+                .map(|(_, _, options)| options.clone())
+        };
+        if let Some(options) = find(&self.proofs.read()) {
+            return options;
+        }
+
+        let mut proofs = self.proofs.write();
+        if let Some(options) = find(&proofs) {
+            return options;
+        }
+        let options = Self::new(make(self.predicate.clone()));
+        proofs.push((proof, input_dtypes.to_vec(), options.clone()));
+        options
+    }
+}
+
+impl DynamicPredicate {
+    /// The source of the predicates.
+    pub(crate) fn source(&self) -> &Arc<dyn DynamicExpressionSource> {
+        &self.source
+    }
+
+    /// See [`DynamicExpressionOptions::current`].
+    pub(crate) fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
         let generation = self.source.generation();
         {
             let bound = self.bound.read();
@@ -207,14 +266,14 @@ impl DynamicExpressionOptions {
 impl Debug for DynamicExpressionOptions {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DynamicExpressionOptions")
-            .field("source", &self.source)
+            .field("source", self.source())
             .finish()
     }
 }
 
 impl Display for DynamicExpressionOptions {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        Display::fmt(&self.source, f)
+        Display::fmt(self.source(), f)
     }
 }
 
@@ -222,7 +281,7 @@ impl Display for DynamicExpressionOptions {
 /// change the identity of the expression tree.
 impl PartialEq for DynamicExpressionOptions {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.source, &other.source)
+        Arc::ptr_eq(self.source(), other.source())
     }
 }
 
@@ -230,7 +289,21 @@ impl Eq for DynamicExpressionOptions {}
 
 impl Hash for DynamicExpressionOptions {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Arc::as_ptr(&self.source).cast::<()>().hash(state);
+        Arc::as_ptr(self.source()).cast::<()>().hash(state);
+    }
+}
+
+impl Debug for DynamicPredicate {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynamicPredicate")
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+impl Display for DynamicPredicate {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(&self.source, f)
     }
 }
 
