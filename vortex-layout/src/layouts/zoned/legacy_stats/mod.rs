@@ -6,16 +6,17 @@
 //! Readers before `vortex.zoned` (Vortex 0.83 and earlier) only know this layout. Its zone table
 //! names its fields by [`Stat`], where a `vortex.zoned` table names them by aggregate function.
 //! Readers convert the table to the aggregate schema and prune with it as with `vortex.zoned`.
+//! [`ZonedStrategy`](crate::layouts::zoned::writer::ZonedStrategy) writes this layout when a write
+//! permits it but not `vortex.zoned`.
 
 mod builder;
 mod plugin;
 mod schema;
+mod writer;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-pub(crate) use builder::LegacyStatsAccumulator;
-pub(crate) use builder::legacy_stat_values;
 pub use plugin::LegacyStatsMetadata;
 pub use schema::MAX_IS_TRUNCATED;
 pub use schema::MIN_IS_TRUNCATED;
@@ -31,6 +32,7 @@ use vortex_error::vortex_panic;
 use vortex_expr::Expression;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
+pub(crate) use writer::LegacyStatsStrategy;
 
 use crate::Layout;
 use crate::LayoutChildType;

@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt as _;
-use parking_lot::Mutex;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
@@ -37,11 +36,9 @@ use crate::LayoutWriterContext;
 use crate::VTable;
 use crate::layouts::zoned::AggregateStatsAccumulator;
 use crate::layouts::zoned::LegacyStats;
-use crate::layouts::zoned::LegacyStatsLayout;
 use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::ZonedLayout;
-use crate::layouts::zoned::legacy_stats::LegacyStatsAccumulator;
-use crate::layouts::zoned::legacy_stats::legacy_stat_values;
+use crate::layouts::zoned::legacy_stats::LegacyStatsStrategy;
 use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
@@ -55,10 +52,10 @@ use crate::sequence::SequentialStreamExt;
 /// The input chunks need not line up with the zones: the writer cuts each chunk at the zone
 /// boundaries and merges the partials of zones that span chunks.
 ///
-/// The legacy `vortex.stats` writer is the exception. It writes one zone per input chunk, so
-/// its input must be partitioned into non-empty chunks of `block_size` rows, with at most one
-/// final partial chunk of fewer than `block_size` rows, and writing fails if a chunk violates
-/// these bounds.
+/// When the write permits only the legacy `vortex.stats` layout, the writer writes one zone per
+/// input chunk instead, so its input must be partitioned into non-empty chunks of `block_size`
+/// rows, with at most one final partial chunk of fewer than `block_size` rows, and writing fails
+/// if a chunk violates these bounds.
 pub struct ZonedLayoutOptions {
     /// The number of rows in each zone. Only the final zone may be shorter.
     pub block_size: NonZeroUsize,
@@ -139,8 +136,14 @@ impl LayoutStrategy for ZonedStrategy {
         // does not permit either layout, the column gets no zone map.
         if !ctx.allows_layout(&Zoned.id()) {
             if ctx.allows_layout(&LegacyStats.id()) {
-                return self
-                    .write_legacy_stream(ctx, segment_sink, stream, eof, session)
+                let legacy = LegacyStatsStrategy::new(
+                    Arc::clone(&self.child),
+                    Arc::clone(&self.stats),
+                    self.options.block_size,
+                    self.options.concurrency,
+                );
+                return legacy
+                    .write_stream(ctx, segment_sink, stream, eof, session)
                     .await;
             }
 
@@ -246,152 +249,6 @@ impl LayoutStrategy for ZonedStrategy {
     }
 }
 
-impl ZonedStrategy {
-    /// Writes the data child and a legacy `vortex.stats` zone map, which readers before
-    /// `vortex.zoned` can read.
-    async fn write_legacy_stream(
-        &self,
-        ctx: LayoutWriterContext,
-        segment_sink: SegmentSinkRef,
-        stream: SendableSequentialStream,
-        mut eof: SequencePointer,
-        session: &VortexSession,
-    ) -> VortexResult<LayoutRef> {
-        let stats_accumulator = Arc::new(Mutex::new(LegacyStatsAccumulator::new(stream.dtype())));
-        let stats = stats_accumulator.lock().stats();
-
-        let block_size = self.options.block_size;
-        let compute_session = session.clone();
-        let stream_dtype = stream.dtype().clone();
-        let concurrency = self.options.concurrency.get();
-        let stream = validate_zone_chunks(stream, block_size)
-            .map(move |item| {
-                let stats = Arc::clone(&stats);
-                let session = compute_session.clone();
-                session.handle().spawn_cpu(move || {
-                    let (sequence_id, chunk) = item?;
-                    let values =
-                        legacy_stat_values(&chunk, &stats, &mut session.create_execution_ctx())?;
-                    Ok::<_, VortexError>((sequence_id, chunk, values))
-                })
-            })
-            .buffered(concurrency);
-
-        // Add the zone stats in stream order, so that the zone table rows align with the data
-        // child.
-        let stats_accumulator2 = Arc::clone(&stats_accumulator);
-        let stream = SequentialStreamAdapter::new(
-            stream_dtype,
-            stream.map(move |item| {
-                let (sequence_id, chunk, values) = item?;
-                stats_accumulator2.lock().push_values(values)?;
-                Ok((sequence_id, chunk))
-            }),
-        )
-        .sendable();
-
-        // The data child must come before the zone table in the file.
-        let data_eof = eof.split_off();
-        let data_layout = self
-            .child
-            .write_stream(
-                ctx.clone(),
-                Arc::clone(&segment_sink),
-                stream,
-                data_eof,
-                session,
-            )
-            .await?;
-
-        let mut exec_ctx = session.create_execution_ctx();
-        let Some((stats_array, stats)) = stats_accumulator.lock().as_array(&mut exec_ctx)? else {
-            return Ok(data_layout);
-        };
-
-        let stats_stream = stats_array
-            .into_array()
-            .to_array_stream()
-            .sequenced(eof.split_off());
-        let zones_layout = self
-            .stats
-            .write_stream(ctx, Arc::clone(&segment_sink), stats_stream, eof, session)
-            .await?;
-
-        Ok(LegacyStatsLayout::try_new(data_layout, zones_layout, block_size, stats)?.into_layout())
-    }
-}
-
-/// Enforces the zoned chunk invariant on an incoming stream: every chunk must be non-empty and at
-/// most `block_size` rows, and at most the final chunk may have fewer than `block_size` rows.
-struct ZoneChunkValidator {
-    block_size: usize,
-    chunk_index: usize,
-    partial_chunk: Option<(usize, usize)>,
-}
-
-impl ZoneChunkValidator {
-    fn new(block_size: NonZeroUsize) -> Self {
-        Self {
-            block_size: block_size.get(),
-            chunk_index: 0,
-            partial_chunk: None,
-        }
-    }
-
-    fn validate_chunk(&mut self, chunk_len: usize) -> VortexResult<()> {
-        let idx = self.chunk_index;
-        self.chunk_index += 1;
-
-        if let Some((partial_idx, partial_len)) = self.partial_chunk {
-            vortex_bail!(
-                "ZonedStrategy received chunk {idx} ({chunk_len} rows) after partial chunk \
-                 {partial_idx} ({partial_len} rows, block_size = {}); only the final chunk may \
-                 have fewer than block_size rows",
-                self.block_size,
-            );
-        }
-
-        if chunk_len == 0 {
-            vortex_bail!(
-                "ZonedStrategy received empty chunk {idx} (block_size = {}); chunks must be \
-                 non-empty",
-                self.block_size,
-            );
-        }
-
-        if chunk_len > self.block_size {
-            vortex_bail!(
-                "ZonedStrategy received chunk {idx} with {chunk_len} rows exceeding block_size {}",
-                self.block_size,
-            );
-        }
-
-        if chunk_len < self.block_size {
-            self.partial_chunk = Some((idx, chunk_len));
-        }
-
-        Ok(())
-    }
-}
-
-/// Wraps `stream` so each chunk is checked in stream order before stats are computed for it.
-fn validate_zone_chunks(
-    stream: SendableSequentialStream,
-    block_size: NonZeroUsize,
-) -> SendableSequentialStream {
-    let dtype = stream.dtype().clone();
-    let mut validator = ZoneChunkValidator::new(block_size);
-    SequentialStreamAdapter::new(
-        dtype,
-        stream.map(move |item| {
-            let (sequence_id, chunk) = item?;
-            validator.validate_chunk(chunk.len())?;
-            Ok((sequence_id, chunk))
-        }),
-    )
-    .sendable()
-}
-
 fn default_zoned_aggregate_fns(dtype: &DType) -> Arc<[AggregateFnRef]> {
     let (max, min) = match dtype {
         DType::Utf8(_) | DType::Binary(_) => {
@@ -459,7 +316,6 @@ mod tests {
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::file_stats::contains_variant;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
-    use crate::layouts::zoned::LegacyStats;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::schema::aggregate_state_dtype;
     use crate::segments::SegmentSource;
@@ -628,29 +484,6 @@ mod tests {
                 .iter()
                 .all(|aggregate_fn| !aggregate_fn.is::<Sum>())
         );
-    }
-
-    /// The legacy stats writer writes one zone per chunk, so it rejects chunks that are not
-    /// zones.
-    #[test]
-    fn legacy_write_stream_rejects_invalid_chunk_bounds() {
-        let cases: &[(&[usize], &str)] = &[
-            (&[0], "empty chunk 0"),
-            (&[3, 0, 3], "empty chunk 1"),
-            (&[3, 4], "chunk 1 with 4 rows exceeding block_size 3"),
-            (&[3, 1, 3], "chunk 2 (3 rows) after partial chunk 1 (1 rows"),
-            (&[2, 0], "chunk 1 (0 rows) after partial chunk 0 (2 rows"),
-        ];
-        for &(chunk_lens, expected_msg) in cases {
-            let ctx = LayoutWriterContext::new(ArrayContext::empty())
-                .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]));
-            let err = write_chunks(ctx, chunk_lens)
-                .expect_err("misaligned chunk bounds must fail the write");
-            assert!(
-                err.to_string().contains(expected_msg),
-                "chunk_lens={chunk_lens:?}: expected {expected_msg:?}, got: {err}"
-            );
-        }
     }
 
     /// Options that write one zone map of `zone_len`-row zones.
