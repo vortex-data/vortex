@@ -6,11 +6,14 @@
 //!   row of aggregate statistics per zone
 //!
 //! Each zone map has its own zone length and aggregates, so cheap statistics can cover short
-//! zones while larger ones cover long zones. A layout that a file holds has one zone map: its
-//! metadata stores the logical zone length in rows, the aggregate functions present in the
-//! auxiliary table, and whether the zone statistics describe the logical column under nullable
-//! ancestors (see [`ZonedMetadata`]). During scans, pruning first evaluates a falsification
-//! predicate against a zones child and only forwards surviving rows to the underlying `data` child.
+//! zones while larger ones cover long zones. The metadata stores, for each zone map, the logical
+//! zone length in rows plus the aggregate functions present in its auxiliary table, and for the
+//! layout whether the zone statistics describe the logical column under nullable ancestors (see
+//! [`ZonedMetadata`]). During scans, pruning evaluates a falsification predicate against the zones
+//! children and only forwards surviving rows to the underlying `data` child.
+//!
+//! A layout with one zone map is written as `vortex.zoned`, and a layout with several as
+//! `vortex.zoned.v2`.
 
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
@@ -42,6 +45,7 @@ pub use plugin::ZonedMetadata;
 pub(crate) use schema::default_bounded_stat_max_bytes;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
+use vortex_array::proto::expr as pb;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -63,6 +67,7 @@ use crate::VTable;
 use crate::children::OwnedLayoutChildren;
 use crate::layouts::zoned::reader::ZonedReader;
 use crate::layouts::zoned::schema::aggregate_specs_from_fns;
+use crate::layouts::zoned::schema::try_aggregate_fns_from_specs;
 use crate::lowering::slots_from_layout_slots;
 use crate::plan::physical::PlanRef;
 use crate::plan::physical::ZonedPlan;
@@ -84,6 +89,9 @@ pub struct ZonedData {
     /// A zone map has no aggregates when the session does not know one of those that the
     /// metadata stores.
     zone_maps: Arc<[ZoneMapSpec]>,
+    /// For each zone map, the aggregates as the file stores them if the session does not know one
+    /// of them, so that the layout is written back with the metadata it was read with.
+    unknown_aggregates: Arc<[Option<Arc<[pb::AggregateFn]>>]>,
     /// Whether the zone statistics describe the logical column under nullable ancestors.
     logical_stats: bool,
 }
@@ -97,9 +105,51 @@ impl ZonedData {
         let zone_maps = zone_maps.into();
         vortex_ensure!(!zone_maps.is_empty(), "Zoned layout needs a zone map");
         Ok(Self {
+            unknown_aggregates: zone_maps.iter().map(|_| None).collect(),
             zone_maps,
             logical_stats,
         })
+    }
+
+    /// The data of a layout as a file stores it: over a column of `column_dtype`, with the zone
+    /// length and the aggregates of each zone map in child order.
+    ///
+    /// If the session does not know an aggregate of a zone map but allows unknown plugins, the
+    /// zone map has no aggregates and is not [readable](ZoneMapSpec::is_readable): the dtype of
+    /// its table is unknown too, so an empty table stands in for it.
+    pub(super) fn from_stored(
+        column_dtype: &DType,
+        zone_maps: impl IntoIterator<Item = (usize, Arc<[pb::AggregateFn]>)>,
+        logical_stats: bool,
+        session: &VortexSession,
+    ) -> VortexResult<Self> {
+        let mut specs = Vec::new();
+        let mut unknown_aggregates = Vec::new();
+        for (zone_len, aggregate_specs) in zone_maps {
+            let aggregate_fns = try_aggregate_fns_from_specs(&aggregate_specs, session)?;
+            unknown_aggregates.push(aggregate_fns.is_none().then_some(aggregate_specs));
+            let aggregate_fns = aggregate_fns.unwrap_or_else(|| Arc::new([]));
+            specs.push(ZoneMapSpec::new(column_dtype, zone_len, aggregate_fns));
+        }
+        let mut data = Self::try_new(specs, logical_stats)?;
+        data.unknown_aggregates = unknown_aggregates.into();
+        Ok(data)
+    }
+
+    /// Whether the session knows every aggregate that zone map `idx` stores, and so the dtype of
+    /// its table.
+    pub(super) fn has_known_aggregates(&self, idx: usize) -> bool {
+        self.unknown_aggregates[idx].is_none()
+    }
+
+    /// The aggregates of zone map `idx` as a file stores them, in field order.
+    ///
+    /// Errors if an aggregate cannot be serialized.
+    pub(super) fn aggregate_specs(&self, idx: usize) -> VortexResult<Arc<[pb::AggregateFn]>> {
+        match &self.unknown_aggregates[idx] {
+            Some(aggregate_specs) => Ok(Arc::clone(aggregate_specs)),
+            None => aggregate_specs_from_fns(self.zone_maps[idx].aggregate_fns()),
+        }
     }
 }
 
@@ -139,6 +189,11 @@ impl VTable for Zoned {
                 None => vortex_bail!("Invalid child index: {idx}"),
             },
         }
+    }
+
+    /// A file may hold children after the tables of the zone maps, which are not read.
+    fn nslots(layout: &Layout<Self>) -> usize {
+        1 + layout.zone_maps.len()
     }
 
     fn child_type(layout: &Layout<Self>, idx: usize) -> LayoutChildType {
@@ -220,8 +275,8 @@ impl ZonedLayout {
     /// Create a zoned layout from a data child and its zone maps, each a zone-map child, its zone
     /// length, and the aggregate functions it stores.
     ///
-    /// Readers and plans prune with every zone map. A layout with several cannot be serialized
-    /// yet.
+    /// Readers and plans prune with every zone map. A layout with several is written as
+    /// `vortex.zoned.v2`, which readers of `vortex.zoned` do not read.
     pub(crate) fn try_new_with_zone_maps(
         data: LayoutRef,
         zone_maps: impl IntoIterator<Item = (LayoutRef, NonZeroUsize, Arc<[AggregateFnRef]>)>,
