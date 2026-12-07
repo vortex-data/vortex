@@ -4,8 +4,7 @@
 mod cast;
 mod fill_null;
 mod fixed_width;
-mod mask;
-pub mod rules;
+pub(crate) mod rules;
 
 #[cfg(test)]
 mod tests {
