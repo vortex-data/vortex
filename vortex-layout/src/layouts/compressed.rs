@@ -37,6 +37,7 @@ pub trait CompressorPlugin: Send + Sync + 'static {
 
     /// Compress one nested row that the writer can repeat.
     /// The result must have the same data type and value as the input.
+    /// Its arrays must serialize with wire IDs that `array_ctx` permits.
     /// The default uses the canonical encoding for each leaf.
     fn compress_constant_row(
         &self,

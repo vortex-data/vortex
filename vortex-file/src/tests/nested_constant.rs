@@ -24,14 +24,15 @@ use vortex_sparse::Sparse;
 use super::SESSION;
 use super::map_array_from_rows;
 use crate::OpenOptionsSessionExt;
+use crate::VortexWriteOptions;
 use crate::WriteOptionsSessionExt;
 
-async fn write_and_read(array: &ArrayRef) -> VortexResult<(usize, ArrayRef)> {
+async fn write_and_read(
+    array: &ArrayRef,
+    options: VortexWriteOptions,
+) -> VortexResult<(usize, ArrayRef)> {
     let mut buffer = ByteBufferMut::empty();
-    SESSION
-        .write_options()
-        .write(&mut buffer, array.to_array_stream())
-        .await?;
+    options.write(&mut buffer, array.to_array_stream()).await?;
     let size = buffer.len();
     let rows = SESSION
         .open_options()
@@ -65,7 +66,7 @@ async fn present_lists_of_null_elements(
         .into_array()
     }))
     .into_array();
-    let (size, result) = write_and_read(&input).await?;
+    let (size, result) = write_and_read(&input, SESSION.write_options()).await?;
     assert!(
         size < 8192,
         "The file contains {size} bytes for {rows} lists of {width} elements."
@@ -101,7 +102,7 @@ async fn repeated_integer_lists(#[case] change_last_element: bool) -> VortexResu
         .into_array()
     }))
     .into_array();
-    let (size, result) = write_and_read(&input).await?;
+    let (size, result) = write_and_read(&input, SESSION.write_options()).await?;
     if !change_last_element {
         assert!(size < 16 * 1024, "The file contains {size} bytes.");
     }
@@ -136,7 +137,7 @@ async fn repeated_list_view_with_unreferenced_elements() -> VortexResult<()> {
         );
     }
     let input = ChunkedArray::from_iter(chunks).into_array();
-    let (size, result) = write_and_read(&input).await?;
+    let (size, result) = write_and_read(&input, SESSION.write_options()).await?;
     assert!(
         size < 16 * 1024,
         "The file contains {size} bytes for two views of the same sequence."
@@ -167,7 +168,9 @@ async fn constant_sparse_maps(#[case] has_canonical_prefix: bool) -> VortexResul
         sparse
     };
 
-    let (_, result) = write_and_read(&input).await?;
+    // The file writer cannot calculate `UncompressedSizeInBytes` for sparse maps.
+    let options = SESSION.write_options().with_file_statistics(Vec::new());
+    let (_, result) = write_and_read(&input, options).await?;
     assert_eq!(result.dtype(), value.dtype());
     assert_eq!(result.len(), input.len());
     for i in 0..result.len() {
