@@ -80,6 +80,24 @@ async fn test_cuda_sparse_matches_cpu(
     Ok(())
 }
 
+/// All-null patches over a valid fill carry no patch bitmap, but must still clear their rows.
+#[crate::test]
+async fn test_cuda_sparse_all_null_patches() -> VortexResult<()> {
+    let indices = Buffer::from(vec![1u8]).into_array();
+    let values = PrimitiveArray::new(Buffer::from(vec![0i32]), Validity::AllInvalid).into_array();
+    let fill = Scalar::primitive(5i32, Nullability::Nullable);
+    let mut ctx = SESSION.create_execution_ctx();
+    let sparse = Sparse::try_new(indices, values, 3, fill, &mut ctx)?.into_array();
+
+    let gpu_result = decode_on_gpu(sparse).await?;
+    assert_arrays_eq!(
+        gpu_result,
+        PrimitiveArray::from_option_iter([Some(5i32), None, Some(5)]),
+        &mut ctx
+    );
+    Ok(())
+}
+
 #[crate::test]
 async fn test_cuda_sparse_non_nullable_f64() -> VortexResult<()> {
     let indices = Buffer::from(vec![0u8, 9, 200]).into_array();
@@ -161,9 +179,16 @@ async fn test_cuda_preset_writes_sparse(#[case] array: ArrayRef) -> VortexResult
     );
 
     let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
-    let gpu_result = compressed
-        .execute_cuda(&mut cuda_ctx)
-        .await?
+    let decoded = compressed.execute_cuda(&mut cuda_ctx).await?;
+    assert!(
+        decoded
+            .clone()
+            .into_primitive()
+            .buffer_handle()
+            .is_on_device(),
+        "the preset's sparse array decoded on the CPU"
+    );
+    let gpu_result = decoded
         .into_host(cuda_ctx.execution_ctx())
         .await?
         .into_array();
