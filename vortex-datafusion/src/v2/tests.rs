@@ -78,6 +78,7 @@ use vortex_arrow::ext_metadata::encode_arrow_ext_metadata;
 use super::VortexDataSource;
 use super::VortexTable;
 use crate::common_tests::AnyStorage;
+use crate::convert::DefaultExpressionConverter;
 use crate::convert::ExpressionConverter;
 use crate::convert::exprs::mixed_tests::lookup;
 use crate::convert::exprs::mixed_tests::routed;
@@ -1232,7 +1233,13 @@ async fn test_filter_pushes_down_over_pruned_struct() -> anyhow::Result<()> {
         ("t", Arc::new(t) as ArrayRef),
     ])?;
     let schema = batch.schema();
-    let source = vortex_source_from_batch(batch).await?;
+    let session = VortexSession::default();
+    let converter = Arc::new(DefaultExpressionConverter::new(session.clone()).native_only());
+    let source = VortexDataSource::builder(data_source_from_batch(batch, &session).await?, session)
+        .with_arrow_schema(Arc::clone(&schema))
+        .with_expression_converter(converter)
+        .build()
+        .await?;
 
     let projection = ProjectionExprs::from(vec![
         ProjectionExpr::new(logical2physical(&col("s").field("a"), &schema), "s_a"),
