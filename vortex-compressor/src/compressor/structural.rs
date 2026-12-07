@@ -3,11 +3,13 @@
 
 //! Recursive compression of structural arrays: lists, list views, and physical slots.
 
+use vortex_array::ArrayContext;
 use vortex_array::ArrayRef;
 use vortex_array::ArraySlots;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::RecursiveCanonical;
 use vortex_array::arrays::Bool;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::Decimal;
@@ -27,8 +29,11 @@ use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::primitive::PrimitiveSlots;
 use vortex_array::arrays::varbinview::VarBinViewSlots;
+use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::session::ArraySessionExt;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 
 use super::ROOT_SCHEME_ID;
@@ -295,18 +300,91 @@ impl CascadingCompressor {
         array: &ArrayRef,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let slots = array
-            .slots()
-            .iter()
-            .map(|slot| {
-                slot.as_ref()
-                    .map(|child| self.compress(child, exec_ctx))
-                    .transpose()
-            })
-            .collect::<VortexResult<ArraySlots>>()?;
-
-        // SAFETY: compression rewrites each child slot to an equivalent physical representation,
-        // preserving the parent array's logical values and statistics.
-        unsafe { array.clone().with_slots(slots) }
+        compress_slots(array, |child| self.compress(child, exec_ctx))
     }
+}
+
+/// Prepare the child arrays of one nested row for a constant run.
+/// With a compressor, keep small encodings that the context permits and compress the other leaves.
+/// Without a compressor, use the canonical form of each leaf.
+/// The result can share buffers with the input. The writer must make sure that it permits the IDs
+/// that the serializers select.
+///
+/// # Errors
+///
+/// This function returns an error if the input has a different number of rows or a nonnested type.
+/// It also returns an error if array execution or compression fails.
+pub fn compress_constant_row(
+    row: &ArrayRef,
+    compressor: Option<&CascadingCompressor>,
+    ctx: &mut ExecutionCtx,
+    array_ctx: &ArrayContext,
+) -> VortexResult<ArrayRef> {
+    vortex_ensure!(
+        row.len() == 1 && row.dtype().is_nested(),
+        "Constant row compression requires one nested row."
+    );
+    compress_row_node(row, compressor, ctx, array_ctx)
+}
+
+fn compress_row_node(
+    array: &ArrayRef,
+    compressor: Option<&CascadingCompressor>,
+    ctx: &mut ExecutionCtx,
+    array_ctx: &ArrayContext,
+) -> VortexResult<ArrayRef> {
+    let array = array.optimize_ctx(ctx)?;
+    if array.dtype().is_nested() {
+        // Keep only the list elements that the rows reference before compression of the children.
+        let parent = array.execute::<Canonical>(ctx)?.compact(ctx)?.into_array();
+        return compress_slots(&parent, |child| {
+            compress_row_node(child, compressor, ctx, array_ctx)
+        });
+    }
+    match compressor {
+        Some(_) if keep_encoded_leaf(&array, ctx, array_ctx) => Ok(array),
+        Some(compressor) => compressor.compress(&array, ctx),
+        None => Ok(array
+            .execute::<RecursiveCanonical>(ctx)?
+            .0
+            .compact(ctx)?
+            .into_array()),
+    }
+}
+
+fn keep_encoded_leaf(array: &ArrayRef, ctx: &ExecutionCtx, array_ctx: &ArrayContext) -> bool {
+    if array.is_canonical() || !array_ctx.permits(&array.encoding_id()) {
+        return false;
+    }
+    if array.as_constant().is_some() {
+        return true;
+    }
+    let Some(dense_bytes) = array
+        .dtype()
+        .element_size()
+        .and_then(|width| width.checked_mul(array.len()))
+    else {
+        return false;
+    };
+    let arrays = ctx.session().arrays();
+    array.depth_first_traversal().all(|node| {
+        array_ctx.permits(&node.encoding_id())
+            && arrays.has_serializer(&node.encoding_id())
+            && node
+                .as_constant()
+                .is_none_or(|value| !value.dtype().is_nested())
+    }) && array.nbytes() < dense_bytes as u64
+}
+
+fn compress_slots(
+    array: &ArrayRef,
+    mut compress: impl FnMut(&ArrayRef) -> VortexResult<ArrayRef>,
+) -> VortexResult<ArrayRef> {
+    let slots = array
+        .slots()
+        .iter()
+        .map(|slot| slot.as_ref().map(&mut compress).transpose())
+        .collect::<VortexResult<ArraySlots>>()?;
+    // SAFETY: Each caller preserves the values in each slot. The parent keeps the same statistics.
+    unsafe { array.clone().with_slots(slots) }
 }

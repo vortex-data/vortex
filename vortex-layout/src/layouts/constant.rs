@@ -63,7 +63,7 @@ impl ConstantStrategy {
         }
     }
 
-    /// Use this compressor for the child arrays of a nested row.
+    /// Use this compressor for a nested row that the writer can repeat.
     pub fn with_compressor(mut self, compressor: Arc<dyn CompressorPlugin>) -> Self {
         self.compressor = Some(compressor);
         self

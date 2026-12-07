@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt as _;
+use vortex_array::ArrayContext;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
@@ -12,6 +13,7 @@ use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSiz
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::stats::Stat;
 use vortex_btrblocks::BtrBlocksCompressor;
+use vortex_btrblocks::compress_constant_row;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::session::RuntimeSessionExt;
@@ -32,11 +34,32 @@ use crate::sequence::SequentialStreamExt;
 /// API consumers are free to implement this trait to provide new plugin compressors.
 pub trait CompressorPlugin: Send + Sync + 'static {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
+
+    /// Compress one nested row that the writer can repeat.
+    /// The result must have the same data type and value as the input.
+    /// The default uses the canonical encoding for each leaf.
+    fn compress_constant_row(
+        &self,
+        row: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+        array_ctx: &ArrayContext,
+    ) -> VortexResult<ArrayRef> {
+        compress_constant_row(row, None, ctx, array_ctx)
+    }
 }
 
 impl CompressorPlugin for Arc<dyn CompressorPlugin> {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.as_ref().compress_chunk(chunk, ctx)
+    }
+
+    fn compress_constant_row(
+        &self,
+        row: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+        array_ctx: &ArrayContext,
+    ) -> VortexResult<ArrayRef> {
+        self.as_ref().compress_constant_row(row, ctx, array_ctx)
     }
 }
 
@@ -52,6 +75,15 @@ where
 impl CompressorPlugin for BtrBlocksCompressor {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.compress(chunk, ctx)
+    }
+
+    fn compress_constant_row(
+        &self,
+        row: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+        array_ctx: &ArrayContext,
+    ) -> VortexResult<ArrayRef> {
+        compress_constant_row(row, Some(self), ctx, array_ctx)
     }
 }
 
