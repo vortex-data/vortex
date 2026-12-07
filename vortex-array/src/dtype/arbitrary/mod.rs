@@ -25,7 +25,8 @@ mod decimal;
 
 impl<'a> Arbitrary<'a> for DType {
     fn arbitrary(u: &mut Unstructured<'a>) -> Result<Self> {
-        random_dtype(u, 2, true)
+        // No edition permits `vortex.union`, so a file write rejects a union column.
+        random_dtype(u, 2, false)
     }
 }
 
@@ -138,7 +139,7 @@ impl<'a> Arbitrary<'a> for DecimalDType {
 
 impl<'a> Arbitrary<'a> for StructFields {
     fn arbitrary(u: &mut Unstructured<'a>) -> Result<Self> {
-        random_struct_dtype(u, 1, true)
+        random_struct_dtype(u, 1, false)
     }
 }
 
