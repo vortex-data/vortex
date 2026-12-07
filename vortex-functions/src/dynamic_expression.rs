@@ -10,6 +10,7 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use parking_lot::RwLock;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -139,11 +140,15 @@ pub struct DynamicExpressionOptions {
     predicate: DynamicPredicate,
     /// The stats proofs of the predicate for each kind of proof and input dtypes. Every copy of
     /// the options shares them, so that the scans of a query prove each generation once.
-    proofs: Arc<RwLock<Vec<StatsProofOptions>>>,
+    proofs: Arc<Mutex<Vec<CachedStatsProof>>>,
 }
 
 /// The options of a stats proof, with the kind of proof and the input dtypes they were made for.
-type StatsProofOptions = (StatsProof, Vec<DType>, DynamicExpressionOptions);
+struct CachedStatsProof {
+    proof: StatsProof,
+    input_dtypes: Vec<DType>,
+    options: DynamicExpressionOptions,
+}
 
 /// A source, and the predicate last bound from it.
 #[derive(Clone)]
@@ -170,7 +175,7 @@ impl DynamicExpressionOptions {
                 source,
                 bound: Arc::new(RwLock::new(BoundPredicates::default())),
             },
-            proofs: Arc::new(RwLock::new(Vec::new())),
+            proofs: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -197,22 +202,19 @@ impl DynamicExpressionOptions {
         input_dtypes: &[DType],
         make: impl FnOnce(DynamicPredicate) -> Arc<dyn DynamicExpressionSource>,
     ) -> Self {
-        let find = |proofs: &[StatsProofOptions]| {
-            proofs
-                .iter()
-                .find(|(kind, dtypes, _)| *kind == proof && dtypes.as_slice() == input_dtypes)
-                .map(|(_, _, options)| options.clone())
-        };
-        if let Some(options) = find(&self.proofs.read()) {
-            return options;
-        }
-
-        let mut proofs = self.proofs.write();
-        if let Some(options) = find(&proofs) {
-            return options;
+        let mut proofs = self.proofs.lock();
+        if let Some(cached) = proofs
+            .iter()
+            .find(|cached| cached.proof == proof && cached.input_dtypes == input_dtypes)
+        {
+            return cached.options.clone();
         }
         let options = Self::new(make(self.predicate.clone()));
-        proofs.push((proof, input_dtypes.to_vec(), options.clone()));
+        proofs.push(CachedStatsProof {
+            proof,
+            input_dtypes: input_dtypes.to_vec(),
+            options: options.clone(),
+        });
         options
     }
 }
@@ -298,12 +300,6 @@ impl Debug for DynamicPredicate {
         f.debug_struct("DynamicPredicate")
             .field("source", &self.source)
             .finish()
-    }
-}
-
-impl Display for DynamicPredicate {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        Display::fmt(&self.source, f)
     }
 }
 

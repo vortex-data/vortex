@@ -176,7 +176,7 @@ impl Display for StatsProofSource {
             StatsProof::Falsify => "falsify",
             StatsProof::Satisfy => "satisfy",
         };
-        write!(f, "{proof}({})", self.predicate)
+        write!(f, "{proof}({})", self.predicate.source())
     }
 }
 
