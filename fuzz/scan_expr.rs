@@ -12,6 +12,9 @@ use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::Xoshiro256PlusPlus;
 use rand::seq::IndexedRandom;
+use vortex::encodings::uuid::Uuid;
+use vortex::encodings::uuid::format_uuid;
+use vortex::encodings::uuid::parse_uuid;
 use vortex::expr as vx;
 use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
@@ -34,6 +37,7 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::NumericOperator;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
@@ -50,6 +54,7 @@ use vortex_file::WriteOptionsSessionExt;
 
 use crate::RUNTIME;
 use crate::SESSION;
+use crate::array::uuid;
 use crate::file::file_input;
 use crate::file::has_duplicate_field_names;
 use crate::variant::VariantRow;
@@ -337,8 +342,13 @@ fn rules(goal: &DType) -> &'static [Rule] {
         DType::Primitive(PType::F64, _) => &[(20, numeric), (60, list_sum)],
         DType::Primitive(..) => &[(20, numeric)],
         DType::Decimal(..) if narrow(goal).is_some() => &[(20, decimal_add)],
-        DType::Utf8(_) => &[(60, |_, goal| (vx::lower(hole()), vec![goal.clone()]))],
+        DType::Utf8(_) => &[
+            (60, |_, goal| (vx::lower(hole()), vec![goal.clone()])),
+            (20, format),
+            (10, uuid_text),
+        ],
         DType::Struct(..) => &[(30, pack), (10, select)],
+        DType::Extension(extension) if extension.is::<Uuid>() => &[(60, parse)],
         _ => &[],
     }
 }
@@ -571,6 +581,23 @@ fn cast(node: &mut Node<'_>, goal: &DType) -> Call {
         return (vx::cast(hole(), to), vec![goal.clone()]);
     }
     (vx::cast(hole(), goal.clone()), vec![node.any()])
+}
+
+fn format(node: &mut Node<'_>, _: &DType) -> Call {
+    (format_uuid(hole()), vec![uuid(node.nullable())])
+}
+
+fn uuid_text(node: &mut Node<'_>, goal: &DType) -> Call {
+    let text = format!("{:032x}", node.rng.random::<u128>());
+    (vx::lit(Scalar::utf8(text, goal.nullability())), vec![])
+}
+
+fn parse(_: &mut Node<'_>, goal: &DType) -> Call {
+    let extension = goal.as_extension_opt();
+    let metadata = extension.and_then(|extension| extension.metadata_opt::<Uuid>());
+    let metadata = metadata.vortex_expect("rules checks UUID").clone();
+    let text = DType::Utf8(goal.nullability());
+    (parse_uuid(hole(), metadata), vec![text])
 }
 
 fn variant_get(node: &mut Node<'_>, goal: &DType) -> Call {

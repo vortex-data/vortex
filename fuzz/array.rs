@@ -282,7 +282,7 @@ fn random_timestamp(
 
 const UUID_BYTE_WIDTH: u32 = 16;
 
-fn uuid(nullability: Nullability) -> DType {
+pub fn uuid(nullability: Nullability) -> DType {
     let uuid = ExtDType::<Uuid>::try_new(UuidMetadata::default(), nullability)
         .vortex_expect("UUID metadata");
     DType::Extension(uuid.erased())
