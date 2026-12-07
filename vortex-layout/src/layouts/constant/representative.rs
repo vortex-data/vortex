@@ -35,6 +35,7 @@ use vortex_array::scalar::ScalarValue;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
 use vortex_array::session::ArraySessionExt;
+use vortex_array::validity::Validity;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
@@ -264,15 +265,15 @@ fn compress_components(
         Canonical::FixedSizeList(list) => FixedSizeListArray::try_new(
             child(list.elements())?,
             list.list_size(),
-            list.fixed_size_list_validity(),
+            compress_validity(list.fixed_size_list_validity(), &mut child)?,
             list.len(),
         )?
         .into_array(),
         Canonical::List(list) => ListViewArray::try_new(
             child(list.elements())?,
-            list.offsets().clone(),
-            list.sizes().clone(),
-            list.listview_validity(),
+            child(list.offsets())?,
+            child(list.sizes())?,
+            compress_validity(list.listview_validity(), &mut child)?,
             ctx,
         )?
         .into_array(),
@@ -280,10 +281,10 @@ fn compress_components(
             fields.names().clone(),
             fields
                 .iter_unmasked_fields()
-                .map(child)
+                .map(&mut child)
                 .collect::<VortexResult<Vec<_>>>()?,
             fields.len(),
-            fields.struct_validity(),
+            compress_validity(fields.struct_validity(), &mut child)?,
         )?
         .into_array(),
         Canonical::Map(map) => MapArray::try_new(
@@ -297,6 +298,16 @@ fn compress_components(
         }
         other => vortex_bail!("unsupported constant component dtype {}", other.dtype()),
     })
+}
+
+fn compress_validity(
+    validity: Validity,
+    child: &mut impl FnMut(&ArrayRef) -> VortexResult<ArrayRef>,
+) -> VortexResult<Validity> {
+    match validity {
+        Validity::Array(bits) => Ok(Validity::Array(child(&bits)?)),
+        validity => Ok(validity),
+    }
 }
 
 // Keep an eligible compressed leaf when its buffers are smaller than its dense representation.
