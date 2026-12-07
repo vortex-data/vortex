@@ -14,6 +14,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -37,6 +38,8 @@ use vortex::array::IntoArray;
 use vortex::array::arrays::ConstantArray;
 use vortex::array::kernel::SupportsFn;
 use vortex::array::optimizer::kernels::ArrayKernelsExt;
+use vortex::arrow::ArrowExportOptions;
+use vortex::arrow::CompactBuffers;
 use vortex::arrow::ExecuteArrowExt;
 use vortex::arrow::convert::from_arrow_boolean;
 use vortex::dtype::DType;
@@ -60,6 +63,11 @@ use vortex::session::registry::CachedId;
 /// Rows that a filter's residual predicates are measured on before they can stop.
 pub(crate) const SAMPLE_ROWS: usize = 1 << 20;
 
+/// The predicate drops its Arrow batch once evaluated, so compacting string buffers would only
+/// copy them.
+static EXPORT_OPTIONS: LazyLock<ArrowExportOptions> =
+    LazyLock::new(|| ArrowExportOptions::default().with(CompactBuffers(false)));
+
 /// Registers [`ResidualPredicate`] to execute in `session`. Dynamic filters build residual
 /// predicates while a query runs, so they are never deserialized.
 pub(crate) fn register_residual_predicate(session: &VortexSession) {
@@ -72,35 +80,26 @@ pub(crate) fn register_residual_predicate(session: &VortexSession) {
 
 /// The residual predicates of one dynamic filter, and how many rows they remove across the scans
 /// that evaluate them.
+#[derive(Default)]
 pub(crate) struct ResidualPredicates {
-    schema: SchemaRef,
     rows_seen: AtomicUsize,
     rows_kept: AtomicUsize,
     is_disabled: AtomicBool,
 }
 
 impl ResidualPredicates {
-    /// Residual predicates over columns of `schema`, the schema that the dynamic filter was
-    /// pushed against.
-    pub(crate) fn new(schema: SchemaRef) -> Arc<Self> {
-        Arc::new(Self {
-            schema,
-            rows_seen: AtomicUsize::new(0),
-            rows_kept: AtomicUsize::new(0),
-            is_disabled: AtomicBool::new(false),
-        })
-    }
-
     /// Whether the predicates stopped being evaluated. Once stopped, they stay stopped.
     pub(crate) fn is_disabled(&self) -> bool {
         self.is_disabled.load(Ordering::Relaxed)
     }
 
-    /// A Vortex expression that evaluates `predicate` on the columns it reads, or `None` when the
-    /// predicates stopped or `predicate` reads a column that is not in the pushed schema.
+    /// A Vortex expression that evaluates `predicate` on the columns it reads from `schema`, the
+    /// schema that the dynamic filter was pushed against. `None` when the predicates stopped or
+    /// `predicate` reads a column that is not in `schema`.
     pub(crate) fn expression(
         self: &Arc<Self>,
         predicate: Arc<dyn PhysicalExpr>,
+        schema: &Schema,
     ) -> Option<Expression> {
         if self.is_disabled() {
             return None;
@@ -108,7 +107,7 @@ impl ResidualPredicates {
         let mut columns = collect_columns(&predicate).into_iter().collect::<Vec<_>>();
         columns.sort_unstable_by_key(|column| column.index());
         let reads_schema = columns.iter().all(|column| {
-            self.schema
+            schema
                 .fields()
                 .get(column.index())
                 .is_some_and(|field| field.name() == column.name())
@@ -119,8 +118,7 @@ impl ResidualPredicates {
 
         // The predicate gets a batch of the pushed schema. The columns that it does not read are
         // Arrow nulls, which hold no buffers.
-        let fields = self
-            .schema
+        let fields = schema
             .fields()
             .iter()
             .enumerate()
@@ -188,26 +186,25 @@ impl Residual {
         rows: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<(ArrayRef, usize)> {
-        let mut columns = self
-            .schema
-            .fields()
-            .iter()
-            .map(|_| Arc::new(NullArray::new(rows)) as ArrowArrayRef)
-            .collect::<Vec<_>>();
+        let nulls: ArrowArrayRef = Arc::new(NullArray::new(rows));
+        let mut columns = vec![nulls; self.schema.fields().len()];
         for (input, &index) in inputs.into_iter().zip(&self.input_indices) {
-            columns[index] = input.execute_arrow(Some(self.schema.field(index)), ctx)?;
+            columns[index] = input.execute_arrow_with_options(
+                Some(self.schema.field(index)),
+                &EXPORT_OPTIONS,
+                ctx,
+            )?;
         }
         let batch = RecordBatch::try_new_with_options(
             Arc::clone(&self.schema),
             columns,
             &RecordBatchOptions::new().with_row_count(Some(rows)),
-        )
-        .map_err(|error| vortex_err!("{error}"))?;
+        )?;
         let values = self
             .predicate
             .evaluate(&batch)
             .and_then(|values| values.into_array(rows))
-            .map_err(|error| vortex_err!("{error}"))?;
+            .map_err(VortexError::external)?;
         let values = values
             .as_boolean_opt()
             .ok_or_else(|| vortex_err!("the result is not boolean"))?;
@@ -305,7 +302,8 @@ impl ScalarFnVTable for ResidualPredicate {
     ) -> VortexResult<ArrayRef> {
         let residual = &options.0;
         let rows = args.row_count();
-        // A scan can hold a predicate that stopped until it reads the next generation.
+        // A scan holds the predicates that it bound before the residual stopped until the filter
+        // changes, so they skip the residual here.
         if residual.predicates.is_disabled() {
             return Ok(ConstantArray::new(true, rows).into_array());
         }

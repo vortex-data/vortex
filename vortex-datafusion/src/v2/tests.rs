@@ -257,15 +257,16 @@ async fn statistics_follow_filter_and_fetch() -> anyhow::Result<()> {
 }
 
 #[rstest]
-#[case(Operator::And, vec![30, 20], vec![30], vec![20], vec![])]
-#[case(Operator::Or, vec![30, 10, 20], vec![30, 20], vec![30, 20], vec![30, 20])]
+#[case(Operator::And, vec![30, 20], vec![30], vec![20], 10, vec![30])]
+#[case(Operator::Or, vec![30, 10, 20], vec![30, 20], vec![30, 20], 0, vec![30, 20])]
 #[tokio::test]
 async fn dynamic_filters_refresh_projected_bounds_and_keep_residuals(
     #[case] operator: Operator,
     #[case] unrestricted: Vec<i32>,
     #[case] above_bound: Vec<i32>,
     #[case] equal_bound: Vec<i32>,
-    #[case] odd: Vec<i32>,
+    #[case] remainder: i32,
+    #[case] with_residual: Vec<i32>,
 ) -> anyhow::Result<()> {
     let source = vortex_source()
         .await?
@@ -305,15 +306,16 @@ async fn dynamic_filters_refresh_projected_bounds_and_keep_residuals(
         })
     })?;
     assert!(visited);
-    // The scan evaluates a dynamic predicate that Vortex cannot convert with DataFusion.
+    // The scan evaluates a dynamic predicate that Vortex cannot convert with DataFusion, beside the
+    // static restriction. Each case's result changes if the scan drops either of them.
     let unsupported = Arc::new(df_expr::BinaryExpr::new(
         Arc::new(df_expr::BinaryExpr::new(
             Arc::clone(&column),
             Operator::Modulo,
-            df_expr::lit(2_i32),
+            df_expr::lit(20_i32),
         )),
         Operator::Eq,
-        df_expr::lit(1_i32),
+        df_expr::lit(remainder),
     ));
     for (predicate, expected) in [
         (df_expr::lit(true), unrestricted),
@@ -326,7 +328,7 @@ async fn dynamic_filters_refresh_projected_bounds_and_keep_residuals(
             )) as Arc<dyn PhysicalExpr>,
             equal_bound,
         ),
-        (unsupported as Arc<dyn PhysicalExpr>, odd),
+        (unsupported as Arc<dyn PhysicalExpr>, with_residual),
     ] {
         let stream = source.open(0, SessionContext::new().task_ctx())?;
         let schema = stream.schema();
