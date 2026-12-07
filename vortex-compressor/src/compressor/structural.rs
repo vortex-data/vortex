@@ -344,9 +344,13 @@ fn compress_row_node(
         let slots = compressed_slots(&parent, |child| {
             compress_row_node(child, compressor, ctx, array_ctx)
         })?;
-        // A cached minimum or maximum can contain a copy of the entire row.
         // SAFETY: Compression preserves the values in each slot.
-        return unsafe { parent.with_slots_and_stats(slots, StatsSet::default()) };
+        let parent = unsafe { parent.with_slots(slots)? };
+        // A cached minimum or maximum can contain a copy of the entire row.
+        parent
+            .statistics()
+            .with_mut_typed_stats_set(|stats| *stats.values = StatsSet::default());
+        return Ok(parent);
     }
     match compressor {
         Some(_) if keep_encoded_leaf(&array, ctx, array_ctx) => Ok(array),
