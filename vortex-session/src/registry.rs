@@ -220,14 +220,16 @@ impl Interner {
         self
     }
 
+    /// Whether this ID may be written using the configured set of allowed IDs.
+    pub fn permits(&self, id: &Id) -> bool {
+        self.allowed
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(id))
+    }
+
     /// Intern an ID, returning its index.
     pub fn intern(&self, id: &Id) -> Option<u16> {
-        if self
-            .allowed
-            .as_ref()
-            .is_some_and(|allowed| !allowed.contains(id))
-        {
-            // ID not permitted, cannot intern.
+        if !self.permits(id) {
             return None;
         }
 

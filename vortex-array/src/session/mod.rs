@@ -85,6 +85,11 @@ impl ArraySession {
         }
     }
 
+    /// Whether a serializer has been registered for this in-memory encoding.
+    pub fn has_serializer(&self, id: &ArrayId) -> bool {
+        self.serializers.get(id).is_some()
+    }
+
     fn serializer(&self, id: &ArrayId) -> Option<ArrayPluginRef> {
         self.serializers.get(id)
     }
