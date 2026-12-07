@@ -21,8 +21,10 @@ use vortex_array::dtype::DType;
 use vortex_error::SharedVortexResult;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
 use vortex_expr::BoundExpression;
-use vortex_expr::root;
+use vortex_expr::Expression;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_functions::dynamic::DynamicExprUpdates;
 use vortex_mask::Mask;
@@ -32,7 +34,9 @@ use crate::Layout;
 use crate::LazyReaderChildren;
 use crate::VTable;
 use crate::expr_cache::WeakExprCache;
-use crate::layouts::zoned::ZonedData;
+use crate::layouts::SharedFutureSlot;
+use crate::layouts::is_shared_future_usable;
+use crate::layouts::zoned::spec::ZoneMapSpec;
 use crate::layouts::zoned::zone_map::ZoneMap;
 
 type SharedZoneMap = Shared<BoxFuture<'static, SharedVortexResult<ZoneMap>>>;
@@ -46,86 +50,107 @@ pub(super) struct PruningState {
     zone_len: u64,
     dtype: DType,
     aggregate_fns: Arc<[AggregateFnRef]>,
+    /// Reads the zones child as the zone map of `aggregate_fns`.
+    zones_projection: BoundExpression,
     lazy_children: Arc<LazyReaderChildren>,
     session: VortexSession,
     pruning_result: LazyLock<WeakExprCache<Option<SharedPruningResult>>>,
-    zone_map: OnceLock<SharedZoneMap>,
+    zone_map: SharedFutureSlot<ZoneMap>,
     pruning_predicates: LazyLock<WeakExprCache<PredicateCache>>,
 }
 
 impl PruningState {
-    pub(super) fn new<V>(
-        layout: Layout<V>,
-        zone_count: usize,
-        aggregate_fns: Arc<[AggregateFnRef]>,
+    /// Creates the pruning state of `layout`, whose children `lazy_children` reads and whose
+    /// zones child holds `zone_map` once it is read through `zones_projection`.
+    pub(super) fn try_new<V: VTable>(
+        layout: &Layout<V>,
+        zone_map: &ZoneMapSpec,
+        zones_projection: Expression,
         lazy_children: Arc<LazyReaderChildren>,
         session: VortexSession,
-    ) -> Self
-    where
-        V: VTable<LayoutData = ZonedData>,
-    {
-        Self {
+    ) -> VortexResult<Self> {
+        let row_count = layout.row_count();
+        let zone_len = zone_map.zone_len() as u64;
+        let zone_count = usize::try_from(layout.children().child_row_count(1))?;
+
+        // A zone count that disagrees with `row_count` / `zone_len` would index past the mask.
+        vortex_ensure!(
+            zone_len > 0,
+            "zoned layout reader requires a non-zero zone length"
+        );
+        vortex_ensure_eq!(
+            zone_count as u64,
+            row_count.div_ceil(zone_len),
+            "zoned layout zone count must cover {row_count} rows of {zone_len}-row zones"
+        );
+
+        Ok(Self {
             zone_count,
-            row_count: layout.row_count(),
-            zone_len: layout.zone_len as u64,
+            row_count,
+            zone_len,
             dtype: layout.dtype().clone(),
-            aggregate_fns,
+            aggregate_fns: Arc::clone(zone_map.aggregate_fns()),
+            zones_projection: zones_projection.bind(&V::child_dtype(layout, 1)?)?,
             lazy_children,
             session,
             pruning_result: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
             zone_map: Default::default(),
             pruning_predicates: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
-        }
+        })
     }
 
     pub(super) fn pruning_mask_future(
         &self,
         expr: &BoundExpression,
     ) -> Option<SharedPruningResult> {
-        self.pruning_result.get_or_insert_with(expr, || {
-            let dynamic_updates = DynamicExprUpdates::new(expr);
-            match self.pruning_predicate(expr) {
-                None => {
-                    trace!(%expr, "no pruning predicate");
-                    None
-                }
-                Some(predicate) => {
-                    trace!(%expr, ?predicate, "constructed pruning predicate");
-                    let expr = expr.detach_identity();
-                    let zone_map = self.zone_map();
-                    let session = self.session.clone();
+        self.pruning_result.get_or_insert_valid_with(
+            expr,
+            |entry| entry.as_ref().is_none_or(is_shared_future_usable),
+            || {
+                let dynamic_updates = DynamicExprUpdates::new(expr);
+                match self.pruning_predicate(expr) {
+                    None => {
+                        trace!(%expr, "no pruning predicate");
+                        None
+                    }
+                    Some(predicate) => {
+                        trace!(%expr, ?predicate, "constructed pruning predicate");
+                        let expr = expr.detach_identity();
+                        let zone_map = self.zone_map();
+                        let session = self.session.clone();
 
-                    Some(
-                        async move {
-                            let zone_map = zone_map.await?;
-                            let lowered = zone_map.lower_stats(predicate.clone()).and_then(
-                                |lowered_predicate| {
-                                    let mask =
-                                        zone_map.prune_lowered(&lowered_predicate, &session)?;
-                                    Ok((lowered_predicate, mask))
-                                },
-                            );
-                            let (lowered_predicate, initial_mask) = lowered.map_err(|err| {
-                                err.with_context(format!(
-                                    "While evaluating pruning predicate {} (derived from {})",
-                                    predicate, expr
-                                ))
-                            })?;
+                        Some(
+                            async move {
+                                let zone_map = zone_map.await?;
+                                let lowered = zone_map.lower_stats(predicate.clone()).and_then(
+                                    |lowered_predicate| {
+                                        let mask =
+                                            zone_map.prune_lowered(&lowered_predicate, &session)?;
+                                        Ok((lowered_predicate, mask))
+                                    },
+                                );
+                                let (lowered_predicate, initial_mask) = lowered.map_err(|err| {
+                                    err.with_context(format!(
+                                        "While evaluating pruning predicate {} (derived from {})",
+                                        predicate, expr
+                                    ))
+                                })?;
 
-                            Ok(Arc::new(PruningResult {
-                                zone_map,
-                                lowered_predicate,
-                                dynamic_updates,
-                                latest_result: RwLock::new((0, initial_mask)),
-                                session,
-                            }))
-                        }
-                        .boxed()
-                        .shared(),
-                    )
+                                Ok(Arc::new(PruningResult {
+                                    zone_map,
+                                    lowered_predicate,
+                                    dynamic_updates,
+                                    latest_result: RwLock::new((0, initial_mask)),
+                                    session,
+                                }))
+                            }
+                            .boxed()
+                            .shared(),
+                        )
+                    }
                 }
-            }
-        })
+            },
+        )
     }
 
     fn pruning_predicate(&self, expr: &BoundExpression) -> Option<BoundExpression> {
@@ -142,49 +167,34 @@ impl PruningState {
     }
 
     fn zone_map(&self) -> SharedZoneMap {
-        self.zone_map
-            .get_or_init(move || {
-                let zone_count = self.zone_count;
-                let zones_reader = self
-                    .lazy_children
-                    .get(1)
-                    .vortex_expect("failed to get zone child");
-                let root = root()
-                    .bind(zones_reader.dtype())
-                    .vortex_expect("root must bind against the zone-map dtype");
-                let zones_eval = zones_reader
-                    .projection_evaluation(
-                        &(0..zone_count as u64),
-                        &root,
-                        MaskFuture::new_true(zone_count),
-                    )
-                    .vortex_expect("Failed construct zone map evaluation");
-                let session = self.session.clone();
-                let zone_len = self.zone_len;
-                let row_count = self.row_count;
-                let dtype = self.dtype.clone();
-                let aggregate_fns = Arc::clone(&self.aggregate_fns);
+        self.zone_map.get_or_init(move || {
+            let zone_count = self.zone_count;
+            let zones_reader = self
+                .lazy_children
+                .get(1)
+                .vortex_expect("failed to get zone child");
+            let zones_eval = zones_reader
+                .projection_evaluation(
+                    &(0..zone_count as u64),
+                    &self.zones_projection,
+                    MaskFuture::new_true(zone_count),
+                )
+                .vortex_expect("Failed construct zone map evaluation");
+            let session = self.session.clone();
+            let zone_len = self.zone_len;
+            let row_count = self.row_count;
+            let dtype = self.dtype.clone();
+            let aggregate_fns = Arc::clone(&self.aggregate_fns);
 
-                async move {
-                    let mut ctx = session.create_execution_ctx();
-                    let zones_array = zones_eval.await?.execute::<StructArray>(&mut ctx)?;
-                    // SAFETY: zoned layout validation checked that this zones child was
-                    // written from the same column dtype and aggregate stats-table schema.
-                    Ok(unsafe {
-                        ZoneMap::new_unchecked(
-                            dtype,
-                            zones_array,
-                            aggregate_fns,
-                            zone_len,
-                            row_count,
-                        )
-                    })
-                }
-                .map_err(Arc::new)
-                .boxed()
-                .shared()
-            })
-            .clone()
+            async move {
+                let mut ctx = session.create_execution_ctx();
+                let zones_array = zones_eval.await?.execute::<StructArray>(&mut ctx)?;
+                ZoneMap::try_new(dtype, zones_array, aggregate_fns, zone_len, row_count)
+            }
+            .map_err(Arc::new)
+            .boxed()
+            .shared()
+        })
     }
 }
 

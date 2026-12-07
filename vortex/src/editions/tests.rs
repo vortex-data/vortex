@@ -25,8 +25,6 @@ use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::extension::datetime::Date;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
 use vortex_array::session::ArraySessionExt;
@@ -62,6 +60,8 @@ use vortex_sequence::Sequence;
 use vortex_session::VortexSession;
 use vortex_session::registry::Id;
 use vortex_session::registry::ReadContext;
+use vortex_temporal::datetime::Date;
+use vortex_temporal::datetime::TimeUnit;
 
 use super::CORE_2025_05_0;
 use super::CORE_2025_10_0;
@@ -410,6 +410,7 @@ async fn disabling_editions_allows_uneditioned_components() -> VortexResult<()> 
         .with::<EditionSession>()
         .with::<LayoutSession>()
         .with::<RuntimeSession>();
+    vortex_temporal::initialize(&enforced_session);
     vortex_file::register_default_encodings(&enforced_session);
     let array = ExtensionArray::try_new(
         Date::new(TimeUnit::Days, Nullability::NonNullable).erased(),
@@ -436,6 +437,7 @@ async fn disabling_editions_allows_uneditioned_components() -> VortexResult<()> 
     let uneditioned_session = VortexSession::empty()
         .with::<LayoutSession>()
         .with::<RuntimeSession>();
+    vortex_temporal::initialize(&uneditioned_session);
     vortex_file::register_default_encodings(&uneditioned_session);
     let mut buffer = ByteBufferMut::empty();
     uneditioned_session

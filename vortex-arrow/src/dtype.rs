@@ -28,19 +28,19 @@ use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
-use vortex_array::extension::datetime::AnyTemporal;
-use vortex_array::extension::datetime::Date;
-use vortex_array::extension::datetime::Duration;
-use vortex_array::extension::datetime::TemporalMetadata;
-use vortex_array::extension::datetime::Time;
-use vortex_array::extension::datetime::TimeUnit;
-use vortex_array::extension::datetime::Timestamp;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
+use vortex_temporal::datetime::AnyTemporal;
+use vortex_temporal::datetime::Date;
+use vortex_temporal::datetime::Duration;
+use vortex_temporal::datetime::TemporalMetadata;
+use vortex_temporal::datetime::Time;
+use vortex_temporal::datetime::TimeUnit;
+use vortex_temporal::datetime::Timestamp;
 
 /// Convert an Arrow [`ArrowTimeUnit`] to a Vortex [`TimeUnit`].
 pub(crate) fn from_arrow_time_unit(value: ArrowTimeUnit) -> TimeUnit {
@@ -209,6 +209,7 @@ pub(crate) fn from_arrow_fields_naive(fields: &Fields) -> VortexResult<StructFie
 /// Naive conversion from a Vortex `DType` to the nearest Arrow physical data type.
 pub(crate) fn to_data_type_naive(dtype: &DType) -> VortexResult<DataType> {
     Ok(match dtype {
+        DType::FixedSizeBinary(..) => vortex_bail!("FixedSizeBinary is not supported yet"),
         DType::Null => DataType::Null,
         DType::Bool(_) => DataType::Boolean,
         DType::Primitive(ptype, _) => match ptype {

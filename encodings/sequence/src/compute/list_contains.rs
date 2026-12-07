@@ -13,7 +13,7 @@ use vortex_array::validity::Validity;
 use vortex_buffer::BitBufferMut;
 use vortex_error::VortexResult;
 use vortex_functions::list_contains::ListContainsElementReduce;
-use vortex_functions::list_contains::ListContainsOptions;
+use vortex_functions::list_contains::MembershipOptions;
 use vortex_functions::list_contains::PreparedSet;
 use vortex_functions::list_contains::PreparedSetData;
 
@@ -25,7 +25,7 @@ impl ListContainsElementReduce for Sequence {
     fn list_contains(
         list: &ArrayRef,
         element: ArrayView<'_, Self>,
-        options: &ListContainsOptions,
+        options: &MembershipOptions,
     ) -> VortexResult<Option<ArrayRef>> {
         // Optimization prepares a constant list as a set, so the list is usually a prepared set.
         let Some(list_scalar) = PreparedSet::set_of(list)
@@ -117,9 +117,8 @@ mod tests {
     use vortex_expr::ArrayExprExt;
     use vortex_expr::lit;
     use vortex_expr::root;
+    use vortex_functions::expr::in_list;
     use vortex_functions::expr::list_contains;
-    use vortex_functions::expr::list_contains_opts;
-    use vortex_functions::list_contains::ListContainsOptions;
     use vortex_session::VortexSession;
 
     use crate::Sequence;
@@ -236,12 +235,7 @@ mod tests {
         let expected = BoolArray::from_iter([true, false, false]);
         assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
 
-        let sql = ListContainsOptions {
-            sql_null_semantics: true,
-        };
-        let result = array
-            .apply(&list_contains_opts(lit(set), root(), sql))
-            .unwrap();
+        let result = array.apply(&in_list(root(), lit(set))).unwrap();
         let expected = BoolArray::from_iter([Some(true), None, None]);
         assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
     }
@@ -297,11 +291,11 @@ mod tests {
             elements,
             Nullability::NonNullable,
         );
-        let expr = list_contains_opts(
-            lit(list_scalar),
-            root(),
-            ListContainsOptions { sql_null_semantics },
-        )
+        let expr = if sql_null_semantics {
+            in_list(root(), lit(list_scalar))
+        } else {
+            list_contains(lit(list_scalar), root())
+        }
         .bind(seq.dtype())?
         .optimize_recursive()?;
         let reduced = seq.apply_bound(&expr)?.optimize_ctx(&SESSION)?;

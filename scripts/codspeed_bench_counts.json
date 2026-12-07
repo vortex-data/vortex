@@ -8,16 +8,18 @@
     "write_compression": 3
   },
   "vortex-alp": {
-    "alp_chain_decode": 1,
+    "alp_chain_decode": 4,
     "alp_compress": 36,
     "alp_fsl_take": 2,
     "alp_rd_take_chunked": 4,
     "alp_slice_take": 2
   },
   "vortex-array": {
+    "aggregate_definedness": 6,
     "aggregate_grouped": 18,
     "aggregate_max": 15,
-    "aggregate_sum": 14,
+    "aggregate_sum": 15,
+    "array_drop": 2,
     "binary_ops": 7,
     "block_program": 3,
     "cast_decimal": 8,
@@ -27,7 +29,7 @@
     "chunked_fsl_canonicalize": 6,
     "chunked_nested_canonicalize": 10,
     "compare": 9,
-    "compare_sorted": 3,
+    "compare_sorted": 2,
     "copy_to_canonical_width": 0,
     "dict_compare": 16,
     "dict_compress": 31,
@@ -38,6 +40,7 @@
     "filter_fsl": 4,
     "filter_list": 12,
     "interleave": 18,
+    "is_compound_sorted": 15,
     "kleene_bool": 14,
     "listview_builder_extend": 4,
     "listview_rebuild": 9,
@@ -76,7 +79,7 @@
     "widen_decimal": 9
   },
   "vortex-arrow": {
-    "to_arrow": 135
+    "to_arrow": 137
   },
   "vortex-buffer": {
     "allocation": 35,
@@ -98,8 +101,11 @@
   "vortex-compute": {
     "lane_kernels": 7
   },
+  "vortex-datafusion": {
+    "nested_schema": 2
+  },
   "vortex-datetime-parts": {
-    "date_time_parts_decode": 1,
+    "date_time_parts_decode": 3,
     "split_temporal": 6
   },
   "vortex-decimal-byte-parts": {
@@ -108,6 +114,7 @@
     "dbp_split": 0
   },
   "vortex-elias-fano": {
+    "elias_fano_decode": 1,
     "unary": 20
   },
   "vortex-expr": {
@@ -122,7 +129,7 @@
     "bitpack_compare_sweep": 56,
     "bitpacking_filter": 0,
     "bitpacking_list_contains": 5,
-    "bitpacking_take": 45,
+    "bitpacking_take": 46,
     "canonicalize_bench": 14,
     "cast_bitpacked": 6,
     "chunked_fsl_take": 2,
@@ -140,6 +147,7 @@
   "vortex-fsst": {
     "chunked_dict_fsst_builder": 12,
     "fsst_compress": 30,
+    "fsst_dict_take": 2,
     "fsst_like": 14,
     "fsst_take": 24,
     "fsst_url_compare": 8
@@ -160,6 +168,8 @@
   "vortex-layout": {
     "aggregate_partial_merge": 3,
     "bloom_filter": 8,
+    "flat_filter": 1,
+    "list_read": 3,
     "pipeline_scan": 9,
     "zone_map_prune": 15
   },
@@ -170,12 +180,15 @@
     "valid_counts": 6
   },
   "vortex-onpair": {
-    "decode": 9
+    "decode": 9,
+    "take": 2
   },
   "vortex-parquet-variant": {
+    "parquet_variant_extract": 6,
     "parquet_variant_probe": 12
   },
   "vortex-pco": {
+    "pco_decode": 1,
     "scalar": 4
   },
   "vortex-row": {
@@ -185,7 +198,7 @@
     "sequence_probe": 2
   },
   "vortex-sparse": {
-    "sparse_canonical": 6,
+    "sparse_canonical": 7,
     "sparse_dict_codes": 4,
     "sparse_pushdown": 5
   },
@@ -204,5 +217,11 @@
     "cosine_similarity": 9,
     "inner_product": 6,
     "l2_norm": 6
+  },
+  "vortex-temporal": {
+    "timestamp_compare": 1
+  },
+  "vortex-zigzag": {
+    "zigzag_decode": 1
   }
 }

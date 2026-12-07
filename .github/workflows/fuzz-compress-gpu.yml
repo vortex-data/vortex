@@ -14,7 +14,7 @@ jobs:
       issues: write
       pull-requests: read
       id-token: write
-    uses: ./.github/workflows/run-fuzzer.yml
+    uses: ./.github/workflows/fuzz-run.yml
     with:
       fuzz_target: compress_gpu
       runner: gpu
@@ -26,5 +26,9 @@ jobs:
       jobs: 1
       max_time: 9000
       cycle_hours: 3
-      report: false
+      # CUDA driver/device mappings exceed a 2 GiB process RSS cap.
+      rss_limit_mb: 0
+      report: true
+      # fuzz-fix-issue runs on ubuntu-latest without a GPU and cannot reproduce CUDA crashes.
+      attempt_fix: false
     secrets: inherit

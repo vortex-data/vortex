@@ -22,6 +22,7 @@ use crate::builtins::ArrayBuiltins;
 use crate::child_to_validity;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
+use crate::kernel::SupportsFn;
 use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
@@ -33,6 +34,7 @@ use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::boolean::Boolean;
+use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
 use crate::scalar_fn::is_not_null_node;
 
@@ -96,6 +98,15 @@ impl ScalarFnVTable for Mask {
         Ok(arg_dtypes[0].as_nullable())
     }
 
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [_, DType::Bool(Nullability::NonNullable)])
+    }
+
     fn execute(
         &self,
         _options: &Self::Options,
@@ -128,8 +139,18 @@ impl ScalarFnVTable for Mask {
             .vortex_expect("Mask must be non-nullable");
 
         if mask_constant {
-            // Mask is all true, so the output is just the input.
-            Ok(Some(node.child(0)))
+            // Mask is all true, so the output is just the input, widened to the nullable dtype
+            // that `mask` returns.
+            let input = node.child(0);
+            let input_dtype = input.node_dtype()?;
+            if input_dtype.is_nullable() {
+                Ok(Some(input))
+            } else {
+                Ok(Some(input.new_node(
+                    Cast.bind(input_dtype.as_nullable()),
+                    std::slice::from_ref(&input),
+                )?))
+            }
         } else {
             // Mask is all false, so the output is all nulls.
             let input_dtype = node.child(0).node_dtype()?;

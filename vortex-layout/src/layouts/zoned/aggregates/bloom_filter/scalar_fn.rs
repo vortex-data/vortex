@@ -23,6 +23,7 @@ use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::varbinview::VarBinViewArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
@@ -53,7 +54,7 @@ use crate::layouts::zoned::aggregates::bloom_filter::BloomPartial;
 use crate::layouts::zoned::aggregates::bloom_filter::is_bloom_valid_dtype;
 
 #[derive(Clone, Debug)]
-struct BloomContains;
+pub(super) struct BloomContains;
 
 impl ScalarFnVTable for BloomContains {
     type Options = BloomOptions;
@@ -97,6 +98,15 @@ impl ScalarFnVTable for BloomContains {
         );
 
         Ok(DType::Bool(args[0].nullability() | args[1].nullability()))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [DType::Binary(_), needle] if is_bloom_valid_dtype(needle))
     }
 
     // Execution can only fail for one of the following three reasons:
@@ -249,7 +259,8 @@ impl StatsRewriteRule for BloomEqRewrite {
         expr: &BoundExpression,
         _session: &VortexSession,
     ) -> VortexResult<Option<BoundExpression>> {
-        if *expr.as_::<Compare>() != CompareOperator::Eq {
+        let options = expr.as_::<Compare>();
+        if options.operator() != CompareOperator::Eq {
             return Ok(None);
         }
 
@@ -266,6 +277,15 @@ impl StatsRewriteRule for BloomEqRewrite {
         // Nulls are not stored in Bloom filters, so it is not possible to determine
         // if it is present or not, so the answer is inconclusive.
         if !is_bloom_valid_dtype(column.dtype()) || literal.as_::<Literal>().is_null() {
+            return Ok(None);
+        }
+
+        // The filter hashes the bits of each value, so it only proves total-order equality.
+        if !options.compare_mode().agrees_with_total_order(
+            CompareOperator::Eq,
+            column.dtype(),
+            Some(literal.as_::<Literal>()),
+        ) {
             return Ok(None);
         }
 

@@ -35,26 +35,41 @@ use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::MapDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::dtype::StructFields;
 use vortex_array::dtype::UnionVariants;
 use vortex_array::dtype::half::f16;
 use vortex_array::dtype::i256;
-use vortex_array::extension::datetime::Date;
-use vortex_array::extension::datetime::TimeUnit;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
+use vortex_temporal::datetime::Date;
+use vortex_temporal::datetime::TimeUnit;
 
+use crate::RowEncode;
 use crate::RowEncoder;
 use crate::RowEncodingOptions;
+use crate::RowSize;
 use crate::RowSortField;
 use crate::compute_row_sizes;
 use crate::compute_row_sizes_with_options;
 use crate::convert_columns;
 use crate::convert_columns_with_options;
 
-static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    vortex_temporal::initialize(&session);
+    session
+});
+
+static ROW_FN_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    crate::initialize(&session);
+    session
+});
 
 fn collect_row_bytes(array: &ListViewArray) -> Vec<Vec<u8>> {
     let mut ctx = SESSION.create_execution_ctx();
@@ -1056,5 +1071,73 @@ fn test_reject_unsupported_dtypes_and_invalid_inputs() -> VortexResult<()> {
     RowEncoder::default()
         .encode(&[c1, c2], &mut ctx)
         .expect_err("mismatched column lengths must be rejected");
+    Ok(())
+}
+
+fn int() -> DType {
+    DType::Primitive(PType::I32, Nullability::NonNullable)
+}
+
+fn utf8() -> DType {
+    DType::Utf8(Nullability::Nullable)
+}
+
+fn struct_of(fields: impl IntoIterator<Item = (&'static str, DType)>) -> DType {
+    DType::Struct(
+        fields.into_iter().collect::<StructFields>(),
+        Nullability::NonNullable,
+    )
+}
+
+fn union_of_ints() -> VortexResult<DType> {
+    Ok(DType::Union(
+        UnionVariants::new(["a"].into(), vec![int()])?,
+        Nullability::NonNullable,
+    ))
+}
+
+/// `RowSize` and `RowEncode` take one sort field per column, and only column dtypes the row codec
+/// encodes.
+#[rstest]
+#[case::primitives(
+    vec![Ok(int()), Ok(DType::Primitive(PType::F64, Nullability::Nullable))],
+    2,
+    true
+)]
+#[case::utf8(vec![Ok(utf8())], 1, true)]
+#[case::list_of_struct(
+    vec![Ok(DType::list(struct_of([("a", int()), ("b", utf8())]), Nullability::Nullable))],
+    1,
+    true
+)]
+#[case::variant(vec![Ok(DType::Variant(Nullability::Nullable))], 1, false)]
+#[case::union(vec![union_of_ints()], 1, false)]
+#[case::extension(
+    vec![Ok(DType::Extension(Date::new(TimeUnit::Days, Nullability::NonNullable).erased()))],
+    1,
+    false
+)]
+#[case::variant_after_utf8_field(
+    vec![Ok(struct_of([("a", utf8()), ("v", DType::Variant(Nullability::Nullable))]))],
+    1,
+    false
+)]
+#[case::too_few_fields(vec![Ok(int()), Ok(int())], 1, false)]
+#[case::too_many_fields(vec![Ok(int())], 2, false)]
+#[case::no_columns(vec![], 0, false)]
+fn row_encoding_supports(
+    #[case] args: Vec<VortexResult<DType>>,
+    #[case] num_fields: usize,
+    #[case] supported: bool,
+) -> VortexResult<()> {
+    let args = args.into_iter().collect::<VortexResult<Vec<_>>>()?;
+    let options =
+        RowEncodingOptions::new(std::iter::repeat_n(RowSortField::ascending(), num_fields));
+    let kernels = ROW_FN_SESSION.kernels();
+    assert_eq!(
+        kernels.supports(&RowSize.bind(options.clone()), &args),
+        supported
+    );
+    assert_eq!(kernels.supports(&RowEncode.bind(options), &args), supported);
     Ok(())
 }

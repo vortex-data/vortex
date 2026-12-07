@@ -25,6 +25,7 @@ vortex-error = { workspace = true }
 vortex-functions = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
+vortex-temporal = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }
@@ -34,6 +35,7 @@ rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-error = { workspace = true }
 vortex-fastlanes = { workspace = true }
+vortex-sparse = { workspace = true }
 
 [[bench]]
 name = "date_time_parts_decode"

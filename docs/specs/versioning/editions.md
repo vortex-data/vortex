@@ -27,7 +27,8 @@ Minimum Vortex Rust crate version: `0.36.0`.
 
 ### `core2025.06.0`
 
-Minimum Vortex Rust crate version: `0.40.0`.
+Minimum Vortex Rust crate version: `0.42.0`. Earlier releases `0.40.0` and `0.41.x` do not register
+`vortex.pco` or `vortex.zstd` in the default read path.
 
 - `array`: `vortex.pco`, `vortex.sequence`, `vortex.zstd`
 
@@ -76,6 +77,9 @@ independent plugin projects state their own policy.
 `UNSTABLE` is a draft edition that never freezes. It holds formats whose contracts are still
 changing, so its members and their wire contracts can change under the same IDs. Plugins can add
 members through ordinary edition inclusions.
+
+- `array`: `vortex.fixed_size_binary`
+- `dtype`: `vortex.duration`
 
 ### `preview2026.08.0`
 

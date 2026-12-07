@@ -65,6 +65,13 @@ pub fn random_scalar(u: &mut Unstructured, dtype: &DType) -> Result<Scalar> {
             ))),
         )
         .vortex_expect("unable to construct random `Scalar`_"),
+        DType::FixedSizeBinary(size, _) => Scalar::try_new(
+            dtype.clone(),
+            Some(ScalarValue::Binary(ByteBuffer::from(
+                u.bytes(*size as usize)?.to_vec(),
+            ))),
+        )
+        .vortex_expect("unable to construct random `Scalar`_"),
         DType::List(edt, _) => Scalar::try_new(
             dtype.clone(),
             Some(ScalarValue::Tuple(
@@ -130,8 +137,9 @@ pub fn random_scalar(u: &mut Unstructured, dtype: &DType) -> Result<Scalar> {
             .vortex_expect("generated union scalar must be valid")
         }
         DType::Variant(_) => return Err(IncorrectFormat),
-        DType::Extension(..) => {
-            unreachable!("Can't yet generate arbitrary scalars for ext dtype")
+        DType::Extension(ext_dtype) => {
+            let storage = random_scalar(u, ext_dtype.storage_dtype())?;
+            Scalar::try_extension_ref(ext_dtype.clone(), storage).map_err(|_| IncorrectFormat)?
         }
     })
 }

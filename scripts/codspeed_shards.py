@@ -10,6 +10,7 @@ slots to balance recorded target runtimes, including setup inside each benchmark
 reads manifests, benchmark counts, and durations, so it needs no Rust toolchain.
 
     python3 scripts/codspeed_shards.py plan >> "$GITHUB_OUTPUT"
+    python3 scripts/codspeed_shards.py cpu-features >> "$GITHUB_OUTPUT"
     python3 scripts/codspeed_shards.py counts job-log.txt [...] > scripts/codspeed_bench_counts.json
     python3 scripts/codspeed_shards.py durations --source <run-url> --commit <sha> job-log.txt [...]
 
@@ -60,6 +61,7 @@ PACKAGE_FEATURES: dict[str, tuple[str, ...]] = {
     "vortex-array": ("_test-harness",),
     "vortex-fastlanes": ("_test-harness",),
     "vortex-fsst": ("_test-harness",),
+    "vortex-layout": ("_test-harness",),
     "vortex-spatial": ("_test-harness",),
 }
 
@@ -127,6 +129,39 @@ def discover_targets(root: Path = REPO_ROOT) -> list[Target]:
 def simulated_packages() -> set[str]:
     """Return the packages whose targets `discover_targets` returns."""
     return {package for package, _ in discover_targets()}
+
+
+def discover_cpu_feature_targets(root: Path = REPO_ROOT) -> list[Target]:
+    """Return the `[[bench]]` targets carrying `#[vortex_bench_support::cpu_features`."""
+    members = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["members"]
+    tagged: list[Target] = []
+    for member in members:
+        for manifest_dir in sorted(root.glob(member)):
+            manifest_path = manifest_dir / "Cargo.toml"
+            if not manifest_path.is_file():
+                continue
+            manifest = tomllib.loads(manifest_path.read_text())
+            package = manifest.get("package", {}).get("name")
+            if not isinstance(package, str):
+                continue
+            for bench in manifest.get("bench", []):
+                src_path = manifest_dir / bench.get("path", f"benches/{bench['name']}.rs")
+                if "#[vortex_bench_support::cpu_features" in src_path.read_text():
+                    tagged.append((package, str(bench["name"])))
+    tagged.sort()
+    if not tagged:
+        raise SystemExit("no benchmark carries `#[cpu_features]`; this job has nothing to measure")
+    return tagged
+
+
+def cpu_feature_outputs(targets: list[Target]) -> dict[str, str]:
+    """Return the `Select tagged benchmark targets` step outputs."""
+    packages = sorted({package for package, _ in targets})
+    benches = sorted({bench for _, bench in targets})
+    return {
+        "packages": " ".join(f"-p {name}" for name in packages),
+        "benches": " ".join(f"--bench {name}" for name in benches),
+    }
 
 
 def load_counts(path: Path = COUNTS_PATH) -> dict[Target, int]:
@@ -271,6 +306,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("plan", help="print the shard plan as GITHUB_OUTPUT lines")
+    sub.add_parser("cpu-features", help="print #[cpu_features] benchmark targets as GITHUB_OUTPUT lines")
     counts_parser = sub.add_parser("counts", help="regenerate benchmark counts from CodSpeed job logs")
     counts_parser.add_argument("logs", nargs="+", type=Path)
     durations_parser = sub.add_parser("durations", help="record target runtimes from completed simulation job logs")
@@ -278,6 +314,11 @@ def main() -> None:
     durations_parser.add_argument("--commit", required=True, help="measured commit SHA")
     durations_parser.add_argument("logs", nargs="+", type=Path)
     args = parser.parse_args()
+
+    if args.command == "cpu-features":
+        for name, value in cpu_feature_outputs(discover_cpu_feature_targets()).items():
+            print(f"{name}={value}")
+        return
 
     if args.command == "counts":
         json.dump(counts_from_logs(args.logs), sys.stdout, indent=2)

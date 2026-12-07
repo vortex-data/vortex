@@ -16,6 +16,8 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_expr::BoundExpression;
 use vortex_expr::Expression;
 use vortex_layout::LayoutReader;
 use vortex_layout::scan::layout::LayoutReaderDataSource;
@@ -153,6 +155,11 @@ impl VortexFile {
     /// Statistics can be used for query optimization and data exploration.
     pub fn file_stats(&self) -> Option<&FileStatistics> {
         self.footer.statistics()
+    }
+
+    /// The user-defined metadata segments loaded for this file.
+    pub(crate) fn metadata(&self) -> &Arc<HashMap<String, ByteBuffer>> {
+        &self.metadata
     }
 
     /// Returns the user-defined metadata segments loaded for this file.
@@ -300,6 +307,19 @@ impl VortexFile {
             stats,
             &self.session,
         )
+    }
+
+    /// Returns whether file statistics rule out a predicate already bound to this file's dtype.
+    /// This does not construct a layout reader or read data segments.
+    pub fn can_prune_bound(&self, filter: &BoundExpression) -> VortexResult<bool> {
+        vortex_ensure!(
+            filter.is_root_bound_to(self.dtype()),
+            "File pruning predicate is bound to a different dtype"
+        );
+        let Some(stats) = self.footer.statistics() else {
+            return Ok(false);
+        };
+        is_falsified_by_file_stats(filter, self.row_count(), stats, &self.session)
     }
 
     /// Return the file's natural row splits as root-coordinate ranges.

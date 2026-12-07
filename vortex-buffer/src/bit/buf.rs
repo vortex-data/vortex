@@ -37,6 +37,7 @@ use crate::bit::select::bit_select_unset;
 /// An immutable bitset stored as a packed byte buffer.
 #[derive(Debug, Clone, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "BitBufferSerde"))]
 pub struct BitBuffer {
     buffer: ByteBuffer,
     /// Represents the offset of the bit buffer into the first byte.
@@ -44,6 +45,48 @@ pub struct BitBuffer {
     /// This is always less than 8 (for when the bit buffer is not aligned to a byte).
     offset: usize,
     len: usize,
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+#[serde(rename = "BitBuffer")]
+struct BitBufferSerde {
+    buffer: ByteBuffer,
+    offset: usize,
+    len: usize,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<BitBufferSerde> for BitBuffer {
+    type Error = String;
+
+    fn try_from(raw: BitBufferSerde) -> Result<Self, Self::Error> {
+        if raw.offset >= 8 {
+            return Err(format!("BitBuffer offset must be < 8, got {}", raw.offset));
+        }
+        let end_bit = raw
+            .offset
+            .checked_add(raw.len)
+            .ok_or_else(|| "BitBuffer offset + len overflow".to_string())?;
+        let available_bits = raw
+            .buffer
+            .len()
+            .checked_mul(8)
+            .ok_or_else(|| "BitBuffer byte length * 8 overflow".to_string())?;
+        if end_bit > available_bits {
+            return Err(format!(
+                "ByteBuffer (len={}) not large enough to back BitBuffer with offset {} and len {}",
+                raw.buffer.len(),
+                raw.offset,
+                raw.len
+            ));
+        }
+        Ok(Self {
+            buffer: raw.buffer.aligned(Alignment::none()),
+            offset: raw.offset,
+            len: raw.len,
+        })
+    }
 }
 
 const LIMIT_LEN: usize = 16;
@@ -101,7 +144,7 @@ impl BitBuffer {
     #[inline]
     pub fn new(buffer: ByteBuffer, len: usize) -> Self {
         assert!(
-            buffer.len() * 8 >= len,
+            len.div_ceil(8) <= buffer.len(),
             "provided ByteBuffer not large enough to back BoolBuffer with len {len}"
         );
 
@@ -122,7 +165,9 @@ impl BitBuffer {
     #[inline]
     pub fn new_with_offset(buffer: ByteBuffer, len: usize, offset: usize) -> Self {
         assert!(
-            len.saturating_add(offset) <= buffer.len().saturating_mul(8),
+            offset
+                .checked_add(len)
+                .is_some_and(|end| end.div_ceil(8) <= buffer.len()),
             "provided ByteBuffer (len={}) not large enough to back BoolBuffer with offset {offset} len {len}",
             buffer.len()
         );
@@ -217,20 +262,14 @@ impl BitBuffer {
     ///
     /// # Code generation
     ///
-    /// `collect_bool_words` calls `collect_bool_words_inline`, which selects a `pack_bool_word_*`
-    /// kernel at compile time and passes it to `collect_bool_words_with`. That shared word loop
-    /// materializes each full 64-value chunk as a byte-per-value `[bool; 64]`, then passes it to the
-    /// selected kernel. For simple predicates, LLVM vectorizes the loop and removes the physical
-    /// stack array. On AVX-512, it still combines the comparison masks, expands the result into 64
-    /// `0` or `1` bytes with `vpbroadcastq` and `vmovdqu8`, then recreates the mask with `vptestmb`.
-    /// [LLVM issue #219235](https://github.com/llvm/llvm-project/issues/219235) tracks replacing
-    /// that round trip with a direct `kmovq` store. The conversion is per chunk. This method does
-    /// not create a full-column byte buffer.
+    /// The word loop fills a `[bool; 64]` with predicate results and packs it into one word.
+    /// On x86-64 the pack is an inline vector comparison. For simple predicates, LLVM can
+    /// vectorize the fill and eliminate the temporary array.
     ///
     /// # Performance
     ///
     /// `collect_bool_words_inline` and `collect_bool_words_with` can inline into the caller, so LLVM
-    /// sees `f`, the fill loop, and the packing kernel together. A retained bounds check inside `f`
+    /// sees `f` and the fill loop together. A retained bounds check inside `f`
     /// can prevent vectorization. A caller that proves `len <= values.len()` can use
     /// `unsafe { *values.get_unchecked(i) }` because this method only passes indices in `0..len`.
     ///
@@ -254,10 +293,12 @@ impl BitBuffer {
     /// Collects Boolean values with a fill-and-pack loop selected for the current CPU.
     ///
     /// This has the same callback contract as [`Self::collect_bool`]. On x86-64,
-    /// `collect_bool_words_multiversioned` selects `collect_bool_words_avx512`,
-    /// `collect_bool_words_avx2`, or `collect_bool_words_inline` at runtime. Each wider version is a
+    /// the CPU selects an AVX-512BW, AVX2, SSE2, or portable loop. Each wider version is a
     /// `#[target_feature]` function, so Rust cannot inline it into a caller compiled without those
     /// features.
+    /// On AVX-512, LLVM can expand comparison masks into bytes and compare the bytes again
+    /// to recreate the mask. [LLVM issue #219235](https://github.com/llvm/llvm-project/issues/219235)
+    /// tracks eliminating that round trip.
     ///
     /// Use this method only for a small, bounds-check-free predicate whose wider loop has been
     /// benchmarked. Use [`Self::collect_bool`] for general predicates.
@@ -617,18 +658,15 @@ impl BitBuffer {
         Ok(())
     }
 
-    /// Created a new BitBuffer with offset reset to 0
+    /// Return the logical bits packed from offset zero, sharing storage when byte-aligned.
     pub fn sliced(&self) -> Self {
-        if self.offset.is_multiple_of(8) {
-            return Self::new(
-                self.buffer
-                    .slice(self.offset / 8..(self.offset + self.len).div_ceil(8)),
-                self.len,
-            );
+        if self.offset == 0 {
+            return Self::new(self.buffer.slice(..self.len.div_ceil(8)), self.len);
         }
 
-        // Allocate directly rather than clone + identity op which would fail try_into_mut.
-        bitwise_unary_op_copy(self, |a| a)
+        let mut packed = BitBufferMut::with_capacity(self.len);
+        packed.append_buffer(self);
+        packed.freeze()
     }
 }
 
@@ -837,6 +875,8 @@ impl<'a> IntoIterator for &'a BitBuffer {
 
 #[cfg(test)]
 mod tests {
+    use std::iter::repeat_n;
+
     use rand::RngExt;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
@@ -846,6 +886,20 @@ mod tests {
     use crate::ByteBuffer;
     use crate::bit::BitBuffer;
     use crate::buffer;
+
+    fn random_bits(len: usize, seed: u64) -> Vec<bool> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        (0..len).map(|_| rng.random_bool(0.5)).collect()
+    }
+
+    fn padded_slice(bits: &[bool], offset: usize) -> BitBuffer {
+        BitBuffer::from_iter(
+            repeat_n(true, offset)
+                .chain(bits.iter().copied())
+                .chain(repeat_n(true, 16)),
+        )
+        .slice(offset..offset + bits.len())
+    }
 
     #[test]
     fn test_bool() {
@@ -969,9 +1023,9 @@ mod tests {
         #[case] expected: Option<usize>,
     ) {
         let backing = BitBuffer::from_iter(
-            std::iter::repeat_n(true, offset)
+            repeat_n(true, offset)
                 .chain((0..len).map(|index| Some(index) == expected))
-                .chain(std::iter::repeat_n(true, 7)),
+                .chain(repeat_n(true, 7)),
         );
         let buffer = BitBuffer::new_with_offset(backing.inner().clone(), len, offset);
 
@@ -1219,17 +1273,20 @@ mod tests {
 
     #[test]
     fn test_map_cmp_conditional() {
-        // map_cmp with conditional logic based on index and bit value
-        let len = 100;
-        let buf = BitBuffer::collect_bool(len, |i| i % 2 == 0);
+        let bits = random_bits(130, 3);
+        let buf = padded_slice(&bits, 5);
+        let mut inputs = Vec::new();
+        let mapped = buf.map_cmp(|index, bit| {
+            inputs.push((index, bit));
+            bit && index.is_multiple_of(4)
+        });
 
-        // Only keep bits that are set AND at even index divisible by 4
-        let mapped = buf.map_cmp(|idx, bit| bit && idx % 4 == 0);
-
-        for i in 0..len {
-            let expected = (i % 2 == 0) && (i % 4 == 0);
-            assert_eq!(mapped.value(i), expected, "Mismatch at index {}", i);
-        }
+        let indexed_bits = bits.iter().copied().enumerate();
+        assert_eq!(inputs, indexed_bits.clone().collect::<Vec<_>>());
+        let expected: BitBuffer = indexed_bits
+            .map(|(i, bit)| bit && i.is_multiple_of(4))
+            .collect();
+        assert_eq!(mapped, expected);
     }
 
     #[rstest]
@@ -1253,5 +1310,289 @@ mod tests {
             );
         }
         assert_eq!(sliced.select_unset(expected.len()), None);
+    }
+
+    #[rstest]
+    #[case::empty(0, 0, 0)]
+    #[case::aligned_word(0, 0, 64)]
+    #[case::equal_offsets(3, 3, 130)]
+    #[case::different_offsets(6, 1, 65)]
+    fn binary_operators_match_naive(
+        #[case] left_offset: usize,
+        #[case] right_offset: usize,
+        #[case] len: usize,
+    ) {
+        let lhs = random_bits(len, 1);
+        let rhs = random_bits(len, 2);
+        let left = || padded_slice(&lhs, left_offset);
+        let right = || padded_slice(&rhs, right_offset);
+        let shared_left = left();
+        let shared_right = right();
+        let expected = |op: fn(bool, bool) -> bool| -> BitBuffer {
+            lhs.iter().zip(&rhs).map(|(&a, &b)| op(a, b)).collect()
+        };
+
+        let and = expected(|a, b| a & b);
+        assert_eq!(left() & right(), and);
+        assert_eq!(shared_left.clone() & right(), and);
+        assert_eq!(shared_left.clone() & shared_right.clone(), and);
+        assert_eq!(&shared_left & right(), and);
+        assert_eq!(left() & &shared_right, and);
+        assert_eq!(shared_left.clone() & &shared_right, and);
+        assert_eq!(&shared_left & &shared_right, and);
+
+        let or = expected(|a, b| a | b);
+        assert_eq!(left() | right(), or);
+        assert_eq!(shared_left.clone() | right(), or);
+        assert_eq!(shared_left.clone() | shared_right.clone(), or);
+        assert_eq!(left() | &shared_right, or);
+        assert_eq!(shared_left.clone() | &shared_right, or);
+        assert_eq!(&shared_left | &shared_right, or);
+
+        let xor = expected(|a, b| a ^ b);
+        assert_eq!(left() ^ &shared_right, xor);
+        assert_eq!(shared_left.clone() ^ &shared_right, xor);
+        assert_eq!(&shared_left ^ &shared_right, xor);
+
+        let and_not = expected(|a, b| a & !b);
+        assert_eq!(left().into_bitand_not(&shared_right), and_not);
+        assert_eq!(shared_left.clone().into_bitand_not(&shared_right), and_not);
+        assert_eq!(shared_left.bitand_not(&shared_right), and_not);
+
+        assert_eq!(shared_left.iter().collect::<Vec<_>>(), lhs);
+        assert_eq!(shared_right.iter().collect::<Vec<_>>(), rhs);
+    }
+
+    #[test]
+    #[should_panic(expected = "unequal bit lengths")]
+    fn owned_and_rejects_unequal_lengths() {
+        drop(BitBuffer::new_set(7) & BitBuffer::new_set(8));
+    }
+
+    #[test]
+    #[should_panic(expected = "unequal bit lengths")]
+    fn owned_or_rejects_unequal_lengths() {
+        let left = BitBuffer::new_set(16);
+        drop(left.slice(..8) | BitBuffer::new_set(7));
+    }
+
+    #[rstest]
+    #[case::empty_aligned(8, 0)]
+    #[case::empty_unaligned(3, 0)]
+    #[case::byte_aligned(16, 13)]
+    #[case::unaligned_word(5, 64)]
+    #[case::unaligned_with_tail(15, 130)]
+    fn sliced_packs_logical_bits_at_offset_zero(#[case] offset: usize, #[case] len: usize) {
+        for bits in [random_bits(len, 5), vec![false; len], vec![true; len]] {
+            let sliced = padded_slice(&bits, offset).sliced();
+            assert_eq!(sliced.offset(), 0);
+            assert_eq!(sliced.inner().len(), len.div_ceil(8));
+            assert_eq!(sliced.iter().collect::<Vec<_>>(), bits);
+        }
+    }
+
+    #[rstest]
+    #[case::empty(0, 0)]
+    #[case::ends_on_byte(3, 5)]
+    #[case::ends_past_byte(3, 6)]
+    #[case::whole_byte_prefix(15, 130)]
+    fn test_shrink_offset(#[case] offset: usize, #[case] len: usize) {
+        let bits = random_bits(len, 7);
+        let shrunk = padded_slice(&bits, offset).shrink_offset();
+
+        assert_eq!(shrunk.offset(), offset % 8);
+        assert_eq!(shrunk.inner().len(), (offset % 8 + len).div_ceil(8));
+        assert_eq!(shrunk.iter().collect::<Vec<_>>(), bits);
+    }
+
+    #[cfg(feature = "serde")]
+    mod serde_tests {
+        use serde::Deserialize;
+        use serde::Serialize;
+        use serde::de::IntoDeserializer;
+        use serde::de::value::BytesDeserializer;
+        use serde::de::value::Error as ValueError;
+        use serde::de::value::MapDeserializer;
+        use serde::ser::SerializeStruct;
+
+        use crate::BitBuffer;
+
+        #[derive(Clone, Debug)]
+        enum FieldVal {
+            Bytes(Vec<u8>),
+            Usize(usize),
+        }
+
+        impl<'de> IntoDeserializer<'de, ValueError> for FieldVal {
+            type Deserializer = FieldValDeserializer;
+
+            fn into_deserializer(self) -> Self::Deserializer {
+                FieldValDeserializer(self)
+            }
+        }
+
+        struct FieldValDeserializer(FieldVal);
+
+        impl<'de> serde::Deserializer<'de> for FieldValDeserializer {
+            type Error = ValueError;
+
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                match self.0 {
+                    FieldVal::Bytes(b) => BytesDeserializer::new(&b).deserialize_bytes(visitor),
+                    FieldVal::Usize(n) => visitor.visit_u64(n as u64),
+                }
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        struct CaptureStruct(Vec<(&'static str, FieldVal)>);
+
+        macro_rules! unsupported_ser {
+            ($($name:ident($($arg:ty),*) -> $ret:ty;)*) => {
+                $(fn $name(self, $(_: $arg),*) -> Result<$ret, ValueError> {
+                    Err(serde::ser::Error::custom("unsupported"))
+                })*
+            };
+        }
+
+        impl serde::Serializer for &mut CaptureStruct {
+            type Ok = ();
+            type Error = ValueError;
+            type SerializeSeq = serde::ser::Impossible<(), ValueError>;
+            type SerializeTuple = serde::ser::Impossible<(), ValueError>;
+            type SerializeTupleStruct = serde::ser::Impossible<(), ValueError>;
+            type SerializeTupleVariant = serde::ser::Impossible<(), ValueError>;
+            type SerializeMap = serde::ser::Impossible<(), ValueError>;
+            type SerializeStruct = Self;
+            type SerializeStructVariant = serde::ser::Impossible<(), ValueError>;
+
+            fn serialize_bytes(self, v: &[u8]) -> Result<(), ValueError> {
+                self.0.push(("", FieldVal::Bytes(v.to_vec())));
+                Ok(())
+            }
+            fn serialize_u64(self, v: u64) -> Result<(), ValueError> {
+                let n = usize::try_from(v).map_err(serde::ser::Error::custom)?;
+                self.0.push(("", FieldVal::Usize(n)));
+                Ok(())
+            }
+            fn serialize_struct(
+                self,
+                _name: &'static str,
+                _len: usize,
+            ) -> Result<Self::SerializeStruct, ValueError> {
+                Ok(self)
+            }
+            fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), ValueError> {
+                Err(serde::ser::Error::custom("unsupported"))
+            }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: &T,
+            ) -> Result<(), ValueError> {
+                Err(serde::ser::Error::custom("unsupported"))
+            }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: &T,
+            ) -> Result<(), ValueError> {
+                Err(serde::ser::Error::custom("unsupported"))
+            }
+            unsupported_ser! {
+                serialize_bool(bool) -> ();
+                serialize_i8(i8) -> ();
+                serialize_i16(i16) -> ();
+                serialize_i32(i32) -> ();
+                serialize_i64(i64) -> ();
+                serialize_u8(u8) -> ();
+                serialize_u16(u16) -> ();
+                serialize_u32(u32) -> ();
+                serialize_f32(f32) -> ();
+                serialize_f64(f64) -> ();
+                serialize_char(char) -> ();
+                serialize_str(&str) -> ();
+                serialize_none() -> ();
+                serialize_unit() -> ();
+                serialize_unit_struct(&'static str) -> ();
+                serialize_unit_variant(&'static str, u32, &'static str) -> ();
+                serialize_seq(Option<usize>) -> Self::SerializeSeq;
+                serialize_tuple(usize) -> Self::SerializeTuple;
+                serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct;
+                serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant;
+                serialize_map(Option<usize>) -> Self::SerializeMap;
+                serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant;
+            }
+        }
+
+        impl SerializeStruct for &mut CaptureStruct {
+            type Ok = ();
+            type Error = ValueError;
+
+            fn serialize_field<T: ?Sized + Serialize>(
+                &mut self,
+                key: &'static str,
+                value: &T,
+            ) -> Result<(), ValueError> {
+                value.serialize(&mut **self)?;
+                if let Some(last) = self.0.last_mut() {
+                    last.0 = key;
+                }
+                Ok(())
+            }
+
+            fn end(self) -> Result<(), ValueError> {
+                Ok(())
+            }
+        }
+
+        fn deserialize_raw(
+            bytes: Vec<u8>,
+            offset: usize,
+            len: usize,
+        ) -> Result<BitBuffer, ValueError> {
+            BitBuffer::deserialize(MapDeserializer::new(
+                [
+                    ("buffer", FieldVal::Bytes(bytes)),
+                    ("offset", FieldVal::Usize(offset)),
+                    ("len", FieldVal::Usize(len)),
+                ]
+                .into_iter(),
+            ))
+        }
+
+        #[test]
+        fn test_bitbuffer_serde_round_trip_and_rejects_invalid() -> Result<(), ValueError> {
+            for original in [
+                BitBuffer::empty(),
+                BitBuffer::new_set(13),
+                BitBuffer::from_iter((0..24).map(|i| i % 3 == 0)).slice(3..19),
+            ] {
+                let mut captured = CaptureStruct(Vec::new());
+                original.serialize(&mut captured)?;
+                let decoded = BitBuffer::deserialize(MapDeserializer::new(captured.0.into_iter()))?;
+                assert_eq!(decoded, original);
+                assert!(decoded.offset() < 8);
+            }
+
+            // Unnormalized offset >= 8 must fail.
+            assert!(deserialize_raw(vec![0xFF, 0xFF], 8, 4).is_err());
+            // offset + len exceeding backing bit capacity must fail.
+            assert!(deserialize_raw(vec![0xFF], 0, 9).is_err());
+            assert!(deserialize_raw(vec![0xFF], 5, 4).is_err());
+            // Overflowing offset + len must fail.
+            assert!(deserialize_raw(vec![0xFF], 1, usize::MAX).is_err());
+            Ok(())
+        }
     }
 }

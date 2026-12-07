@@ -9,6 +9,7 @@ use jni::objects::JObject;
 use jni::strings::JNIString;
 use jni::sys::JNI_FALSE;
 use jni::sys::jboolean;
+use jni::sys::jlong;
 use jni::sys::jobject;
 use vortex::error::VortexError;
 use vortex::error::vortex_err;
@@ -87,9 +88,18 @@ macro_rules! default_nan {
 default_integer!(jni::sys::jbyte);
 default_integer!(jni::sys::jshort);
 default_integer!(jni::sys::jint);
-default_integer!(jni::sys::jlong);
+default_integer!(jlong);
 default_nan!(jni::sys::jfloat);
 default_nan!(jni::sys::jdouble);
+
+/// Returns whether `ptr` is an invalid native handle sentinel: `0` (null/closed) or `-1`
+/// ([`JNIDefault::jni_default`] for `jlong`). Other negative `jlong` values are allowed because
+/// 64-bit platforms with pointer tagging (such as ARM64 TBI/MTE) can set bit 63 on valid heap
+/// addresses.
+#[inline]
+pub(crate) const fn is_invalid_handle(ptr: jlong) -> bool {
+    ptr == 0 || ptr == -1
+}
 
 // All objectful types default to null.
 impl JNIDefault for jobject {
@@ -160,5 +170,19 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         format!("panic in JNI call: {s}")
     } else {
         "panic in JNI call".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_invalid_handle;
+
+    #[test]
+    fn test_is_invalid_handle_rejects_only_null_and_default_sentinel() {
+        assert!(is_invalid_handle(0));
+        assert!(is_invalid_handle(-1));
+        assert!(!is_invalid_handle(1));
+        assert!(!is_invalid_handle(i64::MIN));
+        assert!(!is_invalid_handle(-2));
     }
 }

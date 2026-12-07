@@ -5,10 +5,12 @@ package dev.vortex.api;
 
 import dev.vortex.VortexCleaner;
 import dev.vortex.jni.NativeExpression;
+import java.lang.ref.Reference;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
+import java.util.Objects;
 import java.util.UUID;
 
 /**
@@ -26,7 +28,7 @@ public final class Expression {
     private final long pointer;
 
     private Expression(long pointer) {
-        if (pointer == 0) {
+        if (pointer == 0 || pointer == -1) {
             throw new IllegalArgumentException("invalid expression pointer");
         }
         this.pointer = pointer;
@@ -54,7 +56,11 @@ public final class Expression {
 
     /** Access a named field from a struct expression. */
     public static Expression getItem(String fieldName, Expression child) {
-        return new Expression(NativeExpression.getItem(fieldName, child.nativePointer()));
+        try {
+            return new Expression(NativeExpression.getItem(fieldName, child.nativePointer()));
+        } finally {
+            Reference.reachabilityFence(child);
+        }
     }
 
     /** Shortcut for {@code getItem(fieldName, root())}. */
@@ -79,12 +85,20 @@ public final class Expression {
 
     /** Project a subset of fields out of a struct expression. */
     public static Expression select(String[] fieldNames, Expression child) {
-        return new Expression(NativeExpression.select(fieldNames, child.nativePointer()));
+        try {
+            return new Expression(NativeExpression.select(fieldNames, child.nativePointer()));
+        } finally {
+            Reference.reachabilityFence(child);
+        }
     }
 
     /** Creates an expression that packs values into a struct with named fields. */
     public static Expression pack(String[] fieldNames, Expression[] expressions, boolean nullable) {
-        return new Expression(NativeExpression.pack(fieldNames, nativePointers(expressions), nullable));
+        try {
+            return new Expression(NativeExpression.pack(fieldNames, nativePointers(expressions), nullable));
+        } finally {
+            Reference.reachabilityFence(expressions);
+        }
     }
 
     /**
@@ -95,7 +109,11 @@ public final class Expression {
      * an earlier one with the same name. Merging zero expressions yields an empty struct.
      */
     public static Expression merge(DuplicateHandling duplicateHandling, Expression... expressions) {
-        return new Expression(NativeExpression.merge(nativePointers(expressions), duplicateHandling.tag()));
+        try {
+            return new Expression(NativeExpression.merge(nativePointers(expressions), duplicateHandling.tag()));
+        } finally {
+            Reference.reachabilityFence(expressions);
+        }
     }
 
     /**
@@ -111,7 +129,11 @@ public final class Expression {
         if (operands.length <= 0) {
             throw new IllegalArgumentException("and requires at least one operand");
         }
-        return new Expression(NativeExpression.and(nativePointers(operands)));
+        try {
+            return new Expression(NativeExpression.and(nativePointers(operands)));
+        } finally {
+            Reference.reachabilityFence(operands);
+        }
     }
 
     /** Logical OR. Requires at least one operand. */
@@ -119,11 +141,41 @@ public final class Expression {
         if (operands.length <= 0) {
             throw new IllegalArgumentException("or requires at least one operand");
         }
-        return new Expression(NativeExpression.or(nativePointers(operands)));
+        try {
+            return new Expression(NativeExpression.or(nativePointers(operands)));
+        } finally {
+            Reference.reachabilityFence(operands);
+        }
     }
 
     public static Expression binary(BinaryOp op, Expression lhs, Expression rhs) {
-        return new Expression(NativeExpression.binary(op.code(), lhs.nativePointer(), rhs.nativePointer()));
+        try {
+            return new Expression(NativeExpression.binary(op.code(), lhs.nativePointer(), rhs.nativePointer()));
+        } finally {
+            Reference.reachabilityFence(lhs);
+            Reference.reachabilityFence(rhs);
+        }
+    }
+
+    /**
+     * Compare {@code lhs} with {@code rhs}, ordering floats in {@code order}.
+     *
+     * <p>{@link #binary(BinaryOp, Expression, Expression)} orders floats in {@link FloatOrder#TOTAL_ORDER}. A query
+     * engine that pushes a float comparison down must use its own semantics, for example {@link FloatOrder#CANONICAL}
+     * for Spark; otherwise the scan can drop rows.
+     */
+    public static Expression compare(BinaryOp op, FloatOrder order, Expression lhs, Expression rhs) {
+        if (!op.isComparison()) {
+            throw new IllegalArgumentException(String.format("%s is not a comparison operator", op));
+        }
+        Objects.requireNonNull(order, "order");
+        try {
+            return new Expression(
+                    NativeExpression.compare(op.code(), order.code(), lhs.nativePointer(), rhs.nativePointer()));
+        } finally {
+            Reference.reachabilityFence(lhs);
+            Reference.reachabilityFence(rhs);
+        }
     }
 
     /**
@@ -135,19 +187,35 @@ public final class Expression {
             throw new IllegalArgumentException(
                     String.format("%s takes %s operands, got %s", function, function.arity(), operands.length));
         }
-        return new Expression(NativeExpression.spatial(function.code(), nativePointers(operands)));
+        try {
+            return new Expression(NativeExpression.spatial(function.code(), nativePointers(operands)));
+        } finally {
+            Reference.reachabilityFence(operands);
+        }
     }
 
     public static Expression not(Expression child) {
-        return new Expression(NativeExpression.not(child.nativePointer()));
+        try {
+            return new Expression(NativeExpression.not(child.nativePointer()));
+        } finally {
+            Reference.reachabilityFence(child);
+        }
     }
 
     public static Expression isNull(Expression child) {
-        return new Expression(NativeExpression.isNull(child.nativePointer()));
+        try {
+            return new Expression(NativeExpression.isNull(child.nativePointer()));
+        } finally {
+            Reference.reachabilityFence(child);
+        }
     }
 
     public static Expression isNotNull(Expression child) {
-        return new Expression(NativeExpression.isNotNull(child.nativePointer()));
+        try {
+            return new Expression(NativeExpression.isNotNull(child.nativePointer()));
+        } finally {
+            Reference.reachabilityFence(child);
+        }
     }
 
     /**
@@ -155,7 +223,12 @@ public final class Expression {
      * must be a non-nullable boolean.
      */
     public static Expression mask(Expression child, Expression mask) {
-        return new Expression(NativeExpression.mask(child.nativePointer(), mask.nativePointer()));
+        try {
+            return new Expression(NativeExpression.mask(child.nativePointer(), mask.nativePointer()));
+        } finally {
+            Reference.reachabilityFence(child);
+            Reference.reachabilityFence(mask);
+        }
     }
 
     /**
@@ -165,8 +238,13 @@ public final class Expression {
      * @param caseInsensitive whether to perform case-insensitive matching ({@code ILIKE})
      */
     public static Expression like(Expression child, Expression pattern, boolean negated, boolean caseInsensitive) {
-        return new Expression(
-                NativeExpression.like(child.nativePointer(), pattern.nativePointer(), negated, caseInsensitive));
+        try {
+            return new Expression(
+                    NativeExpression.like(child.nativePointer(), pattern.nativePointer(), negated, caseInsensitive));
+        } finally {
+            Reference.reachabilityFence(child);
+            Reference.reachabilityFence(pattern);
+        }
     }
 
     /**
@@ -177,8 +255,14 @@ public final class Expression {
      */
     public static Expression between(
             Expression value, Expression lower, Expression upper, boolean lowerStrict, boolean upperStrict) {
-        return new Expression(NativeExpression.between(
-                value.nativePointer(), lower.nativePointer(), upper.nativePointer(), lowerStrict, upperStrict));
+        try {
+            return new Expression(NativeExpression.between(
+                    value.nativePointer(), lower.nativePointer(), upper.nativePointer(), lowerStrict, upperStrict));
+        } finally {
+            Reference.reachabilityFence(value);
+            Reference.reachabilityFence(lower);
+            Reference.reachabilityFence(upper);
+        }
     }
 
     /**
@@ -191,33 +275,48 @@ public final class Expression {
      * column on the right this is a set-membership test that a constant-set kernel answers in one pass over the column,
      * however large the set.
      *
-     * @see #listContains(Expression, Expression, boolean)
+     * @see #listContains(Expression, Expression, FloatOrder)
      * @see #in(Expression, Expression)
      */
     public static Expression listContains(Expression list, Expression needle) {
-        return listContains(list, needle, /* sqlNullSemantics= */ false);
+        return listContains(list, needle, FloatOrder.TOTAL_ORDER);
     }
 
     /**
-     * {@link #listContains(Expression, Expression)} with a choice of null rules.
-     *
-     * @param sqlNullSemantics {@code false} for Vortex's rules, where a null element never matches; {@code true} for
-     *     SQL's three-valued {@code IN}, where a null element is an unknown value, so a needle that matches no element
-     *     is {@code null} rather than {@code false} whenever the list holds a null. A null needle is null, except
-     *     against an empty list with Vortex's default rules, where the result is {@code false}.
+     * {@link #listContains(Expression, Expression)} where the needle and the elements compare floats in {@code order}.
+     * The lookup stays one pass over the needles, however large the list.
      */
-    public static Expression listContains(Expression list, Expression needle, boolean sqlNullSemantics) {
-        return new Expression(
-                NativeExpression.listContains(list.nativePointer(), needle.nativePointer(), sqlNullSemantics));
+    public static Expression listContains(Expression list, Expression needle, FloatOrder order) {
+        Objects.requireNonNull(order, "order");
+        try {
+            return new Expression(
+                    NativeExpression.listContains(list.nativePointer(), needle.nativePointer(), order.code()));
+        } finally {
+            Reference.reachabilityFence(list);
+            Reference.reachabilityFence(needle);
+        }
     }
 
     /**
-     * SQL {@code value IN (list)}: {@link #listContains(Expression, Expression, boolean)} with SQL null semantics and
-     * the operands in SQL order. A null {@code value} is null, and so is a non-match against a list that holds a null;
-     * both filter the row out of a scan.
+     * SQL {@code value IN (list)} with SQL three-valued null semantics and the operands in SQL order. A null
+     * {@code value} is null, and so is a non-match against a list that holds a null; both filter the row out of a scan.
      */
     public static Expression in(Expression value, Expression list) {
-        return listContains(list, value, /* sqlNullSemantics= */ true);
+        return in(value, list, FloatOrder.TOTAL_ORDER);
+    }
+
+    /**
+     * {@link #in(Expression, Expression)} where {@code value} and the elements compare floats in {@code order}, for
+     * example {@link FloatOrder#CANONICAL}.
+     */
+    public static Expression in(Expression value, Expression list, FloatOrder order) {
+        Objects.requireNonNull(order, "order");
+        try {
+            return new Expression(NativeExpression.inList(value.nativePointer(), list.nativePointer(), order.code()));
+        } finally {
+            Reference.reachabilityFence(value);
+            Reference.reachabilityFence(list);
+        }
     }
 
     /**
@@ -380,19 +479,27 @@ public final class Expression {
         return new Expression(NativeExpression.literalTime(0L, unit.tag(), true));
     }
 
-    /**
-     * Create a geometry literal from its OGC Well-Known Binary (WKB) encoding, for use with Vortex's spatial functions
-     * and predicate pushdown over geometry columns.
-     *
-     * <p>The value is decoded into the native Vortex geometry type matching its kind: Point, LineString, Polygon,
-     * MultiPoint, MultiLineString or MultiPolygon, in XY with no coordinate reference system. Geometry collections and
-     * malformed WKB are rejected.
-     */
+    /** Create an unreferenced geometry literal. See {@link #literalGeometry(byte[], String)}. */
     public static Expression literalGeometry(byte[] wkb) {
+        return literalGeometry(wkb, null);
+    }
+
+    /**
+     * Create a native XY geometry literal from its OGC Well-Known Binary (WKB) encoding. Geometry collections and
+     * malformed WKB are rejected.
+     *
+     * @param wkb the geometry's WKB encoding
+     * @param crs the coordinate reference system, or {@code null} for unreferenced geometry. Use the exact CRS of the
+     *     other operand when comparing geometries. This does not transform the coordinates.
+     */
+    public static Expression literalGeometry(byte[] wkb, String crs) {
         if (wkb == null) {
             throw new IllegalArgumentException("geometry literal WKB must not be null");
         }
-        return new Expression(NativeExpression.literalGeometry(wkb));
+        return new Expression(
+                crs == null
+                        ? NativeExpression.literalGeometry(wkb)
+                        : NativeExpression.literalGeometryWithCrs(wkb, crs));
     }
 
     /**
@@ -449,8 +556,13 @@ public final class Expression {
      * {@code elementsNullable}, and every element, which must itself be a literal, is cast to it.
      */
     public static Expression literalList(Expression elementType, boolean elementsNullable, Expression... elements) {
-        return new Expression(NativeExpression.literalList(
-                nativePointers(elements), elementType.nativePointer(), elementsNullable, false));
+        try {
+            return new Expression(NativeExpression.literalList(
+                    nativePointers(elements), elementType.nativePointer(), elementsNullable, false));
+        } finally {
+            Reference.reachabilityFence(elementType);
+            Reference.reachabilityFence(elements);
+        }
     }
 
     /**
@@ -462,50 +574,92 @@ public final class Expression {
      * value is a count of that type's unit, as in {@link #literalTimestamp(long, TimeUnit, String)}.
      */
     public static Expression literalLongList(Expression elementType, boolean withNull, long[] values) {
-        return new Expression(NativeExpression.literalListI64(values, elementType.nativePointer(), withNull, withNull));
+        try {
+            return new Expression(
+                    NativeExpression.literalListI64(values, elementType.nativePointer(), withNull, withNull));
+        } finally {
+            Reference.reachabilityFence(elementType);
+        }
     }
 
     /** {@link #literalLongList(Expression, boolean, long[])} for booleans. */
     public static Expression literalBooleanList(Expression elementType, boolean withNull, boolean[] values) {
-        return new Expression(
-                NativeExpression.literalListBool(values, elementType.nativePointer(), withNull, withNull));
+        try {
+            return new Expression(
+                    NativeExpression.literalListBool(values, elementType.nativePointer(), withNull, withNull));
+        } finally {
+            Reference.reachabilityFence(elementType);
+        }
     }
 
     /** {@link #literalLongList(Expression, boolean, long[])} for 8-bit integers. */
     public static Expression literalByteList(Expression elementType, boolean withNull, byte[] values) {
-        return new Expression(NativeExpression.literalListI8(values, elementType.nativePointer(), withNull, withNull));
+        try {
+            return new Expression(
+                    NativeExpression.literalListI8(values, elementType.nativePointer(), withNull, withNull));
+        } finally {
+            Reference.reachabilityFence(elementType);
+        }
     }
 
     /** {@link #literalLongList(Expression, boolean, long[])} for 16-bit integers. */
     public static Expression literalShortList(Expression elementType, boolean withNull, short[] values) {
-        return new Expression(NativeExpression.literalListI16(values, elementType.nativePointer(), withNull, withNull));
+        try {
+            return new Expression(
+                    NativeExpression.literalListI16(values, elementType.nativePointer(), withNull, withNull));
+        } finally {
+            Reference.reachabilityFence(elementType);
+        }
     }
 
     /** {@link #literalLongList(Expression, boolean, long[])} for 32-bit integers. */
     public static Expression literalIntList(Expression elementType, boolean withNull, int[] values) {
-        return new Expression(NativeExpression.literalListI32(values, elementType.nativePointer(), withNull, withNull));
+        try {
+            return new Expression(
+                    NativeExpression.literalListI32(values, elementType.nativePointer(), withNull, withNull));
+        } finally {
+            Reference.reachabilityFence(elementType);
+        }
     }
 
     /** {@link #literalLongList(Expression, boolean, long[])} for 32-bit floats. */
     public static Expression literalFloatList(Expression elementType, boolean withNull, float[] values) {
-        return new Expression(NativeExpression.literalListF32(values, elementType.nativePointer(), withNull, withNull));
+        try {
+            return new Expression(
+                    NativeExpression.literalListF32(values, elementType.nativePointer(), withNull, withNull));
+        } finally {
+            Reference.reachabilityFence(elementType);
+        }
     }
 
     /** {@link #literalLongList(Expression, boolean, long[])} for 64-bit floats. */
     public static Expression literalDoubleList(Expression elementType, boolean withNull, double[] values) {
-        return new Expression(NativeExpression.literalListF64(values, elementType.nativePointer(), withNull, withNull));
+        try {
+            return new Expression(
+                    NativeExpression.literalListF64(values, elementType.nativePointer(), withNull, withNull));
+        } finally {
+            Reference.reachabilityFence(elementType);
+        }
     }
 
     /** {@link #literalLongList(Expression, boolean, long[])} for strings. */
     public static Expression literalStringList(Expression elementType, boolean withNull, String[] values) {
-        return new Expression(
-                NativeExpression.literalListUtf8(values, elementType.nativePointer(), withNull, withNull));
+        try {
+            return new Expression(
+                    NativeExpression.literalListUtf8(values, elementType.nativePointer(), withNull, withNull));
+        } finally {
+            Reference.reachabilityFence(elementType);
+        }
     }
 
     /** Null list literal. See {@link #literalList(Expression, boolean, Expression...)} for the element dtype. */
     public static Expression nullLiteralList(Expression elementType, boolean elementsNullable) {
-        return new Expression(
-                NativeExpression.literalList(new long[0], elementType.nativePointer(), elementsNullable, true));
+        try {
+            return new Expression(
+                    NativeExpression.literalList(new long[0], elementType.nativePointer(), elementsNullable, true));
+        } finally {
+            Reference.reachabilityFence(elementType);
+        }
     }
 
     /**
@@ -514,8 +668,13 @@ public final class Expression {
      */
     public static Expression literalFixedSizeList(
             Expression elementType, boolean elementsNullable, Expression... elements) {
-        return new Expression(NativeExpression.literalFixedSizeList(
-                nativePointers(elements), elementType.nativePointer(), elementsNullable, elements.length, false));
+        try {
+            return new Expression(NativeExpression.literalFixedSizeList(
+                    nativePointers(elements), elementType.nativePointer(), elementsNullable, elements.length, false));
+        } finally {
+            Reference.reachabilityFence(elementType);
+            Reference.reachabilityFence(elements);
+        }
     }
 
     /** Null fixed-size list literal of {@code size} elements. */
@@ -523,8 +682,12 @@ public final class Expression {
         if (size < 0) {
             throw new IllegalArgumentException(String.format("fixed-size list size must not be negative: %s", size));
         }
-        return new Expression(NativeExpression.literalFixedSizeList(
-                new long[0], elementType.nativePointer(), elementsNullable, size, true));
+        try {
+            return new Expression(NativeExpression.literalFixedSizeList(
+                    new long[0], elementType.nativePointer(), elementsNullable, size, true));
+        } finally {
+            Reference.reachabilityFence(elementType);
+        }
     }
 
     /** Create a struct literal. Each field must be a literal expression; its dtype becomes the field's dtype. */
@@ -533,7 +696,11 @@ public final class Expression {
             throw new IllegalArgumentException(
                     String.format("struct literal has %s field names but %s fields", fieldNames.length, fields.length));
         }
-        return new Expression(NativeExpression.literalStruct(fieldNames, nativePointers(fields), false));
+        try {
+            return new Expression(NativeExpression.literalStruct(fieldNames, nativePointers(fields), false));
+        } finally {
+            Reference.reachabilityFence(fields);
+        }
     }
 
     /**
@@ -545,7 +712,11 @@ public final class Expression {
             throw new IllegalArgumentException(String.format(
                     "struct literal has %s field names but %s field types", fieldNames.length, fieldTypes.length));
         }
-        return new Expression(NativeExpression.literalStruct(fieldNames, nativePointers(fieldTypes), true));
+        try {
+            return new Expression(NativeExpression.literalStruct(fieldNames, nativePointers(fieldTypes), true));
+        } finally {
+            Reference.reachabilityFence(fieldTypes);
+        }
     }
 
     /**
@@ -560,19 +731,36 @@ public final class Expression {
             throw new IllegalArgumentException(
                     String.format("map literal has %s keys but %s values", keys.length, values.length));
         }
-        return new Expression(NativeExpression.literalMap(
-                nativePointers(keys),
-                nativePointers(values),
-                keyType.nativePointer(),
-                valueType.nativePointer(),
-                valuesNullable,
-                false));
+        try {
+            return new Expression(NativeExpression.literalMap(
+                    nativePointers(keys),
+                    nativePointers(values),
+                    keyType.nativePointer(),
+                    valueType.nativePointer(),
+                    valuesNullable,
+                    false));
+        } finally {
+            Reference.reachabilityFence(keyType);
+            Reference.reachabilityFence(valueType);
+            Reference.reachabilityFence(keys);
+            Reference.reachabilityFence(values);
+        }
     }
 
     /** Null map literal. See {@link #literalMap} for how the key and value dtypes are derived. */
     public static Expression nullLiteralMap(Expression keyType, Expression valueType, boolean valuesNullable) {
-        return new Expression(NativeExpression.literalMap(
-                new long[0], new long[0], keyType.nativePointer(), valueType.nativePointer(), valuesNullable, true));
+        try {
+            return new Expression(NativeExpression.literalMap(
+                    new long[0],
+                    new long[0],
+                    keyType.nativePointer(),
+                    valueType.nativePointer(),
+                    valuesNullable,
+                    true));
+        } finally {
+            Reference.reachabilityFence(keyType);
+            Reference.reachabilityFence(valueType);
+        }
     }
 
     private static long[] nativePointers(Expression[] exprs) {
@@ -597,6 +785,48 @@ public final class Expression {
         private final byte code;
 
         BinaryOp(byte code) {
+            this.code = code;
+        }
+
+        public byte code() {
+            return code;
+        }
+
+        /** Whether this operator compares its operands. */
+        public boolean isComparison() {
+            return code <= LTE.code;
+        }
+    }
+
+    /**
+     * How a comparison orders floats; codes must match the Rust JNI table. Integer, decimal, boolean, and string
+     * comparisons give the same result in each order.
+     */
+    public enum FloatOrder {
+        /**
+         * {@code -0.0 = +0.0}, and {@code NaN} values are ordered by sign and payload, as in Rust's
+         * {@code f64::total_cmp}.
+         */
+        ZEROS_EQUAL((byte) 0),
+        /**
+         * {@code -0.0 = +0.0}, and all {@code NaN} values are equal and greater than all other values. Spark SQL uses
+         * this order.
+         */
+        CANONICAL((byte) 1),
+        /**
+         * {@code -0.0 = +0.0}, and {@code NaN} is unordered, as in IEEE 754: each comparison is false, except
+         * {@code !=}.
+         */
+        IEEE754((byte) 2),
+        /**
+         * The Vortex default: the total order over the bit patterns, as in Rust's {@code f64::total_cmp}, so
+         * {@code -0.0 < +0.0}.
+         */
+        TOTAL_ORDER((byte) 3);
+
+        private final byte code;
+
+        FloatOrder(byte code) {
             this.code = code;
         }
 

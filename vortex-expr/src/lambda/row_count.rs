@@ -11,6 +11,7 @@ use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -72,6 +73,16 @@ impl ScalarFnVTable for RowCount {
 
     fn return_dtype(&self, _options: &Self::Options, _args: &[DType]) -> VortexResult<DType> {
         Ok(DType::Primitive(PType::U64, Nullability::NonNullable))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        _args: &[DType],
+    ) -> bool {
+        // Placeholder substituted before execution.
+        false
     }
 
     fn execute(

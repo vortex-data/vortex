@@ -8,6 +8,7 @@ use vortex_error::vortex_ensure;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::array::ArrayDataRef;
 use crate::array::ArrayView;
 use crate::array::VTable;
 use crate::arrays::Constant;
@@ -17,9 +18,13 @@ use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::builtins::ArrayBuiltins;
+use crate::dtype::DType;
 use crate::kernel::ExecuteParentKernel;
+use crate::kernel::SupportsFn;
 use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::scalar::Scalar;
+use crate::scalar_fn::EmptyOptions;
+use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::fill_null::FillNull as FillNullExpr;
 use crate::validity::Validity;
 
@@ -53,6 +58,35 @@ pub trait FillNullKernel: VTable {
         fill_value: &Scalar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>>;
+
+    /// Returns whether [`fill_null`](Self::fill_null) fills arrays of `input` with a fill of
+    /// `fill`. Implementations must check that `input` matches this encoding's dtype.
+    ///
+    /// [`FillNullExecuteAdaptor`] answers [`ExecuteParentKernel::supports`] with it, once
+    /// [`fill_dtype_matches`] holds. `supports` answers for nested fills, such as an extension's
+    /// storage.
+    fn supports(_supports: SupportsFn<'_>, _input: &DType, _fill: &DType) -> bool {
+        false
+    }
+}
+
+/// Returns whether `fill` is a fill dtype for `input`: the input dtype with any nullability.
+///
+/// fill_null returns `input` with the nullability of `fill`, but a fill with other nested
+/// nullabilities would return its own dtype, and a null input has no non-null fill.
+pub fn fill_dtype_matches(input: &DType, fill: &DType) -> bool {
+    !matches!(input, DType::Null)
+        && (fill.is_nullable() || input.has_non_nullable_form())
+        && input.as_nullable() == fill.as_nullable()
+}
+
+/// Returns whether filling the nulls of `input` with a fill of `fill` is supported.
+/// Implementations of [`FillNullKernel::supports`] call this for the dtypes nested in theirs.
+pub(crate) fn fill_null_supported(supports: SupportsFn<'_>, input: &DType, fill: &DType) -> bool {
+    supports(
+        &ArrayDataRef::from(&FillNullExpr.bind(EmptyOptions)),
+        &[input.clone(), fill.clone()],
+    )
 }
 
 /// Short-circuits fill_null for the inputs that need no encoding-specific work.
@@ -172,5 +206,100 @@ where
             return Ok(Some(result));
         }
         <V as FillNullKernel>::fill_null(array, fill_value, ctx)
+    }
+
+    fn supports(
+        &self,
+        supports: SupportsFn<'_>,
+        _parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
+        match children {
+            [input, fill] => {
+                fill_dtype_matches(input, fill)
+                    && <V as FillNullKernel>::supports(supports, input, fill)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::LazyLock;
+
+    use rstest::rstest;
+    use vortex_error::VortexExpect;
+    use vortex_session::VortexSession;
+
+    use crate::dtype::DType;
+    use crate::dtype::DecimalDType;
+    use crate::dtype::Nullability;
+    use crate::dtype::Nullability::NonNullable;
+    use crate::dtype::Nullability::Nullable;
+    use crate::dtype::PType;
+    use crate::dtype::UnionVariants;
+    use crate::extension::tests::extension_dtype;
+    use crate::optimizer::kernels::ArrayKernelsExt;
+    use crate::optimizer::kernels::KernelSession;
+    use crate::scalar_fn::EmptyOptions;
+    use crate::scalar_fn::ScalarFnVTableExt;
+    use crate::scalar_fn::builtin::fill_null::FillNull;
+
+    static SESSION: LazyLock<VortexSession> =
+        LazyLock::new(|| VortexSession::empty().with::<KernelSession>());
+
+    fn int(nullability: Nullability) -> DType {
+        DType::Primitive(PType::I32, nullability)
+    }
+
+    fn decimal(nullability: Nullability) -> DType {
+        DType::Decimal(DecimalDType::new(10, 2), nullability)
+    }
+
+    fn extension(nullability: Nullability) -> DType {
+        DType::Extension(
+            extension_dtype(vec![0], DType::Primitive(PType::I64, nullability))
+                .expect("build generic extension dtype"),
+        )
+    }
+
+    fn union() -> DType {
+        let variants = UnionVariants::try_new(["num"].into(), vec![int(NonNullable)], vec![0])
+            .vortex_expect("valid union variants");
+        DType::Union(variants, Nullable)
+    }
+
+    fn struct_(nullability: Nullability) -> DType {
+        DType::struct_([("a", int(Nullable))], nullability)
+    }
+
+    /// The fills the canonical fill_null kernels of vortex-array declare. Nested dtypes other than
+    /// extensions need the kernels of `vortex-functions`.
+    #[rstest]
+    #[case::int(vec![int(Nullable), int(NonNullable)], true)]
+    #[case::nullable_fill(vec![int(Nullable), int(Nullable)], true)]
+    #[case::utf8(vec![DType::Utf8(Nullable), DType::Utf8(NonNullable)], true)]
+    #[case::decimal(vec![decimal(Nullable), decimal(NonNullable)], true)]
+    #[case::bool(vec![DType::Bool(Nullable), DType::Bool(NonNullable)], true)]
+    #[case::foreign_extension(vec![extension(Nullable), extension(Nullable)], true)]
+    #[case::foreign_extension_narrowing(vec![extension(Nullable), extension(NonNullable)], false)]
+    #[case::null(vec![DType::Null, DType::Null], false)]
+    #[case::union(vec![union(), union()], false)]
+    #[case::variant(vec![DType::Variant(Nullable), DType::Variant(NonNullable)], false)]
+    #[case::base_type_mismatch(vec![int(Nullable), DType::Primitive(PType::I64, NonNullable)], false)]
+    #[case::foreign_extension_with_storage_fill(
+        vec![extension(Nullable), DType::Primitive(PType::I64, NonNullable)],
+        false
+    )]
+    #[case::struct_without_functions(vec![struct_(Nullable), struct_(NonNullable)], false)]
+    #[case::wrong_arity(vec![int(Nullable)], false)]
+    fn fill_null_supports(#[case] args: Vec<DType>, #[case] supported: bool) {
+        assert_eq!(
+            SESSION
+                .kernels()
+                .supports(&FillNull.bind(EmptyOptions), &args),
+            supported
+        );
     }
 }

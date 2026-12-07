@@ -16,6 +16,8 @@
 //! Blocks are borrowed bytes and a [`BlockType`]. Viewing them as values is the job of `cast`, which
 //! holds the runtime's reinterpretations of memory.
 
+use std::any::Any;
+use std::cell::RefCell;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
@@ -37,13 +39,19 @@ use crate::match_each_unsigned_integer_ptype;
 use crate::patches::Patches;
 
 mod cast;
+mod chain;
+#[cfg(test)]
+mod executor_tests;
 mod program;
 #[cfg(test)]
 mod tests;
 mod validity;
 mod value;
 
+pub(crate) use chain::FusedChain;
+pub(crate) use chain::fusable_ptype;
 pub use program::BlockProgram;
+pub(crate) use program::overwrites_in_place;
 pub use validity::BlockValidity;
 pub use value::BlockType;
 pub use value::BlockValue;
@@ -52,14 +60,35 @@ pub(crate) use value::sealed;
 /// The most rows a block holds.
 pub const BLOCK_LEN: usize = 1024;
 
+/// The executor fuses only chains longer than this: shorter ones have intermediates that stay in
+/// L1, so a program would save no memory traffic and cost more than it saves.
+pub(crate) const MAX_UNFUSED_LEN: usize = 2 * BLOCK_LEN;
+
 /// Scratch for one block of values of any primitive type.
 #[repr(C, align(64))]
 pub struct BlockBuf([u8; BLOCK_LEN * 8]);
 
+thread_local! {
+    /// Scratch that finished programs returned, so the next programs on this thread reuse it
+    /// instead of zeroing new blocks.
+    static SPARE_SCRATCH: RefCell<Vec<Box<BlockBuf>>> = const { RefCell::new(Vec::new()) };
+}
+
 impl BlockBuf {
-    /// Zeroed scratch for one block.
-    pub(crate) fn new_boxed() -> Box<Self> {
-        Box::new(Self([0; BLOCK_LEN * 8]))
+    /// Scratch for one block, holding whatever a previous program left in it.
+    pub(crate) fn take() -> Box<Self> {
+        SPARE_SCRATCH
+            .with_borrow_mut(Vec::pop)
+            .unwrap_or_else(|| Box::new(Self([0; BLOCK_LEN * 8])))
+    }
+
+    /// Return scratch for a later program on this thread to [`take`](Self::take).
+    pub(crate) fn give_back(scratch: Box<Self>) {
+        SPARE_SCRATCH.with_borrow_mut(|spare| {
+            if spare.len() < 2 {
+                spare.push(scratch);
+            }
+        });
     }
 
     /// The scratch as `len` values of `T`, to fill.
@@ -320,6 +349,23 @@ pub enum SourceBlock<'s> {
 
 /// The start of a program: emits an array's own values, block by block, in row order.
 pub trait BlockSource: Send {
+    /// Incorporate a same-type op into this source's fills. Returning false leaves the source
+    /// unchanged. After accepting an op, every path that emits values must include its effect,
+    /// including direct output and any buffer returned by `take_buffer`.
+    ///
+    /// The program offers each op above the source in turn until the source declines one, so a
+    /// source that has absorbed an op is offered the next. It must apply each op it accepts after
+    /// those it accepted before, or decline it.
+    fn try_absorb(&mut self, _op: &dyn BlockOp) -> bool {
+        false
+    }
+
+    /// Offer to decode directly into the final buffer, for a program with no op or one op that
+    /// overwrites the source's values in place.
+    fn output_source(&mut self) -> Option<&mut dyn OutputBlockSource> {
+        None
+    }
+
     /// The validity of the source's rows, which each block's starts from.
     fn validity(&self) -> &Mask;
 
@@ -353,9 +399,26 @@ pub trait BlockSource: Send {
     }
 }
 
+/// A source that can write its rows into a block of the result buffer.
+pub trait OutputBlockSource {
+    /// Fill all the requested rows, applying any changes to source validity.
+    fn fill_output<'a>(
+        &mut self,
+        rows: Range<usize>,
+        output: BlockOut<'a>,
+        validity: &mut BlockValidity<'_>,
+    ) -> VortexResult<Written<'a>>;
+}
+
 /// A transform of one block of values into another: of their rows' values, and of their
 /// validity where it changes it.
-pub trait BlockOp: Send {
+pub trait BlockOp: Send + Any {
+    /// Whether to start a program for this op alone. Ops in a longer chain can also save
+    /// the next consumer from materializing this op's output.
+    fn fuse_standalone(&self, _rows: usize) -> bool {
+        true
+    }
+
     /// Write the op's values for the block's rows, and edit their validity in `block.validity`
     /// if the op changes it.
     ///

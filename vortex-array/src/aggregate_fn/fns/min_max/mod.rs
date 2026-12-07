@@ -59,7 +59,7 @@ static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "
 /// NaN; an exact `Stat::NaNCount` statistic shortcircuits the NaN scan in either direction. The
 /// same applies to extension arrays stored as floats.
 ///
-/// The result scalars have the non-nullable version of the array dtype.
+/// The result scalars use the non-nullable form of the array dtype when one exists.
 /// This will update the stats set of the array as a side effect.
 pub fn min_max(
     array: &ArrayRef,
@@ -92,10 +92,10 @@ pub fn min_max(
     let cached_min = array.statistics().get(Stat::Min).as_exact();
     let cached_max = array.statistics().get(Stat::Max).as_exact();
     if let Some((min, max)) = cached_min.zip(cached_max) {
-        let non_nullable_dtype = array.dtype().as_nonnullable();
+        let value_dtype = minmax_value_dtype(array.dtype());
         return Ok(Some(MinMaxResult {
-            min: min.cast(&non_nullable_dtype)?,
-            max: max.cast(&non_nullable_dtype)?,
+            min: min.cast(&value_dtype)?,
+            max: max.cast(&value_dtype)?,
         }));
     }
 
@@ -175,15 +175,13 @@ pub(crate) fn has_nan_values(dtype: &DType) -> bool {
     }
 }
 
-/// A non-nullable NaN scalar of `dtype`, a float or an extension type stored as a float.
+/// A NaN scalar of `dtype`, a float or an extension type stored as a float.
 ///
 /// Returns an error if an extension dtype rejects NaN.
 pub(crate) fn nan_scalar(dtype: &DType) -> VortexResult<Scalar> {
     if let DType::Extension(ext_dtype) = dtype {
-        return Scalar::try_extension_ref(
-            ext_dtype.with_nullability(Nullability::NonNullable),
-            nan_scalar(ext_dtype.storage_dtype())?,
-        );
+        let storage_nan = nan_scalar(ext_dtype.storage_dtype())?;
+        return Scalar::try_new(minmax_value_dtype(dtype), storage_nan.into_value());
     }
 
     Ok(match dtype.as_ptype() {
@@ -234,7 +232,8 @@ impl MinMaxResult {
 
 /// Compute the min and max of an array.
 ///
-/// Returns a nullable struct scalar `{min: T, max: T}` where `T` is the non-nullable input dtype.
+/// Returns a nullable struct scalar `{min: T, max: T}`, where `T` is the non-nullable form of the
+/// input dtype when one exists.
 /// The struct is null when the array is empty or all-null.
 ///
 /// NaN handling for float inputs is controlled by [`NumericalAggregateOpts`]: with `skip_nans` (the
@@ -297,18 +296,22 @@ impl MinMaxPartial {
     }
 }
 
-/// Creates the struct dtype `{min: T, max: T}` (nullable) used for min/max aggregate results.
+/// Creates the nullable struct dtype `{min: T, max: T}` used for min/max aggregate results.
 pub fn make_minmax_dtype(element_dtype: &DType) -> DType {
+    let value_dtype = minmax_value_dtype(element_dtype);
+
     DType::Struct(
-        StructFields::new(
-            NAMES.clone(),
-            vec![
-                element_dtype.as_nonnullable(),
-                element_dtype.as_nonnullable(),
-            ],
-        ),
+        StructFields::new(NAMES.clone(), vec![value_dtype.clone(), value_dtype]),
         Nullability::Nullable,
     )
+}
+
+fn minmax_value_dtype(dtype: &DType) -> DType {
+    if dtype.has_non_nullable_form() {
+        dtype.as_nonnullable()
+    } else {
+        dtype.clone()
+    }
 }
 
 fn minmax_supported_dtype(input_dtype: &DType) -> bool {
@@ -487,8 +490,7 @@ impl AggregateFnVTable for MinMax {
                     }
                     return Ok(());
                 }
-                let non_nullable_dtype = scalar.dtype().as_nonnullable();
-                let cast = scalar.cast(&non_nullable_dtype)?;
+                let cast = scalar.cast(&minmax_value_dtype(scalar.dtype()))?;
                 partial.merge(
                     args,
                     Some(MinMaxResult {
@@ -514,6 +516,7 @@ impl AggregateFnVTable for MinMax {
                 | Canonical::List(_)
                 | Canonical::Map(_)
                 | Canonical::FixedSizeList(_)
+                | Canonical::FixedSizeBinary(_)
                 | Canonical::Variant(_) => {
                     vortex_bail!("Unsupported canonical type for min_max: {}", batch.dtype())
                 }
@@ -574,7 +577,6 @@ mod tests {
     use crate::arrays::ListArray;
     use crate::arrays::NullArray;
     use crate::arrays::PrimitiveArray;
-    use crate::arrays::TemporalArray;
     use crate::arrays::VarBinArray;
     use crate::dtype::BigCast;
     use crate::dtype::DType;
@@ -584,7 +586,6 @@ mod tests {
     use crate::dtype::extension::ExtDType;
     use crate::dtype::extension::ExtId;
     use crate::dtype::extension::ExtVTable;
-    use crate::extension::datetime::TimeUnit;
     use crate::match_each_decimal_value_type;
     use crate::scalar::DecimalValue;
     use crate::scalar::Scalar;
@@ -607,30 +608,6 @@ mod tests {
                 max: 3.into()
             })
         );
-        Ok(())
-    }
-
-    #[test]
-    fn test_timestamp_min_max_beyond_jiff_range() -> VortexResult<()> {
-        // Midnight on 9999-12-31 UTC.
-        const END_OF_9999_US: i64 = 253_402_214_400_000_000;
-        let timestamps = TemporalArray::new_timestamp(
-            PrimitiveArray::from_iter([0i64, END_OF_9999_US]).into_array(),
-            TimeUnit::Microseconds,
-            None,
-        )
-        .into_array();
-        let mut ctx = SESSION.create_execution_ctx();
-        let MinMaxResult { min, max } =
-            min_max(&timestamps, &mut ctx, NumericalAggregateOpts::default())?
-                .vortex_expect("two non-null timestamps have min and max");
-
-        assert_eq!(min.as_extension().to_storage_scalar(), 0i64.into());
-        assert_eq!(
-            max.as_extension().to_storage_scalar(),
-            END_OF_9999_US.into()
-        );
-
         Ok(())
     }
 
@@ -713,6 +690,63 @@ mod tests {
             min_max(&p, &mut ctx, NumericalAggregateOpts::default())?,
             None
         );
+        Ok(())
+    }
+
+    /// The null rows hold the type's extremes, which the masked integer kernel must not read,
+    /// in a full 64-row word and in the partial word after it.
+    #[test]
+    fn integer_min_max_ignores_values_under_nulls() -> VortexResult<()> {
+        let values: Buffer<i16> = (0..100)
+            .map(|i| match i % 6 {
+                0 => i16::MIN,
+                3 => i16::MAX,
+                _ => i,
+            })
+            .collect();
+        let array = PrimitiveArray::new(values, Validity::from_iter((0..100).map(|i| i % 3 != 0)));
+        let result = min_max(
+            &array.into_array(),
+            &mut SESSION.create_execution_ctx(),
+            NumericalAggregateOpts::default(),
+        )?
+        .vortex_expect("has valid rows");
+        assert_eq!(i16::try_from(&result.min)?, 1);
+        assert_eq!(i16::try_from(&result.max)?, 98);
+        Ok(())
+    }
+
+    /// The null rows hold infinities and NaNs, which the masked float kernel must not read, in a
+    /// full 64-row word and in the partial word after it. Valid NaNs are skipped by default.
+    #[test]
+    fn float_min_max_ignores_values_under_nulls() -> VortexResult<()> {
+        let values: Buffer<f64> = (0..100)
+            .map(|i| match i % 6 {
+                0 => f64::NEG_INFINITY,
+                3 => f64::INFINITY,
+                4 if i == 4 => f64::NAN,
+                _ => f64::from(i) - 50.5,
+            })
+            .collect();
+        let validity = Validity::from_iter((0..100).map(|i| i % 3 != 0));
+        let array = PrimitiveArray::new(values, validity).into_array();
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let result = min_max(&array, &mut ctx, NumericalAggregateOpts::default())?
+            .vortex_expect("has valid rows");
+        assert_eq!(f64::try_from(&result.min)?, -49.5);
+        assert_eq!(f64::try_from(&result.max)?, 47.5);
+
+        // Including NaNs, the valid NaN poisons both extrema.
+        let mut acc = Accumulator::try_new(
+            MinMax,
+            NumericalAggregateOpts::include_nans(),
+            array.dtype().clone(),
+        )?;
+        acc.accumulate(&array, &mut ctx)?;
+        let result = MinMaxResult::from_scalar(&acc.finish()?)?.vortex_expect("has valid rows");
+        assert!(f64::try_from(&result.min)?.is_nan());
+        assert!(f64::try_from(&result.max)?.is_nan());
         Ok(())
     }
 
@@ -830,6 +864,87 @@ mod tests {
         let result = result.vortex_expect("should have result");
         assert!(f64::try_from(&result.min.cast(&result.min.dtype().as_nullable())?)?.is_nan());
         assert!(f64::try_from(&result.max.cast(&result.max.dtype().as_nullable())?)?.is_nan());
+        Ok(())
+    }
+
+    /// The null rows hold NaNs and extremes, which the masked float kernel must not read, in a
+    /// full 64-row word and in the partial word after it, whether NaNs are skipped or not.
+    #[test]
+    fn float_min_max_ignores_nans_under_nulls() -> VortexResult<()> {
+        let values: Buffer<f64> = (0..100)
+            .map(|i| match i % 6 {
+                0 => f64::NEG_INFINITY,
+                3 => f64::NAN,
+                _ => f64::from(i),
+            })
+            .collect();
+        let array = PrimitiveArray::new(values, Validity::from_iter((0..100).map(|i| i % 3 != 0)));
+        let mut ctx = SESSION.create_execution_ctx();
+        for options in [NumericalAggregateOpts::default(), KEEP_NANS] {
+            let result =
+                min_max(&array.clone().into_array(), &mut ctx, options)?.vortex_expect("valid");
+            assert_eq!(f64::try_from(&result.min)?, 1.0);
+            assert_eq!(f64::try_from(&result.max)?, 98.0);
+        }
+        Ok(())
+    }
+
+    /// The total order puts `-0.0` below `0.0`, although they compare equal as floats.
+    #[rstest]
+    #[case::negative_zero_is_the_min(&[0.0, 1.0, -0.0, 0.0], -0.0, 1.0)]
+    #[case::positive_zero_is_the_max(&[-1.0, -0.0, 0.0, -0.0], -1.0, 0.0)]
+    #[case::negative_zero_alone(&[-0.0, -0.0], -0.0, -0.0)]
+    #[case::positive_zero_alone(&[0.0, 0.0], 0.0, 0.0)]
+    fn float_min_max_orders_signed_zeros(
+        #[case] values: &[f32],
+        #[case] min: f32,
+        #[case] max: f32,
+    ) -> VortexResult<()> {
+        let array = PrimitiveArray::from_iter(values.iter().copied()).into_array();
+        let mut ctx = SESSION.create_execution_ctx();
+        let result =
+            min_max(&array, &mut ctx, NumericalAggregateOpts::default())?.vortex_expect("valid");
+        assert_eq!(f32::try_from(&result.min)?.to_bits(), min.to_bits());
+        assert_eq!(f32::try_from(&result.max)?.to_bits(), max.to_bits());
+        Ok(())
+    }
+
+    /// Infinities are values, not NaNs, so they never poison the result.
+    #[test]
+    fn float_min_max_of_infinities_is_not_poisoned() -> VortexResult<()> {
+        let array = PrimitiveArray::new(
+            buffer![1.0f64, f64::INFINITY, -2.0, f64::NEG_INFINITY],
+            Validity::from_iter([true, true, true, false]),
+        )
+        .into_array();
+        let mut ctx = SESSION.create_execution_ctx();
+        let result = min_max(&array, &mut ctx, KEEP_NANS)?.vortex_expect("valid");
+        assert_eq!(f64::try_from(&result.min)?, -2.0);
+        assert_eq!(f64::try_from(&result.max)?, f64::INFINITY);
+        Ok(())
+    }
+
+    /// A valid NaN after the first valid value still poisons, and only NaN values is no result
+    /// when they are skipped.
+    #[test]
+    fn float_min_max_masked_nans() -> VortexResult<()> {
+        let validity = || Validity::from_iter((0..70).map(|i| i % 2 == 0));
+        let late_nan: Buffer<f64> = (0..70)
+            .map(|i| if i == 66 { f64::NAN } else { f64::from(i) })
+            .collect();
+        let only_nans: Buffer<f64> = (0..70)
+            .map(|i| if i % 2 == 0 { f64::NAN } else { f64::from(i) })
+            .collect();
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let late_nan = PrimitiveArray::new(late_nan, validity()).into_array();
+        assert_poisoned(min_max(&late_nan, &mut ctx, KEEP_NANS)?)?;
+        let skipped =
+            min_max(&late_nan, &mut ctx, NumericalAggregateOpts::default())?.vortex_expect("valid");
+        assert_eq!(f64::try_from(&skipped.max)?, 68.0);
+
+        let only_nans = PrimitiveArray::new(only_nans, validity()).into_array();
+        assert!(min_max(&only_nans, &mut ctx, NumericalAggregateOpts::default())?.is_none());
         Ok(())
     }
 

@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use std::any::Any;
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::LazyLock;
+
+use futures::future::BoxFuture;
+use rstest::rstest;
+use vortex_buffer::Alignment;
+use vortex_buffer::ByteBuffer;
+use vortex_buffer::buffer;
+use vortex_error::VortexExpect;
+use vortex_error::VortexResult;
+use vortex_session::VortexSession;
+
+use crate::ArrayRef;
+use crate::IntoArray;
+use crate::VortexSessionExecute;
+use crate::arrays::ConstantArray;
+use crate::arrays::FixedSizeBinaryArray;
+use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
+use crate::assert_arrays_eq;
+use crate::buffer::BufferHandle;
+use crate::buffer::DeviceBuffer;
+use crate::compute::conformance::filter::test_filter_conformance;
+use crate::compute::conformance::mask::test_mask_conformance;
+use crate::compute::conformance::take::test_take_conformance;
+use crate::dtype::DType;
+use crate::dtype::Nullability;
+use crate::patches::Patches;
+use crate::scalar::Scalar;
+use crate::validity::Validity;
+
+static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+fn nullable_array() -> FixedSizeBinaryArray {
+    FixedSizeBinaryArray::from_option_iter(
+        [Some(b"aaa"), None, Some(b"ccc"), Some(b"ddd"), None],
+        3,
+    )
+}
+
+#[rstest]
+#[case::wrong_buffer_length(
+    FixedSizeBinaryArray::try_new(ByteBuffer::copy_from(b"abcd"), 2, Validity::NonNullable, 3),
+    "FixedSizeBinary values must contain 2 bytes per row"
+)]
+#[case::misaligned_buffer_handle(
+    FixedSizeBinaryArray::try_new_handle(
+        BufferHandle::new_host(ByteBuffer::copy_from(b"abcdef").slice_unaligned(1..5)),
+        2,
+        Validity::NonNullable,
+        2,
+    ),
+    "is not aligned to 2 for byte width 2"
+)]
+#[case::byte_count_overflow(
+    FixedSizeBinaryArray::try_new(
+        ByteBuffer::empty(),
+        2,
+        Validity::NonNullable,
+        usize::MAX / 2 + 1,
+    ),
+    "fixed-size binary byte count must fit in usize",
+)]
+#[case::validity_of_another_length(
+    FixedSizeBinaryArray::try_new(
+        ByteBuffer::copy_from(b"abcd"),
+        2,
+        Validity::from_iter([true, false, true]),
+        2,
+    ),
+    "FixedSizeBinary validity must contain one boolean per row",
+)]
+fn construction_rejects(
+    #[case] result: VortexResult<FixedSizeBinaryArray>,
+    #[case] expected_error: &str,
+) {
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains(expected_error), "{error}");
+}
+
+#[rstest]
+#[case::zero(0, Alignment::none())]
+#[case::one(1, Alignment::none())]
+#[case::two(2, Alignment::new(2))]
+#[case::three(3, Alignment::none())]
+#[case::sixteen(16, Alignment::new(16))]
+#[case::default_cap(
+    u32::try_from(Alignment::DEFAULT_ALIGNMENT.as_usize())
+        .vortex_expect("default alignment fits in u32"),
+    Alignment::DEFAULT_ALIGNMENT
+)]
+#[case::above_cap(
+    u32::try_from(Alignment::DEFAULT_ALIGNMENT.as_usize() * 2)
+        .vortex_expect("2x default alignment fits in u32"),
+    Alignment::DEFAULT_ALIGNMENT
+)]
+#[case::max_power_of_two(1 << 31, Alignment::DEFAULT_ALIGNMENT)]
+fn required_alignment_matches_width(#[case] byte_width: u32, #[case] expected: Alignment) {
+    assert_eq!(
+        FixedSizeBinaryArray::required_alignment(byte_width),
+        expected
+    );
+}
+
+#[test]
+fn try_new_aligns_misaligned_host_buffer() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let misaligned = ByteBuffer::copy_from(b"abcdef").slice_unaligned(1..5);
+    let array = FixedSizeBinaryArray::try_new(misaligned, 2, Validity::NonNullable, 2)?;
+    assert!(array.buffer_handle().is_aligned_to(Alignment::new(2)));
+    let expected = FixedSizeBinaryArray::from_iter([b"bc", b"de"], 2);
+    assert_arrays_eq!(array, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn non_power_of_two_and_zero_accept_byte_alignment() -> VortexResult<()> {
+    let non_pow2 = FixedSizeBinaryArray::try_new(
+        ByteBuffer::copy_from(b"abcdef"),
+        3,
+        Validity::NonNullable,
+        2,
+    )?;
+    assert_eq!(non_pow2.len(), 2);
+
+    let zero_width =
+        FixedSizeBinaryArray::try_new(ByteBuffer::empty(), 0, Validity::NonNullable, 3)?;
+    assert_eq!(zero_width.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn slice_relaxes_overaligned_buffer() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = ByteBuffer::copy_from_aligned(b"aaaabbbbcccc", Alignment::DEFAULT_ALIGNMENT);
+    let array = FixedSizeBinaryArray::try_new(values, 4, Validity::NonNullable, 3)?;
+
+    let sliced = array
+        .into_array()
+        .slice(1..3)?
+        .execute::<FixedSizeBinaryArray>(&mut ctx)?;
+    let expected = FixedSizeBinaryArray::from_iter([b"bbbb", b"cccc"], 4);
+    assert_arrays_eq!(sliced, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn from_option_iter_preserves_alignment_across_growth() {
+    let value = [0xCDu8; 256];
+    // `filter` hides the lower bound (`size_hint().0 == 0`), forcing `ByteBufferMut` to grow.
+    let array =
+        FixedSizeBinaryArray::from_option_iter((0..8).filter(|_| true).map(|_| Some(value)), 256);
+    assert_eq!(array.len(), 8);
+}
+
+#[test]
+fn scalar_at() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let array = nullable_array().into_array();
+    assert_eq!(
+        array.execute_scalar(0, &mut ctx)?,
+        Scalar::fixed_size_binary(b"aaa".to_vec(), Nullability::Nullable)
+    );
+    assert_eq!(
+        array.execute_scalar(1, &mut ctx)?,
+        Scalar::null(DType::FixedSizeBinary(3, Nullability::Nullable))
+    );
+    Ok(())
+}
+
+#[test]
+fn slice() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let sliced = nullable_array().into_array().slice(1..4)?;
+    let expected = FixedSizeBinaryArray::from_option_iter([None, Some(b"ccc"), Some(b"ddd")], 3);
+    assert_arrays_eq!(sliced, expected, &mut ctx);
+    Ok(())
+}
+
+#[rstest]
+#[case::value(
+    Scalar::fixed_size_binary(b"ab".to_vec(), Nullability::NonNullable),
+    FixedSizeBinaryArray::from_iter([b"ab"; 3], 2),
+)]
+#[case::nullable_value(
+    Scalar::fixed_size_binary(b"ab".to_vec(), Nullability::Nullable),
+    FixedSizeBinaryArray::from_option_iter([Some(b"ab"); 3], 2),
+)]
+#[case::null(
+    Scalar::null(DType::FixedSizeBinary(2, Nullability::Nullable)),
+    FixedSizeBinaryArray::from_option_iter([None::<&[u8]>; 3], 2),
+)]
+#[case::zero_width_value(
+    Scalar::fixed_size_binary(ByteBuffer::empty(), Nullability::NonNullable),
+    FixedSizeBinaryArray::from_iter([b""; 3], 0),
+)]
+#[case::zero_width_null(
+    Scalar::null(DType::FixedSizeBinary(0, Nullability::Nullable)),
+    FixedSizeBinaryArray::from_option_iter([None::<&[u8]>; 3], 0),
+)]
+fn constant_canonicalizes(
+    #[case] scalar: Scalar,
+    #[case] expected: FixedSizeBinaryArray,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let array = ConstantArray::new(scalar.clone(), 3)
+        .into_array()
+        .execute::<FixedSizeBinaryArray>(&mut ctx)?;
+    assert_eq!(array.dtype(), scalar.dtype());
+    assert!(
+        array
+            .buffer_handle()
+            .is_aligned_to(FixedSizeBinaryArray::required_alignment(array.byte_width()))
+    );
+    assert_arrays_eq!(array, expected, &mut ctx);
+    Ok(())
+}
+
+#[rstest]
+#[case::byte_count_overflow(2, usize::MAX / 2 + 1)]
+#[case::allocation_size_overflow(1, isize::MAX as usize)]
+fn constant_rejects_oversized_values(#[case] byte_width: u32, #[case] len: usize) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let scalar = Scalar::null(DType::FixedSizeBinary(byte_width, Nullability::Nullable));
+    let error = ConstantArray::new(scalar, len)
+        .into_array()
+        .execute::<FixedSizeBinaryArray>(&mut ctx)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("too large to allocate"),
+        "{error}"
+    );
+}
+
+#[test]
+fn patch() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let patches = Patches::new(
+        5,
+        10,
+        buffer![11u32, 14].into_array(),
+        FixedSizeBinaryArray::from_option_iter([Some(b"xyz"), None], 3).into_array(),
+        None,
+        &mut ctx,
+    )?;
+    let patched = nullable_array().patch(&patches, &mut ctx)?;
+    let expected = FixedSizeBinaryArray::from_option_iter(
+        [Some(b"aaa"), Some(b"xyz"), Some(b"ccc"), Some(b"ddd"), None],
+        3,
+    );
+    assert_arrays_eq!(patched, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn patch_rejects_row_outside_array() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let index = usize::MAX / 2 + 1;
+    let patches = Patches::new(
+        index + 1,
+        0,
+        buffer![index as u64].into_array(),
+        FixedSizeBinaryArray::from_iter([b"cd"], 2).into_array(),
+        None,
+        &mut ctx,
+    )?;
+    let error = FixedSizeBinaryArray::from_iter([b"ab"], 2)
+        .patch(&patches, &mut ctx)
+        .unwrap_err();
+    assert!(error.to_string().contains("is out of bounds"), "{error}");
+    Ok(())
+}
+
+#[rstest]
+#[case::non_nullable(FixedSizeBinaryArray::from_iter(
+    [b"aaaa", b"bbbb", b"cccc", b"dddd", b"eeee"],
+    4,
+).into_array())]
+#[case::nullable(nullable_array().into_array())]
+#[case::width_3(FixedSizeBinaryArray::from_iter(
+    (0u8..50).map(|i| [i, i.wrapping_mul(3), 7]),
+    3,
+).into_array())]
+#[case::width_16(FixedSizeBinaryArray::from_option_iter(
+    (0u8..40).map(|i| (i % 5 != 0).then_some([i; 16])),
+    16,
+).into_array())]
+#[case::zero_width(FixedSizeBinaryArray::from_option_iter(
+    [Some(b""), None, Some(b""), Some(b"")],
+    0,
+).into_array())]
+#[case::empty(FixedSizeBinaryArray::from_iter(std::iter::empty::<[u8; 4]>(), 4).into_array())]
+#[case::sliced(FixedSizeBinaryArray::from_option_iter(
+    (0u8..20).map(|i| (i % 3 != 0).then_some([i; 5])),
+    5,
+).into_array().slice(3..17).vortex_expect("slice in bounds"))]
+fn structural_conformance(#[case] array: ArrayRef) {
+    let mut ctx = SESSION.create_execution_ctx();
+    test_take_conformance(&array, &mut ctx);
+    test_filter_conformance(&array, &mut ctx);
+    test_mask_conformance(&array, &mut ctx);
+}
+
+#[test]
+fn scalar_at_on_device() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = BufferHandle::new_device(Arc::new(DeviceBytes(ByteBuffer::copy_from(b"abcdef"))));
+    let array = FixedSizeBinaryArray::try_new_handle(values, 3, Validity::NonNullable, 2)?;
+
+    assert_eq!(
+        array.into_array().execute_scalar(1, &mut ctx)?,
+        Scalar::fixed_size_binary(ByteBuffer::copy_from(b"def"), Nullability::NonNullable),
+    );
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct DeviceBytes(ByteBuffer);
+
+impl DeviceBuffer for DeviceBytes {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn alignment(&self) -> Alignment {
+        self.0.alignment()
+    }
+
+    fn copy_to_host_sync(&self, alignment: Alignment) -> VortexResult<ByteBuffer> {
+        Ok(self.0.clone().aligned(alignment))
+    }
+
+    fn copy_to_host(
+        &self,
+        alignment: Alignment,
+    ) -> VortexResult<BoxFuture<'static, VortexResult<ByteBuffer>>> {
+        let bytes = self.copy_to_host_sync(alignment)?;
+        Ok(Box::pin(async { Ok(bytes) }))
+    }
+
+    fn slice(&self, range: Range<usize>) -> Arc<dyn DeviceBuffer> {
+        Arc::new(Self(self.0.slice(range)))
+    }
+
+    fn aligned(self: Arc<Self>, alignment: Alignment) -> VortexResult<Arc<dyn DeviceBuffer>> {
+        Ok(Arc::new(Self(self.copy_to_host_sync(alignment)?)))
+    }
+}

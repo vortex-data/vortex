@@ -23,9 +23,8 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_functions::list_contains::ListContains;
 use vortex_functions::list_contains::ListContainsElementReduce;
-use vortex_functions::list_contains::ListContainsOptions;
+use vortex_functions::list_contains::MembershipOptions;
 use vortex_functions::list_contains::PreparedSet;
 use vortex_functions::list_contains::PreparedSetData;
 
@@ -42,7 +41,7 @@ impl ListContainsElementReduce for FoR {
     fn list_contains(
         list: &ArrayRef,
         element: ArrayView<'_, Self>,
-        options: &ListContainsOptions,
+        options: &MembershipOptions,
     ) -> VortexResult<Option<ArrayRef>> {
         let FoRReferences::Global(reference) = element.references() else {
             return Ok(None);
@@ -91,7 +90,7 @@ fn reduce_for_list_contains<T>(
     member_dtype: &Arc<DType>,
     list_nullability: Nullability,
     list_elements: &[Scalar],
-    options: &ListContainsOptions,
+    options: &MembershipOptions,
 ) -> VortexResult<Option<ArrayRef>>
 where
     T: IntegerPType + WrappingSub + TryFrom<PValue, Error = VortexError>,
@@ -150,7 +149,8 @@ where
     let shifted_list = Scalar::list(Arc::clone(member_dtype), shifted, list_nullability);
     let prepared_list = PreparedSet::try_new_array(shifted_list, element.len())?;
     Ok(Some(
-        ListContains::try_new_opts(prepared_list, element.encoded().clone(), *options)?
+        options
+            .try_new_array(prepared_list, element.encoded().clone())?
             .into_array(),
     ))
 }
@@ -174,12 +174,14 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::lit;
     use vortex_expr::root;
-    use vortex_functions::expr::list_contains_opts;
-    use vortex_functions::list_contains::ListContainsOptions;
+    use vortex_functions::expr::in_list_with_mode;
+    use vortex_functions::expr::list_contains_with_mode;
+    use vortex_functions::list_contains::MembershipOptions;
     use vortex_session::VortexSession;
 
     use crate::FoR;
@@ -198,11 +200,15 @@ mod tests {
     fn eval_list_contains(
         array: &ArrayRef,
         list: Scalar,
-        options: ListContainsOptions,
+        options: MembershipOptions,
     ) -> VortexResult<ArrayRef> {
-        let expr = list_contains_opts(lit(list), root(), options)
-            .bind(array.dtype())?
-            .optimize_recursive()?;
+        let expr = if options.sql_null_semantics {
+            in_list_with_mode(root(), lit(list), options.compare_mode)
+        } else {
+            list_contains_with_mode(lit(list), root(), options.compare_mode)
+        }
+        .bind(array.dtype())?
+        .optimize_recursive()?;
         array.clone().apply_bound(&expr)?.optimize_ctx(&SESSION)
     }
 
@@ -243,7 +249,10 @@ mod tests {
         let list = Scalar::list(elem_dtype, scalars, Nullability::NonNullable);
 
         for sql_null_semantics in [false, true] {
-            let opts = ListContainsOptions { sql_null_semantics };
+            let opts = MembershipOptions {
+                sql_null_semantics,
+                compare_mode: CompareMode::TOTAL_ORDER,
+            };
             let actual = eval_list_contains(&for_bp, list.clone(), opts)?;
             let expected = eval_list_contains(&expected_arr, list.clone(), opts)?;
             // FoR reduce rule should have eliminated the FoR wrapper.
@@ -277,8 +286,9 @@ mod tests {
         let reduced = eval_list_contains(
             &for_arr,
             list,
-            ListContainsOptions {
+            MembershipOptions {
                 sql_null_semantics: true,
+                compare_mode: CompareMode::TOTAL_ORDER,
             },
         )?;
         assert!(reduced.is::<Constant>());
@@ -321,7 +331,10 @@ mod tests {
                 .collect();
             let list = Scalar::list(Arc::clone(&elem_dtype), scalars, Nullability::NonNullable);
             for sql_null_semantics in [false, true] {
-                let opts = ListContainsOptions { sql_null_semantics };
+                let opts = MembershipOptions {
+                    sql_null_semantics,
+                    compare_mode: CompareMode::TOTAL_ORDER,
+                };
                 let actual = eval_list_contains(&for_arr, list.clone(), opts)?;
                 let expected = eval_list_contains(&expected_arr, list.clone(), opts)?;
                 let mut ctx = SESSION.create_execution_ctx();
@@ -347,7 +360,7 @@ mod tests {
         let res = <FoR as super::ListContainsElementReduce>::list_contains(
             &prepared,
             for_arr.as_view(),
-            &ListContainsOptions::default(),
+            &MembershipOptions::list_contains(CompareMode::TOTAL_ORDER),
         )?;
         assert!(res.is_none());
         Ok(())

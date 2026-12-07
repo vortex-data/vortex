@@ -9,6 +9,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 
 use itertools::Itertools;
+pub(crate) use validity::ScalarFnValidity;
 use validity::ValidityArray;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -170,11 +171,11 @@ impl VTable for ScalarFn {
 pub struct AnyScalarFn;
 
 impl AnyScalarFn {
-    /// The parent id under which parent-reduce kernels that apply to any scalar function are
+    /// The parent id under which reduce and execute kernels that apply to any scalar function are
     /// registered.
     ///
     /// A scalar function array's encoding id is its function's id, so these kernels cannot be
-    /// keyed by one encoding id. The optimizer tries them after the kernels registered for the
+    /// keyed by one encoding id. They run after the kernels registered for the
     /// function's own id.
     pub fn id(&self) -> ArrayId {
         static ID: CachedId = CachedId::new("vortex.scalar_fn.any");

@@ -26,6 +26,7 @@ use crate::dtype::DType;
 use crate::dtype::FieldName;
 use crate::executor::DonePredicate;
 use crate::expr::BoundExpression;
+use crate::kernel::SupportsFn;
 use crate::matcher::Matcher;
 use crate::scalar::Scalar;
 use crate::scalar_fn::ScalarFnId;
@@ -148,13 +149,27 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
 
     /// Compute the return [`DType`] of the expression if evaluated over the given input types.
     ///
+    /// See [`ScalarFnRef::return_dtype`] for how this differs from execution support.
+    ///
     /// # Preconditions
     ///
     /// The length of `args` must match the [`Arity`] of this function. Callers are responsible
     /// for validating this (e.g., `Expression::try_new` checks arity at construction time).
     /// Implementations may assume correct arity and will panic or return nonsensical results if
     /// violated.
+    ///
+    /// [`ScalarFnRef::return_dtype`]: crate::scalar_fn::ScalarFnRef::return_dtype
     fn return_dtype(&self, options: &Self::Options, args: &[DType]) -> VortexResult<DType>;
+
+    /// Returns whether this function's own [`execute`](Self::execute) handles these argument
+    /// dtypes, separate from its execute-parent kernels.
+    ///
+    /// [`ArrayKernels::register_scalar_fn`] registers this declaration together with the function's
+    /// execution. Use `supports` to query nested calls. Return `false` if execution is handled only
+    /// by kernels or substitution.
+    ///
+    /// [`ArrayKernels::register_scalar_fn`]: crate::optimizer::kernels::ArrayKernels::register_scalar_fn
+    fn supports(&self, supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool;
 
     /// Bind whatever in the options depends on the argument dtypes, such as the body of a
     /// `Lambda`, returning the bound options.
@@ -253,7 +268,7 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
         let mut dtypes = Vec::with_capacity(node.child_count());
         for i in 0..node.child_count() {
             let dtype = node.child(i).node_dtype()?;
-            if matches!(dtype, DType::Null) {
+            if !dtype.has_non_nullable_form() {
                 return Ok(ReduceNodeValidity::Irreducible);
             }
             dtypes.push(dtype.as_nonnullable());

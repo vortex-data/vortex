@@ -4,11 +4,13 @@
 mod bool;
 mod decimal;
 mod extension;
+mod fixed_size_binary;
 mod fixed_size_list;
 mod list;
 mod map;
 pub mod primitive;
 mod struct_;
+mod supported;
 mod varbin;
 
 use vortex_error::VortexExpect;
@@ -21,11 +23,13 @@ use vortex_session::registry::CachedId;
 use self::bool::check_bool_constant;
 use self::decimal::check_decimal_constant;
 use self::extension::check_extension_constant;
+use self::fixed_size_binary::check_fixed_size_binary_constant;
 use self::fixed_size_list::check_fixed_size_list_constant;
 use self::list::check_listview_constant;
 use self::map::check_map_constant;
 use self::primitive::check_primitive_constant;
 use self::struct_::check_struct_constant;
+pub use self::supported::supports_is_constant;
 use self::varbin::check_varbinview_constant;
 use crate::ArrayRef;
 use crate::Canonical;
@@ -46,6 +50,7 @@ use crate::dtype::FieldNames;
 use crate::dtype::Nullability;
 use crate::dtype::StructFields;
 use crate::scalar::Scalar;
+use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 use crate::stats::Precision;
 use crate::stats::Stat;
@@ -77,7 +82,7 @@ fn arrays_value_equal(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> Vor
 
     // Compare values element-wise. Result is null where both inputs are null,
     // true/false where both are valid.
-    let eq_result = a.compare(b.clone(), CompareOperator::Eq)?;
+    let eq_result = a.compare(b.clone(), CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
     let eq_result = eq_result.fill_null(false)?.execute::<Mask>(ctx)?;
 
     Ok(eq_result.true_count() == valid_count)
@@ -435,6 +440,7 @@ impl AggregateFnVTable for IsConstant {
                     Canonical::Map(m) => check_map_constant(m, ctx)?,
                     Canonical::FixedSizeList(f) => check_fixed_size_list_constant(f, ctx)?,
                     Canonical::Null(_) => true,
+                    Canonical::FixedSizeBinary(f) => check_fixed_size_binary_constant(f),
                     Canonical::Union(_) => {
                         vortex_bail!("TODO(connor)[Union]: implement IsConstant for Union arrays")
                     }

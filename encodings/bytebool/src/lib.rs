@@ -42,7 +42,7 @@
 //! [spec]: https://arrow.apache.org/docs/format/CanonicalExtensions.html#bit-boolean
 
 pub use array::*;
-use vortex_array::session::ArraySessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_session::VortexSession;
 
 mod array;
@@ -53,7 +53,7 @@ mod slice;
 
 /// Initialize bytebool encoding in the given session.
 pub fn initialize(session: &VortexSession) {
-    session.arrays().register(ByteBool);
+    session.register_array(ByteBool, ByteBool);
     kernel::initialize(session);
     rules::register_parent_rules(session);
 }

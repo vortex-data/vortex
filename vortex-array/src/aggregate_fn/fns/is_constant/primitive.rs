@@ -1,23 +1,50 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_buffer::match_each_power_of_two_width;
 use vortex_error::VortexExpect;
 
 use crate::arrays::PrimitiveArray;
 use crate::match_each_ptype_width;
 
-cfg_if::cfg_if! {
-    if #[cfg(target_feature = "avx2")] {
-        pub const IS_CONST_LANE_WIDTH: usize = 32;
-    } else {
-        pub const IS_CONST_LANE_WIDTH: usize = 16;
+/// Portable comparison width in bytes for callers that need a fixed group size.
+pub const IS_CONST_LANE_WIDTH: usize = 16;
+
+/// Checks whether every element of a nonempty slice equals the first.
+#[inline]
+pub fn is_constant_slice<T: Copy + PartialEq>(values: &[T]) -> bool {
+    match_each_power_of_two_width!(
+        size_of::<T>(),
+        widths = [1, 2, 4, 8],
+        |W| { is_constant_groups::<T, { IS_CONST_LANE_WIDTH / W }, { 32 / W }>(values) },
+        _ => { compute_is_constant::<_, 1>(values) },
+    )
+}
+
+#[inline]
+fn is_constant_groups<T: Copy + PartialEq, const BASE: usize, const WIDE: usize>(
+    values: &[T],
+) -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected above.
+        return unsafe { is_constant_avx2::<T, WIDE>(values) };
     }
+    compute_is_constant::<T, BASE>(values)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn is_constant_avx2<T: Copy + PartialEq, const WIDTH: usize>(values: &[T]) -> bool {
+    compute_is_constant::<T, WIDTH>(values)
 }
 
 /// Checks whether every value equals the first value, comparing in groups of `WIDTH`.
 ///
 /// Callers that require bitwise equality must pass byte records or integer bit representations.
 /// The slice must be nonempty and `WIDTH` must be nonzero.
+#[allow(clippy::inline_always)]
+#[inline(always)]
 pub fn compute_is_constant<T: Copy + PartialEq, const WIDTH: usize>(values: &[T]) -> bool {
     let first_value = values[0];
     let first_vec = &[first_value; WIDTH];
@@ -46,11 +73,7 @@ pub(super) fn check_primitive_constant(array: &PrimitiveArray) -> bool {
 
     match_each_ptype_width!(
         array.ptype(),
-        |W| {
-            compute_is_constant::<_, { IS_CONST_LANE_WIDTH / W }>(
-                values.as_slice().as_chunks::<W>().0,
-            )
-        },
+        |W| { is_constant_slice(values.as_slice().as_chunks::<W>().0) },
         _ => { unreachable!("primitive widths are specialized") },
     )
 }

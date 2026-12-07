@@ -4,12 +4,10 @@
 //! ZigZag integer encoding for signed integers.
 
 use vortex_array::ArrayId;
-use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
-use vortex_array::arrays::PrimitiveArray;
 use vortex_compressor::builtins::BinaryDictScheme;
 use vortex_compressor::builtins::DecimalDictScheme;
 use vortex_compressor::builtins::FloatDictScheme;
@@ -29,8 +27,9 @@ use vortex_zigzag::zigzag_encode;
 use super::RunEndScheme;
 use super::SparseScheme;
 use crate::ArrayAndStats;
-use crate::CascadingCompressor;
+use crate::Child;
 use crate::CompressorContext;
+use crate::Encoded;
 use crate::Scheme;
 use crate::SchemeExt;
 
@@ -79,26 +78,11 @@ impl Scheme for ZigZagScheme {
     /// Dict codes are unsigned integers (0..cardinality). ZigZag only helps negatives.
     fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
         vec![
-            AncestorExclusion {
-                ancestor: IntDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: FloatDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: StringDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: BinaryDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: DecimalDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
+            AncestorExclusion::any_ancestor(IntDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::any_ancestor(FloatDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::any_ancestor(StringDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::any_ancestor(BinaryDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::any_ancestor(DecimalDictScheme.id(), ChildSelection::One(1)),
         ]
     }
 
@@ -123,25 +107,21 @@ impl Scheme for ZigZagScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    fn compress(
+    /// Children: encoded=0, which carries the validity.
+    fn encode(
         &self,
-        compressor: &CascadingCompressor,
         data: &ArrayAndStats,
-        compress_ctx: CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        // Zigzag encode the values, then recursively compress the inner values.
+        _compress_ctx: &CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
         let zag = zigzag_encode(data.array_as_primitive())?;
-        let encoded = zag.encoded().clone().execute::<PrimitiveArray>(exec_ctx)?;
-
-        let compressed = compressor.compress_child(
-            &encoded.into_array(),
-            &compress_ctx,
-            self.id(),
-            0,
-            exec_ctx,
-        )?;
-
-        Ok(ZigZag::try_new(compressed)?.into_array())
+        Ok(Encoded::new(
+            vec![Child::new(self, 0, zag.encoded().clone())],
+            Vec::new(),
+            |children, _| {
+                let [encoded] = children.compressed()?;
+                Ok(ZigZag::try_new(encoded)?.into_array())
+            },
+        ))
     }
 }

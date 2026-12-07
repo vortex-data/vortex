@@ -6,12 +6,13 @@ name: Linters and Tests
 # - `workflow_dispatch`: groups by branch and queues if run on develop.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' && github.event_name != 'merge_group' }}
 on:
   push:
     branches: [develop]
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
+  merge_group: { }
   workflow_dispatch: { }
 
 permissions:
@@ -24,7 +25,7 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   NIGHTLY_TOOLCHAIN: nightly-2026-11-13
-  TY_VERSION: 0.0.98
+  TY_VERSION: 1.0.0
   # Link with mold, which setup-prebuild installs on Linux.
   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -38,7 +39,6 @@ jobs:
 
   lightweight-checks:
     name: "Formatting, Python lint and script tests"
-    if: github.event.pull_request.draft != true
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
           && format('runs-on={0}/runner=amd64-ci-small/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=lightweight-checks', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
@@ -53,7 +53,9 @@ jobs:
           - uses: spiraldb/actions/.github/actions/setup-uv@a746510eafaa926484c354541cfc49b2ec06cc63  # 0.18.6
             with:
               sync: false
+          # The CI images include these tools.
           - name: Install missing formatting tools
+            if: github.repository != 'vortex-data/vortex'
             run: |
               packages=()
               command -v yamllint >/dev/null || packages+=(yamllint)
@@ -103,12 +105,13 @@ jobs:
       # benchmarks-database fact row. The golden vectors are a frozen artifact (see the note inside
       # the JSON); this job fails if a change to scripts/_measurement_id.py drifts the hash, which
       # would break ON CONFLICT idempotency against the rows already in production.
-      - name: Pytest - measurement_id, benchmark reporting, ingestion, CodSpeed shards, fuzz corpus and triage
+      - name: Pytest - measurement_id, benchmark reporting, ingestion, CodSpeed shards, fuzz corpus, triage and compat
         if: "!cancelled()"
         run: |
           uv run --no-project --with pytest --with pandas --with numpy --with orjson \
-            --with tabulate --with xxhash \
-            pytest scripts/tests
+            --with tabulate --with xxhash --with jsonschema --with pyarrow \
+            pytest scripts/tests \
+              vortex-test/compat-gen/tests/test_compat.py
 
       # bench-orchestrator does not depend on vortex-data, so this needs no Rust build.
       # Disable pytest-benchmark (installed in the workspace venv by the ty step above),
@@ -119,7 +122,7 @@ jobs:
 
   python-test:
     name: "Python (test)"
-    if: github.event.pull_request.draft != true
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group'
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
           && format('runs-on={0}/runner=amd64-ci-large/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=python-test', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
@@ -153,7 +156,10 @@ jobs:
           - name: Pytest - Vortex (Polars 1.x floor)
             run: |
               uv run --all-packages --with 'polars==1.32.0' \
-                pytest --benchmark-disable test/test_polars_.py test/test_dataset.py
+                pytest --benchmark-disable \
+                test/test_polars_.py test/test_dataset.py test/test_open_dataset.py \
+                test/test_engine_reads.py test/test_float_filters.py \
+                -k 'polars or test_file_reads_take_a_concurrency'
             working-directory: vortex-python/
           - name: Check Python documentation
             run: |
@@ -164,7 +170,7 @@ jobs:
     name: "Rust (docs)"
     needs: duckdb-mirror
     # The PR-only mirror is a skipped ancestor on develop; override implicit success().
-    if: github.event.pull_request.draft != true && !cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group' && !cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
@@ -180,35 +186,58 @@ jobs:
       - uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: "true"
-      - name: Docs
+      # Doctests use their own target dir so they don't wait on cargo doc's lock.
+      # Pre-create both target dirs before the parallel block so `cargo doc` (initializing
+      # `target/`) and `cargo test --doc` (initializing `target/doctest` via `target/doctestXXXXXX`)
+      # do not race Cargo's atomic `CACHEDIR.TAG` temp-dir rename on a fresh checkout.
+      - name: Create target directories
+        run: mkdir -p target/doctest
+      - parallel:
+          - name: Docs
+            id: docs
+            continue-on-error: true
+            env:
+              # required to make sure docs build for features
+              RUSTDOCFLAGS: "-D warnings --cfg docsrs"
+            run: |
+              # Build docs for the whole workspace (aside from vortex-python that is having hard time with the python-docs syntax),
+              # including all private docs.
+              # Each crate is documented into its own directory: merging them into one is what makes
+              # `cargo doc` slow, and nothing here uses the merged output. See the script for details.
+              RUSTDOC="${GITHUB_WORKSPACE}/.github/scripts/rustdoc-unmerged.sh" \
+                cargo doc --profile ci --no-deps --document-private-items --workspace --exclude vortex-python --exclude vortex-python-cuda
+          # nextest doesn't support doc tests, so we run them here
+          - name: Doctests
+            id: doctests
+            continue-on-error: true
+            env:
+              RUSTDOCFLAGS: "-D warnings --cfg docsrs"
+            run: >-
+              cargo test --profile ci --doc --target-dir target/doctest --workspace --all-features
+              --exclude vortex-jni --exclude vortex-ffi --exclude xtask --exclude vortex-python-cuda --no-fail-fast
+      - name: Check docs results
+        if: always()
         env:
-          # required to make sure docs build for features
-          RUSTDOCFLAGS: "-D warnings --cfg docsrs"
+          DOCS: ${{ steps.docs.outcome }}
+          DOCTESTS: ${{ steps.doctests.outcome }}
         run: |
-          # Build docs for the whole workspace (aside from vortex-python that is having hard time with the python-docs syntax),
-          # including all private docs.
-          # Each crate is documented into its own directory: merging them into one is what makes
-          # `cargo doc` slow, and nothing here uses the merged output. See the script for details.
-          RUSTDOC="${GITHUB_WORKSPACE}/.github/scripts/rustdoc-unmerged.sh" \
-            cargo doc --profile ci --no-deps --document-private-items --workspace --exclude vortex-python --exclude vortex-python-cuda
-          # nextest doesn't support doc tests, so we run it here
-          cargo test --profile ci --doc --workspace --all-features --exclude vortex-jni --exclude vortex-ffi --exclude xtask --exclude vortex-python-cuda --no-fail-fast
+          failed=""
+          if [ "$DOCS" = failure ]; then failed="$failed docs"; fi
+          if [ "$DOCTESTS" = failure ]; then failed="$failed doctests"; fi
+          if [ -n "$failed" ]; then
+            echo "::error::Failed:$failed"
+            exit 1
+          fi
 
   build-rust:
-    name: "Rust build (${{matrix.config.name}})"
-    if: github.event.pull_request.draft != true
+    # Kept non-matrix so a job-level skip reports the exact required check name on merge_group.
+    name: "Rust build (default features)"
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group'
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner={1}/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag={2}', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'), matrix.config.runner, matrix.config.name)
+          && format('runs-on={0}/runner=amd64-ci-large/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-build-default-features', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
           || 'ubuntu-latest' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        config:
-          - name: "default features"
-            runner: amd64-ci-large
-            args: "--all-targets"
     steps:
       - parallel:
           - uses: runs-on/action@v2
@@ -223,7 +252,7 @@ jobs:
       # time and sccache cannot cache links; the test jobs link the workspace already.
       - uses: ./.github/actions/check-rebuild
         with:
-          command: "cargo hack check --profile ci --locked ${{matrix.config.args}} --ignore-private"
+          command: "cargo hack check --profile ci --locked --all-targets --ignore-private"
       - name: "Make sure no files changed after build"
         run: |
           git status --porcelain
@@ -234,7 +263,7 @@ jobs:
   rust-lint:
     name: "Rust (lint)"
     needs: duckdb-mirror
-    if: github.event.pull_request.draft != true && !cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')
+    if: "!cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')"
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
@@ -250,10 +279,11 @@ jobs:
       - uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: "true"
-      - name: Install nightly for fmt
-        run: rustup toolchain install $NIGHTLY_TOOLCHAIN --component rustfmt
-      # Cargo locks each profile's target directory, so the release check runs
-      # alongside clippy while the two ci-profile clippy runs take turns.
+          extra-toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+          extra-components: rustfmt
+      # Default-features clippy uses its own target dir so it doesn't wait on the other's lock.
+      - name: Create target directories
+        run: mkdir -p target/clippy-default
       - parallel:
           - name: Rust Lint - Format
             id: fmt
@@ -262,7 +292,12 @@ jobs:
           - name: Rustc check (release)
             id: check-release
             continue-on-error: true
-            run: RUSTFLAGS="-D warnings" cargo check --locked --all-features --all-targets --release
+            env:
+              # Append to target-scoped flags instead of setting RUSTFLAGS, which would drop
+              # -fuse-ld=mold and .cargo/config.toml's force-frame-pointers and split sccache.
+              CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "${{ env.CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS }} -D warnings"
+              CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "${{ env.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS }} -D warnings"
+            run: cargo check --locked --all-features --all-targets --release
           - name: Rust Lint - Clippy All Features
             id: clippy-all
             continue-on-error: true
@@ -270,7 +305,7 @@ jobs:
           - name: Rust Lint - Clippy Default Features
             id: clippy-default
             continue-on-error: true
-            run: cargo clippy --profile ci --locked --all-targets -- -D warnings
+            run: CARGO_TARGET_DIR=target/clippy-default cargo clippy --profile ci --locked --all-targets -- -D warnings
       - name: Check lint results
         if: always()
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9
@@ -304,7 +339,7 @@ jobs:
   rust-test-linux-arm64:
     name: "Rust tests (linux-arm64)"
     needs: duckdb-mirror
-    if: github.event.pull_request.draft != true && !cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')
+    if: "!cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')"
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
@@ -334,7 +369,7 @@ jobs:
 
   java-changes:
     name: "Detect Java changes"
-    if: github.event.pull_request.draft != true
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -361,7 +396,7 @@ jobs:
 
   java-tests:
     name: "Java (checks)"
-    if: github.event.pull_request.draft != true
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group'
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
           && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=java', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
@@ -394,7 +429,7 @@ jobs:
     name: "Java (${{ matrix.name }})"
     needs: [java-changes]
     if: >-
-      github.event.pull_request.draft != true && !cancelled() &&
+      github.event.pull_request.draft != true && github.event_name != 'merge_group' && !cancelled() &&
       needs.java-changes.outputs.spark-compat == 'true'
     strategy:
       fail-fast: false
@@ -434,7 +469,9 @@ jobs:
     name: "Java"
     needs: [java-changes, java-tests, java-spark-compat]
     # always(): a cancelled run must fail this check, not skip it (a skipped check passes).
-    if: always()
+    # Skip on draft PRs and merge_group so they stay on the 3-VM fast loop; job-level skip
+    # reports `skipped` for "Java" and satisfies ruleset 2474110.
+    if: always() && github.event.pull_request.draft != true && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -451,7 +488,7 @@ jobs:
   license-check-and-audit-check:
     # The name is a required status check on develop; keep it unchanged.
     name: License Check and Audit Check (bans licenses sources)
-    if: github.event.pull_request.draft != true
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -479,7 +516,7 @@ jobs:
   sqllogic-test:
     name: "SQL logic tests"
     needs: duckdb-mirror
-    if: github.event.pull_request.draft != true && !cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group' && !cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
           && format('runs-on={0}/runner=amd64-ci-sql-logic-test/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=sql-logic-test', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
@@ -502,6 +539,7 @@ jobs:
           cargo build --profile ci --locked -p vortex-bench --bin data-gen
           cargo build --profile ci --locked -p vortex-tui --bin vx
           cargo nextest run --cargo-profile ci --locked -p vortex-sqllogictest --no-run
+      # Skip parity.slt during data generation; the nextest run below executes it.
       - parallel:
           - name: Generate TPC-H data
             run: ./vortex-sqllogictest/slt/tpch/generate_data.sh
@@ -511,10 +549,12 @@ jobs:
             run: ./vortex-sqllogictest/slt/tpcds/generate_data.sh
             env:
               VORTEX_SLT_PROFILE: ci
+              VORTEX_SLT_SKIP_PARITY: "1"
           - name: Generate ClickBench data
             run: ./vortex-sqllogictest/slt/clickbench/generate_data.sh
             env:
               VORTEX_SLT_PROFILE: ci
+              VORTEX_SLT_SKIP_PARITY: "1"
       - name: Run sqllogictest tests
         run: cargo nextest run --cargo-profile ci --locked -p vortex-sqllogictest
       - uses: ./.github/actions/check-rebuild
@@ -524,7 +564,7 @@ jobs:
 
   c-cxx-generated:
     name: "Generated sources, C/C++ API and CMake integration"
-    if: github.event.pull_request.draft != true
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group'
     # Leave room for cold, per-build-tree Cargo artifacts, including sanitized std.
     timeout-minutes: 30
     runs-on: >-
@@ -544,17 +584,20 @@ jobs:
       - uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: "true"
+          extra-toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+          extra-components: "rust-src, rustfmt, clippy, llvm-tools"
+      # The CI images include flatc and Ninja.
       - parallel:
           # The only job that needs flatc: builds use the checked-in bindings.
           - uses: ./.github/actions/setup-flatc
-          - name: Install nightly for cbindgen macro expansion
-            run: |
-              rustup toolchain install $NIGHTLY_TOOLCHAIN \
-                --component rust-src,rustfmt,clippy,llvm-tools-preview
+            if: github.repository != 'vortex-data/vortex'
           - name: Install Ninja for CMake integration tests
+            if: github.repository != 'vortex-data/vortex'
             run: |
-              sudo apt-get update
-              sudo apt-get install -y ninja-build
+              if ! command -v ninja >/dev/null; then
+                sudo apt-get update
+                sudo apt-get install -y ninja-build
+              fi
 
       - parallel:
           - name: "regenerate the FlatBuffers and Protocol Buffers bindings"
@@ -562,21 +605,18 @@ jobs:
             run: |
               cargo run --profile ci -p xtask -- generate-flatbuffers
               cargo run --profile ci -p xtask -- generate-proto
-          - name: "regenerate FFI header and test the C API"
-            env:
-              # Nightly regenerates cinclude/vortex.h with cbindgen during the build.
-              RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY_TOOLCHAIN }}
-            run: |
-              cmake -S vortex-ffi -B "${RUNNER_TEMP}/ffi-c-build" \
-                -DCMAKE_LINKER_TYPE=MOLD \
-                -DBUILD_SHARED_LIBS=ON \
-                -DVORTEX_CARGO_PROFILE=ci \
-                -DVORTEX_BUILD_TESTS=ON
-              cmake --build "${RUNNER_TEMP}/ffi-c-build" --parallel "$(nproc)"
-              ctest --test-dir "${RUNNER_TEMP}/ffi-c-build" --parallel "$(nproc)" --output-on-failure
           # Populate the registry cache for the lockfile-selected offline fixtures.
           - name: Fetch Cargo dependencies for offline fixtures
             run: cargo fetch --locked
+      # After the bindings: it compiles vortex-array, whose generated sources the step above
+      # rewrites, so running the two in parallel can read a file mid-write.
+      - name: "regenerate FFI header"
+        env:
+          # Nightly regenerates cinclude/vortex.h with cbindgen in build.rs; the unified
+          # sanitizer build below skips cbindgen under -Zsanitizer=address.
+          RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY_TOOLCHAIN }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/ffi-header-target
+        run: cargo check --profile ci --locked -p vortex-ffi --lib
       - name: "regenerate the edition records"
         run: |
           cargo run --profile ci -p xtask -- generate-editions
@@ -617,21 +657,21 @@ jobs:
             | xargs -I{} -n1 flatc -I fbs.head --conform-includes fbs.develop --conform fbs.develop/{} fbs.head/{}
 
       - parallel:
-          - name: Build C++ tests and examples (asan)
+          - name: Build C and C++ tests and examples (asan, ubsan)
             if: "!cancelled()"
             env:
               RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY_TOOLCHAIN }}
               # symbolizing error backtrace on debug .so is slow
               RUST_LIB_BACKTRACE: 0
             run: |
-              cmake -S lang/cpp -B build \
+              cmake -S . -B build \
                 -DCMAKE_BUILD_TYPE=Debug \
                 -DCMAKE_LINKER_TYPE=MOLD \
                 -DVORTEX_CARGO_PROFILE=ci \
                 -DBUILD_SHARED_LIBS=ON \
                 -DCMAKE_C_COMPILER=clang \
                 -DCMAKE_CXX_COMPILER=clang++ \
-                -DVORTEX_SANITIZER=asan \
+                -DVORTEX_SANITIZER=asan,ubsan \
                 -DVORTEX_SANITIZE_RUST_STD=ON \
                 -DVORTEX_BUILD_TESTS=ON \
                 -DVORTEX_BUILD_EXAMPLES=ON
@@ -642,20 +682,22 @@ jobs:
               # These tests assert on the compiler wrappers they observe.
               unset RUSTC_WRAPPER CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER
               python3 -m unittest discover -s vortex-ffi/cmake/tests -v
-      - name: Show C++ API compiler cache statistics
+      - name: Show C/C++ API compiler cache statistics
         if: "!cancelled() && github.repository == 'vortex-data/vortex'"
         run: sccache --show-stats
-      - name: Run C++ tests
+      - name: Run C and C++ tests
         if: "!cancelled()"
         env:
           RUST_LIB_BACKTRACE: 0
-        run: ctest --test-dir build --output-on-failure
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: ctest --test-dir build --parallel "$(nproc)" --output-on-failure
       - name: Run C++ examples
         if: "!cancelled()"
         env:
           RUST_LIB_BACKTRACE: 0
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
-          cd build/examples
+          cd build/cpp/examples
           ./writer people0.vortex
           ./writer people1.vortex
           ./writer me.vortex
@@ -668,7 +710,7 @@ jobs:
   integration-smoke:
     name: "Integration smoke tests (btrblocks golden, WASM, DuckDB S3)"
     needs: duckdb-mirror
-    if: github.event.pull_request.draft != true && !cancelled()
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group' && !cancelled()
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
           && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=integration-smoke', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
@@ -686,7 +728,9 @@ jobs:
             with:
               enable-sccache: "true"
               targets: "wasm32-wasip1,wasm32-unknown-unknown"
+          # The CI images include Wasmer.
           - name: Setup Wasmer
+            if: github.repository != 'vortex-data/vortex'
             uses: wasmerio/setup-wasmer@ba7631cb2d521612aa7ac5b13cb76fb77e824a1a  # v3
             with:
               version: "v7.4.0"
@@ -735,9 +779,11 @@ jobs:
           - run: wasmer run ./target/wasm32-wasip1/ci/wasm-test.wasm
             if: "!cancelled()"
             working-directory: ./wasm-test
-          - run: RUSTFLAGS='--cfg getrandom_backend="unsupported"' cargo build --profile ci --target wasm32-unknown-unknown
+          - run: cargo build --profile ci --target wasm32-unknown-unknown
             if: "!cancelled()"
             working-directory: ./wasm-test
+            env:
+              CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: "--cfg getrandom_backend=\"unsupported\""
       - name: "Check wasm32-unknown-unknown does not need wasm-bindgen"
         # Pure wasm hosts (e.g. wasmtime) cannot provide wasm-bindgen's JS imports.
         if: "!cancelled()"
@@ -753,14 +799,82 @@ jobs:
         uses: ./.github/actions/check-rebuild
         with:
           command: >-
-            RUSTFLAGS='-A warnings --cfg getrandom_backend="unsupported"'
+            CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS='-A warnings --cfg getrandom_backend="unsupported"'
             cargo hack check --profile ci --locked --ignore-private --target wasm32-unknown-unknown
             --exclude vortex --exclude vortex-cuda --exclude vortex-cub --exclude vortex-nvcomp
             --exclude vortex-datafusion --exclude vortex-duckdb --exclude vortex-tui --exclude vortex-zstd
             --exclude vortex-test-e2e-cuda --exclude vortex-python-cuda --exclude vortex-sqllogictest
             --exclude vortex-parquet-variant
+      - name: "Check vortex-web-wasm and vortex-fuzz for WASM"
+        if: "!cancelled()"
+        run: |
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS='--cfg getrandom_backend="unsupported"' \
+            cargo check --profile ci --locked --target wasm32-unknown-unknown -p vortex-web-wasm
+          cargo check --profile ci --locked --target wasm32-wasip1 -p vortex-fuzz --no-default-features --features wasmfuzz
       - name: "Make sure no files changed after build"
         if: "!cancelled()"
         run: |
           git status --porcelain
           test -z "$(git status --porcelain)"
+
+  rust-publish-dry-run:
+    name: "Rust publish dry-run"
+    # Runs in the merge queue only. It packages and builds every publishable crate, which is too
+    # slow for each pull request push, but a dependency cycle that breaks the publish order must
+    # not reach `develop`.
+    if: github.event_name == 'merge_group'
+    timeout-minutes: 90
+    runs-on: >-
+      ${{ github.repository == 'vortex-data/vortex'
+          && format('runs-on={0}/runner=amd64-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-publish-dry-run', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          || 'ubuntu-latest' }}
+    steps:
+      - parallel:
+          - uses: runs-on/action@v2
+            if: github.repository == 'vortex-data/vortex'
+            with:
+              sccache: s3
+          - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: ./.github/actions/setup-prebuild
+        with:
+          enable-sccache: ${{ github.repository == 'vortex-data/vortex' && 'true' || 'false' }}
+      # The CI images include cargo-edit.
+      - name: Install cargo-edit
+        if: github.repository != 'vortex-data/vortex'
+        uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
+        with:
+          tool: cargo-edit@0.13.10
+      - name: Set Version
+        run: |
+          # This is mostly a dummy version, we don't actually publish anything but it cannot exist in crates.io
+          cargo set-version --workspace 0.100000.0
+      - name: Test Release
+        run: |
+          cargo publish --dry-run --allow-dirty --workspace
+
+  rust-msrv:
+    name: "Rust (MSRV)"
+    # Runs in the merge queue only. Building publishable crates on the MSRV toolchain is too slow
+    # for each pull request push, but MSRV regressions must not reach `develop`.
+    if: github.event_name == 'merge_group'
+    timeout-minutes: 30
+    runs-on: >-
+      ${{ github.repository == 'vortex-data/vortex'
+          && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-msrv', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          || 'ubuntu-latest' }}
+    env:
+      RUSTFLAGS: "-A warnings"
+    steps:
+      - parallel:
+          - uses: runs-on/action@v2
+            if: github.repository == 'vortex-data/vortex'
+            with:
+              sccache: s3
+          - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: ./.github/actions/setup-prebuild
+        with:
+          enable-sccache: "true"
+      - name: Check workspace manifests load with the MSRV
+        run: cargo hack --rust-version -p vortex metadata --no-deps --locked --format-version 1 > /dev/null
+      - name: Check publishable crates against the MSRV
+        run: cargo hack --rust-version --no-dev-deps --ignore-private check --profile ci --all-features

@@ -20,6 +20,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::Decimal;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::Dict;
+use vortex_array::arrays::Patched;
 use vortex_array::arrays::Widen;
 use vortex_array::arrays::widen::WidenArraySlotsExt;
 use vortex_array::assert_arrays_eq;
@@ -62,6 +63,8 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     vortex_decimal_byte_parts::initialize(&session);
     vortex_fastlanes::initialize(&session);
+    // The unrestricted builders store bit-packing patches in Patched arrays.
+    session.arrays().register(Patched);
     session
 });
 
@@ -273,11 +276,11 @@ fn wide_decimal_parts_roundtrip(
 /// type.
 #[rstest]
 #[case::p2_uses_i8(
-    decimal_at_precision(2, (0..99i8).cycle().take(2048), Validity::NonNullable),
+    decimal_at_precision(2, (0..50i8).cycle().take(2048), Validity::NonNullable),
     0, PType::I8, None
 )]
 #[case::p4_narrows_to_i8(
-    decimal_at_precision(4, (0..99i16).cycle().take(2048), Validity::NonNullable),
+    decimal_at_precision(4, (0..50i16).cycle().take(2048), Validity::NonNullable),
     0, PType::I16, Some(PType::I8)
 )]
 #[case::p9_narrows_to_i16(

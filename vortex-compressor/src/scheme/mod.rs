@@ -30,6 +30,7 @@ pub use estimate::EstimateFn;
 pub use estimate::EstimateScore;
 pub use estimate::EstimateVerdict;
 pub use exclusion::AncestorExclusion;
+pub use exclusion::AncestorScope;
 pub use exclusion::ChildSelection;
 pub use exclusion::DescendantExclusion;
 use vortex_array::ArrayId;
@@ -37,6 +38,7 @@ use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 
 use crate::CascadingCompressor;
 use crate::stats::ArrayAndStats;
@@ -103,6 +105,9 @@ impl fmt::Display for SchemeId {
 ///
 /// # Implementing a scheme
 ///
+/// A scheme implements [`encode`]. The deprecated [`compress`], which compresses the children
+/// itself, remains only for schemes written before `encode`.
+///
 /// [`expected_compression_ratio`] should return
 /// `CompressionEstimate::Deferred(DeferredEstimate::Sample)` when a cheap heuristic is not
 /// available, asking the compressor to estimate via sampling. Implementors should return an
@@ -119,6 +124,7 @@ impl fmt::Display for SchemeId {
 /// [`scheme_name`]: Scheme::scheme_name
 /// [`matches`]: Scheme::matches
 /// [`encode`]: Scheme::encode
+/// [`compress`]: Scheme::compress
 /// [`expected_compression_ratio`]: Scheme::expected_compression_ratio
 /// [`stats_options`]: Scheme::stats_options
 /// [`descendant_exclusions`]: Scheme::descendant_exclusions
@@ -167,14 +173,18 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     ///
     /// Each rule says: "when I cascade through child Y, do not use scheme X anywhere in that
     /// subtree." Only meaningful for schemes that register children with [`Child::new`].
+    /// Structural container boundaries (such as structs, lists, list views, and maps) start a
+    /// fresh root context for their children, offsets, and sizes, so exclusions do not cross them.
     fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
         Vec::new()
     }
 
     /// Ancestors that make this scheme ineligible (pull direction).
     ///
-    /// Each rule says: "if ancestor X cascaded through child Y somewhere above me in the chain, do
-    /// not try me."
+    /// Depending on [`AncestorExclusion::scope`], each rule says either "if ancestor X cascaded
+    /// through child Y somewhere above me in the chain, do not try me"
+    /// ([`AncestorScope::AnyAncestor`]) or "if ancestor X's child Y is my immediate parent, do
+    /// not try me" ([`AncestorScope::DirectParent`]).
     fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
         Vec::new()
     }
@@ -191,6 +201,25 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     /// The default is `0`, which charges the sample for every byte it produced.
     fn fixed_nbytes(&self, _compressed: &ArrayRef) -> u64 {
         0
+    }
+
+    /// Number of independent fixed-cost chunks the scheme writes for `data`, used to scale
+    /// [`Scheme::fixed_nbytes`] from the sample to the full array.
+    ///
+    /// Defaults to `1` (a single fixed table paid once for the whole array). Schemes whose fixed
+    /// metadata repeats per chunk of valid values (such as Pco's per-chunk tANS tables) return
+    /// their physical chunk count from `data`'s validity so the estimator scales the sample's
+    /// average per-chunk fixed overhead by physical chunks rather than logical rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if computing the chunk count (such as counting valid values) fails.
+    fn fixed_nbytes_chunks(
+        &self,
+        _data: &ArrayAndStats,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<usize> {
+        Ok(1)
     }
 
     /// Cheaply estimate the compression ratio for this scheme on the given array.
@@ -232,9 +261,8 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     /// leave it uncompressed, and register the encoding's own validity with
     /// [`Encoded::with_validity`].
     ///
-    /// The default falls back to [`compress`](Self::compress): the compressor calls the
-    /// scheme's `compress` instead, as it always has. A scheme migrates by implementing this and
-    /// leaving its `compress` `unimplemented!`.
+    /// Every scheme should implement this. The default makes the compressor call the deprecated
+    /// [`compress`](Self::compress) instead, so that schemes written before `encode` keep working.
     ///
     /// # Errors
     ///
@@ -248,22 +276,30 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
         Ok(Encoded::uses_compress())
     }
 
-    /// Compress the array using this scheme.
+    /// Compresses the array using this scheme, compressing its children itself.
     ///
-    /// The compressor calls this for a scheme that does not implement [`encode`](Self::encode),
-    /// which replaces it. A scheme migrated to `encode` implements this with `unimplemented!`
-    /// until it is removed.
+    /// The compressor calls this only for a scheme that does not implement
+    /// [`encode`](Self::encode).
     ///
     /// # Errors
     ///
-    /// Returns an error if compression fails.
+    /// Returns an error if compression fails. The default always returns an error, since the
+    /// scheme then implements neither this nor `encode`.
+    #[deprecated(
+        note = "implement `Scheme::encode` instead, which leaves the children to the compressor"
+    )]
     fn compress(
         &self,
-        compressor: &CascadingCompressor,
-        data: &ArrayAndStats,
-        compress_ctx: CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef>;
+        _compressor: &CascadingCompressor,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        vortex_bail!(
+            "scheme {} implements neither Scheme::encode nor Scheme::compress",
+            self.scheme_name()
+        )
+    }
 }
 
 impl PartialEq for dyn Scheme {

@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+mod plugin;
 mod reader;
 pub mod writer;
 
 use std::sync::Arc;
 
+pub use plugin::DictLayoutMetadata;
 use reader::DictReader;
-use vortex_array::ProstMetadata;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::Nullability;
-use vortex_array::dtype::PType;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
-use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_session::VortexSession;
@@ -22,7 +19,6 @@ use vortex_session::registry::CachedId;
 
 use crate::Layout;
 use crate::LayoutChildType;
-use crate::LayoutDeserializeArgs;
 use crate::LayoutId;
 use crate::LayoutParts;
 use crate::LayoutReaderContext;
@@ -30,8 +26,10 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
-use crate::lowering::slots_from_layout_slots;
+use crate::plan::physical::LazyPlanRef;
 use crate::plan::physical::PlanRef;
+use crate::plan::physical::PlanSlots;
+use crate::plan::physical::SharePlan;
 use crate::plan::physical::TakePlan;
 use crate::segments::SegmentSource;
 
@@ -49,54 +47,25 @@ pub struct DictData {
     all_values_referenced: bool,
 }
 
+impl std::fmt::Display for DictData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "codes: {}, all_values_referenced: {}",
+            self.codes_dtype, self.all_values_referenced
+        )
+    }
+}
+
 /// A dictionary values child paired with a codes child.
 pub type DictLayout = Layout<Dict>;
 
 impl VTable for Dict {
     type LayoutData = DictData;
-    type Metadata = ProstMetadata<DictLayoutMetadata>;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.dict");
         *ID
-    }
-
-    fn metadata(layout: &Layout<Self>) -> Self::Metadata {
-        let mut metadata = DictLayoutMetadata::new(
-            PType::try_from(&layout.codes_dtype).vortex_expect("codes ptype"),
-        );
-        metadata.is_nullable_codes = Some(layout.codes_dtype.is_nullable());
-        metadata.all_values_referenced = Some(layout.all_values_referenced);
-        ProstMetadata(metadata)
-    }
-
-    fn deserialize(
-        &self,
-        args: &LayoutDeserializeArgs<'_>,
-        metadata: &DictLayoutMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        let codes_ptype = metadata.get_codes_ptype()?;
-        vortex_ensure_eq!(
-            args.children.nchildren(),
-            2,
-            "DictLayout expects exactly 2 children"
-        );
-        let codes_nullable = metadata
-            .is_nullable_codes
-            .map(Nullability::from)
-            .unwrap_or_else(|| args.dtype.nullability());
-        let codes_dtype = DType::Primitive(codes_ptype, codes_nullable);
-        args.children.child(0, args.dtype)?;
-        let codes = args.children.child(1, &codes_dtype)?;
-        vortex_ensure_eq!(
-            codes.row_count(),
-            args.row_count,
-            "Dictionary codes row count does not match parent"
-        );
-        Ok(DictData {
-            codes_dtype,
-            all_values_referenced: metadata.all_values_referenced.unwrap_or(false),
-        })
     }
 
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
@@ -134,13 +103,42 @@ impl VTable for Dict {
     fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
         // Dict serialization stores values before codes; the plan order is deliberately codes,
         // values because that is the optimizer-facing logical shape.
+        let raw = layout.to_layout();
+        let codes = {
+            let layout = Arc::clone(&raw);
+            LazyPlanRef::lazy(move || {
+                layout
+                    .slot(1)?
+                    .ok_or_else(|| vortex_err!("Dict layout codes slot is absent"))?
+                    .new_plan()
+            })
+        };
+        let values = {
+            let layout = Arc::clone(&raw);
+            LazyPlanRef::lazy(move || {
+                let child = layout
+                    .slot(0)?
+                    .ok_or_else(|| vortex_err!("Dict layout values slot is absent"))?
+                    .new_plan()?;
+                // The values sit under a share, so the filter evaluating a predicate over them and
+                // the projection taking from them decode them once between them. Struct values stay
+                // bare: field selections must push through their pack to avoid reading unused
+                // fields.
+                Ok(if !child.dtype().is_struct() {
+                    SharePlan::new(child).into_plan()
+                } else {
+                    child
+                })
+            })
+        };
         // SAFETY: Dict layout construction validates its values and codes slots. The plan reorders
-        // those slots to [codes, values] while preserving the derived output dtype and row domain.
+        // those slots to [codes, values], with non-struct values under a share that keeps their
+        // dtype and row count, preserving the derived output dtype and row domain.
         let plan = unsafe {
             TakePlan::from_slots_unchecked(
                 layout.dtype().clone(),
                 layout.row_count(),
-                slots_from_layout_slots(&layout.to_layout(), [1, 0]),
+                PlanSlots::from_iter([Some(codes), Some(values)]),
             )
         };
         Ok(plan.into_plan())
@@ -177,89 +175,5 @@ impl Layout<Dict> {
     /// Returns whether every dictionary value is known to be referenced.
     pub fn has_all_values_referenced(&self) -> bool {
         self.all_values_referenced
-    }
-}
-
-#[derive(prost::Message)]
-pub struct DictLayoutMetadata {
-    #[prost(int32, tag = "1")]
-    codes_ptype: i32,
-    #[prost(optional, bool, tag = "2")]
-    is_nullable_codes: Option<bool>,
-    #[prost(optional, bool, tag = "3")]
-    pub(crate) all_values_referenced: Option<bool>,
-}
-
-impl DictLayoutMetadata {
-    pub fn new(codes_ptype: PType) -> Self {
-        Self {
-            codes_ptype: codes_ptype as i32,
-            ..Default::default()
-        }
-    }
-
-    fn get_codes_ptype(&self) -> VortexResult<PType> {
-        PType::try_from(self.codes_ptype).map_err(|_| {
-            vortex_err!(
-                "DictLayoutMetadata codes_ptype must be a known PType, got {}",
-                self.codes_ptype
-            )
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use prost::Message;
-    use vortex_array::dtype::DType;
-    use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
-    use vortex_error::VortexResult;
-    use vortex_session::registry::ReadContext;
-
-    use super::Dict;
-    use super::DictLayoutMetadata;
-    use crate::LayoutBuildContext;
-    use crate::LayoutDeserialization;
-    use crate::LayoutPlugin;
-    use crate::layout_children;
-    use crate::test::SESSION;
-
-    #[test]
-    fn test_build_rejects_unknown_codes_ptype() -> VortexResult<()> {
-        let metadata = DictLayoutMetadata {
-            codes_ptype: 11,
-            ..Default::default()
-        }
-        .encode_to_vec();
-        let children = layout_children(vec![]);
-        let read_ctx = ReadContext::new([]);
-        let build_ctx = LayoutBuildContext {
-            session: &SESSION,
-            array_read_ctx: &read_ctx,
-        };
-        let result = LayoutPlugin::deserialize(
-            &Dict,
-            LayoutDeserialization {
-                serialized_id: LayoutPlugin::id(&Dict),
-                dtype: &DType::Primitive(PType::I32, Nullability::NonNullable),
-                row_count: 0,
-                metadata: &metadata,
-                segment_ids: vec![],
-                children: children.as_ref(),
-            },
-            &build_ctx,
-        );
-        assert!(result.is_err_and(|err| {
-            err.to_string()
-                .contains("DictLayoutMetadata codes_ptype must be a known PType, got 11")
-        }));
-
-        assert_eq!(
-            DictLayoutMetadata::new(PType::U32).get_codes_ptype()?,
-            PType::U32
-        );
-
-        Ok(())
     }
 }

@@ -30,6 +30,8 @@ vortex-session = { workspace = true }
 
 # TPC-H generation
 arrow-array = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
 tpchgen = { workspace = true }
 tpchgen-arrow = { workspace = true }
 
@@ -52,3 +54,4 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
+vortex-temporal = { workspace = true }
