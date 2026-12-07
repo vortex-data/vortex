@@ -31,6 +31,7 @@ use self::primitive::check_primitive_constant;
 use self::struct_::check_struct_constant;
 pub use self::supported::supports_is_constant;
 use self::varbin::check_varbinview_constant;
+use crate::AnyCanonical;
 use crate::ArrayRef;
 use crate::Canonical;
 use crate::Columnar;
@@ -168,10 +169,11 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
         return Ok(false);
     }
 
-    // The accumulator contains a scalar for one row. For a nested array, the child arrays
-    // give the same result without that scalar.
-    let result = if array.dtype().is_nested() && supports_is_constant(array.dtype()) {
-        nested_is_constant(array, ctx)?
+    let result = if array.dtype().is_nested()
+        && supports_is_constant(array.dtype())
+        && let Some(result) = try_nested_is_constant(array, ctx)?
+    {
+        result
     } else {
         let mut acc = Accumulator::try_new(IsConstant, EmptyOptions, array.dtype().clone())?;
         acc.accumulate(array, ctx)?;
@@ -187,38 +189,45 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
 }
 
 /// The array must contain one or more rows. None of these rows can be null.
-fn nested_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+/// Use the accumulator if the result is `None`.
+fn try_nested_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<bool>> {
     if has_one_or_fewer_non_null_values(array.dtype()) {
-        return Ok(true);
+        return Ok(Some(true));
     }
+    // For a constant array, a partial result from these kernels contains the first row as a scalar.
     if let Some(dict) = array.as_opt::<Dict>() {
-        return dict_is_constant(dict, ctx);
+        return dict_is_constant(dict, ctx).map(Some);
     }
     if let Some(run_end) = array.as_opt::<RunEnd>() {
-        return run_end_is_constant(run_end, ctx);
+        return run_end_is_constant(run_end, ctx).map(Some);
     }
     if let Some(chunked) = array.as_opt::<Chunked>() {
         let mut chunks = chunked.non_empty_chunks();
         let Some(first) = chunks.next() else {
-            return Ok(false);
+            return Ok(Some(false));
         };
         if !is_constant(first, ctx)? {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let representative = first.slice(0..1)?;
         for chunk in chunks {
             if !is_constant(chunk, ctx)?
                 || !all_non_distinct(&representative, &chunk.slice(0..1)?, ctx)?
             {
-                return Ok(false);
+                return Ok(Some(false));
             }
         }
-        return Ok(true);
+        return Ok(Some(true));
     }
-    match array.clone().execute::<Columnar>(ctx)? {
-        Columnar::Constant(_) => Ok(true),
-        Columnar::Canonical(c) => canonical_is_constant(&c, ctx),
+    if let Some(canonical) = array.as_opt::<AnyCanonical>()
+        && ctx
+            .aggregate_kernels()
+            .find_aggregate_kernel(array.encoding_id(), IsConstant.id())
+            .is_none()
+    {
+        return canonical_is_constant(&canonical.into(), ctx).map(Some);
     }
+    Ok(None)
 }
 
 /// The canonical array must contain one or more rows. None of these rows can be null.

@@ -72,6 +72,11 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::fns::is_constant::is_constant;
+    use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::SliceArray;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
     use vortex_array::scalar::Scalar;
     use vortex_array::session::ArraySessionExt;
     use vortex_buffer::buffer;
@@ -105,6 +110,24 @@ mod tests {
             "kernel and canonical paths disagree"
         );
         Ok(kernel_result)
+    }
+
+    #[test]
+    fn is_constant_sparse_map_slice() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DType::map(PType::I32, PType::I32, false, Nullability::NonNullable)?;
+        let patch = Scalar::try_map(dtype.clone(), [(1i32.into(), 2i32.into())])?;
+        let sparse = Sparse::try_new(
+            buffer![1u32].into_array(),
+            ConstantArray::new(patch, 1).into_array(),
+            3,
+            Scalar::try_map(dtype, [])?,
+            &mut ctx,
+        )?
+        .into_array();
+        let slice = SliceArray::new(sparse, 0..2).into_array();
+        assert!(!is_constant(&slice, &mut ctx)?);
+        Ok(())
     }
 
     #[rstest]
