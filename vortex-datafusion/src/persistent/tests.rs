@@ -430,9 +430,8 @@ impl ExpressionConverter for FallbackCounter {
     }
 }
 
-/// Lambdas that read only their parameter are pushed into the scan. A lambda that reads a column
-/// keeps the whole projection in DataFusion, over the raw columns: lambda parameters are numbered
-/// after the projection's input columns, so a reshaped scan output would break them (#10215).
+/// The scan can run parameter-only lambdas natively. The DataFusion shim can run lambdas with
+/// captured columns while preserving the original positions of captures and parameters.
 #[tokio::test]
 async fn test_lambda_projection_with_pushdown() -> anyhow::Result<()> {
     let converter = Arc::new(FallbackCounter::default());
@@ -495,7 +494,7 @@ async fn test_lambda_projection_with_pushdown() -> anyhow::Result<()> {
         ");
     assert_eq!(converter.fallbacks.load(Ordering::Relaxed), 0);
 
-    // A lambda that reads a column stays in DataFusion, and so does the rest of the projection.
+    // The shim evaluates the lambda's captured column inside the scan.
     let result = ctx
         .session
         .sql(
@@ -517,7 +516,7 @@ async fn test_lambda_projection_with_pushdown() -> anyhow::Result<()> {
         | 2  | 0.0   | [2, 2]   |
         +----+-------+----------+
         ");
-    assert!(converter.fallbacks.load(Ordering::Relaxed) > 0);
+    assert_eq!(converter.fallbacks.load(Ordering::Relaxed), 0);
 
     Ok(())
 }
@@ -1341,24 +1340,22 @@ fn filter_placement(plan: &dyn ExecutionPlan) -> (bool, bool) {
 /// Plans string functions over plain and dictionary-encoded label columns in SQL, as DataFusion
 /// coerces them, and checks where the filter runs and that the rows match an in-memory oracle.
 ///
-/// DataFusion casts a plain dictionary argument of `contains`, `strpos`, `ends_with`, and the
-/// `LIKE` that constant `starts_with` becomes, to `Utf8`. That cast can overflow, so the filter
-/// stays in DataFusion, also when the dictionary comes from `lower`, which keeps the encoding.
-/// REE columns are cast to `Utf8View`, which cannot overflow, so their filters are pushed down.
+/// DataFusion coerces dictionary strings to `Utf8` for several string predicates. The pushed
+/// predicate uses the DataFusion shim for that fallible cast. Run-end encoded strings coerce to
+/// `Utf8View`.
 #[rstest]
-#[case::lower_eq("lower(labels) = 'comm_0'", true)]
-#[case::lower_unicode("lower(labels) = 'ος_1'", true)]
-#[case::contains("contains(labels, 'omm_')", false)]
-#[case::contains_lower("contains(lower(labels), 'comm_')", false)]
-#[case::contains_negated("NOT contains(labels, 'omm_')", false)]
-#[case::strpos("strpos(labels, 'm_1') > 0", false)]
-#[case::strpos_lower("strpos(lower(labels), 'm_1') > 0", false)]
-#[case::ends_with("ends_with(labels, '_1')", false)]
-#[case::starts_with("starts_with(labels, 'Comm')", false)]
+#[case::lower_eq("lower(labels) = 'comm_0'")]
+#[case::lower_unicode("lower(labels) = 'ος_1'")]
+#[case::contains("contains(labels, 'omm_')")]
+#[case::contains_lower("contains(lower(labels), 'comm_')")]
+#[case::contains_negated("NOT contains(labels, 'omm_')")]
+#[case::strpos("strpos(labels, 'm_1') > 0")]
+#[case::strpos_lower("strpos(lower(labels), 'm_1') > 0")]
+#[case::ends_with("ends_with(labels, '_1')")]
+#[case::starts_with("starts_with(labels, 'Comm')")]
 #[tokio::test]
 async fn test_string_function_filter_pushdown(
     #[case] predicate: &str,
-    #[case] pushed_on_dictionary: bool,
     #[values("utf8", "view", "dictionary", "runs")] encoding: &str,
     #[values(false, true)] pushdown: bool,
 ) -> anyhow::Result<()> {
@@ -1421,18 +1418,17 @@ async fn test_string_function_filter_pushdown(
     let query = |table: &str| format!("SELECT id FROM {table} WHERE {predicate} ORDER BY id");
     let actual = ctx.session.sql(&query("actual")).await?;
     let plan = actual.clone().create_physical_plan().await?;
-    let pushed = pushdown && (encoding != "dictionary" || pushed_on_dictionary);
-    assert_eq!(
-        filter_placement(plan.as_ref()),
-        (!pushed, pushed),
-        "{}",
-        DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
-    );
     let actual = batch_values(&actual.collect().await?);
     let expected = batch_values(&ctx.session.sql(&query("oracle")).await?.collect().await?);
     assert!(!expected.is_empty());
     assert!(expected.len() < len);
     assert_eq!(actual, expected);
+    assert_eq!(
+        filter_placement(plan.as_ref()),
+        (!pushdown, pushdown),
+        "{}",
+        DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
+    );
     Ok(())
 }
 

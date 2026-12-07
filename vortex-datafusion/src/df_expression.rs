@@ -68,7 +68,10 @@ use vortex_arrow::ExecuteArrowExt;
 /// and evaluation errors. Runtime state is retained in-process; the expression
 /// cannot be serialized.
 /// Returns `None` for live/volatile/async expressions, ambiguous referenced column
-/// names, or unsupported referenced input or result types.
+/// names, lambda parameter slots that overlap the input schema, or unsupported
+/// referenced input or result types.
+/// Results handled by Arrow importer plugins remain in DataFusion because the
+/// plugins can reject or transform values.
 /// Decimal outputs remain in DataFusion because Arrow permits coefficients outside
 /// their declared precision; decimal intermediates in other result types are allowed.
 ///
@@ -108,7 +111,7 @@ pub(crate) fn raw_expression(
         ambiguous |= name_counts.get(column.name()).copied() != Some(1);
         referenced[column.index()] = true;
     }
-    if ambiguous || !eligible(&expression) {
+    if ambiguous || !eligible(&expression) || lambda_slots_overlap(&expression, referenced.len()) {
         return Ok(None);
     }
 
@@ -118,6 +121,7 @@ pub(crate) fn raw_expression(
         .clone()
         .with_nullable(field.is_nullable() || expression.nullable(schema)?);
     if contains_decimal(output.data_type())
+        || !session.arrow().imports_without_plugins(&output)
         || (advisory && output.data_type() != &DataType::Boolean)
     {
         return Ok(None);
@@ -165,13 +169,25 @@ pub(crate) fn raw_expression(
     .map_err(|error| DataFusionError::External(Box::new(error)))
 }
 
+fn lambda_slots_overlap(expression: &Arc<dyn PhysicalExpr>, num_columns: usize) -> bool {
+    // DataFusion numbers lambda parameters after the outer batch columns. If the scan supplies a
+    // wider batch, the higher-order function would read a source column as a captured parameter.
+    expression
+        .downcast_ref::<df_expr::LambdaVariable>()
+        .is_some_and(|variable| variable.index() < num_columns)
+        || expression
+            .children()
+            .into_iter()
+            .any(|child| lambda_slots_overlap(child, num_columns))
+}
+
 pub(crate) fn eligible(expression: &Arc<dyn PhysicalExpr>) -> bool {
     !is_volatile(expression)
         && !contains_async(expression)
         && !DynamicFilterTracking::classify(expression).contains_dynamic_filter()
 }
 
-fn has_explicit_column_dependencies(expression: &Arc<dyn PhysicalExpr>) -> bool {
+pub(crate) fn has_explicit_column_dependencies(expression: &Arc<dyn PhysicalExpr>) -> bool {
     // `collect_columns` uses `children()` to find the input columns.
     // After each DataFusion upgrade, make sure that these nodes use only those columns.
     (expression.is::<df_expr::Column>()
@@ -717,6 +733,39 @@ mod tests {
             .apply(&expression)?
             .execute_arrow(Some(&output), &mut session.create_execution_ctx())?;
         assert_eq!(&actual, &expected);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_lambda_slots_overlapping_a_wider_source_schema() -> Result<()> {
+        let input = Schema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
+            true,
+        )]);
+        let variable = Arc::new(LambdaVariable::new(
+            input.fields().len(),
+            Arc::new(Field::new("value", DataType::Int64, true)),
+        ));
+        let lambda = LambdaExpr::try_new(
+            vec!["value".to_string()],
+            Arc::new(IsNullExpr::new(variable)),
+        )?;
+        let transform: Arc<dyn PhysicalExpr> =
+            Arc::new(HigherOrderFunctionExpr::try_new_with_schema(
+                Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())),
+                vec![Arc::new(Column::new("items", 0)), Arc::new(lambda)],
+                &input,
+                Arc::new(ConfigOptions::new()),
+            )?);
+
+        let source = Schema::new(vec![
+            input.field(0).clone(),
+            Field::new("unused", DataType::Utf8, true),
+        ]);
+        let session = VortexSession::default();
+        assert!(df_expression(Arc::clone(&transform), &input, &session)?.is_some());
+        assert!(df_expression(transform, &source, &session)?.is_none());
         Ok(())
     }
 
