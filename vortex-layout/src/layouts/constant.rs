@@ -22,6 +22,7 @@ use self::row::repeat_row;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
+use crate::layouts::compressed::CompressorPlugin;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequenceId;
@@ -47,6 +48,7 @@ mod row;
 pub struct ConstantStrategy {
     child: Arc<dyn LayoutStrategy>,
     constant: Arc<dyn LayoutStrategy>,
+    compressor: Option<Arc<dyn CompressorPlugin>>,
 }
 
 impl ConstantStrategy {
@@ -56,7 +58,14 @@ impl ConstantStrategy {
         Self {
             child: Arc::new(child),
             constant: Arc::new(constant),
+            compressor: None,
         }
+    }
+
+    /// Use this compressor for the data in one nested row before the writer repeats it.
+    pub fn with_compressor(mut self, compressor: Arc<dyn CompressorPlugin>) -> Self {
+        self.compressor = Some(compressor);
+        self
     }
 }
 
@@ -139,7 +148,13 @@ impl LayoutStrategy for ConstantStrategy {
         }
 
         let prefix = if let Some(run) = run {
-            let values = repeat_row(run.row, run.len, &mut exec_ctx, ctx.array_ctx())?;
+            let compressor = if mismatch.is_none() {
+                self.compressor.clone()
+            } else {
+                None
+            };
+            let values =
+                repeat_row(run.row, run.len, &mut exec_ctx, ctx.array_ctx(), compressor).await?;
             Some((run.sequence_id, values))
         } else {
             None
