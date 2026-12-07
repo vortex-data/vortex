@@ -3,7 +3,6 @@
 
 use core::slice;
 use std::ffi::c_int;
-use std::ops::Range;
 use std::ptr;
 use std::sync::Arc;
 
@@ -124,16 +123,25 @@ pub struct vx_scan_options {
     pub projection: *const vx_expression,
     /// Predicate expression. NULL means no filter.
     pub filter: *const vx_expression,
-    /// Row range [begin, end). Setting row_range_begin and row_range_end to 0
-    /// means no limit.
+    /// Row range [begin, end). Which bounds apply depends on the flags:
+    /// - both has_row_range_* flags: begin to end
+    /// - has_row_range_begin only: begin to the last row
+    /// - has_row_range_end only: row 0 to end
+    /// - neither: begin to end, but 0 in both means all rows
     pub row_range_begin: u64,
     pub row_range_end: u64,
     /// Row-index filter applied after row_range.
     pub selection: vx_scan_selection,
-    /// Maximum number of rows to return. 0 means no limit.
+    /// Maximum number of rows to return. Without has_limit, 0 means no limit.
     pub limit: u64,
     /// If true, return in storage order.
     pub ordered: bool,
+    /// If true, use row_range_begin even if it is 0.
+    pub has_row_range_begin: bool,
+    /// If true, use row_range_end even if it is 0.
+    pub has_row_range_end: bool,
+    /// If true, use limit even if it is 0.
+    pub has_limit: bool,
 }
 
 #[repr(C)]
@@ -198,11 +206,18 @@ fn scan_request(opts: *const vx_scan_options) -> VortexResult<ScanRequest> {
 
     let ordered = opts.ordered;
 
-    let start = opts.row_range_begin;
-    let end = opts.row_range_end;
-    let row_range = (start > 0 || end > 0).then_some(Range { start, end });
+    let row_range = match (opts.has_row_range_begin, opts.has_row_range_end) {
+        (true, true) => Some(opts.row_range_begin..opts.row_range_end),
+        (true, false) => Some(opts.row_range_begin..u64::MAX),
+        (false, true) => Some(0..opts.row_range_end),
+        (false, false) => {
+            let start = opts.row_range_begin;
+            let end = opts.row_range_end;
+            (start > 0 || end > 0).then_some(start..end)
+        }
+    };
 
-    let limit = (opts.limit != 0).then_some(opts.limit);
+    let limit = (opts.has_limit || opts.limit != 0).then_some(opts.limit);
 
     Ok(ScanRequest {
         projection,
@@ -436,6 +451,7 @@ pub unsafe extern "C" fn vx_partition_next(
 #[cfg(test)]
 mod tests {
     use std::any::Any;
+    use std::ops::Range;
     use std::ptr;
     use std::sync::Arc;
     use std::sync::LazyLock;
@@ -827,6 +843,36 @@ mod tests {
             | (false, Selection::ExcludeByIndex(indices)) => assert!(indices.is_empty()),
             (_, other) => panic!("unexpected selection: {other:?}"),
         }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::limit_zero((false, 0), (false, 0), (true, 0), None, Some(0))]
+    #[case::empty_range((true, 0), (true, 0), (false, 0), Some(0..0), None)]
+    #[case::end_only((false, 0), (true, 0), (false, 0), Some(0..0), None)]
+    #[case::begin_only((true, 1), (false, 99), (false, 0), Some(1..u64::MAX), None)]
+    #[case::no_flags((false, 0), (false, 0), (false, 0), None, None)]
+    #[case::no_flags_with_values((false, 50), (false, 100), (false, 5), Some(50..100), Some(5))]
+    #[case::no_flags_begin_only((false, 5), (false, 0), (false, 0), Some(Range { start: 5, end: 0 }), None)]
+    fn test_scan_request_row_range_and_limit(
+        #[case] begin: (bool, u64),
+        #[case] end: (bool, u64),
+        #[case] limit: (bool, u64),
+        #[case] expected_range: Option<Range<u64>>,
+        #[case] expected_limit: Option<u64>,
+    ) -> VortexResult<()> {
+        let opts = vx_scan_options {
+            has_row_range_begin: begin.0,
+            row_range_begin: begin.1,
+            has_row_range_end: end.0,
+            row_range_end: end.1,
+            has_limit: limit.0,
+            limit: limit.1,
+            ..Default::default()
+        };
+        let request = super::scan_request(&raw const opts)?;
+        assert_eq!(request.row_range, expected_range);
+        assert_eq!(request.limit, expected_limit);
         Ok(())
     }
 

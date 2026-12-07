@@ -568,8 +568,11 @@ typedef struct {
      */
     const vx_expression *filter;
     /**
-     * Row range [begin, end). Setting row_range_begin and row_range_end to 0
-     * means no limit.
+     * Row range [begin, end). Which bounds apply depends on the flags:
+     * - both has_row_range_* flags: begin to end
+     * - has_row_range_begin only: begin to the last row
+     * - has_row_range_end only: row 0 to end
+     * - neither: begin to end, but 0 in both means all rows
      */
     uint64_t row_range_begin;
     uint64_t row_range_end;
@@ -578,13 +581,25 @@ typedef struct {
      */
     vx_scan_selection selection;
     /**
-     * Maximum number of rows to return. 0 means no limit.
+     * Maximum number of rows to return. Without has_limit, 0 means no limit.
      */
     uint64_t limit;
     /**
      * If true, return in storage order.
      */
     bool ordered;
+    /**
+     * If true, use row_range_begin even if it is 0.
+     */
+    bool has_row_range_begin;
+    /**
+     * If true, use row_range_end even if it is 0.
+     */
+    bool has_row_range_end;
+    /**
+     * If true, use limit even if it is 0.
+     */
+    bool has_limit;
 } vx_scan_options;
 
 #ifdef __cplusplus
