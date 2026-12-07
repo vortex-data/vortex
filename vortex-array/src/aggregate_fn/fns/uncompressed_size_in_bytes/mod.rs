@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Measures the storage size of arrays in uncompressed form.
+//!
+//! The aggregate counts payload and validity storage. Encodings with sufficient metadata can
+//! report the size without decoding the array.
+
 mod bool;
 mod decimal;
 mod extension;
@@ -241,13 +246,13 @@ pub(crate) fn canonical_uncompressed_size_in_bytes(
         Canonical::Union(array) => union_uncompressed_size_in_bytes(array, ctx),
         Canonical::Extension(array) => extension_uncompressed_size_in_bytes(array, ctx),
         Canonical::FixedSizeBinary(array) => {
-            let values = checked_len_mul(
+            let value_size = checked_len_mul(
                 array.len(),
                 array.byte_width() as usize,
                 "fixed-size binary",
             )?;
             let validity = array.validity()?.execute_mask(array.len(), ctx)?;
-            add_validity_size(values, validity)
+            add_validity_size(value_size, validity)
         }
         Canonical::Variant(_) => {
             vortex_bail!("UncompressedSizeInBytes is not supported for Variant arrays")

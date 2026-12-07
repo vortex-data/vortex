@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Lexicographic sortedness for fixed-size binary arrays.
+//!
+//! At width zero the validity mask determines order because all non-null rows are equal.
 
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
@@ -18,17 +20,18 @@ pub(super) fn check_fixed_size_binary_sorted(
     strict: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
-    let mask = array.validity()?.execute_mask(array.len(), ctx)?;
-    if array.byte_width() == 0 {
-        return Ok(zero_width_rows_sorted(&mask, strict));
+    let validity = array.validity()?.execute_mask(array.len(), ctx)?;
+    let byte_width = array.byte_width() as usize;
+    if byte_width == 0 {
+        return Ok(zero_width_rows_are_sorted(&validity, strict));
     }
 
     let bytes = array.buffer_handle().try_to_host_sync()?;
-    let rows = byte_rows(&bytes, array.len(), array.byte_width() as usize);
-    Ok(byte_rows_sorted(rows, mask.iter(), strict))
+    let rows = byte_rows(&bytes, array.len(), byte_width);
+    Ok(byte_rows_sorted(rows, validity.iter(), strict))
 }
 
-fn zero_width_rows_sorted(validity: &Mask, strict: bool) -> bool {
+fn zero_width_rows_are_sorted(validity: &Mask, strict: bool) -> bool {
     // Strict order can contain at most one null followed by one empty value.
     if strict {
         return validity.len() < 2 || (validity.len() == 2 && validity.first() == Some(1));

@@ -396,11 +396,13 @@ async fn test_fixed_size_binary_filtered_file_round_trip() -> VortexResult<()> {
         None,                     // A null between valid values.
         Some([0x7f, 0xff, 0xfe]), // An out-of-order value.
     ];
+    let just_above_boundary = Some([0x80, 0x00, 0x01]);
+    let higher_first_byte = Some([0xff, 0x00, 0x00]);
     let above_filter = [
-        Some([0x80, 0x00, 0x01]), // One byte increment above the filter boundary.
-        None,                     // A null between matches.
-        Some([0xff, 0x00, 0x00]), // A greater first byte and lower trailing bytes.
-        None,                     // A trailing null.
+        just_above_boundary, // The last byte decides the comparison.
+        None,                // A null between matches.
+        higher_first_byte,   // The first byte decides the comparison.
+        None,                // A trailing null.
     ];
     let first_chunk = make_chunk(&below_filter)?;
     let dtype = first_chunk.dtype().clone();
@@ -412,8 +414,9 @@ async fn test_fixed_size_binary_filtered_file_round_trip() -> VortexResult<()> {
         .write_options()
         .include_nested_statistics()
         .with_strategy(
+            // Keep each chunk in a separate block so the scan can prune the first one.
             crate::WriteStrategyBuilder::from_session(&SESSION)
-                .with_row_block_size(4)
+                .with_row_block_size(below_filter.len())
                 .with_data_block_target_bytes(None)
                 .build(),
         )
@@ -441,11 +444,8 @@ async fn test_fixed_size_binary_filtered_file_round_trip() -> VortexResult<()> {
         .into_array_stream()?
         .read_all()
         .await?;
-    assert_arrays_eq!(
-        selected,
-        make_chunk(&[above_filter[0], above_filter[2]])?,
-        &mut ctx
-    );
+    let expected = make_chunk(&[just_above_boundary, higher_first_byte])?;
+    assert_arrays_eq!(selected, expected, &mut ctx);
 
     Ok(())
 }

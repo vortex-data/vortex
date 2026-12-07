@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Sortedness aggregates, with nulls ordered before valid values.
+//!
+//! The aggregate checks order within batches and at the boundary between adjacent batches.
 
 mod bool;
 mod decimal;
@@ -64,7 +66,7 @@ impl Display for IsSortedOptions {
 
 /// Compute whether an array is sorted in non-decreasing order.
 ///
-/// Returns `true` for empty arrays and arrays of length 1.
+/// Nulls sort before valid values. Empty arrays and arrays of length 1 are sorted.
 /// Returns `false` for struct, list, and fixed-size list arrays, except fixed-size lists of
 /// non-nullable `u8`. Those lists and fixed-size binary arrays are ordered lexicographically by
 /// unsigned byte.

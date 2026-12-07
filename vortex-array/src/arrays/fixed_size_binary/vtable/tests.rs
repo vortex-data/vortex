@@ -335,29 +335,29 @@ fn scalar_at_on_device() -> VortexResult<()> {
 
 #[vortex_hegel::test(test_cases = 16)]
 fn test_fixed_size_binary_order_and_fill(tc: TestCase) {
-    let width = tc.draw(gs::sampled_from(&[0u32, 1, 3, 16]));
-    let width_usize = width as usize;
-    let bytes = gs::vecs(gs::integers::<u8>())
-        .min_size(width_usize)
-        .max_size(width_usize);
-    let mut rows: Vec<Option<Vec<u8>>> = tc.draw(gs::vecs(gs::optional(bytes)).max_size(24));
+    let byte_width = tc.draw(gs::sampled_from(&[0u32, 1, 3, 16]));
+    let value = gs::vecs(gs::integers::<u8>())
+        .min_size(byte_width as usize)
+        .max_size(byte_width as usize);
+    let mut rows = tc.draw(gs::vecs(gs::optional(value)).max_size(24));
     if tc.draw(gs::booleans()) {
         rows.sort_unstable();
     }
 
     let split = tc.draw(gs::integers::<usize>().max_value(rows.len()));
-    check_fixed_size_binary_order_and_fill(width, &rows, split)
+    check_fixed_size_binary_order_and_fill(byte_width, &rows, split)
         .vortex_expect("check fixed-size binary order and fill");
 }
 
+/// Compares dense and chunked ordering against the order of optional byte vectors.
 fn check_fixed_size_binary_order_and_fill(
-    width: u32,
+    byte_width: u32,
     rows: &[Option<Vec<u8>>],
     split: usize,
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let make_array = |rows: &[Option<Vec<u8>>]| {
-        FixedSizeBinaryArray::from_option_iter(rows.iter().map(Option::as_deref), width)
+        FixedSizeBinaryArray::from_option_iter(rows.iter().map(Option::as_deref), byte_width)
             .into_array()
     };
     let array = make_array(rows);
@@ -379,22 +379,22 @@ fn check_fixed_size_binary_order_and_fill(
             min: make_scalar(min),
             max: make_scalar(max),
         });
-    let sorted = rows.windows(2).all(|pair| pair[0] <= pair[1]);
-    let strictly_sorted = rows.windows(2).all(|pair| pair[0] < pair[1]);
+    let expected_sorted = rows.windows(2).all(|pair| pair[0] <= pair[1]);
+    let expected_strictly_sorted = rows.windows(2).all(|pair| pair[0] < pair[1]);
 
     for input in [&array, &chunked] {
         assert_eq!(
             min_max(input, &mut ctx, NumericalAggregateOpts::default())?,
             expected_min_max
         );
-        assert_eq!(is_sorted(input, &mut ctx)?, sorted);
-        assert_eq!(is_strict_sorted(input, &mut ctx)?, strictly_sorted);
+        assert_eq!(is_sorted(input, &mut ctx)?, expected_sorted);
+        assert_eq!(is_strict_sorted(input, &mut ctx)?, expected_strictly_sorted);
     }
 
-    let fill = vec![0xfe; width as usize];
+    let fill = vec![0xfe; byte_width as usize];
     let expected = FixedSizeBinaryArray::from_iter(
         rows.iter().map(|value| value.as_deref().unwrap_or(&fill)),
-        width,
+        byte_width,
     );
     assert_arrays_eq!(chunked.fill_null(make_scalar(&fill))?, expected, &mut ctx);
 

@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Lexicographic extrema for fixed-size binary arrays.
+//!
+//! Null rows contribute no extrema. At width zero, every non-null row contributes the empty value
+//! without reading the payload.
 
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
@@ -25,31 +28,27 @@ pub(super) fn accumulate_fixed_size_binary(
     array: &FixedSizeBinaryArray,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
-    let mask = array.validity()?.execute_mask(array.len(), ctx)?;
-    if mask.all_false() {
+    let validity = array.validity()?.execute_mask(array.len(), ctx)?;
+    if validity.all_false() {
         return Ok(());
     }
 
-    if array.byte_width() == 0 {
+    let byte_width = array.byte_width() as usize;
+    let extrema = if byte_width == 0 {
         let value = Scalar::fixed_size_binary(ByteBuffer::empty(), NonNullable);
-        return partial.merge(
-            args,
-            Some(MinMaxResult {
-                min: value.clone(),
-                max: value,
-            }),
-        );
-    }
-
-    let bytes = array.values();
-    let rows = byte_rows(&bytes, array.len(), array.byte_width() as usize);
-    let make_scalar =
-        |value: &[u8]| Scalar::fixed_size_binary(ByteBuffer::copy_from(value), NonNullable);
-    partial.merge(
-        args,
-        byte_extrema(rows, mask.iter()).map(|(min, max)| MinMaxResult {
+        Some(MinMaxResult {
+            min: value.clone(),
+            max: value,
+        })
+    } else {
+        let bytes = array.values();
+        let rows = byte_rows(&bytes, array.len(), byte_width);
+        let make_scalar =
+            |value: &[u8]| Scalar::fixed_size_binary(ByteBuffer::copy_from(value), NonNullable);
+        byte_extrema(rows, validity.iter()).map(|(min, max)| MinMaxResult {
             min: make_scalar(min),
             max: make_scalar(max),
-        }),
-    )
+        })
+    };
+    partial.merge(args, extrema)
 }

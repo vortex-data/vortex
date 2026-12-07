@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Extrema aggregates that ignore null values.
+//!
+//! Each batch contributes its extrema to the aggregate using the order defined by its dtype.
 
 mod bool;
 mod decimal;

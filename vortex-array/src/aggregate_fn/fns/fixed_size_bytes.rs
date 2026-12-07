@@ -54,8 +54,8 @@ impl FixedSizeBytes {
 
 /// Iterates over exactly `len` rows, even when all row slices are empty.
 ///
-/// The caller must supply at least `len * width` bytes.
-pub(crate) fn byte_rows(bytes: &[u8], len: usize, width: usize) -> impl Iterator<Item = &[u8]> {
+/// The array must already have validated that its payload contains at least `len * width` bytes.
+pub(super) fn byte_rows(bytes: &[u8], len: usize, width: usize) -> impl Iterator<Item = &[u8]> {
     (0..len).map(move |index| {
         let start = index * width;
         &bytes[start..start + width]

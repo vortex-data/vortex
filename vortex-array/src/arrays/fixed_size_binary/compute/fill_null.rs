@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Null replacement for fixed-size binary arrays.
+//!
+//! Filling nulls at width zero changes validity without touching the empty payload.
 
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -31,13 +33,18 @@ impl FillNullKernel for FixedSizeBinary {
         let values = if byte_width == 0 {
             array.buffer_handle().clone()
         } else {
-            let fill = fill_value
+            let fill_bytes = fill_value
                 .as_binary()
                 .value()
-                .vortex_expect("fill_null requires a non-null fill value");
-            let mask = array.validity()?.execute_mask(array.len(), ctx)?;
+                .vortex_expect("fill_null dispatch validates that the fill value is non-null");
+            let input_validity = array.validity()?.execute_mask(array.len(), ctx)?;
             let mut values = array.values().into_mut();
-            fill_null_rows(&mut values, byte_width as usize, fill, mask.iter());
+            overwrite_null_rows(
+                &mut values,
+                byte_width as usize,
+                fill_bytes,
+                input_validity.iter(),
+            );
             BufferHandle::new_host(values.freeze())
         };
 
@@ -52,15 +59,15 @@ impl FillNullKernel for FixedSizeBinary {
     }
 }
 
-fn fill_null_rows(
+fn overwrite_null_rows(
     values: &mut [u8],
     byte_width: usize,
-    fill: &[u8],
+    fill_bytes: &[u8],
     validity: impl Iterator<Item = bool>,
 ) {
     for (row, is_valid) in values.chunks_exact_mut(byte_width).zip(validity) {
         if !is_valid {
-            row.copy_from_slice(fill);
+            row.copy_from_slice(fill_bytes);
         }
     }
 }

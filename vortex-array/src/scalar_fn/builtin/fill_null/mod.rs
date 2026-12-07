@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Replaces null rows with a non-null scalar.
+//!
+//! This module checks dtype compatibility and dispatches replacement to encoding-specific kernels.
+
 mod kernel;
 
 pub use kernel::*;
@@ -246,7 +250,7 @@ impl ScalarFnVTable for FillNull {
     }
 }
 
-/// Returns whether `dtype` is or contains a union or variant, which fill_null does not support.
+/// Returns whether `dtype` is or contains a union or variant, which `fill_null` does not support.
 fn contains_unsupported_dtype(dtype: &DType) -> bool {
     match dtype {
         DType::Union(..) | DType::Variant(_) => true,
