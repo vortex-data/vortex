@@ -79,18 +79,10 @@ mod test {
                 Some(2.into()),
             ))
             .unwrap();
-        let expected = ConstantArray::new(
-            Scalar::new(
-                DType::Primitive(PType::I32, Nullability::Nullable),
-                Some(1.into()),
-            ),
-            3,
-        )
-        .into_array();
+        let expected = ConstantArray::new(Scalar::from(1), 3).into_array();
 
-        assert!(!Scalar::from(1).dtype().is_nullable());
-
-        assert!(actual.dtype().is_nullable());
+        // A non-nullable input has no nulls to fill, so a nullable fill leaves it non-nullable.
+        assert!(!actual.dtype().is_nullable());
 
         assert_arrays_eq!(actual, expected, &mut ctx);
     }

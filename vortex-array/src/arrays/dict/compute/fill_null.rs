@@ -87,6 +87,12 @@ impl FillNullKernel for Dict {
         // Fill the nulls of the values. Note that the precondition of this function states that the
         // fill value is non-null, so we do not have to worry about the nullability.
         let values = array.values().clone().fill_null(fill_value.clone())?;
+        // Non-nullable values keep their dtype when filled, and the codes are no longer nullable,
+        // so the values carry the nullability of the fill.
+        let values_dtype = values
+            .dtype()
+            .with_nullability(fill_value.dtype().nullability());
+        let values = values.cast(values_dtype)?;
 
         // SAFETY: invariants are still satisfied after patching nulls.
         unsafe {

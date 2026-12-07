@@ -41,7 +41,6 @@ use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
-use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::is_not_null_node;
 
 /// An expression that replaces null values in the input with a fill value.
@@ -63,6 +62,11 @@ impl FillNull {
             input.eq_ignore_nullability(fill_value),
             "fill_null requires input and fill value to have the same base type, got {input} and {fill_value}"
         );
+        // A non-nullable input has no nulls to fill, so no row can take the fill and the result
+        // stays non-nullable. This is the rule DataFusion's `coalesce` follows.
+        if !input.is_nullable() {
+            return Ok(input.clone());
+        }
         if fill_value.is_nullable() {
             return Ok(input.as_nullable());
         }
@@ -206,17 +210,12 @@ impl ScalarFnVTable for FillNull {
     }
 
     fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
+        // A non-nullable input has no nulls to fill, and fill_null returns it with its own dtype.
         let child = node.child(0);
-        let child_dtype = child.node_dtype()?;
-        if child_dtype.is_nullable() {
-            return Ok(None);
-        }
-        // A nullable fill makes the result nullable even though the input has no nulls to fill.
-        let output_dtype = Self::output_dtype(&child_dtype, &node.child(1).node_dtype()?)?;
-        if output_dtype == child_dtype {
+        if !child.node_dtype()?.is_nullable() {
             return Ok(Some(child));
         }
-        Ok(Some(node.new_node(Cast.bind(output_dtype), &[child])?))
+        Ok(None)
     }
 
     fn validity<T: ReduceNode>(
@@ -224,6 +223,12 @@ impl ScalarFnVTable for FillNull {
         _options: &Self::Options,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
+        // A non-nullable input stays non-nullable, whatever the fill.
+        if !node.child(0).node_dtype()?.is_nullable() {
+            return Ok(ReduceNodeValidity::Reduced(
+                node.new_constant(Scalar::from(true)),
+            ));
+        }
         // After fill_null, the result validity depends on the fill value's nullability.
         // If fill_value is non-nullable, the result is always valid.
         Ok(ReduceNodeValidity::Reduced(is_not_null_node(
