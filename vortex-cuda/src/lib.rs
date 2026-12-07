@@ -19,6 +19,8 @@ mod kernel;
 pub mod layout;
 mod pinned;
 mod pooled_read_at;
+#[cfg(feature = "_test-native-scan")]
+mod scan;
 mod session;
 mod stream;
 mod stream_pool;
@@ -177,6 +179,21 @@ pub mod offsets_test_harness {
 
     /// Scan the entire device slice, excluding the current element from each sum.
     pub fn exclusive_sum_i32(
+        input: &CudaSlice<i32>,
+        ctx: &mut CudaExecutionCtx,
+    ) -> VortexResult<CudaSlice<i32>> {
+        #[cfg(feature = "_test-native-scan")]
+        {
+            crate::scan::exclusive_sum_i32(input.as_view(), ctx)
+        }
+        #[cfg(not(feature = "_test-native-scan"))]
+        {
+            cub_exclusive_sum_i32(input, ctx)
+        }
+    }
+
+    /// Keep the CUB reference callable on the same stream as an experimental scan.
+    pub fn cub_exclusive_sum_i32(
         input: &CudaSlice<i32>,
         ctx: &mut CudaExecutionCtx,
     ) -> VortexResult<CudaSlice<i32>> {

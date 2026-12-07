@@ -75,6 +75,12 @@ fn main() {
     let mut kernel_files = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&kernels_src) {
         for path in entries.flatten().map(|entry| entry.path()) {
+            // Do not embed the experimental scan in production or in the CUB baseline.
+            if path.file_name().is_some_and(|n| n == "scan.cu")
+                && !cfg!(feature = "_test-native-scan")
+            {
+                continue;
+            }
             let is_generated = path
                 .file_name()
                 .and_then(|n| n.to_str())
