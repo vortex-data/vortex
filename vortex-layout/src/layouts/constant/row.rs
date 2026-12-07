@@ -46,139 +46,77 @@ use vortex_session::registry::ReadContext;
 
 use crate::layouts::compressed::CompressorPlugin;
 
-/// The writer can use this row after it releases the input batch.
-pub(super) struct Representative {
-    row: ArrayRef,
-    // One row can use less storage than a literal. For two or more rows,
-    // the literal can use less storage than a dictionary.
-    repeated_literal: Option<Scalar>,
-}
-
-impl Representative {
-    fn new(row: ArrayRef) -> Self {
-        Self {
-            row,
-            repeated_literal: None,
-        }
+/// The input chunk must contain one or more rows.
+/// The writer can keep the first row after it releases the chunk.
+pub(super) fn first_row(
+    chunk: &ArrayRef,
+    compressor: Option<&dyn CompressorPlugin>,
+    ctx: &mut ExecutionCtx,
+    array_ctx: &ArrayContext,
+) -> VortexResult<ArrayRef> {
+    debug_assert!(!chunk.is_empty());
+    let dtype = chunk.dtype();
+    if !chunk.is_valid(0, ctx)? {
+        return Ok(ConstantArray::new(Scalar::null(dtype.clone()), 1).into_array());
+    }
+    if !dtype.is_nested() {
+        return scalar_row(chunk, ctx);
     }
 
-    pub(super) fn from_chunk(
-        chunk: &ArrayRef,
-        compressor: Option<&dyn CompressorPlugin>,
-        ctx: &mut ExecutionCtx,
-        array_ctx: &ArrayContext,
-    ) -> VortexResult<Self> {
-        debug_assert!(!chunk.is_empty());
-        let dtype = chunk.dtype();
-        if !chunk.is_valid(0, ctx)? {
-            return Ok(Self::new(constant(Scalar::null(dtype.clone()))));
-        }
-        if !dtype.is_nested() {
-            return Ok(Self::new(constant(owned_scalar(
-                chunk.execute_scalar(0, ctx)?,
-            )?)));
-        }
+    // The data type gives the number of elements and their value (`null`).
+    if let DType::FixedSizeList(element, width, nullability) = dtype
+        && matches!(element.as_ref(), DType::Null)
+        && array_ctx.permits(&FixedSizeList.id())
+        && array_ctx.permits(&Null.id())
+    {
+        return Ok(FixedSizeListArray::try_new(
+            NullArray::new(*width as usize).into_array(),
+            *width,
+            nullability.into(),
+            1,
+        )?
+        .into_array());
+    }
+    if !array_ctx.permits(&Dict.id()) || !array_ctx.permits(&Constant.id()) {
+        return scalar_row(chunk, ctx);
+    }
 
-        // The data type gives the number of elements and their value (`null`).
-        if let DType::FixedSizeList(element, width, nullability) = dtype
-            && matches!(element.as_ref(), DType::Null)
-            && array_ctx.permits(&FixedSizeList.id())
-            && array_ctx.permits(&Null.id())
-        {
-            return Ok(Self::new(
-                FixedSizeListArray::try_new(
-                    NullArray::new(*width as usize).into_array(),
-                    *width,
-                    nullability.into(),
-                    1,
-                )?
-                .into_array(),
-            ));
-        }
-
-        if !array_ctx.permits(&Dict.id()) || !array_ctx.permits(&Constant.id()) {
-            return Ok(Self::new(constant(owned_scalar(
-                chunk.execute_scalar(0, ctx)?,
-            )?)));
-        }
-
-        let first = chunk.slice(0..1)?.execute::<Canonical>(ctx)?.compact(ctx)?;
-        let scalar_budget = match &first {
-            Canonical::List(list) => scalar_bound(list.elements().dtype())
-                .and_then(|bytes| bytes.checked_mul(list.size_at(0, ctx)))
-                .and_then(|bytes| bytes.checked_add(12)),
-            _ => scalar_bound(dtype),
+    let first = chunk
+        .slice(0..1)?
+        .execute::<Canonical>(ctx)?
+        .compact(ctx)?
+        .into_array();
+    let row = compress_components(first.clone(), compressor, ctx, array_ctx)?;
+    let (ids, buffers) = if let Some(wire) = permitted_buffers(&row, ctx, array_ctx)? {
+        wire
+    } else {
+        // If the writer cannot use the compressed row, use the canonical form of its children.
+        let row = compress_components(
+            first.execute::<RecursiveCanonical>(ctx)?.0.into_array(),
+            None,
+            ctx,
+            array_ctx,
+        )?;
+        let Some(wire) = permitted_buffers(&row, ctx, array_ctx)? else {
+            return scalar_row(chunk, ctx);
         };
-        let first = first.into_array();
-        let mut row = compress_components(first.clone(), compressor, ctx, array_ctx)?;
-        let (ids, buffers) = if let Some(wire) = permitted_buffers(&row, ctx, array_ctx)? {
-            wire
-        } else {
-            // If the writer cannot use the compressed row, use the canonical form of its children.
-            row = compress_components(
-                first.execute::<RecursiveCanonical>(ctx)?.0.into_array(),
-                None,
-                ctx,
-                array_ctx,
-            )?;
-            let Some(wire) = permitted_buffers(&row, ctx, array_ctx)? else {
-                return Ok(Self::new(constant(owned_scalar(
-                    chunk.execute_scalar(0, ctx)?,
-                )?)));
-            };
-            wire
-        };
-        let row_size = buffers.iter().map(ByteBuffer::len).sum();
-        let mut repeated_literal = None;
-        // A scalar for a nested row can use too much memory.
-        if scalar_budget.is_some_and(|bound| bound <= MAX_LITERAL_BYTES) {
-            let scalar = owned_scalar(row.execute_scalar(0, ctx)?)?;
-            let literal = constant(scalar.clone());
-            let size = wire_size(&literal, ctx)?;
-            if size <= wire_size(&repeat_row(&row, 2)?, ctx)? {
-                if chunk.len() > 1 || size <= row_size {
-                    return Ok(Self::new(literal));
-                }
-                repeated_literal = Some(scalar);
-            }
-        }
+        wire
+    };
 
-        // A slice can keep all the input buffers in memory.
-        // Make a copy of the row to let the writer release those buffers.
-        let mut bytes = ByteBufferMut::with_capacity_in(row_size, ctx.allocator().clone());
-        for buffer in buffers {
-            bytes.extend_from_slice(&buffer);
-        }
-        let detached =
-            SerializedArray::try_from(bytes.freeze())?.decode(dtype, 1, &ids, ctx.session())?;
-        Ok(Self {
-            row: detached,
-            repeated_literal,
-        })
+    // A slice can keep all the input buffers in memory.
+    // Make a copy of the row to let the writer release those buffers.
+    let row_size = buffers.iter().map(ByteBuffer::len).sum();
+    let mut bytes = ByteBufferMut::with_capacity_in(row_size, ctx.allocator().clone());
+    for buffer in buffers {
+        bytes.extend_from_slice(&buffer);
     }
-
-    pub(super) fn row(&self) -> &ArrayRef {
-        &self.row
-    }
-
-    pub(super) fn repeat(self, len: usize) -> VortexResult<ArrayRef> {
-        if len > 1
-            && let Some(scalar) = self.repeated_literal
-        {
-            return Ok(ConstantArray::new(scalar, len).into_array());
-        }
-        repeat_row(&self.row, len)
-    }
+    SerializedArray::try_from(bytes.freeze())?.decode(dtype, 1, &ids, ctx.session())
 }
 
-fn constant(scalar: Scalar) -> ArrayRef {
-    ConstantArray::new(scalar, 1).into_array()
-}
-
-/// The scalar contains a copy of each string and each binary value in the input.
-fn owned_scalar(scalar: Scalar) -> VortexResult<Scalar> {
-    let (dtype, value) = scalar.into_parts();
-    Scalar::try_new(dtype, value.map(own_value))
+fn scalar_row(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    let (dtype, value) = chunk.execute_scalar(0, ctx)?.into_parts();
+    let scalar = Scalar::try_new(dtype, value.map(own_value))?;
+    Ok(ConstantArray::new(scalar, 1).into_array())
 }
 
 fn own_value(value: ScalarValue) -> ScalarValue {
@@ -192,9 +130,10 @@ fn own_value(value: ScalarValue) -> ScalarValue {
     }
 }
 
-fn repeat_row(row: &ArrayRef, len: usize) -> VortexResult<ArrayRef> {
+pub(super) fn repeat_row(row: ArrayRef, len: usize) -> VortexResult<ArrayRef> {
+    debug_assert_eq!(row.len(), 1);
     if len == 1 {
-        return Ok(row.clone());
+        return Ok(row);
     }
     if let Some(scalar) = row.as_constant() {
         return Ok(ConstantArray::new(scalar.clone(), len).into_array());
@@ -220,7 +159,7 @@ fn repeat_row(row: &ArrayRef, len: usize) -> VortexResult<ArrayRef> {
         }
     }
     let codes = ConstantArray::new(0u8, len).into_array();
-    Ok(DictArray::try_new(codes, row.clone())?.into_array())
+    Ok(DictArray::try_new(codes, row)?.into_array())
 }
 
 /// The writer sends only leaf arrays to the compressor.
@@ -366,33 +305,4 @@ fn permitted_buffers(
         .iter()
         .all(|id| array_ctx.permits(id) && ctx.session().arrays().registry().get(id).is_some())
         .then(|| (ReadContext::new(ids), buffers)))
-}
-
-fn wire_size(array: &ArrayRef, ctx: &ExecutionCtx) -> VortexResult<usize> {
-    Ok(array
-        .serialize(
-            &ArrayContext::empty(),
-            ctx.session(),
-            &SerializeOptions::default(),
-        )?
-        .iter()
-        .map(ByteBuffer::len)
-        .sum())
-}
-
-const MAX_LITERAL_BYTES: usize = 256;
-
-/// The maximum byte count includes the Protocol Buffers tag and length at each level.
-fn scalar_bound(dtype: &DType) -> Option<usize> {
-    let payload = match dtype {
-        DType::FixedSizeList(child, width, _) => {
-            scalar_bound(child)?.checked_mul(*width as usize)?
-        }
-        DType::Struct(fields, _) => fields
-            .field_dtypes()
-            .try_fold(0usize, |sum, child| sum.checked_add(scalar_bound(child)?))?,
-        DType::Extension(ext) => return scalar_bound(ext.storage_dtype()),
-        _ => dtype.element_size()?.max(10),
-    };
-    payload.checked_add(12)
 }

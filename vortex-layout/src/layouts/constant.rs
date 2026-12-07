@@ -18,7 +18,8 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
-use self::representative::Representative;
+use self::row::first_row;
+use self::row::repeat_row;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
@@ -30,7 +31,7 @@ use crate::sequence::SequencePointer;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
-mod representative;
+mod row;
 
 /// A strategy that writes a column with one value in all rows as a single constant chunk.
 ///
@@ -73,26 +74,26 @@ impl ConstantStrategy {
 struct ConstantRun {
     /// The sequence ID of the most recent chunk in the run.
     sequence_id: SequenceId,
-    value: Representative,
+    /// This array contains one row. All rows in the run have the same value as this row.
+    row: ArrayRef,
     len: usize,
 }
 
 impl ConstantRun {
     fn matches(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
-        let row = self.value.row();
         if !chunk.dtype().is_nested()
-            && let Some(scalar) = row.as_constant()
+            && let Some(scalar) = self.row.as_constant()
         {
             return match chunk.as_constant() {
                 Some(other) => Ok(scalar == other),
                 None => Ok(scalar == &chunk.execute_scalar(0, ctx)?),
             };
         }
-        all_non_distinct(row, &chunk.slice(0..1)?, ctx)
+        all_non_distinct(&self.row, &chunk.slice(0..1)?, ctx)
     }
 
     fn into_item(self) -> VortexResult<(SequenceId, ArrayRef)> {
-        Ok((self.sequence_id, self.value.repeat(self.len)?))
+        Ok((self.sequence_id, repeat_row(self.row, self.len)?))
     }
 }
 
@@ -145,7 +146,7 @@ impl LayoutStrategy for ConstantStrategy {
             } else {
                 run = Some(ConstantRun {
                     sequence_id,
-                    value: Representative::from_chunk(
+                    row: first_row(
                         &chunk,
                         self.compressor.as_deref(),
                         &mut exec_ctx,
