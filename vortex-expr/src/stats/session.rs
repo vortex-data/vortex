@@ -7,6 +7,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
+use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_session::ArcSwapMap;
@@ -86,7 +87,12 @@ impl StatsSession {
         });
         cacheable_node
             && expr.children().iter().all(|child| {
-                self.rewrite_cache.contains(proof, child) || self.is_cacheable_expr(proof, child)
+                // Only predicates are rewritten, so the cache holds neither the scope nor a value,
+                // and looking one up would only take a shard lock.
+                let is_predicate =
+                    child.as_scalar().is_some() && matches!(child.dtype(), DType::Bool(_));
+                (is_predicate && self.rewrite_cache.contains(proof, child))
+                    || self.is_cacheable_expr(proof, child)
             })
     }
 
@@ -98,13 +104,8 @@ impl StatsSession {
         expr: &BoundExpression,
         scalar_fn_id: ScalarFnId,
     ) -> RewriteLookup {
-        match self
-            .rewrite_cache
-            .get_or_revision(proof, expr, || self.rewrite_rules_for(scalar_fn_id))
-        {
-            Ok(rewrite) => RewriteLookup::Cached(rewrite),
-            Err((revision, rules)) => RewriteLookup::Uncached { revision, rules },
-        }
+        self.rewrite_cache
+            .lookup(proof, expr, || self.rewrite_rules_for(scalar_fn_id))
     }
 
     /// Adds the `proof` rewrite of `expr`, if `expr` is cacheable and no rule was registered after

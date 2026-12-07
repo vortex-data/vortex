@@ -6,25 +6,34 @@
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
-use std::sync::Arc;
 
 use parking_lot::RwLock;
 use vortex_array::expr::BoundExpression;
+use vortex_array::expr::ExactIdentity;
 use vortex_array::expr::ExactKey;
 use vortex_array::expr::WeakBoundExprKey;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::stats::rewrite::StatsProof;
+use crate::stats::session::RewriteLookup;
+use crate::stats::session::StatsRewriteRuleSet;
 
-/// The cache has `2^SHARD_BITS` shards.
+/// The number of hash bits that pick a shard.
 const SHARD_BITS: u32 = 6;
+
+/// The number of shards that the cache splits its entries between.
+const SHARDS: usize = 1 << SHARD_BITS;
 
 /// Number of inserts into a shard between its dead-key eviction sweeps.
 const EVICT_INTERVAL: usize = 64;
 
-/// The maximum number of rewrites that a shard keeps for each proof kind. When the live entries
-/// fill a shard, it removes all entries of that kind before it adds a new entry.
-const MAX_SHARD_ENTRIES: usize = 4096 >> SHARD_BITS;
+/// The maximum number of rewrites that the cache keeps for each proof kind, split evenly between
+/// its shards. When the live entries fill a shard, it removes all entries of that kind from the
+/// shard before it adds a new entry.
+const MAX_ENTRIES: usize = 4096;
+
+/// The share of [`MAX_ENTRIES`] that each shard keeps.
+const MAX_SHARD_ENTRIES: usize = MAX_ENTRIES / SHARDS;
 
 #[derive(Default)]
 struct ProofCache {
@@ -95,6 +104,13 @@ impl Shard {
     }
 }
 
+/// A shard on cache lines of its own, so that locking one shard does not slow the lookups of its
+/// neighbours. 128 bytes covers the cache lines of Apple silicon and the pairs of lines that x86
+/// CPUs prefetch together.
+#[derive(Default)]
+#[repr(align(128))]
+struct PaddedShard(RwLock<Shard>);
+
 /// A cache of stats rewrites, keyed by the identity of the predicate tree.
 ///
 /// A scan binds its filter once against the table schema, and gives the same tree to the reader
@@ -109,30 +125,28 @@ impl Shard {
 /// shards by identity, each behind its own lock, so that these lookups and inserts rarely wait
 /// for one another.
 pub(crate) struct RewriteCache {
-    shards: Box<[RwLock<Shard>]>,
+    shards: Box<[PaddedShard]>,
 }
 
 impl Default for RewriteCache {
     fn default() -> Self {
         Self {
-            shards: (0..1 << SHARD_BITS).map(|_| RwLock::default()).collect(),
+            shards: (0..SHARDS).map(|_| PaddedShard::default()).collect(),
         }
     }
 }
 
 impl Debug for RewriteCache {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let mut revision = 0;
-        let mut falsify = 0;
-        let mut satisfy = 0;
+        let (mut falsify, mut satisfy) = (0, 0);
         for shard in &self.shards {
-            let shard = shard.read();
-            revision = shard.revision;
+            let shard = shard.0.read();
             falsify += shard.falsify.len();
             satisfy += shard.satisfy.len();
         }
         f.debug_struct("RewriteCache")
-            .field("revision", &revision)
+            // Every registration increments the revision of every shard at once.
+            .field("revision", &self.shards[0].0.read().revision)
             .field("falsify", &falsify)
             .field("satisfy", &satisfy)
             .finish()
@@ -141,25 +155,26 @@ impl Debug for RewriteCache {
 
 impl RewriteCache {
     /// Returns the cached rewrite of `expr`. Otherwise returns the revision to add a new rewrite
-    /// with, and the result of `uncached`, which runs while no rule can be registered.
-    pub(crate) fn get_or_revision<T>(
+    /// with, and the result of `rules`, which runs while no rule can be registered.
+    pub(crate) fn lookup(
         &self,
         proof: StatsProof,
         expr: &BoundExpression,
-        uncached: impl FnOnce() -> T,
-    ) -> Result<Option<BoundExpression>, (u64, T)> {
+        rules: impl FnOnce() -> Option<StatsRewriteRuleSet>,
+    ) -> RewriteLookup {
         let shard = self.shard(expr).read();
         match shard.rewrites(proof).get(expr) {
-            Some(rewrite) => Ok(rewrite),
-            None => Err((shard.revision, uncached())),
+            Some(rewrite) => RewriteLookup::Cached(rewrite),
+            None => RewriteLookup::Uncached {
+                revision: shard.revision,
+                rules: rules(),
+            },
         }
     }
 
     /// Returns `true` if the cache holds a rewrite for `expr`.
     pub(crate) fn contains(&self, proof: StatsProof, expr: &BoundExpression) -> bool {
-        // The cache holds no rewrite of the scope, and every scope maps to the same shard, which
-        // the leaves of every predicate would otherwise lock.
-        !expr.is_root() && self.shard(expr).read().rewrites(proof).contains(expr)
+        self.shard(expr).read().rewrites(proof).contains(expr)
     }
 
     /// Adds the rewrite of `expr`, if no rule was registered after `revision` was read.
@@ -180,23 +195,32 @@ impl RewriteCache {
     /// Runs `register` while no lookup runs, then removes all entries, and stops the rewrites that
     /// are in progress from being added.
     pub(crate) fn invalidate(&self, register: impl FnOnce()) {
-        let mut shards = self.shards.iter().map(RwLock::write).collect::<Vec<_>>();
+        let mut shards = self
+            .shards
+            .iter()
+            .map(|shard| shard.0.write())
+            .collect::<Vec<_>>();
         register();
         for shard in &mut shards {
             shard.invalidate();
         }
     }
 
+    /// The shard of `expr`, picked by the identity that the entries are keyed by.
     fn shard(&self, expr: &BoundExpression) -> &RwLock<Shard> {
-        let address = match expr {
-            BoundExpression::Scalar { children, .. } => Arc::as_ptr(children).addr(),
-            BoundExpression::Root { .. } => 0,
+        let address = match expr.identity() {
+            ExactIdentity::Scalar { children, .. } => children.addr(),
+            ExactIdentity::Root(_) => 0,
         };
         // Fibonacci hashing: the top bits of the product depend on every bit of the address,
         // including the high ones in which allocations differ.
-        let index =
-            (address as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - SHARD_BITS);
-        &self.shards[usize::try_from(index).unwrap_or_default()]
+        let hash = (address as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the top SHARD_BITS bits are less than SHARDS"
+        )]
+        let index = (hash >> (u64::BITS - SHARD_BITS)) as usize;
+        &self.shards[index].0
     }
 }
 
@@ -212,9 +236,9 @@ mod tests {
     use crate::root;
 
     fn revision(cache: &RewriteCache, proof: StatsProof, expr: &BoundExpression) -> u64 {
-        match cache.get_or_revision(proof, expr, || ()) {
-            Ok(_) => u64::MAX,
-            Err((revision, ())) => revision,
+        match cache.lookup(proof, expr, || None) {
+            RewriteLookup::Uncached { revision, .. } => revision,
+            RewriteLookup::Cached(_) => panic!("the cache already holds the rewrite"),
         }
     }
 
@@ -274,7 +298,7 @@ mod tests {
         let used_shards = cache
             .shards
             .iter()
-            .filter(|shard| !shard.read().falsify.entries.is_empty())
+            .filter(|shard| !shard.0.read().falsify.entries.is_empty())
             .count();
         assert!(used_shards > 1, "the predicates use {used_shards} shard");
         assert!(
