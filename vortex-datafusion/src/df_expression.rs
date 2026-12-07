@@ -37,6 +37,7 @@ use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
 use vortex::array::arrays::ConstantArray;
+use vortex::array::kernel::SupportsFn;
 use vortex::dtype::DType;
 use vortex::error::VortexError;
 use vortex::error::VortexResult;
@@ -233,6 +234,15 @@ struct InputBinding {
     dtype: DType,
 }
 
+impl InputBinding {
+    fn accepts(&self, dtype: &DType) -> bool {
+        *dtype == self.dtype
+            || (!dtype.is_nullable()
+                && self.dtype.is_nullable()
+                && dtype.as_nullable() == self.dtype)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Options {
     expression: Arc<dyn PhysicalExpr>,
@@ -294,14 +304,17 @@ impl ScalarFnVTable for DataFusionExpression {
     fn return_dtype(&self, options: &Options, args: &[DType]) -> VortexResult<DType> {
         vortex_ensure_eq!(args.len(), options.inputs.len());
         for (actual, input) in args.iter().zip(&options.inputs) {
-            let expected = &input.dtype;
-            vortex_ensure!(
-                actual.with_nullability(expected.nullability()) == *expected
-                    && (!actual.is_nullable() || expected.is_nullable()),
-                "DF expression input dtype mismatch"
-            );
+            vortex_ensure!(input.accepts(actual), "DF expression input dtype mismatch");
         }
         Ok(options.dtype.clone())
+    }
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Options, args: &[DType]) -> bool {
+        args.len() == options.inputs.len()
+            && options
+                .inputs
+                .iter()
+                .zip(args)
+                .all(|(input, dtype)| input.accepts(dtype))
     }
     fn execute(
         &self,
