@@ -177,9 +177,16 @@ fn take(tc: TestCase) {
     let indices =
         PrimitiveArray::from_option_iter(take.iter().map(|i| i.map(|x| u32::try_from(x).unwrap())))
             .into_array();
-    let taken = <Patched as TakeExecute>::take(array.as_view(), &indices, &mut ctx)
-        .unwrap()
-        .unwrap();
+    // The kernel declines a take with more indices than rows, leaving it to the ordinary
+    // gather over the decoded array.
+    let taken = match <Patched as TakeExecute>::take(array.as_view(), &indices, &mut ctx).unwrap()
+    {
+        Some(taken) => taken,
+        None => {
+            assert!(indices.len() > array.len());
+            array.take(indices.clone()).unwrap()
+        }
+    };
     assert_arrays_eq!(
         taken,
         PrimitiveArray::from_option_iter(take.iter().map(|i| i.and_then(|i| expected[i]))),
