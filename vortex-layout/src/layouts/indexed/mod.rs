@@ -100,6 +100,8 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_panic;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
+use vortex_utils::retained_size::ProjectRetainedSize;
+use vortex_utils::retained_size::RetainedSize;
 
 pub use self::index::BuiltIndex;
 pub use self::index::IndexBuilder;
@@ -379,6 +381,19 @@ impl VTable for Indexed {
             session.clone(),
             ctx.clone(),
         )?))
+    }
+
+    fn visit_retained<'a>(data: &'a Self::LayoutData, size: &mut RetainedSize<'a>) {
+        size.visit_arc(&data.indexes, |indexes, size| {
+            for spec in indexes {
+                size.visit_arc(&spec.options, |_, _| {});
+                spec.index_dtype.visit_retained(size);
+                if let Some(partitioning) = &spec.partitioning {
+                    size.visit_arc(&partitioning.index_ends, |_, _| {});
+                    size.add_bytes(partitioning.declined.serialized_size());
+                }
+            }
+        });
     }
 }
 

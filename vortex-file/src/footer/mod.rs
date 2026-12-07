@@ -14,7 +14,9 @@ mod file_statistics;
 mod postscript;
 mod segment;
 
+use std::mem::size_of;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 mod serializer;
 pub use serializer::*;
@@ -36,8 +38,11 @@ use vortex_io::segments::SegmentLocation;
 use vortex_layout::LayoutId;
 use vortex_layout::LayoutRef;
 use vortex_layout::layout_from_flatbuffer_with_options;
+use vortex_layout::visit_layout_retained;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
+use vortex_utils::ProjectRetainedSize;
+use vortex_utils::RetainedSize;
 
 use crate::flatbuffers::footer as fb;
 
@@ -75,6 +80,7 @@ pub struct Footer {
     array_read_ctx: ReadContext,
     // The approximate size of the footer in bytes, used for caching and memory management.
     approx_byte_size: Option<usize>,
+    projected_retained_bytes: Arc<OnceLock<usize>>,
 }
 
 impl Footer {
@@ -93,6 +99,7 @@ impl Footer {
             metadata: Arc::from([]),
             array_read_ctx,
             approx_byte_size: None,
+            projected_retained_bytes: Arc::new(OnceLock::new()),
         }
     }
 
@@ -169,6 +176,7 @@ impl Footer {
             metadata,
             array_read_ctx,
             approx_byte_size: Some(approx_byte_size),
+            projected_retained_bytes: Arc::new(OnceLock::new()),
         })
     }
 
@@ -219,7 +227,33 @@ impl Footer {
         self.segments_with_metadata = segments_with_metadata(&self.segments, &metadata);
         self.segments_end = segments_end(&self.segments_with_metadata);
         self.metadata = metadata;
+        self.projected_retained_bytes = Arc::new(OnceLock::new());
         self
+    }
+
+    /// Estimates this footer's retained bytes, including its inline size and lazy descendants.
+    ///
+    /// The first estimate is memoized. Lazy metadata projections can recount shared allocations.
+    /// Malformed metadata and opaque custom-layout state are omitted.
+    pub fn projected_retained_bytes(&self) -> usize {
+        *self.projected_retained_bytes.get_or_init(|| {
+            let mut size = RetainedSize::new();
+            size.add_bytes(size_of::<Self>());
+            visit_layout_retained(&self.root_layout, &mut size);
+            self.array_read_ctx.visit_retained(&mut size);
+            if let Some(statistics) = &self.statistics {
+                statistics.visit_retained(&mut size);
+            }
+            size.visit_arc(&self.segments, |_, _| {});
+            size.visit_arc(&self.metadata, |metadata, size| {
+                for (key, _) in metadata {
+                    size.add_bytes(key.capacity());
+                }
+            });
+            size.visit_arc(&self.segments_with_metadata, |_, _| {});
+            size.visit_arc(&self.projected_retained_bytes, |_, _| {});
+            size.total_bytes()
+        })
     }
 
     pub(crate) fn segment_specs_with_metadata(&self) -> Arc<[SegmentSpec]> {
@@ -328,11 +362,14 @@ fn validate_segments_within_file(segments: &[SegmentSpec], file_size: u64) -> Vo
 
 #[cfg(test)]
 mod tests {
+    use std::mem::size_of;
+
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_buffer::Alignment;
     use vortex_layout::layouts::flat::FlatLayout;
     use vortex_layout::segments::SegmentId;
+    use vortex_session::registry::Id;
 
     use super::*;
 
@@ -403,6 +440,39 @@ mod tests {
         let with = segments_with_metadata(&segments, &[("key".to_string(), segment(30, 5))]);
         let spans: Vec<_> = with.iter().map(|s| (s.offset, s.length)).collect();
         assert_eq!(spans, [(0, 10), (10, 20), (30, 5)]);
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test-only id")]
+    fn projected_retained_bytes_tracks_metadata_updates() -> VortexResult<()> {
+        let make_footer = |ctx: ReadContext| {
+            let layout = FlatLayout::new(
+                1,
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+                SegmentId::from(0),
+                ctx.clone(),
+            )
+            .into_layout();
+            Footer::new(layout, Arc::from([segment(0, 100)]), None, ctx)
+        };
+        let empty_context_bytes = make_footer(ReadContext::new([])).projected_retained_bytes();
+        let context = ReadContext::new([Id::new_static("vortex.test.retained_size")]);
+        let footer = make_footer(context);
+        assert_eq!(
+            footer.projected_retained_bytes() - empty_context_bytes,
+            size_of::<Id>()
+        );
+        let before = footer.projected_retained_bytes();
+        assert_eq!(footer.projected_retained_bytes(), before);
+
+        let footer = footer.with_metadata_segments(Arc::from([(
+            "retained-size-metadata".to_string(),
+            segment(100, 5),
+        )]));
+        let after = footer.projected_retained_bytes();
+        assert!(after > before);
+        assert_eq!(footer.projected_retained_bytes(), after);
+        Ok(())
     }
 
     #[test]

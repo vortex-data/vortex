@@ -149,6 +149,18 @@ pub trait LayoutPlugin: 'static + Send + Sync + Debug {
         ctx: &LayoutBuildContext<'_>,
     ) -> VortexResult<LayoutRef>;
 
+    /// Derives child dtypes from a serialized node without materializing its children.
+    fn child_dtypes_from_serialized(
+        &self,
+        _serialized_id: LayoutId,
+        _dtype: &DType,
+        _metadata: &[u8],
+        _child_count: usize,
+        _session: &VortexSession,
+    ) -> Option<Vec<DType>> {
+        None
+    }
+
     /// Returns `true` if this layout is indivisible: its readers never register natural split
     /// boundaries strictly inside their row range (see [`VTable::is_indivisible`]).
     ///

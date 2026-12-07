@@ -4,9 +4,11 @@
 //! [`LayoutPlugin`] implementation for [`Indexed`]: the wire format of the layout.
 
 use std::any::Any;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use prost::Message;
+use roaring::RoaringBitmap;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::proto::dtype as pb;
 use vortex_error::VortexExpect;
@@ -16,6 +18,7 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
+use vortex_utils::retained_size::RetainedSize;
 
 use super::IndexId;
 use super::IndexPartitioning;
@@ -99,6 +102,49 @@ impl IndexedMetadata {
         Ok(Self {
             indexes: proto.indexes.into(),
         })
+    }
+
+    /// Visits decoded index state in a local identity scope.
+    pub(crate) fn visit_projected_state(
+        metadata: &[u8],
+        session: &VortexSession,
+        size: &mut RetainedSize<'_>,
+    ) {
+        let Ok(metadata) = Self::deserialize(metadata) else {
+            return;
+        };
+        let mut local = RetainedSize::new();
+        local.add_bytes(
+            metadata
+                .indexes
+                .len()
+                .saturating_mul(size_of::<IndexSpec>()),
+        );
+        for spec in metadata.indexes.iter() {
+            local.add_bytes(spec.options.len());
+            if let Some(dtype) = spec
+                .index_dtype
+                .as_ref()
+                .and_then(|dtype| DType::from_proto(dtype, session).ok())
+            {
+                local.add_bytes(dtype.projected_retained_bytes());
+            }
+            if spec.partition_len.is_some() {
+                local.add_bytes(
+                    spec.partition_index_ends
+                        .len()
+                        .saturating_mul(size_of::<u64>()),
+                );
+                local.add_bytes(
+                    spec.declined_partitions
+                        .iter()
+                        .copied()
+                        .collect::<RoaringBitmap>()
+                        .serialized_size(),
+                );
+            }
+        }
+        size.add_bytes(local.total_bytes());
     }
 }
 
@@ -229,7 +275,93 @@ impl LayoutPlugin for Indexed {
         Ok(parts.into_layout(self, data))
     }
 
+    fn child_dtypes_from_serialized(
+        &self,
+        serialized_id: LayoutId,
+        dtype: &DType,
+        metadata: &[u8],
+        child_count: usize,
+        session: &VortexSession,
+    ) -> Option<Vec<DType>> {
+        if serialized_id != LayoutPlugin::id(self) {
+            return None;
+        }
+        let metadata = IndexedMetadata::deserialize(metadata).ok()?;
+        if child_count != metadata.indexes.len() + 1 {
+            return None;
+        }
+        let mut child_dtypes = Vec::with_capacity(child_count);
+        child_dtypes.push(dtype.clone());
+        for spec in metadata.indexes.iter() {
+            let proto = spec.index_dtype.as_ref()?;
+            child_dtypes.push(DType::from_proto(proto, session).ok()?);
+        }
+        Some(child_dtypes)
+    }
+
     fn is_indivisible(&self) -> bool {
         VTable::is_indivisible(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::size_of;
+    use std::sync::Arc;
+
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::proto::dtype as pb;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+    use vortex_temporal::datetime::Date;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_utils::retained_size::ProjectRetainedSize;
+    use vortex_utils::retained_size::RetainedSize;
+
+    use super::IndexSpec;
+    use super::IndexSpecProto;
+    use super::IndexedMetadata;
+
+    #[test]
+    fn projected_index_dtype_uses_the_layout_session() -> VortexResult<()> {
+        let dtype = DType::Extension(Date::new(TimeUnit::Days, Nullability::NonNullable).erased());
+        let index_dtype = pb::DType::try_from(&dtype)?;
+        let session = VortexSession::empty();
+        vortex_temporal::initialize(&session);
+        let registered_dtype = DType::from_proto(&index_dtype, &session)?;
+        assert_eq!(registered_dtype, dtype);
+
+        let unknown_session = VortexSession::empty();
+        unknown_session.allow_unknown();
+        let foreign_dtype = DType::from_proto(&index_dtype, &unknown_session)?;
+        assert_ne!(registered_dtype, foreign_dtype);
+
+        let metadata = IndexedMetadata {
+            indexes: Arc::new([IndexSpecProto {
+                id: String::new(),
+                options: Vec::new(),
+                index_dtype: Some(index_dtype),
+                partition_len: None,
+                partition_index_ends: Vec::new(),
+                declined_partitions: Vec::new(),
+            }]),
+        }
+        .serialize();
+        let projected_bytes = |dtype: &DType| {
+            let mut size = RetainedSize::new();
+            size.add_bytes(size_of::<IndexSpec>());
+            dtype.visit_retained(&mut size);
+            size.total_bytes()
+        };
+        assert_ne!(
+            projected_bytes(&registered_dtype),
+            projected_bytes(&foreign_dtype)
+        );
+
+        let mut actual = RetainedSize::new();
+        IndexedMetadata::visit_projected_state(&metadata, &session, &mut actual);
+        assert_eq!(actual.total_bytes(), projected_bytes(&registered_dtype));
+        Ok(())
     }
 }

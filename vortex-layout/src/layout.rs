@@ -5,6 +5,7 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::mem::size_of;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -16,12 +17,22 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
 use vortex_session::registry::Id;
+use vortex_utils::retained_size::ProjectRetainedSize;
+use vortex_utils::retained_size::RetainedSize;
 
 use crate::LayoutReaderContext;
 use crate::LayoutReaderRef;
 use crate::children::LayoutChildren;
 use crate::display::DisplayLayoutTree;
 use crate::display::display_tree_with_segment_sizes;
+use crate::layouts::chunked::Chunked;
+use crate::layouts::dict::Dict;
+use crate::layouts::flat::Flat;
+use crate::layouts::indexed::Indexed;
+use crate::layouts::list::List;
+use crate::layouts::struct_::Struct;
+use crate::layouts::zoned::LegacyStats;
+use crate::layouts::zoned::Zoned;
 use crate::plan::physical::PlanRef;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
@@ -84,6 +95,28 @@ struct LayoutInner<V: VTable> {
     segment_ids: Vec<SegmentId>,
     children: Arc<dyn LayoutChildren>,
     data: V::LayoutData,
+}
+
+pub(crate) fn core_layout_allocation_bytes(encoding_id: LayoutId) -> Option<usize> {
+    if encoding_id == Chunked.id() {
+        Some(size_of::<Layout<Chunked>>() + size_of::<LayoutInner<Chunked>>())
+    } else if encoding_id == Dict.id() {
+        Some(size_of::<Layout<Dict>>() + size_of::<LayoutInner<Dict>>())
+    } else if encoding_id == Flat.id() {
+        Some(size_of::<Layout<Flat>>() + size_of::<LayoutInner<Flat>>())
+    } else if encoding_id == Indexed.id() {
+        Some(size_of::<Layout<Indexed>>() + size_of::<LayoutInner<Indexed>>())
+    } else if encoding_id == List.id() {
+        Some(size_of::<Layout<List>>() + size_of::<LayoutInner<List>>())
+    } else if encoding_id == Struct.id() {
+        Some(size_of::<Layout<Struct>>() + size_of::<LayoutInner<Struct>>())
+    } else if encoding_id == LegacyStats.id() {
+        Some(size_of::<Layout<LegacyStats>>() + size_of::<LayoutInner<LegacyStats>>())
+    } else if encoding_id == Zoned.id() {
+        Some(size_of::<Layout<Zoned>>() + size_of::<LayoutInner<Zoned>>())
+    } else {
+        None
+    }
 }
 
 impl<V: VTable> Layout<V> {
@@ -194,6 +227,47 @@ impl<V: VTable> Layout<V> {
     pub fn new_plan(&self) -> VortexResult<PlanRef> {
         V::new_plan(self)
     }
+
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.visit_arc(&self.inner, |inner, size| {
+            inner.dtype.visit_retained(size);
+            size.add_bytes(
+                inner
+                    .segment_ids
+                    .capacity()
+                    .saturating_mul(size_of::<SegmentId>()),
+            );
+            size.visit_arc(&inner.children, |children, size| {
+                children.visit_retained(size, &|| self.uncached_child_dtypes());
+            });
+            V::visit_retained(&inner.data, size);
+        });
+    }
+
+    fn uncached_child_dtypes(&self) -> Vec<Option<DType>> {
+        let children = self.children();
+        let mut child_dtypes = vec![None; children.nchildren()];
+        let is_struct = self.vtable().id() == Struct.id();
+        for slot in 0..V::nslots(self) {
+            let Some(child_idx) = V::slot_to_child(self, slot) else {
+                continue;
+            };
+            if children.child_is_cached(child_idx) {
+                continue;
+            }
+            child_dtypes[child_idx] = if is_struct && slot != 0 {
+                self.dtype().as_struct_fields_opt().and_then(|fields| {
+                    fields
+                        .try_field_by_index_without_caching(slot - 1)
+                        .ok()
+                        .flatten()
+                })
+            } else {
+                V::child_dtype(self, slot).ok()
+            };
+        }
+        child_dtypes
+    }
 }
 
 impl<V: VTable> Clone for Layout<V> {
@@ -299,6 +373,9 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
         false
     }
 
+    /// Visits heap-owned state reachable from this layout.
+    fn dyn_visit_retained<'a>(&'a self, _size: &mut RetainedSize<'a>) {}
+
     /// Returns the segment IDs of the child in logical `slot` if that child is a leaf, without
     /// materializing it.
     ///
@@ -383,6 +460,10 @@ impl<V: VTable> DynLayout for Layout<V> {
         self.vtable().is_indivisible()
     }
 
+    fn dyn_visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        Layout::visit_retained(self, size);
+    }
+
     fn dyn_leaf_slot_segment_ids(&self, slot: usize) -> Option<Vec<SegmentId>> {
         self.inner
             .children
@@ -421,6 +502,11 @@ impl LayoutChildType {
             Self::Transparent(_) | Self::Field(_) => Some(0),
         }
     }
+}
+
+/// Visits the retained state of a layout and its owned descendants.
+pub fn visit_layout_retained<'a>(layout: &'a LayoutRef, size: &mut RetainedSize<'a>) {
+    size.visit_arc(layout, |layout, size| layout.dyn_visit_retained(size));
 }
 
 /// A layout that `visit_layouts` passes to its visitor.
