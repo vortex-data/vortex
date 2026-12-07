@@ -44,7 +44,10 @@ pub(super) type SharedPruningResult =
     Shared<BoxFuture<'static, SharedVortexResult<Arc<PruningResult>>>>;
 type PredicateCache = Arc<OnceLock<Option<BoundExpression>>>;
 
+/// The state a reader prunes with for one zone map of a layout.
 pub(super) struct PruningState {
+    /// The index of the zones child among the children of the layout.
+    zones_child: usize,
     zone_count: usize,
     row_count: u64,
     zone_len: u64,
@@ -54,24 +57,26 @@ pub(super) struct PruningState {
     zones_projection: BoundExpression,
     lazy_children: Arc<LazyReaderChildren>,
     session: VortexSession,
-    pruning_result: LazyLock<WeakExprCache<Option<SharedPruningResult>>>,
+    pruning_result: LazyLock<WeakExprCache<Option<(SharedZoneMap, SharedPruningResult)>>>,
     zone_map: SharedFutureSlot<ZoneMap>,
     pruning_predicates: LazyLock<WeakExprCache<PredicateCache>>,
 }
 
 impl PruningState {
-    /// Creates the pruning state of `layout`, whose children `lazy_children` reads and whose
-    /// zones child holds `zone_map` once it is read through `zones_projection`.
+    /// Creates the pruning state of one zone map of `layout`, whose children `lazy_children`
+    /// reads and whose child `zones_child` holds `zone_map` once it is read through
+    /// `zones_projection`.
     pub(super) fn try_new<V: VTable>(
         layout: &Layout<V>,
         zone_map: &ZoneMapSpec,
+        zones_child: usize,
         zones_projection: Expression,
         lazy_children: Arc<LazyReaderChildren>,
         session: VortexSession,
     ) -> VortexResult<Self> {
         let row_count = layout.row_count();
         let zone_len = zone_map.zone_len() as u64;
-        let zone_count = usize::try_from(layout.children().child_row_count(1))?;
+        let zone_count = usize::try_from(layout.children().child_row_count(zones_child))?;
 
         // A zone count that disagrees with `row_count` / `zone_len` would index past the mask.
         vortex_ensure!(
@@ -85,12 +90,13 @@ impl PruningState {
         );
 
         Ok(Self {
+            zones_child,
             zone_count,
             row_count,
             zone_len,
             dtype: layout.dtype().clone(),
             aggregate_fns: Arc::clone(zone_map.aggregate_fns()),
-            zones_projection: zones_projection.bind(&V::child_dtype(layout, 1)?)?,
+            zones_projection: zones_projection.bind(&V::child_dtype(layout, zones_child)?)?,
             lazy_children,
             session,
             pruning_result: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
@@ -99,13 +105,29 @@ impl PruningState {
         })
     }
 
-    pub(super) fn pruning_mask_future(
+    /// The number of rows in each zone, except possibly the last.
+    pub(super) fn zone_len(&self) -> u64 {
+        self.zone_len
+    }
+
+    /// The read of the zone map together with the zones it prunes for `expr`, or `None` if
+    /// `expr` has no pruning predicate.
+    ///
+    /// Calling this registers the read of the zone table with the segment source. The read
+    /// starts once either future is polled, and the predicate is evaluated only once the second
+    /// is, so a caller can read several zone maps at once and evaluate only those it needs.
+    pub(super) fn pruning_futures(
         &self,
         expr: &BoundExpression,
-    ) -> Option<SharedPruningResult> {
+    ) -> Option<(SharedZoneMap, SharedPruningResult)> {
         self.pruning_result.get_or_insert_valid_with(
             expr,
-            |entry| entry.as_ref().is_none_or(is_shared_future_usable),
+            // A result that was never polled is still unusable if its zone map failed to read.
+            |entry| {
+                entry.as_ref().is_none_or(|(zone_map, result)| {
+                    is_shared_future_usable(zone_map) && is_shared_future_usable(result)
+                })
+            },
             || {
                 let dynamic_updates = DynamicExprUpdates::new(expr);
                 match self.pruning_predicate(expr) {
@@ -119,7 +141,8 @@ impl PruningState {
                         let zone_map = self.zone_map();
                         let session = self.session.clone();
 
-                        Some(
+                        Some((
+                            zone_map.clone(),
                             async move {
                                 let zone_map = zone_map.await?;
                                 let lowered = zone_map.lower_stats(predicate.clone()).and_then(
@@ -146,7 +169,7 @@ impl PruningState {
                             }
                             .boxed()
                             .shared(),
-                        )
+                        ))
                     }
                 }
             },
@@ -171,7 +194,7 @@ impl PruningState {
             let zone_count = self.zone_count;
             let zones_reader = self
                 .lazy_children
-                .get(1)
+                .get(self.zones_child)
                 .vortex_expect("failed to get zone child");
             let zones_eval = zones_reader
                 .projection_evaluation(
