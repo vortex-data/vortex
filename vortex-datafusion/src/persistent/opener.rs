@@ -94,6 +94,7 @@ use crate::persistent::pruning::FilePruner;
 use crate::persistent::pruning::FilePruningCache;
 use crate::persistent::reader::VortexReaderFactory;
 use crate::persistent::stream::PrunableStream;
+use crate::v2::dynamic_filters::DynamicFilterParts;
 use crate::v2::dynamic_filters::convert_dynamic_filter;
 
 #[derive(Clone)]
@@ -146,7 +147,7 @@ pub(crate) struct VortexOpener {
     /// The Vortex expression of each dynamic filter of `filter`, converted once for every file
     /// and partition of the scan. Sharing it lets the scan cache of each file keep the filter's
     /// plans for every partition that scans the file.
-    pub dynamic_filters: Arc<DashMap<DynamicFilterKey, Expression>>,
+    pub dynamic_filters: Arc<DashMap<DynamicFilterKey, DynamicFilterParts>>,
     /// Whether the query has output ordering specified
     pub has_output_ordering: bool,
 
@@ -169,7 +170,9 @@ impl VortexOpener {
     /// The predicate without its dynamic filters, and each dynamic filter's columns and Vortex
     /// expression. A dynamic filter is converted once, against the table schema, for the whole
     /// scan.
-    fn split_dynamic_filters(&self) -> (Option<PhysicalExprRef>, Vec<(Vec<String>, Expression)>) {
+    fn split_dynamic_filters(
+        &self,
+    ) -> (Option<PhysicalExprRef>, Vec<(Vec<String>, DynamicFilterParts)>) {
         let Some(filter) = &self.filter else {
             return (None, Vec::new());
         };
@@ -474,16 +477,23 @@ impl FileOpener for VortexOpener {
             let exact_filters = native_filters.clone();
             // The operator that produces a dynamic filter enforces it exactly, so the scan
             // evaluates it only where the file has every column it reads.
+            let dynamic_filters = dynamic_filters
+                .iter()
+                .filter(|(columns, _)| {
+                    columns.iter().all(|column| {
+                        this_file_schema.field_with_name(column).is_ok()
+                            && !literal_value_cols.contains_key(column)
+                    })
+                })
+                .map(|(_, parts)| parts)
+                .collect::<Vec<_>>();
+            native_filters.extend(dynamic_filters.iter().map(|parts| parts.converted.clone()));
+            // The scan evaluates conjuncts in this order until it has measured how selective
+            // they are, and the residuals, which DataFusion evaluates, cost the most per row.
             native_filters.extend(
                 dynamic_filters
                     .iter()
-                    .filter(|(columns, _)| {
-                        columns.iter().all(|column| {
-                            this_file_schema.field_with_name(column).is_ok()
-                                && !literal_value_cols.contains_key(column)
-                        })
-                    })
-                    .map(|(_, expression)| expression.clone()),
+                    .filter_map(|parts| parts.residual.clone()),
             );
             let residual_filter = conjunction_opt(residual_filters);
             let native_filter = and_collect(native_filters)

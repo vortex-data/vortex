@@ -11,6 +11,7 @@ use datafusion_physical_expr::DynamicFilterTracking;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::conjunction_opt;
 use datafusion_physical_expr::expressions::BinaryExpr;
+use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion_physical_expr::expressions::Literal;
 use datafusion_physical_expr::split_conjunction;
 use datafusion_physical_expr::utils::collect_columns;
@@ -38,7 +39,41 @@ use vortex::scalar_fn::builtin::operators::BooleanOperator;
 use super::residual::ResidualPredicates;
 use crate::convert::ExpressionConverter;
 
+/// A dynamic filter of a scan's predicate, as the expressions that the scan evaluates.
+#[derive(Clone)]
+pub(crate) struct DynamicFilterParts {
+    /// The conjuncts that Vortex evaluates.
+    pub(crate) converted: Expression,
+    /// The conjuncts that DataFusion evaluates, for a scan to evaluate after every converted
+    /// part: a hash table lookup costs far more per row than the bounds of a join's keys.
+    pub(crate) residual: Option<Expression>,
+}
+
 pub(crate) fn convert_dynamic_filter(
+    expression: Arc<dyn PhysicalExpr>,
+    schema: SchemaRef,
+    converter: Arc<dyn ExpressionConverter>,
+) -> DynamicFilterParts {
+    if let Ok(Some(converted)) = converter.try_convert_dynamic(&expression, &schema) {
+        return DynamicFilterParts {
+            converted,
+            residual: None,
+        };
+    }
+    if expression.is::<DynamicFilterPhysicalExpr>() {
+        let (converted, residual) = dynamic_filter_parts(expression, schema, converter);
+        return DynamicFilterParts {
+            converted,
+            residual: Some(residual),
+        };
+    }
+    DynamicFilterParts {
+        converted: convert_nested(expression, schema, converter),
+        residual: None,
+    }
+}
+
+fn convert_nested(
     expression: Arc<dyn PhysicalExpr>,
     schema: SchemaRef,
     converter: Arc<dyn ExpressionConverter>,
@@ -58,19 +93,28 @@ pub(crate) fn convert_dynamic_filter(
         if let Some(operator) = operator {
             return boolean(
                 operator,
-                convert_dynamic_filter(
+                convert_nested(
                     Arc::clone(expr.left()),
                     Arc::clone(&schema),
                     Arc::clone(&converter),
                 ),
-                convert_dynamic_filter(Arc::clone(expr.right()), schema, converter),
+                convert_nested(Arc::clone(expr.right()), schema, converter),
             );
         }
     }
     if !DynamicFilterTracking::classify(&expression).contains_dynamic_filter() {
         return lit(true);
     }
+    let (converted, residual) = dynamic_filter_parts(expression, schema, converter);
+    boolean(BooleanOperator::And, converted, residual)
+}
 
+/// The converted and residual parts of a DataFusion dynamic filter, as two dynamic expressions.
+fn dynamic_filter_parts(
+    expression: Arc<dyn PhysicalExpr>,
+    schema: SchemaRef,
+    converter: Arc<dyn ExpressionConverter>,
+) -> (Expression, Expression) {
     // A DataFusion dynamic filter may replace its entire body, regardless of its current shape.
     let mut columns = collect_columns(&expression).into_iter().collect::<Vec<_>>();
     columns.sort_unstable_by_key(|column| column.index());
@@ -85,16 +129,27 @@ pub(crate) fn convert_dynamic_filter(
             .map(|(idx, column)| (column.name(), get_item(input_field_name(idx), root()))),
         Nullability::NonNullable,
     );
-    dynamic_expression(
-        Arc::new(DataFusionDynamicFilter {
-            expression,
-            schema,
-            scope_projection,
-            converter,
-            residual: Arc::default(),
-        }),
-        inputs,
-    )
+    let part = |part| {
+        dynamic_expression(
+            Arc::new(DataFusionDynamicFilter {
+                expression: Arc::clone(&expression),
+                schema: Arc::clone(&schema),
+                scope_projection: scope_projection.clone(),
+                converter: Arc::clone(&converter),
+                part,
+            }),
+            inputs.clone(),
+        )
+    };
+    (part(Part::Converted), part(Part::Residual(Arc::default())))
+}
+
+/// Which conjuncts of a DataFusion dynamic filter a [`DataFusionDynamicFilter`] evaluates.
+enum Part {
+    /// Those that Vortex can convert.
+    Converted,
+    /// Those that it cannot, evaluated by DataFusion while they remove enough rows.
+    Residual(Arc<ResidualPredicates>),
 }
 
 struct DataFusionDynamicFilter {
@@ -102,8 +157,7 @@ struct DataFusionDynamicFilter {
     schema: SchemaRef,
     scope_projection: Expression,
     converter: Arc<dyn ExpressionConverter>,
-    /// Evaluates the conjuncts that Vortex cannot convert, while they remove enough rows.
-    residual: Arc<ResidualPredicates>,
+    part: Part,
 }
 
 impl fmt::Debug for DataFusionDynamicFilter {
@@ -127,17 +181,17 @@ impl DynamicExpressionSource for DataFusionDynamicFilter {
         let (converted, residual) = snapshot_physical_expr(Arc::clone(&self.expression))
             .map(|snapshot| self.split_conjuncts(&snapshot))
             .unwrap_or_default();
-        let residual =
-            residual.and_then(|residual| self.residual.expression(residual, &self.schema));
+        let expression = match &self.part {
+            Part::Converted => converted,
+            Part::Residual(predicates) => {
+                residual.and_then(|residual| predicates.expression(residual, &self.schema))
+            }
+        };
         // The producing DataFusion operator retains exact enforcement of every conjunct.
-        let expression = converted
-            .into_iter()
-            .chain(residual)
-            .reduce(|left, right| boolean(BooleanOperator::And, left, right))
-            .map_or_else(
-                || lit(true),
-                |expr| replace(expr, &root(), self.scope_projection.clone()),
-            );
+        let expression = expression.map_or_else(
+            || lit(true),
+            |expr| replace(expr, &root(), self.scope_projection.clone()),
+        );
         // A join bounds its probe keys from both sides. Each comparison would decode the keys
         // again, while a between decodes them once.
         find_between(expression.bind(scope)?)
@@ -220,6 +274,7 @@ mod tests {
     use vortex::session::VortexSession;
 
     use super::DataFusionDynamicFilter;
+    use super::Part;
     use crate::convert::exprs::DefaultExpressionConverter;
     use crate::v2::residual::SAMPLE_ROWS;
     use crate::v2::residual::register_residual_predicate;
@@ -257,18 +312,35 @@ mod tests {
         ))
     }
 
-    fn filter(expression: Arc<dyn PhysicalExpr>) -> DataFusionDynamicFilter {
+    fn filter(expression: Arc<dyn PhysicalExpr>, part: Part) -> DataFusionDynamicFilter {
         DataFusionDynamicFilter {
             expression,
             schema: Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, false)])),
             scope_projection: root(),
             converter: Arc::new(DefaultExpressionConverter::default()),
-            residual: Arc::default(),
+            part,
+        }
+    }
+
+    /// The part of `expression` that Vortex converts.
+    fn converted(expression: Arc<dyn PhysicalExpr>) -> DataFusionDynamicFilter {
+        filter(expression, Part::Converted)
+    }
+
+    /// The part of `expression` that DataFusion evaluates.
+    fn residual(expression: Arc<dyn PhysicalExpr>) -> DataFusionDynamicFilter {
+        filter(expression, Part::Residual(Arc::default()))
+    }
+
+    fn is_disabled(filter: &DataFusionDynamicFilter) -> bool {
+        match &filter.part {
+            Part::Converted => false,
+            Part::Residual(predicates) => predicates.is_disabled(),
         }
     }
 
     fn convert(expression: Arc<dyn PhysicalExpr>) -> Option<Expression> {
-        filter(Arc::clone(&expression))
+        converted(Arc::clone(&expression))
             .split_conjuncts(&expression)
             .0
     }
@@ -308,24 +380,29 @@ mod tests {
     }
 
     #[test]
-    fn evaluates_unconvertible_conjuncts_in_the_scan() -> VortexResult<()> {
-        let filter = filter(and(at_least(2), is_odd()));
+    fn splits_converted_and_unconvertible_conjuncts() -> VortexResult<()> {
+        let filter = and(at_least(2), is_odd());
+        let keys = [1, 2, 3, 4, 5].map(Some);
         assert_eq!(
-            keeps(&filter, [1, 2, 3, 4, 5].map(Some))?,
-            [false, false, true, false, true]
+            keeps(&converted(Arc::clone(&filter)), keys)?,
+            [false, true, true, true, true]
+        );
+        assert_eq!(
+            keeps(&residual(filter), keys)?,
+            [true, false, true, false, true]
         );
         Ok(())
     }
 
     #[test]
     fn removes_rows_where_a_residual_is_null() -> VortexResult<()> {
-        assert_eq!(keeps(&filter(is_odd()), [Some(1), None])?, [true, false]);
+        assert_eq!(keeps(&residual(is_odd()), [Some(1), None])?, [true, false]);
         Ok(())
     }
 
     #[test]
     fn residual_stops_once_it_keeps_most_rows() -> VortexResult<()> {
-        let filter = filter(is_odd());
+        let filter = residual(is_odd());
         let two = input([Some(2)])?;
         let bound = filter.current(two.dtype())?;
         // Keeping half of the sampled rows, it continues.
@@ -341,9 +418,9 @@ mod tests {
 
     #[test]
     fn failing_residual_keeps_every_row_and_stops() -> VortexResult<()> {
-        let filter = filter(Arc::new(NoOp::new()));
+        let filter = residual(Arc::new(NoOp::new()));
         assert_eq!(keeps(&filter, [Some(1), Some(2)])?, [true, true]);
-        assert!(filter.residual.is_disabled());
+        assert!(is_disabled(&filter));
         Ok(())
     }
 
@@ -368,7 +445,7 @@ mod tests {
             )],
             Nullability::NonNullable,
         );
-        let current = filter(and(at_least(1), at_most(5))).current(&scope)?;
+        let current = converted(and(at_least(1), at_most(5))).current(&scope)?;
         assert!(current.is::<Between>(), "{current}");
         Ok(())
     }

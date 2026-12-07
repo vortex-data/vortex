@@ -65,6 +65,7 @@ use crate::persistent::pruning::FilePruningCache;
 use crate::persistent::pruning::FilePruningStatistics;
 use crate::persistent::reader::DefaultVortexReaderFactory;
 use crate::persistent::reader::VortexReaderFactory;
+use crate::v2::dynamic_filters::DynamicFilterParts;
 
 /// File scan implementation for reading one or more `.vortex` files.
 ///
@@ -223,7 +224,7 @@ pub struct VortexSource {
     /// The chunks in flight that the V2 scans of all partitions share: about four per core.
     chunk_budget: ChunkBudget,
     /// The Vortex expression of each dynamic filter of the predicate, keyed by the filter.
-    dynamic_filters: Arc<DashMap<DynamicFilterKey, Expression>>,
+    dynamic_filters: Arc<DashMap<DynamicFilterKey, DynamicFilterParts>>,
     expression_converter: Arc<dyn ExpressionConverter>,
     pub(crate) vortex_reader_factory: Option<Arc<dyn VortexReaderFactory>>,
     pub(crate) ordered: bool,

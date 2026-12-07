@@ -1102,6 +1102,7 @@ impl DataSource for VortexDataSource {
         let mut this = self.clone();
         let mut pushdown_results = Vec::with_capacity(filters.len());
         let mut converted = Vec::new();
+        let mut residuals = Vec::new();
         for filter in filters {
             let filter = match &self.leftover_projection {
                 Some(projection) => projection.unproject_expr(&filter)?,
@@ -1109,11 +1110,13 @@ impl DataSource for VortexDataSource {
             };
             let filter = reassign_expr_columns(filter, &self.projected_schema)?;
             if DynamicFilterTracking::classify(&filter).contains_dynamic_filter() {
-                converted.push(convert_dynamic_filter(
+                let parts = convert_dynamic_filter(
                     Arc::clone(&filter),
                     Arc::clone(&self.projected_schema),
                     Arc::clone(&self.expression_converter),
-                ));
+                );
+                converted.push(parts.converted);
+                residuals.extend(parts.residual);
                 this.dynamic_filters.push(filter);
                 pushdown_results.push(PushedDown::No);
             } else if let Some(expression) = self
@@ -1134,9 +1137,11 @@ impl DataSource for VortexDataSource {
         }
 
         // Rewrite the pushed filters over the scan's source columns and conjoin them with any
-        // existing filter.
+        // existing filter. The residuals go last: the scan evaluates conjuncts in this order until
+        // it has measured how selective they are, and residuals cost the most per row.
         let pushed = converted
             .into_iter()
+            .chain(residuals)
             .map(|expr| replace(expr, &root(), self.projected_projection.clone()));
         this.filter = and_collect(self.filter.iter().cloned().chain(pushed));
         Ok(
