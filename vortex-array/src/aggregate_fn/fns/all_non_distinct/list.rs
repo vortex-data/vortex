@@ -26,6 +26,12 @@ pub(super) fn check_list_identical(
         return all_non_distinct(&lhs, &rhs, ctx);
     }
 
+    if lhs.len() == 1 {
+        // A single view can share its elements buffer with the rest of the original array.
+        let lhs = lhs.list_elements_at(0, ctx)?;
+        let rhs = rhs.list_elements_at(0, ctx)?;
+        return Ok(lhs.len() == rhs.len() && all_non_distinct(&lhs, &rhs, ctx)?);
+    }
     if lhs.is_zero_copy_to_list() && rhs.is_zero_copy_to_list() {
         return check_zero_copy_list_identical(lhs, rhs, ctx);
     }

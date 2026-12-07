@@ -42,8 +42,15 @@ use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnVTable;
 use crate::aggregate_fn::DynAccumulator;
 use crate::aggregate_fn::EmptyOptions;
+use crate::aggregate_fn::fns::all_non_distinct::all_non_distinct;
+use crate::arrays::Chunked;
 use crate::arrays::Constant;
+use crate::arrays::Dict;
 use crate::arrays::Null;
+use crate::arrays::chunked::ChunkedArrayExt;
+use crate::arrays::dict::compute::is_constant::dict_is_constant;
+use crate::arrays::runend::RunEnd;
+use crate::arrays::runend::compute::is_constant::run_end_is_constant;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::FieldNames;
@@ -88,14 +95,7 @@ fn arrays_value_equal(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> Vor
     Ok(eq_result.true_count() == valid_count)
 }
 
-/// Compute whether an array has constant values.
-///
-/// An array is constant IFF at least one of the following conditions apply:
-/// 1. It has at least one element (**Note** - an empty array isn't constant).
-/// 2. It's encoded as a [`ConstantArray`](crate::arrays::ConstantArray) or [`NullArray`](crate::arrays::NullArray)
-/// 3. Has an exact statistic attached to it, saying its constant.
-/// 4. Is all invalid.
-/// 5. Is all valid AND has minimum and maximum statistics that are equal.
+/// Whether a nonempty array contains one distinct value, counting null as a value.
 pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
     // Short-circuit using cached array statistics.
     if let Precision::Exact(value) = array.statistics().get_as::<bool>(Stat::IsConstant) {
@@ -166,12 +166,15 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
         return Ok(false);
     }
 
-    // Compute using Accumulator<IsConstant>.
-    let mut acc = Accumulator::try_new(IsConstant, EmptyOptions, array.dtype().clone())?;
-    acc.accumulate(array, ctx)?;
-    let result_scalar = acc.finish()?;
-
-    let result = result_scalar.as_bool().value().unwrap_or(false);
+    // An aggregate partial includes a representative scalar so it can be merged with other
+    // partials. A boolean verdict on a nested array can be computed directly from its children.
+    let result = if array.dtype().is_nested() && supports_is_constant(array.dtype()) {
+        nested_is_constant(array, ctx)?
+    } else {
+        let mut acc = Accumulator::try_new(IsConstant, EmptyOptions, array.dtype().clone())?;
+        acc.accumulate(array, ctx)?;
+        acc.finish()?.as_bool().value().unwrap_or(false)
+    };
 
     // Cache the computed is_constant as a statistic.
     array
@@ -179,6 +182,64 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
         .set(Stat::IsConstant, Precision::Exact(result.into()));
 
     Ok(result)
+}
+
+/// The caller has already established that the batch is nonempty and all rows are valid.
+fn nested_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+    if matches!(array.dtype(), DType::FixedSizeList(element, ..) if **element == DType::Null) {
+        return Ok(true);
+    }
+    if let Some(dict) = array.as_opt::<Dict>() {
+        return dict_is_constant(dict, ctx);
+    }
+    if let Some(run_end) = array.as_opt::<RunEnd>() {
+        return run_end_is_constant(run_end, ctx);
+    }
+    if let Some(chunked) = array.as_opt::<Chunked>() {
+        let mut chunks = chunked.non_empty_chunks();
+        let Some(first) = chunks.next() else {
+            return Ok(false);
+        };
+        if !is_constant(first, ctx)? {
+            return Ok(false);
+        }
+        let representative = first.slice(0..1)?;
+        for chunk in chunks {
+            if !is_constant(chunk, ctx)?
+                || !all_non_distinct(&representative, &chunk.slice(0..1)?, ctx)?
+            {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    match array.clone().execute::<Columnar>(ctx)? {
+        Columnar::Constant(_) => Ok(true),
+        Columnar::Canonical(c) => canonical_is_constant(&c, ctx),
+    }
+}
+
+/// Check the values of a nonempty, all-valid canonical array.
+fn canonical_is_constant(c: &Canonical, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+    Ok(match c {
+        Canonical::Primitive(p) => check_primitive_constant(p),
+        Canonical::Bool(b) => check_bool_constant(b),
+        Canonical::VarBinView(v) => check_varbinview_constant(v),
+        Canonical::Decimal(d) => check_decimal_constant(d),
+        Canonical::Struct(s) => check_struct_constant(s, ctx)?,
+        Canonical::Extension(e) => check_extension_constant(e, ctx)?,
+        Canonical::List(l) => check_listview_constant(l, ctx)?,
+        Canonical::Map(m) => check_map_constant(m, ctx)?,
+        Canonical::FixedSizeList(f) => check_fixed_size_list_constant(f, ctx)?,
+        Canonical::Null(_) => true,
+        Canonical::FixedSizeBinary(f) => check_fixed_size_binary_constant(f),
+        Canonical::Union(_) => {
+            vortex_bail!("TODO(connor)[Union]: implement IsConstant for Union arrays")
+        }
+        Canonical::Variant(_) => {
+            vortex_bail!("Variant arrays don't support IsConstant")
+        }
+    })
 }
 
 /// Compute whether an array is constant.
@@ -429,27 +490,7 @@ impl AggregateFnVTable for IsConstant {
                     return Ok(());
                 }
 
-                let batch_is_constant = match c {
-                    Canonical::Primitive(p) => check_primitive_constant(p),
-                    Canonical::Bool(b) => check_bool_constant(b),
-                    Canonical::VarBinView(v) => check_varbinview_constant(v),
-                    Canonical::Decimal(d) => check_decimal_constant(d),
-                    Canonical::Struct(s) => check_struct_constant(s, ctx)?,
-                    Canonical::Extension(e) => check_extension_constant(e, ctx)?,
-                    Canonical::List(l) => check_listview_constant(l, ctx)?,
-                    Canonical::Map(m) => check_map_constant(m, ctx)?,
-                    Canonical::FixedSizeList(f) => check_fixed_size_list_constant(f, ctx)?,
-                    Canonical::Null(_) => true,
-                    Canonical::FixedSizeBinary(f) => check_fixed_size_binary_constant(f),
-                    Canonical::Union(_) => {
-                        vortex_bail!("TODO(connor)[Union]: implement IsConstant for Union arrays")
-                    }
-                    Canonical::Variant(_) => {
-                        vortex_bail!("Variant arrays don't support IsConstant")
-                    }
-                };
-
-                if !batch_is_constant {
+                if !canonical_is_constant(c, ctx)? {
                     partial.is_constant = false;
                     return Ok(());
                 }
@@ -511,6 +552,7 @@ mod tests {
     use crate::arrays::ConstantArray;
     use crate::arrays::DecimalArray;
     use crate::arrays::DictArray;
+    use crate::arrays::FixedSizeListArray;
     use crate::arrays::ListArray;
     use crate::arrays::ListViewArray;
     use crate::arrays::PrimitiveArray;
@@ -642,6 +684,37 @@ mod tests {
 
         let mut ctx = SESSION.create_execution_ctx();
         assert!(is_constant(&chunked, &mut ctx)?);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case(0x7fc0_0001, -0.0, true)]
+    #[case(0x7fc0_0002, -0.0, false)]
+    #[case(0x7fc0_0001, 0.0, false)]
+    fn constant_nested_chunks_compare_float_bits(
+        #[case] nan_bits: u32,
+        #[case] zero: f32,
+        #[case] expected: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let rows = FixedSizeListArray::try_new(
+            buffer![
+                f32::from_bits(0x7fc0_0001),
+                -0.0,
+                f32::from_bits(nan_bits),
+                zero
+            ]
+            .into_array(),
+            2,
+            Validity::NonNullable,
+            2,
+        )?
+        .into_array();
+        let dict = DictArray::try_new(buffer![0u8, 0].into_array(), rows.clone())?.into_array();
+        let run =
+            RunEnd::try_new(buffer![2u32].into_array(), rows.slice(1..2)?, &mut ctx)?.into_array();
+        let chunks = ChunkedArray::try_new(vec![dict, run], rows.dtype().clone())?.into_array();
+        assert_eq!(is_constant(&chunks, &mut ctx)?, expected);
         Ok(())
     }
 

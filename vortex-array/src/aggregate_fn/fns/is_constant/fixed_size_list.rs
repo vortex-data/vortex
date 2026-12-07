@@ -19,7 +19,7 @@ pub(super) fn check_fixed_size_list_constant(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let list_size = f.list_size() as usize;
-    if f.len() <= 1 || list_size == 0 {
+    if f.len() <= 1 || list_size == 0 || f.elements().as_constant().is_some() {
         return Ok(true);
     }
 
