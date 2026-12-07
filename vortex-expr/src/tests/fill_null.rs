@@ -269,6 +269,21 @@ fn evaluate_non_nullable_input() {
     assert_arrays_eq!(result, PrimitiveArray::from_iter([1i32, 2, 3]), &mut ctx);
 }
 
+/// A nullable fill makes the result nullable, so simplifying away the fill of a non-nullable
+/// input must keep that dtype.
+#[test]
+fn simplify_non_nullable_input_keeps_nullable_dtype() -> VortexResult<()> {
+    let input = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let fill = Scalar::primitive(0i32, Nullability::Nullable);
+
+    let bound = fill_null(root(), lit(fill)).bind(&input)?;
+    let optimized = bound.optimize_recursive()?;
+
+    assert_eq!(bound.dtype(), &input.as_nullable());
+    assert_eq!(optimized.dtype(), bound.dtype());
+    Ok(())
+}
+
 /// Inputs with both valid and null rows execute for every non-zip dtype that `supports_dtype`
 /// accepts, with a nullable or a non-nullable fill value.
 #[rstest]
