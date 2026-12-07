@@ -86,7 +86,9 @@ impl From<Item> for FieldName {
 enum PartitionMode {
     /// Preserves the nulls introduced by the parent struct.
     Exact,
-    /// Can expose stored values when the resulting filter keeps every possible match.
+    /// May strip the parent struct's validity mask where doing so can only add false positives
+    /// (never drop a row that matched the original filter), so any zone ruled out by the
+    /// unmasked filter is also ruled out by the original filter.
     Pruning,
 }
 
