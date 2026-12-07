@@ -377,7 +377,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
 /// window keeps memory independent of the file's declared row count (see [`NaturalSplits`]).
 ///
 /// [`NaturalSplits`]: crate::scan::splits::NaturalSplits
-pub(crate) const SPLIT_PREPARE_BATCH: usize = 512;
+pub(crate) const SPLIT_PREPARE_BATCH: usize = 2048;
 
 /// Prepare split tasks in bounded batches, running refills in CPU tasks off the polling thread.
 ///
