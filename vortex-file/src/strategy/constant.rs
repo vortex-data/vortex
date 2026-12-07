@@ -61,10 +61,10 @@ impl LayoutStrategy for ConstantWriter {
                 .await;
         }
 
-        let compressor = self.compressor.clone();
+        let compressor = Arc::clone(&self.compressor);
         let compute_session = session.clone();
         let stream = stream.and_then(move |(id, run)| {
-            let compressor = compressor.clone();
+            let compressor = Arc::clone(&compressor);
             let mut exec = compute_session.create_execution_ctx();
             compute_session.handle().spawn_cpu(move || {
                 let run = if let Some(dict) = run.as_opt::<Dict>() {
