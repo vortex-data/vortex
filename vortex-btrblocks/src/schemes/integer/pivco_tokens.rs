@@ -41,6 +41,9 @@ const TREE_BYTES_PER_CHILD: usize = 24;
 /// PIVCO decodes and filters slower than bit-packing, so it must save at least this fraction of
 /// the bits: a saving of a few percent does not pay for the slower queries.
 const MIN_SAVING: f64 = 0.20;
+/// Decoding two byte streams costs far more per value than unpacking a few bits, so PIVCO must
+/// also save at least this many bits per value: 20% of a 1-bit column is not worth decoding.
+const MIN_SAVED_BITS: f64 = 1.0;
 
 /// PIVCO-Huffman coding of `u16` columns (`vortex.pivco_tokens`).
 ///
@@ -89,9 +92,12 @@ impl Scheme for PivcoTokensScheme {
                     return Ok(EstimateVerdict::Skip);
                 };
                 let ratio = 16.0 / bpv;
-                if best_so_far
-                    .and_then(EstimateScore::finite_ratio)
-                    .is_some_and(|best| ratio * (1.0 - MIN_SAVING) <= best)
+                if ratio <= 1.0
+                    || best_so_far
+                        .and_then(EstimateScore::finite_ratio)
+                        .is_some_and(|best| {
+                            ratio * (1.0 - MIN_SAVING) <= best || 16.0 / best - bpv < MIN_SAVED_BITS
+                        })
                 {
                     return Ok(EstimateVerdict::Skip);
                 }
