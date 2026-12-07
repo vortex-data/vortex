@@ -325,8 +325,11 @@ fn test_nullable_only_extension_min_max_preserves_dtype() -> VortexResult<()> {
     };
     // The second call reads the cached extrema.
     for _ in 0..2 {
-        let actual = min_max(&array, &mut ctx, NumericalAggregateOpts::default())?;
-        assert_eq!(actual.as_ref(), Some(&expected));
+        let actual = min_max(&array, &mut ctx, NumericalAggregateOpts::default())?
+            .vortex_expect("array has valid values");
+        assert_eq!(actual.min.dtype(), expected.min.dtype());
+        assert_eq!(actual.max.dtype(), expected.max.dtype());
+        assert_eq!(actual, expected);
     }
     Ok(())
 }
