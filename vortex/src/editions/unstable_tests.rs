@@ -51,6 +51,14 @@ impl ArrayPlugin for ExternalPlugin {
         vec![self.0]
     }
 
+    fn serialized_id(
+        &self,
+        _array: &ArrayRef,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<ArrayId>> {
+        Ok(Some(self.0))
+    }
+
     fn serialize(
         &self,
         array: &ArrayRef,

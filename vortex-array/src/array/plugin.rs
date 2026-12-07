@@ -130,6 +130,24 @@ pub trait ArrayPlugin: 'static + Send + Sync {
         vec![self.id()]
     }
 
+    /// Returns the concrete wire ID that [`serialize`](Self::serialize) would choose for `array`,
+    /// or `Ok(None)` when `array` cannot be serialized.
+    ///
+    /// Implementations must avoid materializing buffers or compacting data so callers can check
+    /// edition permissions before running [`serialize`](Self::serialize). The returned ID must be
+    /// declared by [`write_ids`](Self::write_ids) and must match
+    /// [`ArraySerialization::serialized_id`] when [`serialize`](Self::serialize) returns
+    /// `Ok(Some(_))`.
+    ///
+    /// By default, a plugin writes its in-memory [`id`](Self::id).
+    fn serialized_id(
+        &self,
+        _array: &ArrayRef,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<ArrayId>> {
+        Ok(Some(self.id()))
+    }
+
     /// Serialize `array` to its wire representation.
     ///
     /// The session calls this only for arrays whose in-memory encoding matches [`id`](Self::id).
