@@ -71,8 +71,31 @@ impl ArrayRef {
     ) -> VortexResult<Vec<ByteBuffer>> {
         // Resolve the wire representation once. Serializers may choose historical IDs and may
         // provide downgraded buffers or children that differ from the in-memory array tree.
-        let root = ArrayNodeFlatBuffer::try_new(ctx, session, self)?;
-        let array_buffers = root.array.buffers();
+        ArrayNodeFlatBuffer::try_new(ctx, session, self)?.serialize_buffers(options)
+    }
+
+    /// Serialize this array with a separate read context for its buffers.
+    /// Each wire ID must be in the set that `allowed` permits and have a decoder in this session.
+    /// If a wire ID fails this check or a serializer cannot supply an encoding, the result is `None`.
+    /// If a serializer or buffer operation fails, this method returns its error.
+    pub fn serialize_if_supported(
+        &self,
+        allowed: &ArrayContext,
+        session: &VortexSession,
+        options: &SerializeOptions,
+    ) -> VortexResult<Option<(ReadContext, Vec<ByteBuffer>)>> {
+        let Some(tree) = ArraySerializationTree::try_new(session, self, Some(allowed))? else {
+            return Ok(None);
+        };
+        let ids = ArrayContext::empty();
+        let buffers = ArrayNodeFlatBuffer::from_tree(&ids, tree)?.serialize_buffers(options)?;
+        Ok(Some((ReadContext::new(ids.to_ids()), buffers)))
+    }
+}
+
+impl ArrayNodeFlatBuffer<'_> {
+    fn serialize_buffers(&self, options: &SerializeOptions) -> VortexResult<Vec<ByteBuffer>> {
+        let array_buffers = self.array.buffers();
 
         // Allocate result buffers, including a possible padding buffer for each.
         let mut buffers = vec![];
@@ -124,7 +147,7 @@ impl ArrayRef {
         // Set up the flatbuffer builder
         let mut fbb = FlatBufferBuilder::new();
 
-        let fb_root = root.try_write_flatbuffer(&mut fbb)?;
+        let fb_root = self.try_write_flatbuffer(&mut fbb)?;
 
         let fb_buffers = fbb.create_vector(&fb_buffers);
         let fb_array = fba::Array::create(
@@ -170,26 +193,47 @@ struct ArraySerializationTree {
 }
 
 impl ArraySerializationTree {
-    fn try_new(session: &VortexSession, source: &ArrayRef) -> VortexResult<Self> {
+    fn try_new(
+        session: &VortexSession,
+        source: &ArrayRef,
+        allowed: Option<&ArrayContext>,
+    ) -> VortexResult<Option<Self>> {
+        if allowed.is_some() && !session.arrays().has_serializer(&source.encoding_id()) {
+            return Ok(None);
+        }
         let Some(serialization) = session.array_serialize(source)? else {
+            if allowed.is_some() {
+                return Ok(None);
+            }
             vortex_bail!(
                 "Array {} does not support serialization",
                 source.encoding_id()
             );
         };
-        let children = serialization
-            .children
-            .iter()
-            .map(|child| Self::try_new(session, child))
-            .collect::<VortexResult<Vec<_>>>()?;
+        if let Some(allowed) = allowed
+            && (!allowed.permits(&serialization.serialized_id)
+                || !session
+                    .arrays()
+                    .registry()
+                    .contains_key(&serialization.serialized_id))
+        {
+            return Ok(None);
+        }
 
-        Ok(Self {
+        let mut children = Vec::with_capacity(serialization.children.len());
+        for child in &serialization.children {
+            let Some(child) = Self::try_new(session, child, allowed)? else {
+                return Ok(None);
+            };
+            children.push(child);
+        }
+        Ok(Some(Self {
             source: source.clone(),
             serialized_id: serialization.serialized_id,
             metadata: serialization.metadata,
             buffers: serialization.buffers,
             children,
-        })
+        }))
     }
 
     fn nbuffers_recursive(&self) -> usize {
@@ -227,7 +271,12 @@ impl<'a> ArrayNodeFlatBuffer<'a> {
         session: &'a VortexSession,
         array: &ArrayRef,
     ) -> VortexResult<Self> {
-        let array = ArraySerializationTree::try_new(session, array)?;
+        let tree = ArraySerializationTree::try_new(session, array, None)?
+            .vortex_expect("Required serialization must produce an array tree");
+        Self::from_tree(ctx, tree)
+    }
+
+    fn from_tree(ctx: &'a ArrayContext, array: ArraySerializationTree) -> VortexResult<Self> {
         let n_buffers_recursive = array.nbuffers_recursive();
         if n_buffers_recursive > u16::MAX as usize {
             vortex_bail!(
@@ -979,6 +1028,13 @@ mod tests {
         let serialized = SerializedArray::try_from(serialize_blob(&array, &ctx, &session)?)?;
         let read_ctx = ReadContext::new(ctx.to_ids());
 
+        let policy = ArrayContext::empty().with_allowed_ids([new_primitive_id()].into());
+        let (wire_ids, _) = array
+            .serialize_if_supported(&policy, &session, &SerializeOptions::default())?
+            .expect("The session can read the new wire ID.");
+        assert_eq!(wire_ids.ids(), &[new_primitive_id()]);
+        assert!(policy.to_ids().is_empty());
+
         assert_eq!(
             read_ctx.resolve(serialized.encoding_id()),
             Some(new_primitive_id())
@@ -1016,6 +1072,11 @@ mod tests {
             .serialize(&ctx, &session, &SerializeOptions::default())
             .expect_err("the serialized ID is not permitted");
         assert!(error.to_string().contains("not permitted by ctx"));
+        assert!(
+            array
+                .serialize_if_supported(&ctx, &session, &SerializeOptions::default())?
+                .is_none()
+        );
         Ok(())
     }
 

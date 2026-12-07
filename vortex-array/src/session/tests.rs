@@ -11,6 +11,7 @@ use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
 use vortex_session::registry::Id;
 
+use crate::ArrayContext;
 use crate::ArrayDeserialization;
 use crate::ArrayId;
 use crate::ArrayPlugin;
@@ -21,6 +22,7 @@ use crate::IntoArray;
 use crate::arrays::Bool;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
+use crate::serde::SerializeOptions;
 use crate::session::ArraySession;
 use crate::session::ArraySessionExt;
 
@@ -119,10 +121,17 @@ fn serialization_checks_only_write_ids(
     let array = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
 
     let result = session.array_serialize(&array);
+    let buffers = array.serialize_if_supported(
+        &ArrayContext::empty(),
+        &session,
+        &SerializeOptions::default(),
+    );
     if accepted {
+        assert!(buffers?.is_none());
         assert_eq!(result?.unwrap().serialized_id, serialized_id);
         assert!(!session.arrays().registry().contains_key(&serialized_id));
     } else {
+        assert!(buffers.is_err());
         let error = result.expect_err("only declared write IDs may be returned");
         assert!(
             error
