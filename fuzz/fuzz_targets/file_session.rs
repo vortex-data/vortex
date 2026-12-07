@@ -13,6 +13,7 @@ use arbitrary::Unstructured;
 use libfuzzer_sys::Corpus;
 use libfuzzer_sys::fuzz_target;
 use vortex::VortexSessionDefault;
+use vortex::encodings::enums::Enum;
 use vortex::expr::Expression;
 use vortex::expr::root;
 use vortex_array::ArrayEq;
@@ -24,6 +25,8 @@ use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
+use vortex_array::arrays::ChunkedArray;
+use vortex_array::assert_arrays_eq;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
@@ -124,6 +127,15 @@ fn run_file_session(fuzz: FuzzFileSession) -> VortexResult<bool> {
         .write(&mut file, action.array.to_array_iterator())?;
     let file = ByteBuffer::from(file);
     let expected = read(&SESSION, file.clone(), &action, true)?;
+    if action
+        .array
+        .dtype()
+        .as_extension_opt()
+        .is_some_and(|ext| ext.is::<Enum>())
+    {
+        let actual = ChunkedArray::try_new(expected.clone(), action.array.dtype().clone())?;
+        assert_arrays_eq!(actual, action.array, &mut SESSION.create_execution_ctx());
+    }
 
     report_on_panic(|| {
         let names = KERNELS.names.iter().enumerate();
