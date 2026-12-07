@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use anyhow::anyhow;
 use arrow_array::ArrayRef;
 use arrow_array::Int32Array;
+use arrow_array::Int64Array;
 use arrow_array::ListArray;
 use arrow_array::MapArray;
 use arrow_array::RecordBatch;
@@ -29,6 +30,7 @@ use datafusion_common::Result as DFResult;
 use datafusion_common::ScalarValue;
 use datafusion_common::arrow::buffer::OffsetBuffer;
 use datafusion_common::arrow::compute::concat_batches;
+use datafusion_common::arrow::compute::filter_record_batch;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNode;
@@ -77,6 +79,8 @@ use super::VortexDataSource;
 use super::VortexTable;
 use crate::common_tests::AnyStorage;
 use crate::convert::ExpressionConverter;
+use crate::convert::exprs::mixed_tests::lookup;
+use crate::convert::exprs::mixed_tests::routed;
 
 async fn vortex_source() -> anyhow::Result<VortexDataSource> {
     let batch =
@@ -139,17 +143,16 @@ async fn projection_filters_use_scan_schema() -> anyhow::Result<()> {
         Operator::Gt,
         Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(15)))),
     ));
-    let unsupported: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(
+    let modular: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(
         Arc::new(df_expr::Column::new("odd", 1)),
         Operator::Eq,
         Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(1)))),
     ));
 
-    let pushed =
-        projected.try_pushdown_filters(vec![supported, unsupported], &ConfigOptions::new())?;
+    let pushed = projected.try_pushdown_filters(vec![supported, modular], &ConfigOptions::new())?;
     assert!(matches!(
         pushed.filters.as_slice(),
-        [PushedDown::Yes, PushedDown::No]
+        [PushedDown::Yes, PushedDown::Yes]
     ));
     let updated = pushed
         .updated_node
@@ -257,14 +260,15 @@ async fn statistics_follow_filter_and_fetch() -> anyhow::Result<()> {
 }
 
 #[rstest]
-#[case(Operator::And, vec![30, 20], vec![30], vec![20])]
-#[case(Operator::Or, vec![30, 10, 20], vec![30, 20], vec![30, 20])]
+#[case(Operator::And, vec![30, 20], vec![30], vec![20], vec![])]
+#[case(Operator::Or, vec![30, 10, 20], vec![30, 20], vec![30, 20], vec![30, 20])]
 #[tokio::test]
 async fn dynamic_filters_refresh_projected_bounds_and_keep_residuals(
     #[case] operator: Operator,
     #[case] unrestricted: Vec<i32>,
     #[case] above_bound: Vec<i32>,
     #[case] equal_bound: Vec<i32>,
+    #[case] modular_bound: Vec<i32>,
 ) -> anyhow::Result<()> {
     let source = vortex_source()
         .await?
@@ -304,8 +308,9 @@ async fn dynamic_filters_refresh_projected_bounds_and_keep_residuals(
         })
     })?;
     assert!(visited);
-    // An unsupported dynamic predicate must not erase the static AND restriction.
-    let unsupported = Arc::new(df_expr::BinaryExpr::new(
+    // A non-native dynamic predicate now runs in the DF callback, retaining the
+    // static restriction and the outer Boolean operator.
+    let modular = Arc::new(df_expr::BinaryExpr::new(
         Arc::new(df_expr::BinaryExpr::new(
             Arc::clone(&column),
             Operator::Modulo,
@@ -325,7 +330,7 @@ async fn dynamic_filters_refresh_projected_bounds_and_keep_residuals(
             )) as Arc<dyn PhysicalExpr>,
             equal_bound,
         ),
-        (unsupported as Arc<dyn PhysicalExpr>, unrestricted),
+        (modular as Arc<dyn PhysicalExpr>, modular_bound),
     ] {
         let stream = source.open(0, SessionContext::new().task_ctx())?;
         let schema = stream.schema();
@@ -666,7 +671,7 @@ async fn test_dynamic_extension_literals_refresh_and_keep_residuals(
     let source = pushed
         .updated_node
         .ok_or_else(|| anyhow!("dynamic filter was not pushed"))?;
-    let unsupported = Arc::new(df_expr::BinaryExpr::new(
+    let distinct = Arc::new(df_expr::BinaryExpr::new(
         fixture.column(),
         Operator::IsNotDistinctFrom,
         fixture.literal(1),
@@ -678,11 +683,7 @@ async fn test_dynamic_extension_literals_refresh_and_keep_residuals(
         (fixture.comparison(2), vec![3], vec![3]),                //
         (fixture.comparison(3), vec![], vec![]),                  //
         (fixture.membership()?, vec![2], vec![2]),                //
-        (
-            unsupported as Arc<dyn PhysicalExpr>,
-            vec![1, 2, 3, 4],
-            vec![2],
-        ), //
+        (distinct as Arc<dyn PhysicalExpr>, vec![2], vec![2]),    //
     ] {
         bound.update(predicate)?;
         let scan = Arc::new(DataSourceExec::new(Arc::clone(&source))) as Arc<dyn ExecutionPlan>;
@@ -922,15 +923,14 @@ async fn test_build_rejects_map_values_missing_from_source(
     Ok(())
 }
 
-/// A comparison on an extension field of a plain struct pushes down like one on a column. Through
-/// extension storage, the plugin that exports the field keeps the comparison in DataFusion.
+/// A comparison on an extension field of a plain struct can be converted natively. The DataFusion
+/// shim pushes the comparison through an extension parent.
 #[rstest]
-#[case::plain(Parent::Plain, true)]
-#[case::extension(Parent::Extension, false)]
+#[case::plain(Parent::Plain)]
+#[case::extension(Parent::Extension)]
 #[tokio::test]
 async fn test_nested_extension_comparison_pushdown(
     #[case] parent: Parent,
-    #[case] pushed_down: bool,
     #[values(ExtensionFilterType::Uuid, ExtensionFilterType::Json)]
     extension_type: ExtensionFilterType,
 ) -> anyhow::Result<()> {
@@ -943,18 +943,13 @@ async fn test_nested_extension_comparison_pushdown(
     ));
     let source = vortex_source_from_batch_with_session(batch, &fixture.session).await?;
 
-    let pushed =
-        source.try_pushdown_filters(vec![Arc::clone(&predicate)], &ConfigOptions::new())?;
-    assert_eq!(
-        matches!(pushed.filters.as_slice(), [PushedDown::Yes]),
-        pushed_down
-    );
+    let pushed = source.try_pushdown_filters(vec![predicate], &ConfigOptions::new())?;
+    assert!(matches!(pushed.filters.as_slice(), [PushedDown::Yes]));
+    let source = pushed
+        .updated_node
+        .ok_or_else(|| anyhow!("filter was not pushed"))?;
 
-    let scan = Arc::new(DataSourceExec::new(
-        pushed.updated_node.unwrap_or_else(|| Arc::new(source)),
-    ));
-    let residual = Arc::new(FilterExec::try_new(predicate, scan)?);
-    assert_eq!(scan_ids(residual).await?, [2]);
+    assert_eq!(scan_ids(Arc::new(DataSourceExec::new(source))).await?, [2]);
 
     Ok(())
 }
@@ -1282,5 +1277,65 @@ async fn test_filter_pushes_down_over_pruned_struct() -> anyhow::Result<()> {
         &batches
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn dynamic_df_expression_case_refreshes_after_projection() -> anyhow::Result<()> {
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "id",
+            Arc::new(Int64Array::from(vec![
+                Some(1),
+                Some(2),
+                None,
+                Some(3),
+                Some(4),
+            ])) as ArrayRef,
+        ),
+        (
+            "payload",
+            Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50])) as ArrayRef,
+        ),
+    ])?;
+    let source = vortex_source_from_batch(batch.clone())
+        .await?
+        .try_swapping_with_projection(&ProjectionExprs::from(vec![
+            ProjectionExpr::new(Arc::new(df_expr::Column::new("id", 0)), "value"),
+            ProjectionExpr::new(Arc::new(df_expr::Column::new("payload", 1)), "payload"),
+        ]))?
+        .unwrap();
+    let reference = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Int64, true),
+            Field::new("payload", DataType::Int64, false),
+        ])),
+        batch.columns().to_vec(),
+    )?;
+    let column = Arc::new(df_expr::Column::new("value", 0)) as Arc<dyn PhysicalExpr>;
+    let bound = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&column)],
+        df_expr::lit(true),
+    ));
+    let pushed = source.try_pushdown_filters(
+        vec![Arc::clone(&bound) as Arc<dyn PhysicalExpr>],
+        &ConfigOptions::new(),
+    )?;
+    assert!(matches!(pushed.filters.as_slice(), [PushedDown::No]));
+    let source = pushed.updated_node.unwrap();
+    for predicate in [
+        lookup(Arc::new(Int64Array::from(vec![1])), Arc::clone(&column))?,
+        routed(column)?,
+    ] {
+        let expected = predicate
+            .evaluate(&reference)?
+            .into_array_of_size(reference.num_rows())?;
+        let expected = filter_record_batch(&reference, expected.as_boolean())?;
+        let stream = source.open(0, SessionContext::new().task_ctx())?;
+        let schema = stream.schema();
+        bound.update(predicate)?;
+        let actual = concat_batches(&schema, &stream.try_collect::<Vec<_>>().await?)?;
+        assert_eq!(actual, expected);
+    }
     Ok(())
 }
