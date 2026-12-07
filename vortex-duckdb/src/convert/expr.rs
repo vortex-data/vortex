@@ -75,15 +75,15 @@ use crate::convert::table_filter::dynamic_filter_expr;
 use crate::cpp::DUCKDB_TYPE;
 use crate::cpp::DUCKDB_VX_EXPR_TYPE;
 use crate::duckdb;
-use crate::duckdb::BoundFunction;
-use crate::duckdb::BoundOperator;
-use crate::duckdb::ExpressionClass;
+use crate::duckdb::ExpressionClass::BoundAggregate;
 use crate::duckdb::ExpressionClass::BoundBetween;
 use crate::duckdb::ExpressionClass::BoundCast;
 use crate::duckdb::ExpressionClass::BoundColumnRef;
 use crate::duckdb::ExpressionClass::BoundComparison;
 use crate::duckdb::ExpressionClass::BoundConjunction;
 use crate::duckdb::ExpressionClass::BoundConstant;
+use crate::duckdb::ExpressionClass::BoundFunction;
+use crate::duckdb::ExpressionClass::BoundOperator;
 use crate::duckdb::ExpressionClass::BoundRef;
 use crate::duckdb::ExpressionRef;
 use crate::duckdb::ExtractedValue;
@@ -225,7 +225,7 @@ fn spatial_operands(
 /// Lower spatial UDFs to native Vortex spatial operations so the work runs in the scan. `None` otherwise.
 fn try_from_spatial_function(
     name: &str,
-    func: &BoundFunction,
+    func: &duckdb::BoundFunction,
     ctx: ConvertCtx<'_>,
 ) -> VortexResult<Option<Expression>> {
     let children: Vec<_> = func.children().collect();
@@ -287,7 +287,7 @@ fn try_from_spatial_function(
 }
 
 fn try_from_bound_function(
-    func: &BoundFunction,
+    func: &duckdb::BoundFunction,
     ctx: ConvertCtx<'_>,
 ) -> VortexResult<Option<Expression>> {
     if let Some(child) = func.optional() {
@@ -426,7 +426,7 @@ pub(super) fn try_from_bound_expression_with_col_sub(
     )
 }
 
-fn is_supported_length_alias(func: &BoundFunction) -> bool {
+fn is_supported_length_alias(func: &duckdb::BoundFunction) -> bool {
     let children: Vec<_> = func.children().collect();
     children.len() == 1 && returns_a_list(children[0])
 }
@@ -487,7 +487,7 @@ pub fn can_push_expression(value: &ExpressionRef) -> bool {
                 && can_push_expression(between.upper)
         }
         BoundConjunction(conj) => conj.children().all(can_push_expression),
-        ExpressionClass::BoundFunction(func) => {
+        BoundFunction(func) => {
             let children: Vec<_> = func.children().collect();
             let supported = match func.scalar_function.name() {
                 "~~" | "!~~" => children.len() == 2 && from_bound_str(children[1]).is_some(),
@@ -503,7 +503,7 @@ pub fn can_push_expression(value: &ExpressionRef) -> bool {
             };
             supported && children.into_iter().all(can_push_expression)
         }
-        ExpressionClass::BoundOperator(op) => {
+        BoundOperator(op) => {
             if matches!(
                 op.op,
                 DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_IN
@@ -523,7 +523,7 @@ pub fn can_push_expression(value: &ExpressionRef) -> bool {
             }
             op.children().all(can_push_expression)
         }
-        ExpressionClass::BoundAggregate(_) => false,
+        BoundAggregate(_) => false,
     }
 }
 
@@ -542,7 +542,7 @@ pub fn try_from_projection_expression(
         return Ok(None);
     };
     Ok(match class {
-        ExpressionClass::BoundFunction(func) => {
+        BoundFunction(func) => {
             match func.scalar_function.name() {
                 "strlen" => {
                     let col = byte_length(get_item(field.name.as_str(), root()));
@@ -649,7 +649,7 @@ pub fn try_from_projection_aggregate(
     let Some(expr) = expr.as_class() else {
         return Ok(None);
     };
-    let ExpressionClass::BoundAggregate(agg) = expr else {
+    let BoundAggregate(agg) = expr else {
         return Ok(None);
     };
     Ok(Some(match agg.aggregate_function.name() {
@@ -721,7 +721,7 @@ fn try_from_expression_inner(
             }
         }
         BoundBetween(between) => return try_from_between(&between, ctx),
-        ExpressionClass::BoundOperator(operator) => match operator.op {
+        BoundOperator(operator) => match operator.op {
             DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_NOT
             | DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_IS_NULL
             | DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_IS_NOT_NULL => {
@@ -750,7 +750,7 @@ fn try_from_expression_inner(
                 return Ok(None);
             }
         },
-        ExpressionClass::BoundFunction(func) => {
+        BoundFunction(func) => {
             return try_from_bound_function(&func, ctx);
         }
         BoundCast(cast_inner) => {
@@ -785,7 +785,7 @@ fn try_from_expression_inner(
                 }
             }
         }
-        ExpressionClass::BoundAggregate(_) => return Ok(None),
+        BoundAggregate(_) => return Ok(None),
     }))
 }
 
@@ -840,7 +840,7 @@ fn try_from_between(
 }
 
 fn try_from_compare_in(
-    operator: BoundOperator,
+    operator: duckdb::BoundOperator,
     ctx: ConvertCtx<'_>,
     not_in: bool,
 ) -> VortexResult<Option<Expression>> {
