@@ -18,7 +18,6 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
-use self::row::first_row;
 use self::row::repeat_row;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
@@ -81,19 +80,13 @@ struct ConstantRun {
 
 impl ConstantRun {
     fn matches(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
-        if !chunk.dtype().is_nested()
-            && let Some(scalar) = self.row.as_constant()
+        if chunk.dtype().is_nested()
+            && let Ok(equal) = all_non_distinct(&self.row, &chunk.slice(0..1)?, ctx)
         {
-            return match chunk.as_constant() {
-                Some(other) => Ok(scalar == other),
-                None => Ok(scalar == &chunk.execute_scalar(0, ctx)?),
-            };
+            return Ok(equal);
         }
-        all_non_distinct(&self.row, &chunk.slice(0..1)?, ctx)
-    }
-
-    fn into_item(self) -> VortexResult<(SequenceId, ArrayRef)> {
-        Ok((self.sequence_id, repeat_row(self.row, self.len)?))
+        // Some encodings can read one value but cannot execute the structural comparison.
+        Ok(self.row.execute_scalar(0, ctx)? == chunk.execute_scalar(0, ctx)?)
     }
 }
 
@@ -146,12 +139,7 @@ impl LayoutStrategy for ConstantStrategy {
             } else {
                 run = Some(ConstantRun {
                     sequence_id,
-                    row: first_row(
-                        &chunk,
-                        self.compressor.as_deref(),
-                        &mut exec_ctx,
-                        ctx.array_ctx(),
-                    )?,
+                    row: chunk.slice(0..1)?,
                     len: chunk.len(),
                 });
             }
@@ -159,7 +147,18 @@ impl LayoutStrategy for ConstantStrategy {
                 .record_constant(input_buffer_bytes(&chunk));
         }
 
-        let prefix = run.map(ConstantRun::into_item).transpose()?;
+        let prefix = if let Some(run) = run {
+            let values = repeat_row(
+                run.row,
+                run.len,
+                self.compressor.as_deref(),
+                &mut exec_ctx,
+                ctx.array_ctx(),
+            )?;
+            Some((run.sequence_id, values))
+        } else {
+            None
+        };
         if mismatch.is_none()
             && let Some(item) = prefix
         {

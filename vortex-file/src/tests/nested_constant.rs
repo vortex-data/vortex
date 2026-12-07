@@ -19,8 +19,10 @@ use vortex_array::validity::Validity;
 use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
+use vortex_sparse::Sparse;
 
 use super::SESSION;
+use super::map_array_from_rows;
 use crate::OpenOptionsSessionExt;
 use crate::WriteOptionsSessionExt;
 
@@ -140,5 +142,36 @@ async fn repeated_list_view_with_unreferenced_elements() -> VortexResult<()> {
         "The file contains {size} bytes for two views of the same sequence."
     );
     assert_arrays_eq!(result, input, &mut ctx);
+    Ok(())
+}
+
+#[rstest]
+#[case::singleton(false)]
+#[case::after_canonical_chunk(true)]
+#[tokio::test]
+async fn constant_sparse_maps(#[case] has_canonical_prefix: bool) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let map = map_array_from_rows(&[Some(vec![(1, Some("one")), (2, None)])], false)?;
+    let value = map.execute_scalar(0, &mut ctx)?;
+    let sparse = Sparse::try_new(
+        buffer![0u32].into_array(),
+        map.clone(),
+        1,
+        value.clone(),
+        &mut ctx,
+    )?
+    .into_array();
+    let input = if has_canonical_prefix {
+        ChunkedArray::from_iter([map, sparse]).into_array()
+    } else {
+        sparse
+    };
+
+    let (_, result) = write_and_read(&input).await?;
+    assert_eq!(result.dtype(), value.dtype());
+    assert_eq!(result.len(), input.len());
+    for i in 0..result.len() {
+        assert_eq!(result.execute_scalar(i, &mut ctx)?, value);
+    }
     Ok(())
 }
