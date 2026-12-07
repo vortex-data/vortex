@@ -284,7 +284,7 @@ mod tests {
             .err()
             .expect("storage with nulls cannot cast to non-nullable");
 
-        let target = input.dtype().as_nonnullable();
+        let target = first_extension_dtype(0, Nullability::NonNullable);
         let error = input
             .into_array()
             .cast(target)

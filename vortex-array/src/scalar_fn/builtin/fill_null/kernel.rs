@@ -75,7 +75,9 @@ pub trait FillNullKernel: VTable {
 /// fill_null returns `input` with the nullability of `fill`, but a fill with other nested
 /// nullabilities would return its own dtype, and a null input has no non-null fill.
 pub fn fill_dtype_matches(input: &DType, fill: &DType) -> bool {
-    !matches!(input, DType::Null) && fill == &input.with_nullability(fill.nullability())
+    !matches!(input, DType::Null)
+        && (fill.is_nullable() || input.has_non_nullable_form())
+        && input.as_nullable() == fill.as_nullable()
 }
 
 /// Returns whether filling the nulls of `input` with a fill of `fill` is supported.
@@ -280,12 +282,16 @@ mod tests {
     #[case::utf8(vec![DType::Utf8(Nullable), DType::Utf8(NonNullable)], true)]
     #[case::decimal(vec![decimal(Nullable), decimal(NonNullable)], true)]
     #[case::bool(vec![DType::Bool(Nullable), DType::Bool(NonNullable)], true)]
-    #[case::extension(vec![extension(Nullable), extension(NonNullable)], true)]
+    #[case::foreign_extension(vec![extension(Nullable), extension(Nullable)], true)]
+    #[case::foreign_extension_narrowing(vec![extension(Nullable), extension(NonNullable)], false)]
     #[case::null(vec![DType::Null, DType::Null], false)]
     #[case::union(vec![union(), union()], false)]
     #[case::variant(vec![DType::Variant(Nullable), DType::Variant(NonNullable)], false)]
     #[case::base_type_mismatch(vec![int(Nullable), DType::Primitive(PType::I64, NonNullable)], false)]
-    #[case::extension_with_storage_fill(vec![extension(Nullable), int(NonNullable)], false)]
+    #[case::foreign_extension_with_storage_fill(
+        vec![extension(Nullable), DType::Primitive(PType::I64, NonNullable)],
+        false
+    )]
     #[case::struct_without_functions(vec![struct_(Nullable), struct_(NonNullable)], false)]
     #[case::wrong_arity(vec![int(Nullable)], false)]
     fn fill_null_supports(#[case] args: Vec<DType>, #[case] supported: bool) {

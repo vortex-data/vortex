@@ -62,7 +62,7 @@ impl ExtDTypeRef {
         self.nullability().is_nullable()
     }
 
-    /// Whether both metadata and storage permit non-nullable values.
+    /// Whether the dtype is already non-nullable or can be narrowed.
     pub(crate) fn has_non_nullable_form(&self) -> bool {
         self.0.has_non_nullable_form()
     }

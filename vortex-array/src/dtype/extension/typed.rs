@@ -23,6 +23,8 @@ use crate::dtype::Nullability;
 use crate::dtype::extension::ExtDTypeRef;
 use crate::dtype::extension::ExtId;
 use crate::dtype::extension::ExtVTable;
+use crate::dtype::extension::foreign::ForeignExtDType;
+use crate::dtype::extension::foreign::ForeignExtMetadata;
 use crate::scalar::ScalarValue;
 
 /// A typed extension data type, parameterized by a concrete [`ExtVTable`].
@@ -103,11 +105,7 @@ impl<V: ExtVTable> ExtDType<V> {
             );
         }
 
-        Self::try_from_validated_metadata(
-            vtable,
-            metadata,
-            declared.with_nullability(storage_dtype.nullability()),
-        )
+        Self::try_from_validated_metadata(vtable, metadata, storage_dtype)
     }
 
     /// Creates a new extension dtype with the given metadata and nullability.
@@ -191,16 +189,18 @@ impl<V: ExtVTable> ExtDType<V> {
 
     /// Returns a new [`ExtDTypeRef`] with the given nullability.
     ///
-    /// Rebuilds storage from the declaration and applies `nullability` at the top level. Metadata
-    /// and claims are independent of top-level nullability, so validation runs only during initial
-    /// construction.
+    /// Changes only the outer level of the storage dtype. Metadata and claims are independent
+    /// of top-level nullability, so validation runs only during initial construction.
     ///
     /// # Panics
     ///
     /// Panics if a non-nullable result is requested but either the metadata or storage only
     /// permits nullable dtypes.
     pub fn with_nullability(&self, nullability: Nullability) -> ExtDTypeRef {
-        if nullability == Nullability::NonNullable && !V::allows_non_nullable(&self.metadata) {
+        if nullability == Nullability::NonNullable
+            && self.storage_dtype.is_nullable()
+            && !V::allows_non_nullable(&self.metadata)
+        {
             vortex_panic!(
                 "{} must be nullable with metadata [{}], got {nullability:#}",
                 self.id(),
@@ -211,7 +211,7 @@ impl<V: ExtVTable> ExtDType<V> {
         Self {
             vtable: self.vtable.clone(),
             metadata: self.metadata.clone(),
-            storage_dtype: V::storage_dtype(&self.metadata).with_nullability(nullability),
+            storage_dtype: self.storage_dtype.with_nullability(nullability),
         }
         .erased()
     }
@@ -229,6 +229,22 @@ impl<V: ExtVTable> ExtDType<V> {
     /// Erase the concrete type information, returning a type-erased extension dtype.
     pub fn erased(self) -> ExtDTypeRef {
         ExtDTypeRef(Arc::new(self))
+    }
+}
+
+impl ExtDType<ForeignExtDType> {
+    /// Keeps storage from the wire, even if it is already non-nullable. Only the owning
+    /// plugin can decide whether to accept that storage.
+    pub(super) fn from_foreign_storage(
+        vtable: ForeignExtDType,
+        metadata: ForeignExtMetadata,
+        storage_dtype: DType,
+    ) -> Self {
+        Self {
+            vtable,
+            metadata,
+            storage_dtype,
+        }
     }
 }
 
@@ -277,7 +293,9 @@ impl<V: ExtVTable> DynExtDType for ExtDType<V> {
     }
 
     fn has_non_nullable_form(&self) -> bool {
-        V::allows_non_nullable(&self.metadata) && self.storage_dtype.has_non_nullable_form()
+        !self.storage_dtype.is_nullable()
+            || (V::allows_non_nullable(&self.metadata)
+                && self.storage_dtype.has_non_nullable_form())
     }
 
     fn metadata_any(&self) -> &dyn Any {

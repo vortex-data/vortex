@@ -21,6 +21,9 @@ use super::ExtDTypePlugin;
 use super::ExtId;
 use super::ExtVTable;
 use super::ForeignExtDType;
+use crate::ArrayDeserialization;
+use crate::ArrayPlugin;
+use crate::ArrayRef;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::aggregate_fn::NumericalAggregateOpts;
@@ -28,6 +31,8 @@ use crate::aggregate_fn::fns::min_max::MinMaxResult;
 use crate::aggregate_fn::fns::min_max::min_max;
 use crate::arrays::ConstantArray;
 use crate::arrays::ExtensionArray;
+use crate::arrays::Masked;
+use crate::arrays::MaskedArray;
 use crate::arrays::PrimitiveArray;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
@@ -36,6 +41,7 @@ use crate::dtype::Nullability::Nullable;
 use crate::dtype::PType;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
+use crate::validity::Validity;
 
 /// The number of times [`CountingValidator::validate_metadata`] ran.
 static VALIDATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -119,7 +125,7 @@ fn test_nullability_changes_do_not_validate_again() -> VortexResult<()> {
         }
 
         assert_eq!(VALIDATIONS.load(Ordering::Relaxed), 1);
-        assert_eq!(DECLARATIONS.load(Ordering::Relaxed), 3);
+        assert_eq!(DECLARATIONS.load(Ordering::Relaxed), 1);
 
         VALIDATIONS.store(0, Ordering::Relaxed);
         DECLARATIONS.store(0, Ordering::Relaxed);
@@ -290,8 +296,9 @@ fn null_elements_allow_non_nullable_list_storage() -> VortexResult<()> {
 fn test_nullable_only_metadata_construction_and_reconstruction() -> VortexResult<()> {
     let metadata = DType::Primitive(PType::I32, Nullable);
     let vtable = DeclaredStorage(metadata.clone());
-    let dtype = ExtDType::try_with_vtable(vtable.clone(), metadata.clone(), Nullable)?;
-    assert_eq!(dtype.erased(), vtable.deserialize(&[], metadata.clone())?);
+    let dtype = ExtDType::try_with_vtable(vtable.clone(), metadata.clone(), Nullable)?.erased();
+    assert_eq!(dtype, vtable.deserialize(&[], metadata.clone())?);
+    assert!(DType::Extension(dtype).try_as_nonnullable().is_none());
 
     let constructed = ExtDType::try_with_vtable(vtable.clone(), metadata.clone(), NonNullable);
     assert!(constructed.is_err_and(|err| err.to_string().contains("must be nullable")));
@@ -308,6 +315,27 @@ fn test_nullable_only_metadata_rejects_nullability_change() {
     let dtype = ExtDType::try_with_vtable(DeclaredStorage(metadata.clone()), metadata, Nullable)
         .vortex_expect("nullable i32 metadata permits nullable storage");
     DType::Extension(dtype.erased()).as_nonnullable();
+}
+
+#[test]
+fn test_foreign_dtype_cannot_narrow() -> VortexResult<()> {
+    static ID: CachedId = CachedId::new("test.foreign");
+    let storage = DType::Primitive(PType::I32, NonNullable);
+    let dtype = DType::Extension(ForeignExtDType::from_parts(*ID, vec![1], storage)?);
+
+    assert_eq!(dtype.try_as_nonnullable().as_ref(), Some(&dtype));
+    assert!(dtype.as_nullable().try_as_nonnullable().is_none());
+    Ok(())
+}
+
+#[test]
+#[should_panic(expected = "must be nullable")]
+fn test_foreign_dtype_rejects_unchecked_narrowing() {
+    static ID: CachedId = CachedId::new("test.foreign");
+    let storage = DType::Primitive(PType::I32, Nullable);
+    let dtype = ForeignExtDType::from_parts(*ID, vec![], storage)
+        .vortex_expect("foreign dtype preserves stored nullability");
+    dtype.with_nullability(NonNullable);
 }
 
 #[test]
@@ -331,5 +359,31 @@ fn test_nullable_only_extension_min_max_preserves_dtype() -> VortexResult<()> {
         assert_eq!(actual.max.dtype(), expected.max.dtype());
         assert_eq!(actual, expected);
     }
+    Ok(())
+}
+
+#[test]
+fn test_masked_wire_rejects_nullable_only_child() -> VortexResult<()> {
+    let metadata = DType::Primitive(PType::I32, Nullable);
+    let dtype =
+        ExtDType::try_with_vtable(DeclaredStorage(metadata.clone()), metadata, Nullable)?.erased();
+    let storage = PrimitiveArray::from_option_iter(Vec::<Option<i32>>::new()).into_array();
+    let child = ExtensionArray::try_new(dtype, storage)?.into_array();
+    let session = VortexSession::empty();
+    let masked = MaskedArray::try_new(
+        child.clone(),
+        Validity::AllValid,
+        &mut session.create_execution_ctx(),
+    )?
+    .into_array();
+
+    let expected = "Masked wire format requires a non-nullable child dtype";
+    let written = Masked.serialize(&masked, &session);
+    assert!(written.is_err_and(|err| err.to_string().contains(expected)));
+
+    let children: [ArrayRef; 1] = [child];
+    let parts = ArrayDeserialization::new(Masked.id(), masked.dtype(), 0, &[], &[], &children);
+    let read = Masked.deserialize(parts, &session);
+    assert!(read.is_err_and(|err| err.to_string().contains(expected)));
     Ok(())
 }

@@ -62,8 +62,12 @@ impl FillNull {
             input.eq_ignore_nullability(fill_value),
             "fill_null requires input and fill value to have the same base type, got {input} and {fill_value}"
         );
-
-        Ok(input.with_nullability(fill_value.nullability()))
+        if fill_value.is_nullable() {
+            return Ok(input.as_nullable());
+        }
+        input
+            .try_as_nonnullable()
+            .ok_or_else(|| vortex_err!("fill_null cannot make {input} non-nullable"))
     }
 
     /// Returns whether fill_null can execute inputs of `dtype`.

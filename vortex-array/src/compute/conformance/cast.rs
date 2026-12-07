@@ -134,17 +134,18 @@ fn expected_cast_array(array: &ArrayRef, target_dtype: &DType, ctx: &mut Executi
 }
 
 fn test_cast_to_non_nullable(array: &ArrayRef, ctx: &mut ExecutionCtx) {
-    // DType::Null has no non-nullable form
-    if &DType::Null == array.dtype() || !array.dtype().is_nullable() {
+    if !array.dtype().is_nullable() {
         return;
     }
+    let Some(target_dtype) = array.dtype().try_as_nonnullable() else {
+        return;
+    };
 
     if array
         .invalid_count(ctx)
         .vortex_expect("invalid_count should succeed in conformance test")
         == 0
     {
-        let target_dtype = array.dtype().as_nonnullable();
         let expected_non_nullable = expected_cast_array(array, &target_dtype, ctx);
 
         let non_nullable = cast_and_execute(array, target_dtype, ctx)
@@ -155,7 +156,7 @@ fn test_cast_to_non_nullable(array: &ArrayRef, ctx: &mut ExecutionCtx) {
             .vortex_expect("non-nullable arrays can cast to nullable");
         assert_arrays_eq!(back_to_nullable, array, ctx);
     } else {
-        cast_and_execute(array, array.dtype().as_nonnullable(), ctx)
+        cast_and_execute(array, target_dtype, ctx)
             .err()
             .unwrap_or_else(|| {
                 vortex_panic!(
