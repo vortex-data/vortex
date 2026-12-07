@@ -57,8 +57,6 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::expr::stats::Precision;
 use vortex::expr::stats::Stat;
-use vortex::file::EOF_SIZE;
-use vortex::file::MAX_POSTSCRIPT_SIZE;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::io::object_store::ObjectStoreReadAt;
@@ -79,7 +77,7 @@ use crate::convert::TryToDataFusion;
 use crate::convert::stats::constant_distinct_count;
 use crate::convert::stats::is_nan_free;
 
-const DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
+const DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES: usize = 1 << 20;
 
 /// DataFusion [`FileFormat`] implementation for `.vortex` files.
 ///

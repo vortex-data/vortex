@@ -38,7 +38,9 @@ use crate::segments::FileSegmentSource;
 use crate::segments::InitialReadSegmentCache;
 use crate::segments::RequestMetrics;
 
-const INITIAL_READ_SIZE: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
+/// Default size of the read from the end of the file. It is larger than the postscript so that
+/// most footers, and the zone maps written just before them, arrive in a single request.
+const INITIAL_READ_SIZE: usize = 1 << 20;
 
 struct FooterRead {
     footer: Footer,
@@ -614,12 +616,12 @@ mod tests {
         crate::register_default_encodings(&session);
         crate::enable_all_registered_array_encodings(&session);
 
-        // Create a large file (> 1MB)
+        // Create a large file (> 2MB)
         let mut buf = ByteBufferMut::empty();
 
         // 1.5M integers -> ~6MB. We use high-entropy (pseudo-random) values so the data does not
         // compress well under any encoding (Sequence, RunEnd, Delta, ...), keeping the written
-        // file comfortably above 1MB.
+        // file comfortably above 2MB.
         let mut state = 0x9E37_79B9u32;
         let array = Buffer::from(
             (0i32..1_500_000)
@@ -639,7 +641,7 @@ mod tests {
 
         let buffer = ByteBuffer::from(buf);
         assert!(
-            buffer.len() > 1024 * 1024,
+            buffer.len() > 2 * INITIAL_READ_SIZE,
             "Buffer length is only {} bytes",
             buffer.len()
         );
@@ -656,15 +658,11 @@ mod tests {
         // Open the file
         let _file = session.open_options().open_read(reader).await.unwrap();
 
-        // Assert that we read approximately the postscript size, not 1MB
+        // Assert that we read the default initial read size, not the whole file
         let first = first_read_len.load(Ordering::Relaxed);
-        assert_eq!(
-            first,
-            MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE,
-            "Read exactly the postscript size"
-        );
+        assert_eq!(first, INITIAL_READ_SIZE, "Read exactly the default size");
         let read = total_read.load(Ordering::Relaxed);
-        assert!(read < 1024 * 1024, "Read {} bytes, expected < 1MB", read);
+        assert_eq!(read, INITIAL_READ_SIZE, "Read {} bytes, expected 1MB", read);
     }
 
     #[tokio::test]
