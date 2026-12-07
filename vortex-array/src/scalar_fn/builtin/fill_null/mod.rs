@@ -41,6 +41,7 @@ use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
+use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::is_not_null_node;
 
 /// An expression that replaces null values in the input with a fill value.
@@ -210,10 +211,16 @@ impl ScalarFnVTable for FillNull {
         node: &T,
     ) -> VortexResult<Option<T>> {
         let child = node.child(0);
-        if !child.node_dtype()?.is_nullable() {
+        let child_dtype = child.node_dtype()?;
+        if child_dtype.is_nullable() {
+            return Ok(None);
+        }
+        // A nullable fill makes the result nullable even though the input has no nulls to fill.
+        let output_dtype = Self::output_dtype(&child_dtype, &node.child(1).node_dtype()?)?;
+        if output_dtype == child_dtype {
             return Ok(Some(child));
         }
-        Ok(None)
+        Ok(Some(node.new_node(Cast.bind(output_dtype), &[child])?))
     }
 
     fn validity<T: ReduceNode>(
