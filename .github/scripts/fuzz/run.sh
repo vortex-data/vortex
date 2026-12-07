@@ -85,7 +85,7 @@ signatures() {
 }
 
 MAX_ERRORS=20
-MAX_ARTIFACTS=200
+MAX_ARTIFACTS=400
 STOPPED=0
 : > fuzz_output.log
 start_fuzzer "$MAX_TIME"

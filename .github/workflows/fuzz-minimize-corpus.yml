@@ -10,7 +10,7 @@ env:
 
 jobs:
   build_cpu_fuzzers:
-    uses: ./.github/workflows/build-fuzzers.yml
+    uses: ./.github/workflows/fuzz-build.yml
 
   minimize:
     name: "Minimize ${{ matrix.fuzz_target }}"
@@ -44,9 +44,11 @@ jobs:
       # file_corription fuzzer generates many slow (>10 for each) files
       MINIMIZE_DEADLINE: ${{ startsWith(matrix.fuzz_target, 'file_corruption') && '12600' || 'inf' }}
     runs-on: >-
-      ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner={1}/volume=200gb/tag={2}-minimize', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'), matrix.runner || 'arm64-medium', matrix.fuzz_target)
-          || 'ubuntu-latest' }}
+      ${{ github.repository == 'vortex-data/vortex' && format(
+            'runs-on={0}/region={1}/runner={2}/volume=200gb/tag={3}-minimize',
+            github.run_id, vars.CI_REGION || 'us-east-1',
+            matrix.runner || 'arm64-medium', matrix.fuzz_target
+          ) || 'ubuntu-latest' }}
     timeout-minutes: 240
     steps:
       - name: Bail if not on develop
