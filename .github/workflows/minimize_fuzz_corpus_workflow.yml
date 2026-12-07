@@ -114,7 +114,7 @@ jobs:
               AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_FUZZ_SECRET_ACCESS_KEY }}
               AWS_REGION: "us-east-1"
               AWS_ENDPOINT_URL: "https://01e9655179bbec953276890b183039bc.r2.cloudflarestorage.com"
-            run: .github/scripts/restore-fuzz-corpus.sh minimize
+            run: .github/scripts/fuzz/restore-corpus.sh minimize
 
       - name: Extract precompiled fuzzers
         if: inputs.fuzzer_artifact != ''
@@ -134,7 +134,7 @@ jobs:
           MAX_CORPUS_FILES: ${{ inputs.max_corpus_files }}
           # This fuzzer generates many slow (>10 for each) files
           MINIMIZE_DEADLINE: ${{ startsWith(inputs.fuzz_target, 'file_corruption') && '12600' || 'inf' }}
-        run: .github/scripts/minimize-fuzz-corpus.sh
+        run: .github/scripts/fuzz/minimize-corpus.sh
 
       - name: Persist corpus
         if: steps.corpus.outputs.found == 'true'
@@ -145,7 +145,7 @@ jobs:
           AWS_REGION: "us-east-1"
           AWS_ENDPOINT_URL: "https://01e9655179bbec953276890b183039bc.r2.cloudflarestorage.com"
         run: >-
-          .github/scripts/checkpoint-fuzz-corpus.sh
+          .github/scripts/fuzz/checkpoint-corpus.sh
           "fuzz/corpus/$FUZZ_NAME" "${FUZZ_NAME}_corpus.tar.zst" "$RUNNER_TEMP/${FUZZ_NAME}.etag" minimize
 
       - name: Upload minimization log

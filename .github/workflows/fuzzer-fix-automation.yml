@@ -42,11 +42,11 @@ jobs:
     # A called reusable workflow inherits the caller's github.event_name, so the
     # job sees the caller's event, never "workflow_call". Allow each caller:
     # - workflow_dispatch: a manual run of this workflow or of a fuzz-* workflow.
-    # - workflow_run: the in-pipeline attempt-fix job in run-fuzzer.yml, which
+    # - workflow_run: the in-pipeline attempt-fix job in fuzz-run.yml, which
     #   the fuzz-* workflows start after each Fuzz Build on the default branch
     #   (workflow_run always sets github.ref to the default branch, so check
     #   head_branch explicitly to avoid autofixing feature-branch crashes against develop).
-    # - issues: fuzzer-issue-autofix.yml.
+    # - issues: fuzz-fix-labeled-issue.yml.
     # The write federation rule trusts this workflow on the default branch.
     # To handle a crash reported on another ref, dispatch this workflow on the
     # default branch with the crash issue number.

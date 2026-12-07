@@ -2,8 +2,8 @@
 """Retest open fuzzer issues and close those whose crashes no longer reproduce.
 
 Usage:
-    python3 close_fixed_fuzzer_issues.py --target file_scan_expr
-    python3 close_fixed_fuzzer_issues.py --target file_scan_expr --dry-run
+    python3 close-fixed-issues.py --target file_scan_expr
+    python3 close-fixed-issues.py --target file_scan_expr --dry-run
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 CLEANUP_MARKER = "Auto-checked by weekly fuzzer issue cleanup"
 FUZZ_BINARIES_DIR = "fuzz-binaries"
-BUILD_FUZZERS_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build-fuzzers.sh")
+BUILD_FUZZERS_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build.sh")
 _HTTP_GONE_RE = re.compile(r"\bHTTP(?:/\d+(?:\.\d+)?)?\s+(?:404|410)\b")
 
 
