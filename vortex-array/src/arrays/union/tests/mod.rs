@@ -41,6 +41,7 @@ use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
+mod cast;
 mod take;
 
 fn variants() -> VortexResult<UnionVariants> {

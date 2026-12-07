@@ -33,6 +33,7 @@ use crate::arrays::Map;
 use crate::arrays::Null;
 use crate::arrays::Primitive;
 use crate::arrays::ScalarFnArray;
+use crate::arrays::Union;
 use crate::arrays::VarBinView;
 use crate::arrays::struct_::compute::cast::struct_cast;
 use crate::builtins::ArrayBuiltins;
@@ -340,12 +341,7 @@ fn cast_canonical(
         CanonicalView::Map(a) => <Map as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::FixedSizeList(a) => <FixedSizeList as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::Struct(a) => struct_cast(a, dtype, ctx),
-        CanonicalView::Union(_) => {
-            vortex_bail!(
-                "TODO(connor)[Union]: implement Union casting with conformance coverage for \
-                 outer nullability changes, including validation of nullable-to-nonnullable casts"
-            )
-        }
+        CanonicalView::Union(a) => <Union as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::Extension(a) => <Extension as CastReduce>::cast(a, dtype),
         CanonicalView::Variant(_) => {
             vortex_bail!("Variant arrays don't support casting")
