@@ -38,8 +38,9 @@ const ENTROPY_OVERHEAD: f64 = 1.04;
 /// Estimated bytes of a byte child's tree and block header, per distinct byte and per child.
 const TREE_BYTES_PER_SYMBOL: usize = 2;
 const TREE_BYTES_PER_CHILD: usize = 24;
-/// PIVCO decodes slower than bit-packing, so it must save at least this fraction of the bits.
-const MIN_SAVING: f64 = 0.05;
+/// PIVCO decodes and filters slower than bit-packing, so it must save at least this fraction of
+/// the bits: a saving of a few percent does not pay for the slower queries.
+const MIN_SAVING: f64 = 0.20;
 
 /// PIVCO-Huffman coding of `u16` columns (`vortex.pivco_tokens`).
 ///
@@ -215,8 +216,9 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(3);
         let values: Buffer<u16> = (0..len)
             .map(|_| {
-                let r: u64 = rng.random_range(0..4096);
-                u16::try_from(r * r * r * r / (4096 * 4096 * 4096)).unwrap_or(u16::MAX)
+                // The sixth power of a uniform value piles the ids up near zero.
+                let r: u128 = rng.random_range(0..4096);
+                u16::try_from(r.pow(6) / 4096u128.pow(5)).unwrap_or(u16::MAX)
             })
             .collect();
         PrimitiveArray::new(values, Validity::NonNullable)
