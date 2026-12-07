@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Converts DataFusion physical expressions for native Vortex evaluation.
+//! Converts DataFusion physical expressions for evaluation in a Vortex scan.
 //!
-//! Unsupported expressions stay in DataFusion. Comparison and membership literals retain their own
+//! Expressions that cannot run natively may use a typed DataFusion callback.
+//! Comparison and membership literals retain their own
 //! extension metadata, or inherit missing metadata from the operand they are compared with. This
 //! supplies the logical dtype that Vortex requires without adding implicit casts.
 
@@ -37,9 +38,12 @@ use vortex_arrow::ArrowSessionExt;
 use self::convertible::ConversionRule;
 use self::convertible::ConvertibleCtx;
 use self::convertible::default_convert_recursive;
+use crate::df_expression::eligible;
+use crate::df_expression::raw_expression;
 use crate::row_index::RowIndex;
 
 pub mod convertible;
+mod fallback;
 mod struct_pruning;
 
 /// Result of splitting a projection into Vortex expressions and leftover DataFusion projections.
@@ -55,9 +59,8 @@ pub struct ProcessedProjection {
 /// Trait for converting DataFusion expressions to Vortex ones.
 ///
 /// Custom converters implement a single schema-aware decision. Conversion should preserve
-/// DataFusion values, nulls, and evaluation errors; see [`DefaultExpressionConverter`] for
-/// the arithmetic exception. Unsupported expressions remain in DataFusion, including when a
-/// file's schema adapter introduces them.
+/// DataFusion values, nulls, and evaluation errors. Unsupported expressions remain in DataFusion,
+/// including when a file's schema adapter introduces them.
 ///
 /// # Implementing a custom converter
 ///
@@ -88,7 +91,7 @@ pub struct ProcessedProjection {
 /// ));
 /// ```
 pub trait ExpressionConverter: Send + Sync {
-    /// Convert an expression for native evaluation against this schema.
+    /// Convert an expression for scan evaluation against this schema.
     ///
     /// Returns None for valid but unsupported expressions. Malformed expressions and
     /// conversion failures return errors. Callers must retain unsupported exact predicates
@@ -250,10 +253,9 @@ pub(crate) fn raw_projection(
 
 /// The default [`ExpressionConverter`] implementation.
 ///
-/// Supported arithmetic is pushed down using Vortex semantics, including its checked
-/// integer arithmetic. Matching DataFusion's overflow behavior is deferred to a future patch.
-/// This difference is accepted for both filters and projections. Nested struct field access
-/// matches DataFusion: a null parent produces a null child on both sides.
+/// Compatible subtrees execute natively. Other synchronous, non-volatile fragments
+/// can use a typed DataFusion callback, including integer arithmetic that can wrap.
+/// Nested struct field access matches DataFusion: a null parent produces a null child on both sides.
 /// Field access through an extension can run natively when Arrow exposes its Vortex storage and
 /// the selected field exports without plugins.
 /// Searched `CASE WHEN` expressions preserve short-circuit evaluation: conditions and
@@ -266,6 +268,14 @@ pub struct DefaultExpressionConverter {
     /// non-plugin-aware `DType::from_arrow`.
     session: VortexSession,
     rules: Vec<Box<dyn ConversionRule>>,
+    df_fallback: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConversionMode {
+    Native,
+    Exact,
+    Advisory,
 }
 
 impl Default for DefaultExpressionConverter {
@@ -281,7 +291,14 @@ impl DefaultExpressionConverter {
         Self {
             session,
             rules: Vec::new(),
+            df_fallback: true,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_only(mut self) -> Self {
+        self.df_fallback = false;
+        self
     }
 
     /// Add a fallback rule for nodes the built-ins cannot convert.
@@ -315,10 +332,22 @@ impl DefaultExpressionConverter {
         expr: &Arc<dyn PhysicalExpr>,
         ctx: &ConvertibleCtx<'_>,
         type_hint: Option<&Field>,
+        df_fallback: bool,
     ) -> DFResult<Option<Expression>> {
+        if self.df_fallback && !fallback::native_compatible(expr, ctx.schema)? {
+            return Ok(None);
+        }
+        // Keep a lazy or opaque region entirely native or let DataFusion evaluate the original
+        // subtree. A lambda body uses the parameter scope instead of the scan's input schema.
+        let fallback_children = df_fallback && fallback::eager(expr);
         let recur =
-            |expr: &Arc<dyn PhysicalExpr>, ctx: &ConvertibleCtx<'_>, type_hint: Option<&Field>| {
-                self.convert_tree(expr, ctx, type_hint)
+            |child: &Arc<dyn PhysicalExpr>, ctx: &ConvertibleCtx<'_>, hint: Option<&Field>| {
+                let allow_fallback = fallback_children && ctx.scope.is_none() && hint.is_none();
+                let converted = self.convert_tree(child, ctx, hint, allow_fallback)?;
+                if converted.is_some() || !allow_fallback {
+                    return Ok(converted);
+                }
+                raw_expression(Arc::clone(child), ctx.schema, &self.session, false)
             };
         if let Some(converted) = default_convert_recursive(expr, ctx, type_hint, recur)? {
             return Ok(Some(converted));
@@ -336,12 +365,29 @@ impl DefaultExpressionConverter {
         &self,
         expr: &Arc<dyn PhysicalExpr>,
         schema: &Schema,
+        mode: ConversionMode,
     ) -> DFResult<Option<Expression>> {
         let ctx = ConvertibleCtx::new(schema, &self.session);
         let columns = collect_columns(expr);
         let mut column_indices = Vec::with_capacity(columns.len());
         for column in columns {
-            column_field(&column, schema)?;
+            let field = column_field(&column, schema)?;
+            if mode == ConversionMode::Advisory {
+                if field.name() != column.name() {
+                    return Err(exec_datafusion_err!(
+                        "Invalid DF expression column: {column}"
+                    ));
+                }
+                if schema
+                    .fields()
+                    .iter()
+                    .filter(|f| f.name() == field.name())
+                    .count()
+                    != 1
+                {
+                    return Ok(None);
+                }
+            }
             column_indices.push(column.index());
         }
         column_indices.sort_unstable();
@@ -353,23 +399,27 @@ impl DefaultExpressionConverter {
         else {
             return Ok(None);
         };
-        let Some(converted) = self.convert_tree(expr, &ctx, None)? else {
+        let Some(converted) = self.convert_tree(expr, &ctx, None, mode == ConversionMode::Exact)?
+        else {
             return Ok(None);
         };
-        // `return_field` names the field by formatting the whole expression. For the IN list of a
-        // hash join filter, with thousands of keys, that costs more than the conversion. A
-        // predicate has no field metadata, so its type and nullability are enough.
-        let expected_dtype = if expr.data_type(schema)? == DataType::Boolean {
-            DType::Bool(expr.nullable(schema)?.into())
-        } else {
-            let Some(dtype) = ctx.arrow_dtype(expr.return_field(schema)?.as_ref())? else {
-                return Ok(None);
-            };
-            dtype
+        let Some(expected_dtype) = fallback::output_dtype(expr, &ctx)? else {
+            return Ok(None);
         };
-        let matches = converted
-            .return_dtype(&input_dtype)
-            .is_ok_and(|dtype| dtype.eq_ignore_nullability(&expected_dtype));
+        if mode == ConversionMode::Advisory && !expected_dtype.is_boolean() {
+            return Ok(None);
+        }
+        let converted_dtype = converted.return_dtype(&input_dtype).or_else(|error| {
+            // A callback for an opaque DataFusion node can read the entire batch. Its Vortex
+            // children include any columns that are absent from `collect_columns`.
+            if mode == ConversionMode::Exact {
+                converted.return_dtype(&self.session.arrow().from_arrow_schema(schema)?)
+            } else {
+                Err(error)
+            }
+        });
+        let matches =
+            converted_dtype.is_ok_and(|dtype| dtype.eq_ignore_nullability(&expected_dtype));
         Ok(matches.then_some(converted))
     }
 }
@@ -385,7 +435,31 @@ impl ExpressionConverter for DefaultExpressionConverter {
         if DynamicFilterTracking::classify(expr).contains_dynamic_filter() {
             return Ok(None);
         }
-        self.convert_checked(expr, schema)
+        if !self.df_fallback || !eligible(expr) {
+            return self.convert_checked(expr, schema, ConversionMode::Native);
+        }
+        let converted = self.convert_checked(expr, schema, ConversionMode::Exact)?;
+        if converted.is_some() {
+            return Ok(converted);
+        }
+        raw_expression(Arc::clone(expr), schema, &self.session, false)
+    }
+
+    fn try_convert_dynamic(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        schema: &Schema,
+    ) -> DFResult<Option<Expression>> {
+        if !eligible(expr) || expr.data_type(schema)? != DataType::Boolean {
+            return Ok(None);
+        }
+        let converted = self
+            .convert_checked(expr, schema, ConversionMode::Advisory)?
+            .filter(is_infallible);
+        if converted.is_some() || !self.df_fallback {
+            return Ok(converted);
+        }
+        raw_expression(Arc::clone(expr), schema, &self.session, true)
     }
 }
 
@@ -404,5 +478,7 @@ fn column_field<'a>(column: &df_expr::Column, schema: &'a Schema) -> DFResult<&'
         .ok_or_else(|| exec_datafusion_err!("Column {column} is out of bounds"))
 }
 
+#[cfg(test)]
+pub(crate) mod mixed_tests;
 #[cfg(test)]
 mod tests;
