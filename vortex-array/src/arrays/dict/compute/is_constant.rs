@@ -52,7 +52,7 @@ pub(crate) fn dict_is_constant(
         return Ok(false);
     }
 
-    // Constant codes select one value (or all codes are null).
+    // Equal dictionary codes select the same value. If all codes are null, all rows are null.
     if is_constant(dict.codes(), ctx)? {
         return Ok(true);
     }

@@ -220,7 +220,7 @@ impl Interner {
         self
     }
 
-    /// Whether this ID may be written using the configured set of allowed IDs.
+    /// The result is `true` if the interner can use this ID.
     pub fn permits(&self, id: &Id) -> bool {
         self.allowed
             .as_ref()

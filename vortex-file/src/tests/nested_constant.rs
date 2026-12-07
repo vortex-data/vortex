@@ -66,9 +66,10 @@ async fn present_lists_of_null_elements(
     let (size, result) = write_and_read(&input).await?;
     assert!(
         size < 8192,
-        "{size} bytes for {rows} lists of width {width}"
+        "The file contains {size} bytes for {rows} lists of {width} elements."
     );
-    // With a Null element dtype, length, dtype and parent validity determine every row.
+    // Each list contains only null elements. The data type gives the list width.
+    // The parent validity shows which rows contain lists.
     assert_eq!(result.len(), rows);
     assert_eq!(result.dtype(), input.dtype());
     assert!(result.all_valid(&mut SESSION.create_execution_ctx())?);
@@ -100,7 +101,7 @@ async fn repeated_integer_lists(#[case] change_last_element: bool) -> VortexResu
     .into_array();
     let (size, result) = write_and_read(&input).await?;
     if !change_last_element {
-        assert!(size < 16 * 1024, "{size} bytes for a repeated progression");
+        assert!(size < 16 * 1024, "The file contains {size} bytes.");
     }
     assert_arrays_eq!(result, input, &mut SESSION.create_execution_ctx());
     Ok(())
@@ -136,7 +137,7 @@ async fn repeated_list_view_with_unreferenced_elements() -> VortexResult<()> {
     let (size, result) = write_and_read(&input).await?;
     assert!(
         size < 16 * 1024,
-        "{size} bytes for two views of one progression"
+        "The file contains {size} bytes for two views of the same sequence."
     );
     assert_arrays_eq!(result, input, &mut ctx);
     Ok(())

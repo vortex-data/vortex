@@ -27,7 +27,8 @@ pub(super) fn check_list_identical(
     }
 
     if lhs.len() == 1 {
-        // A single view can share its elements buffer with the rest of the original array.
+        // The buffer can also contain elements from other rows.
+        // Compare only the elements in this row.
         let lhs = lhs.list_elements_at(0, ctx)?;
         let rhs = rhs.list_elements_at(0, ctx)?;
         return Ok(lhs.len() == rhs.len() && all_non_distinct(&lhs, &rhs, ctx)?);

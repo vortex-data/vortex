@@ -46,10 +46,11 @@ use vortex_session::registry::ReadContext;
 
 use crate::layouts::compressed::CompressorPlugin;
 
-/// A single row, retained independently of the input batch for the lifetime of a constant run.
+/// The writer can use this row after it releases the input batch.
 pub(super) struct Representative {
     row: ArrayRef,
-    // A tiny literal can beat a dictionary for a run but lose to the bare row for a singleton.
+    // One row can use less storage than a literal. For two or more rows,
+    // the literal can use less storage than a dictionary.
     repeated_literal: Option<Scalar>,
 }
 
@@ -78,7 +79,7 @@ impl Representative {
             )?)));
         }
 
-        // A present list of Null has no element values. Its dtype determines the entire row.
+        // The data type gives the number of elements and their value (`null`).
         if let DType::FixedSizeList(element, width, nullability) = dtype
             && matches!(element.as_ref(), DType::Null)
             && array_ctx.permits(&FixedSizeList.id())
@@ -95,7 +96,6 @@ impl Representative {
             ));
         }
 
-        // Old editions or custom writers can restrict the nested encodings they accept.
         if !array_ctx.permits(&Dict.id()) || !array_ctx.permits(&Constant.id()) {
             return Ok(Self::new(constant(owned_scalar(
                 chunk.execute_scalar(0, ctx)?,
@@ -114,8 +114,7 @@ impl Representative {
         let (ids, buffers) = if let Some(wire) = permitted_buffers(&row, ctx, array_ctx)? {
             wire
         } else {
-            // A custom compressor can emit an in-memory or disabled encoding. Try the same row
-            // with canonical children before resorting to the historical scalar wire form.
+            // If the writer cannot use the compressed row, use the canonical form of its children.
             row = compress_components(
                 first.execute::<RecursiveCanonical>(ctx)?.0.into_array(),
                 None,
@@ -131,8 +130,7 @@ impl Representative {
         };
         let row_size = buffers.iter().map(ByteBuffer::len).sum();
         let mut repeated_literal = None;
-        // Only build a literal when its size is bounded before extraction. A singleton writes the
-        // row directly; a longer run also needs dictionary metadata and a codes child.
+        // A scalar for a nested row can use too much memory.
         if scalar_budget.is_some_and(|bound| bound <= MAX_LITERAL_BYTES) {
             let scalar = owned_scalar(row.execute_scalar(0, ctx)?)?;
             let literal = constant(scalar.clone());
@@ -145,8 +143,8 @@ impl Representative {
             }
         }
 
-        // A zero-copy slice can keep a whole incoming batch alive. Detach only the selected
-        // representation, once per run, and retain its compressed child encodings.
+        // A slice can keep all the input buffers in memory.
+        // Make a copy of the row to let the writer release those buffers.
         let mut bytes = ByteBufferMut::with_capacity_in(row_size, ctx.allocator().clone());
         for buffer in buffers {
             bytes.extend_from_slice(&buffer);
@@ -177,7 +175,7 @@ fn constant(scalar: Scalar) -> ArrayRef {
     ConstantArray::new(scalar, 1).into_array()
 }
 
-/// Copy variable-width values out of the input batch, including byte-valued fields of small tuples.
+/// The scalar contains a copy of each string and each binary value in the input.
 fn owned_scalar(scalar: Scalar) -> VortexResult<Scalar> {
     let (dtype, value) = scalar.into_parts();
     Scalar::try_new(dtype, value.map(own_value))
@@ -225,8 +223,7 @@ fn repeat_row(row: &ArrayRef, len: usize) -> VortexResult<ArrayRef> {
     Ok(DictArray::try_new(codes, row.clone())?.into_array())
 }
 
-/// Structural arrays keep encoded child arrays. Only their leaf components compete for ordinary
-/// compression schemes: treating the singleton parent as a candidate would scalarize it again.
+/// The writer sends only leaf arrays to the compressor.
 fn compress_components(
     array: ArrayRef,
     compressor: Option<&dyn CompressorPlugin>,
@@ -245,12 +242,12 @@ fn compress_components(
                 vortex_ensure_eq!(
                     compressed.dtype(),
                     array.dtype(),
-                    "component compressor changed dtype"
+                    "The input and output of the compressor have different data types."
                 );
                 vortex_ensure_eq!(
                     compressed.len(),
                     array.len(),
-                    "component compressor changed length"
+                    "The input and output of the compressor contain different numbers of elements."
                 );
                 Ok(compressed)
             }
@@ -296,7 +293,10 @@ fn compress_components(
             ExtensionArray::try_new(ext.ext_dtype().clone(), child(ext.storage_array())?)?
                 .into_array()
         }
-        other => vortex_bail!("unsupported constant component dtype {}", other.dtype()),
+        other => vortex_bail!(
+            "The writer cannot compress a nested array of type {}.",
+            other.dtype()
+        ),
     })
 }
 
@@ -310,8 +310,7 @@ fn compress_validity(
     }
 }
 
-// Keep an eligible compressed leaf when its buffers are smaller than its dense representation.
-// This also avoids decompressing a long sequence or a sparse column to rediscover its encoding.
+// A long sequence or a sparse array can use much more memory in its canonical form.
 fn already_compact(array: &ArrayRef, ctx: &ExecutionCtx, array_ctx: &ArrayContext) -> bool {
     if !array_ctx.permits(&array.encoding_id()) {
         return false;
@@ -351,8 +350,7 @@ fn permitted_buffers(
     let buffers = match row.serialize(&ids, ctx.session(), &SerializeOptions::default()) {
         Ok(buffers) => buffers,
         Err(error) => {
-            // A compressor can return an execution-only child. Other serialization errors carry
-            // real diagnostics and must reach the caller.
+            // If a child array has no serializer, the caller can use a different encoding.
             for node in row.depth_first_traversal() {
                 if !ctx.session().arrays().has_serializer(&node.encoding_id())
                     || ctx.session().array_serialize(&node)?.is_none()
@@ -384,8 +382,7 @@ fn wire_size(array: &ArrayRef, ctx: &ExecutionCtx) -> VortexResult<usize> {
 
 const MAX_LITERAL_BYTES: usize = 256;
 
-/// Conservative bound including the protobuf tag and length at every level. An unknown width is
-/// sufficient reason to keep the array representation.
+/// The maximum byte count includes the Protocol Buffers tag and length at each level.
 fn scalar_bound(dtype: &DType) -> Option<usize> {
     let payload = match dtype {
         DType::FixedSizeList(child, width, _) => {

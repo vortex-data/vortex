@@ -95,7 +95,8 @@ pub fn all_non_distinct(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> V
     let Some(shared_validity) = shared_validity_mask(a, b, ctx)? else {
         return Ok(false);
     };
-    // Every valid fixed-size list of nulls has the same value at this width.
+    // For the `Null` element type, two fixed-size lists with the same width and validity
+    // have the same value.
     if shared_validity.true_count() == 0
         || matches!(a.dtype(), DType::FixedSizeList(element, ..) if **element == DType::Null)
     {

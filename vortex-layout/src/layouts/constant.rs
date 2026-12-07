@@ -38,10 +38,9 @@ mod representative;
 /// constant column, each block compresses to the same constant, so these splits only add chunks,
 /// segments and zone maps that have no use.
 ///
-/// This strategy reads chunks while they all hold the same value. If the stream ends in this
-/// state, it writes one chunk with the `constant` strategy. A dictionary can repeat one nested
-/// row while preserving the encodings of its children. If a different value appears, the `child` strategy
-/// receives the accumulated prefix followed by the remaining rows.
+/// If all rows have the same value, the `constant` strategy writes one chunk.
+/// A dictionary can store one nested row and keep its child arrays compressed.
+/// If a row has a different value, the `child` strategy receives the rows in the input sequence.
 ///
 /// While it reads, the strategy keeps only the sequence ID of the most recent chunk. It drops the
 /// earlier IDs, so that other columns can continue to write their segments.
@@ -63,7 +62,7 @@ impl ConstantStrategy {
         }
     }
 
-    /// Compress the children of a nested representative using the file writer's compressor.
+    /// Use this compressor for the child arrays of a nested row.
     pub fn with_compressor(mut self, compressor: Arc<dyn CompressorPlugin>) -> Self {
         self.compressor = Some(compressor);
         self
@@ -138,12 +137,11 @@ impl LayoutStrategy for ConstantStrategy {
                     mismatch = Some((sequence_id, chunk));
                     break;
                 }
-                // Dropping the previous ID lets other columns write through this prefix.
+                // Release the previous sequence ID to let other columns write their segments.
                 current.sequence_id = sequence_id;
-                current.len = current
-                    .len
-                    .checked_add(chunk.len())
-                    .ok_or_else(|| vortex_err!("constant column length exceeds usize"))?;
+                current.len = current.len.checked_add(chunk.len()).ok_or_else(|| {
+                    vortex_err!("The constant column has more than usize::MAX rows")
+                })?;
             } else {
                 run = Some(ConstantRun {
                     sequence_id,
@@ -180,8 +178,8 @@ impl LayoutStrategy for ConstantStrategy {
     }
 }
 
-// Constant scalars synthesize their protobuf buffer on demand. Only count buffers already
-// present in the input when estimating how many bytes the writer eliminated.
+// A constant array makes a Protobuf buffer when code reads its buffers.
+// Count only the buffers in the input before this operation.
 fn input_buffer_bytes(chunk: &ArrayRef) -> u64 {
     chunk
         .depth_first_traversal()

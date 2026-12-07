@@ -95,7 +95,8 @@ fn arrays_value_equal(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> Vor
     Ok(eq_result.true_count() == valid_count)
 }
 
-/// Whether a nonempty array contains one distinct value, counting null as a value.
+/// The result is `true` if the array contains one or more rows and all rows have the same value.
+/// Two null rows have the same value.
 pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
     // Short-circuit using cached array statistics.
     if let Precision::Exact(value) = array.statistics().get_as::<bool>(Stat::IsConstant) {
@@ -166,8 +167,8 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
         return Ok(false);
     }
 
-    // An aggregate partial includes a representative scalar so it can be merged with other
-    // partials. A boolean verdict on a nested array can be computed directly from its children.
+    // The accumulator contains a scalar for one row. For a nested array, the child arrays
+    // give the same result without that scalar.
     let result = if array.dtype().is_nested() && supports_is_constant(array.dtype()) {
         nested_is_constant(array, ctx)?
     } else {
@@ -184,7 +185,7 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
     Ok(result)
 }
 
-/// The caller has already established that the batch is nonempty and all rows are valid.
+/// The array must contain one or more rows. None of these rows can be null.
 fn nested_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
     if matches!(array.dtype(), DType::FixedSizeList(element, ..) if **element == DType::Null) {
         return Ok(true);
@@ -219,7 +220,7 @@ fn nested_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<
     }
 }
 
-/// Check the values of a nonempty, all-valid canonical array.
+/// The canonical array must contain one or more rows. None of these rows can be null.
 fn canonical_is_constant(c: &Canonical, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
     Ok(match c {
         Canonical::Primitive(p) => check_primitive_constant(p),
@@ -234,10 +235,11 @@ fn canonical_is_constant(c: &Canonical, ctx: &mut ExecutionCtx) -> VortexResult<
         Canonical::Null(_) => true,
         Canonical::FixedSizeBinary(f) => check_fixed_size_binary_constant(f),
         Canonical::Union(_) => {
-            vortex_bail!("TODO(connor)[Union]: implement IsConstant for Union arrays")
+            // TODO(connor)[Union]: Add IsConstant for union arrays.
+            vortex_bail!("IsConstant cannot compare the values in a union array.")
         }
         Canonical::Variant(_) => {
-            vortex_bail!("Variant arrays don't support IsConstant")
+            vortex_bail!("IsConstant cannot compare the values in a variant array.")
         }
     })
 }
