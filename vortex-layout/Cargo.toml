@@ -63,6 +63,7 @@ arrow-array = { workspace = true }
 divan = { workspace = true }
 futures = { workspace = true, features = ["executor"] }
 goldenfile = { workspace = true }
+hegeltest = { workspace = true }
 insta = { workspace = true }
 mimalloc = { workspace = true }
 object_store = { workspace = true }
@@ -79,6 +80,7 @@ vortex-array = { path = "../vortex-array", features = ["_test-harness"] }
 vortex-buffer = { workspace = true }
 vortex-edition = { workspace = true }
 vortex-file = { path = "../vortex-file" }
+vortex-hegel = { workspace = true }
 vortex-io = { path = "../vortex-io", features = ["tokio", "object_store"] }
 vortex-temporal = { workspace = true }
 vortex-zstd = { workspace = true }

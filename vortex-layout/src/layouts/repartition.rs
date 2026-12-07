@@ -41,16 +41,11 @@ pub struct RepartitionWriterOptions {
     pub block_len_multiple: usize,
     /// Optional target uncompressed size in bytes for a block.
     ///
-    /// The repartition writer attempts to produce partitions with this uncompressed size. This is
-    /// only a best effort attempt: the partitions may be arbitrarily larger or smaller. Reasons for
-    /// this include:
-    ///
-    /// 1. The size of one element may not perfectly divide the target size, resulting in blocks
-    ///    that are either too large or too small.
-    ///
-    /// 2. Variable length types are expensive to pack due to the need to read each element length.
-    ///
-    /// 3. View types are expensive to pack due to each view sharing an arbitrary slice of data.
+    /// A block that holds at least twice the target is halved by rows until each part holds less
+    /// than twice the target or is a single row, so the parts of a block whose rows have similar
+    /// sizes each hold between the target and twice the target. Blocks of fixed-width dtypes with
+    /// wide elements are also shortened up front. Blocks of a dtype whose size cannot be measured,
+    /// such as variant, are never split.
     pub block_size_target: Option<u64>,
     pub canonicalize: bool,
 }
@@ -81,7 +76,8 @@ impl RepartitionWriterOptions {
 /// Repartition a stream of arrays into blocks.
 ///
 /// Each emitted block (except the last) is at least `block_size_minimum` bytes and contains a
-/// multiple of `block_len_multiple` rows.
+/// multiple of `block_len_multiple` rows, unless
+/// [`block_size_target`](RepartitionWriterOptions::block_size_target) splits it into smaller parts.
 ///
 /// The strategy reserves the blocks that it holds as uncompressed bytes, because a repartition
 /// comes before compression in the default strategy. It counts them in a new child of its
@@ -140,6 +136,10 @@ impl LayoutStrategy for RepartitionStrategy {
         // segments.
         let block_len = options.effective_block_len(&dtype);
         let block_size_minimum = options.block_size_minimum;
+        // Oversized blocks are split by their measured bytes, which variant arrays cannot report.
+        let split_target = options
+            .block_size_target
+            .filter(|_| UncompressedSizeInBytes::supports_dtype(&dtype));
         let repartition_session = session.clone();
         let ctx = ctx.with_child_scope();
         let backpressure = ctx.backpressure().clone();
@@ -161,16 +161,18 @@ impl LayoutStrategy for RepartitionStrategy {
                     offset = end;
 
                     if chunks.have_enough() {
-                        let (output_chunks, reservations) = chunks.collect_exact_blocks(&mut ctx)?;
+                        let (output_chunks, nbytes, reservations) = chunks.collect_exact_blocks(&mut ctx)?;
                         assert!(!output_chunks.is_empty());
                         let chunked =
                             ChunkedArray::try_new(output_chunks, dtype_clone.clone())?;
                         if !chunked.is_empty() {
                             let canonical = chunked.into_array().execute::<Canonical>(&mut ctx)?.into_array();
-                            yield (
-                                sequence_pointer.advance(),
-                                canonical,
-                            )
+                            for part in split_oversized(canonical, nbytes, split_target, &mut ctx)? {
+                                yield (
+                                    sequence_pointer.advance(),
+                                    part,
+                                )
+                            }
                         }
 
                         // The stream resumes when the child asks for the next block, so the
@@ -181,13 +183,16 @@ impl LayoutStrategy for RepartitionStrategy {
                 if canonical_stream.as_mut().peek().await.is_none() {
                     let (output_chunks, reservations): (Vec<_>, Vec<_>) =
                         chunks.data.drain(..).unzip();
+                    let nbytes: u64 = reservations.iter().map(BackpressureReservation::bytes).sum();
                     let to_flush = ChunkedArray::try_new(output_chunks, dtype_clone.clone())?;
                     if !to_flush.is_empty() {
                         let canonical = to_flush.into_array().execute::<Canonical>(&mut ctx)?.into_array();
-                        yield (
-                            sequence_pointer.advance(),
-                            canonical,
-                        )
+                        for part in split_oversized(canonical, nbytes, split_target, &mut ctx)? {
+                            yield (
+                                sequence_pointer.advance(),
+                                part,
+                            )
+                        }
                     }
 
                     drop(reservations);
@@ -239,7 +244,8 @@ impl ChunksBuffer {
         self.nbytes >= self.block_size_minimum && self.row_count >= self.block_len_multiple
     }
 
-    /// Removes the leading whole blocks, and returns them with the reservations of their bytes.
+    /// Removes the leading whole blocks, and returns them with their bytes and the reservations
+    /// of those bytes.
     ///
     /// A chunk that is split counts in full in the returned reservations, and its remainder gets
     /// a new reservation. So the bytes are counted twice until the caller drops the returned
@@ -247,7 +253,8 @@ impl ChunksBuffer {
     fn collect_exact_blocks(
         &mut self,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<(Vec<ArrayRef>, Vec<BackpressureReservation>)> {
+    ) -> VortexResult<(Vec<ArrayRef>, u64, Vec<BackpressureReservation>)> {
+        let nbytes_before = self.nbytes;
         let nblocks = self.row_count / self.block_len_multiple;
         let mut res = Vec::with_capacity(self.data.len());
         let mut reservations = Vec::with_capacity(self.data.len());
@@ -270,7 +277,9 @@ impl ChunksBuffer {
                 remaining -= len;
             }
         }
-        Ok((res, reservations))
+        // The buffer lost the bytes of the popped chunks and regained those of the remainder.
+        let nbytes = nbytes_before.saturating_sub(self.nbytes);
+        Ok((res, nbytes, reservations))
     }
 
     fn push_back(&mut self, chunk: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
@@ -301,6 +310,28 @@ impl ChunksBuffer {
     }
 }
 
+/// Halves `block`, which holds `nbytes` bytes, by rows until each part holds less than twice
+/// `target` bytes or is a single row.
+fn split_oversized(
+    block: ArrayRef,
+    nbytes: u64,
+    target: Option<u64>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Vec<ArrayRef>> {
+    let oversized = target.is_some_and(|target| nbytes >= target.saturating_mul(2));
+    if !oversized || block.len() <= 1 {
+        return Ok(vec![block]);
+    }
+    let mid = block.len() / 2;
+    let left = block.slice(0..mid)?;
+    let right = block.slice(mid..block.len())?;
+    let left_bytes = exact_size(&left, ctx)?;
+    let right_bytes = nbytes.saturating_sub(left_bytes);
+    let mut parts = split_oversized(left, left_bytes, target, ctx)?;
+    parts.extend(split_oversized(right, right_bytes, target, ctx)?);
+    Ok(parts)
+}
+
 /// The bytes a block's rows reference, or the bytes it holds for a dtype that cannot be
 /// measured, such as variant.
 fn exact_size(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<u64> {
@@ -316,6 +347,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::LazyLock;
 
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use vortex_array::ArrayContext;
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
@@ -327,6 +360,7 @@ mod tests {
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::VariantArray;
     use vortex_array::arrays::varbinview::BinaryView;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::NonNullable;
     use vortex_array::dtype::PType;
@@ -643,6 +677,80 @@ mod tests {
         Ok(())
     }
 
+    /// Regression test for <https://github.com/vortex-data/vortex/issues/3853>: a block whose rows
+    /// hold far more than the byte target must be split rather than written whole.
+    #[test]
+    fn repartition_wide_binary_rows_meet_block_size_target() -> VortexResult<()> {
+        const ROW_BYTES: usize = 64 << 10;
+        const NUM_ROWS: usize = 64;
+
+        let value = vec![b'x'; ROW_BYTES];
+        let array = VarBinViewArray::from_iter_bin((0..NUM_ROWS).map(|_| &value)).into_array();
+
+        let ctx = ArrayContext::empty();
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let strategy = RepartitionStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            RepartitionWriterOptions {
+                block_size_minimum: ONE_MEG,
+                block_len_multiple: 8192,
+                block_size_target: Some(ONE_MEG),
+                canonicalize: false,
+            },
+        );
+
+        let stream = array.to_array_stream().sequenced(ptr);
+        let layout = block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            strategy
+                .write_stream(
+                    ctx.into(),
+                    Arc::<TestSegments>::clone(&segments),
+                    stream,
+                    eof,
+                    &session,
+                )
+                .await
+        })?;
+
+        // Each row references a 16-byte view plus 64 KiB, so the 64 rows hold just over 4 MiB and
+        // halve twice: four parts of 16 rows.
+        assert_eq!(layout.row_count(), NUM_ROWS as u64);
+        assert_eq!(layout.nchildren(), 4);
+        for i in 0..4 {
+            let child = layout.slot(i)?.vortex_expect("chunk slot present");
+            assert_eq!(child.row_count(), 16);
+        }
+        Ok(())
+    }
+
+    /// Splitting keeps the rows in order, and leaves no part with twice the target unless it is
+    /// a single row, whatever the row sizes.
+    #[vortex_hegel::test]
+    fn split_oversized_bounds_parts(tc: TestCase) {
+        let target_len = tc.draw(gs::integers::<usize>().min_value(32).max_value(1024));
+        let target = target_len as u64;
+        let max_row = tc.draw(gs::sampled_from(&[12, 64, 4 * target_len]));
+        let lens = tc.draw(gs::vecs(gs::integers::<usize>().max_value(max_row)).max_size(160));
+        let rows = VarBinViewArray::from_iter_bin(lens.iter().map(|&len| vec![b'x'; len]))
+            .into_array();
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let nbytes = exact_size(&rows, &mut ctx).unwrap();
+        let parts = split_oversized(rows.clone(), nbytes, Some(target), &mut ctx).unwrap();
+        for part in &parts {
+            let part_bytes = exact_size(part, &mut ctx).unwrap();
+            assert!(
+                part.len() == 1 || part_bytes < 2 * target,
+                "a part of {} rows holds {part_bytes} bytes",
+                part.len()
+            );
+        }
+        let joined = ChunkedArray::try_new(parts, rows.dtype().clone()).unwrap();
+        assert_arrays_eq!(joined, rows, &mut ctx);
+    }
+
     #[test]
     fn chunks_buffer_reserves_held_bytes() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
@@ -655,8 +763,9 @@ mod tests {
 
         // The split chunk counts in full until the caller drops the returned reservations, and
         // its remainder has its own reservation.
-        let (blocks, reservations) = buf.collect_exact_blocks(&mut ctx)?;
+        let (blocks, nbytes, reservations) = buf.collect_exact_blocks(&mut ctx)?;
         assert_eq!(blocks.iter().map(|block| block.len()).sum::<usize>(), 6);
+        assert_eq!(nbytes, 48);
         assert_eq!(tracker.pending_bytes(), 80);
 
         drop(reservations);
