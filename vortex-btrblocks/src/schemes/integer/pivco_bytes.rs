@@ -39,11 +39,11 @@ const SAMPLE_RUN_LEN: usize = 4096;
 /// Largest `bpv` cost of switching from a Huffman tree to an order-preserving one, which pushes
 /// down `<`, `<=`, `>` and `>=` as well as `==` and `!=`.
 const ORDER_PRESERVING_MAX_PENALTY_BPV: f64 = 0.02;
-/// PIVCO decodes slower than bit-packing, so it must save at least this many bits per value, or
-/// [`MIN_NARROW_BITS_SAVED`] while staying under [`MAX_NARROW_REL_RATIO`] of the baseline.
-const MIN_ABSOLUTE_BITS_SAVED: f64 = 0.75;
-const MIN_NARROW_BITS_SAVED: f64 = 0.35;
-const MAX_NARROW_REL_RATIO: f64 = 0.80;
+/// PIVCO decodes and filters slower than bit-packing, so it must save at least this many bits
+/// per value and stay under [`MAX_REL_RATIO`] of the baseline: a saving of a few percent does not
+/// pay for the slower queries.
+const MIN_BITS_SAVED: f64 = 0.35;
+const MAX_REL_RATIO: f64 = 0.80;
 const MIN_RATIO_DENOMINATOR_BPV: f64 = 0.05;
 
 /// The tree mode chosen while estimating, reused by [`Scheme::encode`].
@@ -144,10 +144,8 @@ struct Estimate {
 
 impl Estimate {
     fn is_worthwhile(&self) -> bool {
-        let saved = self.bitpacked_bpv - self.pivco_bpv;
-        saved >= MIN_ABSOLUTE_BITS_SAVED
-            || (saved >= MIN_NARROW_BITS_SAVED
-                && self.pivco_bpv <= MAX_NARROW_REL_RATIO * self.bitpacked_bpv)
+        self.bitpacked_bpv - self.pivco_bpv >= MIN_BITS_SAVED
+            && self.pivco_bpv <= MAX_REL_RATIO * self.bitpacked_bpv
     }
 }
 
