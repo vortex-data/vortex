@@ -110,11 +110,13 @@ use vortex_array::scalar_fn::builtin::compare::CompareExecuteAdaptor;
 use vortex_array::session::SessionRegisterExt;
 use vortex_functions::byte_length::ByteLength;
 use vortex_functions::byte_length::ByteLengthExecuteAdaptor;
+use vortex_functions::like::Like;
+use vortex_functions::like::LikeExecuteAdaptor;
 use vortex_session::VortexSession;
 
 /// Registers the `vortex.pivco_bytes`, `vortex.pivco_string`, `vortex.pivco_tokens` and
 /// `vortex.pivco_fsst` encodings, their slice, cast, filter and take rules and their filter,
-/// take, compare and byte length kernels with the session.
+/// take, compare, `LIKE` and byte length kernels with the session.
 pub fn initialize(session: &VortexSession) {
     session.register_array(PivcoBytes, PivcoBytes);
     let kernels = session.kernels();
@@ -186,6 +188,13 @@ pub fn initialize(session: &VortexSession) {
     );
 
     session.register_array(PivcoFsst, PivcoFsst);
+    kernels.register_execute_parent_kernel(Filter.id(), PivcoFsst, FilterExecuteAdaptor(PivcoFsst));
+    kernels.register_execute_parent_kernel(
+        Compare.id(),
+        PivcoFsst,
+        CompareExecuteAdaptor(PivcoFsst),
+    );
+    kernels.register_execute_parent_kernel(Like.id(), PivcoFsst, LikeExecuteAdaptor(PivcoFsst));
 }
 
 #[cfg(test)]

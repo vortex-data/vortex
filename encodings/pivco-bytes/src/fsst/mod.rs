@@ -48,6 +48,7 @@ use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_fsst::FSST;
+use vortex_fsst::FSSTArray;
 use vortex_fsst::FSSTArrayExt;
 use vortex_fsst::FSSTArraySlotsExt;
 use vortex_fsst::fsst_compress;
@@ -57,6 +58,7 @@ use vortex_session::registry::CachedId;
 use crate::ByteOptions;
 use crate::PivcoBytes;
 
+mod compute;
 mod plugin;
 #[cfg(test)]
 mod tests;
@@ -270,7 +272,10 @@ impl PivcoFsst {
     }
 
     /// Rebuilds the FSST array the codes came from, decoding the code bytes.
-    fn to_fsst(array: ArrayView<'_, Self>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    ///
+    /// Decoding the codes is far cheaper than decompressing the strings, so the kernels rebuild
+    /// FSST and run its kernels on the compressed codes.
+    fn to_fsst(array: ArrayView<'_, Self>, ctx: &mut ExecutionCtx) -> VortexResult<FSSTArray> {
         let codes_bytes = array
             .codes_bytes()
             .clone()
@@ -285,15 +290,14 @@ impl PivcoFsst {
             validity,
             ctx,
         )?;
-        Ok(FSST::try_new(
+        FSST::try_new(
             array.dtype().clone(),
             array.data().symbols.clone(),
             array.data().symbol_lengths.clone(),
             codes,
             array.uncompressed_lengths().clone(),
             ctx,
-        )?
-        .into_array())
+        )
     }
 }
 
@@ -416,7 +420,7 @@ impl VTable for PivcoFsst {
     }
 
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
-        let fsst = Self::to_fsst(array.as_view(), ctx)?;
+        let fsst = Self::to_fsst(array.as_view(), ctx)?.into_array();
         Ok(ExecutionResult::done(fsst.execute::<VarBinViewArray>(ctx)?))
     }
 }
@@ -438,6 +442,8 @@ impl OperationsVTable<PivcoFsst> for PivcoFsst {
         index: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
-        Self::to_fsst(array, ctx)?.execute_scalar(index, ctx)
+        Self::to_fsst(array, ctx)?
+            .into_array()
+            .execute_scalar(index, ctx)
     }
 }
