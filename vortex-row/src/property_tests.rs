@@ -911,7 +911,7 @@ fn check_table_invariants(
     Ok(())
 }
 
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
 fn test_multi_column_row_encode_oracle(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let nrows = tc.draw(gs::integers::<usize>().max_value(12));
@@ -1020,7 +1020,7 @@ fn check_varlen_lengths_oracle(lengths: &[usize]) -> VortexResult<()> {
     Ok(())
 }
 
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
 #[hegel::explicit_test_case(lengths = vec![0usize, 1, 31, 32, 33, 63, 64, 65])]
 #[hegel::explicit_test_case(lengths = vec![31usize, 32, 32, 33, 63, 64, 64, 65, 96, 128])]
 fn test_varlen_boundary_oracle(tc: TestCase) {

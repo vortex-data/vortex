@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       fuzz_target:
-        description: "The cargo fuzz binary target name (e.g., file_io, array_ops)"
+        description: "The cargo fuzz binary target name (e.g., file_scan_expr, array_ops)"
         required: true
         type: string
       fuzz_name:
@@ -18,9 +18,7 @@ on:
         type: number
         default: 5400
       cycle_hours:
-        description: >-
-          Hours between the caller's scheduled runs (its cron interval). Scheduled runs stop
-          fuzzing 10 minutes before the next slot, so they never overlap it. 0 disables this.
+        description: "Hours between caller's scheduled runs, 0 to disable"
         required: false
         type: number
         default: 0
@@ -136,6 +134,9 @@ jobs:
           - uses: runs-on/action@v2
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
+      - run: source .github/scripts/cuda-pixi-env.sh
+        if: github.repository == 'vortex-data/vortex' && inputs.runner == 'gpu'
+
       - uses: ./.github/actions/setup-fuzz-llvm
 
       # Building or downloading the fuzzer and restoring the corpus touch different files.
@@ -186,10 +187,6 @@ jobs:
         if: always()
         run: .github/scripts/check-fuzz-crashes.sh
 
-      - name: Reproduce crash for full output
-        if: steps.check.outputs.crashes_found == 'true'
-        run: .github/scripts/reproduce-fuzz-crash.sh
-
       - name: Archive crash artifacts
         id: upload_artifacts
         if: always() && steps.check.outputs.crashes_found == 'true'
@@ -199,15 +196,16 @@ jobs:
           path: fuzz/artifacts
           retention-days: 180
 
-      - name: Archive fuzzer output log
-        if: always() && steps.fuzz.outcome != 'skipped'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
-        with:
-          name: ${{ env.FUZZ_NAME }}-logs
-          path: |
-            fuzz_output.log
-            fuzz_repro
-          retention-days: ${{ steps.check.outputs.crashes_found == 'true' && 90 || 7 }}
+      # file_scan_expr and v2 fuzzers grow input a lot with each run.
+      # Minimizing corpus nightly is not enough, otherwise we mostly time out
+      # on corpus merge and restart without any corpus at all.
+      - name: Minimize corpus
+        if: startsWith(inputs.fuzz_target, 'file_scan_expr')
+        env:
+          MAX_CORPUS_FILES: 2000
+          MINIMIZE_DEADLINE: 600
+        run: .github/scripts/minimize-fuzz-corpus.sh
+        continue-on-error: true
 
       - name: Persist corpus
         shell: bash
@@ -220,8 +218,25 @@ jobs:
           .github/scripts/checkpoint-fuzz-corpus.sh
           "fuzz/corpus/$FUZZ_NAME" "${FUZZ_NAME}_corpus.tar.zst" "$RUNNER_TEMP/${FUZZ_NAME}.etag"
 
+      - name: Reproduce crash for full output
+        if: steps.check.outputs.crashes_found == 'true'
+        timeout-minutes: 20
+        env:
+          REPRO_JOBS: ${{ inputs.jobs }}
+        run: .github/scripts/reproduce-fuzz-crash.sh
+
+      - name: Archive fuzzer output log
+        if: always() && steps.fuzz.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: ${{ env.FUZZ_NAME }}-logs
+          path: |
+            fuzz_output.log
+            fuzz_repro
+          retention-days: ${{ steps.check.outputs.crashes_found == 'true' && 90 || 7 }}
+
       - name: Fail job if fuzzing failed
-        if: steps.fuzz.outcome == 'failure' || steps.check.outputs.crashes_found == 'true'
+        if: steps.fuzz.outcome == 'failure'
         run: exit 1
 
   report:

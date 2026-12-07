@@ -52,9 +52,9 @@ struct Inner {
     /// Optimized plans of non-identity projections. Values are cached by the plan that produced
     /// them, so a projection must reuse its plan for its values to be found again.
     projections: PlanCache<PlanRef>,
-    /// Pruning decisions and learned dynamic-filter state are shared only within the same policy.
-    strict_filters: PlanCache<Arc<FilterPlans>>,
-    skippable_filters: PlanCache<Arc<FilterPlans>>,
+    /// Filter plans and learned zone pruning and dynamic-filter state, shared by every scan of
+    /// that filter.
+    filters: PlanCache<Arc<FilterPlans>>,
     values: ValueCache,
     /// The bytes of recently read segments each scan retains, or the default when unset.
     retained_bytes: Option<u64>,
@@ -88,21 +88,13 @@ impl ScanCache {
         self.0.projections.get_or_try_init(projection, init)
     }
 
-    /// Reuses filter plans across scans with the same dynamic-skipping policy.
+    /// Reuses filter plans across concurrent scans.
     pub(crate) fn filter_plans(
         &self,
         filter: &BoundExpression,
-        skip_unselective_dynamic: bool,
         init: impl FnOnce() -> VortexResult<Arc<FilterPlans>>,
     ) -> VortexResult<Arc<FilterPlans>> {
-        let filters = if skip_unselective_dynamic {
-            &self.0.skippable_filters
-        } else {
-            &self.0.strict_filters
-        };
-        let plans = filters.get_or_try_init(filter, init)?;
-        debug_assert_eq!(plans.skips_unselective_dynamic(), skip_unselective_dynamic);
-        Ok(plans)
+        self.0.filters.get_or_try_init(filter, init)
     }
 
     /// Serves `segments` through segments retained for one scan alone.

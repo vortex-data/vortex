@@ -614,7 +614,7 @@ logical_opt [
                                                                                                 "name": "READ_VORTEX",
                                                                                                 "children": [],
                                                                                                 "extra_info": {
-                                                                                                    "Filters": "vortex.list.contains([\"based-on-comic\", \"claw\", \"fight\", \"laser\", \"magnet\", \"marvel-comics\", \"superhero\", \"tv-special\", \"violence\", \"web\"], $.keyword, opts=sql_null_semantics)",
+                                                                                                    "Filters": "vortex.in_list($.keyword, [\"based-on-comic\", \"claw\", \"fight\", \"laser\", \"magnet\", \"marvel-comics\", \"superhero\", \"tv-special\", \"violence\", \"web\"])",
                                                                                                     "Function": "Vortex Scan",
                                                                                                     "Estimated Cardinality": "268"
                                                                                                 }
@@ -910,7 +910,7 @@ physical_plan [
                                                                                         "children": [],
                                                                                         "extra_info": {
                                                                                             "Function": "Vortex Scan",
-                                                                                            "Filters": "vortex.list.contains([\"based-on-comic\", \"claw\", \"fight\", \"laser\", \"magnet\", \"marvel-comics\", \"superhero\", \"tv-special\", \"violence\", \"web\"], $.keyword, opts=sql_null_semantics)",
+                                                                                            "Filters": "vortex.in_list($.keyword, [\"based-on-comic\", \"claw\", \"fight\", \"laser\", \"magnet\", \"marvel-comics\", \"superhero\", \"tv-special\", \"violence\", \"web\"])",
                                                                                             "Projections": "id",
                                                                                             "Estimated Cardinality": "268"
                                                                                         }

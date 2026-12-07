@@ -50,7 +50,8 @@ use vortex_error::vortex_err;
 
 use crate::ParquetVariant;
 use crate::ParquetVariantArray;
-use crate::arrow::prepare_variant_for_export;
+use crate::arrow::PrepareMode;
+use crate::arrow::prepare_variant_for_export_with_mode;
 
 #[array_slots(ParquetVariant)]
 pub struct ParquetVariantSlots {
@@ -352,12 +353,22 @@ fn mask_shredded_child(
 /// `forward` then `inverse` is structure-preserving for the shapes canonicalization produces.
 /// A Parquet wrapper shell with only a `value` column becomes a nested unshredded Variant in the
 /// forward transform, and this changes it back to a `value`-only shell.
+#[cfg(test)]
 pub(crate) fn parquet_typed_value_from_logical_shredded(
     shredded: ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
+    parquet_typed_value_from_logical_shredded_with_mode(shredded, PrepareMode::ExportShredded, ctx)
+}
+
+pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
+    shredded: ArrayRef,
+    mode: PrepareMode,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
     if let Some(list_array) = shredded.as_opt::<List>() {
-        let elements = parquet_shredded_field_from_logical(list_array.elements().clone(), ctx)?;
+        let elements =
+            parquet_shredded_field_from_logical(list_array.elements().clone(), mode, ctx)?;
         return Ok(ListArray::try_new(
             elements,
             list_array.offsets().clone(),
@@ -386,7 +397,11 @@ pub(crate) fn parquet_typed_value_from_logical_shredded(
         .zip(struct_array.iter_unmasked_fields())
     {
         names.push(FieldName::from(name.as_ref()));
-        fields.push(parquet_shredded_field_from_logical(field.clone(), ctx)?);
+        fields.push(parquet_shredded_field_from_logical(
+            field.clone(),
+            mode,
+            ctx,
+        )?);
     }
 
     Ok(StructArray::try_new(
@@ -404,10 +419,11 @@ pub(crate) fn parquet_typed_value_from_logical_shredded(
 /// A nested Variant with no shredded tree gives a shell with only a `value` column.
 fn parquet_shredded_field_from_logical(
     logical_field: ArrayRef,
+    mode: PrepareMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     if logical_field.is::<Variant>() {
-        let storage = prepare_variant_for_export(logical_field, None, ctx)?;
+        let storage = prepare_variant_for_export_with_mode(logical_field, None, mode, ctx)?;
         let storage = storage.as_::<ParquetVariant>();
         let value = storage.value().ok_or_else(|| {
             vortex_err!("cannot rebuild Parquet shredded field: partially shredded Variant has no residual value")
@@ -423,7 +439,8 @@ fn parquet_shredded_field_from_logical(
         return StructArray::try_from_iter(fields).map(IntoArray::into_array);
     }
 
-    let typed_value = parquet_typed_value_from_logical_shredded(logical_field, ctx)?;
+    let typed_value =
+        parquet_typed_value_from_logical_shredded_with_mode(logical_field, mode, ctx)?;
     StructArray::try_from_iter([("typed_value", typed_value)]).map(IntoArray::into_array)
 }
 

@@ -7,19 +7,15 @@
 //! auto-vectorizer turns into vector stores for simple predicates) and then packs the 64 bytes
 //! into a single `u64` with a byte→bit kernel:
 //!
-//! - x86-64 AVX-512BW: one `vptestmb` produces the full 64-bit mask.
+//! - x86-64 AVX-512BW: one byte comparison produces the full 64-bit mask.
 //! - x86-64 AVX2: two `vpmovmskb` halves.
 //! - x86-64 SSE2 (baseline): four `pmovmskb` quarters.
 //! - aarch64 NEON (baseline): per-lane `ushl` by the bit position, then an `addp` reduction tree.
 //! - elsewhere (and under Miri): a branch-free SWAR multiply.
 //!
-//! There are two tiers. The default ([`collect_bool_words_inline`]) compiles the loop once
-//! with the widest *statically-enabled* kernel (SSE2 / NEON / SWAR on stock targets) and
-//! inlines fully into the caller — safe for arbitrary predicates. The opt-in tier
-//! ([`collect_bool_words_multiversioned`]) compiles the loop — with `f` inside — once per CPU
-//! feature level and selects a clone by runtime detection; only for predicates small and
-//! simple enough that the per-level duplication and its `#[target_feature]` call boundary pay
-//! off.
+//! On x86-64 the default uses the widest pack kernel enabled for the build, so LLVM can
+//! inline it into the predicate loop. [`collect_bool_words_multiversioned`] checks CPU
+//! features once per slice and runs the entire loop with the selected instruction set.
 //!
 //! The bit-at-a-time loop lives on as [`collect_bool_word_scalar`], the reference implementation
 //! for tests and benchmarks. The word loop packs its tail chunk with [`collect_bool_word_tail`],
@@ -44,80 +40,25 @@ where
     packed
 }
 
-/// Body of [`collect_bool_words`](crate::bit::collect_bool_words) (and, via a one-word slice,
-/// of [`collect_bool_word`](crate::bit::collect_bool_word)): the word loop with the widest
-/// pack kernel enabled *at compile time* — SSE2 on stock x86-64 (AVX2/AVX-512BW when built
-/// with e.g. `-C target-cpu=native`), NEON on aarch64, SWAR elsewhere and under Miri.
-///
-/// Statically-enabled kernels are part of every function's feature set, so this loop
-/// (predicate, the `[bool; 64]` materialization, and the pack) inlines fully into the caller
-/// with no `#[target_feature]` boundary. That boundary is why *runtime*-detected wider kernels
-/// are not used here: hiding an expensive, non-vectorizable predicate (e.g. FSST's per-string
-/// DFA scan) behind a non-inlinable AVX-512 loop copy costs far more (~30% end to end) than
-/// the wider pack saves — and an indirect call per word is worse still (~4x on cheap
-/// predicates), since an opaque call target blocks fill/pack fusion regardless of how cheap
-/// the kernel *selection* is. For provably cheap predicates, use [`collect_bool_words_multiversioned`].
+/// Keeps the predicate and pack operation together in the caller.
 #[allow(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn collect_bool_words_inline<F>(words: &mut [u64], len: usize, f: F)
 where
     F: FnMut(usize) -> bool,
 {
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        not(miri)
-    ))]
-    {
-        // SAFETY: AVX-512F/BW are statically enabled for this build (e.g. -C
-        // target-cpu=native), so they are in every function's feature set and the kernel
-        // inlines here like any other function.
-        collect_bool_words_with(words, len, f, |bools| unsafe {
-            pack_bool_word_avx512(bools)
-        })
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        not(all(target_feature = "avx512f", target_feature = "avx512bw")),
-        not(miri)
-    ))]
-    {
-        // SAFETY: AVX2 is statically enabled for this build.
-        collect_bool_words_with(words, len, f, |bools| unsafe { pack_bool_word_avx2(bools) })
-    }
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2"), not(miri)))]
-    {
-        // SAFETY: SSE2 is part of the x86-64 baseline instruction set.
-        collect_bool_words_with(words, len, f, |bools| unsafe { pack_bool_word_sse2(bools) })
-    }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    {
-        // SAFETY: NEON is part of the aarch64 baseline instruction set.
-        collect_bool_words_with(words, len, f, |bools| unsafe { pack_bool_word_neon(bools) })
-    }
-    #[cfg(any(not(any(target_arch = "x86_64", target_arch = "aarch64")), miri))]
-    collect_bool_words_with(words, len, f, pack_bool_word_swar)
+    collect_bool_words_dispatch::<false, _>(words, len, f)
 }
 
-/// Word loop with the *widest* pack kernel the CPU offers (AVX-512BW, then AVX2, then the
-/// baseline), for predicates known to be cheap.
+/// Packs `len` booleans with a fill-and-pack loop specialized for the current CPU.
+/// Each index in `0..len` is passed to `f` exactly once, in ascending order.
 ///
-/// The wide loop copies live behind a `#[target_feature]` function boundary that cannot inline
-/// into the caller, which deoptimizes expensive predicates (see the module docs and
-/// `collect_bool_words_inline`). Only route a predicate here when its evaluation is trivial
-/// — e.g. the bounds-check-free slice gathers in the `From<&[bool]>` / `From<&[u8]>`
-/// conversions, or unchecked slice comparisons like the `between` kernels — where the fused
-/// AVX-512 loop is worth another ~2x over the baseline kernel.
+/// Use this for cheap predicates such as a bounds-check-free slice gather. An expensive
+/// predicate can benefit more from inlining into its caller via [`crate::bit::collect_bool_words`].
 ///
-/// A build with AVX-512F and AVX-512BW enabled at compile time uses `collect_bool_words_inline`
-/// instead, which already packs with AVX-512.
+/// # Panics
 ///
-/// `words` must hold at least `len.div_ceil(64)` entries and `f` is invoked with `0..len`,
-/// exactly once per index in ascending order.
-///
-/// Panics if `words` is too short.
+/// Panics if `words` holds fewer than `len.div_ceil(64)` entries.
 #[inline]
 pub fn collect_bool_words_multiversioned<F>(words: &mut [u64], len: usize, f: F)
 where
@@ -129,34 +70,57 @@ where
         "words slice has {} entries, need at least {num_words}",
         words.len(),
     );
+    collect_bool_words_dispatch::<true, _>(words, len, f)
+}
 
-    // Without a full 64-bit word only the scalar tail would run; skip feature detection and
-    // the `#[target_feature]` call boundary entirely.
-    if len < 64 {
-        return collect_bool_words_inline(words, len, f);
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn collect_bool_words_dispatch<const SPECIALIZE_LOOP: bool, F: FnMut(usize) -> bool>(
+    words: &mut [u64],
+    len: usize,
+    f: F,
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if !SPECIALIZE_LOOP {
+        return collect_bool_words_with(words, len, f, pack_bool_word_inline);
     }
 
-    // NB: A static AVX-512 build must skip the `#[target_feature]` copies, which add nothing there.
-    // Each copy is a generic function without `#[inline]`, so rustc emits it in one codegen unit,
-    // and LLVM can inline it only into callers in that unit. So an unrelated change can put a hot
-    // caller's packing loop behind a call, as happened to the deferred Boolean RowFn loop in the
-    // bench profile (16 codegen units, 15% more instructions per row).
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(all(target_feature = "avx512f", target_feature = "avx512bw")),
-        not(miri)
-    ))]
+    // Keep a single copy of the scalar tail in the NEON loop. Duplicating it before dispatch
+    // also duplicates the predicate and slows dense Boolean row evaluation.
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON was detected above.
+        unsafe {
+            if SPECIALIZE_LOOP && len >= 64 {
+                return collect_bool_words_neon(words, len, f);
+            }
+            return collect_bool_words_with(words, len, f, |b| pack_bool_word_neon(b));
+        }
+    }
+
+    if len < 64 {
+        if len != 0 {
+            words[0] = collect_bool_word_tail(len, f);
+        }
+        return;
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
-            // SAFETY: runtime detection guarantees the required target features.
+            // SAFETY: both required AVX-512 features were detected above.
             return unsafe { collect_bool_words_avx512(words, len, f) };
         }
         if is_x86_feature_detected!("avx2") {
-            // SAFETY: runtime detection guarantees the required target features.
+            // SAFETY: AVX2 was detected above.
             return unsafe { collect_bool_words_avx2(words, len, f) };
         }
+        if is_x86_feature_detected!("sse2") {
+            // SAFETY: SSE2 was detected above.
+            return unsafe { collect_bool_words_sse2(words, len, f) };
+        }
     }
-    collect_bool_words_inline(words, len, f)
+    collect_bool_words_with(words, len, f, pack_bool_word_swar)
 }
 
 /// Shared word loop: materialize each full 64-bit chunk as a `[bool; 64]` and pack it with
@@ -219,6 +183,7 @@ where
 ///
 /// The caller must ensure the CPU supports SSE2 (always true on x86-64).
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "sse2")]
 pub unsafe fn collect_bool_words_sse2<F: FnMut(usize) -> bool>(
     words: &mut [u64],
@@ -237,6 +202,7 @@ pub unsafe fn collect_bool_words_sse2<F: FnMut(usize) -> bool>(
 ///
 /// The caller must ensure the CPU supports AVX2.
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub unsafe fn collect_bool_words_avx2<F: FnMut(usize) -> bool>(
     words: &mut [u64],
@@ -255,6 +221,7 @@ pub unsafe fn collect_bool_words_avx2<F: FnMut(usize) -> bool>(
 ///
 /// The caller must ensure the CPU supports AVX-512F and AVX-512BW.
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
 pub unsafe fn collect_bool_words_avx512<F: FnMut(usize) -> bool>(
     words: &mut [u64],
@@ -273,8 +240,9 @@ pub unsafe fn collect_bool_words_avx512<F: FnMut(usize) -> bool>(
 ///
 /// # Safety
 ///
-/// The caller must ensure the CPU supports NEON (always true on aarch64).
+/// The caller must ensure the CPU supports NEON.
 #[cfg(target_arch = "aarch64")]
+#[inline]
 #[target_feature(enable = "neon")]
 pub unsafe fn collect_bool_words_neon<F: FnMut(usize) -> bool>(
     words: &mut [u64],
@@ -306,7 +274,27 @@ pub fn pack_bool_word_swar(bools: &[bool; 64]) -> u64 {
     packed
 }
 
-/// SSE2 byte→bit pack kernel: four 16-byte `pcmpeqb`-against-zero + `pmovmskb` rounds.
+/// A packer requiring extra target features cannot inline, forcing the predicate loop to
+/// materialize 64 booleans for each call. Select only from features enabled for this build.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[expect(clippy::inline_always)]
+#[inline(always)]
+fn pack_bool_word_inline(bools: &[bool; 64]) -> u64 {
+    // SAFETY: each SIMD branch requires its kernel's target features at compile time.
+    unsafe {
+        if cfg!(all(target_feature = "avx512f", target_feature = "avx512bw")) {
+            pack_bool_word_avx512(bools)
+        } else if cfg!(target_feature = "avx2") {
+            pack_bool_word_avx2(bools)
+        } else if cfg!(target_feature = "sse2") {
+            pack_bool_word_sse2(bools)
+        } else {
+            pack_bool_word_swar(bools)
+        }
+    }
+}
+
+/// SSE2 byte→bit pack kernel: four 16-byte comparisons and `pmovmskb` rounds.
 ///
 /// # Safety
 ///
@@ -316,26 +304,21 @@ pub fn pack_bool_word_swar(bools: &[bool; 64]) -> u64 {
 #[target_feature(enable = "sse2")]
 pub unsafe fn pack_bool_word_sse2(bools: &[bool; 64]) -> u64 {
     use std::arch::x86_64::__m128i;
-    use std::arch::x86_64::_mm_cmpeq_epi8;
-    use std::arch::x86_64::_mm_loadu_si128;
+    use std::arch::x86_64::_mm_cmpgt_epi8;
     use std::arch::x86_64::_mm_movemask_epi8;
     use std::arch::x86_64::_mm_setzero_si128;
 
-    let ptr = bools.as_ptr().cast::<u8>();
-    let zero = _mm_setzero_si128();
-
-    let mut packed = 0u64;
-    for lane in 0..4 {
-        // SAFETY: `lane * 16 + 16 <= 64`, so the 16-byte load is in bounds.
-        let chunk = unsafe { _mm_loadu_si128(ptr.add(lane * 16).cast::<__m128i>()) };
-        // `cmpeq` against zero sets 0xFF for *false* bytes; invert to get the truthy mask.
-        let zero_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, zero)) as u32 as u64;
-        packed |= (!zero_mask & 0xFFFF) << (16 * lane);
-    }
-    packed
+    // SAFETY: the four vectors cover exactly the 64 initialized bytes and accept any bit pattern.
+    let [first, second, third, fourth] =
+        unsafe { bools.as_ptr().cast::<[__m128i; 4]>().read_unaligned() };
+    // Boolean bytes are 0 or 1, so a signed comparison against zero selects true lanes.
+    let mask = |chunk| _mm_movemask_epi8(_mm_cmpgt_epi8(chunk, _mm_setzero_si128())) as u32;
+    let lo = mask(first) | (mask(second) << 16);
+    let hi = mask(third) | (mask(fourth) << 16);
+    u64::from(lo) | (u64::from(hi) << 32)
 }
 
-/// AVX2 byte→bit pack kernel: two 32-byte `vpcmpeqb`-against-zero + `vpmovmskb` rounds.
+/// AVX2 byte→bit pack kernel: two 32-byte comparisons and `vpmovmskb` rounds.
 ///
 /// # Safety
 ///
@@ -345,26 +328,19 @@ pub unsafe fn pack_bool_word_sse2(bools: &[bool; 64]) -> u64 {
 #[target_feature(enable = "avx2")]
 pub unsafe fn pack_bool_word_avx2(bools: &[bool; 64]) -> u64 {
     use std::arch::x86_64::__m256i;
-    use std::arch::x86_64::_mm256_cmpeq_epi8;
-    use std::arch::x86_64::_mm256_loadu_si256;
+    use std::arch::x86_64::_mm256_cmpgt_epi8;
     use std::arch::x86_64::_mm256_movemask_epi8;
     use std::arch::x86_64::_mm256_setzero_si256;
 
-    let ptr = bools.as_ptr().cast::<u8>();
+    // SAFETY: both vectors fit within the 64 initialized bytes and accept any bit pattern.
+    let [lo, hi] = unsafe { bools.as_ptr().cast::<[__m256i; 2]>().read_unaligned() };
     let zero = _mm256_setzero_si256();
-
-    // SAFETY: both 32-byte loads are within the 64-byte array.
-    let lo = unsafe { _mm256_loadu_si256(ptr.cast::<__m256i>()) };
-    // SAFETY: see above.
-    let hi = unsafe { _mm256_loadu_si256(ptr.add(32).cast::<__m256i>()) };
-
-    // `cmpeq` against zero sets 0xFF for *false* bytes; invert to get the truthy mask.
-    let lo_mask = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(lo, zero)) as u32) as u64;
-    let hi_mask = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(hi, zero)) as u32) as u64;
-    lo_mask | (hi_mask << 32)
+    let lo_mask = _mm256_movemask_epi8(_mm256_cmpgt_epi8(lo, zero)) as u32;
+    let hi_mask = _mm256_movemask_epi8(_mm256_cmpgt_epi8(hi, zero)) as u32;
+    u64::from(lo_mask) | (u64::from(hi_mask) << 32)
 }
 
-/// AVX-512BW byte→bit pack kernel: a single 64-byte `vptestmb` produces the whole word.
+/// AVX-512BW byte→bit pack kernel: a single 64-byte comparison produces the whole word.
 ///
 /// # Safety
 ///
@@ -374,13 +350,13 @@ pub unsafe fn pack_bool_word_avx2(bools: &[bool; 64]) -> u64 {
 #[target_feature(enable = "avx512f,avx512bw")]
 pub unsafe fn pack_bool_word_avx512(bools: &[bool; 64]) -> u64 {
     use std::arch::x86_64::__m512i;
+    use std::arch::x86_64::_mm512_cmpgt_epi8_mask;
     use std::arch::x86_64::_mm512_loadu_si512;
-    use std::arch::x86_64::_mm512_test_epi8_mask;
+    use std::arch::x86_64::_mm512_setzero_si512;
 
     // SAFETY: the 64-byte load covers exactly the `[bool; 64]` array.
     let chunk = unsafe { _mm512_loadu_si512(bools.as_ptr().cast::<__m512i>()) };
-    // Mask bit `i` is set iff byte `i` AND byte `i` is nonzero, i.e. iff `bools[i]`.
-    _mm512_test_epi8_mask(chunk, chunk)
+    _mm512_cmpgt_epi8_mask(chunk, _mm512_setzero_si512())
 }
 
 /// NEON byte→bit pack kernel: shift each `0x00`/`0x01` byte left by its bit position
@@ -388,7 +364,7 @@ pub unsafe fn pack_bool_word_avx512(bools: &[bool; 64]) -> u64 {
 ///
 /// # Safety
 ///
-/// The caller must ensure the CPU supports NEON (always true on aarch64).
+/// The caller must ensure the CPU supports NEON.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 #[target_feature(enable = "neon")]
@@ -477,8 +453,11 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     #[test]
     fn sse2_matches_scalar() {
+        if !is_x86_feature_detected!("sse2") {
+            return;
+        }
         for bools in patterns() {
-            // SAFETY: SSE2 is part of the x86-64 baseline instruction set.
+            // SAFETY: SSE2 was detected above.
             assert_eq!(
                 unsafe { super::pack_bool_word_sse2(&bools) },
                 reference(&bools)
@@ -519,8 +498,11 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     #[test]
     fn neon_matches_scalar() {
+        if !std::arch::is_aarch64_feature_detected!("neon") {
+            return;
+        }
         for bools in patterns() {
-            // SAFETY: NEON is part of the aarch64 baseline instruction set.
+            // SAFETY: NEON was detected above.
             assert_eq!(
                 unsafe { super::pack_bool_word_neon(&bools) },
                 reference(&bools)
@@ -535,14 +517,30 @@ mod tests {
     #[case(64)]
     #[case(65)]
     #[case(200)]
-    fn multiversioned_matches_inline(#[case] len: usize) {
+    fn collect_words_matches_scalar_in_order(#[case] len: usize) {
         let pattern = |i: usize| i.is_multiple_of(3) || i.is_multiple_of(7);
-        let num_words = len.div_ceil(64);
-        let mut multiversioned = vec![0u64; num_words];
-        super::collect_bool_words_multiversioned(&mut multiversioned, len, pattern);
-        let mut inline = vec![0u64; num_words];
-        super::collect_bool_words_inline(&mut inline, len, pattern);
-        assert_eq!(multiversioned, inline);
+        let mut expected: Vec<_> = (0..len)
+            .step_by(64)
+            .map(|start| collect_bool_word_scalar((len - start).min(64), |i| pattern(start + i)))
+            .collect();
+        expected.push(u64::MAX); // The caller can supply a longer output slice.
+
+        for multiversioned in [false, true] {
+            let mut words = vec![u64::MAX; expected.len()];
+            let mut next = 0;
+            let predicate = |i| {
+                assert_eq!(i, next);
+                next += 1;
+                pattern(i)
+            };
+            if multiversioned {
+                super::collect_bool_words_multiversioned(&mut words, len, predicate);
+            } else {
+                crate::bit::collect_bool_words(&mut words, len, predicate);
+            }
+            assert_eq!(next, len);
+            assert_eq!(words, expected);
+        }
     }
 
     #[rstest]

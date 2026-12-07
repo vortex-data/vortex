@@ -116,6 +116,19 @@ public final class SpatialTypesTest {
     }
 
     @Test
+    public void testGeometryLiteralCarriesCrs() {
+        BufferAllocator allocator = ArrowAllocation.rootAllocator();
+        Session session = Session.create();
+        DataSource ds = DataSource.open(session, writePath);
+        Expression point = Expression.literalGeometry(wkbPoint(1.0, 2.0), "OGC:CRS84");
+        Expression projection = Expression.pack(new String[] {"point"}, new Expression[] {point}, false);
+        ScanOptions options = ScanOptions.builder().projection(projection).build();
+
+        Field field = ds.scan(options).arrowSchema(allocator).findField("point");
+        assertEquals(CRS_METADATA, field.getMetadata().get(EXTENSION_METADATA_KEY));
+    }
+
+    @Test
     public void testWkbValuesRoundTrip() throws Exception {
         BufferAllocator allocator = ArrowAllocation.rootAllocator();
         Session session = Session.create();

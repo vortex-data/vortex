@@ -21,11 +21,11 @@
 //!
 //! [Boyer–Moore majority vote]: https://en.wikipedia.org/wiki/Boyer%E2%80%93Moore_majority_vote_algorithm
 
-use fearless_simd::Level;
 use fearless_simd::Simd;
 use fearless_simd::dispatch;
 use fearless_simd_macros::simd;
 use vortex_buffer::BitBuffer;
+use vortex_buffer::simd_level;
 use vortex_mask::Mask;
 
 use crate::dtype::NativePType;
@@ -95,7 +95,7 @@ impl MajorityKey for i256 {
 /// for example with an equality comparison. `validity` must have the same length as `values`.
 /// Returns `None` only when no position is valid.
 pub fn majority_candidate<T: MajorityKey>(values: &[T], validity: &Mask) -> Option<T> {
-    dispatch!(Level::new(), simd => majority_candidate_simd(simd, values, validity))
+    dispatch!(simd_level(), simd => majority_candidate_simd(simd, values, validity))
 }
 
 /// The vote, compiled with the target features of `simd`.

@@ -21,9 +21,8 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_error::VortexResult;
 
-use crate::list_contains::ListContains;
 use crate::list_contains::ListContainsElementKernel;
-use crate::list_contains::ListContainsOptions;
+use crate::list_contains::MembershipOptions;
 use crate::list_contains::PreparedSet;
 
 /// Evaluates `list_contains` of a constant or prepared set on the base of patched needles and on
@@ -37,7 +36,7 @@ impl ListContainsElementKernel for Patched {
     fn list_contains(
         list: &ArrayRef,
         needles: ArrayView<'_, Patched>,
-        options: &ListContainsOptions,
+        options: &MembershipOptions,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         if !matches!(
@@ -67,12 +66,13 @@ impl ListContainsElementKernel for Patched {
             return Ok(None);
         };
 
-        let base = ListContains::try_new_opts(list.clone(), needles.inner().clone(), *options)?
+        let base = options
+            .try_new_array(list.clone(), needles.inner().clone())?
             .into_array()
             .execute::<BoolArray>(ctx)?;
-        let patches = needles.absolute_patches(ctx)?.map_values(|values| {
-            Ok(ListContains::try_new_opts(patch_set, values, *options)?.into_array())
-        })?;
+        let patches = needles
+            .absolute_patches(ctx)?
+            .map_values(|values| Ok(options.try_new_array(patch_set, values)?.into_array()))?;
         let result = base.patch(&patches, ctx)?.into_array();
 
         let dtype = DType::Bool(options.result_nullability(list.dtype(), needles.dtype()));
@@ -111,9 +111,8 @@ mod tests {
     use vortex_error::vortex_err;
     use vortex_session::VortexSession;
 
-    use crate::list_contains::ListContains;
     use crate::list_contains::ListContainsElementKernel;
-    use crate::list_contains::ListContainsOptions;
+    use crate::list_contains::MembershipOptions;
     use crate::list_contains::PreparedSet;
     use crate::list_contains::PreparedSetData;
 
@@ -174,11 +173,11 @@ mod tests {
         )
     }
 
-    const SQL: ListContainsOptions = ListContainsOptions {
+    const SQL: MembershipOptions = MembershipOptions {
         sql_null_semantics: true,
         compare_mode: CompareMode::TOTAL_ORDER,
     };
-    const DEFAULT: ListContainsOptions = ListContainsOptions {
+    const DEFAULT: MembershipOptions = MembershipOptions {
         sql_null_semantics: false,
         compare_mode: CompareMode::TOTAL_ORDER,
     };
@@ -201,7 +200,7 @@ mod tests {
         #[case] nullable: bool,
         #[case] slice: Option<(usize, usize)>,
         #[case] elements: &[Option<u32>],
-        #[case] options: ListContainsOptions,
+        #[case] options: MembershipOptions,
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let downcast = |array: ArrayRef| {
@@ -220,13 +219,13 @@ mod tests {
         let len = needles.len();
         let list = set(elements);
 
-        let expected = ListContains::try_new_opts(
-            ConstantArray::new(list.clone(), len).into_array(),
-            canonical,
-            options,
-        )?
-        .into_array()
-        .execute::<ArrayRef>(&mut ctx)?;
+        let expected = options
+            .try_new_array(
+                ConstantArray::new(list.clone(), len).into_array(),
+                canonical,
+            )?
+            .into_array()
+            .execute::<ArrayRef>(&mut ctx)?;
 
         let constant = ConstantArray::new(list.clone(), len).into_array();
         let prepared = ScalarFnArray::try_new_with_len(
@@ -246,7 +245,8 @@ mod tests {
             assert_arrays_eq!(result, expected.clone(), &mut ctx);
 
             // The registered kernel answers through the session too.
-            let dispatched = ListContains::try_new_opts(haystack, needles.clone(), options)?
+            let dispatched = options
+                .try_new_array(haystack, needles.clone())?
                 .into_array()
                 .execute::<ArrayRef>(&mut ctx)?;
             assert_arrays_eq!(dispatched, expected.clone(), &mut ctx);

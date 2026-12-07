@@ -31,6 +31,7 @@ mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
 vortex-bench-support = { workspace = true }
+vortex-hegel = { workspace = true }
 
 [[bench]]
 name = "intersect_by_rank"
