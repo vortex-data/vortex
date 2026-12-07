@@ -328,10 +328,11 @@ pub(super) fn dtype_binary(py: Python<'_>, nullable: bool) -> PyResult<Bound<'_,
 /// Parameters
 /// ----------
 /// byte_width : :class:`int`
-///     The number of bytes in each value, from 0 to ``2**32 - 1``. With width 0, a non-null value
-///     is an empty byte string. Arrow conversion requires a width of at most ``2**31 - 1``.
+///     The number of bytes in each non-null value, from 0 to ``2**32 - 1``. A non-null value of
+///     width 0 is an empty byte string. Arrow conversion requires a width of at most ``2**31 - 1``.
+///
 /// nullable : :class:`bool`
-///     Whether :obj:`None` is allowed in addition to byte strings.
+///     When :obj:`True`, :obj:`None` is a permissible value.
 ///
 /// Returns
 /// -------
@@ -339,9 +340,12 @@ pub(super) fn dtype_binary(py: Python<'_>, nullable: bool) -> PyResult<Bound<'_,
 ///
 /// Examples
 /// --------
+///
+/// ```python
 /// >>> import vortex as vx
 /// >>> vx.fixed_size_binary(16, nullable=True)
 /// fixed_size_binary(16, nullable=True)
+/// ```
 #[pyfunction(name = "fixed_size_binary")]
 #[pyo3(signature = (byte_width, *, nullable = false))]
 pub(super) fn dtype_fixed_size_binary(

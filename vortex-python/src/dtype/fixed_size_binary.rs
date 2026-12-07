@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Python access to the width of a fixed-size binary dtype.
+//! Python binding for fixed-size binary dtypes.
+//!
+//! The dtype describes opaque bytes. It does not attach meaning to a particular width.
 
 use pyo3::PyRef;
 use pyo3::pyclass;
 use pyo3::pymethods;
-use vortex::dtype::DType;
-use vortex::error::vortex_panic;
+use vortex::error::VortexExpect;
 
 use crate::dtype::PyDType;
 
@@ -20,10 +21,9 @@ impl PyFixedSizeBinaryDType {
     /// The number of bytes in each non-null value.
     #[getter]
     fn byte_width(slf: PyRef<Self>) -> u32 {
-        let DType::FixedSizeBinary(byte_width, _) = slf.as_ref().inner() else {
-            vortex_panic!("PyDType::init only assigns this subclass to fixed-size binary dtypes");
-        };
-
-        *byte_width
+        slf.as_ref()
+            .inner()
+            .as_fixed_size_binary_opt()
+            .vortex_expect("PyDType::init assigns this subclass only to fixed-size binary dtypes")
     }
 }

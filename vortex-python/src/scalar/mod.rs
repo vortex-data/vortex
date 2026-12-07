@@ -110,7 +110,7 @@ impl PyScalar {
             DType::Primitive(..) => Self::with_subclass(py, scalar, PyPrimitiveScalar),
             DType::Decimal(..) => Self::with_subclass(py, scalar, PyDecimalScalar),
             DType::Utf8(..) => Self::with_subclass(py, scalar, PyUtf8Scalar),
-            DType::Binary(_) | DType::FixedSizeBinary(..) => {
+            DType::Binary(..) | DType::FixedSizeBinary(..) => {
                 Self::with_subclass(py, scalar, PyBinaryScalar)
             }
             DType::List(..) | DType::FixedSizeList(..) => {

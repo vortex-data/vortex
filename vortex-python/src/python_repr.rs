@@ -67,13 +67,11 @@ impl Display for DTypePythonRepr<'_> {
             }
             DType::Utf8(n) => write!(f, "utf8(nullable={})", n.python_repr()),
             DType::Binary(n) => write!(f, "binary(nullable={})", n.python_repr()),
-            DType::FixedSizeBinary(byte_width, n) => {
-                write!(
-                    f,
-                    "fixed_size_binary({byte_width}, nullable={})",
-                    n.python_repr()
-                )
-            }
+            DType::FixedSizeBinary(byte_width, nullability) => write!(
+                f,
+                "fixed_size_binary({byte_width}, nullable={})",
+                nullability.python_repr()
+            ),
             DType::List(edt, n) => write!(
                 f,
                 "list({}, nullable={})",

@@ -222,9 +222,9 @@ fn scalar_helper_inner(value: &Bound<'_, PyAny>, dtype: Option<&DType>) -> PyRes
 
     // Otherwise, we start checking the known Python types.
 
-    // None
     if value.is_none() {
-        return Scalar::try_new(dtype.cloned().unwrap_or(DType::Null), None)
+        let dtype = dtype.cloned().unwrap_or(DType::Null);
+        return Scalar::try_new(dtype, None)
             .map_err(|error| PyValueError::new_err(error.to_string()));
     }
 
