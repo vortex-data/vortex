@@ -438,26 +438,170 @@ fn detached_waves_preserve_challenge_cadence() -> VortexResult<()> {
     Ok(())
 }
 
+static TAGGED_ROOT_A_CALLS: AtomicUsize = AtomicUsize::new(0);
+static TAGGED_ROOT_B_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn tag_of(data: &ArrayAndStats) -> Option<i64> {
+    data.array()
+        .as_opt::<vortex_array::arrays::Primitive>()
+        .and_then(|p| p.as_slice::<i64>().first().map(|&v| v / 8))
+}
+
+/// Baseline scheme for [`concurrent_waves_are_deterministic_across_schedules`]: matches low
+/// values in `0..8` (tag 0) and pads its dictionary to 64 entries so competing schemes can beat it
+/// on challenge chunks.
+#[derive(Debug)]
+struct ConcurrentBaselineScheme;
+
+impl Scheme for ConcurrentBaselineScheme {
+    fn scheme_name(&self) -> &'static str {
+        "test.concurrent_baseline"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        IntDictScheme.matches(canonical)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        vec![Dict.id()]
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        if compress_ctx.cascade_history().is_empty() {
+            CompressionEstimate::Verdict(EstimateVerdict::Ratio(10.0))
+        } else {
+            CompressionEstimate::Verdict(EstimateVerdict::Skip)
+        }
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        dict_with_padding(data.array(), 64)
+    }
+}
+
+/// Competing scheme A: wins scheme selection when the chunk's values are in `8..16` (tag 1) and
+/// encodes smaller than [`ConcurrentBaselineScheme`].
+#[derive(Debug)]
+struct TaggedRootAScheme;
+
+impl Scheme for TaggedRootAScheme {
+    fn scheme_name(&self) -> &'static str {
+        "test.tagged_root_a"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        IntDictScheme.matches(canonical)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        vec![Dict.id()]
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        if !compress_ctx.cascade_history().is_empty() {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+        let ratio = if tag_of(data) == Some(1) { 20.0 } else { 8.0 };
+        CompressionEstimate::Verdict(EstimateVerdict::Ratio(ratio))
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        TAGGED_ROOT_A_CALLS.fetch_add(1, Ordering::SeqCst);
+        dict_with_padding(data.array(), 32)
+    }
+}
+
+/// Competing scheme B: wins scheme selection when the chunk's values are in `16..24` (tag 2) and
+/// encodes smaller than both [`ConcurrentBaselineScheme`] and [`TaggedRootAScheme`].
+#[derive(Debug)]
+struct TaggedRootBScheme;
+
+impl Scheme for TaggedRootBScheme {
+    fn scheme_name(&self) -> &'static str {
+        "test.tagged_root_b"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        IntDictScheme.matches(canonical)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        vec![Dict.id()]
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        if !compress_ctx.cascade_history().is_empty() {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+        let ratio = if tag_of(data) == Some(2) { 20.0 } else { 8.0 };
+        CompressionEstimate::Verdict(EstimateVerdict::Ratio(ratio))
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        TAGGED_ROOT_B_CALLS.fetch_add(1, Ordering::SeqCst);
+        dict_with_padding(data.array(), 24)
+    }
+}
+
 #[test]
 fn concurrent_waves_are_deterministic_across_schedules() -> VortexResult<()> {
     let _lock = LOCK.lock();
 
-    // Build a stream with a distribution shift mid-wave (from low cardinality to high cardinality
-    // and back) so waves exercise replays, ratio-deviation plan replacements, and periodic
-    // challenges simultaneously.
-    let inputs: Vec<ArrayRef> = (0..25usize)
-        .map(|i| {
-            if (6..14).contains(&i) {
-                unique()
-            } else {
-                low_cardinality(i as i64)
-            }
+    // With `challenge_after: Some(2)` and 8-chunk waves after wave 0, chunks 3 and 6 in wave 1
+    // both challenge the same `ConcurrentBaselineScheme` snapshot: chunk 3 selects
+    // `TaggedRootAScheme` (tag 1, values in `8..16`) and chunk 6 selects `TaggedRootBScheme`
+    // (tag 2, values in `16..24`). Regardless of execution order within the wave, committing in
+    // chunk order must leave `TaggedRootBScheme` as the active plan for wave 2 and the follow-up
+    // replay chunk.
+    let inputs: Vec<ArrayRef> = (0..17usize)
+        .map(|i| match i {
+            3 => low_cardinality(8),
+            6 => low_cardinality(16),
+            _ => low_cardinality(0),
         })
         .collect();
 
-    let compressor = CascadingCompressor::new(vec![&IntDictScheme, &CompetitorScheme]);
+    let compressor = CascadingCompressor::new(vec![
+        &ConcurrentBaselineScheme,
+        &TaggedRootAScheme,
+        &TaggedRootBScheme,
+        &CompetitorScheme,
+    ]);
     let options = PlanReuseOptions {
-        challenge_after: Some(4),
+        challenge_after: Some(2),
         ..PlanReuseOptions::default()
     };
 
@@ -474,6 +618,10 @@ fn concurrent_waves_are_deterministic_across_schedules() -> VortexResult<()> {
         challenges: Vec<usize>,
         results: Vec<(ArrayId, u64)>,
         final_root: Option<super::Decision>,
+        followup_bytes: u64,
+        followup_estimates: usize,
+        followup_a_calls: usize,
+        followup_b_calls: usize,
     }
 
     let run_schedule = |schedule: Schedule| -> VortexResult<ScheduleOutcome> {
@@ -481,7 +629,7 @@ fn concurrent_waves_are_deterministic_across_schedules() -> VortexResult<()> {
         let mut challenges = Vec::new();
         let mut results: Vec<(ArrayId, u64)> = Vec::with_capacity(inputs.len());
 
-        // Wave 0: single chunk to seed the initial plan.
+        // Wave 0: single chunk to seed `ConcurrentBaselineScheme`.
         {
             let mut wave0 = reuse.begin_wave();
             let chunk0 = wave0.next_chunk();
@@ -566,6 +714,22 @@ fn concurrent_waves_are_deterministic_across_schedules() -> VortexResult<()> {
             idx = wave_end;
         }
 
+        // Verify a subsequent chunk replays the last committed winning plan (`TaggedRootBScheme`)
+        // without running scheme selection.
+        TAGGED_ROOT_A_CALLS.store(0, Ordering::SeqCst);
+        TAGGED_ROOT_B_CALLS.store(0, Ordering::SeqCst);
+        let followup_input = low_cardinality(0);
+        let mut followup_wave = reuse.begin_wave();
+        let followup_chunk = followup_wave.next_chunk();
+        let (followup_compressed, followup_estimates) =
+            compress_counting(&compressor, &followup_input, &followup_chunk)?;
+        assert_arrays_eq!(
+            followup_compressed,
+            followup_input,
+            &mut SESSION.create_execution_ctx()
+        );
+        followup_wave.commit(&reuse, [followup_chunk]);
+
         let final_root = match &*reuse.state.lock() {
             super::PlanReuseMode::Shared(Some(cached)) => cached.plan.root_decision(),
             _ => None,
@@ -574,14 +738,26 @@ fn concurrent_waves_are_deterministic_across_schedules() -> VortexResult<()> {
             challenges,
             results,
             final_root,
+            followup_bytes: followup_compressed.nbytes(),
+            followup_estimates,
+            followup_a_calls: TAGGED_ROOT_A_CALLS.load(Ordering::SeqCst),
+            followup_b_calls: TAGGED_ROOT_B_CALLS.load(Ordering::SeqCst),
         })
     };
 
     let baseline = run_schedule(Schedule::Forward)?;
     assert!(
-        !baseline.challenges.is_empty(),
-        "expected periodic challenges"
+        baseline.challenges.contains(&3) && baseline.challenges.contains(&6),
+        "expected both competing chunks to challenge in wave 1, got {:?}",
+        baseline.challenges,
     );
+    assert_eq!(
+        baseline.final_root,
+        Some(super::Decision::Scheme(TaggedRootBScheme.id())),
+    );
+    assert_eq!(baseline.followup_estimates, 0);
+    assert_eq!(baseline.followup_a_calls, 0);
+    assert_eq!(baseline.followup_b_calls, 1);
     assert_eq!(run_schedule(Schedule::Reverse)?, baseline);
     assert_eq!(run_schedule(Schedule::Interleaved)?, baseline);
     assert_eq!(run_schedule(Schedule::Concurrent)?, baseline);
