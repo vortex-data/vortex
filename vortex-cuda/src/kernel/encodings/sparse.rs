@@ -5,11 +5,11 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use num_traits::AsPrimitive;
 use tracing::instrument;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
 use vortex::array::IntoArray;
+use vortex::array::arrays::Bool;
 use vortex::array::arrays::BoolArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::bool::BoolDataParts;
@@ -34,6 +34,7 @@ use vortex_cuda_driver::ValidAsZeroBits;
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
 use crate::CudaReadGuards;
+use crate::device_buffer::CUDF_VALIDITY_BUFFER_PADDING;
 use crate::executor::CudaArrayExt;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
@@ -83,7 +84,6 @@ async fn decode_sparse<U>(
 ) -> VortexResult<Canonical>
 where
     U: NativePType + DeviceRepr + ValidAsZeroBits + Send + Sync + 'static,
-    u64: AsPrimitive<U>,
 {
     let len = array.len();
     let nullable = array.dtype().is_nullable();
@@ -142,28 +142,39 @@ where
             (fill_valid, &values_validity),
             (true, Validity::NonNullable | Validity::AllValid) | (false, Validity::AllInvalid)
         );
-    // Without a bitmap the scatter still gets a one-byte buffer, which it leaves alone.
-    let bitmap_bytes = if needs_bitmap { len.div_ceil(8) } else { 1 };
-    let mut bitmap = ctx.stream().device_alloc_bitmap(bitmap_bytes)?;
-    if needs_bitmap {
-        let init = if fill_valid { u8::MAX } else { 0 };
-        let init_function = ctx.load_function_with_suffixes("sparse", &["fill", "u8"])?;
-        let bitmap_bytes_u64 = bitmap_bytes as u64;
-        ctx.launch_kernel(&init_function, bitmap_bytes, |args| {
-            args.arg(&mut bitmap).arg(&init).arg(&bitmap_bytes_u64);
-        })?;
-    }
+    let bitmap_bytes = len.div_ceil(8);
+    let mut bitmap = match (needs_bitmap, fill_valid) {
+        (false, _) => None,
+        (true, false) => {
+            let mut bitmap = ctx
+                .device_alloc::<u8>(bitmap_bytes.next_multiple_of(CUDF_VALIDITY_BUFFER_PADDING))?;
+            ctx.stream()
+                .memset_zeros(&mut bitmap)
+                .map_err(|e| vortex_err!("Failed to zero the sparse validity: {e}"))?;
+            Some(bitmap)
+        }
+        (true, true) => {
+            let mut bitmap = ctx.stream().device_alloc_bitmap(bitmap_bytes)?;
+            let init_function = ctx.load_function_with_suffixes("sparse", &["fill", "u8"])?;
+            let bitmap_bytes_u64 = bitmap_bytes as u64;
+            ctx.launch_kernel(&init_function, bitmap_bytes, |args| {
+                args.arg(&mut bitmap).arg(&u8::MAX).arg(&bitmap_bytes_u64);
+            })?;
+            Some(bitmap)
+        }
+    };
 
-    let values_validity_bits = match &values_validity {
+    // `execute_validity_cuda` already left the patch validity bits on the device.
+    let values_validity_bits = match values_validity {
         Validity::Array(validity) => {
             let BoolDataParts { bits, meta } = validity
-                .clone()
-                .execute_cuda(ctx)
-                .await?
-                .into_bool()
+                .try_downcast::<Bool>()
+                .map_err(|array| {
+                    vortex_err!("expected boolean validity, got {}", array.encoding_id())
+                })?
                 .into_data()
                 .into_parts(num_patches);
-            Some((ctx.ensure_on_device(bits)?, meta.offset() as u64))
+            Some((bits, meta.offset() as u64))
         }
         _ => None,
     };
@@ -180,7 +191,7 @@ where
         let scatter = Scatter {
             num_patches,
             offset: patches.offset() as u64,
-            write_validity: u8::from(needs_bitmap),
+            len: len as u64,
             values_validity_ptr,
             values_validity_offset: values_validity_bits
                 .as_ref()
@@ -192,14 +203,14 @@ where
                 &device_values,
                 &device_indices,
                 &mut output,
-                &mut bitmap,
+                bitmap.as_mut(),
                 ctx,
             )
         });
         guards.finish_after(launch_result, "sparse patch validity")?;
     }
 
-    let validity = if needs_bitmap {
+    let validity = if let Some(bitmap) = bitmap {
         let bits = BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new_with_zeroed_tail(
             bitmap,
             bitmap_bytes,
@@ -221,11 +232,13 @@ where
     )))
 }
 
+const NULL_POINTER: u64 = 0;
+
 /// The scalar arguments of the scatter kernel.
 struct Scatter {
     num_patches: usize,
     offset: u64,
-    write_validity: u8,
+    len: u64,
     values_validity_ptr: u64,
     values_validity_offset: u64,
     fill_valid: u8,
@@ -238,7 +251,7 @@ impl Scatter {
         values: &BufferHandle,
         indices: &BufferHandle,
         output: &mut CudaSlice<U>,
-        bitmap: &mut CudaSlice<u8>,
+        bitmap: Option<&mut CudaSlice<u8>>,
         ctx: &mut CudaExecutionCtx,
     ) -> VortexResult<()>
     where
@@ -258,9 +271,12 @@ impl Scatter {
                 .arg(&indices)
                 .arg(&num_patches)
                 .arg(&self.offset)
-                .arg(bitmap)
-                .arg(&self.write_validity)
-                .arg(&self.values_validity_ptr)
+                .arg(&self.len);
+            match bitmap {
+                Some(bitmap) => args.arg(bitmap),
+                None => args.arg(&NULL_POINTER),
+            };
+            args.arg(&self.values_validity_ptr)
                 .arg(&self.values_validity_offset)
                 .arg(&self.fill_valid);
         })
