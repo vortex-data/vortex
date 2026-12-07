@@ -34,8 +34,8 @@ pub trait ExtDTypePlugin: 'static + Send + Sync + Debug {
     ///
     /// # Errors
     ///
-    /// Returns an error if metadata reconstruction or validation fails, or if the declaration with
-    /// the stored top-level nullability differs from `storage_dtype`.
+    /// Returns an error if metadata reconstruction or validation fails, or if the supplied dtype
+    /// differs from the storage declaration or has disallowed nullability.
     fn deserialize(&self, data: &[u8], storage_dtype: DType) -> VortexResult<ExtDTypeRef>;
 }
 
