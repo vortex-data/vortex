@@ -82,6 +82,7 @@ use vortex::array::arrays::ConstantArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::StructArray as VortexStructArray;
 use vortex::array::builtins::ArrayBuiltins;
+use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
 use vortex::dtype::PType;
 use vortex::dtype::extension::ExtDTypeRef;

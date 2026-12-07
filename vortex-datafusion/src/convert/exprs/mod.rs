@@ -25,7 +25,6 @@ use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_plan::expressions as df_expr;
 use itertools::Itertools;
 use vortex::VortexSessionDefault;
-use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::expr::Expression;
 use vortex::expr::get_item;
