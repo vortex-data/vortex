@@ -41,32 +41,36 @@ use crate::bench_config::BENCH_SIZES;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
-const SELECTIVITIES: &[(f64, &str)] = &[(0.1, "10%"), (0.5, "50%"), (0.9, "90%")];
+
+// (Benchmark label, selected rows per period, period in rows).
+const MASK_PATTERNS: &[(&str, usize, usize)] = &[
+    ("10%", 1, 10),
+    ("50%", 1, 2),
+    ("90%", 1, 1), // Historical ID: the original rounded stride selected every row.
+    ("90%-exact", 9, 10),
+];
 
 /// Creates input data of the given length.
 fn make_input_data<T: From<u8> + Clone>(len: usize) -> Vec<T> {
     (0..len).map(|i| T::from((i % 256) as u8)).collect()
 }
 
-/// Creates a packed bitmask with the given selectivity.
-fn make_bitmask(len: usize, selectivity: f64) -> (Vec<u8>, usize) {
-    let num_bytes = len.div_ceil(8);
-    let mut packed = vec![0u8; num_bytes];
-    let mut true_count = 0;
-
-    // Calculate stride to spread selections evenly across the array.
-    let stride = ((1.0 / selectivity).round() as usize).max(1);
-
+fn make_bitmask(len: usize, selected: usize, period: usize) -> (Vec<u8>, usize) {
+    let mut packed = vec![0u8; len.div_ceil(8)];
     for idx in 0..len {
-        // Select every stride-th element to spread work across threads.
-        if idx % stride == 0 {
-            let byte_idx = idx / 8;
-            let bit_idx = idx % 8;
-            packed[byte_idx] |= 1 << bit_idx;
-            true_count += 1;
+        if idx % period < selected {
+            packed[idx / 8] |= 1 << (idx % 8);
         }
     }
 
+    let true_count = packed
+        .iter()
+        .map(|b| b.count_ones() as usize)
+        .sum::<usize>();
+    assert_eq!(
+        true_count,
+        len / period * selected + (len % period).min(selected)
+    );
     (packed, true_count)
 }
 
@@ -170,9 +174,9 @@ where
     let mut group = c.benchmark_group("cuda");
 
     for (len, len_label) in BENCH_SIZES {
-        for (selectivity, sel_label) in SELECTIVITIES {
+        for &(sel_label, selected, period) in MASK_PATTERNS {
             let input_data = make_input_data::<T>(*len);
-            let (bitmask, true_count) = make_bitmask(*len, *selectivity);
+            let (bitmask, true_count) = make_bitmask(*len, selected, period);
 
             // Throughput based on input size (bytes read)
             group.throughput(Throughput::Bytes((len * size_of::<T>()) as u64));
