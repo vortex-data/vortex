@@ -4,6 +4,8 @@
 // Fixtures use a 20-row domain and name columns after their struct fields.
 #![allow(clippy::cast_possible_truncation, clippy::many_single_char_names)]
 
+use std::error::Error;
+use std::num::TryFromIntError;
 use std::ops::Range;
 
 use rstest::rstest;
@@ -15,7 +17,6 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::VarBin;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::dict::DictArraySlotsExt;
@@ -23,6 +24,7 @@ use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::validity::Validity;
+use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -40,6 +42,7 @@ use crate::plan::Filter;
 use crate::plan::LazyPlanRef;
 use crate::plan::PackPlan;
 use crate::plan::PlanRef;
+use crate::plan::SharePlan;
 use crate::plan::Take;
 use crate::plan::optimize;
 use crate::plan::selection::selected;
@@ -673,42 +676,225 @@ fn take_waits_for_whole_values_and_keeps_them(
     assert_view(&expected, &rows, &mask, fresh.arrays)
 }
 
+/// A predicate over a dictionary and the projection of the same dictionary share its values: once
+/// the predicate's scan has decoded them, the projection's scan reads only the codes.
+#[test]
+fn predicate_and_projection_share_dictionary_values() -> VortexResult<()> {
+    let store = Store::default();
+    let values = VarBinViewArray::from_iter_str(["a", "b", "c"]).into_array();
+    let codes = PrimitiveArray::from_iter((0..ROWS).map(|v| (v % 3) as u8)).into_array();
+    let projection = dict(
+        SharePlan::new(store.flat(&values)?).into_plan(),
+        store.flat(&codes)?,
+    );
+    let expression = gt(root(), lit("a"))
+        .bind(projection.dtype())?
+        .optimize_recursive()?;
+    let predicate = optimize(
+        EvalPlan::try_new(expression, projection.clone())?.into_plan(),
+        &SESSION,
+    )?;
+    assert!(predicate.is::<Take>());
+
+    let rows = 0..10;
+    let mask = Mask::new_true(10);
+    let cache = ValueCache::default();
+    let filtered = run_with_values(
+        &store,
+        &predicate,
+        rows.clone(),
+        mask.clone(),
+        cache.clone(),
+        delivery(Delivery::Fifo),
+    )?;
+    assert_eq!(reads(&filtered.events), 2);
+    let expected = BoolArray::from_iter((0..ROWS).map(|row| row % 3 != 0)).into_array();
+    assert_view(&expected, &rows, &mask, filtered.arrays)?;
+
+    let projected = run_with_values(
+        &store,
+        &projection,
+        rows.clone(),
+        mask.clone(),
+        cache,
+        delivery(Delivery::Fifo),
+    )?;
+    assert_eq!(
+        reads(&projected.events),
+        1,
+        "the projection reuses the values the predicate decoded"
+    );
+    let expected =
+        VarBinViewArray::from_iter_str((0..ROWS).map(|row| ["a", "b", "c"][(row % 3) as usize]))
+            .into_array();
+    assert_view(&expected, &rows, &mask, projected.arrays)
+}
+
 #[rstest]
 #[case::utf8(DType::Utf8(true.into()))]
 #[case::binary(DType::Binary(true.into()))]
-fn sparse_string_take_preserves_encoded_values(#[case] dtype: DType) -> VortexResult<()> {
+fn sparse_string_take_compacts_referenced_values(
+    #[case] dtype: DType,
+    #[values(1, 32)] repetitions: usize,
+) -> VortexResult<()> {
     let store = Store::default();
+    let short_value = b"zero".as_slice();
+    let long_value = b"dictionary value 1535 exceeds inline storage".as_slice();
     let values = VarBinArray::from_iter(
-        (0..1536).map(|row| (row != 1).then_some(b"value".as_slice())),
+        (0..1536).map(|row| match row {
+            0 => Some(short_value.to_vec()),
+            1 => None,
+            1535 => Some(long_value.to_vec()),
+            _ => Some(format!("dictionary value {row}").into_bytes()),
+        }),
         dtype.clone(),
     )
     .into_array();
-    let codes =
-        PrimitiveArray::from_option_iter([Some(1535u32), Some(1), None, Some(0)]).into_array();
-    let layout = dict(store.flat(&values)?, store.flat(&codes)?);
-    let plan = layout;
-    let mask = Mask::new_true(4);
-    let result = run(&store, &plan, 0..4, mask.clone(), delivery(Delivery::Lifo))?;
+    let len = repetitions * 6;
+    let rows = 0..u64::try_from(len)?;
+    let codes = PrimitiveArray::from_option_iter(
+        [Some(1535u32), Some(1), None, Some(0), Some(1535), Some(0)]
+            .into_iter()
+            .cycle()
+            .take(len),
+    )
+    .into_array();
+    let plan = dict(store.flat(&values)?, store.flat(&codes)?);
+    let mask = Mask::new_true(len);
+    let result = run(
+        &store,
+        &plan,
+        rows.clone(),
+        mask.clone(),
+        delivery(Delivery::Lifo),
+    )?;
 
-    // The values' take kernel must remain visible instead of requiring the shared wrapper
-    // to canonicalize the whole dictionary before gathering the selected entries.
+    // Repeated codes retain a shared dictionary, with only the three referenced entries.
     assert!(
         result
             .arrays
             .iter()
-            .all(|array| array.as_::<Dict>().values().is::<VarBin>())
+            .all(|array| array.as_::<Dict>().values().len() == 3)
     );
     let expected = VarBinArray::from_iter(
         [
-            Some(b"value".as_slice()),
+            Some(long_value),
             None,
             None,
-            Some(b"value".as_slice()),
-        ],
+            Some(short_value),
+            Some(long_value),
+            Some(short_value),
+        ]
+        .into_iter()
+        .cycle()
+        .take(len),
         dtype,
     )
     .into_array();
-    assert_view(&expected, &(0..4), &mask, result.arrays)
+    assert_view(&expected, &rows, &mask, result.arrays)
+}
+
+#[rstest]
+fn sparse_string_take_ignores_null_code_payload(
+    #[values(false, true)] has_valid_code: bool,
+) -> VortexResult<()> {
+    let store = Store::default();
+    let dtype = DType::Utf8(true.into());
+    let values =
+        VarBinArray::from_iter([Some(b"value".as_slice()); 1536], dtype.clone()).into_array();
+    let codes = PrimitiveArray::new(
+        Buffer::from(vec![u64::MAX, 0]),
+        Validity::Array(BoolArray::from_iter([false, has_valid_code]).into_array()),
+    )
+    .into_array();
+    let plan = dict(store.flat(&values)?, store.flat(&codes)?);
+    let mask = Mask::new_true(2);
+    let result = run(&store, &plan, 0..2, mask.clone(), delivery(Delivery::Lifo))?;
+    assert!(
+        result
+            .arrays
+            .iter()
+            .all(|array| { array.as_::<Dict>().values().len() == usize::from(has_valid_code) })
+    );
+    let expected =
+        VarBinArray::from_iter([None, has_valid_code.then_some(b"value".as_slice())], dtype)
+            .into_array();
+    assert_view(&expected, &(0..2), &mask, result.arrays)
+}
+
+#[test]
+fn sparse_string_take_rejects_out_of_range_code() -> VortexResult<()> {
+    let store = Store::default();
+    let values =
+        VarBinArray::from_iter([Some(b"value".as_slice()); 1536], DType::Utf8(true.into()))
+            .into_array();
+    let codes = PrimitiveArray::from_iter([1536u32]).into_array();
+    let plan = dict(store.flat(&values)?, store.flat(&codes)?);
+    let result = run(
+        &store,
+        &plan,
+        0..1,
+        Mask::new_true(1),
+        delivery(Delivery::Lifo),
+    );
+    let error = result
+        .err()
+        .vortex_expect("out-of-range dictionary code must fail");
+    assert!(error.to_string().contains("Dictionary code out of bounds"));
+    Ok(())
+}
+
+#[test]
+fn sparse_string_take_rejects_negative_code() -> VortexResult<()> {
+    let store = Store::default();
+    let values =
+        VarBinArray::from_iter([Some(b"value".as_slice()); 1536], DType::Utf8(true.into()))
+            .into_array();
+    let codes = PrimitiveArray::from_iter([-1_i64]).into_array();
+    let plan = dict(store.flat(&values)?, store.flat(&codes)?);
+    let result = run(
+        &store,
+        &plan,
+        0..1,
+        Mask::new_true(1),
+        delivery(Delivery::Lifo),
+    );
+    let error = result
+        .err()
+        .vortex_expect("negative dictionary code must fail");
+    let expected = usize::try_from(-1_i64)
+        .err()
+        .vortex_expect("a negative code cannot be a dictionary index");
+    assert_eq!(
+        error
+            .source()
+            .and_then(|source| source.downcast_ref::<TryFromIntError>()),
+        Some(&expected)
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::f32(PrimitiveArray::from_iter([0.0f32]).into_array())]
+#[case::f64(PrimitiveArray::from_iter([0.0f64]).into_array())]
+fn sparse_string_take_rejects_non_integer_codes(#[case] codes: ArrayRef) -> VortexResult<()> {
+    let store = Store::default();
+    let values =
+        VarBinArray::from_iter([Some(b"value".as_slice()); 1536], DType::Utf8(true.into()))
+            .into_array();
+    let plan = dict(store.flat(&values)?, store.flat(&codes)?);
+    let result = run(
+        &store,
+        &plan,
+        0..1,
+        Mask::new_true(1),
+        delivery(Delivery::Lifo),
+    );
+    let error = result
+        .err()
+        .vortex_expect("floating dictionary codes must fail");
+    assert!(error.to_string().contains("expected type: int"));
+    Ok(())
 }
 
 fn varbin_values(len: usize, dtype: DType) -> ArrayRef {
@@ -724,14 +910,14 @@ fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
     let cases = [
         // Below 1024 values threshold: stays Shared even with 1 code.
         (1023, 1, DType::Utf8(Nullability::Nullable), false),
-        // At 1024 values, codes * 16 == 1024 (not strictly <): stays Shared.
-        (1024, 64, DType::Utf8(Nullability::Nullable), false),
-        // At 1024 values, codes * 16 == 1008 < 1024: unwraps Shared to raw encoded VarBin.
-        (1024, 63, DType::Utf8(Nullability::Nullable), true),
-        (1024, 63, DType::Binary(Nullability::Nullable), true),
+        // At 1024 values, codes * 4 == 1024 (not strictly <): stays Shared.
+        (1024, 256, DType::Utf8(Nullability::Nullable), false),
+        // At 1024 values, codes * 4 == 1020 < 1024: compacts the referenced entries.
+        (1024, 255, DType::Utf8(Nullability::Nullable), true),
+        (1024, 255, DType::Binary(Nullability::Nullable), true),
     ];
 
-    for (values_len, codes_len, dtype, expect_unwrapped) in cases {
+    for (values_len, codes_len, dtype, expect_compact) in cases {
         let store = Store::default();
         let values = varbin_values(values_len, dtype.clone());
         let code_values = (0..codes_len)
@@ -753,8 +939,11 @@ fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
         assert_eq!(result.arrays.len(), 1);
 
         let dict_values = result.arrays[0].as_::<Dict>().values();
-        if expect_unwrapped {
-            assert!(dict_values.is::<VarBin>());
+        if expect_compact {
+            assert_eq!(
+                dict_values.len(),
+                (0..codes_len).filter(|i| i % 7 != 0).count()
+            );
             assert!(!dict_values.is::<Shared>());
         } else {
             assert!(dict_values.is::<Shared>());
@@ -770,6 +959,39 @@ fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
         .into_array();
         assert_view(&expected, &(0..codes_len as u64), &mask, result.arrays)?;
     }
+
+    // Already-canonical string dictionaries stay Shared even when sparse.
+    let store = Store::default();
+    let canonical_values =
+        VarBinViewArray::from_iter_str((0..1024).map(|i| format!("val-{i}"))).into_array();
+    let canonical_codes = PrimitiveArray::from_iter([1023u32, 0, 1023]).into_array();
+    let canonical_plan = dict(
+        store.flat(&canonical_values)?,
+        store.flat(&canonical_codes)?,
+    );
+    let canonical_mask = Mask::new_true(3);
+    let canonical_run = run_with_values(
+        &store,
+        &canonical_plan,
+        0..3,
+        canonical_mask.clone(),
+        ValueCache::default(),
+        delivery(Delivery::Fifo),
+    )?;
+    assert!(
+        canonical_run.arrays[0]
+            .as_::<Dict>()
+            .values()
+            .is::<Shared>()
+    );
+    let canonical_expected =
+        VarBinViewArray::from_iter_str(["val-1023", "val-0", "val-1023"]).into_array();
+    assert_view(
+        &canonical_expected,
+        &(0..3),
+        &canonical_mask,
+        canonical_run.arrays,
+    )?;
 
     // Primitive dictionaries stay Shared even when sparse.
     let store = Store::default();
@@ -794,9 +1016,9 @@ fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
     let store = Store::default();
     let dtype = DType::Utf8(Nullability::Nullable);
     let values = varbin_values(1024, dtype.clone());
-    let codes = PrimitiveArray::from_option_iter((0..68u32).map(|i| (i != 2).then_some(i % 1024)))
+    let codes = PrimitiveArray::from_option_iter((0..260u32).map(|i| (i != 2).then_some(i % 1024)))
         .into_array();
-    let plan = dict(store.flat(&values)?, store.chunked(&codes, &[4, 64])?);
+    let plan = dict(store.flat(&values)?, store.chunked(&codes, &[4, 256])?);
     let cache = ValueCache::default();
 
     let sparse_run = run_with_values(
@@ -808,13 +1030,13 @@ fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
         delivery(Delivery::Fifo),
     )?;
     assert_eq!(reads(&sparse_run.events), 2);
-    assert!(sparse_run.arrays[0].as_::<Dict>().values().is::<VarBin>());
+    assert_eq!(sparse_run.arrays[0].as_::<Dict>().values().len(), 3);
 
     let dense_run = run_with_values(
         &store,
         &plan,
-        4..68,
-        Mask::new_true(64),
+        4..260,
+        Mask::new_true(256),
         cache,
         delivery(Delivery::Fifo),
     )?;
@@ -834,13 +1056,13 @@ fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
     assert!(empty_run.arrays.is_empty());
 
     let expected = VarBinArray::from_iter(
-        (0..68).map(|i| (i != 1 && i != 2).then(|| format!("val-{i}"))),
+        (0..260).map(|i| (i != 1 && i != 2).then(|| format!("val-{i}"))),
         dtype,
     )
     .into_array();
     let mut combined = sparse_run.arrays;
     combined.extend(dense_run.arrays);
-    assert_view(&expected, &(0..68), &Mask::new_true(68), combined)
+    assert_view(&expected, &(0..260), &Mask::new_true(260), combined)
 }
 
 #[test]

@@ -293,7 +293,7 @@ mod test {
 
     /// Taking from any generated sequence across all 8 integer index types (both nullable and
     /// non-nullable) matches taking from its exact canonical values without rejecting draws.
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 100, print_blob = true)]
     fn take_matches_canonical(tc: TestCase) {
         check_take(&tc).vortex_expect("sequence take");
     }

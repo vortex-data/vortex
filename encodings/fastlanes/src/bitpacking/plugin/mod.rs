@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! [`ArrayPlugin`] implementations for `BitPacked`.
+//! [`ArrayPlugin`] implementation for `BitPacked`.
 //!
 //! [`BitPackedPlugin`] owns serde for `fastlanes.bitpacked` and `fastlanes.bitpacked.v2`.
 

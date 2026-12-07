@@ -6,7 +6,19 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
-from .extract import CrashInfo
+from .extract import CrashInfo, compute_hash
+
+UNKNOWN_HASH = compute_hash("unknown")
+UNKNOWN_SENTINELS = frozenset({"unknown", UNKNOWN_HASH})
+
+
+def _is_unknown_hash(value: str | None) -> bool:
+    return not value or value in UNKNOWN_SENTINELS
+
+
+def _has_metadata_tag(body: str, key: str, value: str) -> bool:
+    pattern = rf"(?:^|[\s<]|<!--){re.escape(key)}:{re.escape(value)}(?=$|\s|-->)"
+    return re.search(pattern, body) is not None
 
 
 @dataclass
@@ -44,12 +56,12 @@ def load_issues(issues_path: str | Path) -> list[dict]:
 
 def check_seed_hash(seed_hash: str, issues: list[dict]) -> DedupResult:
     """Check if seed hash exists in any issue body."""
-    if not seed_hash or seed_hash == "unknown":
+    if _is_unknown_hash(seed_hash):
         return DedupResult(duplicate=False, check="seed_hash", reason="No seed hash provided")
 
     for issue in issues:
-        body = issue.get("body", "")
-        if seed_hash in body:
+        body = issue.get("body") or ""
+        if _has_metadata_tag(body, "seed_hash", seed_hash):
             return DedupResult(
                 duplicate=True,
                 check="seed_hash",
@@ -84,7 +96,7 @@ def check_panic_location(panic_location: str, issues: list[dict]) -> DedupResult
     file_pattern = match.group(1) if match else panic_location
 
     for issue in issues:
-        body = issue.get("body", "")
+        body = issue.get("body") or ""
         if file_pattern.lower() in body.lower():
             return DedupResult(
                 duplicate=True,
@@ -114,7 +126,7 @@ def check_panic_location(panic_location: str, issues: list[dict]) -> DedupResult
 
 def check_stack_trace(stack_hash: str, issues: list[dict]) -> DedupResult:
     """Check if stack trace hash exists in any issue body."""
-    if not stack_hash or stack_hash == "unknown":
+    if _is_unknown_hash(stack_hash):
         return DedupResult(
             duplicate=False,
             check="stack_trace",
@@ -123,8 +135,8 @@ def check_stack_trace(stack_hash: str, issues: list[dict]) -> DedupResult:
         )
 
     for issue in issues:
-        body = issue.get("body", "")
-        if stack_hash in body:
+        body = issue.get("body") or ""
+        if _has_metadata_tag(body, "stack_hash", stack_hash):
             return DedupResult(
                 duplicate=True,
                 check="stack_trace",
@@ -149,7 +161,7 @@ def check_stack_trace(stack_hash: str, issues: list[dict]) -> DedupResult:
 
 def check_error_pattern(message_hash: str, error_variant: str, issues: list[dict]) -> DedupResult:
     """Check if error pattern exists in any issue body."""
-    if not message_hash:
+    if _is_unknown_hash(message_hash):
         return DedupResult(
             duplicate=False,
             check="error_pattern",
@@ -159,8 +171,8 @@ def check_error_pattern(message_hash: str, error_variant: str, issues: list[dict
 
     # First try: exact message hash match
     for issue in issues:
-        body = issue.get("body", "")
-        if message_hash in body:
+        body = issue.get("body") or ""
+        if _has_metadata_tag(body, "message_hash", message_hash):
             return DedupResult(
                 duplicate=True,
                 check="error_pattern",

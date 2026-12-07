@@ -26,8 +26,8 @@ use crate::arrays::MaskedArray;
 use crate::arrays::PrimitiveArray;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
+use crate::dtype::PType;
+use crate::extension::tests::extension_dtype;
 use crate::optimizer::ArrayOptimizer;
 use crate::scalar::Scalar;
 use crate::scalar_fn::VecExecutionArgs;
@@ -196,7 +196,10 @@ fn test_batch_const_unwraps_filtered_masked_constant() -> VortexResult<()> {
 
 #[test]
 fn test_batch_const_preserves_filtered_extension() -> VortexResult<()> {
-    let ext_dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased();
+    let ext_dtype = extension_dtype(
+        vec![0],
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+    )?;
     let extension =
         ExtensionArray::new(ext_dtype, ConstantArray::new(7_i64, 3).into_array()).into_array();
     let filtered = extension

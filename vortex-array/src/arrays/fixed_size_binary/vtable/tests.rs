@@ -4,6 +4,7 @@
 use std::sync::LazyLock;
 
 use rstest::rstest;
+use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
@@ -15,7 +16,9 @@ use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::arrays::ConstantArray;
 use crate::arrays::FixedSizeBinaryArray;
+use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use crate::assert_arrays_eq;
+use crate::buffer::BufferHandle;
 use crate::compute::conformance::filter::test_filter_conformance;
 use crate::compute::conformance::mask::test_mask_conformance;
 use crate::compute::conformance::take::test_take_conformance;
@@ -38,6 +41,15 @@ fn nullable_array() -> FixedSizeBinaryArray {
 #[case::wrong_buffer_length(
     FixedSizeBinaryArray::try_new(ByteBuffer::copy_from(b"abcd"), 2, Validity::NonNullable, 3),
     "FixedSizeBinary values must contain 2 bytes per row"
+)]
+#[case::misaligned_buffer_handle(
+    FixedSizeBinaryArray::try_new_handle(
+        BufferHandle::new_host(ByteBuffer::copy_from(b"abcdef").slice_unaligned(1..5)),
+        2,
+        Validity::NonNullable,
+        2,
+    ),
+    "is not aligned to 2 for byte width 2"
 )]
 #[case::byte_count_overflow(
     FixedSizeBinaryArray::try_new(
@@ -63,6 +75,81 @@ fn construction_rejects(
 ) {
     let error = result.unwrap_err().to_string();
     assert!(error.contains(expected_error), "{error}");
+}
+
+#[rstest]
+#[case::zero(0, Alignment::none())]
+#[case::one(1, Alignment::none())]
+#[case::two(2, Alignment::new(2))]
+#[case::three(3, Alignment::none())]
+#[case::sixteen(16, Alignment::new(16))]
+#[case::default_cap(
+    u32::try_from(Alignment::DEFAULT_ALIGNMENT.as_usize())
+        .vortex_expect("default alignment fits in u32"),
+    Alignment::DEFAULT_ALIGNMENT
+)]
+#[case::above_cap(
+    u32::try_from(Alignment::DEFAULT_ALIGNMENT.as_usize() * 2)
+        .vortex_expect("2x default alignment fits in u32"),
+    Alignment::DEFAULT_ALIGNMENT
+)]
+#[case::max_power_of_two(1 << 31, Alignment::DEFAULT_ALIGNMENT)]
+fn required_alignment_matches_width(#[case] byte_width: u32, #[case] expected: Alignment) {
+    assert_eq!(
+        FixedSizeBinaryArray::required_alignment(byte_width),
+        expected
+    );
+}
+
+#[test]
+fn try_new_aligns_misaligned_host_buffer() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let misaligned = ByteBuffer::copy_from(b"abcdef").slice_unaligned(1..5);
+    let array = FixedSizeBinaryArray::try_new(misaligned, 2, Validity::NonNullable, 2)?;
+    assert!(array.buffer_handle().is_aligned_to(Alignment::new(2)));
+    let expected = FixedSizeBinaryArray::from_iter([b"bc", b"de"], 2);
+    assert_arrays_eq!(array, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn non_power_of_two_and_zero_accept_byte_alignment() -> VortexResult<()> {
+    let non_pow2 = FixedSizeBinaryArray::try_new(
+        ByteBuffer::copy_from(b"abcdef"),
+        3,
+        Validity::NonNullable,
+        2,
+    )?;
+    assert_eq!(non_pow2.len(), 2);
+
+    let zero_width =
+        FixedSizeBinaryArray::try_new(ByteBuffer::empty(), 0, Validity::NonNullable, 3)?;
+    assert_eq!(zero_width.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn slice_relaxes_overaligned_buffer() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = ByteBuffer::copy_from_aligned(b"aaaabbbbcccc", Alignment::DEFAULT_ALIGNMENT);
+    let array = FixedSizeBinaryArray::try_new(values, 4, Validity::NonNullable, 3)?;
+
+    let sliced = array
+        .into_array()
+        .slice(1..3)?
+        .execute::<FixedSizeBinaryArray>(&mut ctx)?;
+    let expected = FixedSizeBinaryArray::from_iter([b"bbbb", b"cccc"], 4);
+    assert_arrays_eq!(sliced, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn from_option_iter_preserves_alignment_across_growth() {
+    let value = [0xCDu8; 256];
+    // `filter` hides the lower bound (`size_hint().0 == 0`), forcing `ByteBufferMut` to grow.
+    let array =
+        FixedSizeBinaryArray::from_option_iter((0..8).filter(|_| true).map(|_| Some(value)), 256);
+    assert_eq!(array.len(), 8);
 }
 
 #[test]

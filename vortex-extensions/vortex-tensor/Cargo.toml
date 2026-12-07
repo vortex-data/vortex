@@ -43,6 +43,7 @@ vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-arrow = { workspace = true, features = ["_test-harness-hegel"] }
 # Path-only to avoid a publish cycle during workspace publish dry-runs.
 vortex-btrblocks = { path = "../../vortex-btrblocks" }
+vortex-hegel = { workspace = true }
 vortex-uuid = { path = "../vortex-uuid" }
 
 [[bench]]

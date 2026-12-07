@@ -42,7 +42,6 @@ use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::TemporalArray;
 use vortex_array::arrays::VarBin;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::patched::PatchedArraySlotsExt;
@@ -53,7 +52,6 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
@@ -82,6 +80,8 @@ use vortex_onpair::OnPair;
 #[cfg(feature = "zstd")]
 use vortex_session::VortexSession;
 use vortex_sparse::Sparse;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::TimeUnit;
 
 use crate::BtrBlocksCompressor;
 use crate::BtrBlocksCompressorBuilder;
@@ -97,7 +97,6 @@ use crate::schemes::boolean::BoolRunEndScheme;
 use crate::schemes::fixed_size_list::FixedSizeListSparseScheme;
 use crate::schemes::float::ALPRDScheme;
 use crate::schemes::float::ALPScheme;
-use crate::schemes::float::NullDominatedSparseScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::float::PcoScheme as FloatPcoScheme;
 use crate::schemes::integer::BitPackingScheme;
@@ -590,6 +589,7 @@ fn test_cuda_binary_zstd_follows_editions(
 
     // The CUDA preset enables both Zstd schemes; the edition filter must choose between them.
     let session = VortexSession::empty();
+    vortex_temporal::initialize(&session);
     vortex_zstd::initialize(&session);
     for family in EDITION_FAMILIES {
         session.editions().declare_family(family)?;
@@ -739,24 +739,14 @@ fn test_alp_keeps_its_patches(#[values(false, true)] patched: bool) -> VortexRes
     Ok(())
 }
 
-/// Single-value-dominated integers and null-dominated floats are a Sparse array, or a `Patched`
-/// array around a constant when the Patched IDs are allowed.
+/// Integer Sparse stores exceptions inline or in a Patched array around a constant.
 #[rstest]
-#[case::integer(
-    &IntSparseScheme,
-    PrimitiveArray::from_iter((0..10_000i32).map(|i| if i % 97 == 0 { i } else { 7 })).into_array(),
-)]
-#[case::null_dominated_float(
-    &NullDominatedSparseScheme,
-    PrimitiveArray::from_option_iter((0..10_000).map(|i| (i % 97 == 0).then(|| f64::from(i))))
-        .into_array(),
-)]
-fn test_sparse_patches_a_constant(
-    #[case] scheme: &'static dyn Scheme,
-    #[case] input: ArrayRef,
-    #[values(false, true)] patched: bool,
-) -> VortexResult<()> {
-    let compressor = compressor_with_patched(&[scheme], patched);
+fn test_sparse_patches_a_constant(#[values(false, true)] patched: bool) -> VortexResult<()> {
+    let input = PrimitiveArray::from_option_iter(
+        (0..10_000i32).map(|i| (i % 257 != 0).then_some(if i % 97 == 0 { i } else { 7 })),
+    )
+    .into_array();
+    let compressor = compressor_with_patched(&[&IntSparseScheme], patched);
     let compressed = assert_roundtrip(&compressor, &input)?;
 
     if patched {

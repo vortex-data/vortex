@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! [`ArrayPlugin`] implementations for [`ALP`].
-//!
-//! [`ALP`] itself reads and writes the current `vortex.alp` form.
+//! [`ArrayPlugin`] implementation for [`ALP`], which reads and writes the `vortex.alp` form.
 
 use prost::Message;
 use vortex_array::Array;

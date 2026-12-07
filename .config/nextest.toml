@@ -1,2 +1,7 @@
 [profile.default]
 slow-timeout = { period = "30s", terminate-after = 5 }
+
+# The nightly Hegel run multiplies every property test's cases by VORTEX_HEGEL_SCALE, so a test
+# may run for many minutes. Stop one only after 30 minutes.
+[profile.hegel-nightly]
+slow-timeout = { period = "60s", terminate-after = 30 }

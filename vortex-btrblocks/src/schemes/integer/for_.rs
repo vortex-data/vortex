@@ -51,30 +51,7 @@ enum FoRSchemeMode {
 pub(crate) static FOR_V1: FoRScheme = FoRScheme::v1();
 
 /// The FoR scheme that may produce one reference per 1024-element chunk.
-#[cfg(test)]
 pub(crate) static FOR_V2: FoRScheme = FoRScheme::v2();
-
-/// The FoR variants [`refine`](Scheme::refine) picks from, indexed by [`for_variant_index`].
-static FOR_VARIANTS: [FoRScheme; 8] = {
-    let v1 = BitPackingScheme::v1();
-    let v2 = BitPackingScheme::v2();
-    [
-        FoRScheme::v1().with_bitpacking(v1),
-        FoRScheme::v1().with_bitpacking(v1.with_patched_array()),
-        FoRScheme::v1().with_bitpacking(v2),
-        FoRScheme::v1().with_bitpacking(v2.with_patched_array()),
-        FoRScheme::v2().with_bitpacking(v1),
-        FoRScheme::v2().with_bitpacking(v1.with_patched_array()),
-        FoRScheme::v2().with_bitpacking(v2),
-        FoRScheme::v2().with_bitpacking(v2.with_patched_array()),
-    ]
-};
-
-/// Returns the index into [`FOR_VARIANTS`] of the variant with v2 references, a v2 bit-packed
-/// child, and patches in a `Patched` array, as requested.
-const fn for_variant_index(v2: bool, bitpacking_v2: bool, patched: bool) -> usize {
-    (v2 as usize) << 2 | (bitpacking_v2 as usize) << 1 | patched as usize
-}
 
 /// Frame of Reference encoding.
 ///
@@ -145,11 +122,30 @@ impl Scheme for FoRScheme {
     }
 
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        &FOR_VARIANTS[for_variant_index(
-            allowed(&for_v2_id()),
-            allowed(&bitpacked_v2_id()),
-            allowed(&integer_patches_id()),
-        )]
+        let refs_v2 = allowed(&for_v2_id());
+        let widths_v2 = allowed(&bitpacked_v2_id());
+        match (refs_v2, widths_v2, allowed(&integer_patches_id())) {
+            (false, false, false) => &FOR_V1,
+            (true, false, false) => &FOR_V2,
+            (false, true, false) => {
+                &const { FoRScheme::v1().with_bitpacking(BitPackingScheme::v2()) }
+            }
+            (true, true, false) => {
+                &const { FoRScheme::v2().with_bitpacking(BitPackingScheme::v2()) }
+            }
+            (false, false, true) => {
+                &const { FoRScheme::v1().with_bitpacking(BitPackingScheme::v1().with_patched_array()) }
+            }
+            (true, false, true) => {
+                &const { FoRScheme::v2().with_bitpacking(BitPackingScheme::v1().with_patched_array()) }
+            }
+            (false, true, true) => {
+                &const { FoRScheme::v1().with_bitpacking(BitPackingScheme::v2().with_patched_array()) }
+            }
+            (true, true, true) => {
+                &const { FoRScheme::v2().with_bitpacking(BitPackingScheme::v2().with_patched_array()) }
+            }
+        }
     }
 
     /// Children: references=0 in v2 mode. The encoded child is always bit-packed.
@@ -163,26 +159,11 @@ impl Scheme for FoRScheme {
     /// Dict codes always start at 0, so FoR (which subtracts the min) is a no-op.
     fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
         vec![
-            AncestorExclusion {
-                ancestor: IntDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: FloatDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: StringDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: BinaryDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: DecimalDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
+            AncestorExclusion::any_ancestor(IntDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::any_ancestor(FloatDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::any_ancestor(StringDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::any_ancestor(BinaryDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::any_ancestor(DecimalDictScheme.id(), ChildSelection::One(1)),
         ]
     }
 

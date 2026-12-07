@@ -557,7 +557,7 @@ logical_opt [
                                                                                         "children": [],
                                                                                         "extra_info": {
                                                                                             "Filters": [
-                                                                                                "((vortex.list.contains([\"IN\", \"NJ\", \"OH\"], $.ca_state, opts=sql_null_semantics) or vortex.list.contains([\"CT\", \"KY\", \"WI\"], $.ca_state, opts=sql_null_semantics)) or vortex.list.contains([\"AR\", \"IA\", \"LA\"], $.ca_state, opts=sql_null_semantics))",
+                                                                                                "((vortex.in_list($.ca_state, [\"IN\", \"NJ\", \"OH\"]) or vortex.in_list($.ca_state, [\"CT\", \"KY\", \"WI\"])) or vortex.in_list($.ca_state, [\"AR\", \"IA\", \"LA\"]))",
                                                                                                 "($.ca_country = \"United States\")"
                                                                                             ],
                                                                                             "Function": "Vortex Scan",
@@ -796,7 +796,7 @@ physical_plan [
                                                                                                 "extra_info": {
                                                                                                     "Function": "Vortex Scan",
                                                                                                     "Filters": [
-                                                                                                        "((vortex.list.contains([\"IN\", \"NJ\", \"OH\"], $.ca_state, opts=sql_null_semantics) or vortex.list.contains([\"CT\", \"KY\", \"WI\"], $.ca_state, opts=sql_null_semantics)) or vortex.list.contains([\"AR\", \"IA\", \"LA\"], $.ca_state, opts=sql_null_semantics))",
+                                                                                                        "((vortex.in_list($.ca_state, [\"IN\", \"NJ\", \"OH\"]) or vortex.in_list($.ca_state, [\"CT\", \"KY\", \"WI\"])) or vortex.in_list($.ca_state, [\"AR\", \"IA\", \"LA\"]))",
                                                                                                         "($.ca_country = \"United States\")"
                                                                                                     ],
                                                                                                     "Projections": [

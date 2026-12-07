@@ -2,7 +2,10 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::cell::Cell;
+use std::env;
 use std::fmt;
+use std::fs;
+use std::sync::LazyLock;
 
 use arbitrary::Arbitrary;
 use arbitrary::Unstructured;
@@ -13,9 +16,6 @@ use rand::rngs::Xoshiro256PlusPlus;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
-use vortex_array::arrays::arbitrary::ArbitraryArray;
-use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
-use vortex_array::arrays::arbitrary::ArbitraryWith;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_file::EOF_SIZE;
@@ -26,6 +26,7 @@ use vortex_file::flatbuffers::footer as fb;
 use crate::FUZZ_FILE_ARRAY_MAX_LEN;
 use crate::RUNTIME;
 use crate::SESSION;
+use crate::array::arbitrary_array;
 use crate::file::WriteSettings;
 use crate::file::has_duplicate_field_names;
 use crate::file::report_on_panic;
@@ -138,11 +139,7 @@ impl fmt::Debug for FuzzFileCorruption {
 
 impl<'a> Arbitrary<'a> for FuzzFileCorruption {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let config = ArbitraryArrayConfig {
-            dtype: None,
-            len: 0..=FUZZ_FILE_ARRAY_MAX_LEN,
-        };
-        let array = ArbitraryArray::arbitrary_with_config(u, &config)?.0;
+        let array = arbitrary_array(u, 0..=FUZZ_FILE_ARRAY_MAX_LEN)?;
         Ok(Self {
             array,
             seed: u.arbitrary()?,
@@ -175,20 +172,62 @@ pub fn run_file_corruption(fuzz: FuzzFileCorruption, read: ReadCorrupted) -> Vor
         .write(&mut file, array.to_array_iterator())?;
 
     let targets = Targets::new(&file).vortex_expect("written file has a footer");
+    read_corruption_sets(&file, &targets, u64::from(seed), read);
+    Ok(true)
+}
 
+static FILES: LazyLock<Vec<(Vec<u8>, Targets)>> = LazyLock::new(|| {
+    let dir = env::args()
+        .find_map(|arg| arg.strip_prefix("--corruption-files=").map(str::to_owned))
+        .vortex_expect("--corruption-files=<directory> is passed");
+    let mut paths: Vec<_> = fs::read_dir(dir)
+        .vortex_expect("corruption files directory is readable")
+        .map(|entry| entry.vortex_expect("directory entry is readable").path())
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            let file = fs::read(path).vortex_expect("corruption file is readable");
+            let targets = Targets::new(&file).vortex_expect("corruption file has a footer");
+            (file, targets)
+        })
+        .collect()
+});
+
+pub fn run_prepared_corruption(data: &[u8], read: ReadCorrupted) {
+    // This is a hack to unblock fuzzer. Inputs like this, including empty
+    // data, make fuzzer immediately crash with an OOM which is a genuine bug
+    // but doesn't help discover other errors. Remove when this is fixed:
+    // https://github.com/vortex-data/vortex/issues/12173
+    // https://github.com/vortex-data/vortex/issues/12244
+    if data.len() <= size_of::<u16>() {
+        return;
+    }
+    let (selector, seed): (u16, u64) = Unstructured::new(data).arbitrary().unwrap_or_default();
+    let (file, targets) = &FILES[usize::from(selector) % FILES.len()];
+    read_corruption_sets(file, targets, seed, read);
+}
+
+fn read_corruption_sets(file: &[u8], targets: &Targets, seed: u64, read: ReadCorrupted) {
     report_on_panic(|| {
         for (position, corruption) in CURRENT_SET.get().into_iter().flatten() {
             eprintln!("corruption {position} {corruption:?}");
         }
     });
 
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(u64::from(seed));
+    // Technically this approach makes fuzzer mutator useless as any seed
+    // change implies completely different corruptions. However, in this
+    // fuzzer we don't actually care about composing corruptions. We do care
+    // about speed. Seed + rng compared to a seed-only corruption solution
+    // finds roughly 3x more errors during same fuzzing time
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
     let mut ctx = SESSION.create_execution_ctx();
     for _ in 0..CORRUPTION_SETS {
         let mut entropy = [0u8; SET_ENTROPY_BYTES];
         rng.fill(&mut entropy);
         let mut u = Unstructured::new(&entropy);
-        let mut corrupted = file.clone();
+        let mut corrupted = file.to_vec();
         let mut applied = [None; MAX_CORRUPTIONS];
         let len = u.int_in_range(1..=MAX_CORRUPTIONS).unwrap_or(1);
         for slot in applied.iter_mut().take(len) {
@@ -199,7 +238,6 @@ pub fn run_file_corruption(fuzz: FuzzFileCorruption, read: ReadCorrupted) -> Vor
         read(&mut ctx, corrupted).ok();
     }
     CURRENT_SET.set([None; MAX_CORRUPTIONS]);
-    Ok(true)
 }
 
 fn postscript(file: &[u8]) -> Option<fb::Postscript<'_>> {
