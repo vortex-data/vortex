@@ -163,7 +163,7 @@ jobs:
               AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_FUZZ_SECRET_ACCESS_KEY }}
               AWS_REGION: "us-east-1"
               AWS_ENDPOINT_URL: "https://01e9655179bbec953276890b183039bc.r2.cloudflarestorage.com"
-            run: .github/scripts/restore-fuzz-corpus.sh explore
+            run: .github/scripts/fuzz/restore-corpus.sh explore
 
       - name: Extract precompiled fuzzer
         if: inputs.fuzzer_artifact != ''
@@ -179,13 +179,13 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_FUZZ_SECRET_ACCESS_KEY }}
           AWS_REGION: "us-east-1"
           AWS_ENDPOINT_URL: "https://01e9655179bbec953276890b183039bc.r2.cloudflarestorage.com"
-        run: .github/scripts/run-fuzzer.sh
+        run: .github/scripts/fuzz/run.sh
         continue-on-error: true
 
       - name: Check for crashes
         id: check
         if: always()
-        run: .github/scripts/check-fuzz-crashes.sh
+        run: .github/scripts/fuzz/check-crashes.sh
 
       - name: Archive crash artifacts
         id: upload_artifacts
@@ -204,7 +204,7 @@ jobs:
         env:
           MAX_CORPUS_FILES: 2000
           MINIMIZE_DEADLINE: 600
-        run: .github/scripts/minimize-fuzz-corpus.sh
+        run: .github/scripts/fuzz/minimize-corpus.sh
         continue-on-error: true
 
       - name: Persist corpus
@@ -215,7 +215,7 @@ jobs:
           AWS_REGION: "us-east-1"
           AWS_ENDPOINT_URL: "https://01e9655179bbec953276890b183039bc.r2.cloudflarestorage.com"
         run: >-
-          .github/scripts/checkpoint-fuzz-corpus.sh
+          .github/scripts/fuzz/checkpoint-corpus.sh
           "fuzz/corpus/$FUZZ_NAME" "${FUZZ_NAME}_corpus.tar.zst" "$RUNNER_TEMP/${FUZZ_NAME}.etag"
 
       - name: Reproduce crash for full output
@@ -223,7 +223,7 @@ jobs:
         timeout-minutes: 20
         env:
           REPRO_JOBS: ${{ inputs.jobs }}
-        run: .github/scripts/reproduce-fuzz-crash.sh
+        run: .github/scripts/fuzz/reproduce-crash.sh
 
       - name: Archive fuzzer output log
         if: always() && steps.fuzz.outcome != 'skipped'

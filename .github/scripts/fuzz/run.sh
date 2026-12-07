@@ -25,7 +25,7 @@ checkpoint_loop() {
     current=$(corpus_size)
     [ "$current" -eq "$saved" ] && continue
     echo "Checkpointing $current corpus entries for $FUZZ_NAME"
-    if .github/scripts/checkpoint-fuzz-corpus.sh \
+    if .github/scripts/fuzz/checkpoint-corpus.sh \
       "$CORPUS_DIR" "$CORPUS_KEY" "$CORPUS_ETAG_FILE"; then
       saved=$current
     else

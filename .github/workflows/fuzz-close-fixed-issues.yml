@@ -68,7 +68,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EXTRA_ENV: ${{ matrix.extra_env || '' }}
         run: >
-          python3 .github/scripts/close_fixed_fuzzer_issues.py
+          python3 .github/scripts/fuzz/close-fixed-issues.py
           --target ${{ matrix.target }}
           ${{ matrix.extra_features && format('--features {0}', matrix.extra_features) || '' }}
           ${{ inputs.dry_run && '--dry-run' || '' }}
