@@ -125,9 +125,16 @@ impl LayoutStrategy for LegacyStatsStrategy {
             .into_array()
             .to_array_stream()
             .sequenced(eof.split_off());
+        // The zone map compresses at its own ratio, which must not change the ratio of the column.
         let zones_layout = self
             .stats
-            .write_stream(ctx, Arc::clone(&segment_sink), stats_stream, eof, session)
+            .write_stream(
+                ctx.with_child_scope(),
+                Arc::clone(&segment_sink),
+                stats_stream,
+                eof,
+                session,
+            )
             .await?;
 
         Ok(LegacyStatsLayout::try_new(data_layout, zones_layout, block_size, stats)?.into_layout())
