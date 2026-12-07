@@ -412,7 +412,24 @@ fn compare_satisfy(
         CompareOperator::Lte => max(lhs, session)
             .zip(min(rhs, session))
             .map(|(a, b)| cmp(CompareOperator::Lte, a, b)),
-        CompareOperator::Eq | CompareOperator::NotEq => None,
+        CompareOperator::Eq => min(lhs, session)
+            .zip(max(rhs, session))
+            .zip(max(lhs, session).zip(min(rhs, session)))
+            .map(|((min_lhs, max_rhs), (max_lhs, min_rhs))| {
+                and(
+                    cmp(CompareOperator::Eq, min_lhs, max_rhs),
+                    cmp(CompareOperator::Eq, max_lhs, min_rhs),
+                )
+            }),
+        CompareOperator::NotEq => {
+            let left = min(lhs, session)
+                .zip(max(rhs, session))
+                .map(|(a, b)| cmp(CompareOperator::Gt, a, b));
+            let right = min(rhs, session)
+                .zip(max(lhs, session))
+                .map(|(a, b)| cmp(CompareOperator::Gt, a, b));
+            or_collect(left.into_iter().chain(right))
+        }
     };
     let Some(value_predicate) = value_predicate else {
         return Ok(None);
@@ -737,7 +754,10 @@ mod tests {
             gt(stat(col("a"), Stat::Min), lit(10)),
             gt(lit(10), stat(col("a"), Stat::Max)),
         ),
-        None
+        Some(and(
+            eq(stat(col("a"), Stat::Min), lit(10)),
+            eq(stat(col("a"), Stat::Max), lit(10)),
+        ))
     )]
     #[case::not_eq(
         CompareOperator::NotEq,
@@ -745,7 +765,10 @@ mod tests {
             eq(stat(col("a"), Stat::Min), lit(10)),
             eq(stat(col("a"), Stat::Max), lit(10)),
         ),
-        None
+        Some(or(
+            gt(stat(col("a"), Stat::Min), lit(10)),
+            gt(lit(10), stat(col("a"), Stat::Max)),
+        ))
     )]
     fn test_rewrites_comparison_falsifier_and_satisfier(
         #[case] op: CompareOperator,
@@ -802,6 +825,65 @@ mod tests {
                     stat(col("f"), Stat::NullCount),
                     lit(0u64),
                     gt(stat(col("f"), Stat::Min), lit(1.0f32)),
+                ),
+            )))?
+        );
+        // `Eq` and `NotEq` satisfiers preserve the predicate's CompareMode and require NaN guards.
+        assert_eq!(
+            satisfy(&compare_with_mode(
+                CompareOperator::Eq,
+                mode,
+                col("f"),
+                lit(-0.0f32),
+            ))?,
+            bind_opt(Some(and(
+                eq(stat(col("f"), Stat::NaNCount), lit(0u64)),
+                cmp_satisfier(
+                    stat(col("f"), Stat::NullCount),
+                    lit(0u64),
+                    and(
+                        compare_with_mode(
+                            CompareOperator::Eq,
+                            mode,
+                            stat(col("f"), Stat::Min),
+                            lit(-0.0f32),
+                        ),
+                        compare_with_mode(
+                            CompareOperator::Eq,
+                            mode,
+                            stat(col("f"), Stat::Max),
+                            lit(-0.0f32),
+                        ),
+                    ),
+                ),
+            )))?
+        );
+        assert_eq!(
+            satisfy(&compare_with_mode(
+                CompareOperator::NotEq,
+                mode,
+                col("f"),
+                lit(-0.0f32),
+            ))?,
+            bind_opt(Some(and(
+                eq(stat(col("f"), Stat::NaNCount), lit(0u64)),
+                cmp_satisfier(
+                    stat(col("f"), Stat::NullCount),
+                    lit(0u64),
+                    or(
+                        compare_with_mode(
+                            CompareOperator::Gt,
+                            mode,
+                            stat(col("f"), Stat::Min),
+                            lit(-0.0f32),
+                        ),
+                        compare_with_mode(
+                            CompareOperator::Gt,
+                            mode,
+                            lit(-0.0f32),
+                            stat(col("f"), Stat::Max),
+                        ),
+                    ),
                 ),
             )))?
         );
