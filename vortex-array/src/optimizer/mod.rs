@@ -322,24 +322,6 @@ impl<'a> Optimizer<'a> {
         reduce_parent_with_kernels(self.kernels, parent, child, slot_idx)
     }
 
-    /// Optimizes the subtree of `root` top down, with one frame per node whose subtree is being
-    /// optimized.
-    ///
-    /// A frame first runs the rules of its node to fixpoint. The rules get the first try, on
-    /// children that can still be lazy, so a rule that drops or replaces a child does not pay to
-    /// optimize that child's subtree first. After each rewrite, the nodes that the rewrite built
-    /// are optimized before the next pass. Rules and constructors build lazy arrays at any depth,
-    /// and optimizing them first keeps the optimizer from undoing one rule with its inverse:
-    /// `slice(get_item(s))` and `get_item(slice(s))` rewrite into each other until the inner
-    /// `slice(s)` collapses into the encoding of `s`.
-    ///
-    /// At the fixpoint, the frame optimizes the children that were never optimized. If a child
-    /// changed its encoding, a parent rule keyed on that encoding can apply now, so the frame runs
-    /// the rules of its node again. A child that is already optimized is kept without a visit to
-    /// its subtree, which skips the subtrees that a rule carries over from the array it rewrote.
-    ///
-    /// The walk keeps its own stack, so a lazy tree deeper than the thread's stack allows, such as
-    /// a chain of thousands of nested scalar functions, still optimizes.
     fn run(&mut self, root: OptimizeFrame) -> VortexResult<ArrayRef> {
         let mut stack: SmallVec<[OptimizeFrame; 8]> = smallvec![root];
 
