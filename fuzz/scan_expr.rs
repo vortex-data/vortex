@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::iter;
 use std::sync::Arc;
 
 use arbitrary::Error::IncorrectFormat;
@@ -34,6 +35,7 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::NumericOperator;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
@@ -96,28 +98,29 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
         let Ok((projection, filter)) = get_projection_filter(root) else {
             continue;
         };
-        let mut once = |optimize: bool| -> VortexResult<Vec<ArrayRef>> {
-            let (projection, filter) = if optimize {
-                let filter = filter.as_ref().map(BoundExpression::optimize_recursive);
-                (projection.optimize_recursive()?, filter.transpose()?)
-            } else {
-                (projection.clone(), filter.clone())
-            };
+        let collect = |projection, filter, ctx: &mut ExecutionCtx| -> VortexResult<Vec<ArrayRef>> {
             scan(&file, projection, filter)?
-                .map(|batch| {
-                    Ok(batch?
-                        .execute::<RecursiveCanonical>(&mut ctx)?
-                        .0
-                        .into_array())
-                })
+                .map(|batch| Ok(batch?.execute::<RecursiveCanonical>(ctx)?.0.into_array()))
                 .collect()
         };
-        let plain = once(false);
-        let optimized = once(true);
+        let plain = collect(projection.clone(), filter.clone(), &mut ctx);
+        let optimized = optimize(&projection, filter.as_ref())
+            .and_then(|(projection, filter)| collect(projection, filter, &mut ctx));
         let difference = match (plain, optimized) {
             (Err(_), Err(_)) => None,
             (Ok(_), Err(error)) => Some(format!("only optimized scan failed: {error}")),
-            (Err(error), Ok(_)) => Some(format!("only plain scan failed: {error}")),
+            (Err(error), Ok(optimized)) => {
+                let mut explained = false;
+                for (projection, filter) in without_dropped(&projection, filter.as_ref())? {
+                    if let Ok(plain) = collect(projection, filter, &mut ctx)
+                        && difference(plain, optimized.clone(), &mut ctx)?.is_none()
+                    {
+                        explained = true;
+                        break;
+                    }
+                }
+                (!explained).then(|| format!("only plain scan failed: {error}"))
+            }
             (Ok(plain), Ok(optimized)) => difference(plain, optimized, &mut ctx)?,
         };
         if let Some(difference) = difference {
@@ -126,6 +129,97 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
         }
     }
     Ok(true)
+}
+
+fn optimize(
+    projection: &BoundExpression,
+    filter: Option<&BoundExpression>,
+) -> VortexResult<(BoundExpression, Option<BoundExpression>)> {
+    let filter = filter.map(BoundExpression::optimize_recursive);
+    Ok((projection.optimize_recursive()?, filter.transpose()?))
+}
+
+/// Returns the projection and filter with a zero literal in place of a fallible subexpression,
+/// once for each fallible subexpression that the optimizer dropped.
+///
+/// Simplification drops an argument that cannot change the result, such as the fill value of a
+/// `fill_null` over a non-nullable input, or `x` in `false AND x`. The plain scan still evaluates
+/// that argument, so only the plain scan fails when the argument fails. Once the argument is
+/// replaced, the plain scan must succeed and agree with the optimized scan.
+///
+/// The roots of the projection and filter are never replaced: the optimizer rewrites them but
+/// cannot drop them.
+fn without_dropped(
+    projection: &BoundExpression,
+    filter: Option<&BoundExpression>,
+) -> VortexResult<Vec<(BoundExpression, Option<BoundExpression>)>> {
+    let (optimized_projection, optimized_filter) = optimize(projection, filter)?;
+    let kept = iter::once(&optimized_projection)
+        .chain(&optimized_filter)
+        .flat_map(fallible)
+        .map(|expr| expr.to_string())
+        .collect_vec();
+    iter::once(projection)
+        .chain(filter)
+        .flat_map(|root| root.children().iter().flat_map(fallible))
+        .filter(|expr| has_zero(expr.dtype()) && !kept.contains(&expr.to_string()))
+        .unique_by(ToString::to_string)
+        .map(|dropped| {
+            let zero = BoundExpression::literal(Scalar::zero_value(dropped.dtype()));
+            let filter = filter.map(|filter| replace(filter, &dropped, &zero));
+            Ok((replace(projection, &dropped, &zero)?, filter.transpose()?))
+        })
+        .collect()
+}
+
+/// Returns `expr` with every subexpression that prints like `target`, and has its dtype, replaced
+/// by `with`.
+fn replace(
+    expr: &BoundExpression,
+    target: &BoundExpression,
+    with: &BoundExpression,
+) -> VortexResult<BoundExpression> {
+    if expr.dtype() == target.dtype() && expr.to_string() == target.to_string() {
+        return Ok(with.clone());
+    }
+    let children = expr
+        .children()
+        .iter()
+        .map(|child| replace(child, target, with));
+    expr.clone()
+        .with_children(children.collect::<VortexResult<Vec<_>>>()?)
+}
+
+/// Returns whether [`Scalar::zero_value`] returns a value for `dtype` rather than panicking.
+fn has_zero(dtype: &DType) -> bool {
+    match dtype {
+        DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::Utf8(_)
+        | DType::Binary(_)
+        | DType::List(..)
+        | DType::Map(..) => true,
+        DType::FixedSizeList(element, ..) => has_zero(element),
+        DType::Struct(fields, _) => fields.fields().all(|field| has_zero(&field)),
+        DType::Null
+        | DType::FixedSizeBinary(..)
+        | DType::Union(..)
+        | DType::Variant(_)
+        | DType::Extension(_) => false,
+    }
+}
+
+/// Returns `expr` and its descendants whose function can raise an error, in pre-order.
+fn fallible(expr: &BoundExpression) -> Vec<BoundExpression> {
+    let own = expr
+        .as_scalar()
+        .is_some_and(|function| !function.signature().is_infallible());
+    let children = expr.children().iter().flat_map(fallible);
+    own.then(|| expr.clone())
+        .into_iter()
+        .chain(children)
+        .collect()
 }
 
 fn difference(
@@ -582,4 +676,39 @@ fn variant_get(node: &mut Node<'_>, goal: &DType) -> Call {
     let dtype = (!goal.is_variant()).then(|| goal.as_nullable());
     let variant = DType::Variant(Nullability::Nullable);
     (vx::variant_get(hole(), path, dtype), vec![variant])
+}
+
+#[cfg(test)]
+mod tests {
+    use libfuzzer_sys::Corpus;
+    use vortex::layout::scan::v2::ScanBuilder;
+    use vortex_file::v2::ScanDriver;
+    use vortex_io::runtime::BlockingRuntime;
+    use vortex_io::session::RuntimeSessionExt;
+
+    use super::run_file_scan_expr;
+    use crate::RUNTIME;
+    use crate::SESSION;
+
+    /// The filter casts `-46i8` to `decimal(74, -23)` in the fill value of a `fill_null` over a
+    /// non-nullable literal. The plain scan fails on that cast, which the optimizer drops.
+    #[test]
+    fn plain_scan_fails_in_dropped_fill_value() {
+        const INPUT: &[u8] = &[
+            0x23, 0x00, 0xff, 0x2c, 0xff, 0xff, 0x0b, 0xc7, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+            0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+            0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+            0x03, 0x00, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x0a, 0xe8, 0xc8, 0x00,
+            0xbd, 0x3f, 0xff, 0x00, 0x00, 0x05, 0xff, 0xff, 0xff,
+        ];
+        let corpus = run_file_scan_expr(INPUT, |file, projection, filter| {
+            let scan = ScanBuilder::new(SESSION.clone(), file.scan_file())
+                .with_projection(projection)
+                .with_some_filter(filter);
+            let driver = ScanDriver::new(SESSION.handle(), 2, true);
+            Ok(RUNTIME.block_on_stream(driver.run(scan)))
+        });
+        assert!(matches!(corpus, Corpus::Keep));
+    }
 }
