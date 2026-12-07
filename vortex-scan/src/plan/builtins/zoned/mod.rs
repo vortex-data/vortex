@@ -25,10 +25,12 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_expr::BoundExpression;
+use vortex_expr::lambda::row_count::RowCount;
 use vortex_expr::stats::stat_fn::StatFn;
 use vortex_expr::traversal::NodeExt;
 use vortex_expr::traversal::Transformed;
 use vortex_expr::traversal::TraversalOrder;
+use vortex_expr::traversal::pre_order_visit_down;
 use vortex_functions::dynamic::DynamicExprUpdates;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -487,6 +489,22 @@ fn inspect_stat_refs(expression: &BoundExpression) -> VortexResult<(bool, bool)>
 /// Whether `expression` contains any unresolved [`StatFn`] node.
 pub(crate) fn contains_stat_fn(expression: &BoundExpression) -> VortexResult<bool> {
     Ok(inspect_stat_refs(expression)?.0)
+}
+
+/// Whether `expression` contains a [`RowCount`] placeholder, which only a zone map substitutes.
+pub(crate) fn contains_row_count(expression: &BoundExpression) -> VortexResult<bool> {
+    let mut found = false;
+    pre_order_visit_down(expression, |node: &BoundExpression| {
+        found |= node
+            .as_scalar()
+            .is_some_and(|scalar_fn| scalar_fn.is::<RowCount>());
+        Ok(if found {
+            TraversalOrder::Stop
+        } else {
+            TraversalOrder::Continue
+        })
+    })?;
+    Ok(found)
 }
 
 /// Whether `eval` is a boolean expression over abstract statistics alone, which a zone table can
