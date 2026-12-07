@@ -29,6 +29,6 @@ jobs:
       # CUDA driver/device mappings exceed a 2 GiB process RSS cap.
       rss_limit_mb: 0
       report: true
-      # fuzzer-fix-automation runs on ubuntu-latest without a GPU and cannot reproduce CUDA crashes.
+      # fuzz-fix-issue runs on ubuntu-latest without a GPU and cannot reproduce CUDA crashes.
       attempt_fix: false
     secrets: inherit
