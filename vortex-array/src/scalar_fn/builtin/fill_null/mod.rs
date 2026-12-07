@@ -165,11 +165,6 @@ impl ScalarFnVTable for FillNull {
             return Ok(Canonical::empty(&dtype).into_array());
         };
 
-        vortex_ensure!(
-            !fill_scalar.is_null(),
-            "fill_null requires a non-null fill value"
-        );
-
         if fill_was_lazy {
             // Hand the rebuilt node back with a constant fill so the input's FillNull
             // kernels (including those registered by vortex-functions) get a chance.
