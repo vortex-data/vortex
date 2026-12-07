@@ -230,6 +230,11 @@ impl LayoutStrategy for StructStrategy {
                 } else {
                     ctx.clone()
                 };
+                let ctx = if is_validity {
+                    ctx
+                } else {
+                    ctx.with_field(name.clone())
+                };
                 let segment_sink = Arc::clone(&segment_sink);
                 handle.spawn_nested(move |_| {
                     // Validity is written through the validity strategy; every other field
@@ -266,7 +271,7 @@ impl LayoutStrategy for StructStrategy {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::num::NonZeroU32;
 
     use vortex_array::ArrayContext;
     use vortex_array::ArrayRef;
@@ -299,10 +304,7 @@ mod tests {
             Arc::new(ZonedStrategy::new(
                 ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                 FlatLayoutStrategy::default(),
-                ZonedLayoutOptions {
-                    block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
-                    ..Default::default()
-                },
+                ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
             )),
         );
         let is_nullable = validity.nullability().is_nullable();
@@ -339,10 +341,7 @@ mod tests {
             Arc::new(ZonedStrategy::new(
                 ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                 FlatLayoutStrategy::default(),
-                ZonedLayoutOptions {
-                    block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
-                    ..Default::default()
-                },
+                ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
             )),
         );
         let (ptr, eof) = SequenceId::root().split();

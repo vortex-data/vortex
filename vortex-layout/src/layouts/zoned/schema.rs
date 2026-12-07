@@ -15,6 +15,8 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
 
+use crate::layouts::file_stats::contains_variant;
+
 /// Resolve a stored aggregate spec, returning `Ok(None)` for an unknown aggregate ID when the
 /// session allows unknown plugins.
 ///
@@ -105,6 +107,17 @@ pub(crate) fn aggregate_state_dtype(
             None
         }
     })
+}
+
+/// The dtype of the state that a zone map of a `column_dtype` column stores for `aggregate_fn`,
+/// or `None` if it cannot store one.
+pub(crate) fn zone_map_state_dtype(
+    column_dtype: &DType,
+    aggregate_fn: &AggregateFnRef,
+) -> Option<DType> {
+    aggregate_state_dtype(column_dtype, aggregate_fn)
+        // A variant state has no builder, so a zone map cannot hold it.
+        .filter(|state_dtype| !contains_variant(state_dtype))
 }
 
 pub(crate) fn default_bounded_stat_max_bytes() -> std::num::NonZeroUsize {

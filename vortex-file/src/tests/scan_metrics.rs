@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::num::NonZeroUsize;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::Ordering;
@@ -60,10 +60,7 @@ async fn scan_file(values: [[i32; 2]; 4]) -> VortexResult<VortexFile> {
         Arc::new(ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(2).unwrap(),
-                ..Default::default()
-            },
+            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(2).unwrap()),
         )),
     );
     let mut buffer = ByteBufferMut::empty();

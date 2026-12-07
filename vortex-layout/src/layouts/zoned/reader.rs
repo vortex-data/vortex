@@ -251,6 +251,7 @@ impl LayoutReader for ZonedReader {
 
 #[cfg(test)]
 mod test {
+    use std::num::NonZeroU32;
     use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::sync::LazyLock;
@@ -334,10 +335,7 @@ mod test {
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
-                ..Default::default()
-            },
+            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
         );
         let array_stream = ChunkedArray::from_iter([
             buffer![1, 2, 3].into_array(),
@@ -423,10 +421,7 @@ mod test {
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
-                ..Default::default()
-            },
+            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
         );
         let array_stream = ChunkedArray::from_iter([
             PrimitiveArray::new(

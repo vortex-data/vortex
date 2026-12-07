@@ -6,6 +6,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use vortex_array::ArrayContext;
 use vortex_array::aggregate_fn::AggregateFnId;
+use vortex_array::dtype::Field;
+use vortex_array::dtype::FieldPath;
 use vortex_error::VortexResult;
 use vortex_io::Backpressure;
 use vortex_session::VortexSession;
@@ -28,6 +30,7 @@ pub struct LayoutWriterContext {
     allowed_aggregates: Option<Arc<HashSet<AggregateFnId>>>,
     allowed_layouts: Option<Arc<HashSet<LayoutId>>>,
     nullable_ancestor: bool,
+    field_path: FieldPath,
     backpressure: Backpressure,
 }
 
@@ -44,6 +47,7 @@ impl LayoutWriterContext {
             allowed_aggregates: None,
             allowed_layouts: None,
             nullable_ancestor: false,
+            field_path: FieldPath::root(),
             backpressure,
         }
     }
@@ -100,6 +104,19 @@ impl LayoutWriterContext {
     /// Returns whether a nullable container above this write may hide some of its values.
     pub fn has_nullable_ancestor(&self) -> bool {
         self.nullable_ancestor
+    }
+
+    /// Marks this write as the child `field` of the column written so far.
+    pub fn with_field(self, field: impl Into<Field>) -> Self {
+        Self {
+            field_path: self.field_path.push(field),
+            ..self
+        }
+    }
+
+    /// Returns the path from the root of the write to the column this write produces.
+    pub fn field_path(&self) -> &FieldPath {
+        &self.field_path
     }
 
     /// Returns the array serialization context.

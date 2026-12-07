@@ -698,7 +698,7 @@ impl LayoutReader for StructReader {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::num::NonZeroU32;
     use std::sync::Arc;
     use std::sync::OnceLock;
 
@@ -2439,10 +2439,7 @@ mod tests {
         let zoned = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(3).unwrap(),
-                ..Default::default()
-            },
+            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).unwrap()),
         );
         let strategy = TableStrategy::new(Arc::new(FlatLayoutStrategy::default()), Arc::new(zoned));
         let chunk = |a: [i32; 3], b: [i32; 3]| {

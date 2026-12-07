@@ -53,8 +53,7 @@ use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 
-use crate::layouts::file_stats::contains_variant;
-use crate::layouts::zoned::schema::aggregate_state_dtype;
+use crate::layouts::zoned::schema::zone_map_state_dtype;
 
 /// Builds a zone table from chunks that need not align with zone boundaries.
 ///
@@ -103,13 +102,7 @@ impl AggregateStatsAccumulator {
         let builders = aggregate_fns
             .iter()
             .filter_map(|aggregate_fn| {
-                let partial_dtype = aggregate_state_dtype(dtype, aggregate_fn)?;
-
-                // A variant state has no builder, so a zone map cannot hold it.
-                if contains_variant(&partial_dtype) {
-                    return None;
-                }
-
+                let partial_dtype = zone_map_state_dtype(dtype, aggregate_fn)?;
                 Some(AggregateStatsArrayBuilder::new(
                     aggregate_fn.clone(),
                     &partial_dtype.as_nullable(),

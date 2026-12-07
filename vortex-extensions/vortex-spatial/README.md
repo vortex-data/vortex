@@ -81,26 +81,29 @@ let options = session
 
 `with_file_statistics` replaces the default list, so include any other aggregates the application needs. File statistics accumulate the box across incoming batches and store it in the footer independently of zone maps. Consumers select the column with `FileStatistics::get_by_path` and request `GeometryAabb.bind(EmptyOptions)` from its `AggregateStats`. The value is a native `geoarrow.box`. Null geometries contribute no extent. Empty geometries and `NaN` coordinates can widen the bounds to the whole plane to keep pruning conservative. The legacy file statistics format cannot store geometry bounds, so `include_nested_statistics()` is required.
 
-For zone bounds, explicitly configure `ZonedLayoutOptions::aggregate_fns`:
+For zone bounds, explicitly set the aggregates of the geometry column's zone map in `ZonedLayoutOptions`:
 
 ```rust
-use std::sync::Arc;
+use std::num::NonZeroU32;
 
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::dtype::FieldPath;
+use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_spatial::aggregate_fn::GeometryAabb;
 
-let options = ZonedLayoutOptions {
-    aggregate_fns: Some(Arc::from([
-        GeometryAabb.bind(EmptyOptions),
-        NullCount.bind(EmptyOptions),
-    ])),
-    ..Default::default()
-};
+let zone_len = NonZeroU32::new(8192).unwrap();
+let options = ZonedLayoutOptions::default().override_zone_maps_for_field(
+    FieldPath::from_name("geometry"),
+    [ZoneMapOptions::new(
+        zone_len,
+        [GeometryAabb.bind(EmptyOptions), NullCount.bind(EmptyOptions)],
+    )],
+);
 ```
 
-Pass these options to `ZonedStrategy::new`. Its input must have one chunk per zone, matching `block_size` except for the final chunk; use `RepartitionStrategy` to establish these boundaries. For a geometry field in a table, attach that strategy with `WriteStrategyBuilder::with_field_writer` and pass the built strategy to `with_strategy`. This aggregate list also replaces the zone defaults. The [containment tests](src/prune/contains.rs) show how to write a file with zone bounds and use them to prune zones.
+Pass these options to `WriteStrategyBuilder::with_zoned`, or to `ZonedStrategy::new` when building a strategy by hand. The input chunks of a `ZonedStrategy` need not line up with the zones. This aggregate list replaces the zone defaults for the column, and a write fails if an aggregate has no state for the column's dtype. To set the zone maps of every geometry column by dtype, without naming field paths, use `override_zone_maps_for_type` or `override_type_zone_maps_with`. The [containment tests](src/prune/contains.rs) show how to write a file with zone bounds and use them to prune zones.
 
 On reads, initialize the spatial extension on the reader's session as well. Filters passed to `VortexFile::scan` automatically use the registered pruning rules and available file or zone statistics. Registering a compute function does not give it a pruning rule. The current spatial rules support:
 
