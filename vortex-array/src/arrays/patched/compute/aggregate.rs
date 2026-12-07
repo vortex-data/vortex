@@ -66,14 +66,15 @@ fn replaced_rows(array: ArrayView<'_, Patched>, ctx: &mut ExecutionCtx) -> Vorte
 }
 
 /// Count the rows of `array` that `count` matches: the base's count, less that of the replaced
-/// base rows, plus that of the patches.
+/// base rows from [`replaced_rows`], plus that of the patches.
 fn replaced_count(
     array: ArrayView<'_, Patched>,
+    replaced: &ArrayRef,
     count: fn(&ArrayRef, &mut ExecutionCtx) -> VortexResult<usize>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<usize> {
     let base = count(array.inner(), ctx)?;
-    let replaced = count(&replaced_rows(array, ctx)?, ctx)?;
+    let replaced = count(replaced, ctx)?;
     Ok(base - replaced + count(array.patch_values(), ctx)?)
 }
 
@@ -92,7 +93,7 @@ fn patched_null_count(
         };
         return Ok(fill_nulls + null_count(array.patch_values(), ctx)?);
     }
-    replaced_count(array, null_count, ctx)
+    replaced_count(array, &replaced_rows(array, ctx)?, null_count, ctx)
 }
 
 /// `null_count` of a [`Patched`] array, from the base and patch null counts.
@@ -149,7 +150,7 @@ impl DynAggregateKernel for PatchedNanCountKernel {
                 };
                 fill_nans + nan_count(array.patch_values(), ctx)?
             }
-            None => replaced_count(array, nan_count, ctx)?,
+            None => replaced_count(array, &replaced_rows(array, ctx)?, nan_count, ctx)?,
         };
         Ok(Some(Scalar::primitive(nans as u64, NonNullable)))
     }
@@ -238,7 +239,8 @@ fn replaced_integer_sum(
     let Some(base) = integer_value(&sum(array.inner(), ctx)?)? else {
         return Ok(None);
     };
-    let Some(replaced) = integer_value(&sum(&replaced_rows(array, ctx)?, ctx)?)? else {
+    let replaced_rows = replaced_rows(array, ctx)?;
+    let Some(replaced) = integer_value(&sum(&replaced_rows, ctx)?)? else {
         return Ok(None);
     };
     let Some(patches) = integer_value(&sum(array.patch_values(), ctx)?)? else {
@@ -258,7 +260,13 @@ fn replaced_integer_sum(
     };
 
     if aggregate_fn.is::<SumV2>() {
-        let is_empty = patched_null_count(array, ctx)? == array.len();
+        // The base is not constant here, so count nulls from the replaced rows already taken.
+        let nulls = if array.dtype().is_nullable() {
+            replaced_count(array, &replaced_rows, null_count, ctx)?
+        } else {
+            0
+        };
+        let is_empty = nulls == array.len();
         return Ok(Some(SumV2::partial_from_sum(total, is_empty)?));
     }
     Ok(Some(total))
