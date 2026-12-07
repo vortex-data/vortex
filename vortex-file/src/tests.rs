@@ -30,6 +30,7 @@ use rstest::rstest;
 use tempfile::tempdir;
 use tokio::sync::watch;
 use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
@@ -3660,29 +3661,89 @@ async fn dict_probe_honours_configured_compressor() -> VortexResult<()> {
 
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
-async fn probe_compressor_override_is_independent() -> VortexResult<()> {
-    // Low-cardinality strings the default cascade would dict-encode.
+async fn dict_layout_can_be_disabled() -> VortexResult<()> {
+    // Low-cardinality strings the default strategy would dict-encode.
     let n = 32_768;
     let values: Vec<&str> = (0..n).map(|i| ["alpha", "beta", "gamma"][i % 3]).collect();
     let strings = VarBinArray::from(values).into_array();
-
-    let probe_without_dict = BtrBlocksCompressorBuilder::from_session(&SESSION)
-        .exclude_schemes([StringDictScheme.id()])
-        .build();
 
     let mut buf = ByteBufferMut::empty();
     let summary = SESSION
         .write_options()
         .with_strategy(
             crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
-                .with_probe_compressor(probe_without_dict)
+                .with_dict_layout(false)
                 .build(),
         )
         .write(&mut buf, strings.to_array_stream())
         .await?;
     assert!(
         !layout_has_dict(summary.footer().layout().as_ref()),
-        "probe override should disable the dict layout independently of the data/stats compressor"
+        "with_dict_layout(false) should disable the outer dict layout"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn with_compressor_respects_dict_layout_types() -> VortexResult<()> {
+    let n = 32_768;
+    let values: Vec<&str> = (0..n).map(|i| ["alpha", "beta", "gamma"][i % 3]).collect();
+    let strings = VarBinArray::from(values).into_array();
+
+    // A built BtrBlocksCompressor without StringDictScheme disables outer string dict layouts
+    // even when passed through `with_compressor`.
+    let no_string_dict = BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .exclude_schemes([StringDictScheme.id()])
+        .build();
+    let mut buf = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .with_strategy(
+            crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+                .with_compressor(no_string_dict)
+                .build(),
+        )
+        .write(&mut buf, strings.clone().to_array_stream())
+        .await?;
+    assert!(
+        !layout_has_dict(summary.footer().layout().as_ref()),
+        "BtrBlocksCompressor without StringDictScheme passed via with_compressor should not emit a dict layout"
+    );
+
+    // An opaque plugin compressor without custom `dict_layout_types` keeps outer dict layouts
+    // enabled by default and can still opt out with `with_dict_layout(false)`.
+    let passthrough = |chunk: &ArrayRef, _ctx: &mut ExecutionCtx| Ok(chunk.clone());
+    let mut buf = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .with_strategy(
+            crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+                .with_compressor(passthrough)
+                .build(),
+        )
+        .write(&mut buf, strings.clone().to_array_stream())
+        .await?;
+    assert!(
+        layout_has_dict(summary.footer().layout().as_ref()),
+        "custom CompressorPlugin should keep outer dict layouts enabled by default"
+    );
+
+    let mut buf = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .with_strategy(
+            crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+                .with_compressor(passthrough)
+                .with_dict_layout(false)
+                .build(),
+        )
+        .write(&mut buf, strings.to_array_stream())
+        .await?;
+    assert!(
+        !layout_has_dict(summary.footer().layout().as_ref()),
+        "with_dict_layout(false) should disable outer dict layouts for custom plugins"
     );
 
     Ok(())

@@ -552,11 +552,11 @@ pub fn cuda_write_strategy(session: &VortexSession, block_rows: usize) -> Arc<dy
         block_rows
     };
     let builder = BtrBlocksCompressorBuilder::from_session(session).only_cuda_compatible();
-    // An opaque compressor keeps IntDict; disabling the probe avoids u16-sized outer blocks.
+    // An opaque compressor keeps IntDict; disabling outer dict layout avoids u16-sized outer blocks.
     WriteStrategyBuilder::from_session(session)
         .with_flat_strategy(Arc::new(CudaFlatLayoutStrategy::default()))
         .with_compressor(builder.build())
-        .with_probe_compressor(BtrBlocksCompressorBuilder::empty().build())
+        .with_dict_layout(false)
         .with_row_block_size(block_rows)
         .with_data_block_target_bytes(None)
         .build()
