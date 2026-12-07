@@ -1413,6 +1413,8 @@ mod tests {
             Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(0)))),
         ));
         let mut opener = make_opener(store, TableSchema::from(Arc::clone(&schema)), Some(filter));
+        // Modulo stays in the residual filter when the DataFusion shim is disabled.
+        opener.expression_converter = Arc::new(DefaultExpressionConverter::default().native_only());
         opener.projection = ProjectionExprs::from_indices(&[schema.index_of("a")?], &schema);
         opener.projection_pushdown = projection_pushdown;
         opener.scan_v2 = scan_v2;

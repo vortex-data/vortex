@@ -82,6 +82,7 @@ use vortex::array::arrays::ConstantArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::StructArray as VortexStructArray;
 use vortex::array::builtins::ArrayBuiltins;
+use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
 use vortex::dtype::PType;
 use vortex::dtype::extension::ExtDTypeRef;
@@ -278,7 +279,7 @@ fn array_sum_expr(list: Arc<dyn PhysicalExpr>, schema: &Schema) -> DFResult<Arc<
 
 /// Plans `array_transform(list, (param) -> body)` as DataFusion does: the parameter is the list's
 /// element field, numbered after the columns of `schema` and any enclosing lambda's parameters.
-fn array_transform_expr(
+pub(super) fn array_transform_expr(
     list: Arc<dyn PhysicalExpr>,
     param: &str,
     index: usize,
@@ -323,6 +324,7 @@ fn get_field_expr(
 /// Whether the default converter accepts `expr` for native evaluation against `schema`.
 fn converts(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> DFResult<bool> {
     Ok(DefaultExpressionConverter::default()
+        .native_only()
         .try_convert(expr, schema)?
         .is_some())
 }
@@ -330,6 +332,7 @@ fn converts(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> DFResult<bool> {
 /// Convert `expr` natively, failing the test if the converter declines it.
 fn convert(expr: Arc<dyn PhysicalExpr>, schema: &Schema) -> DFResult<Expression> {
     DefaultExpressionConverter::default()
+        .native_only()
         .try_convert(&expr, schema)?
         .ok_or_else(|| exec_datafusion_err!("Expected native conversion for {expr}"))
 }
@@ -1596,11 +1599,9 @@ fn test_projection_ignores_unreferenced_unsupported_field() -> DFResult<()> {
         "sum",
     )]);
     let output_schema = projection.project_schema(&schema)?;
-    let processed = DefaultExpressionConverter::default().split_projection(
-        projection,
-        &schema,
-        &output_schema,
-    )?;
+    let processed = DefaultExpressionConverter::default()
+        .native_only()
+        .split_projection(projection, &schema, &output_schema)?;
     let a = get_item("a", root());
     let b = get_item("b", root());
     assert_eq!(
@@ -1945,10 +1946,24 @@ fn test_case_when_datafusion_vortex_equivalence() -> anyhow::Result<()> {
 }
 
 fn assert_native_matches(expr: Arc<dyn PhysicalExpr>, batch: RecordBatch) -> anyhow::Result<()> {
+    assert_matches(expr, batch, true)
+}
+
+fn assert_matches(
+    expr: Arc<dyn PhysicalExpr>,
+    batch: RecordBatch,
+    native_only: bool,
+) -> anyhow::Result<()> {
     let session = VortexSession::default();
-    let converted = DefaultExpressionConverter::new(session.clone())
+    let converter = DefaultExpressionConverter::new(session.clone());
+    let converter = if native_only {
+        converter.native_only()
+    } else {
+        converter
+    };
+    let converted = converter
         .try_convert(&expr, &batch.schema())?
-        .ok_or_else(|| anyhow::anyhow!("Expected native conversion for {expr}"))?;
+        .ok_or_else(|| anyhow::anyhow!("Expected conversion for {expr}"))?;
     for constant in [false, true] {
         let batches = if constant {
             (0..batch.num_rows()).map(|i| batch.slice(i, 1)).collect()
@@ -2650,6 +2665,7 @@ fn test_encoded_comparison_matches_datafusion(
             expr.evaluate(&batch)?;
             if last.is_null() && encoding.starts_with("ree") {
                 let converted = DefaultExpressionConverter::new(VortexSession::default())
+                    .native_only()
                     .try_convert(&expr, &schema)?;
                 assert!(converted.is_none(), "{expr} should stay in DataFusion");
             } else {
@@ -2665,7 +2681,7 @@ fn test_encoded_comparison_matches_datafusion(
 #[case::sub(DFOperator::Minus)]
 #[case::mul(DFOperator::Multiply)]
 #[case::div(DFOperator::Divide)]
-fn test_integer_arithmetic_pushdown_ignores_overflow_mode(
+fn test_integer_arithmetic_uses_native_division_and_df_overflow_modes(
     #[case] op: DFOperator,
     #[values(false, true)] checked: bool,
 ) -> DFResult<()> {
@@ -2679,6 +2695,13 @@ fn test_integer_arithmetic_pushdown_ignores_overflow_mode(
         .with_fail_on_overflow(checked),
     );
     assert!(converts(&expr, &schema)?);
+    let converted = DefaultExpressionConverter::default()
+        .try_convert(&expr, &schema)?
+        .ok_or_else(|| exec_datafusion_err!("Expected scan conversion for {expr}"))?;
+    assert_eq!(
+        converted.to_string().contains("datafusion.df_expression"),
+        op != DFOperator::Divide
+    );
     Ok(())
 }
 
@@ -2687,15 +2710,19 @@ fn test_integer_arithmetic_pushdown_ignores_overflow_mode(
 #[case::sub(DFOperator::Minus)]
 #[case::mul(DFOperator::Multiply)]
 #[case::div(DFOperator::Divide)]
-fn test_native_integer_arithmetic(
+fn test_scan_integer_arithmetic_matches_datafusion(
     #[case] op: DFOperator,
     #[values(false, true)] checked: bool,
 ) -> anyhow::Result<()> {
     let batch = arrow_array::record_batch!(
-        ("a", Int32, vec![Some(-12), Some(0), Some(12), None]),
-        ("b", Int32, vec![-2, 2, 2, 0])
+        (
+            "a",
+            Int32,
+            vec![Some(i32::MIN), Some(i32::MAX), Some(12), None]
+        ),
+        ("b", Int32, vec![-1, 2, 2, 0])
     )?;
-    assert_native_matches(
+    assert_matches(
         Arc::new(
             df_expr::BinaryExpr::new(
                 Arc::new(df_expr::Column::new("a", 0)),
@@ -2705,6 +2732,7 @@ fn test_native_integer_arithmetic(
             .with_fail_on_overflow(checked),
         ),
         batch,
+        false,
     )
 }
 
@@ -3062,7 +3090,7 @@ fn test_get_field_on_plugin_export_stays_in_datafusion(
 
     let source = Arc::new(df_expr::Column::new(column, schema.index_of(column)?));
     let expr = get_field_expr(source, path, &schema)?;
-    let converter = DefaultExpressionConverter::new(session);
+    let converter = DefaultExpressionConverter::new(session).native_only();
     assert!(converter.try_convert(&expr, &schema)?.is_none());
     Ok(())
 }
@@ -3107,7 +3135,7 @@ fn test_get_field_leaves_plugin_exported_child_in_datafusion(
 
     let source = Arc::new(df_expr::Column::new("holder", 0));
     let expr = get_field_expr(source, &["child"], &schema)?;
-    let converter = DefaultExpressionConverter::new(session);
+    let converter = DefaultExpressionConverter::new(session).native_only();
     assert!(converter.try_convert(&expr, &schema)?.is_none());
     Ok(())
 }
@@ -3668,7 +3696,9 @@ fn test_timestamp_cast_pushdown(
     ));
 
     assert_eq!(
-        DefaultExpressionConverter::default().try_convert(&cast, &schema)?,
+        DefaultExpressionConverter::default()
+            .native_only()
+            .try_convert(&cast, &schema)?,
         expected
     );
     Ok(())
@@ -3951,10 +3981,7 @@ fn test_variant_get_converts_to_native_extraction() -> anyhow::Result<()> {
 fn test_variant_get_keeps_other_paths_in_datafusion(#[case] path: &str) -> anyhow::Result<()> {
     let (schema, expr) = variant_get_expr(path)?;
 
-    assert_eq!(
-        DefaultExpressionConverter::default().try_convert(&expr, &schema)?,
-        None,
-    );
+    assert!(!converts(&expr, &schema)?);
     Ok(())
 }
 
@@ -3963,10 +3990,7 @@ fn test_strict_variant_get_stays_in_datafusion() -> anyhow::Result<()> {
     let (schema, expr) =
         variant_get_expr_named("variant_get", "$.commit.collection", DataType::Utf8View)?;
 
-    assert_eq!(
-        DefaultExpressionConverter::default().try_convert(&expr, &schema)?,
-        None,
-    );
+    assert!(!converts(&expr, &schema)?);
     Ok(())
 }
 
@@ -4006,10 +4030,7 @@ fn test_variant_get_keeps_nested_targets_in_datafusion(
 ) -> anyhow::Result<()> {
     let (schema, expr) = variant_get_expr_named("try_variant_get", "$.a", return_type)?;
 
-    assert_eq!(
-        DefaultExpressionConverter::default().try_convert(&expr, &schema)?,
-        None,
-    );
+    assert!(!converts(&expr, &schema)?);
     Ok(())
 }
 
@@ -4082,7 +4103,7 @@ fn test_one_step_custom_child_under_native_parents() -> anyhow::Result<()> {
     ));
     let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::NotExpr::new(comparison));
     let session = VortexSession::default();
-    let converter = DefaultExpressionConverter::new(session.clone());
+    let converter = DefaultExpressionConverter::new(session.clone()).native_only();
     assert!(converter.try_convert(&expr, &schema)?.is_none());
     assert!(
         default_convert_recursive(&custom, &Ctx::new(&schema, &session), None, |_, _, _| {
@@ -4150,14 +4171,16 @@ fn test_registered_rule_follows_builtin(
         &schema,
         options,
     )?);
-    let default = DefaultExpressionConverter::default();
-    let built_in = default.try_convert(&expr, &schema)?;
+    let built_in = DefaultExpressionConverter::default()
+        .native_only()
+        .try_convert(&expr, &schema)?;
     assert_eq!(built_in.is_some(), supported_child);
-    let converter = default.with_rule(scalar_udf::<LowerFunc>(|_, _| {
-        Ok(Some(ConversionStep::new(Vec::new(), |_, _| {
-            Ok(Some(lit("abc")))
-        })))
-    }));
+    let converter =
+        DefaultExpressionConverter::default().with_rule(scalar_udf::<LowerFunc>(|_, _| {
+            Ok(Some(ConversionStep::new(Vec::new(), |_, _| {
+                Ok(Some(lit("abc")))
+            })))
+        }));
 
     let expected = built_in.unwrap_or_else(|| lit("abc"));
     assert_eq!(converter.try_convert(&expr, &schema)?, Some(expected));
@@ -4299,6 +4322,7 @@ fn test_one_step_in_list_custom_literals_preserve_signed_zero(
     )?);
     assert!(
         DefaultExpressionConverter::new(session.clone())
+            .native_only()
             .try_convert(&expr, &schema)?
             .is_none()
     );
@@ -4551,13 +4575,13 @@ fn test_array_transform_selects_child_scopes(
         plus_one_body,
         &schema,
     )?;
-    let converter = DefaultExpressionConverter::new(session.clone());
+    let converter = DefaultExpressionConverter::new(session.clone()).native_only();
     let mut visited = Vec::new();
     let mut recur =
         |expr: &Arc<dyn PhysicalExpr>, child_ctx: &Ctx<'_>, type_hint: Option<&Field>| {
             assert!(type_hint.is_none());
             visited.push((Arc::clone(expr), child_ctx.scope.cloned()));
-            converter.convert_tree(expr, child_ctx, type_hint)
+            converter.convert_tree(expr, child_ctx, type_hint, false)
         };
     let converted = if boxed {
         let step = default_convert(&expr, &ctx, None)?.expect("Expected array transform converter");
@@ -4614,6 +4638,7 @@ fn test_array_transform_custom_conversion_in_lambda_body() -> anyhow::Result<()>
     )?;
     assert!(
         DefaultExpressionConverter::default()
+            .native_only()
             .try_convert(&expr, &schema)?
             .is_none()
     );
