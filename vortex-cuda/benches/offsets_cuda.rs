@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! CUDA event time for standalone offsets on device-resident inputs.
+//! CUDA benchmarks for standalone offsets on device-resident inputs.
 
 #![expect(clippy::expect_used)]
 
 mod bench_config;
+mod operation_timing;
 mod timed_launch_strategy;
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use criterion::BenchmarkId;
@@ -26,7 +25,8 @@ use vortex_cuda_driver::CudaSlice;
 use vortex_cuda_macros::cuda_available;
 use vortex_cuda_macros::cuda_not_available;
 
-use crate::timed_launch_strategy::TimedLaunchStrategy;
+use crate::operation_timing::Clock;
+use crate::operation_timing::OperationTimer;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -35,23 +35,23 @@ const TOKENS_PER_BATCH: usize = 128;
 const TOKENS_PER_TILE: usize = 16 * TOKENS_PER_BATCH;
 
 fn timed_launch<T>(
+    clock: Clock,
     ctx: CudaExecutionCtx,
     mut launch: impl FnMut(&mut CudaExecutionCtx) -> VortexResult<CudaSlice<T>>,
 ) -> impl FnMut(u64) -> Duration {
-    let timed = TimedLaunchStrategy::default();
-    let timer = timed.timer();
-    let mut ctx = ctx.with_launch_strategy(Arc::new(timed));
+    let (timer, mut ctx) = OperationTimer::new(clock, ctx);
     move |iters| {
-        // The strategy accumulates across samples; return only this sample's launches.
-        let before = timer.load(Ordering::Relaxed);
+        let mut total = Duration::ZERO;
         for _ in 0..iters {
-            drop(launch(&mut ctx).expect("offsets launch failed"));
+            let (duration, _output) =
+                timer.measure(&mut ctx, |ctx| launch(ctx).expect("offsets launch failed"));
+            total += duration;
         }
-        Duration::from_nanos(timer.load(Ordering::Relaxed) - before)
+        total
     }
 }
 
-fn scan_fixture(num_items: usize) -> impl FnMut(u64) -> Duration {
+fn scan_fixture(clock: Clock, num_items: usize) -> impl FnMut(u64) -> Duration {
     let mut ctx = CudaSession::create_execution_ctx(&cuda_session()).expect("CUDA context");
     // As in the Arrow offset scan, the final input is a sentinel so the final output is the total.
     let lengths: Vec<i32> = (0..=14).cycle().take(num_items - 1).chain([0]).collect();
@@ -70,10 +70,10 @@ fn scan_fixture(num_items: usize) -> impl FnMut(u64) -> Duration {
         total += length;
     }
     assert_eq!(offsets[num_items - 1], total, "scan trailing total");
-    timed_launch(ctx, launch)
+    timed_launch(clock, ctx, launch)
 }
 
-fn onpair_fixture(num_tokens: usize, code_width: u32) -> impl FnMut(u64) -> Duration {
+fn onpair_fixture(clock: Clock, num_tokens: usize, code_width: u32) -> impl FnMut(u64) -> Duration {
     let mut ctx = CudaSession::create_execution_ctx(&cuda_session()).expect("CUDA context");
     let dict_size: u16 = if code_width == 1 { 251 } else { 1021 };
     // High u16 codes have distinct lengths from their low-byte aliases.
@@ -123,16 +123,17 @@ fn onpair_fixture(num_tokens: usize, code_width: u32) -> impl FnMut(u64) -> Dura
     }
     assert_eq!(offsets.last(), Some(&total), "OnPair trailing total");
     // Valid codes leave the status word zero across launches.
-    timed_launch(ctx, move |ctx| launch(ctx, &mut status))
+    timed_launch(clock, ctx, move |ctx| launch(ctx, &mut status))
 }
 
 fn benchmark_offsets(c: &mut Criterion) {
-    let mut group = c.benchmark_group("cuda/offsets");
+    let clock = Clock::from_env();
+    let mut group = c.benchmark_group(clock.group("cuda/offsets"));
     for (case, num_items) in [("small", 128), ("ragged", 65_537), ("100M", 100_000_000)] {
         group.throughput(Throughput::Elements(num_items as u64));
         let mut fixture = None;
         group.bench_function(BenchmarkId::new("exclusive_sum_i32", case), |b| {
-            b.iter_custom(fixture.get_or_insert_with(|| scan_fixture(num_items)));
+            b.iter_custom(fixture.get_or_insert_with(|| scan_fixture(clock, num_items)));
         });
     }
     for (op, width) in [
@@ -146,7 +147,9 @@ fn benchmark_offsets(c: &mut Criterion) {
             group.throughput(Throughput::Elements(num_tokens as u64));
             let mut fixture = None;
             group.bench_function(BenchmarkId::new(op, case), |b| {
-                b.iter_custom(fixture.get_or_insert_with(|| onpair_fixture(num_tokens, width)));
+                b.iter_custom(
+                    fixture.get_or_insert_with(|| onpair_fixture(clock, num_tokens, width)),
+                );
             });
         }
     }

@@ -6,10 +6,9 @@
 #![expect(clippy::unwrap_used)]
 
 mod bench_config;
+mod operation_timing;
 mod timed_launch_strategy;
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use criterion::BenchmarkId;
@@ -32,7 +31,8 @@ use vortex_cuda_macros::cuda_not_available;
 use vortex_onpair::DEFAULT_CONFIG;
 use vortex_onpair::onpair_compress;
 
-use crate::timed_launch_strategy::TimedLaunchStrategy;
+use crate::operation_timing::Clock;
+use crate::operation_timing::OperationTimer;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -71,7 +71,8 @@ fn make_fixture(n: usize) -> OnPairBenchFixture {
 }
 
 fn benchmark_onpair_cuda_decompress(c: &mut Criterion) {
-    let mut group = c.benchmark_group("cuda");
+    let clock = Clock::from_env();
+    let mut group = c.benchmark_group(clock.group("cuda"));
 
     for &(n, len_str) in BENCH_SIZES {
         let fixture = make_fixture(n);
@@ -82,19 +83,20 @@ fn benchmark_onpair_cuda_decompress(c: &mut Criterion) {
             &fixture.array,
             |b, onpair_array| {
                 b.iter_custom(|iters| {
-                    let timed = TimedLaunchStrategy::default();
-                    let timer = timed.timer();
-
-                    let mut cuda_ctx =
-                        CudaSession::create_execution_ctx(&vortex_cuda::cuda_session())
-                            .vortex_expect("failed to create execution context")
-                            .with_dispatch_mode(CudaDispatchMode::StandaloneOnly)
-                            .with_launch_strategy(Arc::new(timed));
-
+                    let cuda_ctx = CudaSession::create_execution_ctx(&vortex_cuda::cuda_session())
+                        .vortex_expect("failed to create execution context")
+                        .with_dispatch_mode(CudaDispatchMode::StandaloneOnly);
+                    let (timer, mut cuda_ctx) = OperationTimer::new(clock, cuda_ctx);
+                    let mut total = Duration::ZERO;
                     for _ in 0..iters {
-                        block_on(onpair_array.clone().execute_cuda(&mut cuda_ctx)).unwrap();
+                        let (duration, output) = timer.measure(&mut cuda_ctx, |ctx| {
+                            block_on(onpair_array.clone().execute_cuda(ctx))
+                                .vortex_expect("decompress OnPair array")
+                        });
+                        total += duration;
+                        drop(output);
                     }
-                    Duration::from_nanos(timer.load(Ordering::Relaxed))
+                    total
                 });
             },
         );

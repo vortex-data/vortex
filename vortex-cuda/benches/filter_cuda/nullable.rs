@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Executor-level GPU kernel time for a nullable Filter(FoR(BitPacked), mask).
+//! Executor-level timing for a nullable Filter(FoR(BitPacked), mask).
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use criterion::BenchmarkId;
@@ -30,7 +28,8 @@ use vortex_cuda::CudaSession;
 use vortex_cuda::dynamic_dispatch::DispatchPlan;
 use vortex_cuda::executor::CudaArrayExt;
 
-use crate::timed_launch_strategy::TimedLaunchStrategy;
+use crate::operation_timing::Clock;
+use crate::operation_timing::OperationTimer;
 
 const LEN: u32 = (1 << 20) + 3;
 const BIT_WIDTH: u8 = 10;
@@ -83,9 +82,10 @@ async fn checked_filter(ctx: &mut CudaExecutionCtx) -> VortexResult<ArrayRef> {
     Ok(filter)
 }
 
-/// Measures the child decode and the root's CUB select, not host setup or validity readback.
+/// Measures execution of the checked filter without fixture setup or result validation.
 pub(super) fn benchmark_nullable_filter(c: &mut Criterion) {
-    let mut group = c.benchmark_group("cuda");
+    let clock = Clock::from_env();
+    let mut group = c.benchmark_group(clock.group("cuda"));
     group.throughput(Throughput::Elements(u64::from(LEN)));
     let mut fixture = None;
     group.bench_function(
@@ -97,16 +97,19 @@ pub(super) fn benchmark_nullable_filter(c: &mut Criterion) {
                     .with_dispatch_mode(CudaDispatchMode::Auto);
                 let filter = block_on(checked_filter(&mut ctx))
                     .vortex_expect("check nullable filter fixture");
-                let timed = TimedLaunchStrategy::default();
-                let timer = timed.timer();
-                (filter, ctx.with_launch_strategy(Arc::new(timed)), timer)
+                let (timer, ctx) = OperationTimer::new(clock, ctx);
+                (filter, ctx, timer)
             });
             b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
                 for _ in 0..iters {
-                    block_on(filter.clone().execute_cuda(ctx))
-                        .vortex_expect("execute nullable filter");
+                    let input = filter.clone();
+                    let (duration, _output) = timer.measure(ctx, |ctx| {
+                        block_on(input.execute_cuda(ctx)).vortex_expect("execute nullable filter")
+                    });
+                    total += duration;
                 }
-                Duration::from_nanos(timer.swap(0, Ordering::Relaxed))
+                total
             });
         },
     );
