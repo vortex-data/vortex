@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! [`LayoutPlugin`] implementation for [`Zoned`]: the wire format of the layout.
+//! [`LayoutPlugin`] implementation for [`Zoned`]: the wire formats of the layout.
+//!
+//! A layout with one zone map is written as `vortex.zoned`, whose metadata is a [`ZonedMetadata`].
+//! A layout with several is written as `vortex.zoned.v2`, whose metadata is a
+//! [`ZonedV2Metadata`]. It needs its own ID because readers of `vortex.zoned` accept exactly two
+//! children.
 
 use std::any::Any;
 use std::sync::Arc;
 
 use prost::Message;
+use vortex_array::dtype::DType;
 use vortex_array::proto::expr as pb;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 use super::Zoned;
 use super::ZonedData;
@@ -25,11 +31,16 @@ use crate::LayoutPlugin;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::VTable;
-use crate::layouts::zoned::schema::aggregate_specs_from_fns;
-use crate::layouts::zoned::schema::try_aggregate_fns_from_specs;
+use crate::children::LayoutChildren;
 use crate::layouts::zoned::spec::ZoneMapSpec;
 
-/// Serialized zoned-layout metadata.
+/// The wire ID of a zoned layout with several zone maps.
+pub(crate) fn zoned_v2_id() -> LayoutId {
+    static ID: CachedId = CachedId::new("vortex.zoned.v2");
+    *ID
+}
+
+/// Serialized metadata of a `vortex.zoned` layout, which has one zone map.
 ///
 /// `zone_len` is the logical row length of each zone. `aggregate_specs` is the ordered list of
 /// aggregate functions stored in the auxiliary stats-table child.
@@ -84,6 +95,110 @@ impl ZonedMetadata {
     }
 }
 
+/// Serialized metadata of a `vortex.zoned.v2` layout: its zone maps in child order.
+///
+/// The table of zone map `i` is child `i + 1`. There is at least one zone map.
+#[derive(Clone, PartialEq, Message)]
+pub(super) struct ZonedV2Metadata {
+    #[prost(message, repeated, tag = "1")]
+    pub(super) zone_maps: Vec<ZoneMapMetadata>,
+}
+
+/// One zone map of a [`ZonedV2Metadata`].
+///
+/// `zone_len` is the logical row length of each zone, which is not zero. `aggregate_specs` is the
+/// ordered list of aggregate functions stored in the table of the zone map.
+#[derive(Clone, PartialEq, Message)]
+pub(super) struct ZoneMapMetadata {
+    #[prost(uint64, tag = "1")]
+    pub(super) zone_len: u64,
+    #[prost(message, repeated, tag = "2")]
+    pub(super) aggregate_specs: Vec<pb::AggregateFn>,
+}
+
+/// Reads the zone map of a `vortex.zoned` layout.
+fn zone_maps_v1(
+    parts: &LayoutDeserialization<'_>,
+    session: &VortexSession,
+) -> VortexResult<Vec<ZoneMapSpec>> {
+    let metadata = ZonedMetadata::deserialize(parts.metadata)?;
+    vortex_ensure_eq!(
+        parts.children.nchildren(),
+        2,
+        "ZonedLayout expects exactly 2 children (data, zones)"
+    );
+    let zone_map = ZoneMapSpec::from_stored(
+        parts.dtype,
+        metadata.zone_len as usize,
+        metadata.aggregate_specs,
+        session,
+    )?;
+    Ok(vec![zone_map])
+}
+
+/// Reads the zone maps of a `vortex.zoned.v2` layout.
+///
+/// Children after the tables of the zone maps are ignored. The table of a zone map whose
+/// aggregates the session does not know is ignored too.
+fn zone_maps_v2(
+    parts: &LayoutDeserialization<'_>,
+    session: &VortexSession,
+) -> VortexResult<Vec<ZoneMapSpec>> {
+    let metadata = ZonedV2Metadata::decode(parts.metadata)?;
+    vortex_ensure!(
+        !metadata.zone_maps.is_empty(),
+        "Zoned layout needs a zone map"
+    );
+    vortex_ensure!(
+        parts.children.nchildren() > metadata.zone_maps.len(),
+        "Zoned layout with {} zone maps needs a data child and their tables, got {} children",
+        metadata.zone_maps.len(),
+        parts.children.nchildren()
+    );
+    metadata
+        .zone_maps
+        .into_iter()
+        .enumerate()
+        .map(|(idx, metadata)| {
+            vortex_ensure!(
+                metadata.zone_len > 0,
+                "Zone map {idx} has a zone length of zero"
+            );
+            let zone_map = ZoneMapSpec::from_stored(
+                parts.dtype,
+                usize::try_from(metadata.zone_len)?,
+                metadata.aggregate_specs.into(),
+                session,
+            )?;
+            if zone_map.has_known_aggregates() {
+                vortex_ensure_eq!(
+                    parts.children.child_row_count(idx + 1),
+                    parts.row_count.div_ceil(metadata.zone_len),
+                    "Zone map {idx} does not have one row for each zone of {} rows",
+                    metadata.zone_len
+                );
+            }
+            Ok(zone_map)
+        })
+        .collect()
+}
+
+/// Checks that `children` holds data of `dtype` and the table of each of `zone_maps`.
+fn check_children(
+    children: &dyn LayoutChildren,
+    dtype: &DType,
+    zone_maps: &[ZoneMapSpec],
+) -> VortexResult<()> {
+    children.child(0, dtype)?;
+    for (idx, zone_map) in zone_maps.iter().enumerate() {
+        // The dtype of a table that stores an unknown aggregate is unknown too.
+        if zone_map.has_known_aggregates() {
+            children.child(idx + 1, zone_map.table_dtype())?;
+        }
+    }
+    Ok(())
+}
+
 impl LayoutPlugin for Zoned {
     fn as_any(&self) -> &dyn Any {
         self
@@ -91,6 +206,10 @@ impl LayoutPlugin for Zoned {
 
     fn id(&self) -> LayoutId {
         VTable::id(self)
+    }
+
+    fn serialized_ids(&self) -> Vec<LayoutId> {
+        vec![LayoutPlugin::id(self), zoned_v2_id()]
     }
 
     fn serialize(
@@ -104,23 +223,30 @@ impl LayoutPlugin for Zoned {
                 LayoutPlugin::id(self)
             );
         };
-        // The metadata stores one zone map, and writing only the first would lose the others.
-        let [zone_map] = layout.zone_maps() else {
-            vortex_bail!(
-                "A zoned layout with {} zone maps cannot be written as {}",
-                layout.zone_maps().len(),
-                LayoutPlugin::id(self)
-            );
-        };
-        let metadata = ZonedMetadata {
-            zone_len: u32::try_from(zone_map.zone_len()).vortex_expect("Invalid zone length"),
-            aggregate_specs: aggregate_specs_from_fns(zone_map.aggregate_fns()).vortex_expect(
-                "aggregate functions should be validated as serializable during build",
-            ),
-        };
+        // Readers of `vortex.zoned` read a layout with one zone map, so it keeps that ID.
+        if let [zone_map] = layout.zone_maps() {
+            let metadata = ZonedMetadata {
+                zone_len: u32::try_from(zone_map.zone_len())?,
+                aggregate_specs: zone_map.aggregate_specs()?,
+            };
+            return Ok(LayoutSerialization {
+                serialized_id: LayoutPlugin::id(self),
+                metadata: metadata.serialize(),
+            });
+        }
+        let zone_maps = layout
+            .zone_maps()
+            .iter()
+            .map(|zone_map| {
+                Ok(ZoneMapMetadata {
+                    zone_len: u64::try_from(zone_map.zone_len())?,
+                    aggregate_specs: zone_map.aggregate_specs()?.to_vec(),
+                })
+            })
+            .collect::<VortexResult<_>>()?;
         Ok(LayoutSerialization {
-            serialized_id: LayoutPlugin::id(self),
-            metadata: metadata.serialize(),
+            serialized_id: zoned_v2_id(),
+            metadata: ZonedV2Metadata { zone_maps }.encode_to_vec(),
         })
     }
 
@@ -129,32 +255,20 @@ impl LayoutPlugin for Zoned {
         parts: LayoutDeserialization<'_>,
         ctx: &LayoutBuildContext<'_>,
     ) -> VortexResult<LayoutRef> {
-        vortex_ensure_eq!(
-            parts.serialized_id,
-            LayoutPlugin::id(self),
-            "{} plugin does not recognize the serialized ID",
-            LayoutPlugin::id(self)
-        );
-        let metadata = ZonedMetadata::deserialize(parts.metadata)?;
-        vortex_ensure_eq!(
-            parts.children.nchildren(),
-            2,
-            "ZonedLayout expects exactly 2 children (data, zones)"
-        );
-        vortex_ensure_eq!(parts.children.child_row_count(0), parts.row_count);
-        let Some(aggregate_fns) =
-            try_aggregate_fns_from_specs(&metadata.aggregate_specs, ctx.session)?
-        else {
-            // The session does not know one of the aggregates, so there is no zone map to prune
-            // with: an empty table stands in for the zone table, which is never read.
-            parts.children.child(0, parts.dtype)?;
-            let zone_map = ZoneMapSpec::new(parts.dtype, metadata.zone_len as usize, Arc::new([]));
-            return Ok(parts.into_layout(self, ZonedData::try_new([zone_map])?));
+        let zone_maps = if parts.serialized_id == LayoutPlugin::id(self) {
+            zone_maps_v1(&parts, ctx.session)?
+        } else if parts.serialized_id == zoned_v2_id() {
+            zone_maps_v2(&parts, ctx.session)?
+        } else {
+            vortex_bail!(
+                "{} plugin does not recognize the serialized ID {}",
+                LayoutPlugin::id(self),
+                parts.serialized_id
+            );
         };
-        let zone_map = ZoneMapSpec::new(parts.dtype, metadata.zone_len as usize, aggregate_fns);
-        parts.children.child(0, parts.dtype)?;
-        parts.children.child(1, zone_map.table_dtype())?;
-        Ok(parts.into_layout(self, ZonedData::try_new([zone_map])?))
+        vortex_ensure_eq!(parts.children.child_row_count(0), parts.row_count);
+        check_children(parts.children, parts.dtype, &zone_maps)?;
+        Ok(parts.into_layout(self, ZonedData::try_new(zone_maps)?))
     }
 
     fn is_indivisible(&self) -> bool {

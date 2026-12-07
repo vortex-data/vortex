@@ -6,10 +6,13 @@
 //!   row of aggregate statistics per zone
 //!
 //! Each zone map has its own zone length and aggregates, so cheap statistics can cover short
-//! zones while larger ones cover long zones. A layout that a file holds has one zone map: its
-//! metadata stores the logical zone length in rows plus the aggregate functions present in the
-//! auxiliary table. During scans, pruning first evaluates a falsification predicate against a
-//! zones child and only forwards surviving rows to the underlying `data` child.
+//! zones while larger ones cover long zones. The metadata stores, for each zone map, the logical
+//! zone length in rows plus the aggregate functions present in its auxiliary table. During scans,
+//! pruning evaluates a falsification predicate against the zones children and only forwards
+//! surviving rows to the underlying `data` child.
+//!
+//! A layout with one zone map is written as `vortex.zoned`, and a layout with several as
+//! `vortex.zoned.v2`.
 
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
@@ -62,7 +65,6 @@ use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
 use crate::layouts::zoned::reader::ZonedReader;
-use crate::layouts::zoned::schema::aggregate_specs_from_fns;
 use crate::lowering::ZoneMaps as ZoneMapsPlanEncoding;
 use crate::lowering::slots_from_layout_slots;
 use crate::plan::physical::PlanRef;
@@ -132,6 +134,11 @@ impl VTable for Zoned {
                 None => vortex_bail!("Invalid child index: {idx}"),
             },
         }
+    }
+
+    /// A file may hold children after the tables of the zone maps, which are not read.
+    fn nslots(layout: &Layout<Self>) -> usize {
+        1 + layout.zone_maps.len()
     }
 
     fn child_type(layout: &Layout<Self>, idx: usize) -> LayoutChildType {
@@ -216,8 +223,8 @@ impl ZonedLayout {
     /// Create a zoned layout from a data child and its zone maps, each a zone-map child, its zone
     /// length, and the aggregate functions it stores.
     ///
-    /// Readers and plans prune with every zone map. A layout with several cannot be serialized
-    /// yet.
+    /// Readers and plans prune with every zone map. A layout with several is written as
+    /// `vortex.zoned.v2`, which readers of `vortex.zoned` do not read.
     pub(crate) fn try_new_with_zone_maps(
         data: LayoutRef,
         zone_maps: impl IntoIterator<Item = (LayoutRef, NonZeroUsize, Arc<[AggregateFnRef]>)>,
@@ -233,7 +240,7 @@ impl ZonedLayout {
             }
 
             // Verify that every aggregate is serializable.
-            aggregate_specs_from_fns(zone_map.aggregate_fns())?;
+            zone_map.aggregate_specs()?;
 
             children.push(zones);
             specs.push(zone_map);

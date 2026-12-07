@@ -79,6 +79,7 @@ changing, so its members and their wire contracts can change under the same IDs.
 members through ordinary edition inclusions.
 
 - `array`: `vortex.fixed_size_binary`
+- `layout`: `vortex.zoned.v2`
 - `dtype`: `vortex.duration`
 
 ### `preview2026.08.0`
