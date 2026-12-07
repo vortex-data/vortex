@@ -62,7 +62,16 @@ impl ExtDTypeRef {
         self.nullability().is_nullable()
     }
 
+    /// Whether both metadata and storage permit a non-nullable dtype.
+    pub(crate) fn has_non_nullable_form(&self) -> bool {
+        self.0.has_non_nullable_form()
+    }
+
     /// Returns a new [`ExtDTypeRef`] with the given nullability.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the extension has no non-nullable form and `NonNullable` is requested.
     pub fn with_nullability(&self, nullability: Nullability) -> Self {
         if self.nullability() == nullability {
             self.clone()
