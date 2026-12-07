@@ -47,28 +47,27 @@ pub(crate) struct CachedFile {
 }
 
 impl CachedFile {
-    /// The approximate size of the entry in KiB, as the cache weigher expects.
+    /// Returns the retained size rounded up to whole KiB.
     fn weight(&self) -> u32 {
-        let footer_bytes = self.footer.approx_byte_size().unwrap_or(10 * 1024);
+        let footer_bytes = self.footer.projected_retained_bytes();
         let metadata_bytes = self.metadata.as_deref().map_or(0, metadata_size);
 
-        u32::try_from((footer_bytes + metadata_bytes) / 1024).unwrap_or(u32::MAX)
+        u32::try_from(footer_bytes.saturating_add(metadata_bytes).div_ceil(1024))
+            .unwrap_or(u32::MAX)
     }
 }
 
 fn metadata_size(metadata: &HashMap<String, ByteBuffer>) -> usize {
-    metadata
-        .iter()
-        .map(|(key, value)| key.len() + value.len())
-        .sum()
+    metadata.iter().fold(0, |bytes, (key, value)| {
+        bytes.saturating_add(key.len()).saturating_add(value.len())
+    })
 }
 
 impl Default for MultiFileSession {
     fn default() -> Self {
         Self {
             footer_cache: moka::sync::Cache::builder()
-                // Capacity and weigher are in KB
-                .max_capacity(100 * 1024) // 100MB
+                .max_capacity(100 * 1024) // 100 MiB in KiB.
                 .weigher(|_k, file: &CachedFile| file.weight())
                 .build(),
         }
@@ -106,6 +105,8 @@ impl MultiFileSession {
             file.metadata = None;
         }
 
+        // Compute the footer weight before Moka takes its per-key lock.
+        file.footer.projected_retained_bytes();
         self.footer_cache
             .entry(path.to_string())
             .and_upsert_with(|existing| match existing {
@@ -137,3 +138,40 @@ pub(super) trait MultiFileSessionExt: SessionExt {
 }
 
 impl<S: SessionExt> MultiFileSessionExt for S {}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use vortex_array::dtype::DType;
+    use vortex_buffer::ByteBuffer;
+    use vortex_layout::layouts::flat::FlatLayout;
+    use vortex_layout::segments::SegmentId;
+    use vortex_session::registry::ReadContext;
+    use vortex_utils::aliases::hash_map::HashMap;
+
+    use super::CachedFile;
+    use super::Footer;
+
+    #[test]
+    fn cache_weight_rounds_up_after_adding_metadata() {
+        let layout =
+            FlatLayout::new(0, DType::Null, SegmentId::from(0), ReadContext::new([])).into_layout();
+        let footer = Footer::new(layout, Arc::from([]), None, ReadContext::new([]));
+        let footer_bytes = footer.projected_retained_bytes();
+        assert!(footer_bytes < 1024);
+
+        let mut file = CachedFile {
+            footer,
+            metadata: None,
+        };
+        assert_eq!(file.weight(), 1);
+
+        // The key and value bring the total to one byte over 1 KiB.
+        file.metadata = Some(Arc::new(HashMap::from_iter([(
+            "a".to_string(),
+            ByteBuffer::zeroed(1024 - footer_bytes),
+        )])));
+        assert_eq!(file.weight(), 2);
+    }
+}
