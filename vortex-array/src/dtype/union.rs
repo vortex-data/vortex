@@ -4,6 +4,7 @@
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use itertools::Itertools;
@@ -11,6 +12,8 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
+use vortex_utils::ProjectRetainedSize;
+use vortex_utils::RetainedSize;
 
 use crate::dtype::DType;
 use crate::dtype::FieldDType;
@@ -358,6 +361,28 @@ impl UnionVariants {
     /// Panics if `index >= self.len()`.
     pub fn child_index_to_tag(&self, index: usize) -> u8 {
         self.0.type_ids[index]
+    }
+
+    /// Returns projected bytes for a union-variant owner with this many variants.
+    pub(crate) fn projected_bytes_for_variants(variant_count: usize) -> usize {
+        size_of::<UnionVariantsInner>()
+            .saturating_add(variant_count.saturating_mul(size_of::<FieldDType>()))
+            .saturating_add(variant_count.saturating_mul(size_of::<crate::dtype::FieldName>()))
+            .saturating_add(variant_count.saturating_mul(size_of::<u8>()))
+    }
+}
+
+impl ProjectRetainedSize for UnionVariants {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.visit_arc(&self.0, |inner, size| {
+            inner.names.visit_retained(size);
+            size.visit_arc(&inner.dtypes, |dtypes, size| {
+                for dtype in dtypes {
+                    dtype.visit_retained(size);
+                }
+            });
+            size.visit_arc(&inner.type_ids, |_, _| {});
+        });
     }
 }
 

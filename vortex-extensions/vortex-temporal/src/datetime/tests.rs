@@ -9,6 +9,7 @@ use hegel::TestCase;
 #[cfg(feature = "serde")]
 use serde::de::DeserializeSeed;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
 use vortex_array::dtype::proto::dtype as pb;
 #[cfg(feature = "serde")]
 use vortex_array::dtype::serde::DTypeSerde;
@@ -19,6 +20,8 @@ use vortex_error::VortexResult;
 #[cfg(feature = "serde")]
 use vortex_error::vortex_err;
 
+use crate::datetime::Date;
+use crate::datetime::TimeUnit;
 use crate::hegel::temporal_dtypes;
 use crate::tests::common::SESSION;
 
@@ -43,6 +46,25 @@ fn assert_temporal_dtype_roundtrip(dtype: &DType) -> VortexResult<()> {
         assert_eq!(&from_json, dtype);
     }
 
+    Ok(())
+}
+
+#[test]
+fn test_lazy_date_payload_projection_matches_resolved_dtype() -> VortexResult<()> {
+    let date = Date::new(TimeUnit::Days, Nullability::NonNullable).erased();
+    let dtype = DType::struct_([("date", DType::Extension(date))], Nullability::NonNullable);
+    let bytes = dtype.write_flatbuffer_bytes()?;
+    let parsed = DType::from_flatbuffer(FlatBuffer::from(bytes), &SESSION)?;
+    let DType::Struct(fields, _) = &parsed else {
+        panic!("expected a struct dtype");
+    };
+
+    let lazy_estimate = parsed.projected_retained_bytes();
+    let _resolved = fields
+        .field_by_index(0)
+        .vortex_expect("Date field must deserialize");
+
+    assert_eq!(lazy_estimate, parsed.projected_retained_bytes());
     Ok(())
 }
 

@@ -11,4 +11,8 @@ pub mod debug_with;
 pub mod dyn_traits;
 pub mod iter;
 pub mod parallelism;
+pub mod retained_size;
+pub use retained_size::ProjectRetainedSize;
+pub use retained_size::RetainedSize;
+
 pub mod tree;

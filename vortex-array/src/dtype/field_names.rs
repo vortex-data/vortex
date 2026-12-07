@@ -7,6 +7,8 @@ use std::ops::Index;
 use std::sync::Arc;
 
 use itertools::Itertools;
+use vortex_utils::ProjectRetainedSize;
+use vortex_utils::RetainedSize;
 use vortex_utils::aliases::StringEscape;
 
 /// Field name reserved for a nullable struct's own validity when expressions over the struct
@@ -86,6 +88,12 @@ impl PartialEq<&FieldName> for FieldName {
 impl PartialEq<FieldName> for &FieldName {
     fn eq(&self, other: &FieldName) -> bool {
         self.as_ref() == other.as_ref()
+    }
+}
+
+impl ProjectRetainedSize for FieldName {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.visit_arc(&self.0, |_, _| {});
     }
 }
 
@@ -380,6 +388,16 @@ impl<const N: usize> From<[FieldName; N]> for FieldNames {
 impl<F: Into<FieldName>> FromIterator<F> for FieldNames {
     fn from_iter<T: IntoIterator<Item = F>>(iter: T) -> Self {
         Self(iter.into_iter().map(|v| v.into()).collect())
+    }
+}
+
+impl ProjectRetainedSize for FieldNames {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.visit_arc(&self.0, |names, size| {
+            for name in names {
+                name.visit_retained(size);
+            }
+        });
     }
 }
 
