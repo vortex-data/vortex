@@ -334,9 +334,6 @@ impl DefaultExpressionConverter {
         type_hint: Option<&Field>,
         df_fallback: bool,
     ) -> DFResult<Option<Expression>> {
-        if self.df_fallback && !fallback::native_compatible(expr, ctx.schema)? {
-            return Ok(None);
-        }
         // Keep a lazy or opaque region entirely native or let DataFusion evaluate the original
         // subtree. A lambda body uses the parameter scope instead of the scan's input schema.
         let fallback_children = df_fallback && fallback::eager(expr);
@@ -349,7 +346,9 @@ impl DefaultExpressionConverter {
                 }
                 raw_expression(Arc::clone(child), ctx.schema, &self.session, false)
             };
-        if let Some(converted) = default_convert_recursive(expr, ctx, type_hint, recur)? {
+        if (!self.df_fallback || fallback::native_compatible(expr, ctx.schema)?)
+            && let Some(converted) = default_convert_recursive(expr, ctx, type_hint, recur)?
+        {
             return Ok(Some(converted));
         }
         for rule in &self.rules {
@@ -437,6 +436,13 @@ impl ExpressionConverter for DefaultExpressionConverter {
         }
         if !self.df_fallback || !eligible(expr) {
             return self.convert_checked(expr, schema, ConversionMode::Native);
+        }
+        // Keep user rules eligible when built-ins need a callback to complete a child. A
+        // converter with no user rules only needs the mixed pass.
+        if !self.rules.is_empty()
+            && let Some(converted) = self.convert_checked(expr, schema, ConversionMode::Native)?
+        {
+            return Ok(Some(converted));
         }
         let converted = self.convert_checked(expr, schema, ConversionMode::Exact)?;
         if converted.is_some() {
