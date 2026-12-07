@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use rand::RngExt as _;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use rstest::rstest;
+use vortex_array::ArrayRef;
+use vortex_array::IntoArray;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::FixedSizeListArray;
+use vortex_array::arrays::ListViewArray;
+use vortex_array::arrays::NullArray;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::assert_arrays_eq;
+use vortex_array::stream::ArrayStreamExt;
+use vortex_array::validity::Validity;
+use vortex_buffer::ByteBufferMut;
+use vortex_buffer::buffer;
+use vortex_error::VortexResult;
+
+use super::SESSION;
+use crate::OpenOptionsSessionExt;
+use crate::WriteOptionsSessionExt;
+
+async fn write_and_read(array: &ArrayRef) -> VortexResult<(usize, ArrayRef)> {
+    let mut buffer = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buffer, array.to_array_stream())
+        .await?;
+    let size = buffer.len();
+    let rows = SESSION
+        .open_options()
+        .open_buffer(buffer)?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    Ok((size, rows))
+}
+
+#[rstest]
+#[case::small(3, 2, 1)]
+#[case::wide(388_800, 2, 1)]
+#[case::many_rows(3, 8192, 1)]
+#[case::many_chunks(3, 8192, 128)]
+#[tokio::test]
+async fn present_lists_of_null_elements(
+    #[case] width: u32,
+    #[case] rows: usize,
+    #[case] chunks: usize,
+) -> VortexResult<()> {
+    let rows_per_chunk = rows / chunks;
+    let input = ChunkedArray::from_iter((0..chunks).map(|_| {
+        FixedSizeListArray::new(
+            NullArray::new(rows_per_chunk * width as usize).into_array(),
+            width,
+            Validity::AllValid,
+            rows_per_chunk,
+        )
+        .into_array()
+    }))
+    .into_array();
+    let (size, result) = write_and_read(&input).await?;
+    assert!(
+        size < 8192,
+        "{size} bytes for {rows} lists of width {width}"
+    );
+    // With a Null element dtype, length, dtype and parent validity determine every row.
+    assert_eq!(result.len(), rows);
+    assert_eq!(result.dtype(), input.dtype());
+    assert!(result.all_valid(&mut SESSION.create_execution_ctx())?);
+    Ok(())
+}
+
+#[rstest]
+#[case::same_rows(false)]
+#[case::different_last_row(true)]
+#[tokio::test]
+async fn repeated_integer_lists(#[case] change_last_element: bool) -> VortexResult<()> {
+    const WIDTH: u32 = 16_384;
+    let input = ChunkedArray::from_iter((0..3).map(|chunk| {
+        let values = (0..2 * WIDTH).map(|i| {
+            if change_last_element && chunk == 2 && i == 2 * WIDTH - 1 {
+                0
+            } else {
+                i % WIDTH
+            }
+        });
+        FixedSizeListArray::new(
+            PrimitiveArray::from_iter(values).into_array(),
+            WIDTH,
+            Validity::NonNullable,
+            2,
+        )
+        .into_array()
+    }))
+    .into_array();
+    let (size, result) = write_and_read(&input).await?;
+    if !change_last_element {
+        assert!(size < 16 * 1024, "{size} bytes for a repeated progression");
+    }
+    assert_arrays_eq!(result, input, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_list_view_with_unreferenced_elements() -> VortexResult<()> {
+    const WIDTH: u32 = 8192;
+    let mut rng = StdRng::seed_from_u64(74);
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut chunks = Vec::new();
+    for offset in [32u32, 5000] {
+        let visible = offset..offset + WIDTH;
+        let elements = PrimitiveArray::from_iter((0..32_768).map(|i| {
+            if visible.contains(&i) {
+                i - offset
+            } else {
+                rng.random()
+            }
+        }));
+        let list = ListViewArray::try_new(
+            elements.into_array(),
+            buffer![offset].into_array(),
+            buffer![WIDTH].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?;
+        chunks.push(
+            FixedSizeListArray::new(list.into_array(), 1, Validity::NonNullable, 1).into_array(),
+        );
+    }
+    let input = ChunkedArray::from_iter(chunks).into_array();
+    let (size, result) = write_and_read(&input).await?;
+    assert!(
+        size < 16 * 1024,
+        "{size} bytes for two views of one progression"
+    );
+    assert_arrays_eq!(result, input, &mut ctx);
+    Ok(())
+}
