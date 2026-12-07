@@ -24,15 +24,19 @@ use crate::scalar_fn::builtin::pack::Pack;
 
 pub(crate) fn initialize(session: &vortex_session::VortexSession) {
     rules::register_parent_rules(session);
-    session.kernels().register_scalar_fn_supports(Boolean);
-    session.kernels().register_scalar_fn_supports(Cast);
-    session.kernels().register_scalar_fn_supports(Compare);
-    session.kernels().register_scalar_fn_supports(FillNull);
-    session.kernels().register_scalar_fn_supports(GetItem);
-    session.kernels().register_scalar_fn_supports(IsNotNull);
-    session.kernels().register_scalar_fn_supports(Literal);
-    session.kernels().register_scalar_fn_supports(Mask);
-    session.kernels().register_scalar_fn_supports(Not);
-    session.kernels().register_scalar_fn_supports(Numeric);
-    session.kernels().register_scalar_fn_supports(Pack);
+    // Each built-in function's execution and its own `supports`, through one registration.
+    let kernels = session.kernels();
+    // The array a `ScalarFnArray` exposes as its validity.
+    kernels.register_execute(ScalarFnValidity);
+    kernels.register_scalar_fn(Boolean);
+    kernels.register_scalar_fn(Cast);
+    kernels.register_scalar_fn(Compare);
+    kernels.register_scalar_fn(FillNull);
+    kernels.register_scalar_fn(GetItem);
+    kernels.register_scalar_fn(IsNotNull);
+    kernels.register_scalar_fn(Literal);
+    kernels.register_scalar_fn(Mask);
+    kernels.register_scalar_fn(Not);
+    kernels.register_scalar_fn(Numeric);
+    kernels.register_scalar_fn(Pack);
 }

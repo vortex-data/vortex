@@ -395,7 +395,7 @@ mod tests {
         }
     }
 
-    #[hegel::test]
+    #[vortex_hegel::test]
     #[cfg_attr(miri, ignore)]
     fn takes_from_small_bitmaps(tc: TestCase) {
         // u8 indices address at most 256 bits, u16 indices reach the 4096 bits of a small bitmap.

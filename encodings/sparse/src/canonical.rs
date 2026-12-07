@@ -944,8 +944,6 @@ mod test {
     use vortex_array::dtype::Nullability::Nullable;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
     use vortex_array::scalar::DecimalValue;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
@@ -958,6 +956,8 @@ mod test {
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
 
     use crate::Sparse;
 

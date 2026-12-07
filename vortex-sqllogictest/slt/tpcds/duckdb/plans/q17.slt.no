@@ -579,7 +579,7 @@ logical_opt [
                                                         "children": [],
                                                         "extra_info": {
                                                             "Filters": [
-                                                                "vortex.list.contains([\"2001Q1\", \"2001Q2\", \"2001Q3\"], $.d_quarter_name, opts=sql_null_semantics)",
+                                                                "vortex.in_list($.d_quarter_name, [\"2001Q1\", \"2001Q2\", \"2001Q3\"])",
                                                                 "(2450815i32 <= $.d_date_sk <= 2452737i32)"
                                                             ],
                                                             "Function": "Vortex Scan",
@@ -631,7 +631,7 @@ logical_opt [
                                                                                         "children": [],
                                                                                         "extra_info": {
                                                                                             "Filters": [
-                                                                                                "vortex.list.contains([\"2001Q1\", \"2001Q2\", \"2001Q3\"], $.d_quarter_name, opts=sql_null_semantics)",
+                                                                                                "vortex.in_list($.d_quarter_name, [\"2001Q1\", \"2001Q2\", \"2001Q3\"])",
                                                                                                 "(2450822i32 <= $.d_date_sk <= 2452817i32)"
                                                                                             ],
                                                                                             "Function": "Vortex Scan",
@@ -828,7 +828,7 @@ physical_plan [
                                                                 "extra_info": {
                                                                     "Function": "Vortex Scan",
                                                                     "Filters": [
-                                                                        "vortex.list.contains([\"2001Q1\", \"2001Q2\", \"2001Q3\"], $.d_quarter_name, opts=sql_null_semantics)",
+                                                                        "vortex.in_list($.d_quarter_name, [\"2001Q1\", \"2001Q2\", \"2001Q3\"])",
                                                                         "(2450815i32 <= $.d_date_sk <= 2452737i32)"
                                                                     ],
                                                                     "Projections": "d_date_sk",
@@ -895,7 +895,7 @@ physical_plan [
                                                                                                 "extra_info": {
                                                                                                     "Function": "Vortex Scan",
                                                                                                     "Filters": [
-                                                                                                        "vortex.list.contains([\"2001Q1\", \"2001Q2\", \"2001Q3\"], $.d_quarter_name, opts=sql_null_semantics)",
+                                                                                                        "vortex.in_list($.d_quarter_name, [\"2001Q1\", \"2001Q2\", \"2001Q3\"])",
                                                                                                         "(2450822i32 <= $.d_date_sk <= 2452817i32)"
                                                                                                     ],
                                                                                                     "Projections": "d_date_sk",

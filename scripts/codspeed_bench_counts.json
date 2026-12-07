@@ -19,6 +19,7 @@
     "aggregate_grouped": 18,
     "aggregate_max": 15,
     "aggregate_sum": 15,
+    "array_drop": 2,
     "binary_ops": 7,
     "block_program": 3,
     "cast_decimal": 8,
@@ -28,7 +29,7 @@
     "chunked_fsl_canonicalize": 6,
     "chunked_nested_canonicalize": 10,
     "compare": 9,
-    "compare_sorted": 3,
+    "compare_sorted": 2,
     "copy_to_canonical_width": 0,
     "dict_compare": 16,
     "dict_compress": 31,
@@ -39,6 +40,7 @@
     "filter_fsl": 4,
     "filter_list": 12,
     "interleave": 18,
+    "is_compound_sorted": 15,
     "kleene_bool": 14,
     "listview_builder_extend": 4,
     "listview_rebuild": 9,
@@ -166,6 +168,7 @@
   "vortex-layout": {
     "aggregate_partial_merge": 3,
     "bloom_filter": 8,
+    "flat_filter": 1,
     "list_read": 3,
     "pipeline_scan": 9,
     "zone_map_prune": 15
@@ -214,6 +217,9 @@
     "cosine_similarity": 9,
     "inner_product": 6,
     "l2_norm": 6
+  },
+  "vortex-temporal": {
+    "timestamp_compare": 1
   },
   "vortex-zigzag": {
     "zigzag_decode": 1

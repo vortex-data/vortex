@@ -46,6 +46,13 @@ files by default, so if Vortex extension wasn't loaded prior to `COPY`,
 you can use `COPY ... TO 'output.vortex' (FORMAT vortex)` syntax instead which
 will fail if Vortex is not loaded.
 
+:::{warning}
+DuckDB reserves `i64::MAX` and `-i64::MAX` in timestamps and `i32::MAX` and `-i32::MAX` in dates
+as `infinity` and `-infinity`. Vortex has no infinite values, so DuckDB reads Vortex values stored
+at those integers as infinities, and `COPY` writes DuckDB infinities as those finite values. For
+example, `pandas.Timestamp.max` (`2262-04-11 23:47:16.854775807`) reads as `infinity`.
+:::
+
 ## Python client
 
 ```python

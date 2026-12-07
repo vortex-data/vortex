@@ -2,14 +2,12 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 mod kernel;
-mod temporal;
 
 use std::fmt::Display;
 use std::fmt::Formatter;
 
 pub use kernel::*;
 use prost::Message;
-pub(crate) use temporal::TemporalCast;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
@@ -93,10 +91,6 @@ pub fn cast_is_infallible_for_values(from: &DType, to: &DType) -> bool {
 /// map, which the cast pairs up the same way as its kernels do. Otherwise a cast could
 /// reinterpret a nested extension that the top-level dtypes do not show.
 ///
-/// Callers first allow the exact temporal conversions that [`TemporalCast::classify`] selects,
-/// and only at the top level. A container can hand its cast kernel child values that no row
-/// references, and a fallible conversion would fail on them.
-///
 /// Use `vortex_functions::expr::ext_storage` to extract an extension array's storage.
 pub(crate) fn check_extension_cast(source: &DType, target: &DType) -> VortexResult<()> {
     check_extension_cast_with_mode(source, target, StructCastMode::ByName)
@@ -142,7 +136,7 @@ fn extension_cast_hint(source: &DType, target: &DType) -> Option<&'static str> {
     if source.is_extension() && !target.is_extension() {
         return Some("Use ext_storage to access raw extension values.");
     }
-    temporal::temporal_cast_hint(source, target)
+    None
 }
 
 /// [`check_extension_cast_with_mode`] for each pair of fields that struct casting pairs up under
@@ -232,16 +226,14 @@ impl ScalarFnVTable for Cast {
 
     fn return_dtype(&self, dtype: &DType, arg_dtypes: &[DType]) -> VortexResult<DType> {
         let source = &arg_dtypes[0];
-        if TemporalCast::classify(source, dtype).is_none() {
-            check_extension_cast(source, dtype)?;
-        }
+        check_extension_cast(source, dtype)?;
         Ok(dtype.clone())
     }
 
     fn supports(&self, _supports: SupportsFn<'_>, target: &DType, args: &[DType]) -> bool {
         // What `execute` handles itself; the canonical encodings' cast kernels declare the rest.
         match args {
-            [source] => source == target || TemporalCast::classify(source, target).is_some(),
+            [source] => source == target,
             _ => false,
         }
     }
@@ -253,10 +245,6 @@ impl ScalarFnVTable for Cast {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let input = args.get(0)?;
-        if let Some(cast) = TemporalCast::classify(input.dtype(), target_dtype) {
-            return cast.cast_array(input, target_dtype, ctx);
-        }
-
         let Some(columnar) = input.as_opt::<AnyColumnar>() else {
             return input.execute::<ArrayRef>(ctx)?.cast(target_dtype.clone());
         };
@@ -375,4 +363,39 @@ fn cast_canonical(
 /// Cast a constant array by dispatching to its [`CastReduce`] implementation.
 fn cast_constant(array: ArrayView<Constant>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
     <Constant as CastReduce>::cast(array, dtype)
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_error::VortexResult;
+    use vortex_session::registry::CachedId;
+
+    use super::check_extension_cast;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability;
+    use crate::dtype::PType;
+    use crate::dtype::extension::ForeignExtDType;
+
+    static TEST_EXT_ID: CachedId = CachedId::new("test.ext");
+
+    #[test]
+    fn test_extension_to_primitive_cast_suggests_ext_storage() -> VortexResult<()> {
+        let primitive = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let ext = DType::Extension(ForeignExtDType::from_parts(
+            *TEST_EXT_ID,
+            vec![],
+            primitive.clone(),
+        )?);
+
+        let err = check_extension_cast(&ext, &primitive).unwrap_err();
+        assert!(err.to_string().contains("Use ext_storage"), "{err}");
+
+        let reverse_err = check_extension_cast(&primitive, &ext).unwrap_err();
+        assert!(
+            !reverse_err.to_string().contains("Use ext_storage"),
+            "{reverse_err}"
+        );
+
+        Ok(())
+    }
 }

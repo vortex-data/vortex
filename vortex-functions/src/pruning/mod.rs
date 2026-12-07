@@ -9,18 +9,22 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::StringLike;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::scalar_fn::builtin::operators::FloatOrder;
 use vortex_error::VortexResult;
 use vortex_expr::BoundExpression;
 use vortex_expr::ScalarFnExprExt;
 use vortex_expr::bound::and;
 use vortex_expr::bound::and_collect;
 use vortex_expr::bound::compare;
+use vortex_expr::bound::compare_with_mode;
 use vortex_expr::bound::eq;
 use vortex_expr::bound::gt;
 use vortex_expr::bound::gt_eq;
@@ -45,6 +49,7 @@ use crate::dynamic::DynamicComparison;
 use crate::expr::bound::dynamic_with_options;
 use crate::is_nan::IsNan;
 use crate::like::Like;
+use crate::list_contains::InList;
 use crate::list_contains::ListContains;
 use crate::list_contains::PreparedSet;
 use crate::list_contains::PreparedSetData;
@@ -57,6 +62,8 @@ mod derive_tests;
 mod dynamic_expression;
 mod is_null;
 mod like_variant;
+#[cfg(test)]
+mod tests;
 
 /// Register the stats rewrite rules for this crate's scalar functions.
 pub fn initialize(session: &VortexSession) {
@@ -69,8 +76,10 @@ pub fn initialize(session: &VortexSession) {
     stats.register_rewrite(IsNullAllNonNullStatsRewrite);
     stats.register_rewrite(IsNullAllNullStatsRewrite);
     stats.register_rewrite(LikeStatsRewrite);
-    stats.register_rewrite(ListContainsNanCountStatsRewrite);
-    stats.register_rewrite(ListContainsAllNonNanStatsRewrite);
+    stats.register_rewrite(ListContainsNanCountStatsRewrite(ListContains.id()));
+    stats.register_rewrite(ListContainsAllNonNanStatsRewrite(ListContains.id()));
+    stats.register_rewrite(ListContainsNanCountStatsRewrite(InList.id()));
+    stats.register_rewrite(ListContainsAllNonNanStatsRewrite(InList.id()));
     stats.register_rewrite(DynamicComparisonNanCountStatsRewrite);
     stats.register_rewrite(DynamicComparisonAllNonNanStatsRewrite);
     stats.register_rewrite(DynamicExpressionStatsRewrite);
@@ -237,11 +246,11 @@ impl StatsRewriteRule for LikeStatsRewrite {
 }
 
 #[derive(Debug)]
-struct ListContainsNanCountStatsRewrite;
+struct ListContainsNanCountStatsRewrite(ScalarFnId);
 
 impl StatsRewriteRule for ListContainsNanCountStatsRewrite {
     fn scalar_fn_id(&self) -> ScalarFnId {
-        ListContains.id()
+        self.0
     }
 
     fn falsify(
@@ -254,11 +263,11 @@ impl StatsRewriteRule for ListContainsNanCountStatsRewrite {
 }
 
 #[derive(Debug)]
-struct ListContainsAllNonNanStatsRewrite;
+struct ListContainsAllNonNanStatsRewrite(ScalarFnId);
 
 impl StatsRewriteRule for ListContainsAllNonNanStatsRewrite {
     fn scalar_fn_id(&self) -> ScalarFnId {
-        ListContains.id()
+        self.0
     }
 
     fn falsify(
@@ -293,12 +302,38 @@ fn non_null_bounds(elements: &[Scalar]) -> Option<(&Scalar, &Scalar)> {
     })
 }
 
+/// Stat comparison mode for [`list_contains_falsify`], or `None` if total-order bounds are unsound.
+fn list_contains_stat_compare_mode(mode: CompareMode, needle_dtype: &DType) -> Option<CompareMode> {
+    let mode = mode.for_dtype(needle_dtype);
+    if mode.is_total_order() {
+        return Some(CompareMode::TOTAL_ORDER);
+    }
+    if !needle_dtype.is_float() {
+        // Total-order bounds on nested/extension float types do not refine coarser float orders.
+        return None;
+    }
+    match mode.float_order() {
+        FloatOrder::TotalOrder => Some(CompareMode::TOTAL_ORDER),
+        // Non-NaN guards exclude NaNs in `needle`, so `ZerosEqual` matches signed-zero equality
+        // while keeping bitwise NaN order for `non_null_bounds`.
+        FloatOrder::ZerosEqual | FloatOrder::Canonical | FloatOrder::Ieee754 => {
+            Some(CompareMode::new(FloatOrder::ZerosEqual))
+        }
+        _ => None,
+    }
+}
+
 fn list_contains_falsify<P: NonNanProof>(
     expr: &BoundExpression,
     session: &VortexSession,
 ) -> VortexResult<Option<BoundExpression>> {
-    let list = expr.child(0);
-    let needle = expr.child(1);
+    let (compare_mode, list, needle) = if let Some(&mode) = expr.as_opt::<ListContains>() {
+        (mode, expr.child(0), expr.child(1))
+    } else if let Some(&mode) = expr.as_opt::<InList>() {
+        (mode, expr.child(1), expr.child(0))
+    } else {
+        return Ok(None);
+    };
 
     // Reduction replaces a literal list with a set prepared from it.
     let elements = list
@@ -313,6 +348,11 @@ fn list_contains_falsify<P: NonNanProof>(
         return Ok(P::EMIT_UNGUARDED_REWRITES.then(|| lit(true)));
     }
 
+    let Some(stat_compare_mode) = list_contains_stat_compare_mode(compare_mode, needle.dtype())
+    else {
+        return Ok(None);
+    };
+
     let Some(value_max) = max(needle, session) else {
         return Ok(None);
     };
@@ -320,18 +360,19 @@ fn list_contains_falsify<P: NonNanProof>(
         return Ok(None);
     };
 
+    let cmp = |operator, a, b| compare_with_mode(operator, stat_compare_mode, a, b);
     let value_predicate = if elements.len() > MAX_LIST_ELEMENT_FALSIFICATIONS
         && let Some((low, high)) = non_null_bounds(&elements)
     {
         Some(or(
-            lt(value_max, lit(low.clone())),
-            gt(value_min, lit(high.clone())),
+            cmp(CompareOperator::Lt, value_max, lit(low.clone())),
+            cmp(CompareOperator::Gt, value_min, lit(high.clone())),
         ))
     } else {
         and_collect(elements.iter().map(|value| {
             or(
-                lt(value_max.clone(), lit(value.clone())),
-                gt(value_min.clone(), lit(value.clone())),
+                cmp(CompareOperator::Lt, value_max.clone(), lit(value.clone())),
+                cmp(CompareOperator::Gt, value_min.clone(), lit(value.clone())),
             )
         }))
     };
@@ -428,449 +469,5 @@ impl StatDerivation for LowerStatDerivation {
         LowerBound
             .try_new_bound_expr(kind, [min(input, session)?, max(input, session)?])
             .ok()
-    }
-}
-
-#[cfg(test)]
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::LazyLock;
-
-    use vortex_array::aggregate_fn::AggregateFnRef;
-    use vortex_array::dtype::DType;
-    use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
-    use vortex_array::dtype::StructFields;
-    use vortex_array::scalar::Scalar;
-    use vortex_array::scalar_fn::EmptyOptions;
-    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
-    use vortex_array::stats::Stat;
-    use vortex_error::VortexResult;
-    use vortex_expr::BoundExpression;
-    use vortex_expr::Expression;
-    use vortex_expr::ScalarFnExprExt;
-    use vortex_expr::and;
-    use vortex_expr::col;
-    use vortex_expr::eq;
-    use vortex_expr::get_item;
-    use vortex_expr::gt;
-    use vortex_expr::gt_eq;
-    use vortex_expr::lambda::row_count::RowCount;
-    use vortex_expr::lit;
-    use vortex_expr::lt;
-    use vortex_expr::lt_eq;
-    use vortex_expr::or;
-    use vortex_expr::stats::expr::StatFn;
-    use vortex_expr::stats::expr::StatOptions;
-    use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
-    use vortex_session::VortexSession;
-
-    use crate::between::BetweenOptions;
-    use crate::between::StrictComparison;
-    use crate::dynamic::DynamicComparison;
-    use crate::expr::between;
-    use crate::expr::dynamic;
-    use crate::expr::is_nan;
-    use crate::expr::like;
-    use crate::expr::list_contains;
-    use crate::list_contains::ListContains;
-    use crate::list_contains::ListContainsOptions;
-    use crate::list_contains::PreparedSet;
-    use crate::list_contains::PreparedSetData;
-
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        session
-    });
-
-    fn stat(expr: Expression, stat: Stat) -> Expression {
-        let aggregate_fn = stat.aggregate_fn().expect("stat should have aggregate fn");
-        stat_fn(expr, aggregate_fn)
-    }
-
-    fn stat_fn(expr: Expression, aggregate_fn: AggregateFnRef) -> Expression {
-        StatFn.new_expr(StatOptions::new(aggregate_fn), [expr])
-    }
-
-    fn test_scope() -> DType {
-        DType::Struct(
-            StructFields::from_iter([
-                ("a", DType::Primitive(PType::I32, Nullability::NonNullable)),
-                ("b", DType::Primitive(PType::I32, Nullability::NonNullable)),
-                ("f", DType::Primitive(PType::F32, Nullability::NonNullable)),
-                ("s", DType::Utf8(Nullability::NonNullable)),
-                ("t", DType::Utf8(Nullability::NonNullable)),
-                ("n", nested_struct_dtype()),
-            ]),
-            Nullability::NonNullable,
-        )
-    }
-
-    fn nested_struct_dtype() -> DType {
-        DType::Struct(
-            StructFields::from_iter([("x", DType::Primitive(PType::F32, Nullability::Nullable))]),
-            Nullability::NonNullable,
-        )
-    }
-
-    fn falsify(expr: &Expression) -> VortexResult<Option<BoundExpression>> {
-        expr.bind(&test_scope())?.falsify(&SESSION)
-    }
-
-    fn satisfy(expr: &Expression) -> VortexResult<Option<BoundExpression>> {
-        expr.bind(&test_scope())?.satisfy(&SESSION)
-    }
-
-    fn bind_expected(expr: Option<Expression>) -> VortexResult<Option<BoundExpression>> {
-        expr.map(|expr| expr.bind(&test_scope())).transpose()
-    }
-
-    fn all_nan(expr: &Expression) -> Expression {
-        vortex_expr::stats::all_nan(expr.clone())
-    }
-
-    fn all_non_nan(expr: &Expression) -> Expression {
-        vortex_expr::stats::all_non_nan(expr.clone())
-    }
-
-    macro_rules! assert_rewrite_eq {
-        ($actual:expr, $expected:expr) => {
-            assert_eq!($actual, bind_expected($expected)?)
-        };
-    }
-
-    #[test]
-    fn rewrites_between_falsifier() -> VortexResult<()> {
-        let expr = between(
-            col("a"),
-            lit(10),
-            lit(50),
-            BetweenOptions {
-                lower_strict: StrictComparison::NonStrict,
-                upper_strict: StrictComparison::NonStrict,
-            },
-        );
-
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(or(
-                gt(lit(10), stat(col("a"), Stat::Max)),
-                gt(stat(col("a"), Stat::Min), lit(50)),
-            ))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rewrites_between_satisfier() -> VortexResult<()> {
-        let cmp_satisfier =
-            |lhs_nulls: Expression, rhs_nulls: Expression, value_predicate: Expression| {
-                and(
-                    and(eq(lhs_nulls, lit(0u64)), eq(rhs_nulls, lit(0u64))),
-                    value_predicate,
-                )
-            };
-
-        let non_strict = between(
-            col("a"),
-            lit(10),
-            lit(50),
-            BetweenOptions {
-                lower_strict: StrictComparison::NonStrict,
-                upper_strict: StrictComparison::NonStrict,
-            },
-        );
-        assert_rewrite_eq!(
-            satisfy(&non_strict)?,
-            Some(and(
-                cmp_satisfier(
-                    lit(0u64),
-                    stat(col("a"), Stat::NullCount),
-                    lt_eq(lit(10), stat(col("a"), Stat::Min)),
-                ),
-                cmp_satisfier(
-                    stat(col("a"), Stat::NullCount),
-                    lit(0u64),
-                    lt_eq(stat(col("a"), Stat::Max), lit(50)),
-                ),
-            ))
-        );
-
-        let strict = between(
-            col("a"),
-            lit(10),
-            lit(50),
-            BetweenOptions {
-                lower_strict: StrictComparison::Strict,
-                upper_strict: StrictComparison::Strict,
-            },
-        );
-        assert_rewrite_eq!(
-            satisfy(&strict)?,
-            Some(and(
-                cmp_satisfier(
-                    lit(0u64),
-                    stat(col("a"), Stat::NullCount),
-                    lt(lit(10), stat(col("a"), Stat::Min)),
-                ),
-                cmp_satisfier(
-                    stat(col("a"), Stat::NullCount),
-                    lit(0u64),
-                    lt(stat(col("a"), Stat::Max), lit(50)),
-                ),
-            ))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rewrites_nan_falsifiers() -> VortexResult<()> {
-        assert_rewrite_eq!(
-            falsify(&is_nan(col("f")))?,
-            Some(or(
-                eq(stat(col("f"), Stat::NaNCount), lit(0u64)),
-                all_non_nan(&col("f")),
-            ))
-        );
-
-        // Nullable floats prune on nan_count just the same.
-        assert_rewrite_eq!(
-            falsify(&is_nan(get_item("x", col("n"))))?,
-            Some(or(
-                eq(stat(get_item("x", col("n")), Stat::NaNCount), lit(0u64)),
-                all_non_nan(&get_item("x", col("n"))),
-            ))
-        );
-
-        // NaN literals fold through the nan_count and all_non_nan stats.
-        assert_rewrite_eq!(
-            falsify(&is_nan(lit(f32::NAN)))?,
-            Some(or(eq(lit(1u64), lit(0u64)), lit(false)))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rewrites_nan_satisfiers() -> VortexResult<()> {
-        assert_rewrite_eq!(
-            satisfy(&is_nan(col("f")))?,
-            Some(or(
-                eq(
-                    stat(col("f"), Stat::NaNCount),
-                    RowCount.new_expr(EmptyOptions, [])
-                ),
-                all_nan(&col("f")),
-            ))
-        );
-
-        assert_rewrite_eq!(
-            satisfy(&is_nan(lit(f32::NAN)))?,
-            Some(or(
-                eq(lit(1u64), RowCount.new_expr(EmptyOptions, [])),
-                lit(true),
-            ))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rewrites_list_contains_falsifier() -> VortexResult<()> {
-        let list = Scalar::list(
-            Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
-            vec![1.into(), 2.into(), 3.into()],
-            Nullability::NonNullable,
-        );
-        let expr = list_contains(lit(list), col("a"));
-
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(and(
-                and(
-                    or(
-                        lt(stat(col("a"), Stat::Max), lit(1i32)),
-                        gt(stat(col("a"), Stat::Min), lit(1i32)),
-                    ),
-                    or(
-                        lt(stat(col("a"), Stat::Max), lit(2i32)),
-                        gt(stat(col("a"), Stat::Min), lit(2i32)),
-                    ),
-                ),
-                or(
-                    lt(stat(col("a"), Stat::Max), lit(3i32)),
-                    gt(stat(col("a"), Stat::Min), lit(3i32)),
-                ),
-            ))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rewrites_large_list_contains_falsifier_to_bounds() -> VortexResult<()> {
-        let list = Scalar::list(
-            Arc::new(DType::Primitive(PType::I32, Nullability::Nullable)),
-            (0..20)
-                .rev()
-                .map(|value| Scalar::from(Some(value)))
-                .chain([Scalar::null(DType::Primitive(
-                    PType::I32,
-                    Nullability::Nullable,
-                ))])
-                .collect(),
-            Nullability::NonNullable,
-        );
-        let expr = list_contains(lit(list), col("a"));
-
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(or(
-                lt(stat(col("a"), Stat::Max), lit(Scalar::from(Some(0i32)))),
-                gt(stat(col("a"), Stat::Min), lit(Scalar::from(Some(19i32)))),
-            ))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rewrites_like_falsifier() -> VortexResult<()> {
-        let expr = like(col("s"), lit("prefix%"));
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(or(
-                gt_eq(stat(col("s"), Stat::Min), lit("prefiy")),
-                lt(stat(col("s"), Stat::Max), lit("prefix")),
-            ))
-        );
-
-        let expr = like(col("s"), lit(r"\%%"));
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(or(
-                gt_eq(stat(col("s"), Stat::Min), lit("&")),
-                lt(stat(col("s"), Stat::Max), lit("%")),
-            ))
-        );
-
-        let expr = like(col("s"), lit("pref%ix%"));
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(or(
-                gt_eq(stat(col("s"), Stat::Min), lit("preg")),
-                lt(stat(col("s"), Stat::Max), lit("pref")),
-            ))
-        );
-
-        let expr = like(col("s"), lit("pref_ix_"));
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(or(
-                gt_eq(stat(col("s"), Stat::Min), lit("preg")),
-                lt(stat(col("s"), Stat::Max), lit("pref")),
-            ))
-        );
-
-        let expr = like(col("s"), lit("exact"));
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(or(
-                gt(stat(col("s"), Stat::Min), lit("exact")),
-                lt(stat(col("s"), Stat::Max), lit("exact")),
-            ))
-        );
-
-        let expr = like(col("s"), lit("%suffix"));
-        assert_rewrite_eq!(falsify(&expr)?, None);
-        Ok(())
-    }
-
-    #[test]
-    fn rewrites_dynamic_comparison_falsifier() -> VortexResult<()> {
-        let expr = dynamic(
-            CompareOperator::Gt,
-            || Some(10i32.into()),
-            DType::Primitive(PType::I32, Nullability::NonNullable),
-            true,
-            col("a"),
-        );
-        let dynamic = expr.as_::<DynamicComparison>();
-
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(DynamicComparison.new_expr(
-                dynamic.with_operator(CompareOperator::Lte, false),
-                [stat(col("a"), Stat::Max)],
-            ))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rewrites_prepared_set_list_contains_falsifier() -> VortexResult<()> {
-        let list = Scalar::list(
-            Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
-            vec![1.into(), 2.into()],
-            Nullability::NonNullable,
-        );
-        let set = PreparedSet.new_expr(PreparedSetData::try_new(list)?, Vec::<Expression>::new());
-        let expr = ListContains.new_expr(ListContainsOptions::default(), [set, col("a")]);
-
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(and(
-                or(
-                    lt(stat(col("a"), Stat::Max), lit(1i32)),
-                    gt(stat(col("a"), Stat::Min), lit(1i32)),
-                ),
-                or(
-                    lt(stat(col("a"), Stat::Max), lit(2i32)),
-                    gt(stat(col("a"), Stat::Min), lit(2i32)),
-                ),
-            ))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn list_falsification() -> VortexResult<()> {
-        let expr = list_contains(
-            lit(Scalar::list(
-                Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
-                vec![1.into(), 2.into(), 3.into()],
-                Nullability::NonNullable,
-            )),
-            col("a"),
-        );
-        let scope = DType::Struct(
-            StructFields::new(
-                ["a"].into(),
-                vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
-            ),
-            Nullability::NonNullable,
-        );
-
-        assert_eq!(
-            expr.bind(&scope)?.falsify(&SESSION)?,
-            Some(
-                and(
-                    and(
-                        or(
-                            lt(stat(col("a"), Stat::Max), lit(1i32)),
-                            gt(stat(col("a"), Stat::Min), lit(1i32)),
-                        ),
-                        or(
-                            lt(stat(col("a"), Stat::Max), lit(2i32)),
-                            gt(stat(col("a"), Stat::Min), lit(2i32)),
-                        )
-                    ),
-                    or(
-                        lt(stat(col("a"), Stat::Max), lit(3i32)),
-                        gt(stat(col("a"), Stat::Min), lit(3i32)),
-                    )
-                )
-                .bind(&scope)?
-            )
-        );
-        Ok(())
     }
 }

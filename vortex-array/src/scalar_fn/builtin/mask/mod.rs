@@ -34,6 +34,7 @@ use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::boolean::Boolean;
+use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::cast::has_nullable_cast;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
 use crate::scalar_fn::is_not_null_node;
@@ -139,8 +140,18 @@ impl ScalarFnVTable for Mask {
             .vortex_expect("Mask must be non-nullable");
 
         if mask_constant {
-            // Mask is all true, so the output is just the input.
-            Ok(Some(node.child(0)))
+            // Mask is all true, so the output is just the input, widened to the nullable dtype
+            // that `mask` returns.
+            let input = node.child(0);
+            let input_dtype = input.node_dtype()?;
+            if input_dtype.is_nullable() {
+                Ok(Some(input))
+            } else {
+                Ok(Some(input.new_node(
+                    Cast.bind(input_dtype.as_nullable()),
+                    std::slice::from_ref(&input),
+                )?))
+            }
         } else {
             // Mask is all false, so the output is all nulls.
             let input_dtype = node.child(0).node_dtype()?;

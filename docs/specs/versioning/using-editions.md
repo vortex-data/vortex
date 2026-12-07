@@ -36,8 +36,10 @@ same family. Set the selection before starting the write, because that is when t
 the permitted wire IDs.
 
 The C, C++, Java, and Python bindings select an edition by name. The `vortex.h` header provides
-`VX_EDITION_CORE_*` string macros for C and C++. In C, call `vx_session_enable_edition` before
-`vx_array_sink_open_file`.
+versioned `VX_EDITION_CORE_*` and `VX_EDITION_PREVIEW_*` string macros for C and C++.
+`VX_EDITION_DEFAULT_CORE` and `VX_EDITION_DEFAULT_PREVIEW` name the Rust default editions for the
+version of the header you compile against. New sessions enable core but leave preview opt-in.
+In C, call `vx_session_enable_edition` before `vx_array_sink_open_file`.
 
 ```c
 int configure_edition(vx_session *session, vx_error **error) {
@@ -53,7 +55,7 @@ In C++, call `enable_edition` before `Writer::open`. An unknown edition name thr
 
 ```cpp
 vortex::Session session;
-session.enable_edition(VX_EDITION_CORE_2025_10_0);
+session.enable_edition(VX_EDITION_DEFAULT_PREVIEW);
 ```
 
 In Java, enable the edition on the session before opening a writer.
