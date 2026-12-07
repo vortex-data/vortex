@@ -64,9 +64,11 @@ const MIN_PIVCO_LEN: usize = 1024;
 const SAMPLE_BLOCKS: usize = 4;
 const SAMPLE_BLOCK_VALUES: usize = 4096;
 
-const MIN_ABSOLUTE_BITS_SAVED: f64 = 0.75;
-const MIN_NARROW_BITS_SAVED: f64 = 0.35;
-const MAX_NARROW_REL_RATIO: f64 = 0.80;
+/// PIVCO decodes and filters slower than bit-packing, so it must save at least this many bits
+/// per value and stay under [`MAX_REL_RATIO`] of the baseline: a saving of a few percent does not
+/// pay for the slower queries.
+const MIN_BITS_SAVED: f64 = 0.35;
+const MAX_REL_RATIO: f64 = 0.80;
 /// Maximum `bpv` penalty allowed when auto-promoting default `PHA` to `OrderPreserving` (`OP-PHA`)
 /// for free `<` / `<=` / `>` / `>=` bitmap predicate pushdown.
 const OP_PHA_PROMOTE_MAX_PENALTY_BPV: f64 = 0.02;
@@ -211,9 +213,7 @@ fn is_for_pivco_eligible(
 }
 
 fn is_worthwhile(bp_bits: f64, pivco_bits: f64) -> bool {
-    let saved = bp_bits - pivco_bits;
-    saved >= MIN_ABSOLUTE_BITS_SAVED
-        || (saved >= MIN_NARROW_BITS_SAVED && pivco_bits <= MAX_NARROW_REL_RATIO * bp_bits)
+    bp_bits - pivco_bits >= MIN_BITS_SAVED && pivco_bits <= MAX_REL_RATIO * bp_bits
 }
 
 fn validate_block_shift(block_shift: u8) -> VortexResult<()> {
