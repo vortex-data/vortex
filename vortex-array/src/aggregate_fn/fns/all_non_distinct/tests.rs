@@ -596,6 +596,22 @@ fn fixed_size_list_different() -> VortexResult<()> {
 }
 
 #[test]
+fn fixed_size_list_singletons_with_null_children() -> VortexResult<()> {
+    let inner = FixedSizeListArray::try_new(
+        NullArray::new(2).into_array(),
+        1,
+        Validity::from_iter([false, true]),
+        2,
+    )?
+    .into_array();
+    let outer = FixedSizeListArray::try_new(inner.clone(), 1, Validity::AllValid, 2)?.into_array();
+    for rows in [inner, outer] {
+        assert_matches_baseline(&rows.slice(0..1)?, &rows.slice(1..2)?)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn fixed_size_list_nullable_ignores_garbage() -> VortexResult<()> {
     let validity = Validity::from_iter([true, false]);
     let a =

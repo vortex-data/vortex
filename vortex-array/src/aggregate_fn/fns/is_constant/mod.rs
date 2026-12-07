@@ -43,6 +43,7 @@ use crate::aggregate_fn::AggregateFnVTable;
 use crate::aggregate_fn::DynAccumulator;
 use crate::aggregate_fn::EmptyOptions;
 use crate::aggregate_fn::fns::all_non_distinct::all_non_distinct;
+use crate::aggregate_fn::fns::all_non_distinct::has_one_or_fewer_non_null_values;
 use crate::arrays::Chunked;
 use crate::arrays::Constant;
 use crate::arrays::Dict;
@@ -187,7 +188,7 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
 
 /// The array must contain one or more rows. None of these rows can be null.
 fn nested_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
-    if matches!(array.dtype(), DType::FixedSizeList(element, ..) if **element == DType::Null) {
+    if has_one_or_fewer_non_null_values(array.dtype()) {
         return Ok(true);
     }
     if let Some(dict) = array.as_opt::<Dict>() {
