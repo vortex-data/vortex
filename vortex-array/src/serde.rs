@@ -26,11 +26,15 @@ use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::ArrayContext;
 use crate::ArrayRef;
+use crate::ArraySerialization;
 use crate::ArraySlots;
+use crate::ExecutionCtx;
+use crate::VortexSessionExecute;
 use crate::array::ArrayDeserialization;
 use crate::array::ArrayId;
 use crate::array::ArrayPluginRef;
 use crate::array::new_foreign_array;
+use crate::arrays::write_parent_reductions;
 use crate::buffer::BufferHandle;
 use crate::dtype::DType;
 use crate::dtype::TryFromBytes;
@@ -74,91 +78,158 @@ impl ArrayRef {
         // Resolve the wire representation once. Serializers may choose historical IDs and may
         // provide downgraded buffers or children that differ from the in-memory array tree.
         let root = ArrayNodeFlatBuffer::try_new(ctx, session, self)?;
-        let array_buffers = root.array.buffers();
+        serialize_flatbuffer(root, options)
+    }
 
-        // Allocate result buffers, including a possible padding buffer for each.
-        let mut buffers = vec![];
-        let mut fb_buffers = Vec::with_capacity(buffers.capacity());
+    /// Serialize the array in a single pass, falling back to write-time rewrites or single-step
+    /// execution when `ctx` rejects a wire ID.
+    ///
+    /// Each node is probed with [`ArrayPlugin::serialized_id`] before calling
+    /// [`ArrayPlugin::serialize`]. Permitted nodes serialize once and keep their results even if a
+    /// descendant falls back; only disallowed non-canonical nodes are rewritten or executed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a canonical array produces a disallowed or unsupported wire ID, if
+    /// normalization exceeds the execution iteration limit, or if serialization or execution fails.
+    ///
+    /// [`ArrayPlugin::serialized_id`]: crate::ArrayPlugin::serialized_id
+    /// [`ArrayPlugin::serialize`]: crate::ArrayPlugin::serialize
+    pub fn serialize_with_fallback(
+        &self,
+        ctx: &ArrayContext,
+        session: &VortexSession,
+        options: &SerializeOptions,
+    ) -> VortexResult<Vec<ByteBuffer>> {
+        let root = ArrayNodeFlatBuffer::try_new_with_fallback(ctx, session, self)?;
+        serialize_flatbuffer(root, options)
+    }
+}
 
-        // If we're including padding, we need to find the maximum required buffer alignment.
-        let max_alignment = array_buffers
-            .iter()
-            .map(|buf| buf.alignment())
-            .chain(iter::once(FlatBuffer::alignment()))
-            .max()
-            .unwrap_or_else(FlatBuffer::alignment);
+fn serialize_flatbuffer(
+    root: ArrayNodeFlatBuffer<'_>,
+    options: &SerializeOptions,
+) -> VortexResult<Vec<ByteBuffer>> {
+    let array_buffers = root.array.buffers();
 
-        // Create a shared buffer of zeros we can use for padding
-        let zeros = ByteBuffer::zeroed(max_alignment.as_usize());
+    // Allocate result buffers, including a possible padding buffer for each.
+    let mut buffers = vec![];
+    let mut fb_buffers = Vec::with_capacity(buffers.capacity());
 
-        // We push an empty buffer with the maximum alignment, so then subsequent buffers
-        // will be aligned. For subsequent buffers, we always push a 1-byte alignment.
-        buffers.push(ByteBuffer::zeroed_aligned(0, max_alignment));
+    // If we're including padding, we need to find the maximum required buffer alignment.
+    let max_alignment = array_buffers
+        .iter()
+        .map(|buf| buf.alignment())
+        .chain(iter::once(FlatBuffer::alignment()))
+        .max()
+        .unwrap_or_else(FlatBuffer::alignment);
 
-        // Keep track of where we are in the "file" to calculate padding.
-        let mut pos = options.offset;
+    // Create a shared buffer of zeros we can use for padding
+    let zeros = ByteBuffer::zeroed(max_alignment.as_usize());
 
-        // Push all the array buffers with padding as necessary.
-        for buffer in array_buffers {
-            let padding = if options.include_padding {
-                let padding = pos.next_multiple_of(buffer.alignment().as_usize()) - pos;
-                if padding > 0 {
-                    pos += padding;
-                    buffers.push(zeros.slice(0..padding));
-                }
-                padding
-            } else {
-                0
-            };
+    // We push an empty buffer with the maximum alignment, so then subsequent buffers
+    // will be aligned. For subsequent buffers, we always push a 1-byte alignment.
+    buffers.push(ByteBuffer::zeroed_aligned(0, max_alignment));
 
-            fb_buffers.push(fba::Buffer::new(
-                u16::try_from(padding).vortex_expect("padding fits into u16"),
-                buffer.alignment().exponent(),
-                Compression::None,
-                u32::try_from(buffer.len())
-                    .map_err(|_| vortex_err!("All buffers must fit into u32 for serialization"))?,
-            ));
+    // Keep track of where we are in the "file" to calculate padding.
+    let mut pos = options.offset;
 
-            pos += buffer.len();
-            buffers.push(buffer.aligned(Alignment::none()));
-        }
-
-        // Set up the flatbuffer builder
-        let mut fbb = FlatBufferBuilder::new();
-
-        let fb_root = root.try_write_flatbuffer(&mut fbb)?;
-
-        let fb_buffers = fbb.create_vector(&fb_buffers);
-        let fb_array = fba::Array::create(
-            &mut fbb,
-            &fba::ArrayArgs {
-                root: Some(fb_root),
-                buffers: Some(fb_buffers),
-            },
-        );
-        fbb.finish_minimal(fb_array);
-        let (fb_vec, fb_start) = fbb.collapse();
-        let fb_end = fb_vec.len();
-        let fb_buffer = ByteBuffer::from(fb_vec).slice(fb_start..fb_end);
-        let fb_length = fb_buffer.len();
-
-        if options.include_padding {
-            let padding = pos.next_multiple_of(FlatBuffer::alignment().as_usize()) - pos;
+    // Push all the array buffers with padding as necessary.
+    for buffer in array_buffers {
+        let padding = if options.include_padding {
+            let padding = pos.next_multiple_of(buffer.alignment().as_usize()) - pos;
             if padding > 0 {
+                pos += padding;
                 buffers.push(zeros.slice(0..padding));
             }
-        }
-        buffers.push(fb_buffer);
+            padding
+        } else {
+            0
+        };
 
-        // Finally, we write down the u32 length for the flatbuffer.
-        buffers.push(ByteBuffer::from(
-            u32::try_from(fb_length)
-                .map_err(|_| vortex_err!("Array metadata flatbuffer must fit into u32 for serialization. Array encoding tree is too large."))?
-                .to_le_bytes()
-                .to_vec(),
+        fb_buffers.push(fba::Buffer::new(
+            u16::try_from(padding).vortex_expect("padding fits into u16"),
+            buffer.alignment().exponent(),
+            Compression::None,
+            u32::try_from(buffer.len())
+                .map_err(|_| vortex_err!("All buffers must fit into u32 for serialization"))?,
         ));
 
-        Ok(buffers)
+        pos += buffer.len();
+        buffers.push(buffer.aligned(Alignment::none()));
+    }
+
+    // Set up the flatbuffer builder
+    let mut fbb = FlatBufferBuilder::new();
+
+    let fb_root = root.try_write_flatbuffer(&mut fbb)?;
+
+    let fb_buffers = fbb.create_vector(&fb_buffers);
+    let fb_array = fba::Array::create(
+        &mut fbb,
+        &fba::ArrayArgs {
+            root: Some(fb_root),
+            buffers: Some(fb_buffers),
+        },
+    );
+    fbb.finish_minimal(fb_array);
+    let (fb_vec, fb_start) = fbb.collapse();
+    let fb_end = fb_vec.len();
+    let fb_buffer = ByteBuffer::from(fb_vec).slice(fb_start..fb_end);
+    let fb_length = fb_buffer.len();
+
+    if options.include_padding {
+        let padding = pos.next_multiple_of(FlatBuffer::alignment().as_usize()) - pos;
+        if padding > 0 {
+            buffers.push(zeros.slice(0..padding));
+        }
+    }
+    buffers.push(fb_buffer);
+
+    // Finally, we write down the u32 length for the flatbuffer.
+    buffers.push(ByteBuffer::from(
+        u32::try_from(fb_length)
+            .map_err(|_| vortex_err!("Array metadata flatbuffer must fit into u32 for serialization. Array encoding tree is too large."))?
+            .to_le_bytes()
+            .to_vec(),
+    ));
+
+    Ok(buffers)
+}
+
+/// Outcome of building a node in [`ArraySerializationTree::try_new_with_fallback`].
+///
+/// Separating wire rejections from [`VortexError`] lets rewrite probing reject a candidate subtree
+/// without allocating errors or swallowing real serializer and execution failures.
+enum FallbackTree {
+    Built(ArraySerializationTree),
+    Rejected(FallbackRejection),
+}
+
+enum FallbackRejection {
+    DisallowedId(ArrayId),
+    Unsupported(ArrayId),
+}
+
+impl FallbackRejection {
+    fn into_error(self) -> VortexError {
+        match self {
+            Self::DisallowedId(id) => {
+                vortex_err!("Serialized array ID {id} not permitted by ctx")
+            }
+            Self::Unsupported(id) => {
+                vortex_err!("Array {id} does not support serialization")
+            }
+        }
+    }
+}
+
+impl FallbackTree {
+    fn reject_canonical(probed: Option<ArrayId>, array: &ArrayRef) -> Self {
+        match probed {
+            Some(id) => Self::Rejected(FallbackRejection::DisallowedId(id)),
+            None => Self::Rejected(FallbackRejection::Unsupported(array.encoding_id())),
+        }
     }
 }
 
@@ -190,21 +261,7 @@ impl ArraySerializationTree {
             vortex_bail!("Serialized array ID {serialized_id} not permitted by ctx");
         }
 
-        let Some(serialization) = session.array_serialize(source)? else {
-            vortex_bail!(
-                "Array {} does not support serialization",
-                source.encoding_id()
-            );
-        };
-
-        vortex_ensure_eq!(
-            serialization.serialized_id,
-            serialized_id,
-            "array serializer {} reported wire ID {} from serialized_id, got {} from serialize",
-            source.encoding_id(),
-            serialized_id,
-            serialization.serialized_id,
-        );
+        let serialization = serialize_checked(source, serialized_id, session)?;
 
         let children = serialization
             .children
@@ -219,6 +276,114 @@ impl ArraySerializationTree {
             buffers: serialization.buffers,
             children,
         })
+    }
+
+    /// Build a serialization tree in a single pass, rewriting or executing disallowed nodes.
+    ///
+    /// Each node is probed before calling its serializer. Permitted nodes serialize once and
+    /// normalize their wire children recursively without allocating an [`ExecutionCtx`].
+    /// Disallowed non-canonical nodes first try [`write_parent_reductions`] and otherwise lazily
+    /// initialize `exec_ctx` and execute one step at a time up to `exec_ctx.max_iterations()`.
+    fn try_new_with_fallback(
+        ctx: &ArrayContext,
+        session: &VortexSession,
+        source: &ArrayRef,
+        exec_ctx: &mut Option<ExecutionCtx>,
+    ) -> VortexResult<FallbackTree> {
+        // Fast path: probe and serialize without cloning `source` or creating an `ExecutionCtx`.
+        let probed = session
+            .arrays()
+            .serialized_id_if_registered(source, session)?;
+
+        if let Some(serialized_id) = probed
+            && ctx.permits(&serialized_id)
+        {
+            return Self::serialize_with_fallback_children(
+                ctx,
+                session,
+                source,
+                serialized_id,
+                exec_ctx,
+            );
+        }
+
+        if source.is_canonical() {
+            return Ok(FallbackTree::reject_canonical(probed, source));
+        }
+
+        if probed.is_some()
+            && let Some(tree) = try_rewrite_and_build(source, ctx, session, exec_ctx)?
+        {
+            return Ok(FallbackTree::Built(tree));
+        }
+
+        let mut array = source.clone();
+        let max_iterations = exec_ctx
+            .get_or_insert_with(|| session.create_execution_ctx())
+            .max_iterations();
+
+        for _ in 0..max_iterations {
+            let ctx_ref = exec_ctx.get_or_insert_with(|| session.create_execution_ctx());
+            let next = array.clone().execute::<ArrayRef>(ctx_ref)?;
+            next.statistics().inherit_from(array.statistics());
+            array = next;
+
+            let probed = session
+                .arrays()
+                .serialized_id_if_registered(&array, session)?;
+
+            match probed {
+                Some(serialized_id) if ctx.permits(&serialized_id) => {
+                    return Self::serialize_with_fallback_children(
+                        ctx,
+                        session,
+                        &array,
+                        serialized_id,
+                        exec_ctx,
+                    );
+                }
+                id if array.is_canonical() => {
+                    return Ok(FallbackTree::reject_canonical(id, &array));
+                }
+                Some(_) => {
+                    if let Some(tree) = try_rewrite_and_build(&array, ctx, session, exec_ctx)? {
+                        return Ok(FallbackTree::Built(tree));
+                    }
+                }
+                None => {}
+            }
+        }
+
+        vortex_bail!(
+            "Exceeded maximum iterations ({max_iterations}) while normalizing {} for serialization",
+            array.encoding_id()
+        )
+    }
+
+    fn serialize_with_fallback_children(
+        ctx: &ArrayContext,
+        session: &VortexSession,
+        source: &ArrayRef,
+        serialized_id: ArrayId,
+        exec_ctx: &mut Option<ExecutionCtx>,
+    ) -> VortexResult<FallbackTree> {
+        let serialization = serialize_checked(source, serialized_id, session)?;
+        let mut children = Vec::with_capacity(serialization.children.len());
+
+        for child in &serialization.children {
+            match Self::try_new_with_fallback(ctx, session, child, exec_ctx)? {
+                FallbackTree::Built(tree) => children.push(tree),
+                rejected @ FallbackTree::Rejected(_) => return Ok(rejected),
+            }
+        }
+
+        Ok(FallbackTree::Built(Self {
+            source: source.clone(),
+            serialized_id: serialization.serialized_id,
+            metadata: serialization.metadata,
+            buffers: serialization.buffers,
+            children,
+        }))
     }
 
     fn nbuffers_recursive(&self) -> usize {
@@ -244,6 +409,72 @@ impl ArraySerializationTree {
     }
 }
 
+/// Serialize `array` and verify that the serializer emitted the wire ID reported by its probe.
+fn serialize_checked(
+    array: &ArrayRef,
+    expected_id: ArrayId,
+    session: &VortexSession,
+) -> VortexResult<ArraySerialization> {
+    let Some(serialization) = session.array_serialize(array)? else {
+        vortex_bail!(
+            "Array {} does not support serialization",
+            array.encoding_id()
+        );
+    };
+
+    vortex_ensure_eq!(
+        serialization.serialized_id,
+        expected_id,
+        "array serializer {} wire ID mismatch between serialized_id and serialize",
+        array.encoding_id(),
+    );
+
+    Ok(serialization)
+}
+
+/// Try [`write_parent_reductions`] on each slot of a disallowed wrapper, accepting the first
+/// rewrite whose root wire ID is directly permitted and whose subtree builds without rejection.
+fn try_rewrite_and_build(
+    array: &ArrayRef,
+    ctx: &ArrayContext,
+    session: &VortexSession,
+    exec_ctx: &mut Option<ExecutionCtx>,
+) -> VortexResult<Option<ArraySerializationTree>> {
+    let reductions = write_parent_reductions();
+
+    for (child_idx, slot) in array.slots().iter().enumerate() {
+        let Some(child) = slot else {
+            continue;
+        };
+
+        let Some(rewritten) = reductions.reduce_parent(child, array, child_idx)? else {
+            continue;
+        };
+
+        // Only accept a rewrite whose root wire ID is directly permitted; otherwise fall back to
+        // executing the original array.
+        let Some(rewritten_id) = session
+            .arrays()
+            .serialized_id_if_registered(&rewritten, session)?
+        else {
+            continue;
+        };
+
+        if !ctx.permits(&rewritten_id) {
+            continue;
+        }
+
+        rewritten.statistics().inherit_from(array.statistics());
+
+        match ArraySerializationTree::try_new_with_fallback(ctx, session, &rewritten, exec_ctx)? {
+            FallbackTree::Built(tree) => return Ok(Some(tree)),
+            FallbackTree::Rejected(_) => continue,
+        }
+    }
+
+    Ok(None)
+}
+
 /// A utility struct for creating an [`fba::ArrayNode`] flatbuffer.
 pub struct ArrayNodeFlatBuffer<'a> {
     ctx: &'a ArrayContext,
@@ -257,6 +488,22 @@ impl<'a> ArrayNodeFlatBuffer<'a> {
         array: &ArrayRef,
     ) -> VortexResult<Self> {
         let array = ArraySerializationTree::try_new(ctx, session, array)?;
+        Self::from_tree(ctx, array)
+    }
+
+    fn try_new_with_fallback(
+        ctx: &'a ArrayContext,
+        session: &'a VortexSession,
+        array: &ArrayRef,
+    ) -> VortexResult<Self> {
+        let mut exec_ctx = None;
+        match ArraySerializationTree::try_new_with_fallback(ctx, session, array, &mut exec_ctx)? {
+            FallbackTree::Built(tree) => Self::from_tree(ctx, tree),
+            FallbackTree::Rejected(rejection) => Err(rejection.into_error()),
+        }
+    }
+
+    fn from_tree(ctx: &'a ArrayContext, array: ArraySerializationTree) -> VortexResult<Self> {
         let n_buffers_recursive = array.nbuffers_recursive();
         if n_buffers_recursive > u16::MAX as usize {
             vortex_bail!(
@@ -891,7 +1138,6 @@ mod tests {
 
     use super::*;
     use crate::ArrayPlugin;
-    use crate::ArraySerialization;
     use crate::ArrayVTable;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
@@ -900,9 +1146,11 @@ mod tests {
     use crate::arrays::DictArray;
     use crate::arrays::Primitive;
     use crate::arrays::PrimitiveArray;
+    use crate::arrays::RunEnd;
     use crate::arrays::Struct;
     use crate::arrays::StructArray;
     use crate::assert_arrays_eq;
+    use crate::session::ArraySession;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -1070,7 +1318,30 @@ mod tests {
         for buffer in array.serialize(ctx, session, &SerializeOptions::default())? {
             blob.extend_from_slice(buffer.as_ref());
         }
+
         Ok(blob.freeze())
+    }
+
+    fn fallback_round_trip(
+        array: &ArrayRef,
+        allowed: &[ArrayId],
+        session: &VortexSession,
+    ) -> VortexResult<(ArrayRef, Vec<ArrayId>)> {
+        let ctx = ArrayContext::empty().with_allowed_ids(allowed.iter().copied().collect());
+        let mut blob = ByteBufferMut::empty();
+        for buffer in array.serialize_with_fallback(&ctx, session, &SerializeOptions::default())? {
+            blob.extend_from_slice(buffer.as_ref());
+        }
+
+        let ids = ctx.to_ids();
+        let decoded = SerializedArray::try_from(blob.freeze())?.decode(
+            array.dtype(),
+            array.len(),
+            &ReadContext::new(ids.clone()),
+            session,
+        )?;
+
+        Ok((decoded, ids))
     }
 
     #[vortex_hegel::test]
@@ -1318,6 +1589,73 @@ mod tests {
             ctx.to_ids().is_empty(),
             "a failed write must not leave ancestor or sibling IDs interned in ctx"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn serialize_with_fallback_executes_only_disallowed_child() -> VortexResult<()> {
+        let mut exec_ctx = SESSION.create_execution_ctx();
+        let runend = RunEnd::try_new(
+            PrimitiveArray::from_iter([2u32, 5]).into_array(),
+            PrimitiveArray::from_iter([10i32, 20]).into_array(),
+            &mut exec_ctx,
+        )?
+        .into_array();
+        let array = StructArray::from_fields(&[
+            (
+                "a",
+                BoolArray::from_iter([true, false, true, true, false]).into_array(),
+            ),
+            ("b", runend),
+        ])?
+        .into_array();
+
+        let (decoded, ids) = fallback_round_trip(
+            &array,
+            &[
+                ArrayVTable::id(&Struct),
+                ArrayVTable::id(&Bool),
+                ArrayVTable::id(&Primitive),
+            ],
+            &SESSION,
+        )?;
+        assert!(!ids.contains(&ArrayVTable::id(&RunEnd)));
+        assert!(ids.contains(&ArrayVTable::id(&Struct)));
+        assert!(ids.contains(&ArrayVTable::id(&Bool)));
+        assert!(ids.contains(&ArrayVTable::id(&Primitive)));
+        assert_arrays_eq!(decoded, array, &mut exec_ctx);
+
+        Ok(())
+    }
+
+    #[test]
+    fn serialize_with_fallback_rejects_disallowed_canonical_array() -> VortexResult<()> {
+        let session = versioned_primitive_session();
+        let ctx =
+            ArrayContext::empty().with_allowed_ids([old_primitive_id()].into_iter().collect());
+        let array = PrimitiveArray::from_iter(0..8i32).into_array();
+
+        let error = array
+            .serialize_with_fallback(&ctx, &session, &SerializeOptions::default())
+            .expect_err("canonical array with disallowed wire ID cannot fall back");
+        assert!(error.to_string().contains("not permitted by ctx"));
+        assert!(ctx.to_ids().is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn serialize_with_fallback_rejects_unsupported_canonical_array() -> VortexResult<()> {
+        let session = VortexSession::empty().with_some(ArraySession::empty());
+        let ctx = ArrayContext::empty();
+        let array = PrimitiveArray::from_iter(0..8i32).into_array();
+
+        let error = array
+            .serialize_with_fallback(&ctx, &session, &SerializeOptions::default())
+            .expect_err("canonical array without serializer cannot fall back");
+        assert!(error.to_string().contains("does not support serialization"));
+        assert!(ctx.to_ids().is_empty());
 
         Ok(())
     }
