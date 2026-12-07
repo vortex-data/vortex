@@ -19,6 +19,7 @@ use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::aggregate_fn::NumericalAggregateOpts;
 use crate::aggregate_fn::fns::is_constant::is_constant;
+use crate::aggregate_fn::fns::is_constant::supports_is_constant;
 use crate::aggregate_fn::fns::is_sorted::is_sorted;
 use crate::aggregate_fn::fns::is_sorted::is_strict_sorted;
 use crate::aggregate_fn::fns::min_max::MinMaxResult;
@@ -278,7 +279,9 @@ impl StatsSetRef<'_> {
             }
             Stat::NullCount => self.dyn_array_ref.invalid_count(ctx).ok().map(Into::into),
             Stat::IsConstant => {
-                if self.dyn_array_ref.is_empty() {
+                if self.dyn_array_ref.is_empty()
+                    || !supports_is_constant(self.dyn_array_ref.dtype())
+                {
                     None
                 } else {
                     Some(is_constant(self.dyn_array_ref, ctx)?.into())
@@ -420,10 +423,18 @@ impl StatsProvider for StatsSetRef<'_> {
 #[cfg(test)]
 mod tests {
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
 
     use super::ArrayStats;
     use super::StatsSet;
     use crate::IntoArray;
+    use crate::VortexSessionExecute;
+    use crate::arrays::BoolArray;
+    use crate::arrays::UnionArray;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability;
+    use crate::dtype::UnionVariants;
     use crate::scalar::ScalarValue;
     use crate::stats::Precision;
     use crate::stats::Stat;
@@ -513,5 +524,28 @@ mod tests {
 
         assert!(source.statistics().array_stats.inner.get().is_none());
         assert!(target.statistics().array_stats.inner.get().is_none());
+    }
+
+    #[test]
+    fn compute_all_skips_is_constant_for_union() -> VortexResult<()> {
+        let variants = UnionVariants::try_new(
+            ["flag"].into(),
+            vec![DType::Bool(Nullability::NonNullable)],
+            vec![0],
+        )?;
+        let array = UnionArray::try_new(
+            buffer![0u8, 0].into_array(),
+            variants,
+            vec![BoolArray::from_iter([true, true]).into_array()],
+        )?
+        .into_array();
+
+        let stats = array.statistics().compute_all(
+            &[Stat::IsConstant],
+            &mut VortexSession::empty().create_execution_ctx(),
+        )?;
+
+        assert_eq!(stats.get(Stat::IsConstant), Precision::Absent);
+        Ok(())
     }
 }

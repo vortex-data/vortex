@@ -4,14 +4,19 @@
 use std::num::NonZeroU16;
 use std::panic;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::Once;
 
 use arbitrary::Arbitrary;
 use arbitrary::Unstructured;
+use vortex::editions::ComponentKind;
+use vortex::editions::EditionSessionExt;
 use vortex::expr::Expression;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::Union;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::StructFields;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
@@ -130,8 +135,18 @@ impl<'a> Arbitrary<'a> for FuzzFileAction {
     }
 }
 
+/// Whether the enabled fuzz editions let a file writer serialize union arrays.
+static UNION_WRITABLE: LazyLock<bool> = LazyLock::new(|| {
+    SESSION
+        .enabled_component_ids(ComponentKind::Array)
+        .contains(&ArrayPlugin::id(&Union))
+});
+
 pub fn file_input(u: &mut Unstructured<'_>) -> arbitrary::Result<(ArrayRef, WriteSettings)> {
     let array = arbitrary_array(u, 0..=FUZZ_FILE_ARRAY_MAX_LEN)?;
+    if !*UNION_WRITABLE && has_union(array.dtype()) {
+        return Err(arbitrary::Error::IncorrectFormat);
+    }
     let mut write_settings = WriteSettings::arbitrary(u)?;
     write_settings.disable_editions = false;
     write_settings.unrestricted = false;
@@ -161,6 +176,19 @@ pub fn has_duplicate_field_names(dtype: &DType) -> bool {
             .variants()
             .any(|dtype| has_duplicate_field_names(&dtype)),
         DType::Extension(ext) => has_duplicate_field_names(ext.storage_dtype()),
+        _ => false,
+    }
+}
+
+fn has_union(dtype: &DType) -> bool {
+    match dtype {
+        DType::Union(..) => true,
+        DType::Struct(fields, _) => fields.fields().any(|field| has_union(&field)),
+        DType::List(elem, _) | DType::FixedSizeList(elem, ..) => has_union(elem),
+        DType::Map(map_dtype, _) => {
+            has_union(&map_dtype.key_dtype()) || has_union(&map_dtype.value_dtype())
+        }
+        DType::Extension(ext) => has_union(ext.storage_dtype()),
         _ => false,
     }
 }
