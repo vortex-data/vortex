@@ -70,7 +70,7 @@ impl ZoneMapSpec {
     ///
     /// A zone map that stores none proves nothing about `predicate`, so its table need not be
     /// read. Only the schema of the table decides this.
-    pub(super) fn stores_stat_of(
+    pub(crate) fn stores_stat_of(
         &self,
         column_dtype: &DType,
         predicate: &BoundExpression,

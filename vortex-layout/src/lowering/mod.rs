@@ -5,6 +5,7 @@
 
 mod legacy_stats;
 mod segment_scan;
+mod zone_maps;
 
 use std::sync::Arc;
 
@@ -17,6 +18,9 @@ pub use segment_scan::SegmentScanPlan;
 use vortex_error::vortex_err;
 use vortex_scan::plan::LazyPlanRef;
 use vortex_scan::plan::PlanSlots;
+pub use zone_maps::ZoneMaps;
+pub use zone_maps::ZoneMapsData;
+pub use zone_maps::ZoneMapsPlan;
 
 use crate::LayoutRef;
 

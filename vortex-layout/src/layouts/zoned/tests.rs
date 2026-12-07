@@ -231,13 +231,12 @@ fn every_zone_map_prunes(#[case] row_range: Range<u64>) -> VortexResult<()> {
     Ok(())
 }
 
-/// A plan uses the first zone map too. The metadata stores one zone map, so a layout with
-/// several is not written with only its first.
+/// The metadata stores one zone map, so serializing a layout with several fails instead of
+/// dropping the others.
 #[test]
-fn several_zone_maps_are_planned_but_not_serialized() -> VortexResult<()> {
+fn several_zone_maps_are_not_serialized() -> VortexResult<()> {
     let layout = two_zone_maps()?;
 
-    layout.new_plan()?;
     let error = LayoutPlugin::serialize(&Zoned, layout.as_ref(), &VortexSession::empty())
         .err()
         .vortex_expect("a layout with several zone maps is not serialized");

@@ -28,6 +28,8 @@ use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
+use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::Alignment;
@@ -41,6 +43,7 @@ use vortex_expr::and;
 use vortex_expr::eq;
 use vortex_expr::get_item;
 use vortex_expr::gt;
+use vortex_expr::gt_eq;
 use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::lt;
@@ -73,6 +76,7 @@ use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
 use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::layouts::row_idx::row_idx;
 use crate::layouts::table::TableStrategy;
+use crate::layouts::zoned::ZonedLayout;
 use crate::layouts::zoned::writer::ZonedLayoutOptions;
 use crate::layouts::zoned::writer::ZonedStrategy;
 use crate::scan::arrow::to_record_batch;
@@ -142,20 +146,31 @@ async fn write_chunks(
         .dtype()
         .clone();
     let segments = Arc::new(TestSegments::default());
+    let layout = write_chunks_to(session, strategy, dtype, chunks, &segments).await?;
+    Ok((segments, layout))
+}
+
+/// Writes `chunks` of `dtype` to `segments` with `strategy`.
+async fn write_chunks_to(
+    session: &VortexSession,
+    strategy: &dyn LayoutStrategy,
+    dtype: DType,
+    chunks: Vec<ArrayRef>,
+    segments: &Arc<TestSegments>,
+) -> VortexResult<LayoutRef> {
     let (mut sequence_id, eof) = SequenceId::root().split();
     let chunks = chunks
         .into_iter()
         .map(move |chunk| Ok((sequence_id.advance(), chunk)));
-    let layout = strategy
+    strategy
         .write_stream(
             ArrayContext::empty().into(),
-            Arc::<TestSegments>::clone(&segments),
+            Arc::<TestSegments>::clone(segments),
             SequentialStreamAdapter::new(dtype, stream::iter(chunks)).sendable(),
             eof,
             session,
         )
-        .await?;
-    Ok((segments, layout))
+        .await
 }
 
 fn chunked_flat() -> Arc<dyn LayoutStrategy> {
@@ -514,6 +529,97 @@ async fn predicate_only_reads_selected_chunks(
         &mut session.create_execution_ctx()
     );
     assert_eq!(source.requests(), expected_reads);
+    Ok(())
+}
+
+/// The integers `0..CHUNKS * CHUNK_ROWS` in `CHUNKS` chunks, with the max of 300-row zones and
+/// the min of 700-row zones: two zone maps whose zones line up neither with each other nor with
+/// the chunks.
+async fn two_zone_maps(
+    session: &VortexSession,
+) -> VortexResult<(Arc<dyn SegmentSource>, LayoutRef)> {
+    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let segments = Arc::new(TestSegments::default());
+    // Writes the column with one zone map, and returns the layout with the parts of the zone map.
+    let write_zoned = async |zone_len: usize, stat: Stat| -> VortexResult<_> {
+        let aggregate_fn = stat
+            .aggregate_fn()
+            .ok_or_else(|| vortex_err!("{stat} has no aggregate"))?;
+        let strategy = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions {
+                block_size: NonZeroUsize::new(zone_len).unwrap_or(NonZeroUsize::MIN),
+                aggregate_fns: Some(Arc::from([aggregate_fn.clone()])),
+                ..Default::default()
+            },
+        );
+        let chunks = (0..CHUNKS)
+            .map(|chunk| {
+                let rows = chunk * CHUNK_ROWS..(chunk + 1) * CHUNK_ROWS;
+                Buffer::from_iter(rows.map(|row| i32::try_from(row).unwrap_or(i32::MAX)))
+                    .into_array()
+            })
+            .collect();
+        let layout = write_chunks_to(session, &strategy, dtype.clone(), chunks, &segments).await?;
+        let zones = layout
+            .slot(1)?
+            .ok_or_else(|| vortex_err!("zoned layout has no zones child"))?;
+        let zone_map = (
+            zones,
+            NonZeroUsize::new(zone_len).unwrap_or(NonZeroUsize::MIN),
+            Arc::from([aggregate_fn]),
+        );
+        Ok((layout, zone_map))
+    };
+    let (by_max, max_zone_map) = write_zoned(300, Stat::Max).await?;
+    let (_, min_zone_map) = write_zoned(700, Stat::Min).await?;
+    let data = by_max
+        .slot(0)?
+        .ok_or_else(|| vortex_err!("zoned layout has no data child"))?;
+    let layout = ZonedLayout::try_new_with_zone_maps(data, [max_zone_map, min_zone_map])?;
+    Ok((segments, layout.into_layout()))
+}
+
+/// A scan over a column with several zone maps returns the rows the default scan returns,
+/// whichever of the zone maps the filter can be proven over.
+#[rstest]
+#[case::both_zone_maps(and(gt_eq(root(), lit(2400i32)), lt(root(), lit(2500i32))))]
+#[case::only_the_max(gt(root(), lit(3100i32)))]
+#[case::only_the_min(lt(root(), lit(650i32)))]
+#[case::no_rows(gt(root(), lit(5000i32)))]
+#[tokio::test]
+async fn zone_maps_filter_matches_v1(#[case] filter: Expression) -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = two_zone_maps(&session).await?;
+
+    assert_same_as_v1(&session, || {
+        Ok(builder(&session, &segments, &layout)?
+            .with_some_filter(Some(filter.clone().bind(layout.dtype())?)))
+    })
+    .await
+}
+
+/// The zone maps of a column with several prune the chunks that the filter cannot match: the scan
+/// reads the two zone tables and the one chunk they keep.
+#[tokio::test]
+async fn zone_maps_filter_reads_only_the_kept_chunk() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = two_zone_maps(&session).await?;
+    let source = Arc::new(CountingSegmentSource::new(segments));
+    let scan_source: Arc<dyn SegmentSource> = Arc::<CountingSegmentSource>::clone(&source);
+    let scan = builder(&session, &scan_source, &layout)?.with_some_filter(Some(
+        and(gt_eq(root(), lit(2400i32)), lt(root(), lit(2500i32))).bind(layout.dtype())?,
+    ));
+
+    let actual = collect_scan(scan.dtype().clone(), scan).await?;
+
+    assert_arrays_eq!(
+        actual,
+        Buffer::from_iter(2400i32..2500).into_array(),
+        &mut session.create_execution_ctx()
+    );
+    assert_eq!(source.requests(), 3);
     Ok(())
 }
 
