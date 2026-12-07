@@ -176,29 +176,8 @@ pub mod offsets_test_harness {
 
     use crate::CudaExecutionCtx;
     use crate::cub;
-
-    /// Scan the entire device slice, excluding the current element from each sum.
-    pub fn exclusive_sum_i32(
-        input: &CudaSlice<i32>,
-        ctx: &mut CudaExecutionCtx,
-    ) -> VortexResult<CudaSlice<i32>> {
-        #[cfg(feature = "_test-native-scan")]
-        {
-            crate::scan::exclusive_sum_i32(input.as_view(), ctx)
-        }
-        #[cfg(not(feature = "_test-native-scan"))]
-        {
-            cub_exclusive_sum_i32(input, ctx)
-        }
-    }
-
-    /// Keep the CUB reference callable on the same stream as an experimental scan.
-    pub fn cub_exclusive_sum_i32(
-        input: &CudaSlice<i32>,
-        ctx: &mut CudaExecutionCtx,
-    ) -> VortexResult<CudaSlice<i32>> {
-        cub::exclusive_sum_i32(input, input.len(), ctx)
-    }
+    pub use crate::cub::cub_exclusive_sum_i32;
+    pub use crate::cub::exclusive_sum_i32;
 
     /// Compute offsets for 128-token batches, including the trailing total.
     /// Supply a zeroed status word; an out-of-range code sets it to one.

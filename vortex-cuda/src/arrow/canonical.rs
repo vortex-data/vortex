@@ -617,7 +617,7 @@ async fn export_binary_buffers(
         len,
         ctx,
     )?;
-    let offsets = exclusive_sum_i32(&scan_input, len + 1, ctx)?;
+    let offsets = exclusive_sum_i32(&scan_input, ctx)?;
     let [status, total] = read_offset_summary(&offsets, summary, ctx).await?;
     // Both view references and offsets must be valid before gather dereferences them.
     check_binary_status(status)?;

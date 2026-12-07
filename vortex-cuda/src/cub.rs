@@ -83,11 +83,24 @@ pub(crate) fn onpair_batch_offsets(
     Ok(chunk_offsets)
 }
 
-pub(crate) fn exclusive_sum_i32(
+#[cfg(not(feature = "_test-native-scan"))]
+pub use cub_exclusive_sum_i32 as exclusive_sum_i32;
+
+/// Scan the entire device slice, excluding the current element from each sum.
+#[cfg(feature = "_test-native-scan")]
+pub fn exclusive_sum_i32(
     input: &CudaSlice<i32>,
-    len: usize,
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<CudaSlice<i32>> {
+    crate::scan::exclusive_sum_i32(input.as_view(), ctx)
+}
+
+/// Compute the exclusive prefix sums of the entire device slice using CUB.
+pub fn cub_exclusive_sum_i32(
+    input: &CudaSlice<i32>,
+    ctx: &mut CudaExecutionCtx,
+) -> VortexResult<CudaSlice<i32>> {
+    let len = input.len();
     let len_i64 = i64::try_from(len)?;
     let temp_bytes = scan::exclusive_sum_i32_temp_size(len_i64)
         .map_err(|err| vortex_err!("CUB scan_exclusive_sum_i32_temp_size failed: {err}"))?;
