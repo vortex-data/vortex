@@ -644,8 +644,8 @@ _POLARS_ENUM = pl.Series("e", ["d", "a", "d"], dtype=pl.Enum(["d", "c", "b", "a"
     ],
 )
 def test_write_ordered_dictionary_fails(tmp_path, column: pa.Array[Any]):
-    # Vortex can't keep the order of an ordered dictionary's values, so writing one as strings
-    # would change how it sorts.
+    # An ordered dictionary imports as `vortex.enum` only from its dictionary data, which this
+    # write path doesn't read yet.
     table = pa.table({"e": column})
     with pytest.raises(ValueError, match="ordered dictionary"):
         vx.io.write(table, str(tmp_path / "ordered.vortex"))

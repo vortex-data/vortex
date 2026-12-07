@@ -13,11 +13,23 @@
 
 #![no_main]
 
+use std::sync::Arc;
 use std::sync::LazyLock;
 
 use arbitrary::Arbitrary;
 use arbitrary::Unstructured;
+use arrow_array::Array;
+use arrow_array::DictionaryArray;
+use arrow_array::StringArray;
+use arrow_array::UInt32Array;
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt32Type;
+use arrow_schema::DataType;
+use arrow_schema::Field;
 use libfuzzer_sys::fuzz_target;
+use vortex::encodings::enums;
+use vortex::encodings::enums::Enum;
+use vortex::encodings::enums::EnumMetadata;
 use vortex_array::ArrayRef;
 use vortex_array::EmptyMetadata;
 use vortex_array::IntoArray;
@@ -28,6 +40,7 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::arbitrary::ArbitraryArray;
 use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
 use vortex_array::arrays::arbitrary::ArbitraryWith;
+use vortex_array::assert_arrays_eq;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -35,9 +48,12 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::extension::ExtDTypeRef;
 use vortex_array::validity::Validity;
+use vortex_arrow::ArrowSessionExt;
+use vortex_arrow::ExecuteArrowExt;
 use vortex_arrow::test_harness::check_containers;
 use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
+use vortex_error::VortexResult;
 use vortex_fuzz::variant::VariantRow;
 use vortex_json::Json;
 use vortex_session::VortexSession;
@@ -64,6 +80,7 @@ use vortex_uuid::UuidMetadata;
 
 static ARROW_ROUND_TRIP_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
+    enums::initialize(&session);
     vortex_uuid::initialize(&session);
     vortex_json::initialize(&session);
     vortex_parquet_variant::initialize(&session);
@@ -91,6 +108,7 @@ enum LogicalKind {
     MultiPolygon,
     WellKnownBinary,
     Variant,
+    Enum,
 }
 
 impl<'a> Arbitrary<'a> for LogicalKind {
@@ -112,8 +130,63 @@ impl<'a> Arbitrary<'a> for LogicalKind {
             Self::MultiPolygon,
             Self::WellKnownBinary,
             Self::Variant,
+            Self::Enum,
         ])
         .copied()
+    }
+}
+
+#[derive(Debug)]
+struct EnumInput {
+    /// Unique variant names in code order.
+    variants: Vec<String>,
+    /// Row codes indexing `variants`, or `None` for a null row.
+    codes: Vec<Option<u32>>,
+    /// Empty dictionaries require nullable storage.
+    nullability: Nullability,
+}
+
+impl EnumInput {
+    fn arbitrary(
+        u: &mut Unstructured<'_>,
+        len: usize,
+        nullability: Nullability,
+    ) -> arbitrary::Result<Self> {
+        let variant_count = u.int_in_range(0u32..=16)?;
+        let nullable = nullability.is_nullable() || variant_count == 0;
+        let variants = (0..variant_count)
+            .map(|index| Ok(format!("{}-{index}", u.arbitrary::<u8>()?)))
+            .collect::<arbitrary::Result<_>>()?;
+
+        let codes = (0..len)
+            .map(|_| {
+                if variant_count == 0 || (nullable && u.arbitrary::<bool>()?) {
+                    return Ok(None);
+                }
+
+                u.int_in_range(0..=variant_count - 1).map(Some)
+            })
+            .collect::<arbitrary::Result<_>>()?;
+
+        Ok(Self {
+            variants,
+            codes,
+            nullability: nullable.into(),
+        })
+    }
+
+    fn array(&self) -> VortexResult<ArrayRef> {
+        let metadata = EnumMetadata::try_new(&self.variants)?;
+        let dtype = ExtDType::<Enum>::try_new(metadata, self.nullability)?.erased();
+
+        let codes = match self.nullability {
+            Nullability::Nullable => PrimitiveArray::from_option_iter(self.codes.iter().copied()),
+            Nullability::NonNullable => PrimitiveArray::from_iter(self.codes.iter().map(|code| {
+                code.vortex_expect("EnumInput::arbitrary assigns each non-nullable row a code")
+            })),
+        };
+
+        Ok(ExtensionArray::try_new(dtype, codes.into_array())?.into_array())
     }
 }
 
@@ -122,47 +195,90 @@ impl<'a> Arbitrary<'a> for LogicalKind {
 /// Input decoding errors are returned to the fuzz engine. Failures to construct the selected
 /// dtype or wrap its generated storage are generator defects and panic.
 #[derive(Debug)]
-struct ArrowRoundTrip {
+enum ArrowRoundTrip {
     /// Storage was generated from this array's dtype.
-    array: ArrayRef,
+    Array(ArrayRef),
+    /// An enum with an independent record of its codes and declared variants.
+    Enum(EnumInput),
 }
 
 impl<'a> Arbitrary<'a> for ArrowRoundTrip {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         let kind = u.arbitrary::<LogicalKind>()?;
-        let nullability = u.arbitrary::<bool>()?.into();
+        let nullability = Nullability::from(u.arbitrary::<bool>()?);
         let len = u.int_in_range(0usize..=32)?;
 
         if matches!(kind, LogicalKind::Variant) {
             let rows = VariantRow::arbitrary_rows(u, nullability, len)?;
-            return Ok(Self {
-                array: VariantRow::array(rows.iter(), nullability),
-            });
+            return Ok(Self::Array(VariantRow::array(rows.iter(), nullability)));
+        }
+
+        if matches!(kind, LogicalKind::Enum) {
+            return Ok(Self::Enum(EnumInput::arbitrary(u, len, nullability)?));
         }
 
         let dtype = kind.arbitrary_dtype(u, nullability)?;
         let storage = kind.arbitrary_storage(u, &dtype, len)?;
 
-        Ok(Self {
-            array: ExtensionArray::try_new(dtype, storage)
+        Ok(Self::Array(
+            ExtensionArray::try_new(dtype, storage)
                 .vortex_expect("storage was generated from the extension's storage dtype")
                 .into_array(),
-        })
+        ))
     }
 }
 
 impl ArrowRoundTrip {
-    /// Checks dtype and value preservation in every container, including dictionary and run-end.
-    ///
-    /// Panics if Arrow transport fails, including export without a target field.
+    /// Checks dtype and value preservation through Arrow, including inferred export.
     #[track_caller]
     fn check(self) {
-        check_containers(
-            self.array,
-            &mut ARROW_ROUND_TRIP_SESSION.create_execution_ctx(),
-        )
+        match self {
+            Self::Array(array) => {
+                check_containers(array, &mut ARROW_ROUND_TRIP_SESSION.create_execution_ctx())
+            }
+            Self::Enum(input) => check_enum(&input),
+        }
         .vortex_expect("Arrow transport must preserve dtype and stored values");
     }
+}
+
+fn check_enum(input: &EnumInput) -> VortexResult<()> {
+    let mut ctx = ARROW_ROUND_TRIP_SESSION.create_execution_ctx();
+    let arrow = ARROW_ROUND_TRIP_SESSION.arrow();
+    let array = input.array()?;
+    let expected: Arc<dyn Array> = Arc::new(DictionaryArray::try_new(
+        UInt32Array::from(input.codes.clone()),
+        Arc::new(StringArray::from_iter_values(&input.variants)),
+    )?);
+    let field = Field::new_dictionary(
+        "value",
+        DataType::UInt32,
+        DataType::Utf8,
+        input.nullability.into(),
+    )
+    .with_dict_is_ordered(true);
+
+    let inferred = arrow.to_arrow_field(field.name(), array.dtype())?;
+    // Arrow field equality does not check the ordered flag.
+    assert_eq!(inferred.dict_is_ordered(), Some(true));
+    assert_eq!(inferred, field);
+    assert!(arrow.from_arrow_field(&field).is_err());
+    assert_arrays_eq!(
+        arrow.from_arrow_array(Arc::clone(&expected), &field)?,
+        array,
+        &mut ctx
+    );
+
+    let expected = expected.as_dictionary::<UInt32Type>();
+    for target in [Some(&field), None] {
+        let exported = array.clone().execute_arrow(target, &mut ctx)?;
+        exported.to_data().validate_full()?;
+        let exported = exported.as_dictionary::<UInt32Type>();
+        assert_eq!(exported.keys(), expected.keys());
+        assert_eq!(exported.values().to_data(), expected.values().to_data());
+    }
+
+    Ok(())
 }
 
 /// Generates `len` Time values in `[0, 1 day)`, the range that `vortex.time` scalars accept.
@@ -310,9 +426,7 @@ impl LogicalKind {
                     .vortex_expect("WKB metadata has no coordinate dimension")
                     .erased()
             }
-            Self::Variant => {
-                unreachable!("Variant inputs are generated without an extension dtype")
-            }
+            Self::Variant | Self::Enum => unreachable!("generated separately"),
         };
 
         Ok(dtype)
