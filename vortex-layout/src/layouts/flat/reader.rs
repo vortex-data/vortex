@@ -17,14 +17,12 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
 use vortex_array::serde::SerializedArray;
-use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::BoundExpression;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
-use vortex_session::registry::ReadContext;
 
 use crate::layouts::SharedArrayFuture;
 use crate::layouts::flat::FlatLayout;
@@ -41,22 +39,17 @@ use crate::segments::SegmentSource;
 const EXPR_EVAL_THRESHOLD: f64 = 0.2;
 
 pub struct FlatReader {
-    layout: FlatLayout,
     name: Arc<str>,
     segment_source: Arc<dyn SegmentSource>,
-    decode: Arc<FlatDecode>,
+    inner: Arc<FlatReaderInner>,
 }
 
-/// What decoding the reader's segment takes, behind one `Arc` per reader. Every reader of a file
-/// shares the session, the array context, the dtype and the footer buffer of the array tree, so
-/// cloning each of them for every evaluation contends on their reference counts across scan
-/// threads.
-struct FlatDecode {
+/// The layout and session that evaluations borrow through one per-reader `Arc`. The session,
+/// array context and dtype are shared across a file's readers, so cloning them per evaluation
+/// would contend on their reference counts across scan threads.
+struct FlatReaderInner {
+    layout: FlatLayout,
     session: VortexSession,
-    ctx: ReadContext,
-    dtype: DType,
-    array_tree: Option<ByteBuffer>,
-    row_count: usize,
 }
 
 impl FlatReader {
@@ -66,33 +59,28 @@ impl FlatReader {
         segment_source: Arc<dyn SegmentSource>,
         session: VortexSession,
     ) -> Self {
-        let decode = Arc::new(FlatDecode {
-            session,
-            ctx: layout.array_ctx().clone(),
-            dtype: layout.dtype().clone(),
-            array_tree: layout.array_tree().cloned(),
-            row_count: usize::try_from(layout.row_count())
-                .vortex_expect("row count must fit in usize"),
-        });
         Self {
-            layout,
             name,
             segment_source,
-            decode,
+            inner: Arc::new(FlatReaderInner { layout, session }),
         }
     }
 
     /// Register the segment request and return a future that would resolve into the deserialised array.
     fn array_future(&self) -> SharedArrayFuture {
+        let row_count = usize::try_from(self.inner.layout.row_count())
+            .vortex_expect("row count must fit in usize");
+
         // We create the segment_fut here to ensure we give the segment reader visibility into
         // how to prioritize this segment, even if the `array` future has already been initialized.
         // This is gross... see the function's TODO for a maybe better solution?
-        let segment_fut = self.segment_source.request(self.layout.segment_id());
+        let segment_fut = self.segment_source.request(self.inner.layout.segment_id());
 
-        let decode = Arc::clone(&self.decode);
+        let inner = Arc::clone(&self.inner);
         async move {
             let segment = segment_fut.await?;
-            let parts = if let Some(array_tree) = &decode.array_tree {
+            let layout = &inner.layout;
+            let parts = if let Some(array_tree) = layout.array_tree() {
                 // Use the pre-stored flatbuffer from layout metadata combined with segment buffers.
                 SerializedArray::from_flatbuffer_and_segment(array_tree.clone(), segment)?
             } else {
@@ -101,10 +89,10 @@ impl FlatReader {
             };
             parts
                 .decode(
-                    &decode.dtype,
-                    decode.row_count,
-                    &decode.ctx,
-                    &decode.session,
+                    layout.dtype(),
+                    row_count,
+                    layout.array_ctx(),
+                    &inner.session,
                 )
                 .map_err(Arc::new)
         }
@@ -119,11 +107,11 @@ impl LayoutReader for FlatReader {
     }
 
     fn dtype(&self) -> &DType {
-        self.layout.dtype()
+        self.inner.layout.dtype()
     }
 
     fn row_count(&self) -> u64 {
-        self.layout.row_count()
+        self.inner.layout.row_count()
     }
 
     fn register_splits(
@@ -132,7 +120,7 @@ impl LayoutReader for FlatReader {
         split_range: &SplitRange,
         splits: &mut RowSplits,
     ) -> VortexResult<()> {
-        split_range.check_bounds(self.layout.row_count())?;
+        split_range.check_bounds(self.inner.layout.row_count())?;
         splits.push(split_range.root_row_range().end);
         Ok(())
     }
@@ -159,7 +147,7 @@ impl LayoutReader for FlatReader {
         let name = Arc::clone(&self.name);
         let array = self.array_future();
         let expr = expr.clone();
-        let decode = Arc::clone(&self.decode);
+        let inner = Arc::clone(&self.inner);
 
         Ok(MaskFuture::new(mask.len(), async move {
             // TODO(ngates): if the mask density is low enough, or if the mask is dense within a range
@@ -180,14 +168,14 @@ impl LayoutReader for FlatReader {
                 // after this.
                 let array = array.apply_bound(&expr)?;
                 let array = array.filter(mask.clone())?;
-                let mut ctx = decode.session.create_execution_ctx();
+                let mut ctx = inner.session.create_execution_ctx();
                 let array_mask = array.fill_null(false)?.execute::<Mask>(&mut ctx)?;
 
                 mask.intersect_by_rank(&array_mask)
             } else {
                 // Run over the full array, with a simpler bitand at the end.
                 let array = array.apply_bound(&expr)?;
-                let mut ctx = decode.session.create_execution_ctx();
+                let mut ctx = inner.session.create_execution_ctx();
                 let array_mask = array.fill_null(false)?.execute::<Mask>(&mut ctx)?;
 
                 mask.bitand(&array_mask)
