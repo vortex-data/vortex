@@ -146,6 +146,7 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use super::dynamic_filters::convert_dynamic_filter;
+use super::residual::register_residual_predicate;
 use crate::convert::exprs::DefaultExpressionConverter;
 use crate::convert::exprs::ExpressionConverter;
 use crate::convert::exprs::ProcessedProjection;
@@ -341,6 +342,8 @@ impl VortexDataSourceBuilder {
         .zip(fields.fields())
         .map(|(stats, dtype)| stats_set_to_df(stats, &dtype))
         .collect::<VortexResult<Vec<_>>>()?;
+
+        register_residual_predicate(&self.session);
 
         Ok(VortexDataSource {
             data_source: self.data_source,
