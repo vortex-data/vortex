@@ -7,12 +7,10 @@
 //! report the size without decoding the array.
 
 mod bool;
-mod decimal;
 mod extension;
 mod fixed_size_list;
 mod list_view;
 mod null;
-mod primitive;
 mod struct_;
 mod union;
 mod varbinview;
@@ -20,12 +18,10 @@ mod varbinview;
 use std::mem::size_of;
 
 use bool::bool_uncompressed_size_in_bytes;
-use decimal::decimal_uncompressed_size_in_bytes;
 use extension::extension_uncompressed_size_in_bytes;
 use fixed_size_list::fixed_size_list_uncompressed_size_in_bytes;
 use list_view::list_view_uncompressed_size_in_bytes;
 use null::null_uncompressed_size_in_bytes;
-use primitive::primitive_uncompressed_size_in_bytes;
 use struct_::struct_uncompressed_size_in_bytes;
 use union::union_uncompressed_size_in_bytes;
 use varbinview::varbinview_uncompressed_size_in_bytes;
@@ -52,8 +48,10 @@ use crate::array::ArrayView;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::ListView;
+use crate::arrays::decimal::DecimalArrayExt;
 use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use crate::arrays::map::MapArraySlotsExt;
+use crate::arrays::primitive::PrimitiveArrayExt;
 use crate::arrays::varbinview::BinaryView;
 use crate::dtype::DType;
 use crate::dtype::Nullability::NonNullable;
@@ -233,8 +231,18 @@ pub(crate) fn canonical_uncompressed_size_in_bytes(
     match canonical {
         Canonical::Null(array) => Ok(null_uncompressed_size_in_bytes(array)),
         Canonical::Bool(array) => bool_uncompressed_size_in_bytes(array, ctx),
-        Canonical::Primitive(array) => primitive_uncompressed_size_in_bytes(array, ctx),
-        Canonical::Decimal(array) => decimal_uncompressed_size_in_bytes(array, ctx),
+        Canonical::Primitive(array) => fixed_width_uncompressed_size_in_bytes(
+            array.len(),
+            array.ptype().byte_width(),
+            array.as_ref().validity()?.execute_mask(array.len(), ctx)?,
+            "primitive",
+        ),
+        Canonical::Decimal(array) => fixed_width_uncompressed_size_in_bytes(
+            array.len(),
+            array.decimal_dtype().canonical_values_type().byte_width(),
+            array.as_ref().validity()?.execute_mask(array.len(), ctx)?,
+            "decimal",
+        ),
         Canonical::VarBinView(array) => varbinview_uncompressed_size_in_bytes(array, ctx),
         Canonical::List(array) => list_view_uncompressed_size_in_bytes(array, ctx),
         Canonical::Map(array) => list_view_uncompressed_size_in_bytes(
@@ -245,15 +253,12 @@ pub(crate) fn canonical_uncompressed_size_in_bytes(
         Canonical::Struct(array) => struct_uncompressed_size_in_bytes(array, ctx),
         Canonical::Union(array) => union_uncompressed_size_in_bytes(array, ctx),
         Canonical::Extension(array) => extension_uncompressed_size_in_bytes(array, ctx),
-        Canonical::FixedSizeBinary(array) => {
-            let value_size = checked_len_mul(
-                array.len(),
-                array.byte_width() as usize,
-                "fixed-size binary",
-            )?;
-            let validity = array.validity()?.execute_mask(array.len(), ctx)?;
-            add_validity_size(value_size, validity)
-        }
+        Canonical::FixedSizeBinary(array) => fixed_width_uncompressed_size_in_bytes(
+            array.len(),
+            array.byte_width() as usize,
+            array.validity()?.execute_mask(array.len(), ctx)?,
+            "fixed-size binary",
+        ),
         Canonical::Variant(_) => {
             vortex_bail!("UncompressedSizeInBytes is not supported for Variant arrays")
         }
@@ -320,6 +325,15 @@ fn constant_varbinview_value_size(len: usize, scalar_len: Option<usize>) -> Vort
     views_size
         .checked_add(data_size)
         .ok_or_else(|| vortex_err!("uncompressed size in bytes overflowed u64"))
+}
+
+fn fixed_width_uncompressed_size_in_bytes(
+    len: usize,
+    byte_width: usize,
+    validity: Mask,
+    name: &str,
+) -> VortexResult<u64> {
+    add_validity_size(checked_len_mul(len, byte_width, name)?, validity)
 }
 
 fn add_validity_size(value_size: u64, validity: Mask) -> VortexResult<u64> {
