@@ -30,13 +30,24 @@ fn build_with_validity(
         .into_array()
 }
 
+/// Returns the element dtype of `dtype` if it is a fixed-size list of the array's list size. A cast
+/// cannot change the list size.
+fn target_element<'a>(array: ArrayView<'_, FixedSizeList>, dtype: &'a DType) -> Option<&'a DType> {
+    match dtype {
+        DType::FixedSizeList(element, list_size, _) if *list_size == array.list_size() => {
+            Some(element)
+        }
+        _ => None,
+    }
+}
+
 /// Cast implementation for [`FixedSizeListArray`].
 ///
 /// Recursively casts the inner elements array to the target element type while preserving the list
 /// structure.
 impl CastReduce for FixedSizeList {
     fn cast(array: ArrayView<'_, FixedSizeList>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
-        let Some(target_element_type) = dtype.as_fixed_size_list_element_opt() else {
+        let Some(target_element_type) = target_element(array, dtype) else {
             return Ok(None);
         };
 
@@ -46,7 +57,7 @@ impl CastReduce for FixedSizeList {
         else {
             return Ok(None);
         };
-        let elements = array.elements().cast((**target_element_type).clone())?;
+        let elements = array.elements().cast(target_element_type.clone())?;
 
         Ok(Some(build_with_validity(array, elements, validity)))
     }
@@ -68,14 +79,14 @@ impl CastKernel for FixedSizeList {
         dtype: &DType,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let Some(target_element_type) = dtype.as_fixed_size_list_element_opt() else {
+        let Some(target_element_type) = target_element(array, dtype) else {
             return Ok(None);
         };
 
         let validity = array
             .validity()?
             .cast_nullability(dtype.nullability(), array.len(), ctx)?;
-        let elements = array.elements().cast((**target_element_type).clone())?;
+        let elements = array.elements().cast(target_element_type.clone())?;
 
         Ok(Some(build_with_validity(array, elements, validity)))
     }

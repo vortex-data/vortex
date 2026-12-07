@@ -25,6 +25,7 @@ use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::cast::Cast;
+use crate::scalar_fn::builtin::cast::has_nullable_cast;
 use crate::scalar_fn::builtin::get_item::GetItem;
 use crate::scalar_fn::builtin::mask::Mask as MaskFn;
 use crate::scalar_fn::builtin::mask::MaskReduceAdaptor;
@@ -116,8 +117,16 @@ impl ArrayParentReduceRule<Struct> for StructGetItemRule {
                 Ok(Some(field.clone()))
             }
             Validity::AllValid => {
-                // If struct is nullable, field must also be nullable
-                field.clone().cast(field.dtype().as_nullable()).map(Some)
+                // If struct is nullable, field must also be nullable. Union and variant fields
+                // have no cast, so mask them with the all-valid validity instead.
+                if has_nullable_cast(field.dtype()) {
+                    field.clone().cast(field.dtype().as_nullable()).map(Some)
+                } else {
+                    field
+                        .clone()
+                        .mask(ConstantArray::new(true, field.len()).into_array())
+                        .map(Some)
+                }
             }
             Validity::AllInvalid => {
                 // If everything is invalid, the field is also all invalid

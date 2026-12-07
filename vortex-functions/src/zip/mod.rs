@@ -22,6 +22,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 pub use kernel::*;
+use vortex_array::ArrayDataRef;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -176,17 +177,21 @@ impl ScalarFnVTable for Zip {
         zip_return_dtype(&arg_dtypes[0], &arg_dtypes[1])
     }
 
-    fn supports(
-        &self,
-        _supports: SupportsFn<'_>,
-        _options: &Self::Options,
-        args: &[DType],
-    ) -> bool {
-        // A mixed mask zips through an array builder, which some dtypes do not have.
+    fn supports(&self, supports: SupportsFn<'_>, _options: &Self::Options, args: &[DType]) -> bool {
+        // A mixed mask zips through an array builder, which some dtypes do not have. Every path
+        // casts a branch whose dtype differs from the output dtype, so that cast must exist too.
         match args {
-            [if_true, if_false, DType::Bool(_)] => {
-                zip_nullability_union(if_true, if_false).is_some_and(|dtype| has_builder(&dtype))
-            }
+            [if_true, if_false, DType::Bool(_)] => zip_nullability_union(if_true, if_false)
+                .is_some_and(|dtype| {
+                    has_builder(&dtype)
+                        && [if_true, if_false].into_iter().all(|branch| {
+                            *branch == dtype
+                                || supports(
+                                    &ArrayDataRef::from(&Cast.bind(dtype.clone())),
+                                    std::slice::from_ref(branch),
+                                )
+                        })
+                }),
             _ => false,
         }
     }

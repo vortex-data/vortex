@@ -891,6 +891,24 @@ fn execute_varbin_inner<I: IntegerPType>(
     unsafe { VarBinViewArray::new_handle_unchecked(views, Arc::from(buffers), dtype, validity) }
 }
 
+/// Returns whether a sparse array of `dtype` can be decoded. Map, union and variant arrays, and
+/// dtypes that contain one, cannot.
+pub(crate) fn sparse_decodes(dtype: &DType) -> bool {
+    match dtype {
+        DType::Map(..) | DType::Union(..) | DType::Variant(_) => false,
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => sparse_decodes(element),
+        DType::Struct(fields, _) => fields.fields().all(|field| sparse_decodes(&field)),
+        DType::Extension(ext) => sparse_decodes(ext.storage_dtype()),
+        DType::Null
+        | DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::FixedSizeBinary(..)
+        | DType::Utf8(_)
+        | DType::Binary(_) => true,
+    }
+}
+
 #[cfg(test)]
 mod test {
     use std::sync::Arc;

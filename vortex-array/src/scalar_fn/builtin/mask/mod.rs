@@ -35,6 +35,7 @@ use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::boolean::Boolean;
 use crate::scalar_fn::builtin::cast::Cast;
+use crate::scalar_fn::builtin::cast::has_nullable_cast;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
 use crate::scalar_fn::is_not_null_node;
 
@@ -186,6 +187,13 @@ fn execute_constant(input: &ArrayRef, mask_array: &ArrayRef) -> VortexResult<Opt
     if let Some(constant_mask) = mask_array.as_opt::<Constant>() {
         let mask_value = constant_mask.scalar().as_bool().value().unwrap_or(false);
         return if mask_value {
+            if input.dtype().is_nullable() {
+                return Ok(Some(input.clone()));
+            }
+            if !has_nullable_cast(input.dtype()) {
+                // Mask the canonical input instead: `mask_validity_canonical` handles every dtype.
+                return Ok(None);
+            }
             input.cast(input.dtype().as_nullable()).map(Some)
         } else {
             Ok(Some(

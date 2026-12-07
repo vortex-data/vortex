@@ -4,6 +4,7 @@
 mod kernel;
 
 pub use kernel::*;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -12,6 +13,7 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::AnyColumnar;
+use crate::ArrayDataRef;
 use crate::ArrayRef;
 use crate::Canonical;
 use crate::CanonicalView;
@@ -41,6 +43,7 @@ use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
+use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::is_not_null_node;
 
 /// An expression that replaces null values in the input with a fill value.
@@ -116,14 +119,21 @@ impl ScalarFnVTable for FillNull {
         Self::output_dtype(&arg_dtypes[0], &arg_dtypes[1])
     }
 
-    fn supports(
-        &self,
-        _supports: SupportsFn<'_>,
-        _options: &Self::Options,
-        _args: &[DType],
-    ) -> bool {
-        // Canonical encodings' FillNullKernel impls declare support.
-        false
+    fn supports(&self, supports: SupportsFn<'_>, _options: &Self::Options, args: &[DType]) -> bool {
+        // A non-nullable input has no nulls to fill, so `reduce` rewrites it to a cast to the
+        // nullability of the fill. The fill_null kernels declare the nullable inputs.
+        match args {
+            [input, fill] if !input.is_nullable() && fill_dtype_matches(input, fill) => {
+                let target = Self::output_dtype(input, fill)
+                    .vortex_expect("fill_dtype_matches checked the base types");
+                target == *input
+                    || supports(
+                        &ArrayDataRef::from(&Cast.bind(target)),
+                        std::slice::from_ref(input),
+                    )
+            }
+            _ => false,
+        }
     }
 
     fn execute(
@@ -198,6 +208,26 @@ impl ScalarFnVTable for FillNull {
         }
         self.execute(options, args, ctx)
             .map(ScalarFnExecutionResult::done)
+    }
+
+    fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
+        // A non-nullable input has no nulls to fill: the result is the input with the
+        // nullability of the fill.
+        let input = node.child(0);
+        let input_dtype = input.node_dtype()?;
+        if input_dtype.is_nullable() {
+            return Ok(None);
+        }
+        let fill = node.child(1);
+        // Leave a null fill to `execute`, which rejects it.
+        if fill.as_constant().is_some_and(Scalar::is_null) {
+            return Ok(None);
+        }
+        let dtype = node.node_dtype()?;
+        if dtype == input_dtype {
+            return Ok(Some(input));
+        }
+        Ok(Some(node.new_node(Cast.bind(dtype), &[input])?))
     }
 
     fn simplify<T: ReduceNode>(
