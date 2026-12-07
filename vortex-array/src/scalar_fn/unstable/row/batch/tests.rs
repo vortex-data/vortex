@@ -1798,6 +1798,28 @@ fn test_null_literal_skips_lazy_input_execution() -> VortexResult<()> {
 }
 
 #[test]
+fn test_null_literal_skips_lazy_input_execution_in_scalar_fn_array() -> VortexResult<()> {
+    let lhs = Numeric::try_new(
+        PrimitiveArray::from_iter([1_i64]).into_array(),
+        ConstantArray::new(0_i64, 1).into_array(),
+        NumericOperator::Div,
+    )?
+    .into_array();
+    let rhs = ConstantArray::new(
+        Scalar::null(DType::Primitive(i64::PTYPE, Nullability::Nullable)),
+        1,
+    );
+    let array = ScalarFnArray::try_new(
+        PackedGreaterThan::<false>.bind(EmptyOptions),
+        [lhs, rhs.into_array()],
+    )?;
+    let mut ctx = SESSION.create_execution_ctx();
+
+    assert_arrays_eq!(array, BoolArray::from_iter([None::<bool>]), &mut ctx);
+    Ok(())
+}
+
+#[test]
 fn decode_device_bool_preserves_bit_offset_and_length() -> VortexResult<()> {
     let bits = TestDeviceBuffer::Readable(ByteBuffer::copy_from([0b0110_1000])).into_handle();
     let array = BoolArray::try_new_from_handle(bits, 3, 4, Validity::NonNullable)?;
