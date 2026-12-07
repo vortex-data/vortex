@@ -21,6 +21,8 @@ use strum::EnumDiscriminants;
 use strum::EnumIter;
 use strum::IntoEnumIterator;
 use tracing::debug;
+use vortex::encodings::uuid::Uuid;
+use vortex::encodings::uuid::UuidMetadata;
 use vortex_array::ArrayEq;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -71,6 +73,7 @@ use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::i256;
 use vortex_array::match_each_decimal_value_type;
 use vortex_array::match_each_integer_ptype;
@@ -216,11 +219,11 @@ pub fn arbitrary_array(
     len: RangeInclusive<usize>,
 ) -> arbitrary::Result<ArrayRef> {
     let dtype = u.arbitrary()?;
-    let dtype = with_timestamps(u, dtype)?;
+    let dtype = with_extensions(u, dtype)?;
     Ok(ArbitraryArray::arbitrary_with_config(u, &ArbitraryArrayConfig { dtype, len })?.0)
 }
 
-fn with_timestamps(u: &mut Unstructured<'_>, dtype: DType) -> arbitrary::Result<DType> {
+fn with_extensions(u: &mut Unstructured<'_>, dtype: DType) -> arbitrary::Result<DType> {
     Ok(match dtype {
         DType::Primitive(PType::I64, nullability) => {
             let as_timestamp: bool = u.arbitrary()?;
@@ -230,10 +233,18 @@ fn with_timestamps(u: &mut Unstructured<'_>, dtype: DType) -> arbitrary::Result<
                 DType::Primitive(PType::I64, nullability)
             }
         }
+        DType::FixedSizeBinary(UUID_BYTE_WIDTH, nullability) => {
+            let as_uuid: bool = u.arbitrary()?;
+            if as_uuid {
+                uuid(nullability)
+            } else {
+                DType::FixedSizeBinary(UUID_BYTE_WIDTH, nullability)
+            }
+        }
         DType::Struct(fields, nullability) => {
             let dtypes = fields
                 .fields()
-                .map(|field| with_timestamps(u, field))
+                .map(|field| with_extensions(u, field))
                 .collect::<arbitrary::Result<_>>()?;
             DType::Struct(
                 StructFields::new(fields.names().clone(), dtypes),
@@ -241,11 +252,11 @@ fn with_timestamps(u: &mut Unstructured<'_>, dtype: DType) -> arbitrary::Result<
             )
         }
         DType::List(element, nullability) => DType::List(
-            Arc::new(with_timestamps(u, element.as_ref().clone())?),
+            Arc::new(with_extensions(u, element.as_ref().clone())?),
             nullability,
         ),
         DType::FixedSizeList(element, size, nullability) => DType::FixedSizeList(
-            Arc::new(with_timestamps(u, element.as_ref().clone())?),
+            Arc::new(with_extensions(u, element.as_ref().clone())?),
             size,
             nullability,
         ),
@@ -267,6 +278,14 @@ fn random_timestamp(
     let time_zone = has_time_zone.then(|| Arc::from("UTC"));
     let timestamp = Timestamp::new_with_tz(unit, time_zone, nullability);
     Ok(DType::Extension(timestamp.erased()))
+}
+
+const UUID_BYTE_WIDTH: u32 = 16;
+
+fn uuid(nullability: Nullability) -> DType {
+    let uuid = ExtDType::<Uuid>::try_new(UuidMetadata::default(), nullability)
+        .vortex_expect("UUID metadata");
+    DType::Extension(uuid.erased())
 }
 
 impl<'a> Arbitrary<'a> for FuzzArrayAction {

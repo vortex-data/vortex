@@ -57,6 +57,8 @@ pub fn initialize(session: &VortexSession) {
 
 #[cfg(test)]
 mod arrow_properties;
+#[cfg(any(test, feature = "_test-harness-hegel"))]
+pub mod hegel;
 
 #[cfg(test)]
 mod tests {

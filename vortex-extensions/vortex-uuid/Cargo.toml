@@ -18,6 +18,7 @@ workspace = true
 [dependencies]
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true, features = ["canonical_extension_types"] }
+hegeltest = { workspace = true, optional = true }
 uuid = { workspace = true }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
@@ -26,13 +27,16 @@ vortex-error = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-session = { workspace = true }
 
+[features]
+_test-harness-hegel = ["dep:hegeltest", "vortex-array/_test-harness-hegel"]
+
 [dev-dependencies]
 arrow-array = { workspace = true, features = ["ffi"] }
 arrow-buffer = { workspace = true }
 base64 = { workspace = true }
 hegeltest = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-array = { workspace = true, features = ["_test-harness-hegel"] }
 vortex-arrow = { workspace = true, features = ["_test-harness-hegel"] }
 vortex-hegel = { workspace = true }
 vortex-temporal = { workspace = true }
