@@ -52,9 +52,7 @@ pub trait StatBinder {
     /// Bind the row count covered by each row of the stats scope.
     ///
     /// Returns `Ok(None)` if unknown. The returned expression must not contain [`RowCount`].
-    fn bind_row_count(&self) -> VortexResult<Option<BoundExpression>> {
-        Ok(None)
-    }
+    fn bind_row_count(&self) -> VortexResult<Option<BoundExpression>>;
 
     /// Expression to use when a stat is unavailable.
     ///
@@ -87,17 +85,15 @@ impl<B: StatBinder + ?Sized> NodeRewriter for StatsRewriter<'_, B> {
 
     fn visit_down(&mut self, expr: BoundExpression) -> VortexResult<Transformed<BoundExpression>> {
         // Traversal recurses into substituted children, resolving binder-emitted `RowCount` in one pass.
-        if expr.is::<RowCount>() {
-            return match self.binder.bind_row_count()? {
-                Some(bound) => Ok(Transformed::yes(bound)),
-                None => Ok(Transformed::no(expr)),
-            };
-        }
-        if !expr.is::<StatFn>() {
+        let bound = if expr.is::<StatFn>() {
+            bind_stat_fn(&expr, self.binder)?
+        } else if expr.is::<RowCount>() {
+            self.binder.bind_row_count()?
+        } else {
             return Ok(Transformed::no(expr));
-        }
+        };
 
-        match bind_stat_fn(&expr, self.binder)? {
+        match bound {
             Some(bound) => Ok(Transformed::yes(bound)),
             None => Ok(Transformed::yes(
                 self.binder.missing_stat(expr.dtype().clone())?,
