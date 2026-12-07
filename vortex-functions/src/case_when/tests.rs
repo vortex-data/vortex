@@ -46,6 +46,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
+use vortex_expr::cast;
 use vortex_expr::col;
 use vortex_expr::eq;
 use vortex_expr::gt;
@@ -495,9 +496,11 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
                 "nullable COALESCE must rewrite to fill_null, got {optimized}"
             );
         } else {
+            // A nullable fill makes the result nullable, so the input is cast rather than bare.
+            let widened = cast(root(), original_dtype.clone()).bind(input.dtype())?;
             assert!(
-                optimized.is::<FillNull>() || optimized == bound_root,
-                "non-nullable COALESCE must rewrite to fill_null or root, got {optimized}"
+                optimized.is::<FillNull>() || optimized == bound_root || optimized == widened,
+                "non-nullable COALESCE must rewrite to fill_null, root or a cast of root, got {optimized}"
             );
         }
     } else {
