@@ -375,7 +375,7 @@ impl Matcher for AnyList {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::num::NonZeroU32;
     use std::sync::LazyLock;
 
     use futures::stream;
@@ -471,10 +471,7 @@ mod tests {
         Arc::new(ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
-                ..Default::default()
-            },
+            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
         ))
     }
 
@@ -581,10 +578,7 @@ mod tests {
                 Arc::new(ZonedStrategy::new(
                     list_layout.with_elements(zoned_leaf()),
                     Arc::clone(&flat),
-                    ZonedLayoutOptions {
-                        block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
-                        ..Default::default()
-                    },
+                    ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
                 )) as Arc<dyn LayoutStrategy>
             });
         let (layout, segments) = write_blocking(strategy, array)?;

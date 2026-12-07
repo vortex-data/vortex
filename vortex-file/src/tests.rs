@@ -9,6 +9,7 @@ mod scan_metrics;
 use std::fs;
 use std::io;
 use std::iter;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -133,6 +134,8 @@ use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::zoned::LegacyStats;
 use vortex_layout::layouts::zoned::Zoned;
+use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
+use vortex_layout::layouts::zoned::writer::default_zone_maps;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::DEFAULT_MAX_SPLIT_ROWS;
 use vortex_layout::scan::split_by::SplitBy;
@@ -3898,6 +3901,54 @@ async fn probe_compressor_override_is_independent() -> VortexResult<()> {
         "probe override should disable the dict layout independently of the data/stats compressor"
     );
 
+    Ok(())
+}
+
+/// The zone length of the zone map that `layout` or a layout beneath it holds, if any.
+fn zone_len(layout: &dyn DynLayout) -> VortexResult<Option<usize>> {
+    if let Some(zoned) = layout.as_opt::<Zoned>() {
+        return Ok(Some(zoned.zone_maps()[0].zone_len()));
+    }
+    for child in layout.children()? {
+        if let Some(zone_len) = zone_len(child.as_ref())? {
+            return Ok(Some(zone_len));
+        }
+    }
+    Ok(None)
+}
+
+/// `with_zoned` chooses the zone map of each column in the default write strategy: a zone length
+/// other than the row block size, another for one field, and no zone map for a third.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn with_zoned_chooses_each_column_zone_map() -> VortexResult<()> {
+    let column = || PrimitiveArray::from_iter((0..64i32).map(|i| (i * 37) % 23)).into_array();
+    let array = StructArray::from_fields(&[("a", column()), ("b", column()), ("c", column())])?
+        .into_array();
+    let rows = |rows: u32| NonZeroU32::new(rows).vortex_expect("non zero");
+    let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+        .with_row_block_size(16)
+        .with_zoned(
+            ZonedLayoutOptions::with_zone_len(rows(32))
+                .override_zone_maps_for_field(FieldPath::from_name("b"), [])
+                .override_zone_maps_for_field(
+                    FieldPath::from_name("c"),
+                    default_zone_maps(column().dtype(), rows(8)),
+                ),
+        )
+        .build();
+
+    let mut buffer = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut buffer, array.to_array_stream())
+        .await?;
+
+    let columns = summary.footer().layout().children()?;
+    assert_eq!(zone_len(columns[0].as_ref())?, Some(32));
+    assert_eq!(zone_len(columns[1].as_ref())?, None);
+    assert_eq!(zone_len(columns[2].as_ref())?, Some(8));
     Ok(())
 }
 

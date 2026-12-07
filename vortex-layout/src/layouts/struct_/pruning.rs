@@ -111,7 +111,7 @@ fn unmaskable_children(
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::num::NonZeroU32;
     use std::sync::Arc;
 
     use async_trait::async_trait;
@@ -349,10 +349,9 @@ mod tests {
             let zoned = ZonedStrategy::new(
                 ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                 FlatLayoutStrategy::default(),
-                ZonedLayoutOptions {
-                    block_size: NonZeroUsize::new(CHUNK_ROWS).unwrap_or(NonZeroUsize::MIN),
-                    ..Default::default()
-                },
+                ZonedLayoutOptions::with_zone_len(
+                    NonZeroU32::new(u32::try_from(CHUNK_ROWS)?).unwrap_or(NonZeroU32::MIN),
+                ),
             );
             let strategy = TableStrategy::new(
                 Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())),
