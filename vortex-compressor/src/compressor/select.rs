@@ -45,8 +45,8 @@ pub(super) struct SelectedScheme {
     pub(super) scheme: &'static dyn Scheme,
     /// Estimate that justified selecting `scheme`.
     pub(super) estimate: WinnerEstimate,
-    /// Compressed output already produced during a nested sample trial over the full `data`,
-    /// which `choose_and_compress` can reuse instead of running the scheme a second time.
+    /// Compressed output already produced during a full-input trial over `data`, which
+    /// `choose_and_compress` can reuse instead of running the scheme a second time.
     pub(super) output: Option<ArrayRef>,
 }
 
