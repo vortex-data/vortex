@@ -4574,13 +4574,13 @@ fn test_array_transform_selects_child_scopes(
         plus_one_body,
         &schema,
     )?;
-    let converter = DefaultExpressionConverter::new(session.clone());
+    let converter = DefaultExpressionConverter::new(session.clone()).native_only();
     let mut visited = Vec::new();
     let mut recur =
         |expr: &Arc<dyn PhysicalExpr>, child_ctx: &Ctx<'_>, type_hint: Option<&Field>| {
             assert!(type_hint.is_none());
             visited.push((Arc::clone(expr), child_ctx.scope.cloned()));
-            converter.convert_tree(expr, child_ctx, type_hint)
+            converter.convert_tree(expr, child_ctx, type_hint, false)
         };
     let converted = if boxed {
         let step = default_convert(&expr, &ctx, None)?.expect("Expected array transform converter");
