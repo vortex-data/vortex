@@ -94,8 +94,6 @@ on:
         required: true
       R2_FUZZ_SECRET_ACCESS_KEY:
         required: true
-      INCIDENT_IO_ALERT_TOKEN:
-        required: false
 
 env:
   NIGHTLY_TOOLCHAIN: nightly-2026-11-13
@@ -245,22 +243,32 @@ jobs:
     name: "Report ${{ inputs.fuzz_name || inputs.fuzz_target }} failures"
     needs: fuzz
     if: always() && inputs.report && needs.fuzz.outputs.crashes_found == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       issues: write
       contents: read
-      pull-requests: read
-    uses: ./.github/workflows/report-fuzz-crash.yml
-    with:
-      fuzz_target: ${{ inputs.fuzz_target }}
-      extra_cargo_args: ${{ inputs.extra_features != '' && format('--features {0}', inputs.extra_features) || '' }}
-      artifact_url: ${{ needs.fuzz.outputs.artifact_url }}
-      artifact_name: ${{ inputs.fuzz_name || inputs.fuzz_target }}-crash-artifacts
-      logs_artifact_name: ${{ inputs.fuzz_name || inputs.fuzz_target }}-logs
-      branch: ${{ github.ref_name }}
-      commit: ${{ github.sha }}
-    secrets:
-      gh_token: ${{ secrets.GITHUB_TOKEN }}
-      incident_io_alert_token: ${{ secrets.INCIDENT_IO_ALERT_TOKEN }}
+    outputs:
+      fix_issue_number: ${{ steps.report.outputs.fix_issue_number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: ${{ inputs.fuzz_name || inputs.fuzz_target }}-logs
+          path: ./logs
+      - name: Create or count issues
+        id: report
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          FUZZ_TARGET: ${{ inputs.fuzz_target }}
+          FUZZ_NAME: ${{ inputs.fuzz_name || inputs.fuzz_target }}
+          BRANCH: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+          ARTIFACT_URL: ${{ needs.fuzz.outputs.artifact_url }}
+        run: |
+          pip install --quiet jinja2
+          .github/scripts/fuzz/report.py
 
   attempt-fix:
     name: "Attempt fix for ${{ inputs.fuzz_name || inputs.fuzz_target }} crash"
