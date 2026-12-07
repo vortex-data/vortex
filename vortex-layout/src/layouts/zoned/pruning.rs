@@ -15,7 +15,6 @@ use parking_lot::RwLock;
 use tracing::trace;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::dtype::DType;
 use vortex_error::SharedVortexResult;
@@ -50,10 +49,9 @@ pub(super) struct PruningState {
     zones_child: usize,
     zone_count: usize,
     row_count: u64,
-    zone_len: u64,
     dtype: DType,
-    aggregate_fns: Arc<[AggregateFnRef]>,
-    /// Reads the zones child as the zone map of `aggregate_fns`.
+    spec: ZoneMapSpec,
+    /// Reads the zones child as the table of `spec`.
     zones_projection: BoundExpression,
     lazy_children: Arc<LazyReaderChildren>,
     session: VortexSession,
@@ -93,9 +91,8 @@ impl PruningState {
             zones_child,
             zone_count,
             row_count,
-            zone_len,
             dtype: layout.dtype().clone(),
-            aggregate_fns: Arc::clone(zone_map.aggregate_fns()),
+            spec: zone_map.clone(),
             zones_projection: zones_projection.bind(&V::child_dtype(layout, zones_child)?)?,
             lazy_children,
             session,
@@ -107,11 +104,12 @@ impl PruningState {
 
     /// The number of rows in each zone, except possibly the last.
     pub(super) fn zone_len(&self) -> u64 {
-        self.zone_len
+        self.spec.zone_len() as u64
     }
 
     /// The read of the zone map together with the zones it prunes for `expr`, or `None` if
-    /// `expr` has no pruning predicate.
+    /// `expr` has no pruning predicate that reads a statistic the zone map stores. A zone map
+    /// cannot prune any other filter, so its table is not read for one.
     ///
     /// Calling this registers the read of the zone table with the segment source. The read
     /// starts once either future is polled, and the predicate is evaluated only once the second
@@ -176,15 +174,25 @@ impl PruningState {
         )
     }
 
+    /// The pruning predicate of `expr`, or `None` if it has none, or one that reads no statistic
+    /// the zone map stores.
     fn pruning_predicate(&self, expr: &BoundExpression) -> Option<BoundExpression> {
         self.pruning_predicates
             .get_or_insert_with(expr, || Arc::new(OnceLock::new()))
-            .get_or_init(|| match expr.falsify(&self.session) {
-                Ok(predicate) => predicate.map(|p| p.detach_identity()),
-                Err(error) => {
-                    trace!(%expr, %error, "failed to construct stats rewrite predicate");
-                    None
-                }
+            .get_or_init(|| {
+                let predicate = match expr.falsify(&self.session) {
+                    Ok(predicate) => predicate?.detach_identity(),
+                    Err(error) => {
+                        trace!(%expr, %error, "failed to construct stats rewrite predicate");
+                        return None;
+                    }
+                };
+                // A predicate whose statistics fail to bind is kept, so that it fails where the
+                // zone map is evaluated.
+                self.spec
+                    .stores_stat_of(&self.dtype, &predicate)
+                    .unwrap_or(true)
+                    .then_some(predicate)
             })
             .clone()
     }
@@ -204,10 +212,10 @@ impl PruningState {
                 )
                 .vortex_expect("Failed construct zone map evaluation");
             let session = self.session.clone();
-            let zone_len = self.zone_len;
+            let zone_len = self.zone_len();
             let row_count = self.row_count;
             let dtype = self.dtype.clone();
-            let aggregate_fns = Arc::clone(&self.aggregate_fns);
+            let aggregate_fns = Arc::clone(self.spec.aggregate_fns());
 
             async move {
                 let mut ctx = session.create_execution_ctx();
