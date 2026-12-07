@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 use std::future::poll_fn;
 use std::num::NonZeroU32;
-use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -78,7 +77,6 @@ use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
 use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::layouts::row_idx::row_idx;
 use crate::layouts::table::TableStrategy;
-use crate::layouts::zoned::ZonedLayout;
 use crate::layouts::zoned::writer::ZoneMapOptions;
 use crate::layouts::zoned::writer::ZonedLayoutOptions;
 use crate::layouts::zoned::writer::ZonedStrategy;
@@ -543,46 +541,31 @@ async fn predicate_only_reads_selected_chunks(
 async fn two_zone_maps(
     session: &VortexSession,
 ) -> VortexResult<(Arc<dyn SegmentSource>, LayoutRef)> {
-    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-    let segments = Arc::new(TestSegments::default());
-    // Writes the column with one zone map, and returns the layout with the parts of the zone map.
-    let write_zoned = async |zone_len: u32, stat: Stat| -> VortexResult<_> {
-        let zone_len = NonZeroU32::new(zone_len).unwrap_or(NonZeroU32::MIN);
+    let zone_map = |zone_len: u32, stat: Stat| -> VortexResult<_> {
         let aggregate_fn = stat
             .aggregate_fn()
             .ok_or_else(|| vortex_err!("{stat} has no aggregate"))?;
-        let zone_map = ZoneMapOptions::new(zone_len, [aggregate_fn.clone()]);
-        let strategy = ZonedStrategy::new(
-            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
-            FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::default()
-                .override_zone_maps_for_field(FieldPath::root(), [zone_map]),
-        );
-        let chunks = (0..CHUNKS)
-            .map(|chunk| {
-                let rows = chunk * CHUNK_ROWS..(chunk + 1) * CHUNK_ROWS;
-                Buffer::from_iter(rows.map(|row| i32::try_from(row).unwrap_or(i32::MAX)))
-                    .into_array()
-            })
-            .collect();
-        let layout = write_chunks_to(session, &strategy, dtype.clone(), chunks, &segments).await?;
-        let zones = layout
-            .slot(1)?
-            .ok_or_else(|| vortex_err!("zoned layout has no zones child"))?;
-        let zone_map = (
-            zones,
-            NonZeroUsize::try_from(zone_len)?,
-            Arc::from([aggregate_fn]),
-        );
-        Ok((layout, zone_map))
+        let zone_len = NonZeroU32::new(zone_len).unwrap_or(NonZeroU32::MIN);
+        Ok(ZoneMapOptions::new(zone_len, [aggregate_fn]))
     };
-    let (by_max, max_zone_map) = write_zoned(300, Stat::Max).await?;
-    let (_, min_zone_map) = write_zoned(700, Stat::Min).await?;
-    let data = by_max
-        .slot(0)?
-        .ok_or_else(|| vortex_err!("zoned layout has no data child"))?;
-    let layout = ZonedLayout::try_new_with_zone_maps(data, [max_zone_map, min_zone_map])?;
-    Ok((segments, layout.into_layout()))
+    let strategy = ZonedStrategy::new(
+        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+        FlatLayoutStrategy::default(),
+        ZonedLayoutOptions::default().override_zone_maps_for_field(
+            FieldPath::root(),
+            [zone_map(300, Stat::Max)?, zone_map(700, Stat::Min)?],
+        ),
+    );
+    let chunks = (0..CHUNKS)
+        .map(|chunk| {
+            let rows = chunk * CHUNK_ROWS..(chunk + 1) * CHUNK_ROWS;
+            Buffer::from_iter(rows.map(|row| i32::try_from(row).unwrap_or(i32::MAX))).into_array()
+        })
+        .collect();
+    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let segments = Arc::new(TestSegments::default());
+    let layout = write_chunks_to(session, &strategy, dtype, chunks, &segments).await?;
+    Ok((segments, layout))
 }
 
 /// A scan over a column with several zone maps returns the rows the default scan returns,

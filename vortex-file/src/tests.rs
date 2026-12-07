@@ -39,6 +39,8 @@ use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::is_compound_sorted::IsCompoundSorted;
 use vortex_array::aggregate_fn::fns::is_compound_sorted::IsCompoundSortedOptions;
 use vortex_array::aggregate_fn::fns::is_compound_sorted::SortDirection;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::BoolArray;
@@ -97,6 +99,7 @@ use vortex_edition::EditionSession;
 use vortex_edition::EditionSessionExt;
 use vortex_edition::declarations::core::CORE_2026_08_3;
 use vortex_edition::declarations::preview::PREVIEW_2026_08_0;
+use vortex_edition::declarations::unstable::UNSTABLE;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -132,6 +135,7 @@ use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::zoned::LegacyStats;
 use vortex_layout::layouts::zoned::Zoned;
+use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_layout::layouts::zoned::writer::default_zone_maps;
 use vortex_layout::scan::scan_builder::ScanBuilder;
@@ -3691,17 +3695,19 @@ async fn probe_compressor_override_is_independent() -> VortexResult<()> {
     Ok(())
 }
 
-/// The zone length of the zone map that `layout` or a layout beneath it holds, if any.
-fn zone_len(layout: &dyn DynLayout) -> VortexResult<Option<usize>> {
+/// The zone lengths of the zone maps that `layout` or a layout beneath it holds, if any.
+fn zone_lens(layout: &dyn DynLayout) -> VortexResult<Vec<usize>> {
     if let Some(zoned) = layout.as_opt::<Zoned>() {
-        return Ok(Some(zoned.zone_maps()[0].zone_len()));
+        let zone_maps = zoned.zone_maps().iter();
+        return Ok(zone_maps.map(|zone_map| zone_map.zone_len()).collect());
     }
     for child in layout.children()? {
-        if let Some(zone_len) = zone_len(child.as_ref())? {
-            return Ok(Some(zone_len));
+        let zone_lens = zone_lens(child.as_ref())?;
+        if !zone_lens.is_empty() {
+            return Ok(zone_lens);
         }
     }
-    Ok(None)
+    Ok(Vec::new())
 }
 
 /// `with_zoned` chooses the zone map of each column in the default write strategy: a zone length
@@ -3733,9 +3739,84 @@ async fn with_zoned_chooses_each_column_zone_map() -> VortexResult<()> {
         .await?;
 
     let columns = summary.footer().layout().children()?;
-    assert_eq!(zone_len(columns[0].as_ref())?, Some(32));
-    assert_eq!(zone_len(columns[1].as_ref())?, None);
-    assert_eq!(zone_len(columns[2].as_ref())?, Some(8));
+    assert_eq!(zone_lens(columns[0].as_ref())?, [32]);
+    assert_eq!(zone_lens(columns[1].as_ref())?, [] as [usize; 0]);
+    assert_eq!(zone_lens(columns[2].as_ref())?, [8]);
+    Ok(())
+}
+
+/// A column with several zone maps is written as `vortex.zoned.v2`, which only the unstable
+/// edition permits. The file then reads back with every zone map, and a filter returns the
+/// matching rows.
+#[rstest]
+#[case::core(false)]
+#[case::unstable(true)]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn several_zone_maps_need_the_unstable_edition(#[case] unstable: bool) -> VortexResult<()> {
+    let session = VortexSession::empty()
+        .with::<EditionSession>()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>();
+    crate::register_default_encodings(&session);
+    for declaration in EDITION_DECLARATIONS {
+        session.register_edition(declaration)?;
+    }
+    session.enable_edition(CORE_2026_08_3)?;
+    if unstable {
+        session.enable_edition(UNSTABLE)?;
+    }
+
+    let column = PrimitiveArray::from_iter(0..64i32).into_array();
+    let array = StructArray::from_fields(&[("a", column)])?.into_array();
+    let rows = |rows: u32| NonZeroU32::new(rows).vortex_expect("non zero");
+    let options = NumericalAggregateOpts::skip_nans();
+    let zone_maps = [
+        ZoneMapOptions::new(rows(8), [Max.bind(options)]),
+        ZoneMapOptions::new(rows(24), [Min.bind(options)]),
+    ];
+    let strategy = crate::strategy::WriteStrategyBuilder::from_session(&session)
+        .with_zoned(
+            ZonedLayoutOptions::default()
+                .override_zone_maps_for_field(FieldPath::from_name("a"), zone_maps),
+        )
+        .build();
+
+    let mut buffer = ByteBufferMut::empty();
+    let written = session
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut buffer, array.to_array_stream())
+        .await;
+
+    if !unstable {
+        let error = written.err().vortex_expect("the write is not permitted");
+        assert!(
+            error.to_string().contains("need layout vortex.zoned.v2"),
+            "{error}"
+        );
+        return Ok(());
+    }
+    written?;
+    let file = session.open_options().open_buffer(buffer)?;
+    assert_eq!(zone_lens(file.footer().layout().as_ref())?, [8, 24]);
+    let filter = and(
+        gt_eq(get_item("a", root()), lit(20i32)),
+        lt(get_item("a", root()), lit(28i32)),
+    );
+    let actual = file
+        .scan()?
+        .with_filter(bind_scan_expr(&file, filter))
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    let expected =
+        StructArray::from_fields(&[("a", PrimitiveArray::from_iter(20..28i32).into_array())])?;
+    assert_arrays_eq!(
+        actual,
+        expected.into_array(),
+        &mut session.create_execution_ctx()
+    );
     Ok(())
 }
 

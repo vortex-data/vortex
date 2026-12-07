@@ -345,17 +345,19 @@ fn session_with_handle(handle: Handle) -> VortexSession {
         .with_handle(handle)
 }
 
-/// Writes the rows `0..WRITTEN_ROWS` to `segments` with one zone map that stores `stat` for
-/// zones of `zone_len` rows.
-fn write_zoned(segments: &Arc<TestSegments>, zone_len: u32, stat: Stat) -> VortexResult<LayoutRef> {
-    let zone_map = ZoneMapOptions::new(
-        NonZeroU32::new(zone_len).vortex_expect("non zero"),
-        [stat.aggregate_fn().vortex_expect("stat with an aggregate")],
-    );
+/// Writes the rows `0..WRITTEN_ROWS` to `segments` with one zone map for each of `zone_maps`,
+/// which stores a statistic for zones of a number of rows.
+fn write_zoned(segments: &Arc<TestSegments>, zone_maps: &[(u32, Stat)]) -> VortexResult<LayoutRef> {
+    let zone_maps = zone_maps.iter().map(|(zone_len, stat)| {
+        ZoneMapOptions::new(
+            NonZeroU32::new(*zone_len).vortex_expect("non zero"),
+            [stat.aggregate_fn().vortex_expect("stat with an aggregate")],
+        )
+    });
     let strategy = ZonedStrategy::new(
         ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
         FlatLayoutStrategy::default(),
-        ZonedLayoutOptions::default().override_zone_maps_for_field(FieldPath::root(), [zone_map]),
+        ZonedLayoutOptions::default().override_zone_maps_for_field(FieldPath::root(), zone_maps),
     );
     let (ptr, eof) = SequenceId::root().split();
     let stream = PrimitiveArray::from_iter(0..i32::try_from(WRITTEN_ROWS)?)
@@ -378,13 +380,7 @@ fn write_zoned(segments: &Arc<TestSegments>, zone_len: u32, stat: Stat) -> Vorte
 
 /// The rows `0..WRITTEN_ROWS` with the max of 4-row zones and the min of 6-row zones.
 fn written_two_zone_maps(segments: &Arc<TestSegments>) -> VortexResult<LayoutRef> {
-    let by_max = write_zoned(segments, 4, Stat::Max)?;
-    let by_min = write_zoned(segments, 6, Stat::Min)?;
-    Ok(ZonedLayout::try_new_with_zone_maps(
-        by_max.slot(0)?.vortex_expect("data child"),
-        [written_zone_map(&by_max)?, written_zone_map(&by_min)?],
-    )?
-    .into_layout())
+    write_zoned(segments, &[(4, Stat::Max), (6, Stat::Min)])
 }
 
 /// The zone map of `written`, a layout with one, and the layout of its table.
@@ -501,7 +497,7 @@ fn zone_tables_are_requested_together(#[case] rows_left: bool) -> VortexResult<(
 #[test]
 fn a_zone_map_after_an_unreadable_one_prunes() -> VortexResult<()> {
     let segments = Arc::new(TestSegments::default());
-    let by_min = write_zoned(&segments, 6, Stat::Min)?;
+    let by_min = write_zoned(&segments, &[(6, Stat::Min)])?;
     // A zone map that stores no aggregates has a table without fields, which is never read.
     let no_aggregates: Arc<[AggregateFnRef]> = Arc::from([]);
     let unreadable = FlatLayout::new(
@@ -539,7 +535,7 @@ fn a_zone_table_is_read_only_for_a_statistic_it_stores(
     #[case] reads_the_table: bool,
 ) -> VortexResult<()> {
     let segments = Arc::new(TestSegments::default());
-    let layout = write_zoned(&segments, 4, stat)?;
+    let layout = write_zoned(&segments, &[(4, stat)])?;
     let zone_table = layout.slot(1)?.vortex_expect("zones child").segment_ids();
     let counting = CountingSegmentSource::new(segments);
 
