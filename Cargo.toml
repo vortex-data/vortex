@@ -227,8 +227,8 @@ paste = "1.0.15"
 pco = "1.1.0"
 percent-encoding = "2.3.2"
 pin-project-lite = "0.2.15"
-# spiraldb/pivco `develop` (0.1.0-unstable.1, with raw blocks from spiraldb/pivco#70 and the wire audit fixes from spiraldb/pivco#81).
-pivco = { git = "https://github.com/spiraldb/pivco", rev = "58ce3fd9acda64d71deab47c4c8153e950ba3d39", features = [
+# spiraldb/pivco `develop` (0.1.0-unstable.1, with raw blocks from spiraldb/pivco#70, the wire audit fixes from spiraldb/pivco#81 and the decode speedups up to spiraldb/pivco#106).
+pivco = { git = "https://github.com/spiraldb/pivco", rev = "466475f83734956d1332647b21287e3a55d49108", features = [
     "std",
 ] }
 primitive-types = { version = "0.14.0" }
