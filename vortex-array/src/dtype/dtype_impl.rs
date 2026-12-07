@@ -83,11 +83,7 @@ impl DType {
         }
     }
 
-    /// Get a new `DType` with [`Nullability::NonNullable`] (but otherwise the same as `self`).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the dtype has no non-nullable form.
+    /// Get a new `DType` with [`Nullability::NonNullable`] (but otherwise the same as `self`)
     pub fn as_nonnullable(&self) -> Self {
         self.with_nullability(Nullability::NonNullable)
     }
