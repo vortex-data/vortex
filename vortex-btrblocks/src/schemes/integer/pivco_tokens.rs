@@ -17,7 +17,6 @@ use vortex_compressor::scheme::EstimateScore;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
 use vortex_pivco_bytes::ByteOptions;
-use vortex_pivco_bytes::MIN_CODED_GROUP_LEN;
 use vortex_pivco_bytes::PivcoBytes;
 use vortex_pivco_bytes::PivcoTokens;
 use vortex_pivco_bytes::pivco_bytes_id;
@@ -31,28 +30,26 @@ use crate::Scheme;
 
 /// Arrays shorter than this stay with the lighter-weight schemes.
 const MIN_LEN: usize = 1024;
-/// Evenly spaced runs of [`SAMPLE_RUN_LEN`] values the estimate histograms. The groups split the
-/// sample 256 ways, so it is larger than the compressor's own samples.
+/// Evenly spaced runs of [`SAMPLE_RUN_LEN`] values the estimate histograms.
 const SAMPLE_RUNS: usize = 4;
 const SAMPLE_RUN_LEN: usize = 16_384;
 /// PIVCO's Huffman trees and block headers cost a few percent more than the order-0 entropy.
 const ENTROPY_OVERHEAD: f64 = 1.04;
-/// Estimated bytes of one group's tree and block header, per distinct low byte in the group.
+/// Estimated bytes of a byte child's tree and block header, per distinct byte and per child.
 const TREE_BYTES_PER_SYMBOL: usize = 2;
-const TREE_BYTES_PER_GROUP: usize = 24;
-/// PIVCO decodes slower than bit-packing, so it must save at least this fraction of the bits.
-const MIN_SAVING: f64 = 0.05;
+const TREE_BYTES_PER_CHILD: usize = 24;
+/// PIVCO decodes and filters slower than bit-packing, so it must save at least this fraction of
+/// the bits: a saving of a few percent does not pay for the slower queries.
+const MIN_SAVING: f64 = 0.20;
 
 /// PIVCO-Huffman coding of `u16` columns (`vortex.pivco_tokens`).
 ///
-/// The high byte of every value is coded with one tree, and the low bytes with one tree per high
-/// byte, which approaches the order-0 entropy of the values. It is meant for the token codes of
-/// substring dictionaries such as OnPair, whose skewed 12- and 16-bit codes bit-pack to their full
-/// width.
+/// The high and the low bytes are coded with one tree each, which approaches the entropy of the
+/// high bytes plus that of the low bytes. It is meant for the token codes of substring
+/// dictionaries such as OnPair, whose skewed 12- and 16-bit codes bit-pack to their full width.
 ///
-/// Splitting a small sample 256 ways would leave every group too short to code, so the estimate
-/// histograms a larger sample instead and compares its entropy, plus the trees, with
-/// bit-packing.
+/// The estimate histograms a larger sample than the compressor's own and compares the two byte
+/// entropies, plus the trees, with bit-packing.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct PivcoTokensScheme;
 
@@ -69,9 +66,9 @@ impl Scheme for PivcoTokensScheme {
         vec![pivco_tokens_id(), pivco_bytes_id()]
     }
 
-    /// Children: short low-byte groups=0, which are compressed further.
+    /// Both byte children are kept as they are coded.
     fn num_children(&self) -> usize {
-        1
+        0
     }
 
     fn expected_compression_ratio(
@@ -103,8 +100,7 @@ impl Scheme for PivcoTokensScheme {
         )))
     }
 
-    /// The high bytes and the longer groups are coded here; the short groups are compressed
-    /// further. The input's validity is registered.
+    /// The high and low bytes are coded here. The input's validity is registered.
     fn encode(
         &self,
         data: &ArrayAndStats,
@@ -113,42 +109,22 @@ impl Scheme for PivcoTokensScheme {
     ) -> VortexResult<Encoded> {
         let parts = PivcoTokens::split(data.array_as_primitive(), exec_ctx)?;
         let opts = ByteOptions::pha();
-        let mut keep = vec![Child::new(
-            self,
-            0,
-            PivcoBytes::encode_with_options(parts.hi.as_view(), opts, exec_ctx)?.into_array(),
-        )];
-        let mut compress = Vec::new();
-        let mut coded = Vec::with_capacity(parts.groups.len());
-        for group in parts.groups {
-            if group.len() < MIN_CODED_GROUP_LEN {
-                compress.push(Child::new(self, 0, group.into_array()));
-                coded.push(false);
-            } else {
-                let group = PivcoBytes::encode_with_options(group.as_view(), opts, exec_ctx)?;
-                keep.push(Child::new(self, 0, group.into_array()));
-                coded.push(true);
-            }
-        }
+        let keep = vec![
+            Child::new(
+                self,
+                0,
+                PivcoBytes::encode_with_options(parts.hi.as_view(), opts, exec_ctx)?.into_array(),
+            ),
+            Child::new(
+                self,
+                0,
+                PivcoBytes::encode_with_options(parts.lo.as_view(), opts, exec_ctx)?.into_array(),
+            ),
+        ];
         let nullability = parts.nullability;
-        let group_his = parts.group_his;
-        Ok(Encoded::new(compress, keep, move |children, _exec_ctx| {
-            let [hi] = children.kept()?;
-            let groups = coded
-                .iter()
-                .map(|&coded| {
-                    let [group] = if coded {
-                        children.kept()?
-                    } else {
-                        children.compressed()?
-                    };
-                    Ok(group)
-                })
-                .collect::<VortexResult<Vec<_>>>()?;
-            Ok(
-                PivcoTokens::try_new(nullability, hi, children.validity()?, group_his, groups)?
-                    .into_array(),
-            )
+        Ok(Encoded::new(Vec::new(), keep, move |children, _exec_ctx| {
+            let [hi, lo] = children.kept()?;
+            Ok(PivcoTokens::try_new(nullability, hi, lo, children.validity()?)?.into_array())
         })
         .with_validity(parts.validity))
     }
@@ -169,14 +145,17 @@ fn estimate_bpv(
     let mask = primitive.validity()?.execute_mask(len, exec_ctx)?;
     let num_runs = len.div_ceil(SAMPLE_RUN_LEN);
     let sampled_runs = num_runs.min(SAMPLE_RUNS);
-    let mut counts = vec![0u32; 1 << 16];
+    let mut his = [0u32; 256];
+    let mut los = [0u32; 256];
     let mut sample_len = 0usize;
     for i in 0..sampled_runs {
         let start = (i * num_runs / sampled_runs) * SAMPLE_RUN_LEN;
         let end = (start + SAMPLE_RUN_LEN).min(len);
         for (offset, &value) in values[start..end].iter().enumerate() {
             if mask.value(start + offset) {
-                counts[usize::from(value)] += 1;
+                let [lo, hi] = value.to_le_bytes();
+                his[usize::from(hi)] += 1;
+                los[usize::from(lo)] += 1;
                 sample_len += 1;
             }
         }
@@ -185,19 +164,19 @@ fn estimate_bpv(
         return Ok(None);
     }
     let n = sample_len as f64;
-    let entropy_bits: f64 = counts
-        .iter()
-        .filter(|&&c| c > 0)
-        .map(|&c| -f64::from(c) * (f64::from(c) / n).log2())
-        .sum();
-    let distinct = counts.iter().filter(|&&c| c > 0).count();
-    let groups = counts
-        .chunks(256)
-        .filter(|group| group.iter().any(|&c| c > 0))
-        .count();
-    let tree_bytes = distinct * TREE_BYTES_PER_SYMBOL + (groups + 1) * TREE_BYTES_PER_GROUP;
+    let entropy_bits = |counts: &[u32; 256]| -> f64 {
+        counts
+            .iter()
+            .filter(|&&c| c > 0)
+            .map(|&c| -f64::from(c) * (f64::from(c) / n).log2())
+            .sum()
+    };
+    let distinct = |counts: &[u32; 256]| counts.iter().filter(|&&c| c > 0).count();
+    let tree_bytes =
+        (distinct(&his) + distinct(&los)) * TREE_BYTES_PER_SYMBOL + 2 * TREE_BYTES_PER_CHILD;
     Ok(Some(
-        entropy_bits / n * ENTROPY_OVERHEAD + (tree_bytes * 8) as f64 / len as f64,
+        (entropy_bits(&his) + entropy_bits(&los)) / n * ENTROPY_OVERHEAD
+            + (tree_bytes * 8) as f64 / len as f64,
     ))
 }
 
@@ -237,8 +216,9 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(3);
         let values: Buffer<u16> = (0..len)
             .map(|_| {
-                let r: u64 = rng.random_range(0..4096);
-                u16::try_from(r * r * r * r / (4096 * 4096 * 4096)).unwrap_or(u16::MAX)
+                // The sixth power of a uniform value piles the ids up near zero.
+                let r: u128 = rng.random_range(0..4096);
+                u16::try_from(r.pow(6) / 4096u128.pow(5)).unwrap_or(u16::MAX)
             })
             .collect();
         PrimitiveArray::new(values, Validity::NonNullable)

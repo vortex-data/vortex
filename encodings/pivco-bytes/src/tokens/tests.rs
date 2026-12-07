@@ -10,15 +10,22 @@ use rstest::rstest;
 use vortex_array::ArrayContext;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::assert_arrays_eq;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
@@ -106,5 +113,64 @@ fn empty_array() -> VortexResult<()> {
     let encoded = PivcoTokens::encode(input.as_view(), ByteOptions::pha(), &mut ctx)?;
     assert_eq!(encoded.len(), 0);
     assert_arrays_eq!(encoded.into_array(), input.into_array(), &mut ctx);
+    Ok(())
+}
+
+#[rstest]
+#[case::non_nullable(false)]
+#[case::nullable(true)]
+fn compares_match_canonical(#[case] nullable: bool) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = tokens(5_000, nullable).into_array();
+    let encoded = PivcoTokens::encode(
+        input.clone().execute::<PrimitiveArray>(&mut ctx)?.as_view(),
+        ByteOptions::pha(),
+        &mut ctx,
+    )?
+    .into_array();
+    // A value in the low-byte-only range, one sharing a high byte with others, and one absent.
+    for value in [7u16, 0x0310, 0xFFFF] {
+        let rhs = ConstantArray::new(Scalar::from(value), input.len()).into_array();
+        for op in [
+            CompareOperator::Eq,
+            CompareOperator::NotEq,
+            CompareOperator::Lt,
+            CompareOperator::Lte,
+            CompareOperator::Gt,
+            CompareOperator::Gte,
+        ] {
+            let actual = encoded
+                .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?
+                .execute::<BoolArray>(&mut ctx)?;
+            let expected = input.compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
+            assert_arrays_eq!(actual.into_array(), expected, &mut ctx);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn slices_filters_and_takes_match_canonical() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = tokens(5_000, true).into_array();
+    let encoded = PivcoTokens::encode(
+        input.clone().execute::<PrimitiveArray>(&mut ctx)?.as_view(),
+        ByteOptions::pha(),
+        &mut ctx,
+    )?
+    .into_array();
+    assert_arrays_eq!(
+        encoded.slice(1_234..4_321)?,
+        input.slice(1_234..4_321)?,
+        &mut ctx
+    );
+    let mask = Mask::from_iter((0..input.len()).map(|i| i % 3 == 1));
+    assert_arrays_eq!(encoded.filter(mask.clone())?, input.filter(mask)?, &mut ctx);
+    let indices = PrimitiveArray::from_iter([4_999u32, 0, 17, 17, 2_500]).into_array();
+    assert_arrays_eq!(
+        encoded.take(indices.clone())?,
+        input.take(indices)?,
+        &mut ctx
+    );
     Ok(())
 }

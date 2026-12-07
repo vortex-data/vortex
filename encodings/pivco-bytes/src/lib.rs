@@ -29,9 +29,8 @@
 //! constant decode only the rows of its length, and byte length reads the offsets alone.
 //!
 //! [`PivcoTokens`] codes `u16` columns with more than 256 distinct values, such as substring
-//! dictionary token codes: the high bytes are one [`PivcoBytesArray`] child, and the low bytes are
-//! grouped by their high byte into one [`PivcoBytesArray`] child each, so that every group gets a
-//! tree of its own.
+//! dictionary token codes: the high bytes and the low bytes are each one [`PivcoBytesArray`]
+//! child in row order, so slices, filters, takes and comparisons move to the children.
 //!
 //! [`PivcoFsst`] keeps FSST's symbol table and codes FSST's one-byte codes with a
 //! [`PivcoBytesArray`] child, which removes most of the order-0 redundancy FSST leaves.
@@ -86,7 +85,6 @@ pub use string::PivcoStringData;
 pub use string::PivcoStringMetadata;
 pub use string::PivcoStringSlots;
 pub use string::pivco_string_id;
-pub use tokens::MIN_CODED_GROUP_LEN;
 pub use tokens::PivcoTokens;
 pub use tokens::PivcoTokensArray;
 pub use tokens::PivcoTokensArrayExt;
@@ -99,7 +97,9 @@ use vortex_array::arrays::Dict;
 use vortex_array::arrays::Filter;
 use vortex_array::arrays::Slice;
 use vortex_array::arrays::dict::TakeExecuteAdaptor;
+use vortex_array::arrays::dict::TakeReduceAdaptor;
 use vortex_array::arrays::filter::FilterExecuteAdaptor;
+use vortex_array::arrays::filter::FilterReduceAdaptor;
 use vortex_array::arrays::slice::SliceReduceAdaptor;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::ScalarFnVTable;
@@ -113,8 +113,8 @@ use vortex_functions::byte_length::ByteLengthExecuteAdaptor;
 use vortex_session::VortexSession;
 
 /// Registers the `vortex.pivco_bytes`, `vortex.pivco_string`, `vortex.pivco_tokens` and
-/// `vortex.pivco_fsst` encodings, their slice and cast
-/// rules and their filter, take, compare and byte length kernels with the session.
+/// `vortex.pivco_fsst` encodings, their slice, cast, filter and take rules and their filter,
+/// take, compare and byte length kernels with the session.
 pub fn initialize(session: &VortexSession) {
     session.register_array(PivcoBytes, PivcoBytes);
     let kernels = session.kernels();
@@ -164,6 +164,27 @@ pub fn initialize(session: &VortexSession) {
     );
 
     session.register_array(PivcoTokens, PivcoTokens);
+    kernels.register_reduce_parent_rule(
+        Slice,
+        PivcoTokens,
+        const { &SliceReduceAdaptor(PivcoTokens) },
+    );
+    kernels.register_reduce_parent_rule(
+        Filter,
+        PivcoTokens,
+        const { &FilterReduceAdaptor(PivcoTokens) },
+    );
+    kernels.register_reduce_parent_rule(
+        Dict,
+        PivcoTokens,
+        const { &TakeReduceAdaptor(PivcoTokens) },
+    );
+    kernels.register_execute_parent_kernel(
+        Compare.id(),
+        PivcoTokens,
+        CompareExecuteAdaptor(PivcoTokens),
+    );
+
     session.register_array(PivcoFsst, PivcoFsst);
 }
 

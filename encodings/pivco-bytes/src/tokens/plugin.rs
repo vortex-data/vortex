@@ -44,8 +44,6 @@ impl ArrayPlugin for PivcoTokens {
         })?;
         let metadata = PivcoTokensMetadata {
             has_validity: view.validity_child().is_some(),
-            group_his: view.data().group_his().to_vec(),
-            group_lens: view.groups().map(|g| g.len() as u64).collect(),
         };
         Ok(Some(ArraySerialization::from_array(
             pivco_tokens_id(),
@@ -83,13 +81,7 @@ impl ArrayPlugin for PivcoTokens {
             !metadata.has_validity || dtype.is_nullable(),
             "Non-nullable PivcoTokensArray cannot have a validity child"
         );
-        vortex_ensure_eq!(
-            metadata.group_his.len(),
-            metadata.group_lens.len(),
-            "PivcoTokens group_his and group_lens lengths"
-        );
-        let first_group = 1 + usize::from(metadata.has_validity);
-        let required = first_group + metadata.group_his.len();
+        let required = 2 + usize::from(metadata.has_validity);
         vortex_ensure!(
             children.len() >= required,
             "PivcoTokensArray expects {required} children, got {}",
@@ -97,28 +89,12 @@ impl ArrayPlugin for PivcoTokens {
         );
         let u8_dtype = DType::Primitive(PType::U8, Nullability::NonNullable);
         let hi = children.get(0, &u8_dtype, len)?;
+        let lo = children.get(1, &u8_dtype, len)?;
         let validity = if metadata.has_validity {
-            Validity::Array(children.get(1, &Validity::DTYPE, len)?)
+            Validity::Array(children.get(2, &Validity::DTYPE, len)?)
         } else {
             Validity::from(dtype.nullability())
         };
-        let groups = metadata
-            .group_lens
-            .iter()
-            .enumerate()
-            .map(|(i, &group_len)| {
-                let group_len = usize::try_from(group_len)
-                    .map_err(|_| vortex_err!("PivcoTokens group length {group_len} overflows"))?;
-                children.get(first_group + i, &u8_dtype, group_len)
-            })
-            .collect::<VortexResult<Vec<_>>>()?;
-        Ok(PivcoTokens::try_new(
-            dtype.nullability(),
-            hi,
-            validity,
-            metadata.group_his,
-            groups,
-        )?
-        .into_array())
+        Ok(PivcoTokens::try_new(dtype.nullability(), hi, lo, validity)?.into_array())
     }
 }
