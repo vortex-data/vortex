@@ -12,7 +12,7 @@ use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
 
 /// One zone map of a layout: its zone length and the aggregates its table stores for each zone.
 #[derive(Clone, Debug)]
-pub(super) struct ZoneMapSpec {
+pub struct ZoneMapSpec {
     zone_len: usize,
     aggregate_fns: Arc<[AggregateFnRef]>,
     table_dtype: DType,
@@ -34,12 +34,12 @@ impl ZoneMapSpec {
     }
 
     /// The number of rows in each zone, except possibly the last.
-    pub(super) fn zone_len(&self) -> usize {
+    pub fn zone_len(&self) -> usize {
         self.zone_len
     }
 
     /// The aggregates the table stores, in field order.
-    pub(super) fn aggregate_fns(&self) -> &Arc<[AggregateFnRef]> {
+    pub fn aggregate_fns(&self) -> &Arc<[AggregateFnRef]> {
         &self.aggregate_fns
     }
 

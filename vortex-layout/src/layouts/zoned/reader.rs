@@ -65,7 +65,10 @@ impl ZonedReader {
         }
 
         let dtypes = vec![layout.dtype().clone(), V::child_dtype(layout, 1)?];
-        let names = vec![Arc::clone(&name), format!("{name}.zones").into()];
+        let names = vec![
+            Arc::clone(&name),
+            format!("{name}.{}", V::child_type(layout, 1).name()).into(),
+        ];
         let lazy_children = Arc::new(LazyReaderChildren::new(
             Arc::clone(layout.children()),
             dtypes,
@@ -482,7 +485,7 @@ mod test {
             layout.slot(0).unwrap().vortex_expect("data child"),
             layout.slot(1).unwrap().vortex_expect("zones child"),
             NonZeroUsize::new(zone_len).vortex_expect("non zero"),
-            Arc::clone(layout.as_::<Zoned>().zone_map.aggregate_fns()),
+            Arc::clone(layout.as_::<Zoned>().zone_maps()[0].aggregate_fns()),
         )
         .unwrap()
         .into_layout();
