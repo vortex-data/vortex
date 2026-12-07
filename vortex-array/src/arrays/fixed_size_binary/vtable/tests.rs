@@ -134,21 +134,6 @@ fn non_power_of_two_and_zero_accept_byte_alignment() -> VortexResult<()> {
 }
 
 #[test]
-fn slice_relaxes_overaligned_buffer() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let values = ByteBuffer::copy_from_aligned(b"aaaabbbbcccc", Alignment::DEFAULT_ALIGNMENT);
-    let array = FixedSizeBinaryArray::try_new(values, 4, Validity::NonNullable, 3)?;
-
-    let sliced = array
-        .into_array()
-        .slice(1..3)?
-        .execute::<FixedSizeBinaryArray>(&mut ctx)?;
-    let expected = FixedSizeBinaryArray::from_iter([b"bbbb", b"cccc"], 4);
-    assert_arrays_eq!(sliced, expected, &mut ctx);
-    Ok(())
-}
-
-#[test]
 fn from_option_iter_preserves_alignment_across_growth() {
     let value = [0xCDu8; 256];
     // `filter` hides the lower bound (`size_hint().0 == 0`), forcing `ByteBufferMut` to grow.

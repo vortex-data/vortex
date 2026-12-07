@@ -3,5 +3,4 @@
 
 mod cast;
 mod fixed_width;
-mod mask;
-pub mod rules;
+pub(crate) mod rules;
