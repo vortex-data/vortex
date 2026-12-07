@@ -502,17 +502,7 @@ pub fn from_arrow_list_view<O: OffsetSizeTrait + NativePType>(
     Ok(unsafe { ListViewArray::new_unchecked(elements, offsets, sizes, validity) }.into_array())
 }
 
-/// Convert an Arrow fixed-size binary array, sharing its values whenever alignment and
-/// nullability permit.
-///
-/// The result retains the row count even when the byte width is zero. See the
-/// [import nullability rules](crate::ArrowSession::from_arrow_array) for null rows.
-///
-/// # Errors
-///
-/// Returns an error if the byte width is negative or the total byte length exceeds
-/// [`usize::MAX`].
-pub fn from_arrow_fixed_size_binary(
+fn from_arrow_fixed_size_binary(
     array: &ArrowFixedSizeBinaryArray,
     nullable: bool,
 ) -> VortexResult<ArrayRef> {
@@ -540,6 +530,7 @@ pub fn from_arrow_fixed_size_binary(
             filled_values.as_mut_slice()[byte_range.clone()]
                 .copy_from_slice(&values.as_slice()[byte_range]);
         }
+
         filled_values.freeze()
     } else {
         ByteBuffer::from_arrow_buffer(values, Alignment::none())

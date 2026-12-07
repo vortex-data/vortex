@@ -79,17 +79,18 @@ pub trait ToArrowDatum {
 ///
 /// # Errors
 ///
-/// Returns an error if the datum is not scalar or its Arrow type cannot be imported.
+/// Returns an error if the datum is not marked scalar, does not contain exactly one row, or
+/// has an unsupported Arrow type.
 pub fn from_arrow_datum(
     datum: &dyn Datum,
     nullable: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Scalar> {
     let (array, is_scalar) = datum.get();
+    let row_count = array.len();
     vortex_ensure!(
-        is_scalar && array.len() == SCALAR_ARRAY_LEN,
-        "An Arrow scalar datum must mark exactly one row as scalar, got {} rows (scalar: {is_scalar})",
-        array.len()
+        is_scalar && row_count == SCALAR_ARRAY_LEN,
+        "An Arrow scalar datum must mark exactly one row as scalar, got {row_count} rows (scalar: {is_scalar})"
     );
 
     from_arrow_dyn(array, nullable)?.execute_scalar(0, ctx)
@@ -212,6 +213,7 @@ fn fixed_size_binary_to_arrow(
     byte_width: u32,
 ) -> VortexResult<Arc<dyn Datum>> {
     let arrow_width = to_arrow_fixed_size_binary_width(byte_width)?;
+
     let (values, nulls) = match scalar.value() {
         Some(bytes) => (bytes.clone().into_arrow_buffer(), None),
         None => (
@@ -219,6 +221,7 @@ fn fixed_size_binary_to_arrow(
             Some(NullBuffer::new_null(SCALAR_ARRAY_LEN)),
         ),
     };
+
     let array =
         FixedSizeBinaryArray::try_new_with_len(arrow_width, values, nulls, SCALAR_ARRAY_LEN)?;
 

@@ -27,13 +27,14 @@ pub(super) fn to_arrow_fixed_size_binary(
 ) -> VortexResult<ArrowArrayRef> {
     let byte_width = array.dtype().as_fixed_size_binary_opt().ok_or_else(|| {
         vortex_err!(
-            "Cannot convert Vortex array with dtype {} to an Arrow FixedSizeBinary array",
+            "Exporting to Arrow FixedSizeBinary requires a FixedSizeBinary dtype, got {}",
             array.dtype()
         )
     })?;
+    let target_byte_width = from_arrow_fixed_size_binary_width(arrow_width)?;
     vortex_ensure_eq!(
         byte_width,
-        from_arrow_fixed_size_binary_width(arrow_width)?,
+        target_byte_width,
         "Vortex and Arrow FixedSizeBinary byte widths must match"
     );
 

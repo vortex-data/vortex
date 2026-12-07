@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Test plain fixed-size binary values at the Arrow conversion boundary.
+//!
+//! Arrow's signed width and its explicit row count for zero-width values are part of the contract.
+
 use std::sync::Arc;
 
 use arrow_array::Array;
@@ -178,31 +182,31 @@ fn test_fixed_size_binary_rejects_different_target_width() {
     assert!(err.to_string().contains("byte widths must match"));
 }
 
-#[test]
-fn test_fixed_size_binary_scalar_round_trip() -> VortexResult<()> {
+#[rstest]
+#[case::zero_width(0)]
+#[case::odd_width(3)]
+#[case::same_width_as_uuid(16)]
+fn test_fixed_size_binary_scalar_round_trip(#[case] width: u32) -> VortexResult<()> {
     let session = VortexSession::empty();
     let ctx = &mut session.create_execution_ctx();
+    let dtype = DType::FixedSizeBinary(width, Nullability::Nullable);
+    let value = Scalar::fixed_size_binary(
+        ByteBuffer::copy_from(vec![0xff; usize::try_from(width)?]),
+        Nullability::Nullable,
+    );
 
-    for width in [0, 3, 16] {
-        let dtype = DType::FixedSizeBinary(width, Nullability::Nullable);
-        let value = Scalar::fixed_size_binary(
-            ByteBuffer::copy_from(vec![0xff; usize::try_from(width)?]),
-            Nullability::Nullable,
+    for scalar in [value, Scalar::null(dtype)] {
+        let datum = scalar.to_arrow_datum()?;
+        let (arrow, is_scalar) = datum.get();
+
+        assert!(is_scalar);
+        assert_eq!(arrow.len(), 1);
+        assert_eq!(
+            arrow.data_type(),
+            &DataType::FixedSizeBinary(i32::try_from(width)?)
         );
-
-        for scalar in [value, Scalar::null(dtype)] {
-            let datum = scalar.to_arrow_datum()?;
-            let (arrow, is_scalar) = datum.get();
-
-            assert!(is_scalar);
-            assert_eq!(arrow.len(), 1);
-            assert_eq!(
-                arrow.data_type(),
-                &DataType::FixedSizeBinary(i32::try_from(width)?)
-            );
-            assert_eq!(arrow.is_null(0), scalar.is_null());
-            assert_eq!(from_arrow_datum(datum.as_ref(), true, ctx)?, scalar);
-        }
+        assert_eq!(arrow.is_null(0), scalar.is_null());
+        assert_eq!(from_arrow_datum(datum.as_ref(), true, ctx)?, scalar);
     }
 
     Ok(())
