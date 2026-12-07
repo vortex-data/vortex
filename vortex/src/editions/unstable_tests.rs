@@ -14,8 +14,6 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::Primitive;
 use vortex_array::assert_arrays_eq;
-use vortex_array::extension::datetime::Duration;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::session::ArraySessionExt;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_buffer::ByteBufferMut;
@@ -30,6 +28,8 @@ use vortex_file::WriteOptionsSessionExt;
 use vortex_file::WriteStrategyBuilder;
 use vortex_session::VortexSession;
 use vortex_session::registry::Id;
+use vortex_temporal::datetime::Duration;
+use vortex_temporal::datetime::TimeUnit;
 
 use super::UNSTABLE;
 use crate::VortexSessionDefault;

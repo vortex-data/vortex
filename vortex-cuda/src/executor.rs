@@ -276,10 +276,9 @@ impl CudaExecutionCtx {
 
     /// Copies host data to the device.
     ///
-    /// The copy is enqueued on this context's stream, so later work on the stream reads the
-    /// copied values, and other streams wait for it through the buffer's access tracking. This
-    /// does not wait for the copy: that would also wait for all earlier work on the stream. The
-    /// source is no longer read once this returns.
+    /// Callers can reuse or free `data` on return. Later work on this stream and tracked reads
+    /// on other streams are ordered after the upload, even if it is still in flight. The driver
+    /// may wait for the copy as a fallback.
     pub fn copy_to_device<T>(&self, data: &[T]) -> VortexResult<BufferHandle>
     where
         T: DeviceRepr + ValidAsZeroBits + Debug + Send + Sync + 'static,
@@ -355,25 +354,14 @@ impl CudaExecutionCtx {
 /// return immediately. The returned [`Canonical`] may reference device buffers
 /// with in-flight writes.
 ///
-/// ## Pageable vs. page-locked (pinned) host memory
+/// ## Borrowed vs. pooled host memory
 ///
-/// Whether the H2D transfer is asynchronous depends on whether the source
-/// memory is page-locked:
+/// Borrowed host slices can be reused as soon as [`CudaExecutionCtx::copy_to_device`] returns,
+/// even if the stream is still busy. The driver waits for the transfer if needed to ensure CUDA
+/// no longer reads the source.
 ///
-/// - **Page-locked memory** (allocated via `cuMemAllocHost` / `cudaMallocHost`):
-///   the GPU's DMA engine holds a stable physical address for the allocation and
-///   can transfer directly without CPU involvement. Pooled pinned buffers return
-///   immediately and the copy proceeds in parallel with subsequent CPU work, as
-///   the pool keeps each buffer until its copy completes. Copies of borrowed
-///   page-locked slices wait for the copy instead, as the borrow may end next.
-///
-/// - **Pageable memory** (ordinary `malloc` / Rust allocator): CUDA must first
-///   stage the data through an internal page-locked bounce buffer, performing a
-///   CPU `memcpy` into that buffer before the DMA can begin. The `memcpy_htod_async`
-///   call blocks until the staging copy finishes, making the transfer effectively
-///   synchronous from the caller's perspective, though the DMA itself still runs
-///   on the stream.
-///
+/// Copies from pooled pinned buffers can overlap with CPU work. The pool keeps the page-locked
+/// allocation alive until the DMA transfer completes.
 ///
 /// ## Synchronisation
 ///

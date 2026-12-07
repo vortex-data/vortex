@@ -262,6 +262,18 @@ impl VortexWriteOptions {
         validate_metadata_segments(&self.metadata)
     }
 
+    /// Check that the enabled editions permit every extension dtype nested in `dtype`.
+    ///
+    /// [`Self::write`] performs the same check before it writes any bytes, but callers that open or
+    /// truncate the sink first can use this to reject the write before touching it. Does nothing
+    /// when edition enforcement is disabled.
+    pub fn validate_dtype(&self, dtype: &DType) -> VortexResult<()> {
+        if self.disable_editions {
+            return Ok(());
+        }
+        validate_dtype_editions(&self.session, dtype)
+    }
+
     /// Returns a handle that adds metadata segments while the write runs.
     ///
     /// The write reads the handle after the input stream ends, immediately before the footer.
@@ -1131,9 +1143,9 @@ mod tests {
     #[test]
     fn dtype_filter_checks_nested_extension_dtypes() -> VortexResult<()> {
         use vortex_array::dtype::Nullability;
-        use vortex_array::extension::datetime::Date;
-        use vortex_array::extension::datetime::Time;
-        use vortex_array::extension::datetime::TimeUnit;
+        use vortex_temporal::datetime::Date;
+        use vortex_temporal::datetime::Time;
+        use vortex_temporal::datetime::TimeUnit;
 
         const EDITION: EditionId = EditionId::new("test", 2026, 8, 0);
         static DECLARATION: EditionDeclaration = EditionDeclaration {
@@ -1146,6 +1158,7 @@ mod tests {
         };
 
         let session = VortexSession::empty().with::<EditionSession>();
+        vortex_temporal::initialize(&session);
         session.register_edition(&DECLARATION)?;
         session.enable_edition(EDITION)?;
 

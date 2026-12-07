@@ -148,7 +148,7 @@ logical_opt [
                                 "children": [],
                                 "extra_info": {
                                     "Filters": [
-                                        "vortex.list.contains([\"AIR\", \"AIR REG\"], $.l_shipmode, opts=sql_null_semantics)",
+                                        "vortex.in_list($.l_shipmode, [\"AIR\", \"AIR REG\"])",
                                         "(((($.l_quantity >= decimal128(100, precision=15, scale=2)) and ($.l_quantity <= decimal128(1100, precision=15, scale=2))) or (($.l_quantity >= decimal128(1000, precision=15, scale=2)) and ($.l_quantity <= decimal128(2000, precision=15, scale=2)))) or (($.l_quantity >= decimal128(2000, precision=15, scale=2)) and ($.l_quantity <= decimal128(3000, precision=15, scale=2))))",
                                         "($.l_shipinstruct = \"DELIVER IN PERSON\")"
                                     ],
@@ -161,9 +161,9 @@ logical_opt [
                                 "children": [],
                                 "extra_info": {
                                     "Filters": [
-                                        "(((((($.p_brand = \"Brand#12\") and vortex.list.contains([\"SM BOX\", \"SM CASE\", \"SM PACK\", \"SM PKG\"], $.p_container, opts=sql_null_semantics)) and ($.p_size >= 1i32)) and ($.p_size <= 5i32)) or (((($.p_brand = \"Brand#23\") and vortex.list.contains([\"MED BAG\", \"MED BOX\", \"MED PACK\", \"MED PKG\"], $.p_container, opts=sql_null_semantics)) and ($.p_size >= 1i32)) and ($.p_size <= 10i32))) or (((($.p_brand = \"Brand#34\") and vortex.list.contains([\"LG BOX\", \"LG CASE\", \"LG PACK\", \"LG PKG\"], $.p_container, opts=sql_null_semantics)) and ($.p_size >= 1i32)) and ($.p_size <= 15i32)))",
+                                        "(((((($.p_brand = \"Brand#12\") and vortex.in_list($.p_container, [\"SM BOX\", \"SM CASE\", \"SM PACK\", \"SM PKG\"])) and ($.p_size >= 1i32)) and ($.p_size <= 5i32)) or (((($.p_brand = \"Brand#23\") and vortex.in_list($.p_container, [\"MED BAG\", \"MED BOX\", \"MED PACK\", \"MED PKG\"])) and ($.p_size >= 1i32)) and ($.p_size <= 10i32))) or (((($.p_brand = \"Brand#34\") and vortex.in_list($.p_container, [\"LG BOX\", \"LG CASE\", \"LG PACK\", \"LG PKG\"])) and ($.p_size >= 1i32)) and ($.p_size <= 15i32)))",
                                         "((($.p_brand = \"Brand#12\") or ($.p_brand = \"Brand#23\")) or ($.p_brand = \"Brand#34\"))",
-                                        "((vortex.list.contains([\"SM BOX\", \"SM CASE\", \"SM PACK\", \"SM PKG\"], $.p_container, opts=sql_null_semantics) or vortex.list.contains([\"MED BAG\", \"MED BOX\", \"MED PACK\", \"MED PKG\"], $.p_container, opts=sql_null_semantics)) or vortex.list.contains([\"LG BOX\", \"LG CASE\", \"LG PACK\", \"LG PKG\"], $.p_container, opts=sql_null_semantics))",
+                                        "((vortex.in_list($.p_container, [\"SM BOX\", \"SM CASE\", \"SM PACK\", \"SM PKG\"]) or vortex.in_list($.p_container, [\"MED BAG\", \"MED BOX\", \"MED PACK\", \"MED PKG\"])) or vortex.in_list($.p_container, [\"LG BOX\", \"LG CASE\", \"LG PACK\", \"LG PKG\"]))",
                                         "(((($.p_size >= 1i32) or ($.p_size <= 5i32)) or ($.p_size <= 10i32)) or ($.p_size <= 15i32))"
                                     ],
                                     "Function": "Vortex Scan",
@@ -210,7 +210,7 @@ physical_plan [
                                 "extra_info": {
                                     "Function": "Vortex Scan",
                                     "Filters": [
-                                        "vortex.list.contains([\"AIR\", \"AIR REG\"], $.l_shipmode, opts=sql_null_semantics)",
+                                        "vortex.in_list($.l_shipmode, [\"AIR\", \"AIR REG\"])",
                                         "(((($.l_quantity >= decimal128(100, precision=15, scale=2)) and ($.l_quantity <= decimal128(1100, precision=15, scale=2))) or (($.l_quantity >= decimal128(1000, precision=15, scale=2)) and ($.l_quantity <= decimal128(2000, precision=15, scale=2)))) or (($.l_quantity >= decimal128(2000, precision=15, scale=2)) and ($.l_quantity <= decimal128(3000, precision=15, scale=2))))",
                                         "($.l_shipinstruct = \"DELIVER IN PERSON\")"
                                     ],
@@ -229,9 +229,9 @@ physical_plan [
                                 "extra_info": {
                                     "Function": "Vortex Scan",
                                     "Filters": [
-                                        "(((((($.p_brand = \"Brand#12\") and vortex.list.contains([\"SM BOX\", \"SM CASE\", \"SM PACK\", \"SM PKG\"], $.p_container, opts=sql_null_semantics)) and ($.p_size >= 1i32)) and ($.p_size <= 5i32)) or (((($.p_brand = \"Brand#23\") and vortex.list.contains([\"MED BAG\", \"MED BOX\", \"MED PACK\", \"MED PKG\"], $.p_container, opts=sql_null_semantics)) and ($.p_size >= 1i32)) and ($.p_size <= 10i32))) or (((($.p_brand = \"Brand#34\") and vortex.list.contains([\"LG BOX\", \"LG CASE\", \"LG PACK\", \"LG PKG\"], $.p_container, opts=sql_null_semantics)) and ($.p_size >= 1i32)) and ($.p_size <= 15i32)))",
+                                        "(((((($.p_brand = \"Brand#12\") and vortex.in_list($.p_container, [\"SM BOX\", \"SM CASE\", \"SM PACK\", \"SM PKG\"])) and ($.p_size >= 1i32)) and ($.p_size <= 5i32)) or (((($.p_brand = \"Brand#23\") and vortex.in_list($.p_container, [\"MED BAG\", \"MED BOX\", \"MED PACK\", \"MED PKG\"])) and ($.p_size >= 1i32)) and ($.p_size <= 10i32))) or (((($.p_brand = \"Brand#34\") and vortex.in_list($.p_container, [\"LG BOX\", \"LG CASE\", \"LG PACK\", \"LG PKG\"])) and ($.p_size >= 1i32)) and ($.p_size <= 15i32)))",
                                         "((($.p_brand = \"Brand#12\") or ($.p_brand = \"Brand#23\")) or ($.p_brand = \"Brand#34\"))",
-                                        "((vortex.list.contains([\"SM BOX\", \"SM CASE\", \"SM PACK\", \"SM PKG\"], $.p_container, opts=sql_null_semantics) or vortex.list.contains([\"MED BAG\", \"MED BOX\", \"MED PACK\", \"MED PKG\"], $.p_container, opts=sql_null_semantics)) or vortex.list.contains([\"LG BOX\", \"LG CASE\", \"LG PACK\", \"LG PKG\"], $.p_container, opts=sql_null_semantics))",
+                                        "((vortex.in_list($.p_container, [\"SM BOX\", \"SM CASE\", \"SM PACK\", \"SM PKG\"]) or vortex.in_list($.p_container, [\"MED BAG\", \"MED BOX\", \"MED PACK\", \"MED PKG\"])) or vortex.in_list($.p_container, [\"LG BOX\", \"LG CASE\", \"LG PACK\", \"LG PKG\"]))",
                                         "(((($.p_size >= 1i32) or ($.p_size <= 5i32)) or ($.p_size <= 10i32)) or ($.p_size <= 15i32))"
                                     ],
                                     "Projections": [

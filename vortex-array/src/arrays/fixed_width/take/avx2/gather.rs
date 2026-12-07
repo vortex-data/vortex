@@ -1,30 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::arch::x86_64::__m256i;
-use std::arch::x86_64::_mm_loadu_si128;
-use std::arch::x86_64::_mm_setzero_si128;
-use std::arch::x86_64::_mm_shuffle_epi32;
-use std::arch::x86_64::_mm_storeu_si128;
-use std::arch::x86_64::_mm_unpacklo_epi64;
-use std::arch::x86_64::_mm256_cmpgt_epi32;
-use std::arch::x86_64::_mm256_cmpgt_epi64;
-use std::arch::x86_64::_mm256_cvtepu8_epi32;
-use std::arch::x86_64::_mm256_cvtepu8_epi64;
-use std::arch::x86_64::_mm256_cvtepu16_epi32;
-use std::arch::x86_64::_mm256_cvtepu16_epi64;
-use std::arch::x86_64::_mm256_cvtepu32_epi64;
-use std::arch::x86_64::_mm256_extracti128_si256;
-use std::arch::x86_64::_mm256_loadu_si256;
-use std::arch::x86_64::_mm256_mask_i32gather_epi32;
-use std::arch::x86_64::_mm256_mask_i64gather_epi32;
-use std::arch::x86_64::_mm256_mask_i64gather_epi64;
-use std::arch::x86_64::_mm256_set1_epi32;
-use std::arch::x86_64::_mm256_set1_epi64x;
-use std::arch::x86_64::_mm256_setzero_si256;
-use std::arch::x86_64::_mm256_storeu_si256;
-use std::arch::x86_64::_mm256_xor_si256;
 use std::convert::identity;
+
+use super::arch::__m256i;
+use super::arch::_mm_loadu_si128;
+use super::arch::_mm_setzero_si128;
+use super::arch::_mm_shuffle_epi32;
+use super::arch::_mm_storeu_si128;
+use super::arch::_mm_unpacklo_epi64;
+use super::arch::_mm256_cmpgt_epi32;
+use super::arch::_mm256_cmpgt_epi64;
+use super::arch::_mm256_cvtepu8_epi32;
+use super::arch::_mm256_cvtepu8_epi64;
+use super::arch::_mm256_cvtepu16_epi32;
+use super::arch::_mm256_cvtepu16_epi64;
+use super::arch::_mm256_cvtepu32_epi64;
+use super::arch::_mm256_extracti128_si256;
+use super::arch::_mm256_loadu_si256;
+use super::arch::_mm256_mask_i32gather_epi32;
+use super::arch::_mm256_mask_i64gather_epi32;
+use super::arch::_mm256_mask_i64gather_epi64;
+use super::arch::_mm256_set1_epi32;
+use super::arch::_mm256_set1_epi64x;
+use super::arch::_mm256_setzero_si256;
+use super::arch::_mm256_storeu_si256;
+use super::arch::_mm256_xor_si256;
 
 /// Moves one SIMD block of fixed-width values into an output buffer.
 pub(super) trait GatherFn<Index, Lane> {
@@ -256,9 +257,8 @@ impl_gather!(u64,
 
 #[cfg(test)]
 mod tests {
-    use std::arch::x86_64::_mm_movemask_epi8;
-    use std::arch::x86_64::_mm_set_epi64x;
-
+    use super::super::arch::_mm_movemask_epi8;
+    use super::super::arch::_mm_set_epi64x;
     use super::*;
 
     #[test]

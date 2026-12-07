@@ -458,6 +458,7 @@ mod tests {
     use hegel::TestCase;
     use hegel::generators as gs;
     use vortex_session::VortexSession;
+    use vortex_session::registry::CachedId;
 
     use super::*;
     use crate::Canonical;
@@ -473,8 +474,7 @@ mod tests {
     use crate::dtype::PType::I32;
     use crate::dtype::PType::I64;
     use crate::dtype::StructFields;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::dtype::extension::ForeignExtDType;
     use crate::scalar::PValue;
     use crate::validity::Validity;
 
@@ -1324,7 +1324,7 @@ mod tests {
         Ok(())
     }
 
-    #[hegel::test(test_cases = 50)]
+    #[vortex_hegel::test(test_cases = 50)]
     fn prop_constant_and_struct_array_cast_match_by_name(tc: TestCase) {
         let mut ctx = VortexSession::empty().create_execution_ctx();
         let name_pool = ["a", "b", "c", "d", "e"];
@@ -1464,16 +1464,19 @@ mod tests {
 
     #[test]
     fn test_struct_cast_extension_check_respects_mode() -> VortexResult<()> {
-        let ts_dtype = DType::Extension(
-            Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
-        );
-        let src_null = Scalar::null(DType::struct_([("a", ts_dtype)], Nullability::Nullable));
+        static TEST_EXT_ID: CachedId = CachedId::new("test.ext");
+        let ext_dtype = DType::Extension(ForeignExtDType::from_parts(
+            *TEST_EXT_ID,
+            vec![],
+            DType::Primitive(I64, Nullability::NonNullable),
+        )?);
+        let src_null = Scalar::null(DType::struct_([("a", ext_dtype)], Nullability::Nullable));
         let target = DType::struct_(
             [("x", DType::Primitive(I64, Nullability::Nullable))],
             Nullability::Nullable,
         );
 
-        // ByPosition pairs field 0 (Timestamp -> i64), which violates extension cast rules.
+        // ByPosition pairs field 0 (extension -> i64), which violates extension cast rules.
         assert!(src_null.cast(&target).is_err());
         assert!(
             src_null
