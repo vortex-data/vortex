@@ -221,13 +221,39 @@ impl PyDType {
 
 /// Reject logical dtypes that Python cannot expose after Arrow import.
 pub(crate) fn check_arrow_import_dtype(dtype: &DType) -> PyResult<()> {
-    if dtype.any_node(&DType::is_fixed_size_binary) {
+    if contains_fixed_size_binary(dtype) {
         return Err(PyValueError::new_err(
             "FixedSizeBinary Arrow imports are not supported in Python yet",
         ));
     }
 
     Ok(())
+}
+
+/// Inspect logical children but leave extension storage opaque.
+fn contains_fixed_size_binary(dtype: &DType) -> bool {
+    match dtype {
+        DType::FixedSizeBinary(..) => true,
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => {
+            contains_fixed_size_binary(element)
+        }
+        DType::Struct(fields, _) => fields.field_dtypes().any(contains_fixed_size_binary),
+        DType::Map(map, _) => {
+            contains_fixed_size_binary(&map.key_dtype())
+                || contains_fixed_size_binary(&map.value_dtype())
+        }
+        DType::Union(variants, _) => variants
+            .variants()
+            .any(|variant| contains_fixed_size_binary(&variant)),
+        DType::Null
+        | DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::Utf8(_)
+        | DType::Binary(_)
+        | DType::Variant(_)
+        | DType::Extension(_) => false,
+    }
 }
 
 fn import_arrow_dtype(obj: &Bound<PyAny>) -> PyResult<DataType> {
