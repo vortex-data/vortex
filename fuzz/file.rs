@@ -28,6 +28,7 @@ use vortex_utils::aliases::hash_set::HashSet;
 use crate::FUZZ_FILE_ARRAY_MAX_LEN;
 use crate::SESSION;
 use crate::array::arbitrary_array;
+use crate::enums::EnumInput;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WriteSettings {
@@ -119,6 +120,20 @@ pub struct FuzzFileAction {
 
 impl<'a> Arbitrary<'a> for FuzzFileAction {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        if u.peek_bytes(1) == Some(&[0xff]) {
+            u.bytes(1)?;
+            let len = u.int_in_range(0..=FUZZ_FILE_ARRAY_MAX_LEN)?;
+            let nullable = u.arbitrary()?;
+            let array = EnumInput::arbitrary(u, len, nullable)?.array();
+
+            return Ok(Self {
+                array,
+                projection_expr: None,
+                filter_expr: None,
+                write_settings: edition_write_settings(u)?,
+            });
+        }
+
         let (array, write_settings) = file_input(u)?;
         let dtype = array.dtype().clone();
         Ok(FuzzFileAction {
@@ -132,10 +147,15 @@ impl<'a> Arbitrary<'a> for FuzzFileAction {
 
 pub fn file_input(u: &mut Unstructured<'_>) -> arbitrary::Result<(ArrayRef, WriteSettings)> {
     let array = arbitrary_array(u, 0..=FUZZ_FILE_ARRAY_MAX_LEN)?;
+    Ok((array, edition_write_settings(u)?))
+}
+
+/// Write settings that keep the session's edition checks enabled.
+pub fn edition_write_settings(u: &mut Unstructured<'_>) -> arbitrary::Result<WriteSettings> {
     let mut write_settings = WriteSettings::arbitrary(u)?;
     write_settings.disable_editions = false;
     write_settings.unrestricted = false;
-    Ok((array, write_settings))
+    Ok(write_settings)
 }
 
 pub fn report_on_panic(report: fn()) {
