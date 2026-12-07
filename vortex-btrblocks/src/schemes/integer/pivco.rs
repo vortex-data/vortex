@@ -67,7 +67,7 @@ const SAMPLE_BLOCK_VALUES: usize = 4096;
 /// PIVCO decodes and filters slower than bit-packing, so it must save at least this many bits
 /// per value and stay under [`MAX_REL_RATIO`] of the baseline: a saving of a few percent does not
 /// pay for the slower queries.
-const MIN_BITS_SAVED: f64 = 0.35;
+const MIN_BITS_SAVED: f64 = 1.0;
 const MAX_REL_RATIO: f64 = 0.80;
 /// Maximum `bpv` penalty allowed when auto-promoting default `PHA` to `OrderPreserving` (`OP-PHA`)
 /// for free `<` / `<=` / `>` / `>=` bitmap predicate pushdown.
