@@ -132,8 +132,6 @@ jobs:
         id: extract
         env:
           WORK_DIR: ${{ runner.temp }}/fuzz-fix
-          # The fetch step deletes issue.json, so read the title from its output.
-          ISSUE_TITLE: ${{ steps.fetch_issue.outputs.issue_title }}
         run: "$RUNNER_TEMP/fuzz-fix-ci/extract-crash.sh"
 
       # A fix session takes 15-30 minutes, so don't start one for an issue that

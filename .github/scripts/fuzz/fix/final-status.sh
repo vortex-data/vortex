@@ -20,13 +20,11 @@ elif [ "$EXTRACT_OUTCOME" = failure ]; then
   state="failed"
   detail=$(cat <<'EOF'
 The attempt could not start, because this issue does not have the crash details
-it needs. It reads the target from the issue title and these lines from
-the issue body, in the format that the fuzz pipeline's report uses:
+it needs. It reads them from the line that the fuzz pipeline's report adds to
+the end of the issue body:
 
 ```
-Fuzzing Crash: <error> in <fuzz target>
-Crash File: `<crash file name>`
-https://github.com/<owner>/<repo>/actions/runs/<run>/artifacts/<id>
+<!-- fuzz {"key": .., "target": .., "file": .., "run": .., "artifact": ..} -->
 ```
 
 Only a pipeline run produces this artifact, so a crash found outside the

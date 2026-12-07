@@ -5,14 +5,14 @@ set -e
 
 BODY_FILE="$WORK_DIR/issue.md"
 
-# Use only the first match
-TARGET=$(printf '%s\n' "$ISSUE_TITLE" |
-  sed -n 's/^Fuzzing Crash: .* in \([a-z0-9_]*\)$/\1/p' |
-  head -n 1)
-CRASH_FILE=$(grep -oP '(\*\*)?Crash File(\*\*)?: `\K[^`]+' \
-  "$BODY_FILE" | head -n 1 || true)
-ARTIFACT_URL=$(grep -oP 'https://[^\s)]+/artifacts/[0-9]+' "$BODY_FILE" |
-  head -n 1 || true)
+META=$(grep -oP '<!-- fuzz \K\{.*\}(?= -->)' "$BODY_FILE" | tail -n 1 || true)
+field() {
+  jq -r --arg name "$1" '.[$name] // empty' <<< "$META" 2> /dev/null || true
+}
+TARGET=$(field target)
+CRASH_FILE=$(field file)
+RUN_ID=$(field run)
+ARTIFACT_ID=$(field artifact)
 
 if [[ ! "$TARGET" =~ ^[a-z0-9_]+$ ]] ||
   [[ ! -f "fuzz/fuzz_targets/$TARGET.rs" ]]; then
@@ -27,18 +27,11 @@ if [[ ! "$CRASH_FILE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
   exit 1
 fi
 
-URL_PREFIX="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/"
-URL_SUFFIX="${ARTIFACT_URL#"$URL_PREFIX"}"
-
-if [[ "$ARTIFACT_URL" != "$URL_PREFIX"* ]] ||
-  [[ ! "$URL_SUFFIX" =~ ^([0-9]+)/artifacts/([0-9]+)$ ]]; then
-  echo "::error::The issue has no artifact URL," \
-    "or the URL is not an artifact of this repository"
+if [[ ! "$RUN_ID" =~ ^[0-9]+$ ]] || [[ ! "$ARTIFACT_ID" =~ ^[0-9]+$ ]]; then
+  echo "::error::The issue has no run or artifact number"
   exit 1
 fi
 
-RUN_ID="${BASH_REMATCH[1]}"
-ARTIFACT_ID="${BASH_REMATCH[2]}"
 RSS_LIMIT_MB=0
 if [[ "$CRASH_FILE" == oom-* ]]; then
   RSS_LIMIT_MB=2048
