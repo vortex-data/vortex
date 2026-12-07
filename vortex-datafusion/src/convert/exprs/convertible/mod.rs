@@ -201,7 +201,7 @@ impl<'a> ConvertibleCtx<'a> {
             }
         }
         let field = field.as_ref();
-        // DataFusion's to_array assumes the fixed-size binary payload matches its declared width.
+        // DataFusion's `to_array` can panic on an invalid fixed-size binary width or payload.
         let array: ArrowArrayRef = match literal.value() {
             ScalarValue::FixedSizeBinary(width, bytes) => {
                 Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
@@ -211,6 +211,7 @@ impl<'a> ConvertibleCtx<'a> {
             }
             value => value.to_array()?,
         };
+
         if array.len() != 1 {
             return Err(exec_datafusion_err!(
                 "Literal must contain exactly one value, got {}",

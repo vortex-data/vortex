@@ -107,13 +107,13 @@ use crate::convert::exprs::ExpressionConverter;
 use crate::convert::exprs::ProcessedProjection;
 
 #[rstest]
-#[case::ordered_bytes(2, [Some(&[0x80, 0][..]), None, Some(&[0xff, 0])], vec![0x80, 0])]
-#[case::empty_bytes(0, [Some(&[][..]), None, Some(&[])], Vec::new())]
+#[case::ordered_bytes(2, [Some(&[0x80, 0][..]), None, Some(&[0xff, 0])], &[0x80, 0])]
+#[case::zero_width(0, [Some(&[][..]), None, Some(&[])], &[])]
 #[tokio::test]
-async fn fixed_size_binary_file_pruning(
+async fn test_fixed_size_binary_file_pruning(
     #[case] width: i32,
     #[case] values: [Option<&[u8]>; 3],
-    #[case] min: Vec<u8>,
+    #[case] expected_min: &[u8],
     #[values(false, true)] use_pruning_cache: bool,
 ) -> anyhow::Result<()> {
     let ctx = TestSessionContext::default();
@@ -124,13 +124,15 @@ async fn fixed_size_binary_file_pruning(
     )]));
     let array = FixedSizeBinaryArray::try_from_sparse_iter_with_size(values.into_iter(), width)?;
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(array)])?;
+
     let path = Path::from("keys.vortex");
     ctx.write_arrow_batch(path.clone(), &batch).await?;
     let meta = ctx.store.head(&path).await?;
     let stats = VortexFormat::new(VortexSession::default())
         .infer_stats(&ctx.session.state(), &ctx.store, Arc::clone(&schema), &meta)
         .await?;
-    let min = ScalarValue::FixedSizeBinary(width, Some(min));
+
+    let min = ScalarValue::FixedSizeBinary(width, Some(expected_min.to_vec()));
     let column = &stats.column_statistics[0];
     assert_eq!(column.null_count, Precision::Exact(1));
     assert_eq!(
@@ -138,9 +140,13 @@ async fn fixed_size_binary_file_pruning(
         Some(DataType::FixedSizeBinary(width))
     );
     assert_eq!(column.min_value, Precision::Exact(min.clone()));
+
     let file = PartitionedFile::from(meta).with_statistics(Arc::new(stats));
 
-    for (op, should_prune) in [(Operator::Lt, true), (Operator::Eq, false)] {
+    for (op, should_prune) in [
+        (Operator::Lt, true),  // No key is below the minimum.
+        (Operator::Eq, false), // At least one key equals the minimum.
+    ] {
         let filter = df_expr::binary(
             Arc::new(df_expr::Column::new("key", 0)),
             op,
@@ -155,7 +161,8 @@ async fn fixed_size_binary_file_pruning(
             errors.clone(),
             use_pruning_cache.then(Arc::<FilePruningCache>::default),
         )
-        .expect("file has pruning statistics");
+        .ok_or_else(|| anyhow!("expected a pruner for the inferred file statistics"))?;
+
         assert_eq!(pruner.should_prune_initial().await?, should_prune, "{op}");
         assert_eq!(errors.value(), 0);
     }

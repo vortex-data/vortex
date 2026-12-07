@@ -50,17 +50,20 @@ fn exact_non_float_bounds_prove_constant(#[case] value: DFScalarValue) -> Vortex
 }
 
 #[test]
-fn fixed_size_binary_bounds_keep_width_and_precision() -> VortexResult<()> {
+fn test_fixed_size_binary_bounds_keep_width_and_precision() -> VortexResult<()> {
     let min = DFScalarValue::FixedSizeBinary(2, Some(vec![0, 255]));
-    let max = DFScalarValue::FixedSizeBinary(2, Some(vec![128, 0]));
+    let max_bytes = vec![128, 0];
+    let max = DFScalarValue::FixedSizeBinary(2, Some(max_bytes.clone()));
+
     let (mut stats, dtype) = bounds_stats(&min)?;
     stats.set(
         Stat::Max,
-        VortexPrecision::inexact(ScalarValue::Binary(vec![128, 0].into())),
+        VortexPrecision::inexact(ScalarValue::Binary(max_bytes.into())),
     );
     stats.set(Stat::NullCount, VortexPrecision::exact(1u64));
 
     let converted = stats_set_to_df(&stats, &dtype)?;
+
     assert_eq!(converted.null_count, Precision::Exact(1));
     assert_eq!(converted.distinct_count, Precision::Absent);
     assert_eq!(converted.min_value, Precision::Exact(min));

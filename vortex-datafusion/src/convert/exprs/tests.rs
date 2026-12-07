@@ -530,12 +530,16 @@ fn test_fixed_size_binary_comparison_pushdown(
     let null = ScalarValue::try_new_null(&value.data_type())?;
     let array = ScalarValue::iter_to_array([value, null, literal.clone()])?;
     let batch = RecordBatch::try_from_iter([("a", array)])?;
+
     let expr = Arc::new(df_expr::BinaryExpr::new(
         Arc::new(df_expr::Column::new("a", 0)),
         op,
         Arc::new(df_expr::Literal::new(literal)),
     ));
+
+    // The comparison helper also accepts matching errors. These comparisons must succeed.
     expr.evaluate(&batch)?;
+
     assert_native_matches(expr, batch)
 }
 
@@ -867,9 +871,11 @@ fn test_literal_round_trip(
     };
     let converted = convert_literal(Arc::new(df_expr::Literal::new(value.clone())))?;
     assert_eq!(converted.is_null(), value.is_null());
+
     let converted = converted.try_to_df()?;
     assert_eq!(converted.data_type(), value.data_type());
     assert_eq!(converted, value);
+
     Ok(())
 }
 
@@ -1718,13 +1724,12 @@ fn test_can_be_pushed_down_literal_supported(test_schema: Schema) -> DFResult<()
 }
 
 #[rstest]
-#[case::interval(ScalarValue::IntervalYearMonth(Some(1)))]
-fn test_can_be_pushed_down_literal_unsupported(
-    test_schema: Schema,
-    #[case] value: ScalarValue,
-) -> DFResult<()> {
-    let lit_expr = Arc::new(df_expr::Literal::new(value)) as Arc<dyn PhysicalExpr>;
+fn test_can_be_pushed_down_literal_unsupported(test_schema: Schema) -> DFResult<()> {
+    let value = ScalarValue::IntervalYearMonth(Some(1));
+    let lit_expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Literal::new(value));
+
     assert!(!converts(&lit_expr, &test_schema)?);
+
     Ok(())
 }
 

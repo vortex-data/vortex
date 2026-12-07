@@ -31,6 +31,7 @@ use vortex::extension::datetime::TemporalMetadata;
 use vortex::extension::datetime::TimeUnit;
 use vortex::scalar::DecimalValue;
 use vortex::scalar::Scalar;
+use vortex::scalar::ScalarValue as VortexScalarValue;
 use vortex::session::VortexSession;
 use vortex_arrow::ArrowSessionExt;
 
@@ -125,14 +126,15 @@ impl TryToDataFusion<ScalarValue> for Scalar {
                     .map(|b| Vec::<u8>::from(b.into_bytes())),
             ),
             DType::FixedSizeBinary(width, _) => {
-                let width = i32::try_from(*width)
-                    .map_err(|_| vortex_err!("fixed-size binary width {width} exceeds i32::MAX"))?;
+                let arrow_width = i32::try_from(*width).map_err(|_| {
+                    vortex_err!("DataFusion requires a fixed-size binary width at most i32::MAX, got {width}")
+                })?;
                 let bytes = self
                     .as_binary()
                     .value()
                     .map(|bytes| bytes.as_slice().to_vec());
 
-                ScalarValue::FixedSizeBinary(width, bytes)
+                ScalarValue::FixedSizeBinary(arrow_width, bytes)
             }
             dtype @ DType::List(..) => vortex_bail!(
                 "cannot convert Vortex scalar dtype {dtype} to DataFusion ScalarValue: unsupported scalar type"
@@ -210,6 +212,9 @@ impl TryToDataFusion<ScalarValue> for Scalar {
 
 /// Converts a DataFusion [`ScalarValue`] to a Vortex [`Scalar`], resolving Arrow types through
 /// `session`'s [`ArrowSession`](vortex_arrow::ArrowSession).
+///
+/// Fixed-size binary scalars retain their declared width, including for nulls. Negative widths
+/// and non-null payloads whose length differs from the width return an error.
 pub fn scalar_from_df(value: &ScalarValue, session: &VortexSession) -> VortexResult<Scalar> {
     Ok(match value {
         ScalarValue::Null => Scalar::null(DType::Null),
@@ -258,12 +263,13 @@ pub fn scalar_from_df(value: &ScalarValue, session: &VortexSession) -> VortexRes
             .map(|b| Scalar::binary(ByteBuffer::from(b.clone()), Nullability::Nullable))
             .unwrap_or_else(|| Scalar::null(DType::Binary(Nullability::Nullable))),
         ScalarValue::FixedSizeBinary(width, bytes) => {
-            let width = u32::try_from(*width)
-                .map_err(|_| vortex_err!("fixed-size binary width {width} cannot be negative"))?;
+            let width = u32::try_from(*width).map_err(|_| {
+                vortex_err!("Expected a non-negative fixed-size binary width, got {width}")
+            })?;
             let bytes = bytes
                 .as_deref()
                 .map(ByteBuffer::copy_from)
-                .map(vortex::scalar::ScalarValue::Binary);
+                .map(VortexScalarValue::Binary);
 
             Scalar::try_new(DType::FixedSizeBinary(width, Nullability::Nullable), bytes)?
         }
@@ -890,10 +896,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::value(3, Some(vec![0, 128, 255]))]
+    #[case::non_null(3, Some(vec![0, 128, 255]))]
     #[case::null(3, None)]
-    #[case::empty(0, Some(Vec::new()))]
-    #[case::empty_null(0, None)]
+    #[case::zero_width_non_null(0, Some(Vec::new()))]
+    #[case::zero_width_null(0, None)]
     fn test_fixed_size_binary_round_trip(
         #[case] width: u32,
         #[case] bytes: Option<Vec<u8>>,
@@ -901,17 +907,13 @@ mod tests {
         let arrow_width = i32::try_from(width)?;
         let original = ScalarValue::FixedSizeBinary(arrow_width, bytes);
         let scalar = scalar_from_df(&original, &VortexSession::default())?;
+        let converted = scalar.try_to_df()?;
 
         assert_eq!(
             scalar.dtype(),
             &DType::FixedSizeBinary(width, Nullability::Nullable)
         );
-
-        let converted = scalar.try_to_df()?;
-        assert_eq!(
-            converted.data_type(),
-            DataType::FixedSizeBinary(arrow_width)
-        );
+        assert_eq!(converted.data_type(), original.data_type());
         assert_eq!(converted, original);
 
         Ok(())
