@@ -22,6 +22,8 @@ use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_sparse::Sparse;
+#[cfg(feature = "tensor")]
+use vortex_tensor::vector::Vector;
 
 use super::SESSION;
 use super::map_array_from_rows;
@@ -146,6 +148,28 @@ async fn repeated_list_view_with_unreferenced_elements() -> VortexResult<()> {
         "The file contains {size} bytes for two views of the same sequence."
     );
     assert_arrays_eq!(result, input, &mut ctx);
+    Ok(())
+}
+
+#[cfg(feature = "tensor")]
+#[tokio::test]
+async fn present_list_with_null_vector() -> VortexResult<()> {
+    const WIDTH: u32 = 16_384;
+    let mut rng = StdRng::seed_from_u64(29);
+    let values = PrimitiveArray::from_iter((0..WIDTH).map(|_| rng.random::<f32>()));
+    let storage = FixedSizeListArray::new(values.into_array(), WIDTH, Validity::AllInvalid, 1);
+    let vectors = Vector::try_new_vector_array(storage.into_array())?;
+    let input = FixedSizeListArray::new(vectors, 1, Validity::NonNullable, 1).into_array();
+
+    let (size, result) = write_and_read(&input, SESSION.write_options()).await?;
+    assert_eq!(result.dtype(), input.dtype());
+    assert_eq!(result.len(), 1);
+    let row = result.execute_scalar(0, &mut SESSION.create_execution_ctx())?;
+    assert_eq!(row.as_list().element_values(), Some([None].as_slice()));
+    assert!(
+        size < 8192,
+        "The file contains {size} bytes for one null vector."
+    );
     Ok(())
 }
 

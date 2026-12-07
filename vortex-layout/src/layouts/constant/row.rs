@@ -16,6 +16,7 @@ use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::MapArray;
+use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::StructArray;
@@ -45,7 +46,9 @@ pub(super) async fn repeat_row(
     if !row.dtype().is_nested() || !row.is_valid(0, ctx)? {
         return repeat_scalar(&row, len, ctx);
     }
-    if len > 1 && array_ctx.intern(&RunEnd.id()).is_none() {
+    if len > 1
+        && (array_ctx.intern(&RunEnd.id()).is_none() || array_ctx.intern(&Primitive.id()).is_none())
+    {
         return repeat_scalar(&row, len, ctx);
     }
     let Ok(canonical) = row.clone().execute::<Canonical>(ctx) else {
@@ -124,7 +127,7 @@ fn compress_children(
             let entries = compress_list(map.entries, compressor, ctx)?;
             Ok(MapArray::try_new(map.map_dtype, entries)?.into_array())
         }
-        DType::Extension(ext) if ext.storage_dtype().is_nested() => {
+        DType::Extension(ext) if ext.storage_dtype().is_nested() && !array.all_invalid(ctx)? => {
             let array = array.clone().execute::<ExtensionArray>(ctx)?;
             let storage = compress_children(array.storage_array(), compressor, ctx)?;
             Ok(ExtensionArray::try_new(ext.clone(), storage)?.into_array())
