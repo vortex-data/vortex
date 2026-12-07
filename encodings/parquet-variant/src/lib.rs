@@ -44,7 +44,8 @@ pub use array::ParquetVariantArrayExt;
 pub use array::ParquetVariantArraySlotsExt;
 pub use array::ParquetVariantSlots;
 pub use array::ParquetVariantSlotsView;
-use vortex_array::session::ArraySessionExt;
+pub use arrow::unify_variant_shredding;
+use vortex_array::session::SessionRegisterExt;
 use vortex_arrow::ArrowSessionExt;
 pub use vortex_json::JsonToVariant;
 pub use vortex_json::JsonToVariantOptions;
@@ -61,7 +62,7 @@ pub use vtable::ParquetVariantArray;
 /// `json_to_variant` scalar function whose execution this crate provides.
 pub fn initialize(session: &VortexSession) {
     vortex_json::initialize(session);
-    session.arrays().register(ParquetVariant);
+    session.register_array(ParquetVariant, ParquetVariant);
     kernel::initialize(session);
     session.arrow().register_exporter(Arc::new(ParquetVariant));
     session.arrow().register_importer(Arc::new(ParquetVariant));

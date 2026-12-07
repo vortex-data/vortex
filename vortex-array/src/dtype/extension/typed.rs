@@ -50,17 +50,6 @@ impl<V: ExtVTable + Default> ExtDType<V> {
     /// Reconstructs a dtype from stored metadata and its complete storage dtype.
     ///
     /// See [`try_from_storage_with_vtable`](Self::try_from_storage_with_vtable) for the checks.
-    ///
-    /// ```
-    /// use vortex_array::dtype::{DType, Nullability, PType};
-    /// use vortex_array::dtype::extension::ExtDType;
-    /// use vortex_array::extension::datetime::{Time, TimeUnit};
-    ///
-    /// let storage = DType::Primitive(PType::I32, Nullability::Nullable);
-    /// let dtype = ExtDType::<Time>::try_from_storage(TimeUnit::Seconds, storage.clone())?;
-    /// assert_eq!(dtype.storage_dtype(), &storage);
-    /// # Ok::<(), vortex_error::VortexError>(())
-    /// ```
     pub fn try_from_storage(
         stored_metadata: V::StoredMetadata,
         storage_dtype: DType,

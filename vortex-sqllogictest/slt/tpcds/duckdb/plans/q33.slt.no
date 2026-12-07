@@ -1097,7 +1097,7 @@ logical_opt [
                                                                                         "name": "READ_VORTEX",
                                                                                         "children": [],
                                                                                         "extra_info": {
-                                                                                            "Filters": "vortex.list.contains([\"Electronics\"], $.i_category, opts=sql_null_semantics)",
+                                                                                            "Filters": "vortex.in_list($.i_category, [\"Electronics\"])",
                                                                                             "Function": "Vortex Scan",
                                                                                             "Estimated Cardinality": "400"
                                                                                         }
@@ -1661,7 +1661,7 @@ physical_plan [
                                                                 "children": [],
                                                                 "extra_info": {
                                                                     "Function": "Vortex Scan",
-                                                                    "Filters": "vortex.list.contains([\"Electronics\"], $.i_category, opts=sql_null_semantics)",
+                                                                    "Filters": "vortex.in_list($.i_category, [\"Electronics\"])",
                                                                     "Projections": "i_manufact_id",
                                                                     "Estimated Cardinality": "400"
                                                                 }

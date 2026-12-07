@@ -5,7 +5,9 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 
 use smallvec::smallvec;
+use vortex_buffer::Alignment;
 use vortex_buffer::BitBufferMut;
+use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
@@ -41,8 +43,10 @@ pub struct FixedSizeBinarySlots {
 /// occupy `byte_width` bytes, whose contents are unspecified. This mirrors the Apache Arrow
 /// `FixedSizeBinary` layout.
 ///
-/// Any `byte_width` is valid, including zero and widths that are not a power of two. The buffer
-/// needs only byte alignment, because kernels copy each record as a `[u8; N]` or a byte slice.
+/// Any `byte_width` is valid, including zero and widths that are not a power of two. Power-of-two
+/// byte widths require buffer alignment of `byte_width` capped at [`Alignment::DEFAULT_ALIGNMENT`];
+/// zero and non-power-of-two byte widths require only byte alignment ([`Alignment::none`]),
+/// because slicing on row boundaries cannot preserve a larger alignment.
 ///
 /// # Examples
 ///
@@ -142,6 +146,40 @@ pub trait FixedSizeBinaryArrayExt: TypedArrayRef<FixedSizeBinary> {
 impl<T: TypedArrayRef<FixedSizeBinary>> FixedSizeBinaryArrayExt for T {}
 
 impl Array<FixedSizeBinary> {
+    /// Returns the required buffer alignment for values of `byte_width` bytes.
+    ///
+    /// Power-of-two widths require `byte_width`-byte alignment, capped at
+    /// [`Alignment::DEFAULT_ALIGNMENT`]. Zero and non-power-of-two widths require only 1-byte
+    /// alignment ([`Alignment::none`]).
+    #[inline]
+    pub const fn required_alignment(byte_width: u32) -> Alignment {
+        if byte_width.is_power_of_two() {
+            let width = byte_width as usize;
+            let cap = Alignment::DEFAULT_ALIGNMENT.as_usize();
+            if width < cap {
+                Alignment::new(width)
+            } else {
+                Alignment::DEFAULT_ALIGNMENT
+            }
+        } else {
+            Alignment::none()
+        }
+    }
+
+    /// Allocates a growable values buffer with [`Self::required_alignment`] declared so
+    /// reallocation and `take` preserve power-of-two alignment.
+    pub(crate) fn allocate_values(
+        byte_capacity: usize,
+        byte_width: u32,
+        allocator: BufferAllocatorRef,
+    ) -> ByteBufferMut {
+        ByteBufferMut::with_capacity_aligned_in(
+            byte_capacity,
+            Self::required_alignment(byte_width),
+            allocator,
+        )
+    }
+
     /// Creates a fixed-size binary array of `len` rows from `values`, which hold `byte_width`
     /// bytes per row.
     ///
@@ -156,6 +194,10 @@ impl Array<FixedSizeBinary> {
     /// Creates a fixed-size binary array of `len` rows from `values`, which hold `byte_width`
     /// bytes per row.
     ///
+    /// If `values` is not already aligned to [`Self::required_alignment`], it is copied into an
+    /// aligned buffer; when its pointer already satisfies the alignment, no copy is made. Use
+    /// [`Self::try_new_handle`] to reject misaligned buffers without copying.
+    ///
     /// The length is explicit because a zero `byte_width` has no bytes to count rows by, as with
     /// a [`FixedSizeListArray`](crate::arrays::FixedSizeListArray) whose list size is zero.
     ///
@@ -169,6 +211,12 @@ impl Array<FixedSizeBinary> {
         validity: Validity,
         len: usize,
     ) -> VortexResult<Self> {
+        let required = Self::required_alignment(byte_width);
+        let values = if values.alignment() >= required {
+            values
+        } else {
+            values.aligned(required)
+        };
         Self::try_new_handle(BufferHandle::new_host(values), byte_width, validity, len)
     }
 
@@ -176,14 +224,23 @@ impl Array<FixedSizeBinary> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the buffer does not hold `len * byte_width` bytes, or the validity has
-    /// the wrong length or dtype.
+    /// Returns an error if the buffer does not hold `len * byte_width` bytes, is not aligned to
+    /// [`Self::required_alignment`], or the validity has the wrong length or dtype.
     pub fn try_new_handle(
         values: BufferHandle,
         byte_width: u32,
         validity: Validity,
         len: usize,
     ) -> VortexResult<Self> {
+        // Record `required` zero-copy on already-aligned buffers so serialization matches
+        // `ArrayPlugin::deserialize` without forcing callers to specify alignment.
+        let required = Self::required_alignment(byte_width);
+        let values = if values.is_ptr_aligned(required) && !values.is_aligned_to(required) {
+            values.ensure_aligned(required)?
+        } else {
+            values
+        };
+
         Array::try_from_parts(Self::parts(values, byte_width, validity, len))
     }
 
@@ -191,8 +248,9 @@ impl Array<FixedSizeBinary> {
     ///
     /// # Safety
     ///
-    /// The buffer must hold exactly `len * byte_width` bytes, and an array-backed validity must
-    /// contain one non-nullable boolean per row.
+    /// The buffer must hold exactly `len * byte_width` bytes and be aligned to
+    /// [`Self::required_alignment`], and an array-backed validity must contain one non-nullable
+    /// boolean per row.
     pub unsafe fn new_unchecked_handle(
         values: BufferHandle,
         byte_width: u32,
@@ -200,7 +258,7 @@ impl Array<FixedSizeBinary> {
         len: usize,
     ) -> Self {
         let parts = Self::parts(values, byte_width, validity, len);
-        // SAFETY: The caller guarantees the buffer length and validity.
+        // SAFETY: The caller guarantees the buffer length, alignment, and validity.
         unsafe { Array::from_parts_unchecked(parts) }
     }
 
@@ -240,7 +298,12 @@ impl Array<FixedSizeBinary> {
         let min_bytes = min_rows
             .checked_mul(width)
             .vortex_expect("fixed-size binary iterator byte count overflows usize");
-        let mut values = ByteBufferMut::with_capacity(min_bytes);
+
+        let mut values = Self::allocate_values(
+            min_bytes,
+            byte_width,
+            BufferAllocatorRef::statically_allocated(),
+        );
         let mut validity = BitBufferMut::with_capacity(min_rows);
 
         for value in iter {

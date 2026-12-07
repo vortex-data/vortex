@@ -53,7 +53,7 @@ impl ArbitraryRunEndArray {
             let values = ArbitraryArray::arbitrary_with_config(
                 u,
                 &ArbitraryArrayConfig {
-                    dtype: Some(dtype.clone()),
+                    dtype: dtype.clone(),
                     len: 0..=0,
                 },
             )?
@@ -66,7 +66,7 @@ impl ArbitraryRunEndArray {
         let values = ArbitraryArray::arbitrary_with_config(
             u,
             &ArbitraryArrayConfig {
-                dtype: Some(dtype.clone()),
+                dtype: dtype.clone(),
                 len: num_runs..=num_runs,
             },
         )?

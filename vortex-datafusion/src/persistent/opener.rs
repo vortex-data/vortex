@@ -499,15 +499,7 @@ impl FileOpener for VortexOpener {
                 scan_reference_schema,
                 leftover_projection,
             } = if let Some(residual) = &residual_filter {
-                let mut indices = projection.column_indices();
-                indices.extend(
-                    collect_columns(residual)
-                        .iter()
-                        .map(|column| column.index()),
-                );
-                indices.sort_unstable();
-                indices.dedup();
-                raw_projection(&indices, &this_file_schema, projection)?
+                raw_projection(&this_file_schema, projection, Some(residual))?
             } else if projection_pushdown {
                 expr_converter.split_projection(
                     projection,

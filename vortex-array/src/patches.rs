@@ -5,7 +5,6 @@ use std::fmt::Debug;
 use std::hash::Hash;
 use std::ops::Range;
 
-use fearless_simd::Level;
 use fearless_simd::Simd;
 use fearless_simd::dispatch;
 use fearless_simd_macros::simd;
@@ -15,6 +14,7 @@ use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
+use vortex_buffer::simd_level;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect as _;
 use vortex_error::VortexResult;
@@ -1640,7 +1640,7 @@ fn rank_patches_in_mask_bitmap<T: IntegerPType>(
     kept_patches: &mut BitBufferMut,
 ) -> VortexResult<()> {
     // Compile scalar population counts with the CPU's features, including POPCNT on x86.
-    dispatch!(Level::new(), simd => {
+    dispatch!(simd_level(), simd => {
         rank_patches_in_mask_bitmap_simd(
             simd, patch_indices, offset, mask, new_patch_indices, kept_patches,
         )
