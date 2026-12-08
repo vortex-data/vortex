@@ -7,6 +7,7 @@
 //! null counts, and other statistical information that can be used for query optimization
 //! and data exploration.
 use std::hash::Hash;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use flatbuffers::FlatBufferBuilder;
@@ -34,6 +35,8 @@ use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::file_stats::postorder_stats_layout;
 use vortex_layout::layouts::file_stats::try_postorder_stats_layout;
 use vortex_session::VortexSession;
+use vortex_utils::ProjectRetainedSize;
+use vortex_utils::RetainedSize;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::flatbuffers::footer as fb;
@@ -67,6 +70,15 @@ pub struct FileStatistics {
 }
 
 impl FileStatistics {
+    /// Estimates the bytes retained by these statistics, including lazy dtype expansion.
+    /// Heap allocations inside bound aggregate options are omitted.
+    pub fn projected_retained_bytes(&self) -> usize {
+        let mut size = RetainedSize::new();
+        size.add_bytes(size_of::<Self>());
+        self.visit_retained(&mut size);
+        size.total_bytes()
+    }
+
     /// Builds `path_index` from `paths` and assembles the final struct. The single place that
     /// constructs a [`FileStatistics`], so `path_index` can't drift out of sync with `paths`.
     fn from_parts(
@@ -575,6 +587,41 @@ impl WriteFlatBuffer for FileStatistics {
     }
 }
 
+impl ProjectRetainedSize for FileStatistics {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.visit_arc(&self.aggregates, |aggregates, size| {
+            for aggregate in aggregates {
+                aggregate.visit_retained(size);
+            }
+        });
+        size.visit_arc(&self.dtypes, |dtypes, size| {
+            for dtype in dtypes {
+                dtype.visit_retained(size);
+            }
+        });
+        size.visit_arc(&self.paths, |paths, size| {
+            for path in paths {
+                path.visit_retained(size);
+            }
+        });
+        size.visit_arc(&self.path_index, |index, size| {
+            size.add_bytes(
+                index
+                    .capacity()
+                    .saturating_mul(size_of::<(FieldPath, usize)>()),
+            );
+            for path in index.keys() {
+                path.visit_retained(size);
+            }
+        });
+        size.visit_arc(&self.legacy_aggregates, |aggregates, size| {
+            for aggregate in aggregates {
+                aggregate.visit_retained(size);
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
@@ -583,27 +630,91 @@ mod tests {
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::AggregateFnRef;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::EmptyOptions;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
     use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
     use vortex_array::aggregate_fn::fns::bounded_max::BoundedMaxOptions;
+    use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
+    use vortex_array::aggregate_fn::fns::bounded_min::BoundedMinOptions;
     use vortex_array::aggregate_fn::fns::max::Max;
     use vortex_array::aggregate_fn::fns::min::Min;
     use vortex_array::aggregate_fn::fns::null_count::NullCount;
     use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::dtype::DType;
     use vortex_array::dtype::FieldPath;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::flatbuffers::WriteFlatBufferExt;
+    use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
     use vortex_array::stats::Precision;
     use vortex_array::stats::Stat;
+    use vortex_error::VortexResult;
 
     use super::*;
 
     fn i32_dtype() -> DType {
         DType::Primitive(PType::I32, Nullability::NonNullable)
+    }
+
+    fn file_statistics_with_aggregate_fns(functions: [AggregateFnRef; 2]) -> FileStatistics {
+        let aggregates = functions
+            .into_iter()
+            .map(|function| {
+                AggregateStats::new(vec![AggregateStat::from_value(
+                    function,
+                    Precision::exact(Scalar::utf8("x", Nullability::Nullable)),
+                )])
+            })
+            .collect::<Vec<_>>();
+        FileStatistics::new(
+            aggregates.into(),
+            vec![DType::Utf8(Nullability::NonNullable); 2].into(),
+            vec![FieldPath::from_name("a"), FieldPath::from_name("b")].into(),
+        )
+    }
+
+    fn bounded_min_fn() -> AggregateFnRef {
+        BoundedMin.bind(BoundedMinOptions {
+            max_bytes: NonZeroUsize::new(32).unwrap(),
+        })
+    }
+
+    fn file_statistics_with_value(value: &str, path: &str) -> VortexResult<FileStatistics> {
+        let dtype = DType::Utf8(Nullability::NonNullable);
+        let aggregate = AggregateStat::try_from_partial(
+            bounded_min_fn(),
+            Scalar::utf8(value, Nullability::Nullable),
+            &dtype,
+        )?;
+        Ok(FileStatistics::new(
+            vec![AggregateStats::new(vec![aggregate])].into(),
+            vec![dtype].into(),
+            vec![FieldPath::from_name(path)].into(),
+        ))
+    }
+
+    #[test]
+    fn test_projected_retained_bytes_shares_aggregate_function_owners() {
+        let function = bounded_min_fn();
+        let shared = file_statistics_with_aggregate_fns([function.clone(), function]);
+        let distinct = file_statistics_with_aggregate_fns([bounded_min_fn(), bounded_min_fn()]);
+
+        assert!(distinct.projected_retained_bytes() > shared.projected_retained_bytes());
+    }
+
+    #[test]
+    fn test_projected_retained_bytes_counts_scalar_and_path_payloads() -> VortexResult<()> {
+        let short = file_statistics_with_value("x", "p")?;
+        let long = file_statistics_with_value("abcdefgh", "longname")?;
+
+        assert_eq!(
+            long.projected_retained_bytes() - short.projected_retained_bytes(),
+            14
+        );
+        Ok(())
     }
 
     /// An aggregate over a field of `dtype` whose partial state is `value` itself, as for `Min`
