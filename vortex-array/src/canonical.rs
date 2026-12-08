@@ -751,6 +751,7 @@ impl Executable for CanonicalValidity {
 }
 
 /// Recursively execute the array until all of its children are canonical.
+/// For a list view, trim the element array to the range spanned by the views before executing it.
 ///
 /// This method is useful to guarantee that all operators are fully executed,
 /// callers should prefer an execution target that's suitable for their use case instead of this one.
@@ -855,15 +856,16 @@ impl Executable for RecursiveCanonical {
                     )
                 })))
             }
-            Canonical::List(l) => {
-                let zctl = l.is_zero_copy_to_list();
+            Canonical::List(list) => {
+                let list = list.rebuild(ListViewRebuildMode::TrimElements, ctx)?;
+                let zctl = list.is_zero_copy_to_list();
                 let ListViewDataParts {
                     elements,
                     offsets,
                     sizes,
                     validity,
                     ..
-                } = l.into_data_parts();
+                } = list.into_data_parts();
                 Ok(RecursiveCanonical(Canonical::List(unsafe {
                     ListViewArray::new_unchecked(
                         elements.execute::<RecursiveCanonical>(ctx)?.0.into_array(),
