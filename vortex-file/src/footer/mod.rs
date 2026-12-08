@@ -11,7 +11,7 @@
 mod field_sizes;
 mod file_layout;
 mod file_statistics;
-mod postscript;
+pub(crate) mod postscript;
 mod segment;
 
 use std::sync::Arc;
@@ -39,6 +39,7 @@ use vortex_layout::layout_from_flatbuffer_with_options;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
+use crate::encryption::EncryptionSpec;
 use crate::flatbuffers::footer as fb;
 
 /// Maximum number of user-defined metadata segments. Keeps postscript bookkeeping small so the
@@ -71,6 +72,9 @@ pub struct Footer {
     // Writers never overlap segments, so in a valid file this is the last segment's end, but only
     // their order is checked when reading, and this guards against malformed footers.
     segments_end: Option<u64>,
+    // The specs of the keys that encrypt data segments, the footer key's first. Empty if the file is
+    // not encrypted.
+    encryption_specs: Arc<[EncryptionSpec]>,
     // The specific arrays used within the file, in the order they were registered.
     array_read_ctx: ReadContext,
     // The approximate size of the footer in bytes, used for caching and memory management.
@@ -91,9 +95,20 @@ impl Footer {
             segments,
             statistics,
             metadata: Arc::from([]),
+            encryption_specs: Arc::from([]),
             array_read_ctx,
             approx_byte_size: None,
         }
+    }
+
+    /// Set the specs of the keys that encrypt data segments, the footer key's first.
+    pub(crate) fn with_encryption_specs(
+        mut self,
+        encryption_specs: Arc<[EncryptionSpec]>,
+    ) -> VortexResult<Self> {
+        validate_encryption_specs(&encryption_specs)?;
+        self.encryption_specs = encryption_specs;
+        Ok(self)
     }
 
     pub(crate) fn with_approx_byte_size(mut self, approx_byte_size: usize) -> Self {
@@ -107,12 +122,12 @@ impl Footer {
         layout_bytes: FlatBuffer,
         dtype: DType,
         statistics: Option<FileStatistics>,
-        metadata: Arc<[(String, SegmentSpec)]>,
+        metadata: Vec<(String, SegmentSpec, EncryptionSpec)>,
         session: &VortexSession,
     ) -> VortexResult<Self> {
         let metadata_bytes: usize = metadata
             .iter()
-            .map(|(key, _segment)| key.len() + size_of::<SegmentSpec>())
+            .map(|(key, ..)| key.len() + size_of::<SegmentSpec>())
             .sum();
         let approx_byte_size = footer_bytes.len() + layout_bytes.len() + metadata_bytes;
         let fb_footer = root::<fb::Footer>(footer_bytes)?;
@@ -158,7 +173,28 @@ impl Footer {
             vortex_bail!("Segment offsets are not ordered");
         }
 
+        let encryption_specs: Vec<EncryptionSpec> = fb_footer
+            .encryption_specs()
+            .iter()
+            .flat_map(|specs| specs.iter())
+            .map(|spec| EncryptionSpec::read_flatbuffer(&spec))
+            .try_collect()?;
+
+        validate_encryption_specs(&encryption_specs)?;
+
+        // Metadata segments carry their encryption spec inline in the postscript, which is not
+        // authenticated. In an encrypted file they must use the footer key's spec, so that an
+        // attacker can neither strip their encryption nor point them at a key of their choice.
+        let metadata: Arc<[(String, SegmentSpec)]> = metadata
+            .into_iter()
+            .map(|(key, segment, encryption)| {
+                check_metadata_encryption(&encryption_specs, &encryption, &key)?;
+                Ok((key, segment))
+            })
+            .collect::<VortexResult<_>>()?;
+
         let segments_with_metadata = segments_with_metadata(&segments, &metadata);
+        let encryption_specs: Arc<[EncryptionSpec]> = encryption_specs.into();
 
         Ok(Self {
             root_layout,
@@ -167,6 +203,7 @@ impl Footer {
             segments,
             statistics,
             metadata,
+            encryption_specs,
             array_read_ctx,
             approx_byte_size: Some(approx_byte_size),
         })
@@ -199,6 +236,20 @@ impl Footer {
     /// Returns the statistics of the file.
     pub fn statistics(&self) -> Option<&FileStatistics> {
         self.statistics.as_ref()
+    }
+
+    /// Returns the specs of the keys that encrypt data segments.
+    ///
+    /// Empty if the file was written without encryption. Otherwise the first spec is the footer
+    /// key's. Each `vortex.encrypted` layout refers to the spec of its key by index.
+    pub fn encryption_specs(&self) -> &Arc<[EncryptionSpec]> {
+        &self.encryption_specs
+    }
+
+    /// Returns the encryption spec of the user-defined metadata segments, which an encrypted file
+    /// encrypts with the footer key.
+    pub(crate) fn metadata_encryption(&self) -> Option<&EncryptionSpec> {
+        self.encryption_specs.first()
     }
 
     /// Returns the user-defined metadata segment locators stored in the postscript.
@@ -295,6 +346,39 @@ fn segments_with_metadata(
         .copied()
         .chain(metadata.iter().map(|(_, segment)| *segment))
         .collect()
+}
+
+/// Check that a metadata segment is encrypted with the footer key's spec in an encrypted file, and
+/// stored in plaintext otherwise.
+fn check_metadata_encryption(
+    specs: &[EncryptionSpec],
+    spec: &EncryptionSpec,
+    key: &str,
+) -> VortexResult<()> {
+    match specs.first() {
+        None if spec.is_encrypted() => {
+            vortex_bail!("The metadata segment {key} is encrypted, but the file is not")
+        }
+        None => Ok(()),
+        Some(footer) if footer == spec => Ok(()),
+        Some(_) => vortex_bail!(
+            "The metadata segment {key} of an encrypted file is not encrypted with the footer key"
+        ),
+    }
+}
+
+/// Validate that every spec encrypts, and that a `u16` index can address every spec.
+fn validate_encryption_specs(encryption_specs: &[EncryptionSpec]) -> VortexResult<()> {
+    if encryption_specs.iter().any(|spec| !spec.is_encrypted()) {
+        vortex_bail!("Every encryption spec of the footer must encrypt");
+    }
+    if encryption_specs.len() > usize::from(u16::MAX) + 1 {
+        vortex_bail!(
+            "Footer contains {} encryption specs, more than a u16 index can address",
+            encryption_specs.len()
+        );
+    }
+    Ok(())
 }
 
 fn segments_end(segments: &[SegmentSpec]) -> Option<u64> {
