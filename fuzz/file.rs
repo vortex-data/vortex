@@ -136,6 +136,7 @@ impl<'a> Arbitrary<'a> for FuzzFileAction {
 
         let (array, write_settings) = file_input(u)?;
         let dtype = array.dtype().clone();
+
         Ok(FuzzFileAction {
             projection_expr: projection_expr(u, &dtype)?,
             filter_expr: filter_expr(u, &array, &mut SESSION.create_execution_ctx())?,
@@ -147,14 +148,16 @@ impl<'a> Arbitrary<'a> for FuzzFileAction {
 
 pub fn file_input(u: &mut Unstructured<'_>) -> arbitrary::Result<(ArrayRef, WriteSettings)> {
     let array = arbitrary_array(u, 0..=FUZZ_FILE_ARRAY_MAX_LEN)?;
+
     Ok((array, edition_write_settings(u)?))
 }
 
 /// Write settings that keep the session's edition checks enabled.
-pub fn edition_write_settings(u: &mut Unstructured<'_>) -> arbitrary::Result<WriteSettings> {
+fn edition_write_settings(u: &mut Unstructured<'_>) -> arbitrary::Result<WriteSettings> {
     let mut write_settings = WriteSettings::arbitrary(u)?;
     write_settings.disable_editions = false;
     write_settings.unrestricted = false;
+
     Ok(write_settings)
 }
 
