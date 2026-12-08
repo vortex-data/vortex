@@ -63,6 +63,26 @@ impl ArrayPlugin for BitPackedPlugin {
         vec![bitpacked_v1_id(), bitpacked_v2_id()]
     }
 
+    fn serialized_id(
+        &self,
+        array: &ArrayRef,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<ArrayId>> {
+        let view = array.as_opt::<BitPacked>().ok_or_else(|| {
+            vortex_err!(
+                "BitPacked plugin requires a BitPacked array, got {}",
+                array.encoding_id()
+            )
+        })?;
+
+        let id = match view.bit_widths() {
+            BitWidthsView::Global(_) => bitpacked_v1_id(),
+            BitWidthsView::Blocked(_) => bitpacked_v2_id(),
+        };
+
+        Ok(Some(id))
+    }
+
     fn serialize(
         &self,
         array: &ArrayRef,
