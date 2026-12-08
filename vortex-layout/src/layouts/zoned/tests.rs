@@ -39,6 +39,7 @@ use crate::layouts::zoned::ZonedLayout;
 use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
 use crate::layouts::zoned::writer::ZonedLayoutOptions;
 use crate::layouts::zoned::writer::ZonedStrategy;
+use crate::segments::CountingSegmentSource;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
 use crate::segments::TestSegments;
@@ -235,4 +236,29 @@ fn several_zone_maps_are_planned_but_not_serialized() -> VortexResult<()> {
         "{error}"
     );
     Ok(())
+}
+
+/// A range with no rows left to prune requests no segment: its zone table cannot change the
+/// result.
+#[test]
+fn a_range_without_rows_requests_no_zone_table() -> VortexResult<()> {
+    let segments = Arc::new(TestSegments::default());
+    let layout = write_zoned(&segments, 4, Stat::Max)?;
+    let counting = CountingSegmentSource::new(segments);
+    let source = Arc::new(counting.clone());
+
+    block_on(|handle| async move {
+        let session = session_with_handle(handle);
+        let reader = layout.new_reader("".into(), source, &session, &Default::default())?;
+        let filter = gt_eq(root(), lit(9)).bind(reader.dtype())?;
+        let len = usize::try_from(WRITTEN_ROWS)?;
+
+        let kept = reader
+            .pruning_evaluation(&(0..WRITTEN_ROWS), &filter, Mask::new_false(len))?
+            .await?;
+
+        assert!(kept.all_false());
+        assert_eq!(counting.requests(), 0);
+        Ok(())
+    })
 }

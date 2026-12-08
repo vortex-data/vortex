@@ -152,6 +152,11 @@ impl LayoutReader for ZonedReader {
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
         trace!("Stats pruning evaluation: {} - {}", &self.name, expr);
+        // No row is left to prune, so neither the zone table nor the data child is needed.
+        if mask.all_false() {
+            return Ok(MaskFuture::ready(mask));
+        }
+
         let data_eval = self
             .data_child()?
             .pruning_evaluation(row_range, expr, mask.clone())?;
