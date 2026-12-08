@@ -46,6 +46,7 @@ use vortex_session::VortexSession;
 use crate::ArrayExprExt;
 use crate::fill_null;
 use crate::get_item;
+use crate::is_not_null;
 use crate::lit;
 use crate::root;
 
@@ -281,6 +282,46 @@ fn non_nullable_input_stays_non_nullable_with_nullable_fill() -> VortexResult<()
 
     assert_eq!(bound.dtype(), &input);
     assert_eq!(optimized, root().bind(&input)?);
+    Ok(())
+}
+
+/// A null fill leaves the input's nulls in place, so the optimizer must not treat the result as
+/// all null.
+#[test]
+fn null_fill_keeps_input_validity_when_optimized() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)]).into_array();
+    let fill = Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable));
+
+    let expr = is_not_null(fill_null(root(), lit(fill)));
+    let optimized = expr.bind(input.dtype())?.optimize_recursive()?;
+    let result = input.apply_bound(&optimized)?;
+
+    assert_arrays_eq!(result, BoolArray::from_iter([true, false, true]), &mut ctx);
+    Ok(())
+}
+
+/// With a nullable fill that is not a constant, a row is valid when the input or the fill is.
+#[test]
+fn nullable_fill_validity_is_input_or_fill() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = StructArray::from_fields(&[
+        (
+            "x",
+            PrimitiveArray::from_option_iter([Some(1i32), None, None]).into_array(),
+        ),
+        (
+            "y",
+            PrimitiveArray::from_option_iter([None, None, Some(5i32)]).into_array(),
+        ),
+    ])?
+    .into_array();
+
+    let expr = is_not_null(fill_null(get_item("x", root()), get_item("y", root())));
+    let optimized = expr.bind(input.dtype())?.optimize_recursive()?;
+    let result = input.apply_bound(&optimized)?;
+
+    assert_arrays_eq!(result, BoolArray::from_iter([true, false, true]), &mut ctx);
     Ok(())
 }
 
