@@ -87,6 +87,9 @@ def _literal_value(
             return (_dtype.utf8(nullable=False), substrait_object.string)
         case "binary":
             return (_dtype.binary(nullable=False), substrait_object.binary)
+        case "fixed_binary":
+            value = substrait_object.fixed_binary
+            return (_dtype.fixed_size_binary(len(value)), value)
         case "timestamp":
             # The unit here is from the substrait definition
             return (
@@ -131,8 +134,6 @@ def _literal_value(
         case "fixed_char":
             raise NotImplementedError
         case "var_char":
-            raise NotImplementedError
-        case "fixed_binary":
             raise NotImplementedError
         case "precision_timestamp_tz":
             raise NotImplementedError
@@ -226,6 +227,12 @@ def _type_to_dtype(
         case "binary":
             return _dtype.binary(
                 nullable=_nullability(substrait_type.binary.nullability, force_nullable=force_nullable)
+            )
+        case "fixed_binary":
+            fixed_binary = substrait_type.fixed_binary
+            return _dtype.fixed_size_binary(
+                fixed_binary.length,
+                nullable=_nullability(fixed_binary.nullability, force_nullable=force_nullable),
             )
         case "decimal":
             return _dtype.decimal(

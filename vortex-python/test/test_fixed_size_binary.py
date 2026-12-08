@@ -6,6 +6,7 @@ from typing import Literal
 from uuid import UUID
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
 import vortex as vx
@@ -116,6 +117,21 @@ def test_nested_arrow_round_trip() -> None:
     array = vx.array(table)
     assert vx.DType.from_arrow(dtype) == vx.list_(vx.fixed_size_binary(3, nullable=True), nullable=True)
     assert array.to_arrow_table().column("values").to_pylist() == values
+
+
+@pytest.mark.parametrize("value", [b"", b"abc"])
+def test_dataset_pyarrow_filter(tmp_path: Path, value: bytes) -> None:
+    dtype = pa.binary(len(value))
+    table = pa.table({"values": pa.array([None, value, b"z" * len(value)], type=dtype)})
+    path = str(tmp_path / "fixed-size-binary.vortex")
+    vx.io.write(table, path)
+    dataset = vx.open(path).to_dataset()
+
+    matching = dataset.to_table(filter=pc.field("values") == pa.scalar(value, type=dtype))
+    assert matching.column("values").to_pylist() == ([value] if value else [value, value])
+
+    null_comparison = dataset.to_table(filter=pc.field("values") == pa.scalar(None, type=dtype))
+    assert null_comparison.num_rows == 0
 
 
 @pytest.mark.parametrize("value", [b"", b"abc"])
