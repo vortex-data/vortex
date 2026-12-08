@@ -61,7 +61,8 @@ pub(crate) fn fill_null<V: FixedWidthArray>(
     };
     let is_invalid = is_valid.execute::<BoolArray>(ctx)?.into_bit_buffer().not();
 
-    let filled = fill_records(V::values(array), byte_width, fill_bytes, &is_invalid);
+    let values = V::buffer_handle(array).try_to_host_sync()?;
+    let filled = fill_records(values, byte_width, fill_bytes, &is_invalid);
 
     with_values(array, filled, array.len(), result_validity)
 }

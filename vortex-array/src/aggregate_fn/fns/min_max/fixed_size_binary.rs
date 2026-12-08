@@ -41,11 +41,11 @@ pub(super) fn accumulate_fixed_size_binary(
             max: value,
         })
     } else {
-        let bytes = array.values();
-        let rows = byte_rows(&bytes, array.len(), byte_width);
+        let bytes = array.buffer_handle().try_to_host_sync()?;
+        let rows = |range| byte_rows(&bytes, byte_width, range);
         let make_scalar =
             |value: &[u8]| Scalar::fixed_size_binary(ByteBuffer::copy_from(value), NonNullable);
-        byte_extrema(rows, validity.iter()).map(|(min, max)| MinMaxResult {
+        byte_extrema(rows, &validity).map(|(min, max)| MinMaxResult {
             min: make_scalar(min),
             max: make_scalar(max),
         })

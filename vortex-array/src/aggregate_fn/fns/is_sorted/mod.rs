@@ -15,10 +15,12 @@ mod varbin;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::ops::Range;
 
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -620,15 +622,17 @@ where
 {
 }
 
-fn byte_rows_sorted<'a>(
-    rows: impl Iterator<Item = &'a [u8]>,
-    validity: impl Iterator<Item = bool>,
+fn byte_rows_sorted<'a, I: Iterator<Item = &'a [u8]>>(
+    rows: impl FnOnce(Range<usize>) -> I,
+    validity: &Mask,
     strict: bool,
 ) -> bool {
-    let values = rows
-        .zip(validity)
-        .map(|(value, valid)| valid.then_some(value));
+    let nulls = validity.false_count();
+    if (strict && nulls > 1) || validity.first().is_some_and(|first| first != nulls) {
+        return false;
+    }
 
+    let values = rows(nulls..validity.len());
     if strict {
         values.is_strict_sorted()
     } else {

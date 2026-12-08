@@ -21,14 +21,21 @@ pub(super) fn check_fixed_size_binary_sorted(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let validity = array.validity()?.execute_mask(array.len(), ctx)?;
+    if validity.all_false() {
+        return Ok(!strict || validity.len() < 2);
+    }
+
     let byte_width = array.byte_width() as usize;
     if byte_width == 0 {
         return Ok(zero_width_rows_are_sorted(&validity, strict));
     }
 
     let bytes = array.buffer_handle().try_to_host_sync()?;
-    let rows = byte_rows(&bytes, array.len(), byte_width);
-    Ok(byte_rows_sorted(rows, validity.iter(), strict))
+    Ok(byte_rows_sorted(
+        |range| byte_rows(&bytes, byte_width, range),
+        &validity,
+        strict,
+    ))
 }
 
 fn zero_width_rows_are_sorted(validity: &Mask, strict: bool) -> bool {

@@ -26,7 +26,7 @@ pub(super) fn accumulate_fixed_size_list(
 ) -> VortexResult<()> {
     let mask = array.as_ref().validity()?.execute_mask(array.len(), ctx)?;
     let bytes = FixedSizeBytes::try_new(array, ctx)?;
-    let extrema = byte_extrema(bytes.values(), mask.iter());
+    let extrema = byte_extrema(|range| bytes.values(range), &mask);
 
     let (element_dtype, ..) = array.dtype_parts();
     let make_scalar = |value: &[u8]| {

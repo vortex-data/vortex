@@ -15,6 +15,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
 
 use crate::ArrayRef;
@@ -323,7 +324,10 @@ fn structural_conformance(#[case] array: ArrayRef) {
 #[test]
 fn scalar_at_on_device() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let values = BufferHandle::new_device(Arc::new(DeviceBytes(ByteBuffer::copy_from(b"abcdef"))));
+    let values = BufferHandle::new_device(Arc::new(DeviceBytes {
+        bytes: ByteBuffer::copy_from(b"abcdef"),
+        fail_copy: false,
+    }));
     let array = FixedSizeBinaryArray::try_new_handle(values, 3, Validity::NonNullable, 2)?;
 
     assert_eq!(
@@ -431,7 +435,10 @@ fn test_fixed_size_binary_uncompressed_size(#[case] width: u32) -> VortexResult<
 #[test]
 fn test_fixed_size_binary_sorted_on_device() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let values = BufferHandle::new_device(Arc::new(DeviceBytes(ByteBuffer::copy_from(b"abcdef"))));
+    let values = BufferHandle::new_device(Arc::new(DeviceBytes {
+        bytes: ByteBuffer::copy_from(b"abcdef"),
+        fail_copy: false,
+    }));
     let array = FixedSizeBinaryArray::try_new_handle(values, 3, Validity::NonNullable, 2)?;
 
     assert!(is_strict_sorted(&array.into_array(), &mut ctx)?);
@@ -440,9 +447,50 @@ fn test_fixed_size_binary_sorted_on_device() -> VortexResult<()> {
 }
 
 #[test]
+fn test_fixed_size_binary_device_copy_errors() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = BufferHandle::new_device(Arc::new(DeviceBytes {
+        bytes: ByteBuffer::copy_from(b"abcdef"),
+        fail_copy: true,
+    }));
+    let array =
+        FixedSizeBinaryArray::try_new_handle(values, 3, Validity::from_iter([true, false]), 2)?
+            .into_array();
+    let fill = Scalar::fixed_size_binary(ByteBuffer::copy_from(b"ghi"), Nullability::NonNullable);
+
+    let extrema_error = min_max(&array, &mut ctx, NumericalAggregateOpts::default()).unwrap_err();
+    let fill_error = array
+        .fill_null(fill)?
+        .execute::<FixedSizeBinaryArray>(&mut ctx)
+        .unwrap_err();
+
+    assert!(extrema_error.to_string().contains("device copy failed"));
+    assert!(fill_error.to_string().contains("device copy failed"));
+    Ok(())
+}
+
+#[test]
+fn test_fixed_size_binary_all_null_sorted_without_device_copy() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = BufferHandle::new_device(Arc::new(DeviceBytes {
+        bytes: ByteBuffer::copy_from(b"abcdef"),
+        fail_copy: true,
+    }));
+    let array =
+        FixedSizeBinaryArray::try_new_handle(values, 3, Validity::AllInvalid, 2)?.into_array();
+
+    assert!(is_sorted(&array, &mut ctx)?);
+    assert!(!is_strict_sorted(&array, &mut ctx)?);
+    Ok(())
+}
+
+#[test]
 fn test_fill_null_zero_width_keeps_device_buffer() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let values = BufferHandle::new_device(Arc::new(DeviceBytes(ByteBuffer::empty())));
+    let values = BufferHandle::new_device(Arc::new(DeviceBytes {
+        bytes: ByteBuffer::empty(),
+        fail_copy: true,
+    }));
     let array =
         FixedSizeBinaryArray::try_new_handle(values, 0, Validity::from_iter([true, false]), 2)?;
     let fill = Scalar::fixed_size_binary(ByteBuffer::empty(), Nullability::NonNullable);
@@ -453,16 +501,16 @@ fn test_fill_null_zero_width_keeps_device_buffer() -> VortexResult<()> {
         .execute::<FixedSizeBinaryArray>(&mut ctx)?;
 
     assert!(!filled.buffer_handle().is_on_host());
-    assert_arrays_eq!(
-        filled,
-        FixedSizeBinaryArray::from_iter([b""; 2], 0),
-        &mut ctx
-    );
+    assert_eq!(filled.len(), 2);
+    assert!(matches!(filled.validity()?, Validity::NonNullable));
     Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct DeviceBytes(ByteBuffer);
+struct DeviceBytes {
+    bytes: ByteBuffer,
+    fail_copy: bool,
+}
 
 impl DeviceBuffer for DeviceBytes {
     fn as_any(&self) -> &dyn Any {
@@ -470,15 +518,18 @@ impl DeviceBuffer for DeviceBytes {
     }
 
     fn len(&self) -> usize {
-        self.0.len()
+        self.bytes.len()
     }
 
     fn alignment(&self) -> Alignment {
-        self.0.alignment()
+        self.bytes.alignment()
     }
 
     fn copy_to_host_sync(&self, alignment: Alignment) -> VortexResult<ByteBuffer> {
-        Ok(self.0.clone().aligned(alignment))
+        if self.fail_copy {
+            vortex_bail!("device copy failed");
+        }
+        Ok(self.bytes.clone().aligned(alignment))
     }
 
     fn copy_to_host(
@@ -490,10 +541,16 @@ impl DeviceBuffer for DeviceBytes {
     }
 
     fn slice(&self, range: Range<usize>) -> Arc<dyn DeviceBuffer> {
-        Arc::new(Self(self.0.slice(range)))
+        Arc::new(Self {
+            bytes: self.bytes.slice(range),
+            fail_copy: self.fail_copy,
+        })
     }
 
     fn aligned(self: Arc<Self>, alignment: Alignment) -> VortexResult<Arc<dyn DeviceBuffer>> {
-        Ok(Arc::new(Self(self.copy_to_host_sync(alignment)?)))
+        Ok(Arc::new(Self {
+            bytes: self.bytes.clone().aligned(alignment),
+            fail_copy: self.fail_copy,
+        }))
     }
 }

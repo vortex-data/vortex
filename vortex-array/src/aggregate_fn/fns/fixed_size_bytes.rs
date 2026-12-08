@@ -6,6 +6,10 @@
 //! Order-based aggregates can use the same byte slices for fixed-size binary values and
 //! fixed-size lists of non-nullable bytes, without implementing general list comparison.
 
+use std::iter::repeat_n;
+use std::ops::Range;
+
+use itertools::Either;
 use vortex_error::VortexResult;
 
 use crate::ExecutionCtx;
@@ -30,7 +34,6 @@ pub(crate) fn is_fixed_size_bytes(dtype: &DType) -> bool {
 pub(crate) struct FixedSizeBytes {
     elements: PrimitiveArray,
     size: usize,
-    len: usize,
 }
 
 impl FixedSizeBytes {
@@ -42,22 +45,26 @@ impl FixedSizeBytes {
         Ok(Self {
             elements: array.elements().clone().execute::<PrimitiveArray>(ctx)?,
             size: array.list_size() as usize,
-            len: array.len(),
         })
     }
 
-    /// Every value in order, including the values of null lists.
-    pub(crate) fn values(&self) -> impl Iterator<Item = &[u8]> {
-        byte_rows(self.elements.as_slice::<u8>(), self.len, self.size)
+    /// The values of the requested rows in order, including the values of null lists.
+    pub(crate) fn values(&self, rows: Range<usize>) -> impl Iterator<Item = &[u8]> {
+        byte_rows(self.elements.as_slice::<u8>(), self.size, rows)
     }
 }
 
-/// Iterates over exactly `len` rows, even when all row slices are empty.
+/// Iterates over exactly the requested rows, even when all row slices are empty.
 ///
-/// The array must already have validated that its payload contains at least `len * width` bytes.
-pub(super) fn byte_rows(bytes: &[u8], len: usize, width: usize) -> impl Iterator<Item = &[u8]> {
-    (0..len).map(move |index| {
-        let start = index * width;
-        &bytes[start..start + width]
-    })
+/// The range must be within the row count of the array that owns the payload.
+pub(super) fn byte_rows(
+    bytes: &[u8],
+    width: usize,
+    rows: Range<usize>,
+) -> impl Iterator<Item = &[u8]> {
+    if width == 0 {
+        return Either::Left(repeat_n(&bytes[..0], rows.len()));
+    }
+
+    Either::Right(bytes[rows.start * width..rows.end * width].chunks_exact(width))
 }

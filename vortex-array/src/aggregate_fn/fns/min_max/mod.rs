@@ -14,12 +14,14 @@ mod fixed_size_list;
 mod primitive;
 mod varbinview;
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_panic;
+use vortex_mask::Mask;
 use vortex_session::registry::CachedId;
 
 use self::bool::accumulate_bool;
@@ -553,20 +555,33 @@ impl AggregateFnVTable for MinMax {
     }
 }
 
-fn byte_extrema<'a>(
-    rows: impl Iterator<Item = &'a [u8]>,
-    validity: impl Iterator<Item = bool>,
+fn byte_extrema<'a, I: Iterator<Item = &'a [u8]>>(
+    rows: impl Fn(Range<usize>) -> I,
+    validity: &Mask,
 ) -> Option<(&'a [u8], &'a [u8])> {
-    let mut valid_rows = rows
-        .zip(validity)
-        .filter_map(|(value, valid)| valid.then_some(value));
-    let first = valid_rows.next()?;
+    match validity {
+        Mask::AllTrue(len) => scan_byte_extrema(rows(0..*len)),
+        Mask::AllFalse(_) => None,
+        Mask::Values(values) => scan_byte_extrema(
+            values
+                .slices()
+                .iter()
+                .flat_map(|&(start, end)| rows(start..end)),
+        ),
+    }
+}
+
+fn scan_byte_extrema<'a>(mut rows: impl Iterator<Item = &'a [u8]>) -> Option<(&'a [u8], &'a [u8])> {
+    let first = rows.next()?;
     let mut min = first;
     let mut max = first;
 
-    for value in valid_rows {
-        min = min.min(value);
-        max = max.max(value);
+    for value in rows {
+        if value < min {
+            min = value;
+        } else if value > max {
+            max = value;
+        }
     }
 
     Some((min, max))
