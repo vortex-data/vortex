@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use vortex::array::ArrayRef;
+use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
 use vortex::array::arrays::ChunkedArray;
@@ -14,6 +15,7 @@ use crate::exporter::ColumnExporter;
 use crate::exporter::ConversionCache;
 use crate::exporter::DictionaryParts;
 use crate::exporter::canonical;
+use crate::exporter::has_specialized_exporter;
 use crate::exporter::new_array_exporter_with_flatten;
 
 /// Exports a chunked array with one exporter per chunk.
@@ -48,15 +50,61 @@ pub(crate) fn new_exporter_with_flatten(
     ctx: &mut ExecutionCtx,
     flatten: bool,
 ) -> VortexResult<Box<dyn ColumnExporter>> {
-    let chunk_offsets = array.chunk_offset_values().to_vec();
-    let chunks = array
+    match array.nchunks() {
+        0 => {
+            return canonical::from_canonical(Canonical::empty(array.dtype()), cache, ctx);
+        }
+        1 => {
+            return new_array_exporter_with_flatten(array.chunk(0).clone(), cache, ctx, flatten);
+        }
+        _ => {}
+    }
+
+    // If no chunk uses a specialized DuckDB exporter (e.g. every chunk is a compressed encoding
+    // like OnPair, FSST, Zstd, or BitPacked that falls through to canonicalization), canonicalize
+    // the chunked array once upfront. Otherwise, constructing per-chunk exporters and later
+    // slicing `self.array` on a cross-chunk export would decompress every chunk twice.
+    if !array
         .chunks()
         .iter()
-        .map(|chunk| new_array_exporter_with_flatten(chunk.clone(), cache, ctx, flatten))
-        .collect::<VortexResult<Vec<_>>>()?;
+        .any(|chunk| has_specialized_exporter(chunk, flatten))
+    {
+        return canonical::new_exporter(array.into_array(), cache, ctx);
+    }
+
+    let dtype = array.dtype().clone();
+    let chunk_offsets = array.chunk_offset_values().to_vec();
+    let mut chunks = Vec::with_capacity(array.nchunks());
+    let mut retained_chunks = Vec::with_capacity(array.nchunks());
+    let mut replaced_any = false;
+    for chunk in array.chunks() {
+        if has_specialized_exporter(&chunk, flatten) {
+            chunks.push(new_array_exporter_with_flatten(
+                chunk.clone(),
+                cache,
+                ctx,
+                flatten,
+            )?);
+            retained_chunks.push(chunk);
+        } else {
+            // Canonicalize non-specialized chunks once and store the canonical chunk back in
+            // `self.array` so cross-chunk slices do not decompress it a second time.
+            let canonical = chunk.execute::<Canonical>(ctx)?;
+            retained_chunks.push(canonical.clone().into_array());
+            chunks.push(canonical::from_canonical(canonical, cache, ctx)?);
+            replaced_any = true;
+        }
+    }
+
+    let array = if replaced_any {
+        // SAFETY: each canonicalized chunk preserves the original chunk's dtype and length.
+        unsafe { ChunkedArray::new_unchecked(retained_chunks, dtype) }.into_array()
+    } else {
+        array.into_array()
+    };
 
     Ok(Box::new(ChunkedExporter {
-        array: array.into_array(),
+        array,
         chunk_offsets,
         chunks,
     }))
@@ -163,14 +211,33 @@ impl ColumnExporter for ChunkedExporter {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt;
+    use std::hash::Hash;
+    use std::hash::Hasher;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use vortex::array::ArrayRef;
+    use vortex::array::ExecutionCtx;
     use vortex::array::IntoArray;
     use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::ChunkedArray;
     use vortex::array::arrays::DictArray;
+    use vortex::array::arrays::ScalarFnArray;
     use vortex::array::arrays::StructArray;
     use vortex::array::arrays::VarBinViewArray;
+    use vortex::array::kernel::SupportsFn;
+    use vortex::array::scalar_fn::Arity;
+    use vortex::array::scalar_fn::ChildName;
+    use vortex::array::scalar_fn::ExecutionArgs;
+    use vortex::array::scalar_fn::ScalarFnId;
+    use vortex::array::scalar_fn::ScalarFnVTable;
+    use vortex::array::scalar_fn::ScalarFnVTableExt;
     use vortex::buffer::buffer;
+    use vortex::dtype::DType;
     use vortex::error::VortexResult;
+    use vortex::session::registry::CachedId;
 
     use crate::SESSION;
     use crate::duckdb::DataChunk;
@@ -283,6 +350,145 @@ mod tests {
 
         assert_eq!(
             String::try_from(&*chunk)?,
+            r#"Chunk - [1 Columns]
+- FLAT VARCHAR: 3 = [ b, c, d]
+"#
+        );
+        Ok(())
+    }
+
+    /// Identity scalar function that counts how many times it is executed.
+    #[derive(Clone)]
+    struct CountExec;
+
+    #[derive(Clone, Debug)]
+    struct Counter(Arc<AtomicUsize>);
+
+    impl PartialEq for Counter {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    impl Eq for Counter {}
+
+    impl Hash for Counter {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            Arc::as_ptr(&self.0).hash(state);
+        }
+    }
+
+    impl fmt::Display for Counter {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "counter")
+        }
+    }
+
+    impl ScalarFnVTable for CountExec {
+        type Options = Counter;
+
+        fn id(&self) -> ScalarFnId {
+            static ID: CachedId = CachedId::new("test.duckdb_count_exec");
+            *ID
+        }
+
+        fn arity(&self, _options: &Self::Options) -> Arity {
+            Arity::Exact(1)
+        }
+
+        fn child_name(&self, _options: &Self::Options, _child_idx: usize) -> ChildName {
+            ChildName::from("input")
+        }
+
+        fn return_dtype(&self, _options: &Self::Options, args: &[DType]) -> VortexResult<DType> {
+            Ok(args[0].clone())
+        }
+
+        fn supports(
+            &self,
+            _supports: SupportsFn<'_>,
+            _options: &Self::Options,
+            _args: &[DType],
+        ) -> bool {
+            true
+        }
+
+        fn execute(
+            &self,
+            counter: &Self::Options,
+            args: &dyn ExecutionArgs,
+            _ctx: &mut ExecutionCtx,
+        ) -> VortexResult<ArrayRef> {
+            counter.0.fetch_add(1, Ordering::Relaxed);
+            args.get(0)
+        }
+    }
+
+    fn counted_strings(values: &[&str], counter: &Arc<AtomicUsize>) -> VortexResult<ArrayRef> {
+        let inner = VarBinViewArray::from_iter_str(values.iter().copied()).into_array();
+        Ok(
+            ScalarFnArray::try_new(CountExec.bind(Counter(Arc::clone(counter))), vec![inner])?
+                .into_array(),
+        )
+    }
+
+    /// Exporting a cross-chunk range of non-specialized chunks (such as compressed string chunks)
+    /// must execute each chunk once, not once during setup and again during export.
+    #[test]
+    fn chunked_exporter_does_not_reexecute_non_specialized_chunks() -> VortexResult<()> {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let chunk0 = counted_strings(&["a", "b"], &counter)?;
+        let chunk1 = counted_strings(&["c", "d", "e"], &counter)?;
+        let dtype = chunk0.dtype().clone();
+        let array = ChunkedArray::try_new(vec![chunk0, chunk1], dtype)?.into_array();
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let exporter = new_array_exporter(array, &ConversionCache::default(), &mut ctx)?;
+        let mut chunk = DataChunk::new([LogicalType::varchar()]);
+
+        exporter.export(0, 5, chunk.get_vector_mut(0), &mut ctx)?;
+        chunk.set_len(5);
+
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            String::try_from(&*chunk)?,
+            r#"Chunk - [1 Columns]
+- FLAT VARCHAR: 5 = [ a, b, c, d, e]
+"#
+        );
+        Ok(())
+    }
+
+    /// Mixed specialized and non-specialized chunks keep dictionary export inside the dictionary
+    /// chunk while canonicalizing the non-specialized chunk only once across a boundary.
+    #[test]
+    fn chunked_exporter_does_not_reexecute_mixed_chunks() -> VortexResult<()> {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let values0 = VarBinViewArray::from_iter_str(["a", "b"]).into_array();
+        let chunk0 = DictArray::try_new(buffer![0u8, 1].into_array(), values0)?.into_array();
+        let chunk1 = counted_strings(&["c", "d", "e"], &counter)?;
+        let dtype = chunk0.dtype().clone();
+        let array = ChunkedArray::try_new(vec![chunk0, chunk1], dtype)?.into_array();
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let exporter = new_array_exporter(array, &ConversionCache::default(), &mut ctx)?;
+
+        let mut dict_chunk = DataChunk::new([LogicalType::varchar()]);
+        exporter.export(0, 2, dict_chunk.get_vector_mut(0), &mut ctx)?;
+        dict_chunk.set_len(2);
+        assert_eq!(
+            String::try_from(&*dict_chunk)?,
+            r#"Chunk - [1 Columns]
+- DICTIONARY VARCHAR: 2 = [ a, b]
+"#
+        );
+
+        let mut cross_chunk = DataChunk::new([LogicalType::varchar()]);
+        exporter.export(1, 3, cross_chunk.get_vector_mut(0), &mut ctx)?;
+        cross_chunk.set_len(3);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            String::try_from(&*cross_chunk)?,
             r#"Chunk - [1 Columns]
 - FLAT VARCHAR: 3 = [ b, c, d]
 "#

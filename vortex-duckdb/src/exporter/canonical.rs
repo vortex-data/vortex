@@ -23,7 +23,15 @@ pub(crate) fn new_exporter(
     cache: &ConversionCache,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Box<dyn ColumnExporter>> {
-    match array.execute::<Canonical>(ctx)? {
+    from_canonical(array.execute::<Canonical>(ctx)?, cache, ctx)
+}
+
+pub(crate) fn from_canonical(
+    canonical: Canonical,
+    cache: &ConversionCache,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Box<dyn ColumnExporter>> {
+    match canonical {
         Canonical::Null(_) => Ok(all_invalid::new_exporter()),
         Canonical::Bool(array) => bool::new_exporter(array, ctx),
         Canonical::Primitive(array) => primitive::new_exporter(array, ctx),
