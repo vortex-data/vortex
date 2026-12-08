@@ -3,14 +3,14 @@
 
 //! Expression constructors for statistics backed by aggregate functions.
 
-use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::AggregateFnVTableExt;
-use vortex_array::aggregate_fn::EmptyOptions;
-use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_aggregates::all_nan::AllNan;
 use vortex_aggregates::all_non_nan::AllNonNan;
 use vortex_aggregates::all_non_null::AllNonNull;
 use vortex_aggregates::all_null::AllNull;
+use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::EmptyOptions;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::min_max::MinMax;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;

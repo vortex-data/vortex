@@ -11078,7 +11078,6 @@ dependencies = [
 name = "vortex-aggregates"
 version = "0.1.0"
 dependencies = [
- "cfg-if",
  "codspeed-divan-compat",
  "enum-iterator",
  "itertools 0.14.0",

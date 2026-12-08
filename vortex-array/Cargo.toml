@@ -118,8 +118,6 @@ harness = false
 name = "aggregate_sum"
 harness = false
 
-
-
 [[bench]]
 name = "cast_primitive"
 harness = false

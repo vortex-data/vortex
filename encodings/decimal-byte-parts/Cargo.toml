@@ -34,7 +34,9 @@ hegeltest = { workspace = true }
 mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { path = "../../vortex-array", features = ["_test-harness-hegel"] }
+vortex-array = { path = "../../vortex-array", features = [
+    "_test-harness-hegel",
+] }
 vortex-bench-support = { workspace = true }
 vortex-hegel = { workspace = true }
 

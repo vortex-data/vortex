@@ -8,15 +8,14 @@ use vortex_array::aggregate_fn::AggregateArgs;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::EmptyOptions;
+use vortex_array::aggregate_fn::fns::nan_count::columnar_nan_count;
+use vortex_array::aggregate_fn::fns::nan_count::nan_count;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
-
-use vortex_array::aggregate_fn::fns::nan_count::columnar_nan_count;
-use vortex_array::aggregate_fn::fns::nan_count::nan_count;
 
 /// Compute whether every value in an array is not NaN.
 ///
