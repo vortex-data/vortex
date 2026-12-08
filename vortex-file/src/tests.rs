@@ -2393,19 +2393,11 @@ async fn test_column_buffer_bytes_writes_chunks_while_open(
         Ok(chunk.clone())
     }
 
-    // Each chunk holds 8 KiB per column, and each column 512 KiB: less than twice the default
-    // buffer, which therefore holds every chunk until the write finishes.
-    let mut chunks = Vec::new();
-    for index in 0..64 {
-        let rows = index * CHUNK_ROWS..(index + 1) * CHUNK_ROWS;
-        chunks.push(
-            StructArray::from_fields(&[
-                ("a", PrimitiveArray::from_iter(rows.clone()).into_array()),
-                ("b", PrimitiveArray::from_iter(rows.rev()).into_array()),
-            ])?
-            .into_array(),
-        );
-    }
+    // A single column of 64 chunks of 8 KiB, 512 KiB in all: less than twice the default buffer,
+    // which therefore holds every chunk until the write finishes.
+    let chunks: Vec<ArrayRef> = (0..64)
+        .map(|i| PrimitiveArray::from_iter(i * CHUNK_ROWS..(i + 1) * CHUNK_ROWS).into_array())
+        .collect();
     let dtype = chunks[0].dtype().clone();
 
     let mut builder = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
