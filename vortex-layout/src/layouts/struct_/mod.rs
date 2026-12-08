@@ -149,6 +149,16 @@ impl Layout<Struct> {
             .vortex_expect("Struct layout dtype must be a struct")
     }
 
+    /// Logical slot reserved for the struct's optional validity bitmap.
+    pub const fn validity_slot() -> usize {
+        0
+    }
+
+    /// Logical slot holding struct field `field_idx` (stable regardless of nullability).
+    pub const fn field_slot(field_idx: usize) -> usize {
+        field_idx + 1
+    }
+
     /// Invokes `per_child` for fields selected by `field_mask`.
     pub fn matching_fields<F>(&self, field_mask: &[FieldMask], mut per_child: F) -> VortexResult<()>
     where

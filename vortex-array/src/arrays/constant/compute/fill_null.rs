@@ -26,7 +26,6 @@ mod test {
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
-    use crate::Canonical;
     use crate::IntoArray as _;
     use crate::VortexSessionExecute;
     use crate::arrays::ConstantArray;
@@ -79,35 +78,25 @@ mod test {
                 Some(2.into()),
             ))
             .unwrap();
-        let expected = ConstantArray::new(
-            Scalar::new(
-                DType::Primitive(PType::I32, Nullability::Nullable),
-                Some(1.into()),
-            ),
-            3,
-        )
-        .into_array();
+        let expected = ConstantArray::new(Scalar::from(1), 3).into_array();
 
-        assert!(!Scalar::from(1).dtype().is_nullable());
-
-        assert!(actual.dtype().is_nullable());
+        // A non-nullable input has no nulls to fill, so a nullable fill leaves it non-nullable.
+        assert!(!actual.dtype().is_nullable());
 
         assert_arrays_eq!(actual, expected, &mut ctx);
     }
 
-    /// A null fill fails when the array executes, not when it is optimized.
+    /// A null fill leaves the input as it is, when optimized and when executed.
     #[test]
-    fn null_fill_fails_on_execute() -> VortexResult<()> {
+    fn null_fill_returns_input() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let null = ConstantArray::new(Scalar::null_native::<i32>(), 1).into_array();
 
-        let array = FillNull::try_new(null.clone(), null)?
+        let array = FillNull::try_new(null.clone(), null.clone())?
             .into_array()
             .optimize_ctx(&*SESSION)?;
 
-        let error = array
-            .execute::<Canonical>(&mut SESSION.create_execution_ctx())
-            .unwrap_err();
-        assert!(error.to_string().contains("non-null fill value"));
+        assert_arrays_eq!(array, null, &mut ctx);
         Ok(())
     }
 }

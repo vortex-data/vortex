@@ -4,61 +4,46 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use arc_swap::ArcSwapOption;
+use vortex_error::VortexResult;
 use vortex_session::ArcSwapMap;
 use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
 use vortex_utils::aliases::hash_map::HashMap;
 
+use crate::ArrayRef;
+use crate::ExecutionCtx;
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnPluginRef;
 use crate::aggregate_fn::AggregateFnVTable;
-use crate::aggregate_fn::ExtensionStoragePushdown;
-use crate::aggregate_fn::fns::all_nan::AllNan;
 use crate::aggregate_fn::fns::all_non_distinct::AllNonDistinct;
-use crate::aggregate_fn::fns::all_non_nan::AllNonNan;
-use crate::aggregate_fn::fns::all_non_null::AllNonNull;
-use crate::aggregate_fn::fns::all_null::AllNull;
-use crate::aggregate_fn::fns::bounded_max::BoundedMax;
-use crate::aggregate_fn::fns::bounded_min::BoundedMin;
-use crate::aggregate_fn::fns::count::Count;
-use crate::aggregate_fn::fns::count::CountGroupedKernel;
-use crate::aggregate_fn::fns::first::First;
 use crate::aggregate_fn::fns::is_constant::IsConstant;
 use crate::aggregate_fn::fns::is_sorted::IsSorted;
-use crate::aggregate_fn::fns::last::Last;
-use crate::aggregate_fn::fns::max::Max;
-use crate::aggregate_fn::fns::mean::Mean;
-use crate::aggregate_fn::fns::min::Min;
-use crate::aggregate_fn::fns::min_max::MinMax;
-use crate::aggregate_fn::fns::nan_count::NanCount;
-use crate::aggregate_fn::fns::null_count::NullCount;
-use crate::aggregate_fn::fns::sum::PrimitiveGroupedSumEncodingKernel;
-use crate::aggregate_fn::fns::sum::Sum;
-use crate::aggregate_fn::fns::sum_v2::BoolGroupedSumV2EncodingKernel;
-use crate::aggregate_fn::fns::sum_v2::PrimitiveGroupedSumV2EncodingKernel;
-use crate::aggregate_fn::fns::sum_v2::SumV2;
 use crate::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use crate::aggregate_fn::kernels::DynAggregateKernel;
 use crate::aggregate_fn::kernels::DynGroupedAggregateKernel;
 use crate::array::ArrayId;
 use crate::array::VTable;
-use crate::arrays::Bool;
 use crate::arrays::Chunked;
 use crate::arrays::Dict;
-use crate::arrays::Primitive;
 use crate::arrays::RunEnd;
-use crate::arrays::Widen;
 use crate::arrays::chunked::compute::aggregate::ChunkedArrayAggregate;
 use crate::arrays::dict::compute::is_constant::DictIsConstantKernel;
 use crate::arrays::dict::compute::is_sorted::DictIsSortedKernel;
-use crate::arrays::dict::compute::min_max::DictMinMaxKernel;
 use crate::arrays::runend::compute::is_constant::RunEndIsConstantKernel;
 use crate::arrays::runend::compute::is_sorted::RunEndIsSortedKernel;
-use crate::arrays::runend::compute::min_max::RunEndMinMaxKernel;
-use crate::arrays::runend::compute::sum::RunEndSumKernel;
-use crate::arrays::widen::compute::aggregate::WidenArrayAggregate;
-use crate::dtype::extension::ExtVTable;
+use crate::scalar::Scalar;
+use crate::stats::Stat;
+
+/// Computes a statistic of an array with the built-in aggregate functions.
+///
+/// The function returns `None` if the statistic is not defined for the array. It does not read the
+/// cached statistics of the array first: [`StatsSetRef::compute_stat`] does that before it calls the
+/// function.
+///
+/// [`StatsSetRef::compute_stat`]: crate::stats::StatsSetRef::compute_stat
+pub type ComputeStatFn = fn(&ArrayRef, Stat, &mut ExecutionCtx) -> VortexResult<Option<Scalar>>;
 
 /// Session state for aggregate functions and encoding-specific aggregate kernels.
 ///
@@ -68,6 +53,8 @@ use crate::dtype::extension::ExtVTable;
 #[derive(Clone, Debug)]
 pub struct AggregateFnSession {
     registry: AggregateFnRegistry,
+    /// The function that computes statistics. It is shared by all clones of the session.
+    compute_stat: Arc<ArcSwapOption<ComputeStatFn>>,
 
     kernels: AggregateKernelRegistry,
     grouped_kernels: GroupedKernelRegistry,
@@ -101,6 +88,7 @@ impl Default for AggregateFnSession {
     fn default() -> Self {
         let this = Self {
             registry: AggregateFnRegistry::default(),
+            compute_stat: Arc::new(ArcSwapOption::empty()),
             kernels: AggregateKernelRegistry::default(),
             grouped_kernels: GroupedKernelRegistry::default(),
             grouped_encoding_kernels: GroupedEncodingKernelRegistry::default(),
@@ -108,61 +96,18 @@ impl Default for AggregateFnSession {
 
         // Register the built-in aggregate functions
         this.register(AllNonDistinct);
-        this.register(AllNonNan);
-        this.register(AllNonNull);
-        this.register(AllNan);
-        this.register(AllNull);
-        this.register(BoundedMax);
-        this.register(BoundedMin);
-        this.register(Count);
-        this.register(First);
         this.register(IsConstant);
         this.register(IsSorted);
-        this.register(Last);
-        this.register(Max);
-        this.register(Mean::combined());
-        this.register(Min);
-        this.register(MinMax);
-        this.register(NanCount);
-        this.register(NullCount);
-        this.register(Sum);
-        this.register(SumV2);
         this.register(UncompressedSizeInBytes);
 
         // Register the built-in aggregate kernels.
         this.register_aggregate_kernel(Chunked.id(), None::<AggregateFnId>, &ChunkedArrayAggregate);
-        this.register_aggregate_kernel(Dict.id(), Some(MinMax.id()), &DictMinMaxKernel);
         this.register_aggregate_kernel(Dict.id(), Some(IsConstant.id()), &DictIsConstantKernel);
         this.register_aggregate_kernel(Dict.id(), Some(IsSorted.id()), &DictIsSortedKernel);
-        this.register_aggregate_kernel(RunEnd.id(), Some(MinMax.id()), &RunEndMinMaxKernel);
         this.register_aggregate_kernel(RunEnd.id(), Some(IsConstant.id()), &RunEndIsConstantKernel);
         this.register_aggregate_kernel(RunEnd.id(), Some(IsSorted.id()), &RunEndIsSortedKernel);
-        this.register_aggregate_kernel(RunEnd.id(), Some(Sum.id()), &RunEndSumKernel);
-        this.register_aggregate_kernel(RunEnd.id(), Some(SumV2.id()), &RunEndSumKernel);
-        this.register_aggregate_kernel(Widen.id(), Some(MinMax.id()), &WidenArrayAggregate);
-        this.register_aggregate_kernel(Widen.id(), Some(Min.id()), &WidenArrayAggregate);
-        this.register_aggregate_kernel(Widen.id(), Some(Max.id()), &WidenArrayAggregate);
-        this.register_aggregate_kernel(Widen.id(), Some(IsConstant.id()), &WidenArrayAggregate);
-        this.register_aggregate_kernel(Widen.id(), Some(IsSorted.id()), &WidenArrayAggregate);
-        this.register_aggregate_kernel(Widen.id(), Some(Sum.id()), &WidenArrayAggregate);
 
         // Register the built-in grouped aggregate kernels.
-        this.register_grouped_kernel(Count.id(), &CountGroupedKernel);
-        this.register_grouped_encoding_kernel(
-            Primitive.id(),
-            Sum.id(),
-            &PrimitiveGroupedSumEncodingKernel,
-        );
-        this.register_grouped_encoding_kernel(
-            Primitive.id(),
-            SumV2.id(),
-            &PrimitiveGroupedSumV2EncodingKernel,
-        );
-        this.register_grouped_encoding_kernel(
-            Bool.id(),
-            SumV2.id(),
-            &BoolGroupedSumV2EncodingKernel,
-        );
 
         this
     }
@@ -174,23 +119,22 @@ impl AggregateFnSession {
         self.registry.get(id)
     }
 
+    /// Returns the function that computes statistics, if one is registered.
+    pub(crate) fn compute_stat_fn(&self) -> Option<ComputeStatFn> {
+        self.compute_stat.load().as_deref().copied()
+    }
+
+    /// Register the function that computes statistics, replacing any existing one.
+    pub fn register_compute_stat(&self, compute_stat: ComputeStatFn) {
+        self.compute_stat.store(Some(Arc::new(compute_stat)));
+    }
+
     /// Register an aggregate function vtable in the session, replacing any existing vtable with
     /// the same ID.
     pub fn register<V: AggregateFnVTable>(&self, vtable: V) {
         let id = vtable.id();
         let pluginref = Arc::new(vtable) as AggregateFnPluginRef;
         self.registry.insert(id, pluginref);
-    }
-
-    /// Push the comparison-based aggregates `is_sorted` and `min_max` down into the storage of
-    /// extension type `ext`, through [`ExtensionStoragePushdown`].
-    ///
-    /// Only call this when comparing two values of `ext` is the same as comparing their storage,
-    /// as for types whose storage preserves their value ordering. See
-    /// [`ExtensionStoragePushdown`] for how to check.
-    pub fn register_storage_ordered<E: ExtVTable>(&self, ext: E) {
-        self.register(ExtensionStoragePushdown::new(IsSorted, ext.clone()));
-        self.register(ExtensionStoragePushdown::new(MinMax, ext));
     }
 
     /// Returns the aggregate kernel registered for `array_id` and `agg_fn_id`, if any.

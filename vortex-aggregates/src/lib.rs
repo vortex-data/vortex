@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! The built-in aggregate functions, built on the `vortex_array::aggregate_fn` framework.
+
+use vortex_array::VTable;
+use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::EmptyOptions;
+use vortex_array::aggregate_fn::ExtensionStoragePushdown;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::fns::is_constant;
+use vortex_array::aggregate_fn::fns::is_sorted;
+use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes;
+use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
+use vortex_array::arrays::Bool;
+use vortex_array::arrays::Dict;
+use vortex_array::arrays::Primitive;
+use vortex_array::arrays::RunEnd;
+use vortex_array::arrays::Widen;
+use vortex_array::dtype::extension::ExtVTable;
+use vortex_array::stats::Stat;
+use vortex_session::VortexSession;
+
+pub mod all_nan;
+pub mod all_non_nan;
+pub mod all_non_null;
+pub mod all_null;
+pub mod bounded_max;
+pub mod bounded_min;
+pub mod combined;
+pub mod count;
+mod dict;
+pub mod first;
+mod fixed_size_bytes;
+pub mod last;
+pub mod max;
+pub mod mean;
+pub mod min;
+pub mod min_max;
+pub mod nan_count;
+pub mod null_count;
+mod runend;
+mod stats;
+pub mod sum;
+pub mod sum_v2;
+mod widen;
+
+#[cfg(test)]
+mod tests;
+
+pub use self::stats::compute_stat;
+pub use self::stats::resolve_aggregate_fn;
+
+/// Register this crate's aggregate functions and kernels with the given session.
+pub fn initialize(session: &VortexSession) {
+    let aggregate_fns = session.aggregate_fns();
+
+    aggregate_fns.register_compute_stat(stats::compute_uncached);
+
+    aggregate_fns.register(all_non_nan::AllNonNan);
+    aggregate_fns.register(all_non_null::AllNonNull);
+    aggregate_fns.register(all_nan::AllNan);
+    aggregate_fns.register(all_null::AllNull);
+    aggregate_fns.register(bounded_max::BoundedMax);
+    aggregate_fns.register(bounded_min::BoundedMin);
+    aggregate_fns.register(count::Count);
+    aggregate_fns.register(first::First);
+    aggregate_fns.register(last::Last);
+    aggregate_fns.register(mean::Mean::combined());
+    aggregate_fns.register(max::Max);
+    aggregate_fns.register(min::Min);
+    aggregate_fns.register(min_max::MinMax);
+    aggregate_fns.register(nan_count::NanCount);
+    aggregate_fns.register(null_count::NullCount);
+    aggregate_fns.register(sum::Sum);
+    aggregate_fns.register(sum_v2::SumV2);
+
+    aggregate_fns.register_aggregate_kernel(
+        Dict.id(),
+        Some(min_max::MinMax.id()),
+        &dict::min_max::DictMinMaxKernel,
+    );
+    aggregate_fns.register_aggregate_kernel(
+        RunEnd.id(),
+        Some(min_max::MinMax.id()),
+        &runend::min_max::RunEndMinMaxKernel,
+    );
+    aggregate_fns.register_aggregate_kernel(
+        RunEnd.id(),
+        Some(sum::Sum.id()),
+        &runend::sum::RunEndSumKernel,
+    );
+    aggregate_fns.register_aggregate_kernel(
+        RunEnd.id(),
+        Some(sum_v2::SumV2.id()),
+        &runend::sum::RunEndSumKernel,
+    );
+
+    for aggregate_fn in [
+        min_max::MinMax.id(),
+        min::Min.id(),
+        max::Max.id(),
+        is_constant::IsConstant.id(),
+        is_sorted::IsSorted.id(),
+        sum::Sum.id(),
+    ] {
+        aggregate_fns.register_aggregate_kernel(
+            Widen.id(),
+            Some(aggregate_fn),
+            &widen::WidenArrayAggregate,
+        );
+    }
+
+    aggregate_fns.register_grouped_kernel(count::Count.id(), &count::CountGroupedKernel);
+    aggregate_fns.register_grouped_encoding_kernel(
+        Primitive.id(),
+        sum::Sum.id(),
+        &sum::PrimitiveGroupedSumEncodingKernel,
+    );
+    aggregate_fns.register_grouped_encoding_kernel(
+        Primitive.id(),
+        sum_v2::SumV2.id(),
+        &sum_v2::PrimitiveGroupedSumV2EncodingKernel,
+    );
+    aggregate_fns.register_grouped_encoding_kernel(
+        Bool.id(),
+        sum_v2::SumV2.id(),
+        &sum_v2::BoolGroupedSumV2EncodingKernel,
+    );
+}
+
+/// Push the comparison-based aggregates `is_sorted` and [`MinMax`](min_max::MinMax) down into the
+/// storage of extension type `ext`, through [`ExtensionStoragePushdown`].
+pub fn register_storage_ordered<E: ExtVTable>(session: &VortexSession, ext: E) {
+    let aggregate_fns = session.aggregate_fns();
+    aggregate_fns.register(ExtensionStoragePushdown::new(
+        is_sorted::IsSorted,
+        ext.clone(),
+    ));
+    aggregate_fns.register(ExtensionStoragePushdown::new(min_max::MinMax, ext));
+}
+
+/// Return the aggregate function backing `stat`, if the statistic has a stat slot.
+///
+/// Statistics follow NaN-skipping semantics.
+/// Sortedness and constancy have no stat slot, so they return `None`.
+pub fn stat_aggregate_fn(stat: Stat) -> Option<AggregateFnRef> {
+    Some(match stat {
+        Stat::Max => max::Max.bind(NumericalAggregateOpts::skip_nans()),
+        Stat::Min => min::Min.bind(NumericalAggregateOpts::skip_nans()),
+        Stat::Sum => sum::Sum.bind(NumericalAggregateOpts::skip_nans()),
+        Stat::NullCount => null_count::NullCount.bind(EmptyOptions),
+        Stat::NaNCount => nan_count::NanCount.bind(EmptyOptions),
+        Stat::UncompressedSizeInBytes => {
+            uncompressed_size_in_bytes::UncompressedSizeInBytes.bind(EmptyOptions)
+        }
+        Stat::IsConstant | Stat::IsSorted | Stat::IsStrictSorted => return None,
+    })
+}

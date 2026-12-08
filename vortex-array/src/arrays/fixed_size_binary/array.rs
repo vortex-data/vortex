@@ -262,7 +262,7 @@ impl Array<FixedSizeBinary> {
     ///
     /// # Safety
     ///
-    /// The buffer must hold exactly `len * byte_width` bytes and be aligned to
+    /// The buffer must hold exactly `len * byte_width` bytes, its declared alignment must satisfy
     /// [`Self::required_alignment`], and an array-backed validity must contain one non-nullable
     /// boolean per row.
     pub unsafe fn new_unchecked_handle(

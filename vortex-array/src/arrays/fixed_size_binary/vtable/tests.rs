@@ -118,6 +118,26 @@ fn try_new_aligns_misaligned_host_buffer() -> VortexResult<()> {
 }
 
 #[test]
+fn with_buffers_rejects_underdeclared_alignment() -> VortexResult<()> {
+    let alignment = Alignment::new(4);
+    let values = ByteBuffer::copy_from_aligned(b"abcdefgh", alignment);
+    let array =
+        FixedSizeBinaryArray::try_new(values.clone(), 4, Validity::NonNullable, 2)?.into_array();
+    let replacement = BufferHandle::new_host(values.aligned(Alignment::none()));
+
+    // SAFETY: The replacement uses the same bytes and changes only the declared alignment.
+    let result = unsafe { array.with_buffers([replacement]) };
+
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("is not aligned to 4 for byte width 4, got 1"),
+        "{error}"
+    );
+
+    Ok(())
+}
+
+#[test]
 fn non_power_of_two_and_zero_accept_byte_alignment() -> VortexResult<()> {
     let non_pow2 = FixedSizeBinaryArray::try_new(
         ByteBuffer::copy_from(b"abcdef"),
@@ -130,21 +150,6 @@ fn non_power_of_two_and_zero_accept_byte_alignment() -> VortexResult<()> {
     let zero_width =
         FixedSizeBinaryArray::try_new(ByteBuffer::empty(), 0, Validity::NonNullable, 3)?;
     assert_eq!(zero_width.len(), 3);
-    Ok(())
-}
-
-#[test]
-fn slice_relaxes_overaligned_buffer() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let values = ByteBuffer::copy_from_aligned(b"aaaabbbbcccc", Alignment::DEFAULT_ALIGNMENT);
-    let array = FixedSizeBinaryArray::try_new(values, 4, Validity::NonNullable, 3)?;
-
-    let sliced = array
-        .into_array()
-        .slice(1..3)?
-        .execute::<FixedSizeBinaryArray>(&mut ctx)?;
-    let expected = FixedSizeBinaryArray::from_iter([b"bbbb", b"cccc"], 4);
-    assert_arrays_eq!(sliced, expected, &mut ctx);
     Ok(())
 }
 
