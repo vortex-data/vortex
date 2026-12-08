@@ -200,9 +200,6 @@ where
         if child_idx != 1 {
             return Ok(None);
         }
-        // `Dict::execute` runs fallible functions in the values only on the rows the codes select.
-        // A take of the values would build a new dictionary that does not know which of its
-        // values are referenced, and would select the rows again on every step.
         if has_fallible_scalar_fn(array.array()) {
             return Ok(None);
         }
@@ -311,7 +308,6 @@ mod tests {
     use crate::arrays::ConstantArray;
     use crate::arrays::ExtensionArray;
     use crate::arrays::MaskedArray;
-    use crate::arrays::Patched;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::StructArray;
     use crate::assert_arrays_eq;
@@ -324,7 +320,6 @@ mod tests {
     use crate::extension::tests::DivisibleInt;
     use crate::extension::tests::Divisor;
     use crate::optimizer::ArrayOptimizer;
-    use crate::patches::Patches;
     use crate::scalar::NumericOperator;
     use crate::scalar::Scalar;
     use crate::scalar_fn::builtin::operators::CompareMode;
@@ -526,18 +521,9 @@ mod tests {
     #[test]
     fn take_extension_with_masked_storage_through_null_codes() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let patches = Patches::new(
-            2,
-            0,
-            buffer![0u16].into_array(),
-            buffer![1u64].into_array(),
-            None,
-            &mut ctx,
-        )?;
-        let storage =
-            Patched::from_array_and_patches(buffer![0u64, 0].into_array(), &patches, &mut ctx)?
-                .into_array()
-                .mask(BoolArray::from_iter([true, false]).into_array())?;
+        let storage = ConstantArray::new(1u64, 2)
+            .into_array()
+            .mask(BoolArray::from_iter([true, false]).into_array())?;
         let ext_dtype =
             ExtDType::<DivisibleInt>::try_new(Divisor(1), Nullability::Nullable)?.erased();
         let values = ExtensionArray::new(ext_dtype.clone(), storage).into_array();

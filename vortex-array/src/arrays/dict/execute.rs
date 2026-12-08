@@ -46,8 +46,7 @@ use crate::arrays::variant::VariantArraySlotsExt;
 /// Take from a canonical array using indices (codes), returning a new canonical array.
 ///
 /// This is the core operation for dictionary decoding - it expands the dictionary
-/// by looking up each code in the values array. `all_values_referenced` states whether the codes
-/// reference every value, as [`DictArray::set_all_values_referenced`] defines it.
+/// by looking up each code in the values array.
 pub(crate) fn take_canonical(
     values: CanonicalView,
     codes: ArrayView<'_, Primitive>,
@@ -203,16 +202,12 @@ fn take_union(array: ArrayView<'_, Union>, codes: ArrayView<'_, Primitive>) -> U
         .into_owned()
 }
 
-/// Takes from the storage through a dictionary with the same codes, so that it knows which storage
-/// values are referenced, and executes that dictionary one step.
 fn take_extension(
     array: ArrayView<'_, Extension>,
     codes: ArrayView<'_, Primitive>,
     all_values_referenced: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ExtensionArray> {
-    // SAFETY: The storage has one value for each extension value, so the codes are in bounds and
-    // reference the same values.
     let taken_storage = unsafe {
         DictArray::new_unchecked(codes.array().clone(), array.storage_array().clone())
             .set_all_values_referenced(all_values_referenced)
