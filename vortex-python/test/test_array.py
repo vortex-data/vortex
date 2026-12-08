@@ -154,19 +154,30 @@ def test_scalar_at_out_of_bounds() -> None:
         a.scalar_at(10)
 
 
-@pytest.mark.parametrize(
-    "arrow_type",
-    [
-        pa.month_day_nano_interval(),
-        pa.binary(3),
-    ],
-)
-def test_unsupported_arrow_type_raises_value_error(arrow_type: pa.DataType) -> None:
+def test_unsupported_arrow_type_raises_value_error() -> None:
     # Regression test for https://github.com/vortex-data/vortex/issues/8346:
     # unsupported Arrow types must surface as a clean ValueError, not a PanicException.
-    table = pa.table({"c0": pa.array([], type=arrow_type)})
+    table = pa.table({"c0": pa.array([], type=pa.month_day_nano_interval())})
     with pytest.raises(ValueError):
         _ = vortex.array(table)
+
+
+def test_fixed_size_binary_arrow_import_raises_value_error() -> None:
+    dtype = pa.binary(3)
+    array = pa.array([b"abc"], type=dtype)
+    # PyArrow supports typed empty chunked arrays even though the stubs omit this overload.
+    empty = pa.chunked_array([], type=dtype)  # ty: ignore[no-matching-overload]
+    for value in (
+        array,
+        pa.chunked_array([array]),
+        empty,
+        pa.table({"bytes": pa.array([[b"abc"]], type=pa.list_(dtype))}),
+    ):
+        with pytest.raises(ValueError, match="FixedSizeBinary Arrow imports"):
+            _ = vortex.array(value)
+
+    with pytest.raises(ValueError, match="FixedSizeBinary Arrow imports"):
+        _ = vortex.DType.from_arrow(pa.list_(dtype))
 
 
 @pytest.mark.parametrize(

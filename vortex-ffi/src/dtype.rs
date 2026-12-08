@@ -10,6 +10,7 @@ use arrow_schema::Schema;
 use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
 use vortex::error::VortexExpect;
+use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_panic;
 use vortex_arrow::ArrowSessionExt;
@@ -313,6 +314,8 @@ pub unsafe extern "C" fn vx_dtype_to_arrow_schema(
 /// release it afterwards. The returned dtype is a non-nullable struct, mirroring how Arrow record
 /// batches map to Vortex arrays.
 ///
+/// Plain FixedSizeBinary fields are not supported, including inside nested fields.
+///
 /// On error, returns NULL and sets `err`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_from_arrow_schema(
@@ -326,10 +329,47 @@ pub unsafe extern "C" fn vx_dtype_from_arrow_schema(
         let session = vx_session::try_as_ref(session)?;
         let arrow_schema = Schema::try_from(&ffi_schema)?;
         drop(ffi_schema);
-        Ok(vx_dtype::new(
-            session.arrow().from_arrow_schema(&arrow_schema)?,
-        ))
+        let dtype = session.arrow().from_arrow_schema(&arrow_schema)?;
+        check_arrow_import_dtype(&dtype)?;
+
+        Ok(vx_dtype::new(dtype))
     })
+}
+
+/// Reject logical dtypes that the C ABI cannot expose after Arrow import.
+pub(crate) fn check_arrow_import_dtype(dtype: &DType) -> VortexResult<()> {
+    vortex_ensure!(
+        !contains_fixed_size_binary(dtype),
+        "FixedSizeBinary Arrow imports are not supported in FFI yet"
+    );
+
+    Ok(())
+}
+
+/// Inspect logical children but leave extension storage opaque.
+fn contains_fixed_size_binary(dtype: &DType) -> bool {
+    match dtype {
+        DType::FixedSizeBinary(..) => true,
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => {
+            contains_fixed_size_binary(element)
+        }
+        DType::Struct(fields, _) => fields.field_dtypes().any(contains_fixed_size_binary),
+        DType::Map(map, _) => {
+            contains_fixed_size_binary(&map.key_dtype())
+                || contains_fixed_size_binary(&map.value_dtype())
+        }
+        DType::Union(variants, _) => variants
+            .variants()
+            .any(|variant| contains_fixed_size_binary(&variant)),
+        DType::Null
+        | DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::Utf8(_)
+        | DType::Binary(_)
+        | DType::Variant(_)
+        | DType::Extension(_) => false,
+    }
 }
 
 #[cfg(test)]
