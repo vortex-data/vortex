@@ -881,3 +881,99 @@ fn shared_array_decodes_once(#[values(false, true)] filtered: bool) -> VortexRes
     assert!(trace.contains("ExecuteSlotCached"), "{trace}");
     Ok(())
 }
+
+/// The `(n_values, uncompressed_size)` of each frame of `array`.
+fn frame_shapes(array: &ZstdArray) -> Vec<(u64, u64)> {
+    array
+        .metadata
+        .frames
+        .iter()
+        .map(|frame| (frame.n_values, frame.uncompressed_size))
+        .collect()
+}
+
+/// A byte bound closes a frame before the value that would take it past the bound. Each value
+/// counts with its 4-byte length prefix, so nine 100-byte values fit in 1,000 bytes and ten do not.
+#[test]
+fn test_zstd_bounded_frames_hold_at_most_the_byte_bound() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = (0..100).map(|i| format!("{i:0>100}")).collect::<Vec<_>>();
+    let array = VarBinViewArray::from_iter_str(&values);
+
+    let compressed = Zstd::from_var_bin_view_without_dict_bounded(&array, 3, 8192, 1000, &mut ctx)?;
+    let mut expected = vec![(9, 9 * 104); 11];
+    expected.push((1, 104));
+    assert_eq!(frame_shapes(&compressed), expected);
+    assert_arrays_eq!(compressed, array, &mut ctx);
+
+    // A slice that starts and ends inside frames reads the values the frames say they hold.
+    let sliced = compressed.slice(13..40)?.optimize_ctx(&SESSION)?;
+    assert_arrays_eq!(sliced, array.slice(13..40)?, &mut ctx);
+
+    // The value bound still applies when it is reached first.
+    let compressed = Zstd::from_var_bin_view_without_dict_bounded(&array, 3, 4, 1000, &mut ctx)?;
+    assert_eq!(frame_shapes(&compressed), vec![(4, 4 * 104); 25]);
+    assert_arrays_eq!(compressed, array, &mut ctx);
+    Ok(())
+}
+
+/// A value larger than the bound gets a frame of its own, and the values around it are bounded
+/// as if it were not there. A bound derived from the average value size cannot do this.
+#[test]
+fn test_zstd_bounded_frames_isolate_an_oversized_value() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let small = "s".repeat(96);
+    let large = "L".repeat(5000);
+    let values = (0..25)
+        .map(|i| {
+            if i == 12 {
+                large.as_str()
+            } else {
+                small.as_str()
+            }
+        })
+        .collect::<Vec<_>>();
+    let array = VarBinViewArray::from_iter_str(&values);
+
+    let compressed = Zstd::from_var_bin_view_without_dict_bounded(&array, 3, 8192, 1000, &mut ctx)?;
+    assert_eq!(
+        frame_shapes(&compressed),
+        vec![(10, 1000), (2, 200), (1, 5004), (10, 1000), (2, 200)]
+    );
+    assert_arrays_eq!(compressed, array, &mut ctx);
+    Ok(())
+}
+
+/// The bound is measured on the valid values that are compressed. Nulls, values that are stored
+/// inline in their views, and bytes of the input's buffers that no row references do not move
+/// the frame boundaries.
+#[test]
+fn test_zstd_bounded_frames_ignore_nulls_and_unreferenced_bytes() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let wide = "w".repeat(96);
+    let rows = (0..200)
+        .map(|i| match i % 4 {
+            0 => Some(wide.as_str()),
+            1 => None,
+            2 => Some("inline"),
+            _ => Some(wide.as_str()),
+        })
+        .collect::<Vec<_>>();
+    // The slice keeps the buffers of all 200 rows.
+    let sliced = VarBinViewArray::from_iter_nullable_str(rows.iter().copied())
+        .into_array()
+        .slice(40..80)?
+        .execute::<VarBinViewArray>(&mut ctx)?;
+    let rebuilt = VarBinViewArray::from_iter_nullable_str(rows[40..80].iter().copied());
+
+    let compressed =
+        Zstd::from_var_bin_view_without_dict_bounded(&sliced, 3, 8192, 1000, &mut ctx)?;
+    let expected = Zstd::from_var_bin_view_without_dict_bounded(&rebuilt, 3, 8192, 1000, &mut ctx)?;
+    assert_eq!(frame_shapes(&compressed), frame_shapes(&expected));
+    // Every four rows hold three valid values of 100 + 10 + 100 bytes with their prefixes. The
+    // first frame holds four such runs and the next wide and inline values, 4 * 210 + 110 = 950
+    // bytes in 14 values, because the wide value after them would take it to 1,050.
+    assert_eq!(frame_shapes(&compressed)[0], (14, 950));
+    assert_arrays_eq!(compressed, rebuilt, &mut ctx);
+    Ok(())
+}

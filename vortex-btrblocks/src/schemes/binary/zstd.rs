@@ -17,6 +17,7 @@ use crate::ArrayAndStats;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
+use crate::schemes::ZSTD_FRAME_BYTES;
 
 /// Zstd compression without dictionaries for binary arrays.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -60,10 +61,14 @@ impl Scheme for ZstdScheme {
             .compact_buffers(exec_ctx)?;
         Encoded::of_leaf(compacted.into_array(), |input, exec_ctx| {
             let input = input.execute::<VarBinViewArray>(exec_ctx)?;
-            Ok(
-                vortex_zstd::Zstd::from_var_bin_view_without_dict(&input, 3, 8192, exec_ctx)?
-                    .into_array(),
-            )
+            Ok(vortex_zstd::Zstd::from_var_bin_view_without_dict_bounded(
+                &input,
+                3,
+                8192,
+                ZSTD_FRAME_BYTES,
+                exec_ctx,
+            )?
+            .into_array())
         })
     }
 }

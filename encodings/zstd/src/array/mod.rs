@@ -386,6 +386,31 @@ impl Zstd {
         )
     }
 
+    /// Compress a [`VarBinViewArray`] using Zstd without a dictionary, closing each frame before it
+    /// would hold more than `bytes_per_frame` uncompressed bytes.
+    ///
+    /// See [`ZstdData::from_var_bin_view_without_dict_bounded`].
+    pub fn from_var_bin_view_without_dict_bounded(
+        vbv: &VarBinViewArray,
+        level: i32,
+        values_per_frame: usize,
+        bytes_per_frame: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ZstdArray> {
+        let validity = vbv.validity()?;
+        Self::try_new(
+            vbv.dtype().clone(),
+            ZstdData::from_var_bin_view_without_dict_bounded(
+                vbv,
+                level,
+                values_per_frame,
+                bytes_per_frame,
+                ctx,
+            )?,
+            validity,
+        )
+    }
+
     /// Compress a [`PrimitiveArray`] using Zstd.
     pub fn from_primitive(
         parray: &PrimitiveArray,
@@ -598,6 +623,37 @@ fn collect_valid_primitive(
         .execute_mask(parray.as_ref().len(), ctx)?;
     let result = parray.filter(mask)?.execute::<PrimitiveArray>(ctx)?;
     Ok(result)
+}
+
+/// Returns the index of the first value of each frame.
+///
+/// `value_byte_starts` holds the offset of each value in a stream of `total_bytes` bytes. A frame
+/// is closed before it would hold more than `values_per_frame` values or, with a
+/// `bytes_per_frame`, more than that many bytes. A frame always holds at least one value, so a
+/// value larger than `bytes_per_frame` gets a frame of its own.
+fn frame_value_starts(
+    value_byte_starts: &[usize],
+    total_bytes: usize,
+    values_per_frame: usize,
+    bytes_per_frame: Option<usize>,
+) -> Vec<usize> {
+    let n_values = value_byte_starts.len();
+    let Some(bytes_per_frame) = bytes_per_frame else {
+        return (0..n_values).step_by(values_per_frame).collect();
+    };
+
+    let mut starts = vec![0];
+    let mut frame_start = 0;
+    for i in 1..n_values {
+        let value_end = value_byte_starts.get(i + 1).copied().unwrap_or(total_bytes);
+        if i - frame_start >= values_per_frame
+            || value_end - value_byte_starts[frame_start] > bytes_per_frame
+        {
+            starts.push(i);
+            frame_start = i;
+        }
+    }
+    starts
 }
 
 fn collect_valid_vbv(
@@ -1129,7 +1185,10 @@ impl ZstdData {
             compressed.shrink_to_fit();
             frame_metas.push(ZstdFrameMetadata {
                 uncompressed_size: uncompressed.len() as u64,
-                n_values: values_per_frame.min(n_values - i * values_per_frame) as u64,
+                // A caller whose frames are not all `values_per_frame` values long has more frames
+                // than this expects, and sets the count itself.
+                n_values: values_per_frame.min(n_values.saturating_sub(i * values_per_frame))
+                    as u64,
             });
             frames.push(ByteBuffer::from(compressed));
         }
@@ -1251,7 +1310,7 @@ impl ZstdData {
         values_per_frame: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
-        Self::from_var_bin_view_impl(vbv, level, values_per_frame, true, ctx)
+        Self::from_var_bin_view_impl(vbv, level, values_per_frame, None, true, ctx)
     }
 
     /// Creates a ZstdArray from a VarBinView array without using a dictionary.
@@ -1273,13 +1332,45 @@ impl ZstdData {
         values_per_frame: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
-        Self::from_var_bin_view_impl(vbv, level, values_per_frame, false, ctx)
+        Self::from_var_bin_view_impl(vbv, level, values_per_frame, None, false, ctx)
+    }
+
+    /// Creates a ZstdArray from a VarBinView array without using a dictionary, bounding each frame
+    /// by its uncompressed bytes as well as by its number of values.
+    ///
+    /// A frame is closed before it would hold more than `values_per_frame` values or more than
+    /// `bytes_per_frame` bytes of the stream that is compressed: the valid values, each with its
+    /// length prefix. A value that is larger than `bytes_per_frame` gets a frame of its own. The
+    /// bound is measured on that stream, so it does not depend on nulls or on bytes of the input's
+    /// buffers that no value references.
+    ///
+    /// # Arguments
+    /// * `vbv` - The VarBinView array to compress
+    /// * `level` - Zstd compression level (0 = default, negative = fast, positive = better compression)
+    /// * `values_per_frame` - Maximum number of values per frame (0 = no limit)
+    /// * `bytes_per_frame` - Maximum uncompressed bytes per frame
+    pub fn from_var_bin_view_without_dict_bounded(
+        vbv: &VarBinViewArray,
+        level: i32,
+        values_per_frame: usize,
+        bytes_per_frame: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
+        Self::from_var_bin_view_impl(
+            vbv,
+            level,
+            values_per_frame,
+            Some(bytes_per_frame),
+            false,
+            ctx,
+        )
     }
 
     fn from_var_bin_view_impl(
         vbv: &VarBinViewArray,
         level: i32,
         values_per_frame: usize,
+        bytes_per_frame: Option<usize>,
         use_dictionary: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
@@ -1309,14 +1400,20 @@ impl ZstdData {
             n_values
         };
 
-        let frame_byte_starts = (0..n_values)
-            .step_by(values_per_frame)
-            .map(|i| value_byte_indices[i])
+        let frame_value_starts = frame_value_starts(
+            &value_byte_indices,
+            value_bytes.len(),
+            values_per_frame,
+            bytes_per_frame,
+        );
+        let frame_byte_starts = frame_value_starts
+            .iter()
+            .map(|&i| value_byte_indices[i])
             .collect::<Vec<_>>();
         let Frames {
             dictionary,
             frames,
-            frame_metas,
+            mut frame_metas,
         } = Self::compress_values(
             value_bytes.as_slice(),
             &frame_byte_starts,
@@ -1325,6 +1422,12 @@ impl ZstdData {
             n_values,
             use_dictionary,
         )?;
+        // `compress_values` assumes every frame holds `values_per_frame` values, which a byte
+        // bound breaks.
+        for (i, frame_meta) in frame_metas.iter_mut().enumerate() {
+            let stop = frame_value_starts.get(i + 1).copied().unwrap_or(n_values);
+            frame_meta.n_values = (stop - frame_value_starts[i]) as u64;
+        }
 
         let metadata = ZstdMetadata {
             dictionary_size: dictionary

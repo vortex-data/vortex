@@ -102,6 +102,13 @@ pub(crate) fn pco_fixed_nbytes_chunks(
     Ok(valid_count.div_ceil(pco::DEFAULT_MAX_PAGE_N).max(1))
 }
 
+/// The uncompressed bytes that a Zstd frame of string or binary values holds at most.
+///
+/// A read of a few rows decompresses whole frames, so a frame of 8,192 wide values makes it
+/// decompress far more than it needs.
+#[cfg(feature = "zstd")]
+pub(crate) const ZSTD_FRAME_BYTES: usize = 1 << 20;
+
 /// Byte width of narrowed 0-based patch indices (`0..len`).
 pub(crate) fn sparse_index_width(len: usize) -> usize {
     PType::min_unsigned_ptype_for_value(len.saturating_sub(1) as u64).byte_width()
