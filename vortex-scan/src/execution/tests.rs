@@ -16,6 +16,7 @@ use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
@@ -47,12 +48,14 @@ use vortex_expr::lit;
 use vortex_expr::lt;
 use vortex_expr::lt_eq;
 use vortex_expr::not;
+use vortex_expr::not_eq;
 use vortex_expr::numeric;
 use vortex_expr::or;
 use vortex_expr::pack;
 use vortex_expr::root;
 use vortex_expr::stats;
 use vortex_functions::expr::dynamic;
+use vortex_functions::expr::is_nan;
 use vortex_functions::expr::is_null;
 use vortex_functions::expr::list_contains;
 use vortex_functions::expr::zip_expr;
@@ -1401,20 +1404,27 @@ fn prune_planner_handles_unprunable_scans_and_prefetches_all_zone_maps() -> Vort
     Ok(())
 }
 
-/// A table with a nullable struct `s` (containing non-nullable `x`) and a sibling column `y`,
-/// where both `s.x` and `y` have zone maps with min, max, and stored null counts.
+/// A table with a nullable struct `s` (containing `x: i64`, `f: f64`, and nested nullable struct
+/// `b: { x: i64 }?`) and a sibling column `y`, with stored-value zone maps on each leaf column.
+///
+/// In zone 0, `s.f` stores `NaN` in rows hidden by `s` (odd rows), so its stored `nan_count > 0`
+/// even though all visible values are finite; zone 1 has no `NaN`s.
 fn nullable_struct_with_zones(store: &Store) -> VortexResult<PlanRef> {
     let zones = 2;
     let rows = (zones * CHUNK_ROWS) as u64;
     let col_dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let float_dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
 
-    let validity = (0..zones)
-        .map(|_| {
-            store.flat(&BoolArray::from_iter((0..CHUNK_ROWS).map(|row| row % 2 == 0)).into_array())
-        })
-        .collect::<VortexResult<Vec<_>>>()?;
-    let validity =
-        ConcatPlan::try_new(DType::Bool(Nullability::NonNullable), validity)?.into_plan();
+    let make_validity = || -> VortexResult<PlanRef> {
+        let chunks = (0..zones)
+            .map(|_| {
+                store.flat(
+                    &BoolArray::from_iter((0..CHUNK_ROWS).map(|row| row % 2 == 0)).into_array(),
+                )
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        Ok(ConcatPlan::try_new(DType::Bool(Nullability::NonNullable), chunks)?.into_plan())
+    };
 
     let zoned_col = || -> VortexResult<PlanRef> {
         let data = (0..zones)
@@ -1454,23 +1464,95 @@ fn nullable_struct_with_zones(store: &Store) -> VortexResult<PlanRef> {
         .into_plan())
     };
 
-    let s_dtype = DType::Struct(
+    let zoned_float = || -> VortexResult<PlanRef> {
+        let data = (0..zones)
+            .map(|zone| {
+                let first_row = zone * CHUNK_ROWS;
+                let values = Buffer::from_iter((0..CHUNK_ROWS).map(|row| {
+                    if zone == 0 && row % 2 != 0 {
+                        f64::NAN
+                    } else {
+                        (first_row + row) as f64
+                    }
+                }));
+                store.flat(&values.into_array())
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let data = ConcatPlan::try_new(float_dtype.clone(), data)?.into_plan();
+
+        let min = Min.bind(NumericalAggregateOpts::skip_nans());
+        let max = Max.bind(NumericalAggregateOpts::skip_nans());
+        let nan_count = NanCount.bind(EmptyOptions);
+        let table = StructArray::from_fields(&[
+            (
+                min.to_string().as_str(),
+                PrimitiveArray::from_option_iter([Some(0.0f64), Some(1000.0)]).into_array(),
+            ),
+            (
+                max.to_string().as_str(),
+                PrimitiveArray::from_option_iter([Some(998.0f64), Some(1999.0)]).into_array(),
+            ),
+            (
+                nan_count.to_string().as_str(),
+                PrimitiveArray::from_option_iter([Some((CHUNK_ROWS / 2) as u64), Some(0)])
+                    .into_array(),
+            ),
+        ])?
+        .into_array();
+
+        Ok(ZonedPlan::new(
+            data,
+            store.flat(&table)?,
+            CHUNK_ROWS as u64,
+            vec![min, max, nan_count].into(),
+        )
+        .into_plan())
+    };
+
+    let inner_dtype = DType::Struct(
         StructFields::new(["x"].into(), vec![col_dtype.clone()]),
         Nullability::Nullable,
     );
-    let s = struct_plan(rows, s_dtype.clone(), vec![validity, zoned_col()?]);
-    let y = zoned_col()?;
+    let inner_struct = struct_plan(
+        rows,
+        inner_dtype.clone(),
+        vec![make_validity()?, zoned_col()?],
+    );
+    let float_col = zoned_float()?;
+    let outer_dtype = DType::Struct(
+        StructFields::new(
+            ["x", "f", "b"].into(),
+            vec![col_dtype.clone(), float_dtype, inner_dtype],
+        ),
+        Nullability::Nullable,
+    );
+    let outer_struct = struct_plan(
+        rows,
+        outer_dtype.clone(),
+        vec![make_validity()?, zoned_col()?, float_col, inner_struct],
+    );
+    let sibling = zoned_col()?;
     let root_dtype = DType::Struct(
-        StructFields::new(["s", "y"].into(), vec![s_dtype, col_dtype]),
+        StructFields::new(["s", "y"].into(), vec![outer_dtype, col_dtype]),
         Nullability::NonNullable,
     );
 
-    Ok(struct_plan(rows, root_dtype, vec![s, y]))
+    Ok(struct_plan(rows, root_dtype, vec![outer_struct, sibling]))
 }
 
 #[rstest]
 #[case::null_check(is_null(get_item("x", get_item("s", root()))), 0)]
+#[case::multi_level_dropped(
+    or(
+        is_null(get_item("x", get_item("s", root()))),
+        not_eq(get_item("x", get_item("s", root())), lit(5i64)),
+    ),
+    0
+)]
+#[case::float_not_eq_dropped(not_eq(get_item("f", get_item("s", root())), lit(5.0f64)), 0)]
 #[case::bound(lt(get_item("x", get_item("s", root())), lit(10i64)), 1)]
+#[case::nested_bound(lt(get_item("x", get_item("b", get_item("s", root()))), lit(10i64)), 1)]
+#[case::float_is_nan(is_nan(get_item("f", get_item("s", root()))), 1)]
 #[case::always_false(lit(false), 1)]
 fn nullable_struct_pruning_plans(
     #[case] filter: Expression,
@@ -1546,5 +1628,31 @@ async fn nullable_struct_scan_prunes_bounds_and_preserves_parent_nulls() -> Vort
         .with_some_filter(Some(is_null(sx).bind(table.dtype())?));
     let actual = collect_scan(projection.dtype().clone(), scan).await?;
     assert_eq!(actual.len(), CHUNK_ROWS);
+
+    // Nested nullable struct `s.b.x < 10` also prunes zone 1 and reads only zone 0.
+    let sbx = get_item("x", get_item("b", get_item("s", root())));
+    let before = store.requests();
+    let scan = builder(&session, &store, &table)?
+        .with_projection(projection.clone())
+        .with_some_filter(Some(lt(sbx, lit(10i64)).bind(table.dtype())?));
+    let actual = collect_scan(projection.dtype().clone(), scan).await?;
+    assert_arrays_eq!(
+        actual,
+        buffer![0i64, 2, 4, 6, 8].into_array(),
+        &mut session.create_execution_ctx()
+    );
+    assert_eq!(store.requests() - before, 5);
+
+    // Hidden `NaN`s in zone 0 keep `AllNonNan` false (conservative), while zone 1 (`nan_count = 0`)
+    // is pruned by `is_nan(s.f)` and exact filtering returns no rows.
+    let sf = get_item("f", get_item("s", root()));
+    let before = store.requests();
+    let scan = builder(&session, &store, &table)?
+        .with_projection(projection.clone())
+        .with_some_filter(Some(is_nan(sf).bind(table.dtype())?));
+    let actual = collect_scan(projection.dtype().clone(), scan).await?;
+    assert_eq!(actual.len(), 0);
+    // Reads the zone map plus zone 0 (`s.validity`, `s.f`, `y`), skipping zone 1.
+    assert_eq!(store.requests() - before, 4);
     Ok(())
 }

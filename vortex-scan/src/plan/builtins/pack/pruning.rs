@@ -17,6 +17,7 @@ use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
 use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
 use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
+use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::compare::Compare;
@@ -30,19 +31,31 @@ use vortex_expr::BoundExpression;
 use vortex_expr::bound;
 use vortex_expr::stats;
 use vortex_expr::stats::stat_fn::StatFn;
+use vortex_functions::dynamic::DynamicComparison;
 
 /// Weakens a proof over masked fields so it can use their stored statistics.
 ///
 /// Every true result still proves that a zone can be skipped. Callers must only invoke this on a
 /// proof that sits in a monotone (`AND`/`OR`) position relative to the root pruning proof.
 pub(super) fn weaken_pruning_proof(proof: BoundExpression) -> VortexResult<BoundExpression> {
-    if matches!(
-        proof.as_opt::<Boolean>(),
-        Some(BooleanOperator::And | BooleanOperator::Or)
-    ) {
+    if let Some(op @ (BooleanOperator::And | BooleanOperator::Or)) =
+        proof.as_opt::<Boolean>().copied()
+    {
         let left = weaken_pruning_proof(proof.child(0).clone())?;
         let right = weaken_pruning_proof(proof.child(1).clone())?;
-        return proof.with_children([left, right]);
+        let left_non_true = is_non_true_literal(&left);
+        let right_non_true = is_non_true_literal(&right);
+        return match op {
+            BooleanOperator::And if left_non_true || right_non_true => {
+                Ok(non_true_literal(proof.dtype()))
+            }
+            BooleanOperator::Or if left_non_true && right_non_true => {
+                Ok(non_true_literal(proof.dtype()))
+            }
+            BooleanOperator::Or if left_non_true && right.dtype() == proof.dtype() => Ok(right),
+            BooleanOperator::Or if right_non_true && left.dtype() == proof.dtype() => Ok(left),
+            _ => proof.with_children([left, right]),
+        };
     }
 
     if !proof.contains::<Mask>()? {
@@ -55,16 +68,37 @@ pub(super) fn weaken_pruning_proof(proof: BoundExpression) -> VortexResult<Bound
 
     // Drop the whole clause. Putting a null placeholder inside `is_null(stat)` would turn
     // an unsupported statistic into a true proof.
-    Ok(if proof.dtype().is_nullable() {
-        bound::lit(Scalar::null(proof.dtype().clone()))
+    Ok(non_true_literal(proof.dtype()))
+}
+
+fn non_true_literal(dtype: &DType) -> BoundExpression {
+    if dtype.is_nullable() {
+        bound::lit(Scalar::null(dtype.clone()))
     } else {
         bound::lit(false)
-    })
+    }
+}
+
+fn is_non_true_literal(expr: &BoundExpression) -> bool {
+    expr.as_opt::<Literal>()
+        .is_some_and(|value| value.as_bool().value() != Some(true))
 }
 
 fn unmask_proof_clause(proof: &BoundExpression) -> VortexResult<Option<BoundExpression>> {
     if let Some(input) = unmasked_stat_input(proof, |agg| agg.is::<AllNonNan>())? {
         return Ok(Some(stats::bound::all_non_nan(input)));
+    }
+
+    if let Some(dynamic) = proof.as_opt::<DynamicComparison>() {
+        let left_bound = match dynamic.operator() {
+            CompareOperator::Lt | CompareOperator::Lte => StatBound::Upper,
+            CompareOperator::Gt | CompareOperator::Gte => StatBound::Lower,
+            CompareOperator::Eq | CompareOperator::NotEq => return Ok(None),
+        };
+        let Some(left) = comparison_operand(proof.child(0), left_bound)? else {
+            return Ok(None);
+        };
+        return Ok(Some(proof.clone().with_children([left])?));
     }
 
     let Some(options) = proof.as_opt::<Compare>() else {
@@ -169,8 +203,11 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::scalar::Scalar;
+    use vortex_array::scalar::ScalarValue;
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_error::VortexResult;
     use vortex_expr::Expression;
+    use vortex_expr::and;
     use vortex_expr::cast;
     use vortex_expr::eq;
     use vortex_expr::gt;
@@ -179,8 +216,10 @@ mod tests {
     use vortex_expr::lt_eq;
     use vortex_expr::mask;
     use vortex_expr::not;
+    use vortex_expr::or;
     use vortex_expr::root;
     use vortex_expr::stats;
+    use vortex_functions::expr::dynamic;
     use vortex_functions::expr::is_null;
 
     use super::weaken_pruning_proof;
@@ -220,6 +259,20 @@ mod tests {
         ),
         unknown()
     )]
+    #[case::and_with_dropped_clause_collapses(
+        and(
+            stats::all_non_nan(masked_input()),
+            eq(max(masked_input()), lit(5.0f64))
+        ),
+        unknown()
+    )]
+    #[case::or_with_dropped_clause_keeps_live_branch(
+        or(
+            eq(max(masked_input()), lit(5.0f64)),
+            lt_eq(max(masked_input()), lit(5.0f64))
+        ),
+        lt_eq(max(root()), lit(5.0f64))
+    )]
     fn uses_only_conservative_facts_from_stored_values(
         #[case] proof: Expression,
         #[case] expected: Expression,
@@ -229,6 +282,32 @@ mod tests {
             weaken_pruning_proof(proof.bind(&dtype)?)?,
             expected.bind(&dtype)?,
         );
+        Ok(())
+    }
+
+    #[test]
+    fn weakens_dynamic_comparison_bounds() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::F64, Nullability::Nullable);
+        let lte = dynamic(
+            CompareOperator::Lte,
+            || Some(ScalarValue::from(5.0f64)),
+            dtype.clone(),
+            false,
+            max(masked_input()),
+        )
+        .bind(&dtype)?;
+        let expected_lte = lte.clone().with_children([max(root()).bind(&dtype)?])?;
+        assert_eq!(weaken_pruning_proof(lte)?, expected_lte);
+
+        let gt = dynamic(
+            CompareOperator::Gt,
+            || Some(ScalarValue::from(5.0f64)),
+            dtype.clone(),
+            false,
+            max(masked_input()),
+        )
+        .bind(&dtype)?;
+        assert_eq!(weaken_pruning_proof(gt)?, unknown().bind(&dtype)?);
         Ok(())
     }
 }

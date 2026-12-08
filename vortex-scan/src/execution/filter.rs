@@ -257,7 +257,7 @@ fn may_prune(plan: &PlanRef) -> VortexResult<bool> {
         return Ok(true);
     };
 
-    let expression = eval.expression().clone().optimize()?;
+    let expression = eval.expression().optimize_recursive()?;
 
     Ok(expression
         .as_opt::<Literal>()
