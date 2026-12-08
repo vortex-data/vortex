@@ -220,11 +220,6 @@ mod tests {
         Ok(())
     }
 
-    /// A constant Boolean mask child must take a metadata-only reduction path (pushing an all-true
-    /// mask into the input encoding, or replacing an all-false mask with a null constant) rather
-    /// than surviving as a `ScalarFn` wrapper that falls through to execution. Asserting the
-    /// optimized encoding makes this fail when the reduction is missing, not just verifying values
-    /// that could pass through the execution fallback.
     #[rstest]
     #[case(true)]
     #[case(false)]
