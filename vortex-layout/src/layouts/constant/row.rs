@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use vortex_array::ArrayContext;
 use vortex_array::ArrayRef;
-use vortex_array::ArrayVTable;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -17,7 +16,6 @@ use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::MapArray;
-use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::StructArray;
@@ -48,13 +46,10 @@ pub(super) async fn repeat_row(
     if !row.dtype().is_nested() || !row.is_valid(0, ctx)? {
         return repeat_scalar(&row, len, ctx);
     }
-    if len == 1 {
-        return encode_nested_row(row, ctx, array_ctx, compressor).await;
-    }
-    if array_ctx.intern(&RunEnd.id()).is_none() || array_ctx.intern(&Primitive.id()).is_none() {
-        return repeat_scalar(&row, len, ctx);
-    }
     let row = encode_nested_row(row, ctx, array_ctx, compressor).await?;
+    if len == 1 {
+        return Ok(row);
+    }
     match row.try_downcast::<Constant>() {
         Ok(constant) => Ok(ConstantArray::new(constant.into_data().into_parts(), len).into_array()),
         Err(row) => Ok(RunEnd::try_new(buffer![len as u64].into_array(), row, ctx)?.into_array()),
