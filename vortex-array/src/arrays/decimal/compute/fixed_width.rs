@@ -15,7 +15,9 @@ use crate::dtype::DType;
 use crate::match_each_decimal_value_type;
 use crate::validity::Validity;
 
-impl FixedWidthArray for Decimal {
+// SAFETY: The buffer contains one aligned canonical integer per row, and each canonical
+// integer's width is a multiple of its alignment.
+unsafe impl FixedWidthArray for Decimal {
     fn byte_width(array: ArrayView<'_, Self>) -> usize {
         array.values_type().byte_width()
     }
@@ -24,8 +26,8 @@ impl FixedWidthArray for Decimal {
         match_each_decimal_value_type!(array.values_type(), |D| { Alignment::of::<D>() })
     }
 
-    fn buffer_handle(array: ArrayView<'_, Self>) -> BufferHandle {
-        array.buffer_handle().clone()
+    fn buffer_handle(array: ArrayView<'_, Self>) -> &BufferHandle {
+        array.data().buffer_handle()
     }
 
     fn into_values(array: DecimalArray) -> ByteBuffer {
@@ -35,28 +37,37 @@ impl FixedWidthArray for Decimal {
     fn with_values(
         dtype: &DType,
         values: ByteBuffer,
-        len: usize,
-        validity: Validity,
-    ) -> VortexResult<DecimalArray> {
-        Self::with_buffer_handle(dtype, BufferHandle::new_host(values), len, validity)
-    }
-
-    fn with_buffer_handle(
-        dtype: &DType,
-        values: BufferHandle,
         _len: usize,
         validity: Validity,
     ) -> VortexResult<DecimalArray> {
         let dtype = *dtype
             .as_decimal_opt()
-            .vortex_expect("FixedWidthArray::with_buffer_handle receives a Decimal dtype");
+            .vortex_expect("FixedWidthArray::with_values receives a Decimal dtype");
 
         // Fixed-width kernels copy values and validity together. Check the new byte layout.
         DecimalArray::try_new_handle_from_trusted_values(
-            values,
+            BufferHandle::new_host(values),
             dtype.canonical_values_type(),
             dtype,
             validity,
         )
+    }
+
+    unsafe fn with_buffer_handle_unchecked(
+        array: ArrayView<'_, Self>,
+        values: BufferHandle,
+        _len: usize,
+        validity: Validity,
+    ) -> DecimalArray {
+        // SAFETY: The source values type matches the decimal dtype, and the caller guarantees
+        // the buffer layout and validity.
+        unsafe {
+            DecimalArray::new_unchecked_handle(
+                values,
+                array.values_type(),
+                array.decimal_dtype(),
+                validity,
+            )
+        }
     }
 }

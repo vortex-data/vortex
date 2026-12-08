@@ -13,7 +13,9 @@ use crate::buffer::BufferHandle;
 use crate::dtype::DType;
 use crate::validity::Validity;
 
-impl FixedWidthArray for Primitive {
+// SAFETY: The buffer contains one aligned PType value per row, and its width equals its
+// required alignment.
+unsafe impl FixedWidthArray for Primitive {
     fn byte_width(array: ArrayView<'_, Self>) -> usize {
         array.ptype().byte_width()
     }
@@ -22,8 +24,8 @@ impl FixedWidthArray for Primitive {
         Alignment::new(array.ptype().byte_width())
     }
 
-    fn buffer_handle(array: ArrayView<'_, Self>) -> BufferHandle {
-        array.buffer_handle().clone()
+    fn buffer_handle(array: ArrayView<'_, Self>) -> &BufferHandle {
+        array.data().buffer_handle()
     }
 
     fn into_values(array: PrimitiveArray) -> ByteBuffer {
@@ -43,12 +45,13 @@ impl FixedWidthArray for Primitive {
         ))
     }
 
-    fn with_buffer_handle(
-        dtype: &DType,
+    unsafe fn with_buffer_handle_unchecked(
+        array: ArrayView<'_, Self>,
         values: BufferHandle,
         _len: usize,
         validity: Validity,
-    ) -> VortexResult<PrimitiveArray> {
-        PrimitiveArray::try_from_buffer_handle(values, dtype.as_ptype(), validity)
+    ) -> PrimitiveArray {
+        // SAFETY: The caller guarantees the buffer layout and validity for the source PType.
+        unsafe { PrimitiveArray::new_unchecked_from_handle(values, array.ptype(), validity) }
     }
 }

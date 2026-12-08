@@ -6,8 +6,10 @@
 use std::ops::Range;
 
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 
 use super::FixedWidthArray;
+use super::array::validate_validity;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::array::ArrayView;
@@ -15,21 +17,32 @@ use crate::arrays::slice::SliceReduce;
 
 impl<V: FixedWidthArray> SliceReduce for V {
     fn slice(array: ArrayView<'_, Self>, range: Range<usize>) -> VortexResult<Option<ArrayRef>> {
+        vortex_ensure!(
+            range.start < range.end && range.end <= array.len(),
+            "Slice range must be non-empty and within {} rows, got {range:?}",
+            array.len(),
+        );
+
         let byte_width = V::byte_width(array);
         let byte_range = range.start * byte_width..range.end * byte_width;
-
-        // Relax over-aligned buffers to `required` (zero-copy) so `BufferHandle::slice` does not
-        // panic on row boundaries.
-        let required = V::required_alignment(array);
         let buffer = V::buffer_handle(array);
-        let values = if buffer.alignment() > required {
-            buffer.ensure_aligned(required)?.slice(byte_range)
-        } else {
+        let values = if buffer.alignment().is_offset_aligned(byte_range.start) {
             buffer.slice(byte_range)
+        } else {
+            // This row boundary satisfies the required alignment but not the declared alignment.
+            buffer
+                .clone()
+                .ensure_aligned(V::required_alignment(array))?
+                .slice(byte_range)
         };
 
-        let validity = array.validity()?.slice(range.clone())?;
-        let sliced = V::with_buffer_handle(array.dtype(), values, range.len(), validity)?;
+        let len = range.len();
+        let validity = array.validity()?.slice(range)?;
+        validate_validity(&validity, len)?;
+
+        // SAFETY: The in-bounds row slice preserves the source layout and contains `len` records.
+        // The validity was sliced to the same range and checked above.
+        let sliced = unsafe { V::with_buffer_handle_unchecked(array, values, len, validity) };
 
         Ok(Some(sliced.into_array()))
     }
@@ -49,12 +62,16 @@ mod tests {
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::DecimalArray;
+    use crate::arrays::FixedSizeBinary;
     use crate::arrays::FixedSizeBinaryArray;
+    use crate::arrays::Primitive;
     use crate::arrays::PrimitiveArray;
+    use crate::arrays::slice::SliceReduce;
     use crate::assert_arrays_eq;
     use crate::buffer::BufferHandle;
     use crate::dtype::DecimalDType;
     use crate::dtype::PType;
+    use crate::optimizer::ArrayOptimizer;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -120,5 +137,25 @@ mod tests {
         assert_arrays_eq!(sliced, expected, &mut ctx);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_slice_preserves_overalignment_at_aligned_start() -> VortexResult<()> {
+        let array = overaligned_primitive()?;
+        let sliced = array.slice(0..2)?.optimize_ctx(&SESSION)?;
+
+        assert_eq!(
+            sliced.as_::<Primitive>().buffer_handle().alignment(),
+            Alignment::DEFAULT_ALIGNMENT,
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_slice_rejects_out_of_bounds_range_at_zero_width() {
+        let array = FixedSizeBinaryArray::from_iter([b"", b""], 0);
+
+        assert!(<FixedSizeBinary as SliceReduce>::slice(array.as_view(), 1..3).is_err());
     }
 }
