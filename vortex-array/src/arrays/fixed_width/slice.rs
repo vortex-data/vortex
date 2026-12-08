@@ -42,7 +42,7 @@ impl<V: FixedWidthArray> SliceReduce for V {
 
         // SAFETY: The in-bounds row slice preserves the source layout and contains `len` records.
         // The validity was sliced to the same range and checked above.
-        let sliced = unsafe { V::with_buffer_handle_unchecked(array, values, len, validity) };
+        let sliced = unsafe { V::with_buffer_handle_unchecked(array, values, len, validity)? };
 
         Ok(Some(sliced.into_array()))
     }

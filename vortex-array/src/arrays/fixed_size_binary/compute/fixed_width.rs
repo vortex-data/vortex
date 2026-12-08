@@ -52,10 +52,22 @@ unsafe impl FixedWidthArray for FixedSizeBinary {
         values: BufferHandle,
         len: usize,
         validity: Validity,
-    ) -> FixedSizeBinaryArray {
+    ) -> VortexResult<FixedSizeBinaryArray> {
+        let byte_width = array.byte_width();
+        let required = FixedSizeBinaryArray::required_alignment(byte_width);
+
+        // The wire format requires declared alignment even when the pointer is already aligned.
+        let values = if values.is_aligned_to(required) {
+            values
+        } else {
+            values.ensure_aligned(required)?
+        };
+
         // SAFETY: The caller guarantees the buffer layout and validity for the source byte width.
-        unsafe {
-            FixedSizeBinaryArray::new_unchecked_handle(values, array.byte_width(), validity, len)
-        }
+        let rebuilt = unsafe {
+            FixedSizeBinaryArray::new_unchecked_handle(values, byte_width, validity, len)
+        };
+
+        Ok(rebuilt)
     }
 }

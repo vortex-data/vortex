@@ -54,7 +54,7 @@ fn mask_with_validity<V: FixedWidthArray>(
 
     // SAFETY: The source values are unchanged, and any validity array was checked above to
     // contain one non-nullable boolean per source row.
-    let masked = unsafe { V::with_buffer_handle_unchecked(array, values, len, validity) };
+    let masked = unsafe { V::with_buffer_handle_unchecked(array, values, len, validity)? };
 
     Ok(Some(masked.into_array()))
 }
