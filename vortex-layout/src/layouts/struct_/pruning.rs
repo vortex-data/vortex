@@ -119,12 +119,12 @@ mod tests {
     use futures::TryStreamExt;
     use futures::stream;
     use rstest::rstest;
+    use vortex_aggregates::null_count::NullCount;
     use vortex_array::ArrayContext;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::AggregateFnVTable as _;
-    use vortex_array::aggregate_fn::fns::null_count::NullCount;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::assert_arrays_eq;
