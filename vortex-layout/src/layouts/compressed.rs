@@ -144,6 +144,7 @@ impl LayoutStrategy for CompressingStrategy {
                         };
 
                     let compressed = compressor.compress_chunk(&chunk, &mut ctx)?;
+                    compressed.statistics().inherit_from(chunk.statistics());
                     let compressed_size = compressed.nbytes();
                     backpressure.record_ratio(uncompressed_size, compressed_size);
 
@@ -177,14 +178,23 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use rstest::rstest;
     use vortex_array::ArrayContext;
     use vortex_array::ArrayRef;
     use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
+    use vortex_array::MaskFuture;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
+    use vortex_array::stats::StatsProviderExt;
+    use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
+    use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_expr::root;
     use vortex_io::runtime::single::block_on;
     use vortex_io::runtime::tokio::TokioRuntime;
     use vortex_io::session::RuntimeSessionExt;
@@ -197,6 +207,7 @@ mod tests {
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
+    use crate::test::SESSION;
     use crate::test::new_session;
 
     const CHUNK_LEN: usize = 1024;
@@ -258,6 +269,76 @@ mod tests {
         .await
         .expect("compression write stalled")?;
         assert_eq!(layout.row_count(), 10);
+        Ok(())
+    }
+
+    /// Write `array` through a compressing flat layout and read it back.
+    fn round_trip(array: ArrayRef) -> VortexResult<ArrayRef> {
+        block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            let segments = Arc::new(TestSegments::default());
+            let (ptr, eof) = SequenceId::root().split();
+            // A compressor that rebuilds the array, dropping any stats computed on its input.
+            let compressor = |chunk: &ArrayRef, ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> {
+                let values = chunk
+                    .clone()
+                    .execute::<PrimitiveArray>(ctx)?
+                    .into_buffer::<i64>();
+                Ok(PrimitiveArray::new(values, Validity::NonNullable).into_array())
+            };
+            let layout = CompressingStrategy::new(FlatLayoutStrategy::default(), compressor)
+                .write_stream(
+                    LayoutWriterContext::new(ArrayContext::empty()),
+                    Arc::<TestSegments>::clone(&segments),
+                    array.to_array_stream().sequenced(ptr),
+                    eof,
+                    &session,
+                )
+                .await?;
+
+            let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+            let expr = root().bind(reader.dtype())?;
+            reader
+                .projection_evaluation(
+                    &(0..layout.row_count()),
+                    &expr,
+                    MaskFuture::new_true(usize::try_from(layout.row_count())?),
+                )?
+                .await
+        })
+    }
+
+    #[rstest]
+    #[case::strict(buffer![1i64, 2, 3, 5].into_array(), true, true, 1, 5, 11)]
+    #[case::sorted(buffer![1i64, 2, 2, 5].into_array(), true, false, 1, 5, 10)]
+    #[case::unsorted(buffer![3i64, 1, 2, 5].into_array(), false, false, 1, 5, 11)]
+    fn persists_stats(
+        #[case] array: ArrayRef,
+        #[case] sorted: bool,
+        #[case] strict: bool,
+        #[case] min: i64,
+        #[case] max: i64,
+        #[case] sum: i64,
+    ) -> VortexResult<()> {
+        let result = round_trip(array)?;
+        let stats = result.statistics();
+        assert_eq!(stats.get_bool(Stat::IsSorted), Precision::Exact(sorted));
+        assert_eq!(
+            stats.get_bool(Stat::IsStrictSorted),
+            Precision::Exact(strict)
+        );
+        assert_eq!(
+            stats.get_as::<bool>(Stat::IsConstant),
+            Precision::Exact(false)
+        );
+        assert_eq!(stats.get_as::<i64>(Stat::Min), Precision::Exact(min));
+        assert_eq!(stats.get_as::<i64>(Stat::Max), Precision::Exact(max));
+        assert_eq!(stats.get_as::<i64>(Stat::Sum), Precision::Exact(sum));
+        assert_eq!(stats.get_as::<u64>(Stat::NullCount), Precision::Exact(0));
+        assert_eq!(
+            stats.get_as::<u64>(Stat::UncompressedSizeInBytes),
+            Precision::Exact(32)
+        );
         Ok(())
     }
 }

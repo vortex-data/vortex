@@ -207,6 +207,8 @@ mod tests {
     use vortex_array::scalar_fn::builtin::compare::CompareKernel;
     use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
@@ -558,6 +560,39 @@ mod tests {
                 op,
                 CompareMode::TOTAL_ORDER,
             )?;
+            assert_arrays_eq!(got, want, &mut ctx);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sorted_bitpacked_uses_binary_search_path() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let prim = PrimitiveArray::from_iter(0u32..2048);
+        let packed = BitPackedData::encode(&prim.clone().into_array(), 11, &mut ctx)?.into_array();
+        packed
+            .statistics()
+            .set(Stat::IsStrictSorted, Precision::exact(true));
+
+        for (needle, op) in [
+            (2048u32, CompareOperator::Lt),
+            (500u32, CompareOperator::Lt),
+        ] {
+            let rhs = ConstantArray::new(needle, prim.len()).into_array();
+            let got = packed
+                .clone()
+                .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?
+                .execute::<vortex_array::ArrayRef>(&mut ctx)?;
+            if needle == 2048 {
+                assert!(
+                    got.as_constant().is_some(),
+                    "sorted binary search returns ConstantArray for uniform in-width comparison"
+                );
+            }
+            let want = prim
+                .clone()
+                .into_array()
+                .compare(rhs, op, CompareMode::TOTAL_ORDER)?;
             assert_arrays_eq!(got, want, &mut ctx);
         }
         Ok(())
