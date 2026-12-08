@@ -91,6 +91,7 @@ rstest = { workspace = true }
 serde_json = { workspace = true }
 serde_test = { workspace = true }
 test-with = { workspace = true }
+vortex-aggregates = { path = "../vortex-aggregates" }
 vortex-array = { path = ".", features = [
     "_test-harness",
     "table-display",
@@ -107,22 +108,6 @@ harness = false
 
 [[bench]]
 name = "block_program"
-harness = false
-
-[[bench]]
-name = "aggregate_max"
-harness = false
-
-[[bench]]
-name = "aggregate_sum"
-harness = false
-
-[[bench]]
-name = "aggregate_grouped"
-harness = false
-
-[[bench]]
-name = "aggregate_definedness"
 harness = false
 
 [[bench]]
@@ -317,10 +302,6 @@ name = "widen_decimal"
 harness = false
 
 [[bench]]
-name = "run_end_null_count"
-harness = false
-
-[[bench]]
 name = "primitive_majority_candidate"
 harness = false
 
@@ -341,13 +322,5 @@ name = "run_end_filter"
 harness = false
 
 [[bench]]
-name = "run_end_sum"
-harness = false
-
-[[bench]]
 name = "run_end_decode_primitive"
-harness = false
-
-[[bench]]
-name = "is_compound_sorted"
 harness = false

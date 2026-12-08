@@ -12,11 +12,11 @@
 //! up to 0.88.0 wrote them over the stored values, so their null counts miss the struct's nulls,
 //! and no file records whether a zone map excludes hidden values.
 
+use vortex_aggregates::all_non_nan::AllNonNan;
+use vortex_aggregates::bounded_max::BoundedMax;
+use vortex_aggregates::bounded_min::BoundedMin;
+use vortex_aggregates::nan_count::NanCount;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
-use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
-use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
-use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
@@ -196,9 +196,9 @@ fn unmasked_stat_input(
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use vortex_aggregates::max::Max;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
-    use vortex_array::aggregate_fn::fns::max::Max;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;

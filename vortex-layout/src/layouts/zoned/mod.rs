@@ -151,15 +151,11 @@ impl VTable for Zoned {
         session: &VortexSession,
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
-        // The reader prunes with the first zone map and ignores the others, which only prunes
-        // less. The zone table already has the schema of the zone map, so it is read as it is.
+        // Each zone table already has the schema of its zone map, so it is read as it is.
         ZonedReader::new_reader(
             layout,
-            layout
-                .zone_maps
-                .first()
-                .vortex_expect("a zoned layout has a zone map"),
-            root(),
+            &layout.zone_maps,
+            &root(),
             name,
             segment_source,
             session,
@@ -209,8 +205,8 @@ impl ZonedLayout {
     /// Create a zoned layout from a data child and its zone maps, each a zone-map child, its zone
     /// length, and the aggregate functions it stores.
     ///
-    /// Readers and plans prune with the first zone map only, and a layout with several cannot
-    /// be serialized yet.
+    /// A reader prunes with every zone map. A plan prunes with the first only, and a layout
+    /// with several cannot be serialized yet.
     pub(crate) fn try_new_with_zone_maps(
         data: LayoutRef,
         zone_maps: impl IntoIterator<Item = (LayoutRef, NonZeroUsize, Arc<[AggregateFnRef]>)>,

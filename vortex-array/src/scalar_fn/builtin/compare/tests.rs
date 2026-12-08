@@ -16,8 +16,6 @@ use vortex_session::VortexSession;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
-use crate::aggregate_fn::fns::is_constant::is_constant;
-use crate::aggregate_fn::fns::is_constant::supports_is_constant;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
@@ -1733,11 +1731,6 @@ fn fixed_size_binary_compare_nested() -> VortexResult<()> {
         &mut ctx
     );
 
-    // Fixed-size list of fixed-size binary values exercises nested compare and `is_constant`.
-    let elements = FixedSizeBinaryArray::from_iter([b"aa", b"bb", b"aa", b"bb"], 2).into_array();
-    let fsl = FixedSizeListArray::try_new(elements, 2, Validity::NonNullable, 2)?.into_array();
-    assert!(is_constant(&fsl, &mut ctx)?);
-
     Ok(())
 }
 
@@ -1761,9 +1754,6 @@ fn comparable_fixed_size_binary() -> VortexResult<()> {
     assert!(comparable(&fsl_fsb));
     assert!(comparable(&struct_fsb));
     assert!(comparable(&map_fsb));
-    assert!(supports_is_constant(&fsl_fsb));
-    assert!(supports_is_constant(&list_fsb));
-    assert!(supports_is_constant(&map_fsb));
 
     let opts = CompareOptions::from(CompareOperator::Lt);
     assert!(Compare.supports(&|_, _| false, &opts, &[fsb.clone(), fsb.as_nullable()]));

@@ -7,8 +7,12 @@ use std::sync::Arc;
 
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
+use vortex_error::VortexResult;
+use vortex_expr::BoundExpression;
+use vortex_expr::stats::bind::binds_any_stat;
 
 use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
+use crate::layouts::zoned::zone_map::ZoneMapStatsBinder;
 
 /// One zone map of a layout: its zone length and the aggregates its table stores for each zone.
 #[derive(Clone, Debug)]
@@ -59,5 +63,23 @@ impl ZoneMapSpec {
                 .table_dtype
                 .as_struct_fields_opt()
                 .is_some_and(|fields| fields.nfields() > 0)
+    }
+
+    /// Whether the table stores a statistic that `predicate` reads, where `predicate` is a
+    /// pruning predicate over a column of `column_dtype`.
+    ///
+    /// A zone map that stores none proves nothing about `predicate`, so its table need not be
+    /// read. Only the schema of the table decides this.
+    pub(super) fn stores_stat_of(
+        &self,
+        column_dtype: &DType,
+        predicate: &BoundExpression,
+    ) -> VortexResult<bool> {
+        let binder = ZoneMapStatsBinder {
+            column_dtype,
+            table_dtype: &self.table_dtype,
+            aggregate_fns: &self.aggregate_fns,
+        };
+        binds_any_stat(predicate, &binder)
     }
 }

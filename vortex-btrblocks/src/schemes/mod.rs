@@ -21,6 +21,8 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::PrimitiveArray;
+#[cfg(feature = "zstd")]
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
@@ -100,6 +102,43 @@ pub(crate) fn pco_fixed_nbytes_chunks(
     }
     let valid_count = data.array().valid_count(exec_ctx)?;
     Ok(valid_count.div_ceil(pco::DEFAULT_MAX_PAGE_N).max(1))
+}
+
+#[cfg(feature = "zstd")]
+const ZSTD_VAR_BIN_VIEW_TARGET_FRAME_BYTES: u64 = 1 << 20;
+
+#[cfg(feature = "zstd")]
+const ZSTD_VAR_BIN_VIEW_MAX_VALUES_PER_FRAME: usize = 8192;
+
+/// Chooses the Zstd frame row count for a [`VarBinViewArray`] so wide values stay near 1 MiB
+/// uncompressed per frame while narrow values keep 8,192 values per frame.
+///
+/// The average is taken over the bytes of the valid values, which are the bytes Zstd compresses.
+/// The data buffers can also hold bytes that no row references, even after compaction, which
+/// keeps buffers that are mostly referenced.
+#[cfg(feature = "zstd")]
+pub(crate) fn zstd_var_bin_view_values_per_frame(
+    input: &VarBinViewArray,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<usize> {
+    let mask = input.validity()?.execute_mask(input.len(), exec_ctx)?;
+    let valid_count = mask.true_count();
+    if valid_count == 0 {
+        return Ok(ZSTD_VAR_BIN_VIEW_MAX_VALUES_PER_FRAME);
+    }
+    let value_bytes: u64 = input
+        .views()
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| mask.value(i))
+        .map(|(_, view)| u64::from(view.len()))
+        .sum();
+    let avg_value_bytes = value_bytes.div_ceil(valid_count as u64).max(1);
+    Ok(
+        usize::try_from(ZSTD_VAR_BIN_VIEW_TARGET_FRAME_BYTES / avg_value_bytes)
+            .unwrap_or(usize::MAX)
+            .clamp(1, ZSTD_VAR_BIN_VIEW_MAX_VALUES_PER_FRAME),
+    )
 }
 
 /// Byte width of narrowed 0-based patch indices (`0..len`).
@@ -386,6 +425,8 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
+    #[cfg(feature = "zstd")]
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::PType;
     use vortex_compressor::scheme::CompressionEstimate;
@@ -393,16 +434,24 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_sparse::Sparse;
     use vortex_sparse::SparseExt as _;
+    #[cfg(feature = "zstd")]
+    use vortex_zstd::Zstd;
 
+    #[cfg(feature = "zstd")]
+    use super::ZSTD_VAR_BIN_VIEW_MAX_VALUES_PER_FRAME;
     use super::encode_null_dominated_sparse;
     use super::sparse_byte_ratio;
     use super::sparse_index_width;
+    #[cfg(feature = "zstd")]
+    use super::zstd_var_bin_view_values_per_frame;
     use crate::ArrayAndStats;
     use crate::CascadingCompressor;
     use crate::CompressorContext;
     use crate::Encoded;
     use crate::SESSION;
     use crate::Scheme;
+    #[cfg(feature = "zstd")]
+    use crate::schemes::string;
 
     #[test]
     fn test_null_dominated_sparse_sample_keeps_null_fill_and_full_index_width() -> VortexResult<()>
@@ -476,5 +525,55 @@ mod tests {
             EstimateVerdict::Ratio(ratio) => assert!((ratio - 412_500.0 / 64_000.0).abs() < 1e-12),
             other => panic!("expected Ratio, got {other:?}"),
         }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_zstd_var_bin_view_values_per_frame() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+
+        // Narrow strings keep the 8,192-row maximum.
+        let narrow = VarBinViewArray::from_iter_str((0..1_024).map(|i| format!("short-val-{i}")));
+        assert_eq!(
+            zstd_var_bin_view_values_per_frame(&narrow, &mut ctx)?,
+            ZSTD_VAR_BIN_VIEW_MAX_VALUES_PER_FRAME
+        );
+
+        // Wide strings (~4 KiB each, 4 MiB total) target ~1 MiB per frame (~256 values/frame).
+        let pad = "a".repeat(4092);
+        let wide = VarBinViewArray::from_iter_str((0..1_024).map(|i| format!("{i:04}{pad}")));
+        assert_eq!(zstd_var_bin_view_values_per_frame(&wide, &mut ctx)?, 256);
+
+        let compressed = CascadingCompressor::new(vec![&string::ZstdScheme])
+            .compress(&wide.clone().into_array(), &mut ctx)?;
+        assert!(compressed.is::<Zstd>(), "expected Zstd");
+        assert_eq!(compressed.nbuffers(), 4);
+        assert_arrays_eq!(&compressed, &wide.into_array(), &mut ctx);
+
+        // Sparse nulls do not dilute the per-valid-value average.
+        let sparse_wide_val = "b".repeat(128 << 10);
+        let mostly_null = VarBinViewArray::from_iter_nullable_str(
+            (0..1_024).map(|i| (i < 16).then_some(sparse_wide_val.as_str())),
+        );
+        assert_eq!(
+            zstd_var_bin_view_values_per_frame(&mostly_null, &mut ctx)?,
+            8
+        );
+
+        // Bytes that no row references do not count. The slice keeps the buffers of all 1,024
+        // rows, and 64 values of 16 KiB fill a frame however many of them the buffers hold.
+        let sliced_val = "d".repeat(16 << 10);
+        let sliced = VarBinViewArray::from_iter_str((0..1_024).map(|_| sliced_val.as_str()))
+            .into_array()
+            .slice(0..128)?
+            .execute::<VarBinViewArray>(&mut ctx)?;
+        assert_eq!(zstd_var_bin_view_values_per_frame(&sliced, &mut ctx)?, 64);
+
+        // Values larger than the frame target clamp to 1 value per frame.
+        let huge_val = "c".repeat(2 << 20);
+        let huge = VarBinViewArray::from_iter_str([huge_val.as_str(), huge_val.as_str()]);
+        assert_eq!(zstd_var_bin_view_values_per_frame(&huge, &mut ctx)?, 1);
+
+        Ok(())
     }
 }

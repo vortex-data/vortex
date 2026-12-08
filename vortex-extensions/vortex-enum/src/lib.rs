@@ -32,7 +32,6 @@ mod vtable;
 #[cfg(test)]
 use std::sync::LazyLock;
 
-use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::dtype::session::DTypeSessionExt;
 use vortex_array::session::SessionRegisterExt;
 use vortex_session::VortexSession;
@@ -49,7 +48,7 @@ pub fn initialize(session: &VortexSession) {
     session.dtypes().register(Enum);
     session.register_scalar_fn(EnumToUtf8);
     session.register_scalar_fn(Utf8ToEnum);
-    session.aggregate_fns().register_storage_ordered(Enum);
+    vortex_aggregates::register_storage_ordered(session, Enum);
 }
 
 /// A session with enum support registered for tests.
@@ -64,15 +63,15 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 mod tests {
     use hegel::TestCase;
     use hegel::generators as gs;
+    use vortex_aggregates::is_sorted::IsSorted;
+    use vortex_aggregates::is_sorted::IsSortedOptions;
+    use vortex_aggregates::min_max::min_max;
     use vortex_array::Canonical;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::aggregate_fn::ExtensionStoragePushdown;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
-    use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
-    use vortex_array::aggregate_fn::fns::is_sorted::IsSortedOptions;
-    use vortex_array::aggregate_fn::fns::min_max::min_max;
     use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::PrimitiveArray;

@@ -26,9 +26,6 @@ use crate::ArrayPlugin;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::min_max::MinMaxResult;
-use crate::aggregate_fn::fns::min_max::min_max;
 use crate::arrays::ConstantArray;
 use crate::arrays::ExtensionArray;
 use crate::arrays::Masked;
@@ -336,30 +333,6 @@ fn test_foreign_dtype_rejects_unchecked_narrowing() {
     let dtype = ForeignExtDType::from_parts(*ID, vec![], storage)
         .vortex_expect("foreign dtype preserves stored nullability");
     dtype.with_nullability(NonNullable);
-}
-
-#[test]
-fn test_nullable_only_extension_min_max_preserves_dtype() -> VortexResult<()> {
-    let metadata = DType::Primitive(PType::I32, Nullable);
-    let dtype =
-        ExtDType::try_with_vtable(DeclaredStorage(metadata.clone()), metadata, Nullable)?.erased();
-    let storage = PrimitiveArray::from_option_iter([Some(2i32), None, Some(1)]).into_array();
-    let array = ExtensionArray::try_new(dtype.clone(), storage)?.into_array();
-
-    let mut ctx = VortexSession::empty().create_execution_ctx();
-    let expected = MinMaxResult {
-        min: Scalar::try_extension_ref(dtype.clone(), Scalar::primitive(1i32, Nullable))?,
-        max: Scalar::try_extension_ref(dtype, Scalar::primitive(2i32, Nullable))?,
-    };
-    // The second call reads the cached extrema.
-    for _ in 0..2 {
-        let actual = min_max(&array, &mut ctx, NumericalAggregateOpts::default())?
-            .vortex_expect("array has valid values");
-        assert_eq!(actual.min.dtype(), expected.min.dtype());
-        assert_eq!(actual.max.dtype(), expected.max.dtype());
-        assert_eq!(actual, expected);
-    }
-    Ok(())
 }
 
 #[test]

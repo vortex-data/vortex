@@ -3,13 +3,13 @@
 
 //! Sparse encoding for null-dominated string arrays.
 
+use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
@@ -134,7 +134,8 @@ impl Scheme for NullDominatedSparseScheme {
                 let child_ctx = if sample.len() < value_count {
                     compress_ctx.with_sampling()
                 } else {
-                    compress_ctx
+                    // The compressed values are only measured, so this is still a trial.
+                    compress_ctx.with_trial()
                 };
                 let compressed_sample = compressor.compress_child(
                     &sample,
