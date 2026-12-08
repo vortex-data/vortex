@@ -239,11 +239,13 @@ impl VTable for Dict {
         }
         let array = require_child!(array, array.values(), DictSlots::VALUES => AnyCanonical);
 
+        let all_values_referenced = array.has_all_values_referenced();
         let DictParts { values, codes, .. } = array.into_parts();
 
         Ok(ExecutionResult::done(take_canonical(
             values.as_::<AnyCanonical>(),
             codes.as_::<Primitive>(),
+            all_values_referenced,
             ctx,
         )?))
     }
@@ -307,7 +309,8 @@ impl VTable for Dict {
                 let validity = array.validity()?.execute_mask(array.len(), ctx)?;
                 return append_dict_to_varbinview(codes, values, validity, builder);
             }
-            let canonical = take_canonical(values, codes, ctx)?.into_array();
+            let canonical =
+                take_canonical(values, codes, array.has_all_values_referenced(), ctx)?.into_array();
             canonical.append_to_builder(builder, ctx)?;
             return Ok(());
         }

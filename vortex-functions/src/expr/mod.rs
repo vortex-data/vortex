@@ -598,7 +598,7 @@ pub fn in_list_of_with_mode(
     let element_dtype = if elements.iter().any(Scalar::is_null) {
         element_dtype.as_nullable()
     } else {
-        element_dtype.as_nonnullable()
+        element_dtype.try_as_nonnullable().unwrap_or(element_dtype)
     };
     let mut elements = elements
         .iter()

@@ -488,12 +488,15 @@ pub fn pushdown_complex_filter(
     bind_data: &mut BindState,
     expr: &ExpressionRef,
 ) -> VortexResult<bool> {
-    debug!(%expr, "pushing down expression");
-
     let Some(expr) = try_from_bound_expression(expr, &bind_data.columns)? else {
-        debug!(%expr, "failed to push down expression");
         return Ok(false);
     };
+
+    // DuckDB must keep evaluating the filter if Vortex cannot bind it to the scan dtype.
+    if let Err(error) = expr.return_dtype(&bind_data.dtype) {
+        debug!(%expr, %error, "leaving filter to DuckDB");
+        return Ok(false);
+    }
 
     // Only table filters may be optional, any complex filter is
     // non-optional by definition.
@@ -503,6 +506,7 @@ pub fn pushdown_complex_filter(
 
     debug!(%expr, "pushed down expression");
     bind_data.filters.push(expr);
+
     Ok(true)
 }
 

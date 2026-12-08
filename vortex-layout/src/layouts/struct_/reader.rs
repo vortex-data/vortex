@@ -256,10 +256,12 @@ impl StructReader {
 
         // Expansion can turn `$.a.b` into `mask($.a, is_not_null($)).b`. Optimizing moves the
         // field read below the mask so the partition reads only `a.b`. The scan has already
-        // declared its dtype, so keep the expanded expression if optimization changes its dtype.
+        // declared its dtype, so keep the expanded expression if optimization changes it. The
+        // expanded expression itself can differ: `$.f` of a nullable root is nullable, so its
+        // fields only regain their declared nullability once the partitions step into them.
         let mut expr = if self.dtype().is_nullable()
             && let Some(optimized) = expanded.try_optimize_recursive()?
-            && optimized.dtype() == expanded.dtype()
+            && optimized.dtype() == expr.dtype()
         {
             optimized
         } else {
@@ -1433,6 +1435,19 @@ mod tests {
             PrimitiveArray::from_iter([4i32, 5, 6]),
             &mut ctx
         );
+        Ok(())
+    }
+
+    /// Masking a nullable struct keeps the nullability of its fields.
+    #[rstest]
+    fn test_nullable_struct_projection_masked_to_null(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) -> VortexResult<()> {
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let expr = mask(root(), lit(false)).bind(reader.dtype())?;
+        let project = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        let result = block_on(move |_| project)?;
+        assert_eq!(result.dtype(), expr.dtype());
         Ok(())
     }
 
