@@ -23,6 +23,8 @@ use crate::bound::lit;
 use crate::stats::stat_fn::StatFn;
 use crate::traversal::NodeExt;
 use crate::traversal::Transformed;
+use crate::traversal::TraversalOrder;
+use crate::traversal::pre_order_visit_down;
 
 /// A target that can bind abstract statistics to concrete expressions.
 ///
@@ -72,6 +74,25 @@ pub fn bind_stats<B: StatBinder + ?Sized>(
             }
         })?
         .into_inner())
+}
+
+/// Whether `binder` binds any `vortex.stat` expression in `predicate`.
+///
+/// A predicate none of whose statistics `binder` binds reads only missing statistics from it, so
+/// it proves nothing about the data that `binder` describes.
+pub fn binds_any_stat<B: StatBinder + ?Sized>(
+    predicate: &BoundExpression,
+    binder: &B,
+) -> VortexResult<bool> {
+    let mut binds_any = false;
+    pre_order_visit_down(predicate, |expr| {
+        if expr.is::<StatFn>() && bind_stat_fn(expr, binder)?.is_some() {
+            binds_any = true;
+            return Ok(TraversalOrder::Stop);
+        }
+        Ok(TraversalOrder::Continue)
+    })?;
+    Ok(binds_any)
 }
 
 fn bind_stat_fn(
@@ -202,6 +223,20 @@ mod tests {
         )?;
 
         assert_eq!(bound, or(lit(true), null_bool).bind(&binder.stats_scope)?);
+        Ok(())
+    }
+
+    #[test]
+    fn binds_any_stat_finds_a_bound_stat() -> VortexResult<()> {
+        let binder = TestBinder::new(true);
+        let nan_count = nan_count(col("f")).bind(&binder.input_scope)?;
+        let all_non_nan = all_non_nan(col("f")).bind(&binder.input_scope)?;
+        let no_stat = is_not_null(col("f")).bind(&binder.input_scope)?;
+
+        assert!(binds_any_stat(&nan_count, &binder)?);
+        assert!(!binds_any_stat(&nan_count, &TestBinder::new(false))?);
+        assert!(!binds_any_stat(&all_non_nan, &binder)?);
+        assert!(!binds_any_stat(&no_stat, &binder)?);
         Ok(())
     }
 

@@ -343,3 +343,68 @@ fn a_zone_map_after_an_unreadable_one_prunes() -> VortexResult<()> {
     assert_eq!(kept, Mask::from_iter((0..WRITTEN_ROWS).map(|row| row < 18)));
     Ok(())
 }
+
+/// A zone table is read only for a filter that reads a statistic it stores. `9 <= x < 13` reads
+/// the max and the min, so a table of null counts is left unread and prunes nothing.
+#[rstest]
+#[case::stores_a_statistic(Stat::Max, true)]
+#[case::stores_another_statistic(Stat::NullCount, false)]
+fn a_zone_table_is_read_only_for_a_statistic_it_stores(
+    #[case] stat: Stat,
+    #[case] reads_the_table: bool,
+) -> VortexResult<()> {
+    let segments = Arc::new(TestSegments::default());
+    let layout = write_zoned(&segments, 4, stat)?;
+    let zone_table = layout.slot(1)?.vortex_expect("zones child").segment_ids();
+    let counting = CountingSegmentSource::new(segments);
+
+    let kept = prune(
+        &layout,
+        Arc::new(counting.clone()),
+        (9, 13),
+        0..WRITTEN_ROWS,
+    )?;
+
+    let requested = counting.requested_segments();
+    assert_eq!(
+        zone_table.iter().any(|id| requested.contains(id)),
+        reads_the_table
+    );
+    let first_kept = if reads_the_table { 8 } else { 0 };
+    assert_eq!(
+        kept,
+        Mask::from_iter((0..WRITTEN_ROWS).map(|row| row >= first_kept))
+    );
+    Ok(())
+}
+
+/// Each zone map of a layout is asked on its own. `x < 13` reads the min only, so the table of
+/// maxes is left unread while the min of the 6-row zones prunes the rows from 18.
+#[test]
+fn a_filter_reads_only_the_zone_tables_it_can_use() -> VortexResult<()> {
+    let segments = Arc::new(TestSegments::default());
+    let layout = written_two_zone_maps(&segments)?;
+    let by_max = layout.slot(1)?.vortex_expect("zones child").segment_ids();
+    let by_min = layout.slot(2)?.vortex_expect("zones child").segment_ids();
+    let counting = CountingSegmentSource::new(segments);
+    let source = Arc::new(counting.clone());
+
+    let kept = block_on(|handle| async move {
+        let session = session_with_handle(handle);
+        let reader = layout.new_reader("".into(), source, &session, &Default::default())?;
+        let filter = lt(root(), lit(13)).bind(reader.dtype())?;
+        reader
+            .pruning_evaluation(
+                &(0..WRITTEN_ROWS),
+                &filter,
+                Mask::new_true(usize::try_from(WRITTEN_ROWS)?),
+            )?
+            .await
+    })?;
+
+    let requested = counting.requested_segments();
+    assert!(by_min.iter().all(|id| requested.contains(id)));
+    assert!(!by_max.iter().any(|id| requested.contains(id)));
+    assert_eq!(kept, Mask::from_iter((0..WRITTEN_ROWS).map(|row| row < 18)));
+    Ok(())
+}
