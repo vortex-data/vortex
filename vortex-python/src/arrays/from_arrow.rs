@@ -49,7 +49,14 @@ pub(super) fn from_arrow(obj: &Borrowed<'_, '_, PyAny>) -> PyVortexResult<PyArra
         let (data, field) = array_data_and_field_from_pyarrow(obj)?;
         let array = make_array(data);
         let field = field.with_nullable(array.is_nullable());
-        let array = session().arrow().from_arrow_array(array, &field)?;
+        let arrow = session().arrow();
+        if !has_ordered_dictionary(&field) {
+            arrow
+                .from_arrow_field(&field)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        }
+
+        let array = arrow.from_arrow_array(array, &field)?;
 
         return Ok(PyArrayRef::from(array));
     }

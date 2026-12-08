@@ -54,7 +54,7 @@ def test_array_arrow_round_trip(value: bytes) -> None:
 
 
 def test_scalar_rejects_wrong_width() -> None:
-    with pytest.raises(RuntimeError, match="wrong number of bytes"):
+    with pytest.raises(ValueError, match="wrong number of bytes"):
         vx.scalar(b"ab", dtype=vx.fixed_size_binary(3))
 
 
@@ -105,7 +105,7 @@ def test_ordered_dictionary_import_rejects_fixed_size_binary() -> None:
         vx.DType.from_arrow(arrow.type)
     with pytest.raises(RuntimeError, match="ordered dictionary"):
         vx.array(arrow)
-    with pytest.raises(ValueError, match="ordered dictionary"):
+    with pytest.raises(RuntimeError, match="ordered dictionary"):
         vx.array(pa.chunked_array([arrow]))
 
 

@@ -27,6 +27,7 @@ use pyo3::types::PyTzInfoAccess;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::ConstantArray;
+use vortex::buffer::ByteBuffer;
 use vortex::dtype::BigCast;
 use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
@@ -285,8 +286,13 @@ fn scalar_helper_inner(value: &Bound<'_, PyAny>, dtype: Option<&DType>) -> PyRes
         ));
     }
 
-    // bytes
     if let Ok(bytes) = value.cast::<PyBytes>() {
+        if let Some(dtype @ DType::FixedSizeBinary(..)) = dtype {
+            let value = ScalarValue::Binary(ByteBuffer::copy_from(bytes.as_bytes()));
+            return Scalar::try_new(dtype.clone(), Some(value))
+                .map_err(|error| PyValueError::new_err(error.to_string()));
+        }
+
         return Ok(Scalar::binary(
             bytes.extract::<Vec<u8>>()?,
             Nullability::NonNullable,
