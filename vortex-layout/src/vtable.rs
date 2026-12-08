@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::fmt::Debug;
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::sync::Arc;
 
 use vortex_array::dtype::DType;
@@ -21,6 +23,16 @@ use crate::segments::SegmentSource;
 /// Shared, erased handle to a layout tree node.
 pub type LayoutRef = Arc<dyn DynLayout>;
 
+/// Layout-specific data for a layout that has none.
+#[derive(Clone, Debug)]
+pub struct EmptyLayoutData;
+
+impl Display for EmptyLayoutData {
+    fn fmt(&self, _f: &mut Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
+}
+
 /// Layout-specific behavior for a typed [`Layout`].
 ///
 /// Common fields are stored by [`Layout`]. Implementations own only their layout-specific data,
@@ -28,7 +40,10 @@ pub type LayoutRef = Arc<dyn DynLayout>;
 /// belongs to its [`LayoutPlugin`](crate::LayoutPlugin).
 pub trait VTable: 'static + Clone + Send + Sync + Debug {
     /// Layout-specific data.
-    type LayoutData: 'static + Clone + Send + Sync + Debug;
+    ///
+    /// Its [`Display`] implementation describes the data for people, and the verbose layout tree
+    /// prints it as the node's `metadata`. A layout with nothing worth showing writes nothing.
+    type LayoutData: 'static + Clone + Send + Sync + Debug + Display;
 
     /// Returns the globally unique layout ID.
     fn id(&self) -> LayoutId;

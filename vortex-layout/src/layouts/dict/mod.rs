@@ -47,6 +47,16 @@ pub struct DictData {
     all_values_referenced: bool,
 }
 
+impl std::fmt::Display for DictData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "codes: {}, all_values_referenced: {}",
+            self.codes_dtype, self.all_values_referenced
+        )
+    }
+}
+
 /// A dictionary values child paired with a codes child.
 pub type DictLayout = Layout<Dict>;
 

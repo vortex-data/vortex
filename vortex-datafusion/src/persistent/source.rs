@@ -7,12 +7,15 @@ use std::sync::Weak;
 
 use arrow_schema::SchemaRef;
 use datafusion_common::Result as DFResult;
+use datafusion_common::Statistics;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
+use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_groups::FileGroupPartitioner;
 use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 use datafusion_datasource::file_stream::FileOpener;
 use datafusion_execution::cache::cache_manager::FileMetadataCache;
 use datafusion_execution::object_store::ObjectStoreUrl;
@@ -33,8 +36,9 @@ use datafusion_physical_plan::filter_pushdown::FilterPushdownPropagation;
 use datafusion_physical_plan::filter_pushdown::PushedDown;
 use datafusion_physical_plan::filter_pushdown::PushedDownPredicate;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion_physical_plan::metrics::MetricBuilder;
+use datafusion_physical_plan::metrics::MetricCategory;
 use object_store::ObjectStore;
-use vortex::expr::Expression;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::layout::LayoutReader;
 use vortex::layout::scan::metrics::ScanMetrics;
@@ -57,8 +61,11 @@ use crate::convert::exprs::DefaultExpressionConverter;
 use crate::convert::exprs::ExpressionConverter;
 use crate::persistent::opener::DynamicFilterKey;
 use crate::persistent::pruning::FilePruningCache;
+use crate::persistent::pruning::FilePruningStatistics;
 use crate::persistent::reader::DefaultVortexReaderFactory;
 use crate::persistent::reader::VortexReaderFactory;
+use crate::v2::dynamic_filters::DynamicFilterParts;
+use crate::v2::residual::register_residual_predicate;
 
 /// File scan implementation for reading one or more `.vortex` files.
 ///
@@ -217,7 +224,7 @@ pub struct VortexSource {
     /// The chunks in flight that the V2 scans of all partitions share: about four per core.
     chunk_budget: ChunkBudget,
     /// The Vortex expression of each dynamic filter of the predicate, keyed by the filter.
-    dynamic_filters: Arc<DashMap<DynamicFilterKey, Expression>>,
+    dynamic_filters: Arc<DashMap<DynamicFilterKey, DynamicFilterParts>>,
     expression_converter: Arc<dyn ExpressionConverter>,
     pub(crate) vortex_reader_factory: Option<Arc<dyn VortexReaderFactory>>,
     pub(crate) ordered: bool,
@@ -278,6 +285,9 @@ impl VortexSource {
         let indices = (0..full_schema.fields().len()).collect::<Vec<_>>();
         let projection = ProjectionExprs::from_indices(&indices, full_schema);
         let expression_converter = Arc::new(DefaultExpressionConverter::new(session.clone()));
+        // A V2 scan evaluates the dynamic filter conjuncts that Vortex cannot convert as residual
+        // predicates, which execute in this session.
+        register_residual_predicate(&session);
 
         let vx_metrics_registry = Arc::new(DefaultMetricsRegistry::default());
         let scan_metrics = ScanMetrics::new(vx_metrics_registry.as_ref());
@@ -397,6 +407,73 @@ impl VortexSource {
     /// Returns the predicate this source is going to push down
     pub fn predicate(&self) -> Option<&Arc<dyn PhysicalExpr>> {
         self.vortex_predicate.as_ref()
+    }
+
+    /// Prune before assigning byte ranges, using the same predicate and statistics as the opener.
+    fn prune_file_groups(&self, config: &FileScanConfig) -> Option<Vec<FileGroup>> {
+        if !self.table_schema.table_partition_cols().is_empty() {
+            return None;
+        }
+        let predicate = self.full_predicate.as_ref()?;
+        if !self.file_pruning_cache.is_static(predicate) {
+            return None;
+        }
+        let files = config
+            .file_groups
+            .iter()
+            .flat_map(FileGroup::iter)
+            .collect::<Vec<_>>();
+        if files.is_empty() {
+            return None;
+        }
+        let errors = MetricBuilder::new(&self.df_metrics)
+            .with_category(MetricCategory::Rows)
+            .global_counter("num_predicate_creation_errors");
+        let pruning = self.file_pruning_cache.static_predicate(
+            Arc::clone(predicate),
+            self.table_schema.file_schema(),
+            &errors,
+        )?;
+        let unknown = Arc::new(Statistics::new_unknown(self.table_schema.file_schema()));
+        let statistics = files
+            .iter()
+            .map(|file| {
+                file.statistics
+                    .clone()
+                    .unwrap_or_else(|| Arc::clone(&unknown))
+            })
+            .collect::<Vec<_>>();
+        let statistics =
+            FilePruningStatistics::new(&statistics, Arc::clone(self.table_schema.file_schema()));
+        let keep = match pruning.prune(&statistics) {
+            Ok(keep) => keep,
+            Err(error) => {
+                tracing::debug!(%error, "Ignoring file pruning evaluation error");
+                errors.add(1);
+                return None;
+            }
+        };
+        if keep.len() != files.len() || keep.iter().all(|keep| *keep) {
+            return None;
+        }
+        let mut keep = keep.into_iter();
+        let groups: Vec<FileGroup> = config
+            .file_groups
+            .iter()
+            .filter_map(|group| {
+                let kept: Vec<_> = group
+                    .iter()
+                    .filter(|_| keep.next().unwrap_or(true))
+                    .cloned()
+                    .collect();
+                (!kept.is_empty()).then(|| FileGroup::new(kept))
+            })
+            .collect();
+        if groups.is_empty() {
+            Some(vec![FileGroup::new(vec![])])
+        } else {
+            Some(groups)
+        }
     }
 
     fn create_vortex_opener(
@@ -570,15 +647,39 @@ impl FileSource for VortexSource {
         if config.file_compression_type.is_compressed() {
             return Ok(None);
         }
-        let Some(file_groups) = FileGroupPartitioner::new()
+        let can_prune = self.options.scan_v2
+            && output_ordering.is_none()
+            && config.output_ordering.is_empty()
+            && !config.preserve_order
+            && config.output_partitioning.is_none()
+            && !self.ordered
+            && self.table_schema.table_partition_cols().is_empty()
+            && self
+                .full_predicate
+                .as_ref()
+                .is_some_and(|predicate| self.file_pruning_cache.is_static(predicate));
+        let pruned_groups = can_prune.then(|| self.prune_file_groups(config)).flatten();
+        let input_groups = pruned_groups.as_deref().unwrap_or(&config.file_groups);
+        let file_groups = match FileGroupPartitioner::new()
             .with_target_partitions(target_partitions)
             .with_repartition_file_min_size(repartition_file_min_size)
             .with_preserve_order_within_groups(output_ordering.is_some())
-            .repartition_file_groups(&config.file_groups)
-        else {
-            return Ok(None);
+            .repartition_file_groups(input_groups)
+        {
+            Some(groups) => groups,
+            // Pruning still applies when the remaining data is too small to split.
+            None if pruned_groups.is_some() => input_groups.to_vec(),
+            None => return Ok(None),
         };
-        let mut repartitioned = config.clone();
+        let mut repartitioned = if pruned_groups.is_some() {
+            // Whole-table counts no longer describe the retained files, even when predicate
+            // pushdown is disabled and DataFusion keeps the row filter above the scan.
+            FileScanConfigBuilder::from(config.clone())
+                .with_statistics(config.statistics().to_inexact())
+                .build()
+        } else {
+            config.clone()
+        };
         repartitioned.file_groups = file_groups;
         Ok(Some(repartitioned))
     }
@@ -725,7 +826,9 @@ mod tests {
     use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
     use datafusion_physical_plan::metrics::Count;
     use object_store::memory::InMemory;
+    use rstest::rstest;
     use vortex::VortexSessionDefault;
+    use vortex::expr::Expression;
 
     use super::*;
     use crate::convert::exprs::ProcessedProjection;
@@ -843,6 +946,179 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("expected VortexSource"))?;
 
         assert!(source.ordered);
+        Ok(())
+    }
+
+    fn pruning_test_source() -> VortexSource {
+        let schema = sort_test_schema();
+        let mut source = sort_test_source(schema).with_options(VortexTableOptions {
+            scan_v2: true,
+            ..Default::default()
+        });
+        source.full_predicate = Some(Arc::new(df_expr::BinaryExpr::new(
+            Arc::new(Column::new("a", 0)),
+            Operator::Gt,
+            Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(5)))),
+        )));
+        source
+    }
+
+    fn pruning_test_file(name: &str, value: Precision<ScalarValue>) -> PartitionedFile {
+        let mut statistics = Statistics::new_unknown(&sort_test_schema());
+        statistics.column_statistics[0].min_value = value.clone();
+        statistics.column_statistics[0].max_value = value;
+        PartitionedFile::new(name, 100).with_statistics(Arc::new(statistics))
+    }
+
+    #[rstest]
+    #[case(Operator::Gt, 1, 9)]
+    #[case(Operator::Lt, 9, 1)]
+    fn repartition_prunes_files_before_splitting(
+        #[case] operator: Operator,
+        #[case] excluded_value: i32,
+        #[case] included_value: i32,
+    ) -> anyhow::Result<()> {
+        let mut source = pruning_test_source();
+        source.full_predicate = Some(Arc::new(df_expr::BinaryExpr::new(
+            Arc::new(Column::new("a", 0)),
+            operator,
+            Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(5)))),
+        )));
+        let mut statistics = Statistics::new_unknown(&sort_test_schema());
+        statistics.num_rows = Precision::Exact(600);
+        let files = vec![
+            PartitionedFile::new("unknown", 100),
+            pruning_test_file(
+                "excluded",
+                Precision::Exact(ScalarValue::Int32(Some(excluded_value))),
+            ),
+            pruning_test_file(
+                "included",
+                Precision::Exact(ScalarValue::Int32(Some(included_value))),
+            ),
+            pruning_test_file(
+                "inexact",
+                Precision::Inexact(ScalarValue::Int32(Some(excluded_value))),
+            ),
+            pruning_test_file("null", Precision::Exact(ScalarValue::Null)),
+            pruning_test_file(
+                "wrong-type",
+                Precision::Exact(ScalarValue::Int64(Some(i64::from(excluded_value)))),
+            ),
+        ];
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source.clone()),
+        )
+        .with_statistics(statistics)
+        .with_file_group(FileGroup::new(files))
+        .build();
+        let result = source
+            .repartitioned(4, 0, None, &config)?
+            .ok_or_else(|| anyhow::anyhow!("expected a repartitioned scan"))?;
+        assert_eq!(result.statistics().num_rows, Precision::Inexact(600));
+        let repeated = source
+            .repartitioned(3, 0, None, &result)?
+            .ok_or_else(|| anyhow::anyhow!("expected repeated repartitioning"))?;
+        for result in [&result, &repeated] {
+            let files: Vec<_> = result
+                .file_groups
+                .iter()
+                .flat_map(FileGroup::iter)
+                .collect();
+            assert!(files.iter().all(|file| file.path().as_ref() != "excluded"));
+            for name in ["included", "inexact", "null", "wrong-type", "unknown"] {
+                let mut ranges: Vec<_> = files
+                    .iter()
+                    .filter(|file| file.path().as_ref() == name)
+                    .map(|file| file.range())
+                    .collect();
+                ranges.sort_unstable();
+                let mut end = 0;
+                for (start, next_end) in ranges {
+                    assert_eq!(start, end);
+                    assert!(next_end > start);
+                    end = next_end;
+                }
+                assert_eq!(end, 100);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repartition_pruning_handles_empty_and_unsplit_groups() -> anyhow::Result<()> {
+        let source = pruning_test_source();
+        let excluded = pruning_test_file("excluded", Precision::Exact(ScalarValue::Int32(Some(1))));
+
+        // All files pruned -> single empty file group.
+        let empty_config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source.clone()),
+        )
+        .with_file(excluded.clone())
+        .build();
+        let empty = source
+            .repartitioned(4, 1024, None, &empty_config)?
+            .ok_or_else(|| anyhow::anyhow!("expected the pruned scan"))?;
+        assert_eq!(empty.file_groups.len(), 1);
+        assert!(empty.file_groups[0].is_empty());
+
+        // Remaining files below repartition_file_min_size -> keep surviving groups intact.
+        let multi_config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source.clone()),
+        )
+        .with_file_group(FileGroup::new(vec![excluded]))
+        .with_file_group(FileGroup::new(vec![pruning_test_file(
+            "included-1",
+            Precision::Exact(ScalarValue::Int32(Some(8))),
+        )]))
+        .with_file_group(FileGroup::new(vec![pruning_test_file(
+            "included-2",
+            Precision::Exact(ScalarValue::Int32(Some(9))),
+        )]))
+        .build();
+        let multi = source
+            .repartitioned(4, 1024, None, &multi_config)?
+            .ok_or_else(|| anyhow::anyhow!("expected the pruned scan"))?;
+        let groups: Vec<Vec<&str>> = multi
+            .file_groups
+            .iter()
+            .map(|group| group.iter().map(|file| file.path().as_ref()).collect())
+            .collect();
+        assert_eq!(groups, vec![vec!["included-1"], vec!["included-2"]]);
+        Ok(())
+    }
+
+    #[test]
+    fn repartition_skips_pruning_for_ordered_and_dynamic_scans() -> anyhow::Result<()> {
+        let excluded = pruning_test_file("excluded", Precision::Exact(ScalarValue::Int32(Some(1))));
+        for (ordered, preserve_order) in [(true, false), (false, true)] {
+            let mut source = pruning_test_source();
+            source.ordered = ordered;
+            let config = FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(source.clone()),
+            )
+            .with_preserve_order(preserve_order)
+            .with_file(excluded.clone())
+            .build();
+            assert!(source.repartitioned(4, 1024, None, &config)?.is_none());
+        }
+
+        let mut source = pruning_test_source();
+        source.full_predicate = Some(Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("a", 0)) as PhysicalExprRef],
+            Arc::new(df_expr::Literal::new(ScalarValue::Boolean(Some(false)))),
+        )));
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source.clone()),
+        )
+        .with_file(excluded)
+        .build();
+        assert!(source.repartitioned(4, 1024, None, &config)?.is_none());
         Ok(())
     }
 

@@ -90,7 +90,9 @@ impl ArrayBuiltins for ArrayRef {
     fn fill_null(&self, fill_value: impl Into<Scalar>) -> VortexResult<ArrayRef> {
         let fill_value = fill_value.into();
         if !self.dtype().is_nullable() {
-            return self.cast(FillNull::output_dtype(self.dtype(), fill_value.dtype())?);
+            // There are no nulls to fill, but the fill must still have the input's type.
+            FillNull::output_dtype(self.dtype(), fill_value.dtype())?;
+            return Ok(self.clone());
         }
         Ok(FillNull::try_new(
             self.clone(),

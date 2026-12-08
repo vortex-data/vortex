@@ -30,12 +30,17 @@ use rstest::rstest;
 use tempfile::tempdir;
 use tokio::sync::watch;
 use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::fns::is_compound_sorted::IsCompoundSorted;
+use vortex_array::aggregate_fn::fns::is_compound_sorted::IsCompoundSortedOptions;
+use vortex_array::aggregate_fn::fns::is_compound_sorted::SortDirection;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
@@ -58,6 +63,7 @@ use vortex_array::dtype::BigCast;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::FieldMask;
+use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::MapDType;
 use vortex_array::dtype::Nullability;
@@ -2321,6 +2327,62 @@ async fn test_spawn_writer_writes_between_pushes() -> VortexResult<()> {
     Ok(())
 }
 
+#[rstest]
+#[case::default_buffer(None, false)]
+#[case::small_buffer(Some(16 << 10), true)]
+#[case::no_buffer(Some(0), true)]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_column_buffer_bytes_writes_chunks_while_open(
+    #[case] column_buffer_bytes: Option<u64>,
+    #[case] expect_written_while_open: bool,
+) -> VortexResult<()> {
+    const CHUNK_ROWS: u64 = 1024;
+
+    fn keep_uncompressed(chunk: &ArrayRef, _ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        Ok(chunk.clone())
+    }
+
+    // A single column of 64 chunks of 8 KiB, 512 KiB in all: less than twice the default buffer,
+    // which therefore holds every chunk until the write finishes.
+    let chunks: Vec<ArrayRef> = (0..64)
+        .map(|i| PrimitiveArray::from_iter(i * CHUNK_ROWS..(i + 1) * CHUNK_ROWS).into_array())
+        .collect();
+    let dtype = chunks[0].dtype().clone();
+
+    let mut builder = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+        .with_compressor(keep_uncompressed)
+        .with_row_block_size(CHUNK_ROWS as usize)
+        .with_data_block_target_bytes(None);
+    if let Some(bytes) = column_buffer_bytes {
+        builder = builder.with_column_buffer_bytes(bytes);
+    }
+
+    let mut buf = ByteBufferMut::empty();
+    let mut writer = SESSION
+        .write_options()
+        .with_strategy(builder.build())
+        .writer(&mut buf, dtype.clone());
+    for chunk in &chunks {
+        writer.push(chunk.clone()).await?;
+    }
+    let written_while_open = writer.bytes_written() > crate::MAGIC_BYTES.len() as u64;
+    writer.finish().await?;
+    assert_eq!(written_while_open, expect_written_while_open);
+
+    let actual = SESSION
+        .open_options()
+        .open_buffer(buf)?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    let expected = ChunkedArray::try_new(chunks, dtype)?;
+    assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_encoding_registered_after_write_options() -> VortexResult<()> {
     // A session that does not know about ZigZag yet.
@@ -2837,6 +2899,72 @@ async fn field_file_statistics_reject_unknown_fields() -> VortexResult<()> {
         .write(ByteBufferMut::empty(), array.to_array_stream())
         .await;
     assert!(result.is_err());
+
+    Ok(())
+}
+
+/// Assert that `IsCompoundSorted` is written in the
+/// file stats, and also check that nothing was written
+/// as zone stats.
+#[tokio::test]
+async fn file_footer_contains_is_compound_sorted() -> VortexResult<()> {
+    let session = VortexSession::empty()
+        .with::<EditionSession>()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>();
+
+    crate::register_default_encodings(&session);
+    session.aggregate_fns().register(IsCompoundSorted);
+    for declaration in EDITION_DECLARATIONS {
+        session.register_edition(declaration)?;
+    }
+    session.enable_edition(CORE_2026_08_3)?;
+
+    let numbers = [1u32, 2, 3, 4, 5];
+    let array = StructArray::new(
+        FieldNames::from(["numbers"]),
+        [Buffer::copy_from(numbers).into_array()],
+        numbers.len(),
+        Validity::AllValid,
+    )
+    .into_array();
+
+    let aggregate = IsCompoundSorted.bind(IsCompoundSortedOptions::new([(
+        "numbers",
+        SortDirection::Asc,
+    )]));
+
+    let mut buf = ByteBufferMut::empty();
+    let mut writer = session
+        .write_options()
+        .with_file_statistics(vec![aggregate.clone()])
+        .include_nested_statistics()
+        .disable_editions()
+        .writer(&mut buf, array.dtype().clone());
+
+    for chunk in numbers.chunks(2) {
+        let chunk = StructArray::new(
+            FieldNames::from(["numbers"]),
+            [Buffer::copy_from(chunk).into_array()],
+            chunk.len(),
+            Validity::AllValid,
+        );
+        writer.push(chunk.into_array()).await?;
+    }
+
+    let summary = writer.finish().await?;
+    let statistics = summary
+        .footer()
+        .statistics()
+        .vortex_expect("statistics were written");
+    let (root_stats, _) = statistics
+        .get_by_path(&FieldPath::root())
+        .vortex_expect("root statistics were written");
+
+    assert_eq!(
+        root_stats.get(&aggregate),
+        Precision::exact(Scalar::bool(true, Nullability::NonNullable)),
+    );
 
     Ok(())
 }
@@ -3767,6 +3895,16 @@ async fn test_can_prune_composite_predicates() -> VortexResult<()> {
 
     // Bare comparisons: falsified directly by min/max stats.
     assert!(file.can_prune(&gt(col("age"), lit(30)))?);
+    assert!(file.can_prune_bound(&gt(col("age"), lit(30)).bind(file.dtype())?)?);
+    assert!(!file.can_prune_bound(&gt(col("age"), lit(20)).bind(file.dtype())?)?);
+    let other_dtype = DType::struct_(
+        [("age", DType::Primitive(I32, Nullability::NonNullable))],
+        Nullability::NonNullable,
+    );
+    assert!(
+        file.can_prune_bound(&gt(col("age"), lit(30)).bind(&other_dtype)?)
+            .is_err()
+    );
     assert!(file.can_prune(&lt(col("price"), lit(100)))?);
 
     // Composite predicates whose falsifications are boolean trees.

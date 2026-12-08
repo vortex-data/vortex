@@ -56,6 +56,13 @@ pub struct FlatData {
     array_tree: Option<ByteBuffer>,
 }
 
+/// The layout tree already shows a flat layout's segment and buffers.
+impl std::fmt::Display for FlatData {
+    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
+}
+
 /// A terminal layout storing one serialized array segment.
 pub type FlatLayout = Layout<Flat>;
 

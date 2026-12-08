@@ -19,6 +19,7 @@ use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::aggregate_fn::NumericalAggregateOpts;
 use crate::aggregate_fn::fns::is_constant::is_constant;
+use crate::aggregate_fn::fns::is_constant::supports_is_constant;
 use crate::aggregate_fn::fns::is_sorted::is_sorted;
 use crate::aggregate_fn::fns::is_sorted::is_strict_sorted;
 use crate::aggregate_fn::fns::min_max::MinMaxResult;
@@ -304,7 +305,7 @@ pub(crate) fn compute_uncached_builtin(
             .transpose()?,
         Stat::NullCount => array.invalid_count(ctx).ok().map(Into::into),
         Stat::IsConstant => {
-            if array.is_empty() {
+            if array.is_empty() || !supports_is_constant(array.dtype()) {
                 None
             } else {
                 Some(is_constant(array, ctx)?.into())

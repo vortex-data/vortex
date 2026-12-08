@@ -85,7 +85,6 @@ BUILDERS: dict[str, Callable[[], Expr]] = {
     "merge": lambda: ve.merge([ve.select(["name"]), ve.select(["age"])]),
     "merge_rightmost": lambda: ve.merge([ve.select(["name"]), ve.select(["name"])], duplicate_handling="rightmost"),
     "list_contains": lambda: ve.list_contains(ve.column("scores"), 5),
-    "list_contains_sql": lambda: ve.list_contains(ve.column("scores"), 5, sql_null_semantics=True),
     "in_list": lambda: ve.in_list(ve.column("age"), [25, 30]),
     "list_length": lambda: ve.list_length(ve.column("scores")),
     "list_sum": lambda: ve.list_sum(ve.column("scores")),
@@ -273,7 +272,6 @@ def test_list_membership_null_semantics(
     members = ve.literal(vx.list_(vx.int_(64, nullable=True), nullable=True), values)
     age = ve.column("age")
     assert column_values(people, ve.list_contains(members, age)) == default
-    assert column_values(people, ve.list_contains(members, age, sql_null_semantics=True)) == sql
     expr = ve.in_list(age, members)
     assert column_values(people, expr) == sql
     assert column_values(people, ve.deserialize(expr.serialize())) == sql

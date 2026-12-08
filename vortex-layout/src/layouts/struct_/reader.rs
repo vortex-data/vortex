@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::cell::Cell;
 use std::ops::BitAnd;
 use std::ops::Deref;
 use std::ops::Range;
@@ -18,6 +19,7 @@ use vortex_array::dtype::RESERVED_VALIDITY_FIELD_NAME;
 use vortex_array::dtype::StructFields;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::builtin::mask::Mask as MaskFn;
@@ -26,6 +28,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_expr::analysis::AnnotationFn;
+use vortex_expr::bound::cast;
 use vortex_expr::bound::get_item;
 use vortex_expr::bound::is_not_null;
 use vortex_expr::bound::mask;
@@ -218,10 +221,12 @@ impl StructReader {
 
         // Expansion can turn `$.a.b` into `mask($.a, is_not_null($)).b`. Optimizing moves the
         // field read below the mask so the partition reads only `a.b`. The scan has already
-        // declared its dtype, so keep the expanded expression if optimization changes its dtype.
+        // declared its dtype, so keep the expanded expression if optimization changes it. The
+        // expanded expression itself can differ: `$.f` of a nullable root is nullable, so its
+        // fields only regain their declared nullability once the partitions step into them.
         let expr = if self.dtype().is_nullable()
             && let Some(optimized) = expanded.try_optimize_recursive()?
-            && optimized.dtype() == expanded.dtype()
+            && optimized.dtype() == expr.dtype()
         {
             optimized
         } else {
@@ -307,12 +312,22 @@ fn expand_struct_root(
         Some(validity) => mask(expr, validity.clone()),
         None => expr,
     };
+    let parent_is_cast = Cell::new(false);
+    let with_dtype = |expanded: BoundExpression, node: &BoundExpression, under_cast: bool| {
+        if under_cast && expanded.dtype() != node.dtype() {
+            cast(expanded, node.dtype().clone())
+        } else {
+            expanded
+        }
+    };
 
     Ok(expr
         .transform_down(|node| {
+            let is_cast = node.as_scalar().is_some_and(|f| f.is::<Cast>());
+            let under_cast = parent_is_cast.replace(is_cast);
             if node.is_root() {
                 return Ok(Transformed {
-                    value: expanded_root.clone(),
+                    value: with_dtype(expanded_root.clone(), &node, under_cast),
                     changed: true,
                     order: TraversalOrder::Skip,
                 });
@@ -352,11 +367,9 @@ fn expand_struct_root(
                         packed.children()[idx].clone()
                     })
                     .collect();
+                let selected = pack(names.into_iter().zip(children), Nullability::NonNullable);
                 return Ok(Transformed {
-                    value: with_validity(pack(
-                        names.into_iter().zip(children),
-                        Nullability::NonNullable,
-                    )),
+                    value: with_dtype(with_validity(selected), &node, under_cast),
                     changed: true,
                     order: TraversalOrder::Skip,
                 });
@@ -723,6 +736,7 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_expr::Expression;
     use vortex_expr::and;
+    use vortex_expr::cast;
     use vortex_expr::col;
     use vortex_expr::eq;
     use vortex_expr::get_item;
@@ -1383,6 +1397,19 @@ mod tests {
         Ok(())
     }
 
+    /// Masking a nullable struct keeps the nullability of its fields.
+    #[rstest]
+    fn test_nullable_struct_projection_masked_to_null(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) -> VortexResult<()> {
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let expr = mask(root(), lit(false)).bind(reader.dtype())?;
+        let project = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        let result = block_on(move |_| project)?;
+        assert_eq!(result.dtype(), expr.dtype());
+        Ok(())
+    }
+
     /// Projecting a pruned nullable struct column, with `select` or a masked `pack`, reads only
     /// the fields it keeps, plus the struct validity.
     #[rstest]
@@ -1771,6 +1798,26 @@ mod tests {
             Validity::Array(BoolArray::from_iter([false, true, true]).into_array()),
         )?;
         assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case(root(), &["a", "b", "c"])]
+    #[case(select(["a", "c"], root()), &["a", "c"])]
+    fn test_cast_to_nullable_fields_over_nullable_struct(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+        #[case] input: Expression,
+        #[case] names: &[&str],
+    ) -> VortexResult<()> {
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let field = DType::Primitive(PType::I32, Nullability::Nullable);
+        let target = DType::struct_(
+            names.iter().map(|&name| (name, field.clone())),
+            Nullability::Nullable,
+        );
+        let expr = cast(input, target.clone()).bind(reader.dtype())?;
+        let future = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        assert_eq!(block_on(|_| future)?.dtype(), &target);
         Ok(())
     }
 

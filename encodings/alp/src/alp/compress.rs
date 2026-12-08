@@ -4,7 +4,6 @@
 use std::mem::MaybeUninit;
 
 use ::alp::ENCODE_CHUNK_SIZE;
-use fearless_simd::Level;
 use fearless_simd::Simd;
 use fearless_simd::dispatch;
 use fearless_simd_macros::simd;
@@ -22,6 +21,7 @@ use vortex_array::validity::Validity;
 use vortex_buffer::BitBufferView;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
+use vortex_buffer::simd_level;
 use vortex_compute::lane_kernels::for_each_mask_word;
 use vortex_compute::lane_kernels::low_bits_mask;
 use vortex_error::VortexResult;
@@ -82,7 +82,7 @@ fn encode_into<T: ALPFloat>(
     patch_values: &mut Vec<T>,
     chunk_offsets: &mut Vec<u64>,
 ) -> Exponents {
-    dispatch!(Level::new(), simd => encode_into_simd(
+    dispatch!(simd_level(), simd => encode_into_simd(
         simd,
         values,
         exponents,
@@ -117,7 +117,7 @@ fn encode_into_simd<S: Simd, T: ALPFloat>(
 
 /// Finds the best ALP exponents for a sample, compiled for the best SIMD level the CPU supports.
 fn find_best_exponents<T: ALPFloat>(values: &[T]) -> Exponents {
-    dispatch!(Level::new(), simd => find_best_exponents_simd(simd, values))
+    dispatch!(simd_level(), simd => find_best_exponents_simd(simd, values))
 }
 
 #[simd]
@@ -141,7 +141,7 @@ fn encode_masked_into<T: ALPFloat>(
     chunk_offsets: &mut Vec<u64>,
     fill_value: Option<T::ALPInt>,
 ) {
-    dispatch!(Level::new(), simd => encode_masked_into_simd(
+    dispatch!(simd_level(), simd => encode_masked_into_simd(
         simd,
         values,
         mask,

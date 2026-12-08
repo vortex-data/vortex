@@ -114,6 +114,15 @@ impl ArrayRef {
         Some(inner)
     }
 
+    pub(crate) unsafe fn inner_mut_unchecked<V: VTable>(
+        &mut self,
+    ) -> Option<&mut ArrayInner<ArrayData<V>>> {
+        let inner = self.inner_mut()?;
+        debug_assert!(inner.data.as_any().is::<ArrayData<V>>());
+        let typed = ptr::from_mut(inner).cast::<ArrayInner<ArrayData<V>>>();
+        Some(unsafe { &mut *typed })
+    }
+
     /// Returns the record of whether the optimizer has already taken this array to its fixpoint.
     ///
     /// Only the optimizer can read or set the record.
@@ -492,7 +501,10 @@ impl ArrayRef {
         self.as_opt::<Constant>().map(|a| a.data().scalar())
     }
 
-    /// Total size of the array in bytes, including all children and buffers.
+    /// Total length of the buffers in this array tree, including all children.
+    ///
+    /// This counts buffer payload bytes only. Array metadata, type information and in-memory
+    /// struct sizes are not included, so an encoding with no buffers may return zero.
     pub fn nbytes(&self) -> u64 {
         let mut nbytes = 0;
         for array in self.depth_first_traversal() {

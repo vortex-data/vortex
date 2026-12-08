@@ -107,7 +107,7 @@ use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
 use vortex::functions::like::Like;
 use vortex::functions::like::LikeOptions;
-use vortex::functions::list_contains::ListContains;
+use vortex::functions::list_contains::InList;
 use vortex::functions::variant_get::VariantPath;
 use vortex::functions::variant_get::VariantPathElement;
 use vortex::scalar::NumericOperator;
@@ -625,7 +625,7 @@ fn test_in_list_from_array_converts_to_set_lookup(#[case] data_type: DataType) -
     )?);
     let converted = convert(expr, &schema)?;
     assert!(
-        converted.is::<ListContains>(),
+        converted.is::<InList>(),
         "expected a set lookup, got {converted}"
     );
     Ok(())

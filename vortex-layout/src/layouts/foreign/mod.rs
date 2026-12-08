@@ -181,6 +181,14 @@ impl DynLayout for ForeignLayout {
         self.segment_ids.clone()
     }
 
+    /// A foreign layout cannot interpret its metadata, so it shows only the size.
+    fn dyn_metadata_fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.metadata.is_empty() {
+            return Ok(());
+        }
+        write!(f, "{} bytes", self.metadata.len())
+    }
+
     fn dyn_new_reader(
         &self,
         _name: Arc<str>,

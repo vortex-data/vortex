@@ -45,8 +45,8 @@ use crate::is_nan::IsNan;
 use crate::is_null::IsNull;
 use crate::like::Like;
 use crate::like::LikeOptions;
+use crate::list_contains::InList;
 use crate::list_contains::ListContains;
-use crate::list_contains::ListContainsOptions;
 use crate::list_length::ListLength;
 use crate::list_sum::ListSum;
 use crate::list_transform::ListTransform;
@@ -501,24 +501,22 @@ pub fn bound_between(
 /// let expr = list_contains(root(), lit(42));
 /// ```
 pub fn list_contains(list: Expression, value: Expression) -> Expression {
-    list_contains_opts(list, value, ListContainsOptions::default())
+    ListContains.new_expr(CompareMode::TOTAL_ORDER, [list, value])
 }
 
-/// Creates an expression that checks whether a list contains a value, with explicit
-/// [`ListContainsOptions`].
+/// Creates an expression that checks whether a list contains a value, comparing floats in
+/// `compare_mode`. See [`list_contains`].
 ///
 /// For a literal list, the compare mode keeps only the settings that can change a comparison of
 /// its elements, so that equal filters are equal expressions.
-pub fn list_contains_opts(
+pub fn list_contains_with_mode(
     list: Expression,
     value: Expression,
-    mut options: ListContainsOptions,
+    compare_mode: CompareMode,
 ) -> Expression {
-    if let Some(DType::List(element_dtype, _)) = list.as_opt::<Literal>().map(Scalar::dtype) {
-        options.compare_mode = options.compare_mode.for_dtype(element_dtype);
-    }
+    let compare_mode = list_compare_mode(&list, compare_mode);
 
-    ListContains.new_expr(options, [list, value])
+    ListContains.new_expr(compare_mode, [list, value])
 }
 
 /// Creates `needle IN (list)` with SQL null semantics: a null element is an unknown value, so a
@@ -541,14 +539,17 @@ pub fn in_list_with_mode(
     list: Expression,
     compare_mode: CompareMode,
 ) -> Expression {
-    list_contains_opts(
-        list,
-        needle,
-        ListContainsOptions {
-            sql_null_semantics: true,
-            compare_mode,
-        },
-    )
+    let compare_mode = list_compare_mode(&list, compare_mode);
+
+    InList.new_expr(compare_mode, [needle, list])
+}
+
+/// Canonicalizes mode settings that cannot affect a literal list's membership results.
+fn list_compare_mode(list: &Expression, compare_mode: CompareMode) -> CompareMode {
+    match list.as_opt::<Literal>().map(Scalar::dtype) {
+        Some(DType::List(element_dtype, _)) => compare_mode.for_dtype(element_dtype),
+        _ => compare_mode,
+    }
 }
 
 /// Creates `needle IN (elements)` with SQL null semantics for a list of constant elements of
@@ -597,7 +598,7 @@ pub fn in_list_of_with_mode(
     let element_dtype = if elements.iter().any(Scalar::is_null) {
         element_dtype.as_nullable()
     } else {
-        element_dtype.as_nonnullable()
+        element_dtype.try_as_nonnullable().unwrap_or(element_dtype)
     };
     let mut elements = elements
         .iter()
@@ -667,21 +668,15 @@ fn contiguous_integer_bounds(scalars: &[Scalar]) -> Option<(&Scalar, &Scalar)> {
 /// Creates a bound expression that checks whether a list contains a value.
 pub fn bound_list_contains(list: BoundExpression, value: BoundExpression) -> BoundExpression {
     ListContains
-        .try_new_bound_expr(ListContainsOptions::default(), [list, value])
+        .try_new_bound_expr(CompareMode::TOTAL_ORDER, [list, value])
         .vortex_expect("list-contains expressions require a list child")
 }
 
 /// Creates a bound `needle IN (list)` with SQL null semantics. See [`in_list`].
 pub fn bound_in_list(needle: BoundExpression, list: BoundExpression) -> BoundExpression {
-    ListContains
-        .try_new_bound_expr(
-            ListContainsOptions {
-                sql_null_semantics: true,
-                compare_mode: CompareMode::TOTAL_ORDER,
-            },
-            [list, needle],
-        )
-        .vortex_expect("list-contains expressions require a list child")
+    InList
+        .try_new_bound_expr(CompareMode::TOTAL_ORDER, [needle, list])
+        .vortex_expect("SQL membership expressions require a list child")
 }
 
 // ---- VariantGet ----

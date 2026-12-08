@@ -113,6 +113,7 @@ impl FilterPlans {
         root: &PlanRef,
         session: &VortexSession,
     ) -> VortexResult<Self> {
+        let expression = expression.optimize_recursive()?;
         let expression = if session.stats().has_rewrite_for(Between.id()) {
             find_between(expression)?
         } else {
