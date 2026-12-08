@@ -62,10 +62,7 @@ async fn encode_nested_row(
     array_ctx: &ArrayContext,
     compressor: Option<Arc<dyn CompressorPlugin>>,
 ) -> VortexResult<ArrayRef> {
-    let Ok(canonical) = row.clone().execute::<Canonical>(ctx) else {
-        // Sparse maps support scalar access.
-        return repeat_scalar(&row, 1, ctx);
-    };
+    let canonical = row.execute::<Canonical>(ctx)?;
     let row = canonical
         .compact(ctx)?
         .into_array()

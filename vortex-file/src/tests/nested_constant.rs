@@ -21,22 +21,20 @@ use vortex_array::validity::Validity;
 use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
-use vortex_sparse::Sparse;
 #[cfg(feature = "tensor")]
 use vortex_tensor::vector::Vector;
 
 use super::SESSION;
 use super::map_array_from_rows;
 use crate::OpenOptionsSessionExt;
-use crate::VortexWriteOptions;
 use crate::WriteOptionsSessionExt;
 
-async fn write_and_read(
-    array: &ArrayRef,
-    options: VortexWriteOptions,
-) -> VortexResult<(usize, ArrayRef)> {
+async fn write_and_read(array: &ArrayRef) -> VortexResult<(usize, ArrayRef)> {
     let mut buffer = ByteBufferMut::empty();
-    options.write(&mut buffer, array.to_array_stream()).await?;
+    SESSION
+        .write_options()
+        .write(&mut buffer, array.to_array_stream())
+        .await?;
     let size = buffer.len();
     let rows = SESSION
         .open_options()
@@ -70,7 +68,7 @@ async fn present_lists_of_null_elements(
         .into_array()
     }))
     .into_array();
-    let (size, result) = write_and_read(&input, SESSION.write_options()).await?;
+    let (size, result) = write_and_read(&input).await?;
     assert!(
         size < 8192,
         "The file contains {size} bytes for {rows} lists of {width} elements."
@@ -106,7 +104,7 @@ async fn repeated_integer_lists(#[case] change_last_element: bool) -> VortexResu
         .into_array()
     }))
     .into_array();
-    let (size, result) = write_and_read(&input, SESSION.write_options()).await?;
+    let (size, result) = write_and_read(&input).await?;
     if !change_last_element {
         assert_eq!(result.as_::<RunEnd>().values().len(), 1);
         assert!(size < 16 * 1024, "The file contains {size} bytes.");
@@ -142,7 +140,7 @@ async fn repeated_list_view_with_unreferenced_elements() -> VortexResult<()> {
         );
     }
     let input = ChunkedArray::from_iter(chunks).into_array();
-    let (size, result) = write_and_read(&input, SESSION.write_options()).await?;
+    let (size, result) = write_and_read(&input).await?;
     assert!(
         size < 16 * 1024,
         "The file contains {size} bytes for two views of the same sequence."
@@ -161,7 +159,7 @@ async fn present_list_with_null_vector() -> VortexResult<()> {
     let vectors = Vector::try_new_vector_array(storage.into_array())?;
     let input = FixedSizeListArray::new(vectors, 1, Validity::NonNullable, 1).into_array();
 
-    let (size, result) = write_and_read(&input, SESSION.write_options()).await?;
+    let (size, result) = write_and_read(&input).await?;
     assert_eq!(result.dtype(), input.dtype());
     assert_eq!(result.len(), 1);
     let row = result.execute_scalar(0, &mut SESSION.create_execution_ctx())?;
@@ -173,35 +171,14 @@ async fn present_list_with_null_vector() -> VortexResult<()> {
     Ok(())
 }
 
-#[rstest]
-#[case::singleton(false)]
-#[case::after_canonical_chunk(true)]
 #[tokio::test]
-async fn constant_sparse_maps(#[case] has_canonical_prefix: bool) -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let map = map_array_from_rows(&[Some(vec![(1, Some("one")), (2, None)])], false)?;
-    let value = map.execute_scalar(0, &mut ctx)?;
-    let sparse = Sparse::try_new(
-        buffer![0u32].into_array(),
-        map.clone(),
-        1,
-        value.clone(),
-        &mut ctx,
-    )?
-    .into_array();
-    let input = if has_canonical_prefix {
-        ChunkedArray::from_iter([map, sparse]).into_array()
-    } else {
-        sparse
-    };
-
-    // The file writer cannot calculate `UncompressedSizeInBytes` for sparse maps.
-    let options = SESSION.write_options().with_file_statistics(Vec::new());
-    let (_, result) = write_and_read(&input, options).await?;
-    assert_eq!(result.dtype(), value.dtype());
-    assert_eq!(result.len(), input.len());
-    for i in 0..result.len() {
-        assert_eq!(result.execute_scalar(i, &mut ctx)?, value);
-    }
+async fn repeated_maps_across_chunks() -> VortexResult<()> {
+    let entries = [Some(vec![(1, Some("one")), (2, None)])];
+    let first = map_array_from_rows(&entries, false)?;
+    let second = map_array_from_rows(&entries, false)?;
+    let input = ChunkedArray::from_iter([first, second]).into_array();
+    let (_, result) = write_and_read(&input).await?;
+    assert_eq!(result.as_::<RunEnd>().values().len(), 1);
+    assert_arrays_eq!(result, input, &mut SESSION.create_execution_ctx());
     Ok(())
 }

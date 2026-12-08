@@ -80,12 +80,9 @@ struct ConstantRun {
 
 impl ConstantRun {
     fn matches(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
-        if chunk.dtype().is_nested()
-            && let Ok(equal) = all_non_distinct(&self.row, &chunk.slice(0..1)?, ctx)
-        {
-            return Ok(equal);
+        if chunk.dtype().is_nested() {
+            return all_non_distinct(&self.row, &chunk.slice(0..1)?, ctx);
         }
-        // Some encodings can read one value but cannot execute the structural comparison.
         Ok(self.row.execute_scalar(0, ctx)? == chunk.execute_scalar(0, ctx)?)
     }
 }
