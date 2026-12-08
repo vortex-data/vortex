@@ -355,9 +355,14 @@ impl ScalarFnVTable for CaseWhen {
             fill
         };
 
-        Ok(Some(
-            node.new_node(FillNull.bind(EmptyOptions), &[x, fill])?,
-        ))
+        let filled = node.new_node(FillNull.bind(EmptyOptions), &[x, fill])?;
+        // `fill_null` keeps a non-nullable `x` non-nullable, while a nullable `c` makes the CASE
+        // nullable.
+        let node_dtype = node.node_dtype()?;
+        if !x_dtype.is_nullable() && filled.node_dtype()? != node_dtype {
+            return Ok(Some(node.new_node(Cast.bind(node_dtype), &[filled])?));
+        }
+        Ok(Some(filled))
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {

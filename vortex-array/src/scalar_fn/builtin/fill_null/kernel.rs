@@ -72,8 +72,8 @@ pub trait FillNullKernel: VTable {
 
 /// Returns whether `fill` is a fill dtype for `input`: the input dtype with any nullability.
 ///
-/// fill_null returns `input` with the nullability of `fill`, but a fill with other nested
-/// nullabilities would return its own dtype, and a null input has no non-null fill.
+/// fill_null returns a nullable `input` with the nullability of `fill`, but a fill with other
+/// nested nullabilities would return its own dtype, and a null input has no non-null fill.
 pub fn fill_dtype_matches(input: &DType, fill: &DType) -> bool {
     !matches!(input, DType::Null)
         && (fill.is_nullable() || input.has_non_nullable_form())
@@ -99,18 +99,18 @@ pub(crate) fn fill_null_supported(supports: SupportsFn<'_>, input: &DType, fill:
 ///
 /// [`ScalarFn`]: crate::arrays::ScalarFn
 pub fn short_circuit(array: &ArrayRef, fill_value: &Scalar) -> VortexResult<Option<ArrayRef>> {
+    // A non-nullable array has no nulls to fill and keeps its dtype, whatever the fill.
+    if !array.dtype().is_nullable() {
+        return Ok(Some(array.clone()));
+    }
+
     vortex_ensure!(
         !fill_value.is_null(),
         "fill_null requires a non-null fill value"
     );
 
     // If the array has no nulls, fill_null is a no-op (just cast for nullability).
-    if !array.dtype().is_nullable()
-        || matches!(
-            array.validity()?,
-            Validity::NonNullable | Validity::AllValid
-        )
-    {
+    if matches!(array.validity()?, Validity::AllValid) {
         return array.clone().cast(fill_value.dtype().clone()).map(Some);
     }
 
