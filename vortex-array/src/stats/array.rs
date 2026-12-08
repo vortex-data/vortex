@@ -423,18 +423,10 @@ impl StatsProvider for StatsSetRef<'_> {
 #[cfg(test)]
 mod tests {
     use vortex_buffer::buffer;
-    use vortex_error::VortexResult;
-    use vortex_session::VortexSession;
 
     use super::ArrayStats;
     use super::StatsSet;
     use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::arrays::BoolArray;
-    use crate::arrays::UnionArray;
-    use crate::dtype::DType;
-    use crate::dtype::Nullability;
-    use crate::dtype::UnionVariants;
     use crate::scalar::ScalarValue;
     use crate::stats::Precision;
     use crate::stats::Stat;
