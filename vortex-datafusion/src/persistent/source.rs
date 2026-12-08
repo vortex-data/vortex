@@ -65,6 +65,7 @@ use crate::persistent::pruning::FilePruningStatistics;
 use crate::persistent::reader::DefaultVortexReaderFactory;
 use crate::persistent::reader::VortexReaderFactory;
 use crate::v2::dynamic_filters::DynamicFilterParts;
+use crate::v2::residual::register_residual_predicate;
 
 /// File scan implementation for reading one or more `.vortex` files.
 ///
@@ -284,6 +285,9 @@ impl VortexSource {
         let indices = (0..full_schema.fields().len()).collect::<Vec<_>>();
         let projection = ProjectionExprs::from_indices(&indices, full_schema);
         let expression_converter = Arc::new(DefaultExpressionConverter::new(session.clone()));
+        // A V2 scan evaluates the dynamic filter conjuncts that Vortex cannot convert as residual
+        // predicates, which execute in this session.
+        register_residual_predicate(&session);
 
         let vx_metrics_registry = Arc::new(DefaultMetricsRegistry::default());
         let scan_metrics = ScanMetrics::new(vx_metrics_registry.as_ref());

@@ -16,7 +16,6 @@ use std::hash::Hasher;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use arrow_array::Array;
@@ -32,6 +31,7 @@ use arrow_schema::SchemaRef;
 use datafusion_common::arrow::compute::prep_null_mask_filter;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::utils::collect_columns;
+use parking_lot::Mutex;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
@@ -82,9 +82,17 @@ pub(crate) fn register_residual_predicate(session: &VortexSession) {
 /// that evaluate them.
 #[derive(Default)]
 pub(crate) struct ResidualPredicates {
-    rows_seen: AtomicUsize,
-    rows_kept: AtomicUsize,
+    /// The rows that the predicates saw and kept, under one lock: separate counters would let a
+    /// scan pair its own count of seen rows with kept rows that other scans added since, and stop
+    /// a selective predicate.
+    rows: Mutex<RowCounts>,
     is_disabled: AtomicBool,
+}
+
+#[derive(Default)]
+struct RowCounts {
+    seen: usize,
+    kept: usize,
 }
 
 impl ResidualPredicates {
@@ -145,10 +153,14 @@ impl ResidualPredicates {
 
     /// Counts the rows of one evaluation, and stops the predicates once they have seen enough
     /// rows and kept more than half of them.
+    ///
+    /// An evaluation pushed down to the values of a dictionary or run-end array counts its
+    /// values, not the rows they encode. Its lookups then cost one per value too.
     fn record(&self, rows: usize, kept: usize) {
-        let seen = self.rows_seen.fetch_add(rows, Ordering::Relaxed) + rows;
-        let kept = self.rows_kept.fetch_add(kept, Ordering::Relaxed) + kept;
-        if seen >= SAMPLE_ROWS && kept > seen / 2 {
+        let mut counts = self.rows.lock();
+        counts.seen += rows;
+        counts.kept += kept;
+        if counts.seen >= SAMPLE_ROWS && counts.kept > counts.seen / 2 {
             self.is_disabled.store(true, Ordering::Relaxed);
         }
     }
