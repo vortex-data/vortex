@@ -13,6 +13,7 @@ use crate::arrays::patched::PatchStrategy;
 use crate::arrays::patched::Patched;
 use crate::arrays::patched::PatchedArrayExt;
 use crate::arrays::patched::PatchedArraySlotsExt;
+use crate::arrays::patched::array::PositionCheckState;
 use crate::validity::Validity;
 
 impl ValidityVTable<Patched> for Patched {
@@ -37,9 +38,8 @@ impl ValidityVTable<Patched> for Patched {
                     false,
                 )?;
                 // Both arrays use identical position children and cover the same physical rows.
-                projected
-                    .positions_checked
-                    .store(Some(array.share_position_check()));
+                *projected.positions_checked.lock() =
+                    PositionCheckState::Shared(array.share_position_check());
                 Ok(Validity::Array(projected.into_array()))
             }
         }

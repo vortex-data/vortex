@@ -43,6 +43,7 @@ use crate::arrays::patched::PatchedArraySlotsExt;
 use crate::arrays::patched::PatchedData;
 use crate::arrays::patched::PatchedSlots;
 use crate::arrays::patched::PatchedSlotsView;
+use crate::arrays::patched::array::PositionCheckState;
 use crate::arrays::patched::indices::visit_array_chunks;
 use crate::arrays::patched::indices::visit_positions;
 use crate::block::BLOCK_LEN;
@@ -102,7 +103,7 @@ impl VTable for Patched {
         vortex_ensure_eq!(slots.lane_offsets.len(), chunks);
         // Safe construction can pair cloned metadata with different children. Validate their
         // contents on first use, independently of the source array.
-        data.positions_checked.store(None);
+        *data.positions_checked.lock() = PositionCheckState::Unchecked;
         Ok(())
     }
 
