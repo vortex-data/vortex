@@ -1321,6 +1321,58 @@ async fn test_predicate_memtable_oracle(
     Ok(())
 }
 
+/// A filter Vortex cannot evaluate is still applied by the scan, in DataFusion on the rows it
+/// read, so no `FilterExec` remains and a limit pushed into the scan counts matching rows only.
+#[rstest]
+#[tokio::test]
+async fn test_unconverted_filter_applied_before_scan_limit(
+    #[values(false, true)] scan_v2: bool,
+) -> anyhow::Result<()> {
+    let options = crate::VortexTableOptions {
+        scan_v2,
+        ..Default::default()
+    };
+    let ctx = TestSessionContext::new_with_factory(Arc::new(
+        VortexFormatFactory::new().with_options(options),
+    ));
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, vec![0, 1, 2, 3, 4, 5, 6, 7]),
+        ("b", Int32, vec![0, 3, 0, 2, 0, 2, 1, 2])
+    )?;
+    ctx.write_arrow_batch("residual.vortex", &batch).await?;
+    let table = ctx
+        .table_provider(
+            "residual",
+            "/residual.vortex",
+            batch.schema().as_ref().clone(),
+        )
+        .await?;
+    ctx.session.register_table("residual", table)?;
+
+    // Division is not converted: it can fail where Vortex and DataFusion differ.
+    let df = ctx
+        .session
+        .sql("SELECT id FROM residual WHERE CASE WHEN b <> 0 THEN 12 / b ELSE 0 END = 6 LIMIT 2")
+        .await?;
+    let plan = df.clone().create_physical_plan().await?;
+    assert_eq!(
+        filter_placement(plan.as_ref()),
+        (false, true),
+        "{}",
+        DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
+    );
+
+    let batches = df.collect().await?;
+    let ids = concat_batches(&batches[0].schema(), &batches)?;
+    let ids = ids
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or_else(|| anyhow::anyhow!("expected Int32 ids"))?;
+    assert_eq!(ids.values().as_ref(), &[3, 5]);
+    Ok(())
+}
+
 /// Returns whether `plan` filters rows in DataFusion and whether a Vortex scan accepted a
 /// predicate.
 fn filter_placement(plan: &dyn ExecutionPlan) -> (bool, bool) {
@@ -1341,24 +1393,24 @@ fn filter_placement(plan: &dyn ExecutionPlan) -> (bool, bool) {
 /// Plans string functions over plain and dictionary-encoded label columns in SQL, as DataFusion
 /// coerces them, and checks where the filter runs and that the rows match an in-memory oracle.
 ///
-/// DataFusion casts a plain dictionary argument of `contains`, `strpos`, `ends_with`, and the
-/// `LIKE` that constant `starts_with` becomes, to `Utf8`. That cast can overflow, so the filter
-/// stays in DataFusion, also when the dictionary comes from `lower`, which keeps the encoding.
-/// REE columns are cast to `Utf8View`, which cannot overflow, so their filters are pushed down.
+/// With predicate pushdown on, the scan applies every filter. DataFusion casts a plain dictionary
+/// argument of `contains`, `strpos`, `ends_with`, and the `LIKE` that constant `starts_with`
+/// becomes, to `Utf8`. That cast can overflow, so Vortex does not evaluate it, also when the
+/// dictionary comes from `lower`, which keeps the encoding: the scan evaluates it in DataFusion
+/// on the rows it read.
 #[rstest]
-#[case::lower_eq("lower(labels) = 'comm_0'", true)]
-#[case::lower_unicode("lower(labels) = 'ος_1'", true)]
-#[case::contains("contains(labels, 'omm_')", false)]
-#[case::contains_lower("contains(lower(labels), 'comm_')", false)]
-#[case::contains_negated("NOT contains(labels, 'omm_')", false)]
-#[case::strpos("strpos(labels, 'm_1') > 0", false)]
-#[case::strpos_lower("strpos(lower(labels), 'm_1') > 0", false)]
-#[case::ends_with("ends_with(labels, '_1')", false)]
-#[case::starts_with("starts_with(labels, 'Comm')", false)]
+#[case::lower_eq("lower(labels) = 'comm_0'")]
+#[case::lower_unicode("lower(labels) = 'ος_1'")]
+#[case::contains("contains(labels, 'omm_')")]
+#[case::contains_lower("contains(lower(labels), 'comm_')")]
+#[case::contains_negated("NOT contains(labels, 'omm_')")]
+#[case::strpos("strpos(labels, 'm_1') > 0")]
+#[case::strpos_lower("strpos(lower(labels), 'm_1') > 0")]
+#[case::ends_with("ends_with(labels, '_1')")]
+#[case::starts_with("starts_with(labels, 'Comm')")]
 #[tokio::test]
 async fn test_string_function_filter_pushdown(
     #[case] predicate: &str,
-    #[case] pushed_on_dictionary: bool,
     #[values("utf8", "view", "dictionary", "runs")] encoding: &str,
     #[values(false, true)] pushdown: bool,
 ) -> anyhow::Result<()> {
@@ -1421,10 +1473,9 @@ async fn test_string_function_filter_pushdown(
     let query = |table: &str| format!("SELECT id FROM {table} WHERE {predicate} ORDER BY id");
     let actual = ctx.session.sql(&query("actual")).await?;
     let plan = actual.clone().create_physical_plan().await?;
-    let pushed = pushdown && (encoding != "dictionary" || pushed_on_dictionary);
     assert_eq!(
         filter_placement(plan.as_ref()),
-        (!pushed, pushed),
+        (!pushdown, pushdown),
         "{}",
         DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
     );

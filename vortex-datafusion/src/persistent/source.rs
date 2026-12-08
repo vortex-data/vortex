@@ -168,9 +168,10 @@ use crate::v2::residual::register_residual_predicate;
 /// - when disabled, `VortexSource` still keeps the full predicate for
 ///   DataFusion file pruning, but reports filters as not pushed down so
 ///   DataFusion evaluates them after the scan,
-/// - when enabled, supported filters are pushed into the Vortex scan. If file
-///   adaptation requires residual filtering, DataFusion filters raw scan batches
-///   before the final projection and limit.
+/// - when enabled, every filter except a dynamic one is reported as pushed down.
+///   The scan evaluates the conjuncts Vortex can convert natively, and filters
+///   raw scan batches with the others in DataFusion, before the final projection
+///   and limit.
 ///
 /// # Observability
 ///
@@ -225,7 +226,7 @@ pub struct VortexSource {
     chunk_budget: ChunkBudget,
     /// The Vortex expression of each dynamic filter of the predicate, keyed by the filter.
     dynamic_filters: Arc<DashMap<DynamicFilterKey, DynamicFilterParts>>,
-    expression_converter: Arc<dyn ExpressionConverter>,
+    pub(crate) expression_converter: Arc<dyn ExpressionConverter>,
     pub(crate) vortex_reader_factory: Option<Arc<dyn VortexReaderFactory>>,
     pub(crate) ordered: bool,
     vx_metrics_registry: Arc<dyn MetricsRegistry>,
@@ -718,26 +719,24 @@ impl FileSource for VortexSource {
         // A dynamic filter, such as the bound a top-K tightens while it runs, stays with the
         // operator that produces it, which enforces it exactly. A V2 scan also evaluates it, from
         // its current value, to prune and filter what that operator would discard.
+        //
+        // Every other filter is applied exactly by the scan: Vortex evaluates the conjuncts it can
+        // convert, and the opener evaluates the rest in DataFusion on the scanned rows, before
+        // the projection and the limit.
         let mut dynamic = Vec::new();
         let supported_filters = filters
             .into_iter()
             .map(|expr| {
-                if self.options.scan_v2
-                    && DynamicFilterTracking::classify(&expr).contains_dynamic_filter()
-                {
-                    dynamic.push(Arc::clone(&expr));
-                    Ok(PushedDownPredicate::unsupported(expr))
-                } else if self
-                    .expression_converter
-                    .try_convert(&expr, self.table_schema.table_schema())?
-                    .is_some()
-                {
-                    Ok(PushedDownPredicate::supported(expr))
+                if DynamicFilterTracking::classify(&expr).contains_dynamic_filter() {
+                    if self.options.scan_v2 {
+                        dynamic.push(Arc::clone(&expr));
+                    }
+                    PushedDownPredicate::unsupported(expr)
                 } else {
-                    Ok(PushedDownPredicate::unsupported(expr))
+                    PushedDownPredicate::supported(expr)
                 }
             })
-            .collect::<DFResult<Vec<_>>>()?;
+            .collect::<Vec<_>>();
 
         if dynamic.is_empty()
             && supported_filters
