@@ -139,6 +139,7 @@ mod tests {
     use crate::EqMode;
     use crate::IntoArray;
     use crate::arrays::BoolArray;
+    use crate::arrays::Constant;
     use crate::arrays::ConstantArray;
     use crate::arrays::Primitive;
     use crate::arrays::PrimitiveArray;
@@ -219,10 +220,6 @@ mod tests {
         Ok(())
     }
 
-    /// A constant Boolean mask child must take the metadata-only reduction path (pushing into the
-    /// input encoding) rather than surviving as a `ScalarFn` wrapper that falls through to
-    /// execution. Asserting the optimized encoding makes this fail before the adaptor accepts
-    /// `Constant` masks, not just verifying values that could pass through the execution fallback.
     #[rstest]
     #[case(true)]
     #[case(false)]
@@ -246,11 +243,19 @@ mod tests {
             "constant mask should not fall through to execution, got {}",
             optimized.encoding_id()
         );
-        assert!(
-            optimized.is::<Primitive>(),
-            "constant mask should reduce into the Primitive input, got {}",
-            optimized.encoding_id()
-        );
+        if mask_value {
+            assert!(
+                optimized.is::<Primitive>(),
+                "all-true mask should reduce into the Primitive input, got {}",
+                optimized.encoding_id()
+            );
+        } else {
+            assert!(
+                optimized.is::<Constant>(),
+                "all-false mask should reduce to a null constant, got {}",
+                optimized.encoding_id()
+            );
+        }
 
         let mut ctx = SESSION.create_execution_ctx();
         let expected = if mask_value {

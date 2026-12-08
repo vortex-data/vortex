@@ -8,6 +8,7 @@
 //! and data exploration.
 use std::hash::Hash;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use flatbuffers::FlatBufferBuilder;
 use flatbuffers::WIPOffset;
@@ -53,9 +54,9 @@ pub struct FileStatistics {
     /// and `dtypes`. For files written before nested field stats, every path has depth 1 (or is the
     /// root path, for a non-struct file dtype).
     paths: Arc<[FieldPath]>,
-    /// Maps each entry in `paths` to its index, so [`Self::get_by_path`] doesn't need to scan
-    /// `paths` linearly.
-    path_index: Arc<HashMap<FieldPath, usize>>,
+    /// Lazily maps each entry in `paths` to its index on the first [`Self::get_by_path`] lookup,
+    /// avoiding `O(N)` map construction when opening wide files that never query by path.
+    path_index: Arc<OnceLock<HashMap<FieldPath, usize>>>,
     /// Legacy top-level-fields-only aggregates, one per top-level struct field (or a single entry
     /// for a non-struct root dtype). Only populated by [`Self::new_with_dtype`], for serialization
     /// into `field_stats`; empty for instances built from [`Self::from_flatbuffer`], which are
@@ -67,8 +68,8 @@ pub struct FileStatistics {
 }
 
 impl FileStatistics {
-    /// Builds `path_index` from `paths` and assembles the final struct. The single place that
-    /// constructs a [`FileStatistics`], so `path_index` can't drift out of sync with `paths`.
+    /// Assembles [`FileStatistics`] with a lazily populated `path_index` so opening wide files
+    /// does not allocate or hash every field path up front.
     fn from_parts(
         aggregates: Arc<[AggregateStats]>,
         dtypes: Arc<[DType]>,
@@ -76,17 +77,11 @@ impl FileStatistics {
         legacy_aggregates: Arc<[AggregateStats]>,
         write_nested: bool,
     ) -> Self {
-        let path_index = paths
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(i, p)| (p, i))
-            .collect();
         Self {
             aggregates,
             dtypes,
             paths,
-            path_index: Arc::new(path_index),
+            path_index: Arc::new(OnceLock::new()),
             legacy_aggregates,
             write_nested,
         }
@@ -329,7 +324,15 @@ impl FileStatistics {
 
     /// Returns the aggregates and data type for the field at the given path, if present.
     pub fn get_by_path(&self, path: &FieldPath) -> Option<(&AggregateStats, &DType)> {
-        self.path_index
+        let index = self.path_index.get_or_init(|| {
+            self.paths
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, p)| (p, i))
+                .collect()
+        });
+        index
             .get(path)
             .map(|&idx| (&self.aggregates[idx], &self.dtypes[idx]))
     }

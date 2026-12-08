@@ -48,7 +48,7 @@ use crate::layouts::struct_::StructLayout;
 use crate::layouts::zoned::LegacyStatsLayoutEncoding;
 use crate::layouts::zoned::MAX_IS_TRUNCATED;
 use crate::layouts::zoned::ZonedLayout;
-use crate::layouts::zoned::legacy_stats_to_aggregates;
+use crate::layouts::zoned::legacy_stats::legacy_stats_to_aggregates;
 use crate::layouts::zoned::zone_map::ZoneMap;
 use crate::lowering::LegacyStats;
 use crate::lowering::*;

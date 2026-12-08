@@ -8,6 +8,7 @@ use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
@@ -46,6 +47,10 @@ impl FixedSizeBinaryBuilder {
     }
 
     /// Creates a builder for values of `byte_width` bytes with room for `capacity` rows.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the requested capacity cannot fit in a buffer.
     pub fn with_capacity_in(
         capacity: usize,
         byte_width: u32,
@@ -58,7 +63,8 @@ impl FixedSizeBinaryBuilder {
             byte_width: width,
             len: 0,
             values: FixedSizeBinaryArray::allocate_values(
-                capacity * width,
+                FixedSizeBinaryArray::checked_values_len(capacity, byte_width)
+                    .vortex_expect("fixed-size binary builder capacity overflow"),
                 byte_width,
                 allocator.clone(),
             ),
@@ -78,7 +84,8 @@ impl FixedSizeBinaryBuilder {
     ///
     /// # Panics
     ///
-    /// Panics if `value` does not have exactly the builder's byte width.
+    /// Panics if `value` does not have exactly the builder's byte width, or if the builder
+    /// cannot represent another row.
     pub fn append_value(&mut self, value: impl AsRef<[u8]>) {
         let value = value.as_ref();
         assert_eq!(
@@ -88,8 +95,9 @@ impl FixedSizeBinaryBuilder {
             self.byte_width,
             value.len(),
         );
+        let new_len = self.checked_new_len(1).vortex_expect("append is too large");
         self.values.extend_from_slice(value);
-        self.len += 1;
+        self.len = new_len;
         self.nulls.append_non_null();
     }
 
@@ -97,8 +105,8 @@ impl FixedSizeBinaryBuilder {
     ///
     /// # Panics
     ///
-    /// Panics if a present value does not have exactly the builder's byte width, or if `value` is
-    /// `None` and the builder is non-nullable.
+    /// Panics if a present value has the wrong byte width, a null is appended to a non-nullable
+    /// builder, or the builder cannot represent another row.
     pub fn append_option(&mut self, value: Option<impl AsRef<[u8]>>) {
         match value {
             Some(value) => self.append_value(value),
@@ -117,11 +125,31 @@ impl FixedSizeBinaryBuilder {
             "FixedSizeBinaryBuilder received an array of another byte width"
         );
 
+        let new_len = self.checked_new_len(array.len())?;
         let mask = array.validity()?.execute_mask(array.len(), ctx)?;
         self.values.extend_from_slice(array.values().as_slice());
-        self.len += array.len();
+        self.len = new_len;
         self.nulls.append_validity_mask(&mask);
+
         Ok(())
+    }
+
+    /// Checks the combined row and byte counts so callers can compute the added byte count.
+    fn checked_new_len(&self, additional_rows: usize) -> VortexResult<usize> {
+        let new_len = self.len.checked_add(additional_rows).ok_or_else(|| {
+            vortex_err!(
+                "fixed-size binary row count must fit in usize, got {} rows plus {additional_rows}",
+                self.len
+            )
+        })?;
+        FixedSizeBinaryArray::checked_values_len(new_len, self.byte_width())?;
+        Ok(new_len)
+    }
+
+    fn append_zeroed_payload(&mut self, n: usize) {
+        let new_len = self.checked_new_len(n).vortex_expect("append is too large");
+        self.values.push_n(0, n * self.byte_width);
+        self.len = new_len;
     }
 
     /// Finishes the builder into a [`FixedSizeBinaryArray`], leaving it empty.
@@ -153,14 +181,12 @@ impl ArrayBuilder for FixedSizeBinaryBuilder {
     }
 
     fn append_zeros(&mut self, n: usize) {
-        self.values.push_n(0, n * self.byte_width);
-        self.len += n;
+        self.append_zeroed_payload(n);
         self.nulls.append_n_non_nulls(n);
     }
 
     unsafe fn append_nulls_unchecked(&mut self, n: usize) {
-        self.values.push_n(0, n * self.byte_width);
-        self.len += n;
+        self.append_zeroed_payload(n);
         self.nulls.append_n_nulls(n);
     }
 
@@ -170,15 +196,19 @@ impl ArrayBuilder for FixedSizeBinaryBuilder {
             self.dtype(),
             "FixedSizeBinaryBuilder received a scalar with the wrong dtype"
         );
+        self.checked_new_len(1)?;
 
         match scalar.as_binary().value() {
             None => self.append_null(),
             Some(value) => self.append_value(value),
         }
+
         Ok(())
     }
 
     fn reserve_exact(&mut self, additional: usize) {
+        self.checked_new_len(additional)
+            .vortex_expect("reserve is too large");
         self.values.reserve(additional * self.byte_width);
         self.nulls.reserve_exact(additional);
     }
@@ -215,6 +245,22 @@ mod tests {
 
     fn builder(byte_width: u32, nullability: Nullability) -> FixedSizeBinaryBuilder {
         FixedSizeBinaryBuilder::new_in(byte_width, nullability, BufferAllocatorRef::static_ref())
+    }
+
+    #[test]
+    #[should_panic(expected = "append is too large")]
+    fn test_zero_width_rejects_row_count_overflow() {
+        let mut builder = builder(0, Nullability::NonNullable);
+        builder.append_zeros(1);
+        builder.append_zeros(usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "reserve is too large")]
+    fn test_builder_rejects_byte_count_overflow() {
+        let mut builder = builder(2, Nullability::NonNullable);
+        builder.append_zeros(1);
+        builder.reserve_exact(usize::MAX / 2);
     }
 
     #[test]

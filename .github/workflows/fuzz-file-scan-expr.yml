@@ -18,7 +18,7 @@ jobs:
       issues: write
       pull-requests: read
       id-token: write
-    uses: ./.github/workflows/run-fuzzer.yml
+    uses: ./.github/workflows/fuzz-run.yml
     with:
       fuzz_target: file_scan_expr
       jobs: 4
