@@ -188,6 +188,9 @@ pub fn initialize(session: &VortexSession) {
     );
 
     session.register_array(PivcoFsst, PivcoFsst);
+    kernels.register_reduce_parent_rule(Slice, PivcoFsst, const { &SliceReduceAdaptor(PivcoFsst) });
+    kernels.register_reduce_parent_rule(Cast, PivcoFsst, const { &CastReduceAdaptor(PivcoFsst) });
+    kernels.register_execute_parent_kernel(Dict.id(), PivcoFsst, TakeExecuteAdaptor(PivcoFsst));
     kernels.register_execute_parent_kernel(Filter.id(), PivcoFsst, FilterExecuteAdaptor(PivcoFsst));
     kernels.register_execute_parent_kernel(
         Compare.id(),

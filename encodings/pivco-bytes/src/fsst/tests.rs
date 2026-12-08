@@ -11,6 +11,7 @@ use vortex_array::ArrayContext;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::arrays::filter::FilterKernel;
 use vortex_array::assert_arrays_eq;
@@ -143,9 +144,49 @@ fn predicates_run_on_codes(#[case] nullable: bool) -> VortexResult<()> {
     let expected = input.compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
     assert_arrays_eq!(actual, expected, &mut ctx);
 
-    let mask = Mask::from_iter((0..len).map(|i| i % 7 == 3));
-    let actual = <PivcoFsst as FilterKernel>::filter(encoded.as_view(), &mask, &mut ctx)?
-        .expect("PivcoFsst filter kernel");
-    assert_arrays_eq!(actual, input.filter(mask)?, &mut ctx);
+    // Sparse masks gather the kept rows' codes, dense ones decode them all.
+    for step in [3, 100] {
+        let mask = Mask::from_iter((0..len).map(|i| i % step == 1));
+        let actual = <PivcoFsst as FilterKernel>::filter(encoded.as_view(), &mask, &mut ctx)?
+            .expect("PivcoFsst filter kernel");
+        assert_arrays_eq!(actual, input.filter(mask)?, &mut ctx);
+    }
+    Ok(())
+}
+
+/// Slices decode only the code bytes they span, and sparse takes only the taken rows'.
+#[rstest]
+#[case::non_nullable(false)]
+#[case::nullable(true)]
+fn slices_and_takes(#[case] nullable: bool) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = sentences(5_000, nullable).into_array();
+    let encoded = PivcoFsst::encode(&input, ByteOptions::pha(), &mut ctx)?.into_array();
+
+    let sliced = encoded.slice(1_234..3_210)?.optimize_ctx(&*SESSION)?;
+    assert!(
+        sliced.is::<PivcoFsst>(),
+        "slice kept {}",
+        sliced.display_tree()
+    );
+    assert_arrays_eq!(sliced, input.slice(1_234..3_210)?, &mut ctx);
+    let mask = Mask::from_iter((0..sliced.len()).map(|i| i % 50 == 4));
+    assert_arrays_eq!(
+        sliced.filter(mask.clone())?,
+        input.slice(1_234..3_210)?.filter(mask)?,
+        &mut ctx
+    );
+
+    for indices in [
+        PrimitiveArray::from_iter([4_999u32, 0, 17, 17, 2_500]).into_array(),
+        PrimitiveArray::from_option_iter([Some(3u32), None, Some(4_000)]).into_array(),
+        PrimitiveArray::from_iter((0..5_000u32).rev()).into_array(),
+    ] {
+        assert_arrays_eq!(
+            encoded.take(indices.clone())?,
+            input.take(indices)?,
+            &mut ctx
+        );
+    }
     Ok(())
 }

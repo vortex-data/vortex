@@ -41,6 +41,9 @@ use vortex_array::vtable::ValidityVTable;
 use vortex_array::vtable::child_to_validity;
 use vortex_array::vtable::validity_to_child;
 use vortex_buffer::Buffer;
+use vortex_buffer::BufferMut;
+use vortex_buffer::ByteBuffer;
+use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -57,6 +60,7 @@ use vortex_session::registry::CachedId;
 
 use crate::ByteOptions;
 use crate::PivcoBytes;
+use crate::string::widen_offsets;
 
 mod compute;
 mod plugin;
@@ -209,6 +213,10 @@ fn required_slot(slots: &[Option<ArrayRef>], idx: usize) -> &ArrayRef {
         .unwrap_or_else(|| vortex_panic!("PivcoFsstArray {} slot is empty", SLOT_NAMES[idx]))
 }
 
+/// Kept rows whose code bytes start within this many bytes of the previous span's end share
+/// its decode.
+const GATHER_GAP: usize = 16 * 1024;
+
 impl PivcoFsst {
     /// Constructs a validated [`PivcoFsstArray`] from FSST's symbol table and its children.
     pub fn try_new(
@@ -274,28 +282,113 @@ impl PivcoFsst {
     /// Rebuilds the FSST array the codes came from, decoding the code bytes.
     ///
     /// Decoding the codes is far cheaper than decompressing the strings, so the kernels rebuild
-    /// FSST and run its kernels on the compressed codes.
-    fn to_fsst(array: ArrayView<'_, Self>, ctx: &mut ExecutionCtx) -> VortexResult<FSSTArray> {
-        let codes_bytes = array
-            .codes_bytes()
-            .clone()
+    /// FSST and run its kernels on the compressed codes. A slice decodes only the code bytes its
+    /// rows span.
+    pub(crate) fn to_fsst(
+        array: ArrayView<'_, Self>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<FSSTArray> {
+        let codes_bytes = array.codes_bytes();
+        let offsets = array.codes_offsets();
+        let first = usize::try_from(&offsets.execute_scalar(0, ctx)?)?;
+        let last = usize::try_from(&offsets.execute_scalar(array.len(), ctx)?)?;
+        let (codes_bytes, offsets) = if first == 0 && last == codes_bytes.len() {
+            (codes_bytes.clone(), offsets.clone())
+        } else {
+            let rebased: Buffer<u64> = widen_offsets(offsets, codes_bytes.len(), ctx)?
+                .into_iter()
+                .map(|offset| (offset - first) as u64)
+                .collect();
+            (
+                codes_bytes.slice(first..last)?,
+                PrimitiveArray::new(rebased, Validity::NonNullable).into_array(),
+            )
+        };
+        let codes_bytes = codes_bytes
             .execute::<PrimitiveArray>(ctx)?
             .into_buffer::<u8>()
             .into_byte_buffer();
         let validity = child_to_validity(array.validity_child(), array.dtype().nullability());
-        let codes = VarBinArray::try_new(
-            array.codes_offsets().clone(),
+        Self::fsst_from_codes(
+            array,
             codes_bytes,
-            DType::Binary(array.dtype().nullability()),
+            offsets,
+            array.uncompressed_lengths().clone(),
+            validity,
+            ctx,
+        )
+    }
+
+    /// Rebuilds FSST over only `rows`, decoding just the code bytes of those rows.
+    pub(crate) fn gather_fsst(
+        array: ArrayView<'_, Self>,
+        rows: &[usize],
+        uncompressed_lengths: ArrayRef,
+        validity: Validity,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<FSSTArray> {
+        let codes_bytes = array.codes_bytes();
+        let offsets = widen_offsets(array.codes_offsets(), codes_bytes.len(), ctx)?;
+        let mut new_offsets = BufferMut::<u64>::with_capacity(rows.len() + 1);
+        new_offsets.push(0);
+        let mut codes = ByteBufferMut::empty();
+        // Rows whose code bytes lie close together share one decode of the span covering them.
+        let mut i = 0;
+        while i < rows.len() {
+            let span_start = offsets[rows[i]];
+            let mut span_end = offsets[rows[i] + 1];
+            let mut j = i + 1;
+            while j < rows.len() && (span_start..=span_end + GATHER_GAP).contains(&offsets[rows[j]])
+            {
+                span_end = span_end.max(offsets[rows[j] + 1]);
+                j += 1;
+            }
+            let span = codes_bytes
+                .slice(span_start..span_end)?
+                .execute::<PrimitiveArray>(ctx)?;
+            let span = span.as_slice::<u8>();
+            for &row in &rows[i..j] {
+                codes.extend_from_slice(
+                    &span[offsets[row] - span_start..offsets[row + 1] - span_start],
+                );
+                new_offsets.push(codes.len() as u64);
+            }
+            i = j;
+        }
+        let codes = codes.freeze();
+        Self::fsst_from_codes(
+            array,
+            codes,
+            PrimitiveArray::new(new_offsets.freeze(), Validity::NonNullable).into_array(),
+            uncompressed_lengths,
+            validity,
+            ctx,
+        )
+    }
+
+    fn fsst_from_codes(
+        array: ArrayView<'_, Self>,
+        codes_bytes: ByteBuffer,
+        codes_offsets: ArrayRef,
+        uncompressed_lengths: ArrayRef,
+        validity: Validity,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<FSSTArray> {
+        let nullability = validity.nullability();
+        let dtype = array.dtype().with_nullability(nullability);
+        let codes = VarBinArray::try_new(
+            codes_offsets,
+            codes_bytes,
+            DType::Binary(nullability),
             validity,
             ctx,
         )?;
         FSST::try_new(
-            array.dtype().clone(),
+            dtype,
             array.data().symbols.clone(),
             array.data().symbol_lengths.clone(),
             codes,
-            array.uncompressed_lengths().clone(),
+            uncompressed_lengths,
             ctx,
         )
     }
