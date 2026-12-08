@@ -3232,6 +3232,34 @@ mod tests {
     }
 
     #[crate::test]
+    async fn test_export_device_list_view_rebuild_preserves_parent_nulls() -> VortexResult<()> {
+        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let array = ListViewArray::new(
+            primitive_i32_on_device([10, 11, 12, 13, 14], &mut ctx).await?,
+            primitive_i32_on_device([3, 0, 2, 1], &mut ctx).await?,
+            primitive_i32_on_device([2, 0, 0, 2], &mut ctx).await?,
+            Validity::from_iter([true, false, true, true]),
+            ctx.execution_ctx(),
+        )
+        .into_array();
+        let mut exported = array.export_device_array(&mut ctx).await?;
+        let parent = &exported.array;
+        assert_eq!(exported.device_type, ARROW_DEVICE_CUDA);
+        assert_eq!(parent.length, 4);
+        assert_eq!(parent.null_count, 1);
+        assert_eq!(
+            private_data_buffer_bytes(parent, 0)?.as_ref()[0] & 0b1111,
+            0b1101
+        );
+        assert_eq!(private_data_buffer_i32_values(parent, 1)?, [0, 2, 2, 2, 4]);
+        assert_eq!(parent.n_children, 1);
+        let child = unsafe { &**parent.children };
+        assert_eq!(private_data_buffer_i32_values(child, 1)?, [13, 14, 11, 12]);
+        unsafe { release_exported_array(&raw mut exported.array) };
+        Ok(())
+    }
+
+    #[crate::test]
     async fn test_export_device_non_contiguous_dictionary_list_view() -> VortexResult<()> {
         let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
