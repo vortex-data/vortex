@@ -8,7 +8,7 @@ use std::sync::Arc;
 use vortex::dtype::FieldName;
 use vortex::expr::Expression;
 use vortex::expr::and_collect;
-use vortex::expr::binary;
+use vortex::expr::binary_with_mode;
 use vortex::expr::get_item;
 use vortex::expr::is_null;
 use vortex::expr::list_contains;
@@ -20,6 +20,7 @@ use vortex::expr::select;
 use vortex::scalar::NumericOperator;
 use vortex::scalar_fn::builtin::operators::BinaryOperator;
 use vortex::scalar_fn::builtin::operators::BooleanOperator;
+use vortex::scalar_fn::builtin::operators::CompareMode;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
 
 use crate::box_wrapper;
@@ -276,8 +277,9 @@ pub unsafe extern "C" fn vx_expression_binary(
     ) else {
         return ptr::null_mut();
     };
-    vx_expression::new(binary(
+    vx_expression::new(binary_with_mode(
         BinaryOperator::from(operator),
+        CompareMode::TOTAL_ORDER,
         lhs.clone(),
         rhs.clone(),
     ))
