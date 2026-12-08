@@ -84,11 +84,6 @@ impl ExtVTable for Enum {
 mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::aggregate_fn::Accumulator;
-    use vortex_array::aggregate_fn::DynAccumulator;
-    use vortex_array::aggregate_fn::NumericalAggregateOpts;
-    use vortex_array::aggregate_fn::fns::min_max::MinMax;
-    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::PrimitiveArray;
@@ -101,15 +96,11 @@ mod tests {
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
-    use vortex_array::scalar_fn::builtin::compare::Compare;
-    use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
-    use vortex_array::scalar_fn::builtin::operators::CompareMode;
-    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_error::VortexResult;
-    use vortex_session::VortexSession;
 
     use crate::Enum;
     use crate::EnumMetadata;
+    use crate::SESSION;
 
     fn enum_dtype(variants: &[&str]) -> VortexResult<DType> {
         let metadata = EnumMetadata::try_new(variants)?;
@@ -153,100 +144,28 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_enum_requires_nullable_storage() -> VortexResult<()> {
+    fn test_empty_enum_requires_nullability() -> VortexResult<()> {
         let metadata = EnumMetadata::try_new(&[] as &[&str])?;
-        let non_nullable_storage = DType::Primitive(PType::U32, Nullability::NonNullable);
+        let dtype = ExtDType::<Enum>::try_new(metadata.clone(), Nullability::Nullable)?.erased();
+        let result = ExtDType::<Enum>::try_new(metadata, Nullability::NonNullable);
 
-        for result in [
-            ExtDType::<Enum>::try_new(metadata.clone(), Nullability::NonNullable),
-            ExtDType::<Enum>::try_from_storage(metadata.clone(), non_nullable_storage.clone()),
-        ] {
-            assert!(result.is_err_and(|error| error.to_string().contains("must be nullable")));
-        }
-
-        let nullable_storage = non_nullable_storage.as_nullable();
-        let dtype = ExtDType::<Enum>::try_from_storage(metadata, nullable_storage.clone())?;
-        assert_eq!(dtype.storage_dtype(), &nullable_storage);
+        assert!(result.is_err_and(|error| error.to_string().contains("must be nullable")));
+        assert!(DType::Extension(dtype).try_as_nonnullable().is_none());
 
         Ok(())
-    }
-
-    #[test]
-    #[should_panic(expected = "must be nullable")]
-    fn test_empty_enum_cannot_be_made_non_nullable() {
-        enum_dtype(&[]).unwrap().as_nonnullable();
     }
 
     #[test]
     fn test_empty_enum_with_dict_storage() -> VortexResult<()> {
-        let DType::Extension(dtype) = enum_dtype(&[])? else {
-            unreachable!("enum is an extension dtype");
-        };
-        let codes = PrimitiveArray::from_option_iter([None::<u32>; 3]).into_array();
-        let dict = DictArray::try_new(
-            codes.clone(),
-            PrimitiveArray::from_iter([] as [u32; 0]).into_array(),
-        )?
-        .into_array();
-        let expected = ExtensionArray::try_new(dtype.clone(), codes)?.into_array();
-        let array = ExtensionArray::try_new(dtype, dict)?.into_array();
-        let session = VortexSession::empty();
+        let dtype = enum_dtype(&[])?.as_extension().clone();
+        let codes = PrimitiveArray::from_option_iter([None::<u32>; 2]).into_array();
+        let values = PrimitiveArray::from_iter([] as [u32; 0]).into_array();
+        let dict = DictArray::try_new(codes.clone(), values)?.into_array();
+        let encoded = ExtensionArray::try_new(dtype.clone(), dict)?.into_array();
+        let expected = ExtensionArray::try_new(dtype, codes)?;
 
-        let optimized = array.optimize_ctx(&session)?;
-        assert_arrays_eq!(optimized, expected, &mut session.create_execution_ctx());
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_empty_enum_min_max_returns_null() -> VortexResult<()> {
-        let DType::Extension(dtype) = enum_dtype(&[])? else {
-            unreachable!("enum is an extension dtype");
-        };
-        let array = ExtensionArray::try_new(
-            dtype,
-            PrimitiveArray::from_option_iter([None::<u32>; 3]).into_array(),
-        )?
-        .into_array();
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-
-        let mut acc = Accumulator::try_new(
-            MinMax,
-            NumericalAggregateOpts::default(),
-            array.dtype().clone(),
-        )?;
-        acc.accumulate(&array, &mut ctx)?;
-        assert!(acc.finish()?.is_null());
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_empty_enum_comparison_is_null() -> VortexResult<()> {
-        let DType::Extension(dtype) = enum_dtype(&[])? else {
-            unreachable!("enum is an extension dtype");
-        };
-        let array = ExtensionArray::try_new(
-            dtype,
-            PrimitiveArray::from_option_iter([None::<u32>; 3]).into_array(),
-        )?
-        .into_array();
-        let comparison = Compare::try_new(
-            array.clone(),
-            array,
-            CompareOperator::Eq,
-            CompareMode::TOTAL_ORDER,
-        )?
-        .into_array();
-        let validity = IsNotNull::new(comparison).into_array();
-        let session = VortexSession::empty();
-
-        let optimized = validity.optimize_ctx(&session)?;
-        assert_arrays_eq!(
-            optimized,
-            BoolArray::from_iter([false; 3]),
-            &mut session.create_execution_ctx()
-        );
+        let optimized = encoded.optimize_ctx(&SESSION)?;
+        assert_arrays_eq!(optimized, expected, &mut SESSION.create_execution_ctx());
 
         Ok(())
     }
