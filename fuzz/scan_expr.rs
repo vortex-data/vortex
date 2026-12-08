@@ -11,28 +11,29 @@ use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::Xoshiro256PlusPlus;
 use vortex::expr::BoundExpression;
-use vortex_array::ArrayEq;
 use vortex_array::ArrayRef;
-use vortex_array::EqMode;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_panic;
+use vortex_expr::ArrayExprExt;
 use vortex_file::OpenOptionsSessionExt;
 use vortex_file::VortexFile;
 use vortex_file::VortexWriteOptions;
 use vortex_file::WriteOptionsSessionExt;
+use vortex_mask::Mask;
 
 use crate::RUNTIME;
 use crate::SESSION;
+use crate::array::assert_array_eq;
 use crate::file::file_input;
 use crate::file::has_duplicate_field_names;
 use crate::tree::MAX_DEPTH;
@@ -92,31 +93,43 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
         let Ok((projection, filter)) = get_projection_filter(root) else {
             continue;
         };
-        let mut once = |optimize: bool| -> VortexResult<Vec<ArrayRef>> {
+        let mut once = |optimize: bool| -> VortexResult<ArrayRef> {
             let (projection, filter) = if optimize {
                 let filter = filter.as_ref().map(BoundExpression::optimize_recursive);
                 (projection.optimize_recursive()?, filter.transpose()?)
             } else {
                 (projection.clone(), filter.clone())
             };
-            scan(&file, projection, filter)?
+            let dtype = projection.dtype().clone();
+            let chunks = scan(&file, projection, filter)?
                 .map(|batch| {
                     Ok(batch?
                         .execute::<RecursiveCanonical>(&mut ctx)?
                         .0
                         .into_array())
                 })
-                .collect()
+                .collect::<VortexResult<Vec<_>>>()?;
+            let dtype = chunks.first().map_or(dtype, |chunk| chunk.dtype().clone());
+            Ok(ChunkedArray::try_new(chunks, dtype)?.into_array())
         };
         let plain = once(false);
         let optimized = once(true);
-        let difference = match (plain, optimized) {
+        let expected = memory(&array, &projection, filter.as_ref(), &mut ctx);
+        let mut differs = |name: &str, expected: &ArrayRef, actual: &ArrayRef| {
+            let result = assert_array_eq(expected, actual, 0, &mut ctx);
+            result.err().map(|error| format!("{name}: {error}"))
+        };
+        let against = match (&expected, &plain) {
+            (Ok(expected), Ok(plain)) => differs("array against scan", expected, plain),
+            _ => None,
+        };
+        let difference = match (&plain, &optimized) {
             (Err(_), Err(_)) => None,
             (Ok(_), Err(error)) => Some(format!("only optimized scan failed: {error}")),
             (Err(error), Ok(_)) => Some(format!("only plain scan failed: {error}")),
-            (Ok(plain), Ok(optimized)) => difference(plain, optimized, &mut ctx)?,
+            (Ok(plain), Ok(optimized)) => differs("scan against optimized scan", plain, optimized),
         };
-        if let Some(difference) = difference {
+        if let Some(difference) = against.or(difference) {
             let filter = filter.map(|filter| filter.to_string()).unwrap_or_default();
             vortex_bail!("{difference}\nprojection {projection}\nfilter {filter}");
         }
@@ -124,40 +137,21 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
     Ok(true)
 }
 
-fn difference(
-    plain: Vec<ArrayRef>,
-    optimized: Vec<ArrayRef>,
+fn memory(
+    array: &ArrayRef,
+    projection: &BoundExpression,
+    filter: Option<&BoundExpression>,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<String>> {
-    let rows = |chunks: &[ArrayRef]| chunks.iter().map(|chunk| chunk.len()).sum::<usize>();
-    if rows(&plain) != rows(&optimized) {
-        return Ok(Some(format!(
-            "scan has {} rows, optimized scan has {}",
-            rows(&plain),
-            rows(&optimized)
-        )));
-    }
-    let (Some(first), Some(second)) = (plain.first(), optimized.first()) else {
-        return Ok(None);
+) -> VortexResult<ArrayRef> {
+    let rows = match filter {
+        Some(filter) => {
+            let kept = array.clone().apply_bound(filter)?.fill_null(false)?;
+            array.filter(kept.execute::<Mask>(ctx)?)?
+        }
+        None => array.clone(),
     };
-    if first.dtype() != second.dtype() {
-        return Ok(Some(format!(
-            "scan has dtype {}, optimized scan has {}",
-            first.dtype(),
-            second.dtype()
-        )));
-    }
-    let dtype = first.dtype().clone();
-    let plain = ChunkedArray::try_new(plain, dtype.clone())?.into_array();
-    let optimized = ChunkedArray::try_new(optimized, dtype)?.into_array();
-    if plain.array_eq(&optimized, EqMode::Value) || all_non_distinct(&plain, &optimized, ctx)? {
-        return Ok(None);
-    }
-    Ok(Some(format!(
-        "scan\n{}\noptimized scan\n{}",
-        plain.display_values(ctx),
-        optimized.display_values(ctx)
-    )))
+    let projected = rows.apply_bound(projection)?;
+    Ok(projected.execute::<RecursiveCanonical>(ctx)?.0.into_array())
 }
 
 fn input(u: &mut Unstructured<'_>) -> AResult<(ArrayRef, VortexWriteOptions)> {
