@@ -14,19 +14,42 @@ public final class NativeWriter {
 
     private NativeWriter() {}
 
-    /**
-     * Open a writer at {@code uri} that accepts batches matching the Arrow schema at {@code arrowSchemaAddress}.
-     *
-     * @param metadata user-defined metadata segments to store in the file footer (may be null)
-     * @param compact write with the compact strategy, which prefers a smaller file over read throughput
-     */
-    public static native long create(
+    /** Open a file writer with the default chunking strategy. */
+    public static long create(
             long sessionPointer,
             String uri,
             long arrowSchemaAddress,
             Map<String, String> options,
             Map<String, byte[]> metadata,
-            boolean compact);
+            boolean compact) {
+        return createWithOptions(sessionPointer, uri, arrowSchemaAddress, options, metadata, compact, false);
+    }
+
+    /**
+     * Open a writer at {@code uri} that accepts batches matching the Arrow schema at {@code arrowSchemaAddress}.
+     *
+     * @param metadata user-defined metadata segments to store in the file footer (may be null)
+     * @param compact write with the compact strategy, which prefers a smaller file over read throughput
+     * @param contentDefinedChunking partition columns at content-defined boundaries for deduplication
+     */
+    public static native long createWithOptions(
+            long sessionPointer,
+            String uri,
+            long arrowSchemaAddress,
+            Map<String, String> options,
+            Map<String, byte[]> metadata,
+            boolean compact,
+            boolean contentDefinedChunking);
+
+    /** Open a stream writer with the default chunking strategy. */
+    public static long createStream(
+            long sessionPointer,
+            Object writable,
+            long arrowSchemaAddress,
+            Map<String, byte[]> metadata,
+            boolean compact) {
+        return createStreamWithOptions(sessionPointer, writable, arrowSchemaAddress, metadata, compact, false);
+    }
 
     /**
      * Open a writer that streams the file into a caller-provided {@link dev.vortex.io.NativeWritable}. The native side
@@ -34,13 +57,15 @@ public final class NativeWriter {
      *
      * @param metadata user-defined metadata segments to store in the file footer (may be null)
      * @param compact write with the compact strategy, which prefers a smaller file over read throughput
+     * @param contentDefinedChunking partition columns at content-defined boundaries for deduplication
      */
-    public static native long createStream(
+    public static native long createStreamWithOptions(
             long sessionPointer,
             Object writable,
             long arrowSchemaAddress,
             Map<String, byte[]> metadata,
-            boolean compact);
+            boolean compact,
+            boolean contentDefinedChunking);
 
     /**
      * Write a batch directly from Arrow C Data Interface addresses.

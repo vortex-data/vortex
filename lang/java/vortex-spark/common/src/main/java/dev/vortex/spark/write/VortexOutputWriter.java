@@ -44,6 +44,12 @@ public final class VortexOutputWriter extends OutputWriter {
      */
     public static final String COMPACT_OPTION = "vortex.write.compact";
 
+    /**
+     * Boolean option that partitions columns at content-defined boundaries for deduplication on content-addressed
+     * storage. Off by default.
+     */
+    public static final String CONTENT_DEFINED_CHUNKING_OPTION = "vortex.write.contentDefinedChunking";
+
     private static final int DEFAULT_BATCH_SIZE = 2048;
     private static final int MIN_BATCH_SIZE = 1;
     private static final int MAX_BATCH_SIZE = 65536; // 64K rows max per batch
@@ -114,6 +120,7 @@ public final class VortexOutputWriter extends OutputWriter {
             this.vortexWriter = VortexWriter.builder(session, writable, arrowSchema, allocator)
                     .metadata(metadata)
                     .compact(options.getBoolean(COMPACT_OPTION, false))
+                    .contentDefinedChunking(options.getBoolean(CONTENT_DEFINED_CHUNKING_OPTION, false))
                     .build();
             this.vectorSchemaRoot = VectorSchemaRoot.create(arrowSchema, allocator);
             // The native writer holds several batches at once, so a batch of few rows must not take Arrow's default
