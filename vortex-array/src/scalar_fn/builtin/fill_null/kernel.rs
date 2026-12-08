@@ -165,6 +165,11 @@ where
         let Some(fill_value) = scalar_fn_array.get_child(1).as_constant() else {
             return Ok(None);
         };
+        // A null fill is an error only once the array executes, so it is left for
+        // `FillNull::execute` too.
+        if fill_value.is_null() {
+            return Ok(None);
+        }
         let arr = array.array().clone();
         if let Some(result) = short_circuit(&arr, fill_value)? {
             return Ok(Some(result));

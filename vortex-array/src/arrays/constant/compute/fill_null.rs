@@ -23,8 +23,10 @@ impl FillNullReduce for Constant {
 mod test {
     use std::sync::LazyLock;
 
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use crate::Canonical;
     use crate::IntoArray as _;
     use crate::VortexSessionExecute;
     use crate::arrays::ConstantArray;
@@ -33,7 +35,9 @@ mod test {
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
+    use crate::optimizer::ArrayOptimizer;
     use crate::scalar::Scalar;
+    use crate::scalar_fn::builtin::fill_null::FillNull;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -89,5 +93,21 @@ mod test {
         assert!(actual.dtype().is_nullable());
 
         assert_arrays_eq!(actual, expected, &mut ctx);
+    }
+
+    /// A null fill fails when the array executes, not when it is optimized.
+    #[test]
+    fn null_fill_fails_on_execute() -> VortexResult<()> {
+        let null = ConstantArray::new(Scalar::null_native::<i32>(), 1).into_array();
+
+        let array = FillNull::try_new(null.clone(), null)?
+            .into_array()
+            .optimize_ctx(&*SESSION)?;
+
+        let error = array
+            .execute::<Canonical>(&mut SESSION.create_execution_ctx())
+            .unwrap_err();
+        assert!(error.to_string().contains("non-null fill value"));
+        Ok(())
     }
 }
