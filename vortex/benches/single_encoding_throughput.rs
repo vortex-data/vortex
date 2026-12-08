@@ -13,6 +13,7 @@ use rand::RngExt;
 use rand::SeedableRng;
 use rand::prelude::IndexedRandom;
 use rand::rngs::StdRng;
+use vortex::aggregates;
 use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
@@ -64,6 +65,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .with::<AggregateFnSession>()
         .with::<MemorySession>()
         .with::<EditionSession>();
+    aggregates::initialize(&session);
     alp::initialize(&session);
     fastlanes::initialize(&session);
     fsst::initialize(&session);

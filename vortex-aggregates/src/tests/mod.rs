@@ -4,5 +4,7 @@
 mod accumulator;
 mod chunked_kernel;
 mod combined;
+mod extension_validation;
 mod grouped;
 mod proto;
+mod stats;

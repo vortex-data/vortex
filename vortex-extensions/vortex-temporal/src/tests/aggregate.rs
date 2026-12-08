@@ -6,6 +6,8 @@
 //! These checks verify `IsSorted` and `MinMax` pushdown registration for temporal dtypes.
 
 use rstest::rstest;
+use vortex_aggregates::min_max::MinMax;
+use vortex_aggregates::min_max::min_max;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::Accumulator;
@@ -15,8 +17,6 @@ use vortex_array::aggregate_fn::ExtensionStoragePushdown;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
 use vortex_array::aggregate_fn::fns::is_sorted::IsSortedOptions;
-use vortex_array::aggregate_fn::fns::min_max::MinMax;
-use vortex_array::aggregate_fn::fns::min_max::min_max;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ExtensionArray;

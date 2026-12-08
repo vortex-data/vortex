@@ -15,11 +15,6 @@ use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
 use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::min_max::MinMax;
-use vortex_array::aggregate_fn::fns::min_max::MinMaxResult;
-use vortex_array::aggregate_fn::fns::min_max::min_max;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::Widen;
 use vortex_array::arrays::widen::WidenArraySlotsExt;
@@ -29,6 +24,11 @@ use vortex_array::stats::Stat;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
+use crate::max::Max;
+use crate::min::Min;
+use crate::min_max::MinMax;
+use crate::min_max::MinMaxResult;
+use crate::min_max::min_max;
 use crate::sum::Sum;
 
 /// Computes aggregate partials from a [`Widen`]'s child without materializing widened values.

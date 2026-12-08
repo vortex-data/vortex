@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::AggregateArgs;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::arrays::FixedSizeListArray;
+use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
+use vortex_array::dtype::Nullability::NonNullable;
+use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use super::MinMaxPartial;
 use super::MinMaxResult;
-use crate::ExecutionCtx;
-use crate::aggregate_fn::AggregateArgs;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::fixed_size_bytes::FixedSizeBytes;
-use crate::arrays::FixedSizeListArray;
-use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
-use crate::dtype::Nullability::NonNullable;
-use crate::scalar::Scalar;
+use crate::fixed_size_bytes::FixedSizeBytes;
 
 /// Accumulate the byte-wise extrema of a fixed-size list of bytes.
 pub(super) fn accumulate_fixed_size_bytes(

@@ -8,10 +8,10 @@ use std::sync::LazyLock;
 use divan::Bencher;
 use mimalloc::MiMalloc;
 use rand::prelude::*;
+use vortex_aggregates::min_max::min_max;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::min_max::min_max;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -39,9 +39,11 @@ fn main() {
 const N: usize = 15_000;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    VortexSession::empty()
+    let session = VortexSession::empty()
         .with::<KernelSession>()
-        .with::<AggregateFnSession>()
+        .with::<AggregateFnSession>();
+    vortex_aggregates::initialize(&session);
+    session
 });
 
 #[divan::bench]

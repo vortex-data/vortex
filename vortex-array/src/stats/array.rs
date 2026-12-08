@@ -17,13 +17,10 @@ use super::StatsSetIntoIter;
 use super::TypedStatsSetRef;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
-use crate::aggregate_fn::NumericalAggregateOpts;
 use crate::aggregate_fn::fns::is_constant::is_constant;
 use crate::aggregate_fn::fns::is_constant::supports_is_constant;
 use crate::aggregate_fn::fns::is_sorted::is_sorted;
 use crate::aggregate_fn::fns::is_sorted::is_strict_sorted;
-use crate::aggregate_fn::fns::min_max::MinMaxResult;
-use crate::aggregate_fn::fns::min_max::min_max;
 use crate::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::scalar::Scalar;
@@ -293,10 +290,6 @@ pub(crate) fn compute_uncached_builtin(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Scalar>> {
     Ok(match stat {
-        Stat::Min => min_max(array, ctx, NumericalAggregateOpts::default())?
-            .map(|MinMaxResult { min, max: _ }| min),
-        Stat::Max => min_max(array, ctx, NumericalAggregateOpts::default())?
-            .map(|MinMaxResult { min: _, max }| max),
         Stat::NullCount => array.invalid_count(ctx).ok().map(Into::into),
         Stat::IsConstant => {
             if array.is_empty() || !supports_is_constant(array.dtype()) {
@@ -313,7 +306,7 @@ pub(crate) fn compute_uncached_builtin(
             .then(|| uncompressed_size_in_bytes(array, ctx))
             .transpose()?
             .map(|s| s.into()),
-        Stat::Sum | Stat::NaNCount => None,
+        Stat::Min | Stat::Max | Stat::Sum | Stat::NaNCount => None,
     })
 }
 

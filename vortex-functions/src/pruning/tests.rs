@@ -23,8 +23,6 @@ use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::arrays;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::builders::builder_with_capacity_in;
@@ -132,8 +130,8 @@ impl StatMask {
     fn allows(self, a: &AggregateFnRef) -> bool {
         let bits = self.bits();
         [
-            a.is::<Min>(),
-            a.is::<Max>(),
+            a.is::<fns::min::Min>(),
+            a.is::<fns::max::Max>(),
             a.is::<fns::null_count::NullCount>(),
             a.is::<fns::nan_count::NanCount>(),
             a.is::<fns::all_null::AllNull>(),

@@ -17,15 +17,9 @@ use crate::ExecutionCtx;
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnPluginRef;
 use crate::aggregate_fn::AggregateFnVTable;
-use crate::aggregate_fn::ExtensionStoragePushdown;
 use crate::aggregate_fn::fns::all_non_distinct::AllNonDistinct;
-use crate::aggregate_fn::fns::bounded_max::BoundedMax;
-use crate::aggregate_fn::fns::bounded_min::BoundedMin;
 use crate::aggregate_fn::fns::is_constant::IsConstant;
 use crate::aggregate_fn::fns::is_sorted::IsSorted;
-use crate::aggregate_fn::fns::max::Max;
-use crate::aggregate_fn::fns::min::Min;
-use crate::aggregate_fn::fns::min_max::MinMax;
 use crate::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use crate::aggregate_fn::kernels::DynAggregateKernel;
 use crate::aggregate_fn::kernels::DynGroupedAggregateKernel;
@@ -37,11 +31,8 @@ use crate::arrays::RunEnd;
 use crate::arrays::chunked::compute::aggregate::ChunkedArrayAggregate;
 use crate::arrays::dict::compute::is_constant::DictIsConstantKernel;
 use crate::arrays::dict::compute::is_sorted::DictIsSortedKernel;
-use crate::arrays::dict::compute::min_max::DictMinMaxKernel;
 use crate::arrays::runend::compute::is_constant::RunEndIsConstantKernel;
 use crate::arrays::runend::compute::is_sorted::RunEndIsSortedKernel;
-use crate::arrays::runend::compute::min_max::RunEndMinMaxKernel;
-use crate::dtype::extension::ExtVTable;
 use crate::scalar::Scalar;
 use crate::stats::Stat;
 
@@ -105,21 +96,14 @@ impl Default for AggregateFnSession {
 
         // Register the built-in aggregate functions
         this.register(AllNonDistinct);
-        this.register(BoundedMax);
-        this.register(BoundedMin);
         this.register(IsConstant);
         this.register(IsSorted);
-        this.register(Max);
-        this.register(Min);
-        this.register(MinMax);
         this.register(UncompressedSizeInBytes);
 
         // Register the built-in aggregate kernels.
         this.register_aggregate_kernel(Chunked.id(), None::<AggregateFnId>, &ChunkedArrayAggregate);
-        this.register_aggregate_kernel(Dict.id(), Some(MinMax.id()), &DictMinMaxKernel);
         this.register_aggregate_kernel(Dict.id(), Some(IsConstant.id()), &DictIsConstantKernel);
         this.register_aggregate_kernel(Dict.id(), Some(IsSorted.id()), &DictIsSortedKernel);
-        this.register_aggregate_kernel(RunEnd.id(), Some(MinMax.id()), &RunEndMinMaxKernel);
         this.register_aggregate_kernel(RunEnd.id(), Some(IsConstant.id()), &RunEndIsConstantKernel);
         this.register_aggregate_kernel(RunEnd.id(), Some(IsSorted.id()), &RunEndIsSortedKernel);
 
@@ -151,17 +135,6 @@ impl AggregateFnSession {
         let id = vtable.id();
         let pluginref = Arc::new(vtable) as AggregateFnPluginRef;
         self.registry.insert(id, pluginref);
-    }
-
-    /// Push the comparison-based aggregates `is_sorted` and `min_max` down into the storage of
-    /// extension type `ext`, through [`ExtensionStoragePushdown`].
-    ///
-    /// Only call this when comparing two values of `ext` is the same as comparing their storage,
-    /// as for types whose storage preserves their value ordering. See
-    /// [`ExtensionStoragePushdown`] for how to check.
-    pub fn register_storage_ordered<E: ExtVTable>(&self, ext: E) {
-        self.register(ExtensionStoragePushdown::new(IsSorted, ext.clone()));
-        self.register(ExtensionStoragePushdown::new(MinMax, ext));
     }
 
     /// Returns the aggregate kernel registered for `array_id` and `agg_fn_id`, if any.

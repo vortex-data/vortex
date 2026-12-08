@@ -3,6 +3,15 @@
 
 use itertools::Either;
 use num_traits::Float;
+use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::AggregateArgs;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::NativePType;
+use vortex_array::dtype::Nullability::NonNullable;
+use vortex_array::match_each_native_ptype;
+use vortex_array::scalar::PValue;
+use vortex_array::scalar::Scalar;
 use vortex_buffer::BitBuffer;
 use vortex_compute::lane_kernels::IndexedFoldExt;
 use vortex_error::VortexExpect;
@@ -11,15 +20,6 @@ use vortex_mask::Mask;
 
 use super::MinMaxPartial;
 use super::MinMaxResult;
-use crate::ExecutionCtx;
-use crate::aggregate_fn::AggregateArgs;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::arrays::PrimitiveArray;
-use crate::dtype::NativePType;
-use crate::dtype::Nullability::NonNullable;
-use crate::match_each_native_ptype;
-use crate::scalar::PValue;
-use crate::scalar::Scalar;
 
 pub(super) fn accumulate_primitive(
     args: AggregateArgs<'_, NumericalAggregateOpts>,

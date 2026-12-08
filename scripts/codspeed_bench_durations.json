@@ -10,6 +10,7 @@
     },
     "vortex-aggregates": {
       "aggregate_grouped": 3.823,
+      "aggregate_max": 3.586,
       "aggregate_sum": 3.199,
       "run_end_null_count": 3.881,
       "run_end_sum": 2.468
@@ -18,7 +19,6 @@
       "alp_compress": 5.189
     },
     "vortex-array": {
-      "aggregate_max": 3.586,
       "binary_ops": 2.881,
       "cast_decimal": 2.634,
       "cast_primitive": 2.705,

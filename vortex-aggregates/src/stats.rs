@@ -14,8 +14,6 @@ use vortex_array::aggregate_fn::fns::is_constant::is_constant;
 use vortex_array::aggregate_fn::fns::is_constant::supports_is_constant;
 use vortex_array::aggregate_fn::fns::is_sorted::is_sorted;
 use vortex_array::aggregate_fn::fns::is_sorted::is_strict_sorted;
-use vortex_array::aggregate_fn::fns::min_max::MinMaxResult;
-use vortex_array::aggregate_fn::fns::min_max::min_max;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::scalar::Scalar;
@@ -26,6 +24,8 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 
+use crate::min_max::MinMaxResult;
+use crate::min_max::min_max;
 use crate::nan_count::nan_count;
 use crate::sum::sum;
 
