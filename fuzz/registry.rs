@@ -414,9 +414,7 @@ mod builtin {
             return Vec::new();
         }
         let dtype = (!goal.is_variant()).then(|| goal.as_nullable());
-        let fields = ["a", "b", ""]
-            .into_iter()
-            .map(|name| VariantPath::field(name));
+        let fields = ["a", "b", ""].into_iter().map(VariantPath::field);
         let indices = (0..4u64).map(|index| VariantPath::from_iter([index.into()]));
         let paths = iter::once(VariantPath::root()).chain(fields).chain(indices);
         let calls = paths.map(|path| {

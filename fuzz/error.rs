@@ -14,8 +14,6 @@ use vortex_aggregates::min_max::MinMaxResult;
 use vortex_array::ArrayRef;
 use vortex_array::VortexSessionExecute;
 use vortex_array::scalar::Scalar;
-use vortex_array::search_sorted::SearchResult;
-use vortex_array::search_sorted::SearchSortedSide;
 use vortex_error::VortexError;
 
 use crate::SESSION;
@@ -42,18 +40,6 @@ impl Display for Backtrace {
 pub enum VortexFuzzError {
     ScalarMismatch(Scalar, Scalar, usize, Backtrace),
 
-    SearchSortedError(
-        Scalar,
-        SearchResult,
-        ArrayRef,
-        SearchSortedSide,
-        SearchResult,
-        usize,
-        Backtrace,
-    ),
-
-    MinMaxMismatch(Option<MinMaxResult>, Option<MinMaxResult>, usize, Backtrace),
-
     ArrayNotEqual(Scalar, Scalar, usize, ArrayRef, ArrayRef, usize, Backtrace),
 
     DTypeMismatch(ArrayRef, ArrayRef, usize, Backtrace),
@@ -76,27 +62,6 @@ impl Display for VortexFuzzError {
                 write!(
                     f,
                     "Scalar mismatch: expected {lhs}, got {rhs} in step {step}\nBacktrace:\n{backtrace}"
-                )
-            }
-            VortexFuzzError::SearchSortedError(
-                a,
-                expected,
-                array,
-                from,
-                actual,
-                step,
-                backtrace,
-            ) => {
-                write!(
-                    f,
-                    "Expected to find {a} at {expected} in {} from {from} but instead found it at {actual} in step {step}\nBacktrace:\n{backtrace}",
-                    array.display_tree(),
-                )
-            }
-            VortexFuzzError::MinMaxMismatch(lhs, rhs, step, backtrace) => {
-                write!(
-                    f,
-                    "MinMax mismatch: expected {lhs:?} got {rhs:?} in step {step}\nBacktrace:\n{backtrace}"
                 )
             }
             VortexFuzzError::ArrayNotEqual(
@@ -153,11 +118,9 @@ impl Error for VortexFuzzError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             VortexFuzzError::VortexError(err, ..) => Some(err),
-            VortexFuzzError::SearchSortedError(..)
-            | VortexFuzzError::ArrayNotEqual(..)
+            VortexFuzzError::ArrayNotEqual(..)
             | VortexFuzzError::LengthMismatch(..)
             | VortexFuzzError::ScalarMismatch(..)
-            | VortexFuzzError::MinMaxMismatch(..)
             | VortexFuzzError::DTypeMismatch(..) => None,
         }
     }

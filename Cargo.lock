@@ -11956,7 +11956,6 @@ dependencies = [
  "parquet-variant-compute",
  "prost 0.14.6",
  "rand 0.10.4",
- "strum",
  "tokio",
  "tracing",
  "tracing-subscriber",

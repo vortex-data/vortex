@@ -55,7 +55,9 @@ pub(crate) struct Table {
 impl Table {
     pub(crate) fn new(leaves: &[BoundExpression], u: &mut Unstructured<'_>) -> Self {
         let types = REGISTRY.types.iter();
-        let drawn = types.filter_map(|(_, dtype, _)| dtype(u, TYPE_DEPTH).ok()).collect_vec();
+        let drawn = types
+            .filter_map(|(_, dtype, _)| dtype(u, TYPE_DEPTH).ok())
+            .collect_vec();
         let leaves = leaves.iter().map(|leaf| leaf.dtype().clone()).collect_vec();
         let elements = leaves
             .iter()
@@ -104,9 +106,8 @@ impl Table {
         }
         drop(cached);
 
-        let returns = |call: &Call| {
-            supported(call).is_some_and(|result| result.eq_ignore_nullability(goal))
-        };
+        let returns =
+            |call: &Call| supported(call).is_some_and(|result| result.eq_ignore_nullability(goal));
         let checks = REGISTRY.checks.iter().map(|(weight, rule)| {
             let calls = rule(goal, &self.pool).into_iter().filter(returns);
             (*weight, calls.collect_vec())

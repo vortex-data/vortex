@@ -75,7 +75,9 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
 
     let leaves = leaves(dtype);
     let mut entropy = [0u8; 256];
-    let seed = slots.first_chunk::<8>().map_or(0, |seed| u64::from_le_bytes(*seed));
+    let seed = slots
+        .first_chunk::<8>()
+        .map_or(0, |seed| u64::from_le_bytes(*seed));
     Xoshiro256PlusPlus::seed_from_u64(seed).fill(&mut entropy);
     let table = Table::new(&leaves, &mut Unstructured::new(&entropy));
     let mut seeds = Node::new(&table, &leaves, &array, 0, slots, 0, 0);

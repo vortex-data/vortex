@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::fmt::Debug;
 use std::ops::Range;
 use std::ops::RangeInclusive;
 
@@ -19,7 +20,15 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
+use vortex_array::aggregate_fn::fns::first::first;
+use vortex_array::aggregate_fn::fns::is_constant::is_constant;
+use vortex_array::aggregate_fn::fns::is_sorted::is_sorted;
+use vortex_array::aggregate_fn::fns::last::last;
+use vortex_array::aggregate_fn::fns::min_max::min_max;
+use vortex_array::aggregate_fn::fns::nan_count::nan_count;
+use vortex_array::aggregate_fn::fns::null_count::null_count;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::arbitrary::ArbitraryArray;
 use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
@@ -202,7 +211,6 @@ pub fn compress_array(
         .vortex_expect("BtrBlocksCompressor compress should succeed in fuzz test")
 }
 
-
 /// Run a fuzz action and return whether to keep it in the corpus.
 ///
 /// Returns:
@@ -244,6 +252,7 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
         let next = advance(&input, step, &mut ctx)?;
         let expected = select(&reference, step, &mut ctx)?;
         assert_array_eq(&expected, &next, number, &mut ctx)?;
+        aggregates(&expected, &next, number, &mut ctx)?;
         plain = if step.takes_nulls() {
             let same = expected.dtype() == array.dtype();
             same.then(|| evaluate(&expected, &expression, &mut ctx).ok())
@@ -265,7 +274,13 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
         };
         if let Some(result) = &plain {
             let actual = evaluate(&next, &expression, &mut ctx);
-            agree(&Ok(result.clone()), actual, "input after step", number, &mut ctx)?;
+            agree(
+                &Ok(result.clone()),
+                actual,
+                "input after step",
+                number,
+                &mut ctx,
+            )?;
         }
         (input, reference) = (next, expected);
     }
@@ -275,6 +290,7 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
     };
     let step = steps.len() + 2;
     let lazy = must(input.apply_bound(&expression))?;
+    aggregates(&plain, &lazy, step, &mut ctx)?;
     for row in scalar_rows {
         let expected = must(plain.execute_scalar(row, &mut ctx))?;
         let actual = must(lazy.execute_scalar(row, &mut ctx))?;
@@ -288,6 +304,63 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
         }
     }
     Ok(true)
+}
+
+#[expect(clippy::result_large_err)]
+fn aggregates(
+    expected: &ArrayRef,
+    actual: &ArrayRef,
+    step: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexFuzzResult<()> {
+    let options = NumericalAggregateOpts::default;
+    let low_high = min_max(expected, ctx, options());
+    same(low_high, min_max(actual, ctx, options()), "min_max", step)?;
+    same(
+        null_count(expected, ctx),
+        null_count(actual, ctx),
+        "null_count",
+        step,
+    )?;
+    same(
+        nan_count(expected, ctx),
+        nan_count(actual, ctx),
+        "nan_count",
+        step,
+    )?;
+    same(
+        is_constant(expected, ctx),
+        is_constant(actual, ctx),
+        "is_constant",
+        step,
+    )?;
+    same(
+        is_sorted(expected, ctx),
+        is_sorted(actual, ctx),
+        "is_sorted",
+        step,
+    )?;
+    same(first(expected, ctx), first(actual, ctx), "first", step)?;
+    same(last(expected, ctx), last(actual, ctx), "last", step)
+}
+
+#[expect(clippy::result_large_err)]
+fn same<T: PartialEq + Debug>(
+    expected: VortexResult<T>,
+    actual: VortexResult<T>,
+    name: &str,
+    step: usize,
+) -> VortexFuzzResult<()> {
+    let error = match (expected, actual) {
+        (Err(_), Err(_)) => return Ok(()),
+        (Ok(expected), Ok(actual)) if expected == actual => return Ok(()),
+        (Ok(expected), Ok(actual)) => {
+            vortex_err!("{name} mismatch in step {step}: {expected:?} != {actual:?}")
+        }
+        (Ok(_), Err(error)) => vortex_err!("{name} failed only on actual: {error}"),
+        (Err(error), Ok(_)) => vortex_err!("{name} failed only on expected: {error}"),
+    };
+    Err(VortexFuzzError::VortexError(error, Backtrace::capture()))
 }
 
 #[expect(clippy::result_large_err)]
@@ -314,11 +387,7 @@ fn evaluate(
 }
 
 #[expect(clippy::result_large_err)]
-fn select(
-    array: &ArrayRef,
-    step: &Step,
-    ctx: &mut ExecutionCtx,
-) -> VortexFuzzResult<ArrayRef> {
+fn select(array: &ArrayRef, step: &Step, ctx: &mut ExecutionCtx) -> VortexFuzzResult<ArrayRef> {
     let selected = match step {
         Step::Slice(range) => array.slice(range.clone()),
         Step::Take(indices) => {
