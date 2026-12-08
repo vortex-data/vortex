@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 mod accumulator;
+mod chunked_kernel;
 mod combined;
 mod grouped;
 mod proto;

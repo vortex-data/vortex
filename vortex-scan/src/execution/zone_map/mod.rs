@@ -9,6 +9,7 @@ use vortex_aggregates::all_nan::AllNan;
 use vortex_aggregates::all_non_nan::AllNonNan;
 use vortex_aggregates::all_non_null::AllNonNull;
 use vortex_aggregates::all_null::AllNull;
+use vortex_aggregates::stat_aggregate_fn;
 use vortex_array::ArrayRef;
 use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
@@ -296,8 +297,7 @@ impl ZoneMap {
     }
 
     fn stat_field_expr(&self, stat: Stat) -> Option<Expression> {
-        stat.aggregate_fn()
-            .and_then(|aggregate_fn| self.aggregate_field_expr(&aggregate_fn))
+        stat_aggregate_fn(stat).and_then(|aggregate_fn| self.aggregate_field_expr(&aggregate_fn))
     }
 }
 

@@ -115,10 +115,6 @@ name = "aggregate_max"
 harness = false
 
 [[bench]]
-name = "aggregate_sum"
-harness = false
-
-[[bench]]
 name = "cast_primitive"
 harness = false
 
@@ -310,10 +306,6 @@ name = "widen_decimal"
 harness = false
 
 [[bench]]
-name = "run_end_null_count"
-harness = false
-
-[[bench]]
 name = "primitive_majority_candidate"
 harness = false
 
@@ -331,10 +323,6 @@ harness = false
 
 [[bench]]
 name = "run_end_filter"
-harness = false
-
-[[bench]]
-name = "run_end_sum"
 harness = false
 
 [[bench]]

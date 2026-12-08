@@ -11,10 +11,8 @@ use num_enum::IntoPrimitive;
 use num_enum::TryFromPrimitive;
 use vortex_session::registry::CachedId;
 
-use crate::aggregate_fn;
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnRef;
-use crate::aggregate_fn::AggregateFnVTableExt;
 use crate::aggregate_fn::EmptyOptions;
 use crate::aggregate_fn::NumericalAggregateOpts;
 use crate::dtype::DType;
@@ -209,27 +207,11 @@ impl Stat {
         }
     }
 
-    /// Return the built-in aggregate function corresponding to this statistic, if one exists.
-    pub fn aggregate_fn(&self) -> Option<AggregateFnRef> {
-        // Statistics follow NaN-skipping semantics; request it explicitly rather than the default.
-        Some(match self {
-            Self::Max => aggregate_fn::fns::max::Max.bind(NumericalAggregateOpts::skip_nans()),
-            Self::Min => aggregate_fn::fns::min::Min.bind(NumericalAggregateOpts::skip_nans()),
-            Self::Sum => aggregate_fn::fns::sum::Sum.bind(NumericalAggregateOpts::skip_nans()),
-            Self::NullCount => aggregate_fn::fns::null_count::NullCount.bind(EmptyOptions),
-            Self::NaNCount => aggregate_fn::fns::nan_count::NanCount.bind(EmptyOptions),
-            Self::UncompressedSizeInBytes => {
-                aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes
-                    .bind(EmptyOptions)
-            }
-            Self::IsConstant | Self::IsSorted | Self::IsStrictSorted => return None,
-        })
-    }
-
     /// Return the statistic represented by `aggregate_fn`, if it has a legacy stat slot.
     ///
-    /// Min/max/sum statistics skip NaN values, so NaN-including configurations of those
-    /// aggregates have no stat slot.
+    /// The aggregate must have this statistic's ID and options. Min/max/sum statistics skip NaN
+    /// values, so NaN-including configurations of those aggregates have no stat slot. Sortedness
+    /// and constancy have no stat slot.
     pub fn from_aggregate_fn(aggregate_fn: &AggregateFnRef) -> Option<Self> {
         let id = aggregate_fn.id();
         let stat = [
@@ -343,25 +325,9 @@ fn supports_uncompressed_size_in_bytes(dtype: &DType) -> bool {
 
 #[cfg(test)]
 mod test {
-    use std::sync::LazyLock;
-
     use enum_iterator::all;
-    use vortex_session::VortexSession;
 
-    use crate::VortexSessionExecute;
-    use crate::arrays::PrimitiveArray;
     use crate::stats::Stat;
-
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
-
-    #[test]
-    fn min_of_nulls_is_not_panic() {
-        let min = PrimitiveArray::from_option_iter::<i32, _>([None, None, None, None])
-            .statistics()
-            .compute_as::<i64>(Stat::Min, &mut SESSION.create_execution_ctx());
-
-        assert_eq!(min, None);
-    }
 
     #[test]
     fn has_same_dtype_as_array() {

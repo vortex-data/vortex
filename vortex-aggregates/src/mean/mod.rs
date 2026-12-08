@@ -9,8 +9,6 @@ use vortex_array::aggregate_fn::AggregateArgs;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::sum::Sum;
-use vortex_array::aggregate_fn::fns::sum::sum_decimal_dtype;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
@@ -36,6 +34,8 @@ use crate::combined::Combined;
 use crate::combined::CombinedOptions;
 use crate::combined::PairOptions;
 use crate::count::Count;
+use crate::sum::Sum;
+use crate::sum::sum_decimal_dtype;
 
 /// Compute the arithmetic mean of an array.
 ///

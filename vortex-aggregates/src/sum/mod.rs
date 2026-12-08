@@ -7,6 +7,25 @@ mod decimal;
 mod grouped;
 mod primitive;
 pub(crate) use grouped::PrimitiveGroupedSumEncodingKernel;
+use vortex_array::ArrayRef;
+use vortex_array::Canonical;
+use vortex_array::Columnar;
+use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::Accumulator;
+use vortex_array::aggregate_fn::AggregateArgs;
+use vortex_array::aggregate_fn::AggregateFnId;
+use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::DynAccumulator;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
+use vortex_array::scalar::DecimalValue;
+use vortex_array::scalar::Scalar;
+use vortex_array::stats::Precision;
+use vortex_array::stats::Stat;
+use vortex_array::stats::StatsProvider;
+use vortex_array::stats::StatsProviderExt;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -22,27 +41,6 @@ pub(crate) use self::primitive::accumulate_primitive;
 pub(crate) use self::primitive::sum_float_all;
 pub(crate) use self::primitive::sum_signed_all;
 pub(crate) use self::primitive::sum_unsigned_all;
-use crate::ArrayRef;
-use crate::Canonical;
-use crate::Columnar;
-use crate::ExecutionCtx;
-use crate::aggregate_fn::Accumulator;
-use crate::aggregate_fn::AggregateArgs;
-use crate::aggregate_fn::AggregateFnId;
-use crate::aggregate_fn::AggregateFnVTable;
-use crate::aggregate_fn::DynAccumulator;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::dtype::DType;
-use crate::dtype::DecimalDType;
-use crate::dtype::MAX_PRECISION;
-use crate::dtype::Nullability;
-use crate::dtype::PType;
-use crate::scalar::DecimalValue;
-use crate::scalar::Scalar;
-use crate::stats::Precision;
-use crate::stats::Stat;
-use crate::stats::StatsProvider;
-use crate::stats::StatsProviderExt;
 
 /// Return the sum of an array.
 ///
@@ -75,15 +73,7 @@ pub fn sum(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
 #[derive(Clone, Debug)]
 pub struct Sum;
 
-// Both Spark and DataFusion use this heuristic.
-// - https://github.com/apache/spark/blob/fcf636d9eb8d645c24be3db2d599aba2d7e2955a/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/Sum.scala#L66
-// - https://github.com/apache/datafusion/blob/4153adf2c0f6e317ef476febfdc834208bd46622/datafusion/functions-aggregate/src/sum.rs#L188
-pub fn sum_decimal_dtype(input: &DecimalDType) -> DecimalDType {
-    DecimalDType::new(
-        u8::min(MAX_PRECISION, input.precision() + 10),
-        input.scale(),
-    )
-}
+pub use vortex_array::stats::sum_decimal_dtype;
 
 impl AggregateFnVTable for Sum {
     type Options = NumericalAggregateOpts;
@@ -107,30 +97,7 @@ impl AggregateFnVTable for Sum {
     }
 
     fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        // When a sum overflows, we return a sum _value_ of null. Therefore, we all return dtypes
-        // are nullable.
-        use Nullability::Nullable;
-
-        Some(match input_dtype {
-            DType::Bool(_) => DType::Primitive(PType::U64, Nullable),
-            DType::Primitive(ptype, _) => match ptype {
-                PType::U8 | PType::U16 | PType::U32 | PType::U64 => {
-                    DType::Primitive(PType::U64, Nullable)
-                }
-                PType::I8 | PType::I16 | PType::I32 | PType::I64 => {
-                    DType::Primitive(PType::I64, Nullable)
-                }
-                PType::F16 | PType::F32 | PType::F64 => {
-                    // Float sums cannot overflow, but all null floats still end up as null
-                    DType::Primitive(PType::F64, Nullable)
-                }
-            },
-            DType::Decimal(decimal_dtype, _) => {
-                DType::Decimal(sum_decimal_dtype(decimal_dtype), Nullable)
-            }
-            // Unsupported types
-            _ => return None,
-        })
+        Stat::Sum.dtype(input_dtype)
     }
 
     fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
@@ -444,49 +411,54 @@ fn checked_add_i64(acc: &mut i64, val: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
+
     use std::sync::LazyLock;
 
+    use vortex_array::ArrayRef;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::Accumulator;
+    use vortex_array::aggregate_fn::AggregateDTypes;
+    use vortex_array::aggregate_fn::AggregateFnVTable;
+    use vortex_array::aggregate_fn::DynAccumulator;
+    use vortex_array::aggregate_fn::DynGroupedAccumulator;
+    use vortex_array::aggregate_fn::GroupedAccumulator;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::FixedSizeListArray;
+    use vortex_array::arrays::ListViewArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::DecimalDType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::Nullability::Nullable;
+    use vortex_array::dtype::PType;
+    use vortex_array::dtype::i256;
+    use vortex_array::scalar::DecimalValue;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
+    use vortex_array::stats::StatsProvider;
+    use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
-    use crate::ArrayRef;
-    use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::aggregate_fn::Accumulator;
-    use crate::aggregate_fn::AggregateDTypes;
-    use crate::aggregate_fn::AggregateFnVTable;
-    use crate::aggregate_fn::DynAccumulator;
-    use crate::aggregate_fn::DynGroupedAccumulator;
-    use crate::aggregate_fn::GroupedAccumulator;
-    use crate::aggregate_fn::NumericalAggregateOpts;
-    use crate::aggregate_fn::fns::sum::Sum;
-    use crate::aggregate_fn::fns::sum::SumPartial;
-    use crate::aggregate_fn::fns::sum::SumState;
-    use crate::aggregate_fn::fns::sum::sum;
-    use crate::arrays::BoolArray;
-    use crate::arrays::ChunkedArray;
-    use crate::arrays::ConstantArray;
-    use crate::arrays::DecimalArray;
-    use crate::arrays::FixedSizeListArray;
-    use crate::arrays::ListViewArray;
-    use crate::arrays::PrimitiveArray;
-    use crate::assert_arrays_eq;
-    use crate::dtype::DType;
-    use crate::dtype::DecimalDType;
-    use crate::dtype::Nullability;
-    use crate::dtype::Nullability::Nullable;
-    use crate::dtype::PType;
-    use crate::dtype::i256;
-    use crate::scalar::DecimalValue;
-    use crate::scalar::Scalar;
-    use crate::stats::Precision;
-    use crate::stats::Stat;
-    use crate::stats::StatsProvider;
-    use crate::validity::Validity;
+    use crate::sum::Sum;
+    use crate::sum::SumPartial;
+    use crate::sum::SumState;
+    use crate::sum::sum;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
 
     // Multi-batch and reset tests
 

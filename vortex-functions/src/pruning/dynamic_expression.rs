@@ -94,7 +94,7 @@ pub(crate) fn dynamic_stats_proof(
 fn proof_aggregates() -> Vec<AggregateFnRef> {
     [Stat::Min, Stat::Max, Stat::NullCount, Stat::NaNCount]
         .into_iter()
-        .filter_map(|stat| stat.aggregate_fn())
+        .filter_map(vortex_aggregates::stat_aggregate_fn)
         .chain([
             AllNull.bind(AggregateEmptyOptions),
             AllNonNull.bind(AggregateEmptyOptions),

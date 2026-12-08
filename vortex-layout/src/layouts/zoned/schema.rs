@@ -18,6 +18,8 @@ use vortex_session::VortexSession;
 /// Resolve a stored aggregate spec, returning `Ok(None)` for an unknown aggregate ID when the
 /// session allows unknown plugins.
 ///
+/// The built-in aggregates resolve even when the session does not register them.
+///
 /// A `None` result means the zone map cannot be reconstructed for this aggregate, so callers
 /// should disable zoned pruning rather than fail the read.
 fn aggregate_fn_from_spec(
@@ -26,7 +28,7 @@ fn aggregate_fn_from_spec(
 ) -> VortexResult<Option<AggregateFnRef>> {
     #[expect(clippy::disallowed_methods, reason = "interning a dynamic id")]
     let id = AggregateFnId::new(spec.id.as_str());
-    let aggregate_fn = AggregateFnRef::from_parts(id, spec.metadata(), session)?;
+    let aggregate_fn = vortex_aggregates::resolve_aggregate_fn(id, spec.metadata(), session)?;
     if aggregate_fn.is_none() && !session.allows_unknown() {
         vortex_bail!("unknown aggregate function id: {}", spec.id);
     }
@@ -116,11 +118,11 @@ pub(crate) fn default_bounded_stat_max_bytes() -> std::num::NonZeroUsize {
 mod tests {
     use std::sync::LazyLock;
 
+    use vortex_aggregates::sum::Sum;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
     use vortex_array::aggregate_fn::fns::max::Max;
     use vortex_array::aggregate_fn::fns::min::Min;
-    use vortex_array::aggregate_fn::fns::sum::Sum;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
@@ -137,6 +139,21 @@ mod tests {
     fn unknown_aggregate_errors_without_allow_unknown() {
         let specs = [unknown_aggregate_spec("vortex.test.unknown")];
         assert!(try_aggregate_fns_from_specs(&specs, &SESSION).is_err());
+    }
+
+    #[test]
+    fn builtin_aggregates_resolve_without_registration() -> VortexResult<()> {
+        // The empty session registers no built-in aggregates, as for a hand-built session.
+        let aggregate_fns = [
+            Min.bind(NumericalAggregateOpts::skip_nans()),
+            Max.bind(NumericalAggregateOpts::skip_nans()),
+            Sum.bind(NumericalAggregateOpts::skip_nans()),
+        ];
+        let specs = aggregate_specs_from_fns(&aggregate_fns)?;
+
+        let resolved = try_aggregate_fns_from_specs(&specs, &SESSION)?;
+        assert_eq!(resolved.as_deref(), Some(aggregate_fns.as_slice()));
+        Ok(())
     }
 
     #[test]

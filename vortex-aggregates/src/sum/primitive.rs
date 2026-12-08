@@ -6,6 +6,11 @@ use std::ops::BitOr;
 
 use num_traits::AsPrimitive;
 use num_traits::ToPrimitive;
+use vortex_array::ExecutionCtx;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::NativePType;
+use vortex_array::dtype::PType;
+use vortex_array::match_each_native_ptype;
 use vortex_buffer::BitBuffer;
 use vortex_compute::lane_kernels::IndexedFoldExt;
 use vortex_error::VortexExpect;
@@ -17,11 +22,6 @@ use vortex_mask::MaskValues;
 use super::SumState;
 use super::checked_add_i64;
 use super::checked_add_u64;
-use crate::ExecutionCtx;
-use crate::arrays::PrimitiveArray;
-use crate::dtype::NativePType;
-use crate::dtype::PType;
-use crate::match_each_native_ptype;
 
 /// Number of elements summed without an overflow check. Chosen so that a chunk of values narrower
 /// than 64 bits cannot overflow the 64-bit accumulator: `2^16 * (2^32 - 1) < 2^64`.
@@ -443,8 +443,25 @@ impl WrappingSum for u64 {
 
 #[cfg(test)]
 mod tests {
+
     use std::sync::LazyLock;
 
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::Accumulator;
+    use vortex_array::aggregate_fn::DynAccumulator;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::Nullability::Nullable;
+    use vortex_array::dtype::PType;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::scalar::ScalarValue;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
+    use vortex_array::validity::Validity;
     use vortex_buffer::BitBuffer;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
@@ -455,26 +472,14 @@ mod tests {
     use super::SumBound;
     use super::UnsignedBound;
     use super::sum_wide;
-    use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::aggregate_fn::Accumulator;
-    use crate::aggregate_fn::DynAccumulator;
-    use crate::aggregate_fn::NumericalAggregateOpts;
-    use crate::aggregate_fn::fns::sum::Sum;
-    use crate::aggregate_fn::fns::sum::sum;
-    use crate::arrays::ConstantArray;
-    use crate::arrays::PrimitiveArray;
-    use crate::dtype::DType;
-    use crate::dtype::Nullability;
-    use crate::dtype::Nullability::Nullable;
-    use crate::dtype::PType;
-    use crate::scalar::Scalar;
-    use crate::scalar::ScalarValue;
-    use crate::stats::Precision;
-    use crate::stats::Stat;
-    use crate::validity::Validity;
+    use crate::sum::Sum;
+    use crate::sum::sum;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
 
     #[test]
     fn sum_i32() -> VortexResult<()> {
@@ -658,7 +663,7 @@ mod tests {
 
     /// Sum an array with explicit [`NumericalAggregateOpts`] (test-only helper).
     fn sum_with_options(
-        arr: &crate::ArrayRef,
+        arr: &vortex_array::ArrayRef,
         options: NumericalAggregateOpts,
     ) -> VortexResult<Scalar> {
         let mut acc = Accumulator::try_new(Sum, options, arr.dtype().clone())?;
