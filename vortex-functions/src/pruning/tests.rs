@@ -77,6 +77,8 @@ use crate::list_contains::InList;
 use crate::list_contains::ListContains;
 use crate::list_contains::PreparedSet;
 use crate::list_contains::PreparedSetData;
+use crate::pruning::set_disjoint::SetDisjoint;
+use crate::pruning::set_disjoint::SortedValues;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -1002,17 +1004,18 @@ fn test_rewrites_list_contains_and_between_shapes() -> VortexResult<()> {
             .bind(&scope)?
             .falsify(&SESSION)?,
         Some(
-            vortex_expr::or(
-                vortex_expr::lt(
-                    stat_expr_for(col("a"), Stat::Max),
-                    lit(Scalar::from(Some(0i32))),
-                ),
-                vortex_expr::gt(
-                    stat_expr_for(col("a"), Stat::Min),
-                    lit(Scalar::from(Some(19i32))),
-                ),
-            )
-            .bind(&scope)?
+            SetDisjoint
+                .new_expr(
+                    SortedValues::new(
+                        prim(PType::I32, Nullable),
+                        (0..20).map(|v| Scalar::from(Some(v))).collect(),
+                    ),
+                    [
+                        stat_expr_for(col("a"), Stat::Min),
+                        stat_expr_for(col("a"), Stat::Max),
+                    ],
+                )
+                .bind(&scope)?
         )
     );
     let small_list = Scalar::list(
