@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_aggregates::all_nan::AllNan;
+use vortex_aggregates::all_non_nan::AllNonNan;
+use vortex_aggregates::all_non_null::AllNonNull;
+use vortex_aggregates::all_null::AllNull;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns::all_nan::AllNan;
-use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
-use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
-use vortex_array::aggregate_fn::fns::all_null::AllNull;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
@@ -1072,13 +1072,17 @@ mod tests {
             Some(lit(u64::from(is_null)).bind(&scope)?)
         );
         assert_eq!(
-            stat_expr(&bound, &fns::all_null::AllNull.bind(AggEmpty), &SESSION),
+            stat_expr(
+                &bound,
+                &vortex_aggregates::all_null::AllNull.bind(AggEmpty),
+                &SESSION
+            ),
             Some(lit(is_null).bind(&scope)?)
         );
         assert_eq!(
             stat_expr(
                 &bound,
-                &fns::all_non_null::AllNonNull.bind(AggEmpty),
+                &vortex_aggregates::all_non_null::AllNonNull.bind(AggEmpty),
                 &SESSION
             ),
             Some(lit(!is_null).bind(&scope)?)
@@ -1088,13 +1092,17 @@ mod tests {
             expect_nan_count.map(|n| lit(n).bind(&scope)).transpose()?
         );
         assert_eq!(
-            stat_expr(&bound, &fns::all_nan::AllNan.bind(AggEmpty), &SESSION),
+            stat_expr(
+                &bound,
+                &vortex_aggregates::all_nan::AllNan.bind(AggEmpty),
+                &SESSION
+            ),
             expect_all_nan.map(|b| lit(b).bind(&scope)).transpose()?
         );
         assert_eq!(
             stat_expr(
                 &bound,
-                &fns::all_non_nan::AllNonNan.bind(AggEmpty),
+                &vortex_aggregates::all_non_nan::AllNonNan.bind(AggEmpty),
                 &SESSION
             ),
             expect_all_nan.map(|b| lit(!b).bind(&scope)).transpose()?

@@ -132,10 +132,10 @@ impl StatMask {
             a.is::<fns::max::Max>(),
             a.is::<fns::null_count::NullCount>(),
             a.is::<fns::nan_count::NanCount>(),
-            a.is::<fns::all_null::AllNull>(),
-            a.is::<fns::all_non_null::AllNonNull>(),
-            a.is::<fns::all_nan::AllNan>(),
-            a.is::<fns::all_non_nan::AllNonNan>(),
+            a.is::<vortex_aggregates::all_null::AllNull>(),
+            a.is::<vortex_aggregates::all_non_null::AllNonNull>(),
+            a.is::<vortex_aggregates::all_nan::AllNan>(),
+            a.is::<vortex_aggregates::all_non_nan::AllNonNan>(),
         ]
         .iter()
         .enumerate()
