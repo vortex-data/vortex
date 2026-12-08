@@ -121,6 +121,7 @@ pub mod v2;
 mod tests;
 
 pub use aggregate::VortexDistinctCountExec;
+pub use aggregate::VortexFusedDistinctExec;
 pub use aggregate::VortexPartialAggregateExec;
 pub use persistent::*;
 pub use row_index::row_index;
