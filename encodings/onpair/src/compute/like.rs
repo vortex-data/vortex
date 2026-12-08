@@ -120,16 +120,22 @@ impl Pattern {
 mod tests {
     use std::sync::LazyLock;
 
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::VarBinArray;
+    use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::arrays::generate::validities;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::optimizer::ArrayOptimizer;
+    use vortex_array::scalar::Scalar;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
     use vortex_functions::like::Like;
@@ -145,14 +151,11 @@ mod tests {
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
+        vortex_array::initialize(&session);
+        vortex_functions::initialize(&session);
         crate::initialize(&session);
         session
     });
-
-    const NEGATED: LikeOptions = LikeOptions {
-        negated: true,
-        case_insensitive: false,
-    };
 
     fn values() -> VarBinArray {
         let rows = [
@@ -195,47 +198,6 @@ mod tests {
         )
     }
 
-    fn decoded_like(
-        values: ArrayRef,
-        pattern: &str,
-        options: LikeOptions,
-    ) -> VortexResult<ArrayRef> {
-        let pattern = ConstantArray::new(pattern, values.len()).into_array();
-        Ok(Like::try_new(values, pattern, options)?.into_array())
-    }
-
-    #[cfg_attr(miri, ignore)]
-    #[rstest]
-    fn like_matches_decoded(
-        #[values(
-            "https://www.example.com/products/1",
-            "",
-            "example",
-            "missing",
-            "https://%",
-            "https://www.example.com/products/1%",
-            "%example%",
-            "%example.com/%",
-            "%missing%",
-            "%",
-            "%%",
-            "%%example%%",
-            "%a\\%b\\_c\\\\d%",
-            "http://test.org/a\\%b\\_c\\\\d",
-            "http://test.org/a\\%b\\_c\\"
-        )]
-        pattern: &str,
-        #[values(LikeOptions::default(), NEGATED)] options: LikeOptions,
-    ) -> VortexResult<()> {
-        let values = values();
-        let array = compress(&values)?;
-        let result = kernel_like(&array, pattern, options)?
-            .ok_or_else(|| vortex_err!("the kernel declined {pattern:?}"))?;
-        let expected = decoded_like(values.into_array(), pattern, options)?;
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
-        Ok(())
-    }
-
     #[cfg_attr(miri, ignore)]
     #[rstest]
     #[case::suffix("%profile", LikeOptions::default())]
@@ -263,11 +225,10 @@ mod tests {
             .map_err(|array| vortex_err!("expected OnPair, got {}", array.encoding_id()))?;
         let result = kernel_like(&array, pattern, LikeOptions::default())?
             .ok_or_else(|| vortex_err!("the kernel declined {pattern:?}"))?;
-        let expected = decoded_like(
-            values.into_array().slice(5..37)?,
-            pattern,
-            LikeOptions::default(),
-        )?;
+        let sliced_values = values.into_array().slice(5..37)?;
+        let pattern_arr = ConstantArray::new(pattern, sliced_values.len()).into_array();
+        let expected =
+            Like::try_new(sliced_values, pattern_arr, LikeOptions::default())?.into_array();
         assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
         Ok(())
     }
@@ -285,5 +246,192 @@ mod tests {
     #[case("a\\_%", Some(Pattern::StartsWith(b"a_".to_vec())))]
     fn parse_pattern(#[case] pattern: &str, #[case] expected: Option<Pattern>) {
         assert_eq!(Pattern::parse(pattern.as_bytes()), expected);
+    }
+
+    fn escape_like_literal(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            if matches!(ch, '%' | '_' | '\\') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    /// Differential property test for OnPair `Like` pushdown covering escaped `\%`/`\_`/`\\`,
+    /// cross-symbol substring boundaries, long `ContainsScan` patterns, sliced/nullable inputs,
+    /// and negated/case-insensitive options against canonical `Utf8` `Like`.
+    #[vortex_hegel::test(test_cases = 30, print_blob = true)]
+    #[cfg_attr(miri, ignore)]
+    fn test_onpair_like_hegel_differential(tc: TestCase) {
+        const PIECES: [&str; 9] = [
+            "",
+            "https://example.com/",
+            "a%b_c\\d",
+            "users/42/profile",
+            "%%",
+            "__",
+            "\\\\",
+            "utf8_你好_",
+            "0123456789abcdef0123456789abcdef",
+        ];
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let len = tc.draw(gs::integers::<usize>().min_value(1).max_value(48));
+        let nullability = if tc.draw(gs::booleans()) {
+            Nullability::Nullable
+        } else {
+            Nullability::NonNullable
+        };
+        let validity = tc.draw(validities(nullability, len));
+        let mask = validity
+            .execute_mask(len, &mut ctx)
+            .vortex_expect("validity mask");
+
+        let include_long = tc.draw(gs::integers::<u8>().max_value(3)) == 0;
+        let long_base = "ab%cd_ef\\gh".repeat(26); // 286 bytes
+        let rows: Vec<String> = (0..len)
+            .map(|i| {
+                if include_long && i == len / 2 {
+                    format!("prefix_{long_base}_suffix")
+                } else {
+                    let parts = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+                    (0..parts)
+                        .map(|_| tc.draw(gs::sampled_from(&PIECES)))
+                        .collect()
+                }
+            })
+            .collect();
+
+        let canonical_raw = VarBinViewArray::from_iter(
+            rows.iter()
+                .enumerate()
+                .map(|(i, s)| mask.value(i).then_some(s.as_str())),
+            DType::Utf8(nullability),
+        )
+        .into_array();
+        let encoded_raw = onpair_compress(&canonical_raw, DEFAULT_CONFIG, &mut ctx)
+            .vortex_expect("onpair_compress");
+
+        let (encoded, canonical) = if len > 1 && tc.draw(gs::booleans()) {
+            let a = tc.draw(gs::integers::<usize>().max_value(len));
+            let b = tc.draw(gs::integers::<usize>().max_value(len));
+            let range = a.min(b)..a.max(b);
+            (
+                encoded_raw
+                    .slice(range.clone())
+                    .vortex_expect("slice onpair")
+                    .optimize_ctx(&SESSION)
+                    .vortex_expect("optimize slice"),
+                canonical_raw.slice(range).vortex_expect("slice canonical"),
+            )
+        } else {
+            (encoded_raw, canonical_raw)
+        };
+
+        // Pick a literal slice from an actual row (crossing token boundaries), an escaped
+        // metacharacter sequence, or a long multi-token substring.
+        let sample_row = &rows[tc.draw(gs::integers::<usize>().max_value(len - 1))];
+        let pattern_str = match tc.draw(gs::integers::<u8>().max_value(6)) {
+            0 => "%".to_owned(),
+            1 => {
+                // Substring crossing arbitrary char boundaries of a corpus row.
+                let chars: Vec<char> = sample_row.chars().collect();
+                let sub: String = if chars.is_empty() {
+                    String::new()
+                } else {
+                    let start = tc.draw(gs::integers::<usize>().max_value(chars.len()));
+                    let end = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(start)
+                            .max_value(chars.len()),
+                    );
+                    chars[start..end].iter().collect()
+                };
+                let escaped = escape_like_literal(&sub);
+                match tc.draw(gs::integers::<u8>().max_value(3)) {
+                    0 => escaped,
+                    1 => format!("{escaped}%"),
+                    2 => format!("%{escaped}%"),
+                    _ => format!("%{escaped}"),
+                }
+            }
+            2 => {
+                // Long ContainsScan substring (250..=260 bytes).
+                let target_len = tc.draw(gs::integers::<usize>().min_value(250).max_value(260));
+                let sub = &long_base[..target_len.min(long_base.len())];
+                format!("%{}%", escape_like_literal(sub))
+            }
+            3 => {
+                // Explicit escaped metacharacters + trailing backslash edge cases.
+                tc.draw(gs::sampled_from(&[
+                    "%\\%_%",
+                    "%\\_%",
+                    "%\\\\%",
+                    "a\\%b\\_c\\\\d%",
+                    "%a\\",
+                    "a\\",
+                ]))
+                .to_owned()
+            }
+            4 => format!(
+                "{}%{}",
+                escape_like_literal("https"),
+                escape_like_literal("profile")
+            ),
+            5 => "a_b%".to_owned(),
+            _ => escape_like_literal(sample_row),
+        };
+
+        let pat_nullability = if tc.draw(gs::booleans()) {
+            Nullability::Nullable
+        } else {
+            Nullability::NonNullable
+        };
+        let is_null_pat = pat_nullability == Nullability::Nullable
+            && tc.draw(gs::integers::<u8>().max_value(5)) == 0;
+        let pat_scalar = if is_null_pat {
+            Scalar::null(DType::Utf8(Nullability::Nullable))
+        } else {
+            Scalar::utf8(pattern_str.clone(), pat_nullability)
+        };
+        let pat_arr = ConstantArray::new(pat_scalar, encoded.len()).into_array();
+        let options = LikeOptions {
+            negated: tc.draw(gs::booleans()),
+            case_insensitive: tc.draw(gs::booleans()),
+        };
+
+        let expected = Like::try_new(canonical, pat_arr.clone(), options)
+            .vortex_expect("canonical like")
+            .into_array();
+        let actual = Like::try_new(encoded.clone(), pat_arr.clone(), options)
+            .vortex_expect("onpair like")
+            .into_array();
+        assert_arrays_eq!(&actual, &expected, &mut ctx);
+        assert_arrays_eq!(
+            actual.optimize_ctx(&SESSION).vortex_expect("optimize like"),
+            &expected,
+            &mut ctx
+        );
+
+        if let Some(onpair_view) = encoded.as_opt::<OnPair>() {
+            let kernel_out = <OnPair as LikeKernel>::like(onpair_view, &pat_arr, options, &mut ctx)
+                .vortex_expect("like kernel");
+            if !options.case_insensitive && !is_null_pat {
+                match Pattern::parse(pattern_str.as_bytes()) {
+                    Some(_) => {
+                        let kernel_out = kernel_out
+                            .vortex_expect("OnPair LikeKernel should push down parsed pattern");
+                        assert_arrays_eq!(kernel_out, &expected, &mut ctx);
+                    }
+                    None => {
+                        assert!(kernel_out.is_none());
+                    }
+                }
+            } else {
+                assert!(kernel_out.is_none());
+            }
+        }
     }
 }

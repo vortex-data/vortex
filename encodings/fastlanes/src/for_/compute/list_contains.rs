@@ -160,6 +160,12 @@ mod tests {
     use std::sync::Arc;
     use std::sync::LazyLock;
 
+    use hegel::TestCase;
+    use hegel::generators as gs;
+    use num_traits::Bounded;
+    use num_traits::One;
+    use num_traits::WrappingAdd;
+    use num_traits::WrappingSub;
     use rstest::rstest;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
@@ -167,14 +173,21 @@ mod tests {
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::ScalarFn;
+    use vortex_array::arrays::generate::validities;
     use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::NativePType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::match_each_integer_ptype;
     use vortex_array::optimizer::ArrayOptimizer;
+    use vortex_array::scalar::PValue;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::builtin::operators::CompareMode;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::lit;
@@ -299,49 +312,109 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_for_nullable_and_signed_wrapping() -> VortexResult<()> {
-        // Signed wrapping distance: reference = -100i8, value = 100i8 -> distance = 200u8 as i8 = -56i8.
-        let values: Vec<Option<i8>> = (0..200)
-            .map(|i| match i % 5 {
-                0 => None,
-                1 => Some(-100),
-                2 => Some(0),
-                3 => Some(100),
-                _ => Some(-50),
+    fn draw_for_prim_and_members<T>(
+        tc: &TestCase,
+        len: usize,
+        validity: Validity,
+        set_len: usize,
+        list_has_null: bool,
+        elem_nullability: Nullability,
+    ) -> (PrimitiveArray, Vec<Scalar>)
+    where
+        T: NativePType
+            + Into<PValue>
+            + gs::Integer
+            + Bounded
+            + One
+            + WrappingAdd
+            + WrappingSub
+            + Copy,
+    {
+        let vals = tc.draw(gs::vecs(gs::integers::<T>()).min_size(len).max_size(len));
+        let one = T::one();
+        let extremes = [T::min_value(), T::max_value()];
+        let mut members: Vec<Scalar> = (0..set_len)
+            .map(|_| {
+                let v = if !vals.is_empty() && tc.draw(gs::booleans()) {
+                    let base = vals[tc.draw(gs::integers::<usize>().max_value(len - 1))];
+                    match tc.draw(gs::integers::<u8>().max_value(3)) {
+                        0 => base,
+                        1 => base.wrapping_sub(&one),
+                        2 => base.wrapping_add(&one),
+                        _ => tc.draw(gs::sampled_from(&extremes)),
+                    }
+                } else {
+                    tc.draw(gs::integers::<T>())
+                };
+                Scalar::primitive(v, elem_nullability)
             })
             .collect();
-        let mut ctx = SESSION.create_execution_ctx();
-        let prim = PrimitiveArray::from_option_iter(values);
-        let for_arr = FoRData::encode(prim.clone(), &mut ctx)?.into_array();
-        let expected_arr = prim.into_array();
-
-        let elem_dtype = Arc::new(DType::Primitive(PType::I8, Nullability::Nullable));
-        for members in [
-            vec![Some(-120i8), Some(-100), Some(100), None],
-            vec![Some(-120i8), Some(-110)],
-            vec![Some(-120i8), None],
-        ] {
-            let scalars = members
-                .into_iter()
-                .map(|opt| match opt {
-                    Some(v) => Scalar::primitive(v, Nullability::Nullable),
-                    None => Scalar::null(elem_dtype.as_ref().clone()),
-                })
-                .collect();
-            let list = Scalar::list(Arc::clone(&elem_dtype), scalars, Nullability::NonNullable);
-            for sql_null_semantics in [false, true] {
-                let opts = MembershipOptions {
-                    sql_null_semantics,
-                    compare_mode: CompareMode::TOTAL_ORDER,
-                };
-                let actual = eval_list_contains(&for_arr, list.clone(), opts)?;
-                let expected = eval_list_contains(&expected_arr, list.clone(), opts)?;
-                let mut ctx = SESSION.create_execution_ctx();
-                assert_arrays_eq!(actual, expected, &mut ctx);
-            }
+        let prim = PrimitiveArray::new(Buffer::from(vals), validity);
+        if list_has_null {
+            members.push(Scalar::null(DType::Primitive(
+                T::PTYPE,
+                Nullability::Nullable,
+            )));
         }
-        Ok(())
+        (prim, members)
+    }
+
+    #[vortex_hegel::test(test_cases = 30, print_blob = true)]
+    fn test_for_list_contains_differential(tc: TestCase) {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ptype = crate::prop_tests::draw_int_ptype(&tc);
+        let len = tc.draw(gs::integers::<usize>().max_value(64));
+        let validity = tc.draw(validities(Nullability::from(tc.draw(gs::booleans())), len));
+        let list_has_null = tc.draw(gs::booleans());
+        let elem_nullability = Nullability::from(list_has_null);
+        let set_len = tc.draw(gs::integers::<usize>().max_value(6));
+
+        let (prim, members) = match_each_integer_ptype!(ptype, |T| {
+            draw_for_prim_and_members::<T>(
+                &tc,
+                len,
+                validity,
+                set_len,
+                list_has_null,
+                elem_nullability,
+            )
+        });
+
+        let has_valid = prim
+            .validity()
+            .vortex_expect("prim validity")
+            .execute_mask(len, &mut ctx)
+            .vortex_expect("validity mask")
+            .true_count()
+            > 0;
+        let for_arr = if has_valid {
+            FoRData::encode(prim.clone(), &mut ctx)
+                .vortex_expect("FoR::encode")
+                .into_array()
+        } else {
+            let zero = Scalar::default_value(&DType::Primitive(ptype, Nullability::NonNullable))
+                .cast(prim.dtype())
+                .vortex_expect("zero ref");
+            FoR::try_new(prim.clone().into_array(), zero)
+                .vortex_expect("FoR::try_new")
+                .into_array()
+        };
+        let list = Scalar::list(
+            Arc::new(DType::Primitive(ptype, elem_nullability)),
+            members,
+            Nullability::NonNullable,
+        );
+        let opts = MembershipOptions {
+            sql_null_semantics: tc.draw(gs::booleans()),
+            compare_mode: CompareMode::TOTAL_ORDER,
+        };
+
+        let actual = eval_list_contains(&for_arr, list.clone(), opts)
+            .vortex_expect("eval FoR list_contains");
+        let expected = eval_list_contains(&prim.into_array(), list, opts)
+            .vortex_expect("eval prim list_contains");
+        assert_eq!(actual.dtype(), expected.dtype());
+        assert_arrays_eq!(actual, expected, &mut ctx);
     }
 
     #[test]

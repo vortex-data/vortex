@@ -186,68 +186,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg_attr(miri, ignore)]
-    #[test]
-    fn compare_nonempty_string_nullable() -> VortexResult<()> {
-        let input = VarBinArray::from_iter(
-            [Some("hello"), None, Some("world"), Some("hello")],
-            DType::Utf8(Nullability::Nullable),
-        );
-        let mut ctx = SESSION.create_execution_ctx();
-        let arr = onpair_compress(input.as_array(), DEFAULT_CONFIG, &mut ctx)?.into_array();
-        let rhs = ConstantArray::new("hello", arr.len()).into_array();
-
-        let eq = arr.compare(rhs.clone(), CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
-        assert_arrays_eq!(
-            &eq,
-            &BoolArray::from_iter([Some(true), None, Some(false), Some(true)]),
-            &mut ctx
-        );
-
-        let neq = arr.compare(rhs, CompareOperator::NotEq, CompareMode::TOTAL_ORDER)?;
-        assert_arrays_eq!(
-            &neq,
-            &BoolArray::from_iter([Some(false), None, Some(true), Some(false)]),
-            &mut ctx
-        );
-        Ok(())
-    }
-
-    /// Call `CompareKernel::compare` directly and verify it returns `Some`
-    /// (i.e. the kernel handles the constant needle rather than silently
-    /// falling back to canonical decompression), and that ordering against a
-    /// non-empty needle declines — code sequences are not order-preserving.
-    #[cfg_attr(miri, ignore)]
-    #[test]
-    fn compare_kernel_handles_constant_needle() -> VortexResult<()> {
-        let input = VarBinArray::from_iter(
-            [Some("hello"), Some("world"), Some("hello"), Some("he")],
-            DType::Utf8(Nullability::NonNullable),
-        );
-        let mut ctx = SESSION.create_execution_ctx();
-        let arr = onpair_compress(input.as_array(), DEFAULT_CONFIG, &mut ctx)?
-            .try_downcast::<OnPair>()
-            .map_err(|array| vortex_err!("expected OnPair array, got {}", array.encoding_id()))?;
-        let rhs = ConstantArray::new("hello", arr.len()).into_array();
-
-        let eq =
-            <OnPair as CompareKernel>::compare(arr.as_view(), &rhs, CompareOperator::Eq, &mut ctx)?
-                .expect("OnPair CompareKernel should handle a constant needle");
-        assert_arrays_eq!(
-            eq,
-            BoolArray::from_iter([true, false, true, false]),
-            &mut ctx
-        );
-
-        let lt =
-            <OnPair as CompareKernel>::compare(arr.as_view(), &rhs, CompareOperator::Lt, &mut ctx)?;
-        assert!(
-            lt.is_none(),
-            "ordering compare against a non-empty needle must fall back to canonical"
-        );
-        Ok(())
-    }
-
     /// The equality path resolves row windows relative to `codes_offsets[0]`,
     /// which is nonzero for a sliced array. Exercise the kernel directly on a
     /// slice so the windowed row arithmetic is covered.
@@ -281,6 +219,16 @@ mod tests {
         )?
         .expect("OnPair CompareKernel should handle a constant needle");
         assert_arrays_eq!(eq, BoolArray::from_iter([true, false, true]), &mut ctx);
+        assert!(
+            <OnPair as CompareKernel>::compare(
+                sliced.as_view(),
+                &rhs,
+                CompareOperator::Lt,
+                &mut ctx,
+            )?
+            .is_none(),
+            "ordering compare against a non-empty needle must fall back to canonical"
+        );
         Ok(())
     }
 }

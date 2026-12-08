@@ -34,12 +34,12 @@ use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::generate::validities;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::session::DTypeSessionExt;
-use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -69,7 +69,7 @@ pub fn draw_storage_case(
     len: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<StorageCase> {
-    let validity = draw_validity(tc, dtype.nullability(), len);
+    let validity = tc.draw(validities(dtype.nullability(), len));
     let mask = validity.execute_mask(len, ctx)?;
     let nulls = dtype
         .is_nullable()
@@ -131,15 +131,6 @@ pub fn draw_storage_case(
     };
 
     Ok(StorageCase { array, arrow })
-}
-
-pub(super) fn draw_validity(tc: &TestCase, nullability: Nullability, len: usize) -> Validity {
-    match nullability {
-        Nullability::Nullable => {
-            Validity::from_iter(tc.draw(gs::vecs(gs::booleans()).min_size(len).max_size(len)))
-        }
-        Nullability::NonNullable => Validity::NonNullable,
-    }
 }
 
 /// Checks the Arrow contract against a canonical reference and through generated containers.
@@ -216,7 +207,7 @@ pub fn check_generated_containers(
 
     for _ in 0..depth {
         let len = array.len();
-        let validity = draw_validity(tc, tc.draw(gs::booleans()).into(), len);
+        let validity = tc.draw(validities(tc.draw(gs::default::<Nullability>()), len));
         array = match tc.draw(gs::integers::<u8>().max_value(2)) {
             0 => StructArray::try_new(FieldNames::from(["child"]), vec![array], len, validity)?
                 .into_array(),

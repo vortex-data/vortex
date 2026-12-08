@@ -21,10 +21,10 @@ use vortex_array::arrays::NullArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::generate::bool_patterns;
+use vortex_array::arrays::generate::validities;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::builder_with_capacity_in;
-use vortex_array::compute::conformance::hegel::draw_bool_pattern;
-use vortex_array::compute::conformance::hegel::draw_validity_for;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
@@ -135,7 +135,7 @@ fn maybe_encode_array(
                     .max_size(len),
             );
             let codes_validity = if canonical.dtype().is_nullable() {
-                draw_validity_for(tc, Nullability::Nullable, len)
+                tc.draw(validities(Nullability::Nullable, len))
             } else {
                 Validity::NonNullable
             };
@@ -152,8 +152,8 @@ fn draw_condition(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(ArrayRef, Vec<Option<bool>>)> {
     let nullability = draw_nullability(tc);
-    let bits = draw_bool_pattern(tc, len);
-    let validity = draw_validity_for(tc, nullability, len);
+    let bits = tc.draw(bool_patterns(len));
+    let validity = tc.draw(validities(nullability, len));
     let canonical = BoolArray::new(bits.into_iter().collect(), validity).into_array();
     let encoded = maybe_encode_array(tc, canonical, ctx)?;
     let truth = (0..len)
@@ -164,7 +164,7 @@ fn draw_condition(
 
 fn draw_i32_field(tc: &TestCase, len: usize) -> ArrayRef {
     let nullability = draw_nullability(tc);
-    let validity = draw_validity_for(tc, nullability, len);
+    let validity = tc.draw(validities(nullability, len));
     let vals: Vec<i32> = tc.draw(
         gs::vecs(gs::integers::<i32>().min_value(-50).max_value(50))
             .min_size(len)
@@ -180,10 +180,10 @@ fn draw_value_branch(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(ArrayRef, Vec<Scalar>)> {
     let nullability = draw_nullability(tc);
-    let validity = draw_validity_for(tc, nullability, len);
+    let validity = tc.draw(validities(nullability, len));
     let canonical: ArrayRef = match kind {
         ValueKind::Bool => {
-            BoolArray::new(draw_bool_pattern(tc, len).into_iter().collect(), validity).into_array()
+            BoolArray::new(tc.draw(bool_patterns(len)).into_iter().collect(), validity).into_array()
         }
         ValueKind::I32 => {
             let vals: Vec<i32> = tc.draw(
@@ -438,7 +438,8 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
             let fill_elem_null = draw_nullability(tc);
             let input_elem_dtype = Arc::new(DType::Primitive(PType::I32, input_elem_null));
             let input_dtype = DType::List(Arc::clone(&input_elem_dtype), draw_nullability(tc));
-            let mask = draw_validity_for(tc, input_dtype.nullability(), len)
+            let mask = tc
+                .draw(validities(input_dtype.nullability(), len))
                 .execute_mask(len, &mut ctx)?;
             let mut builder = builder_with_capacity_in(&input_dtype, len, ctx.allocator());
             for row in 0..len {

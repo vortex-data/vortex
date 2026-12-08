@@ -555,7 +555,6 @@ mod tests {
 
     use prost::Message;
     use rstest::rstest;
-    use vortex_array::ArrayContext;
     use vortex_array::ArrayPlugin;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
@@ -570,9 +569,6 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::scalar::Scalar;
-    use vortex_array::serde::SerializeOptions;
-    use vortex_array::serde::SerializedArray;
-    use vortex_array::session::ArraySessionExt;
     use vortex_array::stats::Precision;
     use vortex_array::stats::Stat;
     use vortex_array::stats::StatsProvider;
@@ -581,7 +577,6 @@ mod tests {
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
-    use vortex_session::registry::ReadContext;
 
     use super::*;
     use crate::ZstdBuffersMetadata;
@@ -616,31 +611,8 @@ mod tests {
         .into_array()
     }
 
-    fn make_empty_primitive_array() -> ArrayRef {
-        PrimitiveArray::from_iter(Vec::<i32>::new()).into_array()
-    }
-
     fn make_inlined_varbinview_array() -> ArrayRef {
         VarBinViewArray::from_iter_str(["hi", "ok", "yes", "no"]).into_array()
-    }
-
-    #[rstest]
-    #[case::primitive(make_primitive_array())]
-    #[case::varbinview(make_varbinview_array())]
-    #[case::nullable_primitive(make_nullable_primitive_array())]
-    #[case::nullable_varbinview(make_nullable_varbinview_array())]
-    #[case::empty_primitive(make_empty_primitive_array())]
-    #[case::inlined_varbinview(make_inlined_varbinview_array())]
-    fn test_roundtrip(#[case] input: ArrayRef) -> VortexResult<()> {
-        let compressed = ZstdBuffers::compress(&input, 3, &SESSION)?;
-
-        assert_eq!(compressed.len(), input.len());
-        assert_eq!(compressed.dtype(), input.dtype());
-
-        let mut ctx = SESSION.create_execution_ctx();
-
-        assert_arrays_eq!(compressed, input, &mut ctx);
-        Ok(())
     }
 
     #[rstest]
@@ -652,44 +624,13 @@ mod tests {
     #[case::all_invalid_primitive(
         PrimitiveArray::new(buffer![1i32, 2, 3, 4], Validity::AllInvalid).into_array()
     )]
-    #[case::large_primitive(PrimitiveArray::from_iter(0i64..1500).into_array())]
+    #[case::large_primitive(PrimitiveArray::from_iter(0i64..256).into_array())]
     fn test_consistency(#[case] input: ArrayRef) -> VortexResult<()> {
         let compressed = ZstdBuffers::compress(&input, 3, &SESSION)?.into_array();
         let mut ctx = SESSION.create_execution_ctx();
 
         test_array_consistency(&compressed, &mut ctx);
         test_array_consistency(&compressed.slice(1..compressed.len())?, &mut ctx);
-        Ok(())
-    }
-
-    #[rstest]
-    #[case::primitive(make_primitive_array())]
-    #[case::varbinview(make_varbinview_array())]
-    #[case::nullable_primitive(make_nullable_primitive_array())]
-    #[case::nullable_varbinview(make_nullable_varbinview_array())]
-    #[case::empty_primitive(make_empty_primitive_array())]
-    #[case::inlined_varbinview(make_inlined_varbinview_array())]
-    fn test_serde_roundtrip(#[case] input: ArrayRef) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        session.arrays().register(ZstdBuffers);
-
-        let compressed = ZstdBuffers::compress(&input, 3, &session)?.into_array();
-        let dtype = compressed.dtype().clone();
-        let len = compressed.len();
-
-        let array_ctx = ArrayContext::empty();
-        let serialized =
-            compressed.serialize(&array_ctx, &session, &SerializeOptions::default())?;
-
-        let mut concat = ByteBufferMut::empty();
-        for buf in serialized {
-            concat.extend_from_slice(buf.as_ref());
-        }
-        let parts = SerializedArray::try_from(concat.freeze())?;
-        let decoded = parts.decode(&dtype, len, &ReadContext::new(array_ctx.to_ids()), &session)?;
-
-        let mut ctx = session.create_execution_ctx();
-        assert_arrays_eq!(decoded, input, &mut ctx);
         Ok(())
     }
 

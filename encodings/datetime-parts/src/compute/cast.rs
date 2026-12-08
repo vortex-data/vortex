@@ -42,6 +42,7 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::builtins::ArrayBuiltins;
+    use vortex_array::compute::conformance::cast::test_cast_conformance;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::validity::Validity;
@@ -78,25 +79,6 @@ mod tests {
         )
         .unwrap()
         .into_array()
-    }
-
-    #[rstest]
-    #[case(Validity::NonNullable, Nullability::Nullable)]
-    #[case(Validity::AllValid, Nullability::Nullable)]
-    #[case(Validity::AllInvalid, Nullability::Nullable)]
-    #[case(Validity::from_iter([true, false, true]), Nullability::Nullable)]
-    #[case(Validity::NonNullable, Nullability::NonNullable)]
-    #[case(Validity::AllValid, Nullability::NonNullable)]
-    #[case(Validity::from_iter([true, true, true]), Nullability::Nullable)]
-    fn test_cast_to_compatible_nullability(
-        #[case] validity: Validity,
-        #[case] cast_to_nullability: Nullability,
-    ) {
-        let array = date_time_array(validity);
-        let new_dtype = array.dtype().with_nullability(cast_to_nullability);
-        let result = array.cast(new_dtype.clone());
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(result.unwrap().dtype(), &new_dtype);
     }
 
     #[rstest]
@@ -147,7 +129,6 @@ mod tests {
         Some("UTC".into())
     ), &mut SESSION.create_execution_ctx()).unwrap())]
     fn test_cast_datetime_parts_conformance(#[case] array: DateTimePartsArray) {
-        use vortex_array::compute::conformance::cast::test_cast_conformance;
         test_cast_conformance(&array.into_array(), &mut SESSION.create_execution_ctx());
     }
 }

@@ -42,15 +42,12 @@ mod tests {
     use vortex_array::Canonical;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::assert_arrays_eq;
     use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::compute::conformance::cast::test_cast_conformance;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::Nullability;
-    use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_session::VortexSession;
 
@@ -63,39 +60,6 @@ mod tests {
         crate::initialize(&session);
         session
     });
-
-    #[test]
-    fn test_cast_decimal_byte_parts_nullability() {
-        let mut ctx = SESSION.create_execution_ctx();
-        let decimal_dtype = DecimalDType::new(10, 2);
-        let array = DecimalByteParts::try_new(
-            widen_msp(buffer![100i32, 200, 300, 400].into_array(), decimal_dtype).unwrap(),
-            decimal_dtype,
-        )
-        .unwrap();
-
-        // Cast to nullable decimal
-        let casted = array
-            .into_array()
-            .cast(DType::Decimal(decimal_dtype, Nullability::Nullable))
-            .unwrap();
-        assert_eq!(
-            casted.dtype(),
-            &DType::Decimal(decimal_dtype, Nullability::Nullable)
-        );
-
-        // Verify the values are preserved
-        assert_arrays_eq!(
-            casted,
-            DecimalArray::new(
-                buffer![100i64, 200, 300, 400],
-                decimal_dtype,
-                Validity::AllValid,
-                &mut ctx,
-            ),
-            &mut ctx
-        );
-    }
 
     #[test]
     fn test_cast_decimal_byte_parts_nullable_to_non_nullable() {

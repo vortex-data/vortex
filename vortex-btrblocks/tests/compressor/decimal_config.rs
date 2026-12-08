@@ -4,8 +4,6 @@
 //! Decimal scheme refinement by allowed serialized IDs, the shapes of its output, and compression
 //! of wide decimal parts.
 
-#![cfg(test)]
-
 use std::sync::LazyLock;
 
 use rand::RngExt;
@@ -44,11 +42,6 @@ use vortex_decimal_byte_parts::DecimalByteParts;
 use vortex_decimal_byte_parts::DecimalBytePartsArraySlotsExt;
 use vortex_decimal_byte_parts::decimal_byte_parts_v1_id;
 use vortex_decimal_byte_parts::decimal_byte_parts_v2_id;
-use vortex_edition::EDITION_DECLARATIONS;
-use vortex_edition::EDITION_FAMILIES;
-use vortex_edition::EditionSession;
-use vortex_edition::EditionSessionExt;
-use vortex_edition::declarations::core::CORE_2026_08_3;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
@@ -70,21 +63,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 
 /// Like [`SESSION`], with the latest core edition enabled: it allows decimal v1 but not v2.
 static CORE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let session = VortexSession::empty().with::<EditionSession>();
-    for family in EDITION_FAMILIES {
-        session
-            .editions()
-            .declare_family(family)
-            .expect("first-party edition family");
-    }
-    for declaration in EDITION_DECLARATIONS {
-        session
-            .register_edition(declaration)
-            .expect("first-party edition");
-    }
-    session
-        .enable_edition(CORE_2026_08_3)
-        .expect("core edition is registered");
+    let session = crate::core_2026_08_3_session();
     vortex_decimal_byte_parts::initialize(&session);
     vortex_fastlanes::initialize(&session);
     session

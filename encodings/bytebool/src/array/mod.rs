@@ -280,103 +280,88 @@ impl OperationsVTable<ByteBool> for ByteBool {
 mod tests {
     use std::sync::LazyLock;
 
-    use vortex_array::ArrayContext;
+    use hegel::TestCase;
+    use hegel::generators as gs;
+    use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::assert_arrays_eq;
-    use vortex_array::serde::SerializeOptions;
-    use vortex_array::serde::SerializedArray;
-    use vortex_array::session::ArraySessionExt;
-    use vortex_buffer::ByteBufferMut;
+    use vortex_array::arrays::generate::validities;
+    use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
+    use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
+    use vortex_array::dtype::Nullability;
+    use vortex_buffer::BitBuffer;
+    use vortex_error::VortexExpect;
     use vortex_session::VortexSession;
-    use vortex_session::registry::ReadContext;
 
     use super::*;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
+        vortex_array::initialize(&session);
         crate::initialize(&session);
         session
     });
 
-    #[test]
-    fn test_validity_construction() {
-        let v = vec![true, false];
-        let v_len = v.len();
-
-        let arr = ByteBool::from_vec(v, Validity::AllValid);
-        assert_eq!(v_len, arr.len());
-
+    #[vortex_hegel::test(test_cases = 30, print_blob = true)]
+    fn test_bytebool_hegel_encoding_harness(tc: TestCase) {
         let mut ctx = SESSION.create_execution_ctx();
-        for idx in 0..arr.len() {
-            assert!(arr.is_valid(idx, &mut ctx).unwrap());
+        let len = if tc.draw(gs::integers::<u8>().max_value(4)) == 0 {
+            tc.draw(gs::integers::<usize>().min_value(64).max_value(130))
+        } else {
+            tc.draw(gs::integers::<usize>().max_value(64))
+        };
+
+        let mut bytes: Vec<u8> = (0..len)
+            .map(|_| match tc.draw(gs::integers::<u8>().max_value(4)) {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 255,
+                _ => tc.draw(gs::integers::<u8>()),
+            })
+            .collect();
+        if tc.draw(gs::integers::<u8>().max_value(3)) == 0 {
+            bytes.sort_by_key(|&b| b != 0);
         }
 
-        let v = vec![Some(true), None, Some(false)];
-        let arr = ByteBool::from_option_vec(v);
-        assert!(arr.is_valid(0, &mut ctx).unwrap());
-        assert!(!arr.is_valid(1, &mut ctx).unwrap());
-        assert!(arr.is_valid(2, &mut ctx).unwrap());
-        assert_eq!(arr.len(), 3);
+        let validity = tc.draw(validities(Nullability::from(tc.draw(gs::booleans())), len));
+        let encoded = ByteBool::new(
+            BufferHandle::new_host(ByteBuffer::from(bytes.clone())),
+            validity.clone(),
+        )
+        .into_array();
+        let canonical = BoolArray::new(
+            BitBuffer::from_iter(bytes.iter().map(|&b| b != 0)),
+            validity,
+        )
+        .into_array();
 
-        let v: Vec<Option<bool>> = vec![None, None];
-        let v_len = v.len();
-
-        let arr = ByteBool::from_option_vec(v);
-        assert_eq!(v_len, arr.len());
-
-        for idx in 0..arr.len() {
-            assert!(!arr.is_valid(idx, &mut ctx).unwrap());
-        }
-        assert_eq!(arr.len(), 2);
+        check_encoding_roundtrip_and_ops(
+            &tc,
+            &encoded,
+            &canonical,
+            &EncodingCheckOptions::default(),
+            &mut ctx,
+        )
+        .vortex_expect("ByteBool harness check");
     }
 
-    #[test]
-    fn test_nullable_bytebool_serde_roundtrip() {
-        let array = ByteBool::from_option_vec(vec![Some(true), None, Some(false), None]);
-        let dtype = array.dtype().clone();
-        let len = array.len();
-        let session = VortexSession::empty();
-        session.arrays().register(ByteBool);
-
-        let ctx = ArrayContext::empty();
-        let serialized = array
-            .clone()
-            .into_array()
-            .serialize(&ctx, &session, &SerializeOptions::default())
-            .unwrap();
-
-        let mut concat = ByteBufferMut::empty();
-        for buf in serialized {
-            concat.extend_from_slice(buf.as_ref());
-        }
-
-        let parts = SerializedArray::try_from(concat.freeze()).unwrap();
-        let decoded = parts
-            .decode(&dtype, len, &ReadContext::new(ctx.to_ids()), &session)
-            .unwrap();
-
-        assert_arrays_eq!(decoded, array, &mut SESSION.create_execution_ctx());
-    }
-
-    #[test]
-    fn test_truthy_non_one_bytes_scalar_matches_execute() -> VortexResult<()> {
+    #[rstest]
+    #[case::non_nullable(Validity::NonNullable)]
+    #[case::nullable(Validity::from_iter([true, true, false, true, true]))]
+    fn test_truthy_non_one_bytes_scalar_matches_execute(
+        #[case] validity: Validity,
+    ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let bytes = ByteBuffer::from(vec![0u8, 1, 2, 42, 255]);
+        let array = ByteBool::new(BufferHandle::new_host(bytes), validity).into_array();
+        let canonical = array.clone().execute::<BoolArray>(&mut ctx)?.into_array();
 
-        for validity in [
-            Validity::NonNullable,
-            Validity::from_iter([true, true, false, true, true]),
-        ] {
-            let array = ByteBool::new(BufferHandle::new_host(bytes.clone()), validity).into_array();
-            let canonical = array.clone().execute::<BoolArray>(&mut ctx)?.into_array();
-
-            let mut probe = array.repeated_probe();
-            for idx in 0..array.len() {
-                let expected = canonical.execute_scalar(idx, &mut ctx)?;
-                assert_eq!(array.execute_scalar(idx, &mut ctx)?, expected);
-                assert_eq!(probe.execute_scalar(idx, &mut ctx)?, expected);
-            }
+        let mut probe = array.repeated_probe();
+        for idx in 0..array.len() {
+            let expected = canonical.execute_scalar(idx, &mut ctx)?;
+            assert_eq!(array.execute_scalar(idx, &mut ctx)?, expected);
+            assert_eq!(probe.execute_scalar(idx, &mut ctx)?, expected);
         }
         Ok(())
     }

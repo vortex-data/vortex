@@ -39,6 +39,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::optimizer::ArrayOptimizer;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::ZigZagArray;
@@ -51,97 +52,34 @@ mod tests {
     });
 
     #[test]
-    fn test_cast_zigzag_i32_to_i64() {
-        let values = PrimitiveArray::from_iter([-100i32, -1, 0, 1, 100]);
-        let zigzag = zigzag_encode(values.as_view()).unwrap();
+    fn test_cast_zigzag_preserves_encoding() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = PrimitiveArray::from_iter([-100i32, -50, 0, 25, 100]);
+        let zigzag = zigzag_encode(values.as_view())?;
 
-        let casted = zigzag
+        let widened = zigzag
+            .clone()
             .into_array()
-            .cast(DType::Primitive(PType::I64, Nullability::NonNullable))
-            .unwrap()
-            .optimize_ctx(&SESSION)
-            .unwrap();
-        assert_eq!(
-            casted.dtype(),
-            &DType::Primitive(PType::I64, Nullability::NonNullable)
-        );
-
-        // Verify the result is still a ZigZagArray (not decoded)
-        // Note: The result might be wrapped, so let's check the encoding ID
-        assert_eq!(
-            casted.encoding_id().as_ref(),
-            "vortex.zigzag",
-            "Cast should preserve ZigZag encoding"
-        );
-
+            .cast(DType::Primitive(PType::I64, Nullability::NonNullable))?
+            .optimize_ctx(&SESSION)?;
+        assert_eq!(widened.encoding_id().as_ref(), "vortex.zigzag");
         assert_arrays_eq!(
-            casted,
-            PrimitiveArray::from_iter([-100i64, -1, 0, 1, 100]),
-            &mut SESSION.create_execution_ctx()
+            widened,
+            PrimitiveArray::from_iter([-100i64, -50, 0, 25, 100]),
+            &mut ctx
         );
-    }
 
-    #[test]
-    fn test_cast_zigzag_width_changes() {
-        // Test i32 to i16 (narrowing)
-        let values = PrimitiveArray::from_iter([100i32, -50, 0, 25, -100]);
-        let zigzag = zigzag_encode(values.as_view()).unwrap();
-
-        let casted = zigzag
+        let narrowed = zigzag
             .into_array()
-            .cast(DType::Primitive(PType::I16, Nullability::NonNullable))
-            .unwrap()
-            .optimize_ctx(&SESSION)
-            .unwrap();
-        assert_eq!(
-            casted.encoding_id().as_ref(),
-            "vortex.zigzag",
-            "Should remain ZigZag encoded"
-        );
-
+            .cast(DType::Primitive(PType::I16, Nullability::NonNullable))?
+            .optimize_ctx(&SESSION)?;
+        assert_eq!(narrowed.encoding_id().as_ref(), "vortex.zigzag");
         assert_arrays_eq!(
-            casted,
-            PrimitiveArray::from_iter([100i16, -50, 0, 25, -100]),
-            &mut SESSION.create_execution_ctx()
+            narrowed,
+            PrimitiveArray::from_iter([-100i16, -50, 0, 25, 100]),
+            &mut ctx
         );
-
-        // Test i16 to i64 (widening)
-        let values16 = PrimitiveArray::from_iter([1000i16, -500, 0, 250, -1000]);
-        let zigzag16 = zigzag_encode(values16.as_view()).unwrap();
-
-        let casted64 = zigzag16
-            .into_array()
-            .cast(DType::Primitive(PType::I64, Nullability::NonNullable))
-            .unwrap()
-            .optimize_ctx(&SESSION)
-            .unwrap();
-        assert_eq!(
-            casted64.encoding_id().as_ref(),
-            "vortex.zigzag",
-            "Should remain ZigZag encoded"
-        );
-
-        assert_arrays_eq!(
-            casted64,
-            PrimitiveArray::from_iter([1000i64, -500, 0, 250, -1000]),
-            &mut SESSION.create_execution_ctx()
-        );
-    }
-
-    #[test]
-    fn test_cast_zigzag_nullable() {
-        let values =
-            PrimitiveArray::from_option_iter([Some(-10i32), None, Some(0), Some(10), None]);
-        let zigzag = zigzag_encode(values.as_view()).unwrap();
-
-        let casted = zigzag
-            .into_array()
-            .cast(DType::Primitive(PType::I64, Nullability::Nullable))
-            .unwrap();
-        assert_eq!(
-            casted.dtype(),
-            &DType::Primitive(PType::I64, Nullability::Nullable)
-        );
+        Ok(())
     }
 
     #[rstest]

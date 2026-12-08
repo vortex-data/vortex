@@ -1874,7 +1874,7 @@ mod tests {
         Ok(())
     }
 
-    #[vortex_hegel::test(test_cases = 300)]
+    #[vortex_hegel::test(test_cases = 300, print_blob = true)]
     fn shredded_strings_convert_to_decimals_as_arrow_does(tc: TestCase) {
         check_strings_convert_to_decimals_as_arrow_does(&tc)
             .vortex_expect("shredded strings must convert to decimals as Arrow converts them");
@@ -1941,7 +1941,7 @@ mod tests {
 
     /// The typed values of each shredded type convert through Vortex, the unshredded values
     /// through Arrow.
-    #[vortex_hegel::test(test_cases = 300)]
+    #[vortex_hegel::test(test_cases = 300, print_blob = true)]
     fn shredded_values_convert_to_decimals_as_arrow_does(tc: TestCase) {
         check_values_convert_to_decimals_as_arrow_does(&tc)
             .vortex_expect("shredded values must convert to decimals as Arrow converts them");

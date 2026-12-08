@@ -213,3 +213,6 @@ fn register_executes(session: &VortexSession) {
 
 #[cfg(feature = "arbitrary")]
 pub mod arbitrary;
+
+#[cfg(any(test, feature = "_test-harness-hegel"))]
+pub mod generate;
