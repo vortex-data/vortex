@@ -22,9 +22,13 @@ use vortex::array::arrays::VarBinArray;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::error::VortexExpect;
+use vortex::session::VortexSession;
 use vortex_array::test_harness::mark_optimized;
 use vortex_cuda::CudaDispatchMode;
 use vortex_cuda::CudaSession;
+use vortex_cuda::VarBinExportLayout;
+use vortex_cuda::arrow::DeviceArrayExt;
+use vortex_cuda::arrow::release_device_array;
 use vortex_cuda::executor::CudaArrayExt;
 use vortex_cuda_macros::cuda_available;
 use vortex_cuda_macros::cuda_not_available;
@@ -95,6 +99,33 @@ fn benchmark_onpair_cuda_decompress(c: &mut Criterion) {
                         });
                         total += duration;
                         drop(output);
+                    }
+                    total
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("cuda/onpair/export_utf8", len_str),
+            &fixture.array,
+            |b, onpair_array| {
+                b.iter_custom(|iters| {
+                    let session = VortexSession::empty().with_some(
+                        CudaSession::try_default()
+                            .vortex_expect("failed to create CUDA session")
+                            .with_varbin_export_layout(VarBinExportLayout::VarBin),
+                    );
+                    let cuda_ctx = CudaSession::create_execution_ctx(&session)
+                        .vortex_expect("failed to create execution context")
+                        .with_dispatch_mode(CudaDispatchMode::StandaloneOnly);
+                    let (timer, mut cuda_ctx) = OperationTimer::new(clock, cuda_ctx);
+                    let mut total = Duration::ZERO;
+                    for _ in 0..iters {
+                        let (duration, mut exported) = timer.measure(&mut cuda_ctx, |ctx| {
+                            block_on(onpair_array.clone().export_device_array(ctx))
+                                .vortex_expect("export OnPair device array")
+                        });
+                        total += duration;
+                        release_device_array(&mut exported);
                     }
                     total
                 });
