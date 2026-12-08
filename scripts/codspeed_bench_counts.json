@@ -142,6 +142,7 @@
     "rle_decode": 0
   },
   "vortex-file": {
+    "in_list_scan": 4,
     "split_collection": 3
   },
   "vortex-fsst": {
