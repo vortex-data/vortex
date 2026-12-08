@@ -931,6 +931,14 @@ mod tests {
             lit(0u64),
             lt(stat(col("a"), Stat::Max), lit(50)),
         );
+        let sat_eq20 = cmp_satisfier(
+            stat(col("a"), Stat::NullCount),
+            lit(0u64),
+            and(
+                eq(stat(col("a"), Stat::Min), lit(20)),
+                eq(stat(col("a"), Stat::Max), lit(20)),
+            ),
+        );
 
         assert_eq!(
             satisfy(&and(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?,
@@ -938,10 +946,19 @@ mod tests {
         );
         assert_eq!(
             satisfy(&and(gt(col("a"), lit(10)), eq(col("a"), lit(20))))?,
+            bind_opt(Some(and(sat_gt10.clone(), sat_eq20.clone())))?
+        );
+        // A conjunction is proven only when both sides are; a disjunction keeps the provable side.
+        assert_eq!(
+            satisfy(&and(gt(col("a"), lit(10)), eq(col("n"), col("n"))))?,
             None
         );
         assert_eq!(
             satisfy(&or(gt(col("a"), lit(10)), eq(col("a"), lit(20))))?,
+            bind_opt(Some(or(sat_gt10.clone(), sat_eq20)))?
+        );
+        assert_eq!(
+            satisfy(&or(gt(col("a"), lit(10)), eq(col("n"), col("n"))))?,
             bind_opt(Some(sat_gt10))?
         );
 
