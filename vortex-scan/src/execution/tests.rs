@@ -722,8 +722,6 @@ async fn pruned_rows_get_no_chunk(
     Ok(())
 }
 
-/// A filter prunes as what it simplifies to. Here that is membership in an empty list, which
-/// pruning proves false without evaluating the needle, so row 0 never divides by zero.
 #[tokio::test]
 async fn filters_prune_as_their_simplified_form() -> VortexResult<()> {
     let session = new_session().with_tokio();

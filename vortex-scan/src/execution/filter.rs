@@ -108,9 +108,6 @@ impl DynamicConjunct {
 
 impl FilterPlans {
     /// Plans `expression`'s conjuncts over `root`.
-    ///
-    /// The expression is simplified first, so that its conjuncts are split and falsified in the
-    /// same form whether or not the caller optimized it.
     pub(crate) fn new(
         expression: BoundExpression,
         root: &PlanRef,
