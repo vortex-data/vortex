@@ -30,6 +30,11 @@ impl ForeignExtMetadata {
             storage_dtype: storage_dtype.as_nullable(),
         }
     }
+
+    /// Returns the stored opaque metadata length.
+    pub(crate) fn bytes_len(&self) -> usize {
+        self.bytes.len()
+    }
 }
 
 impl Display for ForeignExtMetadata {
