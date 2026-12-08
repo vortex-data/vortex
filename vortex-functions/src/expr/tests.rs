@@ -15,12 +15,14 @@ use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::dtype::extension::ForeignExtDType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::lit;
 use vortex_expr::root;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 use super::between;
 use super::contiguous_integer_bounds;
@@ -255,6 +257,22 @@ fn in_list_of_empty_list() -> VortexResult<()> {
         BoolArray::from_iter([Some(false), None]),
         &mut ctx
     );
+    Ok(())
+}
+
+#[test]
+fn in_list_of_preserves_nullable_only_element_dtype() -> VortexResult<()> {
+    static ID: CachedId = CachedId::new("test.foreign");
+    let storage = DType::Primitive(PType::I32, Nullability::Nullable);
+    let ext = ForeignExtDType::from_parts(*ID, vec![], storage)?;
+    let element =
+        Scalar::try_extension_ref(ext.clone(), Scalar::primitive(1i32, Nullability::Nullable))?;
+    for elements in [vec![], vec![element]] {
+        let dtype = DType::Extension(ext.clone());
+        let expr = in_list_of(root(), dtype.clone(), elements.clone())?;
+        let expected = Scalar::list(Arc::new(dtype), elements, Nullability::NonNullable);
+        assert_eq!(expr, in_list(root(), lit(expected)));
+    }
     Ok(())
 }
 

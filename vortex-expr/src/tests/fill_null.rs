@@ -52,12 +52,12 @@ use crate::root;
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
 #[expect(clippy::disallowed_methods, reason = "test-only ID")]
-fn generic_i32_extension() -> DType {
+fn generic_i32_extension(nullability: Nullability) -> DType {
     DType::Extension(
         ForeignExtDType::from_parts(
             ExtId::new("test.generic"),
             vec![],
-            DType::Primitive(PType::I32, Nullability::Nullable),
+            DType::Primitive(PType::I32, nullability),
         )
         .vortex_expect("valid test extension dtype"),
     )
@@ -269,6 +269,21 @@ fn evaluate_non_nullable_input() {
     assert_arrays_eq!(result, PrimitiveArray::from_iter([1i32, 2, 3]), &mut ctx);
 }
 
+/// A nullable fill makes the result nullable, so simplifying away the fill of a non-nullable
+/// input must keep that dtype.
+#[test]
+fn simplify_non_nullable_input_keeps_nullable_dtype() -> VortexResult<()> {
+    let input = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let fill = Scalar::primitive(0i32, Nullability::Nullable);
+
+    let bound = fill_null(root(), lit(fill)).bind(&input)?;
+    let optimized = bound.optimize_recursive()?;
+
+    assert_eq!(bound.dtype(), &input.as_nullable());
+    assert_eq!(optimized.dtype(), bound.dtype());
+    Ok(())
+}
+
 /// Inputs with both valid and null rows execute for every non-zip dtype that `supports_dtype`
 /// accepts, with a nullable or a non-nullable fill value.
 #[rstest]
@@ -277,16 +292,30 @@ fn evaluate_non_nullable_input() {
 #[case::decimal(DType::Decimal(DecimalDType::new(19, 2), Nullability::Nullable))]
 #[case::utf8(DType::Utf8(Nullability::Nullable))]
 #[case::binary(DType::Binary(Nullability::Nullable))]
-#[case::extension(generic_i32_extension())]
 fn supported_dtypes_fill_mixed_validity(
     #[case] dtype: DType,
     #[values(Nullability::NonNullable, Nullability::Nullable)] fill_nullability: Nullability,
 ) -> VortexResult<()> {
+    let fill = Scalar::default_value(&dtype.as_nonnullable())
+        .cast(&dtype.with_nullability(fill_nullability))?;
+    check_fill_mixed_validity(dtype, fill)
+}
+
+#[test]
+fn fill_foreign_extension_requires_nullable_fill() -> VortexResult<()> {
+    let dtype = generic_i32_extension(Nullability::Nullable);
+    let non_nullable = generic_i32_extension(Nullability::NonNullable);
+    let error = fill_null(root(), lit(Scalar::zero_value(&non_nullable)))
+        .return_dtype(&dtype)
+        .expect_err("fill must not narrow a foreign extension");
+    assert!(error.to_string().contains("fill_null cannot make"));
+    check_fill_mixed_validity(dtype.clone(), Scalar::zero_value(&dtype))
+}
+
+fn check_fill_mixed_validity(dtype: DType, fill: Scalar) -> VortexResult<()> {
     assert!(FillNull::supports_dtype(&dtype), "{dtype}");
 
     let mut ctx = SESSION.create_execution_ctx();
-    let fill = Scalar::default_value(&dtype.as_nonnullable())
-        .cast(&dtype.with_nullability(fill_nullability))?;
     let mut builder = builder_with_capacity_in(&dtype, 2, ctx.allocator());
     builder.append_scalar(&fill.cast(&dtype)?)?;
     builder.append_null();
