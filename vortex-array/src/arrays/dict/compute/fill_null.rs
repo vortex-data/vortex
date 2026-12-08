@@ -218,4 +218,25 @@ mod tests {
         assert_arrays_eq!(filled, PrimitiveArray::from_iter([10, 20, 20]), &mut ctx);
         assert!(filled.all_valid(&mut ctx).unwrap());
     }
+
+    #[test]
+    fn nullable_fill_widens_non_nullable_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dict = DictArray::try_new(
+            PrimitiveArray::from_option_iter([Some(0u8), None, Some(1)]).into_array(),
+            buffer![10i32, 20].into_array(),
+        )?;
+
+        let fill = Scalar::primitive(20i32, Nullability::Nullable);
+        let filled = <Dict as FillNullKernel>::fill_null(dict.as_view(), &fill, &mut ctx)?
+            .vortex_expect("kernel should fill the dictionary codes");
+        assert_eq!(filled.dtype(), fill.dtype());
+        assert_arrays_eq!(
+            filled,
+            PrimitiveArray::from_option_iter([Some(10i32), Some(20), Some(20)]),
+            &mut ctx
+        );
+
+        Ok(())
+    }
 }

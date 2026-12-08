@@ -25,7 +25,6 @@ use crate::arrays::Extension;
 use crate::arrays::Primitive;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::VarBinView;
-use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::kernel::SupportsFn;
 use crate::optimizer::ArrayOptimizer;
@@ -146,7 +145,7 @@ impl ScalarFnVTable for FillNull {
         // A non-nullable input has no nulls to fill. Return it without evaluating the fill, as
         // `reduce` does, so that a fill that would fail cannot fail only when unoptimized.
         if !input.dtype().is_nullable() {
-            return input.cast(Self::output_dtype(input.dtype(), fill_value.dtype())?);
+            return Ok(input);
         }
         // Parent kernels decline a fill that is not already constant. Materialize it here so a
         // lazy scalar, such as a literal `ScalarFnArray`, can still fill nulls.
