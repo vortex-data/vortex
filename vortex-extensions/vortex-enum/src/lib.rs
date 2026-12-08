@@ -9,14 +9,10 @@
 //! Values order by their position in the list, not by their text, so the codes compare exactly
 //! like the values they encode.
 //!
-//! An enum may have no variants, in which case every value is null. A non-nullable enum with no
-//! variants has no values at all, so materializing a null struct or fixed-size list that holds
-//! one panics, since [`Scalar::default_value`] has no code to fill the masked rows with.
+//! An enum may have no variants only if it is nullable, in which case every value is null.
 //!
 //! Call [`initialize`] to enable enum support in a session. Use [`enum_to_utf8()`] to read the
 //! variants as text and [`utf8_to_enum()`] to look text up in a variant list.
-//!
-//! [`Scalar::default_value`]: vortex_array::scalar::Scalar::default_value
 
 mod metadata;
 pub use metadata::EnumMetadata;
