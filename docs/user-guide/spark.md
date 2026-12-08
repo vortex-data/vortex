@@ -171,6 +171,12 @@ after each complete row, so one large row can exceed it, and null values are onl
 the batch is written. It bounds the open batch, not the process: native code may still hold
 earlier batches and compression buffers.
 
+The writer keeps each column's buffer sizes from one batch to the next, so steady data does not
+regrow them every batch. When a batch uses less than a quarter of a buffer of a string or binary
+field, or of the buffers holding a list or map's elements, that field starts the next batch small
+again, so one batch of outlier values does not inflate every later one. After a batch that reaches
+`vortex.write.batch.bytes`, every column starts the next batch small.
+
 ## Spark SQL
 
 Vortex works as a native file format on Spark 3.5 and 4.x:

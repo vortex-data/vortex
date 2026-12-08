@@ -17,6 +17,7 @@ pub use array::*;
 mod block;
 pub(crate) use block::gather_checked;
 pub(crate) mod compute;
+pub use compute::select::has_fallible_scalar_fn;
 mod execute;
 
 mod take;

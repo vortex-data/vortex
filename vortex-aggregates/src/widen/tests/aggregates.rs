@@ -9,57 +9,58 @@ use std::fmt::Debug;
 use std::num::NonZeroUsize;
 
 use rstest::rstest;
+use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
+use vortex_array::VTable;
+use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::EmptyOptions;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
+use vortex_array::aggregate_fn::fns::bounded_max::BoundedMaxOptions;
+use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
+use vortex_array::aggregate_fn::fns::bounded_min::BoundedMinOptions;
+use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
+use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
+use vortex_array::aggregate_fn::fns::is_sorted::IsSortedOptions;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::fns::min_max::MinMax;
+use vortex_array::aggregate_fn::fns::min_max::make_minmax_dtype;
+use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::aggregate_fn::fns::sum::Sum;
+use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
+use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
+use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::DecimalArray;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::Widen;
+use vortex_array::arrays::WidenArray;
+use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::DecimalDType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::Nullability::NonNullable;
+use vortex_array::dtype::Nullability::Nullable;
+use vortex_array::dtype::PType;
+use vortex_array::scalar::DecimalValue;
+use vortex_array::scalar::Scalar;
+use vortex_array::stats::Precision;
+use vortex_array::stats::Stat;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
 use super::SESSION;
 use super::widen;
-use crate::ArrayRef;
-use crate::ExecutionCtx;
-use crate::IntoArray;
-use crate::VTable;
-use crate::VortexSessionExecute;
-use crate::aggregate_fn::AggregateFnRef;
-use crate::aggregate_fn::AggregateFnVTableExt;
-use crate::aggregate_fn::EmptyOptions;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::all_non_null::AllNonNull;
-use crate::aggregate_fn::fns::all_null::AllNull;
-use crate::aggregate_fn::fns::bounded_max::BoundedMax;
-use crate::aggregate_fn::fns::bounded_max::BoundedMaxOptions;
-use crate::aggregate_fn::fns::bounded_min::BoundedMin;
-use crate::aggregate_fn::fns::bounded_min::BoundedMinOptions;
-use crate::aggregate_fn::fns::count::Count;
-use crate::aggregate_fn::fns::first::First;
-use crate::aggregate_fn::fns::is_constant::IsConstant;
-use crate::aggregate_fn::fns::is_sorted::IsSorted;
-use crate::aggregate_fn::fns::is_sorted::IsSortedOptions;
-use crate::aggregate_fn::fns::last::Last;
-use crate::aggregate_fn::fns::max::Max;
-use crate::aggregate_fn::fns::min::Min;
-use crate::aggregate_fn::fns::min_max::MinMax;
-use crate::aggregate_fn::fns::min_max::make_minmax_dtype;
-use crate::aggregate_fn::fns::null_count::NullCount;
-use crate::aggregate_fn::fns::sum::Sum;
-use crate::aggregate_fn::fns::sum_v2::SumV2;
-use crate::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
-use crate::arrays::ChunkedArray;
-use crate::arrays::ConstantArray;
-use crate::arrays::DecimalArray;
-use crate::arrays::PrimitiveArray;
-use crate::arrays::Widen;
-use crate::arrays::WidenArray;
-use crate::builtins::ArrayBuiltins;
-use crate::dtype::DType;
-use crate::dtype::DecimalDType;
-use crate::dtype::Nullability;
-use crate::dtype::Nullability::NonNullable;
-use crate::dtype::Nullability::Nullable;
-use crate::dtype::PType;
-use crate::scalar::DecimalValue;
-use crate::scalar::Scalar;
-use crate::stats::Precision;
-use crate::stats::Stat;
+use crate::all_non_null::AllNonNull;
+use crate::all_null::AllNull;
+use crate::count::Count;
+use crate::first::First;
+use crate::last::Last;
 
 /// Every aggregate that applies to integers, and whether the `Widen` aggregate kernel serves it.
 fn aggregates() -> Vec<(AggregateFnRef, bool)> {
@@ -107,8 +108,8 @@ pub(super) fn kernel_partial(
     array: &ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Scalar>> {
-    match ctx
-        .aggregate_kernels()
+    match SESSION
+        .aggregate_fns()
         .find_aggregate_kernel(Widen.id(), aggregate.id())
     {
         Some(kernel) => kernel.aggregate(aggregate, array, ctx),

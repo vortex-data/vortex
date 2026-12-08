@@ -6,30 +6,29 @@
 //! Results must match aggregation over the widened values. Widening preserves order and equality,
 //! but sums also depend on the logical dtype's precision and overflow rules.
 
+use vortex_array::ArrayRef;
+use vortex_array::Columnar;
+use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::AggregateDTypes;
+use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
+use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::fns::min_max::MinMax;
+use vortex_array::aggregate_fn::fns::min_max::MinMaxResult;
+use vortex_array::aggregate_fn::fns::min_max::min_max;
+use vortex_array::aggregate_fn::fns::sum::Sum;
+use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
+use vortex_array::arrays::Widen;
+use vortex_array::arrays::widen::WidenArraySlotsExt;
+use vortex_array::dtype::DType;
+use vortex_array::scalar::Scalar;
+use vortex_array::stats::Stat;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-
-use crate::ArrayRef;
-use crate::Columnar;
-use crate::ExecutionCtx;
-use crate::aggregate_fn::AggregateDTypes;
-use crate::aggregate_fn::AggregateFnRef;
-use crate::aggregate_fn::AggregateFnVTable;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::is_constant::IsConstant;
-use crate::aggregate_fn::fns::is_sorted::IsSorted;
-use crate::aggregate_fn::fns::max::Max;
-use crate::aggregate_fn::fns::min::Min;
-use crate::aggregate_fn::fns::min_max::MinMax;
-use crate::aggregate_fn::fns::min_max::MinMaxResult;
-use crate::aggregate_fn::fns::min_max::min_max;
-use crate::aggregate_fn::fns::sum::Sum;
-use crate::aggregate_fn::kernels::DynAggregateKernel;
-use crate::arrays::Widen;
-use crate::arrays::widen::WidenArraySlotsExt;
-use crate::dtype::DType;
-use crate::scalar::Scalar;
-use crate::stats::Stat;
 
 /// Computes aggregate partials from a [`Widen`]'s child without materializing widened values.
 #[derive(Debug)]
@@ -191,3 +190,6 @@ fn is_exact_sum(aggregate_fn: &AggregateFnRef, batch: &ArrayRef, values: &ArrayR
 
     Stat::from_aggregate_fn(aggregate_fn) == Some(Stat::Sum) && batch.len() as u64 <= max_len
 }
+
+#[cfg(test)]
+mod tests;

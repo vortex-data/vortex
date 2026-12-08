@@ -72,7 +72,7 @@ pub fn nan_count(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<usize
 /// Aggregates that delegate to [`NanCount`] use this on the columnar form of their input, so that
 /// results are only ever cached on the array the aggregate was requested for, never on a
 /// temporary canonical array.
-pub(crate) fn columnar_nan_count(batch: &Columnar, ctx: &mut ExecutionCtx) -> VortexResult<u64> {
+pub fn columnar_nan_count(batch: &Columnar, ctx: &mut ExecutionCtx) -> VortexResult<u64> {
     // Non-float types have no NaN values.
     if NanCount
         .return_dtype(&EmptyOptions, batch.dtype())

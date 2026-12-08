@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_aggregates::all_nan::AllNan;
+use vortex_aggregates::all_non_nan::AllNonNan;
+use vortex_aggregates::all_non_null::AllNonNull;
+use vortex_aggregates::all_null::AllNull;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns::all_nan::AllNan;
-use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
-use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
-use vortex_array::aggregate_fn::fns::all_null::AllNull;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
@@ -412,7 +412,24 @@ fn compare_satisfy(
         CompareOperator::Lte => max(lhs, session)
             .zip(min(rhs, session))
             .map(|(a, b)| cmp(CompareOperator::Lte, a, b)),
-        CompareOperator::Eq | CompareOperator::NotEq => None,
+        CompareOperator::Eq => min(lhs, session)
+            .zip(max(rhs, session))
+            .zip(max(lhs, session).zip(min(rhs, session)))
+            .map(|((min_lhs, max_rhs), (max_lhs, min_rhs))| {
+                and(
+                    cmp(CompareOperator::Eq, min_lhs, max_rhs),
+                    cmp(CompareOperator::Eq, max_lhs, min_rhs),
+                )
+            }),
+        CompareOperator::NotEq => {
+            let left = min(lhs, session)
+                .zip(max(rhs, session))
+                .map(|(a, b)| cmp(CompareOperator::Gt, a, b));
+            let right = min(rhs, session)
+                .zip(max(lhs, session))
+                .map(|(a, b)| cmp(CompareOperator::Gt, a, b));
+            or_collect(left.into_iter().chain(right))
+        }
     };
     let Some(value_predicate) = value_predicate else {
         return Ok(None);
@@ -737,7 +754,10 @@ mod tests {
             gt(stat(col("a"), Stat::Min), lit(10)),
             gt(lit(10), stat(col("a"), Stat::Max)),
         ),
-        None
+        Some(and(
+            eq(stat(col("a"), Stat::Min), lit(10)),
+            eq(stat(col("a"), Stat::Max), lit(10)),
+        ))
     )]
     #[case::not_eq(
         CompareOperator::NotEq,
@@ -745,7 +765,10 @@ mod tests {
             eq(stat(col("a"), Stat::Min), lit(10)),
             eq(stat(col("a"), Stat::Max), lit(10)),
         ),
-        None
+        Some(or(
+            gt(stat(col("a"), Stat::Min), lit(10)),
+            gt(lit(10), stat(col("a"), Stat::Max)),
+        ))
     )]
     fn test_rewrites_comparison_falsifier_and_satisfier(
         #[case] op: CompareOperator,
@@ -805,6 +828,65 @@ mod tests {
                 ),
             )))?
         );
+        // `Eq` and `NotEq` satisfiers preserve the predicate's CompareMode and require NaN guards.
+        assert_eq!(
+            satisfy(&compare_with_mode(
+                CompareOperator::Eq,
+                mode,
+                col("f"),
+                lit(-0.0f32),
+            ))?,
+            bind_opt(Some(and(
+                eq(stat(col("f"), Stat::NaNCount), lit(0u64)),
+                cmp_satisfier(
+                    stat(col("f"), Stat::NullCount),
+                    lit(0u64),
+                    and(
+                        compare_with_mode(
+                            CompareOperator::Eq,
+                            mode,
+                            stat(col("f"), Stat::Min),
+                            lit(-0.0f32),
+                        ),
+                        compare_with_mode(
+                            CompareOperator::Eq,
+                            mode,
+                            stat(col("f"), Stat::Max),
+                            lit(-0.0f32),
+                        ),
+                    ),
+                ),
+            )))?
+        );
+        assert_eq!(
+            satisfy(&compare_with_mode(
+                CompareOperator::NotEq,
+                mode,
+                col("f"),
+                lit(-0.0f32),
+            ))?,
+            bind_opt(Some(and(
+                eq(stat(col("f"), Stat::NaNCount), lit(0u64)),
+                cmp_satisfier(
+                    stat(col("f"), Stat::NullCount),
+                    lit(0u64),
+                    or(
+                        compare_with_mode(
+                            CompareOperator::Gt,
+                            mode,
+                            stat(col("f"), Stat::Min),
+                            lit(-0.0f32),
+                        ),
+                        compare_with_mode(
+                            CompareOperator::Gt,
+                            mode,
+                            lit(-0.0f32),
+                            stat(col("f"), Stat::Max),
+                        ),
+                    ),
+                ),
+            )))?
+        );
         Ok(())
     }
 
@@ -849,6 +931,14 @@ mod tests {
             lit(0u64),
             lt(stat(col("a"), Stat::Max), lit(50)),
         );
+        let sat_eq20 = cmp_satisfier(
+            stat(col("a"), Stat::NullCount),
+            lit(0u64),
+            and(
+                eq(stat(col("a"), Stat::Min), lit(20)),
+                eq(stat(col("a"), Stat::Max), lit(20)),
+            ),
+        );
 
         assert_eq!(
             satisfy(&and(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?,
@@ -856,10 +946,19 @@ mod tests {
         );
         assert_eq!(
             satisfy(&and(gt(col("a"), lit(10)), eq(col("a"), lit(20))))?,
+            bind_opt(Some(and(sat_gt10.clone(), sat_eq20.clone())))?
+        );
+        // A conjunction is proven only when both sides are; a disjunction keeps the provable side.
+        assert_eq!(
+            satisfy(&and(gt(col("a"), lit(10)), eq(col("n"), col("n"))))?,
             None
         );
         assert_eq!(
             satisfy(&or(gt(col("a"), lit(10)), eq(col("a"), lit(20))))?,
+            bind_opt(Some(or(sat_gt10.clone(), sat_eq20)))?
+        );
+        assert_eq!(
+            satisfy(&or(gt(col("a"), lit(10)), eq(col("n"), col("n"))))?,
             bind_opt(Some(sat_gt10))?
         );
 
@@ -973,13 +1072,17 @@ mod tests {
             Some(lit(u64::from(is_null)).bind(&scope)?)
         );
         assert_eq!(
-            stat_expr(&bound, &fns::all_null::AllNull.bind(AggEmpty), &SESSION),
+            stat_expr(
+                &bound,
+                &vortex_aggregates::all_null::AllNull.bind(AggEmpty),
+                &SESSION
+            ),
             Some(lit(is_null).bind(&scope)?)
         );
         assert_eq!(
             stat_expr(
                 &bound,
-                &fns::all_non_null::AllNonNull.bind(AggEmpty),
+                &vortex_aggregates::all_non_null::AllNonNull.bind(AggEmpty),
                 &SESSION
             ),
             Some(lit(!is_null).bind(&scope)?)
@@ -989,13 +1092,17 @@ mod tests {
             expect_nan_count.map(|n| lit(n).bind(&scope)).transpose()?
         );
         assert_eq!(
-            stat_expr(&bound, &fns::all_nan::AllNan.bind(AggEmpty), &SESSION),
+            stat_expr(
+                &bound,
+                &vortex_aggregates::all_nan::AllNan.bind(AggEmpty),
+                &SESSION
+            ),
             expect_all_nan.map(|b| lit(b).bind(&scope)).transpose()?
         );
         assert_eq!(
             stat_expr(
                 &bound,
-                &fns::all_non_nan::AllNonNan.bind(AggEmpty),
+                &vortex_aggregates::all_non_nan::AllNonNan.bind(AggEmpty),
                 &SESSION
             ),
             expect_all_nan.map(|b| lit(!b).bind(&scope)).transpose()?

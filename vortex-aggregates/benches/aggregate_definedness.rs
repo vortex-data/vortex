@@ -46,7 +46,11 @@ fn main() {
 // Sized to keep the CodSpeed simulation under 1ms per benchmark.
 const N: usize = 15_000;
 
-static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    vortex_aggregates::initialize(&session);
+    session
+});
 
 /// An aggregate that skips nulls and one that counts them.
 const AGGREGATES: &[&str] = &["sum", "null_count"];

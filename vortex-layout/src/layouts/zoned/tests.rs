@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 
+use rstest::rstest;
 use vortex_array::ArrayContext;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::AggregateFnRef;
@@ -39,6 +40,7 @@ use crate::layouts::zoned::ZonedLayout;
 use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
 use crate::layouts::zoned::writer::ZonedLayoutOptions;
 use crate::layouts::zoned::writer::ZonedStrategy;
+use crate::segments::CountingSegmentSource;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
 use crate::segments::TestSegments;
@@ -171,19 +173,23 @@ fn write_zoned(
 fn written_two_zone_maps(segments: &Arc<TestSegments>) -> VortexResult<LayoutRef> {
     let by_max = write_zoned(segments, 4, Stat::Max)?;
     let by_min = write_zoned(segments, 6, Stat::Min)?;
-    let zone_map = |written: &LayoutRef| -> VortexResult<_> {
-        let zone_map = &written.as_::<Zoned>().zone_maps()[0];
-        Ok((
-            written.slot(1)?.vortex_expect("zones child"),
-            NonZeroUsize::new(zone_map.zone_len()).vortex_expect("non zero"),
-            Arc::clone(zone_map.aggregate_fns()),
-        ))
-    };
     Ok(ZonedLayout::try_new_with_zone_maps(
         by_max.slot(0)?.vortex_expect("data child"),
-        [zone_map(&by_max)?, zone_map(&by_min)?],
+        [written_zone_map(&by_max)?, written_zone_map(&by_min)?],
     )?
     .into_layout())
+}
+
+/// The zone map of `written`, a layout with one, and the layout of its table.
+fn written_zone_map(
+    written: &LayoutRef,
+) -> VortexResult<(LayoutRef, NonZeroUsize, Arc<[AggregateFnRef]>)> {
+    let zone_map = &written.as_::<Zoned>().zone_maps()[0];
+    Ok((
+        written.slot(1)?.vortex_expect("zones child"),
+        NonZeroUsize::new(zone_map.zone_len()).vortex_expect("non zero"),
+        Arc::clone(zone_map.aggregate_fns()),
+    ))
 }
 
 /// The rows of `row_range` that pruning with `lower <= x < upper` keeps.
@@ -204,17 +210,24 @@ fn prune(
     })
 }
 
-/// A reader prunes with the first zone map and ignores the others. For `9 <= x < 13`, the max
-/// of the 4-row zones prunes the rows below 8. The min of the 6-row zones would prune the rows
-/// from 18, but it is the second zone map.
-#[test]
-fn a_reader_prunes_with_the_first_zone_map() -> VortexResult<()> {
+/// Zone maps of different zone lengths each prune their own zones. For `9 <= x < 13`, the max of
+/// the 4-row zones prunes the rows below 8, and the min of the 6-row zones prunes the rows from
+/// 18.
+#[rstest]
+#[case::whole_column(0..WRITTEN_ROWS)]
+#[case::unaligned_with_both_zone_lengths(5..21)]
+#[case::inside_one_zone_of_each(9..11)]
+#[case::pruned_by_the_first_zone_map(1..7)]
+fn every_zone_map_prunes(#[case] row_range: Range<u64>) -> VortexResult<()> {
     let segments = Arc::new(TestSegments::default());
     let layout = written_two_zone_maps(&segments)?;
 
-    let kept = prune(&layout, segments, (9, 13), 0..WRITTEN_ROWS)?;
+    let kept = prune(&layout, segments, (9, 13), row_range.clone())?;
 
-    assert_eq!(kept, Mask::from_iter((0..WRITTEN_ROWS).map(|row| row >= 8)));
+    assert_eq!(
+        kept,
+        Mask::from_iter(row_range.map(|row| (8..18).contains(&row)))
+    );
     Ok(())
 }
 
@@ -234,5 +247,99 @@ fn several_zone_maps_are_planned_but_not_serialized() -> VortexResult<()> {
             .contains("cannot be written as vortex.zoned"),
         "{error}"
     );
+    Ok(())
+}
+
+/// A range with no rows left to prune requests no segment: its zone table cannot change the
+/// result.
+#[test]
+fn a_range_without_rows_requests_no_zone_table() -> VortexResult<()> {
+    let segments = Arc::new(TestSegments::default());
+    let layout = write_zoned(&segments, 4, Stat::Max)?;
+    let counting = CountingSegmentSource::new(segments);
+    let source = Arc::new(counting.clone());
+
+    block_on(|handle| async move {
+        let session = session_with_handle(handle);
+        let reader = layout.new_reader("".into(), source, &session, &Default::default())?;
+        let filter = gt_eq(root(), lit(9)).bind(reader.dtype())?;
+        let len = usize::try_from(WRITTEN_ROWS)?;
+
+        let kept = reader
+            .pruning_evaluation(&(0..WRITTEN_ROWS), &filter, Mask::new_false(len))?
+            .await?;
+
+        assert!(kept.all_false());
+        assert_eq!(counting.requests(), 0);
+        Ok(())
+    })
+}
+
+/// Every zone table the filter can use is requested before the result is polled, so that the
+/// segment source can coalesce the reads. The tables are then read together, even where the first
+/// zone map prunes every row.
+#[test]
+fn zone_tables_are_requested_together() -> VortexResult<()> {
+    let segments = Arc::new(TestSegments::default());
+    let layout = written_two_zone_maps(&segments)?;
+    let mut zone_tables = Vec::new();
+    for zones_child in 1..=2 {
+        let zone_table = layout.slot(zones_child)?.vortex_expect("zones child");
+        zone_tables.extend(zone_table.segment_ids());
+    }
+    let counting = CountingSegmentSource::new(segments);
+    let source = Arc::new(counting.clone());
+
+    block_on(|handle| async move {
+        let session = session_with_handle(handle);
+        let reader = layout.new_reader("".into(), source, &session, &Default::default())?;
+        let filter = and(gt_eq(root(), lit(100)), lt(root(), lit(200))).bind(reader.dtype())?;
+        let kept = reader.pruning_evaluation(
+            &(0..WRITTEN_ROWS),
+            &filter,
+            Mask::new_true(usize::try_from(WRITTEN_ROWS)?),
+        )?;
+
+        let requested = counting.requested_segments();
+        assert!(zone_tables.iter().all(|id| requested.contains(id)));
+        assert!(counting.polled_segments().is_empty());
+
+        assert!(kept.await?.all_false());
+        let polled = counting.polled_segments();
+        assert!(zone_tables.iter().all(|id| polled.contains(id)));
+        Ok(())
+    })
+}
+
+/// A zone map the reader cannot prune with is left out, and a zone map after it still prunes
+/// with its own table. For `9 <= x < 13`, the min of the 6-row zones prunes the rows from 18.
+#[test]
+fn a_zone_map_after_an_unreadable_one_prunes() -> VortexResult<()> {
+    let segments = Arc::new(TestSegments::default());
+    let by_min = write_zoned(&segments, 6, Stat::Min)?;
+    // A zone map that stores no aggregates has a table without fields, which is never read.
+    let no_aggregates: Arc<[AggregateFnRef]> = Arc::from([]);
+    let unreadable = FlatLayout::new(
+        WRITTEN_ROWS.div_ceil(4),
+        aggregate_stats_table_dtype(by_min.dtype(), &no_aggregates),
+        SegmentId::from(0),
+        ReadContext::new([]),
+    );
+    let layout = ZonedLayout::try_new_with_zone_maps(
+        by_min.slot(0)?.vortex_expect("data child"),
+        [
+            (
+                unreadable.into_layout(),
+                NonZeroUsize::new(4).vortex_expect("non zero"),
+                no_aggregates,
+            ),
+            written_zone_map(&by_min)?,
+        ],
+    )?
+    .into_layout();
+
+    let kept = prune(&layout, segments, (9, 13), 0..WRITTEN_ROWS)?;
+
+    assert_eq!(kept, Mask::from_iter((0..WRITTEN_ROWS).map(|row| row < 18)));
     Ok(())
 }

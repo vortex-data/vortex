@@ -34,6 +34,7 @@
 //! [`DataSource`]: datafusion_datasource::source::DataSource
 
 pub(crate) mod dynamic_filters;
+pub(crate) mod residual;
 mod source;
 mod table;
 

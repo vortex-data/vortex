@@ -379,6 +379,38 @@ impl<T> Buffer<T> {
         self.alignment
     }
 
+    /// Returns the byte capacity of the underlying backing allocation retained by this buffer,
+    /// or `size_of_val(self.as_slice())` when unbacked or externally owned with unknown capacity.
+    ///
+    /// Useful for detecting when a small slice pins a much larger coalesced I/O buffer in RAM.
+    pub fn backing_capacity(&self) -> usize {
+        let slice_bytes = size_of_val(self.as_slice());
+        self.backing
+            .as_deref()
+            .and_then(BufferBacking::capacity_bytes)
+            .map_or(slice_bytes, |cap| cap.max(slice_bytes))
+    }
+
+    /// Copies the visible slice into a fresh tightly sized allocation with the same alignment,
+    /// releasing any oversized shared backing allocation (e.g. a coalesced S3 range read).
+    ///
+    /// Returns an empty unbacked buffer when `self.is_empty()`.
+    pub fn detach(&self) -> Self
+    where
+        T: Copy,
+    {
+        if self.is_empty() {
+            return Self::empty_aligned(self.alignment);
+        }
+        let mut out = BufferMut::<T>::with_capacity_aligned_in(
+            self.length,
+            self.alignment,
+            self.allocator().clone(),
+        );
+        out.extend_from_slice(self.as_slice());
+        out.freeze()
+    }
+
     pub(crate) fn allocator(&self) -> &BufferAllocatorRef {
         match self.backing.as_deref() {
             Some(backing) => backing.allocator(),
@@ -1873,5 +1905,23 @@ mod test {
         let empty = Buffer::from(Vec::<String>::new());
         assert!(empty.is_empty());
         assert!(empty.backing.is_none());
+    }
+
+    #[test]
+    fn test_backing_capacity_and_detach() {
+        let big = ByteBuffer::copy_from(vec![42u8; 4096]);
+        let small = big.slice(16..48);
+        assert_eq!(small.len(), 32);
+        assert!(small.backing_capacity() >= 4096);
+
+        let detached = small.detach();
+        assert_eq!(detached.as_slice(), small.as_slice());
+        assert_eq!(detached.alignment(), small.alignment());
+        assert!(detached.backing_capacity() < 4096);
+        assert!(detached.backing_capacity() >= 32);
+
+        let empty_detached = big.slice(0..0).detach();
+        assert!(empty_detached.is_empty());
+        assert_eq!(empty_detached.backing_capacity(), 0);
     }
 }

@@ -162,17 +162,28 @@ mod tests {
 
     use rstest::rstest;
     use vortex::array::IntoArray;
+    use vortex::array::arrays::DictArray;
     use vortex::array::assert_arrays_eq;
     use vortex::array::optimizer::ArrayOptimizer;
     use vortex::array::validity::Validity;
     use vortex::buffer::Buffer;
+    use vortex::encodings::alp::ALP;
+    use vortex::encodings::alp::Exponents;
     use vortex::encodings::fastlanes;
+    use vortex::encodings::fastlanes::BitPacked;
+    use vortex::encodings::fastlanes::FoR;
+    use vortex::encodings::fastlanes::FoRArrayExt;
+    use vortex::encodings::fastlanes::FoRArraySlotsExt;
+    use vortex::encodings::fastlanes::FoRReferences;
+    use vortex::encodings::runend::RunEnd;
     use vortex::error::VortexExpect;
     use vortex::session::VortexSession;
     use vortex_array::VortexSessionExecute;
 
     use super::*;
     use crate::CanonicalCudaExt;
+    use crate::CudaDispatchMode;
+    use crate::dynamic_dispatch::DispatchPlan;
     use crate::session::CudaSession;
 
     // The fastlanes rules reduce a slice of a Delta array to a Delta array.
@@ -182,25 +193,81 @@ mod tests {
         session
     });
 
-    /// Decodes on the GPU and compares against the independent uncompressed fixture.
+    /// Decodes on the GPU via both standalone and dynamic dispatch and compares against `expected`.
     async fn assert_gpu_matches_expected(
         delta: DeltaArray,
         expected: ArrayRef,
     ) -> VortexResult<()> {
+        let array = delta.into_array();
+        for mode in [
+            CudaDispatchMode::StandaloneOnly,
+            CudaDispatchMode::DynDispatchOnly,
+        ] {
+            let mut ctx = SESSION.create_execution_ctx();
+            let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
+                .vortex_expect("failed to create execution context")
+                .with_dispatch_mode(mode);
+
+            let gpu = array
+                .clone()
+                .execute_cuda(&mut cuda_ctx)
+                .await
+                .vortex_expect("GPU decompression failed")
+                .into_host(cuda_ctx.execution_ctx())
+                .await?
+                .into_array();
+
+            assert_arrays_eq!(gpu, expected, &mut ctx);
+        }
+        Ok(())
+    }
+
+    /// Builds `Delta(bases, deltas)` preserving `delta`'s bases and logical length.
+    fn with_deltas(delta: &DeltaArray, deltas: ArrayRef) -> VortexResult<ArrayRef> {
+        Ok(Delta::try_new(
+            delta.bases().clone(),
+            deltas,
+            Validity::NonNullable,
+            0,
+            delta.len(),
+        )?
+        .into_array())
+    }
+
+    /// Encodes `prim` as `Delta(BitPacked)` at `bit_width`.
+    fn delta_bitpacked(
+        prim: &PrimitiveArray,
+        bit_width: u8,
+        ctx: &mut vortex_array::ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let delta = Delta::try_from_primitive_array(prim, ctx)?;
+        let bp = BitPacked::encode(delta.deltas(), bit_width, ctx)?.into_array();
+        with_deltas(&delta, bp)
+    }
+
+    async fn assert_dyn_dispatch_matches(array: ArrayRef, expected: ArrayRef) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
-            .vortex_expect("failed to create execution context");
+            .vortex_expect("failed to create execution context")
+            .with_dispatch_mode(CudaDispatchMode::DynDispatchOnly);
 
-        let gpu = DeltaExecutor
-            .execute(delta.clone().into_array(), &mut cuda_ctx)
-            .await
-            .vortex_expect("GPU decompression failed")
+        let gpu = array
+            .execute_cuda(&mut cuda_ctx)
+            .await?
             .into_host(cuda_ctx.execution_ctx())
             .await?
             .into_array();
 
         assert_arrays_eq!(gpu, expected, &mut ctx);
         Ok(())
+    }
+
+    async fn assert_fused_matches(array: ArrayRef, expected: ArrayRef) -> VortexResult<()> {
+        assert!(matches!(
+            DispatchPlan::new(&array, CudaDispatchMode::DynDispatchOnly)?,
+            DispatchPlan::Fused(_)
+        ));
+        assert_dyn_dispatch_matches(array, expected).await
     }
 
     /// Every element width is worth covering: lane count is `1024 / bit-width`, so each width
@@ -300,5 +367,109 @@ mod tests {
 
         let delta = Delta::try_from_primitive_array(&primitive, &mut ctx)?;
         assert_gpu_matches_expected(delta, primitive.into_array()).await
+    }
+
+    /// Delta over BitPacked deltas (including patches and sliced Delta) fuses into one launch.
+    #[crate::test]
+    async fn test_cuda_delta_fused_bitpacked() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut values: Vec<u32> = (0..3000u32).map(|i| i * 5).collect();
+        values[17] = 100_000;
+        values[1500] = 500_000;
+        let expected = PrimitiveArray::new(Buffer::from(values), Validity::NonNullable);
+
+        let fused = delta_bitpacked(&expected, 4, &mut ctx)?;
+        assert_fused_matches(fused.clone(), expected.clone().into_array()).await?;
+
+        let sliced = fused.slice(900..2200)?.optimize_ctx(&SESSION)?;
+        assert_fused_matches(sliced, expected.slice(900..2200)?).await
+    }
+
+    /// Pre-delta `FoR(BitPacked)` and post-delta `ALP` fuse into one launch.
+    #[crate::test]
+    async fn test_cuda_delta_fused_pre_and_post_ops() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let expected = PrimitiveArray::from_iter((0..2500i32).map(|i| i * 3 - 500));
+        let delta = Delta::try_from_primitive_array(&expected, &mut ctx)?;
+        let for_deltas = FoR::encode(
+            delta.deltas().clone().execute::<PrimitiveArray>(&mut ctx)?,
+            &mut ctx,
+        )?;
+        let FoRReferences::Global(reference) = for_deltas.references() else {
+            vortex::error::vortex_bail!("expected global FoR reference");
+        };
+        let bp = BitPacked::encode(for_deltas.encoded(), 4, &mut ctx)?.into_array();
+        let delta_pre_for = with_deltas(&delta, FoR::try_new(bp, reference.clone())?.into_array())?;
+
+        let alp = ALP::try_new(delta_pre_for, Exponents { e: 2, f: 0 }, None)?.into_array();
+        let expected_alp = alp
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .into_array();
+        assert_fused_matches(alp, expected_alp).await
+    }
+
+    /// Encoded `bases` materialize as a pending subtree (`PartiallyFused`).
+    #[crate::test]
+    async fn test_cuda_delta_fused_encoded_bases() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let expected = PrimitiveArray::from_iter((0..3000u32).map(|i| i * 3));
+        let delta = Delta::try_from_primitive_array(&expected, &mut ctx)?;
+        let array = Delta::try_new(
+            BitPacked::encode(delta.bases(), 14, &mut ctx)?.into_array(),
+            BitPacked::encode(delta.deltas(), 4, &mut ctx)?.into_array(),
+            Validity::NonNullable,
+            0,
+            expected.len(),
+        )?
+        .into_array();
+        assert!(matches!(
+            DispatchPlan::new(&array, CudaDispatchMode::DynDispatchOnly)?,
+            DispatchPlan::PartiallyFused { .. }
+        ));
+        assert_dyn_dispatch_matches(array, expected.into_array()).await
+    }
+
+    /// `Delta` inside input stages (`RunEnd::ends`, `Dict::values`) fuses into one launch.
+    #[crate::test]
+    async fn test_cuda_delta_fused_in_input_stages() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let ends = PrimitiveArray::from_iter((1..=120u32).map(|i| i * 25));
+        let re = RunEnd::new(
+            delta_bitpacked(&ends, 8, &mut ctx)?,
+            PrimitiveArray::from_iter(0..120u32).into_array(),
+            &mut ctx,
+        )
+        .into_array();
+        let re_expected = re.clone().execute::<PrimitiveArray>(&mut ctx)?.into_array();
+        assert_fused_matches(re, re_expected).await?;
+
+        let dict_vals = PrimitiveArray::from_iter((0..128u32).map(|i| i * 10 + 7));
+        let codes = PrimitiveArray::from_iter((0..3000u32).map(|i| i % 128)).into_array();
+        let dict = DictArray::try_new(
+            BitPacked::encode(&codes, 7, &mut ctx)?.into_array(),
+            delta_bitpacked(&dict_vals, 8, &mut ctx)?,
+        )?
+        .into_array();
+        let dict_expected = dict
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .into_array();
+        assert_fused_matches(dict, dict_expected).await
+    }
+
+    /// Multi-stage output `Delta` over `Dict`-encoded deltas (exercises resident-grid looping).
+    #[crate::test]
+    async fn test_cuda_delta_fused_dict_deltas() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let expected = PrimitiveArray::from_iter((0..3072u32).map(|i| i * 3));
+        let delta = Delta::try_from_primitive_array(&expected, &mut ctx)?;
+        let dict_deltas = DictArray::try_new(
+            BitPacked::encode(delta.deltas(), 8, &mut ctx)?.into_array(),
+            PrimitiveArray::from_iter(0..256u32).into_array(),
+        )?
+        .into_array();
+        assert_fused_matches(with_deltas(&delta, dict_deltas)?, expected.into_array()).await
     }
 }
