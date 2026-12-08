@@ -3,10 +3,9 @@
 
 //! Fuzzer target for testing compressed encoding canonicalization and BtrBlocks round-trips.
 //!
-//! Generates arbitrary standalone compressed encodings (`Dict`, `Constant`, `RunEnd`) as well as
-//! enum arrays with encoded codes, and `BtrBlocksCompressor` outputs with random scheme exclusions
-//! (and optional compact preset), then verifies `RecursiveCanonical`, `slice`, `take`, and
-//! `filter` equivalence against canonical reference execution.
+//! Checks canonicalization, slicing, taking, and filtering against canonical reference arrays.
+//! Inputs include standalone encodings, enums with encoded codes, and arrays compressed with
+//! `BtrBlocksCompressor` using random scheme exclusions.
 
 #![no_main]
 
@@ -110,11 +109,7 @@ impl<'a> Arbitrary<'a> for FuzzCompressRoundtrip {
             EncodingKind::RunEnd => {
                 CompressTarget::Encoded(ArbitraryRunEndArray::arbitrary(u)?.0.into_array())
             }
-            EncodingKind::Enum => {
-                let len = u.int_in_range(0..=FUZZ_ARRAY_MAX_LEN)?;
-                let nullable = u.arbitrary()?;
-                CompressTarget::Encoded(EnumInput::arbitrary(u, len, nullable)?.encoded(u)?)
-            }
+            EncodingKind::Enum => CompressTarget::Encoded(arbitrary_enum(u)?.encoded(u)?),
             EncodingKind::BtrBlocksExcluded => {
                 let scheme_mask: u32 = u.arbitrary()?;
                 let compact: bool = u.arbitrary()?;
@@ -161,11 +156,18 @@ impl<'a> Arbitrary<'a> for FuzzCompressRoundtrip {
 fn arbitrary_btrblocks_input(u: &mut Unstructured<'_>) -> arbitrary::Result<ArrayRef> {
     if u.peek_bytes(1) == Some(&[0xff]) {
         u.bytes(1)?;
-        let len = u.int_in_range(0..=FUZZ_ARRAY_MAX_LEN)?;
-        let nullable = u.arbitrary()?;
-        return Ok(EnumInput::arbitrary(u, len, nullable)?.array());
+
+        return Ok(arbitrary_enum(u)?.array());
     }
+
     arbitrary_array(u, 0..=FUZZ_ARRAY_MAX_LEN)
+}
+
+fn arbitrary_enum(u: &mut Unstructured<'_>) -> arbitrary::Result<EnumInput> {
+    let len = u.int_in_range(0..=FUZZ_ARRAY_MAX_LEN)?;
+    let nullable = u.arbitrary()?;
+
+    EnumInput::arbitrary(u, len, nullable)
 }
 
 #[expect(clippy::result_large_err)]

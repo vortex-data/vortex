@@ -25,6 +25,13 @@ use vortex_error::VortexExpect;
 
 use crate::SESSION;
 
+enum CodeEncoding {
+    RunEnd,
+    BitPacked,
+    Dict,
+    Constant,
+}
+
 /// Ordered variants and nullable row codes for one enum array.
 #[derive(Debug)]
 pub struct EnumInput {
@@ -71,39 +78,50 @@ impl EnumInput {
         self.wrap(self.primitive_codes())
     }
 
-    /// Select a code encoding, including a constant based on the first row's code.
+    /// Select a storage encoding. Constant storage repeats the first row's code.
     pub fn encoded(&self, u: &mut Unstructured<'_>) -> arbitrary::Result<ArrayRef> {
+        let encoding = u.choose(&[
+            CodeEncoding::RunEnd,
+            CodeEncoding::BitPacked,
+            CodeEncoding::Dict,
+            CodeEncoding::Constant,
+        ])?;
+        let variant_count = u32::try_from(self.variants.len())
+            .vortex_expect("EnumInput::arbitrary generates at most 16 variants");
         let mut ctx = SESSION.create_execution_ctx();
-        let count = u32::try_from(self.variants.len()).vortex_expect("variant count fits u32");
-        let codes = match u.int_in_range(0u8..=3)? {
-            0 => RunEnd::encode(self.primitive_codes(), &mut ctx)
-                .vortex_expect("enum codes are primitive")
+
+        let codes = match encoding {
+            CodeEncoding::RunEnd => RunEnd::encode(self.primitive_codes(), &mut ctx)
+                .vortex_expect("primitive_codes produces primitive u32 values")
                 .into_array(),
-            1 => BitPacked::encode(
-                &self.primitive_codes(),
-                u8::try_from(count.saturating_sub(1).max(1).ilog2() + 1)
-                    .vortex_expect("bit width fits u8"),
-                &mut ctx,
-            )
-            .vortex_expect("enum codes fit the bit width")
-            .into_array(),
-            2 => DictArray::new(
-                self.primitive_codes(),
-                PrimitiveArray::from_iter(0..count).into_array(),
-            )
-            .into_array(),
-            3 => {
-                let code = self.codes.first().copied().flatten();
-                let scalar = match self.nullability {
-                    Nullability::Nullable => Scalar::from(code),
-                    Nullability::NonNullable => Scalar::from(code.unwrap_or(0)),
-                };
-                ConstantArray::new(scalar, self.codes.len()).into_array()
+            CodeEncoding::BitPacked => {
+                let max_code = variant_count.saturating_sub(1);
+                let bit_width = u8::try_from(max_code.max(1).ilog2() + 1)
+                    .vortex_expect("the bit width of a u32 fits in u8");
+
+                BitPacked::encode(&self.primitive_codes(), bit_width, &mut ctx)
+                    .vortex_expect("EnumInput::arbitrary generates codes below the variant count")
+                    .into_array()
             }
-            _ => unreachable!(),
+            CodeEncoding::Dict => DictArray::new(
+                self.primitive_codes(),
+                PrimitiveArray::from_iter(0..variant_count).into_array(),
+            )
+            .into_array(),
+            CodeEncoding::Constant => self.constant_codes(),
         };
 
         Ok(self.wrap(codes))
+    }
+
+    fn constant_codes(&self) -> ArrayRef {
+        let first_code = self.codes.first().copied().flatten();
+        let scalar = match self.nullability {
+            Nullability::Nullable => Scalar::from(first_code),
+            Nullability::NonNullable => Scalar::from(first_code.unwrap_or(0)),
+        };
+
+        ConstantArray::new(scalar, self.codes.len()).into_array()
     }
 
     fn primitive_codes(&self) -> ArrayRef {
