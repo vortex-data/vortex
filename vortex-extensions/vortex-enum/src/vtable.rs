@@ -91,7 +91,6 @@ mod tests {
     use vortex_array::dtype::Claim;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
     use vortex_array::dtype::extension::ExtDType;
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar::Scalar;
