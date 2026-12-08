@@ -3,6 +3,7 @@
 
 package dev.vortex.jni;
 
+import dev.vortex.api.FileDecryption;
 import dev.vortex.api.Session;
 import dev.vortex.api.VortexColumnStatistics;
 import dev.vortex.io.NativeReadable;
@@ -48,10 +49,20 @@ public final class NativeFiles {
      * default, so a segment that falls outside the file-tail read costs an extra round trip.
      */
     public static Map<String, byte[]> readMetadata(Session session, String uri, Map<String, String> options) {
+        return readMetadata(session, uri, options, null);
+    }
+
+    /**
+     * Read the user-defined metadata segments of the Vortex file at {@code uri}, optionally decrypting with
+     * {@code decryption} (may be {@code null} for plaintext files).
+     */
+    public static Map<String, byte[]> readMetadata(
+            Session session, String uri, Map<String, String> options, FileDecryption decryption) {
         try {
-            return readMetadata(session.nativePointer(), uri, options);
+            return readMetadata(session.nativePointer(), uri, options, decryption);
         } finally {
             Reference.reachabilityFence(session);
+            Reference.reachabilityFence(decryption);
         }
     }
 
@@ -65,6 +76,15 @@ public final class NativeFiles {
      * readable is scanned, so reading metadata and then scanning the same file share one footer read.
      */
     public static Map<String, byte[]> readMetadata(Session session, NativeReadable readable) {
+        return readMetadata(session, readable, null);
+    }
+
+    /**
+     * Read the user-defined metadata segments of a Vortex file through a caller-provided {@link NativeReadable},
+     * optionally decrypting with {@code decryption} (may be {@code null} for plaintext files).
+     */
+    public static Map<String, byte[]> readMetadata(
+            Session session, NativeReadable readable, FileDecryption decryption) {
         Objects.requireNonNull(readable, "readable");
         String name = readable.name();
         if (name == null || name.isEmpty()) {
@@ -75,9 +95,10 @@ public final class NativeFiles {
             throw new IllegalArgumentException(String.format("readable for %s reported negative length", name));
         }
         try {
-            return readMetadataFromReadable(session.nativePointer(), readable, name, length);
+            return readMetadataFromReadable(session.nativePointer(), readable, name, length, decryption);
         } finally {
             Reference.reachabilityFence(session);
+            Reference.reachabilityFence(decryption);
         }
     }
 
@@ -89,10 +110,20 @@ public final class NativeFiles {
      */
     public static List<VortexColumnStatistics> readStatistics(
             Session session, String uri, Map<String, String> options) {
+        return readStatistics(session, uri, options, null);
+    }
+
+    /**
+     * Read the per-column statistics stored in the footer of the Vortex file at {@code uri}, optionally decrypting with
+     * {@code decryption} (may be {@code null} for plaintext files).
+     */
+    public static List<VortexColumnStatistics> readStatistics(
+            Session session, String uri, Map<String, String> options, FileDecryption decryption) {
         try {
-            return List.of(readStatistics(session.nativePointer(), uri, options));
+            return List.of(readStatistics(session.nativePointer(), uri, options, decryption));
         } finally {
             Reference.reachabilityFence(session);
+            Reference.reachabilityFence(decryption);
         }
     }
 
@@ -106,6 +137,15 @@ public final class NativeFiles {
      * readable is scanned, so reading statistics and then scanning the same file share one footer read.
      */
     public static List<VortexColumnStatistics> readStatistics(Session session, NativeReadable readable) {
+        return readStatistics(session, readable, null);
+    }
+
+    /**
+     * Read the per-column statistics of a Vortex file through a caller-provided {@link NativeReadable}, optionally
+     * decrypting with {@code decryption} (may be {@code null} for plaintext files).
+     */
+    public static List<VortexColumnStatistics> readStatistics(
+            Session session, NativeReadable readable, FileDecryption decryption) {
         Objects.requireNonNull(readable, "readable");
         String name = readable.name();
         if (name == null || name.isEmpty()) {
@@ -116,9 +156,10 @@ public final class NativeFiles {
             throw new IllegalArgumentException(String.format("readable for %s reported negative length", name));
         }
         try {
-            return List.of(readStatisticsFromReadable(session.nativePointer(), readable, name, length));
+            return List.of(readStatisticsFromReadable(session.nativePointer(), readable, name, length, decryption));
         } finally {
             Reference.reachabilityFence(session);
+            Reference.reachabilityFence(decryption);
         }
     }
 
@@ -133,7 +174,15 @@ public final class NativeFiles {
      * readable is scanned.
      */
     public static long[] splits(Session session, NativeReadable readable) {
-        return splitsFromReadable(session, readable, null);
+        return splitsFromReadable(session, readable, null, null);
+    }
+
+    /**
+     * {@link #splits(Session, NativeReadable)} with optional {@code decryption} (may be {@code null} for plaintext
+     * files).
+     */
+    public static long[] splits(Session session, NativeReadable readable, FileDecryption decryption) {
+        return splitsFromReadable(session, readable, null, decryption);
     }
 
     /**
@@ -144,10 +193,21 @@ public final class NativeFiles {
      */
     public static long[] splits(Session session, NativeReadable readable, List<String> columns) {
         Objects.requireNonNull(columns, "columns");
-        return splitsFromReadable(session, readable, columns.toArray(String[]::new));
+        return splitsFromReadable(session, readable, columns.toArray(String[]::new), null);
     }
 
-    private static long[] splitsFromReadable(Session session, NativeReadable readable, String[] columns) {
+    /**
+     * {@link #splits(Session, NativeReadable, List)} with optional {@code decryption} (may be {@code null} for
+     * plaintext files).
+     */
+    public static long[] splits(
+            Session session, NativeReadable readable, List<String> columns, FileDecryption decryption) {
+        Objects.requireNonNull(columns, "columns");
+        return splitsFromReadable(session, readable, columns.toArray(String[]::new), decryption);
+    }
+
+    private static long[] splitsFromReadable(
+            Session session, NativeReadable readable, String[] columns, FileDecryption decryption) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(readable, "readable");
         String name = readable.name();
@@ -159,9 +219,10 @@ public final class NativeFiles {
             throw new IllegalArgumentException(String.format("readable for %s reported negative length", name));
         }
         try {
-            return splitsFromReadable(session.nativePointer(), readable, name, length, columns);
+            return splitsFromReadable(session.nativePointer(), readable, name, length, columns, decryption);
         } finally {
             Reference.reachabilityFence(session);
+            Reference.reachabilityFence(decryption);
         }
     }
 
@@ -170,17 +231,22 @@ public final class NativeFiles {
     private static native void delete(long sessionPointer, String[] uris, Map<String, String> options);
 
     private static native Map<String, byte[]> readMetadata(
-            long sessionPointer, String uri, Map<String, String> options);
+            long sessionPointer, String uri, Map<String, String> options, FileDecryption decryption);
 
     private static native Map<String, byte[]> readMetadataFromReadable(
-            long sessionPointer, Object readable, String name, long length);
+            long sessionPointer, Object readable, String name, long length, FileDecryption decryption);
 
     private static native VortexColumnStatistics[] readStatistics(
-            long sessionPointer, String uri, Map<String, String> options);
+            long sessionPointer, String uri, Map<String, String> options, FileDecryption decryption);
 
     private static native VortexColumnStatistics[] readStatisticsFromReadable(
-            long sessionPointer, Object readable, String name, long length);
+            long sessionPointer, Object readable, String name, long length, FileDecryption decryption);
 
     private static native long[] splitsFromReadable(
-            long sessionPointer, Object readable, String name, long length, String[] columns);
+            long sessionPointer,
+            Object readable,
+            String name,
+            long length,
+            String[] columns,
+            FileDecryption decryption);
 }
