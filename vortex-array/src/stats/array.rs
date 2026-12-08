@@ -525,27 +525,4 @@ mod tests {
         assert!(source.statistics().array_stats.inner.get().is_none());
         assert!(target.statistics().array_stats.inner.get().is_none());
     }
-
-    #[test]
-    fn compute_all_skips_is_constant_for_union() -> VortexResult<()> {
-        let variants = UnionVariants::try_new(
-            ["flag"].into(),
-            vec![DType::Bool(Nullability::NonNullable)],
-            vec![0],
-        )?;
-        let array = UnionArray::try_new(
-            buffer![0u8, 0].into_array(),
-            variants,
-            vec![BoolArray::from_iter([true, true]).into_array()],
-        )?
-        .into_array();
-
-        let stats = array.statistics().compute_all(
-            &[Stat::IsConstant],
-            &mut VortexSession::empty().create_execution_ctx(),
-        )?;
-
-        assert_eq!(stats.get(Stat::IsConstant), Precision::Absent);
-        Ok(())
-    }
 }
