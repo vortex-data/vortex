@@ -383,6 +383,75 @@ async fn test_fixed_size_binary_file_round_trip(
 
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
+async fn test_fixed_size_binary_filtered_file_round_trip() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let make_chunk = |rows: &[Option<[u8; 3]>]| -> VortexResult<ArrayRef> {
+        let bytes = FixedSizeBinaryArray::from_option_iter(rows.iter().copied(), 3).into_array();
+        let nested = StructArray::from_fields(&[("key", bytes)])?;
+        Ok(StructArray::from_fields(&[("nested", nested.into_array())])?.into_array())
+    };
+    let below_filter = [
+        None,                     // A leading null.
+        Some([0x7f, 0xff, 0xff]), // The greatest value with the first byte below 0x80.
+        None,                     // A null between valid values.
+        Some([0x7f, 0xff, 0xfe]), // An out-of-order value.
+    ];
+    let just_above_boundary = Some([0x80, 0x00, 0x01]);
+    let higher_first_byte = Some([0xff, 0x00, 0x00]);
+    let above_filter = [
+        just_above_boundary, // The last byte decides the comparison.
+        None,                // A null between matches.
+        higher_first_byte,   // The first byte decides the comparison.
+        None,                // A trailing null.
+    ];
+    let first_chunk = make_chunk(&below_filter)?;
+    let dtype = first_chunk.dtype().clone();
+    let table =
+        ChunkedArray::try_new([first_chunk, make_chunk(&above_filter)?], dtype)?.into_array();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .include_nested_statistics()
+        .with_strategy(
+            // Keep each chunk in a separate block so the scan can prune the first one.
+            crate::WriteStrategyBuilder::from_session(&SESSION)
+                .with_row_block_size(below_filter.len())
+                .with_data_block_target_bytes(None)
+                .build(),
+        )
+        .write(&mut buf, table.clone().to_array_stream())
+        .await?;
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let full = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(full, table, &mut ctx);
+
+    let key = get_item("key", col("nested"));
+    let literal = |bytes: [u8; 3]| {
+        lit(Scalar::fixed_size_binary(
+            ByteBuffer::copy_from(bytes),
+            Nullability::NonNullable,
+        ))
+    };
+    let filter = gt(key.clone(), literal([0x80, 0, 0]));
+    assert!(!file.can_prune(&filter)?);
+    assert!(file.can_prune(&gt(key, literal([0xff, 0xff, 0xff])))?);
+
+    let selected = file
+        .scan()?
+        .with_filter(bind_scan_expr(&file, filter))
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    let expected = make_chunk(&[just_above_boundary, higher_first_byte])?;
+    assert_arrays_eq!(selected, expected, &mut ctx);
+
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
 async fn test_integer_widen_file_round_trip() -> VortexResult<()> {
     let values = buffer![-7i8, 0, 42].into_array();
     let array = WidenArray::try_new(values, DType::from(PType::I64))?.into_array();
