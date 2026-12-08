@@ -37,7 +37,13 @@ fn unmask(
     in_filter_connectives: bool,
 ) -> VortexResult<Transformed<BoundExpression>> {
     if expr.is::<Mask>() && expr.child(1) == parent_validity {
-        return Ok(Transformed::yes(expr.child(0).clone()));
+        let inner = unmask(
+            expr.child(0).clone(),
+            parent_validity,
+            in_filter_connectives,
+        )?
+        .into_inner();
+        return Ok(Transformed::yes(inner));
     }
 
     let Some(scalar_fn) = expr.as_scalar() else {
@@ -117,6 +123,7 @@ mod tests {
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::AggregateFnVTable as _;
     use vortex_array::aggregate_fn::fns::null_count::NullCount;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::StructArray;
@@ -144,6 +151,7 @@ mod tests {
     use vortex_expr::lit;
     use vortex_expr::lt;
     use vortex_expr::mask;
+    use vortex_expr::not;
     use vortex_expr::not_eq;
     use vortex_expr::or;
     use vortex_expr::root;
@@ -237,6 +245,18 @@ mod tests {
     #[case::fallible_keeps_mask(
         gt(checked_add(parent_masked_x(), lit(1i64)), lit(10i64)),
         gt(checked_add(parent_masked_x(), lit(1i64)), lit(10i64))
+    )]
+    #[case::nested_parent_mask(
+        lt(mask(parent_masked_x(), is_not_null(root())), lit(10i64)),
+        lt(get_item("x", root()), lit(10i64))
+    )]
+    #[case::not_strict_unmasks(
+        not(lt(parent_masked_x(), lit(10i64))),
+        not(lt(get_item("x", root()), lit(10i64)))
+    )]
+    #[case::not_connective_keeps_mask(
+        not(and(lt(parent_masked_x(), lit(10i64)), gt(parent_masked_x(), lit(0i64)))),
+        not(and(lt(parent_masked_x(), lit(10i64)), gt(parent_masked_x(), lit(0i64))))
     )]
     #[case::foreign_mask_kept(
         lt(
@@ -396,22 +416,23 @@ mod tests {
 
     #[track_caller]
     fn assert_stored_zone_maps(layout: &LayoutRef, zone_maps: ZoneMapLayout) -> VortexResult<()> {
+        let null_count = NullCount.id();
         let mut written = 0;
         for layout in layout.depth_first_traversal() {
             let layout = layout?;
-            let aggregate_fns = if let Some(zoned) = layout.as_opt::<Zoned>() {
+            let aggregates = if let Some(zoned) = layout.as_opt::<Zoned>() {
                 assert!(matches!(zone_maps, ZoneMapLayout::Zoned));
-                zoned.aggregate_fns()
+                zoned.present_aggregates()
             } else if let Some(legacy) = layout.as_opt::<LegacyStats>() {
                 assert!(matches!(zone_maps, ZoneMapLayout::LegacyStats));
-                legacy.aggregate_fns()
+                legacy.present_aggregates()
             } else {
                 continue;
             };
             assert!(
-                aggregate_fns
+                aggregates
                     .iter()
-                    .any(|aggregate_fn| aggregate_fn.is::<NullCount>())
+                    .any(|name| name.starts_with(null_count.as_ref()))
             );
             written += 1;
         }
