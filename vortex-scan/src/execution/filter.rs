@@ -108,11 +108,15 @@ impl DynamicConjunct {
 
 impl FilterPlans {
     /// Plans `expression`'s conjuncts over `root`.
+    ///
+    /// The expression is simplified first, so that its conjuncts are split and falsified in the
+    /// same form whether or not the caller optimized it.
     pub(crate) fn new(
         expression: BoundExpression,
         root: &PlanRef,
         session: &VortexSession,
     ) -> VortexResult<Self> {
+        let expression = expression.optimize_recursive()?;
         let expression = if session.stats().has_rewrite_for(Between.id()) {
             find_between(expression)?
         } else {

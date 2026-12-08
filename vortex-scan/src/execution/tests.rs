@@ -26,6 +26,8 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::scalar::NumericOperator;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
@@ -39,10 +41,13 @@ use vortex_expr::get_item;
 use vortex_expr::gt;
 use vortex_expr::lit;
 use vortex_expr::lt;
+use vortex_expr::numeric;
 use vortex_expr::or;
 use vortex_expr::pack;
 use vortex_expr::root;
 use vortex_functions::expr::dynamic;
+use vortex_functions::expr::list_contains;
+use vortex_functions::expr::zip_expr;
 use vortex_io::request::IoIntent;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
@@ -714,6 +719,28 @@ async fn pruned_rows_get_no_chunk(
             .collect::<Vec<_>>(),
         expected.into_iter().collect::<Vec<_>>()
     );
+    Ok(())
+}
+
+/// A filter prunes as what it simplifies to. Here that is membership in an empty list, which
+/// pruning proves false without evaluating the needle, so row 0 never divides by zero.
+#[tokio::test]
+async fn filters_prune_as_their_simplified_form() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = source(&session, Strategy::Table).await?;
+    let empty = Scalar::list(
+        Arc::new(DType::Primitive(PType::I32, false.into())),
+        vec![],
+        false.into(),
+    );
+    let needle = numeric(NumericOperator::Div, lit(1i32), get_item("ints", root()));
+    let filter = zip_expr(lit(false), lit(false), list_contains(lit(empty), needle));
+    let scan = Arc::new(
+        builder(&session, &segments, &layout)?
+            .with_some_filter(Some(filter.bind(layout.dtype())?))
+            .prepare()?,
+    );
+    assert!(run_batches(&scan, scan.rows().clone()).await?.is_empty());
     Ok(())
 }
 
