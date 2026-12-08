@@ -1498,8 +1498,8 @@ fn test_expr_from_df_array_length(test_schema: Schema) -> DFResult<()> {
 )]
 #[case::time32_s(DataType::Time32(ArrowTimeUnit::Second), true)]
 #[case::time64_ns(DataType::Time64(ArrowTimeUnit::Nanosecond), true)]
+#[case::fixed_size_binary(DataType::FixedSizeBinary(3), true)]
 // Unsupported types
-#[case::fixed_size_binary(DataType::FixedSizeBinary(3), false)]
 #[case::list(
     DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
     false
@@ -3190,7 +3190,7 @@ fn test_get_field_on_plugin_export_stays_in_datafusion(
 #[rstest]
 #[case::is_null(false)]
 #[case::equality(true)]
-fn test_fixed_size_binary_extension_storage_predicates_stay_in_datafusion(
+fn test_fixed_size_binary_extension_storage_predicates(
     #[case] equality: bool,
 ) -> anyhow::Result<()> {
     let session = VortexSession::default();
@@ -3202,7 +3202,22 @@ fn test_fixed_size_binary_extension_storage_predicates_stay_in_datafusion(
     );
     let holder = DType::Extension(AnyStorage::dtype(storage)?);
     let holder_field = session.arrow().to_arrow_field("holder", &holder)?;
-    let schema = Schema::new(vec![holder_field]);
+    let DataType::Struct(fields) = holder_field.data_type() else {
+        anyhow::bail!("Expected struct storage, got {}", holder_field.data_type());
+    };
+    let left_array = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        [Some(b"abc"), None, Some(b"def")].into_iter(),
+        3,
+    )?;
+    let right_array = FixedSizeBinaryArray::try_from_iter([b"abc", b"abc", b"abc"].into_iter())?;
+    let array = StructArray::try_new(
+        fields.clone(),
+        vec![Arc::new(left_array), Arc::new(right_array)],
+        None,
+    )?;
+    let schema = Arc::new(Schema::new(vec![holder_field]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(array)])?;
+
     let source: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("holder", 0));
     let left = get_field_expr(Arc::clone(&source), &["a"], &schema)?;
     let predicate: Arc<dyn PhysicalExpr> = if equality {
@@ -3211,9 +3226,22 @@ fn test_fixed_size_binary_extension_storage_predicates_stay_in_datafusion(
     } else {
         Arc::new(df_expr::IsNullExpr::new(left))
     };
-    let converter = DefaultExpressionConverter::new(session);
+    let converter = DefaultExpressionConverter::new(session.clone());
+    let converted = converter
+        .try_convert(&predicate, &schema)?
+        .ok_or_else(|| anyhow::anyhow!("Expected native conversion for {predicate}"))?;
 
-    assert!(converter.try_convert(&predicate, &schema)?.is_none());
+    let expected = predicate.evaluate(&batch)?.into_array(batch.num_rows())?;
+    let expected = session
+        .arrow()
+        .from_arrow_array(expected, predicate.return_field(&schema)?.as_ref())?;
+    let input = session.arrow().from_arrow_record_batch(batch, &schema)?;
+
+    assert_arrays_eq!(
+        input.apply(&converted)?,
+        expected,
+        &mut session.create_execution_ctx()
+    );
 
     Ok(())
 }
