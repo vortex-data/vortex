@@ -94,8 +94,6 @@ on:
         required: true
       R2_FUZZ_SECRET_ACCESS_KEY:
         required: true
-      INCIDENT_IO_ALERT_TOKEN:
-        required: false
 
 env:
   NIGHTLY_TOOLCHAIN: nightly-2026-11-13
@@ -122,9 +120,11 @@ jobs:
       SEED_MERGE_TIMEOUT: ${{ inputs.seed_merge_timeout }}
     timeout-minutes: 180
     runs-on: >-
-      ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner={1}/tag={2}-fuzz', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'), inputs.runner, inputs.fuzz_name || inputs.fuzz_target)
-          || 'ubuntu-latest' }}
+      ${{ github.repository == 'vortex-data/vortex' && format(
+            'runs-on={0}/region={1}/runner={2}/tag={3}-fuzz',
+            github.run_id, vars.CI_REGION || 'us-east-1',
+            inputs.runner, inputs.fuzz_name || inputs.fuzz_target
+          ) || 'ubuntu-latest' }}
     outputs:
       crashes_found: ${{ steps.check.outputs.crashes_found }}
       first_crash_name: ${{ steps.check.outputs.first_crash_name }}
@@ -163,7 +163,7 @@ jobs:
               AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_FUZZ_SECRET_ACCESS_KEY }}
               AWS_REGION: "us-east-1"
               AWS_ENDPOINT_URL: "https://01e9655179bbec953276890b183039bc.r2.cloudflarestorage.com"
-            run: .github/scripts/restore-fuzz-corpus.sh explore
+            run: .github/scripts/fuzz/restore-corpus.sh explore
 
       - name: Extract precompiled fuzzer
         if: inputs.fuzzer_artifact != ''
@@ -179,13 +179,13 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_FUZZ_SECRET_ACCESS_KEY }}
           AWS_REGION: "us-east-1"
           AWS_ENDPOINT_URL: "https://01e9655179bbec953276890b183039bc.r2.cloudflarestorage.com"
-        run: .github/scripts/run-fuzzer.sh
+        run: .github/scripts/fuzz/run.sh
         continue-on-error: true
 
       - name: Check for crashes
         id: check
         if: always()
-        run: .github/scripts/check-fuzz-crashes.sh
+        run: .github/scripts/fuzz/check-crashes.sh
 
       - name: Archive crash artifacts
         id: upload_artifacts
@@ -204,7 +204,7 @@ jobs:
         env:
           MAX_CORPUS_FILES: 2000
           MINIMIZE_DEADLINE: 600
-        run: .github/scripts/minimize-fuzz-corpus.sh
+        run: .github/scripts/fuzz/minimize-corpus.sh
         continue-on-error: true
 
       - name: Persist corpus
@@ -215,7 +215,7 @@ jobs:
           AWS_REGION: "us-east-1"
           AWS_ENDPOINT_URL: "https://01e9655179bbec953276890b183039bc.r2.cloudflarestorage.com"
         run: >-
-          .github/scripts/checkpoint-fuzz-corpus.sh
+          .github/scripts/fuzz/checkpoint-corpus.sh
           "fuzz/corpus/$FUZZ_NAME" "${FUZZ_NAME}_corpus.tar.zst" "$RUNNER_TEMP/${FUZZ_NAME}.etag"
 
       - name: Reproduce crash for full output
@@ -223,7 +223,7 @@ jobs:
         timeout-minutes: 20
         env:
           REPRO_JOBS: ${{ inputs.jobs }}
-        run: .github/scripts/reproduce-fuzz-crash.sh
+        run: .github/scripts/fuzz/reproduce-crash.sh
 
       - name: Archive fuzzer output log
         if: always() && steps.fuzz.outcome != 'skipped'
@@ -243,22 +243,32 @@ jobs:
     name: "Report ${{ inputs.fuzz_name || inputs.fuzz_target }} failures"
     needs: fuzz
     if: always() && inputs.report && needs.fuzz.outputs.crashes_found == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       issues: write
       contents: read
-      pull-requests: read
-    uses: ./.github/workflows/report-fuzz-crash.yml
-    with:
-      fuzz_target: ${{ inputs.fuzz_target }}
-      extra_cargo_args: ${{ inputs.extra_features != '' && format('--features {0}', inputs.extra_features) || '' }}
-      artifact_url: ${{ needs.fuzz.outputs.artifact_url }}
-      artifact_name: ${{ inputs.fuzz_name || inputs.fuzz_target }}-crash-artifacts
-      logs_artifact_name: ${{ inputs.fuzz_name || inputs.fuzz_target }}-logs
-      branch: ${{ github.ref_name }}
-      commit: ${{ github.sha }}
-    secrets:
-      gh_token: ${{ secrets.GITHUB_TOKEN }}
-      incident_io_alert_token: ${{ secrets.INCIDENT_IO_ALERT_TOKEN }}
+    outputs:
+      fix_issue_number: ${{ steps.report.outputs.fix_issue_number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: ${{ inputs.fuzz_name || inputs.fuzz_target }}-logs
+          path: ./logs
+      - name: Create or count issues
+        id: report
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          FUZZ_TARGET: ${{ inputs.fuzz_target }}
+          FUZZ_NAME: ${{ inputs.fuzz_name || inputs.fuzz_target }}
+          BRANCH: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+          ARTIFACT_URL: ${{ needs.fuzz.outputs.artifact_url }}
+        run: |
+          pip install --quiet jinja2
+          .github/scripts/fuzz/report.py
 
   attempt-fix:
     name: "Attempt fix for ${{ inputs.fuzz_name || inputs.fuzz_target }} crash"
@@ -278,7 +288,7 @@ jobs:
       issues: write
       pull-requests: read
       id-token: write
-    uses: ./.github/workflows/fuzzer-fix-automation.yml
+    uses: ./.github/workflows/fuzz-fix-issue.yml
     with:
       issue_number: ${{ needs.report.outputs.fix_issue_number }}
     secrets: inherit

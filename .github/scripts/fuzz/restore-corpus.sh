@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-mode=${1:?Usage: restore-fuzz-corpus.sh <explore|minimize>}
+mode=${1:?Usage: restore-corpus.sh <explore|minimize>}
 CORPUS_KEY="${FUZZ_NAME}_corpus.tar.zst"
 CORPUS_DIR="fuzz/corpus/${FUZZ_NAME}"
 CORPUS_ETAG_FILE="$RUNNER_TEMP/${FUZZ_NAME}.etag"

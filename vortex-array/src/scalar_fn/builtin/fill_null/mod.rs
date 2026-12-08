@@ -25,7 +25,6 @@ use crate::arrays::Extension;
 use crate::arrays::Primitive;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::VarBinView;
-use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::kernel::SupportsFn;
 use crate::optimizer::ArrayOptimizer;
@@ -41,6 +40,8 @@ use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
+use crate::scalar_fn::builtin::boolean::Boolean;
+use crate::scalar_fn::builtin::operators::BooleanOperator;
 use crate::scalar_fn::is_not_null_node;
 
 /// An expression that replaces null values in the input with a fill value.
@@ -62,8 +63,17 @@ impl FillNull {
             input.eq_ignore_nullability(fill_value),
             "fill_null requires input and fill value to have the same base type, got {input} and {fill_value}"
         );
-
-        Ok(input.with_nullability(fill_value.nullability()))
+        // A non-nullable input has no nulls to fill, so no row can take the fill and the result
+        // stays non-nullable. This is the rule DataFusion's `coalesce` follows.
+        if !input.is_nullable() {
+            return Ok(input.clone());
+        }
+        if fill_value.is_nullable() {
+            return Ok(input.as_nullable());
+        }
+        input
+            .try_as_nonnullable()
+            .ok_or_else(|| vortex_err!("fill_null cannot make {input} non-nullable"))
     }
 
     /// Returns whether fill_null can execute inputs of `dtype`.
@@ -73,7 +83,7 @@ impl FillNull {
     /// fill_null, such as the CASE WHEN simplification, check it first because other dtypes fail
     /// at execution time.
     ///
-    /// A null dtype has no non-null fill value. Union and variant values have no zip, so any dtype
+    /// No kernel fills a null dtype. Union and variant values have no zip, so any dtype
     /// that contains one of them is rejected, even where its fill does not zip those values.
     pub fn supports_dtype(dtype: &DType) -> bool {
         !matches!(dtype, DType::Null) && !contains_unsupported_dtype(dtype)
@@ -135,9 +145,9 @@ impl ScalarFnVTable for FillNull {
         let input = args.get(0)?;
         let fill_value = args.get(1)?;
         // A non-nullable input has no nulls to fill. Return it without evaluating the fill, as
-        // `simplify` does, so that a fill that would fail cannot fail only when unoptimized.
+        // `reduce` does, so that a fill that would fail cannot fail only when unoptimized.
         if !input.dtype().is_nullable() {
-            return input.cast(Self::output_dtype(input.dtype(), fill_value.dtype())?);
+            return Ok(input);
         }
         // Parent kernels decline a fill that is not already constant. Materialize it here so a
         // lazy scalar, such as a literal `ScalarFnArray`, can still fill nulls.
@@ -161,10 +171,10 @@ impl ScalarFnVTable for FillNull {
             return Ok(Canonical::empty(&dtype).into_array());
         };
 
-        vortex_ensure!(
-            !fill_scalar.is_null(),
-            "fill_null requires a non-null fill value"
-        );
+        // Filling nulls with null changes nothing.
+        if fill_scalar.is_null() {
+            return Ok(input);
+        }
 
         if fill_was_lazy {
             // Hand the rebuilt node back with a constant fill so the input's FillNull
@@ -193,20 +203,28 @@ impl ScalarFnVTable for FillNull {
     ) -> VortexResult<ScalarFnExecutionResult> {
         // Only once the fill is constant: `execute` materializes a lazy fill first, so the input's
         // FillNull kernels can still apply before the input is decoded.
-        if args.input_matches(1, |fill| fill.is::<Constant>())? {
+        // A non-nullable input or a null fill returns the input as it is, without decoding it.
+        let returns_input = args.input_matches(0, |input| !input.dtype().is_nullable())?
+            || args.input_matches(1, |fill| fill.as_constant().is_some_and(Scalar::is_null))?;
+        if !returns_input && args.input_matches(1, |fill| fill.is::<Constant>())? {
             require_input!(args, 0 => AnyColumnar);
         }
         self.execute(options, args, ctx)
             .map(ScalarFnExecutionResult::done)
     }
 
-    fn simplify<T: ReduceNode>(
-        &self,
-        _options: &Self::Options,
-        node: &T,
-    ) -> VortexResult<Option<T>> {
+    fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
+        // A non-nullable input has no nulls to fill, and fill_null returns it with its own dtype.
         let child = node.child(0);
         if !child.node_dtype()?.is_nullable() {
+            return Ok(Some(child));
+        }
+        // Filling nulls with null changes nothing, and a nullable fill keeps the input's dtype.
+        if node
+            .child(1)
+            .as_constant()
+            .is_some_and(|fill| fill.is_null())
+        {
             return Ok(Some(child));
         }
         Ok(None)
@@ -217,10 +235,25 @@ impl ScalarFnVTable for FillNull {
         _options: &Self::Options,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
-        // After fill_null, the result validity depends on the fill value's nullability.
-        // If fill_value is non-nullable, the result is always valid.
-        Ok(ReduceNodeValidity::Reduced(is_not_null_node(
-            &node.child(1),
+        // A non-nullable input stays non-nullable, whatever the fill.
+        if !node.child(0).node_dtype()?.is_nullable() {
+            return Ok(ReduceNodeValidity::Reduced(
+                node.new_constant(Scalar::from(true)),
+            ));
+        }
+        // A non-nullable fill makes every row valid.
+        let fill = node.child(1);
+        if !fill.node_dtype()?.is_nullable() {
+            return Ok(ReduceNodeValidity::Reduced(
+                node.new_constant(Scalar::from(true)),
+            ));
+        }
+        let fill_valid = is_not_null_node(&fill)?;
+        // A null fill leaves the input's nulls in place, so a row is valid when either is.
+        let input_valid = is_not_null_node(&node.child(0))?;
+        Ok(ReduceNodeValidity::Reduced(node.new_node(
+            Boolean.bind(BooleanOperator::Or),
+            &[input_valid, fill_valid],
         )?))
     }
 

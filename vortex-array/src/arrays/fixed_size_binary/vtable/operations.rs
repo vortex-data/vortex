@@ -11,7 +11,6 @@ use crate::array::ProbeState;
 use crate::arrays::FixedSizeBinary;
 use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use crate::scalar::Scalar;
-use crate::scalar::ScalarValue;
 
 impl OperationsVTable<FixedSizeBinary> for FixedSizeBinary {
     type ProbeState = ();
@@ -26,11 +25,20 @@ impl OperationsVTable<FixedSizeBinary> for FixedSizeBinary {
             return Ok(Scalar::null(array.dtype().clone()));
         }
 
-        let value = ByteBuffer::copy_from(array.value(index));
-        // SAFETY: Every row of a valid array holds exactly `byte_width` bytes.
-        Ok(unsafe {
-            Scalar::new_unchecked(array.dtype().clone(), Some(ScalarValue::Binary(value)))
-        })
+        let byte_width = array.byte_width() as usize;
+        let value = if byte_width == 0 {
+            ByteBuffer::empty()
+        } else if array.buffer_handle().is_on_host() {
+            ByteBuffer::copy_from(array.value(index))
+        } else {
+            let start = index * byte_width;
+            array
+                .buffer_handle()
+                .slice(start..start + byte_width)
+                .try_into_host_sync()?
+        };
+
+        Ok(Scalar::fixed_size_binary(value, array.nullability()))
     }
 
     fn scalar_at(
