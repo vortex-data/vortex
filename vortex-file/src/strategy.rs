@@ -13,9 +13,12 @@ use vortex_btrblocks::schemes::integer::IntDictScheme;
 use vortex_edition::ComponentKind;
 use vortex_edition::EditionSessionExt;
 use vortex_error::VortexExpect;
+use vortex_error::vortex_panic;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::VTable;
 use vortex_layout::layouts::buffered::BufferedStrategy;
+use vortex_layout::layouts::cdc::CdcRepartitionStrategy;
+pub use vortex_layout::layouts::cdc::ContentDefinedChunkingOptions;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex_layout::layouts::collect::CollectStrategy;
 use vortex_layout::layouts::compressed::CompressingStrategy;
@@ -57,6 +60,14 @@ struct Compressors {
 }
 
 impl CompressorConfig {
+    /// Builds the full compressor, keeping every scheme (including `IntDictScheme`).
+    fn into_full(self) -> Arc<dyn CompressorPlugin> {
+        match self {
+            CompressorConfig::BtrBlocks(builder) => Arc::new(builder.build()),
+            CompressorConfig::Opaque(compressor) => compressor,
+        }
+    }
+
     /// Splits the configured compressor into the codes and full compressors.
     ///
     /// The codes compressor excludes `IntDictScheme` because `DictStrategy` already
@@ -122,15 +133,16 @@ fn coalesce_then_compress(
 pub struct WriteStrategyBuilder {
     compressor: CompressorConfig,
     row_block_size: usize,
-    data_block_target_bytes: Option<u64>,
-    dict_max_bytes: usize,
     field_writers: HashMap<FieldPath, Arc<dyn LayoutStrategy>>,
     flat_strategy: Option<Arc<dyn LayoutStrategy>>,
-    probe_compressor: Option<Arc<dyn CompressorPlugin>>,
+    data_block_target_bytes: Option<u64>,
+    dict_max_bytes: usize,
     /// Whether to write list fields using [`ListLayoutStrategy`].
     ///
     /// [`ListLayoutStrategy`]: vortex_layout::layouts::list::writer::ListLayoutStrategy
     use_list_layout: bool,
+    probe_compressor: Option<Arc<dyn CompressorPlugin>>,
+    content_defined_chunking: Option<ContentDefinedChunkingOptions>,
 }
 
 impl WriteStrategyBuilder {
@@ -142,14 +154,15 @@ impl WriteStrategyBuilder {
                 session,
             )),
             row_block_size: 8192,
-            data_block_target_bytes: Some(ONE_MEG),
-            dict_max_bytes: DictLayoutConstraints::default().max_bytes,
             field_writers: HashMap::new(),
             flat_strategy: None,
-            probe_compressor: None,
+            data_block_target_bytes: Some(ONE_MEG),
+            dict_max_bytes: DictLayoutConstraints::default().max_bytes,
             use_list_layout: session
                 .enabled_component_ids(ComponentKind::Layout)
                 .contains(&List.id()),
+            probe_compressor: None,
+            content_defined_chunking: None,
         }
     }
 
@@ -162,10 +175,12 @@ impl WriteStrategyBuilder {
         self
     }
 
-    /// Override the target uncompressed byte size used to coalesce data blocks.
+    /// Override the target uncompressed byte size used to coalesce data blocks in the default
+    /// pipeline.
     ///
     /// Passing `None` disables byte-size coalescing, so blocks retain the row granularity set by
-    /// [`Self::with_row_block_size`].
+    /// [`Self::with_row_block_size`]. Ignored when [`Self::with_content_defined_chunking`] is
+    /// enabled.
     pub fn with_data_block_target_bytes(mut self, target_bytes: Option<u64>) -> Self {
         self.data_block_target_bytes = target_bytes;
         self
@@ -176,9 +191,34 @@ impl WriteStrategyBuilder {
     /// Once a dictionary reaches it, the remaining rows start a new dictionary. Larger
     /// dictionaries mean fewer of them, so a column's values and codes are written in longer
     /// contiguous runs, at the cost of a read of a few rows fetching and decoding a larger
-    /// dictionary.
+    /// dictionary. Ignored when [`Self::with_content_defined_chunking`] is enabled.
     pub fn with_dict_max_bytes(mut self, max_bytes: usize) -> Self {
         self.dict_max_bytes = max_bytes;
+        self
+    }
+
+    /// Override the compressor used to probe whether a column is dict-eligible.
+    ///
+    /// Ignored when [`Self::with_content_defined_chunking`] is enabled.
+    pub fn with_probe_compressor<C: CompressorPlugin>(mut self, compressor: C) -> Self {
+        self.probe_compressor = Some(Arc::new(compressor));
+        self
+    }
+
+    /// Experimental: partition columns at content-defined row boundaries via
+    /// [`CdcRepartitionStrategy`], so edited versions of the same dataset stay mostly
+    /// byte-identical and deduplicate well on content-addressed stores such as Hugging Face Xet.
+    ///
+    /// Zone maps are still written over fixed row blocks, and BtrBlocks' per-chunk dictionary
+    /// schemes still apply. Cross-chunk dictionary encoding, byte-size coalescing, and segment
+    /// buffering are omitted because each couples a chunk's bytes to data outside it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `options` fails [`ContentDefinedChunkingOptions::validate`].
+    pub fn with_content_defined_chunking(mut self, options: ContentDefinedChunkingOptions) -> Self {
+        options.validate().unwrap_or_else(|err| vortex_panic!(err));
+        self.content_defined_chunking = Some(options);
         self
     }
 
@@ -222,12 +262,6 @@ impl WriteStrategyBuilder {
         self
     }
 
-    /// Override the compressor used to probe whether a column is dict-eligible.
-    pub fn with_probe_compressor<C: CompressorPlugin>(mut self, compressor: C) -> Self {
-        self.probe_compressor = Some(Arc::new(compressor));
-        self
-    }
-
     /// Builds the canonical [`LayoutStrategy`] implementation, with the configured overrides
     /// applied.
     pub fn build(self) -> Arc<dyn LayoutStrategy> {
@@ -237,58 +271,69 @@ impl WriteStrategyBuilder {
             Arc::new(FlatLayoutStrategy::default())
         };
 
-        // 7. for each chunk create a flat layout
         let chunked = ChunkedLayoutStrategy::new(Arc::clone(&flat));
-        // 6. buffer chunks so they end up with closer segment ids physically
-        let buffered = BufferedStrategy::new(chunked, 2 * ONE_MEG); // 2MB
+        let (data, compress_then_flat): (Arc<dyn LayoutStrategy>, _) =
+            if let Some(cdc_options) = self.content_defined_chunking {
+                // Zone maps still apply: ZonedLayout maps rows to zones by zone length alone, so
+                // the cuts may re-chunk the fixed row blocks below without depending on how those
+                // blocks split the stream. With no dictionary codes to avoid re-encoding, chunks
+                // get the full compressor, per-chunk dictionary schemes included.
+                let full_compressor = self.compressor.into_full();
+                let compress_then_flat =
+                    CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&full_compressor));
+                let cdc = CdcRepartitionStrategy::new(
+                    CompressingStrategy::new(chunked, full_compressor),
+                    cdc_options,
+                );
+                (Arc::new(cdc), compress_then_flat)
+            } else {
+                // 6. buffer chunks so they end up with closer segment ids physically
+                let buffered = BufferedStrategy::new(chunked, 2 * ONE_MEG); // 2MB
 
-        // 4. coalesce chunks up to a minimum size, then 5. compress each chunk.
-        // Dict codes and the chunks DictStrategy rejects get separate pipelines because they use
-        // different compressors; see `CompressorConfig::into_compressors`.
-        let compressors = self.compressor.into_compressors();
-        let codes = coalesce_then_compress(
-            buffered.clone(),
-            compressors.codes,
-            self.row_block_size,
-            self.data_block_target_bytes,
-        );
-        let fallback = coalesce_then_compress(
-            buffered,
-            Arc::clone(&compressors.full),
-            self.row_block_size,
-            self.data_block_target_bytes,
-        );
-        let full_compressor = compressors.full;
+                // 4. coalesce chunks up to a minimum size, then 5. compress each chunk.
+                // Dict codes and the chunks DictStrategy rejects get separate pipelines because
+                // they use different compressors; see `CompressorConfig::into_compressors`.
+                let compressors = self.compressor.into_compressors();
+                let codes = coalesce_then_compress(
+                    buffered.clone(),
+                    compressors.codes,
+                    self.row_block_size,
+                    self.data_block_target_bytes,
+                );
+                let fallback = coalesce_then_compress(
+                    buffered,
+                    Arc::clone(&compressors.full),
+                    self.row_block_size,
+                    self.data_block_target_bytes,
+                );
 
-        // 2.1. | 3.1. compress stats tables and dict values.
-        let compress_then_flat =
-            CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&full_compressor));
+                // 2.1. | 3.1. compress stats tables and dict values.
+                let compress_then_flat =
+                    CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&compressors.full));
 
-        // 3. apply dict encoding or fallback
-        let probe_compressor = if let Some(probe_compressor) = self.probe_compressor {
-            probe_compressor
-        } else {
-            full_compressor
-        };
-        let dict = DictStrategy::new(
-            codes,
-            compress_then_flat.clone(),
-            fallback,
-            DictLayoutOptions {
-                constraints: DictLayoutConstraints {
-                    max_bytes: self.dict_max_bytes,
-                    ..Default::default()
-                },
-                probe_len: self.row_block_size,
-            },
-            probe_compressor,
-        );
+                // 3. apply dict encoding or fallback
+                let probe_compressor = self.probe_compressor.unwrap_or(compressors.full);
+                let dict = DictStrategy::new(
+                    codes,
+                    compress_then_flat.clone(),
+                    fallback,
+                    DictLayoutOptions {
+                        constraints: DictLayoutConstraints {
+                            max_bytes: self.dict_max_bytes,
+                            ..Default::default()
+                        },
+                        probe_len: self.row_block_size,
+                    },
+                    probe_compressor,
+                );
+                (Arc::new(dict), compress_then_flat)
+            };
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
 
         // 2. calculate stats for each row group
         let stats = ZonedStrategy::new(
-            dict,
+            data,
             compress_then_flat.clone(),
             ZonedLayoutOptions {
                 block_size: row_block_size,
