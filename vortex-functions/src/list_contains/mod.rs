@@ -482,6 +482,14 @@ fn reduce_membership<T: ReduceNode>(
         return Ok(None);
     };
 
+    // Off SQL null semantics an empty list answers `false` for every needle, a null one
+    // included. A variable list with no elements never evaluates its needle, so a constant one
+    // must not either: the needle may fail.
+    if set.is_empty() && !options.sql_null_semantics {
+        let nullability = options.result_nullability(set.list().dtype(), &needle.node_dtype()?);
+        return Ok(Some(node.new_constant(Scalar::bool(false, nullability))));
+    }
+
     let set = node.new_node(PreparedSet.bind(set), &[])?;
 
     Ok(Some(options.new_node(node, set, needle)?))
