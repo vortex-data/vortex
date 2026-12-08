@@ -91,6 +91,98 @@ final class VortexOutputWriterTest {
     }
 
     @Test
+    void batchBytesAreOptional() {
+        assertEquals(0, VortexOutputWriter.configuredBatchBytes(VortexOptions.empty()));
+        assertEquals(1, VortexOutputWriter.configuredBatchBytes(options(Map.of("vortex.write.batch.bytes", "1"))));
+    }
+
+    @Test
+    void theRowLimitStillFlushesWithAByteLimit() {
+        StructType schema = new StructType().add("id", DataTypes.LongType, false);
+        VortexOutputWriter writer = writer(
+                "row-limit.vortex",
+                schema,
+                Map.of("batch.size", "3", "vortex.write.batch.bytes", Long.toString(Long.MAX_VALUE)));
+        try {
+            for (long i = 0; i < 7; i++) {
+                writer.write(new GenericInternalRow(new Object[] {i}));
+                assertEquals((i + 1) % 3, writer.batchRowCount());
+            }
+        } finally {
+            writer.close();
+        }
+        assertEquals(List.of("0", "1", "2", "3", "4", "5", "6"), readRows(writer.path()));
+    }
+
+    @Test
+    void aByteLimitFlushesNestedAndOversizedRowsBeforeTheRowLimit() {
+        StructType schema = new StructType()
+                .add("id", DataTypes.LongType, false)
+                .add("nested", new StructType().add("s", DataTypes.StringType, false), false);
+        VortexOutputWriter writer = writer("byte-limit.vortex", schema, Map.of("vortex.write.batch.bytes", "1000000"));
+        String large = "x".repeat(2_000_000);
+        try {
+            writer.write(new GenericInternalRow(
+                    new Object[] {0L, new GenericInternalRow(new Object[] {UTF8String.fromString("small")})}));
+            assertEquals(1, writer.batchRowCount());
+            writer.write(new GenericInternalRow(
+                    new Object[] {1L, new GenericInternalRow(new Object[] {UTF8String.fromString(large)})}));
+            assertEquals(0, writer.batchRowCount());
+            writer.write(new GenericInternalRow(
+                    new Object[] {2L, new GenericInternalRow(new Object[] {UTF8String.fromString("tail")})}));
+            assertEquals(1, writer.batchRowCount());
+            writer.write(new GenericInternalRow(
+                    new Object[] {3L, new GenericInternalRow(new Object[] {UTF8String.fromString("last")})}));
+            assertEquals(2, writer.batchRowCount());
+        } finally {
+            writer.close();
+        }
+        assertEquals(
+                List.of(
+                        "0\t{\"s\":\"small\"}",
+                        "1\t{\"s\":\"" + large + "\"}",
+                        "2\t{\"s\":\"tail\"}",
+                        "3\t{\"s\":\"last\"}"),
+                readRows(writer.path()));
+    }
+
+    @Test
+    void aBatchThatOnlyReachesTheByteLimitWhenItsNullsAreAllocatedDoesNotShrinkTheNext() {
+        StructType nested = new StructType();
+        for (int i = 0; i < 8; i++) {
+            nested = nested.add("v" + i, DataTypes.LongType);
+        }
+        StructType schema = new StructType().add("nested", nested);
+        VortexOutputWriter writer = writer(
+                "null-structs.vortex", schema, Map.of("batch.size", "4096", "vortex.write.batch.bytes", "65536"));
+        try {
+            for (int i = 1; i <= 4098; i++) {
+                writer.write(new GenericInternalRow(new Object[] {null}));
+                assertEquals(i % 4096, writer.batchRowCount());
+            }
+        } finally {
+            writer.close();
+        }
+        assertEquals(4098, readRows(writer.path()).size());
+    }
+
+    @Test
+    void aThresholdSmallerThanOneRowsAllocationStillMakesProgress() {
+        StructType schema = new StructType().add("id", DataTypes.LongType, false);
+        VortexOutputWriter writer =
+                writer("single-row-batches.vortex", schema, Map.of("vortex.write.batch.bytes", "1"));
+        try {
+            for (long i = 0; i < 4; i++) {
+                writer.write(new GenericInternalRow(new Object[] {i}));
+                assertEquals(0, writer.batchRowCount());
+            }
+        } finally {
+            writer.close();
+        }
+        assertEquals(List.of("0", "1", "2", "3"), readRows(writer.path()));
+    }
+
+    @Test
     void aMalformedCompactOptionFailsWhenSparkBuildsTheFactory() {
         StructType schema = new StructType().add("id", DataTypes.LongType, false);
         VortexOptions options = options(Map.of("vortex.write.compact", "maybe"));
@@ -324,7 +416,8 @@ final class VortexOutputWriterTest {
     private static List<String> readRows(String fileUri) {
         List<String> rows = new ArrayList<>();
         try (BufferAllocator allocator = new RootAllocator()) {
-            Scan scan = DataSource.open(VortexSparkSession.get(), fileUri).scan(ScanOptions.of());
+            Scan scan = DataSource.open(VortexSparkSession.get(), fileUri)
+                    .scan(ScanOptions.builder().ordered(true).build());
             while (scan.hasNext()) {
                 try (ArrowReader reader = scan.next().scanArrow(allocator)) {
                     while (reader.loadNextBatch()) {

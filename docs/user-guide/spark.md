@@ -159,11 +159,17 @@ aggregations on the bucket columns can skip the shuffle. Spark's session catalog
 `years`, `months`, `days`, and `hours` transforms for every file format. To partition by time,
 derive the column and partition by it, for example `withColumn("year", year(col("ts")))`.
 
-| Option                    | Default | Description                                                              |
-|---------------------------|---------|--------------------------------------------------------------------------|
-| `batch.size`              | `2048`  | Rows buffered per write batch; range 1–65536.                            |
-| `vortex.write.batch.size` | —       | Rows buffered per write batch for Vortex alone, overriding `batch.size`. |
-| `vortex.write.compact`    | `false` | Write with the compact strategy: smaller files, slower reads.            |
+| Option                     | Default | Description                                                              |
+|----------------------------|---------|--------------------------------------------------------------------------|
+| `batch.size`               | `2048`  | Rows buffered per write batch; range 1–65536.                            |
+| `vortex.write.batch.size`  | —       | Rows buffered per write batch for Vortex alone, overriding `batch.size`. |
+| `vortex.write.batch.bytes` | —       | Also flush a write batch once its Arrow buffers reach this many bytes.   |
+| `vortex.write.compact`     | `false` | Write with the compact strategy: smaller files, slower reads.            |
+
+The byte limit counts the capacity Arrow has allocated, including nested buffers. It is checked
+after each complete row, so one large row can exceed it, and null values are only allocated when
+the batch is written. It bounds the open batch, not the process: native code may still hold
+earlier batches and compression buffers.
 
 ## Spark SQL
 
