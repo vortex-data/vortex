@@ -354,12 +354,11 @@ impl ScalarFnVTable for CaseWhen {
             return Ok(None);
         }
 
-        // `FillNull` preserves `x`'s nested nullability (e.g. `list(i32?)` or `struct{a: i32?}`),
-        // while `short_circuit` and `fill_null_constant` adopt `fill`'s dtype directly. Widen
-        // `fill`'s nested nullability to match `x` while keeping `fill`'s own outer nullability.
-        let fill_dtype = x_dtype.with_nullability(scalar.dtype().nullability());
-        let fill = if scalar.dtype() != &fill_dtype {
-            node.new_constant(scalar.cast(&fill_dtype)?)
+        // Widen `fill` to the CASE's dtype, which has `x`'s nested nullability (e.g. `list(i32?)`
+        // or `struct{a: i32?}`). A nullable `x` then fills to the CASE's dtype with no cast, and
+        // the widening never asks a dtype for a non-nullable form it may not have.
+        let fill = if scalar.dtype() != &node_dtype {
+            node.new_constant(scalar.cast(&node_dtype)?)
         } else {
             fill
         };
