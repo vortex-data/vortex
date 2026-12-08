@@ -168,12 +168,12 @@ where
     u32: AsPrimitive<O>,
     u64: AsPrimitive<O>,
 {
-    // Each chunk contributes at most its physical runs, or one run per row without runs.
+    // A visible run covers at least one row, even when the source retains trailing ends.
     let capacity = chunks
         .iter()
         .map(|chunk| {
             if let Some(runs) = chunk.as_opt::<RunEnd>() {
-                runs.ends().len()
+                runs.ends().len().min(chunk.len())
             } else if chunk.is::<Constant>() {
                 1
             } else {
