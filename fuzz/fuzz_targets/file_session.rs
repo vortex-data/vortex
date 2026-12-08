@@ -127,14 +127,15 @@ fn run_file_session(fuzz: FuzzFileSession) -> VortexResult<bool> {
         .write(&mut file, action.array.to_array_iterator())?;
     let file = ByteBuffer::from(file);
     let expected = read(&SESSION, file.clone(), &action, true)?;
+
     if action
         .array
         .dtype()
         .as_extension_opt()
         .is_some_and(|ext| ext.is::<Enum>())
     {
-        let actual = ChunkedArray::try_new(expected.clone(), action.array.dtype().clone())?;
-        assert_arrays_eq!(actual, action.array, &mut SESSION.create_execution_ctx());
+        let decoded = ChunkedArray::try_new(expected.clone(), action.array.dtype().clone())?;
+        assert_arrays_eq!(decoded, action.array, &mut SESSION.create_execution_ctx());
     }
 
     report_on_panic(|| {

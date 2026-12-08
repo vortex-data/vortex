@@ -35,18 +35,19 @@ impl EnumInput {
         len: usize,
         nullable: bool,
     ) -> arbitrary::Result<Self> {
-        let count = u.int_in_range(0u32..=16)?;
-        let nullable = nullable || count == 0;
-        let variants = (0..count)
-            .map(|i| Ok(format!("{}-{i}", u.arbitrary::<u8>()?)))
+        let variant_count = u.int_in_range(0u32..=16)?;
+        let nullable = nullable || variant_count == 0;
+
+        let variants = (0..variant_count)
+            .map(|index| Ok(format!("{}-{index}", u.arbitrary::<u8>()?)))
             .collect::<arbitrary::Result<_>>()?;
         let codes = (0..len)
             .map(|_| {
-                if count == 0 || (nullable && u.arbitrary::<bool>()?) {
-                    Ok(None)
-                } else {
-                    u.int_in_range(0..=count - 1).map(Some)
+                if variant_count == 0 || (nullable && u.arbitrary::<bool>()?) {
+                    return Ok(None);
                 }
+
+                u.int_in_range(0..=variant_count - 1).map(Some)
             })
             .collect::<arbitrary::Result<_>>()?;
 
@@ -65,21 +66,20 @@ impl EnumInput {
     fn primitive_codes(&self) -> ArrayRef {
         match self.nullability {
             Nullability::Nullable => PrimitiveArray::from_option_iter(self.codes.iter().copied()),
-            Nullability::NonNullable => PrimitiveArray::from_iter(
-                self.codes
-                    .iter()
-                    .copied()
-                    .map(|code| code.vortex_expect("generated non-nullable enum rows have a code")),
-            ),
+            Nullability::NonNullable => {
+                PrimitiveArray::from_iter(self.codes.iter().copied().map(|code| {
+                    code.vortex_expect("EnumInput::arbitrary assigns each non-nullable row a code")
+                }))
+            }
         }
         .into_array()
     }
 
     fn wrap(&self, codes: ArrayRef) -> ArrayRef {
         let metadata = EnumMetadata::try_new(&self.variants)
-            .vortex_expect("generated enum variants are unique");
+            .vortex_expect("EnumInput::arbitrary gives each variant a unique index suffix");
         let dtype = ExtDType::<Enum>::try_new(metadata, self.nullability)
-            .vortex_expect("an empty variant list is always nullable")
+            .vortex_expect("EnumInput::arbitrary makes every empty variant list nullable")
             .erased();
 
         ExtensionArray::new(dtype, codes).into_array()
