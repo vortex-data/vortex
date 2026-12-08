@@ -12,6 +12,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 
 use super::FixedWidthArray;
+use super::array::validate_validity;
 use super::with_values;
 use crate::ExecutionCtx;
 use crate::array::Array;
@@ -25,8 +26,9 @@ use crate::validity::Validity;
 ///
 /// # Preconditions
 ///
-/// `array` must have mixed validity (`Validity::Array`); all-valid and all-null inputs are handled
-/// by [`short_circuit`](crate::scalar_fn::builtin::fill_null::short_circuit).
+/// At nonzero width, `array` must store its validity as a [`Validity::Array`].
+/// [`short_circuit`](crate::scalar_fn::builtin::fill_null::short_circuit) handles inputs that
+/// are known to be all valid or all null.
 pub(crate) fn fill_null<V: FixedWidthArray>(
     array: ArrayView<'_, V>,
     fill_bytes: &[u8],
@@ -41,7 +43,15 @@ pub(crate) fn fill_null<V: FixedWidthArray>(
     );
 
     if byte_width == 0 {
-        return with_values(array, V::values(array), array.len(), result_validity);
+        let len = array.len();
+        validate_validity(&result_validity, len)?;
+        let values = V::buffer_handle(array).clone();
+
+        // SAFETY: The original buffer still holds the same records at the required alignment,
+        // and any array-backed validity was checked to have one non-nullable boolean per row.
+        let filled =
+            unsafe { V::with_buffer_handle_unchecked(array, values, len, result_validity) };
+        return Ok(filled);
     }
 
     let Validity::Array(is_valid) = array.validity()? else {

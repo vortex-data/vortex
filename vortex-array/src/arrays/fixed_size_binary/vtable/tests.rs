@@ -439,6 +439,28 @@ fn test_fixed_size_binary_sorted_on_device() -> VortexResult<()> {
     Ok(())
 }
 
+#[test]
+fn test_fill_null_zero_width_keeps_device_buffer() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = BufferHandle::new_device(Arc::new(DeviceBytes(ByteBuffer::empty())));
+    let array =
+        FixedSizeBinaryArray::try_new_handle(values, 0, Validity::from_iter([true, false]), 2)?;
+    let fill = Scalar::fixed_size_binary(ByteBuffer::empty(), Nullability::NonNullable);
+
+    let filled = array
+        .into_array()
+        .fill_null(fill)?
+        .execute::<FixedSizeBinaryArray>(&mut ctx)?;
+
+    assert!(!filled.buffer_handle().is_on_host());
+    assert_arrays_eq!(
+        filled,
+        FixedSizeBinaryArray::from_iter([b""; 2], 0),
+        &mut ctx
+    );
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct DeviceBytes(ByteBuffer);
 
