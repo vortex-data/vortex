@@ -30,6 +30,8 @@ use arrow_schema::IntervalUnit;
 use arrow_schema::Metadata;
 use arrow_schema::Schema;
 use arrow_schema::TimeUnit as ArrowTimeUnit;
+use arrow_schema::UnionFields;
+use arrow_schema::UnionMode;
 use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
 use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
 use arrow_schema::extension::Uuid as ArrowUuid;
@@ -144,6 +146,7 @@ use crate::convert::ConvertCase;
 use crate::convert::ConvertColumn;
 use crate::convert::ConvertIsNull;
 use crate::convert::ConvertNot;
+use crate::convert::ConvertOctetLength;
 use crate::convert::Convertible;
 use crate::convert::ConvertibleCtx as Ctx;
 use crate::convert::TryToDataFusion;
@@ -1733,17 +1736,52 @@ fn test_can_be_pushed_down_literal_unsupported(test_schema: Schema) -> DFResult<
     Ok(())
 }
 
-#[test]
-fn test_fixed_size_binary_literal_rejects_incorrect_length() {
-    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Literal::new(
-        ScalarValue::FixedSizeBinary(2, Some(vec![0])),
-    ));
+fn dictionary_scalar(value: ScalarValue) -> ScalarValue {
+    ScalarValue::Dictionary(Box::new(DataType::Int8), Box::new(value))
+}
 
-    assert!(
-        DefaultExpressionConverter::default()
-            .try_convert(&expr, &Schema::empty())
-            .is_err()
-    );
+fn run_end_encoded_scalar(value: ScalarValue) -> ScalarValue {
+    ScalarValue::RunEndEncoded(
+        Arc::new(Field::new("run_ends", DataType::Int16, false)),
+        Arc::new(Field::new("values", value.data_type(), true)),
+        Box::new(value),
+    )
+}
+
+fn union_scalar(value: ScalarValue) -> DFResult<ScalarValue> {
+    let fields = UnionFields::try_new([0], [Field::new("value", value.data_type(), true)])?;
+    Ok(ScalarValue::Union(
+        Some((0, Box::new(value))),
+        fields,
+        UnionMode::Sparse,
+    ))
+}
+
+#[rstest]
+#[case::negative_width(ScalarValue::FixedSizeBinary(-1, None), "non-negative fixed-size binary width, got -1")]
+#[case::incorrect_length(ScalarValue::FixedSizeBinary(2, Some(vec![0])), "payload of 2 bytes, got 1")]
+fn test_fixed_size_binary_literal_rejects_invalid_input(
+    #[case] value: ScalarValue,
+    #[case] expected_error: &str,
+) -> DFResult<()> {
+    let values = [
+        value.clone(),
+        dictionary_scalar(value.clone()),
+        run_end_encoded_scalar(value.clone()),
+        dictionary_scalar(run_end_encoded_scalar(value.clone())),
+        union_scalar(value)?,
+    ];
+    let converter = DefaultExpressionConverter::default();
+    let schema = Schema::empty();
+
+    for value in values {
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Literal::new(value));
+        let error = converter.try_convert(&expr, &schema).unwrap_err();
+
+        assert!(error.to_string().contains(expected_error), "{error}");
+    }
+
+    Ok(())
 }
 
 #[rstest]
@@ -1823,6 +1861,31 @@ fn test_can_be_pushed_down_octet_length_unsupported_operand(test_schema: Schema)
     )) as Arc<dyn PhysicalExpr>;
 
     assert!(!converts(&octet_length, &test_schema)?);
+    Ok(())
+}
+
+#[rstest]
+#[case::plain(DataType::FixedSizeBinary(2))]
+#[case::dictionary(DataType::Dictionary(
+    Box::new(DataType::Int8),
+    Box::new(DataType::FixedSizeBinary(2)),
+))]
+fn test_octet_length_recognizer_declines_fixed_size_binary(
+    #[case] dtype: DataType,
+) -> DFResult<()> {
+    let schema = Schema::new(vec![Field::new("key", dtype, true)]);
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "octet_length",
+        Arc::new(ScalarUDF::from(OctetLengthFunc::new())),
+        vec![Arc::new(df_expr::Column::new("key", 0))],
+        Arc::new(Field::new("octet_length", DataType::Int32, true)),
+        Arc::new(ConfigOptions::new()),
+    ));
+    let session = VortexSession::default();
+    let ctx = Ctx::new(&schema, &session);
+
+    assert!(ConvertOctetLength::recognize(&expr, &ctx, None)?.is_none());
+
     Ok(())
 }
 

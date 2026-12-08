@@ -1035,9 +1035,18 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertOctetLength {
             DataType::Dictionary(_, value) => value.as_ref(),
             data_type => data_type,
         };
-        if !data_type.is_binary() && !data_type.is_string() {
+        if !matches!(
+            data_type,
+            DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+        ) {
             return Ok(None);
         }
+
         let field = Field::new("", expr.return_type().clone(), expr.nullable());
         let Some(dtype) = ctx.arrow_dtype(&field)? else {
             return Ok(None);
