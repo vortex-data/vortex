@@ -9,18 +9,20 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use futures::stream;
 use vortex_array::ArrayRef;
-use vortex_array::IntoArray;
+use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::aggregate_fn::fns::is_constant::is_constant;
 use vortex_array::aggregate_fn::fns::is_constant::supports_is_constant;
-use vortex_array::arrays::ConstantArray;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
+use self::row::repeat_row;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
+use crate::layouts::compressed::CompressorPlugin;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequenceId;
@@ -28,16 +30,17 @@ use crate::sequence::SequencePointer;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
+mod row;
+
 /// A strategy that writes a column with one value in all rows as a single constant chunk.
 ///
 /// Downstream strategies split a stream into blocks by row count and by uncompressed size. For a
 /// constant column, each block compresses to the same constant, so these splits only add chunks,
 /// segments and zone maps that have no use.
 ///
-/// This strategy reads chunks while they all hold the same value. If the stream ends in this
-/// state, it writes one [`ConstantArray`] with the `constant` strategy. If a chunk holds a
-/// different value, it gives the stream to the `child` strategy. The rows read until then go first,
-/// as one [`ConstantArray`].
+/// If all rows have the same value, the `constant` strategy writes one chunk.
+/// A single run can repeat a nested row with compressed child arrays.
+/// If a row has a different value, the `child` strategy receives the rows in the input sequence.
 ///
 /// While it reads, the strategy keeps only the sequence ID of the most recent chunk. It drops the
 /// earlier IDs, so that other columns can continue to write their segments.
@@ -45,6 +48,7 @@ use crate::sequence::SequentialStreamExt;
 pub struct ConstantStrategy {
     child: Arc<dyn LayoutStrategy>,
     constant: Arc<dyn LayoutStrategy>,
+    compressor: Option<Arc<dyn CompressorPlugin>>,
 }
 
 impl ConstantStrategy {
@@ -54,7 +58,14 @@ impl ConstantStrategy {
         Self {
             child: Arc::new(child),
             constant: Arc::new(constant),
+            compressor: None,
         }
+    }
+
+    /// Use this compressor for the data in one nested row before the writer repeats it.
+    pub fn with_compressor(mut self, compressor: Arc<dyn CompressorPlugin>) -> Self {
+        self.compressor = Some(compressor);
+        self
     }
 }
 
@@ -62,14 +73,17 @@ impl ConstantStrategy {
 struct ConstantRun {
     /// The sequence ID of the most recent chunk in the run.
     sequence_id: SequenceId,
-    scalar: Scalar,
+    /// This array contains one row. All rows in the run have the same value as this row.
+    row: ArrayRef,
     len: usize,
 }
 
 impl ConstantRun {
-    fn into_item(self) -> (SequenceId, ArrayRef) {
-        let array = ConstantArray::new(self.scalar, self.len).into_array();
-        (self.sequence_id, array)
+    fn matches(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        if chunk.dtype().is_nested() {
+            return all_non_distinct(&self.row, &chunk.slice(0..1)?, ctx);
+        }
+        Ok(self.row.execute_scalar(0, ctx)? == chunk.execute_scalar(0, ctx)?)
     }
 }
 
@@ -109,65 +123,66 @@ impl LayoutStrategy for ConstantStrategy {
                 break;
             }
 
-            let scalar = match chunk.as_constant() {
-                Some(scalar) => scalar.clone(),
-                None => chunk.execute_scalar(0, &mut exec_ctx)?,
-            };
-
-            match run.as_mut() {
-                None => {
-                    ctx.backpressure().record_constant(chunk.nbytes());
-                    run = Some(ConstantRun {
-                        sequence_id,
-                        scalar,
-                        len: chunk.len(),
-                    });
-                }
-                Some(current) if current.scalar == scalar => {
-                    ctx.backpressure().record_constant(chunk.nbytes());
-                    // Replacing the sequence ID drops the earlier one.
-                    current.sequence_id = sequence_id;
-                    current.len += chunk.len();
-                }
-                Some(_) => {
+            if let Some(current) = run.as_mut() {
+                if !current.matches(&chunk, &mut exec_ctx)? {
                     mismatch = Some((sequence_id, chunk));
                     break;
                 }
+                // Release the previous sequence ID to let other columns write their segments.
+                current.sequence_id = sequence_id;
+                current.len = current.len.checked_add(chunk.len()).ok_or_else(|| {
+                    vortex_err!("The constant column has more than usize::MAX rows")
+                })?;
+            } else {
+                run = Some(ConstantRun {
+                    sequence_id,
+                    row: chunk.slice(0..1)?,
+                    len: chunk.len(),
+                });
             }
+            ctx.backpressure()
+                .record_constant(input_buffer_bytes(&chunk));
         }
 
-        let Some((sequence_id, chunk)) = mismatch else {
-            // The stream ended, and all of its rows hold the same value.
-            let Some(run) = run else {
-                return self
-                    .child
-                    .write_stream(ctx, segment_sink, stream, eof, session)
-                    .await;
+        let prefix = if let Some(run) = run {
+            let compressor = if mismatch.is_none() {
+                self.compressor.clone()
+            } else {
+                None
             };
-
-            let constant_stream =
-                SequentialStreamAdapter::new(dtype, stream::iter([Ok(run.into_item())])).sendable();
-
+            let values = repeat_row(run.row, run.len, &mut exec_ctx, compressor).await?;
+            Some((run.sequence_id, values))
+        } else {
+            None
+        };
+        if mismatch.is_none()
+            && let Some(item) = prefix
+        {
+            let stream = SequentialStreamAdapter::new(dtype, stream::iter([Ok(item)])).sendable();
             return self
                 .constant
-                .write_stream(ctx, segment_sink, constant_stream, eof, session)
+                .write_stream(ctx, segment_sink, stream, eof, session)
                 .await;
-        };
+        }
 
-        // The column is not constant. The child gets the rows read so far, then the rest of the
-        // stream.
-        let prefix = run
-            .map(ConstantRun::into_item)
-            .into_iter()
-            .chain([(sequence_id, chunk)])
-            .map(Ok);
+        let replay = prefix.into_iter().chain(mismatch).map(Ok);
         let replayed =
-            SequentialStreamAdapter::new(dtype, stream::iter(prefix).chain(stream)).sendable();
-
+            SequentialStreamAdapter::new(dtype, stream::iter(replay).chain(stream)).sendable();
         self.child
             .write_stream(ctx, segment_sink, replayed, eof, session)
             .await
     }
+}
+
+// A constant array makes a Protobuf buffer when code reads its buffers.
+// Count only the buffers in the input before this operation.
+fn input_buffer_bytes(chunk: &ArrayRef) -> u64 {
+    chunk
+        .depth_first_traversal()
+        .filter(|array| array.as_constant().is_none())
+        .flat_map(|array| array.buffer_handles())
+        .map(|buffer| buffer.len() as u64)
+        .sum()
 }
 
 #[cfg(test)]

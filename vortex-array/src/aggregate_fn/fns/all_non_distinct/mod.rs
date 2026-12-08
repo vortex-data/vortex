@@ -98,6 +98,9 @@ pub fn all_non_distinct(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> V
     if shared_validity.true_count() == 0 {
         return Ok(true);
     }
+    if has_one_or_fewer_non_null_values(a.dtype()) {
+        return Ok(true);
+    }
 
     let validity = Validity::from_mask(shared_validity, a.dtype().nullability());
     let batch = StructArray::try_new(NAMES.clone(), vec![a.clone(), b.clone()], a.len(), validity)?
@@ -108,6 +111,30 @@ pub fn all_non_distinct(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> V
     let result = acc.finish()?;
 
     Ok(result.as_bool().value().unwrap_or(false))
+}
+
+/// If the result is `true`, the data type has zero or one possible non-null value.
+/// The storage type can have more possible values than the extension type.
+pub(super) fn has_one_or_fewer_non_null_values(dtype: &DType) -> bool {
+    match dtype {
+        DType::Null | DType::FixedSizeBinary(0, _) | DType::FixedSizeList(_, 0, _) => true,
+        DType::FixedSizeList(element, ..) => has_one_or_fewer_values(element),
+        DType::Struct(fields, _) => fields.field_dtypes().all(has_one_or_fewer_values),
+        DType::Union(variants, _) if variants.len() == 1 => {
+            variants.variants().all(|arm| has_one_or_fewer_values(&arm))
+        }
+        DType::Extension(ext) => has_one_or_fewer_non_null_values(ext.storage_dtype()),
+        _ => false,
+    }
+}
+
+/// Include null when the child type is nullable.
+fn has_one_or_fewer_values(dtype: &DType) -> bool {
+    match dtype {
+        DType::Null => true,
+        DType::Extension(ext) => has_one_or_fewer_values(ext.storage_dtype()),
+        _ => !dtype.is_nullable() && has_one_or_fewer_non_null_values(dtype),
+    }
 }
 
 static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["lhs", "rhs"]));
