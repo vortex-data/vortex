@@ -31,6 +31,7 @@ use rstest::rstest;
 use tempfile::tempdir;
 use tokio::sync::watch;
 use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
@@ -2324,6 +2325,62 @@ async fn test_spawn_writer_writes_between_pushes() -> VortexResult<()> {
 
     let summary = writer.finish().await?;
     assert_eq!(summary.size(), expected.len() as u64);
+    Ok(())
+}
+
+#[rstest]
+#[case::default_buffer(None, false)]
+#[case::small_buffer(Some(16 << 10), true)]
+#[case::no_buffer(Some(0), true)]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_column_buffer_bytes_writes_chunks_while_open(
+    #[case] column_buffer_bytes: Option<u64>,
+    #[case] expect_written_while_open: bool,
+) -> VortexResult<()> {
+    const CHUNK_ROWS: u64 = 1024;
+
+    fn keep_uncompressed(chunk: &ArrayRef, _ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        Ok(chunk.clone())
+    }
+
+    // A single column of 64 chunks of 8 KiB, 512 KiB in all: less than twice the default buffer,
+    // which therefore holds every chunk until the write finishes.
+    let chunks: Vec<ArrayRef> = (0..64)
+        .map(|i| PrimitiveArray::from_iter(i * CHUNK_ROWS..(i + 1) * CHUNK_ROWS).into_array())
+        .collect();
+    let dtype = chunks[0].dtype().clone();
+
+    let mut builder = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+        .with_compressor(keep_uncompressed)
+        .with_row_block_size(CHUNK_ROWS as usize)
+        .with_data_block_target_bytes(None);
+    if let Some(bytes) = column_buffer_bytes {
+        builder = builder.with_column_buffer_bytes(bytes);
+    }
+
+    let mut buf = ByteBufferMut::empty();
+    let mut writer = SESSION
+        .write_options()
+        .with_strategy(builder.build())
+        .writer(&mut buf, dtype.clone());
+    for chunk in &chunks {
+        writer.push(chunk.clone()).await?;
+    }
+    let written_while_open = writer.bytes_written() > crate::MAGIC_BYTES.len() as u64;
+    writer.finish().await?;
+    assert_eq!(written_while_open, expect_written_while_open);
+
+    let actual = SESSION
+        .open_options()
+        .open_buffer(buf)?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    let expected = ChunkedArray::try_new(chunks, dtype)?;
+    assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
+
     Ok(())
 }
 

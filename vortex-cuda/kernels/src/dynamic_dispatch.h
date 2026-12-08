@@ -221,10 +221,16 @@ union ScalarParams {
     struct ExtendParams {
         enum PTypeTag source_ptype; // narrower integer type being extended
     } extend;
+
+    /// FastLanes delta decode: undo per-chunk delta encoding in smem scratch.
+    struct DeltaParams {
+        uint64_t bases_ptr; // device pointer to chunk bases (FL_LANES<T> per chunk)
+        uint16_t offset;    // logical slice offset within the first chunk (0..1023)
+    } delta;
 };
 
 struct ScalarOp {
-    enum ScalarOpCode { FOR, ZIGZAG, ALP, DICT, CAST, EXTEND, ALPRD } op_code;
+    enum ScalarOpCode { FOR, ZIGZAG, ALP, DICT, CAST, EXTEND, ALPRD, DELTA } op_code;
     /// The PType this op produces. For type-preserving ops (FOR, ZIGZAG) this
     /// equals the input PType. For type-changing ops (ALP, DICT, CAST, EXTEND) this is
     /// the new output PType.

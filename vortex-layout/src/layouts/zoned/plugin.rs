@@ -104,13 +104,19 @@ impl LayoutPlugin for Zoned {
                 LayoutPlugin::id(self)
             );
         };
+        // The metadata stores one zone map, and writing only the first would lose the others.
+        let [zone_map] = layout.zone_maps() else {
+            vortex_bail!(
+                "A zoned layout with {} zone maps cannot be written as {}",
+                layout.zone_maps().len(),
+                LayoutPlugin::id(self)
+            );
+        };
         let metadata = ZonedMetadata {
-            zone_len: u32::try_from(layout.zone_map.zone_len())
-                .vortex_expect("Invalid zone length"),
-            aggregate_specs: aggregate_specs_from_fns(layout.zone_map.aggregate_fns())
-                .vortex_expect(
-                    "aggregate functions should be validated as serializable during build",
-                ),
+            zone_len: u32::try_from(zone_map.zone_len()).vortex_expect("Invalid zone length"),
+            aggregate_specs: aggregate_specs_from_fns(zone_map.aggregate_fns()).vortex_expect(
+                "aggregate functions should be validated as serializable during build",
+            ),
         };
         Ok(LayoutSerialization {
             serialized_id: LayoutPlugin::id(self),
@@ -142,16 +148,13 @@ impl LayoutPlugin for Zoned {
             // The session does not know one of the aggregates, so there is no zone map to prune
             // with: an empty table stands in for the zone table, which is never read.
             parts.children.child(0, parts.dtype)?;
-            let data = ZonedData {
-                zone_map: ZoneMapSpec::new(parts.dtype, metadata.zone_len as usize, Arc::new([])),
-            };
-            return Ok(parts.into_layout(self, data));
+            let zone_map = ZoneMapSpec::new(parts.dtype, metadata.zone_len as usize, Arc::new([]));
+            return Ok(parts.into_layout(self, ZonedData::try_new([zone_map])?));
         };
         let zone_map = ZoneMapSpec::new(parts.dtype, metadata.zone_len as usize, aggregate_fns);
         parts.children.child(0, parts.dtype)?;
         parts.children.child(1, zone_map.table_dtype())?;
-        let data = ZonedData { zone_map };
-        Ok(parts.into_layout(self, data))
+        Ok(parts.into_layout(self, ZonedData::try_new([zone_map])?))
     }
 
     fn is_indivisible(&self) -> bool {
@@ -329,7 +332,7 @@ mod tests {
 
         // An unknown aggregate disables zoned pruning while leaving the data child readable, so
         // the index is ignored rather than turned into a hard read error.
-        assert!(!layout.zone_map.is_readable());
+        assert!(!layout.zone_maps()[0].is_readable());
         Ok(())
     }
 

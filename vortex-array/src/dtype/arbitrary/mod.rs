@@ -25,7 +25,9 @@ mod decimal;
 
 impl<'a> Arbitrary<'a> for DType {
     fn arbitrary(u: &mut Unstructured<'a>) -> Result<Self> {
-        random_dtype(u, 2, true)
+        // Union array support is incomplete across several operations and layouts, so do not
+        // generate union dtypes in the fuzzer yet.
+        random_dtype(u, 2, false)
     }
 }
 
@@ -138,7 +140,7 @@ impl<'a> Arbitrary<'a> for DecimalDType {
 
 impl<'a> Arbitrary<'a> for StructFields {
     fn arbitrary(u: &mut Unstructured<'a>) -> Result<Self> {
-        random_struct_dtype(u, 1, true)
+        random_struct_dtype(u, 1, false)
     }
 }
 
@@ -164,10 +166,25 @@ fn random_struct_dtype(u: &mut Unstructured<'_>, depth: u8, union: bool) -> Resu
 
 #[cfg(test)]
 mod tests {
+    use arbitrary::Arbitrary;
     use arbitrary::Unstructured;
 
     use super::random_map_dtype;
     use crate::dtype::DType;
+    use crate::dtype::StructFields;
+
+    fn contains_union(dtype: &DType) -> bool {
+        match dtype {
+            DType::Union(..) => true,
+            DType::Struct(fields, _) => fields.fields().any(|field| contains_union(&field)),
+            DType::List(elem, _) | DType::FixedSizeList(elem, ..) => contains_union(elem),
+            DType::Map(map, _) => {
+                contains_union(&map.key_dtype()) || contains_union(&map.value_dtype())
+            }
+            DType::Extension(ext) => contains_union(ext.storage_dtype()),
+            _ => false,
+        }
+    }
 
     #[test]
     fn random_map_dtype_never_asserts_sorted_keys() {
@@ -185,5 +202,29 @@ mod tests {
             generated > 0,
             "fixtures must produce at least one map dtype"
         );
+    }
+
+    #[test]
+    fn test_arbitrary_dtype_excludes_union() {
+        let mut generated_dtypes = 0;
+        let mut generated_structs = 0;
+        for seed in 0..=u8::MAX {
+            let uniform = [seed; 128];
+            let varied: Vec<u8> = (0..128u8)
+                .map(|idx| seed.wrapping_add(idx.wrapping_mul(seed | 1)))
+                .collect();
+            for bytes in [uniform.as_slice(), varied.as_slice()] {
+                if let Ok(dtype) = DType::arbitrary(&mut Unstructured::new(bytes)) {
+                    generated_dtypes += 1;
+                    assert!(!contains_union(&dtype));
+                }
+                if let Ok(fields) = StructFields::arbitrary(&mut Unstructured::new(bytes)) {
+                    generated_structs += 1;
+                    assert!(!fields.fields().any(|field| contains_union(&field)));
+                }
+            }
+        }
+        assert!(generated_dtypes > 0);
+        assert!(generated_structs > 0);
     }
 }

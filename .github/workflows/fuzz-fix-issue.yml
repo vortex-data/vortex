@@ -1,11 +1,5 @@
 name: Fuzzer Fix Automation
 
-# One attempt per issue at a time. A newer attempt waits for the running one
-# instead of cancelling it, so a session that is close to done is not thrown
-# away, and the attempts never write the shared status comment at the same time.
-# Distinct from the caller's `fuzzer-fix-<issue>` group: this reusable workflow
-# runs inside the caller's run, so sharing the name would deadlock it on its own
-# parent.
 concurrency:
   group: fuzzer-fix-automation-${{ inputs.issue_number || github.run_id }}
   cancel-in-progress: false
@@ -14,69 +8,42 @@ on:
   workflow_dispatch:
     inputs:
       issue_number:
-        description: "Issue number to analyze and fix"
         required: true
-        # Use string, not number: a `number` input is rendered as a float in
-        # expression interpolation (e.g. `8189` becomes `8189.0`), which breaks
-        # `gh issue view`, the fix branch name, and every issue comment.
+        # number is rendered as float, 8189 -> 8189.0, useless for issues
         type: string
   workflow_call:
     inputs:
       issue_number:
-        description: "Issue number to analyze and fix"
         required: true
-        # See the workflow_dispatch note above: string avoids the `8189.0`
-        # float rendering. The `issues` caller passes
-        # `github.event.issue.number`, which coerces cleanly to a string.
         type: string
 
 env:
   NIGHTLY_TOOLCHAIN: nightly-2026-11-13
-  # Renders review.json findings as a Markdown list.
+  # Renders review.json findings in markdown
   FINDINGS_JQ: >-
     .findings[]? | "- **\(.severity)** `\(.file)\(if .line then ":\(.line)" else "" end)`: \(.issue)"
 
 jobs:
   attempt-fix:
     name: "Attempt to Fix Fuzzer Crash"
-    # A called reusable workflow inherits the caller's github.event_name, so the
-    # job sees the caller's event, never "workflow_call". Allow each caller:
-    # - workflow_dispatch: a manual run of this workflow or of a fuzz-* workflow.
-    # - workflow_run: the in-pipeline attempt-fix job in fuzz-run.yml, which
-    #   the fuzz-* workflows start after each Fuzz Build on the default branch
-    #   (workflow_run always sets github.ref to the default branch, so check
-    #   head_branch explicitly to avoid autofixing feature-branch crashes against develop).
-    # - issues: fuzz-fix-labeled-issue.yml.
-    # The write federation rule trusts this workflow on the default branch.
-    # To handle a crash reported on another ref, dispatch this workflow on the
-    # default branch with the crash issue number.
     if: >-
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'workflow_run' &&
-        github.event.workflow_run.head_branch == github.event.repository.default_branch) ||
-       github.event_name == 'issues')
+        !startsWith(github.event_name, 'pull_request') &&
+      (github.event_name != 'workflow_run' ||
+       github.event.workflow_run.head_branch == github.event.repository.default_branch)
 
     runs-on: ubuntu-latest
-    # The fix session builds the fuzz target, runs tests and clippy, and runs up
-    # to three reviews, each of which repeats those checks.
     timeout-minutes: 180
 
     environment:
-      # The GitHub App private key lives only in this environment, so only this
-      # job can mint an App installation token. Using the App token (not
-      # GITHUB_TOKEN) means the draft PR opened below triggers normal CI.
       name: claude-automation
       deployment: false
 
     permissions:
-      # actions: read is needed to download the crash artifact. GITHUB_TOKEN
-      # only reads and comments: the fix branch and its pull request are pushed
-      # with an App token that is minted after the review approves the fix.
+      # Needed to download crash artifact
       actions: read
       contents: read
       issues: write
-      # Read-only, to skip issues that already have an open fix pull request.
       pull-requests: read
       id-token: write
 
@@ -84,22 +51,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
-          # Don't leave the built-in GITHUB_TOKEN in git config; the fix is
-          # committed and pushed with the App token so its PR triggers CI.
           persist-credentials: false
 
-      - name: Copy the scripts out of the checkout
-        run: cp -r .github/scripts/fuzz/fix "$RUNNER_TEMP/fuzz-fix-ci"
+      - run: cp -r .github/scripts/fuzz/fix "$RUNNER_TEMP/fuzz-fix-ci"
 
-      # Everything this job downloads or logs goes to WORK_DIR, outside the
-      # checkout, so the commit step can stage new source files without picking
-      # up crash inputs, logs or the review verdict.
-      #
-      # The issue title and body are untrusted input: a person can edit them at
-      # any time before this job reads them. Thus, no script in this workflow
-      # contains an Actions expression that carries issue data. Each script gets
-      # its data from `env` or from a file, so the shell never parses issue data
-      # as code.
       - name: Fetch issue details
         id: fetch_issue
         env:
@@ -109,9 +64,6 @@ jobs:
           WORK_DIR: ${{ runner.temp }}/fuzz-fix
         run: "$RUNNER_TEMP/fuzz-fix-ci/fetch-issue.sh"
 
-      # Every attempt reports its status in one comment on the issue, found by its
-      # comment tag. Each attempt replaces the previous attempt's status, and the
-      # last step below replaces "started" with the result.
       - name: Post started status
         id: status_started
         uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b  # v3
@@ -119,27 +71,17 @@ jobs:
           pr-number: ${{ inputs.issue_number }}
           comment-tag: fuzzer-fix-status
           message: |
-            ## 🤖 Fuzzer fix: 🔄 started
-
-            An automated fix attempt is running for this issue. This comment is updated
-            when it finishes.
-
-            [Run ${{ github.run_id }}, attempt ${{ github.run_attempt }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · started ${{ steps.fetch_issue.outputs.started_at }}
-
+            Fuzzer fix started. This comment will update when it finishes.
+            [Run ${{ github.run_id }}, attempt ${{ github.run_attempt }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+            Started ${{ steps.fetch_issue.outputs.started_at }}
             <!-- fuzzer-fix-state: started -->
 
-      - name: Extract crash details from issue
+      - name: Extract crash details
         id: extract
         env:
           WORK_DIR: ${{ runner.temp }}/fuzz-fix
-          # The fetch step deletes issue.json, so read the title from its output.
-          ISSUE_TITLE: ${{ steps.fetch_issue.outputs.issue_title }}
         run: "$RUNNER_TEMP/fuzz-fix-ci/extract-crash.sh"
 
-      # A fix session takes 15-30 minutes, so don't start one for an issue that
-      # already has an open fix pull request. A closed one doesn't count: the
-      # fix may have been superseded or rejected, and a new attempt can open a
-      # new pull request from the same branch.
       - name: Check for an open fix pull request
         id: open_pr
         env:
@@ -160,14 +102,14 @@ jobs:
           WORK_DIR: ${{ runner.temp }}/fuzz-fix
         run: "$RUNNER_TEMP/fuzz-fix-ci/download-crash.sh"
 
-      # Two toolchains: `cargo test` and `cargo clippy` use the stable toolchain
-      # pinned in rust-toolchain.toml, and cargo-fuzz and rustfmt need the nightly.
+      # cargo test/clippu use stable
       - name: Setup Rust (stable)
         if: steps.open_pr.outputs.exists == 'false'
         uses: ./.github/actions/setup-rust
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # cargo fuzz and rustfmt need nightly
       - name: Setup Rust (nightly)
         if: steps.open_pr.outputs.exists == 'false'
         uses: ./.github/actions/setup-rust
@@ -206,9 +148,6 @@ jobs:
           WORK_DIR: ${{ runner.temp }}/fuzz-fix
         run: "$RUNNER_TEMP/fuzz-fix-ci/reproduce.sh"
 
-      # The Claude session gets a token that can only comment on issues, so the
-      # review gate does not rest on the prompt alone: the session cannot push
-      # or open a pull request even if it tries.
       - name: Generate GitHub App token for the Claude session
         id: app-token
         if: steps.reproduce.outputs.crash_reproduced == 'true'
@@ -240,20 +179,13 @@ jobs:
           BASH_MAX_TIMEOUT_MS: "2400000"
         uses: anthropics/claude-code-action@f3b070c88125d33dbae5653df5f143101d4ea9dc  # v1.0.276
         with:
-          # This job runs in the claude-automation environment, so the OIDC subject is
-          # `environment:claude-automation`. Only the `vortex-claude-write` rule matches
-          # that subject. The `vortex-claude-ci` rule fails the token exchange with 401.
-          # The write rule also requires this workflow as `job_workflow_ref`. If you
-          # rename this file, update the rule, or the token exchange fails with 401.
+          # If you rename this file, update the rule, or token exchange will fail
           anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_WRITE }}
           anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           anthropic_service_account_id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           github_token: ${{ steps.app-token.outputs.token }}
           show_full_output: true
           prompt: ${{ steps.prompt.outputs.text }}
-          # Opus 5.5 defaults to medium effort. This job runs rarely and a wrong fix
-          # costs a maintainer's review, so it runs at high. The review skill sets
-          # its own model, effort and tools in .claude/skills/fuzz-fix-review/SKILL.md.
           claude_args: |
             --model claude-opus-5-5
             --permission-mode default
@@ -262,8 +194,6 @@ jobs:
             --add-dir ${{ runner.temp }}/fuzz-fix
             --allowedTools "Read,Write,Edit,Glob,Grep,Agent,Skill(fuzz-fix-review),Skill(fuzz-fix-review *),Bash(cargo:*),Bash(RUST_BACKTRACE=* cargo:*),Bash(git diff:*),Bash(git status:*),Bash(git show:*),Bash(git log:*),Bash(git blame:*),Bash(git grep:*),Bash(gh issue comment:*),Bash(find:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(xxd:*),Bash(jq:*)"
 
-      # Job logs expire after about 90 days, so keep the session transcript as an
-      # artifact for longer and put the numbers that explain a run in the summary.
       - name: Record the Claude session
         id: session
         if: ${{ !cancelled() && steps.claude.outcome != 'skipped' }}
@@ -280,9 +210,6 @@ jobs:
           retention-days: 90
           overwrite: true
 
-      # The steps below run even when the Claude step fails, for example at the
-      # turn limit, because the review verdict alone decides whether a pull request
-      # is opened.
       - name: Check that Claude commented on the issue
         if: ${{ !cancelled() && steps.reproduce.outputs.crash_reproduced == 'true' }}
         env:
@@ -298,8 +225,6 @@ jobs:
         if: ${{ !cancelled() && steps.reproduce.outputs.crash_reproduced == 'true' }}
         run: "$RUNNER_TEMP/fuzz-fix-ci/stage-fix.sh"
 
-      # The verdict counts only if it approves, every check passed, and no staged
-      # file changed after the reviewer wrote it.
       - name: Read review verdict
         id: review
         if: ${{ !cancelled() && steps.reproduce.outputs.crash_reproduced == 'true' }}
@@ -352,8 +277,6 @@ jobs:
 
       - name: Open draft pull request for fix branch
         id: pr
-        # The App token ensures the PR triggers normal CI; a draft keeps the
-        # fuzzer firehose low-noise until a maintainer marks it ready.
         if: ${{ !cancelled() && steps.commit.outputs.branch != '' }}
         env:
           GH_TOKEN: ${{ steps.push-token.outputs.token }}
@@ -367,8 +290,6 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: "$RUNNER_TEMP/fuzz-fix-ci/open-pr.sh"
 
-      # Runs after every outcome, cancellation included, so the status comment
-      # never stays at "started". The first matching case wins.
       - name: Write final status
         id: status_final
         if: ${{ always() && steps.status_started.outcome == 'success' }}

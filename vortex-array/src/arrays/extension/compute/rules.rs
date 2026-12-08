@@ -71,8 +71,12 @@ impl ArrayReduceRule<Extension> for ExtensionDictRule {
             return Ok(None);
         };
 
-        let codes = dict.codes().clone();
         let values = dict.values();
+        if !values.dtype().is_nullable() && !array.ext_dtype().has_non_nullable_form() {
+            return Ok(None);
+        }
+
+        let codes = dict.codes().clone();
         let ext_values = ExtensionArray::new(
             array
                 .ext_dtype()

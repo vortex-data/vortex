@@ -94,6 +94,7 @@ use crate::persistent::pruning::FilePruner;
 use crate::persistent::pruning::FilePruningCache;
 use crate::persistent::reader::VortexReaderFactory;
 use crate::persistent::stream::PrunableStream;
+use crate::v2::dynamic_filters::DynamicFilterParts;
 use crate::v2::dynamic_filters::convert_dynamic_filter;
 
 #[derive(Clone)]
@@ -146,7 +147,7 @@ pub(crate) struct VortexOpener {
     /// The Vortex expression of each dynamic filter of `filter`, converted once for every file
     /// and partition of the scan. Sharing it lets the scan cache of each file keep the filter's
     /// plans for every partition that scans the file.
-    pub dynamic_filters: Arc<DashMap<DynamicFilterKey, Expression>>,
+    pub dynamic_filters: Arc<DashMap<DynamicFilterKey, DynamicFilterParts>>,
     /// Whether the query has output ordering specified
     pub has_output_ordering: bool,
 
@@ -169,7 +170,12 @@ impl VortexOpener {
     /// The predicate without its dynamic filters, and each dynamic filter's columns and Vortex
     /// expression. A dynamic filter is converted once, against the table schema, for the whole
     /// scan.
-    fn split_dynamic_filters(&self) -> (Option<PhysicalExprRef>, Vec<(Vec<String>, Expression)>) {
+    fn split_dynamic_filters(
+        &self,
+    ) -> (
+        Option<PhysicalExprRef>,
+        Vec<(Vec<String>, DynamicFilterParts)>,
+    ) {
         let Some(filter) = &self.filter else {
             return (None, Vec::new());
         };
@@ -474,16 +480,23 @@ impl FileOpener for VortexOpener {
             let exact_filters = native_filters.clone();
             // The operator that produces a dynamic filter enforces it exactly, so the scan
             // evaluates it only where the file has every column it reads.
+            let dynamic_filters = dynamic_filters
+                .iter()
+                .filter(|(columns, _)| {
+                    columns.iter().all(|column| {
+                        this_file_schema.field_with_name(column).is_ok()
+                            && !literal_value_cols.contains_key(column)
+                    })
+                })
+                .map(|(_, parts)| parts)
+                .collect::<Vec<_>>();
+            native_filters.extend(dynamic_filters.iter().map(|parts| parts.converted.clone()));
+            // The scan evaluates conjuncts in this order until it has measured how selective
+            // they are, and the residuals, which DataFusion evaluates, cost the most per row.
             native_filters.extend(
                 dynamic_filters
                     .iter()
-                    .filter(|(columns, _)| {
-                        columns.iter().all(|column| {
-                            this_file_schema.field_with_name(column).is_ok()
-                                && !literal_value_cols.contains_key(column)
-                        })
-                    })
-                    .map(|(_, expression)| expression.clone()),
+                    .filter_map(|parts| parts.residual.clone()),
             );
             let residual_filter = conjunction_opt(residual_filters);
             let native_filter = and_collect(native_filters)
@@ -956,6 +969,7 @@ mod tests {
     use datafusion_common::Statistics;
     use datafusion_common::arrow::compute::concat_batches;
     use datafusion_common::assert_batches_eq;
+    use datafusion_common::config::ConfigOptions;
     use datafusion_common::stats::Precision;
     use datafusion_datasource::file::FileSource;
     use datafusion_datasource::file_groups::FileGroup;
@@ -977,6 +991,7 @@ mod tests {
     use object_store::path::Path;
     use rstest::rstest;
     use vortex::VortexSessionDefault;
+    use vortex::array::optimizer::kernels::ArrayKernelsExt;
     use vortex::buffer::Buffer;
     use vortex::dtype::Nullability;
     use vortex::dtype::PType;
@@ -995,6 +1010,7 @@ mod tests {
     use vortex::layout::scan::metrics::ScanMetrics;
     use vortex::metrics::DefaultMetricsRegistry;
     use vortex::metrics::MetricValue;
+    use vortex::scalar_fn::ScalarFnVTable;
     use vortex::scan::selection::Selection;
     use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
     use vortex::session::VortexSession;
@@ -1008,6 +1024,7 @@ mod tests {
     use crate::common_tests::TestSessionContext;
     use crate::convert::exprs::DefaultExpressionConverter;
     use crate::persistent::reader::DefaultVortexReaderFactory;
+    use crate::v2::residual::ResidualPredicate;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::default);
 
@@ -2638,6 +2655,63 @@ mod tests {
         let folded = fold_filter_equalities(projection(expr.clone()), &[filter], &scope());
 
         assert_eq!(folded, projection(expr));
+    }
+
+    /// A V2 scan evaluates the conjuncts of a dynamic filter that Vortex cannot convert, in the
+    /// session of the source that the filter was pushed to.
+    #[tokio::test]
+    async fn test_v2_scan_evaluates_unconvertible_dynamic_filter() -> anyhow::Result<()> {
+        let ctx = TestSessionContext::default();
+        let path = "residual.vortex";
+        let batch = record_batch!(("a", Int32, (0..100).map(Some).collect::<Vec<_>>()))?;
+        ctx.write_arrow_batch(path, &batch).await?;
+        let file = PartitionedFile::from(ctx.store.head(&Path::from(path)).await?);
+
+        // No other source has registered residual predicates with a new session.
+        let session = VortexSession::default();
+        let source = VortexSource::new(TableSchema::from(batch.schema()), session.clone())
+            .with_options(VortexTableOptions {
+                scan_v2: true,
+                ..Default::default()
+            });
+        assert!(session.kernels().has_execute(ResidualPredicate.id()));
+
+        let column = Arc::new(df_expr::Column::new("a", 0)) as PhysicalExprRef;
+        let dynamic = Arc::new(df_expr::DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&column)],
+            df_expr::lit(true),
+        ));
+        let source = source
+            .try_pushdown_filters(
+                vec![Arc::clone(&dynamic) as PhysicalExprRef],
+                &ConfigOptions::new(),
+            )?
+            .updated_node
+            .ok_or_else(|| anyhow::anyhow!("expected updated VortexSource"))?;
+        // `a % 20 = 10`, which Vortex does not convert.
+        dynamic.update(Arc::new(df_expr::BinaryExpr::new(
+            Arc::new(df_expr::BinaryExpr::new(
+                column,
+                Operator::Modulo,
+                df_expr::lit(20_i32),
+            )),
+            Operator::Eq,
+            df_expr::lit(10_i32),
+        )))?;
+
+        let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+            .with_file_group(FileGroup::new(vec![file]))
+            .build();
+        let batches = collect(
+            DataSourceExec::from_data_source(config),
+            ctx.session.task_ctx(),
+        )
+        .await?;
+        assert_eq!(
+            concat_batches(&batch.schema(), &batches)?,
+            record_batch!(("a", Int32, [10, 30, 50, 70, 90]))?
+        );
+        Ok(())
     }
 
     #[tokio::test]
