@@ -11570,6 +11570,7 @@ dependencies = [
  "vortex-array",
  "vortex-arrow",
  "vortex-json",
+ "vortex-onpair",
  "vortex-tensor",
  "vortex-utils",
 ]
