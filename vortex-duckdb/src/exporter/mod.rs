@@ -34,6 +34,7 @@ use vortex::array::arrays::Constant;
 use vortex::array::arrays::Dict;
 use vortex::array::arrays::List;
 use vortex::array::arrays::StructArray;
+use vortex::array::arrays::chunked::ChunkedArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::buffer::BitChunks;
 use vortex::encodings::fastlanes::RLE;
@@ -231,6 +232,23 @@ fn cached_values_dict(
     )?;
     cache.dict_cache.insert(key, (values, dict.clone()));
     Ok(dict)
+}
+
+/// Whether [`new_array_exporter_with_flatten`] handles `array` with a dedicated exporter instead
+/// of falling through to [`canonical::new_exporter`].
+pub(crate) fn has_specialized_exporter(array: &ArrayRef, flatten: bool) -> bool {
+    if let Some(chunked) = array.as_opt::<Chunked>() {
+        return chunked
+            .chunks()
+            .iter()
+            .any(|chunk| has_specialized_exporter(chunk, flatten));
+    }
+
+    array.is::<Constant>()
+        || array.is::<Sequence>()
+        || array.is::<Dict>()
+        || array.is::<List>()
+        || (!flatten && (array.is::<RunEnd>() || array.is::<RLE>()))
 }
 
 /// Create a DuckDB exporter for the given Vortex array.
