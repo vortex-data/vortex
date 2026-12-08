@@ -46,6 +46,7 @@ use vortex_session::VortexSession;
 use crate::ArrayExprExt;
 use crate::fill_null;
 use crate::get_item;
+use crate::is_not_null;
 use crate::lit;
 use crate::root;
 
@@ -281,6 +282,22 @@ fn simplify_non_nullable_input_keeps_nullable_dtype() -> VortexResult<()> {
 
     assert_eq!(bound.dtype(), &input.as_nullable());
     assert_eq!(optimized.dtype(), bound.dtype());
+    Ok(())
+}
+
+#[test]
+fn optimized_is_not_null_ignores_null_fill_of_non_nullable_input() -> VortexResult<()> {
+    let data = BoolArray::from_iter([true]).into_array();
+    let fill = Scalar::null(DType::Bool(Nullability::Nullable));
+    let expr = is_not_null(fill_null(lit(false), lit(fill)))
+        .bind(data.dtype())?
+        .optimize_recursive()?;
+
+    assert_arrays_eq!(
+        data.apply_bound(&expr)?,
+        BoolArray::from_iter([true]),
+        &mut SESSION.create_execution_ctx()
+    );
     Ok(())
 }
 

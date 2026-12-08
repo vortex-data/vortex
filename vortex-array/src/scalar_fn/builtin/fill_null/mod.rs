@@ -224,8 +224,12 @@ impl ScalarFnVTable for FillNull {
         _options: &Self::Options,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
-        // After fill_null, the result validity depends on the fill value's nullability.
-        // If fill_value is non-nullable, the result is always valid.
+        // A non-nullable input has no nulls to fill, so the fill value never reaches the result.
+        if !node.child(0).node_dtype()?.is_nullable() {
+            return Ok(ReduceNodeValidity::Reduced(node.new_constant(true.into())));
+        }
+        // Otherwise every null of the input is replaced by the fill value, so the result is valid
+        // where the fill value is.
         Ok(ReduceNodeValidity::Reduced(is_not_null_node(
             &node.child(1),
         )?))
