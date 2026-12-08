@@ -545,6 +545,53 @@ fn test_nested_nullable_fsl_bounds_recursive_trials() -> VortexResult<()> {
     Ok(())
 }
 
+/// Nullable fixed-size lists nested `depth` deep over `rows` rows whose leaf values are distinct.
+fn nested_nullable_fsl(depth: usize, rows: usize) -> ArrayRef {
+    let mut current = PrimitiveArray::from_iter((0..rows as u64).map(|i| i * i)).into_array();
+    for level in 0..depth {
+        let validity = Validity::Array(
+            BoolArray::from_iter((0..rows).map(|i| ((i >> level) & 1) == 0)).into_array(),
+        );
+        current = FixedSizeListArray::new(current, 1, validity, rows).into_array();
+    }
+    current
+}
+
+/// An array small enough to be compressed whole during estimation must not try the sparse scheme
+/// at every nesting level of every trial, which doubles the work per level.
+#[test]
+fn test_small_nested_nullable_fsl_bounds_recursive_trials() -> VortexResult<()> {
+    static LEAF: PrimitiveProbe = PrimitiveProbe::new("test.small_nested_leaf", PType::U64, false);
+    LEAF.reset();
+    let comp = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(&FixedSizeListSparseScheme)
+        .with_new_scheme(&LEAF)
+        .build();
+
+    let depth = 8usize;
+    assert_roundtrip(&comp, &nested_nullable_fsl(depth, 1_000))?;
+    let calls = LEAF.calls.load(Ordering::Relaxed);
+    assert!(
+        calls <= 2 * depth + 1,
+        "expected <= {} leaf calls, saw {calls}",
+        2 * depth + 1
+    );
+    Ok(())
+}
+
+/// A whole-input trial that compresses to zero bytes is a real result, not a sampling artifact.
+#[test]
+fn test_small_runs_of_a_sequence_use_run_end() -> VortexResult<()> {
+    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .unrestricted()
+        .build();
+    let input = PrimitiveArray::from_iter((0..1_000u32).map(|i| i / 50)).into_array();
+    let result = assert_roundtrip(&compressor, &input)?;
+    assert!(result.is::<RunEnd>(), "{}", result.encoding_id());
+    assert_eq!(result.nbytes(), 0);
+    Ok(())
+}
+
 #[test]
 fn test_temporal_avoids_full_storage_compression() -> VortexResult<()> {
     static PROBE: PrimitiveProbe = PrimitiveProbe::new("test.temporal_probe", PType::I64, false);

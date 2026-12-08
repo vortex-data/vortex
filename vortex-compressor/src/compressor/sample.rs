@@ -356,7 +356,9 @@ pub(crate) fn estimate_compression_ratio_with_sampling(
     compress_ctx: CompressorContext,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<EstimateScore> {
-    Ok(estimate_with_sampling(compressor, scheme, data, compress_ctx, exec_ctx)?.0)
+    // The output is discarded, so this is a trial even when it compresses the whole input.
+    let trial_ctx = compress_ctx.with_trial();
+    Ok(estimate_with_sampling(compressor, scheme, data, trial_ctx, exec_ctx)?.0)
 }
 
 /// Like [`estimate_compression_ratio_with_sampling`], and when estimation compresses the full
@@ -378,6 +380,8 @@ pub(super) fn estimate_with_sampling(
     }
 
     let whole_input = uses_whole_input(data, &compress_ctx);
+    // A trial over the whole array that is not itself a subsample measures the real output.
+    let exact = whole_input && !compress_ctx.is_sample();
     let error_ctx = trace::enabled_error_context(&compress_ctx);
     // Only mark the trial as a sample when `sample.data` is actually a subsample; otherwise this
     // compresses the full input directly, so schemes and their children should run in normal mode
@@ -412,7 +416,13 @@ pub(super) fn estimate_with_sampling(
             data.array().len(),
         )
     };
-    let score = EstimateScore::from_sample_sizes(sample.before, after);
+    let score = if exact && after == 0 {
+        // A zero-byte output is then the real result rather than a sample that missed the array's
+        // values. Score it as the best finite ratio.
+        EstimateScore::FiniteCompression(sample.before as f64)
+    } else {
+        EstimateScore::from_sample_sizes(sample.before, after)
+    };
 
     if matches!(score, EstimateScore::ZeroBytes) {
         trace::zero_byte_sample_result(scheme.id(), sample.before);
