@@ -60,7 +60,7 @@ impl LayoutStrategy for ChunkedLayoutStrategy {
                 let chunk_eof = eof.split_off();
 
                 let chunk_strategy = Arc::clone(&chunk_strategy);
-                let ctx = ctx.clone();
+                let ctx = ctx.clone().without_plan_reuse_scope();
                 let segment_sink = Arc::clone(&segment_sink);
                 let dtype = dtype2.clone();
                 let session = session.clone();
