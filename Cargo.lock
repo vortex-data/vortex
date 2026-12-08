@@ -11091,6 +11091,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-compute",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-utils",

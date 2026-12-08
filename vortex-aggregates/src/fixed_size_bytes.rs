@@ -6,6 +6,8 @@
 //! This is the storage of byte-string extension types such as UUID, so order-based aggregates can
 //! support it without implementing general list comparison.
 
+use std::ops::Range;
+
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -29,7 +31,6 @@ pub(crate) fn is_fixed_size_bytes(dtype: &DType) -> bool {
 pub(crate) struct FixedSizeBytes {
     elements: PrimitiveArray,
     size: usize,
-    len: usize,
 }
 
 impl FixedSizeBytes {
@@ -41,13 +42,12 @@ impl FixedSizeBytes {
         Ok(Self {
             elements: array.elements().clone().execute::<PrimitiveArray>(ctx)?,
             size: array.list_size() as usize,
-            len: array.len(),
         })
     }
 
-    /// Every value in order, including the values of null lists.
-    pub(crate) fn values(&self) -> impl Iterator<Item = &[u8]> {
+    /// The requested rows in order, including the values of null lists.
+    pub(crate) fn values(&self, rows: Range<usize>) -> impl Iterator<Item = &[u8]> {
         let bytes = self.elements.as_slice::<u8>();
-        (0..self.len).map(move |index| &bytes[index * self.size..(index + 1) * self.size])
+        rows.map(move |index| &bytes[index * self.size..(index + 1) * self.size])
     }
 }
