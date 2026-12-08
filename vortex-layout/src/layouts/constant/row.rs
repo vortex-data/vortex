@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use vortex_array::ArrayRef;
-use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::RecursiveCanonical;
@@ -15,14 +14,12 @@ use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::MapArray;
-use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
-use vortex_array::arrays::listview::ListViewRebuildMode;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
 use vortex_buffer::buffer;
@@ -59,13 +56,7 @@ async fn encode_nested_row(
     ctx: &mut ExecutionCtx,
     compressor: Option<Arc<dyn CompressorPlugin>>,
 ) -> VortexResult<ArrayRef> {
-    let canonical = row.execute::<Canonical>(ctx)?;
-    let row = canonical
-        .compact(ctx)?
-        .into_array()
-        .execute::<RecursiveCanonical>(ctx)?
-        .0
-        .into_array();
+    let row = row.execute::<RecursiveCanonical>(ctx)?.0.into_array();
     if let Some(compressor) = compressor {
         let mut exec = ctx.session().create_execution_ctx();
         ctx.session()
@@ -148,18 +139,11 @@ fn compress_list(
     compressor: &dyn CompressorPlugin,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ListViewArray> {
-    let list = list.rebuild(ListViewRebuildMode::TrimElements, ctx)?;
     let elements = compress_children(list.elements(), compressor, ctx)?;
     ListViewArray::try_new(
         elements,
-        list.offsets()
-            .clone()
-            .execute::<PrimitiveArray>(ctx)?
-            .into_array(),
-        list.sizes()
-            .clone()
-            .execute::<PrimitiveArray>(ctx)?
-            .into_array(),
+        list.offsets().clone(),
+        list.sizes().clone(),
         list.validity()?,
         ctx,
     )
