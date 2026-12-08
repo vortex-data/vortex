@@ -172,8 +172,8 @@ struct ScannedBounds {
     is_strict_sorted: bool,
 }
 
-/// Executes `array` to a [`PrimitiveArray`] and scans its elements once, caching `Min`, `Max`
-/// and `NullCount`.
+/// Executes `array` to a [`PrimitiveArray`] and scans its elements once, caching `Min`, `Max`,
+/// `NullCount`, `IsSorted` and `IsStrictSorted`.
 fn scan_array(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ScannedBounds> {
     let primitive = array.clone().execute::<PrimitiveArray>(ctx)?;
     let mask = PrimitiveArrayExt::validity(&primitive).execute_mask(primitive.len(), ctx)?;
@@ -186,6 +186,12 @@ fn scan_array(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ScannedB
 
     match_each_integer_ptype!(array.dtype().as_ptype(), |P| {
         let scanned = scan(primitive.as_slice::<P>(), &mask);
+        stats.set(Stat::IsSorted, Precision::exact(scanned.is_sorted));
+        stats.set(
+            Stat::IsStrictSorted,
+            Precision::exact(scanned.is_strict_sorted),
+        );
+
         let bounds = scanned.bounds.map(|(min, max)| {
             stats.set(Stat::Min, Precision::exact(min));
             stats.set(Stat::Max, Precision::exact(max));
@@ -291,7 +297,11 @@ mod tests {
         );
         assert_eq!(
             array.statistics().get_as::<bool>(Stat::IsSorted),
-            Precision::Absent
+            Precision::exact(true)
+        );
+        assert_eq!(
+            array.statistics().get_as::<bool>(Stat::IsStrictSorted),
+            Precision::exact(false)
         );
         Ok(())
     }
