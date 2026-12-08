@@ -24,6 +24,15 @@ use super::SegmentScanPlan;
 use crate::segments::SegmentId;
 
 /// Decodes the whole of a scan's segment.
+pub(crate) fn decode_segment(
+    plan: &SegmentScanPlan,
+    segment: BufferHandle,
+    session: &VortexSession,
+) -> VortexResult<ArrayRef> {
+    decode(plan, segment, session)
+}
+
+/// Decodes the whole of a scan's segment.
 fn decode(
     plan: &SegmentScanPlan,
     segment: BufferHandle,

@@ -3,12 +3,16 @@
 
 //! Lowering native layouts into scan plans.
 
+mod file_stats;
 mod legacy_stats;
 mod segment_scan;
 mod zone_maps;
 
 use std::sync::Arc;
 
+pub use file_stats::eval_plan_expression_stats;
+pub use file_stats::eval_plan_file_pruning;
+pub use file_stats::extract_direct_field_path;
 pub use legacy_stats::LegacyStats;
 pub use legacy_stats::LegacyStatsData;
 pub use legacy_stats::LegacyStatsPlan;

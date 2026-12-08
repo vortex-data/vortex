@@ -92,6 +92,19 @@ pub trait PlanVTable: 'static + Clone + Sized + Send + Sync + Debug {
         Ok(None)
     }
 
+    /// Mode-aware variant of [`Self::reduce`].
+    ///
+    /// Defaults to [`Self::reduce`]. Adapters that behave differently during metadata-only
+    /// file-stats or file-pruning passes (for example keeping zone-map nodes intact instead of
+    /// collapsing to data) override this method.
+    fn reduce_with_mode(
+        plan: &Plan<Self>,
+        _mode: crate::plan::OptimizeMode,
+        session: &VortexSession,
+    ) -> VortexResult<Option<PlanRef>> {
+        Self::reduce(plan, session)
+    }
+
     /// Rewrites a parent using format-specific knowledge of this child.
     fn reduce_parent(
         _plan: &Plan<Self>,
@@ -100,6 +113,19 @@ pub trait PlanVTable: 'static + Clone + Sized + Send + Sync + Debug {
         _session: &VortexSession,
     ) -> VortexResult<Option<PlanRef>> {
         Ok(None)
+    }
+
+    /// Mode-aware variant of [`Self::reduce_parent`].
+    ///
+    /// Defaults to [`Self::reduce_parent`].
+    fn reduce_parent_with_mode(
+        plan: &Plan<Self>,
+        parent: &PlanRef,
+        slot: usize,
+        _mode: crate::plan::OptimizeMode,
+        session: &VortexSession,
+    ) -> VortexResult<Option<PlanRef>> {
+        Self::reduce_parent(plan, parent, slot, session)
     }
 
     /// Compiles this plan over `rows` of its row domain, restricted to `mask`, into a chain:

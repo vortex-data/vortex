@@ -61,18 +61,23 @@ impl PlanRef {
         self.dyn_plan().dyn_is_data_source(self)
     }
 
-    pub(crate) fn reduce(&self, session: &VortexSession) -> VortexResult<Option<PlanRef>> {
-        self.dyn_plan().dyn_reduce(self, session)
+    pub(crate) fn reduce_with_mode(
+        &self,
+        mode: crate::plan::OptimizeMode,
+        session: &VortexSession,
+    ) -> VortexResult<Option<PlanRef>> {
+        self.dyn_plan().dyn_reduce_with_mode(self, mode, session)
     }
 
-    pub(crate) fn reduce_parent(
+    pub(crate) fn reduce_parent_with_mode(
         &self,
         parent: &PlanRef,
         slot: usize,
+        mode: crate::plan::OptimizeMode,
         session: &VortexSession,
     ) -> VortexResult<Option<PlanRef>> {
         self.dyn_plan()
-            .dyn_reduce_parent(self, parent, slot, session)
+            .dyn_reduce_parent_with_mode(self, parent, slot, mode, session)
     }
 
     /// Returns whether two references point at the same plan.
@@ -415,15 +420,21 @@ pub trait DynPlan: 'static + Send + Sync + Debug {
     /// Whether the node reads payload data.
     fn dyn_is_data_source(&self, plan: &PlanRef) -> bool;
 
-    /// Applies an adapter-owned rewrite.
-    fn dyn_reduce(&self, plan: &PlanRef, session: &VortexSession) -> VortexResult<Option<PlanRef>>;
+    /// Applies an adapter-owned rewrite in `mode`.
+    fn dyn_reduce_with_mode(
+        &self,
+        plan: &PlanRef,
+        mode: crate::plan::OptimizeMode,
+        session: &VortexSession,
+    ) -> VortexResult<Option<PlanRef>>;
 
-    /// Applies an adapter-owned parent rewrite.
-    fn dyn_reduce_parent(
+    /// Applies an adapter-owned parent rewrite in `mode`.
+    fn dyn_reduce_parent_with_mode(
         &self,
         plan: &PlanRef,
         parent: &PlanRef,
         slot: usize,
+        mode: crate::plan::OptimizeMode,
         session: &VortexSession,
     ) -> VortexResult<Option<PlanRef>>;
 
@@ -458,18 +469,24 @@ impl<V: PlanVTable> DynPlan for PlanData<V> {
         V::is_data_source(plan.as_::<V>())
     }
 
-    fn dyn_reduce(&self, plan: &PlanRef, session: &VortexSession) -> VortexResult<Option<PlanRef>> {
-        V::reduce(plan.as_::<V>(), session)
+    fn dyn_reduce_with_mode(
+        &self,
+        plan: &PlanRef,
+        mode: crate::plan::OptimizeMode,
+        session: &VortexSession,
+    ) -> VortexResult<Option<PlanRef>> {
+        V::reduce_with_mode(plan.as_::<V>(), mode, session)
     }
 
-    fn dyn_reduce_parent(
+    fn dyn_reduce_parent_with_mode(
         &self,
         plan: &PlanRef,
         parent: &PlanRef,
         slot: usize,
+        mode: crate::plan::OptimizeMode,
         session: &VortexSession,
     ) -> VortexResult<Option<PlanRef>> {
-        V::reduce_parent(plan.as_::<V>(), parent, slot, session)
+        V::reduce_parent_with_mode(plan.as_::<V>(), parent, slot, mode, session)
     }
 
     fn dyn_fmt(&self, plan: &PlanRef, formatter: &mut Formatter<'_>) -> fmt::Result {

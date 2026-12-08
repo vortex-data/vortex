@@ -35,7 +35,7 @@ use crate::children::LayoutChildren;
 use crate::layouts::zoned::spec::ZoneMapSpec;
 
 /// The wire ID of a zoned layout with several zone maps.
-pub(crate) fn zoned_v2_id() -> LayoutId {
+pub fn zoned_v2_id() -> LayoutId {
     static ID: CachedId = CachedId::new("vortex.zoned.v2");
     *ID
 }
@@ -223,10 +223,14 @@ impl LayoutPlugin for Zoned {
                 LayoutPlugin::id(self)
             );
         };
-        // Readers of `vortex.zoned` read a layout with one zone map, so it keeps that ID.
-        if let [zone_map] = layout.zone_maps() {
+        // Readers of `vortex.zoned` read a layout with one zone map whose zone_len fits in `u32`,
+        // so it keeps that ID. Larger zone lengths (e.g. whole-column maps over > u32::MAX rows)
+        // use `vortex.zoned.v2`, which stores `u64`.
+        if let [zone_map] = layout.zone_maps()
+            && let Ok(zone_len) = u32::try_from(zone_map.zone_len())
+        {
             let metadata = ZonedMetadata {
-                zone_len: u32::try_from(zone_map.zone_len())?,
+                zone_len,
                 aggregate_specs: zone_map.aggregate_specs()?,
             };
             return Ok(LayoutSerialization {

@@ -21,6 +21,7 @@ use vortex_session::registry::CachedId;
 use vortex_session::registry::ReadContext;
 
 use self::execute::ScanSource;
+pub(crate) use self::execute::decode_segment;
 use crate::segments::SegmentId;
 
 /// Reads one serialized array segment.
@@ -59,6 +60,10 @@ impl SegmentScan {
             },
         }
         .into_typed()
+    }
+    /// Returns the segment ID read by `plan`.
+    pub(crate) fn segment_id(plan: &SegmentScanPlan) -> SegmentId {
+        plan.data().segment_id
     }
 }
 

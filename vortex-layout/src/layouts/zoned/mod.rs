@@ -42,6 +42,7 @@ pub use legacy_stats::LegacyStatsMetadata;
 pub use legacy_stats::MAX_IS_TRUNCATED;
 pub use legacy_stats::MIN_IS_TRUNCATED;
 pub use plugin::ZonedMetadata;
+pub use plugin::zoned_v2_id;
 pub(crate) use schema::default_bounded_stat_max_bytes;
 pub use spec::ZoneMapSpec;
 use vortex_array::aggregate_fn::AggregateFnRef;

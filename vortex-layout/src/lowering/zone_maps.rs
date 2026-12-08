@@ -20,6 +20,7 @@ use vortex_scan::execution::pipeline::Chain;
 use vortex_scan::execution::pipeline::Compiler;
 use vortex_scan::plan::Eval;
 use vortex_scan::plan::EvalPlan;
+use vortex_scan::plan::OptimizeMode;
 use vortex_scan::plan::PackPlan;
 use vortex_scan::plan::Plan;
 use vortex_scan::plan::PlanId;
@@ -77,6 +78,15 @@ impl ZoneMaps {
         }
         .into_typed()
     }
+    /// Returns the zone map descriptions of `plan` in slot order.
+    pub(crate) fn zone_maps(plan: &ZoneMapsPlan) -> &[ZoneMapSpec] {
+        &plan.data().zone_maps
+    }
+
+    /// Returns the plan producing the zone table for zone map `idx` of `plan`.
+    pub(crate) fn zone_table_plan(plan: &ZoneMapsPlan, idx: usize) -> VortexResult<PlanRef> {
+        plan.slot_required(idx + 1)
+    }
 }
 
 impl PlanVTable for ZoneMaps {
@@ -118,6 +128,17 @@ impl PlanVTable for ZoneMaps {
         plan.slot_required(DATA).map(Some)
     }
 
+    fn reduce_with_mode(
+        plan: &Plan<Self>,
+        mode: OptimizeMode,
+        session: &VortexSession,
+    ) -> VortexResult<Option<PlanRef>> {
+        match mode {
+            OptimizeMode::FileStats => Ok(None),
+            OptimizeMode::Scan | OptimizeMode::FilePruning => Self::reduce(plan, session),
+        }
+    }
+
     fn reduce_parent(
         plan: &Plan<Self>,
         parent: &PlanRef,
@@ -125,8 +146,31 @@ impl PlanVTable for ZoneMaps {
         session: &VortexSession,
     ) -> VortexResult<Option<PlanRef>> {
         static RULES: PlanParentRuleSet =
-            PlanParentRuleSet::new(&[&PlanParentReduceRuleAdapter::new(ExpressionZoneMapsRule)]);
+            PlanParentRuleSet::new(&[&PlanParentReduceRuleAdapter::new(ExpressionZoneMapsRule {
+                whole_column_only: false,
+            })]);
         RULES.evaluate(&plan.clone().into_plan(), parent, slot, session)
+    }
+
+    fn reduce_parent_with_mode(
+        plan: &Plan<Self>,
+        parent: &PlanRef,
+        slot: usize,
+        mode: OptimizeMode,
+        session: &VortexSession,
+    ) -> VortexResult<Option<PlanRef>> {
+        match mode {
+            OptimizeMode::FileStats => Ok(None),
+            OptimizeMode::Scan => Self::reduce_parent(plan, parent, slot, session),
+            OptimizeMode::FilePruning => {
+                static COARSE_RULES: PlanParentRuleSet = PlanParentRuleSet::new(&[
+                    &PlanParentReduceRuleAdapter::new(ExpressionZoneMapsRule {
+                        whole_column_only: true,
+                    }),
+                ]);
+                COARSE_RULES.evaluate(&plan.clone().into_plan(), parent, slot, session)
+            }
+        }
     }
 
     fn compile(
@@ -147,7 +191,9 @@ impl PlanVTable for ZoneMaps {
 /// its table is never read. If that leaves no zone map, the predicate stays as it is, as it does
 /// over a zoned plan without zones.
 #[derive(Debug)]
-struct ExpressionZoneMapsRule;
+struct ExpressionZoneMapsRule {
+    whole_column_only: bool,
+}
 
 impl PlanParentReduceRule<ZoneMaps> for ExpressionZoneMapsRule {
     type Parent = Eval;
@@ -166,6 +212,9 @@ impl PlanParentReduceRule<ZoneMaps> for ExpressionZoneMapsRule {
 
         let mut pruning = Vec::new();
         for (idx, zone_map) in child.data().zone_maps.iter().enumerate() {
+            if self.whole_column_only && (zone_map.zone_len() as u64) < child.row_count() {
+                continue;
+            }
             if !zone_map.stores_stat_of(child.dtype(), predicate)? {
                 continue;
             }
