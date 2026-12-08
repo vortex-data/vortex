@@ -5,7 +5,6 @@ use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::sync::Arc;
 
-use arrow_schema::DataType;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
@@ -14,7 +13,6 @@ use datafusion_common::ColumnStatistics;
 use datafusion_common::DataFusionError;
 use datafusion_common::GetExt;
 use datafusion_common::Result as DFResult;
-use datafusion_common::ScalarValue as DFScalarValue;
 use datafusion_common::Statistics;
 use datafusion_common::config::ConfigExtension;
 use datafusion_common::config::ConfigField;
@@ -41,30 +39,24 @@ use datafusion_physical_plan::ExecutionPlan;
 use futures::FutureExt;
 use futures::StreamExt as _;
 use futures::TryStreamExt as _;
+use futures::future::try_join_all;
 use futures::stream;
 use object_store::ObjectMeta;
 use object_store::ObjectStore;
 use vortex::VortexSessionDefault;
-use vortex::aggregate_fn::AggregateFnVTableExt;
-use vortex::aggregate_fn::EmptyOptions;
-use vortex::aggregate_fn::fns::is_constant::IsConstant;
 use vortex::array::memory::MemorySessionExt;
-use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
-use vortex::dtype::PType;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
-use vortex::expr::stats::Precision;
-use vortex::expr::stats::Stat;
+use vortex::expr::get_item;
+use vortex::expr::root;
 use vortex::file::EOF_SIZE;
 use vortex::file::MAX_POSTSCRIPT_SIZE;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::io::object_store::ObjectStoreReadAt;
 use vortex::io::session::RuntimeSessionExt;
-use vortex::scalar::Scalar;
-use vortex::scalar::ScalarValue as VortexScalarValue;
 use vortex::session::VortexSession;
 use vortex_arrow::ArrowSessionExt;
 
@@ -73,11 +65,8 @@ use super::cache::CachedVortexMetadata;
 use super::cache::is_cached_metadata_valid;
 use super::sink::VortexSink;
 use super::source::VortexSource;
-use crate::PrecisionExt as _;
 use crate::convert::ExpressionConverter;
-use crate::convert::TryToDataFusion;
-use crate::convert::stats::constant_distinct_count;
-use crate::convert::stats::is_nan_free;
+use crate::convert::stats::aggregate_stats_to_df;
 
 const DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
 
@@ -597,8 +586,8 @@ impl FileFormat for VortexFormat {
 
         SpawnedTask::spawn(async move {
             let store_scope = CacheScope::object_store(&store);
-            // Try to get entry metadata first
-            let cached_metadata = file_metadata_cache
+            // Try to get cached footer first
+            let cached_footer = file_metadata_cache
                 .get(&object.location)
                 .filter(|entry| is_cached_metadata_valid(entry, &object))
                 .and_then(|entry| {
@@ -607,19 +596,27 @@ impl FileFormat for VortexFormat {
                         .as_any()
                         .downcast_ref::<CachedVortexMetadata>()
                         .filter(|m| m.matches_scope(&store_scope))
-                        .map(|m| {
-                            (
-                                m.footer().dtype().clone(),
-                                m.footer().statistics().cloned(),
-                                m.footer().row_count(),
-                            )
-                        })
+                        .map(|m| m.footer().clone())
                 });
 
-            let (_dtype, file_stats, row_count) = match cached_metadata {
-                Some(metadata) => metadata,
-                None => {
-                    // Not entry - open the file
+            let (row_count, column_statistics) = match cached_footer {
+                Some(footer) if footer.statistics().is_some() => {
+                    let file_stats = footer.statistics().vortex_expect("checked is_some");
+                    let column_statistics = table_schema
+                        .fields()
+                        .iter()
+                        .map(|field| {
+                            let Some((aggregates, stats_dtype)) =
+                                file_stats.get_by_path(&FieldPath::from_name(field.name().as_str()))
+                            else {
+                                return ColumnStatistics::default();
+                            };
+                            aggregate_stats_to_df(aggregates, stats_dtype, field.data_type())
+                        })
+                        .collect();
+                    (footer.row_count(), column_statistics)
+                }
+                cached => {
                     let reader = Arc::new(ObjectStoreReadAt::new_with_allocator(
                         Arc::clone(&store),
                         object.location.clone(),
@@ -627,99 +624,72 @@ impl FileFormat for VortexFormat {
                         session.allocator(),
                     ));
 
-                    let vxf = session
+                    let mut open_opts = session
                         .open_options()
                         .with_initial_read_size(opts.footer_initial_read_size_bytes)
-                        .with_file_size(object.size)
-                        .open_read(reader)
-                        .await
-                        .map_err(|e| {
-                            DataFusionError::Execution(format!(
-                                "Failed to open Vortex file {}: {e}",
-                                object.location
-                            ))
-                        })?;
-
-                    // Cache the metadata
-                    let file_metadata = Arc::new(CachedVortexMetadata::new(&vxf, store_scope));
-                    let entry = CachedFileMetadataEntry::new(object.clone(), file_metadata);
-                    file_metadata_cache.put(&object.location, entry);
-
-                    (
-                        vxf.dtype().clone(),
-                        vxf.file_stats().cloned(),
-                        vxf.row_count(),
-                    )
-                }
-            };
-
-            // Evaluate the statistics for each column that we are able to return to DataFusion.
-            let Some(file_stats) = file_stats else {
-                // If the file has no column stats, the best we can do is return a row count.
-                return Ok(Statistics {
-                    num_rows: DFPrecision::Exact(
-                        usize::try_from(row_count)
-                            .map_err(|_| vortex_err!("Row count overflow"))
-                            .vortex_expect("Row count overflow"),
-                    ),
-                    total_byte_size: DFPrecision::Absent,
-                    column_statistics: vec![
-                        ColumnStatistics::default();
-                        table_schema.fields().len()
-                    ],
-                });
-            };
-
-            let mut column_statistics = Vec::with_capacity(table_schema.fields().len());
-
-            for field in table_schema.fields().iter() {
-                // If the column does not exist, continue. This can happen if the schema has evolved
-                // but we have not yet updated the Vortex file.
-                let Some((aggregates, stats_dtype)) =
-                    file_stats.get_by_path(&FieldPath::from_name(field.name().as_str()))
-                else {
-                    // The default sets all statistics to `Precision<Absent>`.
-                    column_statistics.push(ColumnStatistics::default());
-                    continue;
-                };
-                let mut stats_set = aggregates.to_stats_set();
-                // `IsConstant` has no aggregate behind its stat slot, so `to_stats_set` omits it.
-                if let Some(is_constant) = aggregates
-                    .get(&IsConstant.bind(EmptyOptions))
-                    .as_exact()
-                    .and_then(|is_constant| bool::try_from(&is_constant).ok())
-                {
-                    stats_set.set(Stat::IsConstant, Precision::exact(is_constant));
-                }
-                let stats_set = &stats_set;
-
-                let nan_free = is_nan_free(stats_set, stats_dtype);
-                let bound = |stat| {
-                    if nan_free {
-                        scalar_stat_to_df(stat, stats_set.get(stat), stats_dtype, field.data_type())
-                    } else {
-                        DFPrecision::Absent
+                        .with_file_size(object.size);
+                    let footer_cache_hit = cached.is_some();
+                    if let Some(footer) = cached {
+                        open_opts = open_opts.with_footer(footer);
                     }
-                };
-                let min = bound(Stat::Min);
-                let max = bound(Stat::Max);
 
-                let null_count = stats_set
-                    .get_as::<usize>(Stat::NullCount, &PType::U64.into())
-                    .to_df();
-                let distinct_count =
-                    constant_distinct_count(stats_set, stats_dtype, &null_count, &min, &max);
+                    let vxf = open_opts.open_read(reader).await.map_err(|e| {
+                        DataFusionError::Execution(format!(
+                            "Failed to open Vortex file {}: {e}",
+                            object.location
+                        ))
+                    })?;
 
-                column_statistics.push(ColumnStatistics {
-                    null_count,
-                    min_value: min,
-                    max_value: max,
-                    sum_value: DFPrecision::Absent,
-                    distinct_count,
-                    // See `stats_set_to_df` for why the uncompressed size is not reported.
-                    byte_size: DFPrecision::Absent,
-                })
-            }
+                    if !footer_cache_hit {
+                        let file_metadata = Arc::new(CachedVortexMetadata::new(&vxf, store_scope));
+                        let entry = CachedFileMetadataEntry::new(object.clone(), file_metadata);
+                        file_metadata_cache.put(&object.location, entry);
+                    }
+
+                    let row_count = vxf.row_count();
+                    let column_statistics = if let Some(file_stats) = vxf.file_stats() {
+                        table_schema
+                            .fields()
+                            .iter()
+                            .map(|field| {
+                                let Some((aggregates, stats_dtype)) = file_stats
+                                    .get_by_path(&FieldPath::from_name(field.name().as_str()))
+                                else {
+                                    return ColumnStatistics::default();
+                                };
+                                aggregate_stats_to_df(aggregates, stats_dtype, field.data_type())
+                            })
+                            .collect()
+                    } else {
+                        // Resolve file-level column stats from multi-zone / zoned layouts in
+                        // parallel so the segment source can coalesce the reads.
+                        let file_dtype = vxf.dtype();
+                        let futs = table_schema.fields().iter().map(|field| {
+                            let vxf = &vxf;
+                            async move {
+                                let Ok(bound) =
+                                    get_item(field.name().as_str(), root()).bind(file_dtype)
+                                else {
+                                    return Ok::<_, DataFusionError>(ColumnStatistics::default());
+                                };
+                                let Some(aggregates) =
+                                    vxf.expression_stats(&bound).await.ok().flatten()
+                                else {
+                                    return Ok(ColumnStatistics::default());
+                                };
+                                Ok(aggregate_stats_to_df(
+                                    &aggregates,
+                                    bound.dtype(),
+                                    field.data_type(),
+                                ))
+                            }
+                        });
+                        try_join_all(futs).await?
+                    };
+
+                    (row_count, column_statistics)
+                }
+            };
 
             Ok(Statistics {
                 num_rows: DFPrecision::Exact(
@@ -783,25 +753,14 @@ impl FileFormat for VortexFormat {
     }
 }
 
+#[cfg(test)]
 fn scalar_stat_to_df(
-    stat: Stat,
-    value: Precision<VortexScalarValue>,
-    stats_dtype: &DType,
-    target_dtype: &DataType,
-) -> DFPrecision<DFScalarValue> {
-    let Some(stat_dtype) = stat.dtype(stats_dtype) else {
-        return DFPrecision::Absent;
-    };
-
-    value
-        .and_then(|stat_value| {
-            let scalar = Scalar::try_new(stat_dtype, Some(stat_value))
-                .ok()?
-                .try_to_df()
-                .ok()?;
-            scalar.cast_to(target_dtype).ok()
-        })
-        .to_df()
+    stat: vortex::expr::stats::Stat,
+    value: vortex::expr::stats::Precision<vortex::scalar::ScalarValue>,
+    stats_dtype: &vortex::dtype::DType,
+    target_dtype: &arrow_schema::DataType,
+) -> DFPrecision<datafusion_common::ScalarValue> {
+    crate::convert::stats::cast_scalar_stat_to_df(stat, value, stats_dtype, target_dtype)
 }
 
 #[cfg(test)]
@@ -823,8 +782,11 @@ mod tests {
     use datafusion_physical_plan::filter_pushdown::PushedDown;
     use rstest::rstest;
     use vortex::array::stats::StatsSet;
+    use vortex::dtype::DType;
     use vortex::dtype::Nullability;
     use vortex::expr::Expression;
+    use vortex::expr::stats::Precision;
+    use vortex::expr::stats::Stat;
     use vortex::extension::datetime::TimeUnit as VortexTimeUnit;
     use vortex::extension::datetime::Timestamp;
 
@@ -833,6 +795,7 @@ mod tests {
     use crate::convert::DefaultExpressionConverter;
     use crate::convert::ProcessedProjection;
     use crate::convert::scalar_from_df;
+    use crate::convert::stats::constant_distinct_count;
 
     #[test]
     fn lossy_bound_cast_does_not_prove_constant() -> VortexResult<()> {

@@ -6,10 +6,12 @@ use std::sync::Arc;
 use std::sync::Weak;
 
 use arrow_schema::SchemaRef;
+use datafusion_common::ColumnStatistics;
 use datafusion_common::Result as DFResult;
 use datafusion_common::Statistics;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_groups::FileGroup;
@@ -470,6 +472,20 @@ impl VortexSource {
         } else {
             Some(groups)
         }
+    }
+
+    /// Resolves file-level [`ColumnStatistics`] for projected output column `col_idx` of `file`,
+    /// evaluating the pushed projection expression against footer `FileStatistics` and
+    /// `vortex.zoned` / `vortex.zoned.v2` zone maps via the scan plan optimizer.
+    pub async fn projected_column_stats(
+        &self,
+        object_store: Arc<dyn ObjectStore>,
+        base_config: &FileScanConfig,
+        file: &PartitionedFile,
+        col_idx: usize,
+    ) -> DFResult<Option<(u64, ColumnStatistics)>> {
+        let opener = self.create_vortex_opener(object_store, base_config, 0)?;
+        opener.projected_column_stats(file, col_idx).await
     }
 
     fn create_vortex_opener(
