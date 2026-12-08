@@ -37,6 +37,12 @@ use vortex_utils::aliases::hash_map::HashMap;
 
 const ONE_MEG: u64 = 1 << 20;
 
+/// Multiplier from the coalescing floor (`data_block_target_bytes`) to the compressed segment
+/// target used when splitting oversized wide-element blocks. With the default 1 MiB coalescing
+/// floor, oversized blocks target 4 MiB compressed (splitting once estimated compressed size
+/// reaches 8 MiB).
+const COMPRESSED_SEGMENT_TARGET_MULTIPLIER: u64 = 4;
+
 /// How the compressor was configured on [`WriteStrategyBuilder`].
 enum CompressorConfig {
     /// A [`BtrBlocksCompressorBuilder`] that [`WriteStrategyBuilder::build`] will finalize.
@@ -105,6 +111,10 @@ fn coalesce_then_compress(
             block_size_target: data_block_target_bytes,
             canonicalize: true,
         },
+    )
+    .with_compressed_block_size_target(
+        data_block_target_bytes
+            .map(|target| target.saturating_mul(COMPRESSED_SEGMENT_TARGET_MULTIPLIER)),
     )
 }
 
