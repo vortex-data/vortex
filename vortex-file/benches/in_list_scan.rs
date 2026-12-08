@@ -45,12 +45,15 @@ fn main() {
     divan::main();
 }
 
-const ROWS: usize = 1 << 16;
-const ROWS_PER_CHUNK: usize = 1024;
+const ROWS_PER_CHUNK: usize = 32;
+const ALL_CHUNKS: &[usize] = &[0, 1, 2, 3];
+const ROWS: usize = ALL_CHUNKS.len() * ROWS_PER_CHUNK;
 
-/// Members spread evenly over the rows, one per chunk until there are more members than the 64
-/// chunks. Up to 16 members, the falsifier tests each one.
-const MEMBERS: &[usize] = &[16, 17, 32, 512];
+// The smaller lists leave gaps between matching chunks. The dense list hits every chunk.
+const SPARSE_CHUNKS: &[usize] = &[0, 3];
+const DENSE_MEMBERS: usize = 64;
+// 17 is the first list size above the cutoff for per-member pruning.
+const MEMBERS: &[usize] = &[4, 17, 32, DENSE_MEMBERS];
 
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_current_thread()
@@ -114,11 +117,20 @@ static FILE: LazyLock<VortexFile> = LazyLock::new(|| {
     SESSION.open_options().open_buffer(buf).unwrap()
 });
 
-/// `key IN (...)` of `members` keys, spread evenly over the rows.
+/// `key IN (...)` of `members` keys, spaced evenly across the selected chunks.
 fn filter(members: usize) -> BoundExpression {
-    let spacing = ROWS / members;
+    let chunks = if members == DENSE_MEMBERS {
+        ALL_CHUNKS
+    } else {
+        SPARSE_CHUNKS
+    };
+    let spacing = chunks.len() * ROWS_PER_CHUNK / members;
     let values = (0..members)
-        .map(|i| Scalar::from(KEYS[i * spacing + spacing / 2]))
+        .map(|i| {
+            let offset = i * spacing + spacing / 2;
+            let chunk = chunks[offset / ROWS_PER_CHUNK];
+            Scalar::from(KEYS[chunk * ROWS_PER_CHUNK + offset % ROWS_PER_CHUNK])
+        })
         .collect();
     let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
     in_list_of(get_item("key", root()), dtype, values)
