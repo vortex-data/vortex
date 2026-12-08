@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use vortex_array::ArrayContext;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
@@ -38,7 +37,6 @@ pub(super) async fn repeat_row(
     row: ArrayRef,
     len: usize,
     ctx: &mut ExecutionCtx,
-    array_ctx: &ArrayContext,
     compressor: Option<Arc<dyn CompressorPlugin>>,
 ) -> VortexResult<ArrayRef> {
     debug_assert_eq!(row.len(), 1);
@@ -46,7 +44,7 @@ pub(super) async fn repeat_row(
     if !row.dtype().is_nested() || !row.is_valid(0, ctx)? {
         return repeat_scalar(&row, len, ctx);
     }
-    let row = encode_nested_row(row, ctx, array_ctx, compressor).await?;
+    let row = encode_nested_row(row, ctx, compressor).await?;
     if len == 1 {
         return Ok(row);
     }
@@ -59,7 +57,6 @@ pub(super) async fn repeat_row(
 async fn encode_nested_row(
     row: ArrayRef,
     ctx: &mut ExecutionCtx,
-    array_ctx: &ArrayContext,
     compressor: Option<Arc<dyn CompressorPlugin>>,
 ) -> VortexResult<ArrayRef> {
     let canonical = row.execute::<Canonical>(ctx)?;
@@ -69,13 +66,6 @@ async fn encode_nested_row(
         .execute::<RecursiveCanonical>(ctx)?
         .0
         .into_array();
-    // A writer can restrict which encodings the file contains.
-    if row
-        .depth_first_traversal()
-        .any(|node| node.dtype().is_nested() && array_ctx.intern(&node.encoding_id()).is_none())
-    {
-        return repeat_scalar(&row, 1, ctx);
-    }
     if let Some(compressor) = compressor {
         let mut exec = ctx.session().create_execution_ctx();
         ctx.session()

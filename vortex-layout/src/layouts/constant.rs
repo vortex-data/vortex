@@ -150,8 +150,7 @@ impl LayoutStrategy for ConstantStrategy {
             } else {
                 None
             };
-            let values =
-                repeat_row(run.row, run.len, &mut exec_ctx, ctx.array_ctx(), compressor).await?;
+            let values = repeat_row(run.row, run.len, &mut exec_ctx, compressor).await?;
             Some((run.sequence_id, values))
         } else {
             None
