@@ -3,6 +3,7 @@
 
 //! Looking codes up in dictionary values.
 
+use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 
 use rustc_hash::FxHashMap;
@@ -161,6 +162,42 @@ fn compact_take(
     Ok(DictArray::try_new(remapped, values)?.into_array())
 }
 
+/// Maximum dictionary size handled by the thread-local direct-mapped stamp table.
+const MAX_STAMP_TABLE_LEN: usize = 131_072;
+
+struct CompactStampTable {
+    generation: u32,
+    /// `(stamp_generation, remapped_code)` indexed by original dictionary code.
+    entries: Vec<(u32, u32)>,
+}
+
+impl CompactStampTable {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn prepare(&mut self, values_len: usize) -> u32 {
+        if self.entries.len() < values_len {
+            self.entries.resize(values_len, (0, 0));
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.entries.fill((0, 0));
+            self.generation = 1;
+        }
+        self.generation
+    }
+}
+
+thread_local! {
+    static COMPACT_STAMP_TABLE: RefCell<CompactStampTable> = const {
+        RefCell::new(CompactStampTable::new())
+    };
+}
+
 fn compact_codes<P, O>(
     codes: &[P],
     valid: &Mask,
@@ -177,7 +214,60 @@ where
         return Ok((Vec::new(), vec![O::zero(); codes.len()]));
     }
 
-    let initial_distinct = codes.len().min(256);
+    if values_len <= MAX_STAMP_TABLE_LEN {
+        return COMPACT_STAMP_TABLE.with(|cell| {
+            let mut table = cell.borrow_mut();
+            let generation = table.prepare(values_len);
+            let entries = &mut table.entries[..values_len];
+            let initial_distinct = codes.len().min(values_len).min(4096);
+            let mut selected = Vec::with_capacity(initial_distinct);
+            let mut remapped = Vec::with_capacity(codes.len());
+
+            if valid.all_true() {
+                for &code in codes {
+                    let index = usize::try_from(code)?;
+                    vortex_ensure!(index < values_len, "Dictionary code out of bounds");
+                    // SAFETY: `index < values_len == entries.len()`.
+                    let slot = unsafe { entries.get_unchecked_mut(index) };
+                    let remapped_code = if slot.0 == generation {
+                        slot.1 as usize
+                    } else {
+                        let next = selected.len();
+                        selected.push(O::try_from(index)?);
+                        slot.0 = generation;
+                        slot.1 = u32::try_from(next)?;
+                        next
+                    };
+                    remapped.push(O::try_from(remapped_code)?);
+                }
+            } else {
+                for (&code, is_valid) in codes.iter().zip(valid.iter()) {
+                    if !is_valid {
+                        remapped.push(O::zero());
+                        continue;
+                    }
+                    let index = usize::try_from(code)?;
+                    vortex_ensure!(index < values_len, "Dictionary code out of bounds");
+                    // SAFETY: `index < values_len == entries.len()`.
+                    let slot = unsafe { entries.get_unchecked_mut(index) };
+                    let remapped_code = if slot.0 == generation {
+                        slot.1 as usize
+                    } else {
+                        let next = selected.len();
+                        selected.push(O::try_from(index)?);
+                        slot.0 = generation;
+                        slot.1 = u32::try_from(next)?;
+                        next
+                    };
+                    remapped.push(O::try_from(remapped_code)?);
+                }
+            }
+
+            Ok((selected, remapped))
+        });
+    }
+
+    let initial_distinct = codes.len().min(4096);
     let mut mapping = FxHashMap::with_capacity_and_hasher(initial_distinct, Default::default());
     let mut selected = Vec::with_capacity(initial_distinct);
     let mut remapped = Vec::with_capacity(codes.len());
