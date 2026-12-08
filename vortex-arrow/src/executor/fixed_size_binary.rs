@@ -12,7 +12,6 @@ use arrow_array::FixedSizeBinaryArray as ArrowFixedSizeBinaryArray;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::FixedSizeBinaryArray;
-use vortex_array::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
@@ -40,11 +39,13 @@ pub(super) fn to_arrow_fixed_size_binary(
 
     let array = array.execute::<FixedSizeBinaryArray>(ctx)?;
     let row_count = array.len();
-    let nulls = to_arrow_null_buffer(array.validity()?, row_count, ctx)?;
+    let parts = array.into_data_parts();
+    let nulls = to_arrow_null_buffer(parts.validity, row_count, ctx)?;
+    let values = parts.values.try_into_host_sync()?.into_arrow_buffer();
 
     Ok(Arc::new(ArrowFixedSizeBinaryArray::try_new_with_len(
         arrow_width,
-        array.values().into_arrow_buffer(),
+        values,
         nulls,
         row_count,
     )?))

@@ -100,7 +100,7 @@ impl ToArrowDatum for Scalar {
     fn to_arrow_datum(&self) -> Result<Arc<dyn Datum>, VortexError> {
         let value = self;
         match value.dtype() {
-            DType::Null => Ok(Arc::new(NullArray::new(SCALAR_ARRAY_LEN))),
+            DType::Null => Ok(Arc::new(ArrowScalar::new(NullArray::new(SCALAR_ARRAY_LEN)))),
             DType::Bool(_) => bool_to_arrow(value.as_bool()),
             DType::Primitive(..) => primitive_to_arrow(value.as_primitive()),
             DType::Decimal(..) => decimal_to_arrow(value.as_decimal()),
@@ -422,6 +422,7 @@ mod tests {
     use arrow_array::UInt64Array;
     use arrow_schema::DataType;
     use rstest::rstest;
+    use vortex_array::VortexSessionExecute;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::FieldDType;
@@ -438,6 +439,7 @@ mod tests {
     use vortex_array::scalar::ScalarValue;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
+    use vortex_session::VortexSession;
     use vortex_temporal::datetime::Date;
     use vortex_temporal::datetime::Time;
     use vortex_temporal::datetime::TimeUnit;
@@ -445,12 +447,20 @@ mod tests {
     use vortex_temporal::datetime::TimestampOptions;
 
     use super::ToArrowDatum;
+    use super::from_arrow_datum;
 
     #[test]
-    fn test_null_scalar_to_arrow() {
+    fn test_null_scalar_round_trip() -> VortexResult<()> {
+        let ctx = &mut VortexSession::empty().create_execution_ctx();
         let scalar = Scalar::null(DType::Null);
-        let datum = scalar.to_arrow_datum().unwrap();
-        assert_eq!(datum.get().0.to_data(), NullArray::new(1).to_data());
+        let datum = scalar.to_arrow_datum()?;
+        let (array, is_scalar) = datum.get();
+
+        assert!(is_scalar);
+        assert_eq!(array.to_data(), NullArray::new(1).to_data());
+        assert_eq!(from_arrow_datum(datum.as_ref(), true, ctx)?, scalar);
+
+        Ok(())
     }
 
     #[test]

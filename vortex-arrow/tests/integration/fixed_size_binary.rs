@@ -5,6 +5,8 @@
 //!
 //! Arrow's signed width and its explicit row count for zero-width values are part of the contract.
 
+use std::any::Any;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::Array;
@@ -14,6 +16,7 @@ use arrow_buffer::Buffer as ArrowBuffer;
 use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
 use arrow_schema::Field;
+use futures::future::BoxFuture;
 use rstest::rstest;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -23,6 +26,8 @@ use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use vortex_array::assert_arrays_eq;
+use vortex_array::buffer::BufferHandle;
+use vortex_array::buffer::DeviceBuffer;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::scalar::Scalar;
@@ -32,9 +37,52 @@ use vortex_arrow::ExecuteArrowExt;
 use vortex_arrow::ToArrowDatum;
 use vortex_arrow::convert::from_arrow_dyn;
 use vortex_arrow::from_arrow_datum;
+use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct UnreadableDeviceBuffer(usize);
+
+impl DeviceBuffer for UnreadableDeviceBuffer {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn len(&self) -> usize {
+        self.0
+    }
+
+    fn alignment(&self) -> Alignment {
+        Alignment::none()
+    }
+
+    fn copy_to_host_sync(&self, _alignment: Alignment) -> VortexResult<ByteBuffer> {
+        vortex_bail!("device buffer transfer failed")
+    }
+
+    fn copy_to_host(
+        &self,
+        alignment: Alignment,
+    ) -> VortexResult<BoxFuture<'static, VortexResult<ByteBuffer>>> {
+        let result = self.copy_to_host_sync(alignment);
+        Ok(Box::pin(async move { result }))
+    }
+
+    fn slice(&self, range: Range<usize>) -> Arc<dyn DeviceBuffer> {
+        Arc::new(Self(range.len()))
+    }
+
+    fn aligned(self: Arc<Self>, alignment: Alignment) -> VortexResult<Arc<dyn DeviceBuffer>> {
+        if !self.is_aligned(alignment) {
+            vortex_bail!("cannot realign unreadable device buffer");
+        }
+
+        Ok(self)
+    }
+}
 
 #[rstest]
 #[case::zero_width(0)]
@@ -118,6 +166,20 @@ fn test_fixed_size_binary_aligned_values_share_storage() -> VortexResult<()> {
         exported.as_fixed_size_binary().values().as_ptr(),
         values.as_ptr()
     );
+
+    Ok(())
+}
+
+#[test]
+fn test_fixed_size_binary_export_propagates_device_transfer_error() -> VortexResult<()> {
+    let ctx = &mut VortexSession::empty().create_execution_ctx();
+    let values = BufferHandle::new_device(Arc::new(UnreadableDeviceBuffer(3)));
+    let array = FixedSizeBinaryArray::try_new_handle(values, 3, Validity::NonNullable, 1)?;
+
+    let error = array
+        .execute_arrow(None, ctx)
+        .expect_err("exporting device values requires a successful host transfer");
+    assert!(error.to_string().contains("device buffer transfer failed"));
 
     Ok(())
 }
