@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use rstest::rstest;
 use vortex_array::ArrayDeserialization;
 use vortex_array::ArrayId;
 use vortex_array::ArrayPlugin;
@@ -135,74 +136,59 @@ async fn external_format_requires_opt_in_and_round_trips_with_its_original_id() 
     Ok(())
 }
 
-#[tokio::test]
-async fn duration_file_round_trip() -> VortexResult<()> {
-    let session = VortexSession::default();
+fn duration_array() -> VortexResult<ArrayRef> {
     let values = buffer![i64::MIN, -9i64, 42i64, i64::MAX].into_array();
     let dtype = Duration::try_new(TimeUnit::Microseconds, values.dtype().nullability())?.erased();
-    let duration = ExtensionArray::try_new(dtype, values)?.into_array();
-    let mut bytes = ByteBufferMut::empty();
 
-    let error = session
-        .write_options()
-        .write(&mut bytes, duration.clone().to_array_stream())
-        .await
-        .err()
-        .ok_or_else(|| vortex_err!("Duration should require an edition opt-in"))?;
-    assert!(
-        error
-            .to_string()
-            .contains("Extension DType vortex.duration not permitted"),
-        "{error}"
-    );
-
-    session.enable_edition(UNSTABLE)?;
-    let mut bytes = ByteBufferMut::empty();
-    session
-        .write_options()
-        .write(&mut bytes, duration.clone().to_array_stream())
-        .await?;
-    let file = session.open_options().open_buffer(bytes)?;
-    assert_eq!(file.dtype(), duration.dtype());
-
-    let actual = file.scan()?.into_array_stream()?.read_all().await?;
-    assert_arrays_eq!(actual, duration, &mut session.create_execution_ctx());
-    Ok(())
+    Ok(ExtensionArray::try_new(dtype, values)?.into_array())
 }
 
-#[tokio::test]
-async fn enum_file_round_trip_requires_unstable_for_writes() -> VortexResult<()> {
-    let session = VortexSession::default();
+fn enum_array() -> VortexResult<ArrayRef> {
     let codes = buffer![1u32, 0, 1].into_array();
     let metadata = EnumMetadata::try_new(["low", "high"])?;
     let dtype = ExtDType::<Enum>::try_from_storage(metadata, codes.dtype().clone())?.erased();
-    let array = ExtensionArray::try_new(dtype, codes)?.into_array();
 
+    Ok(ExtensionArray::try_new(dtype, codes)?.into_array())
+}
+
+#[rstest]
+#[case::duration(duration_array(), "vortex.duration")]
+#[case::enum_dtype(enum_array(), "vortex.enum")]
+#[tokio::test]
+async fn extension_dtype_requires_unstable_for_writes(
+    #[case] array: VortexResult<ArrayRef>,
+    #[case] dtype_id: &str,
+) -> VortexResult<()> {
+    let array = array?;
+    let writer = VortexSession::default();
     let mut rejected = ByteBufferMut::empty();
-    let error = session
+
+    let error = writer
         .write_options()
         .write(&mut rejected, array.clone().to_array_stream())
         .await
         .err()
-        .ok_or_else(|| vortex_err!("enum was accepted without an edition opt-in"))?;
+        .ok_or_else(|| {
+            vortex_err!("extension dtype {dtype_id} was accepted without an edition opt-in")
+        })?;
     assert!(
         error
             .to_string()
-            .contains("Extension DType vortex.enum not permitted"),
+            .contains(&format!("Extension DType {dtype_id} not permitted")),
         "{error}"
     );
 
-    session.enable_edition(UNSTABLE)?;
+    writer.enable_edition(UNSTABLE)?;
     let mut bytes = ByteBufferMut::empty();
-    session
+    writer
         .write_options()
         .write(&mut bytes, array.clone().to_array_stream())
         .await?;
 
     let reader = VortexSession::default();
     let file = reader.open_options().open_buffer(bytes)?;
-    assert_eq!(file.dtype(), array.dtype());
     let actual = file.scan()?.into_array_stream()?.read_all().await?;
+
     assert_arrays_eq!(actual, array, &mut reader.create_execution_ctx());
 
     Ok(())
