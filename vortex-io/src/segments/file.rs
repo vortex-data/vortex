@@ -49,8 +49,9 @@ use super::read::RequestId;
 use super::slot::FillHooks;
 use super::slot::SharedRead;
 use super::slot::WeakSharedRead;
-use crate::ReadAtRequest;
-use crate::ReadAtStream;
+use crate::CoalescedReadAtRequest;
+use crate::CoalescedReadAtStream;
+use crate::CoalescedReadResult;
 use crate::VortexReadAt;
 use crate::runtime::Handle;
 use crate::runtime::JoinOutcome;
@@ -119,7 +120,7 @@ fn validate_read_result(
 type IoBatchStream = Fuse<BoxStream<'static, Vec<IoRequest>>>;
 
 enum ReadRangeResultsState {
-    Reading(ReadAtStream),
+    Reading(CoalescedReadAtStream),
     Missing,
 }
 
@@ -130,7 +131,7 @@ struct ReadRangeResults {
 }
 
 impl ReadRangeResults {
-    fn new(results: ReadAtStream, requests: Vec<IoRequest>) -> Self {
+    fn new(results: CoalescedReadAtStream, requests: Vec<IoRequest>) -> Self {
         Self {
             state: ReadRangeResultsState::Reading(results),
             remaining: requests.into_iter().map(Some).collect(),
@@ -139,7 +140,7 @@ impl ReadRangeResults {
 }
 
 impl Stream for ReadRangeResults {
-    type Item = (IoRequest, VortexResult<BufferHandle>);
+    type Item = (IoRequest, VortexResult<CoalescedReadResult>);
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
@@ -228,12 +229,9 @@ impl<R: VortexReadAt> ReadDriver<R> {
                 "submitting positional read batch"
             );
 
-            let requests = reqs
-                .iter()
-                .map(|req| ReadAtRequest::new(req.offset(), req.len(), req.alignment()))
-                .collect::<Vec<_>>()
-                .into();
-            let results = self.reader.read_ranges(requests);
+            let requests: Arc<[CoalescedReadAtRequest]> =
+                reqs.iter().map(IoRequest::to_coalesced_request).collect();
+            let results = self.reader.read_coalesced(requests);
             self.reads.push(ReadRangeResults::new(results, reqs));
         }
     }
@@ -268,8 +266,16 @@ impl<R: VortexReadAt> Stream for ReadDriver<R> {
         match this.reads.poll_next_unpin(cx) {
             Poll::Ready(Some((req, result))) => {
                 this.num_active -= 1;
-                let result = validate_read_result(&req, result);
-                req.resolve(result);
+                match result {
+                    Ok(CoalescedReadResult::Single(buffer)) => {
+                        let result = validate_read_result(&req, Ok(buffer));
+                        req.resolve(result);
+                    }
+                    Ok(CoalescedReadResult::Scattered(buffers)) => {
+                        req.resolve_scattered(buffers);
+                    }
+                    Err(e) => req.resolve(Err(e)),
+                }
                 Poll::Ready(Some(()))
             }
             Poll::Ready(None) if this.num_active == 0 => Poll::Pending,
@@ -573,6 +579,8 @@ mod tests {
 
     use super::SegmentSource;
     use super::*;
+    use crate::ReadAtRequest;
+    use crate::ReadAtStream;
     use crate::runtime::tokio::TokioRuntime;
 
     fn io_request(id: RequestId, offset: u64, length: usize) -> IoRequest {
@@ -592,8 +600,11 @@ mod tests {
         let unknown = ReadAtRequest::new(8, 4, Alignment::none());
         let returned = ReadAtRequest::new(4, 4, Alignment::none());
         let buffer = BufferHandle::new_host(ByteBuffer::from(vec![0; 4]));
-        let results =
-            futures::stream::iter([(unknown, Ok(buffer.clone())), (returned, Ok(buffer))]).boxed();
+        let results = futures::stream::iter([
+            (unknown, Ok(CoalescedReadResult::Single(buffer.clone()))),
+            (returned, Ok(CoalescedReadResult::Single(buffer))),
+        ])
+        .boxed();
 
         let resolved = ReadRangeResults::new(results, requests)
             .collect::<Vec<_>>()

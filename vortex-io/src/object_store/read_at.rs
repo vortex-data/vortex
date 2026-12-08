@@ -22,20 +22,27 @@ use object_store::path::Path as ObjectPath;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::memory::BufferAllocatorRef;
 use vortex_buffer::Alignment;
-#[cfg(not(target_arch = "wasm32"))]
 use vortex_buffer::BufferMut;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexError;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 
 use crate::CoalesceConfig;
+use crate::CoalescedReadAtRequest;
+use crate::CoalescedReadAtStream;
+use crate::CoalescedReadResult;
 use crate::ReadAtRequest;
 use crate::ReadAtStream;
 use crate::VortexReadAt;
 use crate::runtime::Handle;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::std_file::read_exact_at;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::std_file::read_file_scattered;
 
 /// Default number of concurrent requests to allow.
 pub const DEFAULT_CONCURRENCY: usize = 192;
@@ -190,6 +197,201 @@ async fn read_file_range(
         .await
 }
 
+async fn read_object_store_coalesced(
+    store: Arc<dyn ObjectStore>,
+    path: ObjectPath,
+    io_handle: Handle,
+    allocator: BufferAllocatorRef,
+    coalesced: CoalescedReadAtRequest,
+    #[cfg(not(target_arch = "wasm32"))] local_file: Arc<OnceLock<Arc<File>>>,
+) -> VortexResult<CoalescedReadResult> {
+    if coalesced.sub_ranges.is_empty() {
+        let buffer = read_object_store_range(
+            store,
+            path,
+            io_handle,
+            allocator,
+            coalesced.request,
+            #[cfg(not(target_arch = "wasm32"))]
+            local_file,
+        )
+        .await?;
+        return Ok(CoalescedReadResult::Single(buffer));
+    }
+
+    if coalesced.sub_ranges.len() == 1 {
+        let buffer = read_object_store_range(
+            store,
+            path,
+            io_handle,
+            allocator,
+            coalesced.sub_ranges[0],
+            #[cfg(not(target_arch = "wasm32"))]
+            local_file,
+        )
+        .await?;
+        return Ok(CoalescedReadResult::Scattered(vec![Ok(buffer)]));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(file) = local_file.get() {
+        return read_file_scattered(Arc::clone(file), io_handle, allocator, coalesced.sub_ranges)
+            .await;
+    }
+
+    let sub_ranges = coalesced.sub_ranges;
+    let mut wire_start = u64::MAX;
+    let mut wire_end = 0u64;
+    for sub in sub_ranges.iter() {
+        if sub.length == 0 {
+            continue;
+        }
+        wire_start = wire_start.min(sub.offset);
+        let sub_end = sub.offset.checked_add(sub.length as u64).ok_or_else(|| {
+            vortex_err!(
+                "Sub-range end overflow: offset {} length {}",
+                sub.offset,
+                sub.length
+            )
+        })?;
+        wire_end = wire_end.max(sub_end);
+    }
+
+    if wire_start >= wire_end {
+        let buffers = sub_ranges
+            .iter()
+            .map(|sub| {
+                Ok(BufferHandle::new_host(ByteBuffer::empty_aligned(
+                    sub.alignment,
+                )))
+            })
+            .collect();
+        return Ok(CoalescedReadResult::Scattered(buffers));
+    }
+
+    let wire_len = usize::try_from(wire_end - wire_start).map_err(|_| {
+        vortex_err!(
+            "Coalesced range length exceeds usize: {}..{}",
+            wire_start,
+            wire_end
+        )
+    })?;
+    let range = wire_start..wire_end;
+
+    let response = store
+        .get_opts(
+            &path,
+            GetOptions {
+                range: Some(GetRange::Bounded(range.clone())),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    match response.payload {
+        #[cfg(not(target_arch = "wasm32"))]
+        GetResultPayload::File(file, _) => {
+            let file = local_file.get_or_init(|| Arc::new(file));
+            read_file_scattered(Arc::clone(file), io_handle, allocator, sub_ranges).await
+        }
+        #[cfg(target_arch = "wasm32")]
+        GetResultPayload::File(..) => {
+            unreachable!("File payload not supported on wasm32")
+        }
+        GetResultPayload::Stream(mut byte_stream) => {
+            let mut entries: Vec<(usize, u64, u64, BufferMut<u8>)> = sub_ranges
+                .iter()
+                .enumerate()
+                .map(|(idx, sub)| {
+                    let end = sub.offset + sub.length as u64;
+                    let buf = if sub.length == 0 {
+                        BufferMut::empty_aligned_in(sub.alignment, allocator.clone())
+                    } else {
+                        let mut buf =
+                            allocator.with_capacity_aligned::<u8>(sub.length, sub.alignment);
+                        // SAFETY: every non-empty sub-range lies within `wire_start..wire_end` and
+                        // `written == wire_len` is verified before returning `Ok`.
+                        unsafe { buf.set_len(sub.length) };
+                        buf
+                    };
+                    (idx, sub.offset, end, buf)
+                })
+                .collect();
+
+            if !entries.is_sorted_by_key(|(_, offset, ..)| *offset) {
+                entries.sort_unstable_by_key(|(_, offset, ..)| *offset);
+            }
+
+            let mut written = 0usize;
+            let mut first_active = 0usize;
+
+            while let Some(bytes) = byte_stream.next().await {
+                let bytes = bytes?;
+                let chunk_len = bytes.len();
+                let next_written = written + chunk_len;
+                vortex_ensure!(
+                    next_written <= wire_len,
+                    "Object store stream returned too many bytes: {} > expected {} (range: {:?})",
+                    next_written,
+                    wire_len,
+                    range
+                );
+
+                let chunk_start = wire_start + written as u64;
+                let chunk_end = chunk_start + chunk_len as u64;
+
+                while first_active < entries.len() && entries[first_active].2 <= chunk_start {
+                    first_active += 1;
+                }
+
+                for (_, sub_start, sub_end, buf) in &mut entries[first_active..] {
+                    let sub_start = *sub_start;
+                    let sub_end = *sub_end;
+                    if sub_start >= chunk_end {
+                        break;
+                    }
+                    if sub_end <= chunk_start {
+                        continue;
+                    }
+                    let copy_start = chunk_start.max(sub_start);
+                    let copy_end = chunk_end.min(sub_end);
+                    let src_start = usize::try_from(copy_start - chunk_start)
+                        .vortex_expect("chunk offset fits in usize");
+                    let src_end = usize::try_from(copy_end - chunk_start)
+                        .vortex_expect("chunk end fits in usize");
+                    let dst_start = usize::try_from(copy_start - sub_start)
+                        .vortex_expect("sub offset fits in usize");
+                    let dst_end = usize::try_from(copy_end - sub_start)
+                        .vortex_expect("sub end fits in usize");
+                    buf.as_mut_slice()[dst_start..dst_end]
+                        .copy_from_slice(&bytes[src_start..src_end]);
+                }
+
+                written = next_written;
+            }
+
+            vortex_ensure_eq!(
+                written,
+                wire_len,
+                "Object store stream returned too few bytes (range: {:?})",
+                range
+            );
+
+            let mut results: Vec<Option<VortexResult<BufferHandle>>> =
+                (0..entries.len()).map(|_| None).collect();
+            for (orig_idx, _, _, buf) in entries {
+                results[orig_idx] = Some(Ok(BufferHandle::new_host(buf.freeze())));
+            }
+            Ok(CoalescedReadResult::Scattered(
+                results
+                    .into_iter()
+                    .map(|res| res.vortex_expect("every sub-range was initialized"))
+                    .collect(),
+            ))
+        }
+    }
+}
+
 impl VortexReadAt for ObjectStoreReadAt {
     fn uri(&self) -> Option<&Arc<str>> {
         Some(&self.uri)
@@ -273,6 +475,63 @@ impl VortexReadAt for ObjectStoreReadAt {
                         io_handle,
                         allocator,
                         request,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        local_file,
+                    )
+                    .await;
+                    (request, result)
+                }
+            });
+
+            let mut reads = stream::iter(reads).buffer_unordered(concurrency);
+            while let Some(result) = reads.next().await {
+                if send.send(result).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        async_stream::stream! {
+            let mut recv = recv;
+            while let Some(result) = recv.next().await {
+                yield result;
+            }
+            task.await;
+        }
+        .boxed()
+    }
+
+    fn read_coalesced(&self, requests: Arc<[CoalescedReadAtRequest]>) -> CoalescedReadAtStream {
+        if requests.is_empty() {
+            return stream::empty().boxed();
+        }
+
+        let store = Arc::clone(&self.store);
+        let path = self.path.clone();
+        let handle = self.handle.clone();
+        let allocator = self.allocator.clone();
+        let concurrency = self.concurrency.max(1);
+        let (mut send, recv) = mpsc::channel(concurrency);
+        let io_handle = handle.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let local_file = Arc::clone(&self.local_file);
+
+        let task = handle.spawn_io(async move {
+            let reads = requests.iter().cloned().map(|coalesced| {
+                let store = Arc::clone(&store);
+                let path = path.clone();
+                let io_handle = io_handle.clone();
+                let allocator = allocator.clone();
+                #[cfg(not(target_arch = "wasm32"))]
+                let local_file = Arc::clone(&local_file);
+                async move {
+                    let request = coalesced.request;
+                    let result = read_object_store_coalesced(
+                        store,
+                        path,
+                        io_handle,
+                        allocator,
+                        coalesced,
                         #[cfg(not(target_arch = "wasm32"))]
                         local_file,
                     )
@@ -457,6 +716,236 @@ mod tests {
         assert!(reader.read_at(20, 4, Alignment::new(64)).await.is_err());
         let buffer = reader.read_at(18, 4, Alignment::new(64)).await?;
         assert_eq!(buffer.to_host().await.as_slice(), b"data");
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct ChunkedStore {
+        data: bytes::Bytes,
+        chunk_size: usize,
+        gets: Arc<AtomicUsize>,
+        requested_ranges: Arc<parking_lot::Mutex<Vec<std::ops::Range<u64>>>>,
+    }
+
+    impl std::fmt::Display for ChunkedStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("ChunkedStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for ChunkedStore {
+        async fn put_opts(
+            &self,
+            _location: &ObjectPath,
+            _payload: PutPayload,
+            _opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            Err(object_store::Error::NotImplemented {
+                operation: "put_opts".into(),
+                implementer: "ChunkedStore".into(),
+            })
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            _location: &ObjectPath,
+            _opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            Err(object_store::Error::NotImplemented {
+                operation: "put_multipart_opts".into(),
+                implementer: "ChunkedStore".into(),
+            })
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            let range = match options.range {
+                Some(GetRange::Bounded(r)) => r,
+                _ => 0..self.data.len() as u64,
+            };
+            self.requested_ranges.lock().push(range.clone());
+            let start = usize::try_from(range.start).unwrap();
+            let end = usize::try_from(range.end).unwrap();
+            let slice = self.data.slice(start..end);
+            let chunk_size = self.chunk_size;
+            let chunks: Vec<object_store::Result<bytes::Bytes>> = (0..slice.len())
+                .step_by(chunk_size)
+                .map(|off| Ok(slice.slice(off..(off + chunk_size).min(slice.len()))))
+                .collect();
+            let meta = object_store::ObjectMeta {
+                location: location.clone(),
+                last_modified: Default::default(),
+                size: self.data.len() as u64,
+                e_tag: None,
+                version: None,
+            };
+            Ok(object_store::GetResult {
+                payload: GetResultPayload::Stream(stream::iter(chunks).boxed()),
+                meta,
+                range,
+                attributes: Default::default(),
+                extensions: Default::default(),
+            })
+        }
+
+        fn delete_stream(
+            &self,
+            _locations: stream::BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> stream::BoxStream<'static, object_store::Result<ObjectPath>> {
+            stream::empty().boxed()
+        }
+
+        fn list(
+            &self,
+            _prefix: Option<&ObjectPath>,
+        ) -> stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            stream::empty().boxed()
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            _prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            Err(object_store::Error::NotImplemented {
+                operation: "list_with_delimiter".into(),
+                implementer: "ChunkedStore".into(),
+            })
+        }
+
+        async fn copy_opts(
+            &self,
+            _from: &ObjectPath,
+            _to: &ObjectPath,
+            _options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            Err(object_store::Error::NotImplemented {
+                operation: "copy_opts".into(),
+                implementer: "ChunkedStore".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn read_coalesced_stream_scatters_across_chunks_and_gaps() -> VortexResult<()> {
+        let executor = Arc::new(CountingExecutor::default()) as Arc<dyn Executor>;
+        let handle = Handle::new(Arc::downgrade(&executor));
+
+        let data: Vec<u8> = (0..4096usize)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let requested_ranges = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let store = Arc::new(ChunkedStore {
+            data: bytes::Bytes::from(data.clone()),
+            chunk_size: 7, // odd chunk size to straddle every boundary and gap
+            gets: Arc::clone(&gets),
+            requested_ranges: Arc::clone(&requested_ranges),
+        }) as Arc<dyn ObjectStore>;
+
+        let reader = ObjectStoreReadAt::new(store, ObjectPath::from("test.bin"), handle);
+        let sub_ranges: Arc<[ReadAtRequest]> = Arc::from([
+            ReadAtRequest::new(37, 25, Alignment::new(8)),
+            ReadAtRequest::new(62, 19, Alignment::new(64)),
+            ReadAtRequest::new(200, 0, Alignment::new(64)),
+            ReadAtRequest::new(500, 100, Alignment::new(4096)),
+            ReadAtRequest::new(540, 80, Alignment::new(64)), // overlaps previous
+            ReadAtRequest::new(3000, 64, Alignment::new(64)),
+        ]);
+        // Physical request starts at 0 due to alignment rounding; wire GET should skip 0..37.
+        let coalesced = CoalescedReadAtRequest::coalesced(
+            ReadAtRequest::new(0, 3064, Alignment::new(4096)),
+            Arc::clone(&sub_ranges),
+        );
+
+        let mut results = reader
+            .read_coalesced(Arc::from([coalesced.clone()]))
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(gets.load(Ordering::SeqCst), 1);
+        {
+            let ranges = requested_ranges.lock();
+            assert_eq!(ranges.len(), 1);
+            assert_eq!(ranges[0], 37..3064);
+        }
+
+        let (req, res) = results.pop().unwrap();
+        assert_eq!(req, coalesced.request);
+        let CoalescedReadResult::Scattered(buffers) = res? else {
+            panic!("expected scattered result");
+        };
+        assert_eq!(buffers.len(), sub_ranges.len());
+
+        for (sub, buf_res) in sub_ranges.iter().zip(buffers) {
+            let buf = buf_res?.to_host().await;
+            let start = usize::try_from(sub.offset).unwrap();
+            assert_eq!(buf.as_slice(), &data[start..start + sub.length]);
+            assert!(sub.alignment.is_ptr_aligned(buf.as_ptr()));
+            let slack = sub
+                .alignment
+                .as_usize()
+                .max(Alignment::DEFAULT_ALIGNMENT.as_usize());
+            assert!(
+                buf.backing_capacity() <= buf.len() + slack,
+                "len={}, backing_capacity={}",
+                buf.len(),
+                buf.backing_capacity()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_coalesced_local_file_scatters_into_tight_buffers() -> VortexResult<()> {
+        let directory = tempdir()?;
+        let file_path = directory.path().join("local.bin");
+        let data: Vec<u8> = (0..8192usize)
+            .map(|i| u8::try_from(i % 199).unwrap())
+            .collect();
+        fs::write(&file_path, &data)?;
+
+        let store = Arc::new(LocalFileSystem::new_with_prefix(directory.path())?);
+        let executor = Arc::new(CountingExecutor::default()) as Arc<dyn Executor>;
+        let handle = Handle::new(Arc::downgrade(&executor));
+        let reader = ObjectStoreReadAt::new(store, ObjectPath::from("local.bin"), handle);
+
+        let sub_ranges: Arc<[ReadAtRequest]> = Arc::from([
+            ReadAtRequest::new(16, 40, Alignment::new(64)),
+            ReadAtRequest::new(1024, 128, Alignment::new(4096)),
+            ReadAtRequest::new(7000, 64, Alignment::new(64)),
+        ]);
+        let coalesced = CoalescedReadAtRequest::coalesced(
+            ReadAtRequest::new(0, 7064, Alignment::new(4096)),
+            Arc::clone(&sub_ranges),
+        );
+
+        // Run twice: first populates `local_file`, second exercises the cached descriptor fast path.
+        for _ in 0..2 {
+            let mut results = reader
+                .read_coalesced(Arc::from([coalesced.clone()]))
+                .collect::<Vec<_>>()
+                .await;
+            let CoalescedReadResult::Scattered(buffers) = results.pop().unwrap().1? else {
+                panic!("expected scattered result");
+            };
+            for (sub, buf_res) in sub_ranges.iter().zip(buffers) {
+                let buf = buf_res?.to_host().await;
+                let start = usize::try_from(sub.offset).unwrap();
+                assert_eq!(buf.as_slice(), &data[start..start + sub.length]);
+                assert!(sub.alignment.is_ptr_aligned(buf.as_ptr()));
+                let slack = sub
+                    .alignment
+                    .as_usize()
+                    .max(Alignment::DEFAULT_ALIGNMENT.as_usize());
+                assert!(buf.backing_capacity() <= buf.len() + slack);
+            }
+        }
         Ok(())
     }
 }
