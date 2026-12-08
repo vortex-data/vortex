@@ -28,6 +28,7 @@ use vortex_array::arrays::runend::RunEndArraySlotsExt;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::UnsignedPType;
 use vortex_array::match_each_unsigned_integer_ptype;
+use vortex_buffer::Alignment;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -73,7 +74,10 @@ fn combine_runs_with_index<R: RunEndIndexType>(
         .rev()
         .map(|i| chunks.chunk(i).clone())
         .collect();
-    let mut ends = BufferMut::<R::Native>::with_capacity_in(0, ctx.allocator().clone());
+    let mut ends = BufferMut::<R::Native>::empty_aligned_in(
+        Alignment::of::<R::Native>(),
+        ctx.allocator().clone(),
+    );
     let mut values = builder_with_capacity_in(chunks.dtype(), 0, ctx.allocator());
     while let Some(chunk) = pending.pop() {
         if chunk.is_empty() {
