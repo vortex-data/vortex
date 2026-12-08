@@ -671,7 +671,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn test_project_sum() {
+    fn test_project_sum() -> VortexResult<()> {
         let session = VortexSession::default();
         let mut ctx = session.create_execution_ctx();
         unsafe {
@@ -691,10 +691,10 @@ mod tests {
             {
                 let array = vx_array::as_ref(array);
                 let stats = array.statistics();
-                assert!(stats.compute_is_sorted(&mut ctx).unwrap());
-                assert_eq!(stats.compute_min(&mut ctx), Some(0));
+                assert_eq!(stats.compute_is_sorted(&mut ctx)?, Some(true));
+                assert_eq!(stats.compute_min(&mut ctx)?, Some(0));
                 assert_eq!(
-                    stats.compute_max(&mut ctx),
+                    stats.compute_max(&mut ctx)?,
                     Some(200 * (SAMPLE_ROWS - 1) + 199)
                 );
             }
@@ -705,6 +705,7 @@ mod tests {
             vx_expression_free(expr_sum);
             vx_expression_free(root);
         }
+        Ok(())
     }
 
     #[test]

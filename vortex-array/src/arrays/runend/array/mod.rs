@@ -345,7 +345,7 @@ impl RunEndData {
 
             let is_sorted = ends
                 .statistics()
-                .compute_is_strict_sorted(ctx)
+                .compute_is_strict_sorted(ctx)?
                 .unwrap_or(false);
 
             // Preserve the original statistics since compute_is_strict_sorted may have mutated them.

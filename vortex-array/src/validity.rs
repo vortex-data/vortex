@@ -38,7 +38,6 @@ use crate::patches::Patches;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::boolean::Boolean;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
-use crate::stats::Stat;
 
 /// Validity information for an array.
 #[derive(Clone)]
@@ -432,10 +431,10 @@ impl Validity {
             Self::Array(is_valid) => {
                 let min = is_valid
                     .statistics()
-                    .compute_stat(Stat::Min, ctx)?
+                    .compute_min::<bool>(ctx)?
                     .vortex_expect("validity array must support min");
                 // min true => all true
-                bool::try_from(&min)?.then_some(Self::NonNullable)
+                min.then_some(Self::NonNullable)
             }
         })
     }

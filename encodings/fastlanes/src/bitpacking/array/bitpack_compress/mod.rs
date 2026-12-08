@@ -40,7 +40,7 @@ fn ensure_non_negative_integers(
     );
     if array.ptype().is_signed_int() {
         let has_negative_values =
-            match_each_integer_ptype!(array.ptype(), |P| { has_negative_min::<P>(array, ctx) });
+            match_each_integer_ptype!(array.ptype(), |P| { has_negative_min::<P>(array, ctx)? });
         if has_negative_values {
             vortex_bail!("cannot bitpack array containing negative integers")
         }
@@ -49,9 +49,13 @@ fn ensure_non_negative_integers(
 }
 
 /// Whether the minimum of `array` as `P` is negative, treating an unknown minimum as zero.
-fn has_negative_min<P>(array: &PrimitiveArray, ctx: &mut ExecutionCtx) -> bool
+fn has_negative_min<P>(array: &PrimitiveArray, ctx: &mut ExecutionCtx) -> VortexResult<bool>
 where
     P: NativePType + PartialOrd + for<'a> TryFrom<&'a Scalar, Error = VortexError>,
 {
-    array.statistics().compute_min::<P>(ctx).unwrap_or_default() < P::zero()
+    Ok(array
+        .statistics()
+        .compute_min::<P>(ctx)?
+        .unwrap_or_default()
+        < P::zero())
 }

@@ -169,7 +169,12 @@ fn stats_compute_is_constant_cached(bencher: Bencher) {
     let mut ctx = SESSION.create_execution_ctx();
     bencher.counter(ItemsCount::new(N)).bench_local(|| {
         for _ in 0..N {
-            black_box(black_box(&array).statistics().compute_is_constant(&mut ctx));
+            black_box(
+                black_box(&array)
+                    .statistics()
+                    .compute_is_constant(&mut ctx)
+                    .ok(),
+            );
         }
     });
 }
