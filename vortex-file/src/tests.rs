@@ -113,12 +113,14 @@ use vortex_expr::eq;
 use vortex_expr::get_item;
 use vortex_expr::gt;
 use vortex_expr::gt_eq;
+use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::lt;
 use vortex_expr::lt_eq;
 use vortex_expr::or;
 use vortex_expr::root;
 use vortex_functions::expr::is_nan;
+use vortex_functions::expr::is_null;
 use vortex_functions::expr::lower;
 use vortex_functions::expr::select;
 use vortex_io::IoBuf;
@@ -3953,6 +3955,7 @@ async fn multi_zone_file_stats_expression_stats_and_pruning() -> VortexResult<()
     let mut single_zone_buf = ByteBufferMut::empty();
     let single_zone_strategy = crate::strategy::WriteStrategyBuilder::from_session(&session)
         .with_row_block_size(2)
+        .without_file_stats_zone_maps()
         .build();
     session
         .write_options()
@@ -3978,6 +3981,128 @@ async fn multi_zone_file_stats_expression_stats_and_pruning() -> VortexResult<()
             .as_exact()
             .and_then(|s| s.as_primitive().as_::<i64>()),
         Some(900)
+    );
+    Ok(())
+}
+
+/// Default writes emit whole-column file-statistics zone maps in `vortex.zoned.v2` and omit
+/// redundant legacy footer `FileStatistics` when the session's editions permit `vortex.zoned.v2`,
+/// while core editions continue writing single-zone `vortex.zoned` plus legacy footer statistics.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn default_file_stats_zone_maps_follow_edition() -> VortexResult<()> {
+    let make_session = |unstable: bool| -> VortexResult<VortexSession> {
+        let session = VortexSession::empty()
+            .with::<EditionSession>()
+            .with::<LayoutSession>()
+            .with::<RuntimeSession>();
+        crate::register_default_encodings(&session);
+        vortex_functions::initialize(&session);
+        for declaration in EDITION_DECLARATIONS {
+            session.register_edition(declaration)?;
+        }
+        session.enable_edition(CORE_2026_08_3)?;
+        if unstable {
+            session.enable_edition(UNSTABLE)?;
+        }
+        Ok(session)
+    };
+
+    let variant_dtype = DType::Variant(Nullability::Nullable);
+    let numbers = PrimitiveArray::from_iter(10..26i32).into_array();
+    let v_mixed = ChunkedArray::try_new(
+        vec![
+            ConstantArray::new(Scalar::variant(Scalar::from(7i64)).cast(&variant_dtype)?, 12)
+                .into_array(),
+            ConstantArray::new(Scalar::null(variant_dtype.clone()), 4).into_array(),
+        ],
+        variant_dtype,
+    )?
+    .into_array();
+    let table = StructArray::from_fields(&[("n", numbers), ("v", v_mixed)])?.into_array();
+
+    // Core edition: single-zone `vortex.zoned` + legacy footer statistics.
+    let core_session = make_session(false)?;
+    let mut core_buf = ByteBufferMut::empty();
+    let core_summary = core_session
+        .write_options()
+        .write(&mut core_buf, table.clone().to_array_stream())
+        .await?;
+    assert!(core_summary.footer().statistics().is_some());
+    assert_eq!(
+        zone_lens(core_summary.footer().layout().children()?[0].as_ref())?,
+        [8192]
+    );
+
+    // Unstable edition: whole-column + 8192-row zone maps in `vortex.zoned.v2`, no legacy footer
+    // statistics, and whole-file expression stats + pruning work for both primitive and Variant.
+    let unstable_session = make_session(true)?;
+    let mut unstable_buf = ByteBufferMut::empty();
+    let unstable_summary = unstable_session
+        .write_options()
+        .write(&mut unstable_buf, table.clone().to_array_stream())
+        .await?;
+    assert!(unstable_summary.footer().statistics().is_none());
+    let unstable_cols = unstable_summary.footer().layout().children()?;
+    assert_eq!(zone_lens(unstable_cols[0].as_ref())?, [16, 8192]);
+    assert_eq!(zone_lens(unstable_cols[1].as_ref())?, [16, 8192]);
+
+    let file = unstable_session.open_options().open_buffer(unstable_buf)?;
+    let min_agg = Min.bind(NumericalAggregateOpts::skip_nans());
+    let null_agg = vortex_array::aggregate_fn::fns::null_count::NullCount
+        .bind(vortex_array::aggregate_fn::EmptyOptions);
+
+    let n_stats = file
+        .expression_stats(&col("n").bind(file.dtype())?)
+        .await?
+        .vortex_expect("n stats");
+    assert_eq!(
+        n_stats
+            .get(&min_agg)
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<i32>()),
+        Some(10)
+    );
+    let v_stats = file
+        .expression_stats(&col("v").bind(file.dtype())?)
+        .await?
+        .vortex_expect("whole-Variant stats");
+    assert_eq!(
+        v_stats
+            .get(&null_agg)
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<u64>()),
+        Some(4)
+    );
+    assert!(
+        file.can_prune_bound_async(&lt(col("n"), lit(10i32)).bind(file.dtype())?)
+            .await?
+    );
+    assert!(
+        !file
+            .can_prune_bound_async(&is_null(col("v")).bind(file.dtype())?)
+            .await?
+    );
+    assert!(
+        !file
+            .can_prune_bound_async(&is_not_null(col("v")).bind(file.dtype())?)
+            .await?
+    );
+
+    // Explicit opt-out keeps single-zone `vortex.zoned` even under `UNSTABLE`.
+    let opt_out_strategy =
+        crate::strategy::WriteStrategyBuilder::from_session(&unstable_session)
+            .without_file_stats_zone_maps()
+            .build();
+    let mut opt_out_buf = ByteBufferMut::empty();
+    let opt_out_summary = unstable_session
+        .write_options()
+        .with_strategy(opt_out_strategy)
+        .write(&mut opt_out_buf, table.to_array_stream())
+        .await?;
+    assert_eq!(
+        zone_lens(opt_out_summary.footer().layout().children()?[0].as_ref())?,
+        [8192]
     );
     Ok(())
 }

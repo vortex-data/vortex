@@ -57,6 +57,7 @@ use vortex_layout::LayoutStrategy;
 use vortex_layout::LayoutWriterContext;
 use vortex_layout::layouts::file_stats::FileStatsSelection;
 use vortex_layout::layouts::file_stats::accumulate_stats;
+use vortex_layout::layouts::zoned::zoned_v2_id;
 use vortex_layout::sequence::SequenceId;
 use vortex_layout::sequence::SequentialStreamAdapter;
 use vortex_layout::sequence::SequentialStreamExt;
@@ -364,16 +365,20 @@ impl VortexWriteOptions {
         } else {
             ctx
         };
+        let default_file_stats_zone_maps =
+            self.strategy.is_none() && ctx.allows_layout(&zoned_v2_id());
         let strategy = match self.strategy {
             Some(strategy) => strategy,
             None => {
                 let mut compressor = BtrBlocksCompressorBuilder::from_session(&self.session);
+                let mut builder = WriteStrategyBuilder::from_session(&self.session);
                 if !enforce_editions {
                     compressor = compressor.disable_editions();
                 }
-                WriteStrategyBuilder::from_session(&self.session)
-                    .with_btrblocks_builder(compressor)
-                    .build()
+                if default_file_stats_zone_maps {
+                    builder = builder.with_file_stats_zone_maps();
+                }
+                builder.with_btrblocks_builder(compressor).build()
             }
         };
         let dtype = stream.dtype().clone();
@@ -390,7 +395,14 @@ impl VortexWriteOptions {
                 .map(move |result| result.map(|chunk| (ptr.advance(), chunk))),
         )
         .sendable();
-        let omit_statistics = self.file_statistics.is_empty()
+        // When the default strategy emits whole-column zone maps (`vortex.zoned.v2`) and the
+        // caller did not request nested or custom footer statistics, omit the legacy footer
+        // statistics sidecar to avoid duplicating both computation and metadata.
+        let covered_by_file_stats_zone_maps = default_file_stats_zone_maps
+            && !self.write_nested_statistics
+            && self.file_statistics.is_default();
+        let omit_statistics = covered_by_file_stats_zone_maps
+            || self.file_statistics.is_empty()
             || (!self.write_nested_statistics && !self.write_legacy_statistics);
         let file_statistics = if omit_statistics {
             FileStatsSelection::new().with_default(vec![])

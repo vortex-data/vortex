@@ -33,6 +33,7 @@ use vortex_layout::layouts::repartition::RepartitionWriterOptions;
 use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_layout::layouts::zoned::writer::ZonedStrategy;
+use vortex_layout::layouts::zoned::zoned_v2_id;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -133,13 +134,15 @@ pub struct WriteStrategyBuilder {
     /// [`ListLayoutStrategy`]: vortex_layout::layouts::list::writer::ListLayoutStrategy
     use_list_layout: bool,
     zoned: Option<ZonedLayoutOptions>,
-    file_stats_zone_maps: bool,
+    default_file_stats_zone_maps: bool,
+    file_stats_zone_maps: Option<bool>,
 }
 
 impl WriteStrategyBuilder {
     /// Create a new builder that compresses with the schemes registered on `session`. It can be
     /// further configured, and then finally built yielding the [`LayoutStrategy`].
     pub fn from_session(session: &VortexSession) -> Self {
+        let enabled_layouts = session.enabled_component_ids(ComponentKind::Layout);
         Self {
             compressor: CompressorConfig::BtrBlocks(BtrBlocksCompressorBuilder::from_session(
                 session,
@@ -150,11 +153,10 @@ impl WriteStrategyBuilder {
             field_writers: HashMap::new(),
             flat_strategy: None,
             probe_compressor: None,
-            use_list_layout: session
-                .enabled_component_ids(ComponentKind::Layout)
-                .contains(&List.id()),
+            use_list_layout: enabled_layouts.contains(&List.id()),
             zoned: None,
-            file_stats_zone_maps: false,
+            default_file_stats_zone_maps: enabled_layouts.contains(&zoned_v2_id()),
+            file_stats_zone_maps: None,
         }
     }
 
@@ -185,9 +187,17 @@ impl WriteStrategyBuilder {
     /// Prepend a whole-column (single-zone) file-statistics zone map before each column's zone
     /// maps so file-level statistics and whole-file pruning are stored in `vortex.zoned.v2`.
     ///
-    /// Requires `vortex.zoned.v2` to be permitted by the write session's enabled editions.
+    /// Enabled by default when [`Self::with_zoned`] is not set and the session's enabled editions
+    /// permit `vortex.zoned.v2`. Requires `vortex.zoned.v2` to be permitted at write time.
     pub fn with_file_stats_zone_maps(mut self) -> Self {
-        self.file_stats_zone_maps = true;
+        self.file_stats_zone_maps = Some(true);
+        self
+    }
+
+    /// Do not prepend whole-column file-statistics zone maps even when the session's enabled
+    /// editions permit `vortex.zoned.v2`.
+    pub fn without_file_stats_zone_maps(mut self) -> Self {
+        self.file_stats_zone_maps = Some(false);
         self
     }
 
@@ -314,15 +324,29 @@ impl WriteStrategyBuilder {
         );
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
-        let mut zoned = self.zoned.unwrap_or_else(|| {
-            ZonedLayoutOptions::with_zone_len(
-                NonZeroU32::try_from(row_block_size)
-                    .vortex_expect("row block size must fit in a u32"),
-            )
-        });
-        if self.file_stats_zone_maps {
-            zoned = zoned.with_file_stats();
-        }
+        let zoned = match self.zoned {
+            Some(zoned) => {
+                if self.file_stats_zone_maps == Some(true) {
+                    zoned.with_file_stats()
+                } else {
+                    zoned
+                }
+            }
+            None => {
+                let zoned = ZonedLayoutOptions::with_zone_len(
+                    NonZeroU32::try_from(row_block_size)
+                        .vortex_expect("row block size must fit in a u32"),
+                );
+                if self
+                    .file_stats_zone_maps
+                    .unwrap_or(self.default_file_stats_zone_maps)
+                {
+                    zoned.with_file_stats()
+                } else {
+                    zoned
+                }
+            }
+        };
 
         // 2. calculate stats for each row group
         let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());
