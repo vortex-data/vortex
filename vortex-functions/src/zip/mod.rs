@@ -463,6 +463,7 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::dtype::UnionVariants;
     use vortex_array::scalar::Scalar;
+    use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::Expression;
@@ -596,7 +597,9 @@ mod tests {
     #[test]
     fn test_zip_constant_mask_folds_without_expression_optimizer() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let failing_cast = PrimitiveArray::from_option_iter([None::<i32>])
+        // The validity is an array, so the cast fails when it executes, not when it is optimized.
+        let validity = Validity::Array(BoolArray::from_iter([false]).into_array());
+        let failing_cast = PrimitiveArray::new(buffer![0i32], validity)
             .into_array()
             .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?;
         let all_true = ConstantArray::new(true, 1).into_array();
