@@ -61,6 +61,7 @@ fn main() {
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
+    vortex_aggregates::initialize(&session);
     vortex_decimal_byte_parts::initialize(&session);
     session
 });

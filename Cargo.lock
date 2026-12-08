@@ -11212,6 +11212,7 @@ dependencies = [
  "rstest",
  "simdutf8",
  "tracing",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-decimal-byte-parts",
