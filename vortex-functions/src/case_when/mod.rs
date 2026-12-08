@@ -333,14 +333,23 @@ impl ScalarFnVTable for CaseWhen {
             return Ok(None);
         };
 
+        // The CASE takes the union of its branches' nullabilities, so `x` and `fill_null(x, c)`
+        // can be less nullable than it. Cast the rewrite back so that it keeps the CASE's dtype.
+        let node_dtype = node.node_dtype()?;
+        let keep_dtype = |rewritten: T| -> VortexResult<T> {
+            if rewritten.node_dtype()? == node_dtype {
+                return Ok(rewritten);
+            }
+            node.new_node(Cast.bind(node_dtype.clone()), &[rewritten])
+        };
+
         if scalar.is_null() {
             // Filling the nulls of `x` with NULL is a no-op
-            return Ok(Some(x));
+            return keep_dtype(x).map(Some);
         }
 
         let x_dtype = x.node_dtype()?;
-        if !FillNull::supports_dtype(&x_dtype)
-            || x_dtype.as_nullable() != node.node_dtype()?.as_nullable()
+        if !FillNull::supports_dtype(&x_dtype) || x_dtype.as_nullable() != node_dtype.as_nullable()
         {
             return Ok(None);
         }
@@ -355,14 +364,7 @@ impl ScalarFnVTable for CaseWhen {
             fill
         };
 
-        let filled = node.new_node(FillNull.bind(EmptyOptions), &[x, fill])?;
-        // `fill_null` keeps a non-nullable `x` non-nullable, while a nullable `c` makes the CASE
-        // nullable.
-        let node_dtype = node.node_dtype()?;
-        if !x_dtype.is_nullable() && filled.node_dtype()? != node_dtype {
-            return Ok(Some(node.new_node(Cast.bind(node_dtype), &[filled])?));
-        }
-        Ok(Some(filled))
+        keep_dtype(node.new_node(FillNull.bind(EmptyOptions), &[x, fill])?).map(Some)
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {

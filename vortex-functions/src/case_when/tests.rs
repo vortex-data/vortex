@@ -30,12 +30,14 @@ use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::expr::BoundExpression;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::VecExecutionArgs;
+use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
@@ -365,6 +367,11 @@ fn hegel_case_when_differential_oracle(tc: TestCase) {
     check_case_when_differential(&tc).vortex_expect("case_when differential oracle failed");
 }
 
+/// Returns whether `expr` is a `fill_null`, alone or under the cast that keeps the CASE's dtype.
+fn is_fill_null(expr: &BoundExpression) -> bool {
+    expr.is::<FillNull>() || (expr.is::<Cast>() && expr.child(0).is::<FillNull>())
+}
+
 fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let len = draw_len(tc, 24);
@@ -481,10 +488,12 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
     let original_dtype = original.return_dtype(input.dtype())?;
     let optimized = original.bind(input.dtype())?.optimize_recursive()?;
 
+    // The rewrite keeps the CASE's dtype, so a less nullable result sits under a cast.
     let bound_root = root().bind(input.dtype())?;
+    let widened = cast(root(), original_dtype.clone()).bind(input.dtype())?;
     if fill_scalar.is_null() {
-        assert_eq!(
-            optimized, bound_root,
+        assert!(
+            optimized == bound_root || optimized == widened,
             "null fill must collapse to input, got {optimized}"
         );
     } else if FillNull::supports_dtype(input.dtype())
@@ -492,14 +501,12 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
     {
         if input.dtype().is_nullable() {
             assert!(
-                optimized.is::<FillNull>(),
+                is_fill_null(&optimized),
                 "nullable COALESCE must rewrite to fill_null, got {optimized}"
             );
         } else {
-            // A nullable fill makes the result nullable, so the input is cast rather than bare.
-            let widened = cast(root(), original_dtype.clone()).bind(input.dtype())?;
             assert!(
-                optimized.is::<FillNull>() || optimized == bound_root || optimized == widened,
+                is_fill_null(&optimized) || optimized == bound_root || optimized == widened,
                 "non-nullable COALESCE must rewrite to fill_null, root or a cast of root, got {optimized}"
             );
         }
@@ -512,10 +519,9 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
 
     let orig_result = input.clone().apply(&original)?;
     let opt_result = input.apply_bound(&optimized)?;
-    if optimized.is::<FillNull>() && !fill_scalar.dtype().is_nullable() {
-        assert!(!opt_result.dtype().is_nullable());
-    }
-    assert_arrays_eq!(opt_result.cast(original_dtype)?, orig_result, &mut ctx);
+    assert_eq!(optimized.dtype(), &original_dtype, "{optimized}");
+    assert_eq!(opt_result.dtype(), &original_dtype, "{optimized}");
+    assert_arrays_eq!(opt_result, orig_result, &mut ctx);
     Ok(())
 }
 
@@ -543,7 +549,7 @@ fn test_simplify_coalesce_nested_nullability_cases() -> VortexResult<()> {
     );
     let list_expr = case_when(is_not_null(root()), root(), lit(list_fill));
     let list_opt = list_expr.bind(&list_dtype)?.optimize_recursive()?;
-    assert!(list_opt.is::<FillNull>(), "{list_opt}");
+    assert!(is_fill_null(&list_opt), "{list_opt}");
 
     let list_with_null_elem = Scalar::list(
         Arc::new(i32_null.clone()),
@@ -587,7 +593,7 @@ fn test_simplify_coalesce_nested_nullability_cases() -> VortexResult<()> {
     );
     let struct_expr = case_when(is_null(root()), lit(struct_fill), root());
     let struct_opt = struct_expr.bind(&x_struct_dtype)?.optimize_recursive()?;
-    assert!(struct_opt.is::<FillNull>(), "{struct_opt}");
+    assert!(is_fill_null(&struct_opt), "{struct_opt}");
 
     let struct_with_null_field = Scalar::struct_(
         x_struct_dtype.clone(),
