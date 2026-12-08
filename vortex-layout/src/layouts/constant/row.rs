@@ -11,6 +11,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeListArray;
@@ -34,7 +35,7 @@ use vortex_io::session::RuntimeSessionExt;
 
 use crate::layouts::compressed::CompressorPlugin;
 
-/// Encode the one-row slice for a run of `len` equal rows.
+/// Encode the one-row slice for a nonempty run of `len` equal rows.
 pub(super) async fn repeat_row(
     row: ArrayRef,
     len: usize,
@@ -43,17 +44,32 @@ pub(super) async fn repeat_row(
     compressor: Option<Arc<dyn CompressorPlugin>>,
 ) -> VortexResult<ArrayRef> {
     debug_assert_eq!(row.len(), 1);
+    debug_assert!(len > 0);
     if !row.dtype().is_nested() || !row.is_valid(0, ctx)? {
         return repeat_scalar(&row, len, ctx);
     }
-    if len > 1
-        && (array_ctx.intern(&RunEnd.id()).is_none() || array_ctx.intern(&Primitive.id()).is_none())
-    {
+    if len == 1 {
+        return encode_nested_row(row, ctx, array_ctx, compressor).await;
+    }
+    if array_ctx.intern(&RunEnd.id()).is_none() || array_ctx.intern(&Primitive.id()).is_none() {
         return repeat_scalar(&row, len, ctx);
     }
+    let row = encode_nested_row(row, ctx, array_ctx, compressor).await?;
+    match row.try_downcast::<Constant>() {
+        Ok(constant) => Ok(ConstantArray::new(constant.into_data().into_parts(), len).into_array()),
+        Err(row) => Ok(RunEnd::try_new(buffer![len as u64].into_array(), row, ctx)?.into_array()),
+    }
+}
+
+async fn encode_nested_row(
+    row: ArrayRef,
+    ctx: &mut ExecutionCtx,
+    array_ctx: &ArrayContext,
+    compressor: Option<Arc<dyn CompressorPlugin>>,
+) -> VortexResult<ArrayRef> {
     let Ok(canonical) = row.clone().execute::<Canonical>(ctx) else {
         // Sparse maps support scalar access.
-        return repeat_scalar(&row, len, ctx);
+        return repeat_scalar(&row, 1, ctx);
     };
     let row = canonical
         .compact(ctx)?
@@ -66,21 +82,17 @@ pub(super) async fn repeat_row(
         .depth_first_traversal()
         .any(|node| node.dtype().is_nested() && array_ctx.intern(&node.encoding_id()).is_none())
     {
-        return repeat_scalar(&row, len, ctx);
+        return repeat_scalar(&row, 1, ctx);
     }
-    let row = if let Some(compressor) = compressor {
+    if let Some(compressor) = compressor {
         let mut exec = ctx.session().create_execution_ctx();
         ctx.session()
             .handle()
             .spawn_cpu(move || compress_children(&row, compressor.as_ref(), &mut exec))
-            .await?
+            .await
     } else {
-        row
-    };
-    if len == 1 {
-        return Ok(row);
+        Ok(row)
     }
-    Ok(RunEnd::try_new(buffer![len as u64].into_array(), row, ctx)?.into_array())
 }
 
 fn repeat_scalar(row: &ArrayRef, len: usize, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
