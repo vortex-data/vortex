@@ -140,7 +140,7 @@ impl ScalarFnVTable for FillNull {
         let input = args.get(0)?;
         let fill_value = args.get(1)?;
         // A non-nullable input has no nulls to fill. Return it without evaluating the fill, as
-        // `simplify` does, so that a fill that would fail cannot fail only when unoptimized.
+        // `reduce` does, so that a fill that would fail cannot fail only when unoptimized.
         if !input.dtype().is_nullable() {
             return input.cast(Self::output_dtype(input.dtype(), fill_value.dtype())?);
         }
@@ -205,11 +205,7 @@ impl ScalarFnVTable for FillNull {
             .map(ScalarFnExecutionResult::done)
     }
 
-    fn simplify<T: ReduceNode>(
-        &self,
-        _options: &Self::Options,
-        node: &T,
-    ) -> VortexResult<Option<T>> {
+    fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
         let child = node.child(0);
         let child_dtype = child.node_dtype()?;
         if child_dtype.is_nullable() {
