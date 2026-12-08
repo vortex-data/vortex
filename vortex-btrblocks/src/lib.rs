@@ -84,6 +84,10 @@ pub use schemes::patches::compress_patches;
 pub use session::CompressionSession;
 pub use session::CompressionSessionExt;
 pub use vortex_compressor::CascadingCompressor;
+pub use vortex_compressor::PlanReuse;
+pub use vortex_compressor::PlanReuseOptions;
+#[doc(hidden)]
+pub use vortex_compressor::PlanReuseWave;
 pub use vortex_compressor::scheme::Child;
 pub use vortex_compressor::scheme::ChildDecision;
 pub use vortex_compressor::scheme::ChildKind;
