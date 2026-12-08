@@ -72,7 +72,7 @@ pub trait FillNullKernel: VTable {
 /// Returns whether `fill` is a fill dtype for `input`: the input dtype with any nullability.
 ///
 /// fill_null returns a nullable `input` with the nullability of `fill`, but a fill with other
-/// nested nullabilities would return its own dtype, and a null input has no non-null fill.
+/// nested nullabilities would return its own dtype, and no kernel fills a null input.
 pub fn fill_dtype_matches(input: &DType, fill: &DType) -> bool {
     !matches!(input, DType::Null)
         && (fill.is_nullable() || input.has_non_nullable_form())

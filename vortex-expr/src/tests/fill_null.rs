@@ -301,6 +301,30 @@ fn null_fill_keeps_input_validity_when_optimized() -> VortexResult<()> {
     Ok(())
 }
 
+/// With a nullable fill that is not a constant, a row is valid when the input or the fill is.
+#[test]
+fn nullable_fill_validity_is_input_or_fill() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = StructArray::from_fields(&[
+        (
+            "x",
+            PrimitiveArray::from_option_iter([Some(1i32), None, None]).into_array(),
+        ),
+        (
+            "y",
+            PrimitiveArray::from_option_iter([None, None, Some(5i32)]).into_array(),
+        ),
+    ])?
+    .into_array();
+
+    let expr = is_not_null(fill_null(get_item("x", root()), get_item("y", root())));
+    let optimized = expr.bind(input.dtype())?.optimize_recursive()?;
+    let result = input.apply_bound(&optimized)?;
+
+    assert_arrays_eq!(result, BoolArray::from_iter([true, false, true]), &mut ctx);
+    Ok(())
+}
+
 /// Inputs with both valid and null rows execute for every non-zip dtype that `supports_dtype`
 /// accepts, with a nullable or a non-nullable fill value.
 #[rstest]
