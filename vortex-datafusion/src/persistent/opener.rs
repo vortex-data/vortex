@@ -34,6 +34,7 @@ use datafusion_physical_expr::utils::conjunction_opt;
 use datafusion_physical_expr::utils::reassign_expr_columns;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_adapter::replace_columns_with_literals;
+use datafusion_physical_plan::expressions as df_expr;
 use datafusion_physical_plan::filter::batch_filter;
 use datafusion_physical_plan::limit::LimitStream;
 use datafusion_physical_plan::metrics::BaselineMetrics;
@@ -44,9 +45,12 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::TryStreamExt;
+use futures::future::BoxFuture;
 use futures::stream;
+use futures::stream::BoxStream;
 use object_store::ObjectMeta;
 use tracing::Instrument;
+use vortex::array::ArrayRef;
 use vortex::dtype::DType;
 use vortex::error::VortexError;
 use vortex::error::VortexExpect;
@@ -919,7 +923,375 @@ impl VortexOpener {
         }
         Ok(Some((row_count, col_stats)))
     }
+
+    /// Opens a [`PartitionedFile`] and streams raw Vortex chunks when the V2 scan can evaluate all
+    /// filters and projections natively, falling back to Arrow [`RecordBatch`]es otherwise.
+    pub(crate) fn open_vortex_chunks(
+        &self,
+        file: PartitionedFile,
+    ) -> DFResult<BoxFuture<'static, DFResult<VortexChunkStream>>> {
+        if !self.scan_v2 || self.limit.is_some() {
+            let fut = FileOpener::open(self, file)?;
+            return Ok(async move {
+                let s = fut.await?;
+                Ok(s.map_ok(ScanChunk::Arrow).boxed())
+            }
+            .boxed());
+        }
+
+        let output_schema = Arc::new(
+            self.projection
+                .project_schema(self.table_schema.table_schema())?,
+        );
+        let session = self.session.clone();
+        let cache_scope = self.cache_scope.clone();
+        let metrics_registry = Arc::clone(&self.metrics_registry);
+        let labels = vec![
+            Label::new(PATH_LABEL, file.path().to_string()),
+            Label::new(PARTITION_LABEL, self.partition.to_string()),
+        ];
+
+        let mut projection = self.projection.clone();
+        let (mut filter, dynamic_filters) = self.split_dynamic_filters();
+        let reader = self.vortex_reader_factory.create_reader(&file, &session)?;
+        let reader =
+            InstrumentedReadAt::new_with_labels(reader, metrics_registry.as_ref(), labels.clone());
+
+        let mut file_pruning_predicate = self.file_pruning_predicate.clone();
+        let expr_adapter_factory = Arc::clone(&self.expr_adapter_factory);
+        let file_metadata_cache = self.file_metadata_cache.clone();
+
+        let unified_file_schema = Arc::clone(self.table_schema.file_schema());
+        let segment_sources = Arc::clone(&self.segment_sources);
+        let scan_caches = Arc::clone(&self.scan_caches);
+        let file_schemas = Arc::clone(&self.file_schemas);
+        let has_output_ordering = self.has_output_ordering;
+        let scan_concurrency = self.scan_concurrency;
+        let chunk_budget = self.chunk_budget.clone();
+        let file_pruning_cache = self
+            .table_schema
+            .table_partition_cols()
+            .is_empty()
+            .then(|| Arc::clone(&self.file_pruning_cache));
+
+        let expr_converter = Arc::clone(&self.expression_converter);
+        let projection_pushdown = self.projection_pushdown;
+
+        let predicate_creation_errors = MetricBuilder::new(&self.df_metrics)
+            .with_category(MetricCategory::Rows)
+            .global_counter("num_predicate_creation_errors");
+
+        #[expect(clippy::disallowed_types)]
+        let literal_value_cols = self
+            .table_schema
+            .table_partition_cols()
+            .iter()
+            .map(|f| f.name())
+            .cloned()
+            .zip(file.partition_values.clone())
+            .collect::<std::collections::HashMap<String, ScalarValue>>();
+
+        if !literal_value_cols.is_empty() {
+            projection = projection.try_map_exprs(|expr| {
+                replace_columns_with_literals(Arc::clone(&expr), &literal_value_cols)
+            })?;
+            filter = filter
+                .map(|p| replace_columns_with_literals(p, &literal_value_cols))
+                .transpose()?;
+            file_pruning_predicate = file_pruning_predicate
+                .map(|p| replace_columns_with_literals(p, &literal_value_cols))
+                .transpose()?;
+        }
+
+        let fallback_opener = self.clone();
+        let fallback_file = file.clone();
+
+        Ok(async move {
+            let mut file_pruner = file_pruning_predicate.and_then(|predicate| {
+                FilePruner::try_new(
+                    predicate,
+                    &unified_file_schema,
+                    &file,
+                    predicate_creation_errors,
+                    file_pruning_cache,
+                )
+            });
+
+            if let Some(file_pruner) = file_pruner.as_mut()
+                && file_pruner.should_prune_initial().await?
+            {
+                return Ok(stream::empty().boxed());
+            }
+
+            let mut open_opts = session
+                .open_options()
+                .with_file_size(file.object_meta.size)
+                .with_metrics_registry(Arc::clone(&metrics_registry))
+                .with_labels(labels);
+
+            let cached_footer = file_metadata_cache
+                .as_ref()
+                .and_then(|cache| cache.get(file.path()))
+                .filter(|entry| is_cached_metadata_valid(entry, &file.object_meta))
+                .and_then(|entry| {
+                    entry
+                        .file_metadata
+                        .as_any()
+                        .downcast_ref::<CachedVortexMetadata>()
+                        .filter(|vortex_metadata| vortex_metadata.matches_scope(&cache_scope))
+                        .map(|vortex_metadata| vortex_metadata.footer().clone())
+                });
+            let footer_cache_hit = cached_footer.is_some();
+
+            if let Some(footer) = cached_footer {
+                open_opts = open_opts.with_footer(footer);
+            }
+
+            let vxf = open_opts
+                .open_read(reader)
+                .await
+                .map_err(|e| exec_datafusion_err!("Failed to open Vortex file {e}"))?;
+
+            if !footer_cache_hit && let Some(cache) = &file_metadata_cache {
+                cache.put(
+                    file.path(),
+                    CachedFileMetadataEntry::new(
+                        file.object_meta.clone(),
+                        Arc::new(CachedVortexMetadata::new(&vxf, cache_scope.clone())),
+                    ),
+                );
+            }
+
+            if vxf.row_count() == 0 {
+                return Ok(stream::empty().boxed());
+            }
+
+            let this_file_schema = if let Some(entry) = file_schemas.get(&file.object_meta.location)
+                && entry.value().0.matches_meta(&file.object_meta)
+            {
+                Arc::clone(&entry.value().1)
+            } else {
+                let schema = Arc::new(
+                    calculate_physical_schema(vxf.dtype(), &unified_file_schema, &session.arrow())
+                        .map_err(|e| {
+                            exec_datafusion_err!(
+                                "Failed to compute the physical schema of {}: {e}",
+                                file.path()
+                            )
+                        })?,
+                );
+                file_schemas.insert(
+                    file.object_meta.location.clone(),
+                    (
+                        ObjectGeneration::from_meta(&file.object_meta),
+                        Arc::clone(&schema),
+                    ),
+                );
+                schema
+            };
+
+            let expr_adapter = expr_adapter_factory.create(
+                Arc::clone(&unified_file_schema),
+                Arc::clone(&this_file_schema),
+            )?;
+            let simplifier = PhysicalExprSimplifier::new(&this_file_schema);
+
+            let filter = filter
+                .map(|filter| simplifier.simplify(expr_adapter.rewrite(filter)?))
+                .transpose()
+                .map_err(|e| {
+                    exec_datafusion_err!("Failed to adapt filter in {}: {e}", file.path())
+                })?;
+            let projection =
+                projection.try_map_exprs(|p| simplifier.simplify(expr_adapter.rewrite(p)?))?;
+
+            let mut native_filters = Vec::new();
+            let mut residual_filters = Vec::new();
+            if let Some(filter) = &filter {
+                if filter.data_type(&this_file_schema)? != DataType::Boolean {
+                    return Err(exec_datafusion_err!(
+                        "Filter must be Boolean in {}: {filter}",
+                        file.path()
+                    ));
+                }
+                for expr in split_conjunction(filter) {
+                    let converted = expr_converter
+                        .try_convert(expr, &this_file_schema)
+                        .map_err(|e| {
+                            exec_datafusion_err!(
+                                "Failed to convert filter {expr} in {}: {e}",
+                                file.path()
+                            )
+                        })?;
+                    match converted {
+                        Some(expr) => native_filters.push(expr),
+                        None => residual_filters.push(Arc::clone(expr)),
+                    }
+                }
+            }
+            if !residual_filters.is_empty() || !projection_pushdown {
+                let s = FileOpener::open(&fallback_opener, fallback_file)?.await?;
+                return Ok(s.map_ok(ScanChunk::Arrow).boxed());
+            }
+
+            let exact_filters = native_filters.clone();
+            native_filters.extend(
+                dynamic_filters
+                    .iter()
+                    .filter(|(columns, _)| {
+                        columns.iter().all(|column| {
+                            this_file_schema.field_with_name(column).is_ok()
+                                && !literal_value_cols.contains_key(column)
+                        })
+                    })
+                    .map(|(_, expression)| expression.clone()),
+            );
+            let native_filter = and_collect(native_filters)
+                .map(|filter| filter.bind(vxf.dtype())?.optimize_recursive())
+                .transpose()
+                .map_err(|e| {
+                    exec_datafusion_err!("Couldn't bind Vortex scan filter in {}: {e}", file.path())
+                })?;
+
+            let ProcessedProjection {
+                scan_projection,
+                scan_reference_schema,
+                leftover_projection,
+            } = expr_converter.split_projection(
+                projection,
+                &this_file_schema,
+                output_schema.as_ref(),
+            )?;
+
+            let scan_projection =
+                fold_filter_equalities(scan_projection, &exact_filters, vxf.dtype())
+                    .bind(vxf.dtype())
+                    .and_then(|projection| projection.optimize_recursive())
+                    .map_err(|_e| {
+                        exec_datafusion_err!(
+                            "Couldn't get the dtype for the underlying Vortex scan"
+                        )
+                    })?;
+            let scan_dtype = scan_projection.dtype().clone();
+            let stream_schema =
+                calculate_physical_schema(&scan_dtype, &scan_reference_schema, &session.arrow())?;
+            let leftover_projection = leftover_projection
+                .try_map_exprs(|expr| reassign_expr_columns(expr, &stream_schema))?;
+
+            // Only stay on the raw Vortex path when leftover_projection is a pure column remap
+            // (no residual expressions) and no dynamic file pruner is watching.
+            let column_indices: Option<Vec<usize>> = leftover_projection
+                .iter()
+                .map(|p| {
+                    p.expr
+                        .downcast_ref::<df_expr::Column>()
+                        .map(df_expr::Column::index)
+                })
+                .collect();
+            let Some(column_indices) = column_indices.filter(|_| {
+                file_pruner
+                    .as_ref()
+                    .is_none_or(|pruner| !pruner.is_watching())
+            }) else {
+                let s = FileOpener::open(&fallback_opener, fallback_file)?.await?;
+                return Ok(s.map_ok(ScanChunk::Arrow).boxed());
+            };
+            let column_indices: Arc<[usize]> = Arc::from(column_indices);
+
+            let byte_range = file
+                .range
+                .as_ref()
+                .map(|range| -> DFResult<Range<u64>> {
+                    Ok(Range {
+                        start: u64::try_from(range.start).map_err(|_| {
+                            exec_datafusion_err!("Vortex file range start is negative")
+                        })?,
+                        end: u64::try_from(range.end).map_err(|_| {
+                            exec_datafusion_err!("Vortex file range end is negative")
+                        })?,
+                    })
+                })
+                .transpose()?;
+
+            let shared_segments =
+                shared_segment_source(&segment_sources, &file.object_meta, vxf.segment_source());
+            if let Some(filter) = &native_filter {
+                let pruning_vxf = vxf
+                    .clone()
+                    .with_segment_source(Arc::clone(&shared_segments));
+                if pruning_vxf
+                    .can_prune_bound_async(filter)
+                    .await
+                    .unwrap_or(false)
+                {
+                    return Ok(stream::empty().boxed());
+                }
+            }
+
+            let mut scan_file = vxf.scan_file();
+            scan_file.segments = shared_segments;
+            scan_file.cache = Some(shared_scan_cache(&scan_caches, &file.object_meta));
+            let mut builder = V2ScanBuilder::new(vxf.session().clone(), scan_file)
+                .with_projection(scan_projection)
+                .with_some_filter(native_filter)
+                .with_skip_unselective_dynamic(true);
+            if let Some(bytes) = byte_range {
+                let rows = partition_row_range(bytes, file.object_meta.size, vxf.row_count());
+                if rows.is_empty() {
+                    return Ok(stream::empty().boxed());
+                }
+                builder = builder.with_row_range(rows);
+            }
+            if let Some(selection) = file
+                .extensions
+                .get::<VortexAccessPlan>()
+                .and_then(VortexAccessPlan::selection)
+            {
+                builder = builder.with_selection(selection.clone());
+            }
+            let handle = vxf.session().handle();
+            let scan = handle
+                .spawn_cpu(move || builder.prepare())
+                .await
+                .map_err(|e| exec_datafusion_err!("Failed to plan Vortex scan: {e}"))?;
+            let driver = match scan_concurrency {
+                Some(concurrency) => ScanDriver::new(handle, concurrency, has_output_ordering),
+                None => ScanDriver::with_budget(handle, chunk_budget, has_output_ordering),
+            };
+            let raw_stream = driver
+                .run_prepared(scan, Ok)
+                .map_err(move |e: VortexError| {
+                    DataFusionError::External(Box::new(e.with_context(format!(
+                        "Failed to read Vortex file: {}",
+                        file.object_meta.location
+                    ))))
+                })
+                .map_ok(move |chunk| ScanChunk::Vortex {
+                    chunk,
+                    column_indices: Arc::clone(&column_indices),
+                })
+                .boxed();
+            Ok(raw_stream)
+        }
+        .in_current_span()
+        .boxed())
+    }
 }
+
+/// A chunk yielded by [`VortexOpener::open_vortex_chunks`].
+pub(crate) enum ScanChunk {
+    /// A raw Vortex struct chunk (still keeping dictionary encodings un-expanded) alongside the
+    /// index mapping from output schema columns to struct fields.
+    Vortex {
+        chunk: ArrayRef,
+        column_indices: Arc<[usize]>,
+    },
+    /// Fallback materialized Arrow [`RecordBatch`] (used when residual filters, limits, V1 scans,
+    /// or non-trivial leftover projections apply).
+    Arrow(RecordBatch),
+}
+
+pub(crate) type VortexChunkStream = BoxStream<'static, DFResult<ScanChunk>>;
 
 /// A file's natural split boundaries plus the precomputed byte each split is assigned to,
 /// enabling [`split_aligned_row_range`] to translate a DataFusion byte range into row

@@ -111,6 +111,7 @@ use std::fmt::Debug;
 use datafusion_common::stats::Precision as DFPrecision;
 use vortex::expr::stats::Precision;
 
+mod aggregate;
 pub mod convert;
 mod persistent;
 mod row_index;
@@ -119,6 +120,8 @@ pub mod v2;
 #[cfg(test)]
 mod tests;
 
+pub use aggregate::VortexDistinctCountExec;
+pub use aggregate::VortexPartialAggregateExec;
 pub use persistent::*;
 pub use row_index::row_index;
 
