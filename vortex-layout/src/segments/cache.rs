@@ -58,6 +58,9 @@ pub trait SegmentCache: Send + Sync {
     /// which can reduce read coalescing. This prevents cache hits from registering source reads.
     async fn get(&self, id: SegmentId) -> VortexResult<Option<ByteBuffer>>;
     /// Store a segment in the cache.
+    ///
+    /// The buffer can be a zero-copy slice of a larger coalesced read. A cache that keeps the
+    /// buffer keeps that whole read in memory, so it should store a copy of the segment bytes.
     async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()>;
 }
 
@@ -197,10 +200,19 @@ impl SegmentCache for FileSegmentCache {
     async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()> {
         self.cache
             .0
-            .insert((self.source_id.clone(), id), buffer)
+            .insert((self.source_id.clone(), id), owned_copy(&buffer))
             .await;
         Ok(())
     }
+}
+
+/// Copies `buffer` into a new allocation of exactly its length, with the same alignment.
+///
+/// A segment is often a zero-copy slice of a coalesced read, which can be many megabytes. The
+/// cache weighs an entry by `buffer.len()`, so storing the slice would keep the whole read alive
+/// while counting only the slice, and the cache could hold far more memory than its capacity.
+fn owned_copy(buffer: &ByteBuffer) -> ByteBuffer {
+    ByteBuffer::copy_from_aligned(buffer.as_slice(), buffer.alignment())
 }
 
 /// Wrapper for [`SegmentCache`] that tracks its hit rate.
@@ -316,6 +328,7 @@ mod tests {
     use futures::channel::oneshot;
     use parking_lot::Mutex;
     use rstest::rstest;
+    use vortex_buffer::Alignment;
     use vortex_buffer::ByteBuffer;
 
     use super::*;
@@ -365,6 +378,76 @@ mod tests {
         if eviction == SegmentEviction::Lru {
             assert!(file.get(SegmentId::from(9)).await?.is_some());
         }
+        Ok(())
+    }
+
+    /// Returns true if `inner` points into the allocation of `outer`.
+    fn shares_allocation(inner: &ByteBuffer, outer: &ByteBuffer) -> bool {
+        outer
+            .as_slice()
+            .as_ptr_range()
+            .contains(&inner.as_slice().as_ptr())
+    }
+
+    /// A 1 MiB buffer and a 128-byte slice of it, like a segment cut from a coalesced read.
+    fn coalesced_read_and_segment() -> (ByteBuffer, ByteBuffer) {
+        let coalesced = ByteBuffer::copy_from_aligned(vec![7u8; 1 << 20], Alignment::new(64));
+        let segment = coalesced.slice(4096..4096 + 128);
+        assert!(shares_allocation(&segment, &coalesced));
+        (coalesced, segment)
+    }
+
+    #[tokio::test]
+    async fn shared_cache_stores_owned_copy_of_slice() -> VortexResult<()> {
+        let (coalesced, segment) = coalesced_read_and_segment();
+        let segment_cache = MokaSegmentCache::new(1 << 20, SegmentEviction::Lru).for_file("file");
+        segment_cache
+            .put(SegmentId::from(0), segment.clone())
+            .await?;
+
+        let cached = segment_cache
+            .get(SegmentId::from(0))
+            .await?
+            .vortex_expect("segment is cached");
+        assert_eq!(cached, segment);
+        assert_eq!(cached.alignment(), segment.alignment());
+        assert!(!shares_allocation(&cached, &coalesced));
+        Ok(())
+    }
+
+    struct SliceSource(ByteBuffer);
+
+    impl SegmentSource for SliceSource {
+        fn request(&self, _id: SegmentId) -> SegmentFuture {
+            let segment = self.0.clone();
+            async move { Ok(BufferHandle::new_host(segment)) }.boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_miss_returns_the_slice_and_caches_a_copy() -> VortexResult<()> {
+        let (coalesced, segment) = coalesced_read_and_segment();
+        let segment_cache = MokaSegmentCache::new(1 << 20, SegmentEviction::Lru).for_file("file");
+        let cached_source = SegmentCacheSourceAdapter::new(
+            Arc::new(segment_cache.clone()),
+            Arc::new(SliceSource(segment.clone())),
+        );
+
+        // The reader gets the slice without a copy.
+        let read_slice = cached_source
+            .request(SegmentId::from(0))
+            .await?
+            .unwrap_host();
+        assert_eq!(read_slice, segment);
+        assert!(shares_allocation(&read_slice, &coalesced));
+
+        // The cache keeps only the segment bytes, not the coalesced read.
+        let cached_segment = segment_cache
+            .get(SegmentId::from(0))
+            .await?
+            .vortex_expect("segment is cached");
+        assert_eq!(cached_segment, segment);
+        assert!(!shares_allocation(&cached_segment, &coalesced));
         Ok(())
     }
 
