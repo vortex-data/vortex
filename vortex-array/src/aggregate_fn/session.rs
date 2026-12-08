@@ -4,12 +4,16 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use arc_swap::ArcSwapOption;
+use vortex_error::VortexResult;
 use vortex_session::ArcSwapMap;
 use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
 use vortex_utils::aliases::hash_map::HashMap;
 
+use crate::ArrayRef;
+use crate::ExecutionCtx;
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnPluginRef;
 use crate::aggregate_fn::AggregateFnVTable;
@@ -59,6 +63,17 @@ use crate::arrays::runend::compute::min_max::RunEndMinMaxKernel;
 use crate::arrays::runend::compute::sum::RunEndSumKernel;
 use crate::arrays::widen::compute::aggregate::WidenArrayAggregate;
 use crate::dtype::extension::ExtVTable;
+use crate::scalar::Scalar;
+use crate::stats::Stat;
+
+/// Computes a statistic of an array with the built-in aggregate functions.
+///
+/// The function returns `None` if the statistic is not defined for the array. It does not read the
+/// cached statistics of the array first: [`StatsSetRef::compute_stat`] does that before it calls the
+/// function.
+///
+/// [`StatsSetRef::compute_stat`]: crate::stats::StatsSetRef::compute_stat
+pub type ComputeStatFn = fn(&ArrayRef, Stat, &mut ExecutionCtx) -> VortexResult<Option<Scalar>>;
 
 /// Session state for aggregate functions and encoding-specific aggregate kernels.
 ///
@@ -68,6 +83,8 @@ use crate::dtype::extension::ExtVTable;
 #[derive(Clone, Debug)]
 pub struct AggregateFnSession {
     registry: AggregateFnRegistry,
+    /// The function that computes statistics. It is shared by all clones of the session.
+    compute_stat: Arc<ArcSwapOption<ComputeStatFn>>,
 
     kernels: AggregateKernelRegistry,
     grouped_kernels: GroupedKernelRegistry,
@@ -101,10 +118,13 @@ impl Default for AggregateFnSession {
     fn default() -> Self {
         let this = Self {
             registry: AggregateFnRegistry::default(),
+            compute_stat: Arc::new(ArcSwapOption::empty()),
             kernels: AggregateKernelRegistry::default(),
             grouped_kernels: GroupedKernelRegistry::default(),
             grouped_encoding_kernels: GroupedEncodingKernelRegistry::default(),
         };
+
+        this.register_compute_stat(crate::stats::compute_uncached_builtin);
 
         // Register the built-in aggregate functions
         this.register(AllNonDistinct);
@@ -172,6 +192,16 @@ impl AggregateFnSession {
     /// Returns the aggregate function plugin registered for `id`, if any.
     pub fn find_plugin(&self, id: &AggregateFnId) -> Option<AggregateFnPluginRef> {
         self.registry.get(id)
+    }
+
+    /// Returns the function that computes statistics, if one is registered.
+    pub(crate) fn compute_stat_fn(&self) -> Option<ComputeStatFn> {
+        self.compute_stat.load().as_deref().copied()
+    }
+
+    /// Register the function that computes statistics, replacing any existing one.
+    pub fn register_compute_stat(&self, compute_stat: ComputeStatFn) {
+        self.compute_stat.store(Some(Arc::new(compute_stat)));
     }
 
     /// Register an aggregate function vtable in the session, replacing any existing vtable with
