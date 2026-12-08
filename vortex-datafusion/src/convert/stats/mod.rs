@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use arrow_schema::DataType;
 use datafusion_common::ColumnStatistics;
 use datafusion_common::ScalarValue;
 use datafusion_common::stats::Precision;
+use vortex::aggregate_fn::AggregateFnVTableExt;
+use vortex::aggregate_fn::EmptyOptions;
+use vortex::aggregate_fn::fns::is_constant::IsConstant;
 use vortex::array::stats::StatsSet;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
@@ -12,7 +16,9 @@ use vortex::error::VortexResult;
 use vortex::expr::stats::Precision as VortexPrecision;
 use vortex::expr::stats::Stat;
 use vortex::extension::datetime::AnyTemporal;
+use vortex::layout::layouts::file_stats::AggregateStats;
 use vortex::scalar::Scalar;
+use vortex::scalar::ScalarValue as VortexScalarValue;
 
 use crate::PrecisionExt;
 use crate::convert::TryToDataFusion;
@@ -44,6 +50,71 @@ pub(crate) fn stats_set_to_df(
         distinct_count,
         byte_size: Precision::Absent,
     })
+}
+
+/// Convert file-level [`AggregateStats`] for an expression of `stats_dtype` into DataFusion
+/// [`ColumnStatistics`], casting scalar bounds to `target_dtype`.
+pub(crate) fn aggregate_stats_to_df(
+    aggregates: &AggregateStats,
+    stats_dtype: &DType,
+    target_dtype: &DataType,
+) -> ColumnStatistics {
+    let mut stats_set = aggregates.to_stats_set();
+    // `IsConstant` has no aggregate behind its stat slot, so `to_stats_set` omits it.
+    if let Some(is_constant) = aggregates
+        .get(&IsConstant.bind(EmptyOptions))
+        .as_exact()
+        .and_then(|is_constant| bool::try_from(&is_constant).ok())
+    {
+        stats_set.set(Stat::IsConstant, VortexPrecision::exact(is_constant));
+    }
+
+    let nan_free = is_nan_free(&stats_set, stats_dtype);
+    let bound = |stat| {
+        if nan_free {
+            cast_scalar_stat_to_df(stat, stats_set.get(stat), stats_dtype, target_dtype)
+        } else {
+            Precision::Absent
+        }
+    };
+    let min_value = bound(Stat::Min);
+    let max_value = bound(Stat::Max);
+    let null_count = stats_set
+        .get_as::<usize>(Stat::NullCount, &PType::U64.into())
+        .to_df();
+    let distinct_count =
+        constant_distinct_count(&stats_set, stats_dtype, &null_count, &min_value, &max_value);
+
+    ColumnStatistics {
+        null_count,
+        min_value,
+        max_value,
+        sum_value: Precision::Absent,
+        distinct_count,
+        // See `stats_set_to_df` for why the uncompressed size is not reported.
+        byte_size: Precision::Absent,
+    }
+}
+
+pub(crate) fn cast_scalar_stat_to_df(
+    stat: Stat,
+    value: VortexPrecision<VortexScalarValue>,
+    stats_dtype: &DType,
+    target_dtype: &DataType,
+) -> Precision<ScalarValue> {
+    let Some(stat_dtype) = stat.dtype(stats_dtype) else {
+        return Precision::Absent;
+    };
+
+    value
+        .and_then(|stat_value| {
+            let scalar = Scalar::try_new(stat_dtype, Some(stat_value))
+                .ok()?
+                .try_to_df()
+                .ok()?;
+            scalar.cast_to(target_dtype).ok()
+        })
+        .to_df()
 }
 
 /// Read one NaN-skipping statistic (min, max or sum) and convert it to DataFusion, or `Absent` if it

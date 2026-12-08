@@ -41,9 +41,12 @@ use itertools::Itertools;
 use parking_lot::Mutex;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::AccumulatorRef;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
@@ -61,7 +64,8 @@ use crate::layouts::zoned::schema::zone_map_state_dtype;
 #[derive(Clone)]
 pub(crate) struct AggregateStatsAccumulator {
     dtype: DType,
-    zone_len: NonZeroUsize,
+    /// `Some(n)` for fixed-size zones of `n` rows; `None` for a single whole-column zone.
+    zone_len: Option<NonZeroUsize>,
     /// The aggregates that the table keeps, in the order of the accumulators of each piece.
     aggregate_fns: Arc<[AggregateFnRef]>,
     table: Arc<Mutex<ZoneTable>>,
@@ -93,12 +97,31 @@ struct ZoneTable {
 }
 
 impl AggregateStatsAccumulator {
-    /// Creates an empty table, omitting aggregates whose state cannot be stored for `dtype`.
+    /// Creates an empty table with fixed `zone_len`-row zones, omitting aggregates whose state
+    /// cannot be stored for `dtype`.
     pub(crate) fn try_new(
         dtype: &DType,
         zone_len: NonZeroUsize,
         aggregate_fns: &[AggregateFnRef],
     ) -> VortexResult<Self> {
+        Self::try_new_inner(dtype, Some(zone_len), aggregate_fns)
+    }
+
+    /// Creates an empty single-zone table summarizing the entire column, omitting aggregates whose
+    /// state cannot be stored for `dtype`.
+    pub(crate) fn try_new_whole_column(
+        dtype: &DType,
+        aggregate_fns: &[AggregateFnRef],
+    ) -> VortexResult<Self> {
+        Self::try_new_inner(dtype, None, aggregate_fns)
+    }
+
+    fn try_new_inner(
+        dtype: &DType,
+        zone_len: Option<NonZeroUsize>,
+        aggregate_fns: &[AggregateFnRef],
+    ) -> VortexResult<Self> {
+        let initial_cap = if zone_len.is_some() { 1024 } else { 1 };
         let builders = aggregate_fns
             .iter()
             .filter_map(|aggregate_fn| {
@@ -106,7 +129,7 @@ impl AggregateStatsAccumulator {
                 Some(AggregateStatsArrayBuilder::new(
                     aggregate_fn.clone(),
                     &partial_dtype.as_nullable(),
-                    1024,
+                    initial_cap,
                 ))
             })
             .collect::<Vec<_>>();
@@ -130,12 +153,8 @@ impl AggregateStatsAccumulator {
         })
     }
 
-    /// The number of rows in each zone of the table.
-    pub(crate) fn zone_len(&self) -> NonZeroUsize {
-        self.zone_len
-    }
-
     /// Returns the retained aggregates in accumulator order.
+    #[cfg(test)]
     pub(crate) fn aggregate_fns(&self) -> Arc<[AggregateFnRef]> {
         Arc::clone(&self.aggregate_fns)
     }
@@ -147,11 +166,19 @@ impl AggregateStatsAccumulator {
         start: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ChunkAggregates> {
-        let mut pieces = Vec::new();
-
-        for range in piece_ranges(self.zone_len.get(), start, chunk.len()) {
-            pieces.push(self.aggregate_piece(chunk, range, ctx)?);
+        if chunk.is_empty() {
+            return Ok(ChunkAggregates {
+                start,
+                pieces: Vec::new(),
+            });
         }
+        let pieces = match self.zone_len {
+            Some(zone_len) => piece_ranges(zone_len.get(), start, chunk.len())
+                .into_iter()
+                .map(|range| self.aggregate_piece(chunk, range, ctx))
+                .collect::<VortexResult<Vec<_>>>()?,
+            None => vec![self.aggregate_piece(chunk, 0..chunk.len(), ctx)?],
+        };
 
         Ok(ChunkAggregates { start, pieces })
     }
@@ -204,23 +231,37 @@ impl AggregateStatsAccumulator {
         Ok(())
     }
 
-    /// Returns the table, including any final partial zone, and its aggregates in field order.
-    /// Columns with no valid values are omitted. Returns `None` if no columns remain.
+    /// Returns the table, including any final partial zone, its aggregates in field order, and its
+    /// finalized zone length. Columns with no valid values are omitted. Returns `None` if no
+    /// columns remain or the stream was empty.
     ///
     /// This drains the shared table. Call it **once**, after the last chunk is merged, and do not
     /// merge further chunks through any handle.
     pub(crate) fn finish(
         &self,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<(StructArray, Arc<[AggregateFnRef]>)>> {
+    ) -> VortexResult<Option<(StructArray, Arc<[AggregateFnRef]>, NonZeroUsize)>> {
         let mut table = self.table.lock();
-        let zone_len = self.zone_len.get();
-
-        if !table.rows_merged.is_multiple_of(zone_len) {
-            table.close_zone()?;
+        if table.rows_merged == 0 {
+            return Ok(None);
         }
 
-        let zone_count = table.rows_merged.div_ceil(zone_len);
+        let (zone_len, zone_count) = match self.zone_len {
+            Some(zone_len) => {
+                if !table.rows_merged.is_multiple_of(zone_len.get()) {
+                    table.close_zone()?;
+                }
+                (zone_len, table.rows_merged.div_ceil(zone_len.get()))
+            }
+            None => {
+                table.close_zone()?;
+                let Some(zone_len) = NonZeroUsize::new(table.rows_merged) else {
+                    return Ok(None);
+                };
+                (zone_len, 1)
+            }
+        };
+
         let mut names = Vec::new();
         let mut fields = Vec::new();
         let mut aggregate_fns = Vec::new();
@@ -247,13 +288,49 @@ impl AggregateStatsAccumulator {
 
         let array = StructArray::try_new(names.into(), fields, zone_count, Validity::NonNullable)?;
 
-        Ok(Some((array, aggregate_fns.into())))
+        Ok(Some((array, aggregate_fns.into(), zone_len)))
     }
+}
+
+/// Rolls up a single aggregate from a finer zone map's finished partial-state `table` into a
+/// 1-row whole-column state array, avoiding a second pass over the raw data chunks.
+///
+/// Returns `Ok(None)` when `aggregate_fn` was omitted from `table` or its rolled-up state is null.
+pub(crate) fn rollup_aggregate_from_zone_table(
+    dtype: &DType,
+    table: &StructArray,
+    table_aggregates: &[AggregateFnRef],
+    aggregate_fn: &AggregateFnRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let Some(pos) = table_aggregates.iter().position(|a| a == aggregate_fn) else {
+        return Ok(None);
+    };
+    let Some(partial_dtype) = zone_map_state_dtype(dtype, aggregate_fn) else {
+        return Ok(None);
+    };
+    let field = table.unmasked_field(pos);
+    let mut acc = aggregate_fn.accumulator(dtype)?;
+    for row in 0..table.len() {
+        let partial = field.execute_scalar(row, ctx)?;
+        if !partial.is_null() {
+            acc.combine_partials(&partial.cast(&partial_dtype)?)?;
+        }
+    }
+    let merged = acc.flush()?.cast(&partial_dtype.as_nullable())?;
+    if merged.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(ConstantArray::new(merged, 1).into_array()))
 }
 
 impl ZoneTable {
     /// Merges `piece` into the open zone, and closes the zone if `piece` fills it.
-    fn merge_piece(&mut self, mut piece: ZonePiece, zone_len: NonZeroUsize) -> VortexResult<()> {
+    fn merge_piece(
+        &mut self,
+        mut piece: ZonePiece,
+        zone_len: Option<NonZeroUsize>,
+    ) -> VortexResult<()> {
         // Merging into an empty accumulator takes the piece's state unchanged, so a zone arriving as
         // one piece records exactly the partials computed over it.
         for (open, accumulator) in self.open.iter_mut().zip_eq(&mut piece.accumulators) {
@@ -261,7 +338,9 @@ impl ZoneTable {
         }
 
         self.rows_merged += piece.row_count;
-        if self.rows_merged.is_multiple_of(zone_len.get()) {
+        if let Some(zone_len) = zone_len
+            && self.rows_merged.is_multiple_of(zone_len.get())
+        {
             self.close_zone()?;
         }
 

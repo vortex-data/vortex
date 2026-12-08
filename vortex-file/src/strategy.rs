@@ -133,6 +133,7 @@ pub struct WriteStrategyBuilder {
     /// [`ListLayoutStrategy`]: vortex_layout::layouts::list::writer::ListLayoutStrategy
     use_list_layout: bool,
     zoned: Option<ZonedLayoutOptions>,
+    file_stats_zone_maps: bool,
 }
 
 impl WriteStrategyBuilder {
@@ -153,6 +154,7 @@ impl WriteStrategyBuilder {
                 .enabled_component_ids(ComponentKind::Layout)
                 .contains(&List.id()),
             zoned: None,
+            file_stats_zone_maps: false,
         }
     }
 
@@ -177,6 +179,15 @@ impl WriteStrategyBuilder {
     /// [`ZonedLayoutOptions::default`] has 8,192-row zones whatever the row block size is.
     pub fn with_zoned(mut self, zoned: ZonedLayoutOptions) -> Self {
         self.zoned = Some(zoned);
+        self
+    }
+
+    /// Prepend a whole-column (single-zone) file-statistics zone map before each column's zone
+    /// maps so file-level statistics and whole-file pruning are stored in `vortex.zoned.v2`.
+    ///
+    /// Requires `vortex.zoned.v2` to be permitted by the write session's enabled editions.
+    pub fn with_file_stats_zone_maps(mut self) -> Self {
+        self.file_stats_zone_maps = true;
         self
     }
 
@@ -303,12 +314,15 @@ impl WriteStrategyBuilder {
         );
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
-        let zoned = self.zoned.unwrap_or_else(|| {
+        let mut zoned = self.zoned.unwrap_or_else(|| {
             ZonedLayoutOptions::with_zone_len(
                 NonZeroU32::try_from(row_block_size)
                     .vortex_expect("row block size must fit in a u32"),
             )
         });
+        if self.file_stats_zone_maps {
+            zoned = zoned.with_file_stats();
+        }
 
         // 2. calculate stats for each row group
         let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());

@@ -318,6 +318,34 @@ impl AggregateStats {
         non_null(approximate)
     }
 
+    /// Merges two [`AggregateStats`] over independent partitions of `dtype` by combining matching
+    /// aggregate partial states. Aggregates missing from either side or lacking partial states are
+    /// omitted so the merged result remains exact.
+    pub fn merge_partials(&self, other: &Self, dtype: &DType) -> VortexResult<Self> {
+        let mut merged = Vec::new();
+        for stat in &self.aggregates {
+            let Some(left_partial) = stat.partial() else {
+                continue;
+            };
+            let Some(right_partial) = other
+                .aggregates
+                .iter()
+                .find(|candidate| candidate.aggregate_fn == stat.aggregate_fn)
+                .and_then(AggregateStat::partial)
+            else {
+                continue;
+            };
+            let mut acc = stat.aggregate_fn.accumulator(dtype)?;
+            acc.combine_partials(left_partial)?;
+            acc.combine_partials(right_partial)?;
+            merged.push(AggregateStat::from_accumulator(
+                stat.aggregate_fn.clone(),
+                &acc,
+            )?);
+        }
+        Ok(Self::new(merged))
+    }
+
     /// Returns the recorded aggregates as a [`StatsSet`], for consumers keyed by [`Stat`].
     pub fn to_stats_set(&self) -> StatsSet {
         let mut stats_set = StatsSet::default();

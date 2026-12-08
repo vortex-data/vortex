@@ -27,8 +27,12 @@ use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::arrays::StructArray;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldPath;
+use vortex_array::validity::Validity;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -46,6 +50,7 @@ use crate::layouts::zoned::AggregateStatsAccumulator;
 use crate::layouts::zoned::LegacyStats;
 use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::ZonedLayout;
+use crate::layouts::zoned::builder::rollup_aggregate_from_zone_table;
 use crate::layouts::zoned::legacy_stats::LegacyStatsStrategy;
 use crate::layouts::zoned::plugin::zoned_v2_id;
 use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
@@ -199,6 +204,24 @@ impl ZonedLayoutOptions {
         self
     }
 
+    /// Prepend a whole-column (single-zone) file-statistics zone map before each column's existing
+    /// zone maps, enabling O(1) whole-file pruning and expression statistics through
+    /// `vortex.zoned.v2`.
+    ///
+    /// Shared aggregates (such as `min`, `max`, `null_count`, and `nan_count`) are rolled up from
+    /// any finer zone map on the same column rather than computed twice over the input chunks.
+    pub fn with_file_stats(mut self) -> Self {
+        let inner = self.type_zone_maps;
+        self.type_zone_maps = Arc::new(move |dtype| {
+            let mut maps = inner(dtype);
+            if let Some(whole) = default_file_stats_zone_map(dtype) {
+                maps.insert(0, whole);
+            }
+            maps
+        });
+        self
+    }
+
     /// Set the number of chunks whose aggregate partials are computed in parallel.
     pub fn with_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
         self.concurrency = concurrency;
@@ -215,11 +238,12 @@ impl ZonedLayoutOptions {
     }
 }
 
-/// One zone map: a table holding one row of aggregate partials per `zone_len` rows.
+/// One zone map: a table holding one row of aggregate partials per zone.
 #[derive(Clone, Debug)]
 pub struct ZoneMapOptions {
-    /// The number of rows in each zone. Only the final zone may be shorter.
-    zone_len: NonZeroU32,
+    /// The number of rows in each zone (`None` for a single whole-column zone). Only the final
+    /// zone may be shorter.
+    zone_len: Option<NonZeroU32>,
     /// The aggregate partials to store for each zone.
     aggregates: Arc<[AggregateFnRef]>,
 }
@@ -228,7 +252,15 @@ impl ZoneMapOptions {
     /// A zone map of `zone_len`-row zones holding exactly `aggregates`.
     pub fn new(zone_len: NonZeroU32, aggregates: impl Into<Arc<[AggregateFnRef]>>) -> Self {
         Self {
-            zone_len,
+            zone_len: Some(zone_len),
+            aggregates: aggregates.into(),
+        }
+    }
+
+    /// A single-zone map summarizing the entire column with `aggregates`.
+    pub fn whole_column(aggregates: impl Into<Arc<[AggregateFnRef]>>) -> Self {
+        Self {
+            zone_len: None,
             aggregates: aggregates.into(),
         }
     }
@@ -239,15 +271,34 @@ impl ZoneMapOptions {
         self
     }
 
-    /// The number of rows in each zone. Only the final zone may be shorter.
-    pub fn zone_len(&self) -> NonZeroU32 {
+    /// The number of rows in each zone, or `None` for a whole-column zone map.
+    pub fn zone_len(&self) -> Option<NonZeroU32> {
         self.zone_len
+    }
+
+    /// Whether this zone map summarizes the entire column in a single zone.
+    pub fn is_whole_column(&self) -> bool {
+        self.zone_len.is_none()
     }
 
     /// The aggregate partials stored for each zone.
     pub fn aggregates(&self) -> &[AggregateFnRef] {
         &self.aggregates
     }
+}
+
+/// The default whole-column (single-zone) file-statistics zone map for `dtype`, or `None` if no
+/// default aggregate has a zone-map state for `dtype`.
+pub fn default_file_stats_zone_map(dtype: &DType) -> Option<ZoneMapOptions> {
+    let aggregates = default_zoned_aggregate_fns(dtype)
+        .iter()
+        .filter(|aggregate_fn| zone_map_state_dtype(dtype, aggregate_fn).is_some())
+        .cloned()
+        .collect::<Vec<_>>();
+    if aggregates.is_empty() {
+        return None;
+    }
+    Some(ZoneMapOptions::whole_column(aggregates))
 }
 
 /// The zone maps that a column of `dtype` gets when nothing overrides them: one zone map of
@@ -335,10 +386,15 @@ impl LayoutStrategy for ZonedStrategy {
                         chosen.len()
                     );
                 };
+                let Some(zone_len) = chosen.zone_len else {
+                    vortex_bail!(
+                        "whole-column zone maps cannot be written as legacy vortex.stats"
+                    );
+                };
                 let legacy = LegacyStatsStrategy::new(
                     Arc::clone(&self.child),
                     Arc::clone(&self.stats),
-                    NonZeroUsize::try_from(chosen.zone_len)?,
+                    NonZeroUsize::try_from(zone_len)?,
                     self.options.concurrency,
                 );
                 return legacy
@@ -363,34 +419,51 @@ impl LayoutStrategy for ZonedStrategy {
         }
 
         let dtype = stream.dtype().clone();
-        let zone_maps = chosen
-            .iter()
-            .map(|options| {
-                // The options name exactly the aggregates to store. One that this dtype has no
-                // state for fails the write: dropping it silently would leave a file that prunes
-                // worse than the caller asked for, with nothing in the output saying so.
-                for aggregate_fn in options.aggregates.iter() {
-                    vortex_ensure!(
-                        zone_map_state_dtype(&dtype, aggregate_fn).is_some(),
-                        "Aggregate {} has no zone map state for a column of dtype {}",
-                        aggregate_fn.id(),
-                        dtype
-                    );
-                }
-                let zone_len = NonZeroUsize::try_from(options.zone_len)?;
-                AggregateStatsAccumulator::try_new(&dtype, zone_len, &options.aggregates)
-            })
-            .collect::<VortexResult<Arc<[_]>>>()?;
 
-        // An aggregate the context forbids fails the write too, like a forbidden array or
-        // layout.
-        for zone_map in zone_maps.iter() {
-            for aggregate_fn in zone_map.aggregate_fns().iter() {
+        // Validate every requested aggregate up front (state dtype & edition allowance).
+        for options in &chosen {
+            for aggregate_fn in options.aggregates.iter() {
+                vortex_ensure!(
+                    zone_map_state_dtype(&dtype, aggregate_fn).is_some(),
+                    "Aggregate {} has no zone map state for a column of dtype {}",
+                    aggregate_fn.id(),
+                    dtype
+                );
                 if !ctx.allows_aggregate(&aggregate_fn.id()) {
                     vortex_bail!("Aggregate {} not permitted by ctx", aggregate_fn.id());
                 }
             }
         }
+
+        // For whole-column zone maps, roll up any aggregate that also appears in a fixed-size
+        // zone map on the same column instead of scanning the input chunks twice.
+        let mut rollups: Vec<Vec<(AggregateFnRef, usize)>> = vec![Vec::new(); chosen.len()];
+        let zone_maps = chosen
+            .iter()
+            .enumerate()
+            .map(|(idx, options)| match options.zone_len {
+                Some(zone_len) => {
+                    let zone_len = NonZeroUsize::try_from(zone_len)?;
+                    AggregateStatsAccumulator::try_new(&dtype, zone_len, &options.aggregates)
+                }
+                None => {
+                    let mut direct = Vec::new();
+                    for aggregate_fn in options.aggregates.iter() {
+                        let source_idx = chosen.iter().enumerate().find_map(|(other_idx, other)| {
+                            (other_idx != idx
+                                && other.zone_len.is_some()
+                                && other.aggregates.iter().any(|a| a == aggregate_fn))
+                            .then_some(other_idx)
+                        });
+                        match source_idx {
+                            Some(src) => rollups[idx].push((aggregate_fn.clone(), src)),
+                            None => direct.push(aggregate_fn.clone()),
+                        }
+                    }
+                    AggregateStatsAccumulator::try_new_whole_column(&dtype, &direct)
+                }
+            })
+            .collect::<VortexResult<Arc<[_]>>>()?;
 
         // Aggregate before forwarding chunks so the data child can reuse whole-chunk statistics.
         // Each zone map cuts the chunk at its own zone boundaries.
@@ -430,7 +503,7 @@ impl LayoutStrategy for ZonedStrategy {
         let merge_zone_maps = Arc::clone(&zone_maps);
 
         let stream = SequentialStreamAdapter::new(
-            dtype,
+            dtype.clone(),
             stream.map(move |item| {
                 let (sequence_id, chunk, aggregates) = item?;
                 for (zone_map, aggregates) in merge_zone_maps.iter().zip_eq(aggregates) {
@@ -459,14 +532,56 @@ impl LayoutStrategy for ZonedStrategy {
         // a table depends on which stats were successfully computed. A zone map with no stats,
         // such as any zone map of an empty stream, is left out.
         let mut exec_ctx = session.create_execution_ctx();
-        let zone_tables = zone_maps
-            .iter()
-            .map(|zone_map| Ok((zone_map.zone_len(), zone_map.finish(&mut exec_ctx)?)))
-            .collect::<VortexResult<Vec<_>>>()?;
+        let mut finished: Vec<Option<(StructArray, Arc<[AggregateFnRef]>, NonZeroUsize)>> =
+            zone_maps
+                .iter()
+                .map(|zone_map| zone_map.finish(&mut exec_ctx))
+                .collect::<VortexResult<Vec<_>>>()?;
+
+        // Merge any rolled-up aggregates from fixed-size zone maps into their whole-column maps.
+        if let Some(total_rows) = NonZeroUsize::new(usize::try_from(data_layout.row_count())?) {
+            for (idx, rollup_list) in rollups.iter().enumerate() {
+                if rollup_list.is_empty() {
+                    continue;
+                }
+                let mut entries: Vec<(AggregateFnRef, vortex_array::ArrayRef)> = Vec::new();
+                if let Some((direct_table, direct_aggs, _)) = finished[idx].take() {
+                    for (pos, agg) in direct_aggs.iter().enumerate() {
+                        entries.push((agg.clone(), direct_table.unmasked_field(pos).clone()));
+                    }
+                }
+                for (agg, src_idx) in rollup_list {
+                    let Some((src_table, src_aggs, _)) = &finished[*src_idx] else {
+                        continue;
+                    };
+                    if let Some(arr) = rollup_aggregate_from_zone_table(
+                        &dtype,
+                        src_table,
+                        src_aggs,
+                        agg,
+                        &mut exec_ctx,
+                    )? {
+                        entries.push((agg.clone(), arr));
+                    }
+                }
+                if !entries.is_empty() {
+                    entries.sort_unstable_by_key(|(agg, _)| agg.to_string());
+                    let aggregate_fns: Arc<[AggregateFnRef]> =
+                        entries.iter().map(|(agg, _)| agg.clone()).collect();
+                    let names: Vec<FieldName> = entries
+                        .iter()
+                        .map(|(agg, _)| FieldName::from(agg.to_string()))
+                        .collect();
+                    let fields: Vec<_> = entries.into_iter().map(|(_, arr)| arr).collect();
+                    let table = StructArray::try_new(names.into(), fields, 1, Validity::NonNullable)?;
+                    finished[idx] = Some((table, aggregate_fns, total_rows));
+                }
+            }
+        }
 
         let mut written = Vec::new();
-        for (zone_len, zone_table) in zone_tables {
-            let Some((zone_table, aggregate_fns)) = zone_table else {
+        for zone_table in finished {
+            let Some((zone_table, aggregate_fns, zone_len)) = zone_table else {
                 continue;
             };
             let stats_stream = zone_table
@@ -1092,5 +1207,88 @@ mod tests {
             error.to_string().contains("has no zone map state"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn whole_column_zone_map_rolls_up_shared_aggregates() -> VortexResult<()> {
+        use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
+
+        let column = PrimitiveArray::from_option_iter([
+            Some(10i64),
+            None,
+            Some(30),
+            Some(5),
+            Some(42),
+            None,
+            Some(18),
+        ])
+        .into_array();
+        let size_agg = UncompressedSizeInBytes.bind(EmptyOptions);
+        let size_agg_clone = size_agg.clone();
+        // Mix rolled-up aggregates (Min/Max/NullCount shared with 3-row zones_1) with a direct
+        // whole-column-only aggregate (UncompressedSizeInBytes).
+        let options = ZonedLayoutOptions::default().override_type_zone_maps_with(move |dtype| {
+            let mut maps = default_zone_maps(dtype, zone_len(3));
+            if let Some(whole) = default_file_stats_zone_map(dtype) {
+                maps.insert(0, whole.with_aggregate(size_agg_clone.clone()));
+            }
+            maps
+        });
+        let strategy = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            options,
+        );
+        let (segments, layout) = write(strategy, column)?;
+        let zoned_layout = layout.as_::<Zoned>();
+        let zone_maps = zoned_layout.zone_maps();
+        assert_eq!(zone_maps.len(), 2);
+        // zones_0 is the 1-row whole-column file-stats map; zones_1 is the 3-row fine map.
+        assert_eq!(zone_maps[0].zone_len(), 7);
+        assert_eq!(zone_maps[1].zone_len(), 3);
+
+        let children = layout.children()?;
+        let whole_zones_layout = &children[1];
+        assert_eq!(whole_zones_layout.row_count(), 1);
+        let fine_zones_layout = &children[2];
+        assert_eq!(fine_zones_layout.row_count(), 3);
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let reader = whole_zones_layout.new_reader(
+            "zones_0".into(),
+            Arc::new(segments) as Arc<dyn SegmentSource>,
+            &SESSION,
+            &crate::LayoutReaderContext::default(),
+        )?;
+        let bound_root = root().bind(whole_zones_layout.dtype())?;
+        let table = block_on(|_| async move {
+            reader
+                .projection_evaluation(&(0..1), &bound_root, MaskFuture::new_true(1))?
+                .await
+        })?
+        .execute::<StructArray>(&mut ctx)?;
+
+        let mut find_scalar = |agg: AggregateFnRef| -> VortexResult<vortex_array::scalar::Scalar> {
+            let pos = zone_maps[0]
+                .aggregate_fns()
+                .iter()
+                .position(|a| a == &agg)
+                .vortex_expect("aggregate present");
+            table.unmasked_field(pos).execute_scalar(0, &mut ctx)
+        };
+        let min_agg = Min.bind(NumericalAggregateOpts::skip_nans());
+        let max_agg = Max.bind(NumericalAggregateOpts::skip_nans());
+        let null_agg = NullCount.bind(EmptyOptions);
+
+        assert_eq!(find_scalar(min_agg)?.as_primitive().as_::<i64>(), Some(5));
+        assert_eq!(find_scalar(max_agg)?.as_primitive().as_::<i64>(), Some(42));
+        assert_eq!(find_scalar(null_agg)?.as_primitive().as_::<u64>(), Some(2));
+        assert!(
+            find_scalar(size_agg)?
+                .as_primitive()
+                .as_::<u64>()
+                .is_some_and(|bytes| bytes > 0)
+        );
+        Ok(())
     }
 }

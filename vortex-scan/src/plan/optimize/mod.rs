@@ -20,30 +20,68 @@ use crate::plan::LazyPlanRef;
 use crate::plan::PlanRef;
 use crate::plan::PlanSlots;
 
-fn reduce(plan: &PlanRef, session: &VortexSession) -> VortexResult<Option<PlanRef>> {
-    if let Some(rewritten) = reduce_plan(plan, session)? {
+/// Controls which plan rewrites run during optimization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptimizeMode {
+    /// Standard scan optimization: drops unused zone tables and rewrites pruning predicates over
+    /// all zone maps.
+    Scan,
+    /// Metadata-only file-level statistics resolution: keeps [`Zoned`](crate::plan::Zoned) and
+    /// multi-zone nodes intact so projected expressions push down to column zone tables.
+    FileStats,
+    /// Metadata-only whole-file pruning: restricts zone pruning to single-zone (whole-column)
+    /// zone maps so fine-grained zone tables are never read when checking whole-file pruning.
+    FilePruning,
+}
+
+fn reduce(
+    plan: &PlanRef,
+    mode: OptimizeMode,
+    session: &VortexSession,
+) -> VortexResult<Option<PlanRef>> {
+    if let Some(rewritten) = reduce_plan(plan, mode, session)? {
         return Ok(Some(rewritten));
     }
     for (slot, child) in plan.slots().present() {
-        if let Some(rewritten) = reduce_parent(child.get()?, plan, slot, session)? {
+        if let Some(rewritten) = reduce_parent(child.get()?, plan, slot, mode, session)? {
             return Ok(Some(rewritten));
         }
     }
     Ok(None)
 }
 
-/// Optimizes `plan`, preserving its dtype and row domain.
+/// Optimizes `plan` for scan execution, preserving its dtype and row domain.
 pub fn optimize(plan: PlanRef, session: &VortexSession) -> VortexResult<PlanRef> {
-    // Concat has no local rewrites. Optimizing its independent chunks eagerly traverses the
-    // entire file even when a partition only scans a small row range.
-    if let Some(concat) = plan.as_opt::<Concat>() {
+    optimize_with_mode(plan, OptimizeMode::Scan, session)
+}
+
+/// Optimizes `plan` for file-level column statistics extraction.
+pub fn optimize_file_stats(plan: PlanRef, session: &VortexSession) -> VortexResult<PlanRef> {
+    optimize_with_mode(plan, OptimizeMode::FileStats, session)
+}
+
+/// Optimizes `plan` for whole-file pruning over single-zone (whole-column) zone maps.
+pub fn optimize_file_pruning(plan: PlanRef, session: &VortexSession) -> VortexResult<PlanRef> {
+    optimize_with_mode(plan, OptimizeMode::FilePruning, session)
+}
+
+fn optimize_with_mode(
+    plan: PlanRef,
+    mode: OptimizeMode,
+    session: &VortexSession,
+) -> VortexResult<PlanRef> {
+    // Concat has no local rewrites. In standard scan mode, optimizing its independent chunks
+    // eagerly would traverse the entire file even when a partition only scans a small row range.
+    if mode == OptimizeMode::Scan
+        && let Some(concat) = plan.as_opt::<Concat>()
+    {
         let session = session.clone();
         return Ok(concat
             .map_chunks(plan.dtype().clone(), move |chunk| optimize(chunk, &session))
             .into_plan());
     }
-    if let Some(rewritten) = reduce(&plan, session)? {
-        return optimize(rewritten, session);
+    if let Some(rewritten) = reduce(&plan, mode, session)? {
+        return optimize_with_mode(rewritten, mode, session);
     }
 
     // Absent slots stay absent, and unchanged slots keep their shared lazy slot.
@@ -56,7 +94,7 @@ pub fn optimize(plan: PlanRef, session: &VortexSession) -> VortexResult<PlanRef>
                 return Ok(None);
             };
             let child = lazy.get()?;
-            let optimized = optimize(child.clone(), session)?;
+            let optimized = optimize_with_mode(child.clone(), mode, session)?;
             if PlanRef::ptr_eq(child, &optimized) {
                 return Ok(Some(lazy.clone()));
             }
@@ -69,8 +107,8 @@ pub fn optimize(plan: PlanRef, session: &VortexSession) -> VortexResult<PlanRef>
     }
 
     let plan = plan.with_slots(slots)?;
-    if let Some(rewritten) = reduce(&plan, session)? {
-        return optimize(rewritten, session);
+    if let Some(rewritten) = reduce(&plan, mode, session)? {
+        return optimize_with_mode(rewritten, mode, session);
     }
     Ok(plan)
 }

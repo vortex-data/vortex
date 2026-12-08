@@ -3820,6 +3820,168 @@ async fn several_zone_maps_need_the_unstable_edition(#[case] unstable: bool) -> 
     Ok(())
 }
 
+/// Whole-column file-statistics zone maps in `vortex.zoned.v2` answer `VortexFile::expression_stats`
+/// and `VortexFile::can_prune_bound_async` for top-level and nested struct fields without legacy
+/// footer `FileStatistics`, and also fall back to rolling up single-zone-map files.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn multi_zone_file_stats_expression_stats_and_pruning() -> VortexResult<()> {
+    let session = VortexSession::empty()
+        .with::<EditionSession>()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>();
+    crate::register_default_encodings(&session);
+    for declaration in EDITION_DECLARATIONS {
+        session.register_edition(declaration)?;
+    }
+    session.enable_edition(CORE_2026_08_3)?;
+    session.enable_edition(UNSTABLE)?;
+
+    let ids = PrimitiveArray::from_option_iter([Some(10i32), None, Some(20), Some(30)]).into_array();
+    let ts =
+        PrimitiveArray::from_option_iter([Some(100i64), Some(250), None, Some(900)]).into_array();
+    let nested = StructArray::from_fields(&[("ts", ts)])?.into_array();
+    let array = StructArray::from_fields(&[("id", ids), ("nested", nested)])?.into_array();
+
+    let strategy = crate::strategy::WriteStrategyBuilder::from_session(&session)
+        .with_row_block_size(2)
+        .with_file_stats_zone_maps()
+        .build();
+
+    let mut buffer = ByteBufferMut::empty();
+    session
+        .write_options()
+        .with_strategy(strategy)
+        .exclude_legacy_statistics()
+        .write(&mut buffer, array.to_array_stream())
+        .await?;
+
+    let file = session.open_options().open_buffer(buffer)?;
+    assert!(
+        file.file_stats().is_none(),
+        "legacy footer statistics should be omitted"
+    );
+
+    let min_agg = Min.bind(NumericalAggregateOpts::skip_nans());
+    let max_agg = Max.bind(NumericalAggregateOpts::skip_nans());
+    let null_agg = vortex_array::aggregate_fn::fns::null_count::NullCount
+        .bind(vortex_array::aggregate_fn::EmptyOptions);
+
+    // Top-level `id` via 1-row zones_0.
+    let id_expr = get_item("id", root()).bind(file.dtype())?;
+    let id_stats = file
+        .expression_stats(&id_expr)
+        .await?
+        .vortex_expect("id stats");
+    assert_eq!(
+        id_stats
+            .get(&min_agg)
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<i32>()),
+        Some(10)
+    );
+    assert_eq!(
+        id_stats
+            .get(&max_agg)
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<i32>()),
+        Some(30)
+    );
+    assert_eq!(
+        id_stats
+            .get(&null_agg)
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<u64>()),
+        Some(1)
+    );
+
+    // Widening cast `cast(id, i64)` preserves exact min/max/null_count.
+    let id_i64_expr =
+        cast(get_item("id", root()), DType::Primitive(PType::I64, Nullability::Nullable))
+            .bind(file.dtype())?;
+    let id_i64_stats = file
+        .expression_stats(&id_i64_expr)
+        .await?
+        .vortex_expect("casted id stats");
+    assert_eq!(
+        id_i64_stats
+            .get(&max_agg)
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<i64>()),
+        Some(30)
+    );
+
+    // Nested struct field `nested.ts`.
+    let ts_expr = get_item("ts", get_item("nested", root())).bind(file.dtype())?;
+    let ts_stats = file
+        .expression_stats(&ts_expr)
+        .await?
+        .vortex_expect("nested.ts stats");
+    assert_eq!(
+        ts_stats
+            .get(&min_agg)
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<i64>()),
+        Some(100)
+    );
+    assert_eq!(
+        ts_stats
+            .get(&max_agg)
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<i64>()),
+        Some(900)
+    );
+    assert_eq!(
+        ts_stats
+            .get(&null_agg)
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<u64>()),
+        Some(1)
+    );
+
+    // Whole-file pruning via 1-row zones_0 (prunes out-of-range, keeps in-range).
+    let out_of_range = lt(get_item("ts", get_item("nested", root())), lit(100i64))
+        .bind(file.dtype())?;
+    assert!(file.can_prune_bound_async(&out_of_range).await?);
+
+    let in_range = gt_eq(get_item("ts", get_item("nested", root())), lit(500i64))
+        .bind(file.dtype())?;
+    assert!(!file.can_prune_bound_async(&in_range).await?);
+
+    // Standard single-zone-map `vortex.zoned` file (no whole-column map): `expression_stats`
+    // rolls up the multi-row zone table automatically.
+    let mut single_zone_buf = ByteBufferMut::empty();
+    let single_zone_strategy = crate::strategy::WriteStrategyBuilder::from_session(&session)
+        .with_row_block_size(2)
+        .build();
+    session
+        .write_options()
+        .with_strategy(single_zone_strategy)
+        .exclude_legacy_statistics()
+        .write(&mut single_zone_buf, array.to_array_stream())
+        .await?;
+    let single_zone_file = session.open_options().open_buffer(single_zone_buf)?;
+    let rolled_ts_stats = single_zone_file
+        .expression_stats(&ts_expr)
+        .await?
+        .vortex_expect("rolled-up nested.ts stats");
+    assert_eq!(
+        rolled_ts_stats
+            .get(&min_agg)
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<i64>()),
+        Some(100)
+    );
+    assert_eq!(
+        rolled_ts_stats
+            .get(&max_agg)
+            .as_exact()
+            .and_then(|s| s.as_primitive().as_::<i64>()),
+        Some(900)
+    );
+    Ok(())
+}
+
 #[rstest]
 #[case::embedded_dtype(false)]
 #[case::external_dtype(true)]
