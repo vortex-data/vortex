@@ -46,20 +46,20 @@ files by default, so if Vortex extension wasn't loaded prior to `COPY`,
 you can use `COPY ... TO 'output.vortex' (FORMAT vortex)` syntax instead which
 will fail if Vortex is not loaded.
 
-:::{warning}
+## Temporal types
+
+### Infinity sentinels
+
 DuckDB reserves `i64::MAX` and `-i64::MAX` in timestamps and `i32::MAX` and `-i32::MAX` in dates
 as `infinity` and `-infinity`. Vortex has no infinite values, so DuckDB reads Vortex values stored
 at those integers as infinities, and `COPY` writes DuckDB infinities as those finite values. For
 example, `pandas.Timestamp.max` (`2262-04-11 23:47:16.854775807`) reads as `infinity`.
-:::
 
-:::{note}
-DuckDB's `TIMESTAMPTZ` and `TIMESTAMP_TZ_NS` types do not store a per-column time zone. When
-reading a Vortex file into DuckDB, any zoned Vortex timestamp column (`Timestamp(unit, Some(tz))`)
-has its time zone metadata erased to DuckDB's zone-less UTC instant representation, while the
-underlying UTC instant is preserved. Writing that data back with `COPY` always produces `"UTC"`
-timestamps rather than the original column time zone.
-:::
+### Time zones
+
+DuckDB's `TIMESTAMPTZ` and `TIMESTAMP_TZ_NS` do not store a per-column time zone. Reading a zoned
+Vortex timestamp column keeps its UTC instant and drops the column's time zone metadata, so `COPY`
+always writes `"UTC"` timestamps.
 
 ## Python client
 

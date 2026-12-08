@@ -311,10 +311,9 @@ fn temporal_to_duckdb(temporal: TemporalMetadata) -> VortexResult<LogicalType> {
             TimeUnit::Seconds => DUCKDB_TYPE::DUCKDB_TYPE_TIMESTAMP_S,
             _ => vortex_bail!("Invalid TimeUnit {} for timestamp", unit),
         },
-        // DuckDB's TIMESTAMP_TZ and TIMESTAMP_TZ_NS carry no per-column time zone, so exporting a
-        // zoned Vortex timestamp erases its time zone metadata while keeping the stored UTC
-        // instant (microseconds or nanoseconds). Pushed filter expressions mirror this erasure by
-        // wrapping non-UTC zoned columns with `convert_time_zone(..., "UTC")`.
+        // DuckDB's `TIMESTAMP_TZ` and `TIMESTAMP_TZ_NS` carry no per-column time zone, so export
+        // keeps the UTC instant and drops the zone. Pushed filters mirror this via
+        // `normalize_time_zone`.
         TemporalMetadata::Timestamp(unit, Some(_)) => match unit {
             TimeUnit::Nanoseconds => DUCKDB_TYPE::DUCKDB_TYPE_TIMESTAMP_TZ_NS,
             TimeUnit::Microseconds => DUCKDB_TYPE::DUCKDB_TYPE_TIMESTAMP_TZ,

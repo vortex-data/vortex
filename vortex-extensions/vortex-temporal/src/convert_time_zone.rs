@@ -15,11 +15,20 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::fns::all_non_distinct::AllNonDistinct;
 use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
 use vortex_array::aggregate_fn::fns::all_null::AllNull;
+use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
+use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
+use vortex_array::aggregate_fn::fns::count::Count;
+use vortex_array::aggregate_fn::fns::first::First;
+use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
+use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
+use vortex_array::aggregate_fn::fns::last::Last;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
@@ -159,10 +168,13 @@ impl ScalarFnVTable for ConvertTimeZone {
     }
 }
 
-/// Derives statistics of `convert_time_zone(input, tz)` from the statistics of `input`.
+/// Derives statistics of `convert_time_zone(input, tz)` from the statistics of `input` so zone-map
+/// pruning still applies when a filter wraps a non-UTC timestamp column in [`ConvertTimeZone`].
 ///
-/// Re-tagging the time zone is infallible, strict, and keeps every stored UTC instant unchanged,
-/// so min and max convert directly and null statistics pass through unchanged.
+/// Re-tagging the time zone is infallible, strict, and preserves every stored UTC instant and its
+/// order. Value-returning aggregates (`Min`, `Max`, `BoundedMin`, `BoundedMax`, `First`, `Last`)
+/// convert directly, and null, count, ordering, constancy, and size statistics pass through
+/// unchanged.
 #[derive(Debug)]
 pub(crate) struct ConvertTimeZoneStatDerivation;
 
@@ -187,7 +199,13 @@ impl StatDerivation for ConvertTimeZoneStatDerivation {
             return None;
         }
 
-        if aggregate_fn.is::<Min>() || aggregate_fn.is::<Max>() {
+        if aggregate_fn.is::<Min>()
+            || aggregate_fn.is::<Max>()
+            || aggregate_fn.is::<BoundedMin>()
+            || aggregate_fn.is::<BoundedMax>()
+            || aggregate_fn.is::<First>()
+            || aggregate_fn.is::<Last>()
+        {
             let stat = stat_expr(input, aggregate_fn, session)?;
             let options = expr.as_::<ConvertTimeZone>().clone();
 
@@ -197,6 +215,11 @@ impl StatDerivation for ConvertTimeZoneStatDerivation {
         if aggregate_fn.is::<NullCount>()
             || aggregate_fn.is::<AllNull>()
             || aggregate_fn.is::<AllNonNull>()
+            || aggregate_fn.is::<Count>()
+            || aggregate_fn.is::<IsConstant>()
+            || aggregate_fn.is::<IsSorted>()
+            || aggregate_fn.is::<AllNonDistinct>()
+            || aggregate_fn.is::<UncompressedSizeInBytes>()
         {
             return stat_expr(input, aggregate_fn, session);
         }
@@ -216,11 +239,20 @@ mod tests {
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::EmptyOptions as AggEmpty;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::aggregate_fn::fns::all_non_distinct::AllNonDistinct;
     use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
     use vortex_array::aggregate_fn::fns::all_null::AllNull;
+    use vortex_array::aggregate_fn::fns::count::Count;
+    use vortex_array::aggregate_fn::fns::first::First;
+    use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
+    use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
+    use vortex_array::aggregate_fn::fns::is_sorted::IsSortedOptions;
+    use vortex_array::aggregate_fn::fns::last::Last;
     use vortex_array::aggregate_fn::fns::max::Max;
     use vortex_array::aggregate_fn::fns::min::Min;
     use vortex_array::aggregate_fn::fns::null_count::NullCount;
+    use vortex_array::aggregate_fn::fns::sum::Sum;
+    use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
     use vortex_array::arrays::Dict;
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::ExtensionArray;
@@ -383,9 +415,11 @@ mod tests {
         for agg in [
             Min.bind(NumericalAggregateOpts::skip_nans()),
             Max.bind(NumericalAggregateOpts::skip_nans()),
+            First.bind(AggEmpty),
+            Last.bind(AggEmpty),
         ] {
             let derived = stat_expr(&converted, &agg, &SESSION)
-                .vortex_expect("convert_time_zone must derive min/max stats");
+                .vortex_expect("convert_time_zone must derive value-typed stats");
             assert_eq!(derived.dtype(), &utc);
         }
 
@@ -393,12 +427,26 @@ mod tests {
             NullCount.bind(AggEmpty),
             AllNull.bind(AggEmpty),
             AllNonNull.bind(AggEmpty),
+            Count.bind(NumericalAggregateOpts::skip_nans()),
+            IsConstant.bind(AggEmpty),
+            IsSorted.bind(IsSortedOptions { strict: false }),
+            AllNonDistinct.bind(AggEmpty),
+            UncompressedSizeInBytes.bind(AggEmpty),
         ] {
             assert_eq!(
                 stat_expr(&converted, &agg, &SESSION),
                 stat_expr(&bound_root, &agg, &SESSION),
             );
         }
+
+        assert!(
+            stat_expr(
+                &converted,
+                &Sum.bind(NumericalAggregateOpts::skip_nans()),
+                &SESSION
+            )
+            .is_none()
+        );
 
         let target = Scalar::extension::<Timestamp>(
             TimestampOptions {
