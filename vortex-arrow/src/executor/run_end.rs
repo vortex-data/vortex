@@ -31,9 +31,11 @@ use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::RunEndArray;
 use vortex_array::arrays::runend::RunEndArrayExt;
 use vortex_array::arrays::runend::RunEndArraySlotsExt;
+use vortex_array::arrays::runend::execute_runs;
+use vortex_array::dtype::PType;
 use vortex_array::dtype::UnsignedPType;
 use vortex_array::match_each_unsigned_integer_ptype;
-use vortex_array::matcher::Matcher;
+use vortex_buffer::Buffer;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -42,17 +44,6 @@ use vortex_error::vortex_err;
 use crate::ArrowExportOptions;
 use crate::ExecuteArrowExt;
 use crate::executor::execute_arrow_naive;
-
-/// Matches the encodings [`to_arrow_run_end`] requires for export.
-struct ArrowRunEndExportable;
-
-impl Matcher for ArrowRunEndExportable {
-    type Match<'a> = &'a ArrayRef;
-
-    fn try_match(array: &ArrayRef) -> Option<Self::Match<'_>> {
-        (array.is::<RunEnd>() || array.is::<Constant>()).then_some(array)
-    }
-}
 
 pub(super) fn to_arrow_run_end(
     array: ArrayRef,
@@ -89,7 +80,7 @@ fn build_run_end_array(
     options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrowArrayRef> {
-    let array = array.execute_until::<ArrowRunEndExportable>(ctx)?;
+    let array = execute_runs(array, ctx)?;
 
     let array = match array.try_downcast::<Constant>() {
         Ok(constant) => {
@@ -130,7 +121,7 @@ fn run_end_to_arrow(
 
     // Narrow only the relative ends: absolute indices can exceed the target's range even when
     // this slice fits. Unadjusted ends and values keep the existing buffer-sharing export path.
-    let arrow_ends = execute_arrow_naive(ends, Some(ends_type), options, ctx)?;
+    let arrow_ends = run_ends_to_arrow(ends, ends_type, array.len(), options, ctx)?;
     let arrow_values = values.execute_arrow_with_options(Some(values_field), options, ctx)?;
 
     match ends_type {
@@ -148,6 +139,53 @@ fn run_end_to_arrow(
         )?)),
         _ => vortex_bail!("Unsupported run-end index type: {:?}", ends_type),
     }
+}
+
+/// Exports relative run ends, reinterpreting an unsigned buffer as the signed index type.
+///
+/// Relative ends increase to `len`, so when `len` fits the signed type every end does, and an
+/// unsigned buffer of the same width holds the same values. This skips a checked cast and copy.
+fn run_ends_to_arrow(
+    ends: ArrayRef,
+    ends_type: &DataType,
+    len: usize,
+    options: &ArrowExportOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrowArrayRef> {
+    let fits = match ends_type {
+        DataType::Int16 => i16::try_from(len).is_ok(),
+        DataType::Int32 => i32::try_from(len).is_ok(),
+        DataType::Int64 => i64::try_from(len).is_ok(),
+        _ => vortex_bail!("Unsupported run-end index type: {:?}", ends_type),
+    };
+    if !fits {
+        vortex_bail!("Array length {len} exceeds run-end index capacity");
+    }
+    let ends = ends.execute::<PrimitiveArray>(ctx)?;
+    let same_width = matches!(
+        (ends_type, ends.ptype()),
+        (DataType::Int16, PType::U16)
+            | (DataType::Int32, PType::U32)
+            | (DataType::Int64, PType::U64)
+    );
+    if !same_width {
+        return execute_arrow_naive(ends.into_array(), Some(ends_type), options, ctx);
+    }
+    let bytes = ends.buffer_handle().to_host_sync();
+    Ok(match ends_type {
+        DataType::Int16 => Arc::new(arrow_array::PrimitiveArray::<Int16Type>::new(
+            Buffer::<i16>::from_byte_buffer(bytes).into_arrow_scalar_buffer(),
+            None,
+        )),
+        DataType::Int32 => Arc::new(arrow_array::PrimitiveArray::<Int32Type>::new(
+            Buffer::<i32>::from_byte_buffer(bytes).into_arrow_scalar_buffer(),
+            None,
+        )),
+        _ => Arc::new(arrow_array::PrimitiveArray::<Int64Type>::new(
+            Buffer::<i64>::from_byte_buffer(bytes).into_arrow_scalar_buffer(),
+            None,
+        )),
+    })
 }
 
 /// Returns the range of runs covering `offset..offset + len` and their ends relative to `offset`.

@@ -10,6 +10,8 @@ pub use iter::slice_relative_ends;
 
 mod array;
 pub mod compress;
+mod runs;
+pub use runs::execute_runs;
 pub(crate) mod compute;
 pub mod decompress_bool;
 mod iter;
