@@ -13,6 +13,7 @@
 pub use backpressure::*;
 pub use io_buf::*;
 pub use limit::*;
+pub use open::*;
 pub use read_at::*;
 pub use write::*;
 
@@ -23,6 +24,7 @@ mod io_buf;
 mod limit;
 #[cfg(feature = "object_store")]
 pub mod object_store;
+mod open;
 mod read_at;
 pub mod request;
 pub mod runtime;

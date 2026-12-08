@@ -32,7 +32,8 @@ mod selection;
 use std::ops::Range;
 use std::sync::Arc;
 
-use vortex_io::request::IoService;
+use vortex_io::request::IoScheduler;
+use vortex_io::request::ObjectId;
 pub use vortex_io::segments::SegmentLocation;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -52,13 +53,13 @@ use self::projection::ProjectionPlanner;
 pub use self::prune::PruneNext;
 pub use self::prune::PrunePlanner;
 use crate::execution::cache::ScanCache;
-use crate::execution::io::SegmentScanIo;
+use crate::execution::io::ScanObject;
+use crate::execution::io::ScanSegments;
 use crate::execution::pipeline::ValueCache;
 use crate::plan::PlanRef;
 use crate::planning::planner::Planner;
 use crate::planning::planner::WorkScope;
 use crate::selection::Selection;
-use crate::source::SegmentSource;
 
 /// A scan's plans over one file, built once from the file's footer and read by every planner of
 /// the scan. Nothing here touches a segment, and no planner plans again.
@@ -69,13 +70,13 @@ pub struct PreparedScan {
     pub(crate) rows: Range<u64>,
     /// The rows of `rows` the scan selects.
     pub(crate) selection: Selection,
-    /// Fetches segment bytes by id.
-    pub(crate) segments: Arc<dyn SegmentSource>,
+    /// Where each segment's bytes come from.
+    pub(crate) segments: Arc<ScanSegments>,
+    /// The object the segments are read from, registered while the scan lives.
+    pub(crate) object: ScanObject,
     /// Held for the scan's life, so scans of the file that start meanwhile share it.
     #[expect(dead_code, reason = "kept alive, never read")]
     pub(crate) cache: ScanCache,
-    /// The location of every segment, indexed by segment id.
-    pub(crate) locations: Arc<[SegmentLocation]>,
     /// The optimized projection plan, over the scan's root row domain.
     pub(crate) projection: PlanRef,
     /// The filter's conjuncts, their plans and their pruning plans.
@@ -110,10 +111,14 @@ impl PreparedScan {
         self.filter.as_deref()
     }
 
-    /// The service a driver takes IO sessions from: every read a planner of the scan requests is
-    /// served from it by segment.
-    pub fn io(&self) -> Arc<dyn IoService> {
-        Arc::new(SegmentScanIo::new(Arc::clone(&self.segments)))
+    /// The scheduler a driver submits the scan's reads to, through a session of its own.
+    pub fn scheduler(&self) -> &Arc<IoScheduler> {
+        self.object.scheduler()
+    }
+
+    /// The object every read a planner of the scan requests is a byte range of.
+    pub fn object(&self) -> ObjectId {
+        self.object.id()
     }
 
     /// The planner of one chunk's selected rows: its conjuncts when the scan has a filter, else

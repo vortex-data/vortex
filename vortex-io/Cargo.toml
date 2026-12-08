@@ -19,7 +19,6 @@ all-features = true
 async-channel = { workspace = true }
 async-executor = { workspace = true }
 async-fs = { workspace = true }
-async-stream = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 crossbeam-channel = { workspace = true }
@@ -28,6 +27,7 @@ glob = { workspace = true }
 object_store = { workspace = true, optional = true, features = ["fs"] }
 parking_lot = { workspace = true }
 pin-project-lite = { workspace = true }
+smallvec = { workspace = true }
 tokio = { workspace = true, features = [
     "io-util",
     "rt",
