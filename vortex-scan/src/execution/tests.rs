@@ -37,6 +37,7 @@ use vortex_expr::and;
 use vortex_expr::eq;
 use vortex_expr::get_item;
 use vortex_expr::gt;
+use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::lt;
 use vortex_expr::or;
@@ -1102,6 +1103,20 @@ async fn row_idx_filters_bypass_metadata_only_pruning(
         .map(|array| array.len())
         .sum();
     assert_eq!(rows, expected_rows);
+    Ok(())
+}
+
+/// A null test of a literal falsifies to a comparison with `row_count()` and no statistic, and
+/// only a zone map supplies a row count.
+#[tokio::test]
+async fn literal_null_test_filter_keeps_every_row() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let store = Arc::new(Store::default());
+    let plan = store.flat(&PrimitiveArray::from_iter([0i32]).into_array())?;
+    let filter = is_not_null(lit("")).bind(plan.dtype())?;
+    let chunks = run_scan(builder(&session, &store, &plan)?.with_some_filter(Some(filter))).await?;
+    let rows: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+    assert_eq!(rows, 1);
     Ok(())
 }
 

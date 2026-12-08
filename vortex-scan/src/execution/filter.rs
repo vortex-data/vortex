@@ -44,6 +44,7 @@ use crate::plan::FilterPlan;
 use crate::plan::PlanRef;
 use crate::plan::RowIdx;
 use crate::plan::Zoned;
+use crate::plan::builtins::zoned::contains_row_count;
 use crate::plan::builtins::zoned::contains_stat_fn;
 use crate::plan::optimize;
 use crate::plan::plan_row_idx_expression;
@@ -244,7 +245,8 @@ impl FilterPlans {
 }
 
 /// A pruning plan must not fetch data, materialize row indices, or execute unresolved statistics
-/// when its requested statistics are unavailable.
+/// when its requested statistics are unavailable, nor a row count outside the zone map that
+/// supplies it.
 fn metadata_only(plan: &PlanRef) -> VortexResult<bool> {
     if plan
         .as_opt::<Zoned>()
@@ -256,7 +258,7 @@ fn metadata_only(plan: &PlanRef) -> VortexResult<bool> {
         return Ok(false);
     }
     if let Some(eval) = plan.as_opt::<Eval>()
-        && contains_stat_fn(eval.expression())?
+        && (contains_stat_fn(eval.expression())? || contains_row_count(eval.expression())?)
     {
         return Ok(false);
     }
