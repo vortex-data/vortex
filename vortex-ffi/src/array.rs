@@ -485,6 +485,17 @@ pub unsafe extern "C" fn vx_array_new_fixed_size_binary(
             values.len
         );
 
+        let expected_len = len.checked_mul(byte_width as usize).ok_or_else(|| {
+            vortex_err!(
+                "fixed-size binary byte count must fit in usize, got {len} rows of {byte_width} bytes"
+            )
+        })?;
+        vortex_ensure!(
+            values.len == expected_len,
+            "expected {expected_len} bytes for fixed-size binary values, got {}",
+            values.len
+        );
+
         // SAFETY: The caller supplies a live validity descriptor.
         let validity = Validity::try_from(unsafe { &*validity })?;
 
@@ -818,6 +829,7 @@ mod tests {
     use crate::dtype::vx_dtype_to_arrow_schema;
     use crate::dtype::vx_dtype_variant;
     use crate::error::vx_error_free;
+    use crate::error::vx_error_message;
     use crate::expression::vx_expression_free;
     use crate::scalar::*;
     use crate::session::vx_session_free;
@@ -827,6 +839,36 @@ mod tests {
     use crate::tests::assert_no_error;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[rstest]
+    #[case::wrong_length(1, "expected 2 bytes for fixed-size binary values, got 1")]
+    #[case::overflow(usize::MAX, "fixed-size binary byte count must fit in usize")]
+    fn test_fixed_size_binary_checks_byte_count_before_view(
+        #[case] len: usize,
+        #[case] expected_error: &str,
+    ) -> VortexResult<()> {
+        let values = vx_view {
+            ptr: ptr::null(),
+            len: 1,
+        };
+        let validity = vx_validity::from(Validity::NonNullable);
+        let mut error = ptr::null_mut();
+
+        // SAFETY: The byte pointer is null, the validity is live, and the error slot is writable.
+        let array = unsafe {
+            vx_array_new_fixed_size_binary(values, 2, len, &raw const validity, &raw mut error)
+        };
+        assert!(array.is_null());
+        assert!(!error.is_null());
+
+        // SAFETY: The error is live while its message is copied.
+        let message = unsafe { vx_error_message(error).as_str().map(str::to_owned) };
+        // SAFETY: The constructor returned ownership of the error.
+        unsafe { vx_error_free(error) };
+        let message = message?;
+        assert!(message.starts_with(expected_error), "{message}");
+        Ok(())
+    }
 
     #[rstest]
     #[case::zero_width(b"")]
