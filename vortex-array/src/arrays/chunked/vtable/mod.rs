@@ -28,6 +28,7 @@ use crate::array::VTable;
 use crate::array::with_empty_buffers;
 use crate::arrays::FixedSizeList;
 use crate::arrays::Struct;
+use crate::arrays::Union;
 use crate::arrays::Variant;
 use crate::arrays::chunked::ChunkedArrayExt;
 use crate::arrays::chunked::ChunkedData;
@@ -38,6 +39,7 @@ use crate::arrays::chunked::vtable::canonical::swizzle;
 use crate::arrays::chunked::vtable::canonical::swizzle_fixed_size_list;
 use crate::arrays::chunked::vtable::canonical::swizzle_list;
 use crate::arrays::chunked::vtable::canonical::swizzle_struct;
+use crate::arrays::chunked::vtable::canonical::swizzle_union;
 use crate::arrays::chunked::vtable::canonical::swizzle_variant;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
@@ -205,12 +207,7 @@ impl VTable for Chunked {
 
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         match array.dtype() {
-            DType::Union(..) => {
-                vortex_bail!(
-                    "TODO(connor)[Union]: canonicalize chunked Union arrays by packing type IDs \
-                     and every sparse child along identical chunk boundaries"
-                )
-            }
+            DType::Union(..) => swizzle::<Union>(array, swizzle_union),
             DType::FixedSizeList(..) => swizzle::<FixedSizeList>(array, swizzle_fixed_size_list),
             DType::Struct(..) => swizzle::<Struct>(array, swizzle_struct),
             DType::List(..) => swizzle::<ListChunks>(array, |array| swizzle_list(array, ctx)),
