@@ -22,21 +22,27 @@ use vortex_array::arrays::MaskedArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::SliceArray;
+#[cfg(feature = "_test-harness-hegel")]
 use vortex_array::builders::builder_with_capacity_in;
 #[cfg(feature = "_test-harness-hegel")]
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
+#[cfg(feature = "_test-harness-hegel")]
 use vortex_array::dtype::DecimalDType;
+#[cfg(feature = "_test-harness-hegel")]
 use vortex_array::dtype::MapDType;
 use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::dtype::Nullability::Nullable;
 use vortex_array::dtype::PType;
+#[cfg(feature = "_test-harness-hegel")]
 use vortex_array::dtype::StructFields;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
+#[cfg(feature = "_test-harness-hegel")]
 use vortex_temporal::datetime::Date;
+#[cfg(feature = "_test-harness-hegel")]
 use vortex_temporal::datetime::TimeUnit;
 
 use crate::ArrowSessionExt;
@@ -58,76 +64,135 @@ fn chunks(parts: Vec<ArrayRef>, dtype: &DType) -> VortexResult<ArrayRef> {
     Ok(ChunkedArray::try_new(parts, dtype.clone())?.into_array())
 }
 
-#[rstest]
-#[case(Scalar::from(true))]
-#[case(Scalar::from(i8::MIN))]
-#[case(Scalar::from(i16::MIN))]
-#[case(Scalar::from(i32::MIN))]
-#[case(Scalar::from(i64::MIN))]
-#[case(Scalar::from(u8::MAX))]
-#[case(Scalar::from(u16::MAX))]
-#[case(Scalar::from(u32::MAX))]
-#[case(Scalar::from(u64::MAX))]
-#[case(Scalar::from(-0.0f32))]
-#[case(Scalar::from(f32::NAN))]
-#[case(Scalar::from(f64::INFINITY))]
-#[case(Scalar::utf8("", Nullable))]
-#[case(Scalar::utf8("a long string stored outside its view", Nullable))]
-#[case(Scalar::binary(vec![0, 255, 1], Nullable))]
-#[case(Scalar::decimal((-12345i64).into(), DecimalDType::new(12, 3), Nullable))]
-#[case(Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(19333i32)))]
-#[case(Scalar::list(DType::Primitive(PType::I32, Nullable), vec![Scalar::from(Some(1i32)), Scalar::from(None::<i32>), Scalar::from(Some(9i32))], Nullable))]
-#[case(Scalar::fixed_size_list(DType::Primitive(PType::I32, Nullable), vec![Scalar::from(Some(1i32)), Scalar::from(None::<i32>)], Nullable))]
-#[case(Scalar::struct_(DType::Struct(StructFields::new(["x"].into(), vec![DType::Primitive(PType::I32, Nullable)]), Nullable), [Scalar::from(Some(17i32))]))]
-#[case(Scalar::map(DType::Map(MapDType::try_new(DType::Primitive(PType::I32, NonNullable), DType::Primitive(PType::I64, Nullable), false)?, Nullable), [(Scalar::from(13i32), Scalar::from(Some(-9i64)))]))]
-#[case(Scalar::null(DType::Null))]
-fn sliced_chunks_preserve_values_and_metadata(#[case] scalar: Scalar) -> VortexResult<()> {
+#[cfg(feature = "_test-harness-hegel")]
+#[vortex_hegel::test(test_cases = 512)]
+fn sliced_chunks_preserve_values_and_metadata(tc: hegel::TestCase) {
+    let scalar = tc.draw(gs::sampled_from(&[
+        Scalar::from(true),
+        Scalar::from(i8::MIN),
+        Scalar::from(i16::MIN),
+        Scalar::from(i32::MIN),
+        Scalar::from(i64::MIN),
+        Scalar::from(u8::MAX),
+        Scalar::from(u16::MAX),
+        Scalar::from(u32::MAX),
+        Scalar::from(u64::MAX),
+        Scalar::from(-0.0f32),
+        Scalar::from(f32::NAN),
+        Scalar::from(f64::INFINITY),
+        Scalar::utf8("", Nullable),
+        Scalar::utf8("a long string stored outside its view", Nullable),
+        Scalar::binary(vec![0, 255, 1], Nullable),
+        Scalar::decimal((-12345i64).into(), DecimalDType::new(12, 3), Nullable),
+        Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(19333i32)),
+        Scalar::list(
+            DType::Primitive(PType::I32, Nullable),
+            vec![
+                Scalar::from(Some(1i32)),
+                Scalar::from(None::<i32>),
+                Scalar::from(Some(9i32)),
+            ],
+            Nullable,
+        ),
+        Scalar::fixed_size_list(
+            DType::Primitive(PType::I32, Nullable),
+            vec![Scalar::from(Some(1i32)), Scalar::from(None::<i32>)],
+            Nullable,
+        ),
+        Scalar::struct_(
+            DType::Struct(
+                StructFields::new(["x"].into(), vec![DType::Primitive(PType::I32, Nullable)]),
+                Nullable,
+            ),
+            [Scalar::from(Some(17i32))],
+        ),
+        Scalar::map(
+            DType::Map(
+                MapDType::try_new(
+                    DType::Primitive(PType::I32, NonNullable),
+                    DType::Primitive(PType::I64, Nullable),
+                    false,
+                )
+                .unwrap(),
+                Nullable,
+            ),
+            [(Scalar::from(13i32), Scalar::from(Some(-9i64)))],
+        ),
+        Scalar::null(DType::Null),
+    ]));
     let session = VortexSession::empty();
     vortex_temporal::initialize(&session);
     let mut ctx = session.create_execution_ctx();
     let dtype = scalar.dtype().as_nullable();
-    let scalar = scalar.cast(&dtype)?;
-    let mut values = builder_with_capacity_in(&dtype, 3, ctx.allocator());
-    values.append_scalar(&scalar)?;
-    values.append_null();
-    values.append_scalar(&scalar)?;
+    let scalar = scalar.cast(&dtype).unwrap();
+    let lengths = tc.draw(
+        gs::vecs(gs::integers::<usize>().min_value(1).max_value(16))
+            .min_size(1)
+            .max_size(12),
+    );
+    let len = lengths.iter().sum();
+    let mut values = builder_with_capacity_in(&dtype, lengths.len(), ctx.allocator());
+    let mut expected = builder_with_capacity_in(&dtype, len, ctx.allocator());
+    let mut ends = Vec::new();
+    let mut end = 0;
+    for length in lengths {
+        let value = if tc.draw(gs::booleans()) {
+            scalar.clone()
+        } else {
+            Scalar::null(dtype.clone())
+        };
+        values.append_scalar(&value).unwrap();
+        for _ in 0..length {
+            expected.append_scalar(&value).unwrap();
+        }
+        end += length as u64;
+        ends.push(end);
+    }
+    let mut cuts: [_; 4] = std::array::from_fn(|_| tc.draw(gs::integers::<usize>().max_value(len)));
+    cuts.sort_unstable();
+    let [start, first, second, end] = cuts;
     let source = RunEnd::try_new(
-        PrimitiveArray::from_iter([3u64, 7, 12]).into_array(),
+        PrimitiveArray::from_iter(ends).into_array(),
         values.finish(),
         &mut ctx,
-    )?
+    )
+    .unwrap()
     .into_array();
     let input = chunks(
         vec![
-            source.slice(1..5)?,
-            chunks(vec![source.slice(5..5)?, source.slice(5..10)?], &dtype)?,
+            source.slice(start..first).unwrap(),
+            chunks(
+                vec![
+                    source.slice(first..first).unwrap(),
+                    source.slice(first..second).unwrap(),
+                ],
+                &dtype,
+            )
+            .unwrap(),
             source
-                .slice(10..11)?
-                .execute::<vortex_array::Canonical>(&mut ctx)?
+                .slice(second..end)
+                .unwrap()
+                .execute::<vortex_array::Canonical>(&mut ctx)
+                .unwrap()
                 .into_array(),
         ],
         &dtype,
-    )?;
-    let mut expected = builder_with_capacity_in(&dtype, 10, ctx.allocator());
-    for row in 1..11 {
-        if (3..7).contains(&row) {
-            expected.append_null();
-        } else {
-            expected.append_scalar(&scalar)?;
-        }
-    }
-    let expected = expected.finish();
-    let mut values_field = session.arrow().to_arrow_field("values", &dtype)?;
+    )
+    .unwrap();
+    let expected = expected.finish().slice(start..end).unwrap();
+    let mut values_field = session.arrow().to_arrow_field("values", &dtype).unwrap();
     values_field.metadata_mut().insert("test-key", "retained");
     for ends in [DataType::Int16, DataType::Int32, DataType::Int64] {
         let target = field(values_field.clone(), ends);
-        let output = input.clone().execute_arrow(Some(&target), &mut ctx)?;
-        output.to_data().validate_full()?;
+        let output = input
+            .clone()
+            .execute_arrow(Some(&target), &mut ctx)
+            .unwrap();
+        output.to_data().validate_full().unwrap();
         assert_eq!(output.data_type(), target.data_type());
-        let imported = session.arrow().from_arrow_array(output, &target)?;
+        let imported = session.arrow().from_arrow_array(output, &target).unwrap();
         vortex_array::assert_arrays_eq!(imported, expected, &mut ctx);
     }
-    Ok(())
 }
 
 #[rstest]
@@ -466,7 +531,7 @@ fn masked_chunks_match_row_model(tc: hegel::TestCase) {
 }
 
 #[cfg(feature = "_test-harness-hegel")]
-#[hegel::test(test_cases = 2048)]
+#[vortex_hegel::test(test_cases = 2048)]
 fn sliced_mixed_runs_match_row_model(tc: hegel::TestCase) {
     let session = VortexSession::empty();
     let mut ctx = session.create_execution_ctx();
