@@ -99,18 +99,20 @@ pub(crate) fn fill_null_supported(supports: SupportsFn<'_>, input: &DType, fill:
 ///
 /// [`ScalarFn`]: crate::arrays::ScalarFn
 pub fn short_circuit(array: &ArrayRef, fill_value: &Scalar) -> VortexResult<Option<ArrayRef>> {
+    if !array.dtype().is_nullable() {
+        return array.clone().cast(fill_value.dtype().clone()).map(Some);
+    }
+
     vortex_ensure!(
         !fill_value.is_null(),
         "fill_null requires a non-null fill value"
     );
 
     // If the array has no nulls, fill_null is a no-op (just cast for nullability).
-    if !array.dtype().is_nullable()
-        || matches!(
-            array.validity()?,
-            Validity::NonNullable | Validity::AllValid
-        )
-    {
+    if matches!(
+        array.validity()?,
+        Validity::NonNullable | Validity::AllValid
+    ) {
         return array.clone().cast(fill_value.dtype().clone()).map(Some);
     }
 

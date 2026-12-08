@@ -321,9 +321,11 @@ fn fill_null_canonical(
 mod tests {
     use rstest::rstest;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_bail;
     use vortex_session::VortexSession;
 
     use super::FillNull;
+    use super::short_circuit;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
@@ -333,6 +335,7 @@ mod tests {
     use crate::dtype::Nullability::NonNullable;
     use crate::dtype::Nullability::Nullable;
     use crate::dtype::PType;
+    use crate::scalar::Scalar;
 
     /// The expression optimizer simplifies `fill_null(x, fill)` to `x` when `x` is non-nullable,
     /// so execution must not evaluate a fill that would fail, or an unoptimized scan errors where
@@ -348,6 +351,21 @@ mod tests {
         let result = FillNull::try_new(input, fill)?.into_array();
 
         assert_arrays_eq!(result, BoolArray::from_iter([true, false, true]), &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn non_nullable_input_skips_null_fill() -> VortexResult<()> {
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let input = BoolArray::from_iter([true, false]).into_array();
+        let fill = Scalar::null(DType::Bool(Nullable));
+
+        let Some(result) = short_circuit(&input, &fill)? else {
+            vortex_bail!("a non-nullable input must short-circuit");
+        };
+
+        let expected = BoolArray::from_iter([Some(true), Some(false)]);
+        assert_arrays_eq!(result, expected, &mut ctx);
         Ok(())
     }
 
