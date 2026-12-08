@@ -30,6 +30,7 @@ use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
+use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ReduceNode;
 use vortex_array::scalar_fn::ScalarFnId;
@@ -37,6 +38,7 @@ use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_array::scalar_fn::builtin::mask::Mask;
 use vortex_array::scalar_fn::display::ExprDisplay;
 use vortex_array::session::SessionRegisterExt;
 use vortex_error::VortexResult;
@@ -202,6 +204,19 @@ impl ScalarFnVTable for VariantGet {
     /// core storage unread.
     fn reduce<T: ReduceNode>(&self, options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
         let input = node.child(0);
+        // A mask only nulls rows out, so it commutes with extraction. Pushing `variant_get` below
+        // `mask` lets the scan optimizer push extraction into a nested Variant layout (such as a
+        // shredded object field inside a nullable shredded struct) and skip unread sibling fields.
+        if input
+            .scalar_fn()
+            .is_some_and(|scalar_fn| scalar_fn.is::<Mask>())
+        {
+            let inner = node.new_node(VariantGet.bind(options.clone()), &[input.child(0)])?;
+            let inner = self.reduce(options, &inner)?.unwrap_or(inner);
+            return node
+                .new_node(Mask.bind(EmptyOptions), &[inner, input.child(1)])
+                .map(Some);
+        }
         let Some(pack) = input
             .scalar_fn()
             .and_then(|scalar_fn| scalar_fn.as_opt::<VariantPack>())
