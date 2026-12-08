@@ -416,10 +416,10 @@ pub(super) fn estimate_with_sampling(
             data.array().len(),
         )
     };
-    let score = if exact && after == 0 {
+    let score = if exact && after == 0 && sample.before > 0 {
         // A zero-byte output is then the real result rather than a sample that missed the array's
-        // values. Score it as the best finite ratio.
-        EstimateScore::FiniteCompression(sample.before as f64)
+        // values. No output is smaller, so score it above every other ratio.
+        EstimateScore::FiniteCompression(f64::MAX)
     } else {
         EstimateScore::from_sample_sizes(sample.before, after)
     };
@@ -447,6 +447,7 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Chunked;
+    use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinViewArray;
@@ -626,7 +627,8 @@ mod tests {
         ENCODE_CALLS.store(0, Ordering::Relaxed);
         SAW_SAMPLE_CTX.store(false, Ordering::Relaxed);
         let small = PrimitiveArray::from_iter(0..512u32).into_array();
-        drop(compressor.compress(&small, &mut ctx)?);
+        let compressed = compressor.compress(&small, &mut ctx)?;
+        assert!(compressed.is::<Constant>(), "{}", compressed.encoding_id());
         assert_eq!(ENCODE_CALLS.load(Ordering::Relaxed), 1);
         assert!(!SAW_SAMPLE_CTX.load(Ordering::Relaxed));
 
@@ -634,7 +636,8 @@ mod tests {
         ENCODE_CALLS.store(0, Ordering::Relaxed);
         SAW_SAMPLE_CTX.store(false, Ordering::Relaxed);
         let large = PrimitiveArray::from_iter(0..4_096u32).into_array();
-        drop(compressor.compress(&large, &mut ctx)?);
+        let compressed = compressor.compress(&large, &mut ctx)?;
+        assert!(compressed.is::<Constant>(), "{}", compressed.encoding_id());
         assert_eq!(ENCODE_CALLS.load(Ordering::Relaxed), 2);
         assert!(SAW_SAMPLE_CTX.load(Ordering::Relaxed));
 

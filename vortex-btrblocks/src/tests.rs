@@ -558,24 +558,25 @@ fn nested_nullable_fsl(depth: usize, rows: usize) -> ArrayRef {
 }
 
 /// An array small enough to be compressed whole during estimation must not try the sparse scheme
-/// at every nesting level of every trial, which doubles the work per level.
+/// at every nesting level of every trial, which multiplies the work per level.
 #[test]
 fn test_small_nested_nullable_fsl_bounds_recursive_trials() -> VortexResult<()> {
     static LEAF: PrimitiveProbe = PrimitiveProbe::new("test.small_nested_leaf", PType::U64, false);
-    LEAF.reset();
     let comp = BtrBlocksCompressorBuilder::empty()
         .with_new_scheme(&FixedSizeListSparseScheme)
         .with_new_scheme(&LEAF)
         .build();
 
-    let depth = 8usize;
-    assert_roundtrip(&comp, &nested_nullable_fsl(depth, 1_000))?;
-    let calls = LEAF.calls.load(Ordering::Relaxed);
-    assert!(
-        calls <= 2 * depth + 1,
-        "expected <= {} leaf calls, saw {calls}",
-        2 * depth + 1
-    );
+    for depth in [2usize, 8] {
+        LEAF.reset();
+        assert_roundtrip(&comp, &nested_nullable_fsl(depth, 1_000))?;
+        let calls = LEAF.calls.load(Ordering::Relaxed);
+        assert!(
+            calls <= 2 * depth + 1,
+            "expected <= {} leaf calls at depth {depth}, saw {calls}",
+            2 * depth + 1
+        );
+    }
     Ok(())
 }
 

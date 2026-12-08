@@ -21,7 +21,7 @@ pub const MAX_CASCADE: usize = 3;
 /// chain) so the compressor can enforce exclusion rules and prevent cycles.
 #[derive(Debug, Clone)]
 pub struct CompressorContext {
-    /// Whether we're compressing a sample (for ratio estimation).
+    /// Whether the array being compressed is a subsample of the array the estimate is for.
     is_sample: bool,
 
     /// Whether we're compressing only to measure a ratio, with the output discarded.

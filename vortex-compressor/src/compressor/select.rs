@@ -73,8 +73,8 @@ impl CascadingCompressor {
     }
 
     /// Calls [`expected_compression_ratio`] on each candidate and returns the winning scheme, its
-    /// resolved winner estimate, and—when already in sample mode—the compressed output produced
-    /// during the winning sample trial so the caller can reuse it.
+    /// resolved winner estimate, and, when the winning trial compressed the whole of `data` in
+    /// this context, the output of that trial so the caller can reuse it.
     ///
     /// Selection runs in two passes. Pass 1 evaluates every immediate
     /// [`CompressionEstimate::Verdict`] and tracks the running best. [`Scheme`]s returning
@@ -152,9 +152,20 @@ impl CascadingCompressor {
             let threshold: Option<EstimateScore> = best.as_ref().map(|(_, score, _)| *score);
             match deferred_estimate {
                 DeferredEstimate::Sample => {
+                    // The default wraps children that run their own scheme selection. Estimate it
+                    // as a trial, like the callbacks it competes with, so that every candidate is
+                    // scored with the same nested work and the loser's is cheap to discard. Its
+                    // output is then only the real one when this selection is itself a trial.
+                    let is_default = default.is_some_and(|d| d.id() == scheme.id());
+                    let trial_ctx = if is_default {
+                        compress_ctx.clone().with_trial()
+                    } else {
+                        compress_ctx.clone()
+                    };
                     let (score, output) =
-                        estimate_with_sampling(self, scheme, data, compress_ctx.clone(), exec_ctx)?;
-                    if default.is_some_and(|d| d.id() == scheme.id()) {
+                        estimate_with_sampling(self, scheme, data, trial_ctx, exec_ctx)?;
+                    let output = output.filter(|_| !is_default || compress_ctx.is_trial());
+                    if is_default {
                         default_output = output.clone();
                     }
 

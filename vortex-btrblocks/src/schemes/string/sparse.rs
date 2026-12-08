@@ -134,7 +134,8 @@ impl Scheme for NullDominatedSparseScheme {
                 let child_ctx = if sample.len() < value_count {
                     compress_ctx.with_sampling()
                 } else {
-                    compress_ctx
+                    // The compressed values are only measured, so this is still a trial.
+                    compress_ctx.with_trial()
                 };
                 let compressed_sample = compressor.compress_child(
                     &sample,
