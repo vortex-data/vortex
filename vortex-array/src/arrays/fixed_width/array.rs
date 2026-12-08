@@ -62,16 +62,12 @@ pub(crate) unsafe trait FixedWidthArray: VTable {
 
     /// Rebuilds an array with the source array's value type and new validity.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if the buffer's declared alignment cannot satisfy the encoding.
-    ///
     /// # Safety
     ///
-    /// `values` must hold `len` records of the source array's physical type, and its pointer
-    /// must satisfy [`required_alignment`]. An array-backed `validity` must contain exactly `len`
-    /// non-nullable booleans. Violating the buffer layout requirements can cause invalid
-    /// memory access when reading the values.
+    /// `values` must hold `len` records of the source array's physical type and satisfy
+    /// [`required_alignment`], including declaring that alignment when the encoding requires it.
+    /// An array-backed `validity` must contain exactly `len` non-nullable booleans. Violating the
+    /// buffer layout requirements can cause invalid memory access when reading the values.
     ///
     /// [`required_alignment`]: FixedWidthArray::required_alignment
     unsafe fn with_buffer_handle_unchecked(
@@ -79,7 +75,7 @@ pub(crate) unsafe trait FixedWidthArray: VTable {
         values: BufferHandle,
         len: usize,
         validity: Validity,
-    ) -> VortexResult<Array<Self>>;
+    ) -> Array<Self>;
 }
 
 pub(super) fn validate_validity(validity: &Validity, len: usize) -> VortexResult<()> {

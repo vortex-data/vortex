@@ -15,8 +15,8 @@ use crate::buffer::BufferHandle;
 use crate::dtype::DType;
 use crate::validity::Validity;
 
-// SAFETY: The buffer contains exactly `byte_width` bytes per row and satisfies the required
-// alignment, which is 1 or a power-of-two divisor of `byte_width`.
+// SAFETY: Validation requires exactly `byte_width` bytes per row and a declared alignment
+// that satisfies the required alignment, which divides `byte_width`.
 unsafe impl FixedWidthArray for FixedSizeBinary {
     fn byte_width(array: ArrayView<'_, Self>) -> usize {
         array.byte_width() as usize
@@ -52,22 +52,11 @@ unsafe impl FixedWidthArray for FixedSizeBinary {
         values: BufferHandle,
         len: usize,
         validity: Validity,
-    ) -> VortexResult<FixedSizeBinaryArray> {
-        let byte_width = array.byte_width();
-        let required = FixedSizeBinaryArray::required_alignment(byte_width);
-
-        // The wire format requires declared alignment even when the pointer is already aligned.
-        let values = if values.is_aligned_to(required) {
-            values
-        } else {
-            values.ensure_aligned(required)?
-        };
-
-        // SAFETY: The caller guarantees the buffer layout and validity for the source byte width.
-        let rebuilt = unsafe {
-            FixedSizeBinaryArray::new_unchecked_handle(values, byte_width, validity, len)
-        };
-
-        Ok(rebuilt)
+    ) -> FixedSizeBinaryArray {
+        // SAFETY: The caller preserves the buffer layout, declared alignment, and validity
+        // requirements for the source byte width.
+        unsafe {
+            FixedSizeBinaryArray::new_unchecked_handle(values, array.byte_width(), validity, len)
+        }
     }
 }

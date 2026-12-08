@@ -58,16 +58,16 @@ unsafe impl FixedWidthArray for Decimal {
         values: BufferHandle,
         _len: usize,
         validity: Validity,
-    ) -> VortexResult<DecimalArray> {
+    ) -> DecimalArray {
         // SAFETY: The source values type matches the decimal dtype, and the caller guarantees
         // the buffer layout and validity.
-        Ok(unsafe {
+        unsafe {
             DecimalArray::new_unchecked_handle(
                 values,
                 array.values_type(),
                 array.decimal_dtype(),
                 validity,
             )
-        })
+        }
     }
 }

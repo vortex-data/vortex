@@ -135,7 +135,6 @@ mod tests {
 
     use prost::Message;
     use rstest::rstest;
-    use vortex_buffer::Alignment;
     use vortex_buffer::ByteBuffer;
     use vortex_buffer::ByteBufferMut;
     use vortex_error::VortexExpect;
@@ -155,7 +154,6 @@ mod tests {
     use crate::arrays::FixedSizeBinaryArray;
     use crate::assert_arrays_eq;
     use crate::buffer::BufferHandle;
-    use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::serde::SerializeOptions;
@@ -200,24 +198,6 @@ mod tests {
 
     fn validity() -> ArrayRef {
         BoolArray::from_iter([true, false, true]).into_array()
-    }
-
-    #[rstest]
-    #[case::slice(|array: ArrayRef| array.slice(1..3))]
-    #[case::mask(|array: ArrayRef| array.mask(validity()))]
-    fn serde_round_trip_after_buffer_rewrite(
-        #[case] reduce: fn(ArrayRef) -> VortexResult<ArrayRef>,
-    ) -> VortexResult<()> {
-        let alignment = Alignment::new(4);
-        let values = ByteBuffer::copy_from_aligned(b"abcdefghijkl", alignment);
-        let array = FixedSizeBinaryArray::try_new(values.clone(), 4, Validity::NonNullable, 3)?
-            .into_array();
-        let rewritten = values.aligned(Alignment::none());
-
-        // SAFETY: Only the buffer's declared alignment changes; the bytes are identical.
-        let array = unsafe { array.with_buffers([BufferHandle::new_host(rewritten)])? };
-
-        serde_round_trip(reduce(array)?)
     }
 
     #[rstest]

@@ -50,8 +50,8 @@ unsafe impl FixedWidthArray for Primitive {
         values: BufferHandle,
         _len: usize,
         validity: Validity,
-    ) -> VortexResult<PrimitiveArray> {
+    ) -> PrimitiveArray {
         // SAFETY: The caller guarantees the buffer layout and validity for the source PType.
-        Ok(unsafe { PrimitiveArray::new_unchecked_from_handle(values, array.ptype(), validity) })
+        unsafe { PrimitiveArray::new_unchecked_from_handle(values, array.ptype(), validity) }
     }
 }
