@@ -20,6 +20,8 @@
     reason = "integer dictionary code dispatch and hash-table indexing truncate/expand across ptypes"
 )]
 
+mod fused_distinct;
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Formatter;
@@ -62,6 +64,7 @@ use datafusion_physical_plan::aggregates::AggregateExec;
 use datafusion_physical_plan::aggregates::AggregateMode;
 use datafusion_physical_plan::metrics::MetricsSet;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+pub use fused_distinct::VortexFusedDistinctExec;
 use futures::TryStreamExt;
 use futures::stream;
 use futures::stream::BoxStream;
@@ -3364,6 +3367,7 @@ mod tests {
 
     use crate::VortexDistinctCountExec;
     use crate::VortexFormat;
+    use crate::VortexFusedDistinctExec;
     use crate::VortexPartialAggregateExec;
     use crate::VortexTableOptions;
 
@@ -3380,6 +3384,9 @@ mod tests {
                 .transform_up(|node| {
                     if let Some(agg) = node.downcast_ref::<AggregateExec>() {
                         if let Some(fused) = VortexPartialAggregateExec::try_from_aggregate(agg)? {
+                            return Ok(Transformed::yes(fused));
+                        }
+                        if let Some(fused) = VortexFusedDistinctExec::try_from_aggregate(agg)? {
                             return Ok(Transformed::yes(fused));
                         }
                         if let Some(fused) = VortexDistinctCountExec::try_from_aggregate(agg)? {
@@ -3590,10 +3597,17 @@ mod tests {
             let df_pushed = pushed.sql(sql).await.unwrap();
             let plan = df_pushed.clone().create_physical_plan().await.unwrap();
             let plan_str = displayable(plan.as_ref()).indent(true).to_string();
-            assert!(
-                plan_str.contains("VortexPartialAggregateExec"),
-                "Query {idx} did not use VortexPartialAggregateExec:\n{plan_str}"
-            );
+            if idx == 1 {
+                assert!(
+                    plan_str.contains("VortexFusedDistinctExec"),
+                    "Query 1 did not use VortexFusedDistinctExec:\n{plan_str}"
+                );
+            } else {
+                assert!(
+                    plan_str.contains("VortexPartialAggregateExec"),
+                    "Query {idx} did not use VortexPartialAggregateExec:\n{plan_str}"
+                );
+            }
 
             let expected = baseline.sql(sql).await.unwrap().collect().await.unwrap();
             let actual = df_pushed.collect().await.unwrap();

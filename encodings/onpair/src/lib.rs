@@ -21,6 +21,7 @@ mod rules;
 mod tests;
 
 pub use array::*;
+pub use canonical::onpair_decode_bytes;
 pub use compress::*;
 pub use onpair::CompactDictionaryView;
 pub use onpair::Config;
