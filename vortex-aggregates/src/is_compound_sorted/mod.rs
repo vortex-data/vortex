@@ -58,6 +58,25 @@ use std::fmt::Formatter;
 use std::sync::LazyLock;
 
 use prost::Message;
+use vortex_array::ArrayRef;
+use vortex_array::Columnar;
+use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
+use vortex_array::aggregate_fn::AggregateArgs;
+use vortex_array::aggregate_fn::AggregateFnId;
+use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::FieldName;
+use vortex_array::dtype::FieldNames;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::StructFields;
+use vortex_array::proto::expr as pb;
+use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -67,28 +86,9 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 use vortex_utils::aliases::hash_set::HashSet;
 
-use crate::ArrayRef;
-use crate::Columnar;
-use crate::ExecutionCtx;
-use crate::IntoArray;
-use crate::aggregate_fn::AggregateArgs;
-use crate::aggregate_fn::AggregateFnId;
-use crate::aggregate_fn::AggregateFnVTable;
-use crate::aggregate_fn::fns::is_sorted::IsSorted;
-use crate::aggregate_fn::fns::is_sorted::IsSortedOptions;
-use crate::aggregate_fn::fns::is_sorted::is_sorted;
-use crate::arrays::BoolArray;
-use crate::arrays::bool::BoolArrayExt;
-use crate::builtins::ArrayBuiltins;
-use crate::dtype::DType;
-use crate::dtype::FieldName;
-use crate::dtype::FieldNames;
-use crate::dtype::Nullability;
-use crate::dtype::StructFields;
-use crate::proto::expr as pb;
-use crate::scalar::Scalar;
-use crate::scalar_fn::builtin::operators::CompareMode;
-use crate::scalar_fn::builtin::operators::CompareOperator;
+use crate::is_sorted::IsSorted;
+use crate::is_sorted::IsSortedOptions;
+use crate::is_sorted::is_sorted;
 
 /// The comparison direction of a field in a declared sort key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -679,6 +679,29 @@ mod tests {
     use hegel::generators as gs;
     use prost::Message;
     use rstest::rstest;
+    use vortex_array::ArrayRef;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::Accumulator;
+    use vortex_array::aggregate_fn::AggregateFnVTable;
+    use vortex_array::aggregate_fn::DynAccumulator;
+    use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::PiecewiseSequenceArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::RunEnd;
+    use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::builtins::ArrayBuiltins;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::DecimalDType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::proto::expr as pb;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_buffer::buffer_mut;
@@ -690,31 +713,12 @@ mod tests {
     use super::IsCompoundSorted;
     use super::IsCompoundSortedOptions;
     use super::SortDirection;
-    use crate::ArrayRef;
-    use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::aggregate_fn::Accumulator;
-    use crate::aggregate_fn::AggregateFnVTable;
-    use crate::aggregate_fn::DynAccumulator;
-    use crate::arrays::BoolArray;
-    use crate::arrays::ConstantArray;
-    use crate::arrays::DecimalArray;
-    use crate::arrays::DictArray;
-    use crate::arrays::PiecewiseSequenceArray;
-    use crate::arrays::PrimitiveArray;
-    use crate::arrays::RunEnd;
-    use crate::arrays::StructArray;
-    use crate::arrays::VarBinViewArray;
-    use crate::builtins::ArrayBuiltins;
-    use crate::dtype::DType;
-    use crate::dtype::DecimalDType;
-    use crate::dtype::Nullability;
-    use crate::dtype::PType;
-    use crate::proto::expr as pb;
-    use crate::scalar::Scalar;
-    use crate::validity::Validity;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
 
     // The following is a Hegel test with different properties how sortedness
     // works in a couple of subtypes of `DType` which includes all primitives

@@ -114,11 +114,16 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
         .return_dtype(&EmptyOptions, array.dtype())
         .is_none()
     {
-        let result = array.len() == 1 || array.is::<Constant>() || array.all_invalid(ctx)?;
-        array
-            .statistics()
-            .set(Stat::IsConstant, Precision::Exact(result.into()));
-        return Ok(result);
+        if array.len() == 1 || array.is::<Constant>() || array.all_invalid(ctx)? {
+            array
+                .statistics()
+                .set(Stat::IsConstant, Precision::Exact(true.into()));
+            return Ok(true);
+        }
+
+        // The values cannot be compared, so the array can be constant without being known to be.
+        // Do not cache this answer as an exact statistic.
+        return Ok(false);
     }
 
     // Compute using Accumulator<IsConstant>.
@@ -523,7 +528,9 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::scalar::Scalar;
+    use vortex_array::stats::Precision;
     use vortex_array::stats::Stat;
+    use vortex_array::stats::StatsProviderExt;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
@@ -992,6 +999,30 @@ mod tests {
             acc.finish()?,
             BoolArray::from_iter([true, false, false, true, false]),
             &mut ctx
+        );
+        Ok(())
+    }
+
+    /// A variant array with equal values cannot be shown to be constant, so it must not get an
+    /// exact `IsConstant = false` statistic.
+    #[test]
+    fn unsupported_dtype_does_not_cache_false() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let value = Scalar::variant(Scalar::primitive(7i32, Nullability::NonNullable));
+        let array = ChunkedArray::try_new(
+            vec![
+                ConstantArray::new(value.clone(), 1).into_array(),
+                ConstantArray::new(value.clone(), 1).into_array(),
+            ],
+            value.dtype().clone(),
+        )?
+        .into_array();
+
+        assert!(!is_constant(&array, &mut ctx)?);
+        assert_eq!(
+            array.statistics().get_as::<bool>(Stat::IsConstant),
+            Precision::Absent
         );
         Ok(())
     }

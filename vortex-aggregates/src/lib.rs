@@ -41,6 +41,7 @@ pub mod count;
 mod dict;
 pub mod first;
 mod fixed_size_bytes;
+pub mod is_compound_sorted;
 pub mod is_constant;
 pub mod is_sorted;
 pub mod last;
@@ -77,6 +78,7 @@ pub fn initialize(session: &VortexSession) {
     aggregate_fns.register(bounded_min::BoundedMin);
     aggregate_fns.register(count::Count);
     aggregate_fns.register(first::First);
+    aggregate_fns.register(is_compound_sorted::IsCompoundSorted);
     aggregate_fns.register(is_constant::IsConstant);
     aggregate_fns.register(is_sorted::IsSorted);
     aggregate_fns.register(last::Last);
