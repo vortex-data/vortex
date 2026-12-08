@@ -21,6 +21,7 @@ mod pinned;
 mod pooled_read_at;
 #[cfg(feature = "_test-native-scan")]
 mod scan;
+mod select;
 mod session;
 mod stream;
 mod stream_pool;
@@ -162,6 +163,14 @@ pub fn cuda_session() -> vortex::session::VortexSession {
     let session = vortex::session::VortexSession::empty().with::<CudaSession>();
     vortex::file::register_default_encodings(&session);
     session
+}
+
+/// Stable packed-mask select for CUDA benchmark fixtures.
+#[cfg(feature = "_test-harness")]
+#[doc(hidden)]
+pub mod select_test_harness {
+    pub use crate::select::SelectPlan;
+    pub use crate::select::SelectScratch;
 }
 
 /// Standalone offset primitives for CUDA test and benchmark fixtures.

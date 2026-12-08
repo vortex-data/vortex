@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! GPU filter implementation using CUB DeviceSelect::Flagged.
+//! Stable GPU filter over a packed selection mask.
 
 mod decimal;
 mod primitive;
 mod varbinview;
 
-use std::ffi::c_void;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -22,15 +21,13 @@ use vortex::array::match_each_decimal_value_type;
 use vortex::array::match_each_native_simd_ptype;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
+use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex::mask::Mask;
 use vortex_cub::filter::CubFilterable;
-use vortex_cub::filter::cudaStream_t;
-use vortex_cuda_driver::DevicePtr;
-use vortex_cuda_driver::DevicePtrMut;
 use vortex_cuda_driver::DeviceRepr;
-use vortex_cuda_driver::SyncOnDrop;
 
+use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
 use crate::executor::CudaArrayExt;
 use crate::executor::CudaExecute;
@@ -38,8 +35,9 @@ use crate::executor::CudaExecutionCtx;
 use crate::kernel::filter::decimal::filter_decimal;
 use crate::kernel::filter::primitive::filter_primitive;
 use crate::kernel::filter::varbinview::filter_varbinview;
+use crate::select::SelectPlan;
 
-/// CUDA executor for FilterArray using CUB DeviceSelect::Flagged.
+/// CUDA executor for stable filtering of fixed-width values and view descriptors.
 #[derive(Debug)]
 pub struct FilterExecutor;
 
@@ -99,90 +97,33 @@ async fn filter_sized<T: DeviceRepr + CubFilterable + Debug + Send + Sync + 'sta
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<BufferHandle> {
     let d_input = ctx.ensure_on_device(input)?;
+    vortex_ensure!(
+        d_input
+            .cuda_device_address()?
+            .is_multiple_of(align_of::<T>() as u64),
+        "Filter input is not aligned for its payload type"
+    );
 
-    // Construct the inputs for the cub::DeviceSelect::Flagged call.
     let output_len = mask.true_count();
     let (offset, len, flags) = mask.into_bit_buffer().into_inner();
 
     let d_flags = ctx.copy_to_device(flags.as_slice())?;
 
-    let offset = offset as u64;
-    let len = len as i64;
-
-    let temp_bytes =
-        T::get_temp_size(len).map_err(|e| vortex_err!("CUB filter_temp_size failed: {}", e))?;
-
-    // Allocate device buffers for input, output, mask, and temp space
-    let mut d_temp = ctx.device_alloc::<u8>(temp_bytes.max(1))?;
+    let plan = SelectPlan::new::<T>(len)?;
+    let mut scratch = plan.allocate(ctx)?;
     let mut d_output = ctx.device_alloc::<T>(output_len)?;
-    let mut d_num_selected = ctx.device_alloc::<i64>(1)?;
-    // Get raw pointers for FFI.
-    let stream = ctx.stream();
-    let stream_ptr = stream.cu_stream() as cudaStream_t;
-
-    // Downcast input buffer to get device pointer.
-    let d_input_cuda = d_input
-        .as_device()
-        .as_any()
-        .downcast_ref::<CudaDeviceBuffer>()
-        .ok_or_else(|| vortex_err!("Expected CudaDeviceBuffer for input, was {d_input:?}",))?;
-    let d_input_view = d_input_cuda.as_view::<T>();
-    let (d_input_ptr, record_d_input) = d_input_view
-        .device_ptr(stream)
-        .map_err(|e| vortex_err!("CUB filter input pointer: {e}"))?;
-
-    // Downcast to get device pointer.
-    let d_packed_cuda = d_flags
-        .as_device()
-        .as_any()
-        .downcast_ref::<CudaDeviceBuffer>()
-        .ok_or_else(|| vortex_err!("Expected CudaDeviceBuffer for packed flags"))?;
-    let d_packed_view = d_packed_cuda.as_view::<u8>();
-    let (d_packed_ptr, record_d_packed) = d_packed_view
-        .device_ptr(stream)
-        .map_err(|e| vortex_err!("CUB filter flags pointer: {e}"))?;
-
-    let (d_temp_ptr, record_d_temp) = d_temp
-        .device_ptr_mut(stream)
-        .map_err(|e| vortex_err!("CUB filter temporary buffer pointer: {e}"))?;
-    let (d_output_ptr, record_d_output) = d_output
-        .device_ptr_mut(stream)
-        .map_err(|e| vortex_err!("CUB filter output pointer: {e}"))?;
-    let (d_num_selected_ptr, record_d_num_selected) = d_num_selected
-        .device_ptr_mut(stream)
-        .map_err(|e| vortex_err!("CUB filter selected count pointer: {e}"))?;
-
-    // CUB uses TransformInputIterator internally to read bits on-the-fly.
-    let launch_result = ctx.launch_external(output_len, || unsafe {
-        T::filter_bitmask(
-            d_temp_ptr as *mut c_void,
-            temp_bytes,
-            d_input_ptr as *const T,
-            d_packed_ptr as *const u8,
+    // SAFETY: `output_len` is the popcount of this exact mask slice. All buffers are
+    // distinct and resident on the executor's device; enqueue tracks their stream accesses.
+    unsafe {
+        plan.enqueue(
+            ctx,
+            d_input.cuda_view()?,
+            d_flags.cuda_view()?,
             offset,
-            d_output_ptr as *mut T,
-            d_num_selected_ptr as *mut i64,
-            len,
-            stream_ptr,
-        )
-        .map_err(|e| vortex_err!("CUB filter_bitmask failed: {}", e))
-    });
-    let finish_result = SyncOnDrop::finish_all([
-        record_d_input,
-        record_d_packed,
-        record_d_temp,
-        record_d_output,
-        record_d_num_selected,
-    ])
-    .map_err(|e| vortex_err!("CUB filter buffer tracking: {e}"));
-    launch_result.inspect_err(|_| {
-        if let Err(error) = &finish_result {
-            tracing::error!(%error, "Failed to track CUB filter buffers after launch failure");
-        }
-    })?;
-    finish_result?;
-
-    // Wrap the device buffer of outputs back up into a BufferHandle.
+            &mut d_output,
+            &mut scratch,
+        )?;
+    }
     Ok(BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(
         d_output,
     )?)))

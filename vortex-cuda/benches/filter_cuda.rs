@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! CUDA benchmarks for GPU filtering using CUB DeviceSelect::Flagged.
+//! CUDA benchmarks for stable selection with a packed bitmask.
 
 #![expect(clippy::unwrap_used)]
 #![expect(clippy::cast_possible_truncation)]
@@ -12,7 +12,6 @@ mod nullable;
 mod operation_timing;
 mod timed_launch_strategy;
 
-use std::ffi::c_void;
 use std::mem::size_of_val;
 use std::time::Duration;
 
@@ -22,22 +21,20 @@ use criterion::Criterion;
 use criterion::Throughput;
 use criterion::measurement::WallTime;
 use mimalloc::MiMalloc;
+use vortex::array::buffer::BufferHandle;
 use vortex::buffer::BitBuffer;
 use vortex::dtype::i256;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex_cub::filter::CubFilterable;
-use vortex_cub::filter::cudaStream_t;
-use vortex_cuda::CudaDeviceBuffer;
+use vortex_cuda::CudaBufferExt;
 use vortex_cuda::CudaExecutionCtx;
 use vortex_cuda::CudaSession;
+use vortex_cuda::select_test_harness::SelectPlan;
+use vortex_cuda::select_test_harness::SelectScratch;
 use vortex_cuda_driver::CudaSlice;
-use vortex_cuda_driver::CudaView;
-use vortex_cuda_driver::DevicePtr;
-use vortex_cuda_driver::DevicePtrMut;
 use vortex_cuda_driver::DeviceRepr;
-use vortex_cuda_driver::SyncOnDrop;
 use vortex_cuda_driver::sys::CUevent_flags;
 use vortex_cuda_macros::cuda_available;
 use vortex_cuda_macros::cuda_not_available;
@@ -70,124 +67,96 @@ fn make_bitmask(len: usize, selected: usize, period: usize, offset: usize) -> (B
     let expected = prefix_count(end) - prefix_count(offset);
     assert_eq!(mask.true_count(), expected);
     if offset != 0 {
-        // The device count alone must distinguish this slice from an offset-zero launch.
+        // Ignoring the offset must change the number of selected rows.
         assert_ne!(expected, parent.count_range(0, len));
     }
     (mask, expected)
 }
 
-// Raw CUB bypasses the launch strategy. Its historical events exclude query and allocation.
 enum SelectTimer {
-    Historical { temp_bytes: usize },
+    Historical(SelectPlan),
     Operation(OperationTimer),
 }
 
-struct FilterBuffers<T> {
-    output: CudaSlice<T>,
-    temp: CudaSlice<u8>,
-    num_selected: CudaSlice<i64>,
+fn upload_inputs<T: DeviceRepr + Send + Sync + 'static>(
+    ctx: &CudaExecutionCtx,
+    values: &[T],
+    mask: &BitBuffer,
+) -> VortexResult<(CudaSlice<T>, BufferHandle)> {
+    // A typed upload needs no zero-padding trait (not implemented by i256).
+    let mut input = ctx.device_alloc(values.len())?;
+    ctx.stream()
+        .memcpy_htod_borrowed(values, &mut input)
+        .unwrap();
+    Ok((input, ctx.copy_to_device(mask.inner().as_slice())?))
 }
 
-impl<T: DeviceRepr + Send + Sync + 'static> FilterBuffers<T> {
-    fn new(ctx: &CudaExecutionCtx, output_len: usize, temp_bytes: usize) -> Self {
-        Self {
-            output: ctx
-                .device_alloc(output_len)
-                .vortex_expect("failed to allocate output"),
-            temp: ctx
-                .device_alloc(temp_bytes.max(1))
-                .vortex_expect("failed to allocate temp"),
-            num_selected: ctx
-                .device_alloc(1)
-                .vortex_expect("failed to allocate num_selected"),
-        }
-    }
-}
-
-fn enqueue_filter<T: CubFilterable + DeviceRepr>(
-    d_input: CudaView<'_, T>,
-    d_bitmask: CudaView<'_, u8>,
-    bit_offset: u64,
-    buffers: &mut FilterBuffers<T>,
-    num_items: i64,
-    temp_bytes: usize,
-    cuda_ctx: &CudaExecutionCtx,
+fn check_slice<T: CubFilterable + DeviceRepr + Eq + Send + Sync>(
+    values: &[T],
+    mask: &BitBuffer,
+    (selected, period): (usize, usize),
+    offset: usize,
+    sentinel: T,
 ) -> VortexResult<()> {
-    let stream = cuda_ctx.stream();
-    let stream_ptr = stream.cu_stream() as cudaStream_t;
-    let (d_input_ptr, record_d_input) = d_input
-        .device_ptr(stream)
-        .map_err(|e| vortex_err!("Failed to access input: {e}"))?;
-    let (d_bitmask_ptr, record_d_bitmask) = d_bitmask
-        .device_ptr(stream)
-        .map_err(|e| vortex_err!("Failed to access bitmask: {e}"))?;
-    let (d_output_ptr, record_d_output) = buffers
-        .output
-        .device_ptr_mut(stream)
-        .map_err(|e| vortex_err!("Failed to access output: {e}"))?;
-    let (d_temp_ptr, record_d_temp) = buffers
-        .temp
-        .device_ptr_mut(stream)
-        .map_err(|e| vortex_err!("Failed to access temporary buffer: {e}"))?;
-    let (d_num_selected_ptr, record_d_num_selected) =
-        buffers
-            .num_selected
-            .device_ptr_mut(stream)
-            .map_err(|e| vortex_err!("Failed to access selected count: {e}"))?;
-
-    // SAFETY: The caller uploads the slice's backing bytes, sizes each allocation for this
-    // launch, and keeps the buffers alive until timing completes on the same stream.
-    let launch = unsafe {
-        T::filter_bitmask(
-            d_temp_ptr as *mut c_void,
-            temp_bytes,
-            d_input_ptr as *const T,
-            d_bitmask_ptr as *const u8,
-            bit_offset,
-            d_output_ptr as *mut T,
-            d_num_selected_ptr as *mut i64,
-            num_items,
-            stream_ptr,
-        )
-    };
-    let completion = SyncOnDrop::finish_all([
-        record_d_input,
-        record_d_bitmask,
-        record_d_output,
-        record_d_temp,
-        record_d_num_selected,
-    ]);
-    launch
-        .inspect_err(|_| {
-            if let Err(error) = &completion {
-                tracing::error!(%error, "Failed to track filter buffer access after launch failure");
-            }
-        })
-        .map_err(|e| vortex_err!("Filter kernel execution failed: {e}"))?;
-    completion.map_err(|e| vortex_err!("Failed to track filter buffer access: {e}"))
+    // Use a separate session so the preflight doesn't load modules in the timed fixture.
+    let mut ctx = CudaSession::create_execution_ctx(&vortex_cuda::cuda_session())?;
+    let (input, bitmask) = upload_inputs(&ctx, values, mask)?;
+    let plan = SelectPlan::new::<T>(values.len())?;
+    let mut scratch = plan.allocate(&ctx)?;
+    let mut output = ctx.device_alloc(values.len())?;
+    assert!(!values.contains(&sentinel));
+    let mut actual = vec![sentinel; values.len()];
+    ctx.stream()
+        .memcpy_htod_borrowed(&actual, &mut output)
+        .unwrap();
+    // SAFETY: The mask covers the entire input at its bit offset. Even an offset-zero
+    // launch fits in the initialized output, and scratch belongs to this plan.
+    unsafe {
+        plan.enqueue(
+            &mut ctx,
+            input.as_view(),
+            bitmask.cuda_view()?,
+            mask.offset(),
+            &mut output,
+            &mut scratch,
+        )?;
+    }
+    ctx.stream()
+        .memcpy_dtoh(&output, actual.as_mut_slice())
+        .unwrap();
+    let (prefix, guard) = actual.split_at(mask.true_count());
+    let expected = values
+        .iter()
+        .enumerate()
+        .filter_map(|(i, value)| ((i + offset) % period < selected).then_some(value));
+    assert!(prefix.iter().eq(expected), "slice values or order differ");
+    assert!(guard.iter().all(|v| *v == sentinel), "extra rows selected");
+    Ok(())
 }
 
 fn historical_filter_time(
-    cuda_ctx: &CudaExecutionCtx,
-    enqueue: impl FnOnce() -> VortexResult<()>,
+    cuda_ctx: &mut CudaExecutionCtx,
+    enqueue: impl FnOnce(&mut CudaExecutionCtx) -> VortexResult<()>,
 ) -> VortexResult<Duration> {
-    let stream = cuda_ctx.stream();
-    let ctx = stream.context();
-    let start_event = ctx
+    let start_event = cuda_ctx
+        .stream()
+        .context()
         .new_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))
         .map_err(|e| vortex_err!("Failed to create start event: {:?}", e))?;
     start_event
-        .record(stream)
+        .record(cuda_ctx.stream())
         .map_err(|e| vortex_err!("Failed to record start event: {:?}", e))?;
 
-    enqueue()?;
+    enqueue(cuda_ctx)?;
 
-    let end_event = ctx
+    let end_event = cuda_ctx
+        .stream()
+        .context()
         .new_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))
         .map_err(|e| vortex_err!("Failed to create end event: {:?}", e))?;
 
     end_event
-        .record(stream)
+        .record(cuda_ctx.stream())
         .map_err(|e| vortex_err!("Failed to record end event: {:?}", e))?;
 
     let elapsed_ms = start_event
@@ -203,26 +172,23 @@ fn benchmark_filter_case<T: CubFilterable + DeviceRepr + Eq + Send + Sync>(
     id: BenchmarkId,
     input_data: &[T],
     (selected, period): (usize, usize),
-    offset: usize,
+    mut slice: Option<(usize, T)>,
 ) {
     let len = input_data.len();
+    let offset = slice.map_or(0, |(offset, _)| offset);
     let (mask, true_count) = make_bitmask(len, selected, period, offset);
-    let mut check_slice = offset != 0;
     group.throughput(Throughput::Bytes(size_of_val(input_data) as u64));
     group.bench_function(id, |b| {
+        if let Some((offset, sentinel)) = slice.take() {
+            check_slice(input_data, &mask, (selected, period), offset, sentinel)
+                .vortex_expect("check sliced select");
+        }
         b.iter_custom(|iters| {
             let cuda_ctx = CudaSession::create_execution_ctx(&vortex_cuda::cuda_session())
                 .vortex_expect("failed to create execution context");
-            let num_items = len as i64;
-            #[expect(clippy::expect_used)]
-            let temp_size = || T::get_temp_size(num_items).expect("failed to get temp size");
+            let new_plan = || SelectPlan::new::<T>(len).vortex_expect("create select plan");
             let (timer, mut cuda_ctx) = if clock == Clock::Historical {
-                (
-                    SelectTimer::Historical {
-                        temp_bytes: temp_size(),
-                    },
-                    cuda_ctx,
-                )
+                (SelectTimer::Historical(new_plan()), cuda_ctx)
             } else {
                 let (timer, ctx) = OperationTimer::new(clock, cuda_ctx);
                 (SelectTimer::Operation(timer), ctx)
@@ -230,68 +196,43 @@ fn benchmark_filter_case<T: CubFilterable + DeviceRepr + Eq + Send + Sync>(
             let mut total_time = Duration::ZERO;
 
             for _ in 0..iters {
-                // A typed upload needs no zero-padding trait (not implemented by i256).
-                let mut d_input = cuda_ctx
-                    .device_alloc(len)
-                    .vortex_expect("failed to allocate input");
-                cuda_ctx
-                    .stream()
-                    .memcpy_htod_borrowed(input_data, &mut d_input)
-                    .unwrap();
-                let d_bitmask_handle = cuda_ctx
-                    .copy_to_device(mask.inner().as_slice())
-                    .vortex_expect("failed to copy bitmask to device");
-                let d_bitmask = d_bitmask_handle
-                    .as_device()
-                    .as_any()
-                    .downcast_ref::<CudaDeviceBuffer>()
-                    .unwrap();
-                // On the first sliced launch, an incorrect offset must fail the oracle, not overrun the output.
-                let output_len = if check_slice { len } else { true_count };
+                let (d_input, d_bitmask) = upload_inputs(&cuda_ctx, input_data, &mask)
+                    .vortex_expect("upload select inputs");
                 let input = d_input.as_view();
-                let bitmask = d_bitmask.as_view();
-                let bit_offset = mask.offset() as u64;
+                let bitmask = d_bitmask.cuda_view().vortex_expect("get bitmask view");
+                let bit_offset = mask.offset();
+                let allocate = |ctx: &CudaExecutionCtx, plan: &SelectPlan| {
+                    let output = ctx
+                        .device_alloc(true_count)
+                        .vortex_expect("allocate output");
+                    let scratch = plan.allocate(ctx).vortex_expect("allocate select scratch");
+                    (output, scratch)
+                };
                 let enqueue =
-                    |ctx: &CudaExecutionCtx, buffers: &mut FilterBuffers<T>, temp_bytes| {
-                        enqueue_filter(
-                            input, bitmask, bit_offset, buffers, num_items, temp_bytes, ctx,
-                        )
+                    |ctx: &mut CudaExecutionCtx,
+                     plan: &SelectPlan,
+                     (output, scratch): &mut (CudaSlice<T>, SelectScratch)| {
+                        // SAFETY: The plan matches the typed input, the mask covers len bits at
+                        // bit_offset, and output holds its true_count. All buffers outlive timing.
+                        unsafe { plan.enqueue(ctx, input, bitmask, bit_offset, output, scratch) }
                     };
-                let (duration, buffers) = match &timer {
-                    SelectTimer::Historical { temp_bytes } => {
-                        let mut buffers = FilterBuffers::new(&cuda_ctx, output_len, *temp_bytes);
-                        let duration = historical_filter_time(&cuda_ctx, || {
-                            enqueue(&cuda_ctx, &mut buffers, *temp_bytes)
+                let (duration, _buffers) = match &timer {
+                    SelectTimer::Historical(plan) => {
+                        let mut buffers = allocate(&cuda_ctx, plan);
+                        let duration = historical_filter_time(&mut cuda_ctx, |ctx| {
+                            enqueue(ctx, plan, &mut buffers)
                         })
-                        .vortex_expect("kernel execution failed");
+                        .vortex_expect("select execution failed");
                         (duration, buffers)
                     }
                     SelectTimer::Operation(timer) => timer.measure(&mut cuda_ctx, |ctx| {
-                        let temp_bytes = temp_size();
-                        let mut buffers = FilterBuffers::new(ctx, output_len, temp_bytes);
-                        enqueue(ctx, &mut buffers, temp_bytes)
-                            .vortex_expect("kernel execution failed");
+                        let plan = new_plan();
+                        let mut buffers = allocate(ctx, &plan);
+                        enqueue(ctx, &plan, &mut buffers).vortex_expect("select execution failed");
                         buffers
                     }),
                 };
                 total_time += duration;
-
-                if check_slice {
-                    let count = cuda_ctx.stream().clone_dtoh(&buffers.num_selected).unwrap();
-                    assert_eq!(count[0], true_count as i64, "CUB selected count for slice");
-                    let actual = cuda_ctx
-                        .stream()
-                        .clone_dtoh(&buffers.output.slice(..true_count))
-                        .unwrap();
-                    let expected = input_data.iter().enumerate().filter_map(|(i, value)| {
-                        ((i + offset) % period < selected).then_some(value)
-                    });
-                    assert!(
-                        actual.iter().eq(expected),
-                        "CUB slice values or order differ"
-                    );
-                    check_slice = false;
-                }
             }
             total_time
         });
@@ -314,7 +255,7 @@ fn benchmark_filter_type<T: CubFilterable + DeviceRepr + Eq + From<u8> + Send + 
                 ),
                 &make_input_data::<T>(len),
                 (selected, period),
-                0,
+                None,
             );
         }
     }
@@ -332,7 +273,7 @@ fn benchmark_filter(c: &mut Criterion) {
         BenchmarkId::new("cuda/filter_u8/select/alternating-offset3", 31),
         &make_input_data::<u8>(31),
         (1, 2),
-        3,
+        Some((3, u8::MAX)),
     );
     benchmark_filter_case(
         &mut group,
@@ -340,7 +281,7 @@ fn benchmark_filter(c: &mut Criterion) {
         BenchmarkId::new("cuda/filter_i32/select/sparse-offset7", 4097),
         &make_input_data::<i32>(4097),
         (1, 64),
-        7,
+        Some((7, -1)),
     );
     benchmark_filter_case(
         &mut group,
@@ -348,7 +289,7 @@ fn benchmark_filter(c: &mut Criterion) {
         BenchmarkId::new("cuda/filter_u8/select/clustered", "100M"),
         &make_input_data::<u8>(100_000_000),
         (512, 1024),
-        0,
+        None,
     );
     let wide_len: usize = (1 << 22) - 1;
     let wide_input: Vec<_> = (0..wide_len)
@@ -360,7 +301,7 @@ fn benchmark_filter(c: &mut Criterion) {
         BenchmarkId::new("cuda/filter_i256/select/dense-offset5", wide_len),
         &wide_input,
         (15, 16),
-        5,
+        Some((5, i256::MIN)),
     );
     group.finish();
 }

@@ -114,7 +114,10 @@ fn main() {
                         .file_stem()
                         .and_then(|n| n.to_str())
                         .unwrap_or_default();
-                    if name == "scan" || row_offsets.contains(&name) {
+                    if name == "scan"
+                        || row_offsets.contains(&name)
+                        || (name == "packed_select" && !cfg!(feature = "_test-native-select"))
+                    {
                         continue;
                     }
                     let kernel = nvcc_compile_kernel(&kernels_src, &kernels_gen, &path, &profile)

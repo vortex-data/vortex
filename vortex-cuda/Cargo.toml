@@ -20,6 +20,7 @@ workspace = true
 default = []
 _test-harness = []
 _test-native-scan = ["_test-harness"]
+_test-native-select = ["_test-harness"]
 
 [dependencies]
 arrow-schema = { workspace = true, features = ["ffi"] }
