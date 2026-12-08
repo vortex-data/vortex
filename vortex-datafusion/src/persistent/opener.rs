@@ -172,7 +172,10 @@ impl VortexOpener {
     /// scan.
     fn split_dynamic_filters(
         &self,
-    ) -> (Option<PhysicalExprRef>, Vec<(Vec<String>, DynamicFilterParts)>) {
+    ) -> (
+        Option<PhysicalExprRef>,
+        Vec<(Vec<String>, DynamicFilterParts)>,
+    ) {
         let Some(filter) = &self.filter else {
             return (None, Vec::new());
         };
