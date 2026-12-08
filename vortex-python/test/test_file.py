@@ -515,3 +515,28 @@ def test_nullable_struct_to_arrow_raises_value_error(tmp_path) -> None:
     ):
         with pytest.raises(ValueError, match="Cannot convert nullable StructArray to RecordBatch"):
             reader.read_all()
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_write_with_content_defined_chunking(tmp_path, compact: bool) -> None:
+    source = pa.table({"id": list(range(10_000)), "label": [f"item-{i % 16}" for i in range(10_000)]})
+    base = vx.io.VortexWriteOptions.compact() if compact else vx.io.VortexWriteOptions.default()
+    options = base.with_content_defined_chunking(
+        min_chunk_bytes=8 * 1024,
+        max_chunk_bytes=32 * 1024,
+        boundary_mask_bits=10,
+    )
+
+    dest = str(tmp_path / "cdc.vortex")
+    options.write(source, dest)
+    assert vx.open(dest).to_arrow(schema=source.schema).read_all().equals(source)
+
+
+def test_content_defined_chunking_rejects_invalid_options() -> None:
+    with pytest.raises(ValueError, match="min_chunk_bytes"):
+        vx.io.VortexWriteOptions.default().with_content_defined_chunking(
+            min_chunk_bytes=64 * 1024,
+            max_chunk_bytes=32 * 1024,
+        )
+    with pytest.raises(ValueError, match="boundary_mask_bits"):
+        vx.io.VortexWriteOptions.default().with_content_defined_chunking(boundary_mask_bits=0)
