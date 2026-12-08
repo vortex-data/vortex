@@ -546,11 +546,16 @@ fn test_nested_nullable_fsl_bounds_recursive_trials() -> VortexResult<()> {
 }
 
 /// Nullable fixed-size lists nested `depth` deep over `rows` rows whose leaf values are distinct.
-fn nested_nullable_fsl(depth: usize, rows: usize) -> ArrayRef {
+///
+/// Each level is valid on one row in `2^valid_bits`, chosen by different bits of the row index at
+/// each level.
+fn nested_nullable_fsl(depth: usize, rows: usize, valid_bits: usize) -> ArrayRef {
+    let mask = (1usize << valid_bits) - 1;
     let mut current = PrimitiveArray::from_iter((0..rows as u64).map(|i| i * i)).into_array();
     for level in 0..depth {
         let validity = Validity::Array(
-            BoolArray::from_iter((0..rows).map(|i| ((i >> level) & 1) == 0)).into_array(),
+            BoolArray::from_iter((0..rows).map(|i| ((i >> (level * valid_bits)) & mask) == 0))
+                .into_array(),
         );
         current = FixedSizeListArray::new(current, 1, validity, rows).into_array();
     }
@@ -569,7 +574,7 @@ fn test_small_nested_nullable_fsl_bounds_recursive_trials() -> VortexResult<()> 
 
     for depth in [2usize, 8] {
         LEAF.reset();
-        assert_roundtrip(&comp, &nested_nullable_fsl(depth, 1_000))?;
+        assert_roundtrip(&comp, &nested_nullable_fsl(depth, 1_000, 1))?;
         let calls = LEAF.calls.load(Ordering::Relaxed);
         assert!(
             calls <= 2 * depth + 1,
@@ -577,6 +582,18 @@ fn test_small_nested_nullable_fsl_bounds_recursive_trials() -> VortexResult<()> 
             2 * depth + 1
         );
     }
+    Ok(())
+}
+
+/// The dense and sparse schemes must be scored with the same nested work. If only the dense trial
+/// may use sparse at the inner levels, sparse looks worse than it is and loses.
+#[test]
+fn test_small_nested_sparse_fsl_uses_sparse() -> VortexResult<()> {
+    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .unrestricted()
+        .build();
+    let result = assert_roundtrip(&compressor, &nested_nullable_fsl(4, 1_000, 2))?;
+    assert!(result.is::<Sparse>(), "{}", result.encoding_id());
     Ok(())
 }
 

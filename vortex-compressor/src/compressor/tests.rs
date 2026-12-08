@@ -796,6 +796,33 @@ fn zero_byte_sample_loses_to_finite_ratio() -> VortexResult<()> {
     Ok(())
 }
 
+/// A zero-byte output of the whole array is real, so nothing beats it: neither a one-byte output
+/// that was scored first nor a heuristic ratio larger than the array.
+#[test]
+fn exact_zero_bytes_beats_every_finite_ratio() -> VortexResult<()> {
+    let competitors: [&'static dyn Scheme; 2] = [&FiniteSamplingScheme, &HugeRatioScheme];
+    for competitor in competitors {
+        let schemes: [&'static dyn Scheme; 2] = [competitor, &ZeroBytesSamplingScheme];
+        let compressor = CascadingCompressor::new(schemes.to_vec());
+        let data = estimate_test_data();
+        let mut exec_ctx = SESSION.create_execution_ctx();
+
+        let winner = compressor.choose_best_scheme(
+            &schemes,
+            &data,
+            CompressorContext::new(),
+            &mut exec_ctx,
+        )?;
+
+        assert!(
+            matches!(winner, Some((scheme, _)) if scheme.id() == ZeroBytesSamplingScheme.id()),
+            "lost to {}",
+            competitor.id()
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn finite_ratio_displaces_zero_byte_sample() -> VortexResult<()> {
     let compressor = CascadingCompressor::new(vec![&ZeroBytesSamplingScheme, &HugeRatioScheme]);
