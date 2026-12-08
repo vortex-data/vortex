@@ -887,14 +887,22 @@ fn check_prepared_set_oracle(tc: &TestCase) -> VortexResult<()> {
     assert_result_and_probes(tc, &needles.clone().apply(&expr)?, &expected, &mut ctx)?;
 
     let bound = expr.bind(needles.dtype())?.optimize()?;
-    let list_idx = usize::from(options.sql_null_semantics);
-    assert_eq!(
-        bound
-            .child(list_idx)
-            .as_opt::<PreparedSet>()
-            .map(PreparedSetData::list),
-        Some(&list_scalar)
-    );
+    if set_vals.is_empty() && !options.sql_null_semantics {
+        // An empty list answers `false` without a set, so the needle is never evaluated.
+        assert_eq!(
+            bound.as_opt::<Literal>(),
+            Some(&Scalar::bool(false, result_nullability))
+        );
+    } else {
+        let list_idx = usize::from(options.sql_null_semantics);
+        assert_eq!(
+            bound
+                .child(list_idx)
+                .as_opt::<PreparedSet>()
+                .map(PreparedSetData::list),
+            Some(&list_scalar)
+        );
+    }
     assert_eq!(bound.optimize()?, bound);
     assert_result_and_probes(
         tc,
