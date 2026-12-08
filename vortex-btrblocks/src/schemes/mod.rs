@@ -110,23 +110,30 @@ const ZSTD_VAR_BIN_VIEW_TARGET_FRAME_BYTES: u64 = 1 << 20;
 #[cfg(feature = "zstd")]
 const ZSTD_VAR_BIN_VIEW_MAX_VALUES_PER_FRAME: usize = 8192;
 
-/// Chooses the Zstd frame row count for a compacted [`VarBinViewArray`] so wide values stay near
-/// 1 MiB uncompressed per frame while narrow values keep 8,192 values per frame.
+/// Chooses the Zstd frame row count for a [`VarBinViewArray`] so wide values stay near 1 MiB
+/// uncompressed per frame while narrow values keep 8,192 values per frame.
+///
+/// The average is taken over the bytes of the valid values, which are the bytes Zstd compresses.
+/// The data buffers can also hold bytes that no row references, even after compaction, which
+/// keeps buffers that are mostly referenced.
 #[cfg(feature = "zstd")]
 pub(crate) fn zstd_var_bin_view_values_per_frame(
     input: &VarBinViewArray,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<usize> {
-    let valid_count = input.valid_count(exec_ctx)?;
+    let mask = input.validity()?.execute_mask(input.len(), exec_ctx)?;
+    let valid_count = mask.true_count();
     if valid_count == 0 {
         return Ok(ZSTD_VAR_BIN_VIEW_MAX_VALUES_PER_FRAME);
     }
-    let out_of_line_bytes: u64 = input
-        .data_buffers()
+    let value_bytes: u64 = input
+        .views()
         .iter()
-        .map(|buf| buf.len() as u64)
+        .enumerate()
+        .filter(|&(i, _)| mask.value(i))
+        .map(|(_, view)| u64::from(view.len()))
         .sum();
-    let avg_value_bytes = out_of_line_bytes.div_ceil(valid_count as u64).max(1);
+    let avg_value_bytes = value_bytes.div_ceil(valid_count as u64).max(1);
     Ok(
         usize::try_from(ZSTD_VAR_BIN_VIEW_TARGET_FRAME_BYTES / avg_value_bytes)
             .unwrap_or(usize::MAX)
@@ -552,6 +559,15 @@ mod tests {
             zstd_var_bin_view_values_per_frame(&mostly_null, &mut ctx)?,
             8
         );
+
+        // Bytes that no row references do not count. The slice keeps the buffers of all 1,024
+        // rows, and 64 values of 16 KiB fill a frame however many of them the buffers hold.
+        let sliced_val = "d".repeat(16 << 10);
+        let sliced = VarBinViewArray::from_iter_str((0..1_024).map(|_| sliced_val.as_str()))
+            .into_array()
+            .slice(0..128)?
+            .execute::<VarBinViewArray>(&mut ctx)?;
+        assert_eq!(zstd_var_bin_view_values_per_frame(&sliced, &mut ctx)?, 64);
 
         // Values larger than the frame target clamp to 1 value per frame.
         let huge_val = "c".repeat(2 << 20);
