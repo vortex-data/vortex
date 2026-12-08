@@ -545,6 +545,71 @@ fn test_nested_nullable_fsl_bounds_recursive_trials() -> VortexResult<()> {
     Ok(())
 }
 
+/// Nullable fixed-size lists nested `depth` deep over `rows` rows whose leaf values are distinct.
+///
+/// Each level is valid on one row in `2^valid_bits`, chosen by different bits of the row index at
+/// each level.
+fn nested_nullable_fsl(depth: usize, rows: usize, valid_bits: usize) -> ArrayRef {
+    let mask = (1usize << valid_bits) - 1;
+    let mut current = PrimitiveArray::from_iter((0..rows as u64).map(|i| i * i)).into_array();
+    for level in 0..depth {
+        let validity = Validity::Array(
+            BoolArray::from_iter((0..rows).map(|i| ((i >> (level * valid_bits)) & mask) == 0))
+                .into_array(),
+        );
+        current = FixedSizeListArray::new(current, 1, validity, rows).into_array();
+    }
+    current
+}
+
+/// An array small enough to be compressed whole during estimation must not try the sparse scheme
+/// at every nesting level of every trial, which multiplies the work per level.
+#[test]
+fn test_small_nested_nullable_fsl_bounds_recursive_trials() -> VortexResult<()> {
+    static LEAF: PrimitiveProbe = PrimitiveProbe::new("test.small_nested_leaf", PType::U64, false);
+    let comp = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(&FixedSizeListSparseScheme)
+        .with_new_scheme(&LEAF)
+        .build();
+
+    for depth in [2usize, 8] {
+        LEAF.reset();
+        assert_roundtrip(&comp, &nested_nullable_fsl(depth, 1_000, 1))?;
+        let calls = LEAF.calls.load(Ordering::Relaxed);
+        assert!(
+            calls <= 2 * depth + 1,
+            "expected <= {} leaf calls at depth {depth}, saw {calls}",
+            2 * depth + 1
+        );
+    }
+    Ok(())
+}
+
+/// The dense and sparse schemes must be scored with the same nested work. If only the dense trial
+/// may use sparse at the inner levels, sparse looks worse than it is and loses.
+#[test]
+fn test_small_nested_sparse_fsl_uses_sparse() -> VortexResult<()> {
+    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .unrestricted()
+        .build();
+    let result = assert_roundtrip(&compressor, &nested_nullable_fsl(4, 1_000, 2))?;
+    assert!(result.is::<Sparse>(), "{}", result.encoding_id());
+    Ok(())
+}
+
+/// A whole-input trial that compresses to zero bytes is a real result, not a sampling artifact.
+#[test]
+fn test_small_runs_of_a_sequence_use_run_end() -> VortexResult<()> {
+    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .unrestricted()
+        .build();
+    let input = PrimitiveArray::from_iter((0..1_000u32).map(|i| i / 50)).into_array();
+    let result = assert_roundtrip(&compressor, &input)?;
+    assert!(result.is::<RunEnd>(), "{}", result.encoding_id());
+    assert_eq!(result.nbytes(), 0);
+    Ok(())
+}
+
 #[test]
 fn test_temporal_avoids_full_storage_compression() -> VortexResult<()> {
     static PROBE: PrimitiveProbe = PrimitiveProbe::new("test.temporal_probe", PType::I64, false);

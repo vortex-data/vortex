@@ -112,6 +112,12 @@ fn estimate_test_data() -> ArrayAndStats {
     ArrayAndStats::new(array, GenerateStatsOptions::default())
 }
 
+/// A context for data that is a subsample, where a zero-byte output may only mean that the
+/// sample missed the array's values.
+fn subsample_ctx() -> CompressorContext {
+    CompressorContext::new().with_sampling()
+}
+
 fn matches_integer_primitive(canonical: &Canonical) -> bool {
     matches!(canonical, Canonical::Primitive(primitive) if primitive.ptype().is_int())
 }
@@ -727,8 +733,7 @@ fn always_use_default_is_chosen_without_valid_estimates() -> VortexResult<()> {
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
 
-    let winner =
-        compressor.choose_best_scheme(&schemes, &data, CompressorContext::new(), &mut exec_ctx)?;
+    let winner = compressor.choose_best_scheme(&schemes, &data, subsample_ctx(), &mut exec_ctx)?;
 
     assert!(matches!(
         winner,
@@ -781,14 +786,40 @@ fn zero_byte_sample_loses_to_finite_ratio() -> VortexResult<()> {
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
 
-    let winner =
-        compressor.choose_best_scheme(&schemes, &data, CompressorContext::new(), &mut exec_ctx)?;
+    let winner = compressor.choose_best_scheme(&schemes, &data, subsample_ctx(), &mut exec_ctx)?;
 
     assert!(matches!(
         winner,
         Some((scheme, WinnerEstimate::Score(EstimateScore::FiniteCompression(100.0))))
             if scheme.id() == HugeRatioScheme.id()
     ));
+    Ok(())
+}
+
+/// A zero-byte output of the whole array is real, so nothing beats it: neither a one-byte output
+/// that was scored first nor a heuristic ratio larger than the array.
+#[test]
+fn exact_zero_bytes_beats_every_finite_ratio() -> VortexResult<()> {
+    let competitors: [&'static dyn Scheme; 2] = [&FiniteSamplingScheme, &HugeRatioScheme];
+    for competitor in competitors {
+        let schemes: [&'static dyn Scheme; 2] = [competitor, &ZeroBytesSamplingScheme];
+        let compressor = CascadingCompressor::new(schemes.to_vec());
+        let data = estimate_test_data();
+        let mut exec_ctx = SESSION.create_execution_ctx();
+
+        let winner = compressor.choose_best_scheme(
+            &schemes,
+            &data,
+            CompressorContext::new(),
+            &mut exec_ctx,
+        )?;
+
+        assert!(
+            matches!(winner, Some((scheme, _)) if scheme.id() == ZeroBytesSamplingScheme.id()),
+            "lost to {}",
+            competitor.id()
+        );
+    }
     Ok(())
 }
 
@@ -799,8 +830,7 @@ fn finite_ratio_displaces_zero_byte_sample() -> VortexResult<()> {
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
 
-    let winner =
-        compressor.choose_best_scheme(&schemes, &data, CompressorContext::new(), &mut exec_ctx)?;
+    let winner = compressor.choose_best_scheme(&schemes, &data, subsample_ctx(), &mut exec_ctx)?;
 
     assert!(matches!(
         winner,
@@ -817,8 +847,7 @@ fn zero_byte_sample_alone_selects_no_scheme() -> VortexResult<()> {
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
 
-    let winner =
-        compressor.choose_best_scheme(&schemes, &data, CompressorContext::new(), &mut exec_ctx)?;
+    let winner = compressor.choose_best_scheme(&schemes, &data, subsample_ctx(), &mut exec_ctx)?;
 
     assert!(winner.is_none());
     Ok(())
@@ -941,7 +970,7 @@ fn threshold_is_none_when_only_prior_is_zero_bytes() -> VortexResult<()> {
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
 
-    compressor.choose_best_scheme(&schemes, &data, CompressorContext::new(), &mut exec_ctx)?;
+    compressor.choose_best_scheme(&schemes, &data, subsample_ctx(), &mut exec_ctx)?;
 
     // The observing callback was invoked (outer `Some`) and `best_so_far` was `None` (inner
     // `None`) because the zero-byte sample is never stored as the best.
