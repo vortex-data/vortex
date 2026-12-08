@@ -2724,6 +2724,15 @@ mod tests {
         DType::Binary(Nullability::NonNullable),
     )]
     #[case::empty(vec![], DType::Utf8(Nullability::NonNullable))]
+    // Cross multiple scan tiles with a ragged tail and a row pattern that shifts at tile boundaries.
+    #[case::large_ragged_binary(
+        [Some(&b"\xff"[..]), None, Some(&b""[..]), Some(&b"longer binary value"[..]), Some(&b"ab"[..])]
+            .into_iter()
+            .cycle()
+            .take(131_075)
+            .collect(),
+        DType::Binary(Nullability::Nullable),
+    )]
     #[crate::test]
     async fn test_export_fsst_varbin_contents(
         #[case] values: Vec<Option<&'static [u8]>>,
