@@ -68,9 +68,15 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::bool::BoolBounds;
+    use vortex_array::arrays::bool::bool_bounds;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
     use vortex_array::scalar::Scalar;
     use vortex_array::session::ArraySessionExt;
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::Sparse;
@@ -113,5 +119,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kernel, canonical);
+    }
+
+    #[test]
+    fn bool_bounds_via_sparse_min_max() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        vortex_aggregates::initialize(&session);
+        initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        let all_true = Sparse::try_new(
+            buffer![1u64, 5].into_array(),
+            BoolArray::from_iter([true, true]).into_array(),
+            10,
+            Scalar::from(true),
+            &mut ctx,
+        )?
+        .into_array();
+        assert_eq!(
+            bool_bounds(&all_true, &mut ctx)?,
+            Some(BoolBounds {
+                all_true: true,
+                any_true: true,
+            })
+        );
+
+        let mixed = Sparse::try_new(
+            buffer![3u64].into_array(),
+            BoolArray::from_iter([false]).into_array(),
+            10,
+            Scalar::from(true),
+            &mut ctx,
+        )?
+        .into_array();
+        assert_eq!(
+            bool_bounds(&mixed, &mut ctx)?,
+            Some(BoolBounds {
+                all_true: false,
+                any_true: true,
+            })
+        );
+
+        let all_null = Sparse::try_new(
+            buffer![0u64].into_array(),
+            BoolArray::from_iter([None::<bool>]).into_array(),
+            10,
+            Scalar::null(DType::Bool(Nullability::Nullable)),
+            &mut ctx,
+        )?
+        .into_array();
+        assert_eq!(bool_bounds(&all_null, &mut ctx)?, None);
+
+        Ok(())
     }
 }

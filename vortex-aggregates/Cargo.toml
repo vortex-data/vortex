@@ -15,12 +15,14 @@ version = { workspace = true }
 [dependencies]
 itertools = { workspace = true }
 num-traits = { workspace = true }
+prost = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-compute = { workspace = true }
 vortex-error = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
+vortex-utils = { workspace = true }
 
 [lints]
 workspace = true
@@ -28,8 +30,8 @@ workspace = true
 [dev-dependencies]
 divan = { workspace = true }
 enum-iterator = { workspace = true }
+hegeltest = { workspace = true }
 mimalloc = { workspace = true }
-prost = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
@@ -47,11 +49,15 @@ name = "accumulator_construction"
 harness = false
 
 [[bench]]
-name = "widen_aggregates"
+name = "aggregate_max"
 harness = false
 
 [[bench]]
 name = "aggregate_sum"
+harness = false
+
+[[bench]]
+name = "is_compound_sorted"
 harness = false
 
 [[bench]]
@@ -63,5 +69,5 @@ name = "run_end_sum"
 harness = false
 
 [[bench]]
-name = "aggregate_max"
+name = "widen_aggregates"
 harness = false

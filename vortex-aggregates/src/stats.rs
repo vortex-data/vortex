@@ -10,11 +10,6 @@ use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::is_constant::is_constant;
-use vortex_array::aggregate_fn::fns::is_constant::supports_is_constant;
-use vortex_array::aggregate_fn::fns::is_sorted::is_sorted;
-use vortex_array::aggregate_fn::fns::is_sorted::is_strict_sorted;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::stats::Precision;
@@ -24,10 +19,15 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 
+use crate::is_constant::is_constant;
+use crate::is_constant::supports_is_constant;
+use crate::is_sorted::is_sorted;
+use crate::is_sorted::is_strict_sorted;
 use crate::min_max::MinMaxResult;
 use crate::min_max::min_max;
 use crate::nan_count::nan_count;
 use crate::sum::sum;
+use crate::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 
 /// A session that has only the built-in aggregate functions registered.
 static BUILTINS: LazyLock<VortexSession> = LazyLock::new(|| {

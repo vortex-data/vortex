@@ -15,6 +15,7 @@ use std::sync::LazyLock;
 
 use divan::Bencher;
 use mimalloc::MiMalloc;
+use vortex_aggregates::is_constant::is_constant;
 use vortex_aggregates::min_max::min_max;
 use vortex_aggregates::null_count::null_count;
 use vortex_aggregates::sum::sum;
@@ -23,7 +24,6 @@ use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::is_constant::is_constant;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;

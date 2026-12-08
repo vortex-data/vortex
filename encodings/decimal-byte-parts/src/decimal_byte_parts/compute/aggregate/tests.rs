@@ -5,6 +5,8 @@
 
 use rstest::rstest;
 use vortex_aggregates::first::First;
+use vortex_aggregates::is_sorted::IsSorted;
+use vortex_aggregates::is_sorted::IsSortedOptions;
 use vortex_aggregates::max::Max;
 use vortex_aggregates::min::Min;
 use vortex_aggregates::min_max::MinMax;
@@ -16,8 +18,6 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
-use vortex_array::aggregate_fn::fns::is_sorted::IsSortedOptions;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::DecimalArray;

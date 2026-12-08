@@ -13,6 +13,7 @@
     "aggregate_grouped": 18,
     "aggregate_max": 15,
     "aggregate_sum": 15,
+    "is_compound_sorted": 15,
     "run_end_null_count": 24,
     "run_end_sum": 1,
     "widen_aggregates": 2
@@ -46,7 +47,6 @@
     "filter_fsl": 4,
     "filter_list": 12,
     "interleave": 18,
-    "is_compound_sorted": 15,
     "kleene_bool": 14,
     "listview_builder_extend": 4,
     "listview_rebuild": 9,

@@ -11080,6 +11080,7 @@ version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
  "enum-iterator",
+ "hegeltest",
  "itertools 0.14.0",
  "mimalloc",
  "num-traits",
@@ -11092,6 +11093,7 @@ dependencies = [
  "vortex-error",
  "vortex-mask",
  "vortex-session",
+ "vortex-utils",
 ]
 
 [[package]]
@@ -11374,6 +11376,7 @@ dependencies = [
  "mimalloc",
  "num-traits",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
@@ -11893,6 +11896,7 @@ dependencies = [
  "rand 0.10.4",
  "rstest",
  "simdutf8",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -12250,6 +12254,7 @@ dependencies = [
  "prost 0.14.6",
  "rand 0.10.4",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -12649,6 +12654,7 @@ dependencies = [
  "mimalloc",
  "num-traits",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
@@ -12667,6 +12673,7 @@ dependencies = [
  "num-traits",
  "prost 0.14.6",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-edition",
