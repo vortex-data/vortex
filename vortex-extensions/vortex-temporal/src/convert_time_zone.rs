@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use prost::Message;
 use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::AggregateFnRef;
@@ -30,12 +31,16 @@ use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Extension;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
+use vortex_array::arrays::scalar_fn::ExactScalarFn;
+use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
+use vortex_array::optimizer::rules::ArrayParentReduceRule;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
@@ -168,6 +173,34 @@ impl ScalarFnVTable for ConvertTimeZone {
     }
 }
 
+/// Re-tags an [`ExtensionArray`] in place when converting its time zone.
+///
+/// Converting a timestamp's time zone keeps every stored UTC instant unchanged, so only the
+/// extension dtype changes. Without this rule, [`ConvertTimeZone`] stays wrapped around the
+/// [`ExtensionArray`] until execution and blocks downstream [`Extension`] parent rules.
+#[derive(Debug)]
+pub(crate) struct ExtensionConvertTimeZoneRule;
+
+impl ArrayParentReduceRule<Extension> for ExtensionConvertTimeZoneRule {
+    type Parent = ExactScalarFn<ConvertTimeZone>;
+
+    fn reduce_parent(
+        &self,
+        child: ArrayView<'_, Extension>,
+        parent: ScalarFnArrayView<'_, ConvertTimeZone>,
+        child_idx: usize,
+    ) -> VortexResult<Option<ArrayRef>> {
+        debug_assert_eq!(child_idx, 0);
+
+        let DType::Extension(target) = parent.dtype() else {
+            vortex_panic!("`ConvertTimeZone::return_dtype` returns a timestamp dtype");
+        };
+
+        ExtensionArray::try_new(target.clone(), child.storage_array().clone())
+            .map(|array| Some(array.into_array()))
+    }
+}
+
 /// Derives statistics of `convert_time_zone(input, tz)` from the statistics of `input` so zone-map
 /// pruning still applies when a filter wraps a non-UTC timestamp column in [`ConvertTimeZone`].
 ///
@@ -255,13 +288,16 @@ mod tests {
     use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
     use vortex_array::arrays::Dict;
     use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::Extension;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::ScalarFnArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::extension::ExtDTypeRef;
+    use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::optimizer::kernels::ArrayKernelsExt;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
@@ -376,6 +412,33 @@ mod tests {
     fn test_convert_time_zone_roundtrips_preserved_instants(tc: TestCase) {
         check_convert_time_zone_roundtrip(&tc)
             .vortex_expect("converting timestamp zones must preserve stored instants");
+    }
+
+    #[test]
+    fn test_convert_time_zone_folds_into_extension_array() -> VortexResult<()> {
+        let storage = buffer![0i64, 1, 2].into_array();
+        let input = ExtensionArray::try_new(
+            zoned("America/New_York", Nullability::NonNullable),
+            storage.clone(),
+        )?
+        .into_array();
+        let wrapped = ScalarFnArray::try_new(
+            ConvertTimeZone.bind(ConvertTimeZoneOptions {
+                time_zone: "UTC".into(),
+            }),
+            [input],
+        )?
+        .into_array();
+
+        let optimized = wrapped.optimize_ctx(&SESSION)?;
+        assert!(optimized.is::<Extension>());
+
+        let expected =
+            ExtensionArray::try_new(zoned("UTC", Nullability::NonNullable), storage)?.into_array();
+        let mut ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(optimized, expected, &mut ctx);
+
+        Ok(())
     }
 
     #[test]
