@@ -590,8 +590,12 @@ impl<T> Buffer<T> {
             vortex_panic!("slice_ref subset must be aligned to {:?}", alignment);
         }
 
+        // SAFETY: `subset_start >= start` and `subset_end <= end`, so `subset_start - start` is
+        // within `self`'s allocation and preserves `self.ptr`'s provenance for later mutation.
+        let ptr = unsafe { self.ptr.byte_add(subset_start - start) };
+
         Self {
-            ptr: NonNull::new(subset.as_ptr().cast_mut()).vortex_expect("slice pointer is null"),
+            ptr,
             length: subset.len(),
             alignment,
             backing: self.backing.clone(),
@@ -1419,6 +1423,10 @@ mod test {
         assert_eq!(sliced.as_ptr(), sub_ptr);
         assert_eq!(sliced.as_slice(), &[20, 30, 40]);
         assert_eq!(sliced.alignment(), Alignment::of::<u32>());
+
+        let mut mutable = sliced.try_into_mut().unwrap();
+        mutable[0] = 99;
+        assert_eq!(mutable.as_slice(), &[99, 30, 40]);
 
         let buf = ByteBuffer::copy_from_aligned([0u8; 64], Alignment::new(64));
         let sub = &buf.as_slice()[16..48];
