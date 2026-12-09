@@ -78,6 +78,7 @@ use vortex::dtype::PType;
 use vortex::dtype::extension::ExtDType;
 use vortex::editions::CORE_2026_08_3;
 use vortex::editions::EditionSessionExt;
+use vortex::editions::UNSTABLE;
 use vortex::expr::Expression;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::WriteOptionsSessionExt;
@@ -90,6 +91,7 @@ use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex::layout::layouts::table::TableStrategy;
 use vortex::session::VortexSession;
+use vortex_arrow::ArrowSessionExt;
 use vortex_json::Json;
 use vortex_tensor::fixed_shape_tensor::FixedShapeTensor;
 use vortex_tensor::fixed_shape_tensor::FixedShapeTensorMetadata;
@@ -117,6 +119,9 @@ async fn test_fixed_size_binary_file_pruning(
     #[values(false, true)] use_pruning_cache: bool,
 ) -> anyhow::Result<()> {
     let ctx = TestSessionContext::default();
+    let session = VortexSession::default();
+    session.enable_edition(UNSTABLE)?;
+
     let schema = Arc::new(Schema::new(vec![Field::new(
         "key",
         DataType::FixedSizeBinary(width),
@@ -126,9 +131,16 @@ async fn test_fixed_size_binary_file_pruning(
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(array)])?;
 
     let path = Path::from("keys.vortex");
-    ctx.write_arrow_batch(path.clone(), &batch).await?;
+    let array = session.arrow().from_arrow_record_batch(batch, &schema)?;
+    let mut writer = ObjectStoreWrite::new(Arc::clone(&ctx.store), &path).await?;
+    session
+        .write_options()
+        .write(&mut writer, array.to_array_stream())
+        .await?;
+    writer.shutdown().await?;
+
     let meta = ctx.store.head(&path).await?;
-    let stats = VortexFormat::new(VortexSession::default())
+    let stats = VortexFormat::new(session)
         .infer_stats(&ctx.session.state(), &ctx.store, Arc::clone(&schema), &meta)
         .await?;
 
@@ -988,7 +1000,6 @@ async fn arrow_uuid_extension_roundtrip() -> anyhow::Result<()> {
     use datafusion::arrow::array::FixedSizeBinaryArray;
     use datafusion::arrow::array::RecordBatch;
     use datafusion::assert_batches_sorted_eq;
-    use vortex_arrow::ArrowSessionExt;
 
     let ctx = TestSessionContext::default();
     let session = VortexSession::default();
@@ -1055,7 +1066,6 @@ async fn arrow_uuid_extension_roundtrip_nested_struct() -> anyhow::Result<()> {
     use datafusion::arrow::array::RecordBatch;
     use datafusion::arrow::array::StructArray as ArrowStructArray;
     use datafusion::assert_batches_sorted_eq;
-    use vortex_arrow::ArrowSessionExt;
 
     let ctx = TestSessionContext::default();
     let session = VortexSession::default();

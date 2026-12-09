@@ -26,6 +26,7 @@ use sqllogictest::strict_column_validator;
 use vortex::VortexSessionDefault;
 use vortex::editions::CORE_2026_08_3;
 use vortex::editions::EditionSessionExt;
+use vortex::editions::UNSTABLE;
 use vortex::session::VortexSession;
 use vortex::utils::parallelism::get_available_parallelism;
 use vortex_datafusion::VortexFormatFactory;
@@ -83,6 +84,10 @@ fn drive_datafusion(path: &Path, work_dir: &Path, mode: Mode) -> anyhow::Result<
             .with_option_extension(VortexTableOptions::default());
         let vortex_session = VortexSession::default();
         vortex_session.enable_edition(CORE_2026_08_3)?;
+        if path.components().any(|c| c.as_os_str() == "unstable") {
+            vortex_session.enable_edition(UNSTABLE)?;
+        }
+
         let factory = Arc::new(VortexFormatFactory::new_with_session(vortex_session));
         let session_state_builder = SessionStateBuilder::new()
             .with_config(config)
