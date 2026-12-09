@@ -70,7 +70,7 @@ const FULL_ARRAY_DECODE_RATIO: usize = 8;
 /// full block wavelet tree.
 const SCALAR_BLOCK_HIT_THRESHOLD: usize = 4;
 
-/// Fused parent-execute kernel that decodes `ZigZag(Pivco)` in a single pass with zero
+/// Fused parent-execute kernel that decodes `ZigZag(Pow2Bin)` in a single pass with zero
 /// intermediate unsigned buffer allocation.
 #[derive(Clone, Copy, Debug)]
 pub struct Pow2BinZigZagKernel;
@@ -115,14 +115,14 @@ impl ExecuteParentKernel<Pow2Bin> for Pow2BinZigZagKernel {
                 ((u >> 1) as i64) ^ -((u & 1) as i64)
             })?,
             other => {
-                vortex_bail!("ZigZag parent of Pivco must have signed integer ptype, got {other}")
+                vortex_bail!("ZigZag parent of Pow2Bin must have signed integer ptype, got {other}")
             }
         };
         Ok(Some(decoded.into_array()))
     }
 }
 
-/// Fused parent-execute kernel that decodes `FoR(Pivco)` (with a global reference) in a single
+/// Fused parent-execute kernel that decodes `FoR(Pow2Bin)` (with a global reference) in a single
 /// pass with zero intermediate buffer allocation.
 #[derive(Clone, Copy, Debug)]
 pub struct Pow2BinFoRKernel;
@@ -818,9 +818,8 @@ impl BetweenKernel for Pow2Bin {
             return Ok(None);
         };
 
-        let nullability = array.dtype().nullability()
-            | lower.dtype().nullability()
-            | upper.dtype().nullability();
+        let nullability =
+            array.dtype().nullability() | lower.dtype().nullability() | upper.dtype().nullability();
         let validity = Self::validity(array)?;
         let len = array.len();
 
@@ -862,10 +861,9 @@ impl BetweenKernel for Pow2Bin {
                 }
                 (Some(ConstantCompareResult::Constant(true)), other)
                 | (other, Some(ConstantCompareResult::Constant(true))) => other,
-                (
-                    Some(ConstantCompareResult::Bits(ge)),
-                    Some(ConstantCompareResult::Bits(le)),
-                ) => Some(ConstantCompareResult::Bits(&ge & &le)),
+                (Some(ConstantCompareResult::Bits(ge)), Some(ConstantCompareResult::Bits(le))) => {
+                    Some(ConstantCompareResult::Bits(&ge & &le))
+                }
                 _ => None,
             }
         };
@@ -893,8 +891,13 @@ impl CastReduce for Pow2Bin {
             return Ok(None);
         };
         Ok(Some(
-            Self::try_new(dtype.clone(), array.len(), array.data().clone(), new_validity)?
-                .into_array(),
+            Self::try_new(
+                dtype.clone(),
+                array.len(),
+                array.data().clone(),
+                new_validity,
+            )?
+            .into_array(),
         ))
     }
 }
@@ -909,14 +912,16 @@ impl CastKernel for Pow2Bin {
             return Ok(None);
         }
         if array.dtype().eq_ignore_nullability(dtype) {
-            let new_validity = Self::validity(array)?.cast_nullability(
-                dtype.nullability(),
-                array.len(),
-                ctx,
-            )?;
+            let new_validity =
+                Self::validity(array)?.cast_nullability(dtype.nullability(), array.len(), ctx)?;
             return Ok(Some(
-                Self::try_new(dtype.clone(), array.len(), array.data().clone(), new_validity)?
-                    .into_array(),
+                Self::try_new(
+                    dtype.clone(),
+                    array.len(),
+                    array.data().clone(),
+                    new_validity,
+                )?
+                .into_array(),
             ));
         }
         let DType::Primitive(tgt, tgt_nullability) = *dtype else {
@@ -927,7 +932,8 @@ impl CastKernel for Pow2Bin {
         if !tgt.is_int() || max_nonneg_for_ptype(src) > max_nonneg_for_ptype(tgt) {
             return Ok(None);
         }
-        let validity = Self::validity(array)?.cast_nullability(tgt_nullability, array.len(), ctx)?;
+        let validity =
+            Self::validity(array)?.cast_nullability(tgt_nullability, array.len(), ctx)?;
         let data = array.data();
         let len = array.len();
         let decoded = match_each_integer_ptype!(tgt, |T| {

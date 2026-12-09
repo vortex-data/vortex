@@ -78,11 +78,11 @@ use vortex_buffer::BufferMut;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
-use vortex_mask::Mask;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
+use vortex_mask::Mask;
 use vortex_session::registry::CachedId;
 
 fn map_pivco_err(e: pivco::Error) -> vortex_error::VortexError {
@@ -263,9 +263,9 @@ pub(crate) fn checked_num_blocks_for(
     if len == 0 {
         Ok(0)
     } else {
-        let total = usize::from(offset)
-            .checked_add(len)
-            .ok_or_else(|| vortex_err!("Pivco offset ({offset}) + len ({len}) overflows usize"))?;
+        let total = usize::from(offset).checked_add(len).ok_or_else(|| {
+            vortex_err!("Pow2Bin offset ({offset}) + len ({len}) overflows usize")
+        })?;
         Ok(total.div_ceil(1usize << block_shift))
     }
 }
@@ -327,16 +327,16 @@ impl Pow2BinData {
     ) -> VortexResult<Self> {
         vortex_ensure!(
             (MIN_BLOCK_SHIFT..=MAX_BLOCK_SHIFT).contains(&block_shift),
-            "Pivco block_shift {block_shift} must be in {MIN_BLOCK_SHIFT}..={MAX_BLOCK_SHIFT}"
+            "Pow2Bin block_shift {block_shift} must be in {MIN_BLOCK_SHIFT}..={MAX_BLOCK_SHIFT}"
         );
         let block_values = 1usize << block_shift;
         vortex_ensure!(
             usize::from(offset) < block_values,
-            "Pivco offset must be < {block_values}, got {offset}"
+            "Pow2Bin offset must be < {block_values}, got {offset}"
         );
         vortex_ensure!(
             usize::from(last_block_len) <= block_values,
-            "Pivco last_block_len must be <= {block_values}, got {last_block_len}"
+            "Pow2Bin last_block_len must be <= {block_values}, got {last_block_len}"
         );
         let max_ebits = compute_tree_max_ebits(&tree);
         let has_extra_bits = max_ebits > 0;
@@ -1364,7 +1364,11 @@ where
         Ok(())
     }
 
-    fn copy_rows_into(&mut self, rows: Range<usize>, dst: &mut [MaybeUninit<T>]) -> VortexResult<()> {
+    fn copy_rows_into(
+        &mut self,
+        rows: Range<usize>,
+        dst: &mut [MaybeUninit<T>],
+    ) -> VortexResult<()> {
         let block_values = 1usize << self.data.block_shift;
         let mask = block_values - 1;
         let mut pos = usize::from(self.data.offset) + rows.start;
