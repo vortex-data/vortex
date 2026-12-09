@@ -16,12 +16,15 @@ use crate::ArrayRef;
 use crate::Canonical;
 use crate::Columnar;
 use crate::ExecutionCtx;
+use crate::IntoArray;
 use crate::aggregate_fn::Accumulator;
 use crate::aggregate_fn::AggregateArgs;
 use crate::aggregate_fn::AggregateDTypes;
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnVTable;
 use crate::aggregate_fn::DynAccumulator;
+use crate::aggregate_fn::definedness::DefinedBatch;
+use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::Extension;
 use crate::arrays::extension::ExtensionArrayExt;
@@ -105,6 +108,32 @@ impl<A: AggregateFnVTable, E: ExtVTable> ExtensionStoragePushdown<A, E> {
         Ok(AggregateArgs { dtype, ..args })
     }
 
+    fn storage_accumulator(&self, args: AggregateArgs<'_, A::Options>) -> Accumulator<A> {
+        Accumulator::from_dtypes(
+            self.aggregate.clone(),
+            args.options.clone(),
+            AggregateDTypes::new(
+                args.dtype.clone(),
+                args.return_dtype.clone(),
+                args.partial_dtype.clone(),
+            ),
+        )
+    }
+
+    fn merge_storage_accumulator(
+        &self,
+        args: AggregateArgs<'_, A::Options>,
+        state: &mut A::Partial,
+        mut accumulator: Accumulator<A>,
+    ) -> VortexResult<()> {
+        let Some(batch) = accumulator.take_partial() else {
+            return Ok(());
+        };
+        let running = mem::replace(state, self.aggregate.empty_partial(args)?);
+        *state = self.aggregate.merge_partials(args, running, batch)?;
+        Ok(())
+    }
+
     /// Accumulate a storage batch into `state` through an [`Accumulator`] of `A`, so that the
     /// kernels and cached statistics of `A` on the storage encoding still apply.
     fn accumulate_storage(
@@ -114,22 +143,9 @@ impl<A: AggregateFnVTable, E: ExtVTable> ExtensionStoragePushdown<A, E> {
         storage: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        let mut accumulator = Accumulator::from_dtypes(
-            self.aggregate.clone(),
-            args.options.clone(),
-            AggregateDTypes::new(
-                args.dtype.clone(),
-                args.return_dtype.clone(),
-                args.partial_dtype.clone(),
-            ),
-        );
+        let mut accumulator = self.storage_accumulator(args);
         accumulator.accumulate(storage, ctx)?;
-        let Some(batch) = accumulator.take_partial() else {
-            return Ok(());
-        };
-        let running = mem::replace(state, self.aggregate.empty_partial(args)?);
-        *state = self.aggregate.merge_partials(args, running, batch)?;
-        Ok(())
+        self.merge_storage_accumulator(args, state, accumulator)
     }
 }
 
@@ -212,6 +228,30 @@ impl<A: AggregateFnVTable, E: ExtVTable> AggregateFnVTable for ExtensionStorageP
             return Ok(false);
         };
         self.accumulate_storage(self.storage_args(args)?, state, array.storage_array(), ctx)?;
+        Ok(true)
+    }
+
+    /// Forward definedness to the storage aggregate before decoding.
+    fn try_accumulate_defined(
+        &self,
+        args: AggregateArgs<'_, Self::Options>,
+        state: &mut Self::Partial,
+        batch: &DefinedBatch<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let storage = if let Some(array) = batch.stored().as_opt::<Extension>() {
+            array.storage_array().clone()
+        } else if let Some(constant) = batch.stored().as_opt::<Constant>() {
+            let storage = constant.scalar().as_extension().to_storage_scalar();
+            ConstantArray::new(storage, constant.len()).into_array()
+        } else {
+            return Ok(false);
+        };
+        let args = self.storage_args(args)?;
+        let storage_batch = DefinedBatch::try_new(&storage, batch.definedness())?;
+        let mut accumulator = self.storage_accumulator(args);
+        accumulator.accumulate_defined(&storage_batch, ctx)?;
+        self.merge_storage_accumulator(args, state, accumulator)?;
         Ok(true)
     }
 

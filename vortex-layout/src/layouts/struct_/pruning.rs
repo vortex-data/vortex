@@ -7,10 +7,9 @@
 //! This can add matches, so a zone that rules out the broader filter also rules out the original.
 //! Exact filtering still applies the parent mask.
 //!
-//! The child reader proves this with the field's own zone map. Releases up to 0.88.0 wrote zone
-//! maps beneath nullable structs over the stored values, so their null counts miss the struct's
-//! nulls. No file records whether a zone map excludes hidden values, so the mask must only be
-//! removed where showing a hidden value cannot remove a match.
+//! Releases up to 0.88.0 and legacy `vortex.stats` zone maps recorded stored values, and this
+//! reader does not yet check `ZonedMetadata::logical_stats`, so masks are only removed where
+//! showing a hidden value cannot drop a match.
 
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
