@@ -17,6 +17,7 @@ use std::mem;
 
 use vortex_array::AnyCanonical;
 use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
 use vortex_array::Canonical;
 use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
@@ -160,35 +161,28 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
 }
 
 /// Checks constancy for a non-empty, all-valid nested array without materializing row 0 as a
-/// [`Scalar`]. Returns `None` when the array should fall back to [`Accumulator`].
+/// [`Scalar`].
+///
+/// [`Accumulator<IsConstant>`] builds a [`Scalar`] for row 0, which is prohibitively expensive for
+/// wide nested rows. Returns `None` when the array should fall back to [`Accumulator`], including
+/// canonical encodings that register their own [`IsConstant`] kernel.
 fn try_nested_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<bool>> {
     if has_one_or_fewer_non_null_values(array.dtype()) {
         return Ok(Some(true));
     }
+
     if let Some(dict) = array.as_opt::<Dict>() {
         return dict_is_constant(dict, ctx).map(Some);
     }
+
     if let Some(run_end) = array.as_opt::<RunEnd>() {
         return run_end_is_constant(run_end, ctx).map(Some);
     }
+
     if let Some(chunked) = array.as_opt::<Chunked>() {
-        let mut chunks = chunked.non_empty_chunks();
-        let Some(first) = chunks.next() else {
-            return Ok(Some(false));
-        };
-        if !is_constant(first, ctx)? {
-            return Ok(Some(false));
-        }
-        let representative = first.slice(0..1)?;
-        for chunk in chunks {
-            if !is_constant(chunk, ctx)?
-                || !all_non_distinct(&representative, &chunk.slice(0..1)?, ctx)?
-            {
-                return Ok(Some(false));
-            }
-        }
-        return Ok(Some(true));
+        return chunked_is_constant(chunked, ctx).map(Some);
     }
+
     if let Some(canonical) = array.as_opt::<AnyCanonical>()
         && ctx
             .session()
@@ -198,7 +192,36 @@ fn try_nested_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexRes
     {
         return canonical_is_constant(&canonical.into(), ctx).map(Some);
     }
+
     Ok(None)
+}
+
+/// Checks whether a non-empty chunked array has equal values across every non-empty chunk without
+/// materializing row 0 as a [`Scalar`].
+fn chunked_is_constant(
+    chunked: ArrayView<'_, Chunked>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    let mut chunks = chunked.non_empty_chunks();
+    let Some(first) = chunks.next() else {
+        return Ok(false);
+    };
+
+    if !is_constant(first, ctx)? {
+        return Ok(false);
+    }
+
+    let representative = first.slice(0..1)?;
+
+    for chunk in chunks {
+        if !is_constant(chunk, ctx)?
+            || !all_non_distinct(&representative, &chunk.slice(0..1)?, ctx)?
+        {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
 }
 
 /// Checks whether a non-empty, all-valid canonical array has equal values in every row.

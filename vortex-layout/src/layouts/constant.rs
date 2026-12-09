@@ -82,7 +82,7 @@ impl ConstantStrategy {
 
 /// The repeated value of a constant run.
 enum ConstantValue {
-    /// A non-nested value or a null value, stored directly as a scalar.
+    /// A non-nested value or a null value. For nested dtypes, this **must** be null.
     Scalar(Scalar),
     /// A valid, compacted 1-row nested value (`row.len() == 1`, row 0 is valid).
     NestedRow(ArrayRef),
@@ -95,17 +95,19 @@ impl ConstantValue {
                 Some(scalar) => scalar.clone(),
                 None => chunk.execute_scalar(0, ctx)?,
             };
+
             return Ok(Self::Scalar(scalar));
         }
 
-        // Trim unreferenced list/map elements before recursively canonicalizing row 0 so the first
-        // input chunk's buffers are not pinned while streaming.
+        // Trim unreferenced list and map elements before recursively canonicalizing row 0 so the
+        // first input chunk's buffers are not pinned while streaming.
         let trimmed = chunk.slice(0..1)?.execute::<Canonical>(ctx)?.compact(ctx)?;
         let row = trimmed
             .into_array()
             .execute::<RecursiveCanonical>(ctx)?
             .0
             .into_array();
+
         Ok(Self::NestedRow(row))
     }
 
@@ -116,16 +118,19 @@ impl ConstantValue {
                     debug_assert!(scalar.is_null());
                     return Ok(!chunk.is_valid(0, ctx)?);
                 }
+
                 let other = match chunk.as_constant() {
                     Some(other) => other.clone(),
                     None => chunk.execute_scalar(0, ctx)?,
                 };
+
                 Ok(*scalar == other)
             }
             Self::NestedRow(row) => {
                 if !chunk.is_valid(0, ctx)? {
                     return Ok(false);
                 }
+
                 all_non_distinct(row, &chunk.slice(0..1)?, ctx)
             }
         }
@@ -138,36 +143,49 @@ impl ConstantValue {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         debug_assert!(len > 0);
-        match self {
-            Self::Scalar(scalar) => Ok(ConstantArray::new(scalar, len).into_array()),
-            Self::NestedRow(row) => {
-                let row = match compressor {
-                    Some(compressor) => {
-                        let compressed = compressor.compress_chunk(&row, ctx)?;
-                        vortex_ensure_eq!(
-                            compressed.dtype(),
-                            row.dtype(),
-                            "Compression changed the data type."
-                        );
-                        vortex_ensure_eq!(
-                            compressed.len(),
-                            row.len(),
-                            "Compression changed the number of values."
-                        );
-                        compressed
-                    }
-                    None => row,
-                };
-                if len == 1 {
-                    return Ok(row);
-                }
-                if let Some(constant) = row.as_constant() {
-                    return Ok(ConstantArray::new(constant.clone(), len).into_array());
-                }
-                Ok(RunEnd::try_new(buffer![len as u64].into_array(), row, ctx)?.into_array())
-            }
+
+        let row = match self {
+            Self::Scalar(scalar) => return Ok(ConstantArray::new(scalar, len).into_array()),
+            Self::NestedRow(row) => row,
+        };
+
+        let row = match compressor {
+            Some(compressor) => compress_single_row(row, compressor, ctx)?,
+            None => row,
+        };
+
+        if len == 1 {
+            return Ok(row);
         }
+
+        if let Some(constant) = row.as_constant() {
+            return Ok(ConstantArray::new(constant.clone(), len).into_array());
+        }
+
+        Ok(RunEnd::try_new(buffer![len as u64].into_array(), row, ctx)?.into_array())
     }
+}
+
+/// Compresses a single nested row with `compressor` and checks that dtype and length are
+/// preserved.
+fn compress_single_row(
+    row: ArrayRef,
+    compressor: &dyn CompressorPlugin,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let compressed = compressor.compress_chunk(&row, ctx)?;
+    vortex_ensure_eq!(
+        compressed.dtype(),
+        row.dtype(),
+        "Compression changed the data type."
+    );
+    vortex_ensure_eq!(
+        compressed.len(),
+        row.len(),
+        "Compression changed the number of values."
+    );
+
+    Ok(compressed)
 }
 
 /// The rows read so far, which all hold the same value.
@@ -581,6 +599,41 @@ mod tests {
         assert!(layout.is::<Chunked>());
         assert_eq!(layout.dtype(), &dtype);
         assert_eq!(layout.row_count(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn constant_value_nested_row_matches_and_repeats() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let make_fsl = |vals: [u32; 2], validity: Validity| -> VortexResult<ArrayRef> {
+            let elements = PrimitiveArray::from_iter([vals[0], vals[1], vals[0], vals[1]]);
+            Ok(FixedSizeListArray::try_new(elements.into_array(), 2, validity, 2)?.into_array())
+        };
+
+        let chunk = make_fsl([1, 2], Validity::AllValid)?;
+        let same = make_fsl([1, 2], Validity::AllValid)?;
+        let different = make_fsl([1, 3], Validity::AllValid)?;
+        let null_chunk = make_fsl([1, 2], Validity::AllInvalid)?;
+
+        let value = ConstantValue::from_chunk(&chunk, &mut ctx)?;
+        assert!(matches!(value, ConstantValue::NestedRow(_)));
+        assert!(value.matches(&same, &mut ctx)?);
+        assert!(!value.matches(&different, &mut ctx)?);
+        assert!(!value.matches(&null_chunk, &mut ctx)?);
+
+        let repeated = value.repeat(5, None, &mut ctx)?;
+        assert!(repeated.is::<RunEnd>());
+        assert_eq!(repeated.len(), 5);
+
+        let single = ConstantValue::from_chunk(&chunk, &mut ctx)?.repeat(1, None, &mut ctx)?;
+        assert!(!single.is::<RunEnd>());
+        assert_eq!(single.len(), 1);
+
+        let null_value = ConstantValue::from_chunk(&null_chunk, &mut ctx)?;
+        assert!(matches!(null_value, ConstantValue::Scalar(_)));
+        assert!(null_value.matches(&null_chunk, &mut ctx)?);
+        assert!(!null_value.matches(&chunk, &mut ctx)?);
+
         Ok(())
     }
 }

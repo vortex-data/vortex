@@ -114,6 +114,9 @@ pub fn all_non_distinct(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> V
 }
 
 /// Returns `true` if `dtype` has at most one possible non-null value.
+///
+/// This holds for `Null`, zero-width fixed-size types, and fixed-size containers whose elements
+/// each have at most one possible value (counting `null` when nullable).
 pub fn has_one_or_fewer_non_null_values(dtype: &DType) -> bool {
     match dtype {
         DType::Null | DType::FixedSizeBinary(0, _) | DType::FixedSizeList(_, 0, _) => true,

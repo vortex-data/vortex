@@ -42,6 +42,7 @@ impl DynAggregateKernel for RunEndIsConstantKernel {
     }
 }
 
+/// Checks whether `run_end` is constant without constructing an [`IsConstant`] partial scalar.
 pub(crate) fn run_end_is_constant(
     run_end: ArrayView<'_, RunEnd>,
     ctx: &mut ExecutionCtx,
@@ -54,6 +55,7 @@ pub(crate) fn run_end_is_constant(
     if active_range.len() == 1 {
         return Ok(true);
     }
+
     let values = run_end.values();
     if active_range == (0..values.len()) {
         is_constant(values, ctx)

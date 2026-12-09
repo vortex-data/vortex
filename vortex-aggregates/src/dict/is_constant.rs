@@ -44,6 +44,7 @@ impl DynAggregateKernel for DictIsConstantKernel {
     }
 }
 
+/// Checks whether `dict` is constant without constructing an [`IsConstant`] partial scalar.
 pub(crate) fn dict_is_constant(
     dict: ArrayView<'_, Dict>,
     ctx: &mut ExecutionCtx,
@@ -68,6 +69,7 @@ pub(crate) fn dict_is_constant(
         let mask = Mask::from(dict.compute_referenced_values_mask(true, ctx)?);
         dict.values().filter(mask)?
     };
+
     if has_null_codes {
         referenced.all_invalid(ctx)
     } else {

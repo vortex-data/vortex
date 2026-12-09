@@ -302,6 +302,8 @@ impl CascadingCompressor {
                 )
             }
             Canonical::List(list_view_array) => {
+                // A single-row `ListView` is always contiguous, so converting it to `List` trims
+                // unreferenced elements and keeps `core2025.05.0` compatibility.
                 if list_view_array.is_zero_copy_to_list()
                     || list_view_array.len() <= 1
                     || list_view_array.elements().is_empty()
@@ -372,6 +374,9 @@ impl CascadingCompressor {
                 } else {
                     variant_array.core_storage().clone()
                 };
+                // NB: `ParquetVariant` Arrow export walks `Struct` and `List` encodings directly
+                // to recover shredded field names and wrappers. Collapsing shredded containers to
+                // `Constant` or `RunEnd` breaks that encoding-based walk.
                 let variant_ctx = compress_ctx.fresh_root().with_preserve_nested_structure();
                 let core_storage = self
                     .variant_storage
@@ -398,8 +403,9 @@ impl CascadingCompressor {
     /// Collapses all-null nested arrays to a null [`ConstantArray`] and multi-row constant nested
     /// arrays to a single-run [`RunEnd`](vortex_array::arrays::RunEnd) wrapping one compressed row.
     ///
-    /// Returns `None` for non-nested, empty, single-row, or non-constant arrays, or when the
-    /// encoded output is not smaller than the uncompressed input.
+    /// Returns `None` for non-nested, empty, sampled, single-row, or non-constant arrays, for
+    /// `Union`/`Variant` arrays, when `compress_ctx` preserves nested container encodings, or when
+    /// the encoded output is not smaller than the uncompressed input.
     fn try_compress_nested_constant(
         &self,
         canonical: &Canonical,
@@ -407,30 +413,31 @@ impl CascadingCompressor {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         if !self.allow_constant
+            || compress_ctx.is_sample()
             || compress_ctx.preserve_nested_structure()
             || canonical.is_empty()
             || !canonical.dtype().is_nested()
+            || matches!(canonical, Canonical::Union(_) | Canonical::Variant(_))
         {
-            return Ok(None);
-        }
-        if matches!(canonical, Canonical::Union(_) | Canonical::Variant(_)) {
             return Ok(None);
         }
 
         let array = canonical.clone().into_array();
+
         if array.all_invalid(exec_ctx)? {
             return Ok(Some(
                 ConstantArray::new(Scalar::null(array.dtype().clone()), array.len()).into_array(),
             ));
         }
-        if compress_ctx.is_sample()
-            || array.len() <= 1
+
+        if array.len() <= 1
             || !constant::is_constant_for_compression(&array, self.allow_masked, exec_ctx)?
         {
             return Ok(None);
         }
 
         let before_nbytes = exact_uncompressed_size(&array, exec_ctx)?;
+
         constant::compress_nested_as_constant(
             &array,
             before_nbytes,

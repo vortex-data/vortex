@@ -259,8 +259,43 @@ fn all_null_nested_array_collapses_to_constant_null() -> VortexResult<()> {
     let array = FixedSizeListArray::new(elements, 16, Validity::AllInvalid, 4).into_array();
 
     let compressed = empty_compressor().compress(&array, &mut ctx)?;
+
     assert!(compressed.is::<Constant>());
     assert_arrays_eq!(compressed, array, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn single_row_all_null_nested_array_collapses_to_constant_null() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let elements = PrimitiveArray::from_iter(0u32..16).into_array();
+    let array = FixedSizeListArray::new(elements, 16, Validity::AllInvalid, 1).into_array();
+
+    let compressed = empty_compressor().compress(&array, &mut ctx)?;
+
+    assert!(compressed.is::<Constant>());
+    assert_arrays_eq!(compressed, array, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn partially_valid_constant_nested_array_compresses_to_masked_run_end() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let elements = VarBinViewArray::from_iter_str(std::iter::repeat_n(
+        "a constant longer than twelve bytes",
+        64,
+    ))
+    .into_array();
+    let validity = Validity::from_iter((0..32).map(|i| i % 3 != 0));
+    let array = FixedSizeListArray::new(elements, 2, validity, 32).into_array();
+
+    let compressed = empty_compressor().compress(&array, &mut ctx)?;
+
+    assert!(compressed.is::<Masked>());
+    assert_arrays_eq!(compressed, array, &mut ctx);
+
     Ok(())
 }
 
