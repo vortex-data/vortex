@@ -5,11 +5,13 @@ use std::env;
 use std::sync::LazyLock;
 
 use flatbuffers::FlatBufferBuilder;
+use flatbuffers::UOffsetT;
 use flatbuffers::VerifierOptions;
 use flatbuffers::WIPOffset;
 use flatbuffers::root_with_opts;
 use vortex_array::dtype::DType;
 use vortex_array::flatbuffers::FlatBuffer;
+use vortex_array::flatbuffers::FlatBufferInterner;
 use vortex_array::flatbuffers::FlatBufferRoot;
 use vortex_array::flatbuffers::WriteFlatBuffer;
 use vortex_error::VortexResult;
@@ -211,15 +213,16 @@ impl dyn DynLayout + '_ {
     }
 }
 
-/// Structural identity of a serialized `fb::Layout` table, used to share identical subtrees
-/// (for example repeated all-null columns in wide sparse structs) as a FlatBuffer DAG.
+/// A `fb::Layout` table, identified by its scalar fields and the offsets of its already interned
+/// vectors, so that identical subtrees (for example repeated all-null columns in wide sparse
+/// structs) are written once and shared as a FlatBuffer DAG.
 #[derive(Hash, PartialEq, Eq)]
-struct LayoutDedupKey {
+struct LayoutKey {
     encoding: u16,
     row_count: u64,
-    metadata: Vec<u8>,
-    segments: Vec<u32>,
-    children: Vec<u32>,
+    metadata: Option<UOffsetT>,
+    segments: Option<UOffsetT>,
+    children: Option<UOffsetT>,
 }
 
 /// An adapter struct for writing a layout to a FlatBuffer.
@@ -231,18 +234,28 @@ struct LayoutFlatBufferWriter<'a> {
 
 impl FlatBufferRoot for LayoutFlatBufferWriter<'_> {}
 
+/// Writes every distinct `fb::Layout` table once per builder.
+///
+/// Children are interned before their parent, so equal subtrees have equal offsets and each key
+/// hashes in time proportional to its own fan-out. Metadata, segment and child vectors are shared
+/// through a [`FlatBufferInterner`] even between tables that differ.
+#[derive(Default)]
+struct LayoutInterner {
+    layouts: HashMap<LayoutKey, UOffsetT>,
+    shared: FlatBufferInterner,
+}
+
 impl LayoutFlatBufferWriter<'_> {
     fn write_node<'fb>(
         &self,
         layout: &dyn DynLayout,
         fbb: &mut FlatBufferBuilder<'fb>,
-        cache: &mut HashMap<LayoutDedupKey, WIPOffset<layout::Layout<'fb>>>,
+        interner: &mut LayoutInterner,
     ) -> VortexResult<WIPOffset<layout::Layout<'fb>>> {
-        // First recurse into children so identical subtrees share offsets bottom-up.
-        let child_layouts = layout.children()?;
-        let child_offsets = child_layouts
+        let child_offsets = layout
+            .children()?
             .iter()
-            .map(|child| self.write_node(child.as_ref(), fbb, cache))
+            .map(|child| Ok(self.write_node(child.as_ref(), fbb, interner)?.value()))
             .collect::<VortexResult<Vec<_>>>()?;
 
         let serialization = self.session.layout_serialize(layout)?;
@@ -259,33 +272,31 @@ impl LayoutFlatBufferWriter<'_> {
                 )
             })?;
 
-        let key = LayoutDedupKey {
+        let shared = &mut interner.shared;
+        let key = LayoutKey {
             encoding,
             row_count: layout.row_count(),
-            metadata: serialization.metadata,
-            segments,
-            children: child_offsets.iter().map(|o| o.value()).collect(),
+            metadata: (!serialization.metadata.is_empty())
+                .then(|| shared.write_bytes(fbb, &serialization.metadata)),
+            segments: (!segments.is_empty()).then(|| shared.write_u32s(fbb, &segments)),
+            children: (!child_offsets.is_empty())
+                .then(|| shared.write_offsets(fbb, &child_offsets)),
         };
 
-        if let Some(&existing) = cache.get(&key) {
-            return Ok(existing);
+        if let Some(&offset) = interner.layouts.get(&key) {
+            return Ok(WIPOffset::new(offset));
         }
-
-        let children = (!child_offsets.is_empty()).then(|| fbb.create_vector(&child_offsets));
-        let metadata = (!key.metadata.is_empty()).then(|| fbb.create_vector(&key.metadata));
-        let segments = (!key.segments.is_empty()).then(|| fbb.create_vector(&key.segments));
-
         let offset = layout::Layout::create(
             fbb,
             &layout::LayoutArgs {
                 encoding: key.encoding,
                 row_count: key.row_count,
-                metadata,
-                children,
-                segments,
+                metadata: key.metadata.map(WIPOffset::new),
+                children: key.children.map(WIPOffset::new),
+                segments: key.segments.map(WIPOffset::new),
             },
         );
-        cache.insert(key, offset);
+        interner.layouts.insert(key, offset.value());
         Ok(offset)
     }
 }
@@ -297,8 +308,7 @@ impl WriteFlatBuffer for LayoutFlatBufferWriter<'_> {
         &self,
         fbb: &mut FlatBufferBuilder<'fb>,
     ) -> VortexResult<WIPOffset<Self::Target<'fb>>> {
-        let mut cache = HashMap::new();
-        self.write_node(self.layout, fbb, &mut cache)
+        self.write_node(self.layout, fbb, &mut LayoutInterner::default())
     }
 }
 
