@@ -29,6 +29,7 @@ use crate::ArrayRef;
 use crate::ArraySlots;
 use crate::array::ArrayDeserialization;
 use crate::array::ArrayId;
+use crate::array::ArrayPluginRef;
 use crate::array::new_foreign_array;
 use crate::buffer::BufferHandle;
 use crate::dtype::DType;
@@ -397,7 +398,12 @@ impl SerializedArray {
         ctx: &ReadContext,
         session: &VortexSession,
     ) -> VortexResult<ArrayRef> {
-        self.view().decode(dtype, len, ctx, session)
+        // One snapshot per root lets every node borrow its plugin. A guard per node would exhaust
+        // arc-swap's per-thread debt slots on deep trees and fall back to shared reference counts.
+        session
+            .arrays()
+            .registry()
+            .read(|plugins| self.view().decode(dtype, len, ctx, session, plugins))
     }
 
     /// Returns the array encoding.
@@ -455,12 +461,13 @@ impl<'a> SerializedArrayView<'a> {
         len: usize,
         ctx: &ReadContext,
         session: &VortexSession,
+        plugins: &HashMap<ArrayId, ArrayPluginRef>,
     ) -> VortexResult<ArrayRef> {
         let encoding_idx = self.flatbuffer().encoding();
         let encoding_id = ctx
             .resolve(encoding_idx)
             .ok_or_else(|| vortex_err!("Unknown encoding index: {}", encoding_idx))?;
-        let Some(plugin) = session.arrays().registry().get(&encoding_id) else {
+        let Some(plugin) = plugins.get(&encoding_id) else {
             if session.allows_unknown() {
                 return self.decode_foreign(encoding_id, dtype, len, ctx);
             }
@@ -471,6 +478,7 @@ impl<'a> SerializedArrayView<'a> {
             ser: *self,
             ctx,
             session,
+            plugins,
         };
 
         let buffers = self.collect_buffers()?;
@@ -819,13 +827,14 @@ struct SerializedArrayChildren<'a> {
     ser: SerializedArrayView<'a>,
     ctx: &'a ReadContext,
     session: &'a VortexSession,
+    plugins: &'a HashMap<ArrayId, ArrayPluginRef>,
 }
 
 impl ArrayChildren for SerializedArrayChildren<'_> {
     fn get(&self, index: usize, dtype: &DType, len: usize) -> VortexResult<ArrayRef> {
         self.ser
             .child(index)
-            .decode(dtype, len, self.ctx, self.session)
+            .decode(dtype, len, self.ctx, self.session, self.plugins)
     }
 
     fn len(&self) -> usize {
