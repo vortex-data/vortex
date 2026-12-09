@@ -24,6 +24,7 @@ use crate::array::TypedArrayRef;
 use crate::array::child_to_validity;
 use crate::array::validity_to_child;
 use crate::array_slots;
+use crate::arrays::Constant;
 use crate::arrays::ListView;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
@@ -540,22 +541,51 @@ pub trait ListViewArrayExt: TypedArrayRef<ListView> {
             return Ok((start, end));
         }
 
-        let start = usize::try_from(
-            integer_bounds(self.offsets(), ctx)?
-                .vortex_expect("non-empty offsets have a minimum")
-                .min,
-        )
-        .vortex_expect("offsets are non-negative");
+        let offsets_bounds =
+            integer_bounds(self.offsets(), ctx)?.vortex_expect("non-empty offsets have bounds");
+        let start = usize::try_from(offsets_bounds.min).vortex_expect("offsets are non-negative");
+        let max_offset =
+            usize::try_from(offsets_bounds.max).vortex_expect("offsets are non-negative");
 
-        // Cast offsets and sizes to the widest integer type so that `offset + size` cannot overflow
-        // the narrower input width.
-        let wide_dtype = DType::from(if self.offsets().dtype().as_ptype().is_unsigned_int() {
+        let elements_len = self.elements().len();
+        if max_offset == elements_len {
+            return Ok((start, elements_len));
+        }
+        if start == max_offset {
+            let max_size = usize::try_from(
+                integer_bounds(self.sizes(), ctx)?
+                    .vortex_expect("non-empty sizes have a maximum")
+                    .max,
+            )
+            .vortex_expect("sizes are non-negative");
+            return Ok((start, start + max_size));
+        }
+        if let Some(constant) = self.sizes().as_opt::<Constant>() {
+            let size = constant
+                .scalar()
+                .as_primitive()
+                .as_::<usize>()
+                .vortex_expect("sizes are non-negative");
+            return Ok((start, max_offset + size));
+        }
+
+        // Only widen `offsets` / `sizes` when `elements_len` cannot fit in their existing integer
+        // type; every valid `offset + size` is bounded by `elements_len`.
+        let offsets_ptype = self.offsets().dtype().as_ptype();
+        let sizes_ptype = self.sizes().dtype().as_ptype();
+        let elements_len_u64 = elements_len as u64;
+        let add_ptype = if elements_len_u64 <= offsets_ptype.max_value_as_u64() {
+            offsets_ptype
+        } else if elements_len_u64 <= sizes_ptype.max_value_as_u64() {
+            sizes_ptype
+        } else if offsets_ptype.is_unsigned_int() {
             PType::U64
         } else {
             PType::I64
-        });
-        let offsets = self.offsets().cast(wide_dtype.clone())?;
-        let sizes = self.sizes().cast(wide_dtype)?;
+        };
+        let add_dtype = DType::from(add_ptype);
+        let offsets = self.offsets().cast(add_dtype.clone())?;
+        let sizes = self.sizes().cast(add_dtype)?;
         let end = usize::try_from(
             integer_bounds(&offsets.numeric(sizes, NumericOperator::Add)?, ctx)?
                 .vortex_expect("non-empty array has a maximum")

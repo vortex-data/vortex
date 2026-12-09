@@ -19,6 +19,7 @@ use super::common::create_sparse_overlapping_listview;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
+use crate::arrays::ConstantArray;
 use crate::arrays::ListViewArray;
 use crate::arrays::listview::ListViewArrayExt;
 use crate::arrays::listview::ListViewArraySlotsExt;
@@ -178,5 +179,42 @@ fn referenced_bounds_non_zero_copy() -> VortexResult<()> {
     let lv = ListViewArray::new(elements, offsets, sizes, Validity::NonNullable, &mut ctx);
     assert!(!lv.is_zero_copy_to_list());
     assert_eq!(lv.referenced_element_bounds(&mut ctx)?, (2, 7));
+    Ok(())
+}
+
+#[test]
+fn referenced_bounds_constant_offsets_and_sizes() -> VortexResult<()> {
+    let mut ctx = test_execution_ctx();
+    let elements = buffer![0i32, 1, 2, 3, 4, 5, 6, 7, 8, 9].into_array();
+
+    // Constant offsets: end = offset + max(sizes).
+    let const_offsets = ListViewArray::new(
+        elements.clone(),
+        buffer![2u32, 2, 2].into_array(),
+        buffer![1u32, 4, 2].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    );
+    assert_eq!(const_offsets.referenced_element_bounds(&mut ctx)?, (2, 6));
+
+    // Constant sizes: end = max(offsets) + size.
+    let const_sizes = ListViewArray::new(
+        elements.clone(),
+        buffer![5u32, 1, 3].into_array(),
+        ConstantArray::new(2u32, 3).into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    );
+    assert_eq!(const_sizes.referenced_element_bounds(&mut ctx)?, (1, 7));
+
+    // Max offset already reaches elements.len(): end = elements.len().
+    let at_end = ListViewArray::new(
+        elements,
+        buffer![10u32, 3].into_array(),
+        buffer![0u32, 2].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    );
+    assert_eq!(at_end.referenced_element_bounds(&mut ctx)?, (3, 10));
     Ok(())
 }
