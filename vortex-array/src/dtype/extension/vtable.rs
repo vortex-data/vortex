@@ -6,12 +6,31 @@ use std::fmt::Display;
 use std::hash::Hash;
 
 use vortex_error::VortexResult;
+use vortex_session::VortexSession;
 
+use crate::ArrayRef;
 use crate::dtype::Claims;
 use crate::dtype::DType;
+use crate::dtype::Nullability;
 use crate::dtype::extension::ExtDType;
 use crate::dtype::extension::ExtId;
 use crate::scalar::ScalarValue;
+
+/// A historical storage representation accepted on import but not used for new values.
+///
+/// Both converters **must** preserve the logical values. Array conversion **must** also preserve
+/// the number of rows and their validity.
+#[derive(Debug, Clone)]
+pub struct LegacyExtStorage {
+    /// The exact historical storage dtype, with the extension's top-level nullability.
+    pub dtype: DType,
+    /// Converts a decoded historical storage array to the current storage dtype.
+    ///
+    /// Arrow imports pass an empty session because their storage is already decoded.
+    pub upgrade_array: fn(ArrayRef, &VortexSession) -> VortexResult<ArrayRef>,
+    /// Converts a decoded non-null historical storage value to the current representation.
+    pub upgrade_scalar: fn(ScalarValue) -> VortexResult<ScalarValue>,
+}
 
 /// Defines an extension type's identity, metadata, storage dtype, and scalar interpretation.
 ///
@@ -22,7 +41,8 @@ use crate::scalar::ScalarValue;
 ///
 /// [`ExtDType`] applies the top-level nullability. Nested nullability is part of the type's
 /// declaration: a nested level is nullable exactly when the type accepts nulls at that level.
-/// Reads require the stored storage dtype to match the declaration, including nested nullability.
+/// Reads require an exact match to the declared storage or an explicitly supported historical
+/// representation, including nested nullability.
 pub trait ExtVTable: 'static + Sized + Send + Sync + Clone + Debug + Eq + Hash {
     /// The in-memory metadata used to declare storage and interpret values.
     ///
@@ -59,8 +79,10 @@ pub trait ExtVTable: 'static + Sized + Send + Sync + Clone + Debug + Eq + Hash {
     ///
     /// Checked constructors pass storage with a nullable top level. Implementations **must**
     /// preserve the stored metadata's semantic information and infer only facts represented by storage.
-    /// The framework validates the result and compares its declaration with the supplied storage,
-    /// including nested nullability, before constructing an extension dtype.
+    /// The framework validates the result. When deserializing through
+    /// [`ExtDTypePlugin::deserialize`](super::ExtDTypePlugin::deserialize), storage matching
+    /// [`Self::legacy_storage`] is accepted; otherwise the framework checks that the declaration
+    /// matches the supplied storage, including nested nullability.
     fn metadata_from_storage(
         &self,
         stored_metadata: Self::StoredMetadata,
@@ -74,6 +96,15 @@ pub trait ExtVTable: 'static + Sized + Send + Sync + Clone + Debug + Eq + Hash {
     /// Callers **must** pass metadata accepted by [`validate_metadata`](Self::validate_metadata).
     /// Implementations may panic on invalid metadata.
     fn storage_dtype(metadata: &Self::Metadata) -> DType;
+
+    /// An alternative storage representation accepted when reading files or importing Arrow.
+    ///
+    /// The current and historical storage **must** have distinguishable wire representations
+    /// whenever their payloads would decode to different values. In-memory construction and
+    /// serialization always use the current storage.
+    fn legacy_storage(_nullability: Nullability) -> Option<LegacyExtStorage> {
+        None
+    }
 
     /// Declares which operations give the same result on values of this dtype and on their storage.
     ///

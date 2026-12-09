@@ -258,16 +258,31 @@ impl ScalarValue {
         dtype: &DType,
         session: &VortexSession,
     ) -> VortexResult<Option<Self>> {
+        if let DType::Extension(ext) = dtype {
+            // The wire value has no extension wrapper, including when stored in statistics.
+            return match Self::from_proto(value, ext.storage_dtype(), session) {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    let Some(legacy) = ext.legacy_storage() else {
+                        return Err(error);
+                    };
+
+                    Self::from_proto(value, &legacy.dtype, session)
+                        .and_then(|value| value.map(legacy.upgrade_scalar).transpose())
+                        .map_err(|legacy_error| {
+                            legacy_error.with_context(format!(
+                                "Could not decode legacy scalar storage for {}; current storage failed: {error}",
+                                ext.id()
+                            ))
+                        })
+                }
+            };
+        }
+
         let kind = value
             .kind
             .as_ref()
             .ok_or_else(|| vortex_err!("Scalar value missing kind"))?;
-
-        // `DType::Extension` store their serialized values using the storage `DType`.
-        let dtype = match dtype {
-            DType::Extension(ext) => ext.storage_dtype(),
-            _ => dtype,
-        };
 
         Ok(match kind {
             Kind::NullValue(_) => None,
