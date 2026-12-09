@@ -397,6 +397,65 @@ impl SerializedArray {
         ctx: &ReadContext,
         session: &VortexSession,
     ) -> VortexResult<ArrayRef> {
+        self.view().decode(dtype, len, ctx, session)
+    }
+
+    /// Returns the array encoding.
+    pub fn encoding_id(&self) -> u16 {
+        self.view().encoding_id()
+    }
+
+    /// Returns the array metadata bytes.
+    pub fn metadata(&self) -> &[u8] {
+        self.view().metadata()
+    }
+
+    /// Returns the number of children.
+    pub fn nchildren(&self) -> usize {
+        self.view().nchildren()
+    }
+
+    /// Returns the nth child of the array.
+    pub fn child(&self, idx: usize) -> SerializedArray {
+        self.with_root(self.view().child(idx).flatbuffer())
+    }
+
+    /// Returns the number of buffers.
+    pub fn nbuffers(&self) -> usize {
+        self.view().nbuffers()
+    }
+
+    /// Returns the nth buffer of the current array.
+    pub fn buffer(&self, idx: usize) -> VortexResult<BufferHandle> {
+        self.view().buffer(idx)
+    }
+
+    fn view(&self) -> SerializedArrayView<'_> {
+        SerializedArrayView {
+            flatbuffer: self.flatbuffer(),
+            buffers: &self.buffers,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SerializedArrayView<'a> {
+    flatbuffer: fba::ArrayNode<'a>,
+    buffers: &'a [BufferHandle],
+}
+
+impl<'a> SerializedArrayView<'a> {
+    fn flatbuffer(&self) -> fba::ArrayNode<'a> {
+        self.flatbuffer
+    }
+
+    fn decode(
+        &self,
+        dtype: &DType,
+        len: usize,
+        ctx: &ReadContext,
+        session: &VortexSession,
+    ) -> VortexResult<ArrayRef> {
         let encoding_idx = self.flatbuffer().encoding();
         let encoding_id = ctx
             .resolve(encoding_idx)
@@ -409,7 +468,7 @@ impl SerializedArray {
         };
 
         let children = SerializedArrayChildren {
-            ser: self,
+            ser: *self,
             ctx,
             session,
         };
@@ -498,28 +557,24 @@ impl SerializedArray {
         )
     }
 
-    /// Returns the array encoding.
-    pub fn encoding_id(&self) -> u16 {
+    fn encoding_id(&self) -> u16 {
         self.flatbuffer().encoding()
     }
 
-    /// Returns the array metadata bytes.
-    pub fn metadata(&self) -> &[u8] {
+    fn metadata(&self) -> &'a [u8] {
         self.flatbuffer()
             .metadata()
             .map(|metadata| metadata.bytes())
             .unwrap_or(&[])
     }
 
-    /// Returns the number of children.
-    pub fn nchildren(&self) -> usize {
+    fn nchildren(&self) -> usize {
         self.flatbuffer()
             .children()
             .map_or(0, |children| children.len())
     }
 
-    /// Returns the nth child of the array.
-    pub fn child(&self, idx: usize) -> SerializedArray {
+    fn child(&self, idx: usize) -> Self {
         let children = self
             .flatbuffer()
             .children()
@@ -531,18 +586,19 @@ impl SerializedArray {
                 children.len()
             );
         }
-        self.with_root(children.get(idx))
+        Self {
+            flatbuffer: children.get(idx),
+            buffers: self.buffers,
+        }
     }
 
-    /// Returns the number of buffers.
-    pub fn nbuffers(&self) -> usize {
+    fn nbuffers(&self) -> usize {
         self.flatbuffer()
             .buffers()
             .map_or(0, |buffers| buffers.len())
     }
 
-    /// Returns the nth buffer of the current array.
-    pub fn buffer(&self, idx: usize) -> VortexResult<BufferHandle> {
+    fn buffer(&self, idx: usize) -> VortexResult<BufferHandle> {
         let buffer_idx = self
             .flatbuffer()
             .buffers()
@@ -596,7 +652,9 @@ impl SerializedArray {
                 .map(Cow::Owned)
         }
     }
+}
 
+impl SerializedArray {
     /// Returns the buffer lengths as stored in the flatbuffer metadata.
     ///
     /// This reads the buffer descriptors from the flatbuffer, which contain the
@@ -663,7 +721,6 @@ impl SerializedArray {
     }
 
     /// Returns a new [`SerializedArray`] with the given node as the root
-    // TODO(ngates): we may want a wrapper that avoids this clone.
     fn with_root(&self, root: fba::ArrayNode) -> Self {
         let mut this = self.clone();
         this.flatbuffer_loc = root._tab.loc();
@@ -759,7 +816,7 @@ impl SerializedArray {
 }
 
 struct SerializedArrayChildren<'a> {
-    ser: &'a SerializedArray,
+    ser: SerializedArrayView<'a>,
     ctx: &'a ReadContext,
     session: &'a VortexSession,
 }
@@ -815,6 +872,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use vortex_buffer::ByteBufferMut;
     use vortex_error::vortex_ensure;
     use vortex_error::vortex_ensure_eq;
@@ -829,11 +888,13 @@ mod tests {
     use crate::VortexSessionExecute;
     use crate::arrays::Bool;
     use crate::arrays::BoolArray;
+    use crate::arrays::DictArray;
     use crate::arrays::Primitive;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::Struct;
     use crate::arrays::StructArray;
     use crate::assert_arrays_eq;
+    use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -1001,6 +1062,88 @@ mod tests {
             blob.extend_from_slice(buffer.as_ref());
         }
         Ok(blob.freeze())
+    }
+
+    #[vortex_hegel::test]
+    fn nested_decodes_outlive_serialized_owners(tc: TestCase) {
+        let values = tc.draw(
+            gs::vecs(gs::optional(gs::integers::<i32>()))
+                .min_size(1)
+                .max_size(8),
+        );
+        let codes = tc.draw(
+            gs::vecs(gs::optional(
+                gs::integers::<u32>().max_value(values.len() as u32 - 1),
+            ))
+            .max_size(64),
+        );
+        let len = codes.len();
+        let mut array = DictArray::try_new(
+            PrimitiveArray::from_option_iter(codes.iter().copied()).into_array(),
+            PrimitiveArray::from_option_iter(values.iter().copied()).into_array(),
+        )
+        .unwrap()
+        .into_array();
+        let mut expected = PrimitiveArray::from_option_iter(
+            codes
+                .iter()
+                .map(|code| code.and_then(|index| values[index as usize])),
+        )
+        .into_array();
+
+        for depth in 0..tc.draw(gs::integers::<usize>().max_value(3)) {
+            let sibling =
+                PrimitiveArray::from_iter((0..len).map(|i| (i + depth) as i64)).into_array();
+            let validity = Validity::Array(
+                BoolArray::from_iter(tc.draw(gs::vecs(gs::booleans()).min_size(len).max_size(len)))
+                    .into_array(),
+            );
+            let wrap = |child| {
+                StructArray::try_from_iter_with_validity(
+                    [("sibling", sibling.clone()), ("nested", child)],
+                    validity.clone(),
+                )
+                .unwrap()
+                .into_array()
+            };
+            array = wrap(array);
+            expected = wrap(expected);
+        }
+
+        let sibling = BoolArray::from_iter((0..len).map(|i| i % 2 == 0)).into_array();
+        let parent = StructArray::from_fields(&[("sibling", sibling.clone()), ("payload", array)])
+            .unwrap()
+            .into_array();
+        let parent_expected =
+            StructArray::from_fields(&[("sibling", sibling), ("payload", expected.clone())])
+                .unwrap()
+                .into_array();
+
+        for owned_child in [false, true] {
+            let write_ctx = ArrayContext::empty();
+            let serialized = {
+                let root = SerializedArray::try_from(
+                    serialize_blob(&parent, &write_ctx, &SESSION).unwrap(),
+                )
+                .unwrap();
+                if owned_child { root.child(1) } else { root }
+            };
+            let expected = if owned_child {
+                &expected
+            } else {
+                &parent_expected
+            };
+            let decoded = serialized
+                .decode(
+                    expected.dtype(),
+                    len,
+                    &ReadContext::new(write_ctx.to_ids()),
+                    &SESSION,
+                )
+                .unwrap();
+            drop(serialized);
+            assert_arrays_eq!(decoded, expected, &mut SESSION.create_execution_ctx());
+        }
     }
 
     #[test]
