@@ -11656,13 +11656,16 @@ dependencies = [
 name = "vortex-delta"
 version = "0.1.0"
 dependencies = [
+ "codspeed-divan-compat",
  "fastlanes",
+ "mimalloc",
  "num-traits",
  "prost 0.14.6",
  "rand 0.10.4",
  "rstest",
  "vortex-aggregates",
  "vortex-array",
+ "vortex-bench-support",
  "vortex-buffer",
  "vortex-error",
  "vortex-fastlanes",
