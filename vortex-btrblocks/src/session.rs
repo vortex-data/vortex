@@ -77,6 +77,8 @@ impl Default for CompressionSession {
             &integer::PivcoBytesScheme,
             // Integers, only where the `unstable` edition permits `vortex.pivco`.
             &PIVCO_SCHEME,
+            // Element-aligned LZ77, only where the `unstable` edition permits `vortex.elem_lz`.
+            &integer::ElemLZScheme,
             #[cfg(feature = "pco")]
             &integer::PcoScheme,
             ////////////////////////////////////////////////////////////////////////////////////

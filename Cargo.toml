@@ -67,6 +67,7 @@ members = [
     "encodings/parquet-variant",
     "encodings/onpair",
     "encodings/elias-fano",
+    "encodings/elem-lz",
     # Extensions
     "vortex-extensions/vortex-enum",
     "vortex-extensions/vortex-json",
@@ -323,6 +324,7 @@ vortex-datetime-parts = { version = "0.1.0", path = "./encodings/datetime-parts"
 vortex-decimal-byte-parts = { version = "0.1.0", path = "encodings/decimal-byte-parts", default-features = false }
 vortex-edition = { version = "0.1.0", path = "./vortex-edition", default-features = false }
 vortex-elias-fano = { version = "0.1.0", path = "./encodings/elias-fano", default-features = false }
+vortex-elem-lz = { version = "0.1.0", path = "./encodings/elem-lz", default-features = false }
 vortex-enum = { version = "0.1.0", path = "./vortex-extensions/vortex-enum", default-features = false }
 vortex-error = { version = "0.1.0", path = "./vortex-error", default-features = false }
 vortex-expr = { version = "0.1.0", path = "./vortex-expr", default-features = false }

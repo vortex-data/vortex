@@ -11057,6 +11057,7 @@ dependencies = [
  "vortex-datetime-parts",
  "vortex-decimal-byte-parts",
  "vortex-edition",
+ "vortex-elem-lz",
  "vortex-elias-fano",
  "vortex-enum",
  "vortex-error",
@@ -11312,6 +11313,7 @@ dependencies = [
  "vortex-datetime-parts",
  "vortex-decimal-byte-parts",
  "vortex-edition",
+ "vortex-elem-lz",
  "vortex-elias-fano",
  "vortex-error",
  "vortex-fastlanes",
@@ -11683,6 +11685,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "vortex-elem-lz"
+version = "0.1.0"
+dependencies = [
+ "prost 0.14.6",
+ "rand 0.10.4",
+ "rstest",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-pivco",
+ "vortex-pivco-bytes",
+ "vortex-session",
+]
+
+[[package]]
 name = "vortex-elias-fano"
 version = "0.1.0"
 dependencies = [
@@ -11840,6 +11858,7 @@ dependencies = [
  "vortex-datetime-parts",
  "vortex-decimal-byte-parts",
  "vortex-edition",
+ "vortex-elem-lz",
  "vortex-error",
  "vortex-expr",
  "vortex-fastlanes",

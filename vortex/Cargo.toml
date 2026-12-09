@@ -32,6 +32,7 @@ vortex-edition = { workspace = true }
 vortex-elias-fano = { workspace = true }
 vortex-enum = { workspace = true }
 vortex-error = { workspace = true }
+vortex-elem-lz = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-fastlanes = { workspace = true }
 vortex-file = { workspace = true, optional = true }

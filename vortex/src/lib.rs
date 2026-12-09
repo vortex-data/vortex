@@ -362,6 +362,12 @@ pub mod encodings {
     }
 
     #[cfg(feature = "parquet-variant")]
+    /// Element-aligned LZ77 encoding with homomorphic predicate pushdown (`unstable` edition).
+    pub mod elem_lz {
+        #[doc(no_inline)]
+        pub use vortex_elem_lz::*;
+    }
+
     /// Parquet Variant array encoding.
     pub mod parquet_variant {
         #[doc(no_inline)]
