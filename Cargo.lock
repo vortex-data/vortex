@@ -11951,7 +11951,6 @@ dependencies = [
  "flatbuffers",
  "itertools 0.14.0",
  "libfuzzer-sys",
- "num-traits",
  "parquet-variant",
  "parquet-variant-compute",
  "prost 0.14.6",

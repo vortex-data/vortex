@@ -30,7 +30,8 @@ use crate::registry::hole;
 
 pub(crate) const SLOT_BYTES: usize = 4;
 const MAX_LEAVES: usize = 64;
-const MAX_RULES: usize = 16;
+const MAX_RULES: u64 = 16;
+const MAX_RULE_ATTEMPTS: usize = 16;
 /// How many distinct dtypes we generate per Array
 const ARRAY_DISTINCT_DTYPE_LIMIT: usize = 32;
 const LITERAL_DTYPES: usize = 4;
@@ -51,47 +52,65 @@ pub(crate) fn grow(data: &ArrayRef, slots: &[u8], seed: u64) -> Vec<BoundExpress
     let start = rng.random_range(0..expressions.len());
     expressions.swap(start, leaves.len() - 1);
     let mut slots = slots.as_chunks::<SLOT_BYTES>().0.iter();
-    for _ in 0..rng.random_range(1..=MAX_RULES) {
+    for step in 0..rng.random_range(1..=MAX_RULES) {
         if let Some(slot) = slots.next() {
-            rng = Xoshiro256PlusPlus::seed_from_u64(u32::from_le_bytes(*slot).into());
+            let seed = u64::from(u32::from_le_bytes(*slot)) | step << 32;
+            rng = Xoshiro256PlusPlus::seed_from_u64(seed);
         }
-        let current = expressions[expressions.len() - 1].clone();
-        let wraps = |arg: &DType| current.dtype().eq_ignore_nullability(arg);
         let built = expressions.iter().rev().map(|built| built.dtype().clone());
         let pool = built.chain(fixed.iter().cloned()).unique();
         let pool = pool.take(ARRAY_DISTINCT_DTYPE_LIMIT).collect_vec();
-        let Ok((_, rule)) = REGISTRY
-            .rules
-            .choose_weighted(&mut rng, |(weight, _)| *weight)
-        else {
-            continue;
+        if let Some(expr) = grow_step(&leaves, &expressions, &pool, data, &mut rng) {
+            expressions.push(expr);
+        }
+    }
+    expressions.split_off(leaves.len())
+}
+
+fn grow_step(
+    leaves: &[BoundExpression],
+    expressions: &[BoundExpression],
+    pool: &[DType],
+    data: &ArrayRef,
+    rng: &mut Xoshiro256PlusPlus,
+) -> Option<BoundExpression> {
+    let current = expressions[expressions.len() - 1].clone();
+    let wraps = |arg: &DType| current.dtype().eq_ignore_nullability(arg);
+    for _ in 0..MAX_RULE_ATTEMPTS {
+        let Ok((_, rule)) = REGISTRY.rules.choose_weighted(rng, |(weight, _)| *weight) else {
+            return None;
         };
-        let calls = rule(&pool).into_iter();
-        let calls = calls
-            .filter(|call| call.args.iter().any(wraps))
+        let calls = rule(pool)
+            .into_iter()
+            .filter(|call| {
+                call.args.iter().any(wraps)
+                    && SESSION.kernels().supports(&call.function, &call.args)
+            })
             .collect_vec();
-        let Some(call) = calls.choose(&mut rng) else {
+        let Some(call) = calls.choose(rng) else {
             continue;
         };
         let places = call.args.iter().positions(wraps).collect_vec();
-        let place = places.choose(&mut rng).copied();
+        let place = places.choose(rng).copied();
         let children = call.args.iter().enumerate().map(|(index, arg)| {
             if Some(index) == place {
                 return Some(current.clone());
             }
             let same = |built: &&BoundExpression| built.dtype().eq_ignore_nullability(arg);
             let matching = expressions.iter().filter(same).collect_vec();
-            match matching.choose(&mut rng) {
+            match matching.choose(rng) {
                 Some(built) if rng.random_range(0..4) != 0 => Some((*built).clone()),
-                _ => literal(&leaves, data, &mut rng, arg),
+                _ => literal(leaves, data, rng, arg),
             }
         });
         let Some(children) = children.collect::<Option<Vec<_>>>() else {
             continue;
         };
-        expressions.extend(bind(&call.function, children));
+        if let Some(expr) = bind(&call.function, children) {
+            return Some(expr);
+        }
     }
-    expressions.split_off(leaves.len())
+    None
 }
 
 fn literal(

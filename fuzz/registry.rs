@@ -204,21 +204,7 @@ mod builtin {
     const UTF8: DType = DType::Utf8(Nullability::Nullable);
     const VARIANT: DType = DType::Variant(Nullability::Nullable);
     const NULLABILITIES: [Nullability; 2] = [Nullability::Nullable, Nullability::NonNullable];
-    const SIZES: [Option<u32>; 4] = [None, Some(0), Some(1), Some(2)];
     const FLOATS: [PType; 3] = [PType::F16, PType::F32, PType::F64];
-    const PTYPES: [PType; 11] = [
-        PType::U8,
-        PType::U16,
-        PType::U32,
-        PType::U64,
-        PType::I8,
-        PType::I16,
-        PType::I32,
-        PType::I64,
-        PType::F16,
-        PType::F32,
-        PType::F64,
-    ];
     const STRICT: [StrictComparison; 2] = [StrictComparison::Strict, StrictComparison::NonStrict];
     const COMPARISONS: [CompareOperator; 6] = [
         CompareOperator::Eq,
@@ -319,14 +305,6 @@ mod builtin {
         let key = key.unwrap_or(MASK);
         let value = REGISTRY.dtype(u, depth)?;
         DType::map(key, value, false, u.arbitrary()?).map_err(|_| IncorrectFormat)
-    }
-
-    fn list(element: &DType, size: Option<u32>) -> DType {
-        let (element, nullable) = (Arc::new(element.clone()), Nullability::Nullable);
-        size.map_or_else(
-            || DType::List(Arc::clone(&element), nullable),
-            |size| DType::FixedSizeList(Arc::clone(&element), size, nullable),
-        )
     }
 
     fn not(pool: &[DType]) -> Vec<Call> {
@@ -493,24 +471,24 @@ mod builtin {
 
     fn list_contains(pool: &[DType]) -> Vec<Call> {
         let calls = pool.iter().map(|any| {
+            let list = DType::List(Arc::new(any.clone()), Nullability::Nullable);
             let shape = vx::list_contains(hole(), hole());
-            call(shape, vec![list(any, None), any.clone()])
+            call(shape, vec![list, any.clone()])
         });
         calls.collect()
     }
 
-    fn list_sum(_: &[DType]) -> Vec<Call> {
-        let calls = iproduct!(PTYPES, NULLABILITIES, SIZES).map(|(ptype, nullability, size)| {
-            let element = DType::Primitive(ptype, nullability);
-            call(vx::list_sum(hole()), vec![list(&element, size)])
-        });
-        calls.collect()
+    fn list_sum(pool: &[DType]) -> Vec<Call> {
+        let list = |dtype: &DType| match dtype {
+            DType::List(element, _) | DType::FixedSizeList(element, ..) => element.is_primitive(),
+            _ => false,
+        };
+        over(pool, list, vx::list_sum(hole()), 1)
     }
 
     fn list_length(pool: &[DType]) -> Vec<Call> {
-        let calls = iproduct!(pool, SIZES)
-            .map(|(any, size)| call(vx::list_length(hole()), vec![list(any, size)]));
-        calls.collect()
+        let list = |dtype: &DType| matches!(dtype, DType::List(..) | DType::FixedSizeList(..));
+        over(pool, list, vx::list_length(hole()), 1)
     }
 
     fn byte_length(_: &[DType]) -> Vec<Call> {
@@ -546,7 +524,9 @@ mod temporal {
             TimeUnit::Nanoseconds,
         ])?;
         let has_time_zone: bool = u.arbitrary()?;
-        let time_zone = has_time_zone.then(|| Arc::from("UTC"));
+        let time_zone = has_time_zone
+            .then(|| u.choose(&ZONES).map(|zone| Arc::from(*zone)))
+            .transpose()?;
         let timestamp = Timestamp::new_with_tz(unit, time_zone, u.arbitrary()?);
         Ok(DType::Extension(timestamp.erased()))
     }

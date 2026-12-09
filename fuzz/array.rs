@@ -244,12 +244,17 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
         let next = advance(&input, step, &mut ctx)?;
         let expected = select(&reference, step, &mut ctx)?;
         let expected = canonicalize(&expected, &mut ctx)?;
+        assert_array_eq(&expected, &next, number, &mut ctx)?;
         aggregates(&expected, &next, number, &mut ctx)?;
         plain = if step.takes_nulls() {
-            assert_array_eq(&expected, &next, number, &mut ctx)?;
-            let same = expected.dtype() == array.dtype();
-            same.then(|| evaluate(&expected, &expression, &mut ctx).ok())
-                .flatten()
+            if expected.dtype() == array.dtype() {
+                let expected = evaluate(&expected, &expression, &mut ctx);
+                let actual = evaluate(&next, &expression, &mut ctx);
+                agree(&expected, actual, "input after step", number, &mut ctx)?;
+                expected.ok()
+            } else {
+                None
+            }
         } else if let Some(result) = plain {
             let result = select(&result, step, &mut ctx)?;
             let result = canonicalize(&result, &mut ctx)?;
@@ -262,11 +267,6 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
                 let name = "selection over lazy result";
                 agree(&Ok(result.clone()), pushed, name, number, &mut ctx)?;
             }
-            Some(result)
-        } else {
-            None
-        };
-        if let Some(result) = &plain {
             let actual = evaluate(&next, &expression, &mut ctx);
             agree(
                 &Ok(result.clone()),
@@ -275,7 +275,10 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
                 number,
                 &mut ctx,
             )?;
-        }
+            Some(result)
+        } else {
+            None
+        };
         (input, reference) = (next, expected);
     }
 
