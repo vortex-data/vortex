@@ -84,6 +84,7 @@
     "widen_decimal": 9
   },
   "vortex-arrow": {
+    "null_buffer": 3,
     "to_arrow": 148
   },
   "vortex-buffer": {
