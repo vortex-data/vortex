@@ -15,6 +15,8 @@ use vortex_array::arrays::patched::integer_patches_id;
 use vortex_decimal_byte_parts::decimal_byte_parts_v2_id;
 use vortex_fastlanes::bitpacked_v2_id;
 use vortex_fastlanes::for_v2_id;
+use vortex_pivco::pivco_id;
+use vortex_pivco::pow2bin_id;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_set::HashSet;
 
@@ -131,8 +133,9 @@ impl CompressionMode {
         match self {
             Self::All | Self::Default | Self::Compact => Vec::new(),
             // Multi-part DecimalByteParts arrays, FoR arrays with per-chunk references,
-            // BitPacked arrays with per-block bit widths and Patched arrays have no CUDA decode
-            // kernel. Without Patched, patches stay inside the encodings, which CUDA decodes.
+            // BitPacked arrays with per-block bit widths, Patched arrays, and PIVCO arrays have no
+            // CUDA decode kernel. Without Patched, patches stay inside the encodings, which CUDA
+            // decodes.
             Self::Cuda => vec![
                 decimal_byte_parts_v2_id(),
                 for_v2_id(),
@@ -140,6 +143,8 @@ impl CompressionMode {
                 bool_patches_id(),
                 integer_patches_id(),
                 float_patches_id(),
+                pivco_id(),
+                pow2bin_id(),
             ],
         }
     }

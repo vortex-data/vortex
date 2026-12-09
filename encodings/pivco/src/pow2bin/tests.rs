@@ -404,6 +404,7 @@ fn test_pivco_metadata_golden() {
             block_shift: 12,
             tree_bytes: vec![1, 0, 0, 0, 1],
             has_validity: true,
+            features: 0,
         }
         .encode_to_vec(),
     );
@@ -854,6 +855,7 @@ fn test_rejects_tree_symbols_exceeding_dtype_width() -> VortexResult<()> {
             block_shift: 10,
             tree_bytes: tree.to_bytes(),
             has_validity: false,
+            features: 0,
         };
         let bufs = [
             BufferHandle::new_host(hdr.freeze()),
@@ -1088,6 +1090,7 @@ fn test_deserialize_rejects_usize_max_len_without_overflow() -> VortexResult<()>
         block_shift: u32::from(block_shift),
         tree_bytes: EMPTY_TREE_BYTES.to_vec(),
         has_validity: false,
+        features: 0,
     };
     let empty_buf = BufferHandle::new_host(
         ByteBufferMut::with_capacity_aligned(0, Alignment::of::<u64>()).freeze(),
@@ -1558,6 +1561,47 @@ fn test_compare_edge_cases_shift13_u64_and_root_tail_mask() -> VortexResult<()> 
             CompareMode::TOTAL_ORDER,
         )?;
         assert_arrays_eq!(actual, expected, &mut ctx);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_deserialize_rejects_unsupported_format_features() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let prim = PrimitiveArray::from_iter((0..64u32).map(|i| i % 5));
+    let enc = Pow2Bin::encode_with_options(&prim, PivcoOptions::pha(), &mut ctx)?.into_array();
+    let ser = Pow2BinPlugin
+        .serialize(&enc, &SESSION)?
+        .vortex_expect("serialize");
+    let base_meta = Pow2BinMetadata::decode(ser.metadata.as_slice())?;
+    assert_eq!(base_meta.features, 0);
+
+    let bufs: Vec<BufferHandle> = ser
+        .buffers
+        .into_iter()
+        .map(BufferHandle::new_host)
+        .collect();
+    for bad_features in [1u64, 1u64 << 63] {
+        let bad_meta = Pow2BinMetadata {
+            features: bad_features,
+            ..base_meta.clone()
+        };
+        assert!(
+            Pow2BinPlugin
+                .deserialize(
+                    ArrayDeserialization::new(
+                        crate::pow2bin_id(),
+                        enc.dtype(),
+                        enc.len(),
+                        &bad_meta.encode_to_vec(),
+                        &bufs,
+                        &[],
+                    ),
+                    &SESSION,
+                )
+                .is_err(),
+            "expected features={bad_features:#x} to be rejected"
+        );
     }
     Ok(())
 }

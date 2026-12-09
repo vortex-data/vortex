@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use pivco::DEFAULT_BLOCK_SHIFT;
 use pivco::EMPTY_TREE_BYTES;
+use pivco::FormatFeatures;
 use pivco::IntTree;
 use pivco::MAX_BLOCK_SHIFT;
 use pivco::MIN_BLOCK_SHIFT;
@@ -103,6 +104,14 @@ impl ArrayPlugin for Pow2BinPlugin {
         );
 
         let metadata = Pow2BinMetadata::decode(metadata)?;
+        // Check format feature bits first: an unsupported bit can change how every other field
+        // and buffer is laid out.
+        let features =
+            FormatFeatures::from_bits(metadata.features).map_err(|e| vortex_err!("{e}"))?;
+        vortex_ensure!(
+            features.is_empty(),
+            "Pow2BinArray does not support pivco format features {features:?}"
+        );
         let block_shift = u8::try_from(metadata.block_shift)?;
         vortex_ensure!(
             (MIN_BLOCK_SHIFT..=MAX_BLOCK_SHIFT).contains(&block_shift),

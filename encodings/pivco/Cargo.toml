@@ -40,3 +40,7 @@ vortex-array = { workspace = true, features = ["_test-harness-hegel"] }
 [[bench]]
 name = "pivco"
 harness = false
+
+[[bench]]
+name = "pow2bin"
+harness = false

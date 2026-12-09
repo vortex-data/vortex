@@ -197,7 +197,8 @@
     "scalar": 4
   },
   "vortex-pivco": {
-    "pivco": 4
+    "pivco": 4,
+    "pow2bin": 32
   },
   "vortex-row": {
     "row_encode": 5

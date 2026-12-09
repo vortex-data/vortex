@@ -113,6 +113,11 @@ pub struct Pow2BinMetadata {
     /// Whether child 0 is a serialized validity bitmap array.
     #[prost(bool, tag = "5")]
     pub has_validity: bool,
+    /// `pivco` wire-format feature bits (`pivco::FormatFeatures`) the buffers depend on.
+    ///
+    /// Readers reject any bit they do not support before reading a buffer. Writers set none.
+    #[prost(uint64, tag = "6")]
+    pub features: u64,
 }
 
 /// A [`Pow2Bin`]-encoded Vortex array.
@@ -537,6 +542,7 @@ impl Pow2BinData {
             block_shift: u32::from(self.block_shift),
             tree_bytes: self.tree_bytes.to_vec(),
             has_validity,
+            features: 0,
         }
     }
 
