@@ -383,7 +383,8 @@ impl ActiveRun {
     fn new(encoder: Box<dyn DictEncoder>, max_len: usize) -> Self {
         Self {
             encoder,
-            referenced: BitBufferMut::new_unset(max_len),
+            // Encoders always admit the first entry, even when `max_len == 0`.
+            referenced: BitBufferMut::new_unset(max_len.max(1)),
         }
     }
 }
@@ -1090,22 +1091,37 @@ mod tests {
     }
 
     /// Each dictionary run starts with a fresh referenced bitmap when the previous run splits.
-    #[test]
-    fn test_values_definedness_resets_across_dictionary_runs() -> VortexResult<()> {
+    #[rstest]
+    #[case::two_entries(
+        2,
+        &["a", "b", "c", "d"],
+        &[true, false, false, true],
+        &[(&["a", "b"][..], &[true, false][..]), (&["c", "d"][..], &[false, true][..])],
+    )]
+    #[case::zero_max_len(
+        0,
+        &["a", "b"],
+        &[true, false],
+        &[(&["a"][..], &[true][..]), (&["b"][..], &[false][..])],
+    )]
+    fn test_values_definedness_resets_across_dictionary_runs(
+        #[case] max_len: usize,
+        #[case] input: &[&str],
+        #[case] defined: &[bool],
+        #[case] expected: &[(&[&str], &[bool])],
+    ) -> VortexResult<()> {
         let mut state = DictStreamState::new(
             None,
             DictConstraints {
                 max_bytes: 1024,
-                max_len: 2,
+                max_len,
             },
         );
 
-        // Run 1 holds ["a", "b"] with only code 0 referenced; run 2 holds ["c", "d"] with only
-        // code 1 referenced.
-        let chunk = VarBinArray::from(vec!["a", "b", "c", "d"]).into_array();
+        let chunk = VarBinArray::from(input.to_vec()).into_array();
         let defined = Definedness::try_new(
-            Mask::new_true(4),
-            Mask::from_iter([true, false, false, true]),
+            Mask::new_true(input.len()),
+            Mask::from_iter(defined.iter().copied()),
         )?;
         let mut labeler = DictChunkLabeler::new(SequenceId::root().advance());
         let mut ctx = SESSION.create_execution_ctx();
@@ -1120,27 +1136,22 @@ mod tests {
                 DictionaryChunk::Codes(_) => None,
             })
             .collect();
-        assert_eq!(value_chunks.len(), 2);
+        assert_eq!(value_chunks.len(), expected.len());
 
-        assert_arrays_eq!(
-            value_chunks[0].array(),
-            VarBinViewArray::from_iter_str(["a", "b"]),
-            &mut ctx
-        );
-        assert_eq!(
-            value_chunks[0].definedness(),
-            &Definedness::try_new(Mask::from_iter([true, false]), Mask::new_true(2))?
-        );
-
-        assert_arrays_eq!(
-            value_chunks[1].array(),
-            VarBinViewArray::from_iter_str(["c", "d"]),
-            &mut ctx
-        );
-        assert_eq!(
-            value_chunks[1].definedness(),
-            &Definedness::try_new(Mask::from_iter([false, true]), Mask::new_true(2))?
-        );
+        for (actual, &(expected_values, expected_present)) in value_chunks.iter().zip(expected) {
+            assert_arrays_eq!(
+                actual.array(),
+                VarBinViewArray::from_iter_str(expected_values.iter().copied()),
+                &mut ctx
+            );
+            assert_eq!(
+                actual.definedness(),
+                &Definedness::try_new(
+                    Mask::from_iter(expected_present.iter().copied()),
+                    Mask::new_true(expected_values.len()),
+                )?
+            );
+        }
         Ok(())
     }
 
