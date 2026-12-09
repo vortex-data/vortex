@@ -48,14 +48,31 @@ pub(super) struct SelectedScheme {
     /// Compressed output already produced during a full-input trial over `data`, which
     /// `choose_and_compress` can reuse instead of running the scheme a second time.
     pub(super) output: Option<ArrayRef>,
+    /// Second-best candidate scheme and its score, used as a fallback if a sampled winner's
+    /// actual full-array compression ratio collapses below it.
+    pub(super) runner_up: Option<(&'static dyn Scheme, EstimateScore, Option<ArrayRef>)>,
 }
 
-/// Returns `true` if `score` beats the current best estimate.
-fn is_better_score(
-    score: EstimateScore,
-    best: Option<&(&'static dyn Scheme, EstimateScore, Option<ArrayRef>)>,
-) -> bool {
-    score.is_valid() && best.is_none_or(|(_, best_score, _)| score.beats(*best_score))
+/// Updates `best` and `runner_up` with a newly evaluated candidate.
+fn record_candidate(
+    candidate: (&'static dyn Scheme, EstimateScore, Option<ArrayRef>),
+    best: &mut Option<(&'static dyn Scheme, EstimateScore, Option<ArrayRef>)>,
+    runner_up: &mut Option<(&'static dyn Scheme, EstimateScore, Option<ArrayRef>)>,
+) {
+    if !candidate.1.is_valid() {
+        return;
+    }
+    if best
+        .as_ref()
+        .is_none_or(|(_, best_score, _)| candidate.1.beats(*best_score))
+    {
+        *runner_up = best.replace(candidate);
+    } else if runner_up
+        .as_ref()
+        .is_none_or(|(_, runner_score, _)| candidate.1.beats(*runner_score))
+    {
+        *runner_up = Some(candidate);
+    }
 }
 
 impl CascadingCompressor {
@@ -102,6 +119,7 @@ impl CascadingCompressor {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<SelectedScheme>> {
         let mut best: Option<(&'static dyn Scheme, EstimateScore, Option<ArrayRef>)> = None;
+        let mut runner_up: Option<(&'static dyn Scheme, EstimateScore, Option<ArrayRef>)> = None;
         let mut deferred: Vec<(&'static dyn Scheme, DeferredEstimate)> = Vec::new();
         // The first `AlwaysUse` scheme is the default, which the other candidates have to beat.
         let mut default: Option<&'static dyn Scheme> = None;
@@ -118,10 +136,7 @@ impl CascadingCompressor {
                     }
                     CompressionEstimate::Verdict(EstimateVerdict::Ratio(ratio)) => {
                         let score = EstimateScore::FiniteCompression(ratio);
-
-                        if is_better_score(score, best.as_ref()) {
-                            best = Some((scheme, score, None));
-                        }
+                        record_candidate((scheme, score, None), &mut best, &mut runner_up);
                     }
                     CompressionEstimate::Deferred(deferred_estimate) => {
                         deferred.push((scheme, deferred_estimate));
@@ -137,6 +152,7 @@ impl CascadingCompressor {
                     scheme: default,
                     estimate: WinnerEstimate::AlwaysUse,
                     output: None,
+                    runner_up: None,
                 }));
             }
             // Otherwise it competes on a sample, after the candidates that already have scores, so
@@ -169,9 +185,7 @@ impl CascadingCompressor {
                         default_output = output.clone();
                     }
 
-                    if is_better_score(score, best.as_ref()) {
-                        best = Some((scheme, score, output));
-                    }
+                    record_candidate((scheme, score, output), &mut best, &mut runner_up);
                 }
                 DeferredEstimate::Callback(callback) => {
                     match callback(self, data, threshold, compress_ctx.clone(), exec_ctx)? {
@@ -181,14 +195,12 @@ impl CascadingCompressor {
                                 scheme,
                                 estimate: WinnerEstimate::AlwaysUse,
                                 output: None,
+                                runner_up: None,
                             }));
                         }
                         EstimateVerdict::Ratio(ratio) => {
                             let score = EstimateScore::FiniteCompression(ratio);
-
-                            if is_better_score(score, best.as_ref()) {
-                                best = Some((scheme, score, None));
-                            }
+                            record_candidate((scheme, score, None), &mut best, &mut runner_up);
                         }
                     }
                 }
@@ -202,11 +214,13 @@ impl CascadingCompressor {
                 scheme,
                 estimate: WinnerEstimate::Score(score),
                 output,
+                runner_up,
             }),
             None => default.map(|scheme| SelectedScheme {
                 scheme,
                 estimate: WinnerEstimate::AlwaysUse,
                 output: default_output,
+                runner_up: None,
             }),
         })
     }

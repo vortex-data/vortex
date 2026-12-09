@@ -505,6 +505,7 @@ impl CascadingCompressor {
         };
         let winner = selected.scheme;
         let winner_estimate = selected.estimate;
+        let winner_had_output = selected.output.is_some();
 
         // Run the winning scheme's `encode` and compress the children it registers, unless an
         // estimate already produced its complete output. On failure, emit an ERROR event carrying
@@ -527,6 +528,29 @@ impl CascadingCompressor {
                         );
                     })?
             }
+        };
+
+        // If a sampled winner's actual full-array compression ratio collapses below the
+        // runner-up's estimated ratio (e.g. sampling underestimated ALP's patch rate), try the
+        // runner-up and keep whichever output is smaller.
+        let compressed = if !compress_ctx.is_sample()
+            && !winner_had_output
+            && let Some((fallback_scheme, fallback_score, fallback_output)) = selected.runner_up
+            && compressed.nbytes() > 0
+            && fallback_score.beats(EstimateScore::FiniteCompression(
+                before_nbytes as f64 / compressed.nbytes() as f64,
+            )) {
+            let candidate = match fallback_output {
+                Some(output) => output,
+                None => self.compress_with_scheme(fallback_scheme, &data, &compress_ctx, exec_ctx)?,
+            };
+            if candidate.nbytes() < compressed.nbytes() {
+                candidate
+            } else {
+                compressed
+            }
+        } else {
+            compressed
         };
 
         // The winner was picked on estimates. A trial output is measured, so it wins when smaller.
