@@ -11047,6 +11047,7 @@ dependencies = [
  "vortex-cloud",
  "vortex-datetime-parts",
  "vortex-decimal-byte-parts",
+ "vortex-delta",
  "vortex-edition",
  "vortex-elias-fano",
  "vortex-enum",
@@ -11652,6 +11653,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "vortex-delta"
+version = "0.1.0"
+dependencies = [
+ "fastlanes",
+ "num-traits",
+ "prost 0.14.6",
+ "rand 0.10.4",
+ "rstest",
+ "vortex-aggregates",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-fastlanes",
+ "vortex-mask",
+ "vortex-session",
+ "vortex-zigzag",
+]
+
+[[package]]
 name = "vortex-duckdb"
 version = "0.1.0"
 dependencies = [
@@ -11861,6 +11881,7 @@ dependencies = [
  "vortex-bytebool",
  "vortex-datetime-parts",
  "vortex-decimal-byte-parts",
+ "vortex-delta",
  "vortex-edition",
  "vortex-error",
  "vortex-expr",
