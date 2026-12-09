@@ -39,6 +39,10 @@ vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-hegel = { workspace = true }
 
 [[bench]]
+name = "aggregate_approx_distinct"
+harness = false
+
+[[bench]]
 name = "aggregate_definedness"
 harness = false
 

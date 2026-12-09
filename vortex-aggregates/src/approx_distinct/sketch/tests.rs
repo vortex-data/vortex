@@ -4,12 +4,12 @@
 use std::ops::Range;
 
 use rstest::rstest;
+use vortex_array::test_harness::check_metadata;
 use vortex_error::VortexResult;
 
 use super::HyperLogLog;
 use super::MAX_PRECISION;
 use super::MIN_PRECISION;
-use vortex_array::test_harness::check_metadata;
 
 const PRECISION: u8 = 12;
 
