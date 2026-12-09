@@ -22,7 +22,6 @@ use vortex_aggregates::nan_count::nan_count;
 use vortex_aggregates::null_count::null_count;
 use vortex_array::ArrayEq;
 use vortex_array::ArrayRef;
-use vortex_array::Canonical;
 use vortex_array::EqMode;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -242,8 +241,7 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
     for (index, step) in steps.iter().enumerate() {
         let number = index + 2;
         let next = advance(&input, step, &mut ctx)?;
-        let expected = select(&reference, step, &mut ctx)?;
-        let expected = canonicalize(&expected, &mut ctx)?;
+        let expected = select_canonical(&reference, step, &mut ctx)?;
         assert_array_eq(&expected, &next, number, &mut ctx)?;
         aggregates(&expected, &next, number, &mut ctx)?;
         plain = if step.takes_nulls() {
@@ -256,8 +254,7 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
                 None
             }
         } else if let Some(result) = plain {
-            let result = select(&result, step, &mut ctx)?;
-            let result = canonicalize(&result, &mut ctx)?;
+            let result = select_canonical(&result, step, &mut ctx)?;
             if !matches!(step, Step::Compress(_)) {
                 let lazy = must(input.clone().apply_bound(&expression))?;
                 let pushed = select(&lazy, step, &mut ctx)?;
@@ -375,7 +372,7 @@ fn advance(input: &ArrayRef, step: &Step, ctx: &mut ExecutionCtx) -> VortexFuzzR
 
 #[expect(clippy::result_large_err)]
 fn canonicalize(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexFuzzResult<ArrayRef> {
-    Ok(must(array.clone().execute::<Canonical>(ctx))?.into_array())
+    Ok(must(array.clone().execute::<RecursiveCanonical>(ctx))?.0.into_array())
 }
 
 fn evaluate(
@@ -387,16 +384,35 @@ fn evaluate(
     Ok(applied.execute::<RecursiveCanonical>(ctx)?.0.into_array())
 }
 
+fn take_indices(indices: &[Option<u64>]) -> ArrayRef {
+    if indices.contains(&None) {
+        PrimitiveArray::from_option_iter(indices.iter().copied()).into_array()
+    } else {
+        PrimitiveArray::from_iter(indices.iter().flatten().copied()).into_array()
+    }
+}
+
+#[expect(clippy::result_large_err)]
+fn select_canonical(
+    array: &ArrayRef,
+    step: &Step,
+    ctx: &mut ExecutionCtx,
+) -> VortexFuzzResult<ArrayRef> {
+    let selected = match step {
+        Step::Slice(range) => array.slice(range.clone()),
+        Step::Take(indices) => array.take(take_indices(indices)),
+        Step::Filter(mask) => array.filter(mask.clone()),
+        Step::Compress(_) => return Ok(array.clone()),
+    };
+    canonicalize(&must(selected)?, ctx)
+}
+
 #[expect(clippy::result_large_err)]
 fn select(array: &ArrayRef, step: &Step, ctx: &mut ExecutionCtx) -> VortexFuzzResult<ArrayRef> {
     let selected = match step {
         Step::Slice(range) => array.slice(range.clone()),
         Step::Take(indices) => {
-            let indices = if indices.contains(&None) {
-                PrimitiveArray::from_option_iter(indices.iter().copied()).into_array()
-            } else {
-                PrimitiveArray::from_iter(indices.iter().flatten().copied()).into_array()
-            };
+            let indices = take_indices(indices);
             let compressor = BtrBlocksCompressor::from_session(&SESSION);
             array.take(must(compressor.compress(&indices, ctx))?)
         }
