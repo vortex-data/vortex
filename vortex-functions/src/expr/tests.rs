@@ -15,12 +15,14 @@ use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::dtype::extension::ForeignExtDType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::lit;
 use vortex_expr::root;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 use super::between;
 use super::contiguous_integer_bounds;
@@ -28,7 +30,7 @@ use super::in_list;
 use super::in_list_of;
 use crate::between::BetweenOptions;
 use crate::between::StrictComparison;
-use crate::list_contains::ListContains;
+use crate::list_contains::InList;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -174,7 +176,7 @@ fn in_list_of_non_contiguous_sorts_dedups_and_strips_unused_nullability() -> Vor
         vec![i64::MIN.into(), 2i64.into(), 10i64.into()],
     )?;
 
-    assert!(a.is::<ListContains>());
+    assert!(a.is::<InList>());
     assert_eq!(a, b);
     let expected_list = Scalar::list(
         Arc::new(DType::Primitive(PType::I64, Nullability::NonNullable)),
@@ -209,7 +211,7 @@ fn in_list_of_with_nulls_keeps_sql_null_semantics() -> VortexResult<()> {
             2i64.into(),
         ],
     )?;
-    assert!(expr.is::<ListContains>());
+    assert!(expr.is::<InList>());
 
     let expected_list = Scalar::list(
         Arc::new(DType::Primitive(PType::I64, Nullability::Nullable)),
@@ -240,7 +242,7 @@ fn in_list_of_empty_list() -> VortexResult<()> {
         DType::Primitive(PType::U64, Nullability::Nullable),
         vec![],
     )?;
-    assert!(expr.is::<ListContains>());
+    assert!(expr.is::<InList>());
 
     let expected_list = Scalar::list(
         Arc::new(DType::Primitive(PType::U64, Nullability::NonNullable)),
@@ -259,6 +261,22 @@ fn in_list_of_empty_list() -> VortexResult<()> {
 }
 
 #[test]
+fn in_list_of_preserves_nullable_only_element_dtype() -> VortexResult<()> {
+    static ID: CachedId = CachedId::new("test.foreign");
+    let storage = DType::Primitive(PType::I32, Nullability::Nullable);
+    let ext = ForeignExtDType::from_parts(*ID, vec![], storage)?;
+    let element =
+        Scalar::try_extension_ref(ext.clone(), Scalar::primitive(1i32, Nullability::Nullable))?;
+    for elements in [vec![], vec![element]] {
+        let dtype = DType::Extension(ext.clone());
+        let expr = in_list_of(root(), dtype.clone(), elements.clone())?;
+        let expected = Scalar::list(Arc::new(dtype), elements, Nullability::NonNullable);
+        assert_eq!(expr, in_list(root(), lit(expected)));
+    }
+    Ok(())
+}
+
+#[test]
 fn in_list_of_non_integer_and_mismatched_dtype() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let strings = in_list_of(
@@ -266,7 +284,7 @@ fn in_list_of_non_integer_and_mismatched_dtype() -> VortexResult<()> {
         DType::Utf8(Nullability::NonNullable),
         vec!["b".into(), "a".into(), "b".into()],
     )?;
-    assert!(strings.is::<ListContains>());
+    assert!(strings.is::<InList>());
     let needles = VarBinViewArray::from_iter_nullable_str([Some("a"), Some("c"), None]);
     assert_arrays_eq!(
         needles.into_array().apply(&strings)?,

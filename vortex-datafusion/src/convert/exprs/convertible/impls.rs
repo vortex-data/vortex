@@ -244,11 +244,11 @@ impl<'a> BuiltInConverter<'a> for ConvertBinary {
             ));
         }
 
-        if !supported_data_types(&left_type) || !supported_data_types(&right_type) {
-            return Ok(None);
-        }
-
         if !matches!(operator, BinaryOperator::Compare(_)) {
+            if !supported_data_types(&left_type) || !supported_data_types(&right_type) {
+                return Ok(None);
+            }
+
             let children = vec![Child::new(expr.left()), Child::new(expr.right())];
             let convertible = ConvertBinary {
                 operator,
@@ -261,6 +261,16 @@ impl<'a> BuiltInConverter<'a> for ConvertBinary {
 
         let left_lit = recognize_literal(expr.left(), expr.right(), ctx.schema)?;
         let right_lit = recognize_literal(expr.right(), expr.left(), ctx.schema)?;
+        if !supports_comparison_operand(&left_type, ctx, || match &left_lit {
+            Some((_, field)) => Ok(Arc::clone(field)),
+            None => expr.left().return_field(ctx.schema),
+        })? || !supports_comparison_operand(&right_type, ctx, || match &right_lit {
+            Some((_, field)) => Ok(Arc::clone(field)),
+            None => expr.right().return_field(ctx.schema),
+        })? {
+            return Ok(None);
+        }
+
         let (children, left, right) = match (left_lit, right_lit) {
             (Some(_), Some(_)) => {
                 vortex_panic!("Both binary operands cannot inherit extension metadata")
@@ -750,7 +760,11 @@ impl<'a> BuiltInConverter<'a> for ConvertInList {
         _type_hint: Option<&Field>,
     ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         let value_type = expr.expr().data_type(ctx.schema)?;
-        if expr.is_empty() || !supported_data_types(&value_type) {
+        if expr.is_empty()
+            || !supports_comparison_operand(&value_type, ctx, || {
+                expr.expr().return_field(ctx.schema)
+            })?
+        {
             return Ok(None);
         }
 
@@ -916,11 +930,15 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertGetField<'a> {
             source = get_item(name, source);
         }
 
-        // Plugin exporters can encode equal values differently, so an extension-storage read
-        // stays in DataFusion when the selected field needs a plugin exporter.
-        if reads_extension_storage && !ctx.session.arrow().exports_without_plugins(&field) {
+        // The input dtype check does not inspect extension storage. Reject a field from storage
+        // if its dtype is unsupported or a plugin could encode equal values differently.
+        if reads_extension_storage
+            && (ctx.arrow_dtype(&field)?.is_none()
+                || !ctx.session.arrow().exports_without_plugins(&field))
+        {
             return Ok(None);
         }
+
         Ok(Some(source))
     }
 }
@@ -1546,6 +1564,23 @@ fn compares_float_bits(left: &DataType, right: &DataType) -> Option<bool> {
     }
 }
 
+fn supports_comparison_operand(
+    data_type: &DataType,
+    ctx: &Ctx,
+    return_field: impl FnOnce() -> DFResult<FieldRef>,
+) -> DFResult<bool> {
+    // Arrow uses FixedSizeBinary for UUID. Only an imported extension, not plain bytes, has
+    // supported native comparison semantics.
+    if matches!(data_type, DataType::FixedSizeBinary(_)) {
+        let field = return_field()?;
+        return Ok(ctx
+            .arrow_dtype(&field)?
+            .is_some_and(|dtype| dtype.is_extension()));
+    }
+
+    Ok(supported_data_types(data_type))
+}
+
 pub(in crate::convert::exprs) fn supported_data_types(dt: &DataType) -> bool {
     use DataType::*;
 
@@ -1565,7 +1600,7 @@ pub(in crate::convert::exprs) fn supported_data_types(dt: &DataType) -> bool {
 
     let is_supported = dt.is_null()
         || dt.is_numeric()
-        || dt.is_binary()
+        || (dt.is_binary() && !matches!(dt, FixedSizeBinary(_)))
         || dt.is_string()
         || matches!(
             dt,

@@ -28,7 +28,6 @@ arc-swap = { workspace = true }
 arcref = { workspace = true }
 arrow-buffer = { workspace = true }
 bytes = { workspace = true }
-cfg-if = { workspace = true }
 enum-iterator = { workspace = true }
 fearless_simd = { workspace = true }
 fearless_simd_macros = { workspace = true }
@@ -92,6 +91,7 @@ rstest = { workspace = true }
 serde_json = { workspace = true }
 serde_test = { workspace = true }
 test-with = { workspace = true }
+vortex-aggregates = { path = "../vortex-aggregates" }
 vortex-array = { path = ".", features = [
     "_test-harness",
     "table-display",
@@ -100,29 +100,18 @@ vortex-array = { path = ".", features = [
 vortex-bench-support = { workspace = true }
 # Path-only to avoid a publish cycle with vortex-functions -> vortex-array.
 vortex-functions = { path = "../vortex-functions" }
+vortex-hegel = { workspace = true }
 
 [[bench]]
 name = "array_drop"
 harness = false
 
 [[bench]]
+name = "recursive_decode"
+harness = false
+
+[[bench]]
 name = "block_program"
-harness = false
-
-[[bench]]
-name = "aggregate_max"
-harness = false
-
-[[bench]]
-name = "aggregate_sum"
-harness = false
-
-[[bench]]
-name = "aggregate_grouped"
-harness = false
-
-[[bench]]
-name = "aggregate_definedness"
 harness = false
 
 [[bench]]
@@ -317,10 +306,6 @@ name = "widen_decimal"
 harness = false
 
 [[bench]]
-name = "run_end_null_count"
-harness = false
-
-[[bench]]
 name = "primitive_majority_candidate"
 harness = false
 
@@ -338,10 +323,6 @@ harness = false
 
 [[bench]]
 name = "run_end_filter"
-harness = false
-
-[[bench]]
-name = "run_end_sum"
 harness = false
 
 [[bench]]

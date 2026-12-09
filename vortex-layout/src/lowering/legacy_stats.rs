@@ -33,7 +33,7 @@ use vortex_scan::plan::optimizer::PlanRuleSet;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-use crate::layouts::zoned::legacy_stats_to_aggregates;
+use crate::layouts::zoned::legacy_stats::legacy_stats_to_aggregates;
 
 const DATA: usize = 0;
 const ZONES: usize = 1;

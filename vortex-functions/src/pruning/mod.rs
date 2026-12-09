@@ -5,10 +5,10 @@
 
 use std::cmp::Ordering;
 
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
+use vortex_aggregates::null_count::NullCount;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::StringLike;
@@ -49,6 +49,7 @@ use crate::dynamic::DynamicComparison;
 use crate::expr::bound::dynamic_with_options;
 use crate::is_nan::IsNan;
 use crate::like::Like;
+use crate::list_contains::InList;
 use crate::list_contains::ListContains;
 use crate::list_contains::PreparedSet;
 use crate::list_contains::PreparedSetData;
@@ -75,8 +76,10 @@ pub fn initialize(session: &VortexSession) {
     stats.register_rewrite(IsNullAllNonNullStatsRewrite);
     stats.register_rewrite(IsNullAllNullStatsRewrite);
     stats.register_rewrite(LikeStatsRewrite);
-    stats.register_rewrite(ListContainsNanCountStatsRewrite);
-    stats.register_rewrite(ListContainsAllNonNanStatsRewrite);
+    stats.register_rewrite(ListContainsNanCountStatsRewrite(ListContains.id()));
+    stats.register_rewrite(ListContainsAllNonNanStatsRewrite(ListContains.id()));
+    stats.register_rewrite(ListContainsNanCountStatsRewrite(InList.id()));
+    stats.register_rewrite(ListContainsAllNonNanStatsRewrite(InList.id()));
     stats.register_rewrite(DynamicComparisonNanCountStatsRewrite);
     stats.register_rewrite(DynamicComparisonAllNonNanStatsRewrite);
     stats.register_rewrite(DynamicExpressionStatsRewrite);
@@ -243,11 +246,11 @@ impl StatsRewriteRule for LikeStatsRewrite {
 }
 
 #[derive(Debug)]
-struct ListContainsNanCountStatsRewrite;
+struct ListContainsNanCountStatsRewrite(ScalarFnId);
 
 impl StatsRewriteRule for ListContainsNanCountStatsRewrite {
     fn scalar_fn_id(&self) -> ScalarFnId {
-        ListContains.id()
+        self.0
     }
 
     fn falsify(
@@ -260,11 +263,11 @@ impl StatsRewriteRule for ListContainsNanCountStatsRewrite {
 }
 
 #[derive(Debug)]
-struct ListContainsAllNonNanStatsRewrite;
+struct ListContainsAllNonNanStatsRewrite(ScalarFnId);
 
 impl StatsRewriteRule for ListContainsAllNonNanStatsRewrite {
     fn scalar_fn_id(&self) -> ScalarFnId {
-        ListContains.id()
+        self.0
     }
 
     fn falsify(
@@ -324,9 +327,13 @@ fn list_contains_falsify<P: NonNanProof>(
     expr: &BoundExpression,
     session: &VortexSession,
 ) -> VortexResult<Option<BoundExpression>> {
-    let options = expr.as_::<ListContains>();
-    let list = expr.child(0);
-    let needle = expr.child(1);
+    let (compare_mode, list, needle) = if let Some(&mode) = expr.as_opt::<ListContains>() {
+        (mode, expr.child(0), expr.child(1))
+    } else if let Some(&mode) = expr.as_opt::<InList>() {
+        (mode, expr.child(1), expr.child(0))
+    } else {
+        return Ok(None);
+    };
 
     // Reduction replaces a literal list with a set prepared from it.
     let elements = list
@@ -341,8 +348,7 @@ fn list_contains_falsify<P: NonNanProof>(
         return Ok(P::EMIT_UNGUARDED_REWRITES.then(|| lit(true)));
     }
 
-    let Some(stat_compare_mode) =
-        list_contains_stat_compare_mode(options.compare_mode, needle.dtype())
+    let Some(stat_compare_mode) = list_contains_stat_compare_mode(compare_mode, needle.dtype())
     else {
         return Ok(None);
     };

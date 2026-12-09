@@ -59,6 +59,23 @@ def test_write_without_edition_uses_zoned_layout(tmp_path):
     assert b"vortex.zoned" in layout_ids(path)
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_rejected_edition_write_leaves_target_untouched(tmp_path, existing):
+    path = tmp_path / "out.vortex"
+    if existing:
+        path.write_bytes(b"keep me")
+    # The default edition does not include `vortex.duration`.
+    durations = pa.table({"d": pa.array([1, 2, 3], type=pa.duration("us"))})
+
+    with pytest.raises(RuntimeError, match="vortex.duration not permitted"):
+        vx.io.write(durations, str(path))
+
+    if existing:
+        assert path.read_bytes() == b"keep me"
+    else:
+        assert not path.exists()
+
+
 def test_unknown_edition_is_rejected():
     with pytest.raises(ValueError, match="Unknown Vortex edition"):
         vx.io.VortexWriteOptions.default().with_edition("core1999.01.0")

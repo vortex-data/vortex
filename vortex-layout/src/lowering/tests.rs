@@ -4,12 +4,12 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use vortex_aggregates::max::Max;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
@@ -48,7 +48,7 @@ use crate::layouts::struct_::StructLayout;
 use crate::layouts::zoned::LegacyStatsLayoutEncoding;
 use crate::layouts::zoned::MAX_IS_TRUNCATED;
 use crate::layouts::zoned::ZonedLayout;
-use crate::layouts::zoned::legacy_stats_to_aggregates;
+use crate::layouts::zoned::legacy_stats::legacy_stats_to_aggregates;
 use crate::layouts::zoned::zone_map::ZoneMap;
 use crate::lowering::LegacyStats;
 use crate::lowering::*;

@@ -8,13 +8,17 @@
       "single_encoding_throughput": 5.819,
       "take_union": 3.473
     },
+    "vortex-aggregates": {
+      "aggregate_grouped": 3.823,
+      "aggregate_max": 3.586,
+      "aggregate_sum": 3.199,
+      "run_end_null_count": 3.881,
+      "run_end_sum": 2.468
+    },
     "vortex-alp": {
       "alp_compress": 5.189
     },
     "vortex-array": {
-      "aggregate_grouped": 3.823,
-      "aggregate_max": 3.586,
-      "aggregate_sum": 3.199,
       "binary_ops": 2.881,
       "cast_decimal": 2.634,
       "cast_primitive": 2.705,
@@ -46,8 +50,6 @@
       "run_end_decode": 3.32,
       "run_end_decode_primitive": 2.917,
       "run_end_filter": 2.833,
-      "run_end_null_count": 3.881,
-      "run_end_sum": 2.468,
       "run_end_take": 2.804,
       "scalar_at_struct": 2.614,
       "scalar_construction": 2.492,

@@ -82,15 +82,15 @@ impl Scheme for FixedSizeListSparseScheme {
 
     /// Competes against dense element compression on the shared sample. When the sample hits only
     /// nulls (such as very sparse lists), falls back to the validity-based ratio so sparse
-    /// encoding can still be chosen. Skips when already compressing a sample so nested nullable
-    /// fixed-size lists do not branch exponentially during outer sample trials.
+    /// encoding can still be chosen. Skips inside a trial so nested nullable fixed-size lists do not
+    /// branch exponentially during outer trials.
     fn expected_compression_ratio(
         &self,
         data: &ArrayAndStats,
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
-        if compress_ctx.is_sample() {
+        if compress_ctx.is_trial() {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         }
         let array = data.array();

@@ -26,13 +26,15 @@ use futures::stream::BoxStream;
 use futures::stream::iter;
 use futures::stream::once;
 use futures::try_join;
+use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::Dict;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::WidenArray;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::builders::dict::DictConstraints;
@@ -40,9 +42,9 @@ use vortex_array::builders::dict::DictEncoder;
 use vortex_array::builders::dict::dict_encode_by_frequency_with_constraints;
 use vortex_array::builders::dict::dict_encoder_in;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::Nullability;
-use vortex_array::dtype::PType;
+use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_buffer::BitBufferMut;
 use vortex_decimal_byte_parts::DecimalByteParts;
 use vortex_decimal_byte_parts::DecimalBytePartsArraySlotsExt;
 use vortex_error::VortexError;
@@ -51,6 +53,8 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_io::session::RuntimeSessionExt;
+use vortex_mask::AllOr;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::LayoutRef;
@@ -64,6 +68,7 @@ use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequenceId;
 use crate::sequence::SequencePointer;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStream;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
@@ -88,6 +93,9 @@ pub struct DictLayoutConstraints {
     /// dictionary stores values in. String and binary dictionaries use [`PType::U8`] when
     /// `max_len <= 256`, as
     /// [`codes_ptype_for_max_len`](vortex_array::builders::dict::codes_ptype_for_max_len) picks.
+    ///
+    /// [`PType::U16`]: vortex_array::dtype::PType::U16
+    /// [`PType::U8`]: vortex_array::dtype::PType::U8
     ///
     /// Vortex encoders must always produce unsigned integer codes; signed codes are only accepted for external compatibility.
     pub max_len: u16,
@@ -316,12 +324,9 @@ impl LayoutStrategy for DictStrategy {
 }
 
 enum DictionaryChunk {
-    Codes {
-        seq_id: SequenceId,
-        codes: ArrayRef,
-        codes_ptype: PType,
-    },
-    Values((SequenceId, ArrayRef)),
+    /// The encoded codes, carrying the input chunk's definedness.
+    Codes(SequentialChunk),
+    Values(SequentialChunk),
 }
 
 type DictionaryStream = BoxStream<'static, VortexResult<DictionaryChunk>>;
@@ -333,16 +338,13 @@ fn dict_encode_stream(
     mut exec_ctx: ExecutionCtx,
 ) -> DictionaryStream {
     Box::pin(try_stream! {
-        let mut state = DictStreamState {
-            encoder: initial_encoder,
-            constraints,
-        };
+        let mut state = DictStreamState::new(initial_encoder, constraints);
 
         let input = input.peekable();
         pin_mut!(input);
 
         while let Some(item) = input.next().await {
-            let (sequence_id, chunk) = item?;
+            let (sequence_id, chunk, defined) = item?.into_parts();
 
             // labeler potentially creates sub sequences, we must
             // create it on both arms to avoid having a SequencePointer
@@ -350,7 +352,7 @@ fn dict_encode_stream(
             match input.as_mut().peek().await {
                 Some(_) => {
                     let mut labeler = DictChunkLabeler::new(sequence_id);
-                    let chunks = state.encode(&mut labeler, chunk, &mut exec_ctx)?;
+                    let chunks = state.encode(&mut labeler, chunk, defined, &mut exec_ctx)?;
                     drop(labeler);
                     for dict_chunk in chunks {
                         yield dict_chunk;
@@ -359,8 +361,8 @@ fn dict_encode_stream(
                 None => {
                     // this is the last element, encode and drain chunks
                     let mut labeler = DictChunkLabeler::new(sequence_id);
-                    let encoded = state.encode(&mut labeler, chunk, &mut exec_ctx)?;
-                    let drained = state.drain_values(&mut labeler);
+                    let encoded = state.encode(&mut labeler, chunk, defined, &mut exec_ctx)?;
+                    let drained = state.drain_values(&mut labeler)?;
                     drop(labeler);
                     for dict_chunk in encoded.into_iter().chain(drained.into_iter()) {
                         yield dict_chunk;
@@ -371,62 +373,131 @@ fn dict_encode_stream(
     })
 }
 
+struct ActiveRun {
+    encoder: Box<dyn DictEncoder>,
+    /// The values of the current dictionary run that a present, defined row references.
+    referenced: BitBufferMut,
+}
+
+impl ActiveRun {
+    fn new(encoder: Box<dyn DictEncoder>, max_len: usize) -> Self {
+        Self {
+            encoder,
+            referenced: BitBufferMut::new_unset(max_len),
+        }
+    }
+}
+
 struct DictStreamState {
-    encoder: Option<Box<dyn DictEncoder>>,
+    active: Option<ActiveRun>,
     constraints: DictConstraints,
 }
 
 impl DictStreamState {
+    fn new(encoder: Option<Box<dyn DictEncoder>>, constraints: DictConstraints) -> Self {
+        Self {
+            active: encoder.map(|encoder| ActiveRun::new(encoder, constraints.max_len)),
+            constraints,
+        }
+    }
+
     fn encode(
         &mut self,
         labeler: &mut DictChunkLabeler,
         chunk: ArrayRef,
+        defined: Definedness,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Vec<DictionaryChunk>> {
         let mut res = Vec::new();
         let mut to_be_encoded = Some(chunk);
+        // The codes of each encoded prefix take the definedness on its rows.
+        let mut row = 0;
+        let mut codes_definedness = |encoded: &ArrayRef| {
+            let start = row;
+            row += encoded.len();
+            defined.slice(start..row)
+        };
+
         while let Some(remaining) = to_be_encoded.take() {
-            match self.encoder.take() {
-                None => match start_encoding(&self.constraints, &remaining, exec_ctx)? {
-                    EncodingState::Continue((encoder, encoded)) => {
-                        let ptype = encoder.codes_ptype();
-                        res.push(labeler.codes(encoded, ptype));
-                        self.encoder = Some(encoder);
-                    }
-                    EncodingState::Done((values, encoded, unencoded)) => {
-                        // Encoder was created and consumed within start_encoding
-                        let ptype = PType::try_from(encoded.dtype())
-                            .vortex_expect("codes should be primitive");
-                        res.push(labeler.codes(encoded, ptype));
-                        res.push(labeler.values(values));
-                        to_be_encoded = Some(unencoded);
-                    }
-                },
-                Some(encoder) => {
-                    let ptype = encoder.codes_ptype();
-                    match encode_chunk(encoder, &remaining, exec_ctx)? {
-                        EncodingState::Continue((encoder, encoded)) => {
-                            res.push(labeler.codes(encoded, ptype));
-                            self.encoder = Some(encoder);
-                        }
-                        EncodingState::Done((values, encoded, unencoded)) => {
-                            res.push(labeler.codes(encoded, ptype));
-                            res.push(labeler.values(values));
-                            to_be_encoded = Some(unencoded);
-                        }
-                    }
+            let ActiveRun {
+                encoder,
+                mut referenced,
+            } = match self.active.take() {
+                Some(active) => active,
+                None => ActiveRun::new(
+                    dict_encoder_in(&remaining, &self.constraints, exec_ctx.allocator().clone()),
+                    self.constraints.max_len,
+                ),
+            };
+
+            match encode_chunk(encoder, &remaining, exec_ctx)? {
+                EncodingState::Continue((encoder, encoded)) => {
+                    let codes_defined = codes_definedness(&encoded);
+                    mark_referenced(&mut referenced, &encoded, &codes_defined, exec_ctx)?;
+                    res.push(labeler.codes(encoded, codes_defined)?);
+                    self.active = Some(ActiveRun {
+                        encoder,
+                        referenced,
+                    });
+                }
+                EncodingState::Done((values, encoded, unencoded)) => {
+                    let codes_defined = codes_definedness(&encoded);
+                    mark_referenced(&mut referenced, &encoded, &codes_defined, exec_ctx)?;
+                    res.push(labeler.codes(encoded, codes_defined)?);
+                    let values_defined = values_definedness(referenced, values.len());
+                    res.push(labeler.values(values, values_defined)?);
+                    to_be_encoded = Some(unencoded);
                 }
             }
         }
         Ok(res)
     }
 
-    fn drain_values(&mut self, labeler: &mut DictChunkLabeler) -> Vec<DictionaryChunk> {
-        match self.encoder.as_mut() {
-            None => Vec::new(),
-            Some(encoder) => vec![labeler.values(encoder.reset())],
-        }
+    fn drain_values(
+        &mut self,
+        labeler: &mut DictChunkLabeler,
+    ) -> VortexResult<Option<DictionaryChunk>> {
+        let Some(ActiveRun {
+            mut encoder,
+            referenced,
+        }) = self.active.take()
+        else {
+            return Ok(None);
+        };
+
+        let values = encoder.reset();
+        let values_defined = values_definedness(referenced, values.len());
+        labeler.values(values, values_defined).map(Some)
     }
+}
+
+/// Mark the values that the present, defined rows of `codes` reference.
+fn mark_referenced(
+    referenced: &mut BitBufferMut,
+    codes: &ArrayRef,
+    defined: &Definedness,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    let rows = defined.present() & defined.defined();
+    if rows.all_false() {
+        return Ok(());
+    }
+
+    let codes = codes.clone().execute::<PrimitiveArray>(exec_ctx)?;
+    match_each_unsigned_integer_ptype!(codes.ptype(), |C| {
+        mark_codes(referenced, codes.as_slice::<C>(), &rows);
+    });
+    Ok(())
+}
+
+/// The definedness on the `len` values of the dictionary run that just ended.
+///
+/// A value is absent unless a present, defined row references it. The other values only hold
+/// stored rows that are not in the logical column, and must not widen the values' statistics.
+fn values_definedness(mut referenced: BitBufferMut, len: usize) -> Definedness {
+    referenced.truncate(len);
+    Definedness::try_new(Mask::from_buffer(referenced.freeze()), Mask::new_true(len))
+        .vortex_expect("referenced mask matches values length")
 }
 
 struct DictChunkLabeler {
@@ -439,20 +510,21 @@ impl DictChunkLabeler {
         Self { sequence_pointer }
     }
 
-    fn codes(&mut self, chunk: ArrayRef, ptype: PType) -> DictionaryChunk {
-        DictionaryChunk::Codes {
-            seq_id: self.sequence_pointer.advance(),
-            codes: chunk,
-            codes_ptype: ptype,
-        }
+    fn codes(&mut self, chunk: ArrayRef, defined: Definedness) -> VortexResult<DictionaryChunk> {
+        Ok(DictionaryChunk::Codes(SequentialChunk::try_new(
+            self.sequence_pointer.advance(),
+            chunk,
+            defined,
+        )?))
     }
 
-    fn values(&mut self, chunk: ArrayRef) -> DictionaryChunk {
-        DictionaryChunk::Values((self.sequence_pointer.advance(), chunk))
+    fn values(&mut self, chunk: ArrayRef, defined: Definedness) -> VortexResult<DictionaryChunk> {
+        let values = SequentialChunk::try_new(self.sequence_pointer.advance(), chunk, defined)?;
+        Ok(DictionaryChunk::Values(values))
     }
 }
 
-type SequencedChunk = VortexResult<(SequenceId, ArrayRef)>;
+type SequencedChunk = VortexResult<SequentialChunk>;
 
 type PendingCodesSend = BoxFuture<'static, Result<(), SendError<SequencedChunk>>>;
 type DictionaryRun = (SendableSequentialStream, BoxFuture<'static, SequencedChunk>);
@@ -531,17 +603,14 @@ impl Stream for DictionaryTransformer {
             }
 
             match self.input.poll_next_unpin(cx) {
-                Poll::Ready(Some(Ok(DictionaryChunk::Codes {
-                    seq_id,
-                    codes,
-                    codes_ptype,
-                }))) => match &mut self.state {
+                Poll::Ready(Some(Ok(DictionaryChunk::Codes(chunk)))) => match &mut self.state {
                     TransformerState::Idle => {
                         let (codes_tx, codes_rx) = bounded::<SequencedChunk>(1);
                         let (codes_err_tx, codes_err_rx) = oneshot::channel::<VortexError>();
                         let (values_tx, values_rx) = oneshot::channel();
 
-                        codes_tx.try_send(Ok((seq_id, codes))).ok().vortex_expect(
+                        let codes_dtype = chunk.array().dtype().clone();
+                        codes_tx.try_send(Ok(chunk)).ok().vortex_expect(
                             "fresh bounded(1) channel with live receiver cannot fail",
                         );
 
@@ -552,7 +621,6 @@ impl Stream for DictionaryTransformer {
                             pending_send: None,
                         };
 
-                        let codes_dtype = DType::Primitive(codes_ptype, Nullability::NonNullable);
                         // Chain a oneshot error tail after `codes_rx` so mid-group errors and
                         // incomplete-group EOFs still reach the codes consumer without blocking
                         // when the bounded(1) channel is full.
@@ -577,7 +645,7 @@ impl Stream for DictionaryTransformer {
                         codes_tx,
                         pending_send,
                         ..
-                    } => match codes_tx.try_send(Ok((seq_id, codes))) {
+                    } => match codes_tx.try_send(Ok(chunk)) {
                         Ok(()) => {}
                         Err(TrySendError::Full(chunk)) => {
                             let tx = codes_tx.clone();
@@ -644,17 +712,17 @@ async fn peek_probe_sample(
         let Some(item) = stream.next().await else {
             break;
         };
-        let (sequence_id, chunk) = item?;
-        peeked_len += chunk.len();
-        peeked.push((sequence_id, chunk));
+        let item = item?;
+        peeked_len += item.array().len();
+        peeked.push(item);
     }
     let sample_len = peeked_len.min(probe_len);
     let sample = match peeked.as_slice() {
         [] => return Ok((stream, None)),
-        [(_, chunk)] => chunk.slice(0..sample_len)?,
-        [(_, first), ..] => ChunkedArray::try_new(
-            peeked.iter().map(|(_, chunk)| chunk.clone()),
-            first.dtype().clone(),
+        [chunk] => chunk.array().slice(0..sample_len)?,
+        [first, ..] => ChunkedArray::try_new(
+            peeked.iter().map(|chunk| chunk.array().clone()),
+            first.array().dtype().clone(),
         )?
         .into_array()
         .slice(0..sample_len)?,
@@ -723,13 +791,23 @@ enum EncodingState {
     Done((ArrayRef, ArrayRef, ArrayRef)),
 }
 
-fn start_encoding(
-    constraints: &DictConstraints,
-    chunk: &ArrayRef,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<EncodingState> {
-    let encoder = dict_encoder_in(chunk, constraints, ctx.allocator().clone());
-    encode_chunk(encoder, chunk, ctx)
+/// Mark the values that the codes of `rows` reference.
+fn mark_codes<C: Copy + Into<u64>>(referenced: &mut BitBufferMut, codes: &[C], rows: &Mask) {
+    let mut mark = |codes: &[C]| {
+        for &code in codes {
+            referenced.set(usize::try_from(code.into()).vortex_expect("code fits usize"));
+        }
+    };
+
+    match rows.slices() {
+        AllOr::All => mark(codes),
+        AllOr::None => {}
+        AllOr::Some(slices) => {
+            for &(start, end) in slices {
+                mark(&codes[start..end]);
+            }
+        }
+    }
 }
 
 fn encode_chunk(
@@ -779,11 +857,13 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::definedness::Definedness;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinArray;
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::WidenArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builders::dict::DictConstraints;
@@ -803,6 +883,7 @@ mod tests {
     use vortex_expr::root;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
+    use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
     use super::DictChunkLabeler;
@@ -819,6 +900,7 @@ mod tests {
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
+    use crate::sequence::SequentialChunk;
     use crate::sequence::SequentialStream;
     use crate::sequence::SequentialStreamAdapter;
     use crate::sequence::SequentialStreamExt;
@@ -846,7 +928,9 @@ mod tests {
         let mut pointer = SequenceId::root();
         let input_stream = SequentialStreamAdapter::new(
             arr.dtype().clone(),
-            futures::stream::once(async move { Ok((pointer.advance(), arr)) }),
+            futures::stream::once(async move {
+                Ok(SequentialChunk::fully_defined(pointer.advance(), arr))
+            }),
         )
         .sendable();
 
@@ -894,7 +978,9 @@ mod tests {
         let mut pointer = SequenceId::root();
         let input_stream = SequentialStreamAdapter::new(
             arr.dtype().clone(),
-            futures::stream::once(async move { Ok((pointer.advance(), arr)) }),
+            futures::stream::once(async move {
+                Ok(SequentialChunk::fully_defined(pointer.advance(), arr))
+            }),
         )
         .sendable();
 
@@ -928,7 +1014,7 @@ mod tests {
         chunks
             .iter()
             .map(|chunk| match chunk {
-                DictionaryChunk::Codes { codes, .. } => codes.len(),
+                DictionaryChunk::Codes(chunk) => chunk.array().len(),
                 DictionaryChunk::Values(_) => 0,
             })
             .sum()
@@ -938,46 +1024,206 @@ mod tests {
     /// dictionary. Encoding must still make progress instead of looping forever.
     #[test]
     fn test_encode_value_larger_than_dictionary_budget_terminates() -> VortexResult<()> {
-        let mut state = DictStreamState {
-            encoder: None,
-            constraints: DictConstraints {
+        let mut state = DictStreamState::new(
+            None,
+            DictConstraints {
                 max_bytes: 64,
                 max_len: 100,
             },
-        };
+        );
 
         let value = "x".repeat(49);
         let chunk = VarBinArray::from(vec![value.as_str()]).into_array();
         let mut labeler = DictChunkLabeler::new(SequenceId::root().advance());
-        let encoded = state.encode(&mut labeler, chunk, &mut SESSION.create_execution_ctx())?;
+        let defined = Definedness::new_true(chunk.len());
+        let encoded = state.encode(
+            &mut labeler,
+            chunk,
+            defined,
+            &mut SESSION.create_execution_ctx(),
+        )?;
 
         assert_eq!(encoded_row_count(&encoded), 1);
         Ok(())
     }
 
+    /// A value that only absent or undefined rows hold is absent from the values, so it does not
+    /// widen their statistics.
+    #[test]
+    fn test_values_of_absent_and_undefined_rows_are_absent() -> VortexResult<()> {
+        let mut state = DictStreamState::new(
+            None,
+            DictConstraints {
+                max_bytes: 1024,
+                max_len: 100,
+            },
+        );
+
+        // Only the rows holding "a" are present and defined: "b" is undefined, "c" is absent.
+        let chunk = VarBinArray::from(vec!["a", "b", "a", "c"]).into_array();
+        let defined = Definedness::try_new(
+            Mask::from_iter([true, true, true, false]),
+            Mask::from_iter([true, false, true, true]),
+        )?;
+        let mut labeler = DictChunkLabeler::new(SequenceId::root().advance());
+        let mut ctx = SESSION.create_execution_ctx();
+        let encoded = state.encode(&mut labeler, chunk, defined, &mut ctx)?;
+        assert!(
+            encoded
+                .iter()
+                .all(|chunk| matches!(chunk, DictionaryChunk::Codes { .. }))
+        );
+
+        let Some(DictionaryChunk::Values(values)) = state.drain_values(&mut labeler)? else {
+            vortex_panic!("expected one dictionary");
+        };
+        assert_arrays_eq!(
+            values.array(),
+            VarBinViewArray::from_iter_str(["a", "b", "c"]),
+            &mut ctx
+        );
+        assert_eq!(
+            values.definedness(),
+            &Definedness::try_new(Mask::from_iter([true, false, false]), Mask::new_true(3))?
+        );
+        Ok(())
+    }
+
+    /// Each dictionary run starts with a fresh referenced bitmap when the previous run splits.
+    #[test]
+    fn test_values_definedness_resets_across_dictionary_runs() -> VortexResult<()> {
+        let mut state = DictStreamState::new(
+            None,
+            DictConstraints {
+                max_bytes: 1024,
+                max_len: 2,
+            },
+        );
+
+        // Run 1 holds ["a", "b"] with only code 0 referenced; run 2 holds ["c", "d"] with only
+        // code 1 referenced.
+        let chunk = VarBinArray::from(vec!["a", "b", "c", "d"]).into_array();
+        let defined = Definedness::try_new(
+            Mask::new_true(4),
+            Mask::from_iter([true, false, false, true]),
+        )?;
+        let mut labeler = DictChunkLabeler::new(SequenceId::root().advance());
+        let mut ctx = SESSION.create_execution_ctx();
+        let encoded = state.encode(&mut labeler, chunk, defined, &mut ctx)?;
+        let drained: Vec<_> = state.drain_values(&mut labeler)?.into_iter().collect();
+
+        let value_chunks: Vec<_> = encoded
+            .iter()
+            .chain(&drained)
+            .filter_map(|chunk| match chunk {
+                DictionaryChunk::Values(values) => Some(values),
+                DictionaryChunk::Codes(_) => None,
+            })
+            .collect();
+        assert_eq!(value_chunks.len(), 2);
+
+        assert_arrays_eq!(
+            value_chunks[0].array(),
+            VarBinViewArray::from_iter_str(["a", "b"]),
+            &mut ctx
+        );
+        assert_eq!(
+            value_chunks[0].definedness(),
+            &Definedness::try_new(Mask::from_iter([true, false]), Mask::new_true(2))?
+        );
+
+        assert_arrays_eq!(
+            value_chunks[1].array(),
+            VarBinViewArray::from_iter_str(["c", "d"]),
+            &mut ctx
+        );
+        assert_eq!(
+            value_chunks[1].definedness(),
+            &Definedness::try_new(Mask::from_iter([false, true]), Mask::new_true(2))?
+        );
+        Ok(())
+    }
+
+    /// A chunk whose rows are all absent or undefined marks none of its dictionary values present.
+    #[test]
+    fn test_all_hidden_rows_mark_no_values_present() -> VortexResult<()> {
+        let mut state = DictStreamState::new(
+            None,
+            DictConstraints {
+                max_bytes: 1024,
+                max_len: 100,
+            },
+        );
+
+        let chunk = VarBinArray::from(vec!["a", "b"]).into_array();
+        let defined = Definedness::try_new(
+            Mask::from_iter([false, true]),
+            Mask::from_iter([true, false]),
+        )?;
+        let mut labeler = DictChunkLabeler::new(SequenceId::root().advance());
+        let mut ctx = SESSION.create_execution_ctx();
+        state.encode(&mut labeler, chunk, defined, &mut ctx)?;
+
+        let Some(DictionaryChunk::Values(values)) = state.drain_values(&mut labeler)? else {
+            vortex_panic!("expected one dictionary");
+        };
+        assert_arrays_eq!(
+            values.array(),
+            VarBinViewArray::from_iter_str(["a", "b"]),
+            &mut ctx
+        );
+        assert_eq!(
+            values.definedness(),
+            &Definedness::try_new(Mask::new_false(2), Mask::new_true(2))?
+        );
+        Ok(())
+    }
+
     #[test]
     fn test_encode_splits_oversized_value_into_its_own_dictionary() -> VortexResult<()> {
-        let mut state = DictStreamState {
-            encoder: None,
-            constraints: DictConstraints {
+        let mut state = DictStreamState::new(
+            None,
+            DictConstraints {
                 max_bytes: 64,
                 max_len: 100,
             },
-        };
+        );
 
         let big = "x".repeat(49);
         let chunk = VarBinArray::from(vec!["a", big.as_str(), "b"]).into_array();
         let mut labeler = DictChunkLabeler::new(SequenceId::root().advance());
-        let encoded = state.encode(&mut labeler, chunk, &mut SESSION.create_execution_ctx())?;
-        let drained = state.drain_values(&mut labeler);
+        let defined =
+            Definedness::try_new(Mask::new_true(3), Mask::from_iter([true, false, true]))?;
+        let encoded = state.encode(
+            &mut labeler,
+            chunk,
+            defined,
+            &mut SESSION.create_execution_ctx(),
+        )?;
+        let masks: Vec<_> = encoded
+            .iter()
+            .filter_map(|chunk| match chunk {
+                DictionaryChunk::Codes(chunk) => Some(chunk.definedness().clone()),
+                DictionaryChunk::Values(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            masks,
+            [
+                Definedness::new_true(1),
+                Definedness::try_new(Mask::new_true(1), Mask::new_false(1))?,
+                Definedness::new_true(1),
+            ]
+        );
+        let drained: Vec<_> = state.drain_values(&mut labeler)?.into_iter().collect();
 
         assert_eq!(encoded_row_count(&encoded) + encoded_row_count(&drained), 3);
         let dictionaries = encoded
             .iter()
             .chain(&drained)
             .filter_map(|chunk| match chunk {
-                DictionaryChunk::Values((_, values)) => Some(values),
-                DictionaryChunk::Codes { .. } => None,
+                DictionaryChunk::Values(values) => Some(values.array()),
+                DictionaryChunk::Codes(_) => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(dictionaries.len(), 3);
@@ -1031,7 +1277,7 @@ mod tests {
                 let chunk = values
                     .slice(i * chunk_len..(i + 1) * chunk_len)?
                     .optimize_ctx(&SESSION)?;
-                Ok((sequence_id.advance(), chunk))
+                Ok(SequentialChunk::fully_defined(sequence_id.advance(), chunk))
             })
             .collect::<Vec<VortexResult<_>>>();
         let segments = Arc::new(TestSegments::default());
@@ -1131,7 +1377,8 @@ mod tests {
             Arc::new(probe),
         );
         let (mut seq, eof) = SequenceId::root().split();
-        let input: Vec<VortexResult<_>> = vec![Ok((seq.advance(), chunk))];
+        let input: Vec<VortexResult<_>> =
+            vec![Ok(SequentialChunk::fully_defined(seq.advance(), chunk))];
         drop(seq);
 
         let err = block_on(|handle| async move {
@@ -1190,7 +1437,9 @@ mod tests {
                     Arc::<TestSegments>::clone(&segments),
                     SequentialStreamAdapter::new(
                         dtype,
-                        futures::stream::once(async move { Ok((seq, values)) }),
+                        futures::stream::once(async move {
+                            Ok(SequentialChunk::fully_defined(seq, values))
+                        }),
                     )
                     .sendable(),
                     eof,
@@ -1240,15 +1489,14 @@ mod tests {
     }
 
     fn codes_chunk(seq_id: SequenceId, codes: &[u8]) -> VortexResult<DictionaryChunk> {
-        Ok(DictionaryChunk::Codes {
+        Ok(DictionaryChunk::Codes(SequentialChunk::fully_defined(
             seq_id,
-            codes: PrimitiveArray::from_iter(codes.iter().copied()).into_array(),
-            codes_ptype: PType::U8,
-        })
+            PrimitiveArray::from_iter(codes.iter().copied()).into_array(),
+        )))
     }
 
     fn values_chunk(seq_id: SequenceId, values: &[i32]) -> VortexResult<DictionaryChunk> {
-        Ok(DictionaryChunk::Values((
+        Ok(DictionaryChunk::Values(SequentialChunk::fully_defined(
             seq_id,
             PrimitiveArray::from_iter(values.iter().copied()).into_array(),
         )))
@@ -1270,7 +1518,7 @@ mod tests {
         let Poll::Ready(Some(first_chunk)) = futures::poll!(codes_stream.next()) else {
             vortex_panic!("expected first codes chunk to be immediately ready");
         };
-        let (_, first_chunk) = first_chunk?;
+        let (_, first_chunk, _) = first_chunk?.into_parts();
         assert_arrays_eq!(
             first_chunk,
             buffer![0u8, 1],
@@ -1297,7 +1545,11 @@ mod tests {
         // `bounded(1)` is full with the first chunk, so polling again applies backpressure.
         assert!(futures::poll!(transformer.next()).is_pending());
 
-        let (_, chunk1) = codes1.next().await.expect("expected first codes chunk")?;
+        let (_, chunk1, _) = codes1
+            .next()
+            .await
+            .expect("expected first codes chunk")?
+            .into_parts();
 
         // Draining the first slot unblocks chunk 2, completes group 1, and yields group 2.
         let (codes2, values2) = transformer.next().await.expect("expected second group")?;
@@ -1306,20 +1558,20 @@ mod tests {
         assert_arrays_eq!(chunk1, buffer![0u8, 1], &mut ctx);
         let rest1: Vec<_> = codes1.try_collect().await?;
         assert_eq!(rest1.len(), 1);
-        assert_arrays_eq!(rest1[0].1.clone(), buffer![1u8, 0], &mut ctx);
-        let (_, vals1) = values1.await?;
+        assert_arrays_eq!(rest1[0].array().clone(), buffer![1u8, 0], &mut ctx);
+        let (_, vals1, _) = values1.await?.into_parts();
         assert_arrays_eq!(vals1, buffer![10i32, 20], &mut ctx);
 
         // Drive group 2 concurrently with `transformer`.
-        let (codes2_chunks, (_, vals2), ()) =
+        let (codes2_chunks, vals2, ()) =
             futures::try_join!(codes2.try_collect::<Vec<_>>(), values2, async {
                 assert!(transformer.next().await.is_none());
                 Ok(())
             },)?;
         assert_eq!(codes2_chunks.len(), 2);
-        assert_arrays_eq!(codes2_chunks[0].1.clone(), buffer![0u8], &mut ctx);
-        assert_arrays_eq!(codes2_chunks[1].1.clone(), buffer![0u8, 0], &mut ctx);
-        assert_arrays_eq!(vals2, buffer![30i32], &mut ctx);
+        assert_arrays_eq!(codes2_chunks[0].array().clone(), buffer![0u8], &mut ctx);
+        assert_arrays_eq!(codes2_chunks[1].array().clone(), buffer![0u8, 0], &mut ctx);
+        assert_arrays_eq!(vals2.array().clone(), buffer![30i32], &mut ctx);
         Ok(())
     }
 
@@ -1360,7 +1612,11 @@ mod tests {
         assert!(transformer.next().await.is_none());
 
         if let Some(mut codes_stream) = codes_stream {
-            let (_, first) = codes_stream.next().await.expect("expected first chunk")?;
+            let (_, first, _) = codes_stream
+                .next()
+                .await
+                .expect("expected first chunk")?
+                .into_parts();
             assert_arrays_eq!(first, buffer![0u8, 1], &mut SESSION.create_execution_ctx());
 
             let codes_err = codes_stream
@@ -1428,8 +1684,8 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let codes2_chunks: Vec<_> = codes2.try_collect().await?;
         assert_eq!(codes2_chunks.len(), 1);
-        assert_arrays_eq!(codes2_chunks[0].1.clone(), buffer![0u8, 1], &mut ctx);
-        let (_, vals2) = values2.await?;
+        assert_arrays_eq!(codes2_chunks[0].array().clone(), buffer![0u8, 1], &mut ctx);
+        let (_, vals2, _) = values2.await?.into_parts();
         assert_arrays_eq!(vals2, buffer![40i32, 50], &mut ctx);
         Ok(())
     }
@@ -1515,7 +1771,11 @@ mod tests {
         );
         assert!(transformer.next().await.is_none());
 
-        let (_, first) = codes_stream.next().await.expect("expected first chunk")?;
+        let (_, first, _) = codes_stream
+            .next()
+            .await
+            .expect("expected first chunk")?
+            .into_parts();
         assert_arrays_eq!(first, buffer![0u8, 1], &mut SESSION.create_execution_ctx());
         let codes_err = codes_stream
             .next()

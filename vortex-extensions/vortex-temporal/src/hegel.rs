@@ -10,6 +10,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use hegel::Generator;
+use hegel::PrintableGenerator;
 use hegel::TestCase;
 use hegel::generators as gs;
 use vortex_array::dtype::DType;
@@ -35,19 +36,19 @@ const TIME_ZONES: [&str; 3] = ["UTC", "America/New_York", "Asia/Tokyo"];
 
 /// Generates a supported IANA time zone name for temporal property tests.
 #[hegel::composite]
-pub fn time_zones(tc: TestCase) -> &'static str {
+pub fn time_zones(tc: &TestCase) -> &'static str {
     tc.draw(gs::sampled_from(TIME_ZONES.as_slice()))
 }
 
 /// Generates a sub-day [`TimeUnit`] (`ns`, `us`, `ms`, or `s`).
 #[hegel::composite]
-pub fn sub_day_time_units(tc: TestCase) -> TimeUnit {
+pub fn sub_day_time_units(tc: &TestCase) -> TimeUnit {
     tc.draw(gs::sampled_from(SUB_DAY_UNITS.as_slice()))
 }
 
 /// Generates a [`Date`] extension dtype.
 #[hegel::composite]
-pub fn date_dtypes(tc: TestCase) -> ExtDType<Date> {
+pub fn date_dtypes(tc: &TestCase) -> ExtDType<Date> {
     let unit = tc.draw(gs::sampled_from(DATE_UNITS.as_slice()));
     let nullability = tc.draw(gs::default::<Nullability>());
     Date::new(unit, nullability)
@@ -55,7 +56,7 @@ pub fn date_dtypes(tc: TestCase) -> ExtDType<Date> {
 
 /// Generates a [`Duration`] extension dtype.
 #[hegel::composite]
-pub fn duration_dtypes(tc: TestCase) -> ExtDType<Duration> {
+pub fn duration_dtypes(tc: &TestCase) -> ExtDType<Duration> {
     let unit = tc.draw(sub_day_time_units());
     let nullability = tc.draw(gs::default::<Nullability>());
     Duration::new(unit, nullability)
@@ -63,7 +64,7 @@ pub fn duration_dtypes(tc: TestCase) -> ExtDType<Duration> {
 
 /// Generates a [`Time`] extension dtype.
 #[hegel::composite]
-pub fn time_dtypes(tc: TestCase) -> ExtDType<Time> {
+pub fn time_dtypes(tc: &TestCase) -> ExtDType<Time> {
     let unit = tc.draw(sub_day_time_units());
     let nullability = tc.draw(gs::default::<Nullability>());
     Time::new(unit, nullability)
@@ -71,7 +72,7 @@ pub fn time_dtypes(tc: TestCase) -> ExtDType<Time> {
 
 /// Generates a [`Timestamp`] extension dtype, with or without a time zone.
 #[hegel::composite]
-pub fn timestamp_dtypes(tc: TestCase) -> ExtDType<Timestamp> {
+pub fn timestamp_dtypes(tc: &TestCase) -> ExtDType<Timestamp> {
     let unit = tc.draw(sub_day_time_units());
     let time_zone = tc.draw(gs::optional(time_zones())).map(Arc::from);
     let nullability = tc.draw(gs::default::<Nullability>());
@@ -80,7 +81,7 @@ pub fn timestamp_dtypes(tc: TestCase) -> ExtDType<Timestamp> {
 
 /// Generates any registered temporal [`DType`] from the individual extension dtype generators.
 #[hegel::composite]
-pub fn temporal_dtypes(tc: TestCase) -> DType {
+pub fn temporal_dtypes(tc: &TestCase) -> DType {
     tc.draw(gs::one_of([
         date_dtypes().map(|d| DType::Extension(d.erased())).boxed(),
         duration_dtypes()
@@ -96,13 +97,13 @@ pub fn temporal_dtypes(tc: TestCase) -> DType {
 /// Generates a `(values, nullability)` pair where `None` elements appear only when nullable.
 #[hegel::composite]
 pub fn nullable_values<T, G, F>(
-    tc: TestCase,
+    tc: &TestCase,
     element: F,
     max_size: usize,
 ) -> (Vec<Option<T>>, Nullability)
 where
     T: Debug + Send + Sync + 'static,
-    G: Generator<T> + Send + Sync + 'static,
+    G: PrintableGenerator<T> + Send + Sync + 'static,
     F: Fn() -> G + Send + Sync + 'static,
 {
     let nullability = tc.draw(gs::default::<Nullability>());

@@ -114,6 +114,15 @@ pub struct DisplayLayoutTree {
     verbose: bool,
 }
 
+/// Displays the layout-specific data of a layout, as `metadata_fmt` formats it.
+struct MetadataDisplay<'a>(&'a LayoutRef);
+
+impl std::fmt::Display for MetadataDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.metadata_fmt(f)
+    }
+}
+
 impl DisplayLayoutTree {
     /// Create a new display tree without pre-fetched segment buffer sizes.
     pub fn new(layout: LayoutRef, verbose: bool) -> Self {
@@ -137,11 +146,11 @@ impl DisplayLayoutTree {
             node_parts.push(format!("children: {}", nchildren));
         }
 
-        // Add metadata and row count if verbose
+        // Add the layout's own description and row count if verbose
         if self.verbose {
-            let metadata = layout.metadata();
+            let metadata = MetadataDisplay(&layout).to_string();
             if !metadata.is_empty() {
-                node_parts.push(format!("metadata: {} bytes", metadata.len()));
+                node_parts.push(format!("metadata: {metadata}"));
             }
             node_parts.push(format!("rows: {}", layout.row_count()));
         }
@@ -337,8 +346,8 @@ mod tests {
                     let expected = "\
 vortex.struct, dtype: {numbers=i64?, strings=utf8}, children: 2, rows: 5
 ├── numbers: vortex.chunked, dtype: i64?, children: 1, rows: 5
-│   └── [0]: vortex.flat, dtype: i64?, metadata: 118 bytes, rows: 5, segment 0, buffers=[40B, 1B], total=41B
-└── strings: vortex.flat, dtype: utf8, metadata: 78 bytes, rows: 5, segment 1, buffers=[43B, 80B], total=123B
+│   └── [0]: vortex.flat, dtype: i64?, rows: 5, segment 0, buffers=[40B, 1B], total=41B
+└── strings: vortex.flat, dtype: utf8, rows: 5, segment 1, buffers=[43B, 80B], total=123B
 ";
                     assert_eq!(output, expected);
                 })

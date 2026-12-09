@@ -7,6 +7,7 @@ use vortex_error::vortex_ensure;
 
 use super::Dict;
 use super::compute::contains_fallible_scalar_fn;
+use super::compute::select::has_fallible_scalar_fn;
 use crate::ArrayRef;
 use crate::Canonical;
 use crate::ExecutionCtx;
@@ -199,6 +200,9 @@ where
         if child_idx != 1 {
             return Ok(None);
         }
+        if has_fallible_scalar_fn(array.array()) {
+            return Ok(None);
+        }
         let codes = evaluate_fallible_codes(array.is_empty(), parent.codes(), ctx)?;
         if let Some(result) = short_circuit::<V>(array, &codes) {
             return Ok(Some(result));
@@ -302,6 +306,7 @@ mod tests {
     use crate::arrays::BoolArray;
     use crate::arrays::ChunkedArray;
     use crate::arrays::ConstantArray;
+    use crate::arrays::ExtensionArray;
     use crate::arrays::MaskedArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::StructArray;
@@ -311,6 +316,9 @@ mod tests {
     use crate::dtype::FieldNames;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
+    use crate::dtype::extension::ExtDType;
+    use crate::extension::tests::DivisibleInt;
+    use crate::extension::tests::Divisor;
     use crate::optimizer::ArrayOptimizer;
     use crate::scalar::NumericOperator;
     use crate::scalar::Scalar;
@@ -507,6 +515,25 @@ mod tests {
 
         let taken = values.take(masked_overflow)?.optimize_ctx(&SESSION)?;
         assert!(taken.execute::<Canonical>(&mut ctx).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn take_extension_with_masked_storage_through_null_codes() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let storage = ConstantArray::new(1u64, 2)
+            .into_array()
+            .mask(BoolArray::from_iter([true, false]).into_array())?;
+        let ext_dtype =
+            ExtDType::<DivisibleInt>::try_new(Divisor(1), Nullability::Nullable)?.erased();
+        let values = ExtensionArray::new(ext_dtype.clone(), storage).into_array();
+        let codes = PrimitiveArray::from_option_iter([Some(0u8), None]).into_array();
+
+        let expected = ExtensionArray::new(
+            ext_dtype,
+            PrimitiveArray::from_option_iter([Some(1u64), None]).into_array(),
+        );
+        assert_arrays_eq!(values.take(codes)?, expected, &mut ctx);
         Ok(())
     }
 }

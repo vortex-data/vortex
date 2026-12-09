@@ -424,7 +424,7 @@ fn arbitrary_gpu_source_array(u: &mut Unstructured<'_>, len: usize) -> Result<Ar
     Ok(ArbitraryArray::arbitrary_with_config(
         u,
         &ArbitraryArrayConfig {
-            dtype: Some(dtype),
+            dtype,
             len: len..=len,
         },
     )?
@@ -456,7 +456,7 @@ fn arbitrary_dict_with_garbage_null_codes(
     let values = ArbitraryArray::arbitrary_with_config(
         u,
         &ArbitraryArrayConfig {
-            dtype: Some(dtype),
+            dtype,
             len: values_len..=values_len,
         },
     )?

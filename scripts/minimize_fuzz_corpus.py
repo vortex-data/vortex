@@ -110,6 +110,12 @@ def drop_failing_inputs(corpus: Path, artifacts: Path) -> bool:
         except FileNotFoundError:
             pass
     print(f"Merge is incomplete, dropped {dropped} failing inputs from the corpus", flush=True)
+    if MAX_CORPUS_FILES:
+        aged = sorted(corpus_files(corpus), key=lambda path: path.stat().st_mtime)
+        oldest = MAX_CORPUS_FILES // 2
+        for path in aged[oldest : max(oldest, len(aged) - (MAX_CORPUS_FILES - oldest))]:
+            path.unlink()
+            dropped += 1
     return dropped > 0 and bool(corpus_files(corpus))
 
 
@@ -294,7 +300,7 @@ async def minimize(
         with Path(summary_path).open("a") as output:
             output.write(f"### {corpus.name} corpus minimization\n\n{summary}\n")
     # Only publish a fully completed merge. The remote update still
-    # uses the original ETag in checkpoint-fuzz-corpus.sh.
+    # uses the original ETag in checkpoint-corpus.sh.
     replace_corpus(corpus, final.output)
     return True
 

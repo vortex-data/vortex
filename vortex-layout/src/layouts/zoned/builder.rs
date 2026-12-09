@@ -43,6 +43,8 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AccumulatorRef;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::definedness::DefinedBatch;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::StructArray;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::builder_with_capacity_in;
@@ -100,10 +102,14 @@ impl AggregateStatsAccumulator {
         zone_len: NonZeroUsize,
         aggregate_fns: &[AggregateFnRef],
     ) -> VortexResult<Self> {
+        // Columns beneath a nullable ancestor may receive undefined rows (which become null), so
+        // derive both the builders and accumulators from the nullable dtype; nullable accumulators
+        // also accept non-nullable batches.
+        let acc_dtype = dtype.as_nullable();
         let builders = aggregate_fns
             .iter()
             .filter_map(|aggregate_fn| {
-                let partial_dtype = aggregate_state_dtype(dtype, aggregate_fn)?;
+                let partial_dtype = aggregate_state_dtype(&acc_dtype, aggregate_fn)?;
 
                 // A variant state has no builder, so a zone map cannot hold it.
                 if contains_variant(&partial_dtype) {
@@ -123,10 +129,10 @@ impl AggregateStatsAccumulator {
             .map(|builder| builder.aggregate_fn.clone())
             .collect();
 
-        let open = empty_accumulators(&aggregate_fns, dtype)?;
+        let open = empty_accumulators(&aggregate_fns, &acc_dtype)?;
 
         Ok(Self {
-            dtype: dtype.clone(),
+            dtype: acc_dtype,
             zone_len,
             aggregate_fns,
             table: Arc::new(Mutex::new(ZoneTable {
@@ -142,17 +148,19 @@ impl AggregateStatsAccumulator {
         Arc::clone(&self.aggregate_fns)
     }
 
-    /// Aggregates each piece of `chunk`, which starts at row `start` of the stream.
+    /// Aggregates the defined rows of each piece of `chunk`, which starts at row `start` of the
+    /// stream.
     pub(crate) fn aggregate_chunk(
         &self,
         chunk: &ArrayRef,
+        defined: &Definedness,
         start: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ChunkAggregates> {
         let mut pieces = Vec::new();
 
         for range in piece_ranges(self.zone_len.get(), start, chunk.len()) {
-            pieces.push(self.aggregate_piece(chunk, range, ctx)?);
+            pieces.push(self.aggregate_piece(chunk, defined, range, ctx)?);
         }
 
         Ok(ChunkAggregates { start, pieces })
@@ -162,22 +170,24 @@ impl AggregateStatsAccumulator {
     fn aggregate_piece(
         &self,
         chunk: &ArrayRef,
+        defined: &Definedness,
         range: Range<usize>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ZonePiece> {
         let row_count = range.len();
 
         // Avoid slicing a whole chunk so cached statistics remain available to the data child.
-        let rows = if row_count == chunk.len() {
-            chunk.clone()
+        let (rows, defined) = if row_count == chunk.len() {
+            (chunk.clone(), defined.clone())
         } else {
-            chunk.slice(range)?
+            (chunk.slice(range.clone())?, defined.slice(range))
         };
 
+        let batch = DefinedBatch::try_new(&rows, &defined)?;
         let mut accumulators = empty_accumulators(&self.aggregate_fns, &self.dtype)?;
 
         for accumulator in &mut accumulators {
-            accumulator.accumulate(&rows, ctx)?;
+            accumulator.accumulate_defined(&batch, ctx)?;
         }
 
         Ok(ZonePiece {

@@ -23,7 +23,6 @@ use vortex::extension::datetime::TemporalRounding;
 use vortex::extension::datetime::TimeUnit;
 use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
-use vortex::functions::list_contains::ListContainsOptions;
 use vortex::functions::merge::DuplicateHandling;
 use vortex::functions::variant_get::VariantPath;
 use vortex::functions::variant_get::VariantPathElement;
@@ -101,7 +100,7 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
 
     // Temporal
     m.add_function(wrap_pyfunction!(change_time_unit, &m)?)?;
-    m.add_function(wrap_pyfunction!(date_to_timestamp, &m)?)?;
+    m.add_function(wrap_pyfunction!(date_at_time, &m)?)?;
     m.add_function(wrap_pyfunction!(replace_time_zone, &m)?)?;
 
     // Conditionals and misc
@@ -1176,8 +1175,9 @@ pub fn merge(exprs: &Bound<'_, PyAny>, duplicate_handling: &str) -> PyResult<PyE
 
 /// True where the list contains the given value.
 ///
-/// By default, null elements never match. A null value produces null, except against an empty
-/// list, where it produces false. A null list always produces null.
+/// Null elements never match. A null value produces null, except against an empty list, where it
+/// produces false. A null list always produces null. Use :func:`.in_list` for SQL ``IN``
+/// three-valued null semantics.
 ///
 /// Parameters
 /// ----------
@@ -1185,9 +1185,6 @@ pub fn merge(exprs: &Bound<'_, PyAny>, duplicate_handling: &str) -> PyResult<PyE
 ///     A list expression.
 /// value : :class:`Any`
 ///     The value to search for.
-/// sql_null_semantics : :class:`bool`
-///     If ``True``, a non-match against a list containing null produces null, and a null value
-///     produces null even against an empty list. Defaults to ``False``.
 /// float_order : :class:`str`
 ///     How the value and the elements compare floats, as for :func:`.compare`.
 ///
@@ -1195,27 +1192,13 @@ pub fn merge(exprs: &Bound<'_, PyAny>, duplicate_handling: &str) -> PyResult<PyE
 /// -------
 /// :class:`vortex.Expr`
 #[pyfunction]
-#[pyo3(signature = (
-    child,
-    value,
-    *,
-    sql_null_semantics = false,
-    float_order = "total_order"
-))]
-pub fn list_contains(
-    child: PyIntoExpr,
-    value: PyIntoExpr,
-    sql_null_semantics: bool,
-    float_order: &str,
-) -> PyResult<PyExpr> {
+#[pyo3(signature = (child, value, *, float_order = "total_order"))]
+pub fn list_contains(child: PyIntoExpr, value: PyIntoExpr, float_order: &str) -> PyResult<PyExpr> {
     Ok(PyExpr {
-        inner: expr::list_contains_opts(
+        inner: expr::list_contains_with_mode(
             child.into_inner(),
             value.into_inner(),
-            ListContainsOptions {
-                sql_null_semantics,
-                compare_mode: compare_mode(float_order)?,
-            },
+            compare_mode(float_order)?,
         ),
     })
 }
@@ -1232,6 +1215,8 @@ pub fn list_contains(
 /// list : :class:`Any`
 ///     A list expression or a Python list. Use :func:`.literal` with an explicit list dtype for
 ///     empty or null lists and for element types other than the inferred Python scalar types.
+/// float_order : :class:`str`
+///     How the value and the elements compare floats, as for :func:`.compare`.
 ///
 /// Returns
 /// -------
@@ -1246,11 +1231,15 @@ pub fn list_contains(
 /// <vortex.Expr object at ...>
 /// ```
 #[pyfunction]
-#[pyo3(signature = (value, list))]
-pub fn in_list(value: PyIntoExpr, list: PyIntoExpr) -> PyExpr {
-    PyExpr {
-        inner: expr::in_list(value.into_inner(), list.into_inner()),
-    }
+#[pyo3(signature = (value, list, *, float_order = "total_order"))]
+pub fn in_list(value: PyIntoExpr, list: PyIntoExpr, float_order: &str) -> PyResult<PyExpr> {
+    Ok(PyExpr {
+        inner: expr::in_list_with_mode(
+            value.into_inner(),
+            list.into_inner(),
+            compare_mode(float_order)?,
+        ),
+    })
 }
 
 /// The number of elements in each list, akin to SQL ``CARDINALITY()``.
@@ -1566,20 +1555,23 @@ pub fn change_time_unit(child: PyIntoExpr, unit: &str, rounding: &str) -> PyResu
     })
 }
 
-/// Convert a date expression to an unzoned timestamp at the start of each day.
+/// This function uses a date and a time of day to give a timestamp without a time zone.
 ///
-/// The unit accepts "ns", "us", "ms", or "s".
+/// The ``time`` argument can be an expression that gives a time of day or a ``datetime.time``
+/// literal.
+/// The possible values of ``unit`` are ``"ns"``, ``"us"``, ``"ms"``, and ``"s"``.
+///
+/// The function gives an error during execution if the specified unit makes rounding necessary.
 #[pyfunction]
-pub fn date_to_timestamp(child: PyIntoExpr, unit: &str) -> PyResult<PyExpr> {
+pub fn date_at_time(date: PyIntoExpr, time: PyIntoExpr, unit: &str) -> PyResult<PyExpr> {
     let unit = parse_temporal_time_unit(unit)?;
     if unit == TimeUnit::Days {
         return Err(PyValueError::new_err(
-            "Expected date_to_timestamp unit 'ns', 'us', 'ms', or 's', got 'days'",
+            "The date_at_time unit must be 'ns', 'us', 'ms', or 's'. The unit is 'days'.",
         ));
     }
-
     Ok(PyExpr {
-        inner: expr::date_to_timestamp(child.into_inner(), unit),
+        inner: expr::date_at_time(date.into_inner(), time.into_inner(), unit),
     })
 }
 

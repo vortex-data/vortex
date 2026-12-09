@@ -8,13 +8,17 @@ use std::sync::atomic::AtomicI32;
 use std::sync::atomic::Ordering;
 
 use rstest::rstest;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
+use vortex_aggregates::nan_count::NanCount;
+use vortex_aggregates::null_count::NullCount;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -26,10 +30,13 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::scalar::NumericOperator;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
+use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_expr::Expression;
@@ -39,10 +46,19 @@ use vortex_expr::get_item;
 use vortex_expr::gt;
 use vortex_expr::lit;
 use vortex_expr::lt;
+use vortex_expr::lt_eq;
+use vortex_expr::not;
+use vortex_expr::not_eq;
+use vortex_expr::numeric;
 use vortex_expr::or;
 use vortex_expr::pack;
 use vortex_expr::root;
+use vortex_expr::stats;
 use vortex_functions::expr::dynamic;
+use vortex_functions::expr::is_nan;
+use vortex_functions::expr::is_null;
+use vortex_functions::expr::list_contains;
+use vortex_functions::expr::zip_expr;
 use vortex_io::request::IoIntent;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
@@ -55,6 +71,8 @@ use crate::execution::*;
 use crate::plan::ConcatPlan;
 use crate::plan::PlanRef;
 use crate::plan::ZonedPlan;
+use crate::plan::optimize::optimize_pruning;
+use crate::plan::plan_row_idx_expression;
 use crate::planning::driver::Batch;
 use crate::planning::driver::Progress;
 use crate::planning::driver::Run;
@@ -678,7 +696,7 @@ async fn repeated_projections_reuse_their_values() -> VortexResult<()> {
         let actual = collect_scan(projection.dtype().clone(), scan).await?;
         assert_arrays_eq!(
             actual,
-            vortex_array::arrays::BoolArray::from_iter([false, true]),
+            BoolArray::from_iter([false, true]),
             &mut session.create_execution_ctx()
         );
         reads.push(counted.requests() - before);
@@ -714,6 +732,26 @@ async fn pruned_rows_get_no_chunk(
             .collect::<Vec<_>>(),
         expected.into_iter().collect::<Vec<_>>()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn filters_prune_as_their_simplified_form() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = source(&session, Strategy::Table).await?;
+    let empty = Scalar::list(
+        Arc::new(DType::Primitive(PType::I32, false.into())),
+        vec![],
+        false.into(),
+    );
+    let needle = numeric(NumericOperator::Div, lit(1i32), get_item("ints", root()));
+    let filter = zip_expr(lit(false), lit(false), list_contains(lit(empty), needle));
+    let scan = Arc::new(
+        builder(&session, &segments, &layout)?
+            .with_some_filter(Some(filter.bind(layout.dtype())?))
+            .prepare()?,
+    );
+    assert!(run_batches(&scan, scan.rows().clone()).await?.is_empty());
     Ok(())
 }
 
@@ -1363,5 +1401,258 @@ fn prune_planner_handles_unprunable_scans_and_prefetches_all_zone_maps() -> Vort
     assert!(batch.iter().all(|req| req.intent == IoIntent::Prefetch));
     assert_ne!(batch[0].request, batch[1].request);
     assert_ne!(batch[0].target, batch[1].target);
+    Ok(())
+}
+
+/// A table with a nullable struct `s` (containing `x: i64`, `f: f64`, and nested nullable struct
+/// `b: { x: i64 }?`) and a sibling column `y`, with stored-value zone maps on each leaf column.
+///
+/// In zone 0, `s.f` stores `NaN` in rows hidden by `s` (odd rows), so its stored `nan_count > 0`
+/// even though all visible values are finite; zone 1 has no `NaN`s.
+fn nullable_struct_with_zones(store: &Store) -> VortexResult<PlanRef> {
+    let zones = 2;
+    let rows = (zones * CHUNK_ROWS) as u64;
+    let col_dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let float_dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
+
+    let make_validity = || -> VortexResult<PlanRef> {
+        let chunks = (0..zones)
+            .map(|_| {
+                store.flat(
+                    &BoolArray::from_iter((0..CHUNK_ROWS).map(|row| row % 2 == 0)).into_array(),
+                )
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        Ok(ConcatPlan::try_new(DType::Bool(Nullability::NonNullable), chunks)?.into_plan())
+    };
+
+    let zoned_col = || -> VortexResult<PlanRef> {
+        let data = (0..zones)
+            .map(|zone| {
+                let first_row = i64::try_from(zone * CHUNK_ROWS)?;
+                let values = Buffer::from_iter(first_row..first_row + i64::try_from(CHUNK_ROWS)?);
+                store.flat(&values.into_array())
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let data = ConcatPlan::try_new(col_dtype.clone(), data)?.into_plan();
+
+        let min = Min.bind(NumericalAggregateOpts::skip_nans());
+        let max = Max.bind(NumericalAggregateOpts::skip_nans());
+        let null_count = NullCount.bind(EmptyOptions);
+        let table = StructArray::from_fields(&[
+            (
+                min.to_string().as_str(),
+                PrimitiveArray::from_option_iter([Some(0i64), Some(1000)]).into_array(),
+            ),
+            (
+                max.to_string().as_str(),
+                PrimitiveArray::from_option_iter([Some(999i64), Some(1999)]).into_array(),
+            ),
+            (
+                null_count.to_string().as_str(),
+                PrimitiveArray::from_option_iter([Some(0u64), Some(0)]).into_array(),
+            ),
+        ])?
+        .into_array();
+
+        Ok(ZonedPlan::new(
+            data,
+            store.flat(&table)?,
+            CHUNK_ROWS as u64,
+            vec![min, max, null_count].into(),
+        )
+        .into_plan())
+    };
+
+    let zoned_float = || -> VortexResult<PlanRef> {
+        let data = (0..zones)
+            .map(|zone| {
+                let first_row = zone * CHUNK_ROWS;
+                let values = Buffer::from_iter((0..CHUNK_ROWS).map(|row| {
+                    if zone == 0 && row % 2 != 0 {
+                        f64::NAN
+                    } else {
+                        (first_row + row) as f64
+                    }
+                }));
+                store.flat(&values.into_array())
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let data = ConcatPlan::try_new(float_dtype.clone(), data)?.into_plan();
+
+        let min = Min.bind(NumericalAggregateOpts::skip_nans());
+        let max = Max.bind(NumericalAggregateOpts::skip_nans());
+        let nan_count = NanCount.bind(EmptyOptions);
+        let table = StructArray::from_fields(&[
+            (
+                min.to_string().as_str(),
+                PrimitiveArray::from_option_iter([Some(0.0f64), Some(1000.0)]).into_array(),
+            ),
+            (
+                max.to_string().as_str(),
+                PrimitiveArray::from_option_iter([Some(998.0f64), Some(1999.0)]).into_array(),
+            ),
+            (
+                nan_count.to_string().as_str(),
+                PrimitiveArray::from_option_iter([Some((CHUNK_ROWS / 2) as u64), Some(0)])
+                    .into_array(),
+            ),
+        ])?
+        .into_array();
+
+        Ok(ZonedPlan::new(
+            data,
+            store.flat(&table)?,
+            CHUNK_ROWS as u64,
+            vec![min, max, nan_count].into(),
+        )
+        .into_plan())
+    };
+
+    let inner_dtype = DType::Struct(
+        StructFields::new(["x"].into(), vec![col_dtype.clone()]),
+        Nullability::Nullable,
+    );
+    let inner_struct = struct_plan(
+        rows,
+        inner_dtype.clone(),
+        vec![make_validity()?, zoned_col()?],
+    );
+    let float_col = zoned_float()?;
+    let outer_dtype = DType::Struct(
+        StructFields::new(
+            ["x", "f", "b"].into(),
+            vec![col_dtype.clone(), float_dtype, inner_dtype],
+        ),
+        Nullability::Nullable,
+    );
+    let outer_struct = struct_plan(
+        rows,
+        outer_dtype.clone(),
+        vec![make_validity()?, zoned_col()?, float_col, inner_struct],
+    );
+    let sibling = zoned_col()?;
+    let root_dtype = DType::Struct(
+        StructFields::new(["s", "y"].into(), vec![outer_dtype, col_dtype]),
+        Nullability::NonNullable,
+    );
+
+    Ok(struct_plan(rows, root_dtype, vec![outer_struct, sibling]))
+}
+
+#[rstest]
+#[case::null_check(is_null(get_item("x", get_item("s", root()))), 0)]
+#[case::multi_level_dropped(
+    or(
+        is_null(get_item("x", get_item("s", root()))),
+        not_eq(get_item("x", get_item("s", root())), lit(5i64)),
+    ),
+    0
+)]
+#[case::float_not_eq_dropped(not_eq(get_item("f", get_item("s", root())), lit(5.0f64)), 0)]
+#[case::bound(lt(get_item("x", get_item("s", root())), lit(10i64)), 1)]
+#[case::nested_bound(lt(get_item("x", get_item("b", get_item("s", root()))), lit(10i64)), 1)]
+#[case::float_is_nan(is_nan(get_item("f", get_item("s", root()))), 1)]
+#[case::always_false(lit(false), 1)]
+fn nullable_struct_pruning_plans(
+    #[case] filter: Expression,
+    #[case] pruning_plans: usize,
+) -> VortexResult<()> {
+    let store = Store::default();
+    let root = nullable_struct_with_zones(&store)?;
+    let plans = FilterPlans::new(filter.bind(root.dtype())?, &root, &new_session())?;
+
+    assert_eq!(plans.pruning().count(), pruning_plans);
+    Ok(())
+}
+
+/// An outer `NOT` above a multi-column proof must keep the nullable struct's branch exact:
+/// weakening a sub-proof under `NOT` would make the outer proof more true and skip matching zones.
+#[rstest]
+#[case::monotone_and(false, true)]
+#[case::outer_not(true, false)]
+fn outer_not_prevents_weakening_nullable_struct_pruning_proof(
+    #[case] negated: bool,
+    #[case] expected_metadata_only: bool,
+) -> VortexResult<()> {
+    let store = Store::default();
+    let table = nullable_struct_with_zones(&store)?;
+    let session = new_session();
+    let max_agg = Max.bind(NumericalAggregateOpts::skip_nans());
+
+    let sx = get_item("x", get_item("s", root()));
+    let y = get_item("y", root());
+    let mut proof = and(
+        lt_eq(stats::stat(sx, max_agg.clone()), lit(5i64)),
+        lt_eq(stats::stat(y, max_agg), lit(5i64)),
+    );
+    if negated {
+        proof = not(proof);
+    }
+
+    let plan = optimize_pruning(
+        plan_row_idx_expression(proof.bind(table.dtype())?, table, &session)?,
+        &session,
+    )?;
+
+    assert_eq!(filter::metadata_only(&plan)?, expected_metadata_only);
+    Ok(())
+}
+
+/// End-to-end Scan V2 pruning beneath a nullable struct: a bound filter skips the unmatching zone
+/// and returns only visible matching rows, while `is_null` ignores the stored null count.
+#[tokio::test]
+async fn nullable_struct_scan_prunes_bounds_and_preserves_parent_nulls() -> VortexResult<()> {
+    let store = Arc::new(Store::default());
+    let table = nullable_struct_with_zones(&store)?;
+    let session = new_session().with_tokio();
+    let projection = get_item("y", root()).bind(table.dtype())?;
+    let sx = get_item("x", get_item("s", root()));
+
+    // Bound filter prunes zone 1 (min = 1000 >= 10) and reads only zone 0 plus the zone map.
+    let before = store.requests();
+    let scan = builder(&session, &store, &table)?
+        .with_projection(projection.clone())
+        .with_some_filter(Some(lt(sx.clone(), lit(10i64)).bind(table.dtype())?));
+    let actual = collect_scan(projection.dtype().clone(), scan).await?;
+    assert_arrays_eq!(
+        actual,
+        buffer![0i64, 2, 4, 6, 8].into_array(),
+        &mut session.create_execution_ctx()
+    );
+    assert_eq!(store.requests() - before, 4);
+
+    // `is_null` must not trust stored `null_count = 0`; every odd row is null because `s` is null.
+    let scan = builder(&session, &store, &table)?
+        .with_projection(projection.clone())
+        .with_some_filter(Some(is_null(sx).bind(table.dtype())?));
+    let actual = collect_scan(projection.dtype().clone(), scan).await?;
+    assert_eq!(actual.len(), CHUNK_ROWS);
+
+    // Nested nullable struct `s.b.x < 10` also prunes zone 1 and reads only zone 0.
+    let sbx = get_item("x", get_item("b", get_item("s", root())));
+    let before = store.requests();
+    let scan = builder(&session, &store, &table)?
+        .with_projection(projection.clone())
+        .with_some_filter(Some(lt(sbx, lit(10i64)).bind(table.dtype())?));
+    let actual = collect_scan(projection.dtype().clone(), scan).await?;
+    assert_arrays_eq!(
+        actual,
+        buffer![0i64, 2, 4, 6, 8].into_array(),
+        &mut session.create_execution_ctx()
+    );
+    assert_eq!(store.requests() - before, 5);
+
+    // Hidden `NaN`s in zone 0 keep `AllNonNan` false (conservative), while zone 1 (`nan_count = 0`)
+    // is pruned by `is_nan(s.f)` and exact filtering returns no rows.
+    let sf = get_item("f", get_item("s", root()));
+    let before = store.requests();
+    let scan = builder(&session, &store, &table)?
+        .with_projection(projection.clone())
+        .with_some_filter(Some(is_nan(sf).bind(table.dtype())?));
+    let actual = collect_scan(projection.dtype().clone(), scan).await?;
+    assert_eq!(actual.len(), 0);
+    // Reads the zone map plus zone 0 (`s.validity`, `s.f`, `y`), skipping zone 1.
+    assert_eq!(store.requests() - before, 4);
     Ok(())
 }

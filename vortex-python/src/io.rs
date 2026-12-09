@@ -23,6 +23,7 @@ use vortex::array::iter::ArrayIteratorAdapter;
 use vortex::array::iter::ArrayIteratorExt;
 use vortex::buffer::Buffer;
 use vortex::compressor::BtrBlocksCompressorBuilder;
+use vortex::dtype::DType;
 use vortex::error::VortexError;
 use vortex::error::VortexResult;
 use vortex::file::VortexWriteOptions;
@@ -44,6 +45,7 @@ use crate::classes::table_class;
 use crate::current_runtime;
 use crate::dataset::ProjectionColumn;
 use crate::dataset::open_dataset;
+use crate::dtype::check_arrow_import_dtype;
 use crate::error::PyVortexError;
 use crate::error::PyVortexResult;
 use crate::expr::PyExpr;
@@ -529,6 +531,12 @@ fn write_inner<'py>(
     let session = write_session(edition)?;
     let resolved = resolve_store(path, store.map(|x| x.into_inner()))?;
     let input = WriteInput::validate(iter)?;
+    let write_options = match options {
+        Some(options) => options.write_options(&session),
+        None => session.write_options(),
+    };
+    // Opening the writer creates or truncates the target, so reject the dtype first.
+    write_options.validate_dtype(input.dtype())?;
 
     let writer = py.detach(|| {
         current_runtime().block_on(async move {
@@ -546,11 +554,6 @@ fn write_inner<'py>(
     let array_iter = input.into_array_iter(py)?;
 
     py.detach(|| {
-        let write_options = match options {
-            Some(options) => options.write_options(&session),
-            None => session.write_options(),
-        };
-
         current_runtime().block_on(async move {
             match writer {
                 OpenWriter::ObjectStore(mut store) => {
@@ -577,7 +580,7 @@ fn write_inner<'py>(
 enum WriteInput<'py> {
     PyIter(Bound<'py, PyArrayIterator>),
     Array(ArrayRef),
-    Arrow(Bound<'py, PyAny>),
+    Arrow(Bound<'py, PyAny>, DType),
 }
 
 impl<'py> WriteInput<'py> {
@@ -598,16 +601,26 @@ impl<'py> WriteInput<'py> {
             // Validate the Arrow schema without exporting or consuming the stream yet.
             let schema_obj = ob.getattr(intern!(py, "schema"))?;
             let schema = Schema::from_pyarrow(&schema_obj.as_borrowed())?;
-            session()
+            let dtype = session()
                 .arrow()
                 .from_arrow_schema(&schema)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            return Ok(Self::Arrow(ob.clone()));
+            check_arrow_import_dtype(&dtype)?;
+
+            return Ok(Self::Arrow(ob.clone(), dtype));
         }
 
         Err(PyTypeError::new_err(
             "Expected an object that can be converted to an ArrayIterator (PyArrayIterator, PyArray, or PyArrow object with streaming support)",
         ))
+    }
+
+    fn dtype(&self) -> &DType {
+        match self {
+            Self::PyIter(py_iter) => py_iter.get().dtype(),
+            Self::Array(array) => array.dtype(),
+            Self::Arrow(_, dtype) => dtype,
+        }
     }
 
     fn into_array_iter(self, py: Python<'py>) -> PyResult<Box<dyn ArrayIterator + Send>> {
@@ -624,7 +637,7 @@ impl<'py> WriteInput<'py> {
                 }))
             }
             Self::Array(array) => Ok(Box::new(array.to_array_iterator())),
-            Self::Arrow(ob) => arrow_stream_to_iterator(&ob.as_borrowed()),
+            Self::Arrow(ob, _) => arrow_stream_to_iterator(&ob.as_borrowed()),
         }
     }
 }
@@ -639,6 +652,7 @@ fn arrow_stream_to_iterator(
         .arrow()
         .from_arrow_schema(arrow_stream.schema().as_ref())
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    check_arrow_import_dtype(&dtype)?;
 
     // Convert Arrow RecordBatch stream to Vortex ArrayIterator
     let vortex_iter = arrow_stream

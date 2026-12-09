@@ -12,15 +12,17 @@ use std::sync::LazyLock;
 
 use hegel::DefaultGenerator;
 use hegel::Generator;
+use hegel::PrintableGenerator;
 use hegel::TestCase;
 use hegel::generators as gs;
 use rstest::rstest;
+use vortex_aggregates as fns;
+use vortex_aggregates::stat_aggregate_fn;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns;
 use vortex_array::arrays;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::builders::builder_with_capacity_in;
@@ -71,14 +73,15 @@ use crate::dynamic::DynamicComparison;
 use crate::expr as fn_expr;
 use crate::like::Like;
 use crate::like::LikeOptions;
+use crate::list_contains::InList;
 use crate::list_contains::ListContains;
-use crate::list_contains::ListContainsOptions;
 use crate::list_contains::PreparedSet;
 use crate::list_contains::PreparedSetData;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     crate::initialize(&session);
+    vortex_aggregates::initialize(&session);
     vortex_temporal::initialize(&session);
     session
 });
@@ -325,7 +328,7 @@ enum PredicateKind {
     Not,
 }
 
-fn f32_gen() -> impl Generator<f32> {
+fn f32_gen() -> impl PrintableGenerator<f32> {
     const SPECIAL: &[f32] = &[
         -0.0,
         0.0,
@@ -347,28 +350,28 @@ fn f32_gen() -> impl Generator<f32> {
     )
 }
 
-fn f64_gen() -> impl Generator<f64> {
+fn f64_gen() -> impl PrintableGenerator<f64> {
     hegel::one_of!(
         gs::sampled_from(&[1.0e50, -1.0e50]),
         f32_gen().map(f64::from),
     )
 }
 
-fn i32_gen() -> impl Generator<i32> {
+fn i32_gen() -> impl PrintableGenerator<i32> {
     hegel::one_of!(
         gs::sampled_from(&[i32::MIN, i32::MAX, 0, -1, 1]),
         gs::integers::<i32>().min_value(-25).max_value(25),
     )
 }
 
-fn decimal_i32_gen() -> impl Generator<i32> {
+fn decimal_i32_gen() -> impl PrintableGenerator<i32> {
     hegel::one_of!(
         gs::sampled_from(&[-999_999_999, 999_999_999, 0, -100, 100]),
         gs::integers::<i32>().min_value(-5000).max_value(5000),
     )
 }
 
-fn str_gen() -> impl Generator<&'static str> {
+fn str_gen() -> impl PrintableGenerator<&'static str> {
     const SPECIAL: &[&str] = &[
         "",
         "A",
@@ -488,18 +491,22 @@ fn draw_cmp(tc: &TestCase, lhs: Expression, rhs: Expression) -> Expression {
         CompareOperator::Gt,
         CompareOperator::Gte,
     ];
+    compare_with_mode(
+        tc.draw(gs::sampled_from(OPS)),
+        draw_compare_mode(tc),
+        lhs,
+        rhs,
+    )
+}
+
+fn draw_compare_mode(tc: &TestCase) -> CompareMode {
     const ORDERS: &[FloatOrder] = &[
         FloatOrder::TotalOrder,
         FloatOrder::Ieee754,
         FloatOrder::ZerosEqual,
         FloatOrder::Canonical,
     ];
-    compare_with_mode(
-        tc.draw(gs::sampled_from(OPS)),
-        CompareMode::new(tc.draw(gs::sampled_from(ORDERS))),
-        lhs,
-        rhs,
-    )
+    CompareMode::new(tc.draw(gs::sampled_from(ORDERS)))
 }
 
 fn draw_lit(tc: &TestCase, ty: ColType) -> Expression {
@@ -567,14 +574,19 @@ fn draw_list_contains(tc: &TestCase) -> Expression {
         .map(|_| draw_nullable_scalar(tc, ty))
         .collect();
     let list = Scalar::list(Arc::new(dt), elems, NonNullable);
-    if tc.draw(gs::booleans()) {
-        let set = PreparedSet.new_expr(
+    let mode = draw_compare_mode(tc);
+    let list_expr = if tc.draw(gs::booleans()) {
+        PreparedSet.new_expr(
             PreparedSetData::try_new(list).vortex_expect("valid list"),
             Vec::<Expression>::new(),
-        );
-        ListContains.new_expr(ListContainsOptions::default(), [set, col(name)])
+        )
     } else {
-        fn_expr::list_contains(lit(list), col(name))
+        lit(list)
+    };
+    if tc.draw(gs::booleans()) {
+        InList.new_expr(mode, [col(name), list_expr])
+    } else {
+        ListContains.new_expr(mode, [list_expr, col(name)])
     }
 }
 
@@ -742,7 +754,7 @@ fn check_soundness(expr: &BoundExpression, zone: &ArrayRef, mask: StatMask) -> V
     Ok(())
 }
 
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 fn test_zone_pruning_soundness(tc: TestCase) {
     let zone = draw_zone(&tc).expect("zone construction should succeed");
     let mask = tc.draw(gs::default::<StatMask>());
@@ -809,7 +821,7 @@ fn prepared_set_date_contains(day: i32) -> Expression {
         PreparedSetData::try_new(list).vortex_expect("valid date list"),
         Vec::<Expression>::new(),
     );
-    ListContains.new_expr(ListContainsOptions::default(), [set, col("e_d")])
+    ListContains.new_expr(CompareMode::TOTAL_ORDER, [set, col("e_d")])
 }
 
 fn regression_zone() -> VortexResult<ArrayRef> {
@@ -855,7 +867,7 @@ fn structural_scope() -> DType {
 }
 
 fn stat_expr_for(e: Expression, s: Stat) -> Expression {
-    vortex_expr::stats::stat(e, s.aggregate_fn().expect("stat agg"))
+    vortex_expr::stats::stat(e, stat_aggregate_fn(s).expect("stat agg"))
 }
 
 /// Chained f32 -> f64 -> f64? cast guards NaN on [1.0, NaN] and prunes [1.0, 2.0].

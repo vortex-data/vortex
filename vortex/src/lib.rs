@@ -101,6 +101,7 @@
 //! ```
 
 // vortex::compute is deprecated and will be ported over to expressions.
+pub use vortex_aggregates as aggregates;
 pub use vortex_array::aggregate_fn;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 pub use vortex_array::compute;
@@ -343,6 +344,12 @@ pub mod encodings {
         pub use vortex_elias_fano::*;
     }
 
+    /// Enum extension dtype: an ordered, fixed variant list over `u32` codes.
+    pub mod enums {
+        #[doc(no_inline)]
+        pub use vortex_enum::*;
+    }
+
     /// FastLanes integer encodings: bit-packing, delta, frame-of-reference, and RLE.
     pub mod fastlanes {
         #[doc(no_inline)]
@@ -428,6 +435,7 @@ impl VortexSessionDefault for VortexSession {
             .with::<CompressionSession>()
             .with::<RuntimeSession>();
         vortex_expr::initialize(&session);
+        vortex_aggregates::initialize(&session);
         vortex_functions::initialize(&session);
         vortex_layout::initialize(&session);
         vortex_scan::initialize(&session);
@@ -435,6 +443,7 @@ impl VortexSessionDefault for VortexSession {
         #[cfg(feature = "parquet-variant")]
         vortex_parquet_variant::initialize(&session);
         vortex_uuid::initialize(&session);
+        vortex_enum::initialize(&session);
         vortex_elias_fano::initialize(&session);
         editions::register_default_editions(&session);
         editions::enable_default_editions(&session);

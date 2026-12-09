@@ -1,0 +1,109 @@
+# Nightly Hegel property tests: many more cases than pull requests run, with fresh random seeds.
+#
+# Every property test uses `#[vortex_hegel::test]`, which multiplies its `test_cases` by
+# `VORTEX_HEGEL_SCALE`. This workflow sets the scale and runs each test of the crates that use the
+# macro once, split across shards with `--partition`, so no test runs twice in one night.
+#
+# On CI, hegeltest's `ci` profile fixes each test's seed and disables its example database.
+# `HEGEL_DERANDOMIZE=false` gives every test process a random seed, so the cases differ between
+# nights, and `HEGEL_DATABASE` turns the database back on.
+#
+# hegeltest saves each failing example to the database and replays saved examples before
+# generating new ones. Passing examples are not saved. The cache below carries each shard's
+# database from one run to the next, and `--partition hash:` keeps a test on the same shard, so a
+# failure found one night is retried first every night until it is fixed.
+
+name: Hegel Nightly
+
+on:
+  # A short run checks changes to this workflow and the macro.
+  pull_request:
+    paths:
+      - .github/workflows/hegel-nightly.yml
+      - .config/nextest.toml
+      - vortex-hegel/**
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      scale:
+        description: "Multiply each Hegel test's test_cases by this"
+        required: false
+        type: number
+        default: 50
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  hegel:
+    name: "Hegel property tests (shard ${{ matrix.shard }}/4)"
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: >-
+      ${{ github.repository == 'vortex-data/vortex'
+          && format('runs-on={0}/runner=arm64-ci-test/image=ubuntu26-full-arm64-pre-v2/extras=s3-cache/tag=hegel-nightly-{1}', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'), matrix.shard)
+          || 'ubuntu-24.04-arm' }}
+    env:
+      VORTEX_HEGEL_SCALE: ${{ github.event_name == 'pull_request' && 2 || inputs.scale || 50 }}
+      HEGEL_DERANDOMIZE: "false"
+      # One database for every crate: hegeltest keys each test by its module path.
+      HEGEL_DATABASE: ${{ github.workspace }}/.hegel/nightly
+    steps:
+      - parallel:
+          - uses: runs-on/action@v2
+            if: github.repository == 'vortex-data/vortex'
+            with:
+              sccache: s3
+          - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: ./.github/actions/setup-prebuild
+        with:
+          enable-sccache: "true"
+      - name: Install nextest
+        if: github.repository != 'vortex-data/vortex'
+        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91  # v2
+        with:
+          tool: nextest
+      - name: Restore the Hegel example database
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ env.HEGEL_DATABASE }}
+          key: hegel-db-${{ matrix.shard }}-${{ github.run_id }}
+          restore-keys: hegel-db-${{ matrix.shard }}-
+      - name: Find the crates that use vortex-hegel
+        run: |
+          packages=$(cargo tree --locked -i vortex-hegel -e dev --depth 1 --prefix none --all-features \
+            | tail -n +2 | awk '{printf "-p %s ", $1}')
+          echo "HEGEL_PACKAGES=$packages" >> "$GITHUB_ENV"
+      - name: Build tests
+        run: cargo nextest run --cargo-profile ci --locked --all-features $HEGEL_PACKAGES --no-run
+      - name: Run tests with VORTEX_HEGEL_SCALE=${{ env.VORTEX_HEGEL_SCALE }}
+        run: |
+          cargo nextest run --cargo-profile ci --locked --all-features \
+            $HEGEL_PACKAGES --profile hegel-nightly --partition "hash:${{ matrix.shard }}/4" --no-fail-fast
+      - name: Keep the cache in step with the database
+        if: always()
+        # An empty directory makes the save below replace an older cache even when no failures
+        # remain, so fixed failures stop being restored.
+        run: mkdir -p "$HEGEL_DATABASE"
+      - name: Save the Hegel example database
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ env.HEGEL_DATABASE }}
+          key: hegel-db-${{ matrix.shard }}-${{ github.run_id }}
+      - name: Upload the Hegel example database
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: hegel-db-${{ matrix.shard }}
+          path: ${{ env.HEGEL_DATABASE }}
+          include-hidden-files: true
+          if-no-files-found: ignore

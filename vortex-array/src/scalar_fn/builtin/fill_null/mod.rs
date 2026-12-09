@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Replaces null rows with a non-null scalar.
+//!
+//! This module checks dtype compatibility and dispatches replacement to encoding-specific kernels.
+
 mod kernel;
 
 pub use kernel::*;
@@ -22,6 +26,7 @@ use crate::arrays::Bool;
 use crate::arrays::Constant;
 use crate::arrays::Decimal;
 use crate::arrays::Extension;
+use crate::arrays::FixedSizeBinary;
 use crate::arrays::Primitive;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::VarBinView;
@@ -40,6 +45,8 @@ use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
+use crate::scalar_fn::builtin::boolean::Boolean;
+use crate::scalar_fn::builtin::operators::BooleanOperator;
 use crate::scalar_fn::is_not_null_node;
 
 /// An expression that replaces null values in the input with a fill value.
@@ -61,8 +68,17 @@ impl FillNull {
             input.eq_ignore_nullability(fill_value),
             "fill_null requires input and fill value to have the same base type, got {input} and {fill_value}"
         );
-
-        Ok(input.with_nullability(fill_value.nullability()))
+        // A non-nullable input has no nulls to fill, so no row can take the fill and the result
+        // stays non-nullable. This is the rule DataFusion's `coalesce` follows.
+        if !input.is_nullable() {
+            return Ok(input.clone());
+        }
+        if fill_value.is_nullable() {
+            return Ok(input.as_nullable());
+        }
+        input
+            .try_as_nonnullable()
+            .ok_or_else(|| vortex_err!("fill_null cannot make {input} non-nullable"))
     }
 
     /// Returns whether fill_null can execute inputs of `dtype`.
@@ -72,7 +88,7 @@ impl FillNull {
     /// fill_null, such as the CASE WHEN simplification, check it first because other dtypes fail
     /// at execution time.
     ///
-    /// A null dtype has no non-null fill value. Union and variant values have no zip, so any dtype
+    /// No kernel fills a null dtype. Union and variant values have no zip, so any dtype
     /// that contains one of them is rejected, even where its fill does not zip those values.
     pub fn supports_dtype(dtype: &DType) -> bool {
         !matches!(dtype, DType::Null) && !contains_unsupported_dtype(dtype)
@@ -133,6 +149,11 @@ impl ScalarFnVTable for FillNull {
     ) -> VortexResult<ArrayRef> {
         let input = args.get(0)?;
         let fill_value = args.get(1)?;
+        // A non-nullable input has no nulls to fill. Return it without evaluating the fill, as
+        // `reduce` does, so that a fill that would fail cannot fail only when unoptimized.
+        if !input.dtype().is_nullable() {
+            return Ok(input);
+        }
         // Parent kernels decline a fill that is not already constant. Materialize it here so a
         // lazy scalar, such as a literal `ScalarFnArray`, can still fill nulls.
         let fill_was_lazy = !fill_value.is::<Constant>();
@@ -155,10 +176,10 @@ impl ScalarFnVTable for FillNull {
             return Ok(Canonical::empty(&dtype).into_array());
         };
 
-        vortex_ensure!(
-            !fill_scalar.is_null(),
-            "fill_null requires a non-null fill value"
-        );
+        // Filling nulls with null changes nothing.
+        if fill_scalar.is_null() {
+            return Ok(input);
+        }
 
         if fill_was_lazy {
             // Hand the rebuilt node back with a constant fill so the input's FillNull
@@ -187,20 +208,28 @@ impl ScalarFnVTable for FillNull {
     ) -> VortexResult<ScalarFnExecutionResult> {
         // Only once the fill is constant: `execute` materializes a lazy fill first, so the input's
         // FillNull kernels can still apply before the input is decoded.
-        if args.input_matches(1, |fill| fill.is::<Constant>())? {
+        // A non-nullable input or a null fill returns the input as it is, without decoding it.
+        let returns_input = args.input_matches(0, |input| !input.dtype().is_nullable())?
+            || args.input_matches(1, |fill| fill.as_constant().is_some_and(Scalar::is_null))?;
+        if !returns_input && args.input_matches(1, |fill| fill.is::<Constant>())? {
             require_input!(args, 0 => AnyColumnar);
         }
         self.execute(options, args, ctx)
             .map(ScalarFnExecutionResult::done)
     }
 
-    fn simplify<T: ReduceNode>(
-        &self,
-        _options: &Self::Options,
-        node: &T,
-    ) -> VortexResult<Option<T>> {
+    fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
+        // A non-nullable input has no nulls to fill, and fill_null returns it with its own dtype.
         let child = node.child(0);
         if !child.node_dtype()?.is_nullable() {
+            return Ok(Some(child));
+        }
+        // Filling nulls with null changes nothing, and a nullable fill keeps the input's dtype.
+        if node
+            .child(1)
+            .as_constant()
+            .is_some_and(|fill| fill.is_null())
+        {
             return Ok(Some(child));
         }
         Ok(None)
@@ -211,10 +240,25 @@ impl ScalarFnVTable for FillNull {
         _options: &Self::Options,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
-        // After fill_null, the result validity depends on the fill value's nullability.
-        // If fill_value is non-nullable, the result is always valid.
-        Ok(ReduceNodeValidity::Reduced(is_not_null_node(
-            &node.child(1),
+        // A non-nullable input stays non-nullable, whatever the fill.
+        if !node.child(0).node_dtype()?.is_nullable() {
+            return Ok(ReduceNodeValidity::Reduced(
+                node.new_constant(Scalar::from(true)),
+            ));
+        }
+        // A non-nullable fill makes every row valid.
+        let fill = node.child(1);
+        if !fill.node_dtype()?.is_nullable() {
+            return Ok(ReduceNodeValidity::Reduced(
+                node.new_constant(Scalar::from(true)),
+            ));
+        }
+        let fill_valid = is_not_null_node(&fill)?;
+        // A null fill leaves the input's nulls in place, so a row is valid when either is.
+        let input_valid = is_not_null_node(&node.child(0))?;
+        Ok(ReduceNodeValidity::Reduced(node.new_node(
+            Boolean.bind(BooleanOperator::Or),
+            &[input_valid, fill_valid],
         )?))
     }
 
@@ -228,12 +272,10 @@ impl ScalarFnVTable for FillNull {
     }
 }
 
-/// Returns whether `dtype` is or contains a dtype that fill_null does not support: a union, a
-/// variant or a fixed-size binary.
+/// Returns whether `dtype` is or contains a union or variant, which `fill_null` does not support.
 fn contains_unsupported_dtype(dtype: &DType) -> bool {
     match dtype {
-        // TODO(FixedSizeBinary): support once fixed-size binary arrays have a fill_null kernel.
-        DType::FixedSizeBinary(..) | DType::Union(..) | DType::Variant(_) => true,
+        DType::Union(..) | DType::Variant(_) => true,
         DType::List(element, _) | DType::FixedSizeList(element, ..) => {
             contains_unsupported_dtype(element)
         }
@@ -250,7 +292,8 @@ fn contains_unsupported_dtype(dtype: &DType) -> bool {
         | DType::Primitive(..)
         | DType::Decimal(..)
         | DType::Utf8(_)
-        | DType::Binary(_) => false,
+        | DType::Binary(_)
+        | DType::FixedSizeBinary(..) => false,
     }
 }
 
@@ -286,6 +329,10 @@ fn fill_null_canonical(
             <Extension as FillNullKernel>::fill_null(a, fill_value, ctx)?
                 .ok_or_else(|| vortex_err!("FillNullKernel for ExtensionArray returned None"))
         }
+        CanonicalView::FixedSizeBinary(a) => {
+            <FixedSizeBinary as FillNullKernel>::fill_null(a, fill_value, ctx)?
+                .ok_or_else(|| vortex_err!("FillNullKernel for FixedSizeBinaryArray returned None"))
+        }
         CanonicalView::Struct(_)
         | CanonicalView::List(_)
         | CanonicalView::FixedSizeList(_)
@@ -295,10 +342,7 @@ fn fill_null_canonical(
                 arr.dtype()
             )
         }
-        CanonicalView::Null(_)
-        | CanonicalView::FixedSizeBinary(_)
-        | CanonicalView::Union(_)
-        | CanonicalView::Variant(_) => {
+        CanonicalView::Null(_) | CanonicalView::Union(_) | CanonicalView::Variant(_) => {
             vortex_bail!("fill_null is not supported for {} arrays", arr.dtype())
         }
     }
@@ -307,17 +351,42 @@ fn fill_null_canonical(
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
 
     use super::FillNull;
+    use crate::IntoArray;
+    use crate::VortexSessionExecute;
+    use crate::arrays::BoolArray;
+    use crate::assert_arrays_eq;
+    use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
+    use crate::dtype::Nullability::NonNullable;
     use crate::dtype::Nullability::Nullable;
     use crate::dtype::PType;
 
+    /// The expression optimizer simplifies `fill_null(x, fill)` to `x` when `x` is non-nullable,
+    /// so execution must not evaluate a fill that would fail, or an unoptimized scan errors where
+    /// the optimized one succeeds.
+    #[test]
+    fn non_nullable_input_skips_failing_fill() -> VortexResult<()> {
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let values = BoolArray::from_iter([Some(true), None, Some(false)]).into_array();
+        let input = values.is_not_null()?;
+        // Casting an array with nulls to a non-nullable dtype fails when it executes.
+        let fill = values.cast(DType::Bool(NonNullable))?;
+
+        let result = FillNull::try_new(input, fill)?.into_array();
+
+        assert_arrays_eq!(result, BoolArray::from_iter([true, false, true]), &mut ctx);
+        Ok(())
+    }
+
     #[rstest]
-    #[case::fixed_size_binary(DType::FixedSizeBinary(16, Nullable), false)]
+    #[case::fixed_size_binary(DType::FixedSizeBinary(16, Nullable), true)]
     #[case::nested_fixed_size_binary(
         DType::struct_([("a", DType::FixedSizeBinary(16, Nullable))], Nullable),
-        false
+        true
     )]
     #[case::binary(DType::Binary(Nullable), true)]
     #[case::primitive(DType::Primitive(PType::I32, Nullable), true)]

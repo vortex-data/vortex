@@ -15,6 +15,7 @@ use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::ArrowPrimitiveType;
 use arrow_array::BooleanArray as ArrowBooleanArray;
 use arrow_array::DictionaryArray;
+use arrow_array::FixedSizeBinaryArray as ArrowFixedSizeBinaryArray;
 use arrow_array::FixedSizeListArray as ArrowFixedSizeListArray;
 use arrow_array::GenericByteArray;
 use arrow_array::GenericByteViewArray;
@@ -76,6 +77,7 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListViewArray;
@@ -105,6 +107,7 @@ use vortex_buffer::Alignment;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -116,6 +119,7 @@ use vortex_temporal::arrays::TemporalArray;
 use vortex_temporal::datetime::TimeUnit;
 use vortex_temporal::datetime::Timestamp;
 
+use crate::dtype::from_arrow_fixed_size_binary_width;
 use crate::dtype::from_arrow_time_unit;
 use crate::import_nullability::import_leaf;
 use crate::import_nullability::level_validity;
@@ -498,6 +502,32 @@ pub fn from_arrow_list_view<O: OffsetSizeTrait + NativePType>(
     Ok(unsafe { ListViewArray::new_unchecked(elements, offsets, sizes, validity) }.into_array())
 }
 
+fn from_arrow_fixed_size_binary(
+    array: &ArrowFixedSizeBinaryArray,
+    nullable: bool,
+) -> VortexResult<ArrayRef> {
+    let byte_width = from_arrow_fixed_size_binary_width(array.value_length())?;
+    let bytes_per_row = array.value_size();
+    let row_count = array.len();
+    let byte_len = row_count.checked_mul(bytes_per_row).ok_or_else(|| {
+        vortex_err!(
+            "Arrow FixedSizeBinary byte length must fit in usize, got {row_count} rows of {byte_width} bytes"
+        )
+    })?;
+
+    // Arrow can hold trailing bytes past the end of the last row.
+    let values = ByteBuffer::from_arrow_buffer(
+        array.values().slice_with_length(0, byte_len),
+        Alignment::none(),
+    );
+
+    import_leaf(array.nulls(), nullable, |validity| {
+        FixedSizeBinaryArray::try_new(values, byte_width, validity, row_count)
+            .vortex_expect("Arrow FixedSizeBinary values and validity match row count")
+            .into_array()
+    })
+}
+
 /// Convert an Arrow fixed-size list using its field to import the elements.
 ///
 /// See the [import nullability rules](crate::ArrowSession::from_arrow_array).
@@ -729,6 +759,9 @@ pub fn from_arrow_dyn(array: &dyn ArrowArray, nullable: bool) -> VortexResult<Ar
         DataType::LargeUtf8 => from_arrow_bytes(array.as_string::<i64>(), nullable),
         DataType::Binary => from_arrow_bytes(array.as_binary::<i32>(), nullable),
         DataType::LargeBinary => from_arrow_bytes(array.as_binary::<i64>(), nullable),
+        DataType::FixedSizeBinary(_) => {
+            from_arrow_fixed_size_binary(array.as_fixed_size_binary(), nullable)
+        }
         DataType::BinaryView => from_arrow_byte_view(array.as_binary_view(), nullable),
         DataType::Utf8View => from_arrow_byte_view(array.as_string_view(), nullable),
         DataType::Struct(_) => from_arrow_struct(array.as_struct(), nullable),
@@ -844,6 +877,7 @@ mod tests {
     use arrow_array::Decimal128Array;
     use arrow_array::Decimal256Array;
     use arrow_array::DictionaryArray;
+    use arrow_array::FixedSizeBinaryArray as ArrowFixedSizeBinaryArray;
     use arrow_array::FixedSizeListArray as ArrowFixedSizeListArray;
     use arrow_array::Float32Array;
     use arrow_array::Float64Array;
@@ -902,6 +936,7 @@ mod tests {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Decimal;
     use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::FixedSizeList;
     use vortex_array::arrays::FixedSizeListArray as VortexFixedSizeListArray;
     use vortex_array::arrays::List;
@@ -2494,6 +2529,14 @@ mod tests {
     #[case::binary(
         Arc::new(BinaryArray::from(vec![Some(&b"left"[..]), None, Some(&b"right"[..])])),
         VarBinViewArray::from_iter_bin([&b"left"[..], b"", b"right"]).into_array(),
+    )]
+    #[case::fixed_size_binary(
+        Arc::new(ArrowFixedSizeBinaryArray::new(
+            4,
+            b"leftXXXXrght".as_slice().into(),
+            Some(NullBuffer::from(vec![true, false, true])),
+        )),
+        FixedSizeBinaryArray::from_iter([b"left", &[0; 4], b"rght"], 4).into_array(),
     )]
     #[case::timestamp(
         Arc::new(TimestampSecondArray::from(vec![Some(-1), None, Some(5)])),

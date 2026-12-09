@@ -227,11 +227,7 @@ impl ScalarFnVTable for Zip {
         zip_impl(&if_true, &if_false, &mask, ctx)
     }
 
-    fn simplify<T: ReduceNode>(
-        &self,
-        _options: &Self::Options,
-        node: &T,
-    ) -> VortexResult<Option<T>> {
+    fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
         let mask = node.child(2);
         let Some(mask_constant) = mask.as_constant() else {
             return Ok(None);
@@ -467,6 +463,7 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::dtype::UnionVariants;
     use vortex_array::scalar::Scalar;
+    use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::Expression;
@@ -590,6 +587,31 @@ mod tests {
 
         assert!(result.is::<Constant>());
         let expected = ConstantArray::new(Scalar::primitive(expected, nullability), 4);
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    /// A zip with a constant mask folds to the branch it selects in the array optimizer as it
+    /// does in the expression optimizer, so the all-false mask it yields here drops the masked
+    /// input, a cast that fails, without executing it.
+    #[test]
+    fn test_zip_constant_mask_folds_without_expression_optimizer() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // The validity is an array, so the cast fails when it executes, not when it is optimized.
+        let validity = Validity::Array(BoolArray::from_iter([false]).into_array());
+        let failing_cast = PrimitiveArray::new(buffer![0i32], validity)
+            .into_array()
+            .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?;
+        let all_true = ConstantArray::new(true, 1).into_array();
+        let all_false = ConstantArray::new(false, 1).into_array();
+        let mask = all_true.zip(all_false, all_true.clone())?;
+
+        let result = failing_cast.mask(mask)?;
+
+        let expected = ConstantArray::new(
+            Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
+            1,
+        );
         assert_arrays_eq!(result, expected, &mut ctx);
         Ok(())
     }

@@ -14,7 +14,6 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
-use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -108,13 +107,14 @@ impl VTable for FixedSizeBinary {
         };
         vortex_ensure_eq!(
             data.values.len(),
-            values_len(len, *byte_width)?,
+            FixedSizeBinaryArray::checked_values_len(len, *byte_width)?,
             "FixedSizeBinary values must contain {byte_width} bytes per row",
         );
         let required = FixedSizeBinaryArray::required_alignment(*byte_width);
         vortex_ensure!(
-            data.values.is_ptr_aligned(required),
-            "FixedSizeBinary values buffer is not aligned to {required} for byte width {byte_width}",
+            data.values.is_aligned_to(required),
+            "FixedSizeBinary values buffer is not aligned to {required} for byte width {byte_width}, got {}",
+            data.values.alignment(),
         );
 
         let [validity] = slots else {
@@ -164,15 +164,6 @@ impl VTable for FixedSizeBinary {
         };
         builder.append_fixed_size_binary_array(array, ctx)
     }
-}
-
-/// Returns the number of bytes that `len` rows of `byte_width` bytes occupy.
-fn values_len(len: usize, byte_width: u32) -> VortexResult<usize> {
-    len.checked_mul(byte_width as usize).ok_or_else(|| {
-        vortex_err!(
-            "fixed-size binary byte count must fit in usize, got {len} rows of {byte_width} bytes"
-        )
-    })
 }
 
 /// The vtable of [`FixedSizeBinaryArray`].

@@ -63,8 +63,8 @@ Avoid per-row `scalar_at` or validity lookups in either path. Materialize coordi
 To record file-wide bounds, enable nested statistics and include `GeometryAabb` in the requested aggregates:
 
 ```rust
+use vortex_aggregates::null_count::NullCount;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_file::WriteOptionsSessionExt;
 use vortex_spatial::aggregate_fn::GeometryAabb;
 # let session = vortex_session::VortexSession::empty();
@@ -86,8 +86,8 @@ For zone bounds, explicitly configure `ZonedLayoutOptions::aggregate_fns`:
 ```rust
 use std::sync::Arc;
 
+use vortex_aggregates::null_count::NullCount;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_spatial::aggregate_fn::GeometryAabb;
 

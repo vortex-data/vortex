@@ -19,6 +19,10 @@ mod tests {
     use hegel::TestCase;
     use hegel::generators as gs;
     use uuid::Version;
+    use vortex_aggregates::is_sorted::IsSorted;
+    use vortex_aggregates::is_sorted::IsSortedOptions;
+    use vortex_aggregates::min_max::MinMax;
+    use vortex_aggregates::min_max::MinMaxResult;
     use vortex_array::ArrayRef;
     use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
@@ -27,10 +31,6 @@ mod tests {
     use vortex_array::aggregate_fn::DynAccumulator;
     use vortex_array::aggregate_fn::ExtensionStoragePushdown;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
-    use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
-    use vortex_array::aggregate_fn::fns::is_sorted::IsSortedOptions;
-    use vortex_array::aggregate_fn::fns::min_max::MinMax;
-    use vortex_array::aggregate_fn::fns::min_max::MinMaxResult;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::PrimitiveArray;
@@ -228,13 +228,13 @@ mod tests {
         }
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 100, print_blob = true)]
     fn native_and_order(tc: TestCase) {
         check_native_and_order(&tc)
             .vortex_expect("UUID native values and aggregates must agree with source bytes");
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 100, print_blob = true)]
     fn arrow_transport(tc: TestCase) {
         check_uuid_round_trip(&tc)
             .vortex_expect("Arrow transport must preserve dtype and stored values");

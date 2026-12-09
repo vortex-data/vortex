@@ -22,10 +22,10 @@ use vortex::aggregate_fn::AggregateFnRef;
 use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::EmptyOptions;
 use vortex::aggregate_fn::NumericalAggregateOpts;
-use vortex::aggregate_fn::fns::max::Max;
-use vortex::aggregate_fn::fns::min::Min;
-use vortex::aggregate_fn::fns::nan_count::NanCount;
-use vortex::aggregate_fn::fns::null_count::NullCount;
+use vortex::aggregates::max::Max;
+use vortex::aggregates::min::Min;
+use vortex::aggregates::nan_count::NanCount;
+use vortex::aggregates::null_count::NullCount;
 use vortex::array::ArrayRef;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::dtype::DType;
@@ -485,7 +485,7 @@ mod tests {
     fn pruning_aggregate_fns() -> Vec<AggregateFnRef> {
         [Stat::Min, Stat::Max, Stat::NullCount, Stat::NaNCount]
             .into_iter()
-            .filter_map(|stat| stat.aggregate_fn())
+            .filter_map(vortex::aggregates::stat_aggregate_fn)
             .collect()
     }
 
@@ -561,8 +561,10 @@ mod tests {
         assert_eq!(leaf_stats_columns(file_stats).len(), 2);
         let nested = column_stats(&summary, 0)?;
         assert_eq!(nested.column_key, "\"s\".\"b\"");
-        assert!(nested.min.is_none());
-        assert!(nested.null_count.is_none());
+        // `s` is nullable, and its field's statistics describe `s.b` as null wherever `s` is.
+        assert!(nested.min.is_some());
+        assert!(nested.max.is_some());
+        assert_eq!(nested.null_count, Some(0));
         assert!(nested.column_size_bytes.is_some_and(|size| size > 0));
 
         let top_level = column_stats(&summary, 1)?;

@@ -143,6 +143,32 @@ pub trait ArraySessionExt: SessionExt {
         self.get::<ArraySession>()
     }
 
+    /// Resolve the wire ID that [`Self::array_serialize`] would choose for `array`.
+    ///
+    /// Returns `Ok(None)` when the registered plugin cannot serialize `array`, and returns an
+    /// error when no serializer is registered for `array.encoding_id()`.
+    fn array_serialized_id(&self, array: &ArrayRef) -> VortexResult<Option<ArrayId>> {
+        let Some(plugin) = self.arrays().serializer(&array.encoding_id()) else {
+            vortex_bail!(
+                "Array {} is not registered for serialization",
+                array.encoding_id()
+            );
+        };
+
+        let Some(serialized_id) = plugin.serialized_id(array, &self.session())? else {
+            return Ok(None);
+        };
+
+        vortex_ensure!(
+            plugin.write_ids().contains(&serialized_id),
+            "array serializer {} produced undeclared serialized ID {}",
+            array.encoding_id(),
+            serialized_id,
+        );
+
+        Ok(Some(serialized_id))
+    }
+
     /// Serialize an array using a plugin from the registry.
     fn array_serialize(&self, array: &ArrayRef) -> VortexResult<Option<ArraySerialization>> {
         let Some(plugin) = self.arrays().serializer(&array.encoding_id()) else {

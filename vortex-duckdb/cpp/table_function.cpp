@@ -50,9 +50,12 @@ static void *get_ffi_bind(const FunctionData *bind_data) {
 }
 
 extern "C" constinit const idx_t DUCKDB_VX_FILE_ROW_NUMBER_COLUMN_ID = COLUMN_IDENTIFIER_FILE_ROW_NUMBER;
-extern "C" constinit const idx_t *const DUCKDB_VX_VIRTUAL_COLUMN_START_REF = &duckdb::VIRTUAL_COLUMN_START;
 
 extern "C" {
+bool duckdb_vx_is_virtual_column(idx_t column_id) {
+    return duckdb::IsVirtualColumn(column_id);
+}
+
 idx_t duckdb_vx_aggregate_len(duckdb_vx_agg_input ffi_input) {
     return reinterpret_cast<const TableFunctionUngroupedAggregateInput *>(ffi_input)->projections.size();
 }

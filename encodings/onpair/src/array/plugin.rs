@@ -86,6 +86,13 @@ impl ArrayPlugin for OnPair {
         if buffers.len() != 1 {
             vortex_bail!("Expected 1 buffer, got {}", buffers.len());
         }
+        // `ArrayChildren::get` requires an index below `children.len()`, so
+        // check the count before reading any child.
+        let has_validity_child = match children.len() {
+            4 => false,
+            5 => true,
+            other => vortex_bail!("Expected 4 or 5 children, got {other}"),
+        };
         let metadata = OnPairMetadata::decode(metadata)?;
         let uncompressed_ptype = metadata.get_uncompressed_lengths_ptype()?;
 
@@ -128,10 +135,10 @@ impl ArrayPlugin for OnPair {
             &DType::Primitive(uncompressed_ptype, Nullability::NonNullable),
             len,
         )?;
-        let validity = match children.len() {
-            4 => Validity::from(dtype.nullability()),
-            5 => Validity::Array(children.get(4, &Validity::DTYPE, len)?),
-            other => vortex_bail!("Expected 4 or 5 children, got {other}"),
+        let validity = if has_validity_child {
+            Validity::Array(children.get(4, &Validity::DTYPE, len)?)
+        } else {
+            Validity::from(dtype.nullability())
         };
 
         let data = OnPairData::new(buffers[0].clone());

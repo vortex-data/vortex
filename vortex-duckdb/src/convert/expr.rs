@@ -11,13 +11,13 @@ use vortex::aggregate_fn::Accumulator;
 use vortex::aggregate_fn::DynAccumulator;
 use vortex::aggregate_fn::EmptyOptions as AggregateEmptyOptions;
 use vortex::aggregate_fn::NumericalAggregateOpts;
-use vortex::aggregate_fn::combined::PairOptions;
-use vortex::aggregate_fn::fns::count::Count;
-use vortex::aggregate_fn::fns::first::First;
-use vortex::aggregate_fn::fns::max::Max;
-use vortex::aggregate_fn::fns::mean::Mean;
-use vortex::aggregate_fn::fns::min::Min;
-use vortex::aggregate_fn::fns::sum_v2::SumV2;
+use vortex::aggregates::combined::PairOptions;
+use vortex::aggregates::count::Count;
+use vortex::aggregates::first::First;
+use vortex::aggregates::max::Max;
+use vortex::aggregates::mean::Mean;
+use vortex::aggregates::min::Min;
+use vortex::aggregates::sum_v2::SumV2;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
@@ -192,14 +192,14 @@ fn spatial_operand(value: &ExpressionRef, ctx: ConvertCtx<'_>) -> VortexResult<O
             let DType::Extension(ext_dtype) = scalar.dtype() else {
                 return Ok(None);
             };
-            if !ext_dtype.is::<WellKnownBinary>() {
-                return Ok(None);
-            }
-            let storage = scalar.as_extension().to_storage_scalar();
-            let Some(buf) = storage.as_binary_opt().and_then(|b| b.value()) else {
+            let Some(wkb_metadata) = ext_dtype.metadata_opt::<WellKnownBinary>() else {
                 return Ok(None);
             };
-            Ok(native_geometry_scalar_from_wkb(buf.as_slice(), &SESSION)?.map(lit))
+            let Some(value) = scalar.value() else {
+                return Ok(None);
+            };
+            let bytes = value.as_binary().as_slice();
+            Ok(native_geometry_scalar_from_wkb(bytes, wkb_metadata.get_crs(), &SESSION)?.map(lit))
         }
         Some(BoundColumnRef(col_ref))
             if is_native_spatial_column(ctx.fields, col_ref.name.as_ref()) =>
