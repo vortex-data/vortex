@@ -17,6 +17,7 @@ mod file;
 pub mod hybrid_dispatch;
 mod kernel;
 pub mod layout;
+mod onpair_offsets;
 mod pinned;
 mod pooled_read_at;
 #[cfg(feature = "_test-native-scan")]
@@ -178,17 +179,15 @@ pub mod select_test_harness {
 #[doc(hidden)]
 pub mod offsets_test_harness {
     use vortex::array::buffer::BufferHandle;
-    use vortex::buffer::Alignment;
     use vortex::error::VortexResult;
     use vortex::error::vortex_ensure;
     use vortex_cuda_driver::CudaSlice;
 
     use crate::CudaExecutionCtx;
-    use crate::cub;
     pub use crate::cub::cub_exclusive_sum_i32;
     pub use crate::cub::exclusive_sum_i32;
 
-    /// Compute offsets for 128-token batches, including the trailing total.
+    /// Compute offsets for a nonempty stream of 128-token batches, including the trailing total.
     /// Supply a zeroed status word; an out-of-range code sets it to one.
     pub fn onpair_batch_offsets(
         codes: &BufferHandle,
@@ -197,21 +196,19 @@ pub mod offsets_test_harness {
         status: &mut CudaSlice<u32>,
         ctx: &mut CudaExecutionCtx,
     ) -> VortexResult<CudaSlice<u64>> {
-        vortex_ensure!(matches!(code_width, 1 | 2), "expected u8 or u16 codes");
         let width = code_width as usize;
+        let byte_len = codes.len();
         vortex_ensure!(
-            codes.len().is_multiple_of(width) && codes.is_ptr_aligned(Alignment::new(width)),
+            width != 0 && byte_len.is_multiple_of(width),
             "code buffer does not match code width"
         );
-        vortex_ensure!(!status.is_empty(), "missing status word");
-        let num_tokens = codes.len() / width;
-        cub::onpair_batch_offsets(
+        let num_tokens = byte_len / width;
+        crate::onpair_offsets::onpair_batch_offsets(
             codes,
             code_width,
             lens,
             u32::try_from(lens.len())?,
             num_tokens,
-            num_tokens.div_ceil(128),
             status,
             ctx,
         )

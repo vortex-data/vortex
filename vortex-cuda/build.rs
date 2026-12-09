@@ -116,6 +116,7 @@ fn main() {
                         .unwrap_or_default();
                     if name == "scan"
                         || row_offsets.contains(&name)
+                        || (name == "onpair_offsets" && !cfg!(feature = "_test-native-onpair"))
                         || (name == "packed_select" && !cfg!(feature = "_test-native-select"))
                     {
                         continue;

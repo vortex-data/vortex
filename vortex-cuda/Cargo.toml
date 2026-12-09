@@ -19,6 +19,7 @@ workspace = true
 [features]
 default = []
 _test-harness = []
+_test-native-onpair = ["_test-harness"]
 _test-native-scan = ["_test-harness"]
 _test-native-select = ["_test-harness"]
 
