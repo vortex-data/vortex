@@ -226,7 +226,7 @@ impl PivcoBytesData {
         )
     }
 
-    fn try_new_with_tree_bytes(
+    pub(crate) fn try_new_with_tree_bytes(
         block_size: usize,
         offset: usize,
         last_block_len: usize,

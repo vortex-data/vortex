@@ -5,6 +5,7 @@
 //! filters and takes, string equality and byte length read only the bytes they need.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use num_traits::AsPrimitive;
 use pivco::ByteDecoder;
@@ -14,9 +15,11 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::dict::TakeExecute;
 use vortex_array::arrays::filter::FilterKernel;
 use vortex_array::arrays::slice::SliceReduce;
+use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::dtype::DType;
 use vortex_array::match_each_integer_ptype;
@@ -26,6 +29,7 @@ use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
+use vortex_buffer::BufferMut;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -251,6 +255,37 @@ fn gather(
         }
         Ok((scratch, spans))
     })?;
+    let mask = validity.execute_mask(n, ctx)?;
+    if scratch.len() <= u32::MAX as usize {
+        let mut views = BufferMut::<BinaryView>::with_capacity_in(n, ctx.allocator().clone());
+        let mut has_outlined = false;
+        for (i, span) in spans.into_iter().enumerate() {
+            if mask.value(i) {
+                let slice = &scratch[span.clone()];
+                has_outlined |= slice.len() > BinaryView::MAX_INLINED_SIZE;
+                views.push(BinaryView::make_view(
+                    slice,
+                    0,
+                    u32::try_from(span.start).unwrap_or(0),
+                ));
+            } else {
+                views.push(BinaryView::empty_view());
+            }
+        }
+        let buffers: Arc<[ByteBuffer]> = if has_outlined {
+            Arc::from([ByteBuffer::from(scratch)])
+        } else {
+            Arc::from([])
+        };
+        let out_validity = Validity::from_mask(mask, dtype.nullability());
+        // SAFETY: Every valid view either inlines `<= 12` bytes or points to a valid slice in
+        // `buffers[0]`, null views are `BinaryView::empty_view()`, `out_validity` matches `mask`,
+        // and UTF-8 validity is inherited from `PivcoString`.
+        return Ok(unsafe {
+            VarBinViewArray::new_unchecked(views.freeze(), buffers, dtype, out_validity)
+        }
+        .into_array());
+    }
     let mut bytes = Vec::with_capacity(scratch.len());
     let mut ends = Vec::with_capacity(n + 1);
     ends.push(0u64);
@@ -258,7 +293,6 @@ fn gather(
         bytes.extend_from_slice(&scratch[span]);
         ends.push(bytes.len() as u64);
     }
-    let mask = validity.execute_mask(n, ctx)?;
     let mut builder = VarBinViewBuilder::with_capacity_in(dtype, n, ctx.allocator().clone());
     builder.append_buffer_with_offsets(ByteBuffer::from(bytes), &ends, &mask);
     Ok(builder.finish_into_varbinview().into_array())
