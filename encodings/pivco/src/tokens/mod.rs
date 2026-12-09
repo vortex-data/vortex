@@ -296,6 +296,59 @@ impl VTable for PivcoTokens {
 
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         let view = array.as_view();
+        if let (Some(hi_pivco), Some(lo_pivco)) =
+            (view.hi().as_opt::<Pivco>(), view.lo().as_opt::<Pivco>())
+            && hi_pivco.data().is_on_host()
+            && lo_pivco.data().is_on_host()
+        {
+            let len = view.len();
+            let mut out = BufferMut::<u16>::with_capacity_in(len, ctx.allocator().clone());
+            const CHUNK: usize = 4096;
+            let mut hi_buf = vec![0u8; CHUNK.min(len)];
+            let mut lo_buf = vec![0u8; CHUNK.min(len)];
+            let hi_data = hi_pivco.data();
+            let lo_data = lo_pivco.data();
+            hi_data.with_view(|hi_view| {
+                lo_data.with_view(|lo_view| {
+                    let mut hi_dec =
+                        pivco::ByteDecoder::for_tree(hi_data.tree(), hi_data.block_size());
+                    let mut lo_dec =
+                        pivco::ByteDecoder::for_tree(lo_data.tree(), lo_data.block_size());
+                    let mut pos = 0;
+                    while pos < len {
+                        let n = (len - pos).min(CHUNK);
+                        hi_view
+                            .decode_range_into(
+                                hi_data.offset() + pos,
+                                hi_data.offset() + pos + n,
+                                &mut hi_dec,
+                                &mut hi_buf[..n],
+                            )
+                            .map_err(|e| vortex_error::vortex_err!("PIVCO decode: {e}"))?;
+                        lo_view
+                            .decode_range_into(
+                                lo_data.offset() + pos,
+                                lo_data.offset() + pos + n,
+                                &mut lo_dec,
+                                &mut lo_buf[..n],
+                            )
+                            .map_err(|e| vortex_error::vortex_err!("PIVCO decode: {e}"))?;
+                        out.extend(
+                            hi_buf[..n]
+                                .iter()
+                                .zip(&lo_buf[..n])
+                                .map(|(&hi, &lo)| u16::from_le_bytes([lo, hi])),
+                        );
+                        pos += n;
+                    }
+                    Ok(())
+                })
+            })?;
+            return Ok(ExecutionResult::done(
+                PrimitiveArray::new(out.freeze(), view.pivco_tokens_validity()).into_array(),
+            ));
+        }
+
         let his = view.hi().clone().execute::<PrimitiveArray>(ctx)?;
         let los = view.lo().clone().execute::<PrimitiveArray>(ctx)?;
         let values: BufferMut<u16> = his

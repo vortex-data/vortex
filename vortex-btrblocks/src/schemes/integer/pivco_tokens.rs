@@ -38,9 +38,9 @@ const ENTROPY_OVERHEAD: f64 = 1.04;
 /// Estimated bytes of a byte child's tree and block header, per distinct byte and per child.
 const TREE_BYTES_PER_SYMBOL: usize = 2;
 const TREE_BYTES_PER_CHILD: usize = 24;
-/// Relaxed gate for filesize-ceiling benchmarking.
-const MIN_SAVING: f64 = 0.05;
-const MIN_SAVED_BITS: f64 = 0.25;
+/// Balanced gate: captures skewed OnPair token streams while skipping marginal columns.
+const MIN_SAVING: f64 = 0.15;
+const MIN_SAVED_BITS: f64 = 0.75;
 
 /// PIVCO-Huffman coding of `u16` columns (`vortex.pivco_tokens`).
 ///

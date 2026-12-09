@@ -67,9 +67,9 @@ const SAMPLE_BLOCK_VALUES: usize = 4096;
 /// Accept Pow2Bin when it saves at least `MIN_ABSOLUTE_BITS_SAVED` bpv (wide columns) or at least
 /// `MIN_NARROW_BITS_SAVED` bpv while staying under `MAX_NARROW_REL_RATIO` of the bit-packed
 /// baseline (narrow columns).
-const MIN_ABSOLUTE_BITS_SAVED: f64 = 0.50;
-const MIN_NARROW_BITS_SAVED: f64 = 0.25;
-const MAX_NARROW_REL_RATIO: f64 = 0.90;
+const MIN_ABSOLUTE_BITS_SAVED: f64 = 0.75;
+const MIN_NARROW_BITS_SAVED: f64 = 0.35;
+const MAX_NARROW_REL_RATIO: f64 = 0.80;
 /// Maximum `bpv` penalty allowed when auto-promoting default `PHA` to `OrderPreserving` (`OP-PHA`)
 /// for free `<` / `<=` / `>` / `>=` bitmap predicate pushdown.
 const OP_PHA_PROMOTE_MAX_PENALTY_BPV: f64 = 0.02;
