@@ -109,6 +109,62 @@ macro_rules! unroll_rows {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
+unsafe fn vshr_u32_imm(v: std::arch::aarch64::uint32x4_t, n: usize) -> std::arch::aarch64::uint32x4_t {
+    use std::arch::aarch64::*;
+    #[cfg(debug_assertions)]
+    unsafe {
+        return vshlq_u32(v, vdupq_n_s32(-(n as i32)));
+    }
+    #[cfg(not(debug_assertions))]
+    unsafe {
+        match n {
+            0 => v,
+            1 => vshrq_n_u32::<1>(v),   2 => vshrq_n_u32::<2>(v),   3 => vshrq_n_u32::<3>(v),
+            4 => vshrq_n_u32::<4>(v),   5 => vshrq_n_u32::<5>(v),   6 => vshrq_n_u32::<6>(v),
+            7 => vshrq_n_u32::<7>(v),   8 => vshrq_n_u32::<8>(v),   9 => vshrq_n_u32::<9>(v),
+            10 => vshrq_n_u32::<10>(v), 11 => vshrq_n_u32::<11>(v), 12 => vshrq_n_u32::<12>(v),
+            13 => vshrq_n_u32::<13>(v), 14 => vshrq_n_u32::<14>(v), 15 => vshrq_n_u32::<15>(v),
+            16 => vshrq_n_u32::<16>(v), 17 => vshrq_n_u32::<17>(v), 18 => vshrq_n_u32::<18>(v),
+            19 => vshrq_n_u32::<19>(v), 20 => vshrq_n_u32::<20>(v), 21 => vshrq_n_u32::<21>(v),
+            22 => vshrq_n_u32::<22>(v), 23 => vshrq_n_u32::<23>(v), 24 => vshrq_n_u32::<24>(v),
+            25 => vshrq_n_u32::<25>(v), 26 => vshrq_n_u32::<26>(v), 27 => vshrq_n_u32::<27>(v),
+            28 => vshrq_n_u32::<28>(v), 29 => vshrq_n_u32::<29>(v), 30 => vshrq_n_u32::<30>(v),
+            31 => vshrq_n_u32::<31>(v),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vshl_u32_imm(v: std::arch::aarch64::uint32x4_t, n: usize) -> std::arch::aarch64::uint32x4_t {
+    use std::arch::aarch64::*;
+    #[cfg(debug_assertions)]
+    unsafe {
+        return vshlq_u32(v, vdupq_n_s32(n as i32));
+    }
+    #[cfg(not(debug_assertions))]
+    unsafe {
+        match n {
+            0 => v,
+            1 => vshlq_n_u32::<1>(v),   2 => vshlq_n_u32::<2>(v),   3 => vshlq_n_u32::<3>(v),
+            4 => vshlq_n_u32::<4>(v),   5 => vshlq_n_u32::<5>(v),   6 => vshlq_n_u32::<6>(v),
+            7 => vshlq_n_u32::<7>(v),   8 => vshlq_n_u32::<8>(v),   9 => vshlq_n_u32::<9>(v),
+            10 => vshlq_n_u32::<10>(v), 11 => vshlq_n_u32::<11>(v), 12 => vshlq_n_u32::<12>(v),
+            13 => vshlq_n_u32::<13>(v), 14 => vshlq_n_u32::<14>(v), 15 => vshlq_n_u32::<15>(v),
+            16 => vshlq_n_u32::<16>(v), 17 => vshlq_n_u32::<17>(v), 18 => vshlq_n_u32::<18>(v),
+            19 => vshlq_n_u32::<19>(v), 20 => vshlq_n_u32::<20>(v), 21 => vshlq_n_u32::<21>(v),
+            22 => vshlq_n_u32::<22>(v), 23 => vshlq_n_u32::<23>(v), 24 => vshlq_n_u32::<24>(v),
+            25 => vshlq_n_u32::<25>(v), 26 => vshlq_n_u32::<26>(v), 27 => vshlq_n_u32::<27>(v),
+            28 => vshlq_n_u32::<28>(v), 29 => vshlq_n_u32::<29>(v), 30 => vshlq_n_u32::<30>(v),
+            31 => vshlq_n_u32::<31>(v),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
 unsafe fn vshr_u64_imm(v: std::arch::aarch64::uint64x2_t, n: usize) -> std::arch::aarch64::uint64x2_t {
     use std::arch::aarch64::*;
     #[cfg(debug_assertions)]
@@ -224,6 +280,114 @@ fn sum_fl_blocks_u64<const W: usize>(packed: &[u64], num_chunks: usize) -> u128 
         use std::arch::aarch64::*;
         // SAFETY: `packed.len() >= num_chunks * 16 * W` is asserted above, and `W` is in `1..=52`.
         unsafe {
+            // 4-wide 32-bit NEON fast path for `1 <= W <= 25`:
+            // Splits each loaded 4×u64 stripe once via `uzp1.4s`/`uzp2.4s` into `lo32`/`hi32`,
+            // then extracts & sums ALL 64 rows 4 lanes at a time (`ushr.4s` + `and.16b` + `add.4s`)
+            // — cutting vector instruction count in HALF vs 2-wide `uint64x2_t`!
+            if W <= 25 {
+                let mut grand_total: u128 = 0;
+                let vmask32 = vdupq_n_u32(((1u64 << W) - 1) as u32);
+                let mut base_ptr = packed.as_ptr().cast::<u32>();
+                let chunk_u32s = chunk_words * 2;
+                for _ in 0..num_chunks {
+                    let mut vblock = vdupq_n_u64(0);
+                    for half in 0..2usize {
+                        let base_u32 = half * 16;
+                        let p0 = vld1q_u32(base_ptr.add(base_u32));
+                        let p1 = vld1q_u32(base_ptr.add(base_u32 + 4));
+                        let p2 = vld1q_u32(base_ptr.add(base_u32 + 8));
+                        let p3 = vld1q_u32(base_ptr.add(base_u32 + 12));
+                        let mut lo01 = vuzp1q_u32(p0, p1);
+                        let mut hi01 = vuzp2q_u32(p0, p1);
+                        let mut lo23 = vuzp1q_u32(p2, p3);
+                        let mut hi23 = vuzp2q_u32(p2, p3);
+                        let mut a01 = vdupq_n_u32(0);
+                        let mut a23 = vdupq_n_u32(0);
+
+                        unroll_rows!(64, ROW, {
+                            let curr_word: usize = (ROW * W) / 64;
+                            let next_word: usize = ((ROW + 1) * W) / 64;
+                            let shift: usize = (ROW * W) % 64;
+                            if next_word > curr_word {
+                                let rem_bits: usize = ((ROW + 1) * W) % 64;
+                                let cur_bits: usize = W - rem_bits;
+                                // Since W <= 25, `shift = 64 - cur_bits >= 39 >= 32`.
+                                let hi_sh = shift - 32;
+                                let lo_part01 = vshr_u32_imm(hi01, hi_sh);
+                                let lo_part23 = vshr_u32_imm(hi23, hi_sh);
+                                if next_word < W {
+                                    let off = next_word * 32 + base_u32;
+                                    let q0 = vld1q_u32(base_ptr.add(off));
+                                    let q1 = vld1q_u32(base_ptr.add(off + 4));
+                                    let q2 = vld1q_u32(base_ptr.add(off + 8));
+                                    let q3 = vld1q_u32(base_ptr.add(off + 12));
+                                    let nlo01 = vuzp1q_u32(q0, q1);
+                                    let nhi01 = vuzp2q_u32(q0, q1);
+                                    let nlo23 = vuzp1q_u32(q2, q3);
+                                    let nhi23 = vuzp2q_u32(q2, q3);
+                                    if rem_bits > 0 {
+                                        let vrem = vdupq_n_u32(((1u64 << rem_bits) - 1) as u32);
+                                        a01 = vaddq_u32(
+                                            a01,
+                                            vorrq_u32(
+                                                lo_part01,
+                                                vshl_u32_imm(vandq_u32(nlo01, vrem), cur_bits),
+                                            ),
+                                        );
+                                        a23 = vaddq_u32(
+                                            a23,
+                                            vorrq_u32(
+                                                lo_part23,
+                                                vshl_u32_imm(vandq_u32(nlo23, vrem), cur_bits),
+                                            ),
+                                        );
+                                    } else {
+                                        a01 = vaddq_u32(a01, lo_part01);
+                                        a23 = vaddq_u32(a23, lo_part23);
+                                    }
+                                    #[allow(unused_assignments)]
+                                    {
+                                        lo01 = nlo01;
+                                        hi01 = nhi01;
+                                        lo23 = nlo23;
+                                        hi23 = nhi23;
+                                    }
+                                } else {
+                                    a01 = vaddq_u32(a01, lo_part01);
+                                    a23 = vaddq_u32(a23, lo_part23);
+                                }
+                            } else if shift + W <= 32 {
+                                a01 = vaddq_u32(a01, vandq_u32(vshr_u32_imm(lo01, shift), vmask32));
+                                a23 = vaddq_u32(a23, vandq_u32(vshr_u32_imm(lo23, shift), vmask32));
+                            } else if shift >= 32 {
+                                let hi_sh = shift - 32;
+                                a01 = vaddq_u32(a01, vandq_u32(vshr_u32_imm(hi01, hi_sh), vmask32));
+                                a23 = vaddq_u32(a23, vandq_u32(vshr_u32_imm(hi23, hi_sh), vmask32));
+                            } else {
+                                // Straddles the 32-bit boundary inside the 64-bit word.
+                                let lo_bits = 32 - shift;
+                                let v01 = vorrq_u32(
+                                    vshr_u32_imm(lo01, shift),
+                                    vshl_u32_imm(hi01, lo_bits),
+                                );
+                                let v23 = vorrq_u32(
+                                    vshr_u32_imm(lo23, shift),
+                                    vshl_u32_imm(hi23, lo_bits),
+                                );
+                                a01 = vaddq_u32(a01, vandq_u32(v01, vmask32));
+                                a23 = vaddq_u32(a23, vandq_u32(v23, vmask32));
+                            }
+                        });
+                        vblock = vpadalq_u32(vblock, a01);
+                        vblock = vpadalq_u32(vblock, a23);
+                    }
+                    grand_total += u128::from(vgetq_lane_u64(vblock, 0))
+                        + u128::from(vgetq_lane_u64(vblock, 1));
+                    base_ptr = base_ptr.add(chunk_u32s);
+                }
+                return grand_total;
+            }
+
             let mut grand_total: u128 = 0;
             let vmask = vdupq_n_u64((1u64 << W) - 1);
             let mut base_ptr = packed.as_ptr();
@@ -667,11 +831,12 @@ fn dispatch_sum_fl_block_u8(bw: usize, packed: &[u8]) -> Option<u64> {
     })
 }
 
-/// Sums a global all-valid `BitPacked` array directly in registers without allocating or
-/// transposing any `[T; 1024]` scratch buffers for full chunks, and applies patches via O(1)
-/// `unchecked_unpack_single` delta corrections.
-fn try_sum_global_in_register_i64(
+/// Sums a global all-valid `BitPacked` array (with an optional logical `slice_start..slice_start+len`
+/// subrange) directly in registers without calling `BitPacked::slice` or `Patches::slice`.
+pub(crate) fn try_sum_global_slice_in_register_i64(
     array: ArrayView<'_, BitPacked>,
+    slice_start: usize,
+    len: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Scalar>> {
     let BitWidthsView::Global(bw_u8) = array.bit_widths() else {
@@ -682,23 +847,25 @@ fn try_sum_global_in_register_i64(
         return Ok(None);
     }
     let packed = array.packed_slice::<u64>();
-    let offset = usize::from(array.offset());
-    let len = array.len();
+    let bp_offset = usize::from(array.offset());
+    let start_phys = bp_offset + slice_start;
+    let end_phys = start_phys + len;
     let chunk_words = 16 * bw;
+    let mask = if bw == 0 { 0u64 } else { (1u64 << bw) - 1 };
     let mut acc: i128 = 0;
 
     if bw > 0 {
-        let mut cur_phys = offset;
-        let end_phys = offset + len;
-        if offset > 0 {
-            let first_end = end_phys.min(FL_CHUNK_SIZE);
-            let chunk = &packed[0..chunk_words];
-            for pos in offset..first_end {
-                // SAFETY: `chunk` has `16 * bw` words and `pos < 1024`.
-                let v = unsafe { u64::unchecked_unpack_single(bw, chunk, pos) };
+        let mut cur_phys = start_phys;
+        let start_in_chunk = cur_phys % FL_CHUNK_SIZE;
+        if start_in_chunk > 0 {
+            let c = cur_phys / FL_CHUNK_SIZE;
+            let chunk = &packed[c * chunk_words..(c + 1) * chunk_words];
+            let first_end_in_chunk = (start_in_chunk + len).min(FL_CHUNK_SIZE);
+            for pos in start_in_chunk..first_end_in_chunk {
+                let v = unsafe { unpack_single_u64_fast(bw, mask, chunk, pos) };
                 acc += i128::from(v as i64);
             }
-            cur_phys = first_end;
+            cur_phys += first_end_in_chunk - start_in_chunk;
         }
         let full_start_c = cur_phys / FL_CHUNK_SIZE;
         let full_count = (end_phys - cur_phys) / FL_CHUNK_SIZE;
@@ -715,8 +882,7 @@ fn try_sum_global_in_register_i64(
             let c = cur_phys / FL_CHUNK_SIZE;
             let chunk = &packed[c * chunk_words..(c + 1) * chunk_words];
             for pos in 0..(end_phys - cur_phys) {
-                // SAFETY: `chunk` has `16 * bw` words and `pos < 1024`.
-                let v = unsafe { u64::unchecked_unpack_single(bw, chunk, pos) };
+                let v = unsafe { unpack_single_u64_fast(bw, mask, chunk, pos) };
                 acc += i128::from(v as i64);
             }
         }
@@ -727,14 +893,20 @@ fn try_sum_global_in_register_i64(
         let idx_prim = p.indices().clone().execute::<PrimitiveArray>(ctx)?;
         let val_prim = p.values().clone().execute::<PrimitiveArray>(ctx)?;
         let vals = val_prim.as_slice::<i64>();
-        let mask = if bw == 0 { 0 } else { (1u64 << bw) - 1 };
+        let slice_end = slice_start + len;
         match_each_unsigned_integer_ptype!(idx_prim.ptype(), |I| {
             for (&raw_idx, &new_v) in idx_prim.as_slice::<I>().iter().zip(vals.iter()) {
-                let rel_idx = AsPrimitive::<usize>::as_(raw_idx) - p_offset;
+                let logical = AsPrimitive::<usize>::as_(raw_idx) - p_offset;
+                if logical < slice_start {
+                    continue;
+                }
+                if logical >= slice_end {
+                    break;
+                }
                 let old_v = if bw == 0 {
                     0i64
                 } else {
-                    let phys = offset + rel_idx;
+                    let phys = bp_offset + logical;
                     let c = phys / FL_CHUNK_SIZE;
                     let pos = phys % FL_CHUNK_SIZE;
                     let chunk = &packed[c * chunk_words..(c + 1) * chunk_words];
@@ -749,6 +921,13 @@ fn try_sum_global_in_register_i64(
         Ok(v) => Scalar::primitive(v, Nullability::Nullable),
         Err(_) => Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
     }))
+}
+
+fn try_sum_global_in_register_i64(
+    array: ArrayView<'_, BitPacked>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<Scalar>> {
+    try_sum_global_slice_in_register_i64(array, 0, array.len(), ctx)
 }
 
 fn try_sum_global_in_register_u64(

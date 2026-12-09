@@ -911,37 +911,27 @@ macro_rules! unroll_64 {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn vshr_u64_imm(v: std::arch::aarch64::uint64x2_t, n: usize) -> std::arch::aarch64::uint64x2_t {
+unsafe fn vshr_u32_imm(v: std::arch::aarch64::uint32x4_t, n: usize) -> std::arch::aarch64::uint32x4_t {
     use std::arch::aarch64::*;
     #[cfg(debug_assertions)]
     unsafe {
-        return vshlq_u64(v, vdupq_n_s64(-(n as i64)));
+        return vshlq_u32(v, vdupq_n_s32(-(n as i32)));
     }
     #[cfg(not(debug_assertions))]
     unsafe {
         match n {
             0 => v,
-            1 => vshrq_n_u64::<1>(v),   2 => vshrq_n_u64::<2>(v),   3 => vshrq_n_u64::<3>(v),
-            4 => vshrq_n_u64::<4>(v),   5 => vshrq_n_u64::<5>(v),   6 => vshrq_n_u64::<6>(v),
-            7 => vshrq_n_u64::<7>(v),   8 => vshrq_n_u64::<8>(v),   9 => vshrq_n_u64::<9>(v),
-            10 => vshrq_n_u64::<10>(v), 11 => vshrq_n_u64::<11>(v), 12 => vshrq_n_u64::<12>(v),
-            13 => vshrq_n_u64::<13>(v), 14 => vshrq_n_u64::<14>(v), 15 => vshrq_n_u64::<15>(v),
-            16 => vshrq_n_u64::<16>(v), 17 => vshrq_n_u64::<17>(v), 18 => vshrq_n_u64::<18>(v),
-            19 => vshrq_n_u64::<19>(v), 20 => vshrq_n_u64::<20>(v), 21 => vshrq_n_u64::<21>(v),
-            22 => vshrq_n_u64::<22>(v), 23 => vshrq_n_u64::<23>(v), 24 => vshrq_n_u64::<24>(v),
-            25 => vshrq_n_u64::<25>(v), 26 => vshrq_n_u64::<26>(v), 27 => vshrq_n_u64::<27>(v),
-            28 => vshrq_n_u64::<28>(v), 29 => vshrq_n_u64::<29>(v), 30 => vshrq_n_u64::<30>(v),
-            31 => vshrq_n_u64::<31>(v), 32 => vshrq_n_u64::<32>(v), 33 => vshrq_n_u64::<33>(v),
-            34 => vshrq_n_u64::<34>(v), 35 => vshrq_n_u64::<35>(v), 36 => vshrq_n_u64::<36>(v),
-            37 => vshrq_n_u64::<37>(v), 38 => vshrq_n_u64::<38>(v), 39 => vshrq_n_u64::<39>(v),
-            40 => vshrq_n_u64::<40>(v), 41 => vshrq_n_u64::<41>(v), 42 => vshrq_n_u64::<42>(v),
-            43 => vshrq_n_u64::<43>(v), 44 => vshrq_n_u64::<44>(v), 45 => vshrq_n_u64::<45>(v),
-            46 => vshrq_n_u64::<46>(v), 47 => vshrq_n_u64::<47>(v), 48 => vshrq_n_u64::<48>(v),
-            49 => vshrq_n_u64::<49>(v), 50 => vshrq_n_u64::<50>(v), 51 => vshrq_n_u64::<51>(v),
-            52 => vshrq_n_u64::<52>(v), 53 => vshrq_n_u64::<53>(v), 54 => vshrq_n_u64::<54>(v),
-            55 => vshrq_n_u64::<55>(v), 56 => vshrq_n_u64::<56>(v), 57 => vshrq_n_u64::<57>(v),
-            58 => vshrq_n_u64::<58>(v), 59 => vshrq_n_u64::<59>(v), 60 => vshrq_n_u64::<60>(v),
-            61 => vshrq_n_u64::<61>(v), 62 => vshrq_n_u64::<62>(v), 63 => vshrq_n_u64::<63>(v),
+            1 => vshrq_n_u32::<1>(v),   2 => vshrq_n_u32::<2>(v),   3 => vshrq_n_u32::<3>(v),
+            4 => vshrq_n_u32::<4>(v),   5 => vshrq_n_u32::<5>(v),   6 => vshrq_n_u32::<6>(v),
+            7 => vshrq_n_u32::<7>(v),   8 => vshrq_n_u32::<8>(v),   9 => vshrq_n_u32::<9>(v),
+            10 => vshrq_n_u32::<10>(v), 11 => vshrq_n_u32::<11>(v), 12 => vshrq_n_u32::<12>(v),
+            13 => vshrq_n_u32::<13>(v), 14 => vshrq_n_u32::<14>(v), 15 => vshrq_n_u32::<15>(v),
+            16 => vshrq_n_u32::<16>(v), 17 => vshrq_n_u32::<17>(v), 18 => vshrq_n_u32::<18>(v),
+            19 => vshrq_n_u32::<19>(v), 20 => vshrq_n_u32::<20>(v), 21 => vshrq_n_u32::<21>(v),
+            22 => vshrq_n_u32::<22>(v), 23 => vshrq_n_u32::<23>(v), 24 => vshrq_n_u32::<24>(v),
+            25 => vshrq_n_u32::<25>(v), 26 => vshrq_n_u32::<26>(v), 27 => vshrq_n_u32::<27>(v),
+            28 => vshrq_n_u32::<28>(v), 29 => vshrq_n_u32::<29>(v), 30 => vshrq_n_u32::<30>(v),
+            31 => vshrq_n_u32::<31>(v),
             _ => unreachable!(),
         }
     }
@@ -949,44 +939,37 @@ unsafe fn vshr_u64_imm(v: std::arch::aarch64::uint64x2_t, n: usize) -> std::arch
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn vshl_u64_imm(v: std::arch::aarch64::uint64x2_t, n: usize) -> std::arch::aarch64::uint64x2_t {
+unsafe fn vshl_u32_imm(v: std::arch::aarch64::uint32x4_t, n: usize) -> std::arch::aarch64::uint32x4_t {
     use std::arch::aarch64::*;
     #[cfg(debug_assertions)]
     unsafe {
-        return vshlq_u64(v, vdupq_n_s64(n as i64));
+        return vshlq_u32(v, vdupq_n_s32(n as i32));
     }
     #[cfg(not(debug_assertions))]
     unsafe {
         match n {
             0 => v,
-            1 => vshlq_n_u64::<1>(v),   2 => vshlq_n_u64::<2>(v),   3 => vshlq_n_u64::<3>(v),
-            4 => vshlq_n_u64::<4>(v),   5 => vshlq_n_u64::<5>(v),   6 => vshlq_n_u64::<6>(v),
-            7 => vshlq_n_u64::<7>(v),   8 => vshlq_n_u64::<8>(v),   9 => vshlq_n_u64::<9>(v),
-            10 => vshlq_n_u64::<10>(v), 11 => vshlq_n_u64::<11>(v), 12 => vshlq_n_u64::<12>(v),
-            13 => vshlq_n_u64::<13>(v), 14 => vshlq_n_u64::<14>(v), 15 => vshlq_n_u64::<15>(v),
-            16 => vshlq_n_u64::<16>(v), 17 => vshlq_n_u64::<17>(v), 18 => vshlq_n_u64::<18>(v),
-            19 => vshlq_n_u64::<19>(v), 20 => vshlq_n_u64::<20>(v), 21 => vshlq_n_u64::<21>(v),
-            22 => vshlq_n_u64::<22>(v), 23 => vshlq_n_u64::<23>(v), 24 => vshlq_n_u64::<24>(v),
-            25 => vshlq_n_u64::<25>(v), 26 => vshlq_n_u64::<26>(v), 27 => vshlq_n_u64::<27>(v),
-            28 => vshlq_n_u64::<28>(v), 29 => vshlq_n_u64::<29>(v), 30 => vshlq_n_u64::<30>(v),
-            31 => vshlq_n_u64::<31>(v), 32 => vshlq_n_u64::<32>(v), 33 => vshlq_n_u64::<33>(v),
-            34 => vshlq_n_u64::<34>(v), 35 => vshlq_n_u64::<35>(v), 36 => vshlq_n_u64::<36>(v),
-            37 => vshlq_n_u64::<37>(v), 38 => vshlq_n_u64::<38>(v), 39 => vshlq_n_u64::<39>(v),
-            40 => vshlq_n_u64::<40>(v), 41 => vshlq_n_u64::<41>(v), 42 => vshlq_n_u64::<42>(v),
-            43 => vshlq_n_u64::<43>(v), 44 => vshlq_n_u64::<44>(v), 45 => vshlq_n_u64::<45>(v),
-            46 => vshlq_n_u64::<46>(v), 47 => vshlq_n_u64::<47>(v), 48 => vshlq_n_u64::<48>(v),
-            49 => vshlq_n_u64::<49>(v), 50 => vshlq_n_u64::<50>(v), 51 => vshlq_n_u64::<51>(v),
-            52 => vshlq_n_u64::<52>(v), 53 => vshlq_n_u64::<53>(v), 54 => vshlq_n_u64::<54>(v),
-            55 => vshlq_n_u64::<55>(v), 56 => vshlq_n_u64::<56>(v), 57 => vshlq_n_u64::<57>(v),
-            58 => vshlq_n_u64::<58>(v), 59 => vshlq_n_u64::<59>(v), 60 => vshlq_n_u64::<60>(v),
-            61 => vshlq_n_u64::<61>(v), 62 => vshlq_n_u64::<62>(v), 63 => vshlq_n_u64::<63>(v),
+            1 => vshlq_n_u32::<1>(v),   2 => vshlq_n_u32::<2>(v),   3 => vshlq_n_u32::<3>(v),
+            4 => vshlq_n_u32::<4>(v),   5 => vshlq_n_u32::<5>(v),   6 => vshlq_n_u32::<6>(v),
+            7 => vshlq_n_u32::<7>(v),   8 => vshlq_n_u32::<8>(v),   9 => vshlq_n_u32::<9>(v),
+            10 => vshlq_n_u32::<10>(v), 11 => vshlq_n_u32::<11>(v), 12 => vshlq_n_u32::<12>(v),
+            13 => vshlq_n_u32::<13>(v), 14 => vshlq_n_u32::<14>(v), 15 => vshlq_n_u32::<15>(v),
+            16 => vshlq_n_u32::<16>(v), 17 => vshlq_n_u32::<17>(v), 18 => vshlq_n_u32::<18>(v),
+            19 => vshlq_n_u32::<19>(v), 20 => vshlq_n_u32::<20>(v), 21 => vshlq_n_u32::<21>(v),
+            22 => vshlq_n_u32::<22>(v), 23 => vshlq_n_u32::<23>(v), 24 => vshlq_n_u32::<24>(v),
+            25 => vshlq_n_u32::<25>(v), 26 => vshlq_n_u32::<26>(v), 27 => vshlq_n_u32::<27>(v),
+            28 => vshlq_n_u32::<28>(v), 29 => vshlq_n_u32::<29>(v), 30 => vshlq_n_u32::<30>(v),
+            31 => vshlq_n_u32::<31>(v),
             _ => unreachable!(),
         }
     }
 }
 
-/// Zero-materialization, **multiply-free** immediate-shift NEON weighted ZigZag sum of
+/// Zero-materialization, **multiply-free** 4-wide 32-bit NEON weighted ZigZag sum of
 /// `num_chunks` consecutive 1,024-element FastLanes `u64` blocks for `W <= 15`.
+///
+/// Splits each loaded stripe once via `uzp1.4s`/`uzp2.4s` into `lo32`/`hi32`, then extracts,
+/// zigzag-decodes, and accumulates ALL 64 rows 4 lanes at a time with ZERO multiplications!
 #[inline(never)]
 fn wsum_fl_zigzag_blocks_i32<const W: usize>(packed: &[u64], num_chunks: usize) -> i128 {
     if W == 0 || num_chunks == 0 {
@@ -1001,14 +984,14 @@ fn wsum_fl_zigzag_blocks_i32<const W: usize>(packed: &[u64], num_chunks: usize) 
         use std::arch::aarch64::*;
         unsafe {
             let mut grand_total: i128 = 0;
-            let mut base_ptr = packed.as_ptr();
-            let vmask = vdupq_n_u64(mask);
+            let mut base_ptr = packed.as_ptr().cast::<u32>();
+            let chunk_u32s = chunk_words * 2;
+            let vmask32 = vdupq_n_u32(mask as u32);
             let vone = vdupq_n_u32(1);
 
             #[inline(always)]
-            unsafe fn zigzag_4(lo: uint64x2_t, hi: uint64x2_t, vone: uint32x4_t) -> int32x4_t {
+            unsafe fn zigzag_4(u: uint32x4_t, vone: uint32x4_t) -> int32x4_t {
                 unsafe {
-                    let u = vcombine_u32(vmovn_u64(lo), vmovn_u64(hi));
                     let shifted = vreinterpretq_s32_u32(vshrq_n_u32::<1>(u));
                     let sign = vnegq_s32(vreinterpretq_s32_u32(vandq_u32(u, vone)));
                     veorq_s32(shifted, sign)
@@ -1016,16 +999,21 @@ fn wsum_fl_zigzag_blocks_i32<const W: usize>(packed: &[u64], num_chunks: usize) 
             }
 
             for _ in 0..num_chunks {
-                let u00 = (*base_ptr & mask) as u32;
+                let u00 = *base_ptr & (mask as u32);
                 let d00 = ((u00 >> 1) as i32) ^ -((u00 & 1) as i32);
                 let mut total: i64 = -1024 * i64::from(d00);
 
                 for half in 0..2usize {
                     let base_l = half * 8;
-                    let mut c0 = vld1q_u64(base_ptr.add(base_l));
-                    let mut c1 = vld1q_u64(base_ptr.add(base_l + 2));
-                    let mut c2 = vld1q_u64(base_ptr.add(base_l + 4));
-                    let mut c3 = vld1q_u64(base_ptr.add(base_l + 6));
+                    let base_u32 = half * 16;
+                    let p0 = vld1q_u32(base_ptr.add(base_u32));
+                    let p1 = vld1q_u32(base_ptr.add(base_u32 + 4));
+                    let p2 = vld1q_u32(base_ptr.add(base_u32 + 8));
+                    let p3 = vld1q_u32(base_ptr.add(base_u32 + 12));
+                    let mut lo01 = vuzp1q_u32(p0, p1);
+                    let mut hi01 = vuzp2q_u32(p0, p1);
+                    let mut lo23 = vuzp1q_u32(p2, p3);
+                    let mut hi23 = vuzp2q_u32(p2, p3);
                     let mut l_acc0 = vdupq_n_s32(0);
                     let mut l_acc1 = vdupq_n_s32(0);
                     let mut o_sum0 = vdupq_n_s32(0);
@@ -1040,53 +1028,69 @@ fn wsum_fl_zigzag_blocks_i32<const W: usize>(packed: &[u64], num_chunks: usize) 
                         let next_word: usize = ((ROW + 1) * W) / 64;
                         let shift: usize = (ROW * W) % 64;
 
-                        let (v0, v1, v2, v3) = if next_word > curr_word {
+                        let (u01, u23) = if next_word > curr_word {
                             let rem_bits: usize = ((ROW + 1) * W) % 64;
                             let cur_bits: usize = W - rem_bits;
-                            let vcur_mask = vdupq_n_u64((1u64 << cur_bits) - 1);
-                            let lo0 = vandq_u64(vshr_u64_imm(c0, shift), vcur_mask);
-                            let lo1 = vandq_u64(vshr_u64_imm(c1, shift), vcur_mask);
-                            let lo2 = vandq_u64(vshr_u64_imm(c2, shift), vcur_mask);
-                            let lo3 = vandq_u64(vshr_u64_imm(c3, shift), vcur_mask);
+                            let hi_sh = shift - 32;
+                            let lp01 = vshr_u32_imm(hi01, hi_sh);
+                            let lp23 = vshr_u32_imm(hi23, hi_sh);
                             if next_word < W {
-                                let off = next_word * 16 + base_l;
-                                let n0 = vld1q_u64(base_ptr.add(off));
-                                let n1 = vld1q_u64(base_ptr.add(off + 2));
-                                let n2 = vld1q_u64(base_ptr.add(off + 4));
-                                let n3 = vld1q_u64(base_ptr.add(off + 6));
+                                let off = next_word * 32 + base_u32;
+                                let q0 = vld1q_u32(base_ptr.add(off));
+                                let q1 = vld1q_u32(base_ptr.add(off + 4));
+                                let q2 = vld1q_u32(base_ptr.add(off + 8));
+                                let q3 = vld1q_u32(base_ptr.add(off + 12));
+                                let nlo01 = vuzp1q_u32(q0, q1);
+                                let nhi01 = vuzp2q_u32(q0, q1);
+                                let nlo23 = vuzp1q_u32(q2, q3);
+                                let nhi23 = vuzp2q_u32(q2, q3);
                                 let out = if rem_bits > 0 {
-                                    let vrem_mask = vdupq_n_u64((1u64 << rem_bits) - 1);
+                                    let vrem = vdupq_n_u32(((1u64 << rem_bits) - 1) as u32);
                                     (
-                                        vorrq_u64(lo0, vshl_u64_imm(vandq_u64(n0, vrem_mask), cur_bits)),
-                                        vorrq_u64(lo1, vshl_u64_imm(vandq_u64(n1, vrem_mask), cur_bits)),
-                                        vorrq_u64(lo2, vshl_u64_imm(vandq_u64(n2, vrem_mask), cur_bits)),
-                                        vorrq_u64(lo3, vshl_u64_imm(vandq_u64(n3, vrem_mask), cur_bits)),
+                                        vorrq_u32(lp01, vshl_u32_imm(vandq_u32(nlo01, vrem), cur_bits)),
+                                        vorrq_u32(lp23, vshl_u32_imm(vandq_u32(nlo23, vrem), cur_bits)),
                                     )
                                 } else {
-                                    (lo0, lo1, lo2, lo3)
+                                    (lp01, lp23)
                                 };
                                 #[allow(unused_assignments)]
                                 {
-                                    c0 = n0;
-                                    c1 = n1;
-                                    c2 = n2;
-                                    c3 = n3;
+                                    lo01 = nlo01;
+                                    hi01 = nhi01;
+                                    lo23 = nlo23;
+                                    hi23 = nhi23;
                                 }
                                 out
                             } else {
-                                (lo0, lo1, lo2, lo3)
+                                (lp01, lp23)
                             }
-                        } else {
+                        } else if shift + W <= 32 {
                             (
-                                vandq_u64(vshr_u64_imm(c0, shift), vmask),
-                                vandq_u64(vshr_u64_imm(c1, shift), vmask),
-                                vandq_u64(vshr_u64_imm(c2, shift), vmask),
-                                vandq_u64(vshr_u64_imm(c3, shift), vmask),
+                                vandq_u32(vshr_u32_imm(lo01, shift), vmask32),
+                                vandq_u32(vshr_u32_imm(lo23, shift), vmask32),
+                            )
+                        } else if shift >= 32 {
+                            let hi_sh = shift - 32;
+                            (
+                                vandq_u32(vshr_u32_imm(hi01, hi_sh), vmask32),
+                                vandq_u32(vshr_u32_imm(hi23, hi_sh), vmask32),
+                            )
+                        } else {
+                            let lo_bits = 32 - shift;
+                            (
+                                vandq_u32(
+                                    vorrq_u32(vshr_u32_imm(lo01, shift), vshl_u32_imm(hi01, lo_bits)),
+                                    vmask32,
+                                ),
+                                vandq_u32(
+                                    vorrq_u32(vshr_u32_imm(lo23, shift), vshl_u32_imm(hi23, lo_bits)),
+                                    vmask32,
+                                ),
                             )
                         };
 
-                        let d0 = zigzag_4(v0, v1, vone);
-                        let d1 = zigzag_4(v2, v3, vone);
+                        let d0 = zigzag_4(u01, vone);
+                        let d1 = zigzag_4(u23, vone);
 
                         if s == 0 {
                             o_sum0 = d0;
@@ -1118,7 +1122,7 @@ fn wsum_fl_zigzag_blocks_i32<const W: usize>(packed: &[u64], num_chunks: usize) 
                     }
                 }
                 grand_total += i128::from(total);
-                base_ptr = base_ptr.add(chunk_words);
+                base_ptr = base_ptr.add(chunk_u32s);
             }
             return grand_total;
         }

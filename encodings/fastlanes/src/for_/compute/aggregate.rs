@@ -122,11 +122,32 @@ impl DynAggregateKernel for FoRAggregateKernel {
                 return Ok(Some(zero));
             }
 
-            // Ensure no wrapping occurred in `encoded[i] + ref` by checking min/max of encoded
-            // only if needed; for unsigned types where `ref + max_encoded <= T::MAX` or signed
-            // types where `ref + encoded[i]` does not wrap, `sum(encoded) + valid_count * ref`
-            // is exact.
-            let enc_sum = sum(encoded, ctx)?;
+            // Fast direct path for all-valid `i64` `FoR(Global, [Slice*] BitPacked(Global))`:
+            // peels `Slice` without invoking `BitPacked::slice` / `Patches::slice` or inner
+            // `Accumulator` dispatch!
+            let enc_sum = if ptype == PType::I64 && valid_count == batch.len() {
+                let mut sl_start = 0usize;
+                let mut cur = encoded.clone();
+                while let Some(sl) = cur.as_opt::<Slice>() {
+                    sl_start += sl.slice_range().start;
+                    cur = sl.child().clone();
+                }
+                if let Some(bp) = cur.as_opt::<BitPacked>()
+                    && let Some(direct) =
+                        crate::bitpacking::compute::aggregate::try_sum_global_slice_in_register_i64(
+                            bp,
+                            sl_start,
+                            batch.len(),
+                            ctx,
+                        )?
+                {
+                    direct
+                } else {
+                    sum(encoded, ctx)?
+                }
+            } else {
+                sum(encoded, ctx)?
+            };
             if enc_sum.is_null() {
                 return Ok(None);
             }
