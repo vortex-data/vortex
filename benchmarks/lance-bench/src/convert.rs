@@ -183,14 +183,14 @@ pub async fn convert_parquet_to_lance<'p>(
                 LanceDataset::write(
                     Box::new(converting_iter),
                     lance_path_str,
-                    Some(WriteParams::with_storage_version(LanceFileVersion::Stable)),
+                    Some(WriteParams::with_storage_version(LanceFileVersion::V2_3)),
                 )
                 .await?;
             } else {
                 LanceDataset::write(
                     Box::new(batch_iter),
                     lance_path_str,
-                    Some(WriteParams::with_storage_version(LanceFileVersion::Stable)),
+                    Some(WriteParams::with_storage_version(LanceFileVersion::V2_3)),
                 )
                 .await?;
             }
