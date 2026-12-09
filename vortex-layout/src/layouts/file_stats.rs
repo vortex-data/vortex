@@ -1188,7 +1188,6 @@ mod tests {
 
     #[test]
     fn default_approx_distinct_is_dropped_when_not_allowed() {
-        // How the writer's edition check drops it.
         let acc = StatsAccumulator::new(&i32_dtype(), None, &|f| !f.is::<ApproxDistinct>());
         assert!(!acc.aggregates.iter().any(|(f, _)| f.is::<ApproxDistinct>()));
         assert!(acc.aggregates.iter().any(|(f, _)| f.is::<NullCount>()));
@@ -1212,7 +1211,6 @@ mod tests {
             expected
         );
 
-        // The writer computes each chunk's stats separately and merges them afterwards.
         let mut merged = StatsAccumulator::new(&i32_dtype(), Some(requested), &|_| true);
         for chunk in chunks {
             let mut chunk_acc = StatsAccumulator::new(&i32_dtype(), Some(requested), &|_| true);
