@@ -22,6 +22,7 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
@@ -34,6 +35,7 @@ use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
 use crate::VTable;
+use crate::layouts::flat::Flat;
 use crate::layouts::zoned::AggregateStatsAccumulator;
 use crate::layouts::zoned::LegacyStats;
 use crate::layouts::zoned::Zoned;
@@ -222,6 +224,23 @@ impl LayoutStrategy for ZonedStrategy {
         let Some((zone_table, aggregate_fns)) = zone_map.finish(&mut exec_ctx)? else {
             return Ok(data_layout);
         };
+
+        // A single-zone all-null flat column carries no min/max and its data segment is already a
+        // tiny constant-null array, so wrapping it in a 3-node `ZonedLayout` adds layout tree and
+        // segment overhead without saving any segment reads.
+        if zone_table.len() == 1
+            && data_layout.is::<Flat>()
+            && aggregate_fns.len() == 1
+            && aggregate_fns[0].is::<NullCount>()
+            && let Some(null_count) = zone_table
+                .unmasked_field(0)
+                .execute_scalar(0, &mut exec_ctx)?
+                .as_primitive()
+                .as_::<u64>()
+            && null_count == data_layout.row_count()
+        {
+            return Ok(data_layout);
+        }
 
         // We must defer creating the stats table LayoutWriter until now, because the DType of
         // the table depends on which stats were successfully computed.
@@ -780,6 +799,29 @@ mod tests {
         let layout = write_chunk_lens(LayoutWriterContext::new(ArrayContext::empty()), &[0])?;
 
         assert_eq!(layout.row_count(), 0);
+        assert!(!layout.is::<Zoned>());
+        Ok(())
+    }
+
+    /// A single-zone all-null flat column omits the redundant `ZonedLayout` wrapper.
+    #[test]
+    fn single_zone_all_null_flat_skips_zoned_wrapper() -> VortexResult<()> {
+        let strategy = ZonedStrategy::new(
+            FlatLayoutStrategy::default(),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions {
+                block_size: NonZeroUsize::new(16).vortex_expect("non-zero"),
+                ..Default::default()
+            },
+        );
+        let all_null = vortex_array::arrays::ConstantArray::new(
+            vortex_array::scalar::Scalar::null(DType::Utf8(Nullability::Nullable)),
+            16,
+        )
+        .into_array();
+        let (_segments, layout) = write(strategy, all_null)?;
+
+        assert!(layout.is::<Flat>());
         assert!(!layout.is::<Zoned>());
         Ok(())
     }
