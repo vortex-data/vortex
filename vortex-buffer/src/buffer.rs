@@ -372,21 +372,6 @@ impl<T> Buffer<T> {
         self.length == 0
     }
 
-    /// Returns the backing allocation's size in bytes, including storage outside this view.
-    /// Returns `None` when an external owner does not expose its allocation size.
-    pub fn allocation_size(&self) -> Option<usize> {
-        match self.backing.as_deref() {
-            None => Some(0),
-            Some(BufferBacking::Owned(allocation)) => Some(allocation.size()),
-            #[cfg(feature = "arrow")]
-            Some(BufferBacking::Arrow(buffer)) => {
-                let capacity = buffer.capacity();
-                (capacity != 0).then_some(capacity)
-            }
-            Some(BufferBacking::Bytes(_) | BufferBacking::External { .. }) => None,
-        }
-    }
-
     /// Returns the alignment of the buffer.
     #[allow(clippy::inline_always)]
     #[inline(always)]
@@ -1372,24 +1357,6 @@ mod test {
     #[test]
     fn empty_has_no_backing() {
         assert!(Buffer::<u8>::empty().backing.is_none());
-    }
-
-    #[test]
-    fn allocation_size_tracks_backing_not_view() {
-        assert_eq!(Buffer::<u8>::empty().allocation_size(), Some(0));
-        let buffer = Buffer::from(vec![42_u64; 1024]);
-        assert_eq!(buffer.allocation_size(), Some(8192));
-        assert_eq!(buffer.slice(17..19).allocation_size(), Some(8192));
-        assert_eq!(
-            buffer.slice(17..19).into_byte_buffer().allocation_size(),
-            Some(8192)
-        );
-        let opaque = ByteBuffer::from(Bytes::from_static(b"unknown allocation"));
-        assert_eq!(opaque.slice(1..2).allocation_size(), None);
-        assert_eq!(
-            Buffer::from(vec![String::from("owned")]).allocation_size(),
-            None
-        );
     }
 
     #[test]

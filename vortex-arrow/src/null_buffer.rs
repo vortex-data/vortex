@@ -30,11 +30,7 @@ pub fn to_null_buffer(mask: Mask) -> Option<NullBuffer> {
             let bits = values.bit_buffer();
             let byte_len = (bits.offset() + bits.len()).div_ceil(8);
             // Copy at most one eighth of a backing larger than 4 KiB to avoid pinning read buffers.
-            let buffer = if bits
-                .inner()
-                .allocation_size()
-                .is_some_and(|size| size > byte_len.saturating_mul(8).max(4096))
-            {
+            let buffer = if bits.inner().backing_capacity() > byte_len.saturating_mul(8).max(4096) {
                 BooleanBuffer::new(
                     arrow_buffer::Buffer::from(&bits.inner().as_slice()[..byte_len]),
                     bits.offset(),
@@ -154,26 +150,26 @@ mod tests {
 
     #[rstest]
     fn test_compacted_masks_preserve_sliced_bits(#[values(false, true)] arrow_backed: bool) {
+        let bytes: Vec<u8> = (0..=u8::MAX)
+            .cycle()
+            .take(8192)
+            .map(|i| i.wrapping_mul(37).wrapping_add(19))
+            .collect();
+        let buffer = if arrow_backed {
+            ByteBuffer::from_arrow_buffer(
+                arrow_buffer::Buffer::from_vec(bytes.clone()),
+                Alignment::none(),
+            )
+        } else {
+            ByteBuffer::from(bytes.clone())
+        };
+        let full_mask = Mask::from_buffer(BitBuffer::new(buffer, 8192 * 8));
         for offset in 0..16 {
             for len in 0..130 {
-                let bytes: Vec<u8> = (0..=u8::MAX)
-                    .cycle()
-                    .take(8192)
-                    .map(|i| i.wrapping_mul(37).wrapping_add(19))
-                    .collect();
                 let expected: Vec<bool> = (offset..offset + len)
                     .map(|i| bytes[i / 8] & (1 << (i % 8)) != 0)
                     .collect();
-                let buffer = if arrow_backed {
-                    ByteBuffer::from_arrow_buffer(
-                        arrow_buffer::Buffer::from_vec(bytes),
-                        Alignment::none(),
-                    )
-                } else {
-                    ByteBuffer::from(bytes)
-                };
-                let mask =
-                    Mask::from_buffer(BitBuffer::new(buffer, 8192 * 8)).slice(offset..offset + len);
+                let mask = full_mask.slice(offset..offset + len);
                 let expected_nulls = expected.iter().filter(|&&valid| !valid).count();
                 let exported = to_null_buffer(mask);
                 assert_eq!(

@@ -23,6 +23,7 @@ use crate::arrays::PrimitiveArray;
 use crate::arrays::RunEnd;
 use crate::arrays::Slice;
 use crate::arrays::chunked::ChunkedArrayExt;
+use crate::arrays::masked::MaskedArrayExt;
 use crate::arrays::masked::MaskedArraySlotsExt;
 use crate::arrays::runend::RunEndArrayExt;
 use crate::arrays::runend::RunEndArraySlotsExt;
@@ -33,6 +34,7 @@ use crate::dtype::NativePType;
 use crate::dtype::UnsignedPType;
 use crate::match_each_unsigned_integer_ptype;
 use crate::matcher::Matcher;
+use crate::scalar::Scalar;
 
 /// Run-end and constant arrays, plus the encodings [`execute_runs`] can turn into them.
 struct RunsInput;
@@ -81,29 +83,51 @@ fn execute_chunk(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayR
     array.execute::<Canonical>(ctx).map(IntoArray::into_array)
 }
 
-/// Rewrites a masked constant whose validity is run-end encoded, possibly sliced, into runs.
+/// Rewrites a masked constant whose validity is constant or run-end encoded (possibly sliced)
+/// into a [`Constant`] or [`RunEnd`] array.
 fn masked_constant_runs(
     array: &ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let masked = array.as_::<Masked>();
-    let (Some(constant), Some(validity)) =
-        (masked.child().as_opt::<Constant>(), masked.validity_child())
-    else {
+    if masked.masked_validity().definitely_all_null() {
+        return Ok(Some(
+            ConstantArray::new(Scalar::null(masked.dtype().as_nullable()), masked.len())
+                .into_array(),
+        ));
+    }
+    let Some(constant) = masked.child().as_opt::<Constant>() else {
         return Ok(None);
+    };
+    let Some(validity) = masked.validity_child() else {
+        // `Validity::AllValid`: keep the constant with nullable dtype.
+        return Ok(Some(
+            ConstantArray::new(constant.scalar().clone().into_nullable(), constant.len())
+                .into_array(),
+        ));
     };
     let validity = if let Some(sliced) = validity.as_opt::<Slice>()
         && let Some(runs) = sliced.child().as_opt::<RunEnd>()
     {
         slice(runs, sliced.slice_range().clone(), ctx)?
-    } else if validity.is::<RunEnd>() {
+    } else if validity.is::<RunEnd>() || validity.is::<Constant>() {
         validity.clone()
     } else {
         return Ok(None);
     };
+    if let Some(const_validity) = validity.as_opt::<Constant>() {
+        // Constant validity (including a single visible run after slicing) reduces directly.
+        let scalar = if const_validity.scalar().as_bool().value().unwrap_or(false) {
+            constant.scalar().clone().into_nullable()
+        } else {
+            Scalar::null(constant.dtype().as_nullable())
+        };
+        return Ok(Some(
+            ConstantArray::new(scalar, constant.len()).into_array(),
+        ));
+    }
     let Some(runs) = validity.as_opt::<RunEnd>() else {
-        // A single visible run slices to a constant validity, which masking reduces directly.
-        return masked.child().clone().mask(validity).map(Some);
+        return Ok(None);
     };
     let values = ConstantArray::new(constant.scalar().clone(), runs.values().len())
         .into_array()
@@ -219,11 +243,335 @@ where
 }
 
 /// The runs that cover `offset..offset + len`.
-fn visible_runs<E: UnsignedPType>(ends: &[E], offset: usize, len: usize) -> Range<usize> {
-    let end_of = |e: &E| -> usize { e.as_() };
+fn visible_runs<E: UnsignedPType + Into<u64>>(
+    ends: &[E],
+    offset: usize,
+    len: usize,
+) -> Range<usize> {
+    let offset = offset as u64;
+    let len = len as u64;
     // A run ending at the offset contributes no rows, and runs after the first that reaches the
     // end would duplicate the clipped end.
-    let start = ends.partition_point(|e| end_of(e) <= offset);
-    let stop = start + ends[start..].partition_point(|e| end_of(e) - offset < len);
+    let start = ends.partition_point(|&e| e.into() <= offset);
+    let stop = start + ends[start..].partition_point(|&e| e.into() - offset < len);
     start..(stop + 1).min(ends.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::LazyLock;
+
+    use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+
+    use super::execute_runs;
+    use crate::IntoArray;
+    use crate::VortexSessionExecute;
+    use crate::arrays::BoolArray;
+    use crate::arrays::Chunked;
+    use crate::arrays::ChunkedArray;
+    use crate::arrays::Constant;
+    use crate::arrays::ConstantArray;
+    use crate::arrays::MaskedArray;
+    use crate::arrays::PrimitiveArray;
+    use crate::arrays::RunEnd;
+    use crate::arrays::VarBinViewArray;
+    use crate::arrays::runend::RunEndArrayExt;
+    use crate::arrays::runend::RunEndArraySlotsExt;
+    use crate::assert_arrays_eq;
+    use crate::builtins::ArrayBuiltins;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability::Nullable;
+    use crate::dtype::PType;
+    use crate::validity::Validity;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn masked_constant_run_end_preserves_runs() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let validity = RunEnd::try_new(
+            buffer![3u32, 7, 10].into_array(),
+            BoolArray::from_iter([true, false, true]).into_array(),
+            &mut ctx,
+        )?;
+        let masked = MaskedArray::try_new(
+            ConstantArray::new("west", 10).into_array(),
+            Validity::Array(validity.into_array()),
+            &mut ctx,
+        )?
+        .into_array();
+
+        let result = execute_runs(masked, &mut ctx)?;
+        let runs = result.as_::<RunEnd>();
+        assert_eq!(runs.ends().len(), 3);
+        let expected = VarBinViewArray::from_iter_nullable_str([
+            Some("west"),
+            Some("west"),
+            Some("west"),
+            None,
+            None,
+            None,
+            None,
+            Some("west"),
+            Some("west"),
+            Some("west"),
+        ]);
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn sliced_masked_constant_single_and_multi_run() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let validity = RunEnd::try_new(
+            buffer![3u32, 7, 10].into_array(),
+            BoolArray::from_iter([true, false, true]).into_array(),
+            &mut ctx,
+        )?;
+        let masked = MaskedArray::try_new(
+            ConstantArray::new("west", 10).into_array(),
+            Validity::Array(validity.into_array()),
+            &mut ctx,
+        )?
+        .into_array();
+
+        // Multi-run slice keeps RunEnd form.
+        let multi = execute_runs(masked.slice(2..8)?, &mut ctx)?;
+        assert!(multi.is::<RunEnd>());
+        assert_arrays_eq!(
+            multi,
+            VarBinViewArray::from_iter_nullable_str([
+                Some("west"),
+                None,
+                None,
+                None,
+                None,
+                Some("west"),
+            ]),
+            &mut ctx
+        );
+
+        // Single-run valid slice reduces to a ConstantArray, not an unreduced Mask expression.
+        let valid_only = execute_runs(masked.slice(0..3)?, &mut ctx)?;
+        assert!(valid_only.is::<Constant>());
+        assert_arrays_eq!(
+            valid_only,
+            VarBinViewArray::from_iter_nullable_str([Some("west"), Some("west"), Some("west")]),
+            &mut ctx
+        );
+
+        // Single-run null slice reduces to a null ConstantArray.
+        let null_only = execute_runs(masked.slice(4..6)?, &mut ctx)?;
+        assert!(null_only.is::<Constant>());
+        assert_arrays_eq!(
+            null_only,
+            VarBinViewArray::from_iter_nullable_str([None::<&str>, None]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn masked_constant_all_valid_and_all_invalid() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let all_valid = MaskedArray::try_new(
+            ConstantArray::new(42i32, 5).into_array(),
+            Validity::AllValid,
+            &mut ctx,
+        )?
+        .into_array();
+        let res_valid = execute_runs(all_valid, &mut ctx)?;
+        assert!(res_valid.is::<Constant>());
+        assert_arrays_eq!(
+            res_valid,
+            PrimitiveArray::from_option_iter([Some(42i32); 5]),
+            &mut ctx
+        );
+
+        let all_invalid = MaskedArray::try_new(
+            ConstantArray::new(42i32, 5).into_array(),
+            Validity::AllInvalid,
+            &mut ctx,
+        )?
+        .into_array();
+        let res_invalid = execute_runs(all_invalid, &mut ctx)?;
+        assert!(res_invalid.is::<Constant>());
+        assert_arrays_eq!(
+            res_invalid,
+            PrimitiveArray::from_option_iter([None::<i32>; 5]),
+            &mut ctx
+        );
+
+        let runend_all_invalid = MaskedArray::try_new(
+            RunEnd::try_new(
+                buffer![2u32, 3].into_array(),
+                buffer![1i32, 2].into_array(),
+                &mut ctx,
+            )?
+            .into_array(),
+            Validity::AllInvalid,
+            &mut ctx,
+        )?
+        .into_array();
+        let res_runend_invalid = execute_runs(runend_all_invalid, &mut ctx)?;
+        assert!(res_runend_invalid.is::<Constant>());
+        assert_arrays_eq!(
+            res_runend_invalid,
+            PrimitiveArray::from_option_iter([None::<i32>; 3]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chunked_mixed_runs_constants_flat_and_nested() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DType::Primitive(PType::I32, Nullable);
+
+        let empty =
+            PrimitiveArray::from_option_iter(std::iter::empty::<Option<i32>>()).into_array();
+        let masked_runs = MaskedArray::try_new(
+            ConstantArray::new(10i32, 4).into_array(),
+            Validity::Array(
+                RunEnd::try_new(
+                    buffer![2u32, 4].into_array(),
+                    BoolArray::from_iter([true, false]).into_array(),
+                    &mut ctx,
+                )?
+                .into_array(),
+            ),
+            &mut ctx,
+        )?
+        .into_array();
+        let one_row = PrimitiveArray::from_option_iter([Some(20i32)]).into_array();
+        let nested = ChunkedArray::try_new(
+            [
+                ConstantArray::new(30i32, 3)
+                    .into_array()
+                    .cast(dtype.clone())?,
+                PrimitiveArray::from_option_iter([Some(40i32), None]).into_array(),
+            ],
+            dtype.clone(),
+        )?
+        .into_array();
+        // Sliced RunEnd retaining a leading boundary run and a trailing run outside offset..offset + len.
+        let sliced_runs = RunEnd::try_new_offset_length(
+            buffer![3u32, 5, 9, 12].into_array(),
+            PrimitiveArray::from_option_iter([Some(1i32), Some(50), Some(60), Some(99)])
+                .into_array(),
+            3,
+            4,
+            &mut ctx,
+        )?
+        .into_array();
+        // Single-run sliced masked constant collapses to 1 run rather than 3 flat runs.
+        let single_run_slice = MaskedArray::try_new(
+            ConstantArray::new(70i32, 6).into_array(),
+            Validity::Array(
+                RunEnd::try_new(
+                    buffer![3u32, 6].into_array(),
+                    BoolArray::from_iter([true, false]).into_array(),
+                    &mut ctx,
+                )?
+                .into_array(),
+            ),
+            &mut ctx,
+        )?
+        .into_array()
+        .slice(0..3)?;
+
+        let chunked = ChunkedArray::try_new(
+            [
+                empty,
+                masked_runs,
+                one_row,
+                nested,
+                sliced_runs,
+                single_run_slice,
+            ],
+            dtype,
+        )?
+        .into_array();
+
+        let result = execute_runs(chunked, &mut ctx)?;
+        let runs = result.as_::<RunEnd>();
+        assert_eq!(runs.offset(), 0);
+        // 2 (masked) + 1 (one_row) + 1 (constant) + 2 (flat) + 2 (sliced_runs) + 1 (single_run) = 9
+        assert_eq!(runs.ends().len(), 9);
+        let expected = PrimitiveArray::from_option_iter([
+            Some(10i32),
+            Some(10),
+            None,
+            None,
+            Some(20),
+            Some(30),
+            Some(30),
+            Some(30),
+            Some(40),
+            None,
+            Some(50),
+            Some(50),
+            Some(60),
+            Some(60),
+            Some(70),
+            Some(70),
+            Some(70),
+        ]);
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn chunked_without_runs_stays_chunked() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DType::Primitive(PType::I32, Nullable);
+        let chunked = ChunkedArray::try_new(
+            [
+                PrimitiveArray::from_option_iter([Some(1i32), Some(2)]).into_array(),
+                PrimitiveArray::from_option_iter([None, Some(4)]).into_array(),
+            ],
+            dtype,
+        )?
+        .into_array();
+
+        let result = execute_runs(chunked, &mut ctx)?;
+        assert!(result.is::<Chunked>());
+        assert_arrays_eq!(
+            result,
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2), None, Some(4)]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn chunked_large_u64_offset_rebases_to_u32() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DType::from(PType::I32);
+        let big = u64::from(u32::MAX) + 1_000;
+        let sliced = RunEnd::try_new_offset_length(
+            buffer![big, big + 3, big + 10].into_array(),
+            buffer![10i32, 20, 30].into_array(),
+            usize::try_from(big - 2)?,
+            6,
+            &mut ctx,
+        )?
+        .into_array();
+        let tail = ConstantArray::new(40i32, 4).into_array();
+        let chunked = ChunkedArray::try_new([sliced, tail], dtype)?.into_array();
+
+        let result = execute_runs(chunked, &mut ctx)?;
+        let runs = result.as_::<RunEnd>();
+        let ends = runs.ends().clone().execute::<PrimitiveArray>(&mut ctx)?;
+        assert_eq!(ends.as_slice::<u32>(), &[2, 5, 6, 10]);
+        assert_arrays_eq!(
+            result,
+            PrimitiveArray::from_iter([10i32, 10, 20, 20, 20, 30, 40, 40, 40, 40]),
+            &mut ctx
+        );
+        Ok(())
+    }
 }
