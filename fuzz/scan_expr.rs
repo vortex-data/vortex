@@ -155,10 +155,12 @@ fn input(u: &mut Unstructured<'_>) -> AResult<(ArrayRef, VortexWriteOptions)> {
 
 fn filter(expressions: &[BoundExpression]) -> Option<BoundExpression> {
     let inner = expressions.iter().rev().skip(1);
-    let filter = inner.filter(|built| built.dtype().is_boolean()).find(|built| {
-        let optimized = built.optimize_recursive();
-        !optimized.is_ok_and(|optimized| optimized.is::<Literal>())
-    });
+    let filter = inner
+        .filter(|built| built.dtype().is_boolean())
+        .find(|built| {
+            let optimized = built.optimize_recursive();
+            !optimized.is_ok_and(|optimized| optimized.is::<Literal>())
+        });
     filter.cloned()
 }
 

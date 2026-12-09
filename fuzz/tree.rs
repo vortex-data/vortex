@@ -60,11 +60,16 @@ pub(crate) fn grow(data: &ArrayRef, slots: &[u8], seed: u64) -> Vec<BoundExpress
         let built = expressions.iter().rev().map(|built| built.dtype().clone());
         let pool = built.chain(fixed.iter().cloned()).unique();
         let pool = pool.take(ARRAY_DISTINCT_DTYPE_LIMIT).collect_vec();
-        let Ok((_, rule)) = REGISTRY.rules.choose_weighted(&mut rng, |(weight, _)| *weight) else {
+        let Ok((_, rule)) = REGISTRY
+            .rules
+            .choose_weighted(&mut rng, |(weight, _)| *weight)
+        else {
             continue;
         };
         let calls = rule(&pool).into_iter();
-        let calls = calls.filter(|call| call.args.iter().any(wraps)).collect_vec();
+        let calls = calls
+            .filter(|call| call.args.iter().any(wraps))
+            .collect_vec();
         let Some(call) = calls.choose(&mut rng) else {
             continue;
         };

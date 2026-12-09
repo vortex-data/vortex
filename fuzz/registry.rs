@@ -560,9 +560,14 @@ mod temporal {
     }
 
     fn convert(pool: &[DType]) -> Vec<Call> {
-        let calls = ZONES
-            .into_iter()
-            .flat_map(|zone| over(pool, DType::is_extension, convert_time_zone(hole(), zone), 1));
+        let calls = ZONES.into_iter().flat_map(|zone| {
+            over(
+                pool,
+                DType::is_extension,
+                convert_time_zone(hole(), zone),
+                1,
+            )
+        });
         calls.collect()
     }
 }
