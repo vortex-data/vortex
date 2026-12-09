@@ -510,3 +510,36 @@ fn test_validate_zctl_rejects_gaps_around_empty_lists(
         let _zctl = listview.with_zero_copy_to_list(true);
     }
 }
+
+#[test]
+fn test_try_new_rejects_negative_signed_offsets_and_sizes() {
+    let mut ctx = SESSION.create_execution_ctx();
+    let elements = PrimitiveArray::from_iter(0i32..300).into_array();
+
+    // -1i8 reinterprets to 255u8, which is < 300 if signedness is ignored.
+    let err = ListViewArray::try_new(
+        elements.clone(),
+        buffer![-1i8].into_array(),
+        buffer![1i8].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("cannot have negative offsets"),
+        "unexpected error: {err}"
+    );
+
+    let err = ListViewArray::try_new(
+        elements,
+        buffer![0i8].into_array(),
+        buffer![-1i8].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("cannot have negative sizes"),
+        "unexpected error: {err}"
+    );
+}

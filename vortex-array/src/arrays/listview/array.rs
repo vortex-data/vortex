@@ -35,6 +35,7 @@ use crate::dtype::DType;
 use crate::dtype::IntegerPType;
 use crate::dtype::PType;
 use crate::match_each_integer_ptype;
+use crate::match_each_signed_integer_ptype;
 use crate::match_each_unsigned_integer_ptype;
 use crate::optimizer::ArrayOptimizer;
 use crate::scalar::NumericOperator;
@@ -267,8 +268,11 @@ impl ListViewData {
         if offsets.is_host() && sizes.is_host() {
             let offsets_primitive = offsets.clone().execute::<PrimitiveArray>(ctx)?;
             let sizes_primitive = sizes.clone().execute::<PrimitiveArray>(ctx)?;
-            // Offsets and sizes are non-negative; reinterpret to unsigned to dispatch over 4 widths
-            // each (4x4 instead of 8x8). This is a read-only validation, so result types are moot.
+
+            // Reject negative signed values before reinterpreting to unsigned (4x4 dispatch).
+            ensure_non_negative_integers(&offsets_primitive, "offsets")?;
+            ensure_non_negative_integers(&sizes_primitive, "sizes")?;
+
             let offsets_primitive =
                 offsets_primitive.reinterpret_cast(offsets_primitive.ptype().to_unsigned());
             let sizes_primitive =
@@ -667,6 +671,21 @@ impl Array<ListView> {
 }
 
 /// Helper function to validate `offsets` and `sizes` with specific types.
+fn ensure_non_negative_integers(array: &PrimitiveArray, name: &str) -> VortexResult<()> {
+    if !array.ptype().is_signed_int() {
+        return Ok(());
+    }
+
+    match_each_signed_integer_ptype!(array.ptype(), |P| {
+        vortex_ensure!(
+            array.as_slice::<P>().iter().all(|&v| v >= 0),
+            "cannot have negative {name}"
+        );
+    });
+
+    Ok(())
+}
+
 fn validate_offsets_and_sizes<O, S>(
     offsets_slice: &[O],
     sizes_slice: &[S],
@@ -769,10 +788,13 @@ fn validate_zctl(
         Ok(())
     }
 
+    ensure_non_negative_integers(&offsets_primitive, "offsets")?;
+    ensure_non_negative_integers(&sizes_primitive, "sizes")?;
+
     let offsets_dtype = offsets_primitive.dtype();
     let sizes_dtype = sizes_primitive.dtype();
 
-    // Offsets/sizes are non-negative; reinterpret to unsigned (4x4 instead of 8x8).
+    // Offsets/sizes are verified non-negative; reinterpret to unsigned (4x4 instead of 8x8).
     let offsets_unsigned =
         offsets_primitive.reinterpret_cast(offsets_dtype.as_ptype().to_unsigned());
     let sizes_unsigned = sizes_primitive.reinterpret_cast(sizes_dtype.as_ptype().to_unsigned());
