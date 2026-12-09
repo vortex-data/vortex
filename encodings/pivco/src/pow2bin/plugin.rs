@@ -35,7 +35,7 @@ use super::array::Pow2BinSlots;
 use super::array::checked_num_blocks_for;
 use super::array::pow2bin_id;
 
-/// [`ArrayPlugin`] implementation for [`Pivco`].
+/// [`ArrayPlugin`] implementation for [`Pow2Bin`].
 #[derive(Clone, Debug)]
 pub struct Pow2BinPlugin;
 
