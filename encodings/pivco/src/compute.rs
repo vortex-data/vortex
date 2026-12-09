@@ -25,6 +25,8 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::cast::CastKernel;
+use vortex_array::scalar_fn::builtin::cast::CastReduce;
 use vortex_array::scalar_fn::builtin::compare::CompareKernel;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
@@ -33,6 +35,9 @@ use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_functions::between::BetweenKernel;
+use vortex_functions::between::BetweenOptions;
+use vortex_functions::between::StrictComparison;
 use vortex_mask::Mask;
 
 use crate::array::Pivco;
@@ -311,4 +316,153 @@ fn constant_bool_preserving_validity(
             BoolArray::new(BitBuffer::full(value, len), validity).into_array()
         }
     })
+}
+
+impl BetweenKernel for Pivco {
+    fn between(
+        array: ArrayView<'_, Self>,
+        lower: &ArrayRef,
+        upper: &ArrayRef,
+        options: &BetweenOptions,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let data = array.data();
+        if !data.is_on_host() {
+            return Ok(None);
+        }
+        let (Some(lo_scalar), Some(hi_scalar)) = (lower.as_constant(), upper.as_constant()) else {
+            return Ok(None);
+        };
+        let (Some(lo_prim), Some(hi_prim)) =
+            (lo_scalar.as_primitive_opt(), hi_scalar.as_primitive_opt())
+        else {
+            return Ok(None);
+        };
+        let (Some(lo_raw), Some(hi_raw)) =
+            (lo_prim.typed_value::<u8>(), hi_prim.typed_value::<u8>())
+        else {
+            return Ok(None);
+        };
+
+        let nullability = array.dtype().nullability()
+            | lower.dtype().nullability()
+            | upper.dtype().nullability();
+        let validity = Self::validity(array)?;
+
+        let lo = match options.lower_strict {
+            StrictComparison::NonStrict => Some(lo_raw),
+            StrictComparison::Strict => lo_raw.checked_add(1),
+        };
+        let hi = match options.upper_strict {
+            StrictComparison::NonStrict => Some(hi_raw),
+            StrictComparison::Strict => hi_raw.checked_sub(1),
+        };
+
+        let (Some(lo), Some(hi)) = (lo, hi) else {
+            return constant_bool_preserving_validity(array.len(), validity, false, nullability)
+                .map(Some);
+        };
+        if lo > hi {
+            return constant_bool_preserving_validity(array.len(), validity, false, nullability)
+                .map(Some);
+        }
+        if lo == 0 && hi == u8::MAX {
+            return constant_bool_preserving_validity(array.len(), validity, true, nullability)
+                .map(Some);
+        }
+
+        let bits = if lo == hi {
+            data.evaluate_predicate(array.len(), BytePredicate::Eq(lo))?
+        } else if lo == 0 {
+            data.evaluate_predicate(array.len(), BytePredicate::Lte(hi))?
+        } else if hi == u8::MAX {
+            data.evaluate_predicate(array.len(), BytePredicate::Gte(lo))?
+        } else {
+            let Some(ge) = data.evaluate_predicate(array.len(), BytePredicate::Gte(lo))? else {
+                return Ok(None);
+            };
+            let Some(le) = data.evaluate_predicate(array.len(), BytePredicate::Lte(hi))? else {
+                return Ok(None);
+            };
+            Some(&ge & &le)
+        };
+        let Some(bits) = bits else {
+            return Ok(None);
+        };
+        Ok(Some(
+            BoolArray::new(bits, validity.union_nullability(nullability)).into_array(),
+        ))
+    }
+}
+
+impl CastReduce for Pivco {
+    fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
+        if !array.dtype().eq_ignore_nullability(dtype) {
+            return Ok(None);
+        }
+        let Some(new_validity) =
+            Self::validity(array)?.trivially_cast_nullability(dtype.nullability(), array.len())?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            Self::try_new(dtype.clone(), array.len(), array.data().clone(), new_validity)?
+                .into_array(),
+        ))
+    }
+}
+
+impl CastKernel for Pivco {
+    fn cast(
+        array: ArrayView<'_, Self>,
+        dtype: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if !array.data().is_on_host() {
+            return Ok(None);
+        }
+        if array.dtype().eq_ignore_nullability(dtype) {
+            let new_validity = Self::validity(array)?.cast_nullability(
+                dtype.nullability(),
+                array.len(),
+                ctx,
+            )?;
+            return Ok(Some(
+                Self::try_new(dtype.clone(), array.len(), array.data().clone(), new_validity)?
+                    .into_array(),
+            ));
+        }
+        let DType::Primitive(tgt, tgt_nullability) = *dtype else {
+            return Ok(None);
+        };
+        // Every `u8` fits losslessly in all wider integer and float types.
+        if !matches!(
+            tgt,
+            PType::U16
+                | PType::U32
+                | PType::U64
+                | PType::I16
+                | PType::I32
+                | PType::I64
+                | PType::F32
+                | PType::F64
+        ) {
+            return Ok(None);
+        }
+        let validity = Self::validity(array)?.cast_nullability(tgt_nullability, array.len(), ctx)?;
+        let data = array.data();
+        let len = array.len();
+        let decoded = match tgt {
+            PType::U16 => data.decompress_mapped::<u16>(len, validity, ctx, u16::from)?,
+            PType::U32 => data.decompress_mapped::<u32>(len, validity, ctx, u32::from)?,
+            PType::U64 => data.decompress_mapped::<u64>(len, validity, ctx, u64::from)?,
+            PType::I16 => data.decompress_mapped::<i16>(len, validity, ctx, i16::from)?,
+            PType::I32 => data.decompress_mapped::<i32>(len, validity, ctx, i32::from)?,
+            PType::I64 => data.decompress_mapped::<i64>(len, validity, ctx, i64::from)?,
+            PType::F32 => data.decompress_mapped::<f32>(len, validity, ctx, f32::from)?,
+            PType::F64 => data.decompress_mapped::<f64>(len, validity, ctx, f64::from)?,
+            _ => unreachable!(),
+        };
+        Ok(Some(decoded.into_array()))
+    }
 }
