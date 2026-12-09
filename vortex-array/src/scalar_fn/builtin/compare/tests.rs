@@ -53,6 +53,7 @@ use crate::scalar_fn::builtin::compare::Compare;
 use crate::scalar_fn::builtin::compare::CompareOptions;
 use crate::scalar_fn::builtin::compare::comparable;
 use crate::scalar_fn::builtin::compare::scalar_cmp;
+use crate::scalar_fn::builtin::fill_null::FillNull;
 use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 use crate::scalar_fn::builtin::operators::FloatOrder;
@@ -738,6 +739,33 @@ fn test_extension_comparison_checks_dtypes_before_fast_paths(
         .is_err()
     );
 
+    Ok(())
+}
+
+/// An operand that is null once executed decides the comparison, so the other operand, which
+/// fails here, is not executed. The expression optimizer folds the same comparison to null.
+#[test]
+fn compare_with_lazy_null_operand_is_null() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = BoolArray::from_iter([None::<bool>]).into_array();
+    // A fill that is not a constant fails when it executes.
+    let failing = FillNull::try_new(values.clone(), values)?.into_array();
+    let null = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 1);
+    let lazy_null = Compare::try_new(
+        ConstantArray::new(false, 1).into_array(),
+        null.into_array(),
+        CompareOperator::Lt,
+        CompareMode::TOTAL_ORDER,
+    )?;
+
+    let result = Compare::try_new(
+        failing,
+        lazy_null.into_array(),
+        CompareOperator::Gte,
+        CompareMode::TOTAL_ORDER,
+    )?;
+
+    assert_arrays_eq!(result, BoolArray::from_iter([None::<bool>]), &mut ctx);
     Ok(())
 }
 
