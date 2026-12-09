@@ -96,9 +96,9 @@ cargo binstall vortex-tui
 cargo install vortex-tui --locked
 
 # Or run via Python without installing
-uvx --from vortex-data vx --help
+uvx vortex-data --help
 
-# Usage
+# Browse a file after installing vx
 vx browse <file>
 ```
 
