@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Arrow plugin impls for the UUID extension type.
+//! Converts UUIDs between Vortex and the canonical Arrow extension.
 //!
-//! UUIDs are a canonical Arrow extension type backed by `FixedSizeBinary[16]`. The Vortex side
-//! stores them as `FixedSizeList<u8; 16>`, so the conversion is a zero-copy reinterpretation
-//! of the byte buffer in both directions.
+//! Vortex and the canonical Arrow UUID extension both store UUIDs as `FixedSizeBinary(16)`.
 
 use std::sync::Arc;
 
 use arrow_array::Array;
 use arrow_array::ArrayRef as ArrowArrayRef;
-use arrow_array::FixedSizeBinaryArray;
+use arrow_array::FixedSizeBinaryArray as ArrowFixedSizeBinaryArray;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt8Type;
 use arrow_schema::DataType;
@@ -20,25 +18,19 @@ use arrow_schema::extension::ExtensionType;
 use arrow_schema::extension::Uuid as ArrowUuid;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::IntoArray;
 use vortex_array::arrays::ExtensionArray;
-use vortex_array::arrays::FixedSizeListArray;
-use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
-use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::PType;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::extension::ExtDType;
-use vortex_array::validity::Validity;
+use vortex_array::dtype::extension::ExtVTable;
 use vortex_arrow::ArrowExport;
 use vortex_arrow::ArrowExportOptions;
 use vortex_arrow::ArrowExtVTable;
 use vortex_arrow::ArrowImport;
+use vortex_arrow::ArrowImportVTable;
 use vortex_arrow::ArrowMetadataPolicy;
 use vortex_arrow::ArrowSession;
 use vortex_arrow::ExecuteArrowExt;
-use vortex_arrow::level_validity;
-use vortex_buffer::Alignment;
-use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -47,9 +39,11 @@ use vortex_session::registry::Id;
 
 use crate::Uuid;
 use crate::UuidMetadata;
+use crate::vtable::UUID_BYTE_LEN;
+use crate::vtable::UUID_WIDTH;
 
 /// The number of bytes in an Arrow `FixedSizeBinary` UUID value.
-const UUID_BYTE_LEN: i32 = 16;
+const ARROW_UUID_WIDTH: i32 = UUID_WIDTH as i32;
 
 /// The cached Id of Arrow's canonical `arrow.uuid` extension type.
 static ARROW_UUID: CachedId = CachedId::new(ArrowUuid::NAME);
@@ -71,7 +65,7 @@ impl ArrowExtVTable for Uuid {
     ) -> VortexResult<Option<Field>> {
         let mut field = Field::new(
             name,
-            DataType::FixedSizeBinary(UUID_BYTE_LEN),
+            DataType::FixedSizeBinary(ARROW_UUID_WIDTH),
             ext_dtype.storage_dtype().is_nullable(),
         );
         field
@@ -84,11 +78,29 @@ impl ArrowExtVTable for Uuid {
     fn execute_arrow(
         &self,
         array: ArrayRef,
-        _target: &Field,
+        target: &Field,
         options: &ArrowExportOptions,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrowExport> {
-        Ok(ArrowExport::Exported(try_fsl_to_fsb(array, options, ctx)?))
+        vortex_ensure!(
+            matches!(
+                target.data_type(),
+                DataType::FixedSizeBinary(ARROW_UUID_WIDTH)
+            ),
+            "Arrow UUID export target must be FixedSizeBinary({ARROW_UUID_WIDTH}), got {}",
+            target.data_type()
+        );
+
+        let array = array.execute::<ExtensionArray>(ctx)?;
+        let storage = array.storage_array().clone();
+        let field = Field::new(
+            target.name(),
+            DataType::FixedSizeBinary(ARROW_UUID_WIDTH),
+            target.is_nullable(),
+        );
+        let exported = storage.execute_arrow_with_options(Some(&field), options, ctx)?;
+
+        Ok(ArrowExport::Exported(exported))
     }
 
     fn from_arrow_field(
@@ -108,84 +120,98 @@ impl ArrowExtVTable for Uuid {
         array: ArrowArrayRef,
         _field: &Field,
         ext_dtype: &ExtDType<Self>,
-        _session: &ArrowSession,
+        session: &ArrowSession,
     ) -> VortexResult<ArrowImport> {
         vortex_ensure!(
-            matches!(array.data_type(), DataType::FixedSizeBinary(UUID_BYTE_LEN)),
-            "Arrow UUID storage must be FixedSizeBinary({UUID_BYTE_LEN}), got {}",
+            matches!(
+                array.data_type(),
+                DataType::FixedSizeBinary(ARROW_UUID_WIDTH)
+            ),
+            "Arrow UUID storage must be FixedSizeBinary({ARROW_UUID_WIDTH}), got {}",
             array.data_type()
         );
 
-        let fsb = array.as_fixed_size_binary();
-        let buffer = Buffer::from_arrow_buffer(fsb.values().clone(), Alignment::none());
-        let u8_array = PrimitiveArray::from_buffer_handle(
-            BufferHandle::new_host(buffer),
-            PType::U8,
-            Validity::NonNullable,
-        );
-        // The Arrow bitmap belongs to UUID rows. The Vortex storage uses those rows as lists.
-        let validity = level_validity(fsb.nulls(), ext_dtype.storage_dtype().is_nullable())?;
+        let uuid = session.from_arrow_storage(array, &ext_dtype.clone().erased())?;
 
-        let storage = FixedSizeListArray::new(
-            u8_array.into_array(),
-            fsb.value_length() as u32,
-            validity,
-            fsb.len(),
-        )
-        .into_array();
-        Ok(ArrowImport::Imported(
-            ExtensionArray::try_new(ext_dtype.clone().erased(), storage)?.into_array(),
-        ))
+        Ok(ArrowImport::Imported(uuid))
     }
 }
 
-/// Reinterpret a Vortex UUID extension array's `FixedSizeList<u8; 16>` storage as an Arrow
-/// `FixedSizeBinary[16]` array, sharing the underlying byte buffer.
-fn try_fsl_to_fsb(
-    array: ArrayRef,
-    options: &ArrowExportOptions,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrowArrayRef> {
-    let executed = array.execute::<ExtensionArray>(ctx)?;
-    let storage = executed.storage_array().clone();
-    let storage_arrow_type = DataType::FixedSizeList(
-        Arc::new(Field::new("item", DataType::UInt8, false)),
-        UUID_BYTE_LEN,
-    );
+/// Arrow importer for legacy `vortex.uuid` fields backed by `FixedSizeList(UInt8, 16)`.
+///
+/// Field dtype resolution defers to `UuidPlugin`, which normalizes the legacy schema to
+/// `FixedSizeBinary(16)`. Array import then upgrades the incoming list storage to match.
+#[derive(Debug)]
+pub(crate) struct LegacyVortexUuidImporter;
 
-    let storage_field = Field::new(
-        String::new(),
-        storage_arrow_type,
-        storage.dtype().is_nullable(),
-    );
+impl ArrowImportVTable for LegacyVortexUuidImporter {
+    fn arrow_ext_id(&self) -> Id {
+        Uuid.id()
+    }
 
-    let arrow_storage = storage.execute_arrow_with_options(Some(&storage_field), options, ctx)?;
+    fn from_arrow_field(
+        &self,
+        _field: &Field,
+        _session: &ArrowSession,
+    ) -> VortexResult<Option<DType>> {
+        // Defer to `ext_dtype_to_wrap` + `UuidPlugin` so Arrow extension metadata decoding
+        // stays in one place.
+        Ok(None)
+    }
 
-    let fsl = arrow_storage.as_fixed_size_list();
-    let bytes = fsl
-        .values()
-        .as_primitive::<UInt8Type>()
-        .values()
-        .inner()
-        .clone();
+    fn from_arrow_array(
+        &self,
+        array: ArrowArrayRef,
+        _field: &Field,
+        dtype: &DType,
+        session: &ArrowSession,
+    ) -> VortexResult<ArrowImport> {
+        let is_legacy_list = matches!(
+            array.data_type(),
+            DataType::FixedSizeList(elem, ARROW_UUID_WIDTH)
+                if *elem.data_type() == DataType::UInt8 && !elem.is_nullable()
+        );
+        if !is_legacy_list {
+            return Ok(ArrowImport::Unsupported(array));
+        }
 
-    Ok(Arc::new(FixedSizeBinaryArray::new(
-        fsl.value_length(),
-        bytes,
-        fsl.nulls().cloned(),
-    )))
+        let list = array.as_fixed_size_list();
+        let sliced_values = list
+            .values()
+            .slice(list.offset() * UUID_BYTE_LEN, list.len() * UUID_BYTE_LEN);
+        let uint8_values = sliced_values.as_primitive::<UInt8Type>();
+        vortex_ensure!(
+            uint8_values.null_count() == 0,
+            "Legacy Arrow UUID list elements must not contain nulls, got {} nulls",
+            uint8_values.null_count()
+        );
+
+        let binary: ArrowArrayRef = Arc::new(ArrowFixedSizeBinaryArray::try_new(
+            ARROW_UUID_WIDTH,
+            uint8_values.values().inner().clone(),
+            list.nulls().cloned(),
+        )?);
+        let uuid = session.from_arrow_storage(binary, dtype.as_extension())?;
+
+        Ok(ArrowImport::Imported(uuid))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use arrow_array::Array;
     use arrow_array::DictionaryArray;
+    use arrow_array::FixedSizeBinaryArray;
+    use arrow_array::FixedSizeListArray;
     use arrow_array::Int32Array;
     use arrow_array::MapArray as ArrowMapArray;
     use arrow_array::RecordBatch;
     use arrow_array::RecordBatchIterator;
     use arrow_array::StructArray as ArrowStructArray;
+    use arrow_array::UInt8Array;
+    use arrow_array::cast::AsArray;
     use arrow_array::ffi_stream;
     use arrow_array::new_null_array;
     use arrow_array::types::Int32Type;
@@ -200,8 +226,11 @@ mod tests {
     use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
     use rstest::rstest;
     use uuid::Version;
+    use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::FixedSizeBinaryArray as VortexFixedSizeBinaryArray;
+    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::Struct;
     use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::assert_arrays_eq;
@@ -210,11 +239,14 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::StructFields;
     use vortex_array::iter::ArrayIterator;
+    use vortex_array::validity::Validity;
     use vortex_arrow::ArrowArrayStreamAdapter;
     use vortex_arrow::ArrowSessionExt;
+    use vortex_buffer::ByteBuffer;
     use vortex_session::VortexSession;
 
     use super::*;
+    use crate::vtable::UUID_BYTE_LEN;
 
     #[track_caller]
     fn check_dictionary_round_trip(nullable: bool) -> VortexResult<()> {
@@ -363,6 +395,36 @@ mod tests {
     }
 
     #[test]
+    fn import_legacy_storage_named_by_vortex_id() -> VortexResult<()> {
+        let session = uuid_session();
+        let arrow = session.arrow();
+        let bytes = *b"0123456789abcdef";
+        let child = Arc::new(Field::new("item", DataType::UInt8, false));
+        let storage = FixedSizeListArray::try_new(
+            child,
+            ARROW_UUID_WIDTH,
+            Arc::new(UInt8Array::from_iter_values(
+                bytes.into_iter().chain([0; UUID_BYTE_LEN]),
+            )),
+            Some(NullBuffer::from(vec![true, false])),
+        )?;
+        let expected_storage =
+            VortexFixedSizeBinaryArray::from_option_iter([Some(bytes), None], UUID_WIDTH);
+        let dtype = uuid_dtype(true);
+        let field = arrow
+            .to_arrow_storage_field("id", dtype.as_extension())?
+            .with_data_type(storage.data_type().clone());
+        let expected =
+            ExtensionArray::try_new(dtype.as_extension().clone(), expected_storage.into_array())?;
+
+        assert_eq!(arrow.from_arrow_field(&field)?, dtype);
+        let actual = arrow.from_arrow_array(Arc::new(storage), &field)?;
+        assert_arrays_eq!(actual, expected, &mut session.create_execution_ctx());
+
+        Ok(())
+    }
+
+    #[test]
     fn from_arrow_datatype_recurses_into_nested_extension_fields() -> VortexResult<()> {
         let vortex_session = uuid_session();
         let session = vortex_session.arrow();
@@ -418,9 +480,9 @@ mod tests {
     }
 
     fn expected_uuids(bytes: [[u8; 16]; 2]) -> VortexResult<ExtensionArray> {
-        let storage = FixedSizeListArray::try_new(
-            PrimitiveArray::from_iter(bytes.into_iter().flatten()).into_array(),
-            16,
+        let storage = VortexFixedSizeBinaryArray::try_new(
+            ByteBuffer::from_iter(bytes.into_iter().flatten()),
+            UUID_WIDTH,
             Validity::NonNullable,
             2,
         )?;
@@ -452,7 +514,36 @@ mod tests {
     }
 
     #[test]
-    fn test_import_non_nullable_uuid_field_under_null_struct_row() -> VortexResult<()> {
+    fn non_nullable_arrow_and_vortex_uuid_fields_fill_null_slots() -> VortexResult<()> {
+        let vortex_session = uuid_session();
+        let arrow = vortex_session.arrow();
+        let arrow_field =
+            Field::new("id", DataType::FixedSizeBinary(16), false).with_extension_type(ArrowUuid);
+        let dtype = uuid_dtype(false);
+        let vortex_field = arrow.to_arrow_storage_field("id", dtype.as_extension())?;
+        let array: ArrowArrayRef = Arc::new(FixedSizeBinaryArray::try_new(
+            16,
+            ArrowBuffer::from_iter([[1u8; 16], [7u8; 16]].into_iter().flatten()),
+            Some(NullBuffer::from(vec![true, false])),
+        )?);
+
+        let expected = expected_uuids([[1u8; 16], [0u8; 16]])?;
+        let mut ctx = vortex_session.create_execution_ctx();
+        let canonical = arrow.from_arrow_array(Arc::clone(&array), &arrow_field)?;
+        let vortex = arrow.from_arrow_array(array, &vortex_field)?;
+        assert_arrays_eq!(canonical, expected, &mut ctx);
+        assert_arrays_eq!(vortex, expected, &mut ctx);
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::valid_child(false, [7u8; 16])]
+    #[case::null_child(true, [0u8; 16])]
+    fn non_nullable_uuid_field_under_null_struct_row(
+        #[case] child_has_null: bool,
+        #[case] last_row: [u8; 16],
+    ) -> VortexResult<()> {
         let vortex_session = uuid_session();
         let field =
             Field::new("id", DataType::FixedSizeBinary(16), false).with_extension_type(ArrowUuid);
@@ -461,12 +552,12 @@ mod tests {
         let uuids = FixedSizeBinaryArray::try_new(
             16,
             ArrowBuffer::from_iter(bytes.into_iter().flatten()),
-            Some(nulls.clone()),
+            child_has_null.then(|| nulls.clone()),
         )?;
         let rows =
             ArrowStructArray::try_new(vec![field].into(), vec![Arc::new(uuids)], Some(nulls))?;
 
-        let expected = expected_uuids(bytes)?;
+        let expected = expected_uuids([[1u8; 16], last_row])?;
         let imported = vortex_session
             .arrow()
             .from_arrow_array(Arc::new(rows), true)?;
@@ -528,7 +619,7 @@ mod tests {
     }
 
     /// The adapter imports through the [`ArrowSession`], so a UUID column arrives as a Vortex
-    /// extension array rather than its `FixedSizeList` storage.
+    /// extension array rather than its `FixedSizeBinary` storage.
     #[test]
     fn stream_preserves_extension_types() -> VortexResult<()> {
         let mut field = Field::new("id", DataType::FixedSizeBinary(16), false);
@@ -659,9 +750,9 @@ mod tests {
         } else {
             Validity::NonNullable
         };
-        let storage = FixedSizeListArray::try_new(
-            PrimitiveArray::from_iter((0..3).flat_map(|_| bytes)).into_array(),
-            16,
+        let storage = VortexFixedSizeBinaryArray::try_new(
+            ByteBuffer::from_iter((0..3).flat_map(|_| bytes)),
+            UUID_WIDTH,
             validity,
             3,
         )?;
@@ -685,6 +776,73 @@ mod tests {
         let field = session.arrow().to_arrow_field("id", target_array.dtype())?;
 
         assert!(array.execute_arrow(Some(&field), &mut ctx).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn mismatched_export_target_type_is_rejected() -> VortexResult<()> {
+        let session = uuid_session();
+        let mut ctx = session.create_execution_ctx();
+        let array = uuid_array(&session.arrow())?;
+        let bad_target = Field::new("id", DataType::FixedSizeBinary(8), true);
+
+        let err = array
+            .execute_arrow(Some(&bad_target), &mut ctx)
+            .expect_err("wrong FixedSizeBinary width must be rejected");
+        assert!(err.to_string().contains("FixedSizeBinary(16)"), "{err}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_non_nullable_uuid_with_nulls_and_slice_zero_fills() -> VortexResult<()> {
+        let session = uuid_session();
+        let mut ctx = session.create_execution_ctx();
+
+        let elem_field = Arc::new(Field::new("item", DataType::UInt8, false));
+        let raw_bytes: Vec<u8> = [
+            [0x11; 16], // row 0 (sliced out)
+            [0xAA; 16], // row 1 (null -> must become zeroed)
+            [0x22; 16], // row 2 (valid)
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let list = FixedSizeListArray::try_new(
+            Arc::clone(&elem_field),
+            ARROW_UUID_WIDTH,
+            Arc::new(UInt8Array::from(raw_bytes)),
+            Some(NullBuffer::from(vec![true, false, true])),
+        )?;
+        let sliced: ArrowArrayRef = Arc::new(list.slice(1, 2));
+
+        let field = Field::new(
+            "id",
+            DataType::FixedSizeList(elem_field, ARROW_UUID_WIDTH),
+            false,
+        )
+        .with_metadata(
+            [
+                (
+                    EXTENSION_TYPE_NAME_KEY.to_string(),
+                    Uuid.id().as_ref().to_string(),
+                ),
+                (EXTENSION_TYPE_METADATA_KEY.to_string(), String::new()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+
+        let imported = session.arrow().from_arrow_array(sliced, &field)?;
+        let ext = imported.execute::<ExtensionArray>(&mut ctx)?;
+        let storage = ext
+            .storage_array()
+            .clone()
+            .execute::<VortexFixedSizeBinaryArray>(&mut ctx)?;
+        assert_eq!(storage.len(), 2);
+        assert_eq!(storage.value(0), &[0u8; 16]);
+        assert_eq!(storage.value(1), &[0x22u8; 16]);
 
         Ok(())
     }

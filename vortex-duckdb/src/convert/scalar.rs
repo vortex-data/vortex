@@ -26,7 +26,6 @@
 use vortex::array::match_each_native_simd_ptype;
 use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
-use vortex::dtype::Nullability::NonNullable;
 use vortex::dtype::Nullability::Nullable;
 use vortex::dtype::PType;
 use vortex::dtype::PType::I32;
@@ -378,15 +377,7 @@ impl<'a> TryFrom<&'a ValueRef> for Scalar {
                 )),
                 DType::Extension(ext) if ext.is::<Uuid>() => {
                     vortex_ensure_eq!(b.len(), 16, "UUID blob must be 16 bytes");
-                    let children = b
-                        .iter()
-                        .map(|&byte| Scalar::primitive(byte, NonNullable))
-                        .collect();
-                    let storage = Scalar::fixed_size_list(
-                        DType::Primitive(PType::U8, NonNullable),
-                        children,
-                        Nullable,
-                    );
+                    let storage = Scalar::fixed_size_binary(b, Nullable);
                     Ok(Scalar::extension_ref(ext.clone(), storage))
                 }
                 _ => {

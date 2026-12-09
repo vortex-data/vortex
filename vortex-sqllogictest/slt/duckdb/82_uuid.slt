@@ -12,7 +12,7 @@ INSERT INTO u VALUES
   (NULL, 'null');
 
 statement ok
-COPY u TO '${WORK_DIR}/uuid.vortex';
+COPY u TO '${WORK_DIR}/uuid.vortex' (FORMAT vortex, EDITION 'unstable2026.10.0');
 
 query ?T rowsort
 SELECT id, name FROM '${WORK_DIR}/uuid.vortex';
@@ -74,7 +74,10 @@ SELECT count(id) FROM '${WORK_DIR}/uuid.vortex';
 # buffer as i128 requires 16 byte alighnemnt. Check this doesn't abort.
 statement ok
 COPY (SELECT range::DECIMAL(38, 2) AS d, gen_random_uuid() AS u FROM range(5000))
-TO '${WORK_DIR}/copy_uuid.vortex' (FORMAT vortex);
+TO '${WORK_DIR}/copy_uuid.vortex' (FORMAT vortex, EDITION 'unstable2026.10.0');
+
+statement error FixedSizeBinary DType not permitted by enabled editions
+COPY u TO '${WORK_DIR}/uuid_default.vortex' (FORMAT vortex);
 
 query IR
 SELECT count(DISTINCT u), sum(d) FROM '${WORK_DIR}/copy_uuid.vortex';

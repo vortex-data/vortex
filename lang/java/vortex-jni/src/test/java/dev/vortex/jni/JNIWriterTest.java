@@ -489,6 +489,7 @@ public final class JNIWriterTest {
         high[0] = 0x7F;
 
         Session session = Session.create();
+        session.enableEdition("unstable2026.10.0");
         VortexWriteSummary summary;
         try (VortexWriter writer =
                 VortexWriter.builder(session, writePath, schema, allocator).build()) {

@@ -64,6 +64,7 @@ use vortex::editions::Edition;
 use vortex::editions::EditionId;
 use vortex::editions::EditionInclusion;
 use vortex::editions::EditionSessionExt;
+use vortex::editions::UNSTABLE;
 use vortex::expr::Expression;
 use vortex::expr::lit as vortex_lit;
 use vortex::file::OpenOptionsSessionExt;
@@ -438,6 +439,7 @@ impl ExtensionFilterFixture {
 
         let (field, values) = match extension_type {
             ExtensionFilterType::Uuid => {
+                session.enable_edition(UNSTABLE)?;
                 let mut field = Field::new("value", DataType::FixedSizeBinary(16), true);
                 field.try_with_extension_type(ArrowUuid)?;
 

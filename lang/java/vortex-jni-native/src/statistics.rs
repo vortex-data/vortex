@@ -147,8 +147,7 @@ fn scalar_to_java<'local>(
     }
 }
 
-/// Returns true when `dtype` is a fixed-size list of non-null `u8`, the storage of byte-valued
-/// extension types such as UUID.
+/// Returns true when `dtype` is a fixed-size list of non-null `u8`.
 fn is_fixed_size_byte_list(dtype: &DType) -> bool {
     matches!(
         dtype,

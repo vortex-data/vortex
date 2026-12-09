@@ -7,7 +7,7 @@ COPY (SELECT * FROM (VALUES
     (UUID '00000000-0000-0000-0000-000000000002', TIMESTAMP_MS '1970-01-01 00:00:02'),
     (UUID '00000000-0000-0000-0000-000000000003', TIMESTAMP_MS '1970-01-01 00:00:03'),
     (NULL, NULL)
-) AS input(id, created_at)) TO '${TMP_FILE}' (FORMAT VORTEX);
+) AS input(id, created_at)) TO '${TMP_FILE}' (FORMAT VORTEX, EDITION 'unstable2026.10.0');
 
 # Each predicate must run inside the Vortex scan, without a residual DuckDB filter.
 query TT
