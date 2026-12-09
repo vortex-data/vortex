@@ -394,6 +394,7 @@ mod tests {
     use vortex_btrblocks::CompressionSession;
     use vortex_btrblocks::SchemeExt;
     use vortex_btrblocks::schemes::string::ZstdScheme;
+    use vortex_btrblocks::schemes::string::ZstdVarBinScheme;
 
     use super::*;
 
@@ -406,8 +407,8 @@ mod tests {
             .schemes()
             .iter()
             .filter(|scheme| scheme.matches(&canonical))
-            // Registered, but the default compression mode excludes it.
-            .filter(|scheme| scheme.id() != ZstdScheme.id())
+            // Registered, but the default compression mode excludes them.
+            .filter(|scheme| scheme.id() != ZstdScheme.id() && scheme.id() != ZstdVarBinScheme.id())
             .map(|scheme| scheme.id())
             .collect::<Vec<_>>();
         let mut expected = default_string_scheme_ids();

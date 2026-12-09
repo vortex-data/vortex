@@ -71,6 +71,8 @@ impl Scheme for ZstdVarBinScheme {
         let dtype = input.dtype().clone();
         let (bytes, offsets, validity) = VarBinAdaptor::flatten_varbin_view(&input, exec_ctx)?;
         let offsets = offsets.narrow(exec_ctx)?;
+        // `Zstd::from_primitive` may train a Zstd dictionary across frames; `CompressionMode::Cuda`
+        // excludes `ZstdVarBinScheme`, so dictionary-backed frames are only emitted on CPU modes.
         let zstd_bytes =
             vortex_zstd::Zstd::from_primitive(&bytes, 3, ZSTD_BYTES_PER_FRAME, exec_ctx)?
                 .into_array();
@@ -91,6 +93,8 @@ impl Scheme for ZstdVarBinScheme {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::VarBinAdaptor;
@@ -103,14 +107,17 @@ mod tests {
     use super::ZstdVarBinScheme;
     use crate::CascadingCompressor;
 
-    #[test]
-    fn roundtrip_utf8_via_zstd_varbin_adaptor() -> VortexResult<()> {
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
         vortex_array::initialize(&session);
         vortex_fastlanes::initialize(&session);
         vortex_zstd::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        session
+    });
 
+    #[test]
+    fn roundtrip_utf8_via_zstd_varbin_adaptor() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let input =
             VarBinViewArray::from_iter_nullable_str((0..2_048).map(|i| {
                 (i % 11 != 0).then(|| format!("https://example.com/item/{}/detail", i % 64))
@@ -122,6 +129,44 @@ mod tests {
             .expect("expected VarBinAdaptor");
         assert!(adaptor.bytes().as_opt::<vortex_zstd::Zstd>().is_some());
         assert_arrays_eq!(compressed, input.into_array(), &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn roundtrip_binary_empty_all_null_and_multi_frame() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let compressor = CascadingCompressor::new(vec![&ZstdVarBinScheme]);
+
+        // Binary with non-UTF-8 bytes and nulls.
+        let binary = VarBinViewArray::from_iter_nullable_bin((0..512).map(|i| {
+            (i % 7 != 0).then(|| vec![0xffu8, (i & 0xff) as u8, 0x00, 0xfe, (i % 13) as u8])
+        }));
+        let compressed_bin = compressor.compress(binary.as_ref(), &mut ctx)?;
+        assert_arrays_eq!(compressed_bin, binary.into_array(), &mut ctx);
+
+        // Empty and all-null inputs.
+        let empty = VarBinViewArray::from_iter_str(std::iter::empty::<&str>());
+        assert_arrays_eq!(
+            compressor.compress(empty.as_ref(), &mut ctx)?,
+            empty.into_array(),
+            &mut ctx
+        );
+        let all_null = VarBinViewArray::from_iter_nullable_str([None::<&str>; 64]);
+        assert_arrays_eq!(
+            compressor.compress(all_null.as_ref(), &mut ctx)?,
+            all_null.into_array(),
+            &mut ctx
+        );
+
+        // >1 MiB payload to exercise multiple Zstd frames.
+        let payload = "vortex-zstd-varbin-multi-frame-payload-".repeat(8);
+        let multi = VarBinViewArray::from_iter_str((0..4_000).map(|i| format!("{payload}{i:05}")));
+        let compressed_multi = compressor.compress(multi.as_ref(), &mut ctx)?;
+        let adaptor = compressed_multi
+            .as_opt::<VarBinAdaptor>()
+            .expect("expected VarBinAdaptor");
+        assert!(adaptor.bytes().as_opt::<vortex_zstd::Zstd>().is_some());
+        assert_arrays_eq!(compressed_multi, multi.into_array(), &mut ctx);
         Ok(())
     }
 }
