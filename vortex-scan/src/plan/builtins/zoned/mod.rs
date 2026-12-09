@@ -28,6 +28,7 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_expr::BoundExpression;
 use vortex_expr::get_item;
+use vortex_expr::lit;
 use vortex_expr::or;
 use vortex_expr::root;
 use vortex_expr::stats::stat_fn::StatFn;
@@ -458,7 +459,10 @@ fn expand_zones(
 /// Rewrites an abstract statistic expression over a zoned plan into a pruning plan for each zone
 /// map that stores a statistic the expression reads. A row is pruned if any of them prunes it.
 ///
-/// If no zone map does, the expression stays as it is.
+/// If no zone map does, the zones prove nothing about the expression, and it becomes a constant
+/// false that reads nothing. It must not stay unresolved: an expression over several columns is
+/// only run when every column's part of it is answered from metadata, so one unresolved part
+/// would stop the parts of the other columns from pruning.
 ///
 /// Each zone map evaluates the whole expression on its own, and a statistic it does not store is
 /// unknown to it. So an expression that needs statistics of two zone maps at once, such as
@@ -485,15 +489,17 @@ impl PlanParentReduceRule<Zoned> for ExpressionZonedRule {
             .filter_map(|idx| child.with_pruning(idx, parent.expression()).transpose())
             .map(|pruning| pruning.map(Plan::into_plan))
             .collect::<VortexResult<_>>()?;
-        any_of(pruning, parent.dtype(), parent.row_count())
+        any_of(pruning, parent.dtype(), parent.row_count()).map(Some)
     }
 }
 
 /// A plan that is true on the rows where any of `plans` is, each a boolean plan of `dtype` over
-/// `row_count` rows. Returns `None` if there are no plans.
-fn any_of(mut plans: Vec<PlanRef>, dtype: &DType, row_count: u64) -> VortexResult<Option<PlanRef>> {
-    if plans.len() <= 1 {
-        return Ok(plans.pop());
+/// `row_count` rows. Without plans it is false on every row and reads nothing.
+fn any_of(mut plans: Vec<PlanRef>, dtype: &DType, row_count: u64) -> VortexResult<PlanRef> {
+    if plans.len() == 1
+        && let Some(plan) = plans.pop()
+    {
+        return Ok(plan);
     }
     let names: Vec<_> = (0..plans.len()).map(|idx| idx.to_string()).collect();
     let fields = StructFields::from_iter(names.iter().map(|name| (name.as_str(), dtype.clone())));
@@ -501,10 +507,10 @@ fn any_of(mut plans: Vec<PlanRef>, dtype: &DType, row_count: u64) -> VortexResul
         .iter()
         .map(|name| get_item(name.as_str(), root()))
         .reduce(or)
-        .vortex_expect("there are several plans")
+        .unwrap_or_else(|| lit(Scalar::bool(false, dtype.nullability())))
         .bind(&DType::Struct(fields.clone(), Nullability::NonNullable))?;
     let pack = PackPlan::try_new(fields, Nullability::NonNullable, row_count, plans, None)?;
-    Ok(Some(EvalPlan::try_new(any, pack.into_plan())?.into_plan()))
+    Ok(EvalPlan::try_new(any, pack.into_plan())?.into_plan())
 }
 
 /// Checks whether `expression` contains a [`StatFn`] node and whether any `root()` appears

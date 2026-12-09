@@ -104,8 +104,8 @@ fn zoned_pruning_plan_with_new_zones_proves_them_again() -> VortexResult<()> {
     Ok(())
 }
 
-/// A predicate that reads only a statistic the zone table does not store is not rewritten into a
-/// pruning plan, so the table is never read.
+/// A predicate that reads only a statistic the zone table does not store becomes a constant false
+/// that reads nothing: neither the table nor the data.
 #[test]
 fn zoned_predicate_skips_a_zone_table_without_its_statistic() -> VortexResult<()> {
     let dtype = primitive(PType::I32, Nullability::NonNullable);
@@ -125,8 +125,8 @@ fn zoned_predicate_skips_a_zone_table_without_its_statistic() -> VortexResult<()
     let optimized = optimize(EvalPlan::try_new(falsifier, source)?.into_plan(), &SESSION)?;
 
     insta::assert_snapshot!(optimized.display_tree(), @"
-    root: vortex.plan.eval(bool?, rows=5) expr=(stat($, vortex.min()) >= 5i32)
-      child: vortex.plan.synthetic(i32, rows=5)
+    root: vortex.plan.eval(bool?, rows=5) expr=false
+      child: vortex.plan.pack({}, rows=5)
     ");
     Ok(())
 }

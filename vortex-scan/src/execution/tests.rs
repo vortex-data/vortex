@@ -15,6 +15,7 @@ use vortex_aggregates::null_count::NullCount;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
@@ -1299,6 +1300,78 @@ async fn prune_masks_cover_conjunction_disjunction_unknown_stats_and_subranges()
         let (scan, _) = zoned_two_column_scan(Some(filter), true, a_null_zone)?;
         assert_eq!(prune(&scan, rows).await?, Some(expected));
     }
+    Ok(())
+}
+
+/// A proof that spans several columns still prunes with the columns whose zone maps store the
+/// statistic their part reads, when the zone map of another column does not.
+#[tokio::test]
+async fn proof_over_columns_prunes_when_one_zone_map_lacks_its_statistic() -> VortexResult<()> {
+    const ZONE_ROWS: i32 = 4;
+    let store = Arc::new(Store::default());
+    let i32_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let min = Min.bind(NumericalAggregateOpts::skip_nans());
+    let max = Max.bind(NumericalAggregateOpts::skip_nans());
+    // A column holding `0..16` in zones of 4 rows, whose zone map stores `aggregate_fns`.
+    let column = |aggregate_fns: Vec<AggregateFnRef>| -> VortexResult<PlanRef> {
+        let data = store.flat(&PrimitiveArray::from_iter(0..4 * ZONE_ROWS).into_array())?;
+        let fields = aggregate_fns
+            .iter()
+            .map(|aggregate_fn| {
+                let first = if aggregate_fn == &min {
+                    0
+                } else {
+                    ZONE_ROWS - 1
+                };
+                let states = (0..4).map(|zone| Some(zone * ZONE_ROWS + first));
+                (
+                    aggregate_fn.to_string(),
+                    PrimitiveArray::from_option_iter(states).into_array(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let zones = store.flat(&StructArray::from_fields(&fields)?.into_array())?;
+        Ok(ZonedPlan::new(
+            data,
+            zones,
+            usize::try_from(ZONE_ROWS)?,
+            aggregate_fns.into(),
+        )
+        .into_plan())
+    };
+    let dtype = DType::Struct(
+        StructFields::from_iter(["a", "b", "c"].map(|name| (name, i32_dtype.clone()))),
+        Nullability::NonNullable,
+    );
+    // The zone map of `b` stores no max.
+    let plan = struct_plan(
+        16,
+        dtype.clone(),
+        vec![
+            column(vec![min.clone(), max.clone()])?,
+            column(vec![min.clone()])?,
+            column(vec![min.clone(), max.clone()])?,
+        ],
+    );
+    // The proof is `(max(a) <= 11 or max(b) <= -1) and (min(c) > 100 or max(c) < 100)`.
+    let filter = or(
+        and(
+            gt(get_item("a", root()), lit(11i32)),
+            gt(get_item("b", root()), lit(-1i32)),
+        ),
+        eq(get_item("c", root()), lit(100i32)),
+    );
+    let scan = Arc::new(
+        ScanBuilder::new(SESSION.clone(), store.input(plan))
+            .with_some_filter(Some(filter.bind(&dtype)?))
+            .prepare()?,
+    );
+
+    // The max of `a` prunes its first three zones.
+    assert_eq!(
+        prune(&scan, 0..16).await?,
+        Some(Mask::from_iter((0..16).map(|row| row >= 12)))
+    );
     Ok(())
 }
 
