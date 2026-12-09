@@ -60,10 +60,9 @@ pub trait SegmentCache: Send + Sync {
     async fn get(&self, id: SegmentId) -> VortexResult<Option<ByteBuffer>>;
     /// Store a segment in the cache.
     ///
-    /// The buffer may be a zero-copy slice of a larger coalesced read. An in-memory cache that
-    /// weighs entries by `buffer.len()` should check [`ByteBuffer::backing_capacity`] and
-    /// [`ByteBuffer::detach`] oversized backings so a small cached slice cannot pin a much larger
-    /// allocation.
+    /// The buffer may be a zero-copy slice of a larger coalesced read. An in-memory cache should
+    /// check [`ByteBuffer::backing_capacity`] and [`ByteBuffer::detach`] oversized backings so a
+    /// small cached slice cannot pin a much larger allocation or consume its full weight.
     async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()>;
 }
 
@@ -146,9 +145,12 @@ impl MokaSegmentCache {
         Self(
             CacheBuilder::new(max_capacity_bytes)
                 .name("vortex-segment-cache")
-                // Weight each segment by the number of bytes in the buffer.
+                // Weight each segment by its retained backing allocation capacity. Because
+                // `FileSegmentCache::put` detaches slices whose excess backing exceeds 25% of
+                // `len()`, disjoint cached slices cannot share a large backing and double-count.
                 .weigher(|_, buffer: &ByteBuffer| {
-                    u32::try_from(buffer.len().min(u32::MAX as usize)).vortex_expect("must fit")
+                    u32::try_from(buffer.backing_capacity().min(u32::MAX as usize))
+                        .vortex_expect("must fit")
                 })
                 .eviction_policy(eviction_policy)
                 .build_with_hasher(FxBuildHasher),
@@ -163,7 +165,7 @@ impl MokaSegmentCache {
         }
     }
 
-    /// The total bytes of the cached segments.
+    /// The total backing bytes retained by the cached segments.
     ///
     /// Recent inserts and evictions may not be counted yet; call [`Self::run_pending_tasks`] first
     /// for an exact value.
@@ -213,8 +215,8 @@ impl SegmentCache for FileSegmentCache {
 /// [`detach_if_oversized`] copies it into a tightly sized buffer.
 ///
 /// A divisor of `4` allows up to 25% excess backing capacity (or `alignment_slack`, whichever is
-/// larger) before detaching. Because [`MokaSegmentCache`] weighs entries by `buffer.len()` rather
-/// than `backing_capacity()`, this bounds the worst-case untracked allocation slack per entry.
+/// larger) before detaching, bounding wasted cache capacity per entry and ensuring at most one
+/// disjoint non-tiny slice from a shared backing can skip detaching.
 const MAX_BACKING_SLACK_DIVISOR: usize = 4;
 
 /// Detaches `buffer` only when its backing allocation significantly exceeds the visible slice.
@@ -444,6 +446,46 @@ mod tests {
             .vortex_expect("segment is cached");
         assert_eq!(cached, segment);
         assert_eq!(cached.as_ptr(), segment.as_ptr());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_cache_weighs_by_backing_capacity() -> VortexResult<()> {
+        let shared = MokaSegmentCache::new(1 << 20, SegmentEviction::Lru);
+        let file = shared.for_file("file");
+
+        // Tight buffer: weight includes alignment over-allocation.
+        let tight = ByteBuffer::copy_from_aligned(vec![1u8; 64], Alignment::new(4096));
+        assert!(tight.backing_capacity() > tight.len());
+        file.put(SegmentId::from(0), tight.clone()).await?;
+        shared.run_pending_tasks().await;
+        assert_eq!(shared.weighted_size(), tight.backing_capacity() as u64);
+
+        // Slice within MAX_BACKING_SLACK_DIVISOR is not detached, and its full backing is weighed.
+        let backing = ByteBuffer::copy_from_aligned(vec![2u8; 10_000], Alignment::new(64));
+        let large_slice = backing.slice(0..8_500);
+        file.put(SegmentId::from(1), large_slice.clone()).await?;
+        shared.run_pending_tasks().await;
+        assert_eq!(
+            shared.weighted_size(),
+            (tight.backing_capacity() + backing.backing_capacity()) as u64
+        );
+
+        // Oversized slice is detached, so weight drops to the detached backing capacity.
+        let small_slice = backing.slice(0..128);
+        file.put(SegmentId::from(2), small_slice).await?;
+        shared.run_pending_tasks().await;
+        let cached_small = file
+            .get(SegmentId::from(2))
+            .await?
+            .vortex_expect("small slice is cached");
+        assert!(cached_small.backing_capacity() < backing.backing_capacity());
+        assert_eq!(
+            shared.weighted_size(),
+            (tight.backing_capacity()
+                + backing.backing_capacity()
+                + cached_small.backing_capacity()) as u64
+        );
         Ok(())
     }
 
