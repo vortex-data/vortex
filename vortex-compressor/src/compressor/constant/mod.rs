@@ -18,7 +18,6 @@ use vortex_array::Canonical;
 use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::MaskedArray;
 use vortex_array::arrays::RunEnd;
@@ -102,43 +101,8 @@ pub(crate) fn is_constant_for_compression(
         Columnar::Canonical(Canonical::VarBinView(array)) => {
             is_constant_varbinview(array.as_view(), &mask, first)
         }
-        Columnar::Canonical(_)
-            if array.dtype().is_nested() && supports_is_constant(array.dtype()) =>
-        {
-            is_partially_valid_nested_constant(array, &mask, ctx)?
-        }
         _ => false,
     })
-}
-
-/// Checks whether all valid rows of a partially valid nested array are equal.
-///
-/// Compares the first two valid rows before filtering so non-constant arrays fail without copying.
-fn is_partially_valid_nested_constant(
-    array: &ArrayRef,
-    mask: &Mask,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<bool> {
-    let Mask::Values(valid) = mask else {
-        return Ok(true);
-    };
-    let mut indices = valid.bit_buffer().set_indices();
-    let Some(first) = indices.next() else {
-        return Ok(true);
-    };
-    let Some(second) = indices.next() else {
-        return Ok(true);
-    };
-
-    if !all_non_distinct(
-        &array.slice(first..first + 1)?,
-        &array.slice(second..second + 1)?,
-        ctx,
-    )? {
-        return Ok(false);
-    }
-
-    is_constant(&array.filter(mask.clone())?, ctx)
 }
 
 /// Returns `true` if `matches` holds for every valid index in `mask`, stopping at the first index
@@ -215,23 +179,25 @@ pub(crate) fn compress_as_constant(
     Ok(if accepted { compressed } else { array })
 }
 
-/// Encodes a nested array whose valid rows are all equal as the winning "scheme", recording the
-/// result in the trace.
+/// Encodes an all-valid constant nested array as a single-run [`RunEnd`] array wrapping one
+/// compressed row, recording the result in the trace.
 ///
 /// Returns `None` if the encoded output is not smaller than `before_nbytes`.
 ///
 /// # Errors
 ///
-/// Returns an error if [`compress_nested_constant`] fails.
+/// Returns an error if slicing, compressing the single row, or building the [`RunEnd`] array
+/// fails.
 pub(crate) fn compress_nested_as_constant(
     array: &ArrayRef,
     before_nbytes: u64,
     compress_row: impl FnOnce(ArrayRef, &mut ExecutionCtx) -> VortexResult<ArrayRef>,
-    compress_validity: impl FnOnce(Validity, &mut ExecutionCtx) -> VortexResult<Validity>,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let _winner_span = trace::winner_compress_span(CONSTANT_SCHEME_ID, before_nbytes).entered();
-    let compressed = compress_nested_constant(array, compress_row, compress_validity, exec_ctx)?;
+    let row = compress_row(array.slice(0..1)?, exec_ctx)?;
+    let compressed =
+        RunEnd::try_new(buffer![array.len() as u64].into_array(), row, exec_ctx)?.into_array();
 
     let after_nbytes = compressed.nbytes();
     let actual_ratio = (after_nbytes != 0).then(|| before_nbytes as f64 / after_nbytes as f64);
@@ -239,41 +205,6 @@ pub(crate) fn compress_nested_as_constant(
     trace::record_winner_compress_result(after_nbytes, None, actual_ratio, accepted);
 
     Ok(accepted.then_some(compressed))
-}
-
-/// Encodes a nested array whose valid rows are all equal as a single-run [`RunEnd`] array wrapping
-/// one compressed row, wrapped in a [`MaskedArray`] when the array is partially valid, or a null
-/// [`ConstantArray`] when all rows are null.
-///
-/// # Errors
-///
-/// Returns an error if computing validity, compressing the single row, or building the output
-/// fails.
-fn compress_nested_constant(
-    source: &ArrayRef,
-    compress_row: impl FnOnce(ArrayRef, &mut ExecutionCtx) -> VortexResult<ArrayRef>,
-    compress_validity: impl FnOnce(Validity, &mut ExecutionCtx) -> VortexResult<Validity>,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    let validity = source.validity()?;
-    let mask = validity.execute_mask(source.len(), ctx)?;
-
-    let Some(first_valid) = mask.first() else {
-        return Ok(
-            ConstantArray::new(Scalar::null(source.dtype().clone()), source.len()).into_array(),
-        );
-    };
-
-    let row = compress_row(source.slice(first_valid..first_valid + 1)?, ctx)?;
-    let repeated =
-        RunEnd::try_new(buffer![source.len() as u64].into_array(), row, ctx)?.into_array();
-
-    if mask.all_true() {
-        Ok(repeated)
-    } else {
-        let validity = compress_validity(validity, ctx)?;
-        Ok(MaskedArray::try_new(repeated, validity, ctx)?.into_array())
-    }
 }
 
 /// Encodes an array whose valid values are all equal.

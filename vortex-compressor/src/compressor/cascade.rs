@@ -3,6 +3,8 @@
 
 //! Core cascading compression flow.
 
+use vortex_aggregates::is_constant::is_constant;
+use vortex_aggregates::is_constant::supports_is_constant;
 use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayId;
@@ -400,12 +402,17 @@ impl CascadingCompressor {
         }
     }
 
-    /// Collapses all-null nested arrays to a null [`ConstantArray`] and multi-row constant nested
-    /// arrays to a single-run [`RunEnd`](vortex_array::arrays::RunEnd) wrapping one compressed row.
+    /// Collapses all-null nested arrays to a null [`ConstantArray`] and all-valid multi-row
+    /// constant nested arrays to a single-run [`RunEnd`](vortex_array::arrays::RunEnd) wrapping
+    /// one compressed row.
     ///
-    /// Returns `None` for non-nested, empty, sampled, single-row, or non-constant arrays, for
-    /// `Union`/`Variant` arrays, when `compress_ctx` preserves nested container encodings, or when
-    /// the encoded output is not smaller than the uncompressed input.
+    /// Partially valid nested arrays are left to structural compression (for example, dense or
+    /// sparse [`FixedSizeList`](vortex_array::arrays::FixedSizeList)), which can compress elements
+    /// and validity without wrapping in both `Masked` and `RunEnd`.
+    ///
+    /// Returns `None` for non-nested, empty, sampled, single-row, partially valid, or non-constant
+    /// arrays, for `Union`/`Variant` arrays, when `compress_ctx` preserves nested container
+    /// encodings, or when the encoded output is not smaller than the uncompressed input.
     fn try_compress_nested_constant(
         &self,
         canonical: &Canonical,
@@ -431,7 +438,9 @@ impl CascadingCompressor {
         }
 
         if array.len() <= 1
-            || !constant::is_constant_for_compression(&array, self.allow_masked, exec_ctx)?
+            || !array.all_valid(exec_ctx)?
+            || !supports_is_constant(array.dtype())
+            || !is_constant(&array, exec_ctx)?
         {
             return Ok(None);
         }
@@ -442,7 +451,6 @@ impl CascadingCompressor {
             &array,
             before_nbytes,
             |row, exec_ctx| self.compress_with_ctx(&row, compress_ctx.fresh_root(), exec_ctx),
-            |validity, exec_ctx| self.resolve_validity(validity, compress_ctx, exec_ctx),
             exec_ctx,
         )
     }
