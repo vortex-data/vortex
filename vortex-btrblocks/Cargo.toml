@@ -72,3 +72,9 @@ test = false
 name = "string_dict_selection"
 harness = false
 test = false
+
+[[bench]]
+name = "alp_patch_blowup"
+harness = false
+test = false
+required-features = ["pco", "zstd"]
