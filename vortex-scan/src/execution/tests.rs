@@ -42,8 +42,10 @@ use vortex_error::vortex_bail;
 use vortex_expr::Expression;
 use vortex_expr::and;
 use vortex_expr::eq;
+use vortex_expr::fill_null;
 use vortex_expr::get_item;
 use vortex_expr::gt;
+use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::lt;
 use vortex_expr::lt_eq;
@@ -752,6 +754,28 @@ async fn filters_prune_as_their_simplified_form() -> VortexResult<()> {
             .prepare()?,
     );
     assert!(run_batches(&scan, scan.rows().clone()).await?.is_empty());
+    Ok(())
+}
+
+/// The proof of `is_not_null` over a non-null literal compares the null count to the row count of
+/// a zone. Without a zone map to supply that row count, it cannot prune and keeps every row.
+#[tokio::test]
+async fn row_count_proofs_without_zones_keep_every_row() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = source(&session, Strategy::Table).await?;
+    let filter = is_not_null(zip_expr(
+        lit(Scalar::from(Some(false))),
+        lit(Scalar::from(Some(1u16))),
+        fill_null(lit(Scalar::from(Some(2u16))), lit(Scalar::from(Some(3u16)))),
+    ));
+    let scan =
+        builder(&session, &segments, &layout)?.with_some_filter(Some(filter.bind(layout.dtype())?));
+    let rows = run_scan(scan)
+        .await?
+        .iter()
+        .map(ArrayRef::len)
+        .sum::<usize>();
+    assert_eq!(rows, CHUNKS * CHUNK_ROWS);
     Ok(())
 }
 

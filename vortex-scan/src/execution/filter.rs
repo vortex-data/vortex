@@ -16,6 +16,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_expr::BoundExpression;
+use vortex_expr::lambda::row_count::RowCount;
 use vortex_expr::stats::StatsSessionExt;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_functions::between::Between;
@@ -266,6 +267,9 @@ fn may_prune(plan: &PlanRef) -> VortexResult<bool> {
 
 /// A pruning plan must not fetch data, materialize row indices, or execute unresolved statistics
 /// when its requested statistics are unavailable.
+///
+/// Only a zoned pruning plan replaces [`RowCount`] with the row count of each zone, so an
+/// expression that reads it anywhere else cannot be executed either.
 pub(super) fn metadata_only(plan: &PlanRef) -> VortexResult<bool> {
     if plan
         .as_opt::<Zoned>()
@@ -277,7 +281,7 @@ pub(super) fn metadata_only(plan: &PlanRef) -> VortexResult<bool> {
         return Ok(false);
     }
     if let Some(eval) = plan.as_opt::<Eval>()
-        && contains_stat_fn(eval.expression())?
+        && (contains_stat_fn(eval.expression())? || reads_row_count(eval.expression()))
     {
         return Ok(false);
     }
@@ -287,6 +291,11 @@ pub(super) fn metadata_only(plan: &PlanRef) -> VortexResult<bool> {
         }
     }
     Ok(true)
+}
+
+/// Whether `expression` reads the [`RowCount`] placeholder.
+fn reads_row_count(expression: &BoundExpression) -> bool {
+    expression.is::<RowCount>() || expression.children().iter().any(reads_row_count)
 }
 
 /// Evaluates a chunk's conjuncts over its selected rows, then hands the mask to projection.
