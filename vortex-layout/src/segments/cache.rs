@@ -209,6 +209,14 @@ impl SegmentCache for FileSegmentCache {
     }
 }
 
+/// Maximum tolerated excess backing capacity relative to a cached slice's visible length before
+/// [`detach_if_oversized`] copies it into a tightly sized buffer.
+///
+/// A divisor of `4` allows up to 25% excess backing capacity (or `alignment_slack`, whichever is
+/// larger) before detaching. Because [`MokaSegmentCache`] weighs entries by `buffer.len()` rather
+/// than `backing_capacity()`, this bounds the worst-case untracked allocation slack per entry.
+const MAX_BACKING_SLACK_DIVISOR: usize = 4;
+
 /// Detaches `buffer` only when its backing allocation significantly exceeds the visible slice.
 ///
 /// Tightly allocated buffers (including `BufferMut`'s alignment over-allocation of
@@ -219,7 +227,7 @@ fn detach_if_oversized(buffer: ByteBuffer) -> ByteBuffer {
         .as_usize()
         .max(Alignment::DEFAULT_ALIGNMENT.as_usize());
     let slack = buffer.backing_capacity().saturating_sub(buffer.len());
-    if slack > alignment_slack.max(buffer.len() / 4) {
+    if slack > alignment_slack.max(buffer.len() / MAX_BACKING_SLACK_DIVISOR) {
         buffer.detach()
     } else {
         buffer
