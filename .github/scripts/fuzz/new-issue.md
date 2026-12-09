@@ -8,6 +8,17 @@ Target crashed in [`{{ commit[:10] }}`]({{ repo }}/commit/{{ commit }})
 ```
 {{ crash.message }}
 ```
+{% if crash.stack %}
+
+<details>
+<summary>Stack trace</summary>
+
+```
+{{ crash.stack }}
+```
+
+</details>
+{% endif %}
 {% if crash.harness %}
 
 ```
