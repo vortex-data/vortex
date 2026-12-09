@@ -158,7 +158,10 @@ async fn constant_list_view_trims_unreferenced_elements() -> VortexResult<()> {
         let sizes = PrimitiveArray::from_iter([8_192u32; 4]).into_array();
         let list = ListViewArray::try_new(elements, offsets, sizes, Validity::NonNullable, ctx)?
             .into_array();
-        Ok(StructArray::from_fields(&[("items", list)])?.into_array())
+        // Wrap in a FixedSizeList so TableStrategy routes the column through ConstantStrategy
+        // rather than splitting top-level List into ListLayout.
+        let wrapped = FixedSizeListArray::try_new(list, 1, Validity::NonNullable, 4)?.into_array();
+        Ok(StructArray::from_fields(&[("items", wrapped)])?.into_array())
     };
     let c0 = chunk(&mut ctx)?;
     let c1 = chunk(&mut ctx)?;

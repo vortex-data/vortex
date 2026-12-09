@@ -302,7 +302,10 @@ impl CascadingCompressor {
                 )
             }
             Canonical::List(list_view_array) => {
-                if list_view_array.is_zero_copy_to_list() || list_view_array.elements().is_empty() {
+                if list_view_array.is_zero_copy_to_list()
+                    || list_view_array.len() <= 1
+                    || list_view_array.elements().is_empty()
+                {
                     let list_array = list_from_list_view(list_view_array, exec_ctx)?;
                     self.compress_list_array(list_array, compress_ctx, exec_ctx)
                 } else {
@@ -369,19 +372,20 @@ impl CascadingCompressor {
                 } else {
                     variant_array.core_storage().clone()
                 };
+                let variant_ctx = compress_ctx.fresh_root().with_preserve_nested_structure();
                 let core_storage = self
                     .variant_storage
                     .as_deref()
                     .unwrap_or(self)
-                    .compress_physical_slots(&core_storage, exec_ctx)?;
+                    .compress_physical_slots(&core_storage, &variant_ctx, exec_ctx)?;
                 let shredded = variant_array
                     .shredded()
                     .map(|arr| {
                         // Avoid stack-overflow for variant shredded values
                         if arr.is::<Variant>() {
-                            self.compress_physical_slots(arr, exec_ctx)
+                            self.compress_physical_slots(arr, &variant_ctx, exec_ctx)
                         } else {
-                            self.compress_with_ctx(arr, compress_ctx.fresh_root(), exec_ctx)
+                            self.compress_with_ctx(arr, variant_ctx.fresh_root(), exec_ctx)
                         }
                     })
                     .transpose()?;
@@ -402,7 +406,11 @@ impl CascadingCompressor {
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        if !self.allow_constant || canonical.is_empty() || !canonical.dtype().is_nested() {
+        if !self.allow_constant
+            || compress_ctx.preserve_nested_structure()
+            || canonical.is_empty()
+            || !canonical.dtype().is_nested()
+        {
             return Ok(None);
         }
         if matches!(canonical, Canonical::Union(_) | Canonical::Variant(_)) {
