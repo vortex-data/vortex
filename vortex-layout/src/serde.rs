@@ -16,6 +16,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
+use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::DynLayout;
 use crate::LayoutBuildContext;
@@ -210,6 +211,17 @@ impl dyn DynLayout + '_ {
     }
 }
 
+/// Structural identity of a serialized `fb::Layout` table, used to share identical subtrees
+/// (for example repeated all-null columns in wide sparse structs) as a FlatBuffer DAG.
+#[derive(Hash, PartialEq, Eq)]
+struct LayoutDedupKey {
+    encoding: u16,
+    row_count: u64,
+    metadata: Vec<u8>,
+    segments: Vec<u32>,
+    children: Vec<u32>,
+}
+
 /// An adapter struct for writing a layout to a FlatBuffer.
 struct LayoutFlatBufferWriter<'a> {
     layout: &'a dyn DynLayout,
@@ -219,43 +231,24 @@ struct LayoutFlatBufferWriter<'a> {
 
 impl FlatBufferRoot for LayoutFlatBufferWriter<'_> {}
 
-impl WriteFlatBuffer for LayoutFlatBufferWriter<'_> {
-    type Target<'fb> = layout::Layout<'fb>;
-
-    fn write_flatbuffer<'fb>(
+impl LayoutFlatBufferWriter<'_> {
+    fn write_node<'fb>(
         &self,
+        layout: &dyn DynLayout,
         fbb: &mut FlatBufferBuilder<'fb>,
-    ) -> VortexResult<WIPOffset<Self::Target<'fb>>> {
-        // First we recurse into the children and write them out
-        let child_layouts = self.layout.children()?;
-        let children = child_layouts
+        cache: &mut HashMap<LayoutDedupKey, WIPOffset<layout::Layout<'fb>>>,
+    ) -> VortexResult<WIPOffset<layout::Layout<'fb>>> {
+        // First recurse into children so identical subtrees share offsets bottom-up.
+        let child_layouts = layout.children()?;
+        let child_offsets = child_layouts
             .iter()
-            .map(|layout| {
-                LayoutFlatBufferWriter {
-                    layout: layout.as_ref(),
-                    ctx: self.ctx,
-                    session: self.session,
-                }
-                .write_flatbuffer(fbb)
-            })
+            .map(|child| self.write_node(child.as_ref(), fbb, cache))
             .collect::<VortexResult<Vec<_>>>()?;
-        let children = (!children.is_empty()).then(|| fbb.create_vector(&children));
 
-        let serialization = self.session.layout_serialize(self.layout)?;
+        let serialization = self.session.layout_serialize(layout)?;
+        let segments: Vec<u32> = layout.segment_ids().into_iter().map(|s| *s).collect();
 
-        // Next we write out the metadata if it's non-empty.
-        let metadata = &serialization.metadata;
-        let metadata = (!metadata.is_empty()).then(|| fbb.create_vector(metadata));
-
-        let segments = self
-            .layout
-            .segment_ids()
-            .into_iter()
-            .map(|s| *s)
-            .collect::<Vec<_>>();
-        let segments = (!segments.is_empty()).then(|| fbb.create_vector(&segments));
-
-        // Dictionary-encode the layout ID
+        // Dictionary-encode the layout ID.
         let encoding = self
             .ctx
             .intern(&serialization.serialized_id)
@@ -266,16 +259,46 @@ impl WriteFlatBuffer for LayoutFlatBufferWriter<'_> {
                 )
             })?;
 
-        Ok(layout::Layout::create(
+        let key = LayoutDedupKey {
+            encoding,
+            row_count: layout.row_count(),
+            metadata: serialization.metadata,
+            segments,
+            children: child_offsets.iter().map(|o| o.value()).collect(),
+        };
+
+        if let Some(&existing) = cache.get(&key) {
+            return Ok(existing);
+        }
+
+        let children = (!child_offsets.is_empty()).then(|| fbb.create_vector(&child_offsets));
+        let metadata = (!key.metadata.is_empty()).then(|| fbb.create_vector(&key.metadata));
+        let segments = (!key.segments.is_empty()).then(|| fbb.create_vector(&key.segments));
+
+        let offset = layout::Layout::create(
             fbb,
             &layout::LayoutArgs {
-                encoding,
-                row_count: self.layout.row_count(),
+                encoding: key.encoding,
+                row_count: key.row_count,
                 metadata,
                 children,
                 segments,
             },
-        ))
+        );
+        cache.insert(key, offset);
+        Ok(offset)
+    }
+}
+
+impl WriteFlatBuffer for LayoutFlatBufferWriter<'_> {
+    type Target<'fb> = layout::Layout<'fb>;
+
+    fn write_flatbuffer<'fb>(
+        &self,
+        fbb: &mut FlatBufferBuilder<'fb>,
+    ) -> VortexResult<WIPOffset<Self::Target<'fb>>> {
+        let mut cache = HashMap::new();
+        self.write_node(self.layout, fbb, &mut cache)
     }
 }
 
@@ -287,9 +310,12 @@ mod tests {
 
     use flatbuffers::FlatBufferBuilder;
     use rstest::rstest;
+    use vortex_array::ArrayContext;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::dtype::StructFields;
     use vortex_array::flatbuffers::FlatBuffer;
     use vortex_array::flatbuffers::WriteFlatBufferExt;
     use vortex_buffer::ByteBuffer;
@@ -310,6 +336,7 @@ mod tests {
     use crate::LayoutId;
     use crate::LayoutPlugin;
     use crate::LayoutPluginRef;
+    use crate::layouts::struct_::StructLayout;
     use crate::LayoutRef;
     use crate::LayoutSerialization;
     use crate::VTable;
@@ -667,6 +694,57 @@ mod tests {
         );
         // The walk visits the root and the first chunk, but not the second chunk.
         assert_eq!(paths, [vec![], vec![LayoutChildType::Chunk((0, 0))]]);
+        Ok(())
+    }
+
+    #[test]
+    fn deduplicates_identical_layout_subtrees_in_flatbuffer() -> VortexResult<()> {
+        let cols = 500;
+        let col_dtype = DType::Utf8(Nullability::Nullable);
+        let names: FieldNames = (0..cols).map(|i| format!("c{i:03}")).collect();
+        let struct_dtype = DType::Struct(
+            StructFields::new(names, vec![col_dtype.clone(); cols]),
+            Nullability::NonNullable,
+        );
+        let array_ctx = ReadContext::new(ArrayContext::empty().to_ids());
+        let shared_seg = SegmentId::from(0u32);
+        let unique_seg = SegmentId::from(1u32);
+
+        let children: Vec<LayoutRef> = (0..cols)
+            .map(|i| {
+                let seg = if i == 0 { unique_seg } else { shared_seg };
+                FlatLayout::new(131_072, col_dtype.clone(), seg, array_ctx.clone()).into_layout()
+            })
+            .collect();
+        let root = StructLayout::new(131_072, struct_dtype.clone(), children).into_layout();
+
+        let layout_ctx = LayoutContext::empty();
+        let fb = root
+            .flatbuffer_writer(&layout_ctx, &SESSION)
+            .write_flatbuffer_bytes()?;
+
+        // Without DAG deduplication, 500 FlatLayout tables take ~20 KiB; with deduplication,
+        // 499 identical leaves share one table, leaving only the children offset vector (~2.2 KiB).
+        assert!(
+            fb.len() < 4096,
+            "expected deduplicated layout flatbuffer < 4 KiB, got {} bytes",
+            fb.len()
+        );
+
+        let roundtripped = layout_from_flatbuffer(
+            fb,
+            &struct_dtype,
+            &ReadContext::new(layout_ctx.to_ids()),
+            &array_ctx,
+            &SESSION,
+        )?;
+        let rt_children = roundtripped.children()?;
+        assert_eq!(rt_children.len(), cols);
+        assert_eq!(rt_children[0].segment_ids(), vec![unique_seg]);
+        for child in &rt_children[1..] {
+            assert_eq!(child.row_count(), 131_072);
+            assert_eq!(child.segment_ids(), vec![shared_seg]);
+        }
         Ok(())
     }
 }
