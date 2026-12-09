@@ -532,7 +532,8 @@ impl CascadingCompressor {
 
         // If a sampled winner's actual full-array compression ratio collapses below the
         // runner-up's estimated ratio (e.g. sampling underestimated ALP's patch rate), try the
-        // runner-up and keep whichever output is smaller.
+        // runner-up and keep whichever output is smaller. A failing fallback retains the
+        // already-valid winning output rather than failing compression.
         let compressed = if !compress_ctx.is_sample()
             && !winner_had_output
             && let Some((fallback_scheme, fallback_score, fallback_output)) = selected.runner_up
@@ -541,13 +542,27 @@ impl CascadingCompressor {
                 before_nbytes as f64 / compressed.nbytes() as f64,
             )) {
             let candidate = match fallback_output {
-                Some(output) => output,
-                None => self.compress_with_scheme(fallback_scheme, &data, &compress_ctx, exec_ctx)?,
+                Some(output) => Some(output),
+                None => {
+                    let error_ctx = trace::enabled_error_context(&compress_ctx);
+                    match self.compress_with_scheme(fallback_scheme, &data, &compress_ctx, exec_ctx)
+                    {
+                        Ok(output) => Some(output),
+                        Err(err) => {
+                            trace::scheme_compress_failed(
+                                fallback_scheme.id(),
+                                before_nbytes,
+                                error_ctx.as_ref(),
+                                &err,
+                            );
+                            None
+                        }
+                    }
+                }
             };
-            if candidate.nbytes() < compressed.nbytes() {
-                candidate
-            } else {
-                compressed
+            match candidate {
+                Some(candidate) if candidate.nbytes() < compressed.nbytes() => candidate,
+                _ => compressed,
             }
         } else {
             compressed
