@@ -11,8 +11,10 @@ use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::Slice;
 use vortex_array::arrays::filter::FilterReduceAdaptor;
 use vortex_array::arrays::scalar_fn::AnyScalarFn;
+use vortex_array::arrays::scalar_fn::ExactScalarFn;
 use vortex_array::arrays::scalar_fn::ScalarFn;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
+use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
 use vortex_array::arrays::slice::SliceReduceAdaptor;
 use vortex_array::dtype::DType;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
@@ -27,6 +29,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_functions::between::Between;
 use vortex_session::VortexSession;
+use vortex_temporal::convert_time_zone::ConvertTimeZone;
 use vortex_temporal::datetime::Timestamp;
 
 use crate::DateTimeParts;
@@ -44,6 +47,11 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
         Cast,
         DateTimeParts,
         const { &CastReduceAdaptor(DateTimeParts) },
+    );
+    kernels.register_reduce_parent_rule(
+        ConvertTimeZone,
+        DateTimeParts,
+        const { &DTPConvertTimeZoneRule },
     );
     kernels.register_reduce_parent_rule(
         Filter,
@@ -105,6 +113,36 @@ impl ArrayParentReduceRule<DateTimeParts> for DTPFilterPushDownRule {
             .into_array(),
         )
         .map(|x| Some(x.into_array()))
+    }
+}
+
+/// Re-tags a [`DateTimeParts`] array in place when converting its time zone.
+///
+/// The stored parts split the UTC instant rather than the local clock time, so changing the time
+/// zone leaves every part unchanged and updates only the dtype. Without this rule,
+/// [`ConvertTimeZone`] decodes the array to a canonical extension array and prevents downstream
+/// comparisons from using [`DateTimeParts`] kernels and [`DTPComparisonPushDownRule`].
+#[derive(Debug)]
+struct DTPConvertTimeZoneRule;
+
+impl ArrayParentReduceRule<DateTimeParts> for DTPConvertTimeZoneRule {
+    type Parent = ExactScalarFn<ConvertTimeZone>;
+
+    fn reduce_parent(
+        &self,
+        child: ArrayView<'_, DateTimeParts>,
+        parent: ScalarFnArrayView<'_, ConvertTimeZone>,
+        child_idx: usize,
+    ) -> VortexResult<Option<ArrayRef>> {
+        debug_assert_eq!(child_idx, 0);
+
+        DateTimeParts::try_new(
+            parent.dtype().clone(),
+            child.days().clone(),
+            child.seconds().clone(),
+            child.subseconds().clone(),
+        )
+        .map(|array| Some(array.into_array()))
     }
 }
 
@@ -218,11 +256,13 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::FilterArray;
+    use vortex_array::arrays::Primitive;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::Nullability;
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_array::validity::Validity;
@@ -232,6 +272,7 @@ mod tests {
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
     use vortex_temporal::arrays::TemporalArray;
+    use vortex_temporal::convert_time_zone::ConvertTimeZoneOptions;
     use vortex_temporal::datetime::TimeUnit;
     use vortex_temporal::datetime::TimestampOptions;
 
@@ -308,6 +349,65 @@ mod tests {
             timestamp.into(),
         );
         ConstantArray::new(scalar, len).into_array()
+    }
+
+    #[test]
+    fn test_convert_time_zone_keeps_days_comparison() -> VortexResult<()> {
+        let zoned = |tz: &str| {
+            DType::Extension(
+                Timestamp::new_with_tz(
+                    TimeUnit::Microseconds,
+                    Some(tz.into()),
+                    Nullability::NonNullable,
+                )
+                .erased(),
+            )
+        };
+
+        let new_york = DateTimeParts::try_new(
+            zoned("America/New_York"),
+            PrimitiveArray::from_iter([19_000i64, 19_001, 19_002]).into_array(),
+            ConstantArray::new(0i64, 3).into_array(),
+            ConstantArray::new(0i64, 3).into_array(),
+        )?;
+        let utc = ScalarFnArray::try_new(
+            ConvertTimeZone.bind(ConvertTimeZoneOptions {
+                time_zone: "UTC".into(),
+            }),
+            [new_york.into_array()],
+        )?
+        .into_array();
+        let midnight = Scalar::extension::<Timestamp>(
+            TimestampOptions {
+                unit: TimeUnit::Microseconds,
+                tz: Some("UTC".into()),
+            },
+            (19_001 * SECONDS_PER_DAY * 1_000_000).into(),
+        );
+        let comparison = Compare::try_new(
+            utc,
+            ConstantArray::new(midnight, 3).into_array(),
+            CompareOperator::Gte,
+            CompareMode::TOTAL_ORDER,
+        )?
+        .into_array();
+
+        // The time zone conversion folds into the DTP dtype, so the comparison reaches `days`.
+        let optimized = comparison.optimize_ctx(&SESSION)?;
+        assert!(
+            optimized
+                .nth_child(0)
+                .is_some_and(|child| child.is::<Primitive>())
+        );
+
+        let mut ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(
+            optimized,
+            BoolArray::from_iter([false, true, true]),
+            &mut ctx
+        );
+
+        Ok(())
     }
 
     #[test]

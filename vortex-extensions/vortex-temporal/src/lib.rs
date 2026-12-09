@@ -19,8 +19,11 @@ pub mod replace_time_zone;
 pub mod timestamp_to_date;
 pub mod timestamp_to_time;
 
+use vortex_array::arrays::Extension;
 use vortex_array::dtype::session::DTypeSessionExt;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::session::SessionRegisterExt;
+use vortex_expr::stats::StatsSessionExt;
 use vortex_session::VortexSession;
 
 use crate::datetime::Date;
@@ -47,6 +50,16 @@ pub fn initialize(session: &VortexSession) {
     session.register_scalar_fn(replace_time_zone::ReplaceTimeZone);
     session.register_scalar_fn(timestamp_to_date::TimestampToDate);
     session.register_scalar_fn(timestamp_to_time::TimestampToTime);
+
+    session.kernels().register_reduce_parent_rule(
+        convert_time_zone::ConvertTimeZone,
+        Extension,
+        const { &convert_time_zone::ExtensionConvertTimeZoneRule },
+    );
+
+    session
+        .stats()
+        .register_stat_derivation(convert_time_zone::ConvertTimeZoneStatDerivation);
 }
 
 #[cfg(any(test, feature = "_test-harness-hegel"))]

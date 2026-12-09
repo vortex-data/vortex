@@ -26,6 +26,8 @@ impl ColumnExporter for TemporalExporter {
     }
 }
 
+/// Exports the underlying UTC epoch counts for zoned timestamps directly into DuckDB's zone-less
+/// `TIMESTAMP_TZ` or `TIMESTAMP_TZ_NS` vector, dropping the column's time zone metadata.
 // TODO(joe): into_parts
 pub(crate) fn new_exporter(
     array: TemporalArray,
