@@ -7,6 +7,7 @@ mod accumulator;
 mod chunked_kernel;
 mod combined;
 mod core_consistency;
+mod definedness;
 mod extension_validation;
 mod grouped;
 mod listview_is_constant;

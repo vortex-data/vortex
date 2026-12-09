@@ -19,6 +19,7 @@ use vortex_array::aggregate_fn::AggregateDTypes;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
+use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
@@ -312,6 +313,20 @@ impl<T: BinaryCombined> AggregateFnVTable for Combined<T> {
     ) -> VortexResult<bool> {
         state.0.accumulate(batch, ctx)?;
         state.1.accumulate(batch, ctx)?;
+        Ok(true)
+    }
+
+    /// Hand the definedness to each child, which gives it the child's own semantics. The children
+    /// keep the parent's input dtype, so their states merge with those of undefined batches.
+    fn try_accumulate_defined(
+        &self,
+        _args: AggregateArgs<'_, Self::Options>,
+        state: &mut Self::Partial,
+        batch: &DefinedBatch<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        state.0.accumulate_defined(batch, ctx)?;
+        state.1.accumulate_defined(batch, ctx)?;
         Ok(true)
     }
 

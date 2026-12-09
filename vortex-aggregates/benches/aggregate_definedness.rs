@@ -14,22 +14,20 @@ use rand::prelude::*;
 use vortex_aggregates::null_count::NullCount;
 use vortex_aggregates::sum::Sum;
 use vortex_array::ArrayRef;
-use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::definedness::DefinedBatch;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::arrays::list::ListArraySlotsExt;
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::Nullability;
 use vortex_array::scalar::Scalar;
 use vortex_array::test_harness::mark_optimized;
 use vortex_array::validity::Validity;
-use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -98,14 +96,17 @@ fn masked_field() -> ArrayRef {
     .into_array()
 }
 
-fn run(aggregate_fn: &AggregateFnRef, batch: &ArrayRef, defined: Option<&Mask>) -> Scalar {
+fn run(aggregate_fn: &AggregateFnRef, batch: &ArrayRef, defined: Option<&Definedness>) -> Scalar {
     let mut ctx = SESSION.create_execution_ctx();
-    let mut acc = aggregate_fn.accumulator(batch.dtype()).unwrap();
+    let dtype = match defined {
+        Some(_) => batch.dtype().as_nullable(),
+        None => batch.dtype().clone(),
+    };
+    let mut acc = aggregate_fn.accumulator(&dtype).unwrap();
     match defined {
-        Some(defined) => {
-            let logical = batch.clone().mask(defined.clone().into_array()).unwrap();
-            acc.accumulate(&logical, &mut ctx).unwrap();
-        }
+        Some(defined) => acc
+            .accumulate_defined(&DefinedBatch::try_new(batch, defined).unwrap(), &mut ctx)
+            .unwrap(),
         None => acc.accumulate(batch, &mut ctx).unwrap(),
     }
     acc.finish().unwrap()
@@ -117,17 +118,18 @@ fn run(aggregate_fn: &AggregateFnRef, batch: &ArrayRef, defined: Option<&Mask>) 
 /// every aggregate. The null count counts the field's own nulls and the rows the struct nulls out.
 fn check_results() {
     let (field, defined) = (field(), definedness());
+    let definedness = Definedness::try_new(Mask::new_true(defined.len()), defined.clone()).unwrap();
     for name in AGGREGATES {
         let aggregate_fn = aggregate(name);
         assert_eq!(
-            run(&aggregate_fn, &field, Some(&defined)),
+            run(&aggregate_fn, &field, Some(&definedness)),
             run(&aggregate_fn, &masked_field(), None),
             "{name}"
         );
     }
 
     let expected_nulls = (!&(&field_validity() & &defined)).true_count() as u64;
-    let null_count = run(&aggregate("null_count"), &field, Some(&defined));
+    let null_count = run(&aggregate("null_count"), &field, Some(&definedness));
     assert_eq!(
         null_count.as_primitive().typed_value::<u64>(),
         Some(expected_nulls)
@@ -143,20 +145,23 @@ fn check_results() {
 #[divan::bench(args = AGGREGATES)]
 fn defined(bencher: Bencher, name: &str) {
     let aggregate_fn = aggregate(name);
-    let defined = definedness();
+    let mask = definedness();
+    let defined = Definedness::try_new(Mask::new_true(mask.len()), mask).unwrap();
     bencher
         .with_inputs(|| {
             let batch = field();
             mark_optimized(&batch, &SESSION).unwrap();
             (
-                aggregate_fn.accumulator(batch.dtype()).unwrap(),
+                aggregate_fn
+                    .accumulator(&batch.dtype().as_nullable())
+                    .unwrap(),
                 batch,
                 SESSION.create_execution_ctx(),
             )
         })
         .bench_values(|(mut acc, batch, mut ctx)| {
-            let logical = batch.mask(defined.clone().into_array()).unwrap();
-            acc.accumulate(&logical, &mut ctx).unwrap();
+            acc.accumulate_defined(&DefinedBatch::try_new(&batch, &defined).unwrap(), &mut ctx)
+                .unwrap();
             acc.flush().unwrap()
         });
 }
@@ -203,34 +208,12 @@ fn lists_with_validity(density: f64) -> ListArray {
     .unwrap()
 }
 
-/// Reference selection for the fixture's u32 offsets. Each valid list contributes its elements.
-fn list_elements_definedness(lists: &ListArray, defined: &Mask, ctx: &mut ExecutionCtx) -> Mask {
-    let valid = lists
-        .validity()
-        .unwrap()
-        .execute_mask(lists.len(), ctx)
-        .unwrap();
-    let selected = defined & &valid;
-    let offsets = lists
-        .offsets()
-        .clone()
-        .execute::<PrimitiveArray>(ctx)
-        .unwrap();
-    let mut elements = BitBufferMut::new_unset(lists.elements().len());
-    for (bounds, keep) in offsets.as_slice::<u32>().windows(2).zip(selected.iter()) {
-        if keep {
-            elements.fill_range(bounds[0] as usize, bounds[1] as usize, true);
-        }
-    }
-    Mask::from_buffer(elements.freeze())
-}
-
 /// Derive the definedness on the elements of a list column from the lists' validity.
 #[divan::bench(args = VALID_DENSITIES)]
 fn list_elements_definedness_by_validity(bencher: Bencher, density: f64) {
     let lists = lists_with_validity(density);
-    let defined = Mask::new_true(N);
+    let defined = Definedness::new_true(N);
     bencher
         .with_inputs(|| SESSION.create_execution_ctx())
-        .bench_values(|mut ctx| list_elements_definedness(&lists, &defined, &mut ctx));
+        .bench_values(|mut ctx| defined.list_elements(&lists, &mut ctx).unwrap());
 }
