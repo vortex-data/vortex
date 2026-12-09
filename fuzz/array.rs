@@ -372,7 +372,9 @@ fn advance(input: &ArrayRef, step: &Step, ctx: &mut ExecutionCtx) -> VortexFuzzR
 
 #[expect(clippy::result_large_err)]
 fn canonicalize(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexFuzzResult<ArrayRef> {
-    Ok(must(array.clone().execute::<RecursiveCanonical>(ctx))?.0.into_array())
+    Ok(must(array.clone().execute::<RecursiveCanonical>(ctx))?
+        .0
+        .into_array())
 }
 
 fn evaluate(
