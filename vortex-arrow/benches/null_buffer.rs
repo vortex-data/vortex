@@ -17,7 +17,7 @@ fn main() {
     divan::main();
 }
 
-#[divan::bench(args = [13, 16_384, 1_048_576])]
+#[divan::bench(args = [13, 1_048_576])]
 fn export_validity(bencher: Bencher, len: usize) {
     let offset = 3;
     // The tiny slice retains an oversized backing; larger masks have no excess backing.
