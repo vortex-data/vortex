@@ -67,3 +67,7 @@ vortex-zstd = { workspace = true }
 [[bench]]
 name = "to_arrow"
 harness = false
+
+[[bench]]
+name = "null_buffer"
+harness = false
