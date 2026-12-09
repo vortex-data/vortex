@@ -15,9 +15,6 @@ use vortex_array::patches::Patches;
 use vortex_array::patches::PatchesParts;
 use vortex_array::scalar::Scalar;
 use vortex_array::stats::Stat;
-use vortex_compressor::builtins::IntDictScheme;
-use vortex_compressor::scheme::ChildSelection;
-use vortex_compressor::scheme::DescendantExclusion;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 
@@ -25,10 +22,6 @@ use crate::Child;
 use crate::Encoded;
 use crate::EncodedChildren;
 use crate::Scheme;
-use crate::SchemeExt;
-use crate::schemes::integer::IntRLEScheme;
-use crate::schemes::integer::RunEndScheme;
-use crate::schemes::integer::SparseScheme;
 
 /// Compresses the given patches by downscaling integers and checking for constant values.
 pub fn compress_patches(patches: Patches, ctx: &mut ExecutionCtx) -> VortexResult<Patches> {
@@ -75,25 +68,6 @@ pub fn compress_patches(patches: Patches, ctx: &mut ExecutionCtx) -> VortexResul
     )
 }
 
-/// Exclusions for the patch positions of a [`Patched`] array, registered as child `index`.
-///
-/// The positions are unique and increasing within each chunk, so Dict, RunEnd, RLE and Sparse are
-/// pointless on them.
-pub(crate) fn patch_position_exclusions(index: usize) -> Vec<DescendantExclusion> {
-    [
-        IntDictScheme.id(),
-        RunEndScheme.id(),
-        IntRLEScheme.id(),
-        SparseScheme.id(),
-    ]
-    .into_iter()
-    .map(|excluded| DescendantExclusion {
-        excluded,
-        children: ChildSelection::One(index),
-    })
-    .collect()
-}
-
 /// The children a scheme registers for its patches.
 pub(crate) struct PatchChildren {
     /// Children to compress, registered after the scheme's own.
@@ -114,9 +88,9 @@ impl PatchChildren {
 /// Patches a scheme stores with its encoding.
 ///
 /// Patches inside the encoding hold the few values it cannot represent, so they are kept as they
-/// are. The values and positions of a [`Patched`] array around the encoding are compressed: its
-/// positions are narrow chunk-local offsets that bit-pack well, and its values cascade like any
-/// other child.
+/// are. The values of a [`Patched`] array around the encoding cascade like any other child. Its
+/// positions, at most two bytes each, are kept: every lookup searches them, which needs them
+/// decoded.
 pub(crate) enum KeptPatches {
     /// The encoding has no patches.
     None,
@@ -143,8 +117,8 @@ impl KeptPatches {
     /// The patches go in a [`Patched`] array around the encoding when `patched` is set, and inside
     /// the encoding otherwise. `array` is the input that `patches` patch.
     ///
-    /// A [`Patched`] array registers its values at `index` and its positions at `index + 1` to be
-    /// compressed, and keeps its chunk offsets at `index + 2`. Patches inside the encoding are
+    /// A [`Patched`] array registers its values at `index` to be compressed, and keeps its
+    /// positions at `index + 1` and chunk offsets at `index + 2`. Patches inside the encoding are
     /// kept, as [`interior`](Self::interior) describes.
     ///
     /// # Errors
@@ -165,15 +139,11 @@ impl KeptPatches {
         if patched {
             let patched = Patched::from_array_and_patches(array.clone(), &patches, ctx)?;
             let children = PatchChildren {
-                compress: vec![
-                    Child::new(scheme, index, patched.patch_values().clone()),
+                compress: vec![Child::new(scheme, index, patched.patch_values().clone())],
+                keep: vec![
                     Child::new(scheme, index + 1, patched.patch_indices().clone()),
+                    Child::new(scheme, index + 2, patched.lane_offsets().clone()),
                 ],
-                keep: vec![Child::new(
-                    scheme,
-                    index + 2,
-                    patched.lane_offsets().clone(),
-                )],
             };
             return Ok((Self::Patched(patched.into_array()), children));
         }
@@ -266,8 +236,8 @@ impl KeptPatches {
             }
             Self::Patched(patched) => {
                 let inner = build(None)?;
-                let [patch_values, patch_indices] = children.compressed()?;
-                let [lane_offsets] = children.kept()?;
+                let [patch_values] = children.compressed()?;
+                let [patch_indices, lane_offsets] = children.kept()?;
                 let slots = PatchedSlots {
                     inner,
                     lane_offsets,
@@ -277,8 +247,8 @@ impl KeptPatches {
                 .into_slots();
                 // SAFETY: the encoding replaces the placeholder, its input, which it matches except
                 // where the patches override it, so the patched values are unchanged; the array
-                // has no statistics yet. The compressed children hold the same values and
-                // positions as the slots they replace.
+                // has no statistics yet. The compressed values are the same as the slot they
+                // replace, and the positions were kept as they were.
                 unsafe { patched.with_slots(slots) }
             }
         }

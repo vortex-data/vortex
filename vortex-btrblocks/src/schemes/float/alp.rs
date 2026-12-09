@@ -18,7 +18,6 @@ use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::DeferredEstimate;
-use vortex_compressor::scheme::DescendantExclusion;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
 
@@ -28,7 +27,6 @@ use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
 use crate::schemes::patches::KeptPatches;
-use crate::schemes::patches::patch_position_exclusions;
 
 /// ALP (Adaptive Lossless floating-Point) encoding.
 ///
@@ -66,12 +64,6 @@ impl Scheme for ALPScheme {
     /// Children: encoded_ints=0.
     fn num_children(&self) -> usize {
         1
-    }
-
-    /// Patch positions (child 2 of `PatchedALPScheme`, which registers its children under this
-    /// scheme's ID) are strictly increasing within each 1024-row chunk.
-    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
-        patch_position_exclusions(2)
     }
 
     fn expected_compression_ratio(
@@ -150,12 +142,9 @@ impl Scheme for PatchedALPScheme {
     fn produced_encodings(&self) -> Vec<ArrayId> {
         vec![ALP.id(), float_patches_id()]
     }
-    /// Children: encoded_ints=0, patch values=1, patch positions=2.
+    /// Children: encoded_ints=0, patch values=1.
     fn num_children(&self) -> usize {
-        3
-    }
-    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
-        ALPScheme.descendant_exclusions()
+        2
     }
     fn expected_compression_ratio(
         &self,

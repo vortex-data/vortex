@@ -766,7 +766,8 @@ fn compressor_with_patched(schemes: &[&'static dyn Scheme], patched: bool) -> Bt
 }
 
 /// ALP stores the values it cannot encode as patches, inside ALP or in a `Patched` array around it
-/// when the Patched IDs are allowed. The patches of a `Patched` array are compressed.
+/// when the Patched IDs are allowed. The patch values of a `Patched` array are compressed, and its
+/// positions are kept for lookups.
 #[rstest]
 fn test_alp_patches(#[values(false, true)] patched: bool) -> VortexResult<()> {
     let input = PrimitiveArray::from_iter((0..100_000).map(|i| {
@@ -791,7 +792,7 @@ fn test_alp_patches(#[values(false, true)] patched: bool) -> VortexResult<()> {
             patched.patch_values().encoding_id()
         );
         assert!(
-            patched.patch_indices().is::<BitPacked>(),
+            patched.patch_indices().is_canonical(),
             "{}",
             patched.patch_indices().encoding_id()
         );

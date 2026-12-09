@@ -16,7 +16,6 @@ use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::DeferredEstimate;
-use vortex_compressor::scheme::DescendantExclusion;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
 use vortex_fastlanes::BitPacked;
@@ -38,7 +37,6 @@ use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
 use crate::schemes::patches::KeptPatches;
-use crate::schemes::patches::patch_position_exclusions;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum BitPackingSchemeMode {
@@ -227,19 +225,15 @@ impl Scheme for BitPackingScheme {
         }
     }
 
-    /// Children: block offsets=0 in v2 mode; with a `Patched` array, patch values=1 and patch
-    /// positions=2.
+    /// Children: block offsets=0 in v2 mode; patch values=1 with a `Patched` array.
     fn num_children(&self) -> usize {
-        let block_offsets = match self.mode {
+        if self.patched {
+            return 2;
+        }
+        match self.mode {
             BitPackingSchemeMode::V1 => 0,
             BitPackingSchemeMode::V2 => 1,
-        };
-        if self.patched { 3 } else { block_offsets }
-    }
-
-    /// Patch positions (child 2) are strictly increasing within each 1024-row chunk.
-    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
-        patch_position_exclusions(2)
+        }
     }
 
     fn expected_compression_ratio(
