@@ -72,6 +72,7 @@ impl CountingObjectStore {
     }
 
     /// Perform a single bounded range GET, returning raw `Bytes`, always counted accurately.
+    #[allow(dead_code)]
     pub async fn fetch_range(&self, location: &ObjectPath, range: Range<u64>) -> Result<Bytes> {
         let res = self
             .get_opts(
@@ -239,6 +240,7 @@ pub fn build_object_store(uri: &str) -> Result<(Arc<dyn ObjectStore>, String)> {
 }
 
 /// List all `part_*.vortex` files under `prefix`, sorted by filename, with exact byte sizes.
+#[allow(dead_code)]
 pub async fn list_vortex_parts(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,

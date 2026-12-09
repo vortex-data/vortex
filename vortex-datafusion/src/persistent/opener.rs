@@ -57,14 +57,18 @@ use vortex::error::VortexExpect;
 use vortex::expr::Expression;
 use vortex::expr::and_collect;
 use vortex::expr::lit;
+use vortex::expr::not;
 use vortex::expr::transform::replace;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
 use vortex::io::InstrumentedReadAt;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::LayoutReader;
+use vortex::layout::LayoutRef;
+use vortex::layout::layouts::indexed::Indexed;
 use vortex::layout::scan::metrics::ScanMetrics;
 use vortex::layout::scan::scan_builder::ScanBuilder;
+use vortex::layout::scan::split_by::SplitBy;
 use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
 use vortex::layout::scan::v2::partition_row_range;
 use vortex::layout::segments::SegmentSource;
@@ -176,7 +180,7 @@ impl VortexOpener {
     /// The predicate without its dynamic filters, and each dynamic filter's columns and Vortex
     /// expression. A dynamic filter is converted once, against the table schema, for the whole
     /// scan.
-    fn split_dynamic_filters(&self) -> (Option<PhysicalExprRef>, Vec<(Vec<String>, Expression)>) {
+    pub(crate) fn split_dynamic_filters(&self) -> (Option<PhysicalExprRef>, Vec<(Vec<String>, Expression)>) {
         let Some(filter) = &self.filter else {
             return (None, Vec::new());
         };
@@ -492,6 +496,13 @@ impl FileOpener for VortexOpener {
                     })
                     .map(|(_, expression)| expression.clone()),
             );
+            let shared_segments =
+                shared_segment_source(&segment_sources, &file.object_meta, vxf.segment_source());
+            let pruning_vxf = vxf
+                .clone()
+                .with_segment_source(Arc::clone(&shared_segments));
+            let native_filters =
+                simplify_tautological_conjuncts(&pruning_vxf, native_filters).await;
             let residual_filter = conjunction_opt(residual_filters);
             let native_filter = and_collect(native_filters)
                 .map(|filter| filter.bind(vxf.dtype())?.optimize_recursive())
@@ -557,28 +568,63 @@ impl FileOpener for VortexOpener {
 
             let stream_target_field = Field::new_struct("", stream_schema.fields().clone(), false);
             let residual_path = file.path().clone();
+            let has_indexed = layout_contains_indexed(vxf.footer().layout());
+            let use_v2 = scan_v2 && !has_indexed;
             let native_limit = limit
-                .filter(|_| scan_v2 && residual_filter.is_none())
+                .filter(|_| use_v2 && residual_filter.is_none())
                 .map(|limit| (limit, Arc::clone(&output_schema)));
             let map_batch = move |chunk| to_record_batch(chunk, &stream_target_field, &session);
-            let stream = if scan_v2 {
-                let shared_segments = shared_segment_source(
-                    &segment_sources,
-                    &file.object_meta,
-                    vxf.segment_source(),
-                );
-                if let Some(filter) = &native_filter {
-                    let pruning_vxf = vxf
-                        .clone()
-                        .with_segment_source(Arc::clone(&shared_segments));
-                    if pruning_vxf
-                        .can_prune_bound_async(filter)
-                        .await
-                        .unwrap_or(false)
-                    {
+
+            if let Some(filter) = &native_filter
+                && pruning_vxf
+                    .can_prune_bound_async(filter)
+                    .await
+                    .unwrap_or(false)
+            {
+                return Ok(stream::empty().boxed());
+            }
+
+            // 0-column exact count fast path (e.g. `SELECT count(*) FROM t WHERE <indexed_pred>`):
+            // when no columns are projected and no residual filter or byte range slice applies,
+            // ask the layout reader for an exact index-backed row count before creating splits.
+            if stream_schema.fields().is_empty()
+                && output_schema.fields().is_empty()
+                && residual_filter.is_none()
+                && byte_range.is_none()
+                && limit.is_none()
+                && file.extensions.get::<VortexAccessPlan>().is_none()
+            {
+                let exact_count = match &native_filter {
+                    None => Some(vxf.row_count()),
+                    Some(filter) if has_indexed => {
+                        let layout_reader =
+                            shared_layout_reader(&layout_readers, &file.object_meta, &pruning_vxf)?;
+                        match layout_reader.exact_row_count(filter) {
+                            Ok(Some(fut)) => Some(fut.await.map_err(|e| {
+                                exec_datafusion_err!(
+                                    "Exact index count failed in {}: {e}",
+                                    file.path()
+                                )
+                            })?),
+                            _ => None,
+                        }
+                    }
+                    Some(_) => None,
+                };
+                if let Some(count) = exact_count {
+                    if count == 0 {
                         return Ok(stream::empty().boxed());
                     }
+                    let batch = RecordBatch::try_new_with_options(
+                        Arc::clone(&output_schema),
+                        vec![],
+                        &RecordBatchOptions::new().with_row_count(Some(count as usize)),
+                    )?;
+                    return Ok(stream::once(ready(Ok(batch))).boxed());
                 }
+            }
+
+            let stream = if use_v2 {
                 let mut scan_file = vxf.scan_file();
                 scan_file.segments = shared_segments;
                 scan_file.cache = Some(shared_scan_cache(&scan_caches, &file.object_meta));
@@ -617,7 +663,8 @@ impl FileOpener for VortexOpener {
                 Ok(driver.run_prepared(scan, map_batch))
             } else {
                 // Share V1 layout readers across partitions of the same file generation.
-                let layout_reader = shared_layout_reader(&layout_readers, &file.object_meta, &vxf)?;
+                let layout_reader =
+                    shared_layout_reader(&layout_readers, &file.object_meta, &pruning_vxf)?;
 
                 let mut scan_builder = ScanBuilder::new(vxf.session().clone(), layout_reader)
                     .with_projection(scan_projection)
@@ -630,6 +677,13 @@ impl FileOpener for VortexOpener {
                     && residual_filter.is_none()
                 {
                     scan_builder = scan_builder.with_limit(limit);
+                } else if has_indexed && byte_range.is_none() {
+                    // When scanning a full indexed file without a row limit, avoid fragmenting
+                    // splits on the unprojected indexed column's data chunks so companion columns
+                    // coalesce cleanly into single object-store reads.
+                    scan_builder = scan_builder
+                        .with_split_by(SplitBy::RowCount(2_097_152))
+                        .with_concurrency(scan_concurrency.filter(|&c| c > 0).unwrap_or(32));
                 }
                 // In V1, 0 means use the default concurrency rather than clamping to 1; V2 also accepts zero.
                 if let Some(concurrency) = scan_concurrency.filter(|&concurrency| concurrency > 0) {
@@ -823,16 +877,15 @@ impl VortexOpener {
         file: &PartitionedFile,
         col_idx: usize,
     ) -> DFResult<Option<(u64, ColumnStatistics)>> {
-        if !self.scan_v2
-            || self.limit.is_some()
-            || !self.table_schema.table_partition_cols().is_empty()
-            || !self.projection_pushdown
-        {
+        if self.limit.is_some() || !self.table_schema.table_partition_cols().is_empty() {
             return Ok(None);
         }
         let Some(proj_expr) = self.projection.as_ref().get(col_idx) else {
             return Ok(None);
         };
+        if !self.projection_pushdown && proj_expr.expr.downcast_ref::<df_expr::Column>().is_none() {
+            return Ok(None);
+        }
 
         let vxf = self.open_vortex_file(file).await?;
         let row_count = vxf.row_count();
@@ -962,6 +1015,7 @@ impl VortexOpener {
         let file_metadata_cache = self.file_metadata_cache.clone();
 
         let unified_file_schema = Arc::clone(self.table_schema.file_schema());
+        let layout_readers = Arc::clone(&self.layout_readers);
         let segment_sources = Arc::clone(&self.segment_sources);
         let scan_caches = Arc::clone(&self.scan_caches);
         let file_schemas = Arc::clone(&self.file_schemas);
@@ -1146,6 +1200,13 @@ impl VortexOpener {
                     })
                     .map(|(_, expression)| expression.clone()),
             );
+            let shared_segments =
+                shared_segment_source(&segment_sources, &file.object_meta, vxf.segment_source());
+            let pruning_vxf = vxf
+                .clone()
+                .with_segment_source(Arc::clone(&shared_segments));
+            let native_filters =
+                simplify_tautological_conjuncts(&pruning_vxf, native_filters).await;
             let native_filter = and_collect(native_filters)
                 .map(|filter| filter.bind(vxf.dtype())?.optimize_recursive())
                 .transpose()
@@ -1213,19 +1274,43 @@ impl VortexOpener {
                 })
                 .transpose()?;
 
-            let shared_segments =
-                shared_segment_source(&segment_sources, &file.object_meta, vxf.segment_source());
-            if let Some(filter) = &native_filter {
-                let pruning_vxf = vxf
-                    .clone()
-                    .with_segment_source(Arc::clone(&shared_segments));
-                if pruning_vxf
+            if let Some(filter) = &native_filter
+                && pruning_vxf
                     .can_prune_bound_async(filter)
                     .await
                     .unwrap_or(false)
-                {
-                    return Ok(stream::empty().boxed());
+            {
+                return Ok(stream::empty().boxed());
+            }
+
+            if layout_contains_indexed(vxf.footer().layout()) {
+                let layout_reader =
+                    shared_layout_reader(&layout_readers, &file.object_meta, &pruning_vxf)?;
+                let mut scan_builder = ScanBuilder::new(vxf.session().clone(), layout_reader)
+                    .with_projection(scan_projection)
+                    .with_some_filter(native_filter);
+                if let Some(vortex_plan) = file.extensions.get::<VortexAccessPlan>() {
+                    scan_builder = vortex_plan.apply_to_builder(scan_builder);
                 }
+                scan_builder = scan_builder
+                    .with_split_by(SplitBy::RowCount(2_097_152))
+                    .with_concurrency(scan_concurrency.filter(|&c| c > 0).unwrap_or(32));
+                let raw_stream = scan_builder
+                    .with_ordered(has_output_ordering)
+                    .into_stream()
+                    .map_err(|e| exec_datafusion_err!("Failed to create Vortex stream: {e}"))?
+                    .map_err(move |e: VortexError| {
+                        DataFusionError::External(Box::new(e.with_context(format!(
+                            "Failed to read Vortex file: {}",
+                            file.object_meta.location
+                        ))))
+                    })
+                    .map_ok(move |chunk| ScanChunk::Vortex {
+                        chunk,
+                        column_indices: Arc::clone(&column_indices),
+                    })
+                    .boxed();
+                return Ok(raw_stream);
             }
 
             let mut scan_file = vxf.scan_file();
@@ -1276,6 +1361,144 @@ impl VortexOpener {
         .in_current_span()
         .boxed())
     }
+
+    /// Evaluates the exact filtered row count of `file` using whole-file pruning and
+    /// [`LayoutReader::exact_row_count`] when available, avoiding any data column reads.
+    pub(crate) async fn exact_filtered_row_count(
+        &self,
+        file: &PartitionedFile,
+    ) -> DFResult<Option<u64>> {
+        if file.range.is_some()
+            || self.limit.is_some()
+            || !self.table_schema.table_partition_cols().is_empty()
+            || file.extensions.get::<VortexAccessPlan>().is_some()
+        {
+            return Ok(None);
+        }
+        let vxf = self.open_vortex_file(file).await?;
+        if vxf.row_count() == 0 {
+            return Ok(Some(0));
+        }
+        let this_file_schema = self.file_physical_schema(file, &vxf)?;
+        let expr_adapter = self.expr_adapter_factory.create(
+            Arc::clone(self.table_schema.file_schema()),
+            Arc::clone(&this_file_schema),
+        )?;
+        let simplifier = PhysicalExprSimplifier::new(&this_file_schema);
+        let (filter, dynamic_filters) = self.split_dynamic_filters();
+        if !dynamic_filters.is_empty() {
+            return Ok(None);
+        }
+        let filter = filter
+            .map(|f| simplifier.simplify(expr_adapter.rewrite(f)?))
+            .transpose()?;
+        let mut native_filters = Vec::new();
+        if let Some(filter) = &filter {
+            for expr in split_conjunction(filter) {
+                match self.expression_converter.try_convert(expr, &this_file_schema)? {
+                    Some(converted) => native_filters.push(converted),
+                    None => return Ok(None),
+                }
+            }
+        }
+        let native_filters = simplify_tautological_conjuncts(&vxf, native_filters).await;
+        let native_filter = and_collect(native_filters)
+            .map(|f| f.bind(vxf.dtype())?.optimize_recursive())
+            .transpose()
+            .map_err(|e| exec_datafusion_err!("Failed to bind filter in {}: {e}", file.path()))?;
+        let Some(filter) = native_filter else {
+            return Ok(Some(vxf.row_count()));
+        };
+        if vxf.can_prune_bound_async(&filter).await.unwrap_or(false) {
+            return Ok(Some(0));
+        }
+        if !layout_contains_indexed(vxf.footer().layout()) {
+            return Ok(None);
+        }
+        let layout_reader = shared_layout_reader(&self.layout_readers, &file.object_meta, &vxf)?;
+        match layout_reader.exact_row_count(&filter) {
+            Ok(Some(fut)) => {
+                let cnt = fut.await.map_err(|e| {
+                    exec_datafusion_err!("Exact index count failed in {}: {e}", file.path())
+                })?;
+                Ok(Some(cnt))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+/// Returns `true` if any layout node in `layout` is a `vortex.indexed` layout.
+pub(crate) fn layout_contains_indexed(layout: &LayoutRef) -> bool {
+    if layout.is::<Indexed>() {
+        return true;
+    }
+    layout
+        .children()
+        .is_ok_and(|children| children.iter().any(layout_contains_indexed))
+}
+
+/// Flatten any nested `Boolean(And)` expressions into atomic conjuncts.
+fn flatten_and_conjuncts(expr: Expression, out: &mut Vec<Expression>) {
+    if expr.as_opt::<vortex::scalar_fn::builtin::boolean::Boolean>()
+        == Some(&vortex::scalar_fn::builtin::operators::BooleanOperator::And)
+    {
+        for child in expr.children().iter() {
+            flatten_and_conjuncts(child.clone(), out);
+        }
+    } else {
+        out.push(expr);
+    }
+}
+
+/// Negate an expression in a form that Vortex's file-level pruning predicate can directly evaluate.
+fn negate_for_pruning(expr: &Expression) -> Expression {
+    if let Some(opts) = expr.as_opt::<Compare>()
+        && expr.children().len() == 2
+    {
+        let inv_op = opts.operator().inverse();
+        let inv_opts = vortex::scalar_fn::builtin::compare::CompareOptions::new(
+            inv_op,
+            opts.compare_mode(),
+        );
+        return vortex::expr::ScalarFnExprExt::new_expr(
+            &Compare,
+            inv_opts,
+            [expr.child(0).clone(), expr.child(1).clone()],
+        );
+    }
+    not(expr.clone())
+}
+
+/// Drops non-nullable conjuncts that are provably tautologically TRUE across the entire file
+/// (i.e., `NOT(conjunct)` is falsified by the file's whole-column statistics).
+pub(crate) async fn simplify_tautological_conjuncts(
+    vxf: &VortexFile,
+    filters: Vec<Expression>,
+) -> Vec<Expression> {
+    let mut flat = Vec::with_capacity(filters.len());
+    for f in filters {
+        flatten_and_conjuncts(f, &mut flat);
+    }
+    let mut kept = Vec::with_capacity(flat.len());
+    for expr in flat {
+        let is_tautology = match expr.clone().bind(vxf.dtype()) {
+            Ok(bound) if !bound.dtype().is_nullable() => {
+                match negate_for_pruning(&expr)
+                    .bind(vxf.dtype())
+                    .and_then(|e| e.optimize_recursive())
+                {
+                    Ok(negated) => vxf.can_prune_bound_async(&negated).await.unwrap_or(false),
+                    Err(_) => false,
+                }
+            }
+            _ => false,
+        };
+        if !is_tautology {
+            kept.push(expr);
+        }
+    }
+    kept
 }
 
 /// A chunk yielded by [`VortexOpener::open_vortex_chunks`].

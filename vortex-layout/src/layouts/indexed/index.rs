@@ -9,6 +9,7 @@ use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use roaring::RoaringBitmap;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -20,6 +21,10 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::Id;
 
+use crate::LayoutReaderRef;
+use crate::LazyReaderChildren;
+use crate::layouts::indexed::IndexSpec;
+use crate::layouts::indexed::IndexedLayout;
 use crate::layouts::indexed::reader::OpenArgs;
 use crate::layouts::indexed::reader::OpenIndex;
 use crate::layouts::indexed::reader::open_index;
@@ -147,6 +152,80 @@ pub trait IndexVTable: 'static + Send + Sync + Debug {
         options: &Self::Options,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<RowLocator>;
+
+    /// Optional multi-stage async probe hook for indexes that span multiple auxiliary children or
+    /// implement custom pruning/counting over their index layout readers.
+    ///
+    /// Returning `Ok(None)` falls back to the standard [`plan`](Self::plan) + [`resolve`](Self::resolve)
+    /// single-stage chunk scan.
+    fn plan_custom(
+        &self,
+        _expr: &BoundExpression,
+        _dtype: &DType,
+        _options: &Self::Options,
+        _ctx: &IndexProbeContext,
+    ) -> VortexResult<Option<CustomIndexPlan>> {
+        Ok(None)
+    }
+}
+
+/// Context passed to [`IndexVTable::plan_custom`], providing access to the enclosing
+/// `vortex.indexed` layout's auxiliary index child readers and session.
+#[derive(Clone)]
+pub struct IndexProbeContext {
+    pub(crate) layout: IndexedLayout,
+    pub(crate) children: Arc<LazyReaderChildren>,
+    pub(crate) session: VortexSession,
+}
+
+impl IndexProbeContext {
+    /// The enclosing `vortex.indexed` layout.
+    pub fn layout(&self) -> &IndexedLayout {
+        &self.layout
+    }
+
+    /// The active [`VortexSession`].
+    pub fn session(&self) -> &VortexSession {
+        &self.session
+    }
+
+    /// Total row count of the indexed data child.
+    pub fn data_row_count(&self) -> u64 {
+        self.layout.row_count()
+    }
+
+    /// Look up an auxiliary index spec by its [`IndexId`].
+    pub fn index_spec(&self, id: &IndexId) -> Option<&IndexSpec> {
+        self.layout.indexes().iter().find(|spec| spec.id() == *id)
+    }
+
+    /// Open (or reuse) the [`LayoutReaderRef`] for an auxiliary index child by its [`IndexId`].
+    pub fn index_reader(&self, id: &IndexId) -> VortexResult<Option<LayoutReaderRef>> {
+        let Some(pos) = self.layout.indexes().iter().position(|spec| spec.id() == *id) else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::clone(self.children.get(pos + 1)?)))
+    }
+}
+
+/// Asynchronous prober returned by [`IndexVTable::plan_custom`].
+pub trait CustomProber: Send + Sync {
+    /// Resolve matching rows in the data child's row space.
+    fn probe_rows(&self) -> BoxFuture<'static, VortexResult<RowLocator>>;
+
+    /// Optional fast path returning the exact count of matching rows without materializing a
+    /// [`RowLocator`] (for example from a term dictionary's `doc_freq`).
+    fn probe_count(&self) -> Option<BoxFuture<'static, VortexResult<u64>>> {
+        None
+    }
+}
+
+/// Plan returned by [`IndexVTable::plan_custom`].
+pub struct CustomIndexPlan {
+    /// Whether the probe result is exact or a superset.
+    pub exactness: IndexExactness,
+    /// The async prober executing this query against the index child layouts.
+    pub prober: Arc<dyn CustomProber>,
 }
 
 /// Shared handle to a registered index kind, erasing its [`IndexVTable`] types.
@@ -288,6 +367,8 @@ pub enum IndexExactness {
 pub enum RowLocator {
     /// Row positions local to the data child.
     Rows(RoaringBitmap),
+    /// Sorted, disjoint half-open `[start, end)` row intervals local to the data child.
+    Runs(Arc<[(u32, u32)]>),
     /// Ids of fixed `block_len`-row blocks, expanded by broadcasting each block's bit across its
     /// rows — the same shape as the zoned reader's per-zone expansion.
     Blocks { block_len: u64, ids: RoaringBitmap },
@@ -299,12 +380,42 @@ impl RowLocator {
         RowLocator::Rows(RoaringBitmap::new())
     }
 
+    /// Exact number of matching rows in `0..row_count`.
+    pub fn count(&self, row_count: u64) -> u64 {
+        match self {
+            RowLocator::Rows(rows) => rows.len(),
+            RowLocator::Runs(runs) => runs.iter().map(|&(s, e)| u64::from(e - s)).sum(),
+            RowLocator::Blocks { block_len, ids } => ids
+                .iter()
+                .map(|b| {
+                    let start = u64::from(b) * *block_len;
+                    let end = (start + *block_len).min(row_count);
+                    end.saturating_sub(start)
+                })
+                .sum(),
+        }
+    }
+
     /// Expand this locator into a mask covering `row_range` of the data child.
     ///
     /// The returned mask has length `row_range.len()` and is *not* intersected with any input
     /// mask; callers do that.
     pub fn mask_for(&self, row_range: &Range<u64>) -> VortexResult<Mask> {
         let len = usize::try_from(row_range.end - row_range.start)?;
+        if len == 0 {
+            return Ok(Mask::new_false(0));
+        }
+        if let RowLocator::Runs(runs) = self {
+            let start = u32::try_from(row_range.start)?;
+            let end = u32::try_from(row_range.end)?;
+            let first = runs.partition_point(|&(_, re)| re <= start);
+            match runs.get(first) {
+                None => return Ok(Mask::new_false(len)),
+                Some(&(rs, _)) if rs >= end => return Ok(Mask::new_false(len)),
+                Some(&(rs, re)) if rs <= start && re >= end => return Ok(Mask::new_true(len)),
+                _ => {}
+            }
+        }
         let mut bits = BitBufferMut::with_capacity(len);
         self.append_to(row_range, &mut bits)?;
         Ok(Mask::from(bits.freeze()))
@@ -326,6 +437,30 @@ impl RowLocator {
                     pos = row + 1;
                 }
                 bits.append_n(false, usize::try_from(row_range.end - pos)?);
+            }
+            // Binary search to the first run ending after `row_range.start` and emit runs directly.
+            RowLocator::Runs(runs) => {
+                let start = u32::try_from(row_range.start)?;
+                let end = u32::try_from(row_range.end)?;
+                let first = runs.partition_point(|&(_, re)| re <= start);
+                let mut pos = start;
+                for &(rs, re) in &runs[first..] {
+                    if rs >= end {
+                        break;
+                    }
+                    let s = rs.max(start);
+                    let e = re.min(end);
+                    if s > pos {
+                        bits.append_n(false, (s - pos) as usize);
+                    }
+                    if e > s {
+                        bits.append_n(true, (e - s) as usize);
+                        pos = e;
+                    }
+                }
+                if end > pos {
+                    bits.append_n(false, (end - pos) as usize);
+                }
             }
             // Broadcast each block's bit across the rows it covers, clipped to `row_range`.
             RowLocator::Blocks { block_len, ids } => {

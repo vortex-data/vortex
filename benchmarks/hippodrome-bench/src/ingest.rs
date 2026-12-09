@@ -28,6 +28,7 @@ use vortex::VortexSessionDefault;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::arrow::ArrowSessionExt;
 use vortex::compressor::BtrBlocksCompressorBuilder;
+use vortex::dtype::FieldPath;
 use vortex::editions::{EditionSessionExt, UNSTABLE};
 use vortex::file::{WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex::io::session::RuntimeSessionExt;
@@ -42,9 +43,8 @@ use vortex::layout::layouts::table::TableStrategy;
 use vortex::session::VortexSession;
 
 use crate::fts::{
-    BuiltIndexedFts, IDX_GROUPS_ID, IDX_POSTINGS_ID, IDX_TERM_BLOCKS_ID, IDX_TERMS_ID,
-    IDX_TRIGRAM_DIR_ID, IDX_TRIGRAMS_ID, TERM_BLOCK_SIZE, build_indexed_fts_configs,
-    register_fts_indexes,
+    BuiltIndexedFts, IDX_POSTINGS_ID, IDX_TERM_BLOCKS_ID, IDX_TERMS_ID, IDX_TRIGRAM_DIR_ID,
+    IDX_TRIGRAMS_ID, TERM_BLOCK_SIZE, build_indexed_fts_configs, register_fts_indexes,
 };
 use crate::s3_io::{build_object_store, upload_file_to_store};
 
@@ -594,9 +594,9 @@ pub async fn run_ingest(
         let s_scope = stored_idx(scope_col);
 
         // 3. Extract flat sort keys & body slices (zero copy for Body strings!).
-        let (svc_dict, svc_ids) = intern_sorted_strings(&slices, s_svc, total_rows);
-        let (sev_dict, sev_ids) = intern_sorted_strings(&slices, s_sev_text, total_rows);
-        let (scope_dict, scope_ids) = intern_sorted_strings(&slices, s_scope, total_rows);
+        let (_svc_dict, svc_ids) = intern_sorted_strings(&slices, s_svc, total_rows);
+        let (_sev_dict, sev_ids) = intern_sorted_strings(&slices, s_sev_text, total_rows);
+        let (_scope_dict, scope_ids) = intern_sorted_strings(&slices, s_scope, total_rows);
 
         let mut sev_nums = Vec::with_capacity(total_rows);
         let mut timestamps = Vec::with_capacity(total_rows);
@@ -626,24 +626,15 @@ pub async fn run_ingest(
                 .then_with(|| timestamps[bi].cmp(&timestamps[ai]))
         });
 
-        // 5. Build all 6 `vortex.indexed` FTS tables as pure Vortex `ArrayRef` chunks!
-        let built_fts: BuiltIndexedFts = build_indexed_fts_configs(
-            &session,
-            svc_dict,
-            &svc_ids,
-            sev_dict,
-            &sev_ids,
-            &sev_nums,
-            scope_dict,
-            &scope_ids,
-            &bodies,
-            &timestamps,
-            &order,
-        )?;
+        // 5. Build the 5 column-scoped `vortex.indexed` FTS tables from ONLY the sorted `Body`
+        //    strings (zero schema assumptions, zero `fts.groups`).
+        let sorted_bodies: Vec<&str> = order.par_iter().map(|&idx| bodies[idx as usize]).collect();
+        let built_fts: BuiltIndexedFts = build_indexed_fts_configs(&sorted_bodies, &session)?;
         let num_terms = built_fts.num_terms;
         let num_term_blocks = built_fts.num_term_blocks;
         let num_posting_runs = built_fts.num_posting_runs;
 
+        drop(sorted_bodies);
         drop(bodies);
         drop(svc_ids);
         drop(sev_ids);
@@ -651,9 +642,9 @@ pub async fn run_ingest(
         drop(sev_nums);
         drop(timestamps);
 
-        // 6. Write genuine `.vortex` file with `vortex.indexed` root layout:
-        //    - child 0 (`data`): all 16 OTel columns with `vortex.zoned.v2` whole-column + 8192-row zone maps
-        //    - children 1..=6 (`index:vortex.idx.fts.*`): pure Vortex FTS tables compressed by Vortex!
+        // 6. Write genuine `.vortex` file with a standard `TableLayout` root:
+        //    - all columns use `vortex.zoned.v2` whole-column + 8192-row zone maps + BtrBlocks compact
+        //    - ONLY the `Body` column is wrapped in `vortex.indexed` with its 5 FTS index children!
         let part_name = format!("part_{part_idx:02}.vortex");
         let local_path: PathBuf = work_dir.join(&part_name);
 
@@ -684,15 +675,7 @@ pub async fn run_ingest(
         });
         let array_stream = ArrayStreamAdapter::new(vortex_dtype, chunk_stream);
 
-        let data_compressor = BtrBlocksCompressorBuilder::from_session(&session)
-            .with_compact()
-            .disable_editions();
-        let data_strategy = WriteStrategyBuilder::from_session(&session)
-            .with_btrblocks_builder(data_compressor)
-            .with_file_stats_zone_maps()
-            .build();
-
-        // Compact chunked Vortex layout strategy for the 6 `vortex.indexed` FTS children
+        // Compact chunked Vortex layout strategy for the 5 `vortex.indexed` FTS children on `Body`
         // (no zone maps on index tables; 32 KiB buffer keeps sibling columns contiguous for 1 S3 GET!).
         let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
         let idx_compressor: Arc<dyn CompressorPlugin> = Arc::new(
@@ -715,11 +698,27 @@ pub async fn run_ingest(
         ));
         let idx_strategy: Arc<dyn LayoutStrategy> = Arc::new(TableStrategy::new(flat, idx_leaf));
 
-        let root_strategy: Arc<dyn LayoutStrategy> = Arc::new(IndexedStrategy::new(
-            data_strategy,
+        let body_compressor = BtrBlocksCompressorBuilder::from_session(&session)
+            .with_compact()
+            .disable_editions();
+        let body_data_strategy = WriteStrategyBuilder::from_session(&session)
+            .with_btrblocks_builder(body_compressor)
+            .with_file_stats_zone_maps()
+            .build();
+        let body_indexed_strategy: Arc<dyn LayoutStrategy> = Arc::new(IndexedStrategy::new(
+            body_data_strategy,
             idx_strategy,
             built_fts.configs,
         ));
+
+        let data_compressor = BtrBlocksCompressorBuilder::from_session(&session)
+            .with_compact()
+            .disable_editions();
+        let root_strategy: Arc<dyn LayoutStrategy> = WriteStrategyBuilder::from_session(&session)
+            .with_btrblocks_builder(data_compressor)
+            .with_file_stats_zone_maps()
+            .with_field_writer(FieldPath::from_name("Body"), body_indexed_strategy)
+            .build();
 
         let mut out_file = tokio::fs::File::create(&local_path).await?;
         let summary = session
@@ -731,7 +730,7 @@ pub async fn run_ingest(
             .await?;
         drop(out_file);
 
-        // Compute exact segment bytes per `vortex.indexed` child from the written Vortex Footer!
+        // Compute exact segment bytes per `vortex.indexed` child on the `Body` column!
         let seg_map = summary.footer().segment_map();
         let child_bytes = |layout: &vortex::layout::LayoutRef| -> Result<u64> {
             let mut sum = 0u64;
@@ -749,16 +748,19 @@ pub async fn run_ingest(
         let mut terms_bytes = 0u64;
         let mut trigrams_bytes = 0u64;
         let mut header_bytes = 0u64;
-        if let Some(indexed) = summary.footer().layout().as_opt::<Indexed>() {
-            let children = summary.footer().layout().children()?;
-            for (i, spec) in indexed.indexes().iter().enumerate() {
-                let sz = child_bytes(&children[i + 1])?;
-                match spec.id().as_ref() {
-                    IDX_POSTINGS_ID => postings_bytes = sz,
-                    IDX_TERMS_ID => terms_bytes = sz,
-                    IDX_TRIGRAMS_ID => trigrams_bytes = sz,
-                    IDX_GROUPS_ID | IDX_TERM_BLOCKS_ID | IDX_TRIGRAM_DIR_ID => header_bytes += sz,
-                    _ => {}
+        let root_children = summary.footer().layout().children()?;
+        for col_layout in &root_children {
+            if let Some(indexed) = col_layout.as_opt::<Indexed>() {
+                let children = col_layout.children()?;
+                for (i, spec) in indexed.indexes().iter().enumerate() {
+                    let sz = child_bytes(&children[i + 1])?;
+                    match spec.id().as_ref() {
+                        IDX_POSTINGS_ID => postings_bytes = sz,
+                        IDX_TERMS_ID => terms_bytes = sz,
+                        IDX_TRIGRAMS_ID => trigrams_bytes = sz,
+                        IDX_TERM_BLOCKS_ID | IDX_TRIGRAM_DIR_ID => header_bytes += sz,
+                        _ => {}
+                    }
                 }
             }
         }

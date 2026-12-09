@@ -2,28 +2,29 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 mod fts;
+mod fts_expr;
 mod ingest;
 mod queries;
 mod s3_io;
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
-use vortex::VortexSessionDefault;
-use vortex::editions::{EditionSessionExt, UNSTABLE};
-use vortex::io::session::RuntimeSessionExt;
-use vortex::session::VortexSession;
 
-use crate::queries::{DEFAULT_TAIL_READ_BYTES, QueryEngine, all_57_queries};
-use crate::s3_io::{CountingObjectStore, IoSnapshot, IoStats, build_object_store, list_vortex_parts};
+use crate::queries::{
+    DEFAULT_TAIL_READ_BYTES, SqlEngine, all_57_queries, format_batches_log_block,
+};
+use crate::s3_io::IoSnapshot;
 
 #[derive(Parser, Debug)]
-#[command(name = "vortex-hippodrome", about = "Vortex SearchBench / Hippodrome 1B S3 benchmark")]
+#[command(
+    name = "vortex-hippodrome",
+    about = "Vortex + DataFusion SearchBench / Hippodrome 1B S3 benchmark"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -31,7 +32,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Ingest a sorted OTel Parquet file into 1-minute `.vortex` files with embedded FTS segments.
+    /// Ingest a sorted OTel Parquet file into 1-minute `.vortex` files with column-scoped FTS
+    /// `vortex.indexed` on `Body`.
     Ingest {
         #[arg(long)]
         input: PathBuf,
@@ -42,7 +44,18 @@ enum Cmd {
         #[arg(long)]
         report_json: Option<PathBuf>,
     },
-    /// Run a single query for N tries in a fresh process (cold try 1, hot tries 2..N).
+    /// Execute an arbitrary SQL query string via DataFusion + Vortex (`otel_logs` table).
+    Sql {
+        #[arg(long)]
+        store: String,
+        #[arg(long)]
+        sql: String,
+        #[arg(long, default_value_t = false)]
+        explain: bool,
+        #[arg(long, default_value_t = DEFAULT_TAIL_READ_BYTES)]
+        tail_bytes: u64,
+    },
+    /// Run a single benchmark query for N tries in a fresh process (cold try 1, hot tries 2..N).
     RunQuery {
         #[arg(long)]
         store: String,
@@ -52,6 +65,8 @@ enum Cmd {
         tries: usize,
         #[arg(long, default_value_t = DEFAULT_TAIL_READ_BYTES)]
         tail_bytes: u64,
+        #[arg(long, default_value_t = false)]
+        explain: bool,
     },
     /// Run all 57 Hippodrome queries, spawning a fresh process (+ optional drop_caches) per query.
     Bench {
@@ -136,11 +151,35 @@ async fn main() -> Result<()> {
                 std::fs::write(&p, serde_json::to_string_pretty(&report)?)?;
             }
         }
+        Cmd::Sql {
+            store,
+            sql,
+            explain,
+            tail_bytes,
+        } => {
+            let engine = SqlEngine::try_new(&store, tail_bytes).await?;
+            if explain {
+                eprintln!("{}", engine.explain_sql(&sql).await?);
+            }
+            engine.stats.reset();
+            let t0 = Instant::now();
+            let batches = engine.execute_sql(&sql).await?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let io = engine.stats.snapshot();
+            let (rows, block) = format_batches_log_block(0, &batches);
+            print!("{block}");
+            eprintln!(
+                "[sql] {rows} rows in {ms:.1} ms ({} GETs, {:.2} MiB)",
+                io.get_requests,
+                io.get_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
         Cmd::RunQuery {
             store,
             query,
             tries,
             tail_bytes,
+            explain,
         } => {
             let specs = all_57_queries();
             let spec = specs
@@ -148,23 +187,10 @@ async fn main() -> Result<()> {
                 .find(|q| q.id == query)
                 .ok_or_else(|| anyhow::anyhow!("unknown query id Q{query}"))?;
 
-            let session = VortexSession::default().with_tokio();
-            session.enable_edition(UNSTABLE)?;
-            fts::register_fts_indexes(&session);
-
-            let (raw_store, prefix) = build_object_store(&store)?;
-            let stats = Arc::new(IoStats::default());
-            let counting = Arc::new(CountingObjectStore::new(raw_store, Arc::clone(&stats)));
-            let counting_dyn: Arc<dyn object_store::ObjectStore> = counting.clone();
-
-            // Discover part list & file sizes during engine startup (before query timing).
-            let parts = list_vortex_parts(&counting_dyn, &prefix).await?;
-            let engine = Arc::new(QueryEngine::new(
-                session,
-                Arc::clone(&counting),
-                parts,
-                tail_bytes,
-            ));
+            let engine = SqlEngine::try_new(&store, tail_bytes).await?;
+            if explain {
+                eprintln!("{}", engine.explain_sql(spec.sql).await?);
+            }
 
             let mut tries_ms = Vec::with_capacity(tries);
             let mut cold_io = IoSnapshot::default();
@@ -173,17 +199,24 @@ async fn main() -> Result<()> {
             let mut row_count = 0usize;
 
             for t in 0..tries {
-                stats.reset();
+                engine.stats.reset();
                 let t0 = Instant::now();
-                let res = engine.execute(spec).await?;
+                let batches = engine.execute_sql(spec.sql).await?;
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                let io = stats.snapshot();
+                let io = engine.stats.snapshot();
                 tries_ms.push(ms);
                 if t == 0 {
                     cold_io = io;
-                    row_count = res.row_count();
-                    first_log = res.format_log_block(spec.id);
-                } else if t == 1 || ms < tries_ms[1..t].iter().copied().fold(f64::INFINITY, f64::min) {
+                    let (rc, block) = format_batches_log_block(spec.id, &batches);
+                    row_count = rc;
+                    first_log = block;
+                } else if t == 1
+                    || ms
+                        < tries_ms[1..t]
+                            .iter()
+                            .copied()
+                            .fold(f64::INFINITY, f64::min)
+                {
                     hot_io = io;
                 }
             }

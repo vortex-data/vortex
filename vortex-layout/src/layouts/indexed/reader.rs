@@ -42,8 +42,10 @@ use crate::RowSplits;
 use crate::SplitRange;
 use crate::layouts::indexed::IndexSpec;
 use crate::layouts::indexed::IndexedLayout;
+use crate::layouts::indexed::index::CustomProber;
 use crate::layouts::indexed::index::IndexExactness;
 use crate::layouts::indexed::index::IndexId;
+use crate::layouts::indexed::index::IndexProbeContext;
 use crate::layouts::indexed::index::IndexVTable;
 use crate::layouts::indexed::index::RowLocator;
 use crate::layouts::is_shared_future_usable;
@@ -229,6 +231,7 @@ fn open_indexes(
             layout.children().child_row_count(slot),
         );
         let opened = vtable.open_reader(OpenArgs {
+            layout: layout.clone(),
             spec,
             slot,
             dtype: layout.dtype(),
@@ -250,6 +253,7 @@ fn open_indexes(
 
 /// What a kind needs to open one of its indexes for reading.
 pub(crate) struct OpenArgs<'a> {
+    layout: IndexedLayout,
     spec: &'a IndexSpec,
     /// The index child's slot in the layout's children.
     slot: usize,
@@ -278,6 +282,7 @@ pub(crate) fn open_index<V: IndexVTable>(
     }
     Ok(Some(Arc::new(TypedOpenIndex {
         id: args.spec.id(),
+        layout: args.layout,
         vtable,
         options: Arc::new(options),
         dtype: args.dtype.clone(),
@@ -295,6 +300,7 @@ type SharedChunk<C> = Shared<BoxFuture<'static, SharedVortexResult<Arc<C>>>>;
 
 struct TypedOpenIndex<V: IndexVTable> {
     id: IndexId,
+    layout: IndexedLayout,
     vtable: Arc<V>,
     options: Arc<V::Options>,
     dtype: DType,
@@ -356,6 +362,26 @@ impl<V: IndexVTable> TypedOpenIndex<V> {
 
 impl<V: IndexVTable> OpenIndex for TypedOpenIndex<V> {
     fn claim(self: Arc<Self>, expr: &BoundExpression) -> VortexResult<Option<Claim>> {
+        let probe_ctx = IndexProbeContext {
+            layout: self.layout.clone(),
+            children: Arc::clone(&self.children),
+            session: self.session.clone(),
+        };
+        if let Some(custom_plan) =
+            self.vtable
+                .plan_custom(expr, &self.dtype, &self.options, &probe_ctx)?
+        {
+            trace!(index = %self.id, %expr, "index claimed expression via custom prober");
+            return Ok(Some(Claim {
+                exactness: custom_plan.exactness,
+                partitions: Arc::clone(&self.partitions),
+                prober: Arc::new(CustomProberAdapter {
+                    prober: custom_plan.prober,
+                }),
+                probes: DashMap::default(),
+            }));
+        }
+
         let Some(plan) = self
             .vtable
             .plan(expr, &self.dtype, &self.index_dtype, &self.options)?
@@ -380,6 +406,28 @@ impl<V: IndexVTable> OpenIndex for TypedOpenIndex<V> {
 /// Probes one claim's partitions: one expression against one opened index.
 trait Prober: Send + Sync {
     fn probe(&self, partition: usize) -> VortexResult<SharedProbe>;
+
+    fn probe_count(&self, _partition: usize) -> Option<BoxFuture<'static, VortexResult<u64>>> {
+        None
+    }
+}
+
+struct CustomProberAdapter {
+    prober: Arc<dyn CustomProber>,
+}
+
+impl Prober for CustomProberAdapter {
+    fn probe(&self, _partition: usize) -> VortexResult<SharedProbe> {
+        let fut = self.prober.probe_rows();
+        Ok(async move { Ok(Arc::new(fut.await?)) }
+            .map_err(Arc::new)
+            .boxed()
+            .shared())
+    }
+
+    fn probe_count(&self, _partition: usize) -> Option<BoxFuture<'static, VortexResult<u64>>> {
+        self.prober.probe_count()
+    }
 }
 
 struct TypedProber<V: IndexVTable> {
@@ -558,6 +606,30 @@ impl Claim {
         let claim = Arc::clone(self);
         Ok(async move {
             let mut resolved = resolved;
+            // Fast path for unpartitioned (single-partition) indexes: avoid allocating a
+            // `BitBufferMut` when `RowLocator::mask_for` can return `AllTrue`/`AllFalse` directly.
+            if parts.len() == 1 {
+                let (local, selected, part) = parts.into_iter().next().unwrap();
+                return match part {
+                    Part::Fill(true) => Ok(Mask::new_true(len)),
+                    Part::Fill(false) => Ok(Mask::new_false(len)),
+                    Part::Probe(probe) => {
+                        let locator = probe.await.map_err(VortexError::from)?;
+                        locator.mask_for(&local)
+                    }
+                    Part::Deferred(partition) => {
+                        let mask = match resolved.take() {
+                            Some(mask) => mask,
+                            None => selection.clone().await?,
+                        };
+                        if mask.slice(selected).all_false() {
+                            return Ok(Mask::new_false(len));
+                        }
+                        let locator = claim.probe(partition)?.await.map_err(VortexError::from)?;
+                        locator.mask_for(&local)
+                    }
+                };
+            }
             let mut bits = BitBufferMut::with_capacity(len);
             for (local, selected, part) in parts {
                 let probe = match part {
@@ -640,13 +712,27 @@ impl LayoutReader for IndexedReader {
         expr: &BoundExpression,
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
+        let Some(claims) = self.claims(expr)? else {
+            return self
+                .data_child()?
+                .pruning_evaluation(row_range, expr, mask);
+        };
+
+        // If an exact index claim covers the entire `row_range`, it already yields the exact
+        // matching rows without needing to touch the data child's zone maps at all.
+        if let Some(exact) = &claims.exact
+            && exact.partitions.covers(row_range)
+        {
+            let exact_mask = exact.mask(row_range, MaskFuture::ready(mask.clone()))?;
+            let len = mask.len();
+            return Ok(MaskFuture::new(len, async move {
+                Ok(mask.bitand(&exact_mask.await?))
+            }));
+        }
+
         let data_eval = self
             .data_child()?
             .pruning_evaluation(row_range, expr, mask.clone())?;
-
-        let Some(claims) = self.claims(expr)? else {
-            return Ok(data_eval);
-        };
         let masks = claims
             .pruning
             .iter()
@@ -712,5 +798,40 @@ impl LayoutReader for IndexedReader {
     ) -> VortexResult<ArrayFuture> {
         self.data_child()?
             .projection_evaluation(row_range, expr, mask)
+    }
+
+    fn exact_row_count(
+        &self,
+        expr: &BoundExpression,
+    ) -> VortexResult<Option<BoxFuture<'static, VortexResult<u64>>>> {
+        let full = 0..self.row_count();
+        let Some(exact) = self.claims(expr)?.and_then(|claims| claims.exact) else {
+            return Ok(None);
+        };
+        if !exact.partitions.covers(&full) {
+            return Ok(None);
+        }
+        let parts: Vec<usize> = exact.partitions.overlapping(&full).collect();
+        if parts.len() == 1
+            && let Some(count_fut) = exact.prober.probe_count(parts[0])
+        {
+            return Ok(Some(count_fut));
+        }
+        let mut part_probes = Vec::with_capacity(parts.len());
+        for part in parts {
+            let rows = exact.partitions.data_rows(part);
+            part_probes.push((rows.end - rows.start, exact.probe(part)?));
+        }
+        Ok(Some(
+            async move {
+                let mut total = 0u64;
+                for (len, probe) in part_probes {
+                    let locator = probe.await.map_err(VortexError::from)?;
+                    total += locator.count(len);
+                }
+                Ok(total)
+            }
+            .boxed(),
+        ))
     }
 }

@@ -16,11 +16,20 @@ async-trait = "0.1"
 bytes = "1.10"
 chrono = "0.4"
 clap = { version = "4.5", features = ["derive"] }
+datafusion = { version = "56.0.0", default-features = false, features = ["sql", "datetime_expressions", "nested_expressions", "string_expressions"] }
+datafusion-common = "56.0.0"
+datafusion-datasource = { version = "56.0.0", default-features = false }
+datafusion-execution = "56.0.0"
+datafusion-expr = "56.0.0"
+datafusion-physical-expr = "56.0.0"
+datafusion-physical-optimizer = "56.0.0"
+datafusion-physical-plan = "56.0.0"
 futures = "0.3.31"
 libc = "0.2"
 object_store = { version = "0.14.2", features = ["aws"] }
 parquet = { version = "60.1.0", features = ["arrow"] }
 rayon = "1.10"
+regex = "1.12"
 roaring = "0.11.4"
 rustc-hash = "2.1.1"
 serde = { version = "1.0.221", features = ["derive"] }
@@ -28,6 +37,7 @@ serde_json = "1.0.138"
 tokio = { version = "1.52", features = ["full"] }
 url = "2.5"
 vortex = { path = "../../vortex", features = ["files", "tokio", "object_store", "zstd"] }
+vortex-datafusion = { path = "../../vortex-datafusion" }
 
 [profile.release]
 opt-level = 3

@@ -216,7 +216,9 @@ impl VortexPartialAggregateExec {
         let group_exprs = agg.group_expr().expr();
         let plan = match group_exprs {
             [(g0, _)] => {
-                let col_idx = match_column(g0.as_ref())?;
+                let Some(col_idx) = match_column_opt(g0.as_ref()) else {
+                    return Ok(None);
+                };
                 let output_type = output_schema.field(0).data_type().clone();
                 if !matches!(output_type, DataType::Utf8View | DataType::Utf8) {
                     return Ok(None);
@@ -237,7 +239,9 @@ impl VortexPartialAggregateExec {
                 if !aggs.iter().all(|a| matches!(a, AggSpec::CountAll)) {
                     return Ok(None);
                 }
-                let col0 = match_column(g0.as_ref())?;
+                let Some(col0) = match_column_opt(g0.as_ref()) else {
+                    return Ok(None);
+                };
                 let type0 = output_schema.field(0).data_type().clone();
                 if !matches!(type0, DataType::Utf8View | DataType::Utf8)
                     || !matches!(
@@ -300,10 +304,6 @@ impl VortexPartialAggregateExec {
 fn match_column_opt(expr: &dyn PhysicalExpr) -> Option<usize> {
     expr.downcast_ref::<df_expr::Column>()
         .map(df_expr::Column::index)
-}
-
-fn match_column(expr: &dyn PhysicalExpr) -> DFResult<usize> {
-    match_column_opt(expr).ok_or_else(|| exec_datafusion_err!("expected column"))
 }
 
 /// Matches `date_part('HOUR', to_timestamp_micros(col))`.
@@ -1752,6 +1752,20 @@ fn ingest_pair_columns(
     if arr0.is_empty() {
         return Ok(());
     }
+    if let (Some(c0), Some(c1)) = (arr0.as_opt::<Constant>(), arr1.as_opt::<Constant>()) {
+        let k0 = if c0.scalar().is_null() {
+            None
+        } else {
+            c0.scalar().as_utf8().value().map(|s| s.as_str().to_owned())
+        };
+        let k1 = if c1.scalar().is_null() {
+            None
+        } else {
+            c1.scalar().as_utf8().value().map(|s| s.as_str().to_owned())
+        };
+        *fallback.entry((k0, k1)).or_insert(0) += arr0.len() as i64;
+        return Ok(());
+    }
     if let Some(c0) = arr0.as_opt::<Chunked>() {
         let mut off = 0usize;
         for p0 in c0.chunks() {
@@ -1785,6 +1799,101 @@ fn ingest_pair_columns(
 
     let d0 = try_unwrap_dict(arr0.clone(), ctx).map_err(|e| exec_datafusion_err!("{e}"))?;
     let d1 = try_unwrap_dict(arr1.clone(), ctx).map_err(|e| exec_datafusion_err!("{e}"))?;
+    // Fast path for `(Constant, Dict)` or `(Dict, Constant)`: count dict codes in O(unique codes)
+    // without canonicalizing millions of strings!
+    let count_dict_with_const = |const_key: Option<String>,
+                                 dict: DictView,
+                                 const_is_first: bool,
+                                 fallback: &mut HashMap<(Option<String>, Option<String>), i64>,
+                                 ctx: &mut ExecutionCtx|
+     -> DFResult<()> {
+        let len = dict.codes.len();
+        let v_len = dict.values.len();
+        let c_prim = dict
+            .codes
+            .execute::<PrimitiveArray>(ctx)
+            .map_err(|e| exec_datafusion_err!("{e}"))?;
+        let mut valid = c_prim
+            .validity()
+            .and_then(|v| v.execute_mask(len, ctx))
+            .map_err(|e| exec_datafusion_err!("{e}"))?;
+        if let Some(em) = dict.extra_mask {
+            valid = valid & &em;
+        }
+        let mut counts: HashMap<u32, i64> = HashMap::default();
+        let mut null_cnt: i64 = 0;
+        if valid.all_true() {
+            match_each_integer_ptype!(c_prim.ptype(), |P| {
+                for &code in c_prim.as_slice::<P>() {
+                    *counts.entry(code as u32).or_insert(0) += 1;
+                }
+            });
+        } else {
+            match_each_integer_ptype!(c_prim.ptype(), |P| {
+                let slice = c_prim.as_slice::<P>();
+                for (i, &code) in slice.iter().enumerate() {
+                    if valid.value(i) {
+                        *counts.entry(code as u32).or_insert(0) += 1;
+                    } else {
+                        null_cnt += 1;
+                    }
+                }
+            });
+        }
+        let values_vbv = dict
+            .values
+            .execute::<vortex::array::arrays::VarBinViewArray>(ctx)
+            .map_err(|e| exec_datafusion_err!("{e}"))?;
+        let v_valid = values_vbv
+            .validity()
+            .and_then(|v| v.execute_mask(v_len, ctx))
+            .map_err(|e| exec_datafusion_err!("{e}"))?;
+        for (code, cnt) in counts {
+            let idx = code as usize;
+            let s = if v_valid.value(idx) {
+                Some(
+                    std::str::from_utf8(values_vbv.bytes_at(idx).as_slice())
+                        .map_err(|e| exec_datafusion_err!("{e}"))?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+            let pair = if const_is_first {
+                (const_key.clone(), s)
+            } else {
+                (s, const_key.clone())
+            };
+            *fallback.entry(pair).or_insert(0) += cnt;
+        }
+        if null_cnt > 0 {
+            let pair = if const_is_first {
+                (const_key, None)
+            } else {
+                (None, const_key)
+            };
+            *fallback.entry(pair).or_insert(0) += null_cnt;
+        }
+        Ok(())
+    };
+    if let (Some(c0), Some(d1)) = (arr0.as_opt::<Constant>(), d1) {
+        let k0 = if c0.scalar().is_null() {
+            None
+        } else {
+            c0.scalar().as_utf8().value().map(|s| s.as_str().to_owned())
+        };
+        return count_dict_with_const(k0, d1, true, fallback, ctx);
+    }
+    let d1 = try_unwrap_dict(arr1.clone(), ctx).map_err(|e| exec_datafusion_err!("{e}"))?;
+    if let (Some(d0), Some(c1)) = (d0, arr1.as_opt::<Constant>()) {
+        let k1 = if c1.scalar().is_null() {
+            None
+        } else {
+            c1.scalar().as_utf8().value().map(|s| s.as_str().to_owned())
+        };
+        return count_dict_with_const(k1, d0, false, fallback, ctx);
+    }
+    let d0 = try_unwrap_dict(arr0.clone(), ctx).map_err(|e| exec_datafusion_err!("{e}"))?;
     if let (Some(d0), Some(d1)) = (d0, d1) {
         let same = active.as_ref().is_some_and(|a| {
             ArrayRef::ptr_eq(&a.values0, &d0.values) && ArrayRef::ptr_eq(&a.values1, &d1.values)
