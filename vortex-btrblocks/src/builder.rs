@@ -84,6 +84,7 @@ impl CompressionMode {
                     boolean::BoolSparseScheme.id(),
                     integer::SparseScheme.id(),
                     integer::IntRLEScheme.id(),
+                    integer::VORTEX_DELTA_SCHEME.id(),
                     float::FloatRLEScheme.id(),
                     float::NullDominatedSparseScheme.id(),
                     string::NullDominatedSparseScheme.id(),
@@ -668,6 +669,48 @@ mod tests {
                 preview
             );
         }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::core(false, false)]
+    #[case::preview(true, false)]
+    #[case::unstable(false, true)]
+    fn vortex_delta_follows_unstable_edition(
+        #[case] preview: bool,
+        #[case] unstable: bool,
+    ) -> VortexResult<()> {
+        let session = VortexSession::empty();
+        vortex_delta::initialize(&session);
+        for family in EDITION_FAMILIES {
+            session.editions().declare_family(family)?;
+        }
+        for declaration in EDITION_DECLARATIONS {
+            session.register_edition(declaration)?;
+        }
+        session.enable_edition(CORE_2026_08_3)?;
+        if preview {
+            session.enable_edition(PREVIEW_2026_11_0)?;
+        }
+        if unstable {
+            session.enable_edition(UNSTABLE)?;
+        }
+
+        let builder = BtrBlocksCompressorBuilder::from_session(&session);
+        let vdelta = integer::VORTEX_DELTA_SCHEME.id();
+        for preset in [builder.clone(), builder.clone().with_compact()] {
+            assert_eq!(
+                preset.allowed_schemes().iter().any(|s| s.id() == vdelta),
+                unstable
+            );
+        }
+        assert!(
+            !builder
+                .only_cuda_compatible()
+                .allowed_schemes()
+                .iter()
+                .any(|s| s.id() == vdelta)
+        );
         Ok(())
     }
 
