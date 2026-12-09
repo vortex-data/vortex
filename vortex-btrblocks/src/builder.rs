@@ -72,6 +72,10 @@ impl CompressionMode {
             Self::Compact => {
                 #[cfg(feature = "zstd")]
                 excluded.push(binary::ZstdBuffersScheme.id());
+                // Pco compresses integers smaller than Pow2Bin, but Pow2Bin's sampled estimate can
+                // still win the selection (statpopgen grows by 15% when it does).
+                #[cfg(feature = "pco")]
+                excluded.push(integer::Pow2BinScheme::default().id());
             }
             Self::Cuda => {
                 // Keep ALP-RD, which has a CUDA decoder; FSST, which has a CUDA decoder and direct
@@ -92,6 +96,7 @@ impl CompressionMode {
                     binary::VarBinScheme.id(),
                     // No CUDA decoder for PIVCO wavelet trees yet.
                     integer::PivcoScheme.id(),
+                    integer::Pow2BinScheme::default().id(),
                 ]);
                 // Both binary Zstd schemes are kept. Buffer-level compression preserves binary
                 // arrays' buffer layout for zero-conversion GPU decompression, but belongs to the
@@ -697,12 +702,15 @@ mod tests {
 
         let builder = BtrBlocksCompressorBuilder::from_session(&session);
         let pivco = integer::PivcoScheme.id();
-        let has = |preset: &BtrBlocksCompressorBuilder| {
-            preset.allowed_schemes().iter().any(|s| s.id() == pivco)
+        let pow2bin = integer::Pow2BinScheme::default().id();
+        let has = |preset: &BtrBlocksCompressorBuilder, id| {
+            preset.allowed_schemes().iter().any(|s| s.id() == id)
         };
-        assert_eq!(has(&builder), unstable);
-        assert_eq!(has(&builder.clone().with_compact()), unstable);
-        assert!(!has(&builder.only_cuda_compatible()));
+        assert_eq!(has(&builder, pivco), unstable);
+        assert_eq!(has(&builder.clone().with_compact(), pivco), unstable);
+        assert!(!has(&builder.clone().only_cuda_compatible(), pivco));
+        assert_eq!(has(&builder, pow2bin), unstable);
+        assert!(!has(&builder.only_cuda_compatible(), pow2bin));
         Ok(())
     }
 
