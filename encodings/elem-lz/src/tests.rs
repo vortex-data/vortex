@@ -562,3 +562,82 @@ fn property_random_distributions_roundtrip_and_compare() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn pivco_compressed_sequence_buffers_roundtrip_and_compare() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // Generate many sequences (> 500) with skewed token/offset distributions so PIVCO shrinks
+    // sequence buffers by >= 10% and sets `compressed_buffers_mask != 0`.
+    let mut vals = Vec::with_capacity(8192);
+    for block in 0..512u32 {
+        // 1 unique literal + 15-element match at rep1/u8 offset -> skewed tokens & off_kinds.
+        vals.push(block.wrapping_mul(2654435761));
+        for k in 0..15u32 {
+            vals.push((k % 5) + 100);
+        }
+    }
+    let prim = PrimitiveArray::from_iter(vals.clone());
+    let enc = ElemLZ::encode(&prim, &mut ctx)?;
+    assert_ne!(
+        enc.data().compressed_buffers_mask(),
+        0,
+        "expected at least one sequence buffer to be PIVCO-compressed"
+    );
+
+    // Full execute roundtrip
+    assert_arrays_eq!(
+        enc.clone().into_array(),
+        prim.clone().into_array(),
+        &mut ctx
+    );
+
+    // Plugin serde roundtrip preserves compressed_buffers_mask and decodes identically
+    let rt = roundtrip_plugin(&enc.clone().into_array())?;
+    let rt_elem = rt.as_opt::<ElemLZ>().expect("expected ElemLZ after serde");
+    assert_eq!(
+        rt_elem.data().compressed_buffers_mask(),
+        enc.data().compressed_buffers_mask()
+    );
+    assert_arrays_eq!(rt.clone(), prim.clone().into_array(), &mut ctx);
+
+    // Slice + scalar_at + CompareKernel on PIVCO-compressed sequence buffers
+    let sliced = ElemLZ::slice(rt_elem, 37..4099)?.expect("ElemLZ slice should succeed");
+    assert_arrays_eq!(sliced, prim.clone().into_array().slice(37..4099)?, &mut ctx);
+
+    let rhs = ConstantArray::new(102u32, vals.len()).into_array();
+    let got = rt.compare(rhs.clone(), CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
+    let exp = prim
+        .into_array()
+        .compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(got, exp, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn overlapping_periodic_matches_decode_exact() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    for period in [2usize, 3, 5, 7, 13] {
+        let mut vals = Vec::with_capacity(2048);
+        for i in 0..2048 {
+            vals.push(((i % period) as u32) * 1000 + 7);
+        }
+        let prim = PrimitiveArray::from_iter(vals);
+        check_roundtrip_prim(prim, &mut ctx)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn probe_elem_lz_fast_distinguishes_compressible_and_random() {
+    let compressible: Vec<u32> = (0..1024).map(|i| ((i % 8) as u32) * 10_000 + 1).collect();
+    let p_comp = crate::probe_elem_lz_fast(&compressible);
+    assert!(p_comp.num_lits < 64);
+    assert!(p_comp.num_matches >= 1);
+    assert!(p_comp.matched_elems as f64 / p_comp.num_matches as f64 >= 2.5);
+
+    let mut rng = StdRng::seed_from_u64(0x1234_5678);
+    let random: Vec<u32> = (0..1024).map(|_| rng.random()).collect();
+    let p_rand = crate::probe_elem_lz_fast(&random);
+    assert_eq!(p_rand.num_lits, 1024);
+    assert_eq!(p_rand.num_matches, 0);
+}

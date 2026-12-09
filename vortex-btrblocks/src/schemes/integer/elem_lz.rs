@@ -20,8 +20,8 @@ use vortex_compressor::scheme::DeferredEstimate;
 use vortex_compressor::scheme::DescendantExclusion;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_elem_lz::ElemLZ;
-use vortex_elem_lz::compress_elem_lz;
 use vortex_elem_lz::elem_lz_id;
+use vortex_elem_lz::probe_elem_lz_fast;
 use vortex_error::VortexResult;
 
 use super::IntRLEScheme;
@@ -39,11 +39,15 @@ const MIN_ELEM_LZ_LEN: usize = 1024;
 
 /// Number of elements probed in `expected_compression_ratio` to quickly reject incompressible
 /// columns without paying full sample-cascade cost.
-const PROBE_LEN: usize = 4096;
+const PROBE_LEN: usize = 1024;
 
-/// Maximum ratio of `ElemLZ` estimated size to bit-packed literals-only size (~18% savings gate
+/// Maximum ratio of `ElemLZ` estimated size to bit-packed literals-only size (~22% savings gate
 /// so ElemLZ does not slow down queries for tiny size wins).
-const MAX_REL_RATIO: f64 = 0.82;
+const MAX_REL_RATIO: f64 = 0.78;
+
+/// Minimum average match length (in elements) required to pick `ElemLZ`, avoiding columns with
+/// huge sequence counts of tiny 2-element matches that hurt decode throughput.
+const MIN_AVG_MATCH_LEN: f64 = 2.5;
 
 /// Element-aligned LZ77 integer scheme (`vortex.int.elem_lz`).
 ///
@@ -102,19 +106,31 @@ impl Scheme for ElemLZScheme {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         }
 
+        let stats = data.integer_stats(exec_ctx);
+        let range = stats.erased().max_minus_min();
+        if range == 0 {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+
         let prim = data.array_as_primitive();
         let probe_len = prim.len().min(PROBE_LEN);
-        let (num_lits, seq_bytes) = match_each_integer_ptype!(prim.ptype(), |T| {
-            let (lits, seq) = compress_elem_lz(&prim.as_slice::<T>()[..probe_len]);
-            (lits.len(), seq.total_bytes())
+        let probe = match_each_integer_ptype!(prim.ptype(), |T| {
+            probe_elem_lz_fast(&prim.as_slice::<T>()[..probe_len])
         });
 
-        // Require at least ~18% element reduction and ~18% total estimated bit savings over
+        // Skip columns with no matches or tiny average match length (high sequence overhead hurts
+        // decode throughput for negligible size gain).
+        if probe.num_matches == 0
+            || (probe.matched_elems as f64 / probe.num_matches as f64) < MIN_AVG_MATCH_LEN
+        {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+
+        // Require at least ~22% element reduction and ~22% total estimated bit savings over
         // bit-packed literals alone so we don't hurt query speed for marginal gains.
-        let stats = data.integer_stats(exec_ctx);
-        let bp_bits = (64 - stats.erased().max_minus_min().leading_zeros()).max(1) as f64;
-        let lit_frac = num_lits as f64 / probe_len as f64;
-        let seq_bpv = (seq_bytes * 8) as f64 / probe_len as f64;
+        let bp_bits = (64 - range.leading_zeros()).max(1) as f64;
+        let lit_frac = probe.num_lits as f64 / probe_len as f64;
+        let seq_bpv = (probe.seq_bytes * 8) as f64 / probe_len as f64;
         let est_bpv = lit_frac * bp_bits + seq_bpv;
 
         if lit_frac > MAX_REL_RATIO || est_bpv > MAX_REL_RATIO * bp_bits {

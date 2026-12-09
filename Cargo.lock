@@ -11688,6 +11688,7 @@ dependencies = [
 name = "vortex-elem-lz"
 version = "0.1.0"
 dependencies = [
+ "pivco",
  "prost 0.14.6",
  "rand 0.10.4",
  "rstest",

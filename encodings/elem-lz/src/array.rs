@@ -4,11 +4,16 @@
 //! [`ElemLZ`] array definition, [`ElemLZData`], [`VTable`], [`ValidityVTable`], and
 //! [`OperationsVTable`].
 
+use std::cell::RefCell;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::ops::Range;
+
+use pivco::ByteDecoder;
+use pivco::ByteEncoder;
+use pivco::ByteOptions;
 
 use vortex_array::Array;
 use vortex_array::ArrayEq;
@@ -75,6 +80,59 @@ pub struct ElemLZMetadata {
     /// Whether child 1 is a serialized validity bitmap array.
     #[prost(bool, tag = "4")]
     pub has_validity: bool,
+    /// 5-bit mask indicating which of the 5 sequence buffers (`0: tokens`, `1: extra_ll`,
+    /// `2: extra_ml`, `3: off_kinds`, `4: off_bytes`) are PIVCO-compressed.
+    #[prost(uint32, tag = "5")]
+    pub compressed_buffers_mask: u32,
+}
+
+/// Minimum sequence buffer byte length before attempting PIVCO entropy compression.
+const MIN_PIVCO_SEQ_BYTES: usize = 128;
+
+/// Fixed block size for PIVCO-compressed sequence buffers so encoding is identical across platforms.
+const SEQ_PIVCO_BLOCK_SIZE: usize = 16_384;
+
+/// Valid 5-bit mask for `compressed_buffers_mask` (`tokens..=off_bytes`).
+pub(crate) const ALL_SEQ_BUFFERS_MASK: u8 = 0b1_1111;
+
+thread_local! {
+    static PIVCO_ENCODER: RefCell<ByteEncoder> = RefCell::new(ByteEncoder::new());
+    static PIVCO_DECODER: RefCell<ByteDecoder> = RefCell::new(ByteDecoder::new());
+}
+
+fn maybe_compress_seq_buf(raw: Vec<u8>) -> (BufferHandle, bool) {
+    if raw.len() >= MIN_PIVCO_SEQ_BYTES {
+        let opts = ByteOptions::pha()
+            .with_block_size(SEQ_PIVCO_BLOCK_SIZE)
+            .with_segment_blocks(0);
+        let mut compressed = Vec::new();
+        let ok = PIVCO_ENCODER
+            .with_borrow_mut(|enc| enc.compress_into(&raw, opts, &mut compressed))
+            .is_ok();
+        if ok && compressed.len() * 10 <= raw.len() * 9 {
+            return (BufferHandle::new_host(ByteBuffer::from(compressed)), true);
+        }
+    }
+    (BufferHandle::new_host(ByteBuffer::from(raw)), false)
+}
+
+fn decompress_seq_buf(buf: &BufferHandle, is_compressed: bool) -> VortexResult<ByteBuffer> {
+    let raw = buf.to_host_sync();
+    if !is_compressed {
+        return Ok(raw);
+    }
+    let decoded_len = pivco::decompressed_len(raw.as_ref())
+        .map_err(|e| vortex_err!("ElemLZ PIVCO sequence header error: {e}"))?;
+    let mut out = vec![0u8; decoded_len];
+    let written = PIVCO_DECODER
+        .with_borrow_mut(|dec| dec.decompress_into(raw.as_ref(), &mut out))
+        .map_err(|e| vortex_err!("ElemLZ PIVCO sequence decode error: {e}"))?;
+    vortex_ensure_eq!(
+        written,
+        decoded_len,
+        "ElemLZ PIVCO sequence decoded length mismatch"
+    );
+    Ok(ByteBuffer::from(out))
 }
 
 /// An [`ElemLZ`]-encoded Vortex array.
@@ -100,6 +158,7 @@ pub struct ElemLZ;
 pub struct ElemLZData {
     encoded_len: usize,
     offset: usize,
+    compressed_buffers_mask: u8,
     tokens: BufferHandle,
     extra_ll: BufferHandle,
     extra_ml: BufferHandle,
@@ -108,10 +167,12 @@ pub struct ElemLZData {
 }
 
 impl ElemLZData {
-    /// Constructs validated [`ElemLZData`] from raw sequence buffers.
+    /// Constructs validated [`ElemLZData`] from sequence buffers and a 5-bit PIVCO compression mask.
+    #[expect(clippy::too_many_arguments)]
     pub fn try_new(
         encoded_len: usize,
         offset: usize,
+        compressed_buffers_mask: u8,
         tokens: BufferHandle,
         extra_ll: BufferHandle,
         extra_ml: BufferHandle,
@@ -122,9 +183,14 @@ impl ElemLZData {
             offset <= encoded_len,
             "ElemLZ offset {offset} exceeds encoded_len {encoded_len}"
         );
+        vortex_ensure!(
+            compressed_buffers_mask & !ALL_SEQ_BUFFERS_MASK == 0,
+            "ElemLZ compressed_buffers_mask {compressed_buffers_mask:#x} has invalid high bits"
+        );
         Ok(Self {
             encoded_len,
             offset,
+            compressed_buffers_mask,
             tokens,
             extra_ll,
             extra_ml,
@@ -133,17 +199,46 @@ impl ElemLZData {
         })
     }
 
-    /// Creates [`ElemLZData`] from newly compressed sequence buffers.
+    /// Creates [`ElemLZData`] from newly compressed sequence buffers, optionally compressing each
+    /// buffer independently with PIVCO when `len >= 128` and PIVCO shrinks it by at least 10%.
     pub fn from_sequences(encoded_len: usize, seq: CompressedSequences) -> Self {
+        let mut mask = 0u8;
+        let (tokens, c0) = maybe_compress_seq_buf(seq.tokens);
+        let (extra_ll, c1) = maybe_compress_seq_buf(seq.extra_ll);
+        let (extra_ml, c2) = maybe_compress_seq_buf(seq.extra_ml);
+        let (off_kinds, c3) = maybe_compress_seq_buf(seq.off_kinds);
+        let (off_bytes, c4) = maybe_compress_seq_buf(seq.off_bytes);
+        if c0 {
+            mask |= 1 << 0;
+        }
+        if c1 {
+            mask |= 1 << 1;
+        }
+        if c2 {
+            mask |= 1 << 2;
+        }
+        if c3 {
+            mask |= 1 << 3;
+        }
+        if c4 {
+            mask |= 1 << 4;
+        }
         Self {
             encoded_len,
             offset: 0,
-            tokens: BufferHandle::new_host(ByteBuffer::from(seq.tokens)),
-            extra_ll: BufferHandle::new_host(ByteBuffer::from(seq.extra_ll)),
-            extra_ml: BufferHandle::new_host(ByteBuffer::from(seq.extra_ml)),
-            off_kinds: BufferHandle::new_host(ByteBuffer::from(seq.off_kinds)),
-            off_bytes: BufferHandle::new_host(ByteBuffer::from(seq.off_bytes)),
+            compressed_buffers_mask: mask,
+            tokens,
+            extra_ll,
+            extra_ml,
+            off_kinds,
+            off_bytes,
         }
+    }
+
+    /// 5-bit mask indicating which sequence buffers are PIVCO-compressed.
+    #[inline]
+    pub fn compressed_buffers_mask(&self) -> u8 {
+        self.compressed_buffers_mask
     }
 
     /// Total element length of the underlying LZ77 stream.
@@ -208,15 +303,16 @@ impl ElemLZData {
             && self.off_bytes.is_on_host()
     }
 
-    /// Returns a host-resident view over all 5 sequence buffers.
-    pub(crate) fn host_sequences(&self) -> HostSequences {
-        HostSequences {
-            tokens: self.tokens.to_host_sync(),
-            extra_ll: self.extra_ll.to_host_sync(),
-            extra_ml: self.extra_ml.to_host_sync(),
-            off_kinds: self.off_kinds.to_host_sync(),
-            off_bytes: self.off_bytes.to_host_sync(),
-        }
+    /// Returns a host-resident view over all 5 decoded sequence buffers.
+    pub(crate) fn host_sequences(&self) -> VortexResult<HostSequences> {
+        let mask = self.compressed_buffers_mask;
+        Ok(HostSequences {
+            tokens: decompress_seq_buf(&self.tokens, (mask & (1 << 0)) != 0)?,
+            extra_ll: decompress_seq_buf(&self.extra_ll, (mask & (1 << 1)) != 0)?,
+            extra_ml: decompress_seq_buf(&self.extra_ml, (mask & (1 << 2)) != 0)?,
+            off_kinds: decompress_seq_buf(&self.off_kinds, (mask & (1 << 3)) != 0)?,
+            off_bytes: decompress_seq_buf(&self.off_bytes, (mask & (1 << 4)) != 0)?,
+        })
     }
 
     /// Returns a sliced copy of [`ElemLZData`] for `range` within `0..len`.
@@ -233,6 +329,7 @@ impl ElemLZData {
         Ok(Self {
             encoded_len: self.encoded_len,
             offset: new_offset,
+            compressed_buffers_mask: self.compressed_buffers_mask,
             tokens: self.tokens.clone(),
             extra_ll: self.extra_ll.clone(),
             extra_ml: self.extra_ml.clone(),
@@ -262,6 +359,7 @@ impl ElemLZData {
         Ok(Self {
             encoded_len: self.encoded_len,
             offset: self.offset,
+            compressed_buffers_mask: self.compressed_buffers_mask,
             tokens: buffers[0].clone(),
             extra_ll: buffers[1].clone(),
             extra_ml: buffers[2].clone(),
@@ -276,6 +374,7 @@ impl ElemLZData {
             offset: self.offset as u64,
             num_literals: num_literals as u64,
             has_validity,
+            compressed_buffers_mask: u32::from(self.compressed_buffers_mask),
         }
     }
 
@@ -324,7 +423,7 @@ impl ElemLZData {
         len: usize,
         validity: Validity,
     ) -> VortexResult<PrimitiveArray> {
-        let host = self.host_sequences();
+        let host = self.host_sequences()?;
         let seqs = host.as_view();
         let offset = self.offset;
         let target_len = offset + len;
@@ -352,7 +451,7 @@ impl ElemLZData {
         dtype: &DType,
         index: usize,
     ) -> VortexResult<Scalar> {
-        let host = self.host_sequences();
+        let host = self.host_sequences()?;
         let seqs = host.as_view();
         let target_len = self.offset + index + 1;
         let nullability = dtype.nullability();
@@ -396,9 +495,10 @@ impl Display for ElemLZData {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "encoded_len: {}, offset: {}, seq_bytes: {}",
+            "encoded_len: {}, offset: {}, compressed_mask: {:#07b}, seq_bytes: {}",
             self.encoded_len,
             self.offset,
+            self.compressed_buffers_mask,
             self.sequence_bytes()
         )
     }
@@ -408,6 +508,7 @@ impl ArrayHash for ElemLZData {
     fn array_hash<H: Hasher>(&self, state: &mut H, accuracy: EqMode) {
         self.encoded_len.hash(state);
         self.offset.hash(state);
+        self.compressed_buffers_mask.hash(state);
         self.tokens.array_hash(state, accuracy);
         self.extra_ll.array_hash(state, accuracy);
         self.extra_ml.array_hash(state, accuracy);
@@ -420,6 +521,7 @@ impl ArrayEq for ElemLZData {
     fn array_eq(&self, other: &Self, accuracy: EqMode) -> bool {
         self.encoded_len == other.encoded_len
             && self.offset == other.offset
+            && self.compressed_buffers_mask == other.compressed_buffers_mask
             && self.tokens.array_eq(&other.tokens, accuracy)
             && self.extra_ll.array_eq(&other.extra_ll, accuracy)
             && self.extra_ml.array_eq(&other.extra_ml, accuracy)

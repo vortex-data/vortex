@@ -109,6 +109,7 @@ impl ArrayPlugin for ElemLZPlugin {
         let encoded_len = usize::try_from(metadata.encoded_len)?;
         let offset = usize::try_from(metadata.offset)?;
         let num_literals = usize::try_from(metadata.num_literals)?;
+        let compressed_buffers_mask = u8::try_from(metadata.compressed_buffers_mask)?;
 
         let expected_children = 1 + usize::from(metadata.has_validity);
         vortex_ensure_eq!(
@@ -135,6 +136,7 @@ impl ArrayPlugin for ElemLZPlugin {
         let data = ElemLZData::try_new(
             encoded_len,
             offset,
+            compressed_buffers_mask,
             buffers[0].clone(),
             buffers[1].clone(),
             buffers[2].clone(),

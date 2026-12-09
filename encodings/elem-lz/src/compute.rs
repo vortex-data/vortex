@@ -91,7 +91,7 @@ impl CompareKernel for ElemLZ {
         }
 
         // Homomorphically replay LZ77 sequences directly onto the 0/1 boolean bitmap.
-        let host = lhs.data().host_sequences();
+        let host = lhs.data().host_sequences()?;
         let seqs = host.as_view();
         let out_bits = replay_elem_lz_bits(&lit_bits, &seqs, lhs.data().offset(), lhs.len())?;
         Ok(Some(BoolArray::new(out_bits, validity).into_array()))
