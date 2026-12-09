@@ -154,12 +154,18 @@ impl Default for Backpressure {
 }
 
 impl Backpressure {
-    /// Creates the accounting of a write that never waits.
+    /// Creates the accounting of a write with no byte limit on work in progress.
+    ///
+    /// [`Self::ready`] always completes immediately. Consumers such as file writers may still
+    /// apply a separate sink-side cap on segments queued for a slow output sink.
     pub fn new() -> Self {
         Self::with_limit(u64::MAX)
     }
 
     /// Creates the accounting of a write that waits while `limit` or more bytes are in progress.
+    ///
+    /// A `limit` of zero is clamped to 1 byte so a write with no work in progress always admits
+    /// the next chunk.
     pub fn with_limit(limit: u64) -> Self {
         let scope = Arc::new(Scope::default());
 
@@ -219,6 +225,12 @@ impl Backpressure {
     /// Returns the bytes of the work in progress.
     pub fn in_progress_bytes(&self) -> u64 {
         self.write.limit.in_progress.load(Ordering::Acquire)
+    }
+
+    /// Returns the configured byte limit on work in progress, or `None` if unlimited.
+    pub fn limit(&self) -> Option<u64> {
+        let limit = self.write.limit.limit;
+        (limit < u64::MAX).then_some(limit)
     }
 
     /// Returns the compressed bytes divided by the uncompressed bytes over all the samples of the
@@ -529,5 +541,13 @@ mod tests {
         waiter.await?;
         assert_eq!(backpressure.in_progress_bytes(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn limit_reports_none_when_unlimited_and_clamps_zero_to_one() {
+        assert_eq!(Backpressure::new().limit(), None);
+        assert_eq!(Backpressure::with_limit(u64::MAX).limit(), None);
+        assert_eq!(Backpressure::with_limit(0).limit(), Some(1));
+        assert_eq!(Backpressure::with_limit(10).limit(), Some(10));
     }
 }
