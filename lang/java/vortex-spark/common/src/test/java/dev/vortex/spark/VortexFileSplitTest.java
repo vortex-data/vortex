@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
@@ -69,7 +70,8 @@ public final class VortexFileSplitTest {
                 "spark.sql.files.openCostInBytes",
                 "spark.sql.files.minPartitionNum",
                 "spark.sql.files.maxPartitionNum",
-                "spark.sql.sources.useV1SourceList")) {
+                "spark.sql.sources.useV1SourceList",
+                "spark.sql.codegen.wholeStage")) {
             spark.conf().unset(key);
         }
     }
@@ -118,6 +120,53 @@ public final class VortexFileSplitTest {
                 RowFactory.create(ROWS, ROWS, 0L, ROWS - 1),
                 packed.selectExpr("count(id)", "count(distinct id)", "min(id)", "max(id)")
                         .first());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @ValueSource(strings = {"v2", "v1", "v1-rows"})
+    @DisplayName("Ordered reads preserve row order within each file split, including with a pushed filter")
+    void orderedReadsPreserveRowOrder(String mode) {
+        Path output = write(rows(ROWS).coalesce(1), "ordered");
+        long fileSize = fileSizes(output).get(0);
+        boolean columnar = !mode.equals("v1-rows");
+        // V1 requests rows when whole-stage codegen is disabled.
+        spark.conf().set("spark.sql.codegen.wholeStage", columnar);
+        Map<String, String> options = Map.of("VORTEX.READ.ORDERED", "TrUe", "vortex.splitConcurrency", "4");
+        for (long splitSize : new long[] {fileSize + 1, fileSize / 2 + 1}) {
+            Dataset<Row> read = read(output, mode, splitSize, options);
+            if (!mode.equals("v2")) {
+                String plan = read.queryExecution().executedPlan().toString();
+                assertTrue(plan.contains("Batched: " + columnar), plan);
+            }
+            for (boolean filtered : new boolean[] {false, true}) {
+                Dataset<Row> selected = filtered ? read.filter("id >= 1000") : read;
+                String context = "mode=" + mode + " splitSize=" + splitSize + " filtered=" + filtered;
+                if (filtered) {
+                    String plan = selected.queryExecution().executedPlan().toString();
+                    assertTrue(plan.contains("GreaterThanOrEqual(id,1000)"), plan);
+                }
+                List<Long> counts = selected.javaRDD()
+                        .mapPartitions(partition -> {
+                            long previous = -1;
+                            long count = 0;
+                            while (partition.hasNext()) {
+                                long id = partition.next().getLong(0);
+                                if (id <= previous) {
+                                    throw new IllegalStateException(context + ": " + id + " follows " + previous);
+                                }
+                                previous = id;
+                                count++;
+                            }
+                            return List.of(count).iterator();
+                        })
+                        .collect();
+                assertEquals(expectedPartitions(List.of(fileSize), splitSize), counts.size(), context);
+                assertEquals(
+                        filtered ? ROWS - 1000 : ROWS,
+                        counts.stream().mapToLong(Long::longValue).sum(),
+                        context);
+            }
+        }
     }
 
     @Test
@@ -182,12 +231,16 @@ public final class VortexFileSplitTest {
 
     /** Reads through the V2 scan or the V1 file format, with Spark splitting files at {@code splitSize} bytes. */
     private Dataset<Row> read(Path output, String mode, long splitSize) {
+        return read(output, mode, splitSize, Map.of());
+    }
+
+    private Dataset<Row> read(Path output, String mode, long splitSize, Map<String, String> options) {
         boolean v1 = !mode.equals("v2");
         spark.conf().set("spark.sql.sources.useV1SourceList", v1 ? "vortex" : "");
         spark.conf().set("spark.sql.files.maxPartitionBytes", splitSize);
         spark.conf().set("spark.sql.files.openCostInBytes", 0);
         spark.conf().set("spark.sql.files.minPartitionNum", 1);
-        Dataset<Row> read = spark.read().format("vortex").load(output.toString());
+        Dataset<Row> read = spark.read().format("vortex").options(options).load(output.toString());
         String plan = read.queryExecution().executedPlan().toString();
         assertTrue(plan.contains(v1 ? "FileScan vortex" : "BatchScan"), plan);
         return read;
