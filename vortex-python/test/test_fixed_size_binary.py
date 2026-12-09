@@ -124,7 +124,7 @@ def test_dataset_pyarrow_filter(tmp_path: Path, value: bytes) -> None:
     dtype = pa.binary(len(value))
     table = pa.table({"values": pa.array([None, value, b"z" * len(value)], type=dtype)})
     path = str(tmp_path / "fixed-size-binary.vortex")
-    vx.io.write(table, path)
+    vx.io.write(table, path, edition="unstable2026.10.0")
     dataset = vx.open(path).to_dataset()
 
     matching = dataset.to_table(filter=pc.field("values") == pa.scalar(value, type=dtype))
@@ -146,7 +146,7 @@ def test_file_round_trip(tmp_path: Path, value: bytes, input_kind: Literal["vort
         source = table.to_reader(max_chunksize=1)
 
     path = str(tmp_path / "fixed-size-binary.vortex")
-    vx.io.write(source, path)
+    vx.io.write(source, path, edition="unstable2026.10.0")
     file = vx.open(path)
     assert file.dtype == vx.struct({"values": vx.fixed_size_binary(len(value), nullable=True)})
     assert file.to_arrow().read_all().equals(table)
