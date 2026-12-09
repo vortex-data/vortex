@@ -68,7 +68,7 @@ impl Scheme for ALPScheme {
         1
     }
 
-    /// Patch positions (child 2 of [`PatchedALPScheme`], which registers its children under this
+    /// Patch positions (child 2 of `PatchedALPScheme`, which registers its children under this
     /// scheme's ID) are strictly increasing within each 1024-row chunk.
     fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
         patch_position_exclusions(2)
