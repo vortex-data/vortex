@@ -815,12 +815,8 @@ mod tests {
     use arrow_schema::TimeUnit;
     use datafusion::datasource::listing::ListingTable;
     use datafusion_common::ScalarValue;
-    use datafusion_common::config::ConfigOptions;
-    use datafusion_expr::Operator;
     use datafusion_physical_expr::PhysicalExpr;
-    use datafusion_physical_expr::expressions as df_expr;
     use datafusion_physical_expr::projection::ProjectionExprs;
-    use datafusion_physical_plan::filter_pushdown::PushedDown;
     use rstest::rstest;
     use vortex::array::stats::StatsSet;
     use vortex::dtype::Nullability;
@@ -946,12 +942,6 @@ mod tests {
         Ok(())
     }
 
-    #[derive(Clone, Copy)]
-    enum PushdownMode {
-        Reject,
-        Delegate,
-    }
-
     #[derive(Default)]
     struct ExpressionConverterCalls {
         try_convert: AtomicBool,
@@ -965,19 +955,13 @@ mod tests {
 
     struct TestExpressionConverter {
         inner: DefaultExpressionConverter,
-        pushdown_mode: PushdownMode,
         calls: Arc<ExpressionConverterCalls>,
     }
 
     impl TestExpressionConverter {
-        fn new(
-            session: VortexSession,
-            pushdown_mode: PushdownMode,
-            calls: Arc<ExpressionConverterCalls>,
-        ) -> Self {
+        fn new(session: VortexSession, calls: Arc<ExpressionConverterCalls>) -> Self {
             Self {
                 inner: DefaultExpressionConverter::new(session),
-                pushdown_mode,
                 calls,
             }
         }
@@ -990,10 +974,7 @@ mod tests {
             schema: &Schema,
         ) -> DFResult<Option<Expression>> {
             self.calls.try_convert.store(true, Ordering::Relaxed);
-            match self.pushdown_mode {
-                PushdownMode::Reject => Ok(None),
-                PushdownMode::Delegate => self.inner.try_convert(expr, schema),
-            }
+            self.inner.try_convert(expr, schema)
         }
 
         fn split_projection(
@@ -1011,25 +992,15 @@ mod tests {
         Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]))
     }
 
-    fn expression_converter_test_filter() -> Arc<dyn PhysicalExpr> {
-        let column = Arc::new(df_expr::Column::new("a", 0)) as Arc<dyn PhysicalExpr>;
-        let literal =
-            Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(1)))) as Arc<dyn PhysicalExpr>;
-        Arc::new(df_expr::BinaryExpr::new(column, Operator::Gt, literal))
-    }
-
-    fn assert_rejects_pushdown_with_expression_converter(
+    fn assert_plumbs_expression_converter(
         format: &dyn FileFormat,
-        calls: &ExpressionConverterCalls,
+        converter: &Arc<dyn ExpressionConverter>,
     ) -> anyhow::Result<()> {
         let source = format.file_source(TableSchema::from(expression_converter_test_schema()));
-        let result = source.try_pushdown_filters(
-            vec![expression_converter_test_filter()],
-            &ConfigOptions::new(),
-        )?;
-
-        assert!(calls.try_convert.load(Ordering::Relaxed));
-        assert!(matches!(result.filters.as_slice(), [PushedDown::No]));
+        let source = source
+            .downcast_ref::<VortexSource>()
+            .ok_or_else(|| anyhow::anyhow!("expected VortexSource"))?;
+        assert!(Arc::ptr_eq(&source.expression_converter, converter));
         Ok(())
     }
 
@@ -1151,34 +1122,29 @@ mod tests {
     #[test]
     fn format_plumbs_expression_converter() -> anyhow::Result<()> {
         let session = VortexSession::default();
-        let calls = Arc::new(ExpressionConverterCalls::default());
-        let converter = Arc::new(TestExpressionConverter::new(
+        let converter: Arc<dyn ExpressionConverter> = Arc::new(TestExpressionConverter::new(
             session.clone(),
-            PushdownMode::Reject,
-            Arc::clone(&calls),
+            Arc::default(),
         ));
-        let format = VortexFormat::new(session).with_expression_converter(converter);
+        let format = VortexFormat::new(session).with_expression_converter(Arc::clone(&converter));
 
-        assert_rejects_pushdown_with_expression_converter(&format, &calls)
+        assert_plumbs_expression_converter(&format, &converter)
     }
 
     #[test]
     fn factory_plumbs_expression_converter() -> anyhow::Result<()> {
-        let calls = Arc::new(ExpressionConverterCalls::default());
-        let converter = Arc::new(TestExpressionConverter::new(
+        let converter: Arc<dyn ExpressionConverter> = Arc::new(TestExpressionConverter::new(
             VortexSession::default(),
-            PushdownMode::Reject,
-            Arc::clone(&calls),
+            Arc::default(),
         ));
-        let factory = VortexFormatFactory::new().with_expression_converter(converter);
+        let factory = VortexFormatFactory::new().with_expression_converter(Arc::clone(&converter));
         let ctx = TestSessionContext::default();
 
         let format = factory.create(&ctx.session.state(), &Default::default())?;
-        assert_rejects_pushdown_with_expression_converter(format.as_ref(), &calls)?;
+        assert_plumbs_expression_converter(format.as_ref(), &converter)?;
 
-        calls.reset();
         let format = FileFormatFactory::default(&factory);
-        assert_rejects_pushdown_with_expression_converter(format.as_ref(), &calls)
+        assert_plumbs_expression_converter(format.as_ref(), &converter)
     }
 
     #[tokio::test]
@@ -1186,7 +1152,6 @@ mod tests {
         let calls = Arc::new(ExpressionConverterCalls::default());
         let converter = Arc::new(TestExpressionConverter::new(
             VortexSession::default(),
-            PushdownMode::Delegate,
             Arc::clone(&calls),
         ));
         let factory = Arc::new(VortexFormatFactory::new().with_expression_converter(converter));
