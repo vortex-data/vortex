@@ -40,6 +40,7 @@ use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListViewArray;
+use vortex_array::arrays::Patched;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::UnionArray;
@@ -76,6 +77,7 @@ use vortex_array::match_each_decimal_value_type;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::match_each_native_ptype;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::patches::Patches;
 use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
@@ -163,6 +165,9 @@ pub enum Action {
     Compare(Scalar, CompareOperator),
     SearchSorted(Scalar, SearchSortedSide),
     Compress(CompressorStrategy),
+    /// Wraps the array in a `Patched` array that replaces the rows at the sorted positions with
+    /// the values.
+    Patch(Vec<usize>, ArrayRef),
 }
 
 #[derive(Debug, Clone)]
@@ -310,6 +315,41 @@ impl FuzzArrayAction {
                     let strategy = CompressorStrategy::arbitrary(u)?;
                     (
                         Action::Compress(strategy),
+                        ExpectedValue::Array(current_array.clone()),
+                    )
+                }
+                ActionType::Patch => {
+                    // An earlier cast or compare can change the dtype.
+                    let dtype = current_array.dtype();
+                    if !(dtype.is_int() || dtype.is_float()) || current_array.is_empty() {
+                        return Err(EmptyChoose);
+                    }
+
+                    let count = u.int_in_range(1..=current_array.len().min(64))?;
+                    let positions = (0..count)
+                        .map(|_| u.choose_index(current_array.len()))
+                        .collect::<arbitrary::Result<Vec<_>>>()?
+                        .into_iter()
+                        .sorted_unstable()
+                        .dedup()
+                        .collect::<Vec<_>>();
+                    let mut values = builder_with_capacity_in(
+                        current_array.dtype(),
+                        positions.len(),
+                        ctx.allocator(),
+                    );
+                    for _ in &positions {
+                        values
+                            .append_scalar(&random_scalar(u, current_array.dtype())?)
+                            .vortex_expect("random scalar matches the array dtype");
+                    }
+                    let values = values.finish();
+
+                    current_array =
+                        patch_canonical_array(&current_array, &positions, &values, &mut ctx)
+                            .vortex_expect("patch_canonical_array should succeed in fuzz test");
+                    (
+                        Action::Patch(positions, values),
                         ExpectedValue::Array(current_array.clone()),
                     )
                 }
@@ -554,7 +594,11 @@ fn actions_for_dtype(dtype: &DType) -> HashSet<ActionType> {
     use ActionType::*;
 
     match dtype {
-        DType::Bool(_) | DType::Primitive(..) | DType::Decimal(..) => ActionType::iter().collect(),
+        DType::Primitive(..) => ActionType::iter().collect(),
+        // Only integer and float arrays can be patched.
+        DType::Bool(_) | DType::Decimal(..) => ActionType::iter()
+            .filter(|action| *action != Patch)
+            .collect(),
         DType::Utf8(_) | DType::Binary(_) => [
             Compress,
             Slice,
@@ -616,6 +660,26 @@ fn random_action_from_list(
     u.choose_iter(actions).copied()
 }
 
+/// Replaces the rows of `array` at the sorted `positions` with the rows of `values`, one scalar at
+/// a time.
+fn patch_canonical_array(
+    array: &ArrayRef,
+    positions: &[usize],
+    values: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let mut builder = builder_with_capacity_in(array.dtype(), array.len(), ctx.allocator());
+    let mut patches = positions.iter().copied().enumerate().peekable();
+    for row in 0..array.len() {
+        let scalar = match patches.next_if(|&(_, position)| position == row) {
+            Some((patch, _)) => values.execute_scalar(patch, ctx)?,
+            None => array.execute_scalar(row, ctx)?,
+        };
+        builder.append_scalar(&scalar)?;
+    }
+    Ok(builder.finish())
+}
+
 #[cfg(feature = "zstd")]
 pub fn compress_array(
     array: &ArrayRef,
@@ -673,6 +737,16 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
                     .execute::<Canonical>(&mut ctx)
                     .vortex_expect("execute canonical should succeed in fuzz test");
                 current_array = compress_array(&canonical.into_array(), strategy, &mut ctx);
+                assert_array_eq(&expected.array(), &current_array, i, &mut ctx)?;
+            }
+            Action::Patch(positions, values) => {
+                let indices =
+                    PrimitiveArray::from_iter(positions.iter().map(|&p| p as u64)).into_array();
+                let patches = Patches::new(current_array.len(), 0, indices, values, None, &mut ctx)
+                    .vortex_expect("fuzz patches are sorted and in bounds");
+                current_array = Patched::from_array_and_patches(current_array, &patches, &mut ctx)
+                    .vortex_expect("patching an integer or float array should succeed")
+                    .into_array();
                 assert_array_eq(&expected.array(), &current_array, i, &mut ctx)?;
             }
             Action::Slice(range) => {
