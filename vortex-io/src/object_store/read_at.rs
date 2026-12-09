@@ -842,7 +842,7 @@ mod tests {
         let requested_ranges = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let store = Arc::new(ChunkedStore {
             data: bytes::Bytes::from(data.clone()),
-            chunk_size: 7, // odd chunk size to straddle every boundary and gap
+            chunk_size: 7,
             gets: Arc::clone(&gets),
             requested_ranges: Arc::clone(&requested_ranges),
         }) as Arc<dyn ObjectStore>;
@@ -853,10 +853,9 @@ mod tests {
             ReadAtRequest::new(62, 19, Alignment::new(64)),
             ReadAtRequest::new(200, 0, Alignment::new(64)),
             ReadAtRequest::new(500, 100, Alignment::new(4096)),
-            ReadAtRequest::new(540, 80, Alignment::new(64)), // overlaps previous
+            ReadAtRequest::new(540, 80, Alignment::new(64)),
             ReadAtRequest::new(3000, 64, Alignment::new(64)),
         ]);
-        // Physical request starts at 0 due to alignment rounding; wire GET should skip 0..37.
         let coalesced = CoalescedReadAtRequest::coalesced(
             ReadAtRequest::new(0, 3064, Alignment::new(4096)),
             Arc::clone(&sub_ranges),
@@ -925,7 +924,6 @@ mod tests {
             Arc::clone(&sub_ranges),
         );
 
-        // Run twice: first populates `local_file`, second exercises the cached descriptor fast path.
         for _ in 0..2 {
             let mut results = reader
                 .read_coalesced(Arc::from([coalesced.clone()]))

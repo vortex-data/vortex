@@ -972,7 +972,6 @@ mod tests {
         let cache = MokaSegmentCache::new(1 << 20, SegmentEviction::Lru).for_file("file");
         let source = SegmentCacheSourceAdapter::new(Arc::new(cache.clone()), file_source);
 
-        // Register both segments before awaiting so they coalesce into one physical read.
         let fut0 = source.request(SegmentId::from(0));
         let fut1 = source.request(SegmentId::from(1));
         let (buf0, buf1) = futures::future::try_join(fut0, fut1).await?;
@@ -983,7 +982,6 @@ mod tests {
         assert_eq!(buf0.as_slice(), &data[64..64 + 256]);
         assert_eq!(buf1.as_slice(), &data[64 * 1024..64 * 1024 + 512]);
 
-        // Both segments arrived tightly sized, so MokaSegmentCache stored them zero-copy.
         let cached0 = cache
             .get(SegmentId::from(0))
             .await?

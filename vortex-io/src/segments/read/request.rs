@@ -60,8 +60,6 @@ impl IoRequest {
         }
     }
 
-    /// Converts this request into a [`CoalescedReadAtRequest`] for
-    /// [`crate::VortexReadAt::read_coalesced`].
     pub fn to_coalesced_request(&self) -> CoalescedReadAtRequest {
         let request = ReadAtRequest::new(self.offset(), self.len(), self.alignment());
         match &self.0 {
@@ -85,7 +83,6 @@ impl IoRequest {
         }
     }
 
-    /// Resolves the request from per-sub-range scattered buffers.
     pub fn resolve_scattered(self, results: Vec<VortexResult<BufferHandle>>) {
         match self.0 {
             IoRequestInner::Single(req) => {

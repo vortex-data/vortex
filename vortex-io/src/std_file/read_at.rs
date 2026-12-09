@@ -65,14 +65,9 @@ pub fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<
     }
 }
 
-/// Maximum total gap bytes bridged with a scratch buffer in one `preadv` call.
-///
-/// Gaps larger than this start a new `preadv` inside the same blocking task so the kernel does not
-/// copy large unused ranges into userspace.
 #[cfg(unix)]
 const MAX_GAP_TO_BRIDGE: usize = 64 * 1024;
 
-/// Maximum `iovec` entries per `preadv` call (safely below POSIX `IOV_MAX` = 1024).
 #[cfg(unix)]
 const MAX_IOV: usize = 512;
 
@@ -107,8 +102,6 @@ fn preadv_exact(
     Ok(())
 }
 
-/// Reads multiple target sub-ranges from `file` directly into per-sub-range buffers inside a single
-/// blocking task.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn read_file_scattered(
     file: Arc<File>,
@@ -194,7 +187,6 @@ fn read_entries_vectored(
                 continue;
             }
             if offset < cursor {
-                // Overlapping range: start a fresh preadv at its offset.
                 break;
             }
             let Ok(gap) = usize::try_from(offset - cursor) else {
@@ -250,7 +242,6 @@ fn read_entries_vectored(
     Ok(())
 }
 
-/// Reads a single [`CoalescedReadAtRequest`] from `file` directly into exact-sized buffers.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn read_file_coalesced(
     file: Arc<File>,
@@ -429,15 +420,13 @@ mod tests {
         fs::write(&path, &data)?;
 
         let reader = FileReadAt::open(&path, TokioRuntime::current())?;
-        // Mix: contiguous, small gap (bridged by preadv), large gap (> 64 KiB, split preadv),
-        // overlapping range, empty range, and varying alignments.
         let sub_ranges: Arc<[ReadAtRequest]> = Arc::from([
             ReadAtRequest::new(100, 32, Alignment::new(8)),
             ReadAtRequest::new(132, 48, Alignment::new(64)),
             ReadAtRequest::new(500, 0, Alignment::new(64)),
             ReadAtRequest::new(1024, 128, Alignment::new(4096)),
-            ReadAtRequest::new(1088, 96, Alignment::new(64)), // overlaps previous
-            ReadAtRequest::new(120 * 1024, 256, Alignment::new(64)), // > 64 KiB gap
+            ReadAtRequest::new(1088, 96, Alignment::new(64)),
+            ReadAtRequest::new(120 * 1024, 256, Alignment::new(64)),
         ]);
         let coalesced = CoalescedReadAtRequest::coalesced(
             ReadAtRequest::new(0, 120 * 1024 + 256, Alignment::new(4096)),

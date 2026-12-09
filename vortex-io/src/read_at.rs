@@ -54,13 +54,9 @@ impl ReadAtRequest {
 }
 
 /// A coalesced physical read request together with its target sub-ranges.
-///
-/// When `sub_ranges` is non-empty, every entry lies within `request` and is ordered by `offset`.
-/// Readers may scatter the physical I/O directly into per-sub-range allocations instead of
-/// returning one shared buffer covering `request`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoalescedReadAtRequest {
-    /// Physical read request covering all `sub_ranges`, aligned for single-buffer fallback.
+    /// Physical read request covering all `sub_ranges`.
     pub request: ReadAtRequest,
     /// Target sub-ranges within `request`, ordered by `offset`.
     pub sub_ranges: Arc<[ReadAtRequest]>,
@@ -183,10 +179,7 @@ pub trait VortexReadAt: Send + Sync + 'static {
 
     /// Request multiple physical reads that may each scatter into target sub-ranges.
     ///
-    /// Implementations that scatter bytes directly into per-sub-range allocations return
-    /// [`CoalescedReadResult::Scattered`] so cached slices do not retain a shared coalesced
-    /// allocation. The default implementation delegates to [`VortexReadAt::read_ranges`] and
-    /// returns [`CoalescedReadResult::Single`].
+    /// Defaults to [`VortexReadAt::read_ranges`], returning [`CoalescedReadResult::Single`].
     fn read_coalesced(&self, requests: Arc<[CoalescedReadAtRequest]>) -> CoalescedReadAtStream {
         let flat: Arc<[ReadAtRequest]> = requests.iter().map(|r| r.request).collect();
         self.read_ranges(flat)
