@@ -284,7 +284,9 @@ impl<V: AggregateFnVTable> DynAccumulator for Accumulator<V> {
             return self.accumulate_batch(batch, ctx);
         };
 
-        if let Precision::Exact(partial) = batch.statistics().get(stat) {
+        if !ctx.ignore_stats()
+            && let Precision::Exact(partial) = batch.statistics().get(stat)
+        {
             let partial = if partial.dtype() == &self.dtypes.partial_dtype {
                 partial
             } else {
@@ -319,7 +321,9 @@ impl<V: AggregateFnVTable> DynAccumulator for Accumulator<V> {
             .to_scalar(self.dtypes.args(&self.options), &batch_partial)?;
         // A null partial, e.g. an overflowed sum or the minimum of an all-null batch, has no exact
         // stat value.
-        if let Some(value) = batch_result.into_value() {
+        if !ctx.ignore_stats()
+            && let Some(value) = batch_result.into_value()
+        {
             batch.statistics().set(stat, Precision::Exact(value));
         }
         self.fold_partial(batch_partial)

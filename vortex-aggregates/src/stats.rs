@@ -50,7 +50,9 @@ pub fn compute_stat(
     stat: Stat,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Scalar>> {
-    if let Precision::Exact(value) = array.statistics().get(stat) {
+    if !ctx.ignore_stats()
+        && let Precision::Exact(value) = array.statistics().get(stat)
+    {
         return Ok(Some(value));
     }
 
