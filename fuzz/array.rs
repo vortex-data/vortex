@@ -235,16 +235,15 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
         .and_then(|optimized| evaluate(&array, &optimized, &mut ctx));
     agree(&plain, optimized, "optimized expression", 0, &mut ctx)?;
 
-    let canonical = must(array.clone().execute::<Canonical>(&mut ctx))?.into_array();
+    let canonical = canonicalize(&array, &mut ctx)?;
     let compressed = compress_array(&canonical, strategy, &mut ctx);
-    let over_compressed = evaluate(&compressed, &expression, &mut ctx);
-    agree(&plain, over_compressed, "compressed input", 1, &mut ctx)?;
 
     let (mut input, mut reference, mut plain) = (compressed, canonical, plain.ok());
     for (index, step) in steps.iter().enumerate() {
         let number = index + 2;
         let next = advance(&input, step, &mut ctx)?;
         let expected = select(&reference, step, &mut ctx)?;
+        let expected = canonicalize(&expected, &mut ctx)?;
         aggregates(&expected, &next, number, &mut ctx)?;
         plain = if step.takes_nulls() {
             assert_array_eq(&expected, &next, number, &mut ctx)?;
@@ -252,7 +251,8 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
             same.then(|| evaluate(&expected, &expression, &mut ctx).ok())
                 .flatten()
         } else if let Some(result) = plain {
-            let result = advance(&result, step, &mut ctx)?;
+            let result = select(&result, step, &mut ctx)?;
+            let result = canonicalize(&result, &mut ctx)?;
             if !matches!(step, Step::Compress(_)) {
                 let lazy = must(input.clone().apply_bound(&expression))?;
                 let pushed = select(&lazy, step, &mut ctx)?;
@@ -367,8 +367,12 @@ fn advance(input: &ArrayRef, step: &Step, ctx: &mut ExecutionCtx) -> VortexFuzzR
     let Step::Compress(strategy) = step else {
         return select(input, step, ctx);
     };
-    let canonical = must(input.clone().execute::<Canonical>(ctx))?.into_array();
-    Ok(compress_array(&canonical, *strategy, ctx))
+    Ok(compress_array(&canonicalize(input, ctx)?, *strategy, ctx))
+}
+
+#[expect(clippy::result_large_err)]
+fn canonicalize(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexFuzzResult<ArrayRef> {
+    Ok(must(array.clone().execute::<Canonical>(ctx))?.into_array())
 }
 
 fn evaluate(

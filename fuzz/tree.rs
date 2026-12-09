@@ -48,21 +48,32 @@ pub(crate) fn grow(data: &ArrayRef, slots: &[u8], seed: u64) -> Vec<BoundExpress
     let fixed = literals.chain(fixed).collect_vec();
 
     let mut expressions = leaves.clone();
+    let start = rng.random_range(0..expressions.len());
+    expressions.swap(start, leaves.len() - 1);
     let mut slots = slots.as_chunks::<SLOT_BYTES>().0.iter();
     for _ in 0..rng.random_range(1..=MAX_RULES) {
         if let Some(slot) = slots.next() {
             rng = Xoshiro256PlusPlus::seed_from_u64(u32::from_le_bytes(*slot).into());
         }
+        let current = expressions[expressions.len() - 1].clone();
+        let wraps = |arg: &DType| current.dtype().eq_ignore_nullability(arg);
         let built = expressions.iter().rev().map(|built| built.dtype().clone());
         let pool = built.chain(fixed.iter().cloned()).unique();
         let pool = pool.take(ARRAY_DISTINCT_DTYPE_LIMIT).collect_vec();
         let Ok((_, rule)) = REGISTRY.rules.choose_weighted(&mut rng, |(weight, _)| *weight) else {
             continue;
         };
-        let Some(call) = rule(&pool).choose(&mut rng).cloned() else {
+        let calls = rule(&pool).into_iter();
+        let calls = calls.filter(|call| call.args.iter().any(wraps)).collect_vec();
+        let Some(call) = calls.choose(&mut rng) else {
             continue;
         };
-        let children = call.args.iter().map(|arg| {
+        let places = call.args.iter().positions(wraps).collect_vec();
+        let place = places.choose(&mut rng).copied();
+        let children = call.args.iter().enumerate().map(|(index, arg)| {
+            if Some(index) == place {
+                return Some(current.clone());
+            }
             let same = |built: &&BoundExpression| built.dtype().eq_ignore_nullability(arg);
             let matching = expressions.iter().filter(same).collect_vec();
             match matching.choose(&mut rng) {
@@ -75,7 +86,7 @@ pub(crate) fn grow(data: &ArrayRef, slots: &[u8], seed: u64) -> Vec<BoundExpress
         };
         expressions.extend(bind(&call.function, children));
     }
-    expressions
+    expressions.split_off(leaves.len())
 }
 
 fn literal(

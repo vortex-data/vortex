@@ -6,12 +6,10 @@
 
 use arbitrary::Result as AResult;
 use arbitrary::Unstructured;
-use itertools::Itertools;
 use libfuzzer_sys::Corpus;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::Xoshiro256PlusPlus;
-use rand::seq::IndexedRandom;
 use vortex::expr::BoundExpression;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -84,7 +82,7 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
         let Some(projection) = expressions.last().cloned() else {
             continue;
         };
-        let filter = filter(&expressions, &mut seeds);
+        let filter = filter(&expressions);
         let mut once = |optimize: bool| -> VortexResult<ArrayRef> {
             let (projection, filter) = if optimize {
                 let filter = filter.as_ref().map(BoundExpression::optimize_recursive);
@@ -155,16 +153,13 @@ fn input(u: &mut Unstructured<'_>) -> AResult<(ArrayRef, VortexWriteOptions)> {
     Ok((array, write_settings.write_options()))
 }
 
-fn filter(
-    expressions: &[BoundExpression],
-    rng: &mut Xoshiro256PlusPlus,
-) -> Option<BoundExpression> {
-    let boolean = |built: &&BoundExpression| built.dtype().is_boolean();
-    let boolean = expressions.iter().filter(boolean).collect_vec();
-    let filter = *boolean.choose(rng)?;
-    let optimized = filter.optimize_recursive();
-    let constant = optimized.is_ok_and(|optimized| optimized.is::<Literal>());
-    (!constant).then(|| filter.clone())
+fn filter(expressions: &[BoundExpression]) -> Option<BoundExpression> {
+    let inner = expressions.iter().rev().skip(1);
+    let filter = inner.filter(|built| built.dtype().is_boolean()).find(|built| {
+        let optimized = built.optimize_recursive();
+        !optimized.is_ok_and(|optimized| optimized.is::<Literal>())
+    });
+    filter.cloned()
 }
 
 const SCANS: usize = 16;

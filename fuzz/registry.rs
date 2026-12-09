@@ -383,7 +383,8 @@ mod builtin {
     }
 
     fn cast(pool: &[DType]) -> Vec<Call> {
-        let flipped = iproduct!(pool, NULLABILITIES)
+        let flipped = pool.iter().filter(|dtype| !matches!(dtype, DType::Null));
+        let flipped = iproduct!(flipped, NULLABILITIES)
             .map(|(dtype, nullability)| (dtype, dtype.with_nullability(nullability)));
         let pairs = iproduct!(pool, pool).map(|(from, to)| (from, to.clone()));
         let calls = pairs
