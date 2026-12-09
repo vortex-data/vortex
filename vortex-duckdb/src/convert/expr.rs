@@ -167,13 +167,6 @@ struct ConvertCtx<'a> {
     scope_dtype: &'a DType,
 }
 
-/// Normalizes a zoned timestamp expression whose time zone is not `"UTC"` to `"UTC"`.
-///
-/// Exporting a zoned Vortex timestamp to DuckDB erases its per-column time zone because DuckDB's
-/// `TIMESTAMPTZ` and `TIMESTAMP_TZ_NS` store zone-less UTC instants, so DuckDB constants and
-/// dynamic filter values always convert to `"UTC"`. Wrapping non-UTC zoned column references with
-/// [`convert_time_zone`] mirrors that erasure on the filter side so pushed comparisons, `IN` lists,
-/// and dynamic filters bind in `"UTC"`.
 pub(super) fn normalize_time_zone(expr: Expression, scope_dtype: &DType) -> Expression {
     let Ok(dtype) = expr.return_dtype(scope_dtype) else {
         return expr;
