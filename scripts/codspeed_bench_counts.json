@@ -175,7 +175,8 @@
     "flat_filter": 1,
     "list_read": 3,
     "pipeline_scan": 9,
-    "zone_map_prune": 15
+    "zone_map_prune": 15,
+    "zoned_sparse_strings": 2
   },
   "vortex-mask": {
     "intersect_by_rank": 26,
