@@ -25,7 +25,7 @@ pub fn take_bits<I>(
     validity: Option<BitBufferView<'_>>,
 ) -> BitBuffer
 where
-    I: AsPrimitive<usize> + Ord + Zero,
+    I: AsPrimitive<usize> + TryInto<usize> + Ord + Zero,
 {
     if let Some(validity) = validity {
         assert_eq!(validity.len(), indices.len());
@@ -69,7 +69,7 @@ where
             .iter()
             .fold((first, first), |(lo, hi), &x| (lo.min(x), hi.max(x)));
         assert!(
-            min >= I::zero() && max.as_() < bits.len(),
+            min >= I::zero() && max.try_into().is_ok_and(|max| max < bits.len()),
             "take index out of bounds"
         );
         return take_all_valid(bits, indices);
@@ -358,7 +358,7 @@ mod tests {
 
     fn gathers<I>(bits_len: usize, garbage: [I; 2])
     where
-        I: AsPrimitive<usize> + TryFrom<usize> + Ord + Zero,
+        I: AsPrimitive<usize> + TryFrom<usize> + TryInto<usize> + Ord + Zero,
         <I as TryFrom<usize>>::Error: std::fmt::Debug,
     {
         let bits = random_bits(bits_len + 11);
@@ -530,5 +530,14 @@ mod tests {
         indices[8] = 120;
         let validity = BitBuffer::new_set(9);
         let _taken = take_bits(bits.as_view(), &indices, Some(validity.as_view()));
+    }
+
+    #[test]
+    #[should_panic(expected = "take index out of bounds")]
+    fn wide_index_truncation_out_of_bounds() {
+        let bits = BitBuffer::collect_bool(10, |i| i % 2 == 0);
+        // `1u128 << 64` truncates to 0 via `as usize`, which previously bypassed `max.as_() < 10`
+        // and let `999u128` read out of bounds.
+        let _taken = take_bits(bits.as_view(), &[999u128, 1u128 << 64], None);
     }
 }
