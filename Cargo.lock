@@ -12283,6 +12283,7 @@ name = "vortex-pivco"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "fsst-rs",
  "hegeltest",
  "mimalloc",
  "num-traits",
@@ -12295,6 +12296,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-fastlanes",
+ "vortex-fsst",
  "vortex-functions",
  "vortex-mask",
  "vortex-session",

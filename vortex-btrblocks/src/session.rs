@@ -75,6 +75,9 @@ impl Default for CompressionSession {
             &DELTA_SCHEME,
             // `u8` only, and only where the `unstable` edition permits `vortex.pivco`.
             &integer::PivcoScheme,
+            // `u16` only, such as OnPair token codes, where the `unstable` edition permits
+            // `vortex.pivco_tokens`.
+            &integer::PivcoTokensScheme,
             // Wide integers, only where the `unstable` edition permits `vortex.pow2bin`.
             &POW2BIN_SCHEME,
             #[cfg(feature = "pco")]
@@ -99,6 +102,8 @@ impl Default for CompressionSession {
             &ONPAIR_SCHEME,
             // Only where the `unstable` edition permits `vortex.varbin_adaptor` and `vortex.pivco`.
             &string::PivcoStringScheme,
+            // Only where the `unstable` edition permits `vortex.pivco_fsst`.
+            &string::PivcoFsstScheme,
             &string::NullDominatedSparseScheme,
             #[cfg(feature = "zstd")]
             &string::ZstdScheme,

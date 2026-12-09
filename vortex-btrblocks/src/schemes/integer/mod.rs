@@ -8,6 +8,7 @@ mod delta;
 mod elias_fano;
 mod for_;
 mod pivco;
+mod pivco_tokens;
 mod pow2bin;
 mod rle;
 mod runend;
@@ -27,6 +28,7 @@ pub use for_::FoRScheme;
 #[cfg(feature = "pco")]
 pub use pco::PcoScheme;
 pub use pivco::PivcoScheme;
+pub use pivco_tokens::PivcoTokensScheme;
 pub use pow2bin::Pow2BinScheme;
 pub use rle::IntRLEScheme;
 pub(crate) use rle::rle_encode;

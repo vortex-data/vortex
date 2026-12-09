@@ -97,8 +97,10 @@ impl CompressionMode {
                     binary::VarBinScheme.id(),
                     // No CUDA decoder for PIVCO wavelet trees yet.
                     integer::PivcoScheme.id(),
+                    integer::PivcoTokensScheme.id(),
                     integer::Pow2BinScheme::default().id(),
                     string::PivcoStringScheme.id(),
+                    string::PivcoFsstScheme.id(),
                 ]);
                 #[cfg(feature = "zstd")]
                 excluded.push(string::ZstdVarBinScheme.id());

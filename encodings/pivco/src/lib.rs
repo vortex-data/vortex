@@ -41,8 +41,10 @@
 
 mod array;
 mod compute;
+mod fsst;
 mod plugin;
 mod pow2bin;
+mod tokens;
 mod varbin_adaptor;
 
 pub use array::DEFAULT_BLOCK_SIZE;
@@ -53,6 +55,13 @@ pub use array::PivcoData;
 pub use array::PivcoMetadata;
 pub use array::PivcoSlots;
 pub use array::pivco_id;
+pub use fsst::PivcoFsst;
+pub use fsst::PivcoFsstArray;
+pub use fsst::PivcoFsstArrayExt;
+pub use fsst::PivcoFsstData;
+pub use fsst::PivcoFsstMetadata;
+pub use fsst::PivcoFsstParts;
+pub use fsst::pivco_fsst_id;
 pub use pivco::ByteOptions;
 pub use pivco::PivcoTreeMode;
 pub use pivco::estimate_byte_compressed_bits;
@@ -77,13 +86,22 @@ pub use pow2bin::block_header_stride;
 pub use pow2bin::estimate_compressed_bits;
 pub use pow2bin::pow2_sym_and_ebits;
 pub use pow2bin::pow2bin_id;
+pub use tokens::PivcoTokens;
+pub use tokens::PivcoTokensArray;
+pub use tokens::PivcoTokensArrayExt;
+pub use tokens::PivcoTokensData;
+pub use tokens::PivcoTokensMetadata;
+pub use tokens::PivcoTokensParts;
+pub use tokens::pivco_tokens_id;
 pub use varbin_adaptor::encode_varbin_adaptor;
 use vortex_array::ArrayVTable;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::Filter;
 use vortex_array::arrays::Slice;
 use vortex_array::arrays::dict::TakeExecuteAdaptor;
+use vortex_array::arrays::dict::TakeReduceAdaptor;
 use vortex_array::arrays::filter::FilterExecuteAdaptor;
+use vortex_array::arrays::filter::FilterReduceAdaptor;
 use vortex_array::arrays::slice::SliceReduceAdaptor;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::ScalarFnVTable;
@@ -95,6 +113,8 @@ use vortex_array::scalar_fn::builtin::compare::CompareExecuteAdaptor;
 use vortex_array::session::SessionRegisterExt;
 use vortex_functions::between::Between;
 use vortex_functions::between::BetweenExecuteAdaptor;
+use vortex_functions::like::Like;
+use vortex_functions::like::LikeExecuteAdaptor;
 use vortex_session::VortexSession;
 
 /// Registers the `vortex.pivco` encoding, its slice rule and its filter, take and compare
@@ -111,6 +131,40 @@ pub fn initialize(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Between.id(), Pivco, BetweenExecuteAdaptor(Pivco));
     pow2bin::initialize(session);
     varbin_adaptor::register_kernels(session);
+
+    session.register_array(PivcoTokens, PivcoTokens);
+    kernels.register_reduce_parent_rule(
+        Slice,
+        PivcoTokens,
+        const { &SliceReduceAdaptor(PivcoTokens) },
+    );
+    kernels.register_reduce_parent_rule(
+        Filter,
+        PivcoTokens,
+        const { &FilterReduceAdaptor(PivcoTokens) },
+    );
+    kernels.register_reduce_parent_rule(
+        Dict,
+        PivcoTokens,
+        const { &TakeReduceAdaptor(PivcoTokens) },
+    );
+    kernels.register_execute_parent_kernel(
+        Compare.id(),
+        PivcoTokens,
+        CompareExecuteAdaptor(PivcoTokens),
+    );
+
+    session.register_array(PivcoFsst, PivcoFsst);
+    kernels.register_reduce_parent_rule(Slice, PivcoFsst, const { &SliceReduceAdaptor(PivcoFsst) });
+    kernels.register_reduce_parent_rule(Cast, PivcoFsst, const { &CastReduceAdaptor(PivcoFsst) });
+    kernels.register_execute_parent_kernel(Dict.id(), PivcoFsst, TakeExecuteAdaptor(PivcoFsst));
+    kernels.register_execute_parent_kernel(Filter.id(), PivcoFsst, FilterExecuteAdaptor(PivcoFsst));
+    kernels.register_execute_parent_kernel(
+        Compare.id(),
+        PivcoFsst,
+        CompareExecuteAdaptor(PivcoFsst),
+    );
+    kernels.register_execute_parent_kernel(Like.id(), PivcoFsst, LikeExecuteAdaptor(PivcoFsst));
 }
 
 #[cfg(test)]
