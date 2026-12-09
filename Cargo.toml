@@ -80,7 +80,7 @@ members = [
     "benchmarks/random-access-bench",
     "benchmarks/string-bench",
 ]
-exclude = ["lang/java/testfiles", "wasm-test"]
+exclude = ["lang/java/testfiles", "wasm-test", "benchmarks/hippodrome-bench"]
 resolver = "3"
 
 [workspace.package]

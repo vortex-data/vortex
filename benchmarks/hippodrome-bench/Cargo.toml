@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+[package]
+name = "vortex-hippodrome"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0"
+arrow-array = "60.1.0"
+arrow-buffer = "60.1.0"
+arrow-schema = "60.1.0"
+arrow-select = "60.1.0"
+async-trait = "0.1"
+bytes = "1.10"
+chrono = "0.4"
+clap = { version = "4.5", features = ["derive"] }
+futures = "0.3.31"
+libc = "0.2"
+object_store = { version = "0.14.2", features = ["aws"] }
+parquet = { version = "60.1.0", features = ["arrow"] }
+rayon = "1.10"
+roaring = "0.11.4"
+rustc-hash = "2.1.1"
+serde = { version = "1.0.221", features = ["derive"] }
+serde_json = "1.0.138"
+tokio = { version = "1.52", features = ["full"] }
+url = "2.5"
+vortex = { path = "../../vortex", features = ["files", "tokio", "object_store", "zstd"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
