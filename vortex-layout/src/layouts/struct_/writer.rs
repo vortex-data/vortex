@@ -23,6 +23,7 @@ use futures::pin_mut;
 use itertools::Itertools;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
@@ -32,6 +33,7 @@ use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_io::session::RuntimeSessionExt;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::DefaultHashBuilder;
 use vortex_utils::aliases::hash_map::HashMap;
@@ -139,27 +141,33 @@ impl LayoutStrategy for StructStrategy {
         // stream<struct_chunk> -> stream<vec<column_chunk>>
         let columns_session = session.clone();
         let columns_vec_stream = stream.map(move |chunk| {
-            let (sequence_id, chunk, _) = chunk?.into_parts();
+            let (sequence_id, chunk, defined) = chunk?.into_parts();
             let mut sequence_pointer = sequence_id.descend();
             let mut ctx = columns_session.create_execution_ctx();
             let struct_chunk = chunk.execute::<StructArray>(&mut ctx)?;
             let visible = struct_chunk
                 .struct_validity()
                 .execute_mask(struct_chunk.len(), &mut ctx)?;
+            // A field is null where the struct is null, and absent where the struct is absent.
+            let field_definedness =
+                Definedness::try_new(defined.present().clone(), &visible & defined.defined())?;
             let mut columns =
                 Vec::with_capacity(struct_chunk.names().len() + usize::from(is_nullable));
             if is_nullable {
-                columns.push(SequentialChunk::fully_defined(
+                // The validity column is absent where the struct is absent.
+                columns.push(SequentialChunk::try_new(
                     sequence_pointer.advance(),
                     visible.clone().into_array(),
-                ));
+                    Definedness::try_new(defined.present().clone(), Mask::new_true(defined.len()))?,
+                )?);
             }
             for field in struct_chunk.iter_unmasked_fields() {
                 let field = normalize_field(field.clone(), &visible, &mut ctx)?;
-                columns.push(SequentialChunk::fully_defined(
+                columns.push(SequentialChunk::try_new(
                     sequence_pointer.advance(),
                     field,
-                ));
+                    field_definedness.clone(),
+                )?);
             }
 
             Ok(columns)
@@ -511,6 +519,85 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains(FailingStrategy::MESSAGE), "{err}");
+        Ok(())
+    }
+
+    struct RecordingStrategy {
+        recorded: Arc<parking_lot::Mutex<Vec<Definedness>>>,
+        inner: Arc<dyn LayoutStrategy>,
+    }
+
+    #[async_trait]
+    impl LayoutStrategy for RecordingStrategy {
+        async fn write_stream(
+            &self,
+            ctx: LayoutWriterContext,
+            segment_sink: SegmentSinkRef,
+            stream: SendableSequentialStream,
+            eof: SequencePointer,
+            session: &VortexSession,
+        ) -> VortexResult<LayoutRef> {
+            let dtype = stream.dtype().clone();
+            let recorded = Arc::clone(&self.recorded);
+            let stream = SequentialStreamAdapter::new(
+                dtype,
+                stream.map(move |item| {
+                    let chunk = item?;
+                    recorded.lock().push(chunk.definedness().clone());
+                    Ok(chunk)
+                }),
+            )
+            .sendable();
+            self.inner
+                .write_stream(ctx, segment_sink, stream, eof, session)
+                .await
+        }
+    }
+
+    /// StructStrategy composes parent definedness with struct validity across nested nullable
+    /// structs and chunked streams.
+    #[test]
+    fn nullable_structs_propagate_and_compose_definedness() -> VortexResult<()> {
+        let recorded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let leaf = Arc::new(RecordingStrategy {
+            recorded: Arc::clone(&recorded),
+            inner: Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())),
+        });
+        let strategy = TableStrategy::new(
+            Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())),
+            leaf,
+        );
+
+        let inner = StructArray::try_from_iter_with_validity(
+            [("a", buffer![1, 2, 3].into_array())],
+            Validity::Array(BoolArray::from_iter([false, true, true]).into_array()),
+        )?;
+        let outer = StructArray::try_from_iter_with_validity(
+            [("inner", inner.into_array())],
+            Validity::Array(BoolArray::from_iter([true, true, false]).into_array()),
+        )?;
+        let (ptr, eof) = SequenceId::root().split();
+        let stream = outer.into_array().to_array_stream().sequenced(ptr);
+        block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            strategy
+                .write_stream(
+                    LayoutWriterContext::new(ArrayContext::empty()),
+                    Arc::new(TestSegments::default()),
+                    stream,
+                    eof,
+                    &session,
+                )
+                .await
+        })?;
+
+        assert_eq!(
+            recorded.lock().as_slice(),
+            &[Definedness::try_new(
+                Mask::new_true(3),
+                Mask::from_iter([false, true, false]),
+            )?]
+        );
         Ok(())
     }
 }

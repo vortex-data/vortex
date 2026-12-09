@@ -14,8 +14,10 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::List;
+use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListView;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::list::ListArrayExt;
@@ -31,6 +33,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_io::session::RuntimeSessionExt;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::LayoutRef;
@@ -42,8 +45,6 @@ use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::layouts::list::ListLayout;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
-#[cfg(test)]
-use crate::sequence::SequenceId;
 use crate::sequence::SequencePointer;
 use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStream;
@@ -170,6 +171,9 @@ impl LayoutStrategy for ListLayoutStrategy {
             (None, None)
         };
 
+        // Stored elements of null or absent lists are preserved physically while each child
+        // stream carries its derived `Definedness` so downstream statistics track logical
+        // reachability without copying or dropping elements.
         // Transpose the list column into its child sub-streams and rebase offsets to global
         // positions. Kept joined with the child writers below so producer errors surface rather
         // than being hidden as an early channel close.
@@ -231,6 +235,21 @@ impl LayoutStrategy for ListLayoutStrategy {
 /// sub-streams, rebasing each chunk's local `offsets` to global `u64` positions so the single
 /// `offsets` child indexes into the concatenated `elements` child.
 ///
+/// The elements are written as they are stored, including the elements of null lists. A reader
+/// never sees those elements, so the elements' definedness marks them as not present (see
+/// [`Definedness::list_elements`]) and aggregates skip them. Here the null list in row 1 owns the
+/// element `999`:
+///
+/// ```text
+/// list validity:     [valid,    null,   valid]
+/// stored lists:      [[10, 11], [999],  [30] ]
+/// stored elements:   [10, 11, 999, 30]
+/// present elements:  [T,  T,  F,   T ]
+/// ```
+///
+/// The elements' statistics are then min 10, max 30 and null count 0. Aggregating the stored
+/// elements would report max 999, and reading `999` as null would report null count 1.
+///
 /// `first_chunk` establishes nonempty input; `stream` contains the remaining chunks.
 /// `validity_tx` is `Some` exactly when the list is nullable. Errors surface to the caller, which
 /// joins this against the child writers, rather than being hidden as an early channel close.
@@ -247,14 +266,16 @@ async fn transpose_list_column(
     let mut first = true;
     let mut chunks = futures::stream::iter([Ok(first_chunk)]).chain(stream);
     while let Some(chunk) = chunks.next().await {
-        let (sequence_id, array, _) = chunk?.into_parts();
+        let (sequence_id, array, defined) = chunk?.into_parts();
         let mut sp = sequence_id.descend();
+        let list = canonicalize_to_list(array, &mut exec_ctx)?;
+        let elements_definedness = defined.list_elements(&list, &mut exec_ctx)?;
         let ListDataParts {
             elements,
             offsets,
             validity,
             ..
-        } = canonicalize_to_list_parts(array, &mut exec_ctx)?;
+        } = list.into_data_parts();
         let n_elements = elements.len() as u64;
         let row_count = offsets.len().saturating_sub(1);
         let offsets = global_offsets(offsets, element_base, first, &mut exec_ctx)?;
@@ -262,7 +283,11 @@ async fn transpose_list_column(
         first = false;
 
         if elements_tx
-            .send(Ok(SequentialChunk::fully_defined(sp.advance(), elements)))
+            .send(SequentialChunk::try_new(
+                sp.advance(),
+                elements,
+                elements_definedness,
+            ))
             .await
             .is_err()
             || offsets_tx
@@ -276,8 +301,15 @@ async fn transpose_list_column(
             let validity = validity
                 .execute_mask(row_count, &mut exec_ctx)?
                 .into_array();
+            // The validity column is absent where the lists are absent.
+            let validity_definedness =
+                Definedness::try_new(defined.present().clone(), Mask::new_true(defined.len()))?;
             if validity_tx
-                .send(Ok(SequentialChunk::fully_defined(sp.advance(), validity)))
+                .send(SequentialChunk::try_new(
+                    sp.advance(),
+                    validity,
+                    validity_definedness,
+                ))
                 .await
                 .is_err()
             {
@@ -288,11 +320,8 @@ async fn transpose_list_column(
     Ok(())
 }
 
-/// Canonicalize a list-dtype array into [`ListDataParts`].
-fn canonicalize_to_list_parts(
-    array: ArrayRef,
-    exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<ListDataParts> {
+/// Canonicalize a list-dtype array into a [`ListArray`].
+fn canonicalize_to_list(array: ArrayRef, exec_ctx: &mut ExecutionCtx) -> VortexResult<ListArray> {
     let canonical = array.execute_until::<AnyList>(exec_ctx)?;
     let list = if let Some(list) = canonical.as_opt::<List>() {
         list.into_owned()
@@ -303,7 +332,7 @@ fn canonicalize_to_list_parts(
     };
     // Sliced lists can retain unused elements, and rebuilding a list view can leave a lazy
     // elements slice. Normalize both before passing their children to serializing strategies.
-    Ok(list.reset_offsets(false, exec_ctx)?.into_data_parts())
+    list.reset_offsets(false, exec_ctx)
 }
 
 /// Rebase a chunk's local `offsets` into global `u64` positions for the whole-column `offsets`
@@ -368,6 +397,7 @@ mod tests {
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::table::TableStrategy;
     use crate::segments::TestSegments;
+    use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
     use crate::session::LayoutSession;
     use crate::test::FailingStrategy;
@@ -422,6 +452,105 @@ mod tests {
         )
         .unwrap()
         .into_array()
+    }
+
+    struct RecordingStrategy {
+        recorded: Arc<parking_lot::Mutex<Vec<Definedness>>>,
+    }
+
+    #[async_trait]
+    impl LayoutStrategy for RecordingStrategy {
+        async fn write_stream(
+            &self,
+            ctx: LayoutWriterContext,
+            segment_sink: SegmentSinkRef,
+            stream: SendableSequentialStream,
+            eof: SequencePointer,
+            session: &VortexSession,
+        ) -> VortexResult<LayoutRef> {
+            let dtype = stream.dtype().clone();
+            let recorded = Arc::clone(&self.recorded);
+            let stream = SequentialStreamAdapter::new(
+                dtype,
+                stream.map(move |item| {
+                    let chunk = item?;
+                    recorded.lock().push(chunk.definedness().clone());
+                    Ok(chunk)
+                }),
+            )
+            .sendable();
+            FlatLayoutStrategy::default()
+                .write_stream(ctx, segment_sink, stream, eof, session)
+                .await
+        }
+    }
+
+    /// The elements of a null list are stored but marked absent on the elements child stream.
+    #[tokio::test]
+    async fn elements_of_null_lists_are_absent() -> VortexResult<()> {
+        let list = ListArray::try_new(
+            PrimitiveArray::from_option_iter([Some(1i32), Some(100), None, Some(2), Some(3)])
+                .into_array(),
+            buffer![0u32, 1, 3, 5].into_array(),
+            Validity::from_iter([true, false, true]),
+            &mut SESSION.create_execution_ctx(),
+        )?
+        .into_array();
+
+        let recorded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let strategy = ListLayoutStrategy::default().with_elements(Arc::new(RecordingStrategy {
+            recorded: Arc::clone(&recorded),
+        }));
+        let layout = write(&strategy, list).await?;
+
+        assert_eq!(layout.children()?[0].row_count(), 5);
+        assert_eq!(
+            recorded.lock().as_slice(),
+            &[Definedness::try_new(
+                Mask::from_iter([true, false, false, true, true]),
+                Mask::new_true(5),
+            )?]
+        );
+        Ok(())
+    }
+
+    /// A list under a nullable struct hands the struct's definedness on to the list writer, which
+    /// marks the elements of the struct's null rows absent.
+    #[tokio::test]
+    async fn list_under_nullable_struct_propagates_definedness_to_elements() -> VortexResult<()> {
+        let list = ListArray::try_new(
+            buffer![1i32, 60, 50, 2].into_array(),
+            buffer![0u32, 1, 3, 4].into_array(),
+            Validity::NonNullable,
+            &mut SESSION.create_execution_ctx(),
+        )?;
+        let array = StructArray::try_from_iter_with_validity(
+            [("l", list.into_array())],
+            Validity::from_iter([true, false, true]),
+        )?
+        .into_array();
+
+        let recorded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded2 = Arc::clone(&recorded);
+        let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+        let strategy = TableStrategy::new(Arc::clone(&flat), Arc::clone(&flat))
+            .with_list_layout_factory(move |list_layout: ListLayoutStrategy| {
+                Arc::new(list_layout.with_elements(Arc::new(RecordingStrategy {
+                    recorded: Arc::clone(&recorded2),
+                }))) as Arc<dyn LayoutStrategy>
+            });
+        let layout = write(&strategy, array).await?;
+
+        let list_layout = &layout.children()?[1];
+        assert_eq!(list_layout.children()?[0].row_count(), 4);
+        assert_eq!(
+            recorded.lock().as_slice(),
+            &[Definedness::try_new(
+                Mask::from_iter([true, false, false, true]),
+                Mask::new_true(4),
+            )?]
+        );
+        Ok(())
     }
 
     #[tokio::test]
