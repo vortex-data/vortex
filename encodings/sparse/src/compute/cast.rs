@@ -25,9 +25,14 @@ impl CastReduce for Sparse {
             // We skip casting it entirely and substitute a default value for the target dtype.
             Scalar::default_value(dtype)
         } else {
-            array
+            // A fill that cannot be cast fails the cast over the rows, so leave it to execution.
+            match array
                 .fill_scalar()
-                .cast_with_mode(dtype, StructCastMode::ByName)?
+                .cast_with_mode(dtype, StructCastMode::ByName)
+            {
+                Ok(fill) => fill,
+                Err(_) => return Ok(None),
+            }
         };
 
         Ok(Some(
@@ -41,6 +46,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_array::Canonical;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
@@ -53,6 +59,7 @@ mod tests {
     use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
@@ -151,6 +158,27 @@ mod tests {
 
         let expected = PrimitiveArray::from_iter([10u64, 20, 30, 40, 50]);
         assert_arrays_eq!(casted, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_optimize_cast_sparse_null_fill_to_non_nullable_fails_on_execute()
+    -> vortex_error::VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let sparse = Sparse::try_new(
+            buffer![0u64].into_array(),
+            PrimitiveArray::from_option_iter([Some(1u64)]).into_array(),
+            2,
+            Scalar::null_native::<u64>(),
+            &mut ctx,
+        )?;
+
+        let casted = sparse
+            .into_array()
+            .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
+            .optimize_ctx(&*SESSION)?;
+
+        assert!(casted.execute::<Canonical>(&mut ctx).is_err());
         Ok(())
     }
 
