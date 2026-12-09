@@ -1,0 +1,139 @@
+# Comments on a PR when a merge-queue run of its checks fails.
+#
+# The merge queue runs CI on a temporary `gh-readonly-queue/<base>/pr-<N>-<sha>` commit, not on the
+# PR head, so its check runs never appear on the PR. When one fails GitHub only notes in the timeline
+# that the PR was removed from the queue, with no link to the failure. This workflow posts the failed
+# jobs on the PR so the author sees why.
+#
+# Each PR keeps one such comment. Every report lists the failed jobs of all queue workflows on the
+# same queue commit and replaces the previous comment, rather than editing it, so that the author
+# is notified each time the PR drops out of the queue.
+#
+# It reports only once the PR has left the queue without merging, and only for the PR's latest queue
+# entry. When a PR ahead fails, GitHub rebuilds the entries behind it on new queue commits without
+# cancelling their old runs, so a failure on an old entry is not the queued PR's.
+#
+# It runs from the default branch with the base repository's token, reads only run metadata, and
+# never checks out code.
+
+name: Merge Queue Failure Report
+
+on:
+  workflow_run:
+    workflows:
+      - "Linters and Tests"
+      - "CUDA"
+      - "Codspeed Benchmarking"
+      - "REUSE Compliance Check"
+      - "Typo check"
+      - "PR Labels"
+    types: [completed]
+
+# Serialize the reports of one queue entry, whose workflows can fail at the same time, so the last
+# report lists every failure.
+concurrency:
+  group: merge-queue-failure-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+permissions: { }
+
+jobs:
+  report:
+    if: >-
+      github.event.workflow_run.event == 'merge_group'
+      && github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read  # to list the failed jobs of the merge-queue runs
+      pull-requests: write  # to comment on the PR
+    steps:
+      - name: Collect the failed jobs of the queue entry
+        id: collect
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -Eeu -o pipefail
+
+          # The queue branch is `gh-readonly-queue/<base>/pr-<N>-<base sha>`: the PR that the entry
+          # would merge is the last one in the group.
+          if [[ ! "$HEAD_BRANCH" =~ ^gh-readonly-queue/(.+)/pr-([0-9]+)-[0-9a-f]+$ ]]; then
+            echo "Not a merge-queue branch: $HEAD_BRANCH"
+            exit 0
+          fi
+          BASE="${BASH_REMATCH[1]}"
+          PR_NUMBER="${BASH_REMATCH[2]}"
+
+          # A failure on an older queue entry of this PR is stale: the queue has since rebuilt or
+          # re-queued it, and a run on the latest entry reports for it.
+          LATEST_SHA=$(gh api -X GET "repos/${REPO}/actions/runs" -f event=merge_group -f per_page=100 \
+            --jq "[.workflow_runs[] | select(.head_branch | startswith(\"gh-readonly-queue/${BASE}/pr-${PR_NUMBER}-\"))]
+                  | sort_by(.created_at) | last | .head_sha // empty")
+          if [[ -n "$LATEST_SHA" && "$LATEST_SHA" != "$HEAD_SHA" ]]; then
+            echo "Stale queue entry ${HEAD_SHA}: the latest entry of #${PR_NUMBER} is ${LATEST_SHA}"
+            exit 0
+          fi
+
+          # Report only once the PR has left the queue unmerged. GitHub removes the entry when a
+          # required check fails, which can land just after this run starts, so wait briefly for an
+          # entry on this commit to go. An entry on another commit is a newer one, still queued.
+          for attempt in $(seq 1 12); do
+            STATE=$(gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR_NUMBER" \
+              -f query='query($owner: String!, $name: String!, $number: Int!) {
+                repository(owner: $owner, name: $name) {
+                  pullRequest(number: $number) { state mergeQueueEntry { headCommit { oid } } }
+                }
+              }' --jq '.data.repository.pullRequest
+                       | "\(.state) \(.mergeQueueEntry.headCommit.oid // "none")"')
+            read -r PR_STATE ENTRY_SHA <<<"$STATE"
+            if [[ "$PR_STATE" != "OPEN" ]]; then
+              echo "#${PR_NUMBER} is ${PR_STATE}"
+              exit 0
+            fi
+            [[ "$ENTRY_SHA" == "none" ]] && break
+            if [[ "$ENTRY_SHA" != "$HEAD_SHA" || "$attempt" == 12 ]]; then
+              echo "#${PR_NUMBER} is still queued on ${ENTRY_SHA}"
+              exit 0
+            fi
+            sleep 15
+          done
+
+          # Every failed queue workflow on this commit, including ones that finished before this run.
+          FAILED_RUNS=$(gh api -X GET "repos/${REPO}/actions/runs" -f event=merge_group \
+            -f "head_sha=${HEAD_SHA}" -f per_page=100 \
+            --jq '.workflow_runs[] | select(.conclusion == "failure") | [.id, .name, .html_url] | @tsv')
+
+          {
+            echo "### Merge queue checks failed"
+            echo
+            echo "This PR was removed from the merge queue because checks failed on \`${HEAD_SHA:0:10}\`,"
+            echo "this PR merged onto the latest \`${BASE}\` and any PRs ahead of it in the queue. These"
+            echo "checks do not appear on the PR itself."
+            echo
+            while IFS=$'\t' read -r run_id name url; do
+              [[ -n "$run_id" ]] || continue
+              echo "[${name}](${url}):"
+              echo
+              gh api "repos/${REPO}/actions/runs/${run_id}/jobs?filter=latest&per_page=100" \
+                --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out")
+                      | "- [\(.name)](\(.html_url))"'
+              echo
+            done <<<"$FAILED_RUNS"
+            echo "If the PR's own checks pass, the failure usually comes from a change that landed on"
+            echo "\`${BASE}\` since the PR branched: merge \`${BASE}\` into the PR to reproduce it."
+          } > comment.md
+
+          echo "pr-number=${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Comment on the PR
+        if: steps.collect.outputs.pr-number != ''
+        uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b  # v3
+        with:
+          file-path: comment.md
+          pr-number: ${{ steps.collect.outputs.pr-number }}
+          comment-tag: merge-queue-failure
+          mode: recreate

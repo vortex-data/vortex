@@ -61,7 +61,6 @@ use vortex_array::dtype::extension::ExtId;
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::dtype::session::DTypeSessionExt;
 use vortex_array::dtype::session::ExtDTypeRegistry;
-use vortex_array::extension::datetime::AnyTemporal;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -73,6 +72,7 @@ use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
 use vortex_session::registry::Id;
+use vortex_temporal::datetime::AnyTemporal;
 
 use crate::ArrowExportOptions;
 use crate::IntoVortexArray;
@@ -199,6 +199,24 @@ pub trait ArrowExportVTable: 'static + Send + Sync + Debug {
     /// those exports, through [`ExecuteArrowExt::execute_arrow_with_options`]. The [`ArrowSession`]
     /// of `ctx` is the session of the export, so a plugin that needs one must use it.
     ///
+    /// # Exported values
+    ///
+    /// Every export **must** preserve the nulls of `array`.
+    ///
+    /// If `array` has an extension dtype and the output type supports the Arrow comparison kernels,
+    /// the export **must** preserve equality and order. Two non-null exported values compare the
+    /// same way in Arrow as their storage values compare in Vortex. Nested Arrow types only have
+    /// the null requirement.
+    ///
+    /// The comparison rule holds across batches in one Arrow representation. To push a comparison
+    /// down to Vortex storage, an engine also needs to know that both operands use compatible
+    /// representations. Two exporters can each preserve order and still encode equal storage
+    /// values differently. A round trip alone does not even ensure that one exporter preserves
+    /// order. An exporter can reverse the bytes of each value and undo that change on import.
+    ///
+    /// A plugin that breaks these rules gives incorrect query results instead of an error. It does
+    /// not cause memory unsafety. `test_harness::check_arrow` checks both rules for one array.
+    ///
     /// [`ExecuteArrowExt::execute_arrow_with_options`]: crate::ExecuteArrowExt::execute_arrow_with_options
     fn execute_arrow(
         &self,
@@ -289,6 +307,9 @@ type ArrowImporterRegistry = ArcSwapMap<Id, Arc<[ArrowImportVTableRef]>>;
 /// The session checks inferred fields and the dtypes of successful plugin imports. See
 /// [`ArrowExportVTable`] and [`ArrowImportVTable`] for the conversion contracts. The importing
 /// session must register the owning dtype and any Arrow plugins used for the conversion.
+///
+/// An Arrow reader observes exported values before any Vortex importer runs.
+/// [`ArrowExportVTable::execute_arrow`] defines the null and comparison rules for those values.
 ///
 /// Explicit export targets may request a different dtype. Unknown Vortex IDs import as storage.
 ///
@@ -574,8 +595,8 @@ impl ArrowSession {
     /// produce any data for the same field, so a name with an exporter gives `false`.
     ///
     /// The answer covers only the top level of `field`. Each storage child exports to its own
-    /// field, which can name another exporter, and [`Self::exports_without_plugins`] checks every
-    /// depth.
+    /// field, which can name another exporter. [`Self::exports_without_plugins`] checks for
+    /// exporters at every depth.
     #[expect(clippy::disallowed_methods, reason = "interning a dynamic id")]
     pub fn exports_extension_storage(&self, ext_dtype: &ExtDTypeRef, field: &Field) -> bool {
         // A dictionary or run-end encoded field holds the storage values behind an encoding, so
@@ -615,21 +636,20 @@ impl ArrowSession {
             .is_ok_and(|dtype| &dtype == ext_dtype.storage_dtype())
     }
 
-    /// Returns whether an export to `field` calls no registered exporter at any depth.
+    /// Returns whether exporting to `field` uses only the built-in conversions at every depth.
     ///
-    /// Such an export uses only the conversions of this crate, so a caller planning reads without
-    /// the array knows which Arrow data it produces. A field that names an extension type without
-    /// an exporter still qualifies, because it exports through its Vortex ID or as plain storage.
-    #[expect(clippy::disallowed_methods, reason = "interning a dynamic id")]
+    /// A registered exporter can choose the Arrow representation even if the field also supports
+    /// a built-in conversion. The answer is conservative because the plugin can defer at runtime.
     pub fn exports_without_plugins(&self, field: &Field) -> bool {
-        let names_exporter = field
-            .extension_type_name()
-            .is_some_and(|name| !self.exporters(&Id::new(name)).is_empty());
+        !field_uses_plugin(field, &|id| !self.exporters(id).is_empty())
+    }
 
-        !names_exporter
-            && nested_fields(field.data_type())
-                .into_iter()
-                .all(|child| self.exports_without_plugins(child))
+    /// Returns whether importing from `field` uses only the built-in conversions at every depth.
+    ///
+    /// A registered importer can transform values before Vortex sees them, even if the outer field
+    /// has no extension name.
+    pub fn imports_without_plugins(&self, field: &Field) -> bool {
+        !field_uses_plugin(field, &|id| !self.importers(id).is_empty())
     }
 
     /// Fails unless `field`, which names the Vortex ID of `ext_dtype`, describes `ext_dtype`.
@@ -699,7 +719,8 @@ impl ArrowSession {
 
     /// Build the Vortex [`DType`] for an Arrow [`Field`].
     ///
-    /// A [`DataType::Dictionary`] field converts as its value field with the same metadata.
+    /// A [`DataType::Dictionary`] field converts as its value field with the same metadata. An
+    /// ordered dictionary fails, since no Vortex dtype keeps the order of its dictionary values.
     ///
     /// Plugins registered against the field's Arrow extension name are tried in
     /// registration order; the first plugin to return `Some(dtype)` wins. If no plugin is
@@ -712,6 +733,7 @@ impl ArrowSession {
     /// that extension type over the converted storage (see [`ArrowSession`]).
     pub fn from_arrow_field(&self, field: &Field) -> VortexResult<DType> {
         if let DataType::Dictionary(_, value_type) = field.data_type() {
+            ensure_unordered_dictionary(field)?;
             return self
                 .from_arrow_field(&field.clone().with_data_type(value_type.as_ref().clone()));
         }
@@ -911,7 +933,7 @@ impl ArrowSession {
     /// # Errors
     ///
     /// Returns an error for unsupported Arrow types, including Arrow `Null` with a non-nullable
-    /// request, or if an import plugin rejects the field or array.
+    /// request and ordered dictionaries, or if an import plugin rejects the field or array.
     pub fn from_arrow_array<'a>(
         &self,
         array: ArrowArrayRef,
@@ -1163,6 +1185,7 @@ impl ArrowSession {
         field: &Field,
         values_type: &DataType,
     ) -> VortexResult<ArrayRef> {
+        ensure_unordered_dictionary(field)?;
         let dict = array.as_any_dictionary_opt().ok_or_else(|| {
             vortex_err!(
                 "Arrow dictionary import requires a DictionaryArray, got {}",
@@ -1177,6 +1200,23 @@ impl ArrowSession {
         })?
         .into_array())
     }
+}
+
+/// Fails if `field` is an ordered Arrow dictionary.
+///
+/// An ordered dictionary orders its values by their position in the dictionary rather than by
+/// value, as a Polars `Enum` or an ordered pandas `Categorical` does. Vortex has no dtype that
+/// keeps that order, so importing one as its values would silently change how it sorts and
+/// compares.
+fn ensure_unordered_dictionary(field: &Field) -> VortexResult<()> {
+    vortex_ensure!(
+        field.dict_is_ordered() != Some(true),
+        "Arrow field {:?} is an ordered dictionary, which Vortex does not support: importing it \
+         as {} would lose the order of its dictionary values",
+        field.name(),
+        field.data_type()
+    );
+    Ok(())
 }
 
 /// The values field of an Arrow [`DataType::RunEndEncoded`], re-stamped with the run-end array's
@@ -1213,23 +1253,32 @@ pub(crate) fn ensure_ext_metadata(
     Ok(())
 }
 
-/// Returns the fields nested directly in `data_type`.
-///
-/// A dictionary has no field for its values, so it returns the fields nested in the value type.
-fn nested_fields(data_type: &DataType) -> Vec<&Field> {
+#[expect(clippy::disallowed_methods, reason = "interning a dynamic id")]
+fn field_uses_plugin(field: &Field, is_registered: &impl Fn(&Id) -> bool) -> bool {
+    field
+        .extension_type_name()
+        .is_some_and(|name| is_registered(&Id::new(name)))
+        || child_uses_plugin(field.data_type(), is_registered)
+}
+
+fn child_uses_plugin(data_type: &DataType, is_registered: &impl Fn(&Id) -> bool) -> bool {
     match data_type {
-        DataType::Struct(fields) => fields.iter().map(Arc::as_ref).collect(),
-        DataType::Union(fields, _) => fields.iter().map(|(_, field)| field.as_ref()).collect(),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| field_uses_plugin(field, is_registered)),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| field_uses_plugin(field, is_registered)),
         DataType::List(field)
         | DataType::LargeList(field)
         | DataType::ListView(field)
         | DataType::LargeListView(field)
         | DataType::FixedSizeList(field, _)
         | DataType::Map(field, _)
-        | DataType::RunEndEncoded(_, field) => vec![field.as_ref()],
-        DataType::Dictionary(_, values) => nested_fields(values),
-        // Other Arrow types have no nested fields.
-        _ => Vec::new(),
+        | DataType::RunEndEncoded(_, field) => field_uses_plugin(field, is_registered),
+        // A dictionary carries its value field's metadata on the outer field, checked above.
+        DataType::Dictionary(_, values) => child_uses_plugin(values, is_registered),
+        _ => false,
     }
 }
 
@@ -1470,6 +1519,53 @@ mod tests {
             &mut SESSION.create_execution_ctx()
         );
         Ok(())
+    }
+
+    /// An ordered Arrow dictionary, the Arrow form of a Polars `Enum`.
+    fn ordered_dictionary() -> (ArrowArrayRef, Field) {
+        let dict: ArrowArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![0, 1, 0]),
+            Arc::new(StringArray::from(vec!["d", "a"])),
+        ));
+        let field = Field::new("e", dict.data_type().clone(), true).with_dict_is_ordered(true);
+        (dict, field)
+    }
+
+    fn ordered_dictionary_in_list() -> (ArrowArrayRef, Field) {
+        let (dict, element) = ordered_dictionary();
+        let element = Arc::new(element);
+        let list = GenericListArray::<i32>::new(
+            Arc::clone(&element),
+            OffsetBuffer::from_lengths([3]),
+            dict,
+            None,
+        );
+        (Arc::new(list), Field::new_list("l", element, true))
+    }
+
+    fn ordered_dictionary_in_struct() -> (ArrowArrayRef, Field) {
+        let (dict, child) = ordered_dictionary();
+        let fields = Fields::from(vec![child]);
+        let rows = StructArray::new(fields.clone(), vec![dict], None);
+        (Arc::new(rows), Field::new_struct("s", fields, true))
+    }
+
+    /// Vortex has no dtype that orders values by their dictionary position, so importing an
+    /// ordered dictionary as its values would change how it sorts. Both schema and array import
+    /// reject it instead, wherever it is nested.
+    #[rstest]
+    #[case::top_level(ordered_dictionary())]
+    #[case::list_element(ordered_dictionary_in_list())]
+    #[case::struct_field(ordered_dictionary_in_struct())]
+    fn ordered_dictionary_import_fails(#[case] input: (ArrowArrayRef, Field)) {
+        let (array, field) = input;
+        let session = SESSION.arrow();
+
+        let err = session.from_arrow_field(&field).unwrap_err();
+        assert!(err.to_string().contains("ordered dictionary"), "{err}");
+
+        let err = session.from_arrow_array(array, &field).unwrap_err();
+        assert!(err.to_string().contains("ordered dictionary"), "{err}");
     }
 
     static TRUNCATE_ID: CachedId = CachedId::new("test.truncate");

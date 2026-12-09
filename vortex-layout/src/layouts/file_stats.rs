@@ -7,6 +7,16 @@ use std::sync::Arc;
 use futures::StreamExt;
 use itertools::Itertools;
 use parking_lot::Mutex;
+use vortex_aggregates::bounded_max::BoundedMax;
+use vortex_aggregates::bounded_max::BoundedMaxOptions;
+use vortex_aggregates::bounded_min::BoundedMin;
+use vortex_aggregates::bounded_min::BoundedMinOptions;
+use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
+use vortex_aggregates::nan_count::NanCount;
+use vortex_aggregates::null_count::NullCount;
+use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
@@ -16,15 +26,6 @@ use vortex_array::aggregate_fn::AggregateFnSatisfaction;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
-use vortex_array::aggregate_fn::fns::bounded_max::BoundedMaxOptions;
-use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
-use vortex_array::aggregate_fn::fns::bounded_min::BoundedMinOptions;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::nan_count::NanCount;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
@@ -32,11 +33,12 @@ use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability;
-use vortex_array::expr::stats::Precision;
-use vortex_array::expr::stats::Stat;
 use vortex_array::scalar::Scalar;
+use vortex_array::stats::Precision;
+use vortex_array::stats::Stat;
 use vortex_array::stats::StatsSet;
 use vortex_error::VortexError;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_io::session::RuntimeSessionExt;
@@ -154,8 +156,13 @@ impl SelectionNode {
 ///
 /// # Errors
 ///
-/// Returns an error if nested stats are written and `stats` contains an aggregate `ctx` forbids,
-/// or if `stats` overrides a field that is not in the stream's dtype.
+/// Returns an error if:
+///
+/// - Nested stats are written and `stats` contains an aggregate that `ctx` forbids.
+/// - The `stats` overrides a field that is not in the stream's dtype
+/// - The `stats` contains an aggregate that can only be stored on the root struct, such as
+///   [`IsCompoundSorted`], and the file statistics have no root entry. Only nested stats over a
+///   nullable root have one.
 pub fn accumulate_stats(
     stream: SendableSequentialStream,
     stats: FileStatsSelection,
@@ -315,7 +322,7 @@ impl AggregateStats {
     pub fn to_stats_set(&self) -> StatsSet {
         let mut stats_set = StatsSet::default();
         for stat in Stat::all() {
-            let Some(requested) = stat.aggregate_fn() else {
+            let Some(requested) = vortex_aggregates::stat_aggregate_fn(stat) else {
                 continue;
             };
             let value = self.get(&requested).and_then(Scalar::into_value);
@@ -336,7 +343,7 @@ fn non_null(value: Precision<Scalar>) -> Precision<Scalar> {
 /// a string column fills the min slot.
 fn fills_legacy_stat_slot(aggregate_fn: &AggregateFnRef) -> bool {
     Stat::all()
-        .filter_map(|stat| stat.aggregate_fn())
+        .filter_map(vortex_aggregates::stat_aggregate_fn)
         .any(|requested| {
             !matches!(
                 aggregate_fn.can_satisfy(&requested),
@@ -507,16 +514,29 @@ fn default_aggregate_fns(dtype: &DType) -> Vec<AggregateFnRef> {
 /// both when accumulating stats at write time and when reconstructing them from the footer at
 /// read time, so no paths or dtypes need to be persisted in the flatbuffer itself.
 pub fn postorder_stats_layout(dtype: &DType) -> Vec<(FieldPath, DType)> {
-    let mut out = Vec::new();
-    postorder_stats_layout_into(dtype, FieldPath::root(), &mut out);
-    out
+    try_postorder_stats_layout(dtype).vortex_expect("field DType must be valid")
 }
 
-fn postorder_stats_layout_into(dtype: &DType, path: FieldPath, out: &mut Vec<(FieldPath, DType)>) {
+/// Like [`postorder_stats_layout`], but returns an error if a field [`DType`] can't be decoded.
+pub fn try_postorder_stats_layout(dtype: &DType) -> VortexResult<Vec<(FieldPath, DType)>> {
+    let mut out = Vec::new();
+    postorder_stats_layout_into(dtype, FieldPath::root(), &mut out)?;
+    Ok(out)
+}
+
+fn postorder_stats_layout_into(
+    dtype: &DType,
+    path: FieldPath,
+    out: &mut Vec<(FieldPath, DType)>,
+) -> VortexResult<()> {
     match dtype.as_struct_fields_opt() {
         Some(struct_fields) => {
-            for (name, field_dtype) in struct_fields.names().iter().zip(struct_fields.fields()) {
-                postorder_stats_layout_into(&field_dtype, path.clone().push(name.clone()), out);
+            for (name, field_dtype) in struct_fields
+                .names()
+                .iter()
+                .zip(struct_fields.try_fields()?)
+            {
+                postorder_stats_layout_into(&field_dtype, path.clone().push(name.clone()), out)?;
             }
             if dtype.nullability() == Nullability::Nullable {
                 out.push((path, dtype.clone()));
@@ -525,6 +545,7 @@ fn postorder_stats_layout_into(dtype: &DType, path: FieldPath, out: &mut Vec<(Fi
         None if !supports_file_stats(dtype) => {}
         None => out.push((path, dtype.clone())),
     }
+    Ok(())
 }
 
 /// A node in the tree of accumulators mirroring [`postorder_stats_layout`]'s walk of a `DType`.
@@ -828,9 +849,28 @@ impl FileStatsAccumulator {
             )
         };
 
+        // Nested stats have a root entry, legacy stats don't.
+        // This is only true if the root is nullable. If it is non-nullable,
+        // the nested stats don't have a root entry either.
+        let has_root_entry = write_nested_stats && dtype.is_nullable();
         for aggregate_fn in stats.aggregate_fns() {
             if !accumulates(aggregate_fn) {
                 vortex_bail!("Aggregate {} not permitted by ctx", aggregate_fn.id());
+            }
+
+            // Aggregates fns like `IsCompoundSorted` can only be stored in the root entry.
+            // This is because the stat doesn’t belong to a single column but to different
+            // columns at the same time. If the root entry doesn't exist, the stat
+            // would be dropped and never written, which is not what someone would expect.
+            if !has_root_entry
+                && aggregate_fn.is::<IsCompoundSorted>()
+                && aggregate_fn.return_dtype(dtype).is_some()
+            {
+                vortex_bail!(
+                    "Aggregate {} applies only to the root struct, which has no file statistics \
+                     entry: one is written only with nested statistics and a nullable root",
+                    aggregate_fn.id()
+                );
             }
         }
 
@@ -957,9 +997,11 @@ impl FileStatsAccumulator {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
-    use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
+    use vortex_aggregates::is_compound_sorted::IsCompoundSortedOptions;
+    use vortex_aggregates::is_compound_sorted::SortDirection;
     use vortex_array::ArrayContext;
     use vortex_array::IntoArray;
     use vortex_array::aggregate_fn::AggregateFnVTable;
@@ -979,8 +1021,7 @@ mod tests {
     use vortex_utils::aliases::hash_set::HashSet;
 
     use super::*;
-
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    use crate::test::SESSION;
 
     /// Pushes `chunk` through `acc` the way the write stream does.
     fn push(
@@ -1005,7 +1046,7 @@ mod tests {
     }
 
     fn agg(stat: Stat) -> AggregateFnRef {
-        stat.aggregate_fn()
+        vortex_aggregates::stat_aggregate_fn(stat)
             .vortex_expect("test only uses stats with an aggregate fn")
     }
 
@@ -1724,6 +1765,42 @@ mod tests {
                 .and_then(Scalar::into_value),
             Precision::Absent
         );
+        Ok(())
+    }
+
+    /// A compound sort key applies only to the root struct, so it needs the root entry that only
+    /// nested stats over a nullable root have. Field aggregates never need it.
+    #[rstest]
+    #[case::nullable_nested(Nullability::Nullable, true, true)]
+    #[case::nullable_legacy_only(Nullability::Nullable, false, false)]
+    #[case::non_nullable_nested(Nullability::NonNullable, true, false)]
+    #[case::non_nullable_legacy_only(Nullability::NonNullable, false, false)]
+    fn root_only_aggregate_requires_a_root_entry(
+        #[case] nullability: Nullability,
+        #[case] write_nested_stats: bool,
+        #[case] has_root_entry: bool,
+    ) -> VortexResult<()> {
+        let dtype = DType::struct_([("a", i32_dtype())], nullability);
+        let ctx = LayoutWriterContext::new(ArrayContext::empty());
+        let sort_key =
+            IsCompoundSorted.bind(IsCompoundSortedOptions::new([("a", SortDirection::Asc)]));
+
+        let result = FileStatsAccumulator::try_new(
+            &dtype,
+            FileStatsSelection::new().with_default(vec![sort_key]),
+            write_nested_stats,
+            true,
+            &ctx,
+        );
+        assert_eq!(result.is_ok(), has_root_entry);
+
+        FileStatsAccumulator::try_new(
+            &dtype,
+            FileStatsSelection::new().with_default(vec![agg(Stat::NullCount), agg(Stat::Min)]),
+            write_nested_stats,
+            true,
+            &ctx,
+        )?;
         Ok(())
     }
 

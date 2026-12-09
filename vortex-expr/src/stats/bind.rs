@@ -15,13 +15,16 @@
 
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
-use vortex_array::expr::BoundExpression;
-use vortex_array::expr::bound::lit;
-use vortex_array::expr::traversal::NodeExt;
-use vortex_array::expr::traversal::Transformed;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
-use vortex_functions::stat::StatFn;
+
+use crate::BoundExpression;
+use crate::bound::lit;
+use crate::stats::stat_fn::StatFn;
+use crate::traversal::NodeExt;
+use crate::traversal::Transformed;
+use crate::traversal::TraversalOrder;
+use crate::traversal::pre_order_visit_down;
 
 /// A target that can bind abstract statistics to concrete expressions.
 ///
@@ -73,6 +76,25 @@ pub fn bind_stats<B: StatBinder + ?Sized>(
         .into_inner())
 }
 
+/// Whether `binder` binds any `vortex.stat` expression in `predicate`.
+///
+/// A predicate none of whose statistics `binder` binds reads only missing statistics from it, so
+/// it proves nothing about the data that `binder` describes.
+pub fn binds_any_stat<B: StatBinder + ?Sized>(
+    predicate: &BoundExpression,
+    binder: &B,
+) -> VortexResult<bool> {
+    let mut binds_any = false;
+    pre_order_visit_down(predicate, |expr| {
+        if expr.is::<StatFn>() && bind_stat_fn(expr, binder)?.is_some() {
+            binds_any = true;
+            return Ok(TraversalOrder::Stop);
+        }
+        Ok(TraversalOrder::Continue)
+    })?;
+    Ok(binds_any)
+}
+
 fn bind_stat_fn(
     expr: &BoundExpression,
     binder: &(impl StatBinder + ?Sized),
@@ -94,17 +116,17 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
-    use vortex_array::expr::and;
-    use vortex_array::expr::col;
-    use vortex_array::expr::get_item;
-    use vortex_array::expr::is_null;
-    use vortex_array::expr::lit;
-    use vortex_array::expr::or;
-    use vortex_array::expr::root;
-    use vortex_array::expr::stats::Stat;
+    use vortex_array::stats::Stat;
     use vortex_error::VortexResult;
 
     use super::*;
+    use crate::and;
+    use crate::col;
+    use crate::get_item;
+    use crate::is_not_null;
+    use crate::lit;
+    use crate::or;
+    use crate::root;
     use crate::stats::all_non_nan;
     use crate::stats::nan_count;
 
@@ -205,12 +227,26 @@ mod tests {
     }
 
     #[test]
+    fn binds_any_stat_finds_a_bound_stat() -> VortexResult<()> {
+        let binder = TestBinder::new(true);
+        let nan_count = nan_count(col("f")).bind(&binder.input_scope)?;
+        let all_non_nan = all_non_nan(col("f")).bind(&binder.input_scope)?;
+        let no_stat = is_not_null(col("f")).bind(&binder.input_scope)?;
+
+        assert!(binds_any_stat(&nan_count, &binder)?);
+        assert!(!binds_any_stat(&nan_count, &TestBinder::new(false))?);
+        assert!(!binds_any_stat(&all_non_nan, &binder)?);
+        assert!(!binds_any_stat(&no_stat, &binder)?);
+        Ok(())
+    }
+
+    #[test]
     fn unrelated_expressions_are_preserved() -> VortexResult<()> {
         let binder = TestBinder::new(false);
 
-        let bound = bind_stats(is_null(col("f")).bind(&binder.input_scope)?, &binder)?;
+        let bound = bind_stats(is_not_null(col("f")).bind(&binder.input_scope)?, &binder)?;
 
-        assert_eq!(bound, is_null(col("f")).bind(&binder.input_scope)?);
+        assert_eq!(bound, is_not_null(col("f")).bind(&binder.input_scope)?);
         Ok(())
     }
 }

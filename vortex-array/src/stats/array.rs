@@ -17,20 +17,12 @@ use super::StatsSetIntoIter;
 use super::TypedStatsSetRef;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::is_constant::is_constant;
-use crate::aggregate_fn::fns::is_sorted::is_sorted;
-use crate::aggregate_fn::fns::is_sorted::is_strict_sorted;
-use crate::aggregate_fn::fns::min_max::MinMaxResult;
-use crate::aggregate_fn::fns::min_max::min_max;
-use crate::aggregate_fn::fns::nan_count::nan_count;
-use crate::aggregate_fn::fns::sum::sum;
-use crate::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
-use crate::expr::stats::Precision;
-use crate::expr::stats::Stat;
-use crate::expr::stats::StatsProvider;
+use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
+use crate::stats::Precision;
+use crate::stats::Stat;
+use crate::stats::StatsProvider;
 
 /// A shared [`StatsSet`] stored in an array. Can be shared by copies of the array and can also be mutated in place.
 /// Stats are created lazily on read or write.
@@ -248,55 +240,29 @@ impl StatsSetRef<'_> {
 
     /// Returns the value of `stat` by either fetching it from cache if it exists and is [`Precision::Exact`], or falling back to
     /// computation. The underlying compute kernels will cache the computed stat in the latter case.
+    ///
+    /// For arrays with device-resident buffers, returns `None` unless the requested statistic
+    /// is already cached as exact.
     pub fn compute_stat(&self, stat: Stat, ctx: &mut ExecutionCtx) -> VortexResult<Option<Scalar>> {
         // If it's already computed and exact, we can return it.
         if let Precision::Exact(s) = self.get(stat) {
             return Ok(Some(s));
         }
 
-        Ok(match stat {
-            Stat::Min => min_max(self.dyn_array_ref, ctx, NumericalAggregateOpts::default())?
-                .map(|MinMaxResult { min, max: _ }| min),
-            Stat::Max => min_max(self.dyn_array_ref, ctx, NumericalAggregateOpts::default())?
-                .map(|MinMaxResult { min: _, max }| max),
-            Stat::Sum => {
-                Stat::Sum
-                    .dtype(self.dyn_array_ref.dtype())
-                    .is_some()
-                    .then(|| {
-                        // Sum is supported for this dtype.
-                        sum(self.dyn_array_ref, ctx)
-                    })
-                    .transpose()?
-            }
-            Stat::NullCount => self.dyn_array_ref.invalid_count(ctx).ok().map(Into::into),
-            Stat::IsConstant => {
-                if self.dyn_array_ref.is_empty() {
-                    None
-                } else {
-                    Some(is_constant(self.dyn_array_ref, ctx)?.into())
-                }
-            }
-            Stat::IsSorted => Some(is_sorted(self.dyn_array_ref, ctx)?.into()),
-            Stat::IsStrictSorted => Some(is_strict_sorted(self.dyn_array_ref, ctx)?.into()),
-            Stat::UncompressedSizeInBytes => Stat::UncompressedSizeInBytes
-                .dtype(self.dyn_array_ref.dtype())
-                .is_some()
-                .then(|| uncompressed_size_in_bytes(self.dyn_array_ref, ctx))
-                .transpose()?
-                .map(|s| s.into()),
-            Stat::NaNCount => {
-                Stat::NaNCount
-                    .dtype(self.dyn_array_ref.dtype())
-                    .is_some()
-                    .then(|| {
-                        // NaNCount is supported for this dtype.
-                        nan_count(self.dyn_array_ref, ctx)
-                    })
-                    .transpose()?
-                    .map(|s| s.into())
-            }
-        })
+        if !self.dyn_array_ref.is_host() {
+            return Ok(None);
+        }
+
+        // Null counts come from validity, which every array exposes directly.
+        if stat == Stat::NullCount {
+            return Ok(self.dyn_array_ref.invalid_count(ctx).ok().map(Into::into));
+        }
+
+        // The built-in aggregates compute all other statistics. A session without them cannot.
+        let Some(compute_stat) = ctx.session().aggregate_fns().compute_stat_fn() else {
+            return Ok(None);
+        };
+        compute_stat(self.dyn_array_ref, stat, ctx)
     }
 
     pub fn compute_all(&self, stats: &[Stat], ctx: &mut ExecutionCtx) -> VortexResult<StatsSet> {
@@ -417,9 +383,9 @@ mod tests {
     use super::ArrayStats;
     use super::StatsSet;
     use crate::IntoArray;
-    use crate::expr::stats::Precision;
-    use crate::expr::stats::Stat;
     use crate::scalar::ScalarValue;
+    use crate::stats::Precision;
+    use crate::stats::Stat;
 
     #[test]
     fn empty_stats() {

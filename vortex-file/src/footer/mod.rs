@@ -180,7 +180,7 @@ impl Footer {
     /// Returns the segment map of the file.
     ///
     /// Segment IDs in the [`Self::layout`] tree index this map. This includes segments in
-    /// auxiliary `zones` children of zoned layouts; walk the child's subtree to find all of its
+    /// auxiliary zones children of zoned layouts; walk the child's subtree to find all of its
     /// segments, since a zone map need not occupy a single segment.
     pub fn segment_map(&self) -> &Arc<[SegmentSpec]> {
         &self.segments

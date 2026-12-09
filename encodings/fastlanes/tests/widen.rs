@@ -11,15 +11,15 @@
 use std::sync::LazyLock;
 
 use rstest::rstest;
+use vortex_aggregates::is_constant::is_constant;
+use vortex_aggregates::is_sorted::is_sorted;
+use vortex_aggregates::is_sorted::is_strict_sorted;
+use vortex_aggregates::min_max::min_max;
+use vortex_aggregates::sum::sum;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::is_constant::is_constant;
-use vortex_array::aggregate_fn::fns::is_sorted::is_sorted;
-use vortex_array::aggregate_fn::fns::is_sorted::is_strict_sorted;
-use vortex_array::aggregate_fn::fns::min_max::min_max;
-use vortex_array::aggregate_fn::fns::sum::sum;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -32,6 +32,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
@@ -74,7 +75,8 @@ fn test_operations() -> VortexResult<()> {
     assert_arrays_eq!(
         array.compare(
             ConstantArray::new(Scalar::from(3u64), 4).into_array(),
-            CompareOperator::Lt
+            CompareOperator::Lt,
+            CompareMode::TOTAL_ORDER
         )?,
         BoolArray::from_iter([true, true, false, false]),
         &mut ctx

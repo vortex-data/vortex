@@ -9,6 +9,7 @@ import threading
 import time
 import weakref
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import IO, cast
 
@@ -164,7 +165,7 @@ def test_file_object_reads_are_serialized(path: Path) -> None:
     lock = threading.Lock()
 
     class Tracking(io.FileIO):
-        def readinto(self, buffer: memoryview) -> int | None:  # ty: ignore[invalid-method-override]
+        def readinto(self, buffer: memoryview) -> int | None:  # ty: ignore[incompatible-method-override]
             nonlocal in_flight, max_in_flight
             with lock:
                 in_flight += 1
@@ -189,7 +190,7 @@ def test_eof_is_an_error(path: Path) -> None:
 
     reader = Truncated(path)
     try:
-        with pytest.raises(Exception, match="0 bytes"):
+        with pytest.raises(EOFError, match="0 bytes"):
             read_all(reader)
     finally:
         reader.close()
@@ -202,8 +203,28 @@ def test_reader_exception_propagates(path: Path) -> None:
 
     reader = Failing(path)
     try:
-        with pytest.raises(Exception, match="storage unavailable"):
+        with pytest.raises(OSError, match="storage unavailable"):
             read_all(reader)
+    finally:
+        reader.close()
+
+
+def test_reader_stop_iteration_during_scan_does_not_truncate(path: Path) -> None:
+    class FailingAfterOpen(PReadFile):
+        fail = False
+
+        def read_into(self, offset: int, buffer: memoryview) -> int:
+            if self.fail:
+                raise StopIteration("unexpected exhaustion")
+            return super().read_into(offset, buffer)
+
+    reader = FailingAfterOpen(path)
+    try:
+        vxf = vx.open_readable(reader, without_segment_cache=True)
+        reader.fail = True
+        with pytest.raises(RuntimeError, match="StopIteration") as exc_info:
+            list(vxf.scan())
+        assert isinstance(exc_info.value.__cause__, StopIteration)
     finally:
         reader.close()
 
@@ -219,7 +240,7 @@ def test_retained_buffer_is_an_error(path: Path) -> None:
 
     reader = Retaining(path)
     try:
-        with pytest.raises(Exception, match="retained a view"):
+        with pytest.raises(BufferError, match="retained a view"):
             read_all(reader)
         # The retained view stays valid: the allocation it points at was left to Python.
         assert all(len(bytes(view)) == 1 for view in kept)
@@ -353,7 +374,7 @@ def test_read_bytes_at_eof_is_an_error(path: Path) -> None:
         def read_at(self, offset: int, length: int) -> bytes:
             return self._data[offset : offset + length]
 
-    with pytest.raises(Exception, match="0 bytes"):
+    with pytest.raises(EOFError, match="0 bytes"):
         read_all(Truncated(path))
 
 
@@ -362,7 +383,7 @@ def test_read_bytes_at_overlong_result_is_an_error(path: Path) -> None:
         def read_at(self, offset: int, length: int) -> bytes:
             return bytes(length + 1)
 
-    with pytest.raises(Exception, match="returned"):
+    with pytest.raises(BufferError, match="returned"):
         read_all(Overlong(path))
 
 
@@ -372,3 +393,102 @@ def test_read_bytes_at_returns_bytes(path: Path, expected: pa.Table) -> None:
             return self._data[offset : offset + length]
 
     assert read_all(Pread(path)).equals(expected)
+
+
+def test_shared_file_object_reads_are_serialized(tmp_path: Path) -> None:
+    rng = np.random.default_rng(31)
+    columns = {name: rng.integers(2**62, size=64 * 1024, dtype="int64") for name in ("a", "b")}
+    file_path = tmp_path / "two_cols.vortex"
+    vx.io.write(pa.table({name: pa.array(values) for name, values in columns.items()}), str(file_path))
+
+    class SlowSeekBytesIO(io.BytesIO):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self._lock = threading.Lock()
+            self._in_flight = 0
+            self.max_in_flight = 0
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            pos = super().seek(offset, whence)
+            if whence == 0:
+                with self._lock:
+                    self._in_flight += 1
+                    self.max_in_flight = max(self.max_in_flight, self._in_flight)
+                time.sleep(0.01)
+            return pos
+
+        def readinto(self, buffer: Buffer) -> int:
+            try:
+                return super().readinto(buffer)
+            finally:
+                with self._lock:
+                    self._in_flight -= 1
+
+    shared = SlowSeekBytesIO(file_path.read_bytes())
+    handles = [vx.open_readable(shared, without_segment_cache=True) for _ in columns]
+
+    def read_column(args: tuple[vx.VortexFile, str]) -> tuple[str, np.ndarray]:
+        handle, name = args
+        return name, handle.to_arrow(projection=[name]).read_all()[name].to_numpy()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = dict(pool.map(read_column, zip(handles, columns, strict=True)))
+
+    assert shared.max_in_flight == 1
+    for name, values in columns.items():
+        assert np.array_equal(results[name], values)
+
+
+def test_shared_file_object_concurrent_open_is_serialized(tmp_path: Path) -> None:
+    values = np.random.default_rng(7).integers(2**62, size=32 * 1024, dtype="int64")
+    file_path = tmp_path / "large.vortex"
+    vx.io.write(pa.table({"v": pa.array(values)}), str(file_path))
+
+    in_read_seek = threading.Event()
+
+    class InterleavingFile(io.BytesIO):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self._lock = threading.Lock()
+            self._in_flight = 0
+            self.armed = False
+            self.size_probe_overlapped = False
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            pos = super().seek(offset, whence)
+            if whence == 0:
+                with self._lock:
+                    self._in_flight += 1
+                if self.armed and not in_read_seek.is_set():
+                    in_read_seek.set()
+                    time.sleep(0.05)
+            elif whence == 2:
+                with self._lock:
+                    if self._in_flight > 0:
+                        self.size_probe_overlapped = True
+            return pos
+
+        def readinto(self, buffer: Buffer) -> int:
+            try:
+                return super().readinto(buffer)
+            finally:
+                with self._lock:
+                    self._in_flight -= 1
+
+    shared = InterleavingFile(file_path.read_bytes())
+    first = vx.open_readable(shared, without_segment_cache=True)
+    shared.armed = True
+
+    def open_second() -> np.ndarray:
+        assert in_read_seek.wait(timeout=5)
+        second = vx.open_readable(shared, without_segment_cache=True)
+        return second.to_arrow().read_all()["v"].to_numpy()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(open_second)
+        first_values = first.to_arrow().read_all()["v"].to_numpy()
+        second_values = future.result()
+
+    assert not shared.size_probe_overlapped
+    assert np.array_equal(first_values, values)
+    assert np.array_equal(second_values, values)

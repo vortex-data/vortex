@@ -20,13 +20,8 @@ use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::expr::col;
-use vortex_array::expr::gt_eq;
-use vortex_array::expr::lit;
-use vortex_array::expr::stats::Stat;
-use vortex_array::extension::datetime::Date;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::session::ArraySessionExt;
+use vortex_array::stats::Stat;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::validity::Validity;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
@@ -44,6 +39,9 @@ use vortex_edition::test_harness::validate_edition;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_expr::col;
+use vortex_expr::gt_eq;
+use vortex_expr::lit;
 use vortex_file::OpenOptionsSessionExt;
 use vortex_file::WriteOptionsSessionExt;
 use vortex_file::WriteStrategyBuilder;
@@ -52,6 +50,8 @@ use vortex_layout::session::LayoutSession;
 use vortex_sequence::Sequence;
 use vortex_session::VortexSession;
 use vortex_session::registry::Id;
+use vortex_temporal::datetime::Date;
+use vortex_temporal::datetime::TimeUnit;
 
 use super::CORE_2025_05_0;
 use super::CORE_2025_10_0;
@@ -400,6 +400,7 @@ async fn disabling_editions_allows_uneditioned_components() -> VortexResult<()> 
         .with::<EditionSession>()
         .with::<LayoutSession>()
         .with::<RuntimeSession>();
+    vortex_temporal::initialize(&enforced_session);
     vortex_file::register_default_encodings(&enforced_session);
     let array = ExtensionArray::try_new(
         Date::new(TimeUnit::Days, Nullability::NonNullable).erased(),
@@ -426,6 +427,7 @@ async fn disabling_editions_allows_uneditioned_components() -> VortexResult<()> 
     let uneditioned_session = VortexSession::empty()
         .with::<LayoutSession>()
         .with::<RuntimeSession>();
+    vortex_temporal::initialize(&uneditioned_session);
     vortex_file::register_default_encodings(&uneditioned_session);
     let mut buffer = ByteBufferMut::empty();
     uneditioned_session

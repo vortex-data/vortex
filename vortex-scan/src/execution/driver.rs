@@ -11,16 +11,22 @@
 //! root reads through its own IO session. Per-batch output mapping runs on the task that
 //! produced the batch, beside the scan's other chunks.
 
+use std::collections::VecDeque;
 use std::future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Context;
 use std::task::Poll;
 
 use async_lock::Semaphore;
 use async_lock::SemaphoreGuardArc;
+use futures::FutureExt;
 use futures::SinkExt;
+use futures::Stream;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::channel::mpsc;
+use futures::future::BoxFuture;
 use futures::future::Either;
 use futures::stream;
 use futures::stream::BoxStream;
@@ -71,7 +77,8 @@ impl ScanDriver {
     /// the machine's core count. If `concurrency` is zero, chunks run inline on the root run,
     /// which interleaves every chunk's reads. When `ordered`, the driver yields batches in row
     /// order: chunks are yielded in the order they were planned, each holding only its own
-    /// batches until it is done, and an ordered scan never runs its chunks inline.
+    /// batches until it is done, with at most twice `concurrency` chunks started or held at
+    /// once. An ordered scan never runs its chunks inline.
     pub fn new(handle: Handle, concurrency: usize, ordered: bool) -> Self {
         Self {
             handle,
@@ -152,36 +159,45 @@ impl ScanDriver {
             .map(|budget| (Arc::new(Semaphore::new(1)), budget.slots));
         let yielded = run_stream(self.handle, root, scope, io, map_fn, inline);
         let batches = if ordered {
-            // The chunk planner spawns chunks in row order. Up to `in_flight` of them run ahead
-            // while the first is drained, so rows come out in order without holding the scan.
-            // Each takes its slot before it starts and frees it once its work is done, so chunks
-            // waiting to be drained never hold the slot the first one needs.
-            yielded
-                .map_ok(move |yielded| {
-                    let (handle, io, map_fn) = (
-                        chunk_handle.clone(),
-                        Arc::clone(&chunk_io),
-                        Arc::clone(&chunk_map),
-                    );
-                    let slots = slots.clone();
-                    async move {
-                        VortexResult::Ok(match yielded {
-                            Yielded::Batch(start, batch) => {
-                                stream::once(future::ready(Ok((start, batch)))).boxed()
+            // Each chunk takes a slot before it starts and frees it once its work is done, so a
+            // chunk waiting to be drained never holds the slot another needs.
+            let acquire: Acquire = match slots.clone() {
+                Some((own, shared)) => {
+                    Arc::new(move || acquire_slot(Arc::clone(&own), Arc::clone(&shared)).boxed())
+                }
+                None => {
+                    let compute = Arc::new(Semaphore::new(in_flight.max(1)));
+                    Arc::new(move || compute.acquire_arc().boxed())
+                }
+            };
+            let chunks = yielded
+                .map_ok(move |yielded| match yielded {
+                    Yielded::Batch(start, batch) => OrderedChunk::Running(
+                        stream::once(future::ready(Ok((start, batch)))).boxed(),
+                    ),
+                    Yielded::Spawn(scope, chunk) => {
+                        let (handle, io, map_fn) = (
+                            chunk_handle.clone(),
+                            Arc::clone(&chunk_io),
+                            Arc::clone(&chunk_map),
+                        );
+                        let slot = acquire();
+                        OrderedChunk::Starting(
+                            async move {
+                                let slot = slot.await;
+                                chunk_stream(&handle, chunk, scope, io, map_fn, true, Some(slot))
                             }
-                            Yielded::Spawn(scope, chunk) => {
-                                let slot = match slots {
-                                    Some((own, shared)) => Some(acquire_slot(own, shared).await),
-                                    None => None,
-                                };
-                                chunk_stream(&handle, chunk, scope, io, map_fn, true, slot)
-                            }
-                        })
+                            .boxed(),
+                        )
                     }
                 })
-                .try_buffered(in_flight.max(1))
-                .try_flatten()
-                .boxed()
+                .boxed();
+            OrderedChunks {
+                chunks: Some(chunks),
+                window: VecDeque::new(),
+                size: 2 * in_flight.max(1),
+            }
+            .boxed()
         } else {
             yielded
                 .map_ok(move |yielded| match yielded {
@@ -232,6 +248,71 @@ async fn acquire_slot(own: Arc<Semaphore>, shared: Arc<Semaphore>) -> SemaphoreG
     match futures::future::select(Box::pin(own.acquire_arc()), Box::pin(shared.acquire_arc())).await
     {
         Either::Left((slot, _)) | Either::Right((slot, _)) => slot,
+    }
+}
+
+/// Takes a slot for one chunk to run in.
+type Acquire = Arc<dyn Fn() -> BoxFuture<'static, SemaphoreGuardArc> + Send + Sync>;
+
+/// The batches of one chunk, each with the row it starts at.
+type ChunkBatches<A> = BoxStream<'static, VortexResult<(u64, A)>>;
+
+/// A chunk of an ordered scan: waiting for its slot, or running.
+enum OrderedChunk<A> {
+    Starting(BoxFuture<'static, ChunkBatches<A>>),
+    Running(ChunkBatches<A>),
+}
+
+/// Yields the batches of `chunks` in the order the chunks are planned, starting chunks while
+/// the first is drained, until `size` of them are started or held.
+///
+/// The window bounds the batches held to those of `size` chunks; the slots bound the chunks
+/// working at once. A chunk that finishes behind the first frees its slot, so the next chunk in
+/// the window starts at once instead of waiting for the first to drain.
+struct OrderedChunks<A> {
+    chunks: Option<BoxStream<'static, VortexResult<OrderedChunk<A>>>>,
+    window: VecDeque<OrderedChunk<A>>,
+    size: usize,
+}
+
+impl<A> Stream for OrderedChunks<A> {
+    type Item = VortexResult<(u64, A)>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            while this.window.len() < this.size {
+                let Some(chunks) = this.chunks.as_mut() else {
+                    break;
+                };
+                match chunks.poll_next_unpin(cx) {
+                    Poll::Ready(Some(Ok(chunk))) => this.window.push_back(chunk),
+                    Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
+                    Poll::Ready(None) => this.chunks = None,
+                    Poll::Pending => break,
+                }
+            }
+            for chunk in &mut this.window {
+                if let OrderedChunk::Starting(start) = chunk
+                    && let Poll::Ready(batches) = start.poll_unpin(cx)
+                {
+                    *chunk = OrderedChunk::Running(batches);
+                }
+            }
+            let Some(OrderedChunk::Running(first)) = this.window.front_mut() else {
+                if this.window.is_empty() && this.chunks.is_none() {
+                    return Poll::Ready(None);
+                }
+                return Poll::Pending;
+            };
+            match first.poll_next_unpin(cx) {
+                Poll::Ready(Some(batch)) => return Poll::Ready(Some(batch)),
+                Poll::Ready(None) => {
+                    this.window.pop_front();
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
     }
 }
 

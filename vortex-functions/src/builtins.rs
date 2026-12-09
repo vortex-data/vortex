@@ -2,20 +2,21 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Builder methods for this crate's scalar functions, complementing
-//! [`ExprBuiltins`](vortex_array::builtins::ExprBuiltins) and
+//! [`ExprBuiltins`](vortex_expr::ExprBuiltins) and
 //! [`ArrayBuiltins`](vortex_array::builtins::ArrayBuiltins).
 
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
-use vortex_array::expr::Expression;
 use vortex_array::scalar_fn::EmptyOptions;
-use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_error::VortexResult;
+use vortex_expr::Expression;
+use vortex_expr::ScalarFnExprExt;
 
 use crate::between::Between;
 use crate::between::BetweenOptions;
+use crate::is_null::IsNull;
 use crate::list_contains::ListContains;
-use crate::list_contains::ListContainsOptions;
 use crate::zip::Zip;
 
 /// Builder methods on [`Expression`] for this crate's scalar functions.
@@ -25,6 +26,9 @@ pub trait ExprFunctions: Sized {
 
     /// Check if a list contains a value.
     fn list_contains(&self, value: Expression) -> VortexResult<Expression>;
+
+    /// Is null check.
+    fn is_null(&self) -> VortexResult<Expression>;
 }
 
 impl ExprFunctions for Expression {
@@ -33,7 +37,11 @@ impl ExprFunctions for Expression {
     }
 
     fn list_contains(&self, value: Expression) -> VortexResult<Expression> {
-        ListContains.try_new_expr(ListContainsOptions::default(), [self.clone(), value])
+        ListContains.try_new_expr(CompareMode::TOTAL_ORDER, [self.clone(), value])
+    }
+
+    fn is_null(&self) -> VortexResult<Expression> {
+        IsNull.try_new_expr(EmptyOptions, [self.clone()])
     }
 }
 
@@ -44,6 +52,9 @@ pub trait ArrayFunctions: Sized {
 
     /// Check if a list contains a value.
     fn list_contains(&self, value: ArrayRef) -> VortexResult<ArrayRef>;
+
+    /// Is null check.
+    fn is_null(&self) -> VortexResult<ArrayRef>;
 
     /// Compare a values between lower </<= value </<= upper
     fn between(
@@ -61,6 +72,10 @@ impl ArrayFunctions for ArrayRef {
 
     fn list_contains(&self, value: ArrayRef) -> VortexResult<ArrayRef> {
         Ok(ListContains::try_new(self.clone(), value)?.into_array())
+    }
+
+    fn is_null(&self) -> VortexResult<ArrayRef> {
+        Ok(IsNull::new(self.clone()).into_array())
     }
 
     fn between(

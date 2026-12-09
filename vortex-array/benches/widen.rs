@@ -5,7 +5,8 @@
 //!
 //! Each case runs one operation on a `Widen` with logical dtype `i64` over an `i16` child.
 //! The `decode` case measures materialization separately from the operations that can use
-//! the narrower child directly.
+//! the narrower child directly. The aggregate cases are in
+//! `vortex-aggregates/benches/widen_aggregates.rs`.
 
 use std::sync::LazyLock;
 
@@ -19,9 +20,6 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::min_max;
-use vortex_array::aggregate_fn::fns::sum;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
@@ -36,6 +34,7 @@ use vortex_array::dtype::PType;
 use vortex_array::memory::MemorySession;
 use vortex_array::optimizer::kernels::KernelSession;
 use vortex_array::scalar::NumericOperator;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::test_harness::mark_optimized;
 use vortex_array::validity::Validity;
@@ -72,6 +71,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .with::<KernelSession>()
         .with::<AggregateFnSession>()
         .with::<MemorySession>();
+    vortex_aggregates::initialize(&session);
     vortex_functions::initialize(&session);
     session
 });
@@ -94,8 +94,8 @@ const INCLUSIVE: BetweenOptions = BetweenOptions {
 
 /// The buffers of one input, shared by every iteration.
 ///
-/// `sum` caches its result as a statistic on the array that it reads, and later kernels read
-/// statistics of their operands, such as the extrema. A reused array would hide that work. So each
+/// Kernels cache statistics on the arrays that they read, and later kernels read statistics of
+/// their operands, such as the extrema. A reused array would hide that work. So each
 /// iteration builds new arrays from these buffers, which shares the memory but not the statistics,
 /// and no case clones a built `ArrayRef`.
 struct Values {
@@ -201,7 +201,12 @@ fn compare_in_range(bencher: Bencher) {
     bench_case(
         bencher,
         || (values.widen(), constant(0)),
-        |(array, zero), ctx| execute_canonical(array.compare(zero, CompareOperator::Lt), ctx),
+        |(array, zero), ctx| {
+            execute_canonical(
+                array.compare(zero, CompareOperator::Lt, CompareMode::TOTAL_ORDER),
+                ctx,
+            )
+        },
     );
 }
 
@@ -281,29 +286,6 @@ fn slice(bencher: Bencher) {
         bencher,
         || values.widen(),
         |array, ctx| execute_canonical(array.slice(LEN / 4..3 * LEN / 4), ctx),
-    );
-}
-
-#[divan::bench]
-fn sum(bencher: Bencher) {
-    let values = Values::random(0, LEN);
-    bench_case(
-        bencher,
-        || values.widen(),
-        |array, ctx| sum::sum(&array, ctx).vortex_expect("sum is valid for every benchmark input"),
-    );
-}
-
-#[divan::bench]
-fn min_max(bencher: Bencher) {
-    let values = Values::random(0, LEN);
-    bench_case(
-        bencher,
-        || values.widen(),
-        |array, ctx| {
-            min_max::min_max(&array, ctx, NumericalAggregateOpts::default())
-                .vortex_expect("min_max is valid for every benchmark input")
-        },
     );
 }
 

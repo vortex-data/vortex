@@ -21,8 +21,11 @@ pub const MAX_CASCADE: usize = 3;
 /// chain) so the compressor can enforce exclusion rules and prevent cycles.
 #[derive(Debug, Clone)]
 pub struct CompressorContext {
-    /// Whether we're compressing a sample (for ratio estimation).
+    /// Whether the array being compressed is a subsample of the array the estimate is for.
     is_sample: bool,
+
+    /// Whether we're compressing only to measure a ratio, with the output discarded.
+    is_trial: bool,
 
     /// Remaining cascade depth allowed.
     allowed_cascading: usize,
@@ -47,6 +50,7 @@ impl CompressorContext {
     pub(crate) fn new() -> Self {
         Self {
             is_sample: false,
+            is_trial: false,
             allowed_cascading: MAX_CASCADE,
             merged_stats_options: GenerateStatsOptions::default(),
             cascade_history: Vec::new(),
@@ -55,9 +59,21 @@ impl CompressorContext {
 }
 
 impl CompressorContext {
-    /// Whether this context is for sample compression (ratio estimation).
+    /// Whether the array being compressed is a subsample of the array the estimate is for.
+    ///
+    /// Schemes check this before drawing conclusions that hold only for a whole array, such as
+    /// that it is constant or a sequence.
     pub fn is_sample(&self) -> bool {
         self.is_sample
+    }
+
+    /// Whether this compression only measures a ratio and its output is discarded.
+    ///
+    /// This holds for every subsample, and also for a whole array that is compressed to score a
+    /// candidate whose output is not kept. Schemes check this to skip work that only pays off in
+    /// the output that is kept, such as trying a candidate that itself runs nested trials.
+    pub fn is_trial(&self) -> bool {
+        self.is_trial
     }
 
     /// Returns the merged stats generation options for this compression site.
@@ -100,10 +116,26 @@ impl CompressorContext {
         self
     }
 
-    /// Returns a context marked as sample compression.
-    pub(crate) fn with_sampling(mut self) -> Self {
+    /// Returns a context marked as compressing a subsample, which is also a trial.
+    pub fn with_sampling(mut self) -> Self {
         self.is_sample = true;
+        self.is_trial = true;
         self
+    }
+
+    /// Returns a context marked as a trial whose output is discarded.
+    pub fn with_trial(mut self) -> Self {
+        self.is_trial = true;
+        self
+    }
+
+    /// Returns a fresh root context, preserving sampling and trial mode from `self`.
+    pub(crate) fn fresh_root(&self) -> Self {
+        Self {
+            is_sample: self.is_sample,
+            is_trial: self.is_trial,
+            ..Self::new()
+        }
     }
 
     /// Descends one level in the cascade, recording the current scheme and which child is

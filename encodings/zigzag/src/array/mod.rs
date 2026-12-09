@@ -4,6 +4,7 @@
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hasher;
+use std::marker::PhantomData;
 
 use vortex_array::Array;
 use vortex_array::ArrayEq;
@@ -20,11 +21,16 @@ use vortex_array::ProbeState;
 use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
 use vortex_array::arrays::Primitive;
+use vortex_array::block::Block;
+use vortex_array::block::BlockOp;
+use vortex_array::block::Written;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::NativePType;
 use vortex_array::dtype::PType;
+use vortex_array::match_each_signed_integer_ptype;
 use vortex_array::match_each_unsigned_integer_ptype;
-use vortex_array::require_child;
+use vortex_array::require_spine;
 use vortex_array::scalar::Scalar;
 use vortex_array::smallvec::smallvec;
 use vortex_array::vtable::OperationsVTable;
@@ -98,13 +104,39 @@ impl VTable for ZigZag {
     }
 
     fn execute(array: Array<Self>, _ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
-        let array = require_child!(array, array.encoded(), ZigZagSlots::ENCODED => Primitive);
+        let array = require_spine!(array, array.encoded(), ZigZagSlots::ENCODED => Primitive);
 
         let ZigZagSlots { encoded } = array.into_parts();
 
         Ok(ExecutionResult::done(
             zigzag_decode(encoded.downcast::<Primitive>()).into_array(),
         ))
+    }
+
+    fn block_op(
+        array: ArrayView<'_, Self>,
+        slot_idx: usize,
+        _child_dtype: &DType,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockOp>>> {
+        if slot_idx != ZigZagSlots::ENCODED {
+            return Ok(None);
+        }
+        Ok(Some(match_each_signed_integer_ptype!(
+            array.dtype().as_ptype(),
+            |T| { Box::new(Decode::<T>(PhantomData)) as Box<dyn BlockOp> }
+        )))
+    }
+}
+
+struct Decode<T>(PhantomData<T>);
+
+impl<T: ExternalZigZag + NativePType> BlockOp for Decode<T>
+where
+    T::UInt: NativePType,
+{
+    fn process<'a>(&mut self, block: Block<'a>) -> VortexResult<Written<'a>> {
+        Ok(block.map(T::decode))
     }
 }
 
@@ -269,6 +301,7 @@ mod test {
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
+        vortex_aggregates::initialize(&session);
         crate::initialize(&session);
         session
     });
@@ -313,6 +346,50 @@ mod test {
             sliced.statistics().compute_is_constant(&mut ctx),
             array.statistics().compute_is_constant(&mut ctx)
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(codspeed))]
+mod fusion_tests {
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_array::test_harness::fusion::fusion_trace;
+    use vortex_error::VortexResult;
+    use vortex_fastlanes::bitpack_compress::bitpack_encode;
+    use vortex_session::VortexSession;
+
+    use super::ZigZag;
+
+    #[test]
+    fn sliced_nullable_bitpacked_residuals() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        vortex_fastlanes::initialize(&session);
+        // Every seventh row is null, and row 1023 overflows the 9-bit width, so it is a patch.
+        let encoded = (0..3000u32)
+            .map(|i| (i % 7 != 0).then_some(if i == 1023 { u32::MAX } else { i % 512 }))
+            .collect::<Vec<_>>();
+        let values = PrimitiveArray::from_option_iter(encoded.iter().copied());
+        let packed = bitpack_encode(&values, 9, None, &mut session.create_execution_ctx())?;
+        let array = ZigZag::try_new(packed.into_array())?.into_array();
+        let sliced = array.slice(17..2801)?;
+
+        let trace = fusion_trace(sliced.clone(), &session)?;
+        assert!(
+            trace.contains("fuse extend parent=vortex.zigzag"),
+            "{trace}"
+        );
+
+        let expected = PrimitiveArray::from_option_iter(
+            encoded[17..2801]
+                .iter()
+                .map(|v| v.map(|v| (v >> 1).cast_signed() ^ -(v & 1).cast_signed())),
+        );
+        assert_arrays_eq!(sliced, expected, &mut session.create_execution_ctx());
         Ok(())
     }
 }

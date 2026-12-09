@@ -22,7 +22,7 @@ name = "vortex_duckdb"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 custom-labels = { workspace = true }
 
 [dependencies]
@@ -51,6 +51,7 @@ vortex-spatial = { workspace = true }
 vortex-utils = { workspace = true, features = ["dashmap"] }
 
 [features]
+_test-harness = []
 opendal = ["vortex/opendal"]
 static-extensions = []
 

@@ -125,7 +125,7 @@ fn engages_on_supported_cpus() {
     #[cfg(target_arch = "x86_64")]
     let expected = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt");
     #[cfg(target_arch = "aarch64")]
-    let expected = true;
+    let expected = std::arch::is_aarch64_feature_detected!("neon");
 
     check_engagement(
         &(0..256).map(|i| i as u8).collect::<Vec<_>>(),

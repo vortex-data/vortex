@@ -15,6 +15,7 @@ mod byte;
 pub mod byte_view;
 mod decimal;
 mod dictionary;
+mod fixed_size_binary;
 mod fixed_size_list;
 mod list;
 mod list_view;
@@ -43,11 +44,12 @@ use vortex_array::arrays::varbin::VarBinArraySlotsExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::extension::ExtDTypeRef;
-use vortex_array::expr::root;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
+use vortex_expr::ArrayExprExt;
+use vortex_expr::root;
 use vortex_functions::expr::ext_storage;
 use vortex_session::registry::Id;
 
@@ -58,6 +60,7 @@ use crate::executor::byte::to_arrow_byte_array;
 use crate::executor::byte_view::to_arrow_byte_view;
 use crate::executor::decimal::to_arrow_decimal;
 use crate::executor::dictionary::to_arrow_dictionary;
+use crate::executor::fixed_size_binary::to_arrow_fixed_size_binary;
 use crate::executor::fixed_size_list::to_arrow_fixed_list;
 use crate::executor::list::to_arrow_list;
 use crate::executor::list_view::to_arrow_list_view;
@@ -67,6 +70,7 @@ use crate::executor::primitive::to_arrow_primitive;
 use crate::executor::run_end::to_arrow_run_end;
 use crate::executor::struct_::to_arrow_struct;
 use crate::executor::temporal::to_arrow_date;
+use crate::executor::temporal::to_arrow_duration;
 use crate::executor::temporal::to_arrow_time;
 use crate::executor::temporal::to_arrow_timestamp;
 use crate::session::ArrowSessionExt;
@@ -275,7 +279,7 @@ fn execute_arrow_extension(
 /// An extension array is unwrapped to its storage only on request: the caller applies
 /// [`ext_storage`] or names the Vortex ID of the type in `target`, which then records the type.
 /// A target without an extension name keeps the type only if its Arrow type imports as it, such
-/// as an Arrow timestamp for a [`Timestamp`](vortex_array::extension::datetime::Timestamp). A
+/// as an Arrow timestamp for a [`Timestamp`](vortex_temporal::datetime::Timestamp). A
 /// dictionary or run-end target keeps it if its values do.
 fn ensure_field_keeps_extension(
     ext_dtype: &ExtDTypeRef,
@@ -430,6 +434,7 @@ pub(crate) fn execute_arrow_naive(
         DataType::Float64 => to_arrow_primitive::<Float64Type>(array, ctx),
         DataType::Binary => to_arrow_byte_array::<BinaryType>(array, ctx),
         DataType::LargeBinary => to_arrow_byte_array::<LargeBinaryType>(array, ctx),
+        DataType::FixedSizeBinary(width) => to_arrow_fixed_size_binary(array, *width, ctx),
         DataType::Utf8 => to_arrow_byte_array::<Utf8Type>(array, ctx),
         DataType::LargeUtf8 => to_arrow_byte_array::<LargeUtf8Type>(array, ctx),
         DataType::BinaryView => to_arrow_byte_view::<BinaryViewType>(array, options, ctx),
@@ -483,13 +488,11 @@ pub(crate) fn execute_arrow_naive(
         dt @ (DataType::Date32 | DataType::Date64) => to_arrow_date(array, dt, ctx),
         dt @ (DataType::Time32(_) | DataType::Time64(_)) => to_arrow_time(array, dt, ctx),
         dt @ DataType::Timestamp(..) => to_arrow_timestamp(array, dt, ctx),
+        dt @ DataType::Duration(_) => to_arrow_duration(array, dt, ctx),
         DataType::Map(entries_field, keys_sorted) => {
             to_arrow_map(array, entries_field, *keys_sorted, options, ctx)
         }
-        DataType::FixedSizeBinary(_)
-        | DataType::Duration(_)
-        | DataType::Interval(_)
-        | DataType::Union(..) => {
+        DataType::Interval(_) | DataType::Union(..) => {
             vortex_bail!("Conversion to Arrow type {resolved_type} is not supported");
         }
     }?;
@@ -596,22 +599,27 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
-    use vortex_array::arrays::TemporalArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
-    use vortex_array::expr::root;
-    use vortex_array::extension::datetime::TimeUnit as VortexTimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
     use vortex_array::scalar::Scalar;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
+    use vortex_expr::ArrayExprExt;
+    use vortex_expr::root;
     use vortex_functions::expr::ext_storage;
     use vortex_session::VortexSession;
+    use vortex_temporal::arrays::TemporalArray;
+    use vortex_temporal::datetime::TimeUnit as VortexTimeUnit;
+    use vortex_temporal::datetime::Timestamp;
 
     use crate::ExecuteArrowExt;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex_temporal::initialize(&session);
+        session
+    });
 
     /// An export unwraps an extension array only on request, so a target without extension
     /// metadata must describe the type, whatever the values or the nesting.

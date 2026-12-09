@@ -5,6 +5,13 @@
 
 use std::sync::Arc;
 
+use vortex_aggregates::all_nan::AllNan;
+use vortex_aggregates::all_non_nan::AllNonNan;
+use vortex_aggregates::all_non_null::AllNonNull;
+use vortex_aggregates::all_null::AllNull;
+use vortex_aggregates::bounded_max::BOUNDED_MAX_BOUND;
+use vortex_aggregates::bounded_max::BoundedMax;
+use vortex_aggregates::stat_aggregate_fn;
 use vortex_array::ArrayRef;
 use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
@@ -12,12 +19,6 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnSatisfaction;
-use vortex_array::aggregate_fn::fns::all_nan::AllNan;
-use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
-use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
-use vortex_array::aggregate_fn::fns::all_null::AllNull;
-use vortex_array::aggregate_fn::fns::bounded_max::BOUNDED_MAX_BOUND;
-use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -28,22 +29,23 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
 use vortex_array::expr::BoundExpression;
-use vortex_array::expr::Expression;
-use vortex_array::expr::eq;
-use vortex_array::expr::get_item;
-use vortex_array::expr::lit;
-use vortex_array::expr::root;
-use vortex_array::expr::stats::Stat;
 use vortex_array::scalar_fn::EmptyOptions;
-use vortex_array::scalar_fn::ScalarFnVTableExt;
-use vortex_array::scalar_fn::internal::row_count::RowCount;
-use vortex_array::scalar_fn::internal::row_count::contains_row_count;
-use vortex_array::scalar_fn::internal::row_count::substitute_row_count;
+use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
+use vortex_expr::ArrayExprExt;
+use vortex_expr::Expression;
+use vortex_expr::ScalarFnExprExt;
+use vortex_expr::eq;
+use vortex_expr::get_item;
+use vortex_expr::lambda::row_count::RowCount;
+use vortex_expr::lambda::row_count::contains_row_count;
+use vortex_expr::lambda::row_count::substitute_row_count;
+use vortex_expr::lit;
+use vortex_expr::root;
 use vortex_expr::stats::bind::StatBinder;
 use vortex_expr::stats::bind::bind_stats;
 use vortex_mask::Mask;
@@ -112,7 +114,7 @@ impl ZoneMap {
     /// [`BoundExpressionPruneExt::falsify`]. The returned mask has one value per zone, where
     /// `true` means the zone cannot contain matching rows and can be skipped.
     ///
-    /// If the predicate contains [`row_count`][vortex_array::scalar_fn::internal::row_count]
+    /// If the predicate contains [`row_count`][vortex_expr::lambda::row_count]
     /// placeholders, they are replaced after [`ArrayRef::apply_bound`] with per-zone
     /// counts derived from `zone_len` and `row_count`. Uniform zones use a
     /// [`ConstantArray`]; a short final zone uses a run-end encoded array.
@@ -295,8 +297,7 @@ impl ZoneMap {
     }
 
     fn stat_field_expr(&self, stat: Stat) -> Option<Expression> {
-        stat.aggregate_fn()
-            .and_then(|aggregate_fn| self.aggregate_field_expr(&aggregate_fn))
+        stat_aggregate_fn(stat).and_then(|aggregate_fn| self.aggregate_field_expr(&aggregate_fn))
     }
 }
 

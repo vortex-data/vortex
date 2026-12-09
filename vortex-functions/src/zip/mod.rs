@@ -45,20 +45,20 @@ use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::StructFields;
-use vortex_array::expr::BoundExpression;
-use vortex_array::expr::bound;
-use vortex_array::expr::display::ExprDisplay;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
+use vortex_array::scalar_fn::ReduceNode;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
-use vortex_array::scalar_fn::builtin::literal::Literal;
-use vortex_array::scalar_fn::session::ScalarFnSessionExt;
+use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::scalar_fn::display::ExprDisplay;
+use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -73,7 +73,7 @@ use crate::builtins::ArrayFunctions;
 
 /// Registers [`Zip`] and its kernels for vortex-array's canonical encodings.
 pub(crate) fn initialize(session: &VortexSession) {
-    session.scalar_fns().register(Zip);
+    session.register_scalar_fn(Zip);
     let kernels = session.kernels();
     kernels.register_execute_parent_kernel(Zip.id(), Bool, ZipExecuteAdaptor(Bool));
     kernels.register_execute_parent_kernel(Zip.id(), Chunked, ZipExecuteAdaptor(Chunked));
@@ -176,6 +176,21 @@ impl ScalarFnVTable for Zip {
         zip_return_dtype(&arg_dtypes[0], &arg_dtypes[1])
     }
 
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        // A mixed mask zips through an array builder, which some dtypes do not have.
+        match args {
+            [if_true, if_false, DType::Bool(_)] => {
+                zip_nullability_union(if_true, if_false).is_some_and(|dtype| has_builder(&dtype))
+            }
+            _ => false,
+        }
+    }
+
     fn execute(
         &self,
         _options: &Self::Options,
@@ -188,7 +203,7 @@ impl ScalarFnVTable for Zip {
 
         let mask = mask_array
             .execute::<BoolArray>(ctx)?
-            .to_mask_fill_null_false(ctx);
+            .to_mask_fill_null_false(ctx)?;
 
         let return_dtype = zip_return_dtype(if_true.dtype(), if_false.dtype())?;
 
@@ -212,27 +227,25 @@ impl ScalarFnVTable for Zip {
         zip_impl(&if_true, &if_false, &mask, ctx)
     }
 
-    fn simplify(
-        &self,
-        _options: &Self::Options,
-        expr: &BoundExpression,
-    ) -> VortexResult<Option<BoundExpression>> {
-        let Some(mask_lit) = expr.child(2).as_opt::<Literal>() else {
+    fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
+        let mask = node.child(2);
+        let Some(mask_constant) = mask.as_constant() else {
             return Ok(None);
         };
 
-        if let Some(mask_val) = mask_lit.as_bool().value() {
-            let selected = if mask_val {
-                expr.child(0).clone()
+        if let Some(mask_value) = mask_constant.as_bool().value() {
+            let selected = if mask_value {
+                node.child(0)
             } else {
-                expr.child(1).clone()
+                node.child(1)
             };
             // The selected branch can be less nullable than the zip result, which unions
             // both branches' nullability, so keep the dtype that binding inferred.
-            return Ok(Some(if selected.dtype() == expr.dtype() {
+            let dtype = node.node_dtype()?;
+            return Ok(Some(if selected.node_dtype()? == dtype {
                 selected
             } else {
-                bound::cast(selected, expr.dtype().clone())
+                selected.new_node(Cast.bind(dtype), std::slice::from_ref(&selected))?
             }));
         }
 
@@ -285,7 +298,7 @@ fn zip_impl(
 
 /// Returns whether [`builder_with_capacity_in`] supports `dtype`, which has no builder when it is
 /// or contains a union.
-fn has_builder(dtype: &DType) -> bool {
+pub(crate) fn has_builder(dtype: &DType) -> bool {
     match dtype {
         DType::Union(..) => false,
         DType::List(element, _) | DType::FixedSizeList(element, ..) => has_builder(element),
@@ -298,6 +311,7 @@ fn has_builder(dtype: &DType) -> bool {
         | DType::Decimal(..)
         | DType::Utf8(_)
         | DType::Binary(_)
+        | DType::FixedSizeBinary(..)
         | DType::Variant(_) => true,
     }
 }
@@ -428,8 +442,10 @@ mod tests {
     use vortex_array::Columnar;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::Struct;
     use vortex_array::arrays::StructArray;
@@ -441,16 +457,18 @@ mod tests {
     use vortex_array::builders::ArrayBuilder;
     use vortex_array::builders::BufferGrowthStrategy;
     use vortex_array::builders::VarBinViewBuilder;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::UnionVariants;
-    use vortex_array::expr::Expression;
-    use vortex_array::expr::lit;
-    use vortex_array::expr::root;
     use vortex_array::scalar::Scalar;
+    use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_expr::Expression;
+    use vortex_expr::lit;
+    use vortex_expr::root;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
@@ -495,6 +513,26 @@ mod tests {
         let expected = buffer![10, 2, 3, 40, 5].into_array();
 
         assert_arrays_eq!(result, expected, &mut ctx);
+    }
+
+    #[test]
+    fn test_zip_reports_failing_lazy_condition_validity() -> VortexResult<()> {
+        let null_to_non_nullable = BoolArray::from_iter([Some(true), None])
+            .into_array()
+            .cast(DType::Bool(Nullability::NonNullable))?;
+        let condition = BoolArray::from_iter([true, true])
+            .into_array()
+            .mask(null_to_non_nullable)?;
+        let if_true = ConstantArray::new(1i32, 2).into_array();
+        let if_false = ConstantArray::new(2i32, 2).into_array();
+        let result = condition.zip(if_true, if_false)?;
+
+        assert!(
+            result
+                .execute::<Canonical>(&mut SESSION.create_execution_ctx())
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]
@@ -549,6 +587,31 @@ mod tests {
 
         assert!(result.is::<Constant>());
         let expected = ConstantArray::new(Scalar::primitive(expected, nullability), 4);
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    /// A zip with a constant mask folds to the branch it selects in the array optimizer as it
+    /// does in the expression optimizer, so the all-false mask it yields here drops the masked
+    /// input, a cast that fails, without executing it.
+    #[test]
+    fn test_zip_constant_mask_folds_without_expression_optimizer() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // The validity is an array, so the cast fails when it executes, not when it is optimized.
+        let validity = Validity::Array(BoolArray::from_iter([false]).into_array());
+        let failing_cast = PrimitiveArray::new(buffer![0i32], validity)
+            .into_array()
+            .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?;
+        let all_true = ConstantArray::new(true, 1).into_array();
+        let all_false = ConstantArray::new(false, 1).into_array();
+        let mask = all_true.zip(all_false, all_true.clone())?;
+
+        let result = failing_cast.mask(mask)?;
+
+        let expected = ConstantArray::new(
+            Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
+            1,
+        );
         assert_arrays_eq!(result, expected, &mut ctx);
         Ok(())
     }
@@ -736,6 +799,24 @@ mod tests {
                 Scalar::variant(Scalar::primitive(expected, Nullability::NonNullable)),
             );
         }
+        Ok(())
+    }
+
+    /// Fixed-size binary arrays have no zip kernel, so a mixed mask zips them through the builder
+    /// fallback.
+    #[test]
+    fn test_zip_fixed_size_binary_mixed_mask() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let if_true = FixedSizeBinaryArray::from_iter([b"aa", b"bb", b"cc"], 2).into_array();
+        let if_false = FixedSizeBinaryArray::from_option_iter([Some(b"xx"), None, Some(b"zz")], 2)
+            .into_array();
+
+        let zipped = Mask::from_iter([true, false, false])
+            .into_array()
+            .zip(if_true, if_false)?;
+
+        let expected = FixedSizeBinaryArray::from_option_iter([Some(b"aa"), None, Some(b"zz")], 2);
+        assert_arrays_eq!(zipped, expected, &mut ctx);
         Ok(())
     }
 

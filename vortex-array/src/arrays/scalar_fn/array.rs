@@ -13,6 +13,8 @@ use vortex_error::vortex_ensure;
 use crate::ArrayRef;
 use crate::ArraySlots;
 use crate::array::Array;
+use crate::array::ArrayData;
+use crate::array::ArrayDataRef;
 use crate::array::ArrayParts;
 use crate::array::TypedArrayRef;
 use crate::arrays::ScalarFn;
@@ -39,6 +41,21 @@ impl ScalarFnData {
     #[inline(always)]
     pub fn scalar_fn(&self) -> &ScalarFnRef {
         &self.scalar_fn
+    }
+}
+
+/// A scalar function as array data: the vtable and data of a `ScalarFnArray` bound to it,
+/// without children. Its id is the function's id, under which the function's kernels are
+/// registered.
+impl From<&ScalarFnRef> for ArrayDataRef {
+    fn from(scalar_fn: &ScalarFnRef) -> Self {
+        ArrayData::new(
+            ScalarFn { id: scalar_fn.id() },
+            ScalarFnData {
+                scalar_fn: scalar_fn.clone(),
+            },
+        )
+        .erased()
     }
 }
 

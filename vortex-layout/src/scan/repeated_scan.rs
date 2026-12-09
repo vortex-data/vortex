@@ -21,7 +21,6 @@ use itertools::Either;
 use itertools::Itertools;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
-use vortex_array::expr::BoundExpression;
 use vortex_array::iter::ArrayIterator;
 use vortex_array::iter::ArrayIteratorAdapter;
 use vortex_array::optimizer::ArrayOptimizer;
@@ -31,6 +30,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
+use vortex_expr::BoundExpression;
 use vortex_io::runtime::BlockingRuntime;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_scan::row_mask::RowMask;
@@ -491,7 +491,8 @@ fn intersect_ranges(left: Option<&Range<u64>>, right: Option<Range<u64>>) -> Opt
 }
 
 fn can_prune_conjuncts(filter: &FilterExpr, reader: &dyn LayoutReader) -> VortexResult<bool> {
-    for conjunct in filter.conjuncts() {
+    // Per original conjunct: a unit is prunable wherever any of its members is.
+    for conjunct in (0..filter.conjuncts().len()).flat_map(|idx| filter.members(idx)) {
         if reader.can_prune_file(conjunct)? {
             return Ok(true);
         }

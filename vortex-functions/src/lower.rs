@@ -10,6 +10,7 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::dtype::DType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::require_input;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
@@ -67,6 +68,15 @@ impl ScalarFnVTable for Lower {
             dtype @ DType::Utf8(_) => Ok(dtype.clone()),
             other => vortex_bail!("lower() requires Utf8, got {other}"),
         }
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [DType::Utf8(_)])
     }
 
     fn execute(
@@ -162,11 +172,12 @@ mod tests {
     use vortex_array::arrays::RunEnd;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::assert_arrays_eq;
-    use vortex_array::expr::Expression;
-    use vortex_array::expr::proto::ExprSerializeProtoExt;
-    use vortex_array::expr::root;
     use vortex_array::scalar::Scalar;
     use vortex_error::VortexResult;
+    use vortex_expr::ArrayExprExt;
+    use vortex_expr::Expression;
+    use vortex_expr::proto::ExprSerializeProtoExt;
+    use vortex_expr::root;
     use vortex_session::VortexSession;
 
     use crate::expr::lower;

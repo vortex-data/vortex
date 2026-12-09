@@ -87,3 +87,43 @@ impl Drop for TimeGuard<'_> {
         self.source.update(elapsed);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::Timer;
+    use crate::assert_panics_with;
+
+    #[test]
+    fn timer_records_durations_guard_and_checks_bounds() {
+        let timer = Timer::new();
+        assert!(timer.is_empty());
+        assert_eq!(timer.quantile(0.5), None);
+
+        {
+            let _guard = timer.time();
+            assert_eq!(timer.count(), 0);
+        }
+        assert_eq!(timer.count(), 1);
+
+        for ms in 1..=100 {
+            timer.update(Duration::from_millis(ms));
+        }
+        assert_eq!(timer.count(), 101);
+        let median = timer.quantile(0.5).unwrap();
+        assert!(
+            (Duration::from_millis(45)..=Duration::from_millis(55)).contains(&median),
+            "unexpected median: {median:?}"
+        );
+
+        for invalid in [-0.1, 1.1, f64::NAN] {
+            assert_panics_with(
+                || {
+                    let _ = timer.quantile(invalid);
+                },
+                "quantile must be between 0.0 and 1.0",
+            );
+        }
+    }
+}

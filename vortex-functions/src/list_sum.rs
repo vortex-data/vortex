@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_aggregates::sum_v2::SumV2;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::Columnar;
@@ -10,9 +11,9 @@ use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynGroupedAccumulator;
 use vortex_array::aggregate_fn::GroupedAccumulator;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::DType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::ExecutionArgs;
@@ -78,6 +79,15 @@ impl ScalarFnVTable for ListSum {
         SumV2
             .return_dtype(options, elem_dtype)
             .ok_or_else(|| vortex_err!("list_sum() cannot sum elements of type {elem_dtype}"))
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
+        match args {
+            [DType::List(elem, _) | DType::FixedSizeList(elem, ..)] => {
+                SumV2.return_dtype(options, elem).is_some()
+            }
+            _ => false,
+        }
     }
 
     fn execute(
@@ -159,15 +169,16 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::expr::Expression;
-    use vortex_array::expr::proto::ExprSerializeProtoExt;
-    use vortex_array::expr::root;
     use vortex_array::proto::expr as pb;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::ScalarFnVTable;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_expr::ArrayExprExt;
+    use vortex_expr::Expression;
+    use vortex_expr::proto::ExprSerializeProtoExt;
+    use vortex_expr::root;
     use vortex_session::VortexSession;
 
     use crate::expr::list_sum;

@@ -15,7 +15,6 @@ version = { workspace = true }
 [dependencies]
 arrow-buffer = { workspace = true }
 itertools = { workspace = true }
-jiff = { workspace = true }
 memchr = { workspace = true }
 num-traits = { workspace = true }
 parking_lot = { workspace = true }
@@ -24,10 +23,12 @@ regex = { workspace = true }
 regex-syntax = { workspace = true }
 rustc-hash = { workspace = true }
 tracing = { workspace = true }
+vortex-aggregates = { workspace = true }
 vortex-array = { workspace = true, features = ["unstable_row_fns"] }
 vortex-buffer = { workspace = true }
 vortex-compute = { workspace = true }
 vortex-error = { workspace = true }
+vortex-expr = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 vortex-utils = { workspace = true }
@@ -37,14 +38,18 @@ workspace = true
 
 [dev-dependencies]
 divan = { workspace = true }
+hegeltest = { workspace = true }
 insta = { workspace = true }
 mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = [
     "_test-harness",
+    "_test-harness-hegel",
     "table-display",
 ] }
+vortex-hegel = { workspace = true }
+vortex-temporal = { workspace = true }
 
 [[bench]]
 name = "bool_zip"
@@ -72,6 +77,10 @@ harness = false
 
 [[bench]]
 name = "list_sum"
+harness = false
+
+[[bench]]
+name = "list_transform"
 harness = false
 
 [[bench]]

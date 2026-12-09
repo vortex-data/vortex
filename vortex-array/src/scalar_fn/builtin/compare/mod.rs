@@ -5,12 +5,14 @@
 //!
 //! `execute_compare` dispatches on the logical [`DType`] of its operands and evaluates every
 //! comparison directly over Vortex canonical arrays: bit buffers for booleans, [`RowFn`] for
-//! primitives, lane kernels from `vortex-compute` for decimals, binary views for strings/bytes, and
-//! a row-wise comparator for nested types. There is no Arrow fallback.
+//! primitives, lane kernels from `vortex-compute` for decimals, binary views for strings/bytes,
+//! fixed-width byte slices for fixed-size binary, and a row-wise comparator for nested types.
+//! There is no Arrow fallback.
 //!
-//! Floating-point values use the same total ordering as [`Scalar`]: negative NaNs sort below
-//! negative infinity, positive NaNs sort above positive infinity, and `-0.0 < +0.0`. Equality is
-//! bitwise, so signed zeros and distinct NaN payloads remain distinct.
+//! By default, floating-point values use the same total ordering as [`Scalar`]: `-0.0 < +0.0`,
+//! negative NaNs sort below negative infinity, positive NaNs sort above positive infinity, and
+//! distinct NaN payloads remain distinct. Another [`CompareMode`] can make the signed zeros equal,
+//! or order `NaN` values like a query engine.
 //!
 //! [`Compare`] binds a [`CompareOperator`] to two operands. It can execute through
 //! encoding-specific kernels before reaching the native dispatcher. [`CompareExecuteAdaptor`]
@@ -20,6 +22,7 @@
 //! [`RowFn`]: crate::scalar_fn::unstable::row::RowFn
 
 use std::cmp::Ordering;
+use std::fmt::Display;
 use std::fmt::Formatter;
 
 use prost::Message;
@@ -47,15 +50,14 @@ use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
-use crate::expr::BoundExpression;
-use crate::expr::bound;
-use crate::expr::display::ExprDisplay;
 use crate::kernel::ExecuteParentKernel;
+use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
 use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
 use crate::scalar_fn::ExecutionArgs;
+use crate::scalar_fn::ReduceNode;
 use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
@@ -63,13 +65,15 @@ use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::binary::binary_child_name;
 use crate::scalar_fn::builtin::binary::execute_strict_step;
 use crate::scalar_fn::builtin::binary::fmt_infix;
-use crate::scalar_fn::builtin::literal::Literal;
+use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
+use crate::scalar_fn::display::ExprDisplay;
 use crate::validity::Validity;
 
 mod boolean;
 mod bytes;
 mod decimal;
+mod fixed_size_binary;
 
 mod nested;
 pub use nested::RowComparator;
@@ -77,18 +81,65 @@ pub use nested::build_comparator as build_row_comparator;
 
 mod primitive;
 
-/// A comparison of two operands with a [`CompareOperator`].
+/// A comparison of two operands with a [`CompareOperator`], in a [`CompareMode`].
 ///
 /// The result is null where an operand is null.
 #[derive(Clone)]
 pub struct Compare;
 
+/// The options of a [`Compare`] function: a [`CompareOperator`] and the [`CompareMode`] that sets
+/// how the values of each type are ordered.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct CompareOptions {
+    operator: CompareOperator,
+    compare_mode: CompareMode,
+}
+
+impl CompareOptions {
+    /// Returns the options of a comparison that orders values in `compare_mode`.
+    pub fn new(operator: CompareOperator, compare_mode: CompareMode) -> Self {
+        Self {
+            operator,
+            compare_mode,
+        }
+    }
+
+    /// Returns the operator.
+    pub fn operator(&self) -> CompareOperator {
+        self.operator
+    }
+
+    /// Returns how the comparison orders the values of each type.
+    pub fn compare_mode(&self) -> CompareMode {
+        self.compare_mode
+    }
+}
+
+impl From<CompareOperator> for CompareOptions {
+    fn from(operator: CompareOperator) -> Self {
+        Self::new(operator, CompareMode::TOTAL_ORDER)
+    }
+}
+
+impl Display for CompareOptions {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        if self.compare_mode.is_total_order() {
+            return Display::fmt(&self.operator, f);
+        }
+
+        write!(f, "{}[{}]", self.operator, self.compare_mode)
+    }
+}
+
 impl Compare {
-    /// Creates a lazy comparison of `lhs` and `rhs`.
+    /// Creates a lazy comparison of `lhs` with `rhs` that orders values in `compare_mode`.
     ///
     /// The operands must have the same logical dtype, ignoring nullability, even when they are
     /// empty or null. Extension dtypes must match, including their metadata; storage dtypes are
     /// distinct.
+    ///
+    /// Use [`CompareMode::TOTAL_ORDER`] when the comparison must keep `-0.0` and `+0.0` distinct,
+    /// as compression must.
     ///
     /// # Errors
     ///
@@ -97,23 +148,28 @@ impl Compare {
         lhs: ArrayRef,
         rhs: ArrayRef,
         operator: CompareOperator,
+        compare_mode: CompareMode,
     ) -> VortexResult<ScalarFnArray> {
-        ScalarFnArray::try_new(Compare.bind(operator), [lhs, rhs])
+        ScalarFnArray::try_new(
+            Compare.bind(CompareOptions::new(operator, compare_mode)),
+            [lhs, rhs],
+        )
     }
 }
 
 impl ScalarFnVTable for Compare {
-    type Options = CompareOperator;
+    type Options = CompareOptions;
 
     fn id(&self) -> ScalarFnId {
         static ID: CachedId = CachedId::new("vortex.compare");
         *ID
     }
 
-    fn serialize(&self, operator: &CompareOperator) -> VortexResult<Option<Vec<u8>>> {
+    fn serialize(&self, options: &CompareOptions) -> VortexResult<Option<Vec<u8>>> {
         Ok(Some(
             pb::CompareOpts {
-                op: pb::compare_opts::CompareOp::from(*operator).into(),
+                op: pb::compare_opts::CompareOp::from(options.operator).into(),
+                mode: Some(options.compare_mode.into()),
             }
             .encode_to_vec(),
         ))
@@ -123,34 +179,38 @@ impl ScalarFnVTable for Compare {
         &self,
         metadata: &[u8],
         _session: &VortexSession,
-    ) -> VortexResult<CompareOperator> {
+    ) -> VortexResult<CompareOptions> {
         let opts = pb::CompareOpts::decode(metadata)?;
+        let operator = pb::compare_opts::CompareOp::try_from(opts.op)?.into();
 
-        Ok(pb::compare_opts::CompareOp::try_from(opts.op)?.into())
+        // Options written before the mode existed have no mode. They compare in total order.
+        let compare_mode = opts
+            .mode
+            .map(CompareMode::try_from)
+            .transpose()?
+            .unwrap_or(CompareMode::TOTAL_ORDER);
+
+        Ok(CompareOptions::new(operator, compare_mode))
     }
 
-    fn arity(&self, _operator: &CompareOperator) -> Arity {
+    fn arity(&self, _options: &CompareOptions) -> Arity {
         Arity::Exact(2)
     }
 
-    fn child_name(&self, _operator: &CompareOperator, child_idx: usize) -> ChildName {
+    fn child_name(&self, _options: &CompareOptions, child_idx: usize) -> ChildName {
         binary_child_name(child_idx)
     }
 
     fn fmt_sql(
         &self,
-        operator: &CompareOperator,
+        options: &CompareOptions,
         expr: &dyn ExprDisplay,
         f: &mut Formatter<'_>,
     ) -> std::fmt::Result {
-        fmt_infix(operator, expr, f)
+        fmt_infix(options, expr, f)
     }
 
-    fn return_dtype(
-        &self,
-        _operator: &CompareOperator,
-        arg_dtypes: &[DType],
-    ) -> VortexResult<DType> {
+    fn return_dtype(&self, _options: &CompareOptions, arg_dtypes: &[DType]) -> VortexResult<DType> {
         let lhs = &arg_dtypes[0];
         let rhs = &arg_dtypes[1];
         validate_comparison_dtypes(lhs, rhs)?;
@@ -158,32 +218,43 @@ impl ScalarFnVTable for Compare {
         Ok(DType::Bool((lhs.is_nullable() || rhs.is_nullable()).into()))
     }
 
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &CompareOptions,
+        args: &[DType],
+    ) -> bool {
+        match args {
+            [lhs, rhs] => lhs.eq_ignore_nullability(rhs) && comparable(lhs),
+            _ => false,
+        }
+    }
+
     fn execute(
         &self,
-        operator: &CompareOperator,
+        options: &CompareOptions,
         args: &dyn ExecutionArgs,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let lhs = args.get(0)?;
         let rhs = args.get(1)?;
 
-        execute_compare(&lhs, &rhs, *operator, ctx)
+        execute_compare(&lhs, &rhs, options.operator, options.compare_mode, ctx)
     }
 
-    fn simplify(
+    fn simplify<T: ReduceNode>(
         &self,
-        _operator: &CompareOperator,
-        expr: &BoundExpression,
-    ) -> VortexResult<Option<BoundExpression>> {
-        let is_literal_null =
-            |expr: &BoundExpression| expr.as_opt::<Literal>().is_some_and(Scalar::is_null);
+        _options: &CompareOptions,
+        node: &T,
+    ) -> VortexResult<Option<T>> {
+        let is_constant_null = |node: &T| node.as_constant().is_some_and(|s| s.is_null());
 
         // Binding already rejected ill-typed comparisons such as `int_col = null_utf8`, so a
-        // comparison against a null literal always evaluates to null.
-        if is_literal_null(expr.child(0)) || is_literal_null(expr.child(1)) {
-            return Ok(Some(bound::lit(Scalar::null(DType::Bool(
-                Nullability::Nullable,
-            )))));
+        // comparison against a null constant always evaluates to null.
+        if is_constant_null(&node.child(0)) || is_constant_null(&node.child(1)) {
+            return Ok(Some(
+                node.new_constant(Scalar::null(DType::Bool(Nullability::Nullable))),
+            ));
         }
 
         Ok(None)
@@ -191,18 +262,18 @@ impl ScalarFnVTable for Compare {
 
     fn execute_step(
         &self,
-        operator: &CompareOperator,
+        options: &CompareOptions,
         args: &dyn ExecutionArgs,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ScalarFnExecutionResult> {
-        execute_strict_step(self, operator, args, ctx)
+        execute_strict_step(self, options, args, ctx)
     }
 
-    fn is_strict(&self, _operator: &CompareOperator) -> bool {
+    fn is_strict(&self, _options: &CompareOptions) -> bool {
         true
     }
 
-    fn is_infallible(&self, _operator: &CompareOperator) -> bool {
+    fn is_infallible(&self, _options: &CompareOptions) -> bool {
         true
     }
 }
@@ -212,6 +283,10 @@ impl ScalarFnVTable for Compare {
 /// Implementations can compare an encoded array against another array (typically a constant)
 /// without first decompressing. The adaptor normalizes operand order so `array` is always
 /// the left-hand side, swapping the operator when necessary.
+///
+/// A kernel compares floats in [`CompareMode::TOTAL_ORDER`]. The adaptor calls a kernel only when
+/// the requested mode gives the same result (see [`CompareMode::agrees_with_total_order`] and
+/// [`CompareMode::total_order_zero`]).
 pub trait CompareKernel: VTable {
     /// Compares `lhs` with `rhs`, or returns `None` to use the default comparison path.
     ///
@@ -249,7 +324,8 @@ where
         child_idx: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let cmp_op = *parent.options;
+        let cmp_op = parent.options.operator();
+        let mode = parent.options.compare_mode();
 
         // Get the ScalarFnArray to access children
         let Some(scalar_fn_array) = parent.as_opt::<ScalarFn>() else {
@@ -282,7 +358,22 @@ where
             ));
         }
 
-        V::compare(array, other, cmp_op, ctx)
+        // Kernels compare in total order. Other modes use the canonical kernels, unless the
+        // results agree.
+        if mode.agrees_with_total_order(cmp_op, array.dtype(), other.as_constant()) {
+            return V::compare(array, other, cmp_op, ctx);
+        }
+
+        let Some(zero) = mode.total_order_zero(cmp_op, other.as_constant()) else {
+            return Ok(None);
+        };
+
+        V::compare(
+            array,
+            &ConstantArray::new(zero, len).into_array(),
+            cmp_op,
+            ctx,
+        )
     }
 }
 
@@ -295,6 +386,7 @@ pub(crate) fn execute_compare(
     lhs: &ArrayRef,
     rhs: &ArrayRef,
     op: CompareOperator,
+    mode: CompareMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     validate_comparison_dtypes(lhs.dtype(), rhs.dtype())?;
@@ -321,14 +413,16 @@ pub(crate) fn execute_compare(
         );
     }
 
-    // Constant-constant fast path
+    // Constant-constant fast path. Scalars compare in total order, so other modes use it only
+    // when the results agree.
     if let (Some(lhs_const), Some(rhs_const)) = (lhs.as_opt::<Constant>(), rhs.as_opt::<Constant>())
+        && mode.agrees_with_total_order(op, lhs.dtype(), Some(rhs_const.scalar()))
     {
         let result = scalar_cmp(lhs_const.scalar(), rhs_const.scalar(), op)?;
         return Ok(ConstantArray::new(result, lhs.len()).into_array());
     }
 
-    compare_arrays(lhs, rhs, op, ctx)
+    compare_arrays(lhs, rhs, op, mode, ctx)
 }
 
 /// Dispatches operands with matching logical dtypes to their native comparison kernel.
@@ -338,6 +432,7 @@ fn compare_arrays(
     lhs: &ArrayRef,
     rhs: &ArrayRef,
     op: CompareOperator,
+    mode: CompareMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let nullability = Nullability::from(lhs.dtype().is_nullable() || rhs.dtype().is_nullable());
@@ -346,7 +441,7 @@ fn compare_arrays(
         let lhs = extension_storage(lhs, ctx)?;
         let rhs = extension_storage(rhs, ctx)?;
 
-        return compare_arrays(&lhs, &rhs, op, ctx);
+        return compare_arrays(&lhs, &rhs, op, mode, ctx);
     }
 
     validate_comparison_dtypes(lhs.dtype(), rhs.dtype())?;
@@ -359,15 +454,41 @@ fn compare_arrays(
         )
         .into_array()),
         DType::Bool(_) => boolean::compare_bool(lhs, rhs, op, nullability, ctx),
-        DType::Primitive(..) => primitive::compare_primitive(lhs, rhs, op, ctx),
+        DType::Primitive(..) => primitive::compare_primitive(lhs, rhs, op, mode, ctx),
         DType::Decimal(..) => decimal::compare_decimal(lhs, rhs, op, nullability, ctx),
         DType::Utf8(_) | DType::Binary(_) => bytes::compare_bytes(lhs, rhs, op, nullability, ctx),
+        DType::FixedSizeBinary(..) => {
+            fixed_size_binary::compare_fixed_size_binary(lhs, rhs, op, nullability, ctx)
+        }
         DType::Struct(..) | DType::List(..) | DType::FixedSizeList(..) | DType::Map(..) => {
-            nested::compare_nested(lhs, rhs, op, nullability, ctx)
+            nested::compare_nested(lhs, rhs, op, mode, nullability, ctx)
         }
         DType::Union(..) | DType::Variant(_) | DType::Extension(_) => {
             vortex_bail!("compare is not supported for dtype {}", lhs.dtype())
         }
+    }
+}
+
+/// Returns whether [`Compare`] can compare two values of `dtype`.
+///
+/// Every value type is comparable except `Union` and `Variant`. A struct, list, fixed-size list,
+/// or map is comparable when all of its fields, elements, keys, and values are, and an extension
+/// type is comparable when its storage type is. Functions that execute through [`Compare`] can
+/// use this to declare the dtypes they support.
+pub fn comparable(dtype: &DType) -> bool {
+    match dtype {
+        DType::Null
+        | DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::Utf8(_)
+        | DType::Binary(_)
+        | DType::FixedSizeBinary(..) => true,
+        DType::Struct(fields, _) => fields.fields().all(|field| comparable(&field)),
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => comparable(element),
+        DType::Map(map, _) => comparable(&map.key_dtype()) && comparable(&map.value_dtype()),
+        DType::Extension(ext) => comparable(ext.storage_dtype()),
+        DType::Union(..) | DType::Variant(_) => false,
     }
 }
 
@@ -452,7 +573,7 @@ pub(super) fn compare_validity(
     rhs: Validity,
     nullability: Nullability,
 ) -> VortexResult<Validity> {
-    Ok(lhs.and(rhs)?.union_nullability(nullability))
+    Ok(lhs.and_lazy(rhs)?.union_nullability(nullability))
 }
 
 #[cfg(test)]

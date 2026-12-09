@@ -5,6 +5,13 @@
 
 use std::sync::Arc;
 
+use vortex_aggregates::all_nan::AllNan;
+use vortex_aggregates::all_non_nan::AllNonNan;
+use vortex_aggregates::all_non_null::AllNonNull;
+use vortex_aggregates::all_null::AllNull;
+use vortex_aggregates::bounded_max::BOUNDED_MAX_BOUND;
+use vortex_aggregates::bounded_max::BoundedMax;
+use vortex_aggregates::stat_aggregate_fn;
 use vortex_array::ArrayRef;
 use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
@@ -12,43 +19,36 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnSatisfaction;
-use vortex_array::aggregate_fn::fns::all_nan::AllNan;
-use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
-use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
-use vortex_array::aggregate_fn::fns::all_null::AllNull;
-use vortex_array::aggregate_fn::fns::bounded_max::BOUNDED_MAX_BOUND;
-use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
-use vortex_array::expr::BoundExpression;
-use vortex_array::expr::Expression;
-use vortex_array::expr::eq;
-use vortex_array::expr::get_item;
-use vortex_array::expr::lit;
-use vortex_array::expr::root;
-use vortex_array::expr::stats::Stat;
 use vortex_array::scalar_fn::EmptyOptions;
-use vortex_array::scalar_fn::ScalarFnVTableExt;
-use vortex_array::scalar_fn::internal::row_count::RowCount;
-use vortex_array::scalar_fn::internal::row_count::contains_row_count;
-use vortex_array::scalar_fn::internal::row_count::substitute_row_count;
+use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
+use vortex_expr::ArrayExprExt;
+use vortex_expr::BoundExpression;
+use vortex_expr::Expression;
+use vortex_expr::ScalarFnExprExt;
+use vortex_expr::eq;
+use vortex_expr::get_item;
+use vortex_expr::lambda::row_count::RowCount;
+use vortex_expr::lambda::row_count::contains_row_count;
+use vortex_expr::lambda::row_count::substitute_row_count;
+use vortex_expr::lit;
+use vortex_expr::root;
 use vortex_expr::stats::bind::StatBinder;
 use vortex_expr::stats::bind::bind_stats;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
-use crate::layouts::zoned::schema::legacy_stats_table_dtype;
 
 /// A zone map containing statistics for a column.
 /// Each row of the zone map corresponds to a chunk of the column.
@@ -83,49 +83,13 @@ impl ZoneMap {
             vortex_bail!("Array dtype does not match expected zone map dtype: {expected_dtype}");
         }
 
-        // SAFETY: We checked that the array matches the expected stats-table schema.
-        Ok(unsafe { Self::new_unchecked(column_dtype, array, aggregate_fns, zone_len, row_count) })
-    }
-
-    pub(super) unsafe fn new_unchecked(
-        column_dtype: DType,
-        array: StructArray,
-        aggregate_fns: Arc<[AggregateFnRef]>,
-        zone_len: u64,
-        row_count: u64,
-    ) -> Self {
-        Self {
+        Ok(Self {
             column_dtype,
             array,
             aggregate_fns,
             zone_len,
             row_count,
-        }
-    }
-
-    /// Returns the [`DType`] of the statistics table given a set of statistics and column [`DType`].
-    ///
-    /// This remains as a compatibility wrapper around the zoned schema helper.
-    #[deprecated(note = "use aggregate-function zoned stats instead")]
-    pub fn dtype_for_stats_table(column_dtype: &DType, present_stats: &[Stat]) -> DType {
-        legacy_stats_table_dtype(column_dtype, present_stats)
-    }
-
-    #[cfg(test)]
-    fn try_new_legacy(
-        column_dtype: DType,
-        array: StructArray,
-        stats: Arc<[Stat]>,
-        zone_len: u64,
-        row_count: u64,
-    ) -> VortexResult<Self> {
-        let expected_dtype = legacy_stats_table_dtype(&column_dtype, &stats);
-        if &expected_dtype != array.dtype() {
-            vortex_bail!("Array dtype does not match expected zone map dtype: {expected_dtype}");
-        }
-
-        // SAFETY: We checked that the array matches the expected legacy stats-table schema.
-        Ok(unsafe { Self::new_unchecked(column_dtype, array, Arc::new([]), zone_len, row_count) })
+        })
     }
 
     /// Apply a pruning predicate to this zone map.
@@ -134,7 +98,7 @@ impl ZoneMap {
     /// [`BoundExpressionPruneExt::falsify`]. The returned mask has one value per zone, where
     /// `true` means the zone cannot contain matching rows and can be skipped.
     ///
-    /// If the predicate contains [`row_count`][vortex_array::scalar_fn::internal::row_count]
+    /// If the predicate contains [`row_count`][vortex_expr::lambda::row_count]
     /// placeholders, they are replaced after [`ArrayRef::apply_bound`] with per-zone
     /// counts derived from `zone_len` and `row_count`. Uniform zones use a
     /// [`ConstantArray`]; a short final zone uses a run-end encoded array.
@@ -179,7 +143,11 @@ impl ZoneMap {
 
     /// Rewrite the stats references in `predicate` into expressions over the stats table.
     pub(super) fn lower_stats(&self, predicate: BoundExpression) -> VortexResult<BoundExpression> {
-        let binder = ZoneMapStatsBinder { zone_map: self };
+        let binder = ZoneMapStatsBinder {
+            column_dtype: &self.column_dtype,
+            table_dtype: self.array.dtype(),
+            aggregate_fns: &self.aggregate_fns,
+        };
         bind_stats(predicate, &binder)
     }
 }
@@ -211,8 +179,17 @@ fn null_as_false_mask(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<M
     })
 }
 
-struct ZoneMapStatsBinder<'a> {
-    zone_map: &'a ZoneMap,
+/// Binds the statistics that a pruning predicate reads to the fields of a zone table.
+///
+/// The binding depends only on the schema of the zone table, so it also tells whether a table
+/// stores any statistic a predicate reads before the table is read.
+pub(super) struct ZoneMapStatsBinder<'a> {
+    /// The dtype of the column the zone table describes.
+    pub(super) column_dtype: &'a DType,
+    /// The dtype of the zone table.
+    pub(super) table_dtype: &'a DType,
+    /// The aggregate functions the zone table stores, in field order.
+    pub(super) aggregate_fns: &'a [AggregateFnRef],
 }
 
 impl StatBinder for ZoneMapStatsBinder<'_> {
@@ -227,17 +204,16 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
         }
         vortex_ensure_eq!(
             input.dtype(),
-            &self.zone_map.column_dtype,
+            self.column_dtype,
             "Stats predicate root dtype does not match zone-map column dtype"
         );
 
-        if let Some(stat_expr) = self.zone_map.aggregate_field_expr(aggregate_fn) {
+        if let Some(stat_expr) = self.aggregate_field_expr(aggregate_fn) {
             return Ok(Some(self.bind_target(stat_expr)?));
         }
 
         if aggregate_fn.is::<AllNull>() {
             return self
-                .zone_map
                 .stat_field_expr(Stat::NullCount)
                 .map(|null_count| self.bind_target(eq(null_count, row_count_expr())))
                 .transpose();
@@ -245,7 +221,6 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
 
         if aggregate_fn.is::<AllNonNull>() {
             return self
-                .zone_map
                 .stat_field_expr(Stat::NullCount)
                 .map(|null_count| self.bind_target(eq(null_count, lit(0u64))))
                 .transpose();
@@ -253,7 +228,6 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
 
         if aggregate_fn.is::<AllNan>() {
             return self
-                .zone_map
                 .stat_field_expr(Stat::NaNCount)
                 .map(|nan_count| self.bind_target(eq(nan_count, row_count_expr())))
                 .transpose();
@@ -261,7 +235,6 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
 
         if aggregate_fn.is::<AllNonNan>() {
             return self
-                .zone_map
                 .stat_field_expr(Stat::NaNCount)
                 .map(|nan_count| self.bind_target(eq(nan_count, lit(0u64))))
                 .transpose();
@@ -269,7 +242,6 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
 
         if let Some(stat) = Stat::from_aggregate_fn(aggregate_fn) {
             return self
-                .zone_map
                 .stat_field_expr(stat)
                 .map(|expr| self.bind_target(expr))
                 .transpose();
@@ -281,14 +253,19 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
 
 impl ZoneMapStatsBinder<'_> {
     fn bind_target(&self, expr: Expression) -> VortexResult<BoundExpression> {
-        expr.bind(self.zone_map.array.dtype())
+        expr.bind(self.table_dtype)
     }
-}
 
-impl ZoneMap {
+    /// Whether the zone table has a field of `name`.
+    fn has_field(&self, name: &str) -> bool {
+        self.table_dtype
+            .as_struct_fields_opt()
+            .is_some_and(|fields| fields.find(name).is_some())
+    }
+
     fn aggregate_field_expr(&self, requested: &AggregateFnRef) -> Option<Expression> {
         let field_name = requested.to_string();
-        if self.array.unmasked_field_by_name_opt(&field_name).is_some() {
+        if self.has_field(&field_name) {
             return Some(aggregate_result_expr(
                 requested,
                 get_item(field_name, root()),
@@ -298,7 +275,7 @@ impl ZoneMap {
         let mut approximate = None;
         for stored in self.aggregate_fns.iter() {
             let field_name = stored.to_string();
-            if self.array.unmasked_field_by_name_opt(&field_name).is_none() {
+            if !self.has_field(&field_name) {
                 continue;
             }
 
@@ -317,21 +294,7 @@ impl ZoneMap {
     }
 
     fn stat_field_expr(&self, stat: Stat) -> Option<Expression> {
-        if let Some(aggregate_fn) = stat.aggregate_fn()
-            && let Some(expr) = self.aggregate_field_expr(&aggregate_fn)
-        {
-            return Some(expr);
-        }
-
-        self.legacy_stat_field_expr(stat)
-    }
-
-    fn legacy_stat_field_expr(&self, stat: Stat) -> Option<Expression> {
-        if self.array.unmasked_field_by_name_opt(stat.name()).is_some() {
-            return Some(get_item(stat.name(), root()));
-        }
-
-        None
+        self.aggregate_field_expr(&stat_aggregate_fn(stat)?)
     }
 }
 
@@ -394,8 +357,11 @@ mod tests {
     use std::sync::Arc;
 
     use rstest::rstest;
+    use vortex_aggregates::stat_aggregate_fn;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::AggregateFnRef;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
@@ -403,26 +369,48 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::expr::BoundExpression;
-    use vortex_array::expr::Expression;
-    use vortex_array::expr::cast;
-    use vortex_array::expr::is_not_null;
-    use vortex_array::expr::is_null;
-    use vortex_array::expr::lit;
-    use vortex_array::expr::not_eq;
-    use vortex_array::expr::root;
-    use vortex_array::expr::stats::Stat;
+    use vortex_array::stats::Stat;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
+    use vortex_expr::BoundExpression;
+    use vortex_expr::Expression;
+    use vortex_expr::cast;
+    use vortex_expr::is_not_null;
+    use vortex_expr::lit;
+    use vortex_expr::not_eq;
+    use vortex_expr::root;
     use vortex_expr::stats::all_non_null;
     use vortex_expr::stats::all_null;
     use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
+    use vortex_functions::expr::is_null;
     use vortex_mask::Mask;
 
     use crate::layouts::zoned::zone_map::ZoneMap;
     use crate::test::SESSION;
+
+    /// Returns the zone map of a `column_dtype` column that holds `stats`, each as an array of one
+    /// aggregate state for each zone.
+    fn zone_map_of(
+        column_dtype: DType,
+        stats: &[(Stat, ArrayRef)],
+        zone_len: u64,
+        row_count: u64,
+    ) -> VortexResult<ZoneMap> {
+        let aggregate_fns: Arc<[AggregateFnRef]> = stats
+            .iter()
+            .map(|(stat, _)| stat_aggregate_fn(*stat).vortex_expect("stat with an aggregate"))
+            .collect();
+        let fields: Vec<_> = aggregate_fns
+            .iter()
+            .zip(stats)
+            .map(|(aggregate_fn, (_, states))| (aggregate_fn.to_string(), states.clone()))
+            .collect();
+        let array = StructArray::from_fields(&fields)?;
+        ZoneMap::try_new(column_dtype, array, aggregate_fns, zone_len, row_count)
+    }
 
     fn falsify(expr: &Expression, dtype: DType) -> BoundExpression {
         expr.bind(&dtype)
@@ -438,14 +426,12 @@ mod tests {
 
     #[test]
     fn row_count_prunes_short_trailing_zone() {
-        let zone_map = ZoneMap::try_new_legacy(
+        let zone_map = zone_map_of(
             PType::U64.into(),
-            StructArray::from_fields(&[(
-                "null_count",
+            &[(
+                Stat::NullCount,
                 PrimitiveArray::new(buffer![0u64, 0, 2], Validity::AllValid).into_array(),
-            )])
-            .unwrap(),
-            Arc::new([Stat::NullCount]),
+            )],
             4,
             10,
         )
@@ -483,10 +469,9 @@ mod tests {
             Validity::AllValid,
         )
         .into_array();
-        let zone_map = ZoneMap::try_new_legacy(
+        let zone_map = zone_map_of(
             PType::U64.into(),
-            StructArray::from_fields(&[("null_count", null_counts)]).unwrap(),
-            Arc::new([Stat::NullCount]),
+            &[(Stat::NullCount, null_counts)],
             zone_len,
             row_count,
         )
@@ -507,14 +492,12 @@ mod tests {
 
     #[test]
     fn row_count_substitution_handles_empty_zone_map() {
-        let zone_map = ZoneMap::try_new_legacy(
+        let zone_map = zone_map_of(
             PType::U64.into(),
-            StructArray::from_fields(&[(
-                "null_count",
+            &[(
+                Stat::NullCount,
                 PrimitiveArray::new::<u64>(buffer![], Validity::AllValid).into_array(),
-            )])
-            .unwrap(),
-            Arc::new([Stat::NullCount]),
+            )],
             4,
             0,
         )
@@ -529,14 +512,12 @@ mod tests {
 
     #[test]
     fn is_null_falsification_uses_null_count() {
-        let zone_map = ZoneMap::try_new_legacy(
+        let zone_map = zone_map_of(
             PType::U64.into(),
-            StructArray::from_fields(&[(
-                "null_count",
+            &[(
+                Stat::NullCount,
                 PrimitiveArray::new(buffer![0u64, 4, 2], Validity::AllValid).into_array(),
-            )])
-            .unwrap(),
-            Arc::new([Stat::NullCount]),
+            )],
             4,
             10,
         )
@@ -555,14 +536,12 @@ mod tests {
 
     #[test]
     fn all_null_stat_fn_lowers_to_null_count_and_row_count() {
-        let zone_map = ZoneMap::try_new_legacy(
+        let zone_map = zone_map_of(
             PType::U64.into(),
-            StructArray::from_fields(&[(
-                "null_count",
+            &[(
+                Stat::NullCount,
                 PrimitiveArray::new(buffer![0u64, 4, 2], Validity::AllValid).into_array(),
-            )])
-            .unwrap(),
-            Arc::new([Stat::NullCount]),
+            )],
             4,
             10,
         )
@@ -578,14 +557,12 @@ mod tests {
 
     #[test]
     fn all_non_null_stat_fn_lowers_to_null_count() {
-        let zone_map = ZoneMap::try_new_legacy(
+        let zone_map = zone_map_of(
             PType::U64.into(),
-            StructArray::from_fields(&[(
-                "null_count",
+            &[(
+                Stat::NullCount,
                 PrimitiveArray::new(buffer![0u64, 4, 2], Validity::AllValid).into_array(),
-            )])
-            .unwrap(),
-            Arc::new([Stat::NullCount]),
+            )],
             4,
             10,
         )
@@ -601,59 +578,47 @@ mod tests {
 
     #[test]
     fn float_cast_min_max_stat_fn_uses_source_nan_count() {
-        let zone_map = ZoneMap::try_new_legacy(
+        let zone_map = zone_map_of(
             PType::F32.into(),
-            StructArray::from_fields(&[
+            &[
                 (
-                    "max",
-                    PrimitiveArray::new(buffer![5.0f32, 5.0], Validity::AllValid).into_array(),
+                    Stat::Max,
+                    PrimitiveArray::from_option_iter([Some(5.0f32), Some(5.0), None]).into_array(),
                 ),
                 (
-                    "max_is_truncated",
-                    BoolArray::from_iter([false, false]).into_array(),
+                    Stat::Min,
+                    PrimitiveArray::from_option_iter([Some(5.0f32), Some(5.0), None]).into_array(),
                 ),
                 (
-                    "min",
-                    PrimitiveArray::new(buffer![5.0f32, 5.0], Validity::AllValid).into_array(),
+                    Stat::NaNCount,
+                    PrimitiveArray::new(buffer![1u64, 0, 0], Validity::AllValid).into_array(),
                 ),
-                (
-                    "min_is_truncated",
-                    BoolArray::from_iter([false, false]).into_array(),
-                ),
-                (
-                    "nan_count",
-                    PrimitiveArray::new(buffer![1u64, 0], Validity::AllValid).into_array(),
-                ),
-            ])
-            .unwrap(),
-            Arc::new([Stat::Max, Stat::Min, Stat::NaNCount]),
+            ],
             4,
-            8,
+            12,
         )
         .unwrap();
 
-        let cast_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let expr = not_eq(cast(root(), cast_dtype), lit(5i32));
+        let cast_dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
+        let expr = not_eq(cast(root(), cast_dtype), lit(5.0f64));
         let pruning_expr = falsify(&expr, PType::F32.into());
 
         let mask = zone_map.prune(&pruning_expr, &SESSION).unwrap();
         assert_arrays_eq!(
             mask.into_array(),
-            BoolArray::from_iter([false, true]),
+            BoolArray::from_iter([false, true, false]),
             &mut SESSION.create_execution_ctx()
         );
     }
 
     #[test]
     fn row_count_prunes_all_null_uniform_zones() {
-        let zone_map = ZoneMap::try_new_legacy(
+        let zone_map = zone_map_of(
             PType::U64.into(),
-            StructArray::from_fields(&[(
-                "null_count",
+            &[(
+                Stat::NullCount,
                 PrimitiveArray::new(buffer![0u64, 4, 0], Validity::AllValid).into_array(),
-            )])
-            .unwrap(),
-            Arc::new([Stat::NullCount]),
+            )],
             4,
             12,
         )
@@ -672,15 +637,11 @@ mod tests {
     }
 
     #[test]
-    fn raw_stat_fixture_rejects_wrong_schema() -> VortexResult<()> {
-        let array = StructArray::from_fields(&[(
-            "null_count",
-            PrimitiveArray::new(buffer![0u32], Validity::AllValid).into_array(),
-        )])?;
-        let error =
-            ZoneMap::try_new_legacy(PType::U64.into(), array, Arc::new([Stat::NullCount]), 4, 4)
-                .err()
-                .expect("null counts must be nullable u64");
+    fn try_new_rejects_wrong_schema() -> VortexResult<()> {
+        let null_counts = PrimitiveArray::new(buffer![0u32], Validity::AllValid).into_array();
+        let error = zone_map_of(PType::U64.into(), &[(Stat::NullCount, null_counts)], 4, 4)
+            .err()
+            .expect("null counts must be nullable u64");
         assert!(
             error
                 .to_string()

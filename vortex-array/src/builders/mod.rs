@@ -60,6 +60,7 @@ mod child;
 mod decimal;
 pub mod dict;
 mod extension;
+mod fixed_size_binary;
 mod fixed_size_list;
 mod list;
 mod listview;
@@ -75,6 +76,7 @@ pub use bool::*;
 pub(crate) use child::ChildBuilder;
 pub use decimal::*;
 pub use extension::*;
+pub use fixed_size_binary::*;
 pub use fixed_size_list::*;
 pub use list::*;
 pub use listview::*;
@@ -96,6 +98,12 @@ mod tests;
 /// This is equal to the default capacity for Arrow Arrays.
 pub const DEFAULT_BUILDER_CAPACITY: usize = 1024;
 
+/// Builder for constructing a canonical Vortex array.
+///
+/// # Error handling
+///
+/// If a fallible `append_*` method returns `Err`, the builder's contents are unspecified and
+/// callers must discard it rather than continuing to append or calling [`finish`](Self::finish).
 pub trait ArrayBuilder: Send {
     fn as_any(&self) -> &dyn Any;
 
@@ -414,6 +422,9 @@ pub fn builder_with_capacity_in(
     allocator: &BufferAllocatorRef,
 ) -> Box<dyn ArrayBuilder> {
     match dtype {
+        DType::FixedSizeBinary(byte_width, n) => Box::new(
+            FixedSizeBinaryBuilder::with_capacity_in(capacity, *byte_width, *n, allocator),
+        ),
         DType::Null => Box::new(NullBuilder::new()),
         DType::Bool(n) => Box::new(BoolBuilder::with_capacity_in(*n, capacity, allocator)),
         DType::Primitive(ptype, n) => {

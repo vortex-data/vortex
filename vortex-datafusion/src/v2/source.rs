@@ -73,11 +73,14 @@ use std::fmt::Formatter;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 
+use arrow_schema::DataType;
 use arrow_schema::Field;
+use arrow_schema::Fields;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
 use datafusion_common::ColumnStatistics;
@@ -87,6 +90,7 @@ use datafusion_common::Statistics;
 use datafusion_common::arrow::array::RecordBatch;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::stats::Precision as DFPrecision;
+use datafusion_common::tree_node::TreeNode;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_datasource::source::DataSource;
 use datafusion_datasource::source::OpenArgs;
@@ -100,6 +104,7 @@ use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::utils::reassign_expr_columns;
+use datafusion_physical_expr_common::physical_expr::is_volatile;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion_physical_plan::DisplayFormatType;
@@ -120,7 +125,9 @@ use tokio::sync::OnceCell;
 use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
 use vortex::dtype::Nullability;
+use vortex::dtype::StructFields;
 use vortex::error::VortexError;
+use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::expr::Expression;
@@ -139,6 +146,7 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use super::dynamic_filters::convert_dynamic_filter;
+use super::residual::register_residual_predicate;
 use crate::convert::exprs::DefaultExpressionConverter;
 use crate::convert::exprs::ExpressionConverter;
 use crate::convert::exprs::ProcessedProjection;
@@ -205,7 +213,8 @@ impl VortexDataSourceBuilder {
     ///
     /// [`Self::build`] checks extension identities and supported Arrow layouts before applying the
     /// initial projection. A schema cannot label a plain column as an extension or erase an existing
-    /// extension's identity.
+    /// extension's identity. Every field that the schema names, including struct children at any
+    /// depth, **must** exist in the source, because nothing fills a missing field with nulls.
     ///
     /// [`ArrowSession::to_arrow_schema`]: vortex_arrow::ArrowSession::to_arrow_schema
     pub fn with_arrow_schema(mut self, arrow_schema: SchemaRef) -> Self {
@@ -267,8 +276,13 @@ impl VortexDataSourceBuilder {
             Some(schema) => {
                 // Validate before projection can hide an incompatible column. Keep the supplied
                 // schema because each scan derives its own physical schema after projection.
-                calculate_physical_schema(self.data_source.dtype(), &schema, &self.session.arrow())
+                let dtype = self.data_source.dtype();
+                calculate_physical_schema(dtype, &schema, &self.session.arrow())
                     .map_err(VortexError::external)?;
+                let stored_fields = dtype
+                    .as_struct_fields_opt()
+                    .vortex_expect("calculate_physical_schema rejects a non-struct dtype");
+                ensure_declared_fields_stored(schema.fields(), stored_fields, None)?;
 
                 schema
             }
@@ -329,6 +343,8 @@ impl VortexDataSourceBuilder {
         .map(|(stats, dtype)| stats_set_to_df(stats, &dtype))
         .collect::<VortexResult<Vec<_>>>()?;
 
+        register_residual_predicate(&self.session);
+
         Ok(VortexDataSource {
             data_source: self.data_source,
             session: self.session,
@@ -340,6 +356,7 @@ impl VortexDataSourceBuilder {
             initial_schema: Arc::clone(&arrow_schema),
             initial_projection: projection.clone(),
             initial_statistics: statistics.clone(),
+            applied_projection: None,
             projected_projection: projection.clone(),
             projected_schema: Arc::clone(&arrow_schema),
             projected_statistics: statistics.clone(),
@@ -352,6 +369,107 @@ impl VortexDataSourceBuilder {
             ordered: self.output_ordering.is_some(),
             target_parallelism: get_available_parallelism().unwrap_or(1),
         })
+    }
+}
+
+/// Check that the source stores every field in `declared`, the fields of the declared Arrow schema.
+///
+/// [`calculate_physical_schema`] walks the stored fields only, so it never reports a declared field
+/// that the source lacks. DataFusion plans against the declared schema, and this source has no
+/// adapter that fills a missing field with nulls, so reading such a field would fail during the
+/// scan.
+///
+/// `parent` is the dotted path of the containing field, or `None` for top-level columns.
+fn ensure_declared_fields_stored(
+    declared: &Fields,
+    stored: &StructFields,
+    parent: Option<&str>,
+) -> VortexResult<()> {
+    for declared_field in declared {
+        let path = match parent {
+            Some(parent) => format!("{parent}.{}", declared_field.name()),
+            None => declared_field.name().clone(),
+        };
+        let Some(stored_dtype) = stored.field(declared_field.name()) else {
+            let stored_names = stored
+                .names()
+                .iter()
+                .map(|name| name.as_ref())
+                .collect::<Vec<_>>()
+                .join(", ");
+            vortex_bail!(
+                "Arrow field {path} must be stored in the Vortex data source, got stored fields [{stored_names}]"
+            );
+        };
+
+        ensure_declared_children_stored(declared_field.data_type(), &stored_dtype, &path)?;
+    }
+
+    Ok(())
+}
+
+/// Apply [`ensure_declared_fields_stored`] to the nested fields of `declared`, the declared type of
+/// the field at `path`, whose stored dtype is `stored`.
+///
+/// The walk follows the stored dtype through extension storage, and the values of run-end and
+/// dictionary types, which Vortex dtypes do not encode. A Variant has no stored fields to compare
+/// against, since its exported Arrow struct depends on how its values are shredded. A declared
+/// type whose shape differs from the stored dtype has nothing to check here, because
+/// [`calculate_physical_schema`] already rejected it.
+fn ensure_declared_children_stored(
+    declared: &DataType,
+    stored: &DType,
+    path: &str,
+) -> VortexResult<()> {
+    let mut stored = stored;
+    while let DType::Extension(ext) = stored {
+        stored = ext.storage_dtype();
+    }
+
+    match (declared, stored) {
+        (DataType::RunEndEncoded(_, values), _) => {
+            ensure_declared_children_stored(values.data_type(), stored, path)
+        }
+        (DataType::Dictionary(_, values), _) => {
+            ensure_declared_children_stored(values, stored, path)
+        }
+        (DataType::Struct(declared), DType::Struct(stored, _)) => {
+            ensure_declared_fields_stored(declared, stored, Some(path))
+        }
+        (
+            DataType::List(element)
+            | DataType::LargeList(element)
+            | DataType::ListView(element)
+            | DataType::LargeListView(element)
+            | DataType::FixedSizeList(element, _),
+            DType::List(stored_element, _) | DType::FixedSizeList(stored_element, ..),
+        ) => ensure_declared_children_stored(
+            element.data_type(),
+            stored_element,
+            &format!("{path}.{}", element.name()),
+        ),
+        (DataType::Map(entries, _), DType::Map(stored_map, _)) => {
+            // Map entries pair the key and value by position, and the names are labels that can
+            // even repeat, so look the two children up by position.
+            let DataType::Struct(entry_fields) = entries.data_type() else {
+                return Ok(());
+            };
+            let [key, value] = entry_fields.as_ref() else {
+                return Ok(());
+            };
+            let entries_path = format!("{path}.{}", entries.name());
+            ensure_declared_children_stored(
+                key.data_type(),
+                &stored_map.key_dtype(),
+                &format!("{entries_path}.{}", key.name()),
+            )?;
+            ensure_declared_children_stored(
+                value.data_type(),
+                &stored_map.value_dtype(),
+                &format!("{entries_path}.{}", value.name()),
+            )
+        }
+        _ => Ok(()),
     }
 }
 
@@ -384,7 +502,9 @@ impl VortexDataSource {
 /// use one output partition to preserve partition sequence and a global fetch limit. Direct
 /// [`DataSource::open`] calls support only a single output partition; multiple output partitions
 /// must be opened through [`DataSourceExec`] or shared [`OpenArgs`]. Dropping an output partition
-/// before completion cancels its execution; other output partitions report an error.
+/// before completion releases only that partition; the shared scan is cancelled on failure or
+/// stopped once every output partition has finished or been dropped. An output partition that is
+/// never opened keeps the shared scan alive until the plan is dropped.
 /// Scan initialization attempts are serialized; cancellation may drop a pending attempt,
 /// allowing another output partition to retry it.
 ///
@@ -412,6 +532,8 @@ pub struct VortexDataSource {
     /// Column statistics for the initial projection columns.
     #[expect(dead_code)]
     initial_statistics: Vec<ColumnStatistics>,
+    /// Composed DataFusion projection swapped into this source over `initial_schema`.
+    applied_projection: Option<ProjectionExprs>,
 
     // --- Phase 2: Projected (pushed into the Vortex scan) ---
     /// The Vortex projection expression sent in the [`ScanRequest`].
@@ -532,7 +654,14 @@ impl VortexDataSource {
                 }
             })
             .boxed();
-            self.batch_stream(partitions, partition, metrics.clone())?
+            match self.batch_stream(partitions, partition, metrics.clone()) {
+                Ok(stream) => stream,
+                Err(err) => {
+                    execution.cancel();
+                    execution.release_partition();
+                    return Err(err);
+                }
+            }
         };
         Ok(Box::pin(OutputPartitionStream {
             partition,
@@ -645,6 +774,7 @@ struct OutputPartitionState {
 
 struct ScanExecution {
     output_partitions: Vec<OutputPartitionState>,
+    remaining_partitions: AtomicUsize,
     cancelled: AtomicBool,
     scan_partitions: OnceCell<VortexResult<Mutex<Option<PartitionStream>>>>,
 }
@@ -655,6 +785,7 @@ impl ScanExecution {
             output_partitions: (0..output_partitions)
                 .map(|_| OutputPartitionState::default())
                 .collect(),
+            remaining_partitions: AtomicUsize::new(output_partitions),
             cancelled: AtomicBool::new(false),
             scan_partitions: OnceCell::new(),
         }
@@ -665,6 +796,22 @@ impl ScanExecution {
             for output in &self.output_partitions {
                 output.waker.wake();
             }
+        }
+        self.drop_scan_partitions();
+    }
+
+    fn release_partition(&self) {
+        let remaining = self.remaining_partitions.fetch_sub(1, Ordering::AcqRel) - 1;
+        if remaining == 0 || self.cancelled.load(Ordering::Acquire) {
+            self.drop_scan_partitions();
+        }
+    }
+
+    fn drop_scan_partitions(&self) {
+        if let Some(Ok(partitions)) = self.scan_partitions.get()
+            && let Some(mut partitions) = partitions.try_lock()
+        {
+            drop(partitions.take());
         }
     }
 }
@@ -677,12 +824,30 @@ struct OutputPartitionStream {
     metrics: BaselineMetrics,
 }
 
+impl OutputPartitionStream {
+    fn finish(&mut self) {
+        if self.stream.is_none() {
+            return;
+        }
+        drop(self.stream.take());
+        drop(
+            self.execution.output_partitions[self.partition]
+                .waker
+                .take(),
+        );
+        self.execution.release_partition();
+    }
+}
+
 impl Stream for OutputPartitionStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let metrics = self.metrics.clone();
         let _timer = metrics.elapsed_compute().timer();
+        if self.stream.is_none() {
+            return metrics.record_poll(Poll::Ready(None));
+        }
         self.execution.output_partitions[self.partition]
             .waker
             .register(cx.waker());
@@ -703,12 +868,7 @@ impl Stream for OutputPartitionStream {
             self.execution.cancel();
         }
         if matches!(result, Poll::Ready(None | Some(Err(_)))) {
-            self.stream = None;
-            drop(
-                self.execution.output_partitions[self.partition]
-                    .waker
-                    .take(),
-            );
+            self.finish();
         }
         metrics.record_poll(result)
     }
@@ -722,21 +882,7 @@ impl RecordBatchStream for OutputPartitionStream {
 
 impl Drop for OutputPartitionStream {
     fn drop(&mut self) {
-        if self.stream.is_some() {
-            self.execution.cancel();
-        }
-        drop(self.stream.take());
-        drop(
-            self.execution.output_partitions[self.partition]
-                .waker
-                .take(),
-        );
-        if self.execution.cancelled.load(Ordering::Acquire)
-            && let Some(Ok(partitions)) = self.execution.scan_partitions.get()
-            && let Some(mut partitions) = partitions.try_lock()
-        {
-            drop(partitions.take());
-        }
+        self.finish();
         self.metrics.done();
     }
 }
@@ -859,8 +1005,9 @@ impl DataSource for VortexDataSource {
         self.limit
     }
 
-    // Note that we're explicitly "swapping" the projection. That means everything we do must
-    // be computed over the original input schema, rather than the projected output schema.
+    // Incoming projections sit above the current output schema (`leftover_schema`), so repeated
+    // swaps compose on top of any previously applied projection before re-splitting over
+    // `initial_schema`.
     fn try_swapping_with_projection(
         &self,
         projection: &ProjectionExprs,
@@ -871,8 +1018,25 @@ impl DataSource for VortexDataSource {
         );
 
         let converter = &self.expression_converter;
+        let projected_schema = projection.project_schema(self.leftover_schema.as_ref())?;
+        let combined_projection = match &self.applied_projection {
+            Some(existing) => {
+                if !can_merge_projection(existing, projection)? {
+                    return Ok(None);
+                }
+                match existing.try_merge(projection) {
+                    Ok(merged) => merged,
+                    Err(err) => {
+                        tracing::debug!(
+                            "VortexScanSource: failed to merge projection {projection}: {err}"
+                        );
+                        return Ok(None);
+                    }
+                }
+            }
+            None => projection.clone(),
+        };
         let input_schema = self.initial_schema.as_ref();
-        let projected_schema = projection.project_schema(input_schema)?;
 
         // Use the shared ExpressionConverter to split the projection into a Vortex
         // scan_projection and a leftover DataFusion projection for expressions that
@@ -881,7 +1045,11 @@ impl DataSource for VortexDataSource {
             scan_projection,
             scan_reference_schema,
             leftover_projection,
-        } = converter.split_projection(projection.clone(), input_schema, &projected_schema)?;
+        } = converter.split_projection(
+            combined_projection.clone(),
+            input_schema,
+            &projected_schema,
+        )?;
 
         // Compose with the initial projection so the scan operates on the original
         // source columns, not the initial projection's output columns.
@@ -904,7 +1072,9 @@ impl DataSource for VortexDataSource {
         let final_schema = Arc::new(projected_schema);
 
         let mut this = self.clone();
-        this.output_ordering = project_output_ordering(self.initial_ordering.as_ref(), projection);
+        this.output_ordering =
+            project_output_ordering(self.initial_ordering.as_ref(), &combined_projection);
+        this.applied_projection = Some(combined_projection);
         this.projected_projection = scan_projection;
         this.projected_schema = Arc::clone(&scan_output_schema);
         this.projected_statistics =
@@ -932,6 +1102,7 @@ impl DataSource for VortexDataSource {
         let mut this = self.clone();
         let mut pushdown_results = Vec::with_capacity(filters.len());
         let mut converted = Vec::new();
+        let mut residuals = Vec::new();
         for filter in filters {
             let filter = match &self.leftover_projection {
                 Some(projection) => projection.unproject_expr(&filter)?,
@@ -939,11 +1110,13 @@ impl DataSource for VortexDataSource {
             };
             let filter = reassign_expr_columns(filter, &self.projected_schema)?;
             if DynamicFilterTracking::classify(&filter).contains_dynamic_filter() {
-                converted.push(convert_dynamic_filter(
+                let parts = convert_dynamic_filter(
                     Arc::clone(&filter),
                     Arc::clone(&self.projected_schema),
                     Arc::clone(&self.expression_converter),
-                ));
+                );
+                converted.push(parts.converted);
+                residuals.extend(parts.residual);
                 this.dynamic_filters.push(filter);
                 pushdown_results.push(PushedDown::No);
             } else if let Some(expression) = self
@@ -964,9 +1137,11 @@ impl DataSource for VortexDataSource {
         }
 
         // Rewrite the pushed filters over the scan's source columns and conjoin them with any
-        // existing filter.
+        // existing filter. The residuals go last: the scan evaluates conjuncts in this order until
+        // it has measured how selective they are, and residuals cost the most per row.
         let pushed = converted
             .into_iter()
+            .chain(residuals)
             .map(|expr| replace(expr, &root(), self.projected_projection.clone()));
         this.filter = and_collect(self.filter.iter().cloned().chain(pushed));
         Ok(
@@ -988,6 +1163,28 @@ impl DataSource for VortexDataSource {
             f,
         )
     }
+}
+
+/// Mirrors DataFusion's projection-collapse guard and also rejects volatile expressions: do not
+/// inline an inner expression referenced more than once by the outer projection if it is volatile
+/// or does not push to leaves, which would duplicate volatile or expensive work.
+fn can_merge_projection(existing: &ProjectionExprs, incoming: &ProjectionExprs) -> DFResult<bool> {
+    let existing_exprs = existing.as_ref();
+    let mut ref_counts = vec![0usize; existing_exprs.len()];
+    for proj_expr in incoming.as_ref() {
+        proj_expr.expr.apply(|expr| {
+            if let Some(column) = expr.downcast_ref::<Column>()
+                && let Some(count) = ref_counts.get_mut(column.index())
+            {
+                *count += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    }
+    Ok(!ref_counts.into_iter().enumerate().any(|(index, count)| {
+        let expr = &existing_exprs[index].expr;
+        count > 1 && (is_volatile(expr) || !expr.placement().should_push_to_leaves())
+    }))
 }
 
 fn project_output_ordering(
@@ -1046,8 +1243,10 @@ mod tests {
     use datafusion_physical_plan::collect;
     use datafusion_physical_plan::expressions::BinaryExpr;
     use datafusion_physical_plan::expressions::lit;
+    use datafusion_physical_plan::limit::LocalLimitExec;
     use futures::TryStreamExt;
     use futures::task::ArcWake;
+    use futures::task::noop_waker_ref;
     use futures::task::waker_ref;
     use rstest::rstest;
     use vortex::VortexSessionDefault;
@@ -1210,10 +1409,20 @@ mod tests {
         }
     }
 
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     struct TestScan {
         dtype: DType,
         limit: Option<u64>,
         polls: Arc<AtomicUsize>,
+        partitions: Vec<&'static [i32]>,
+        dropped: Arc<AtomicBool>,
     }
 
     impl DataSourceScan for TestScan {
@@ -1222,14 +1431,16 @@ mod tests {
         }
 
         fn partition_count(&self) -> Precision<usize> {
-            Precision::Exact(2)
+            Precision::Exact(self.partitions.len())
         }
 
         fn partitions(self: Box<Self>) -> PartitionStream {
             let limit = self
                 .limit
                 .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
-            let partitions: Vec<VortexResult<PartitionRef>> = [&[0, 1][..], &[100, 101][..]]
+            let guard = DropFlag(self.dropped);
+            let partitions: Vec<VortexResult<PartitionRef>> = self
+                .partitions
                 .into_iter()
                 .enumerate()
                 .map(|(index, values)| {
@@ -1243,7 +1454,11 @@ mod tests {
                     }) as PartitionRef)
                 })
                 .collect();
-            stream::iter(partitions).boxed()
+            stream::iter(partitions)
+                .inspect(move |_| {
+                    let _ = &guard;
+                })
+                .boxed()
         }
     }
 
@@ -1251,6 +1466,20 @@ mod tests {
         dtype: DType,
         polls: Arc<AtomicUsize>,
         scans: Arc<AtomicUsize>,
+        partitions: Vec<&'static [i32]>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Default for TestDataSource {
+        fn default() -> Self {
+            Self {
+                dtype: test_dtype(),
+                polls: Arc::default(),
+                scans: Arc::default(),
+                partitions: vec![&[0, 1], &[100, 101]],
+                dropped: Arc::default(),
+            }
+        }
     }
 
     #[async_trait]
@@ -1261,10 +1490,13 @@ mod tests {
 
         async fn scan(&self, request: ScanRequest) -> VortexResult<DataSourceScanRef> {
             self.scans.fetch_add(1, Ordering::Relaxed);
+            self.dropped.store(false, Ordering::Release);
             Ok(Box::new(TestScan {
                 dtype: self.dtype.clone(),
                 limit: request.limit,
                 polls: Arc::clone(&self.polls),
+                partitions: self.partitions.clone(),
+                dropped: Arc::clone(&self.dropped),
             }))
         }
 
@@ -1288,9 +1520,8 @@ mod tests {
         let arrow_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
         let polls = Arc::new(AtomicUsize::new(0));
         let data_source: DataSourceRef = Arc::new(TestDataSource {
-            dtype: test_dtype(),
             polls: Arc::clone(&polls),
-            scans: Arc::default(),
+            ..Default::default()
         });
 
         let mut source = VortexDataSource::builder(data_source, VortexSession::default())
@@ -1334,9 +1565,8 @@ mod tests {
     async fn output_partitions_share_one_lazy_scan_and_reset_reopens_it() -> anyhow::Result<()> {
         let scans = Arc::new(AtomicUsize::new(0));
         let data_source: DataSourceRef = Arc::new(TestDataSource {
-            dtype: test_dtype(),
-            polls: Arc::default(),
             scans: Arc::clone(&scans),
+            ..Default::default()
         });
         let source = VortexDataSource::builder(data_source, VortexSession::default())
             .build()
@@ -1392,37 +1622,59 @@ mod tests {
         assert_eq!(values(reset), [0, 1, 100, 101]);
         assert_eq!(values(independent), [0, 1, 100, 101]);
         assert_eq!(scans.load(Ordering::Relaxed), 3);
-        let cancelled = Arc::clone(&plan).reset_state()?;
-        let mut output = cancelled.execute(0, Arc::new(TaskContext::default()))?;
+        // Dropping one output partition early leaves sibling partitions readable.
+        let partial = Arc::clone(&plan).reset_state()?;
+        let mut output = partial.execute(0, Arc::new(TaskContext::default()))?;
         assert!(output.try_next().await?.is_some());
         drop(output);
-        assert!(
-            cancelled
-                .execute(1, Arc::new(TaskContext::default()))
-                .is_err()
-        );
+        partial
+            .execute(1, Arc::new(TaskContext::default()))?
+            .try_collect::<Vec<_>>()
+            .await?;
 
-        let execution = Arc::new(ScanExecution::new(2));
-        let output = |partition| OutputPartitionStream {
-            partition,
-            schema: plan.schema(),
-            stream: Some(Box::pin(RecordBatchStreamAdapter::new(
-                plan.schema(),
-                stream::pending(),
-            ))),
-            execution: Arc::clone(&execution),
-            metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), partition),
-        };
-        let cancelled = output(0);
-        let mut pending = Box::pin(output(1));
+        let make_output =
+            |partition, execution: &Arc<ScanExecution>, inner| OutputPartitionStream {
+                partition,
+                schema: plan.schema(),
+                stream: Some(Box::pin(RecordBatchStreamAdapter::new(
+                    plan.schema(),
+                    inner,
+                ))),
+                execution: Arc::clone(execution),
+                metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), partition),
+            };
         let wakes = Arc::new(WakeCounter::default());
         let waker = waker_ref(&wakes);
         let mut cx = Context::from_waker(&waker);
+
+        // Dropping one output partition early does not wake or fail a pending sibling.
+        let execution = Arc::new(ScanExecution::new(2));
+        let early_drop = make_output(0, &execution, stream::pending().boxed());
+        let mut pending = Box::pin(make_output(1, &execution, stream::pending().boxed()));
         assert!(pending.as_mut().poll_next(&mut cx).is_pending());
-        drop(cancelled);
+        drop(early_drop);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+        assert!(pending.as_mut().poll_next(&mut cx).is_pending());
+        drop(pending);
+
+        // A shared scan failure cancels execution, wakes pending siblings, and reports an error.
+        let failed = Arc::new(ScanExecution::new(2));
+        let mut failing = Box::pin(make_output(
+            0,
+            &failed,
+            stream::once(async { Err(DataFusionError::Execution("boom".into())) }).boxed(),
+        ));
+        let mut sibling = Box::pin(make_output(1, &failed, stream::pending().boxed()));
+        assert!(sibling.as_mut().poll_next(&mut cx).is_pending());
+        assert!(matches!(
+            failing
+                .as_mut()
+                .poll_next(&mut Context::from_waker(noop_waker_ref())),
+            Poll::Ready(Some(Err(_)))
+        ));
         assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
         assert!(matches!(
-            pending.as_mut().poll_next(&mut cx),
+            sibling.as_mut().poll_next(&mut cx),
             Poll::Ready(Some(Err(_)))
         ));
         Ok(())
@@ -1431,11 +1683,7 @@ mod tests {
     #[tokio::test]
     async fn proven_ordering_keeps_one_output_partition_and_remaps_identity_outputs()
     -> anyhow::Result<()> {
-        let data_source: DataSourceRef = Arc::new(TestDataSource {
-            dtype: test_dtype(),
-            polls: Arc::default(),
-            scans: Arc::default(),
-        });
+        let data_source: DataSourceRef = Arc::new(TestDataSource::default());
         let key = Arc::new(Column::new("x", 0)) as Arc<dyn PhysicalExpr>;
         let source = VortexDataSource::builder(data_source, VortexSession::default())
             .with_output_ordering(
@@ -1462,6 +1710,20 @@ mod tests {
             ordering[0].expr.as_ref(),
             &Column::new("renamed", 0) as &dyn PhysicalExpr
         );
+        let projected_again = projected
+            .try_swapping_with_projection(&ProjectionExprs::from(vec![ProjectionExpr::new(
+                Arc::new(Column::new("renamed", 0)),
+                "final_name",
+            )]))?
+            .expect("second projection supported");
+        let second_properties = projected_again.eq_properties();
+        let second_ordering = second_properties
+            .output_ordering()
+            .expect("second identity preserves ordering");
+        assert_eq!(
+            second_ordering[0].expr.as_ref(),
+            &Column::new("final_name", 0) as &dyn PhysicalExpr
+        );
         let computed = source
             .try_swapping_with_projection(&ProjectionExprs::from(vec![ProjectionExpr::new(
                 Arc::new(BinaryExpr::new(key, Operator::Plus, lit(1_i32))),
@@ -1469,6 +1731,49 @@ mod tests {
             )]))?
             .expect("projection supported");
         assert!(computed.eq_properties().output_ordering().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_limit_early_drop_keeps_sibling_alive_and_full_abandonment_stops_scan()
+    -> anyhow::Result<()> {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let data_source: DataSourceRef = Arc::new(TestDataSource {
+            partitions: vec![&[0, 1]; 8],
+            dropped: Arc::clone(&dropped),
+            ..Default::default()
+        });
+        let source = VortexDataSource::builder(data_source, VortexSession::default())
+            .build()
+            .await?
+            .repartitioned(2, 0, None)?
+            .expect("repartitioning supported");
+
+        let plan = Arc::new(DataSourceExec::new(source)) as Arc<dyn ExecutionPlan>;
+        let ctx = Arc::new(TaskContext::default());
+        let total_rows =
+            |batches: &[RecordBatch]| -> usize { batches.iter().map(RecordBatch::num_rows).sum() };
+
+        let coalesced = Arc::new(LocalLimitExec::new(Arc::clone(&plan).reset_state()?, 1));
+        assert_eq!(total_rows(&collect(coalesced, Arc::clone(&ctx)).await?), 2);
+        assert!(dropped.load(Ordering::Acquire));
+
+        for open_both_upfront in [true, false] {
+            let local = LocalLimitExec::new(Arc::clone(&plan).reset_state()?, 1);
+            let first = local.execute(0, Arc::clone(&ctx))?;
+            let second = open_both_upfront
+                .then(|| local.execute(1, Arc::clone(&ctx)))
+                .transpose()?;
+            assert_eq!(total_rows(&first.try_collect::<Vec<_>>().await?), 1);
+            assert!(!dropped.load(Ordering::Acquire));
+            let second = match second {
+                Some(stream) => stream,
+                None => local.execute(1, Arc::clone(&ctx))?,
+            };
+            assert_eq!(total_rows(&second.try_collect::<Vec<_>>().await?), 1);
+            assert!(dropped.load(Ordering::Acquire));
+        }
+
         Ok(())
     }
 }

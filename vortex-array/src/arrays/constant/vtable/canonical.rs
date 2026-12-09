@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use itertools::Itertools;
+use vortex_buffer::Alignment;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
@@ -12,6 +13,7 @@ use vortex_buffer::BufferString;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 
 use crate::ArrayRef;
@@ -24,6 +26,7 @@ use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
 use crate::arrays::ExtensionArray;
+use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListViewArray;
 use crate::arrays::MapArray;
@@ -124,6 +127,15 @@ pub(crate) fn constant_canonicalize(
                 array.len(),
                 ctx.allocator(),
             ))
+        }
+        DType::FixedSizeBinary(byte_width, _) => {
+            Canonical::FixedSizeBinary(constant_canonical_fixed_size_binary(
+                scalar.as_binary().value(),
+                *byte_width,
+                array.len(),
+                validity,
+                ctx.allocator(),
+            )?)
         }
         DType::List(..) => Canonical::List(constant_canonical_list_array(
             scalar,
@@ -499,13 +511,48 @@ fn tile_fixed_size_list_elements(
     }
 }
 
+/// Repeats `value` for `len` rows, or fills the rows with zero bytes when the constant is null.
+fn constant_canonical_fixed_size_binary(
+    value: Option<&ByteBuffer>,
+    byte_width: u32,
+    len: usize,
+    validity: Validity,
+    allocator: &BufferAllocatorRef,
+) -> VortexResult<FixedSizeBinaryArray> {
+    if byte_width == 0 {
+        return FixedSizeBinaryArray::try_new(ByteBuffer::empty(), byte_width, validity, len);
+    }
+
+    // BufferMut reserves extra bytes to align the allocation.
+    let max_bytes = isize::MAX as usize - Alignment::DEFAULT_ALIGNMENT.as_usize();
+    let total_bytes = len
+        .checked_mul(byte_width as usize)
+        .filter(|&total| total <= max_bytes)
+        .ok_or_else(|| {
+            vortex_err!(
+                "fixed-size binary buffer is too large to allocate, got {len} rows of {byte_width} bytes"
+            )
+        })?;
+    let mut values =
+        FixedSizeBinaryArray::allocate_values(total_bytes, byte_width, allocator.clone());
+
+    match value {
+        Some(value) => {
+            for _ in 0..len {
+                values.extend_from_slice(value.as_slice());
+            }
+        }
+        None => values.push_n(0, total_bytes),
+    }
+
+    FixedSizeBinaryArray::try_new(values.freeze(), byte_width, validity, len)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::LazyLock;
 
-    use enum_iterator::all;
-    use itertools::Itertools;
     use rstest::rstest;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
@@ -514,7 +561,6 @@ mod tests {
     use vortex_session::VortexSession;
 
     use crate::ArrayRef;
-    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
@@ -542,10 +588,7 @@ mod tests {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::half::f16;
-    use crate::expr::stats::Stat;
-    use crate::expr::stats::StatsProvider;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::TimeUnit;
+    use crate::extension::tests::extension_dtype;
     use crate::scalar::Scalar;
     use crate::validity::Validity;
 
@@ -588,32 +631,6 @@ mod tests {
 
         let expected = VarBinArray::from(vec!["four", "four", "four", "four"]);
         assert_arrays_eq!(const_array, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_canonicalize_propagates_stats() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let scalar = Scalar::bool(true, Nullability::NonNullable);
-        let const_array = ConstantArray::new(scalar, 4).into_array();
-        let stats = const_array
-            .statistics()
-            .compute_all(&all::<Stat>().collect_vec(), &mut ctx)?;
-        let canonical = const_array.execute::<Canonical>(&mut ctx)?.into_array();
-        let canonical_stats = canonical.statistics();
-
-        let stats_ref = stats.as_typed_ref(canonical.dtype());
-
-        for stat in all::<Stat>() {
-            if stat.dtype(canonical.dtype()).is_none() {
-                continue;
-            }
-            assert_eq!(
-                canonical_stats.get(stat),
-                stats_ref.get(stat),
-                "stat mismatch {stat}"
-            );
-        }
-        Ok(())
     }
 
     #[test]
@@ -1197,7 +1214,11 @@ mod tests {
 
     /// `[date(42), null]` as a list scalar.
     fn date_list() -> Scalar {
-        let date = Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(Some(42i32)));
+        let date = Scalar::extension_ref(
+            extension_dtype(vec![0], DType::Primitive(PType::I32, Nullability::Nullable))
+                .expect("build foreign extension dtype"),
+            Scalar::from(Some(42i32)),
+        );
         let dtype = date.dtype().clone();
         Scalar::list(
             Arc::new(dtype.clone()),
@@ -1208,7 +1229,11 @@ mod tests {
 
     /// The elements of [`date_list`] as an array.
     fn date_elements() -> ArrayRef {
-        let date = Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(Some(42i32)));
+        let date = Scalar::extension_ref(
+            extension_dtype(vec![0], DType::Primitive(PType::I32, Nullability::Nullable))
+                .expect("build foreign extension dtype"),
+            Scalar::from(Some(42i32)),
+        );
         let DType::Extension(ext_dtype) = date.dtype().clone() else {
             vortex_panic!("a date is an extension value");
         };

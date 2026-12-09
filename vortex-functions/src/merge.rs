@@ -16,6 +16,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::ExecutionArgs;
@@ -119,6 +120,10 @@ impl ScalarFnVTable for Merge {
             StructFields::new(FieldNames::from(field_names), arrays),
             merge_nullability,
         ))
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
+        self.return_dtype(options, args).is_ok()
     }
 
     fn execute(
@@ -267,13 +272,14 @@ mod tests {
     use vortex_array::dtype::PType::I64;
     use vortex_array::dtype::PType::U32;
     use vortex_array::dtype::PType::U64;
-    use vortex_array::expr::Expression;
-    use vortex_array::expr::get_item;
-    use vortex_array::expr::root;
     use vortex_array::scalar_fn::builtin::pack::Pack;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
+    use vortex_expr::ArrayExprExt;
+    use vortex_expr::Expression;
+    use vortex_expr::get_item;
+    use vortex_expr::root;
     use vortex_session::VortexSession;
 
     use crate::expr::merge;

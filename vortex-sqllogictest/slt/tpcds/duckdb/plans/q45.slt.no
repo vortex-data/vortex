@@ -520,7 +520,7 @@ logical_opt [
                                                                         "name": "READ_VORTEX",
                                                                         "children": [],
                                                                         "extra_info": {
-                                                                            "Filters": "vortex.list.contains([2i32, 3i32, 5i32, 7i32, 11i32, 13i32, 17i32, 19i32, 23i32, 29i32], $.i_item_sk, opts=sql_null_semantics)",
+                                                                            "Filters": "vortex.in_list($.i_item_sk, [2i32, 3i32, 5i32, 7i32, 11i32, 13i32, 17i32, 19i32, 23i32, 29i32])",
                                                                             "Function": "Vortex Scan",
                                                                             "Estimated Cardinality": "400"
                                                                         }
@@ -724,7 +724,7 @@ physical_plan [
                                                                 "children": [],
                                                                 "extra_info": {
                                                                     "Function": "Vortex Scan",
-                                                                    "Filters": "vortex.list.contains([2i32, 3i32, 5i32, 7i32, 11i32, 13i32, 17i32, 19i32, 23i32, 29i32], $.i_item_sk, opts=sql_null_semantics)",
+                                                                    "Filters": "vortex.in_list($.i_item_sk, [2i32, 3i32, 5i32, 7i32, 11i32, 13i32, 17i32, 19i32, 23i32, 29i32])",
                                                                     "Projections": "i_item_id",
                                                                     "Estimated Cardinality": "400"
                                                                 }

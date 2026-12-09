@@ -7,11 +7,9 @@ use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use crate::Canonical;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
-use crate::arrays::ConstantArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::StructArray;
 use crate::arrays::VarBinArray;
@@ -151,30 +149,6 @@ fn test_duplicate_field_names() {
         PrimitiveArray::from_iter([100i32, 200, 300]),
         &mut ctx
     );
-}
-
-#[test]
-fn test_uncompressed_size_in_bytes() -> VortexResult<()> {
-    let struct_array = StructArray::new(
-        FieldNames::from(["integers"]),
-        vec![ConstantArray::new(5, 1000).into_array()],
-        1000,
-        Validity::NonNullable,
-    );
-
-    let canonical_size = struct_array
-        .clone()
-        .into_array()
-        .execute::<Canonical>(&mut SESSION.create_execution_ctx())?
-        .into_array()
-        .nbytes();
-    let uncompressed_size = struct_array
-        .statistics()
-        .compute_uncompressed_size_in_bytes(&mut SESSION.create_execution_ctx());
-
-    assert_eq!(canonical_size, 2);
-    assert_eq!(uncompressed_size, Some(4000));
-    Ok(())
 }
 
 #[test]
@@ -359,5 +333,42 @@ fn test_push_validity_into_children_no_nulls() -> VortexResult<()> {
     let preserved = struct_array.push_validity_into_children(false)?;
     assert!(preserved.dtype().is_nullable());
     assert_arrays_eq!(preserved, struct_array, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_try_concat_duplicate_field_names_different_dtypes() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let chunk1 = StructArray::try_new(
+        FieldNames::from(["x", "x"]),
+        vec![
+            buffer![1i32, 2].into_array(),
+            buffer![10u64, 20].into_array(),
+        ],
+        2,
+        Validity::NonNullable,
+    )?;
+    let chunk2 = StructArray::try_new(
+        FieldNames::from(["x", "x"]),
+        vec![
+            buffer![3i32, 4].into_array(),
+            buffer![30u64, 40].into_array(),
+        ],
+        2,
+        Validity::NonNullable,
+    )?;
+
+    let concat = StructArray::try_concat([chunk1, chunk2])?;
+    assert_eq!(concat.len(), 4);
+    assert_arrays_eq!(
+        concat.unmasked_field(0),
+        PrimitiveArray::from_iter([1i32, 2, 3, 4]),
+        &mut ctx
+    );
+    assert_arrays_eq!(
+        concat.unmasked_field(1),
+        PrimitiveArray::from_iter([10u64, 20, 30, 40]),
+        &mut ctx
+    );
     Ok(())
 }

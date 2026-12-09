@@ -12,6 +12,7 @@ use itertools::Itertools;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_utils::aliases::hash_map::HashMap;
@@ -60,8 +61,7 @@ enum FieldDTypeInner {
     /// We cache it because it's requested for every field for every file.
     /// If there are many files with wide schemas (think clickbench),
     /// re-parsing each field is costly
-    /// This form is quite ugly because in some cases we want to panic on
-    /// parsing but return an error on others
+    /// Views come from [`DType::from_flatbuffer`], which verifies the whole buffer first.
     View(ViewedDType, Arc<OnceLock<DType>>),
 }
 
@@ -323,15 +323,23 @@ impl StructFields {
         }))
     }
 
-    /// Create a new [`StructFields`] from a list of names and dtypes
+    /// Create a new [`StructFields`] from a list of names and dtypes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `names` and `dtypes` do not have the same length. Use [`Self::try_new`] for
+    /// untrusted input.
     pub fn new(names: FieldNames, dtypes: Vec<DType>) -> Self {
-        if names.len() != dtypes.len() {
-            vortex_panic!(
-                "length mismatch between names ({}) and dtypes ({})",
-                names.len(),
-                dtypes.len()
-            );
-        }
+        Self::try_new(names, dtypes).vortex_expect("invalid struct fields")
+    }
+
+    /// Create a new [`StructFields`] from a list of names and dtypes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `names` and `dtypes` do not have the same length.
+    pub fn try_new(names: FieldNames, dtypes: Vec<DType>) -> VortexResult<Self> {
+        vortex_ensure_eq!(names.len(), dtypes.len());
 
         let dtypes = dtypes
             .into_iter()
@@ -340,7 +348,7 @@ impl StructFields {
             })
             .collect::<Vec<_>>();
 
-        Self::from_fields(names, dtypes)
+        Ok(Self::from_fields(names, dtypes))
     }
 
     /// Create a new [`StructFields`] from a  list of names and [`FieldDType`] which can be either lazily or eagerly serialized.
@@ -410,6 +418,12 @@ impl StructFields {
             .dtypes
             .iter()
             .map(|dt| dt.value().vortex_expect("field DType must be valid"))
+    }
+
+    /// Returns an ordered iterator over the fields, or an error if a field [`DType`] can't be decoded.
+    pub fn try_fields(&self) -> VortexResult<impl ExactSizeIterator<Item = DType>> {
+        let fields: Vec<DType> = self.0.dtypes.iter().map(FieldDType::value).try_collect()?;
+        Ok(fields.into_iter())
     }
 
     /// Returns an ordered iterator over references to the field dtypes.

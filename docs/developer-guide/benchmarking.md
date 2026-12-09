@@ -95,10 +95,9 @@ Choose inputs that exercise useful work. A zero-byte allocation or a compaction 
 can measure mostly the benchmark harness. For tiny operations, repeat a fixed amount of work and
 black-box each result. Size inputs by bytes when comparing element types of different widths.
 
-Keep each iteration below 1 ms so the suite remains practical to run. This is the cost of one
-closure invocation, not the total time of the benchmark binary. Check the per-iteration `HEAD`
-value in the CodSpeed report before merging a new benchmark. Reduce the input size, split a larger
-workload into parameterized cases, or keep it local if it cannot fit this budget.
+Every CodSpeed benchmark MUST run in less than 1 ms per iteration so the suite remains practical to
+run (see [CodSpeed](#codspeed)). Reduce the input size, split a larger workload into parameterized
+cases, or keep it local if it cannot fit this budget.
 
 For CPU kernels, keep the working set within the runner's L2 cache unless memory bandwidth is the
 intended measurement. `vortex-array/benches/filter_fixed_width.rs` shows how sizing by bytes keeps
@@ -139,14 +138,22 @@ removing, or reordering earlier benchmarks can change the allocator state seen b
 
 ## CodSpeed
 
+:::{note}
+All CodSpeed benchmarks MUST run in less than 1 ms per iteration (one closure invocation, not the
+total time of the benchmark binary). Check the per-iteration `HEAD` value in the CodSpeed report
+before merging a new benchmark. Reduce the input size, split a larger workload into parameterized
+cases, or exclude it from CodSpeed with `#[cfg(not(codspeed))]` if it cannot fit this budget.
+:::
+
 [`.github/workflows/codspeed.yml`](https://github.com/vortex-data/vortex/blob/develop/.github/workflows/codspeed.yml)
 defines the measurement jobs. Rust CPU benchmarks use two instruments:
 
 - [CPU simulation](https://codspeed.io/docs/instruments/cpu) runs benchmarks without
   `#[vortex_bench_support::cpu_features]`. It estimates cycles from one execution's instruction
   trace, including cache and memory access costs. Divan's sampling settings have no effect.
-- [Walltime](https://codspeed.io/docs/instruments/walltime) runs CPU feature variants on dedicated
-  AVX2, AVX-512, and NEON machines. It measures elapsed time, so sampling and machine state matter.
+- [Walltime](https://codspeed.io/docs/instruments/walltime) runs AVX2 and AVX-512 builds on the
+  same x86 CPU family and the NEON build on AArch64. Runtime dispatch can select AVX-512 in
+  both x86 builds. Walltime measures elapsed time, so sampling and machine state matter.
 
 ### Give short benchmarks enough measured work
 
@@ -290,10 +297,16 @@ uv run --project benchmarks/bench-orchestrator vx-bench run tpch \
 
 ## CI Benchmarks
 
-Benchmarks run automatically on all commits to `develop` and can be run on-demand for PRs:
+Benchmarks run automatically on `develop` and can be run on-demand for PRs:
 
-- **Post-commit** -- compression, string encoding, random access, and SQL benchmarks run on every
-  commit to `develop`, with results uploaded for historical tracking.
+- **Post-commit** -- compression, string encoding, random access, and SQL benchmarks run on
+  `develop` at most every three hours, benchmarking its HEAD whenever new commits have landed, with
+  results uploaded for historical tracking. One run covers every commit since the previous one.
+- **Post-commit for one PR** -- `action/bench-on-merge` runs the post-commit benchmarks on the
+  PR's own merge commit once it merges, so its effect is not mixed with other commits'. Unlike the
+  other labels, it stays on the PR, and it can also be added after the merge. `action/bench-all`,
+  `action/bench-sql`, `action/bench-sql-compact`, and `action/bench-sql-extended` add it to PRs
+  from this repository.
 - **Random access** -- `action/bench-random-access` runs only the random-access benchmark.
 - **Random access (S3)** -- `action/bench-random-access-s3` runs the random-access benchmark
   against data uploaded to S3 instead of local disk.

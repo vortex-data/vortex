@@ -4,7 +4,6 @@
 //! Zstd string compression without dictionaries (nvCOMP compatible).
 
 use vortex_array::ArrayId;
-use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -15,9 +14,10 @@ use vortex_compressor::scheme::DeferredEstimate;
 use vortex_error::VortexResult;
 
 use crate::ArrayAndStats;
-use crate::CascadingCompressor;
 use crate::CompressorContext;
+use crate::Encoded;
 use crate::Scheme;
+use crate::schemes::zstd_var_bin_view_values_per_frame;
 
 /// Zstd compression without dictionaries (nvCOMP compatible).
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -45,20 +45,30 @@ impl Scheme for ZstdScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    fn compress(
+    /// Zstd stores the input's validity, which is registered.
+    fn encode(
         &self,
-        compressor: &CascadingCompressor,
         data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
+        _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        let compacted = compressor
-            .with_compressed_validity(data.array(), exec_ctx)?
+    ) -> VortexResult<Encoded> {
+        // Compact before the validity is registered: compaction rebuilds the array, so compacting
+        // the leaf would replace its compressed bitmap with an uncompressed copy.
+        let compacted = data
+            .array()
+            .clone()
             .execute::<VarBinViewArray>(exec_ctx)?
             .compact_buffers(exec_ctx)?;
-        Ok(
-            vortex_zstd::Zstd::from_var_bin_view_without_dict(&compacted, 3, 8192, exec_ctx)?
-                .into_array(),
-        )
+        Encoded::of_leaf(compacted.into_array(), |input, exec_ctx| {
+            let input = input.execute::<VarBinViewArray>(exec_ctx)?;
+            let values_per_frame = zstd_var_bin_view_values_per_frame(&input, exec_ctx)?;
+            Ok(vortex_zstd::Zstd::from_var_bin_view_without_dict(
+                &input,
+                3,
+                values_per_frame,
+                exec_ctx,
+            )?
+            .into_array())
+        })
     }
 }

@@ -26,9 +26,11 @@ pub use reader::*;
 pub use reader_context::*;
 pub use serde::*;
 pub use strategy::*;
+use vortex_session::VortexSession;
 use vortex_session::registry::Interner;
 pub use vtable::*;
 pub mod aliases;
+pub use vortex_scan::analysis;
 mod children;
 pub mod display;
 mod encoding;
@@ -49,3 +51,9 @@ mod test;
 mod vtable;
 
 pub type LayoutContext = Interner;
+
+/// Register this crate's scalar functions with the session, so that they execute from its kernel
+/// registry.
+pub fn initialize(session: &VortexSession) {
+    layouts::zoned::aggregates::bloom_filter::initialize(session);
+}

@@ -9,16 +9,16 @@ use vortex::array::arrays::Constant;
 use vortex::array::arrays::ConstantArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::StructArray;
-use vortex::array::arrays::TemporalArray;
 use vortex::array::dtype::DType;
 use vortex::array::dtype::DecimalDType;
 use vortex::array::dtype::FieldNames;
 use vortex::array::dtype::Nullability;
-use vortex::array::extension::datetime::TimeUnit;
 use vortex::array::scalar::DecimalValue;
 use vortex::array::scalar::Scalar;
 use vortex::array::validity::Validity;
 use vortex::error::VortexResult;
+use vortex::extension::datetime::TimeUnit;
+use vortex::temporal::arrays::TemporalArray;
 use vortex_array::ExecutionCtx;
 
 use super::N;

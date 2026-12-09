@@ -16,7 +16,7 @@ use futures::StreamExt;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::VortexSessionExecute;
-use vortex::array::expr::stats::Precision;
+use vortex::array::stats::Precision;
 use vortex::array::stream::SendableArrayStream;
 use vortex::buffer::Buffer;
 use vortex::error::VortexResult;
@@ -244,16 +244,17 @@ fn write_estimate<T: Into<u64>>(estimate: Precision<T>, out: &mut vx_estimate) {
 ///
 /// Returns NULL and writes an error to "*err" on failure.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_data_source_scan(
+pub unsafe extern "C" fn vx_data_source_scan(
     data_source: *const vx_data_source,
     options: *const vx_scan_options,
     estimate: *mut vx_estimate,
     err: *mut *mut vx_error,
 ) -> *mut vx_scan {
     try_or(err, ptr::null_mut(), || {
+        let data_source = vx_data_source::try_as_ref(data_source)?;
         let request = scan_request(options)?;
         RUNTIME.block_on(async {
-            let scan = vx_data_source::as_ref(data_source).scan(request).await?;
+            let scan = data_source.scan(request).await?;
             if !estimate.is_null() {
                 write_estimate(scan.partition_count().map(|v| v as u64), unsafe {
                     &mut *estimate
@@ -268,12 +269,12 @@ pub unsafe extern "C-unwind" fn vx_data_source_scan(
 /// This function will fail if called after vx_scan_next_partition.
 /// On error returns NULL and sets "err".
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scan_dtype(
+pub unsafe extern "C" fn vx_scan_dtype(
     scan: *const vx_scan,
     err: *mut *mut vx_error,
 ) -> *const vx_dtype {
     try_or(err, ptr::null(), || {
-        let scan = vx_scan::as_ref(scan);
+        let scan = vx_scan::try_as_ref(scan)?;
         let VxScan::Pending(scan) = scan else {
             vortex_bail!("dtype unavailable: scan already started");
         };
@@ -292,39 +293,29 @@ pub unsafe extern "C-unwind" fn vx_scan_dtype(
 /// should synchronise on calls to this function and dispatch each produced
 /// partition to a dedicated worker thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scan_next_partition(
+pub unsafe extern "C" fn vx_scan_next_partition(
     scan: *mut vx_scan,
     err: *mut *mut vx_error,
 ) -> *mut vx_partition {
-    let scan = vx_scan::as_mut(scan);
-    let scan = &mut *scan;
-    unsafe {
-        let ptr = scan as *mut VxScan;
-
-        let on_finish = || -> VortexResult<*mut vx_partition> {
-            ptr::write(ptr, VxScan::Finished);
-            Ok(ptr::null_mut())
-        };
-
-        let on_stream = |mut stream: PartitionStream| -> VortexResult<*mut vx_partition> {
+    try_or_default(err, || {
+        let scan = vx_scan::try_as_mut(scan)?;
+        let owned = std::mem::replace(scan, VxScan::Finished);
+        let mut next = |mut stream: PartitionStream| -> VortexResult<*mut vx_partition> {
             match RUNTIME.block_on(stream.next()) {
                 Some(partition) => {
-                    let partition = VxPartitionScan::Pending(partition?);
-                    let partition = vx_partition::new(partition);
-                    ptr::write(ptr, VxScan::Started(stream));
+                    let partition = vx_partition::new(VxPartitionScan::Pending(partition?));
+                    *scan = VxScan::Started(stream);
                     Ok(partition)
                 }
-                None => on_finish(),
+                None => Ok(ptr::null_mut()),
             }
         };
-
-        let owned = ptr::replace(ptr, VxScan::Finished);
-        try_or_default(err, || match owned {
-            VxScan::Pending(scan) => on_stream(scan.partitions()),
-            VxScan::Started(stream) => on_stream(stream),
-            VxScan::Finished => on_finish(),
-        })
-    }
+        match owned {
+            VxScan::Pending(pending) => next(pending.partitions()),
+            VxScan::Started(stream) => next(stream),
+            VxScan::Finished => Ok(ptr::null_mut()),
+        }
+    })
 }
 
 /// Get partition's estimated row count.
@@ -333,13 +324,14 @@ pub unsafe extern "C-unwind" fn vx_scan_next_partition(
 /// On success, returns 0.
 /// On error, return 1 and sets "error".
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_partition_row_count(
+pub unsafe extern "C" fn vx_partition_row_count(
     partition: *const vx_partition,
     count: *mut vx_estimate,
     err: *mut *mut vx_error,
 ) -> c_int {
     try_or(err, 1, || {
-        let partition = vx_partition::as_ref(partition);
+        vortex_ensure!(!count.is_null(), "null count");
+        let partition = vx_partition::try_as_ref(partition)?;
         let VxPartitionScan::Pending(partition) = partition else {
             vortex_bail!("row count unavailable: partition already started");
         };
@@ -360,23 +352,23 @@ pub unsafe extern "C-unwind" fn vx_partition_row_count(
 /// On success, writes `stream` and returns 0.
 /// On error, sets `err` and returns 1, freeing `partition`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_partition_scan_arrow(
+pub unsafe extern "C" fn vx_partition_scan_arrow(
     session: *const vx_session,
     partition: *mut vx_partition,
     stream: *mut FFI_ArrowArrayStream,
     err: *mut *mut vx_error,
 ) -> c_int {
     try_or(err, 1, || {
-        let partition = match *vx_partition::into_box(partition) {
+        let partition = match *vx_partition::try_into_box(partition)? {
             VxPartitionScan::Pending(partition) => partition,
             _ => vortex_bail!(
                 "Can't consume partition into ArrowArrayStream: partition already being consumed"
             ),
         };
+        vortex_ensure!(!stream.is_null(), "null arrow stream");
+        let session = vx_session::try_as_ref(session)?.clone();
         let array_stream = partition.execute()?;
         let dtype = array_stream.dtype();
-
-        let session = vx_session::as_ref(session).clone();
 
         let schema = session.arrow().to_arrow_schema(dtype)?;
         let schema = Arc::new(schema);
@@ -412,37 +404,29 @@ pub unsafe extern "C-unwind" fn vx_partition_scan_arrow(
 ///
 /// This function is not thread-safe: call from one thread per partition.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_partition_next(
+pub unsafe extern "C" fn vx_partition_next(
     partition: *mut vx_partition,
     err: *mut *mut vx_error,
 ) -> *const vx_array {
-    let partition = vx_partition::as_mut(partition);
-    unsafe {
-        let ptr = partition as *mut VxPartitionScan;
-
-        let on_finish = || -> VortexResult<*const vx_array> {
-            ptr::write(ptr, VxPartitionScan::Finished);
-            Ok(ptr::null_mut())
-        };
-
-        let on_stream = |mut stream: SendableArrayStream| -> VortexResult<*const vx_array> {
+    try_or_default(err, || {
+        let partition = vx_partition::try_as_mut(partition)?;
+        let owned = std::mem::replace(partition, VxPartitionScan::Finished);
+        let mut next = |mut stream: SendableArrayStream| -> VortexResult<*const vx_array> {
             match RUNTIME.block_on(stream.next()) {
                 Some(array) => {
                     let array = vx_array::new(array?);
-                    ptr::write(ptr, VxPartitionScan::Started(stream));
+                    *partition = VxPartitionScan::Started(stream);
                     Ok(array)
                 }
-                None => on_finish(),
+                None => Ok(ptr::null()),
             }
         };
-
-        let owned = ptr::replace(ptr, VxPartitionScan::Finished);
-        try_or_default(err, || match owned {
-            VxPartitionScan::Pending(partition) => on_stream(partition.execute()?),
-            VxPartitionScan::Started(stream) => on_stream(stream),
-            VxPartitionScan::Finished => on_finish(),
-        })
-    }
+        match owned {
+            VxPartitionScan::Pending(pending) => next(pending.execute()?),
+            VxPartitionScan::Started(stream) => next(stream),
+            VxPartitionScan::Finished => Ok(ptr::null()),
+        }
+    })
 }
 
 // Object store error: Generic LocalFileSystem error: Unable to convert

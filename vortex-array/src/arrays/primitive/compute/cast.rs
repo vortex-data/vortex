@@ -37,16 +37,17 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::half::f16;
 use crate::dtype::i256;
-use crate::expr::stats::Precision;
-use crate::expr::stats::Stat;
-use crate::expr::stats::StatsProvider;
-use crate::expr::stats::StatsProviderExt;
+use crate::kernel::SupportsFn;
 use crate::match_each_float_ptype;
 use crate::match_each_integer_ptype;
 use crate::scalar::DecimalValue;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
+use crate::stats::Precision;
+use crate::stats::Stat;
+use crate::stats::StatsProvider;
+use crate::stats::StatsProviderExt;
 use crate::validity::Validity;
 
 impl CastReduce for Primitive {
@@ -80,6 +81,11 @@ impl CastReduce for Primitive {
 }
 
 impl CastKernel for Primitive {
+    fn supports(_supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
+        // A float source has no decimal conversion.
+        source.is_primitive() && (target.is_primitive() || (target.is_decimal() && source.is_int()))
+    }
+
     fn cast(
         array: ArrayView<'_, Primitive>,
         dtype: &DType,
@@ -488,10 +494,10 @@ mod test {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::i256;
-    use crate::expr::stats::Stat;
     use crate::match_each_decimal_value_type;
     use crate::match_each_native_ptype;
     use crate::scalar_fn::builtin::cast::CastKernel;
+    use crate::stats::Stat;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);

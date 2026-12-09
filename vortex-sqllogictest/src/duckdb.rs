@@ -46,8 +46,13 @@ pub struct DuckDB {
 }
 
 impl DuckDB {
-    pub fn try_new() -> Result<Self, DuckDBTestError> {
-        let db = Database::open_in_memory()?;
+    pub fn try_new(threads: Option<usize>) -> Result<Self, DuckDBTestError> {
+        let threads = threads.map(|threads| threads.to_string());
+        let mut options = vec![("async_threads", "1")];
+        if let Some(threads) = &threads {
+            options.push(("threads", threads.as_str()));
+        }
+        let db = Database::open_in_memory_with_config(&options)?;
         db.register_vortex_scan_replacement()?;
         initialize(&db)?;
 
@@ -341,6 +346,7 @@ impl std::fmt::Display for ValueDisplayAdapter {
             | ExtractedValue::TimestampMs(_)
             | ExtractedValue::TimestampS(_)
             | ExtractedValue::TimestampTz(_)
+            | ExtractedValue::TimestampTzNs(_)
             | ExtractedValue::List(_)
             | ExtractedValue::Unsupported(_) => write!(f, "{}", self.0),
         }

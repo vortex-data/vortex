@@ -14,32 +14,14 @@ use vortex_session::registry::Id;
 
 use crate::dtype::extension::ExtDTypePluginRef;
 use crate::dtype::extension::ExtVTable;
-use crate::extension::datetime::Date;
-use crate::extension::datetime::Time;
-use crate::extension::datetime::Timestamp;
 
 /// Registry for extension dtypes.
 pub type ExtDTypeRegistry = ArcSwapMap<Id, ExtDTypePluginRef>;
 
 /// Session for managing extension dtypes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DTypeSession {
     registry: ExtDTypeRegistry,
-}
-
-impl Default for DTypeSession {
-    fn default() -> Self {
-        let this = Self {
-            registry: ExtDTypeRegistry::default(),
-        };
-
-        // Register built-in temporal extension dtypes
-        this.register(Date);
-        this.register(Time);
-        this.register(Timestamp);
-
-        this
-    }
 }
 
 impl SessionVar for DTypeSession {

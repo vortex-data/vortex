@@ -52,6 +52,7 @@
 
 #include <assert.h>
 #include <cuda.h>
+#include <cuda/std/optional>
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <thrust/binary_search.h>
@@ -117,87 +118,31 @@ __shared__ uint64_t runend_cursors[BLOCK_SIZE];
 // Scalar ops
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Apply one scalar operation to N values in registers.
-template <typename T, uint32_t N>
-__device__ inline void scalar_op(T *values, const struct ScalarOp &op, char *__restrict smem) {
-    switch (op.op_code) {
-    case ScalarOp::FOR: {
-        const T ref = static_cast<T>(op.params.frame_of_ref.reference);
-#pragma unroll
-        for (uint32_t i = 0; i < N; ++i) {
-            values[i] += ref;
+__device__ inline uint64_t wrap_to_ptype(uint64_t value, enum PTypeTag ptype) {
+    switch (ptype) {
+    case PTYPE_I8:
+    case PTYPE_U8:
+        value &= 0xff;
+        if (ptype == PTYPE_I8 && (value & 0x80)) {
+            value |= ~0xffULL;
         }
-        break;
-    }
-    case ScalarOp::ZIGZAG: {
-#pragma unroll
-        for (uint32_t i = 0; i < N; ++i) {
-            values[i] = (values[i] >> 1) ^ static_cast<T>(-(values[i] & 1));
+        return value;
+    case PTYPE_I16:
+    case PTYPE_U16:
+        value &= 0xffff;
+        if (ptype == PTYPE_I16 && (value & 0x8000)) {
+            value |= ~0xffffULL;
         }
-        break;
-    }
-    case ScalarOp::ALP: {
-        if constexpr (sizeof(T) == 4) {
-            // The plan builder stores f32 F10/IF10 table entries as f64
-            // in AlpParams. The round-trip f32→f64→f32 is exact per the
-            // C++ standard: [conv.fpprom] guarantees the widening is
-            // value-preserving, and [conv.double] guarantees the narrowing
-            // recovers the original value when it is exactly representable
-            // in the destination type (which it is, having originated as f32).
-            const float f = static_cast<float>(op.params.alp.f);
-            const float e = static_cast<float>(op.params.alp.e);
-#pragma unroll
-            for (uint32_t i = 0; i < N; ++i) {
-                float r = static_cast<float>(static_cast<int32_t>(values[i])) * f * e;
-                values[i] = static_cast<T>(__float_as_uint(r));
-            }
-        } else if constexpr (sizeof(T) == 8) {
-            const double f = op.params.alp.f, e = op.params.alp.e;
-#pragma unroll
-            for (uint32_t i = 0; i < N; ++i) {
-                double r = static_cast<double>(static_cast<int64_t>(values[i])) * f * e;
-                // __double_as_longlong reinterprets f64 bits as int64, and
-                // static_cast to T (uint64_t) preserves the bit pattern
-                // under C++20's two's complement guarantee.
-                values[i] = static_cast<T>(__double_as_longlong(r));
-            }
+        return value;
+    case PTYPE_I32:
+    case PTYPE_U32:
+        value &= 0xffffffffULL;
+        if (ptype == PTYPE_I32 && (value & 0x80000000ULL)) {
+            value |= ~0xffffffffULL;
         }
-        // ALP patches are scattered cooperatively after the stage has decoded.
-        // Looking up patches here would restart a chunk cursor for every value,
-        // turning sparse exception handling into O(values * patches).
-        break;
-    }
-    case ScalarOp::DICT: {
-        const T *dict = reinterpret_cast<const T *>(smem + op.params.dict.values_smem_byte_offset);
-#pragma unroll
-        for (uint32_t i = 0; i < N; ++i) {
-            values[i] = dict[static_cast<uint32_t>(values[i])];
-        }
-        break;
-    }
-    case ScalarOp::CAST:
-        // Values are casted as part of LOAD as defined by the dispatch plan.
-        break;
-    case ScalarOp::EXTEND: {
-        using Signed = std::make_signed_t<T>;
-        const PTypeTag source = op.params.extend.source_ptype;
-        const uint32_t shift = (sizeof(T) - ptype_byte_width(source)) * 8;
-        if (source == ptype_to_unsigned(source)) {
-            const T mask = static_cast<T>(~T {0}) >> shift;
-#pragma unroll
-            for (uint32_t i = 0; i < N; ++i) {
-                values[i] &= mask;
-            }
-        } else {
-#pragma unroll
-            for (uint32_t i = 0; i < N; ++i) {
-                values[i] = static_cast<T>(static_cast<Signed>(static_cast<T>(values[i] << shift)) >> shift);
-            }
-        }
-        break;
-    }
+        return value;
     default:
-        __builtin_unreachable();
+        return value;
     }
 }
 
@@ -225,11 +170,13 @@ scatter_patches_chunk(const GPUPatches &patches, T *__restrict out, uint32_t chu
 /// `patches`. Patch indices are stored in the coordinate space of the original array,
 /// so add `patches.offset` while locating chunks and subtract it when addressing `out`.
 /// Every thread cooperates on each overlapping FastLanes chunk.
-template <typename T>
+/// `apply_patch(T &row, V payload)` updates the decoded row in place using the patch payload.
+template <typename T, typename V, typename F>
 __device__ inline void scatter_patches_range(const GPUPatches &patches,
                                              T *__restrict out,
                                              uint64_t logical_start,
-                                             uint32_t range_len) {
+                                             uint32_t range_len,
+                                             F apply_patch) {
     if (range_len == 0) {
         return;
     }
@@ -242,12 +189,12 @@ __device__ inline void scatter_patches_range(const GPUPatches &patches,
 
     for (uint32_t original_chunk = first_chunk; original_chunk <= last_chunk; ++original_chunk) {
         const uint32_t chunk = original_chunk - patch_chunk_start;
-        PatchesCursor<T> cursor(patches, chunk, threadIdx.x, blockDim.x);
+        PatchesCursor<V> cursor(patches, chunk, threadIdx.x, blockDim.x);
         auto patch = cursor.next();
         while (patch.index != FL_CHUNK) {
             const uint64_t original_pos = static_cast<uint64_t>(original_chunk) * FL_CHUNK + patch.index;
             if (original_pos >= original_start && original_pos < original_end) {
-                out[original_pos - patches.offset] = patch.value;
+                apply_patch(out[original_pos - patches.offset], patch.value);
             }
             patch = cursor.next();
         }
@@ -264,8 +211,20 @@ scatter_scalar_patches(const Stage &stage, T *__restrict out, uint64_t logical_s
             const auto &patches = *reinterpret_cast<const GPUPatches *>(op.params.alp.patches_ptr);
             // All ordinary writes must complete before exception values overwrite them.
             __syncthreads();
-            scatter_patches_range<T>(patches, out, logical_start, range_len);
+            scatter_patches_range<T, T>(patches, out, logical_start, range_len, [](T &row, T value) {
+                row = value;
+            });
             // A later stage may consume this patched shared-memory output.
+            __syncthreads();
+        } else if (sizeof(T) >= 4 && op.op_code == ScalarOp::ALPRD && op.params.alprd.patches_ptr != 0) {
+            const auto &patches = *reinterpret_cast<const GPUPatches *>(op.params.alprd.patches_ptr);
+            const uint32_t right_bit_width = op.params.alprd.right_bit_width;
+            const T right_mask = (T {1} << right_bit_width) - 1;
+            const auto replace_left = [right_bit_width, right_mask](T &row, uint16_t left) {
+                row = (static_cast<T>(left) << right_bit_width) | (row & right_mask);
+            };
+            __syncthreads();
+            scatter_patches_range<T, uint16_t>(patches, out, logical_start, range_len, replace_left);
             __syncthreads();
         }
     }
@@ -405,6 +364,15 @@ __device__ inline void bitunpack_typed(T *__restrict dst,
     }
 }
 
+/// Returns this thread's row for value `i`; `base` is an exact row for N == 1 and a tile start otherwise.
+template <uint32_t N, typename Index>
+__device__ inline Index thread_pos(Index base, uint32_t i) {
+    if constexpr (N == 1) {
+        return base;
+    }
+    return base + i * blockDim.x + threadIdx.x;
+}
+
 /// Read N values from a source op into `out`.
 ///
 /// Dispatches on `src.op_code` to handle each encoding:
@@ -413,7 +381,7 @@ __device__ inline void bitunpack_typed(T *__restrict dst,
 ///   SEQUENCE  — compute base + pos × multiplier in registers.
 ///   RUNEND    — forward-scan ends/values in smem using runend_cursors.
 ///
-/// Position calculation (via THREAD_POS macro):
+/// Position calculation:
 ///   N > 1 (batched): pos = base + j·blockDim.x + threadIdx.x.
 ///                    Caller passes the tile base WITHOUT threadIdx.x.
 ///   N = 1 (single):  base is the exact position. No stride added.
@@ -426,21 +394,19 @@ __device__ inline void source_op(T *out,
                                  uint32_t smem_base,
                                  uint64_t global_base,
                                  char *__restrict smem) {
-    // Wrapped in a macro, rather than a lambda, to avoid allocating additional GPU registers.
-#define THREAD_POS(base, j) ((N == 1) ? (base) : ((base) + (j) * blockDim.x + threadIdx.x))
 
     switch (src.op_code) {
     case SourceOp::BITUNPACK: {
 #pragma unroll
         for (uint32_t j = 0; j < N; ++j) {
-            out[j] = smem_src[THREAD_POS(smem_base, j)];
+            out[j] = smem_src[thread_pos<N>(smem_base, j)];
         }
         return;
     }
     case SourceOp::LOAD: {
 #pragma unroll
         for (uint32_t j = 0; j < N; ++j) {
-            out[j] = load_element<T>(raw_input, ptype, THREAD_POS(global_base, j));
+            out[j] = load_element<T>(raw_input, ptype, thread_pos<N>(global_base, j));
         }
         return;
     }
@@ -449,7 +415,7 @@ __device__ inline void source_op(T *out,
         const T mul = static_cast<T>(src.params.sequence.multiplier);
 #pragma unroll
         for (uint32_t j = 0; j < N; ++j) {
-            out[j] = base + static_cast<T>(THREAD_POS(global_base, j)) * mul;
+            out[j] = base + static_cast<T>(thread_pos<N>(global_base, j)) * mul;
         }
         return;
     }
@@ -461,7 +427,7 @@ __device__ inline void source_op(T *out,
         uint64_t &run = runend_cursors[threadIdx.x];
 #pragma unroll
         for (uint32_t j = 0; j < N; ++j) {
-            const uint64_t pos = THREAD_POS(global_base, j) + offset;
+            const uint64_t pos = thread_pos<N>(global_base, j) + offset;
             while (run < num_runs && static_cast<uint64_t>(ends[run]) <= pos) {
                 run++;
             }
@@ -472,12 +438,330 @@ __device__ inline void source_op(T *out,
     default:
         __builtin_unreachable();
     }
+}
 
-#undef THREAD_POS
+/// Apply `num_ops` scalar ops in plan order to a batch of `N` values.
+template <typename T, uint32_t N>
+__device__ inline void apply_scalar_ops(T *values,
+                                        const struct ScalarOp *ops,
+                                        uint8_t num_ops,
+                                        uint64_t global_base,
+                                        char *__restrict smem) {
+    for (uint8_t idx = 0; idx < num_ops; ++idx) {
+        const auto &op = ops[idx];
+        switch (op.op_code) {
+        case ScalarOp::FOR: {
+            // Fused lanes may be wider than this FoR type; wrap before a downstream Dict gather.
+#pragma unroll
+            for (uint32_t i = 0; i < N; ++i) {
+                const uint64_t decoded = static_cast<uint64_t>(values[i]) + op.params.frame_of_ref.reference;
+                values[i] = static_cast<T>(wrap_to_ptype(decoded, op.output_ptype));
+            }
+            break;
+        }
+        case ScalarOp::ZIGZAG: {
+#pragma unroll
+            for (uint32_t i = 0; i < N; ++i) {
+                values[i] = (values[i] >> 1) ^ static_cast<T>(-(values[i] & 1));
+            }
+            break;
+        }
+        case ScalarOp::ALP: {
+            if constexpr (sizeof(T) == 4) {
+                // The plan builder stores f32 F10/IF10 table entries as f64
+                // in AlpParams. The round-trip f32→f64→f32 is exact per the
+                // C++ standard: [conv.fpprom] guarantees the widening is
+                // value-preserving, and [conv.double] guarantees the narrowing
+                // recovers the original value when it is exactly representable
+                // in the destination type (which it is, having originated as f32).
+                const float f = static_cast<float>(op.params.alp.f);
+                const float e = static_cast<float>(op.params.alp.e);
+#pragma unroll
+                for (uint32_t i = 0; i < N; ++i) {
+                    float r = static_cast<float>(static_cast<int32_t>(values[i])) * f * e;
+                    values[i] = static_cast<T>(__float_as_uint(r));
+                }
+            } else if constexpr (sizeof(T) == 8) {
+                const double f = op.params.alp.f, e = op.params.alp.e;
+#pragma unroll
+                for (uint32_t i = 0; i < N; ++i) {
+                    double r = static_cast<double>(static_cast<int64_t>(values[i])) * f * e;
+                    // __double_as_longlong reinterprets f64 bits as int64, and
+                    // static_cast to T (uint64_t) preserves the bit pattern
+                    // under C++20's two's complement guarantee.
+                    values[i] = static_cast<T>(__double_as_longlong(r));
+                }
+            }
+            // ALP patches are scattered cooperatively after the stage has decoded.
+            // Looking up patches here would restart a chunk cursor for every value,
+            // turning sparse exception handling into O(values * patches).
+            break;
+        }
+        case ScalarOp::DICT: {
+            const T *dict = reinterpret_cast<const T *>(smem + op.params.dict.values_smem_byte_offset);
+#pragma unroll
+            for (uint32_t i = 0; i < N; ++i) {
+                values[i] = dict[static_cast<uint32_t>(values[i])];
+            }
+            break;
+        }
+        case ScalarOp::CAST:
+            // Values are casted as part of LOAD as defined by the dispatch plan.
+            break;
+        case ScalarOp::ALPRD: {
+            if constexpr (sizeof(T) >= 4) {
+                const auto &params = op.params.alprd;
+                const auto *codes = reinterpret_cast<const uint16_t *>(params.codes_ptr);
+                const auto *dictionary = reinterpret_cast<const uint16_t *>(
+                    reinterpret_cast<const uint8_t *>(&op) + params.dictionary_byte_offset);
+#pragma unroll
+                for (uint32_t i = 0; i < N; ++i) {
+                    const uint64_t pos = thread_pos<N>(global_base, i) + params.codes_offset;
+                    const uint32_t code = unpack_u16(codes, pos, params.code_bit_width);
+                    const T left = dictionary[code % ALPRD_DICTIONARY_CAPACITY];
+                    values[i] |= left << params.right_bit_width;
+                }
+            } else {
+                __builtin_unreachable();
+            }
+            break;
+        }
+        case ScalarOp::EXTEND: {
+            using Signed = std::make_signed_t<T>;
+            const PTypeTag source = op.params.extend.source_ptype;
+            const uint32_t shift = (sizeof(T) - ptype_byte_width(source)) * 8;
+            if (source == ptype_to_unsigned(source)) {
+                const T mask = static_cast<T>(~T {0}) >> shift;
+#pragma unroll
+                for (uint32_t i = 0; i < N; ++i) {
+                    values[i] &= mask;
+                }
+            } else {
+#pragma unroll
+                for (uint32_t i = 0; i < N; ++i) {
+                    values[i] =
+                        static_cast<T>(static_cast<Signed>(static_cast<T>(values[i] << shift)) >> shift);
+                }
+            }
+            break;
+        }
+        default:
+            __builtin_unreachable();
+        }
+    }
+}
+
+/// Decode a batch at `global_base`, applying its stage's scalar ops in plan order.
+template <typename T, uint32_t N>
+__device__ inline void decode_batch(T *values,
+                                    const Stage &stage,
+                                    const T *smem_src,
+                                    uint32_t smem_base,
+                                    uint64_t global_base,
+                                    char *__restrict smem) {
+    source_op<T, N>(values,
+                    stage.source,
+                    reinterpret_cast<const void *>(stage.input_ptr),
+                    stage.source_ptype,
+                    smem_src,
+                    smem_base,
+                    global_base,
+                    smem);
+    apply_scalar_ops<T, N>(values, stage.scalar_ops, stage.num_scalar_ops, global_base, smem);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Output stage — source_op → scalar_op → streaming store
+// Shared stage helpers — smem decode & FastLanes delta execution
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Whether any stage in the plan may execute a `ScalarOp::DELTA` chunk scan in shared memory.
+enum class DeltaMode {
+    /// Standard path with no delta support compiled in.
+    Disabled,
+    /// Delta-capable path supporting `ScalarOp::DELTA` in both input and output stages.
+    Enabled,
+};
+
+/// How `execute_delta_stage` writes its decoded elements to `dst`.
+enum class StoreMode {
+    /// Normal shared-memory store for input stages.
+    Shared,
+    /// Cache-streaming (`st.cs`) global-memory store for the output stage.
+    Streaming,
+};
+
+/// Maps an output index `output_idx` in `[0, FL_CHUNK)` to its index in the FastLanes transposed
+/// layout. `FL_ORDER` is its own inverse, so iterating in output order keeps global stores
+/// coalesced.
+__device__ inline uint32_t fl_untranspose_index(uint32_t output_idx) {
+    return (output_idx % 8) * 128 + FL_ORDER[(output_idx / 8) % 8] * 16 + output_idx / 64;
+}
+
+/// Undo FastLanes delta in place for one 1024-element chunk staged in shared memory.
+///
+/// `tile` holds the chunk's deltas in the transposed layout and `base` holds its `FL_LANES<T>`
+/// lane bases. When `BLOCK_SIZE > FL_LANES<T>` (`u32`, `u64`), adjacent threads in the same warp
+/// split each lane and combine slice totals via `__shfl_up_sync`, needing no extra smem.
+/// Leaves the undeltaed chunk in `tile` in transposed order.
+template <typename T>
+__device__ __noinline__ void undelta_chunk_inplace(T *__restrict tile, const T *__restrict base) {
+    static_assert(SMEM_TILE_SIZE == FL_CHUNK);
+    constexpr uint32_t LANES = FL_LANES<T>;
+    constexpr uint32_t ROWS = FL_CHUNK / LANES;
+    constexpr uint32_t SLICES = BLOCK_SIZE > LANES ? BLOCK_SIZE / LANES : 1;
+    constexpr uint32_t SLICE_ROWS = ROWS / SLICES;
+    static_assert(ROWS % SLICES == 0);
+    static_assert(SLICES <= 32 && (SLICES & (SLICES - 1)) == 0);
+
+    if constexpr (SLICES == 1) {
+        for (uint32_t lane = threadIdx.x; lane < LANES; lane += blockDim.x) {
+            T running = base[lane];
+            for (uint32_t row = 0; row < ROWS; ++row) {
+                const uint32_t idx = INDEX(row, lane);
+                running = static_cast<T>(running + tile[idx]);
+                tile[idx] = running;
+            }
+        }
+    } else {
+        static_assert(LANES * SLICES == BLOCK_SIZE);
+        const uint32_t lane = threadIdx.x / SLICES;
+        const uint32_t slice = threadIdx.x % SLICES;
+        const uint32_t first_row = slice * SLICE_ROWS;
+
+        T sum = 0;
+        if (slice + 1 < SLICES) {
+            for (uint32_t row = first_row; row < first_row + SLICE_ROWS; ++row) {
+                sum = static_cast<T>(sum + tile[INDEX(row, lane)]);
+            }
+        }
+
+        T prefix = sum;
+#pragma unroll
+        for (uint32_t step = 1; step < SLICES; step <<= 1) {
+            const T other = __shfl_up_sync(0xffffffff, prefix, step, SLICES);
+            if (slice >= step) {
+                prefix = static_cast<T>(prefix + other);
+            }
+        }
+
+        T running = static_cast<T>(base[lane] + static_cast<T>(prefix - sum));
+        for (uint32_t row = first_row; row < first_row + SLICE_ROWS; ++row) {
+            const uint32_t idx = INDEX(row, lane);
+            running = static_cast<T>(running + tile[idx]);
+            tile[idx] = running;
+        }
+    }
+    __syncthreads();
+}
+
+/// Decode `len` elements starting at `start` of `stage` into `smem_out`, applying
+/// `stage.scalar_ops` in place. Returns the shifted pointer past any leading `BITUNPACK`
+/// sub-chunk prefix.
+template <typename T>
+__device__ inline T *decode_stage_to_smem(const Stage &stage,
+                                          T *__restrict smem_out,
+                                          uint64_t start,
+                                          uint32_t len,
+                                          char *__restrict smem) {
+    const auto &src = stage.source;
+
+    if (src.op_code == SourceOp::BITUNPACK) {
+        bitunpack_typed<T>(smem_out,
+                           reinterpret_cast<const void *>(stage.input_ptr),
+                           start,
+                           len,
+                           src,
+                           stage.source_ptype);
+        smem_out += (start + src.params.bitunpack.element_offset) % SMEM_TILE_SIZE;
+
+        if (stage.num_scalar_ops > 0) {
+            for (uint32_t i = threadIdx.x; i < len; i += blockDim.x) {
+                T val;
+                decode_batch<T, 1>(&val, stage, smem_out, i, start + i, smem);
+                smem_out[i] = val;
+            }
+            // Write barrier: scalar ops applied in-place, smem region is
+            // now fully populated for subsequent stages to read.
+            __syncthreads();
+        }
+    } else {
+        if (src.op_code == SourceOp::RUNEND) {
+            // Seed each thread's cursor with the run containing its first
+            // strided position so RUNEND's forward-scan avoids a binary search
+            // per element.
+            const T *ends = reinterpret_cast<const T *>(smem + src.params.runend.ends_smem_byte_offset);
+            runend_cursors[threadIdx.x] =
+                upper_bound(ends, src.params.runend.num_runs, start + threadIdx.x + src.params.runend.offset);
+        }
+        for (uint32_t i = threadIdx.x; i < len; i += blockDim.x) {
+            T val;
+            decode_batch<T, 1>(&val, stage, nullptr, 0, start + i, smem);
+            smem_out[i] = val;
+        }
+        // Write barrier: smem region is fully populated for subsequent
+        // stages to read.
+        __syncthreads();
+    }
+
+    return smem_out;
+}
+
+/// Returns the index of `ScalarOp::DELTA` in `stage.scalar_ops`, or `nullopt` if absent.
+__device__ inline cuda::std::optional<uint8_t> find_delta_op(const Stage &stage) {
+    for (uint8_t i = 0; i < stage.num_scalar_ops; ++i) {
+        if (stage.scalar_ops[i].op_code == ScalarOp::DELTA) {
+            return i;
+        }
+    }
+    return cuda::std::nullopt;
+}
+
+/// Execute a stage containing `ScalarOp::DELTA` at `delta_idx`: decodes each 1024-element chunk
+/// of pre-delta values into `scratch`, undoes the FastLanes delta in place, then untransposes,
+/// applies post-delta scalar ops, and writes to `dst`.
+template <typename T, StoreMode STORE_MODE>
+__device__ void execute_delta_stage(T *__restrict dst,
+                                    const Stage &stage,
+                                    uint8_t delta_idx,
+                                    T *__restrict scratch,
+                                    char *__restrict smem,
+                                    uint64_t range_start,
+                                    uint32_t range_len) {
+    const auto &delta = stage.scalar_ops[delta_idx].params.delta;
+    const T *bases = reinterpret_cast<const T *>(delta.bases_ptr);
+    const ScalarOp *post_ops = stage.scalar_ops + delta_idx + 1;
+    const uint8_t num_post_ops = stage.num_scalar_ops - delta_idx - 1;
+    Stage pre_stage = stage;
+    pre_stage.num_scalar_ops = delta_idx;
+
+    for (uint32_t elem_idx = 0; elem_idx < range_len;) {
+        const uint64_t physical_pos = range_start + elem_idx + delta.offset;
+        const uint32_t smem_align = static_cast<uint32_t>(physical_pos % FL_CHUNK);
+        const uint32_t chunk_len = min(FL_CHUNK - smem_align, range_len - elem_idx);
+        const uint64_t chunk = physical_pos / FL_CHUNK;
+
+        decode_stage_to_smem<T>(pre_stage, scratch, chunk * FL_CHUNK, FL_CHUNK, smem);
+        undelta_chunk_inplace<T>(scratch, bases + chunk * FL_LANES<T>);
+
+        for (uint32_t i = threadIdx.x; i < chunk_len; i += blockDim.x) {
+            const uint64_t gpos = range_start + elem_idx + i;
+            T val = scratch[fl_untranspose_index(smem_align + i)];
+            apply_scalar_ops<T, 1>(&val, post_ops, num_post_ops, gpos, smem);
+            if constexpr (STORE_MODE == StoreMode::Streaming) {
+                __stcs(&dst[gpos], val);
+            } else {
+                dst[gpos] = val;
+            }
+        }
+        __syncthreads();
+        elem_idx += chunk_len;
+    }
+
+    scatter_scalar_patches<T>(stage, dst, range_start, range_len);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Output stage — batch decode → streaming store
 // ═══════════════════════════════════════════════════════════════════════════
 //
 // BITUNPACK tiles at SMEM_TILE_SIZE: cooperative unpack → smem → sync →
@@ -495,19 +779,30 @@ __device__ inline uint32_t bitunpack_tile_len(const Stage &stage, uint32_t block
 /// Process the final / output stage: decode source → apply scalar ops →
 /// streaming-store to global memory. Handles the full block, tiling through
 /// smem scratch for BITUNPACK.
-template <typename T>
+template <typename T, DeltaMode DELTA_MODE>
 __device__ void execute_output_stage(T *__restrict output,
                                      const Stage &stage,
                                      char *__restrict smem,
                                      uint64_t block_start,
                                      uint32_t block_len) {
+    if constexpr (DELTA_MODE == DeltaMode::Enabled) {
+        if (const auto delta_idx = find_delta_op(stage)) {
+            execute_delta_stage<T, StoreMode::Streaming>(output,
+                                                         stage,
+                                                         *delta_idx,
+                                                         reinterpret_cast<T *>(smem + stage.smem_byte_offset),
+                                                         smem,
+                                                         block_start,
+                                                         block_len);
+            return;
+        }
+    }
+
     // Cap at 4 values per thread per tile to minimise register pressure.
     constexpr uint32_t VALUES_PER_TILE = (32 / sizeof(T)) < 4 ? (32 / sizeof(T)) : 4;
     const uint32_t tile_size = blockDim.x * VALUES_PER_TILE;
 
     const auto &src = stage.source;
-    const void *raw_input = reinterpret_cast<const void *>(stage.input_ptr);
-    const PTypeTag ptype = stage.source_ptype;
 
     if (src.op_code == SourceOp::RUNEND) {
         const T *ends = reinterpret_cast<const T *>(smem + src.params.runend.ends_smem_byte_offset);
@@ -528,7 +823,7 @@ __device__ void execute_output_stage(T *__restrict output,
                                block_start + elem_idx,
                                chunk_len,
                                src,
-                               ptype);
+                               stage.source_ptype);
             const uint32_t align = (block_start + elem_idx + src.params.bitunpack.element_offset) % FL_CHUNK;
             smem_src = scratch + align;
         } else {
@@ -540,18 +835,7 @@ __device__ void execute_output_stage(T *__restrict output,
             const uint64_t tile_start = block_start + elem_idx + static_cast<uint64_t>(tile_idx) * tile_size;
             T values[VALUES_PER_TILE];
 
-            source_op<T, VALUES_PER_TILE>(values,
-                                          src,
-                                          raw_input,
-                                          ptype,
-                                          smem_src,
-                                          tile_idx * tile_size,
-                                          tile_start,
-                                          smem);
-
-            for (uint8_t op = 0; op < stage.num_scalar_ops; ++op) {
-                scalar_op<T, VALUES_PER_TILE>(values, stage.scalar_ops[op], smem);
-            }
+            decode_batch<T, VALUES_PER_TILE>(values, stage, smem_src, tile_idx * tile_size, tile_start, smem);
 
 #pragma unroll
             for (uint32_t j = 0; j < VALUES_PER_TILE; ++j) {
@@ -561,7 +845,7 @@ __device__ void execute_output_stage(T *__restrict output,
                 // would only compete with the packed input buffers and
                 // smem-resident dict/runend data that the next tiles still
                 // need to read. Evict-first lets those stay resident.
-                __stcs(&output[tile_start + j * blockDim.x + threadIdx.x], values[j]);
+                __stcs(&output[thread_pos<VALUES_PER_TILE>(tile_start, j)], values[j]);
             }
         }
 
@@ -569,11 +853,7 @@ __device__ void execute_output_stage(T *__restrict output,
         for (uint32_t i = rem + threadIdx.x; i < chunk_len; i += blockDim.x) {
             const uint64_t gpos = block_start + elem_idx + i;
             T val;
-            source_op<T, 1>(&val, src, raw_input, ptype, smem_src, i, gpos, smem);
-
-            for (uint8_t op = 0; op < stage.num_scalar_ops; ++op) {
-                scalar_op<T, 1>(&val, stage.scalar_ops[op], smem);
-            }
+            decode_batch<T, 1>(&val, stage, smem_src, i, gpos, smem);
             __stcs(&output[gpos], val);
         }
 
@@ -601,58 +881,24 @@ __device__ void execute_output_stage(T *__restrict output,
 /// smem regions (e.g. DICT gathers by arbitrary code value), so the data
 /// must be fully resident. The smem limit check in the Rust plan builder
 /// ensures the stage fits; if it doesn't, the plan falls back to Unfused.
-template <typename T>
-__device__ void execute_input_stage(const Stage &stage, char *__restrict smem) {
+template <typename T, DeltaMode DELTA_MODE>
+__device__ void execute_input_stage(const Stage &stage,
+                                    char *__restrict smem,
+                                    [[maybe_unused]] uint32_t scratch_byte_offset) {
     T *smem_out = reinterpret_cast<T *>(smem + stage.smem_byte_offset);
-    const auto &src = stage.source;
-
-    if (src.op_code == SourceOp::BITUNPACK) {
-        bitunpack_typed<T>(smem_out,
-                           reinterpret_cast<const void *>(stage.input_ptr),
-                           0,
-                           stage.len,
-                           src,
-                           stage.source_ptype);
-
-        smem_out += src.params.bitunpack.element_offset % SMEM_TILE_SIZE;
-
-        if (stage.num_scalar_ops > 0) {
-            for (uint32_t elem_idx = threadIdx.x; elem_idx < stage.len; elem_idx += blockDim.x) {
-                T val = smem_out[elem_idx];
-                for (uint8_t op = 0; op < stage.num_scalar_ops; ++op) {
-                    scalar_op<T, 1>(&val, stage.scalar_ops[op], smem);
-                }
-                smem_out[elem_idx] = val;
-            }
-            // Write barrier: scalar ops applied in-place, smem region is
-            // now fully populated for subsequent stages to read.
-            __syncthreads();
+    if constexpr (DELTA_MODE == DeltaMode::Enabled) {
+        if (const auto delta_idx = find_delta_op(stage)) {
+            execute_delta_stage<T, StoreMode::Shared>(smem_out,
+                                                      stage,
+                                                      *delta_idx,
+                                                      reinterpret_cast<T *>(smem + scratch_byte_offset),
+                                                      smem,
+                                                      0,
+                                                      stage.len);
+            return;
         }
-
-    } else {
-        if (src.op_code == SourceOp::RUNEND) {
-            // Seed each thread's cursor with the run containing its first
-            // strided position. The RUNEND arm in source_op advances the
-            // cursor monotonically, so this avoids a full binary search on
-            // every element.
-            const T *ends = reinterpret_cast<const T *>(smem + src.params.runend.ends_smem_byte_offset);
-            runend_cursors[threadIdx.x] =
-                upper_bound(ends, src.params.runend.num_runs, threadIdx.x + src.params.runend.offset);
-        }
-        const void *raw_input = reinterpret_cast<const void *>(stage.input_ptr);
-        for (uint32_t elem_idx = threadIdx.x; elem_idx < stage.len; elem_idx += blockDim.x) {
-            T val;
-            source_op<T, 1>(&val, src, raw_input, stage.source_ptype, nullptr, 0, elem_idx, smem);
-            for (uint8_t op = 0; op < stage.num_scalar_ops; ++op) {
-                scalar_op<T, 1>(&val, stage.scalar_ops[op], smem);
-            }
-            smem_out[elem_idx] = val;
-        }
-        // Write barrier: smem region is fully populated for subsequent
-        // stages to read.
-        __syncthreads();
     }
-
+    smem_out = decode_stage_to_smem<T>(stage, smem_out, 0, stage.len, smem);
     scatter_scalar_patches<T>(stage, smem_out, 0, stage.len);
 }
 
@@ -660,13 +906,21 @@ __device__ void execute_input_stage(const Stage &stage, char *__restrict smem) {
 // Kernel entry
 // ═══════════════════════════════════════════════════════════════════════════
 
+/// How each thread block traverses output ranges of `ELEMENTS_PER_BLOCK` elements.
+enum class LoopMode {
+    /// Each block processes one range (`blockIdx.x * ELEMENTS_PER_BLOCK`).
+    SingleRange,
+    /// Each block grid-stride loops across ranges, amortizing input-stage decodes into smem.
+    LoopRanges,
+};
+
 /// Kernel entry point. Parses the packed plan, runs all input stages to
 /// populate shared memory, then runs the output stage to produce results.
 ///
-/// With `LOOP_RANGES`, each block loops over several ranges so that it decodes
-/// the input stages once for all of them. It is a separate kernel because the
-/// loop slows down plans that don't need it.
-template <typename T, bool LOOP_RANGES>
+/// `LOOP_MODE` and `DELTA_MODE` are separate kernel instantiations because
+/// their extra control flow increases register spills on plans that don't
+/// need them.
+template <typename T, LoopMode LOOP_MODE, DeltaMode DELTA_MODE>
 __device__ void
 dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__restrict packed_plan) {
     extern __shared__ char smem[];
@@ -675,32 +929,37 @@ dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__rest
     const uint8_t *cursor = packed_plan + sizeof(struct PlanHeader);
     const uint8_t last = hdr->num_stages - 1;
 
+    // Input stages with `ScalarOp::DELTA` borrow the output stage's scratch tile, which is free
+    // until all input stages finish.
+    uint32_t scratch_byte_offset = 0;
+    if constexpr (DELTA_MODE == DeltaMode::Enabled) {
+        const uint8_t *scan = cursor;
+        for (uint8_t i = 0; i < last; ++i) {
+            parse_stage(scan);
+        }
+        scratch_byte_offset = parse_stage(scan).smem_byte_offset;
+    }
+
     for (uint8_t i = 0; i < last; ++i) {
-        Stage input_stage = parse_stage(cursor);
-        execute_input_stage<T>(input_stage, smem);
+        execute_input_stage<T, DELTA_MODE>(parse_stage(cursor), smem, scratch_byte_offset);
     }
 
     Stage output_stage = parse_stage(cursor);
-    if constexpr (!LOOP_RANGES) {
-        const uint64_t block_start = static_cast<uint64_t>(blockIdx.x) * ELEMENTS_PER_BLOCK;
+    auto run_range = [&](uint64_t block_start) {
         const uint64_t block_end = min(block_start + ELEMENTS_PER_BLOCK, array_len);
-        execute_output_stage<T>(output,
-                                output_stage,
-                                smem,
-                                block_start,
-                                static_cast<uint32_t>(block_end - block_start));
+        const uint32_t block_len = static_cast<uint32_t>(block_end - block_start);
+        execute_output_stage<T, DELTA_MODE>(output, output_stage, smem, block_start, block_len);
+    };
+
+    if constexpr (LOOP_MODE == LoopMode::SingleRange) {
+        run_range(static_cast<uint64_t>(blockIdx.x) * ELEMENTS_PER_BLOCK);
     } else {
         const uint64_t grid_stride = static_cast<uint64_t>(gridDim.x) * ELEMENTS_PER_BLOCK;
         // The loop bounds are uniform across the block, so every thread reaches the same barriers.
         for (uint64_t block_start = static_cast<uint64_t>(blockIdx.x) * ELEMENTS_PER_BLOCK;
              block_start < array_len;
              block_start += grid_stride) {
-            const uint64_t block_end = min(block_start + ELEMENTS_PER_BLOCK, array_len);
-            execute_output_stage<T>(output,
-                                    output_stage,
-                                    smem,
-                                    block_start,
-                                    static_cast<uint32_t>(block_end - block_start));
+            run_range(block_start);
         }
     }
 }
@@ -717,13 +976,19 @@ dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__rest
         dynamic_dispatch_##suffix(Type *__restrict output,                                                   \
                                   uint64_t array_len,                                                        \
                                   const __grid_constant__ struct DispatchPlanParam plan) {                   \
-        dynamic_dispatch<Type, false>(output, array_len, plan.bytes);                                        \
+        dynamic_dispatch<Type, LoopMode::SingleRange, DeltaMode::Disabled>(output, array_len, plan.bytes);   \
     }                                                                                                        \
     extern "C" __global__ void __launch_bounds__(BLOCK_SIZE, 32)                                             \
         dynamic_dispatch_##suffix##_loop_ranges(Type *__restrict output,                                     \
                                                 uint64_t array_len,                                          \
                                                 const __grid_constant__ struct DispatchPlanParam plan) {     \
-        dynamic_dispatch<Type, true>(output, array_len, plan.bytes);                                         \
+        dynamic_dispatch<Type, LoopMode::LoopRanges, DeltaMode::Disabled>(output, array_len, plan.bytes);    \
+    }                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(BLOCK_SIZE, 16)                                             \
+        dynamic_dispatch_##suffix##_delta(Type *__restrict output,                                           \
+                                          uint64_t array_len,                                                \
+                                          const __grid_constant__ struct DispatchPlanParam plan) {           \
+        dynamic_dispatch<Type, LoopMode::LoopRanges, DeltaMode::Enabled>(output, array_len, plan.bytes);     \
     }
 
 FOR_EACH_UNSIGNED_INT(GENERATE_KERNEL)

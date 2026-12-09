@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use vortex::dtype::DType;
 use vortex::dtype::StructFields;
-use vortex::error::VortexExpect;
 
 use crate::box_wrapper;
 use crate::dtype::vx_dtype;
@@ -22,12 +21,10 @@ box_wrapper!(
 
 /// Return the number of fields in the struct dtype.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_struct_fields_nfields(fields: *const vx_struct_fields) -> u64 {
-    // TODO(joe): propagate this error up instead of expecting
-    unsafe { fields.as_ref() }
-        .vortex_expect("null ptr")
-        .0
-        .nfields() as u64
+pub unsafe extern "C" fn vx_struct_fields_nfields(fields: *const vx_struct_fields) -> u64 {
+    vx_struct_fields::try_as_ref(fields)
+        .map(|fields| fields.nfields() as u64)
+        .unwrap_or(0)
 }
 
 /// Return field name at a given index.
@@ -35,13 +32,13 @@ pub unsafe extern "C-unwind" fn vx_struct_fields_nfields(fields: *const vx_struc
 ///
 /// Returned view is valid as long as "dtype" is valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_struct_fields_field_name(
+pub unsafe extern "C" fn vx_struct_fields_field_name(
     fields: *const vx_struct_fields,
     idx: usize,
 ) -> vx_view {
-    // TODO(joe): propagate this error up instead of expecting
-    let ptr = unsafe { fields.as_ref() }.vortex_expect("null ptr");
-    let struct_dtype = &ptr.0;
+    let Ok(struct_dtype) = vx_struct_fields::try_as_ref(fields) else {
+        return vx_view::null();
+    };
     if idx >= struct_dtype.nfields() {
         return vx_view::null();
     }
@@ -51,13 +48,13 @@ pub unsafe extern "C-unwind" fn vx_struct_fields_field_name(
 /// Return an owned dtype of the field at a given index.
 /// Returns NULL if index is out of bounds or if dtype cannot be parsed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_struct_fields_field_dtype(
+pub unsafe extern "C" fn vx_struct_fields_field_dtype(
     fields: *const vx_struct_fields,
     idx: usize,
 ) -> *const vx_dtype {
-    // TODO(joe): propagate this error up instead of expecting
-    let ptr = unsafe { fields.as_ref() }.vortex_expect("null ptr");
-    let struct_dtype = &ptr.0;
+    let Ok(struct_dtype) = vx_struct_fields::try_as_ref(fields) else {
+        return ptr::null();
+    };
 
     if idx >= struct_dtype.nfields() {
         return ptr::null();
@@ -82,7 +79,7 @@ box_wrapper!(
 
 /// Create a new struct dtype builder.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_struct_fields_builder_new() -> *mut vx_struct_fields_builder {
+pub unsafe extern "C" fn vx_struct_fields_builder_new() -> *mut vx_struct_fields_builder {
     vx_struct_fields_builder::new(StructDTypeBuilder {
         names: Vec::new(),
         fields: Vec::new(),
@@ -94,15 +91,15 @@ pub unsafe extern "C-unwind" fn vx_struct_fields_builder_new() -> *mut vx_struct
 /// "name" is copied. Takes ownership of "dtype".
 /// Caller must free or finalize the builder.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_struct_fields_builder_add_field(
+pub unsafe extern "C" fn vx_struct_fields_builder_add_field(
     builder: *mut vx_struct_fields_builder,
     name: vx_view,
     dtype: *const vx_dtype,
     error_out: *mut *mut vx_error,
 ) {
     try_or_default(error_out, || {
-        let builder = vx_struct_fields_builder::as_mut(builder);
-        let field = *vx_dtype::into_box(dtype.cast_mut());
+        let field = *vx_dtype::try_into_box(dtype.cast_mut())?;
+        let builder = vx_struct_fields_builder::try_as_mut(builder)?;
         let name = Arc::from(unsafe { name.as_str() }?);
         builder.fields.push(field);
         builder.names.push(name);
@@ -114,10 +111,13 @@ pub unsafe extern "C-unwind" fn vx_struct_fields_builder_add_field(
 ///
 /// Takes ownership of "builder".
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_struct_fields_builder_finalize(
+pub unsafe extern "C" fn vx_struct_fields_builder_finalize(
     builder: *mut vx_struct_fields_builder,
 ) -> *mut vx_struct_fields {
-    let StructDTypeBuilder { names, fields } = *vx_struct_fields_builder::into_box(builder);
+    let Ok(builder) = vx_struct_fields_builder::try_into_box(builder) else {
+        return ptr::null_mut();
+    };
+    let StructDTypeBuilder { names, fields } = *builder;
     let struct_dtype = StructFields::new(names.into(), fields);
     vx_struct_fields::new(struct_dtype)
 }

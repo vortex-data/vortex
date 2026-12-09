@@ -17,6 +17,8 @@ use vortex_error::vortex_panic;
 use vortex_session::registry::Id;
 
 use crate::ExecutionCtx;
+use crate::block::BlockOp;
+use crate::block::BlockSource;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
 use crate::canonical::CanonicalKind;
@@ -26,6 +28,8 @@ use crate::executor::ExecutionResult;
 use crate::scalar::Scalar;
 use crate::validity::Validity;
 
+mod data_ref;
+pub use data_ref::*;
 mod erased;
 pub use erased::*;
 
@@ -122,6 +126,9 @@ pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
     /// Returns the array as a reference to a generic [`Any`] trait object.
     fn as_any(&self) -> &dyn Any;
 
+    /// Returns a copy of the array's vtable and data, erased.
+    fn array_data(&self) -> ArrayDataRef;
+
     /// Classifies the concrete vtable independently of its logical dtype or encoding ID.
     fn canonical_kind(&self) -> Option<CanonicalKind>;
 
@@ -190,6 +197,22 @@ pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
     /// Attempt to reduce the array to a simpler representation.
     fn reduce(&self, this: &ArrayRef) -> VortexResult<Option<ArrayRef>>;
 
+    /// See [`VTable::block_source`].
+    fn block_source(
+        &self,
+        this: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>>;
+
+    /// See [`VTable::block_op`].
+    fn block_op(
+        &self,
+        this: &ArrayRef,
+        slot_idx: usize,
+        child_dtype: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockOp>>>;
+
     /// The encoding's execute step, as a function taking the array by value.
     ///
     /// The executor calls it after this borrow of the array's data has ended: the step may drop
@@ -237,8 +260,24 @@ pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
 /// An encoding's execute step: see [`DynArrayData::execute_fn`].
 pub(crate) type ExecuteFn = fn(ArrayRef, &mut ExecutionCtx) -> VortexResult<ExecutionResult>;
 
+/// Run `V`'s execute step on `this`, failing if it is not an array of `V`.
+///
+/// This is the step the session registers for `V`. An array can carry `V`'s id without being an
+/// array of `V`, such as a foreign array read without `V`'s plugin, which cannot execute either way.
+pub(crate) fn execute_registered<V: VTable>(
+    this: ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ExecutionResult> {
+    vortex_ensure!(
+        this.is::<V>(),
+        "Cannot execute array with encoding '{}': it is not an array of the registered encoding",
+        this.encoding_id()
+    );
+    execute_encoding::<V>(this, ctx)
+}
+
 /// Run `V`'s execute step on `this`, which must be an array of `V`.
-fn execute_encoding<V: VTable>(
+pub(crate) fn execute_encoding<V: VTable>(
     this: ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ExecutionResult> {
@@ -277,6 +316,10 @@ impl<V: VTable> DynArrayData for ArrayData<V> {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn array_data(&self) -> ArrayDataRef {
+        self.clone().erased()
     }
 
     fn validity(&self, this: &ArrayRef) -> VortexResult<Validity> {
@@ -446,6 +489,28 @@ impl<V: VTable> DynArrayData for ArrayData<V> {
             reduced.dtype()
         );
         Ok(Some(reduced))
+    }
+
+    fn block_source(
+        &self,
+        this: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        // SAFETY: this adapter belongs to the ArrayData<V> stored in `this`.
+        let view = unsafe { ArrayView::new_unchecked(this, &self.data) };
+        V::block_source(view, ctx)
+    }
+
+    fn block_op(
+        &self,
+        this: &ArrayRef,
+        slot_idx: usize,
+        child_dtype: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockOp>>> {
+        // SAFETY: this adapter belongs to the ArrayData<V> stored in `this`.
+        let view = unsafe { ArrayView::new_unchecked(this, &self.data) };
+        V::block_op(view, slot_idx, child_dtype, ctx)
     }
 
     fn execute_fn(&self) -> ExecuteFn {

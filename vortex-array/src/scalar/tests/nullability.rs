@@ -13,12 +13,21 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::dtype::extension::ExtDTypeRef;
+    use crate::extension::tests::extension_dtype;
     use crate::scalar::PValue;
     use crate::scalar::Scalar;
     use crate::scalar::ScalarValue;
+
+    fn i32_extension() -> ExtDTypeRef {
+        extension_dtype(vec![0], DType::Primitive(PType::I32, Nullability::Nullable))
+            .expect("build foreign extension dtype")
+    }
+
+    fn i64_extension() -> ExtDTypeRef {
+        extension_dtype(vec![1], DType::Primitive(PType::I64, Nullability::Nullable))
+            .expect("build foreign extension dtype")
+    }
 
     #[rstest]
     fn null_cast_to_nullable_dtype(
@@ -26,16 +35,16 @@ mod tests {
             DType::Null,
             DType::Bool(Nullability::Nullable),
             DType::Primitive(PType::I32, Nullability::Nullable),
-            DType::Extension(Date::new(TimeUnit::Days, Nullability::Nullable).erased()),
-            DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullability::Nullable).erased()),
+            DType::Extension(i32_extension()),
+            DType::Extension(i64_extension())
         )]
         source_dtype: DType,
         #[values(
             DType::Null,
             DType::Bool(Nullability::Nullable),
             DType::Primitive(PType::I32, Nullability::Nullable),
-            DType::Extension(Date::new(TimeUnit::Days, Nullability::Nullable).erased()),
-            DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullability::Nullable).erased()),
+            DType::Extension(i32_extension()),
+            DType::Extension(i64_extension())
         )]
         target_dtype: DType,
     ) -> VortexResult<()> {

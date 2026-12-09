@@ -47,8 +47,7 @@ use crate::dtype::DType;
 use crate::dtype::NativePType;
 use crate::dtype::Nullability;
 use crate::dtype::extension::ExtDTypeRef;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
+use crate::extension::tests::extension_dtype;
 use crate::memory::test_allocator::tracking_allocator;
 use crate::optimizer::ArrayOptimizer;
 use crate::scalar::NumericOperator;
@@ -1332,7 +1331,11 @@ fn test_valid_only_empty_batch_preserves_nonnullable_dtype() -> VortexResult<()>
 
 /// A timestamp extension dtype over `i64` storage of the given nullability.
 fn timestamp_ext(nullability: Nullability) -> ExtDTypeRef {
-    Timestamp::new(TimeUnit::Seconds, nullability).erased()
+    extension_dtype(
+        vec![0],
+        DType::Primitive(crate::dtype::PType::I64, nullability),
+    )
+    .expect("build foreign extension dtype")
 }
 
 /// The output dtype a declaring dispatch labels onto its `i64` storage.
@@ -1791,6 +1794,28 @@ fn test_null_literal_skips_lazy_input_execution() -> VortexResult<()> {
 
     let actual = execute_rows(&PackedGreaterThan::<false>, &EmptyOptions, &args, &mut ctx)?;
     assert_arrays_eq!(actual, BoolArray::from_iter([None::<bool>, None]), &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_null_literal_skips_lazy_input_execution_in_scalar_fn_array() -> VortexResult<()> {
+    let lhs = Numeric::try_new(
+        PrimitiveArray::from_iter([1_i64]).into_array(),
+        ConstantArray::new(0_i64, 1).into_array(),
+        NumericOperator::Div,
+    )?
+    .into_array();
+    let rhs = ConstantArray::new(
+        Scalar::null(DType::Primitive(i64::PTYPE, Nullability::Nullable)),
+        1,
+    );
+    let array = ScalarFnArray::try_new(
+        PackedGreaterThan::<false>.bind(EmptyOptions),
+        [lhs, rhs.into_array()],
+    )?;
+    let mut ctx = SESSION.create_execution_ctx();
+
+    assert_arrays_eq!(array, BoolArray::from_iter([None::<bool>]), &mut ctx);
     Ok(())
 }
 

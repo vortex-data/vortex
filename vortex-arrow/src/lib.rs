@@ -4,13 +4,16 @@
 //! Apache Arrow interoperability for Vortex.
 //!
 //! This crate owns every conversion between Vortex and Arrow. Exporting a Vortex array to Arrow goes
-//! through [`ExecuteArrowExt`], which uses the [`ArrowSession`] of its execution context. Every other
-//! conversion goes through the [`ArrowSession`] itself: importing Arrow schemas, fields, and data
-//! types into Vortex ([`ArrowSession::from_arrow_schema`], [`ArrowSession::from_arrow_field`],
-//! [`ArrowSession::from_arrow_datatype`]), importing Arrow arrays and record batches
+//! through [`ExecuteArrowExt`], which uses the [`ArrowSession`] of its execution context. Schema and
+//! array imports and dtype exports go through the [`ArrowSession`] itself: importing Arrow
+//! schemas, fields, and data types ([`ArrowSession::from_arrow_schema`],
+//! [`ArrowSession::from_arrow_field`], [`ArrowSession::from_arrow_datatype`]), importing data
 //! ([`ArrowSession::from_arrow_array`], [`ArrowSession::from_arrow_record_batch`]), and exporting
-//! Vortex dtypes to Arrow ([`ArrowSession::to_arrow_schema`], [`ArrowSession::to_arrow_field`],
+//! schemas and dtypes ([`ArrowSession::to_arrow_schema`], [`ArrowSession::to_arrow_field`],
 //! [`ArrowSession::to_arrow_datatype`]).
+//!
+//! Scalar datums carry no field metadata. Use [`from_arrow_datum`] and [`ToArrowDatum`] for scalar
+//! conversions that need only the Arrow data type.
 //!
 //! The [`ArrowSession`] session variable is created on first use of [`ArrowSessionExt::arrow`], so
 //! no explicit registration is required. It can look up the extension types of its Vortex session
@@ -36,7 +39,11 @@ mod iter;
 mod null_buffer;
 mod options;
 mod run_end_import;
+
 mod scalar;
+pub use scalar::ToArrowDatum;
+pub use scalar::from_arrow_datum;
+
 mod scan;
 mod session;
 #[cfg(feature = "_test-harness")]
@@ -52,6 +59,5 @@ pub use iter::*;
 pub use null_buffer::to_arrow_null_buffer;
 pub use null_buffer::to_null_buffer;
 pub use options::*;
-pub use scalar::ToArrowDatum;
 pub use scan::ArrowScanExt;
 pub use session::*;

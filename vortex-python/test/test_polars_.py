@@ -10,6 +10,7 @@ from decimal import Decimal
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import polars as pl
 import pyarrow as pa
 import pytest
@@ -52,8 +53,12 @@ def vxf(tmpdir_factory) -> vx.VortexFile:
     fname = tmpdir_factory.mktemp("data") / "polars_test.vortex"
 
     if not os.path.exists(fname):
-        a = pa.array([{"index": x, "value": math.sqrt(x)} for x in range(1_000_000)])
-        vx.io.write(vx.compress(vx.array(a)), str(fname))
+        indices = np.arange(1_000_000, dtype=np.int64)
+        a = pa.StructArray.from_arrays(
+            [pa.array(indices), pa.array(np.sqrt(indices))],
+            names=["index", "value"],
+        )
+        vx.io.write(vx.array(a), str(fname))
     return vx.open(str(fname), without_segment_cache=True)
 
 
@@ -616,3 +621,31 @@ def test_to_polars_with_predicate_vortex_rejects(tmp_path, predicate):
     expected = pl.DataFrame(table).lazy().filter(predicate).collect()
     actual = vx.open(str(path)).to_polars().filter(predicate).collect()
     assert_frame_equal(actual, expected)
+
+
+_POLARS_ENUM = pl.Series("e", ["d", "a", "d"], dtype=pl.Enum(["d", "c", "b", "a"])).to_arrow()
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        pytest.param(
+            _POLARS_ENUM,
+            marks=pytest.mark.skipif(
+                not isinstance(_POLARS_ENUM.type, pa.DictionaryType) or not _POLARS_ENUM.type.ordered,
+                reason="Polars before 2.x exports Enum as an unordered Arrow dictionary",
+            ),
+            id="polars_enum",
+        ),
+        pytest.param(
+            pa.array(["d", "a", "d"]).dictionary_encode().cast(pa.dictionary(pa.int32(), pa.string(), ordered=True)),
+            id="ordered_dictionary",
+        ),
+    ],
+)
+def test_write_ordered_dictionary_fails(tmp_path, column: pa.Array[Any]):
+    # Vortex can't keep the order of an ordered dictionary's values, so writing one as strings
+    # would change how it sorts.
+    table = pa.table({"e": column})
+    with pytest.raises(ValueError, match="ordered dictionary"):
+        vx.io.write(table, str(tmp_path / "ordered.vortex"))

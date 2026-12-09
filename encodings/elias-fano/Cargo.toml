@@ -15,6 +15,7 @@ version = { workspace = true }
 [dependencies]
 num-traits = { workspace = true }
 prost = { workspace = true }
+vortex-aggregates = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
@@ -26,6 +27,11 @@ mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-fastlanes = { workspace = true }
+
+[[bench]]
+name = "elias_fano_decode"
+harness = false
 
 [[bench]]
 name = "unary"

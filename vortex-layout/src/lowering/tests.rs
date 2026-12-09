@@ -4,12 +4,12 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use vortex_aggregates::max::Max;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
@@ -17,14 +17,15 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
-use vortex_array::expr::gt;
-use vortex_array::expr::lit;
-use vortex_array::expr::root;
-use vortex_array::expr::stats::Stat;
+use vortex_array::stats::Stat;
 use vortex_array::stats::as_stat_bitset_bytes;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_expr::ArrayExprExt;
+use vortex_expr::gt;
+use vortex_expr::lit;
+use vortex_expr::root;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_mask::Mask;
 use vortex_scan::plan::Filter;
@@ -47,7 +48,7 @@ use crate::layouts::struct_::StructLayout;
 use crate::layouts::zoned::LegacyStatsLayoutEncoding;
 use crate::layouts::zoned::MAX_IS_TRUNCATED;
 use crate::layouts::zoned::ZonedLayout;
-use crate::layouts::zoned::legacy_stats_to_aggregates;
+use crate::layouts::zoned::legacy_stats::legacy_stats_to_aggregates;
 use crate::layouts::zoned::zone_map::ZoneMap;
 use crate::lowering::LegacyStats;
 use crate::lowering::*;
@@ -193,7 +194,22 @@ fn dict_plan_orders_codes_before_values() -> VortexResult<()> {
     assert!(plan.is::<Take>());
     assert_eq!(plan.nslots(), 2);
     assert_eq!(child_of(&plan, 0)?.dtype(), &codes_dtype);
-    assert_eq!(child_of(&plan, 1)?.dtype(), &values_dtype);
+    let values = child_of(&plan, 1)?;
+    assert!(values.is::<Share>());
+    assert_eq!(values.dtype(), &values_dtype);
+    assert_eq!(child_of(&values, 0)?.dtype(), &values_dtype);
+
+    let struct_fields = StructFields::from_iter([("a", values_dtype.clone())]);
+    let struct_dtype = DType::Struct(struct_fields, Nullability::NonNullable);
+    let struct_dict = DictLayout::new(
+        StructLayout::new(2, struct_dtype.clone(), vec![flat(2, values_dtype, 2)]).into_layout(),
+        flat(3, codes_dtype, 3),
+    )
+    .into_layout();
+    let struct_plan = make_plan(struct_dict)?;
+    let struct_values = child_of(&struct_plan, 1)?;
+    assert!(!struct_values.is::<Share>());
+    assert_eq!(struct_values.dtype(), &struct_dtype);
     Ok(())
 }
 

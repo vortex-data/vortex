@@ -41,6 +41,7 @@ termtree = { workspace = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
 tracing = { workspace = true }
 twox-hash = { workspace = true }
+vortex-aggregates = { workspace = true }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
 vortex-btrblocks = { workspace = true }
@@ -80,6 +81,8 @@ vortex-buffer = { workspace = true }
 vortex-edition = { workspace = true }
 vortex-file = { path = "../vortex-file" }
 vortex-io = { path = "../vortex-io", features = ["tokio", "object_store"] }
+vortex-temporal = { workspace = true }
+vortex-zstd = { workspace = true }
 
 [features]
 default = ["wasm-bindgen"]
@@ -108,6 +111,16 @@ harness = false
 [[bench]]
 name = "pipeline_scan"
 harness = false
+
+[[bench]]
+name = "list_read"
+harness = false
+required-features = ["_test-harness"]
+
+[[bench]]
+name = "flat_filter"
+harness = false
+required-features = ["_test-harness"]
 
 [lints]
 workspace = true

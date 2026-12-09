@@ -6,23 +6,24 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::Ordering;
 
+use vortex_aggregates::all_non_null::AllNonNull;
+use vortex_aggregates::all_null::AllNull;
+use vortex_aggregates::bounded_max::BOUNDED_MAX_BOUND;
+use vortex_aggregates::bounded_max::BOUNDED_MAX_UNKNOWN;
+use vortex_aggregates::bounded_max::BoundedMax;
+use vortex_aggregates::bounded_max::BoundedMaxOptions;
+use vortex_aggregates::bounded_min::BoundedMin;
+use vortex_aggregates::bounded_min::BoundedMinOptions;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
+use vortex_aggregates::nan_count::NanCount;
+use vortex_aggregates::null_count::NullCount;
+use vortex_aggregates::stat_aggregate_fn;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
-use vortex_array::aggregate_fn::fns::all_null::AllNull;
-use vortex_array::aggregate_fn::fns::bounded_max::BOUNDED_MAX_BOUND;
-use vortex_array::aggregate_fn::fns::bounded_max::BOUNDED_MAX_UNKNOWN;
-use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
-use vortex_array::aggregate_fn::fns::bounded_max::BoundedMaxOptions;
-use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
-use vortex_array::aggregate_fn::fns::bounded_min::BoundedMinOptions;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::nan_count::NanCount;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
@@ -33,19 +34,18 @@ use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::expr::BoundExpression;
-use vortex_array::expr::Expression;
-use vortex_array::expr::gt;
-use vortex_array::expr::gt_eq;
-use vortex_array::expr::is_null;
-use vortex_array::expr::lit;
-use vortex_array::expr::lt;
-use vortex_array::expr::root;
-use vortex_array::expr::stats::Stat;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
+use vortex_expr::Expression;
+use vortex_expr::gt;
+use vortex_expr::gt_eq;
+use vortex_expr::lit;
+use vortex_expr::lt;
+use vortex_expr::root;
 use vortex_expr::stats::all_nan;
 use vortex_expr::stats::all_non_nan;
 use vortex_expr::stats::all_non_null;
@@ -53,6 +53,7 @@ use vortex_expr::stats::all_null;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_expr::stats::stat;
 use vortex_functions::expr::dynamic;
+use vortex_functions::expr::is_null;
 use vortex_mask::Mask;
 
 use super::ZoneMap;
@@ -383,9 +384,7 @@ fn fixed_size_list_min_max_stat_fn_lowers_to_unknown_mask() {
     )
     .unwrap();
 
-    let max_fn = Stat::Max
-        .aggregate_fn()
-        .expect("max should have an aggregate function");
+    let max_fn = stat_aggregate_fn(Stat::Max).expect("max should have an aggregate function");
     let predicate = is_null(stat(root(), max_fn));
 
     // Missing StatFn lowers to a nullable null literal, so `is_null(...)` is true for every zone.
@@ -408,9 +407,7 @@ fn unsupported_aggregate_input_dtype_errors() {
     )
     .unwrap();
 
-    let max_fn = Stat::Max
-        .aggregate_fn()
-        .expect("max should have an aggregate function");
+    let max_fn = stat_aggregate_fn(Stat::Max).expect("max should have an aggregate function");
     let predicate = is_null(stat(root(), max_fn));
     let error = prune(&zone_map, &predicate).unwrap_err();
 

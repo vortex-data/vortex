@@ -74,7 +74,9 @@ impl<'a> BitBufferView<'a> {
     #[inline]
     pub fn new_with_offset(buffer: &'a [u8], len: usize, offset: usize) -> Self {
         assert!(
-            len.saturating_add(offset) <= buffer.len().saturating_mul(8),
+            offset
+                .checked_add(len)
+                .is_some_and(|end| end.div_ceil(8) <= buffer.len()),
             "provided slice (len={}) not large enough to back BitBufferView with offset {offset} len {len}",
             buffer.len()
         );
@@ -273,7 +275,9 @@ impl<'a> BitBufferMutView<'a> {
     #[inline]
     pub fn new_with_offset(buffer: &'a mut [u8], len: usize, offset: usize) -> Self {
         assert!(
-            len.saturating_add(offset) <= buffer.len().saturating_mul(8),
+            offset
+                .checked_add(len)
+                .is_some_and(|end| end.div_ceil(8) <= buffer.len()),
             "provided slice (len={}) not large enough to back BitBufferMutView with offset {offset} len {len}",
             buffer.len()
         );
@@ -481,23 +485,15 @@ impl BitBufferMut {
     /// Borrow this buffer as an immutable [`BitBufferView`].
     #[inline]
     pub fn as_view(&self) -> BitBufferView<'_> {
-        BitBufferView {
-            buffer: self.as_slice(),
-            offset: self.offset(),
-            len: self.len(),
-        }
+        BitBufferView::new_with_offset(self.as_slice(), self.len(), self.offset())
     }
 
     /// Borrow this buffer as a [`BitBufferMutView`].
     #[inline]
     pub fn as_mut_view(&mut self) -> BitBufferMutView<'_> {
-        let offset = self.offset();
         let len = self.len();
-        BitBufferMutView {
-            buffer: self.as_mut_slice(),
-            offset,
-            len,
-        }
+        let offset = self.offset();
+        BitBufferMutView::new_with_offset(self.as_mut_slice(), len, offset)
     }
 }
 
@@ -579,5 +575,43 @@ mod tests {
         }
         let frozen = buffer.freeze();
         assert_eq!(frozen.true_count(), 20);
+    }
+
+    #[test]
+    fn test_bitbuffer_mut_views_normalize_large_offset() {
+        let mut buffer = BitBufferMut::from_buffer(crate::buffer_mut![0x00, 0b0000_1010], 8, 4);
+        let view = buffer.as_view();
+        assert_eq!(view.offset(), 0);
+        assert_eq!(view.len(), 4);
+        assert_eq!(view.meta().offset(), 0);
+        assert_eq!(view.meta().len(), 4);
+        assert_eq!(
+            view.iter().collect::<Vec<_>>(),
+            vec![false, true, false, true]
+        );
+
+        {
+            let mut mut_view = buffer.as_mut_view();
+            assert_eq!(mut_view.offset(), 0);
+            assert_eq!(mut_view.len(), 4);
+            assert_eq!(mut_view.as_view().meta().offset(), 0);
+            mut_view.set(0);
+            mut_view.unset(1);
+        }
+        assert_eq!(
+            buffer.freeze().iter().collect::<Vec<_>>(),
+            vec![true, false, false, true]
+        );
+
+        // Boundary case: `offset = 8, len = 0` on a 1-byte buffer slices to an empty view at offset 0.
+        let mut empty_at_boundary = BitBufferMut::from_buffer(crate::buffer_mut![0xFF], 8, 0);
+        let empty_view = empty_at_boundary.as_view();
+        assert_eq!(empty_view.meta().offset(), 0);
+        assert_eq!(empty_view.meta().len(), 0);
+        assert!(empty_view.is_empty());
+
+        let empty_mut_view = empty_at_boundary.as_mut_view();
+        assert_eq!(empty_mut_view.offset(), 0);
+        assert!(empty_mut_view.is_empty());
     }
 }

@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use DType::*;
 use itertools::Itertools;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 
@@ -64,6 +63,7 @@ impl DType {
             | Decimal(_, null)
             | Utf8(null)
             | Binary(null)
+            | FixedSizeBinary(_, null)
             | List(_, null)
             | FixedSizeList(_, _, null)
             | Map(_, null)
@@ -74,7 +74,28 @@ impl DType {
         }
     }
 
-    /// Get a new `DType` with [`Nullability::NonNullable`] (but otherwise the same as `self`)
+    /// Whether the dtype is already non-nullable or can be narrowed at the top level.
+    pub(crate) fn has_non_nullable_form(&self) -> bool {
+        match self {
+            Null => false,
+            Extension(ext) => ext.has_non_nullable_form(),
+            _ => true,
+        }
+    }
+
+    /// Returns the non-nullable form of this dtype, or `None` if it cannot become non-nullable.
+    ///
+    /// An already non-nullable dtype is returned unchanged. An opaque extension read without
+    /// its owning plugin cannot be narrowed.
+    pub fn try_as_nonnullable(&self) -> Option<Self> {
+        self.has_non_nullable_form().then(|| self.as_nonnullable())
+    }
+
+    /// Returns this dtype with non-nullable outer nullability.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the dtype cannot be narrowed. Use [`Self::try_as_nonnullable`] to check.
     pub fn as_nonnullable(&self) -> Self {
         self.with_nullability(Nullability::NonNullable)
     }
@@ -86,7 +107,9 @@ impl DType {
 
     /// Get a new DType with the given nullability (but otherwise the same as `self`).
     ///
-    /// Invoking .with_nullability(NonNullable) on DType::Null panics.
+    /// # Panics
+    ///
+    /// Panics if the dtype has no non-nullable form and `NonNullable` is requested.
     pub fn with_nullability(&self, nullability: Nullability) -> Self {
         match self {
             Null if nullability == Nullability::NonNullable => {
@@ -98,6 +121,7 @@ impl DType {
             Decimal(ddt, _) => Decimal(*ddt, nullability),
             Utf8(_) => Utf8(nullability),
             Binary(_) => Binary(nullability),
+            FixedSizeBinary(size, _) => FixedSizeBinary(*size, nullability),
             List(edt, _) => List(Arc::clone(edt), nullability),
             FixedSizeList(edt, size, _) => FixedSizeList(Arc::clone(edt), *size, nullability),
             Map(map, _) => Map(map.clone(), nullability),
@@ -123,6 +147,7 @@ impl DType {
             (Decimal(lhs, _), Decimal(rhs, _)) => lhs == rhs,
             (Utf8(_), Utf8(_)) => true,
             (Binary(_), Binary(_)) => true,
+            (FixedSizeBinary(lhs_size, _), FixedSizeBinary(rhs_size, _)) => lhs_size == rhs_size,
             (List(lhs_dtype, _), List(rhs_dtype, _)) => lhs_dtype.eq_ignore_nullability(rhs_dtype),
             (FixedSizeList(lhs_dtype, lhs_size, _), FixedSizeList(rhs_dtype, rhs_size, _)) => {
                 lhs_size == rhs_size && lhs_dtype.eq_ignore_nullability(rhs_dtype)
@@ -148,6 +173,7 @@ impl DType {
             Null | Bool(_) | Utf8(_) | Binary(_) | Variant(_) => {}
             Primitive(ptype, _) => ptype.hash(state),
             Decimal(decimal, _) => decimal.hash(state),
+            FixedSizeBinary(size, _) => size.hash(state),
             List(element, _) => element.hash_ignore_nullability(state),
             FixedSizeList(element, size, _) => {
                 element.hash_ignore_nullability(state);
@@ -260,6 +286,19 @@ impl DType {
         matches!(self, Binary(_))
     }
 
+    /// Check if `self` is a [`DType::FixedSizeBinary`].
+    pub fn is_fixed_size_binary(&self) -> bool {
+        matches!(self, FixedSizeBinary(..))
+    }
+
+    /// Returns the byte width of each value if `self` is a [`DType::FixedSizeBinary`].
+    pub fn as_fixed_size_binary_opt(&self) -> Option<u32> {
+        match self {
+            FixedSizeBinary(size, _) => Some(*size),
+            _ => None,
+        }
+    }
+
     /// Check if `self` is a [`DType::List`].
     pub fn is_list(&self) -> bool {
         matches!(self, List(_, _))
@@ -307,7 +346,7 @@ impl DType {
 
     /// Returns the number of bytes occupied by a single scalar of this fixed-width type.
     ///
-    /// For non-fixed-width types, return None.
+    /// Returns `None` for variable-width types and sizes that exceed [`usize::MAX`].
     ///
     /// [`Bool`] is defined as 1 even though a Vortex array may pack Booleans to one bit per element.
     pub fn element_size(&self) -> Option<usize> {
@@ -316,20 +355,14 @@ impl DType {
             Bool(_) => Some(1),
             Primitive(ptype, _) => Some(ptype.byte_width()),
             Decimal(decimal, _) => Some(decimal.canonical_values_type().byte_width()),
+            FixedSizeBinary(size, _) => Some(*size as usize),
             Utf8(_) | Binary(_) | List(..) | Map(..) => None,
             FixedSizeList(elem_dtype, list_size, _) => {
-                elem_dtype.element_size().map(|s| s * *list_size as usize)
+                elem_dtype.element_size()?.checked_mul(*list_size as usize)
             }
-            Struct(fields, ..) => {
-                let mut sum = 0_usize;
-                for f in fields.fields() {
-                    let element_size = f.element_size()?;
-                    sum = sum
-                        .checked_add(element_size)
-                        .vortex_expect("sum of field sizes is bigger than usize");
-                }
-                Some(sum)
-            }
+            Struct(fields, ..) => fields
+                .field_dtypes()
+                .try_fold(0usize, |sum, field| sum.checked_add(field.element_size()?)),
             Union(..) => None,
             Variant(_) => None,
             Extension(ext) => ext.storage_dtype().element_size(),
@@ -552,6 +585,7 @@ impl Display for DType {
             Decimal(ddt, null) => write!(f, "{ddt}{null}"),
             Utf8(null) => write!(f, "utf8{null}"),
             Binary(null) => write!(f, "binary{null}"),
+            FixedSizeBinary(size, null) => write!(f, "fixed_size_binary[{size}]{null}"),
             List(edt, null) => write!(f, "list({edt}){null}"),
             FixedSizeList(edt, size, null) => write!(f, "fixed_size_list({edt})[{size}]{null}"),
             Map(map, null) => write!(f, "{map}{null}"),
@@ -585,10 +619,7 @@ mod tests {
     use crate::dtype::PType;
     use crate::dtype::UnionVariants;
     use crate::dtype::decimal::DecimalDType;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::Time;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::extension::tests::extension_dtype;
 
     fn hash_ignore_nullability(dtype: &DType) -> u64 {
         let mut hasher = DefaultHasher::new();
@@ -597,19 +628,27 @@ mod tests {
     }
 
     #[test]
-    fn test_ext_dtype_eq_ignore_nullability() {
-        let d1 = DType::Extension(Time::new(TimeUnit::Seconds, Nullable).erased());
-        let d2 = DType::Extension(Time::new(TimeUnit::Seconds, NonNullable).erased());
+    fn test_ext_dtype_eq_ignore_nullability() -> VortexResult<()> {
+        let d1 = DType::Extension(extension_dtype(
+            vec![0],
+            DType::Primitive(PType::I64, Nullable),
+        )?);
+        let d2 = DType::Extension(extension_dtype(
+            vec![0],
+            DType::Primitive(PType::I64, NonNullable),
+        )?);
         assert!(d1.eq_ignore_nullability(&d2));
 
-        let t1 = DType::Extension(
-            Timestamp::new_with_tz(TimeUnit::Seconds, Some("UTC".into()), Nullable).erased(),
-        );
-        let t2 = DType::Extension(
-            Timestamp::new_with_tz(TimeUnit::Seconds, Some("America/New_York".into()), Nullable)
-                .erased(),
-        );
+        let t1 = DType::Extension(extension_dtype(
+            vec![1],
+            DType::Primitive(PType::I64, Nullable),
+        )?);
+        let t2 = DType::Extension(extension_dtype(
+            vec![2],
+            DType::Primitive(PType::I64, Nullable),
+        )?);
         assert!(!t1.eq_ignore_nullability(&t2));
+        Ok(())
     }
 
     #[test]
@@ -698,6 +737,29 @@ mod tests {
     }
 
     #[test]
+    fn element_size_fixed_size_binary() {
+        assert_eq!(
+            DType::FixedSizeBinary(16, NonNullable).element_size(),
+            Some(16)
+        );
+        assert_eq!(DType::FixedSizeBinary(0, Nullable).element_size(), Some(0));
+    }
+
+    #[test]
+    fn fixed_size_binary_eq_ignore_nullability() {
+        let a = DType::FixedSizeBinary(4, NonNullable);
+        assert!(a.eq_ignore_nullability(&DType::FixedSizeBinary(4, Nullable)));
+        assert!(!a.eq_ignore_nullability(&DType::FixedSizeBinary(8, NonNullable)));
+        assert!(!a.eq_ignore_nullability(&DType::Binary(NonNullable)));
+        assert_eq!(
+            hash_ignore_nullability(&a),
+            hash_ignore_nullability(&DType::FixedSizeBinary(4, Nullable))
+        );
+        assert_eq!(a.to_string(), "fixed_size_binary[4]");
+        assert_eq!(a.as_nullable().to_string(), "fixed_size_binary[4]?");
+    }
+
+    #[test]
     fn element_size_fixed_size_list() {
         let elem = Arc::new(DType::Primitive(PType::F64, NonNullable));
         assert_eq!(
@@ -719,7 +781,11 @@ mod tests {
     #[test]
     fn element_size_extension() {
         assert_eq!(
-            DType::Extension(Date::new(TimeUnit::Days, NonNullable).erased()).element_size(),
+            DType::Extension(
+                extension_dtype(vec![], DType::Primitive(PType::I32, NonNullable),)
+                    .expect("build foreign extension dtype"),
+            )
+            .element_size(),
             Some(4)
         );
     }

@@ -25,7 +25,7 @@ use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::varbinview::ResolvedViews;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
-use vortex_array::expr::display::ExprDisplay;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::proto::expr as pb;
 use vortex_array::require_input;
@@ -37,7 +37,8 @@ use vortex_array::scalar_fn::ScalarFnExecutionResult;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
-use vortex_array::scalar_fn::session::ScalarFnSessionExt;
+use vortex_array::scalar_fn::display::ExprDisplay;
+use vortex_array::session::SessionRegisterExt;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::BufferAllocatorRef;
@@ -49,7 +50,7 @@ use vortex_session::registry::CachedId;
 
 /// Registers [`Like`] and its rule for dictionary-encoded arrays.
 pub(crate) fn initialize(session: &VortexSession) {
-    session.scalar_fns().register(Like);
+    session.register_scalar_fn(Like);
     session
         .kernels()
         .register_reduce_parent_rule(Like, Dict, const { &LikeReduceAdaptor(Dict) });
@@ -171,6 +172,15 @@ impl ScalarFnVTable for Like {
         Ok(DType::Bool(
             (input.is_nullable() || pattern.is_nullable()).into(),
         ))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [DType::Utf8(_), DType::Utf8(_)])
     }
 
     fn execute(
@@ -465,10 +475,10 @@ mod tests {
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
-    use vortex_array::expr::get_item;
-    use vortex_array::expr::lit;
-    use vortex_array::expr::root;
     use vortex_array::scalar::Scalar;
+    use vortex_expr::get_item;
+    use vortex_expr::lit;
+    use vortex_expr::root;
     use vortex_session::VortexSession;
 
     use crate::expr::like;

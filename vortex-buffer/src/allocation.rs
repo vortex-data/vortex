@@ -386,6 +386,16 @@ impl BufferBacking {
             Self::Arrow(_) => &STATIC_ALLOCATOR,
         }
     }
+
+    pub(crate) fn capacity_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Owned(allocation) => Some(allocation.size()),
+            Self::Bytes(bytes) => Some(bytes.len()),
+            #[cfg(feature = "arrow")]
+            Self::Arrow(buffer) => Some(buffer.capacity()),
+            Self::External { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -26,6 +26,7 @@ use crate::arrays::Bool;
 use crate::arrays::Constant;
 use crate::arrays::Decimal;
 use crate::arrays::Extension;
+use crate::arrays::FixedSizeBinary;
 use crate::arrays::FixedSizeList;
 use crate::arrays::ListView;
 use crate::arrays::Map;
@@ -36,11 +37,12 @@ use crate::arrays::VarBinView;
 use crate::arrays::struct_::compute::cast::struct_cast;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
+use crate::dtype::PType;
 use crate::dtype::StructFields;
-use crate::expr::BoundExpression;
-use crate::expr::bound;
-use crate::expr::display::ExprDisplay;
+use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
+use crate::scalar::StructCastMode;
+use crate::scalar::visit_struct_cast_fields;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
 use crate::scalar_fn::ExecutionArgs;
@@ -49,8 +51,38 @@ use crate::scalar_fn::ReduceNodeValidity;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
-use crate::scalar_fn::builtin::literal::Literal;
+use crate::scalar_fn::display::ExprDisplay;
 use crate::scalar_fn::is_not_null_node;
+
+/// Returns whether casting from `from` to `to` cannot fail on any non-null value, assuming a cast
+/// kernel supports the `(from, to)` pair.
+///
+/// This checks value conversion only; callers must ensure the cast is supported (for example via
+/// [`ArrayKernels::supports`](crate::optimizer::kernels::ArrayKernels::supports)) and, when
+/// casting from a nullable source to a non-nullable target, that no nulls are present.
+pub fn cast_is_infallible_for_values(from: &DType, to: &DType) -> bool {
+    if from == to || from.as_nullable() == to.as_nullable() {
+        return true;
+    }
+    match (from, to) {
+        // Every float target accepts all primitive values (rounding or saturating to infinity);
+        // integer targets accept all source values only when the cast is lossless.
+        (DType::Primitive(from, _), DType::Primitive(to, _)) => {
+            to.is_float() || from.casts_losslessly_to(*to)
+        }
+        // Bool maps false -> 0 and true -> 1 for every primitive target.
+        (DType::Bool(_), DType::Primitive(..)) => true,
+        // Increasing scale without reducing integer digits keeps every decimal value in range.
+        (DType::Decimal(from, _), DType::Decimal(to, _)) => {
+            to.scale() >= from.scale()
+                && i16::from(to.precision()) - i16::from(to.scale())
+                    >= i16::from(from.precision()) - i16::from(from.scale())
+        }
+        // Every native decimal converts to f64 across the full i8 scale range.
+        (DType::Decimal(..), DType::Primitive(PType::F64, _)) => true,
+        _ => false,
+    }
+}
 
 /// Checks that a cast involving an extension dtype changes only its top-level nullability or
 /// creates typed nulls of a nullable dtype from an untyped [`DType::Null`].
@@ -61,13 +93,22 @@ use crate::scalar_fn::is_not_null_node;
 ///
 /// Use `vortex_functions::expr::ext_storage` to extract an extension array's storage.
 pub(crate) fn check_extension_cast(source: &DType, target: &DType) -> VortexResult<()> {
+    check_extension_cast_with_mode(source, target, StructCastMode::ByName)
+}
+
+pub(crate) fn check_extension_cast_with_mode(
+    source: &DType,
+    target: &DType,
+    mode: StructCastMode,
+) -> VortexResult<()> {
     if source.is_extension() || target.is_extension() {
         if !source.eq_ignore_nullability(target)
             && !(*source == DType::Null && target.is_nullable())
         {
-            vortex_bail!(
-                "Cannot cast {source} to {target}. Extension casts only allow changes to top-level nullability or creation of typed nulls from Null."
-            );
+            match extension_cast_hint(source, target) {
+                Some(hint) => vortex_bail!("Cannot cast {source} to {target}. {hint}"),
+                None => vortex_bail!("Cannot cast {source} to {target}."),
+            }
         }
         return Ok(());
     }
@@ -76,35 +117,42 @@ pub(crate) fn check_extension_cast(source: &DType, target: &DType) -> VortexResu
         (
             DType::List(source, _) | DType::FixedSizeList(source, ..),
             DType::List(target, _) | DType::FixedSizeList(target, ..),
-        ) => check_extension_cast(source, target),
+        ) => check_extension_cast_with_mode(source, target, mode),
         (DType::Map(source, _), DType::Map(target, _)) => {
-            check_extension_cast(&source.key_dtype(), &target.key_dtype())?;
-            check_extension_cast(&source.value_dtype(), &target.value_dtype())
+            check_extension_cast_with_mode(&source.key_dtype(), &target.key_dtype(), mode)?;
+            check_extension_cast_with_mode(&source.value_dtype(), &target.value_dtype(), mode)
         }
         (DType::Struct(source, _), DType::Struct(target, _)) => {
-            check_struct_extension_cast(source, target)
+            check_struct_extension_cast(source, target, mode)
         }
         _ => Ok(()),
     }
 }
 
-/// [`check_extension_cast`] for each pair of fields that
-/// [`struct_cast_fields`](crate::arrays::struct_::compute::cast::struct_cast_fields) casts. A
-/// target field that the source lacks becomes nulls, so it reinterprets nothing.
-fn check_struct_extension_cast(source: &StructFields, target: &StructFields) -> VortexResult<()> {
-    if source.names() == target.names() {
-        for (source, target) in source.fields().zip(target.fields()) {
-            check_extension_cast(&source, &target)?;
-        }
-        return Ok(());
+/// Name the function that performs a rejected extension cast, if one exists.
+fn extension_cast_hint(source: &DType, target: &DType) -> Option<&'static str> {
+    // `ext_storage` reads the storage of an extension value. It cannot build one from a plain or
+    // null source.
+    if source.is_extension() && !target.is_extension() {
+        return Some("Use ext_storage to access raw extension values.");
     }
+    None
+}
 
-    for (name, target) in target.names().iter().zip(target.fields()) {
-        if let Some(source) = source.field(name) {
-            check_extension_cast(&source, &target)?;
+/// [`check_extension_cast_with_mode`] for each pair of fields that struct casting pairs up under
+/// `mode`. In [`StructCastMode::ByName`], a target field that the source lacks becomes nulls, so
+/// it reinterprets nothing.
+fn check_struct_extension_cast(
+    source: &StructFields,
+    target: &StructFields,
+    mode: StructCastMode,
+) -> VortexResult<()> {
+    visit_struct_cast_fields(source, target, mode, |src_idx, target_dtype| {
+        if let Some(src_dtype) = src_idx.and_then(|i| source.field_by_index(i)) {
+            check_extension_cast_with_mode(&src_dtype, &target_dtype, mode)?;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// A cast expression that converts values to a target data type.
@@ -177,8 +225,17 @@ impl ScalarFnVTable for Cast {
     }
 
     fn return_dtype(&self, dtype: &DType, arg_dtypes: &[DType]) -> VortexResult<DType> {
-        check_extension_cast(&arg_dtypes[0], dtype)?;
+        let source = &arg_dtypes[0];
+        check_extension_cast(source, dtype)?;
         Ok(dtype.clone())
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, target: &DType, args: &[DType]) -> bool {
+        // What `execute` handles itself; the canonical encodings' cast kernels declare the rest.
+        match args {
+            [source] => source == target,
+            _ => false,
+        }
     }
 
     fn execute(
@@ -188,7 +245,6 @@ impl ScalarFnVTable for Cast {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let input = args.get(0)?;
-
         let Some(columnar) = input.as_opt::<AnyColumnar>() else {
             return input.execute::<ArrayRef>(ctx)?.cast(target_dtype.clone());
         };
@@ -224,17 +280,21 @@ impl ScalarFnVTable for Cast {
         Ok(None)
     }
 
-    fn simplify(
-        &self,
-        target_dtype: &DType,
-        expr: &BoundExpression,
-    ) -> VortexResult<Option<BoundExpression>> {
-        let Some(scalar) = expr.child(0).as_opt::<Literal>() else {
-            return Ok(None);
-        };
-        // A failing cast (e.g. null to a non-nullable dtype) is left in place so the error
-        // surfaces at execution time rather than during optimization.
-        Ok(scalar.cast(target_dtype).ok().map(bound::lit))
+    fn simplify<T: ReduceNode>(&self, target_dtype: &DType, node: &T) -> VortexResult<Option<T>> {
+        let child = node.child(0);
+        if let Some(scalar) = child.as_constant() {
+            // A failing cast (e.g. null to a non-nullable dtype) is left in place so the error
+            // surfaces at execution time rather than during optimization.
+            return Ok(scalar
+                .cast_with_mode(target_dtype, StructCastMode::ByName)
+                .ok()
+                .map(|scalar| node.new_constant(scalar)));
+        }
+        // Collapse node if child is already the target type
+        if &child.node_dtype()? == target_dtype {
+            return Ok(Some(child));
+        }
+        Ok(None)
     }
 
     fn validity<T: ReduceNode>(
@@ -249,9 +309,10 @@ impl ScalarFnVTable for Cast {
         }))
     }
 
-    fn is_strict(&self, _instance: &DType) -> bool {
-        // Cast options can pin a non-nullable output dtype instead of propagating nullability.
-        false
+    fn is_strict(&self, dtype: &DType) -> bool {
+        // A cast to a nullable dtype keeps every null input null, as `validity` shows. A cast to a
+        // non-nullable dtype fails on a null input instead.
+        dtype.is_nullable()
     }
 }
 
@@ -274,6 +335,7 @@ fn cast_canonical(
         CanonicalView::Primitive(a) => <Primitive as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::Decimal(a) => <Decimal as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::VarBinView(a) => <VarBinView as CastKernel>::cast(a, dtype, ctx),
+        CanonicalView::FixedSizeBinary(a) => <FixedSizeBinary as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::List(a) => <ListView as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::Map(a) => <Map as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::FixedSizeList(a) => <FixedSizeList as CastKernel>::cast(a, dtype, ctx),
@@ -298,144 +360,35 @@ fn cast_constant(array: ArrayView<Constant>, dtype: &DType) -> VortexResult<Opti
 
 #[cfg(test)]
 mod tests {
-    use std::sync::LazyLock;
-
-    use vortex_buffer::buffer;
     use vortex_error::VortexResult;
-    use vortex_error::vortex_err;
-    use vortex_session::VortexSession;
+    use vortex_session::registry::CachedId;
 
-    use super::Cast;
-    use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::arrays::StructArray;
-    use crate::assert_arrays_eq;
+    use super::check_extension_cast;
     use crate::dtype::DType;
-    use crate::dtype::DecimalDType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
-    use crate::expr::Expression;
-    use crate::expr::cast;
-    use crate::expr::get_item;
-    use crate::expr::lit;
-    use crate::expr::root;
-    use crate::expr::test_harness;
-    use crate::scalar::DecimalValue;
-    use crate::scalar::Scalar;
-    use crate::scalar_fn::builtin::literal::Literal;
+    use crate::dtype::extension::ForeignExtDType;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static TEST_EXT_ID: CachedId = CachedId::new("test.ext");
 
     #[test]
-    fn dtype() {
-        let dtype = test_harness::struct_dtype();
-        assert_eq!(
-            cast(root(), DType::Bool(Nullability::NonNullable))
-                .return_dtype(&dtype)
-                .unwrap(),
-            DType::Bool(Nullability::NonNullable)
+    fn test_extension_to_primitive_cast_suggests_ext_storage() -> VortexResult<()> {
+        let primitive = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let ext = DType::Extension(ForeignExtDType::from_parts(
+            *TEST_EXT_ID,
+            vec![],
+            primitive.clone(),
+        )?);
+
+        let err = check_extension_cast(&ext, &primitive).unwrap_err();
+        assert!(err.to_string().contains("Use ext_storage"), "{err}");
+
+        let reverse_err = check_extension_cast(&primitive, &ext).unwrap_err();
+        assert!(
+            !reverse_err.to_string().contains("Use ext_storage"),
+            "{reverse_err}"
         );
-    }
 
-    #[test]
-    fn replace_children() -> VortexResult<()> {
-        let dtype = DType::Bool(Nullability::Nullable);
-        let expr = cast(root(), dtype.clone());
-        let replaced = expr.with_children(vec![get_item("a", root())])?;
-        assert_eq!(replaced, cast(get_item("a", root()), dtype));
         Ok(())
-    }
-
-    #[test]
-    fn evaluate() {
-        let test_array = StructArray::from_fields(&[
-            ("a", buffer![0i32, 1, 2].into_array()),
-            ("b", buffer![4i64, 5, 6].into_array()),
-        ])
-        .unwrap()
-        .into_array();
-
-        let expr: Expression = cast(
-            get_item("a", root()),
-            DType::Primitive(PType::I64, Nullability::NonNullable),
-        );
-        let result = test_array.apply(&expr).unwrap();
-
-        assert_eq!(
-            result.dtype(),
-            &DType::Primitive(PType::I64, Nullability::NonNullable)
-        );
-        assert_arrays_eq!(
-            result,
-            buffer![0i64, 1, 2].into_array(),
-            &mut SESSION.create_execution_ctx()
-        );
-    }
-
-    #[test]
-    fn simplify_folds_cast_of_literal() -> VortexResult<()> {
-        let expr = cast(
-            lit(3i32),
-            DType::Primitive(PType::F64, Nullability::NonNullable),
-        );
-        let optimized = expr.bind(&test_harness::struct_dtype())?.optimize()?;
-
-        let scalar = optimized
-            .as_opt::<Literal>()
-            .ok_or_else(|| vortex_err!("expected a bare literal, got {optimized}"))?;
-        assert_eq!(scalar, &Scalar::primitive(3.0f64, Nullability::NonNullable));
-        Ok(())
-    }
-
-    #[test]
-    fn simplify_folds_cast_of_decimal_literal() -> VortexResult<()> {
-        let decimal = Scalar::decimal(
-            DecimalValue::I128(319),
-            DecimalDType::new(3, 2),
-            Nullability::NonNullable,
-        );
-        let expr = cast(
-            lit(decimal),
-            DType::Primitive(PType::F64, Nullability::NonNullable),
-        );
-        let optimized = expr.bind(&test_harness::struct_dtype())?.optimize()?;
-
-        let scalar = optimized
-            .as_opt::<Literal>()
-            .ok_or_else(|| vortex_err!("expected a bare literal, got {optimized}"))?;
-        assert_eq!(
-            scalar,
-            &Scalar::primitive(3.19f64, Nullability::NonNullable)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn simplify_leaves_failing_cast_unchanged() -> VortexResult<()> {
-        let target = DType::Primitive(PType::F64, Nullability::NonNullable);
-        let expr = cast(
-            lit(Scalar::null(DType::Primitive(
-                PType::I32,
-                Nullability::Nullable,
-            ))),
-            target.clone(),
-        );
-        let optimized = expr.bind(&test_harness::struct_dtype())?.optimize()?;
-
-        assert!(optimized.as_opt::<Literal>().is_none());
-        assert_eq!(optimized.as_opt::<Cast>(), Some(&target));
-        Ok(())
-    }
-
-    #[test]
-    fn test_display() {
-        let expr = cast(
-            get_item("value", root()),
-            DType::Primitive(PType::I64, Nullability::NonNullable),
-        );
-        assert_eq!(expr.to_string(), "cast($.value as i64)");
-
-        let expr2 = cast(root(), DType::Bool(Nullability::Nullable));
-        assert_eq!(expr2.to_string(), "cast($ as bool?)");
     }
 }

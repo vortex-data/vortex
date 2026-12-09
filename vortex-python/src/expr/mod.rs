@@ -15,23 +15,26 @@ use vortex::dtype::FieldNames;
 use vortex::dtype::Nullability;
 use vortex::expr;
 use vortex::expr::Expression;
+use vortex::expr::ScalarFnExprExt;
 use vortex::expr::binary;
 use vortex::expr::lit;
 use vortex::expr::proto::ExprSerializeProtoExt;
+use vortex::extension::datetime::TemporalRounding;
+use vortex::extension::datetime::TimeUnit;
 use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
-use vortex::functions::list_contains::ListContainsOptions;
 use vortex::functions::merge::DuplicateHandling;
-use vortex::functions::replace_time_zone::ReplaceTimeZoneOptions;
 use vortex::functions::variant_get::VariantPath;
 use vortex::functions::variant_get::VariantPathElement;
 use vortex::proto::expr as pb;
 use vortex::scalar::NumericOperator;
-use vortex::scalar_fn::ScalarFnVTableExt;
 use vortex::scalar_fn::builtin::numeric::Numeric;
 use vortex::scalar_fn::builtin::operators::BinaryOperator;
 use vortex::scalar_fn::builtin::operators::BooleanOperator;
+use vortex::scalar_fn::builtin::operators::CompareMode;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
+use vortex::scalar_fn::builtin::operators::FloatOrder;
+use vortex::temporal::replace_time_zone::ReplaceTimeZoneOptions;
 
 use crate::dtype::PyDType;
 use crate::error::PyVortexResult;
@@ -68,6 +71,7 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sub, &m)?)?;
     m.add_function(wrap_pyfunction!(mul, &m)?)?;
     m.add_function(wrap_pyfunction!(div, &m)?)?;
+    m.add_function(wrap_pyfunction!(compare, &m)?)?;
     m.add_function(wrap_pyfunction!(between, &m)?)?;
 
     // Nullability
@@ -95,6 +99,8 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(list_sum, &m)?)?;
 
     // Temporal
+    m.add_function(wrap_pyfunction!(change_time_unit, &m)?)?;
+    m.add_function(wrap_pyfunction!(date_at_time, &m)?)?;
     m.add_function(wrap_pyfunction!(replace_time_zone, &m)?)?;
 
     // Conditionals and misc
@@ -782,6 +788,77 @@ fn div_expr(left: Expression, right: Expression) -> Expression {
     Numeric.new_expr(NumericOperator::Div, [left, right])
 }
 
+/// Compares the arguments, and orders floats with the given semantics.
+///
+/// By default, floats compare by their bits, so ``-0.0`` is less than ``+0.0``. Use another order to
+/// match the query engine that gave the predicate. Arguments that do not contain floats ignore the
+/// order.
+///
+/// Parameters
+/// ----------
+/// operator : :class:`str`
+///     One of ``"eq"``, ``"not_eq"``, ``"gt"``, ``"gt_eq"``, ``"lt"`` or ``"lt_eq"``.
+/// left : :class:`Any`
+/// right : :class:`Any`
+/// float_order : :class:`str`
+///     ``"total_order"`` compares the bits of floats, so ``-0.0`` is less than ``+0.0``.
+///     ``"zeros_equal"`` makes ``-0.0`` equal to ``+0.0`` and orders NaNs by their bits.
+///     ``"canonical"`` makes the zeros equal, and makes all NaNs equal and greater than all other
+///     values. ``"ieee754"`` makes the zeros equal, and makes each comparison with a NaN false,
+///     except ``"not_eq"``, which is true.
+///
+/// Returns
+/// -------
+/// :class:`vortex.Expr`
+#[pyfunction]
+#[pyo3(signature = (operator, left, right, *, float_order = "total_order"))]
+pub fn compare(
+    operator: &str,
+    left: PyIntoExpr,
+    right: PyIntoExpr,
+    float_order: &str,
+) -> PyResult<PyExpr> {
+    let operator = match operator {
+        "eq" => CompareOperator::Eq,
+        "not_eq" => CompareOperator::NotEq,
+        "gt" => CompareOperator::Gt,
+        "gt_eq" => CompareOperator::Gte,
+        "lt" => CompareOperator::Lt,
+        "lt_eq" => CompareOperator::Lte,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Unknown comparison operator: {other}"
+            )));
+        }
+    };
+
+    Ok(PyExpr {
+        inner: expr::compare_with_mode(
+            operator,
+            compare_mode(float_order)?,
+            left.into_inner(),
+            right.into_inner(),
+        ),
+    })
+}
+
+/// Parses the float semantics of a comparison.
+fn compare_mode(float_order: &str) -> PyResult<CompareMode> {
+    let float_order = match float_order {
+        "total_order" => FloatOrder::TotalOrder,
+        "zeros_equal" => FloatOrder::ZerosEqual,
+        "canonical" => FloatOrder::Canonical,
+        "ieee754" => FloatOrder::Ieee754,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Unknown float_order: {other}"
+            )));
+        }
+    };
+
+    Ok(CompareMode::new(float_order))
+}
+
 /// True where `child` lies between `lower` and `upper`.
 ///
 /// Parameters
@@ -1098,8 +1175,9 @@ pub fn merge(exprs: &Bound<'_, PyAny>, duplicate_handling: &str) -> PyResult<PyE
 
 /// True where the list contains the given value.
 ///
-/// By default, null elements never match. A null value produces null, except against an empty
-/// list, where it produces false. A null list always produces null.
+/// Null elements never match. A null value produces null, except against an empty list, where it
+/// produces false. A null list always produces null. Use :func:`.in_list` for SQL ``IN``
+/// three-valued null semantics.
 ///
 /// Parameters
 /// ----------
@@ -1107,23 +1185,22 @@ pub fn merge(exprs: &Bound<'_, PyAny>, duplicate_handling: &str) -> PyResult<PyE
 ///     A list expression.
 /// value : :class:`Any`
 ///     The value to search for.
-/// sql_null_semantics : :class:`bool`
-///     If ``True``, a non-match against a list containing null produces null, and a null value
-///     produces null even against an empty list. Defaults to ``False``.
+/// float_order : :class:`str`
+///     How the value and the elements compare floats, as for :func:`.compare`.
 ///
 /// Returns
 /// -------
 /// :class:`vortex.Expr`
 #[pyfunction]
-#[pyo3(signature = (child, value, *, sql_null_semantics = false))]
-pub fn list_contains(child: PyIntoExpr, value: PyIntoExpr, sql_null_semantics: bool) -> PyExpr {
-    PyExpr {
-        inner: expr::list_contains_opts(
+#[pyo3(signature = (child, value, *, float_order = "total_order"))]
+pub fn list_contains(child: PyIntoExpr, value: PyIntoExpr, float_order: &str) -> PyResult<PyExpr> {
+    Ok(PyExpr {
+        inner: expr::list_contains_with_mode(
             child.into_inner(),
             value.into_inner(),
-            ListContainsOptions { sql_null_semantics },
+            compare_mode(float_order)?,
         ),
-    }
+    })
 }
 
 /// SQL ``value IN (list)`` with SQL null semantics.
@@ -1138,6 +1215,8 @@ pub fn list_contains(child: PyIntoExpr, value: PyIntoExpr, sql_null_semantics: b
 /// list : :class:`Any`
 ///     A list expression or a Python list. Use :func:`.literal` with an explicit list dtype for
 ///     empty or null lists and for element types other than the inferred Python scalar types.
+/// float_order : :class:`str`
+///     How the value and the elements compare floats, as for :func:`.compare`.
 ///
 /// Returns
 /// -------
@@ -1152,11 +1231,15 @@ pub fn list_contains(child: PyIntoExpr, value: PyIntoExpr, sql_null_semantics: b
 /// <vortex.Expr object at ...>
 /// ```
 #[pyfunction]
-#[pyo3(signature = (value, list))]
-pub fn in_list(value: PyIntoExpr, list: PyIntoExpr) -> PyExpr {
-    PyExpr {
-        inner: expr::in_list(value.into_inner(), list.into_inner()),
-    }
+#[pyo3(signature = (value, list, *, float_order = "total_order"))]
+pub fn in_list(value: PyIntoExpr, list: PyIntoExpr, float_order: &str) -> PyResult<PyExpr> {
+    Ok(PyExpr {
+        inner: expr::in_list_with_mode(
+            value.into_inner(),
+            list.into_inner(),
+            compare_mode(float_order)?,
+        ),
+    })
 }
 
 /// The number of elements in each list, akin to SQL ``CARDINALITY()``.
@@ -1445,4 +1528,62 @@ pub fn replace_time_zone(
             },
         ),
     })
+}
+
+/// Change a temporal expression's unit.
+///
+/// The unit accepts "ns", "us", "ms", "s", or "days". Rounding defaults to "exact" and also
+/// accepts "toward_zero", "floor", and "nearest_ties_away_from_zero".
+#[pyfunction]
+#[pyo3(signature = (child, unit, rounding = "exact"))]
+pub fn change_time_unit(child: PyIntoExpr, unit: &str, rounding: &str) -> PyResult<PyExpr> {
+    let unit = parse_temporal_time_unit(unit)?;
+    let rounding = match rounding {
+        "exact" => TemporalRounding::Exact,
+        "toward_zero" => TemporalRounding::TowardZero,
+        "floor" => TemporalRounding::Floor,
+        "nearest_ties_away_from_zero" => TemporalRounding::NearestTiesAwayFromZero,
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "Expected rounding 'exact', 'toward_zero', 'floor', or 'nearest_ties_away_from_zero', got '{rounding}'"
+            )));
+        }
+    };
+
+    Ok(PyExpr {
+        inner: expr::change_time_unit(child.into_inner(), unit, rounding),
+    })
+}
+
+/// This function uses a date and a time of day to give a timestamp without a time zone.
+///
+/// The ``time`` argument can be an expression that gives a time of day or a ``datetime.time``
+/// literal.
+/// The possible values of ``unit`` are ``"ns"``, ``"us"``, ``"ms"``, and ``"s"``.
+///
+/// The function gives an error during execution if the specified unit makes rounding necessary.
+#[pyfunction]
+pub fn date_at_time(date: PyIntoExpr, time: PyIntoExpr, unit: &str) -> PyResult<PyExpr> {
+    let unit = parse_temporal_time_unit(unit)?;
+    if unit == TimeUnit::Days {
+        return Err(PyValueError::new_err(
+            "The date_at_time unit must be 'ns', 'us', 'ms', or 's'. The unit is 'days'.",
+        ));
+    }
+    Ok(PyExpr {
+        inner: expr::date_at_time(date.into_inner(), time.into_inner(), unit),
+    })
+}
+
+fn parse_temporal_time_unit(unit: &str) -> PyResult<TimeUnit> {
+    match unit {
+        "ns" => Ok(TimeUnit::Nanoseconds),
+        "us" => Ok(TimeUnit::Microseconds),
+        "ms" => Ok(TimeUnit::Milliseconds),
+        "s" => Ok(TimeUnit::Seconds),
+        "days" => Ok(TimeUnit::Days),
+        _ => Err(PyValueError::new_err(format!(
+            "Expected unit 'ns', 'us', 'ms', 's', or 'days', got '{unit}'"
+        ))),
+    }
 }

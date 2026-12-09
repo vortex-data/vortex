@@ -9,16 +9,13 @@ use std::hash::Hasher;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use vortex_array::ArrayDataRef;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::DType;
-use vortex_array::expr::BoundExpression;
-use vortex_array::expr::display::ExprDisplay;
-use vortex_array::expr::traversal::NodeExt;
-use vortex_array::expr::traversal::NodeVisitor;
-use vortex_array::expr::traversal::TraversalOrder;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::scalar_fn::Arity;
@@ -29,10 +26,17 @@ use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::VecExecutionArgs;
 use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::compare::CompareOptions;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::scalar_fn::display::ExprDisplay;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_expr::BoundExpression;
+use vortex_expr::traversal::NodeExt;
+use vortex_expr::traversal::NodeVisitor;
+use vortex_expr::traversal::TraversalOrder;
 use vortex_session::registry::CachedId;
 
 use crate::dynamic_expression::DynamicExpression;
@@ -71,6 +75,9 @@ impl ScalarFnVTable for DynamicComparison {
     ) -> std::fmt::Result {
         Display::fmt(expr.display_child(0), f)?;
         write!(f, " {} dynamic(", dynamic.operator)?;
+        if !dynamic.compare_mode.is_total_order() {
+            write!(f, "mode=[{}], ", dynamic.compare_mode)?;
+        }
         match dynamic.scalar() {
             None => write!(f, "scalar=<none>")?,
             Some(scalar) => write!(f, "scalar={scalar}")?,
@@ -96,6 +103,26 @@ impl ScalarFnVTable for DynamicComparison {
         ))
     }
 
+    fn supports(
+        &self,
+        supports: SupportsFn<'_>,
+        dynamic: &DynamicComparisonExpr,
+        args: &[DType],
+    ) -> bool {
+        let [lhs] = args else {
+            return false;
+        };
+        if !dynamic.rhs.dtype.eq_ignore_nullability(lhs) {
+            return false;
+        }
+
+        let compare = ArrayDataRef::from(
+            &Compare.bind(CompareOptions::new(dynamic.operator, dynamic.compare_mode)),
+        );
+
+        supports(&compare, &[lhs.clone(), dynamic.rhs.dtype.clone()])
+    }
+
     fn execute(
         &self,
         data: &Self::Options,
@@ -107,7 +134,9 @@ impl ScalarFnVTable for DynamicComparison {
             let rhs = ConstantArray::new(scalar, args.row_count()).into_array();
 
             let delegate_args = VecExecutionArgs::new(vec![lhs, rhs], args.row_count());
-            return Compare.bind(data.operator).execute(&delegate_args, ctx);
+            return Compare
+                .bind(CompareOptions::new(data.operator, data.compare_mode))
+                .execute(&delegate_args, ctx);
         }
         let ret_dtype =
             DType::Bool(args.get(0)?.dtype().nullability() | data.rhs.dtype.nullability());
@@ -133,6 +162,7 @@ impl ScalarFnVTable for DynamicComparison {
 #[derive(Clone, Debug)]
 pub struct DynamicComparisonExpr {
     pub(crate) operator: CompareOperator,
+    pub(crate) compare_mode: CompareMode,
     pub(crate) rhs: Arc<Rhs>,
     // Default value for the dynamic comparison.
     pub(crate) default: bool,
@@ -144,15 +174,35 @@ impl DynamicComparisonExpr {
         self.operator
     }
 
+    /// How the comparison orders floats.
+    pub fn compare_mode(&self) -> CompareMode {
+        self.compare_mode
+    }
+
+    /// The same comparison, but with floats ordered in `compare_mode`.
+    pub fn with_compare_mode(&self, compare_mode: CompareMode) -> Self {
+        Self {
+            compare_mode,
+            ..self.clone()
+        }
+    }
+
     /// The result used while the dynamic value is not yet known.
     pub fn default(&self) -> bool {
         self.default
     }
 
-    /// A comparison against the same dynamic value with a different operator and default.
+    /// The dtype of the dynamic value, whether or not the value is known yet.
+    pub fn dtype(&self) -> &DType {
+        &self.rhs.dtype
+    }
+
+    /// A comparison against the same dynamic value with a different operator and default. The
+    /// compare mode does not change.
     pub fn with_operator(&self, operator: CompareOperator, default: bool) -> Self {
         Self {
             operator,
+            compare_mode: self.compare_mode,
             rhs: Arc::clone(&self.rhs),
             default,
         }
@@ -181,6 +231,7 @@ impl Display for DynamicComparisonExpr {
 impl PartialEq for DynamicComparisonExpr {
     fn eq(&self, other: &Self) -> bool {
         self.operator == other.operator
+            && self.compare_mode == other.compare_mode
             && Arc::ptr_eq(&self.rhs, &other.rhs)
             && self.default == other.default
     }
@@ -190,6 +241,7 @@ impl Eq for DynamicComparisonExpr {}
 impl Hash for DynamicComparisonExpr {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.operator.hash(state);
+        self.compare_mode.hash(state);
         Arc::as_ptr(&self.rhs).hash(state);
         self.default.hash(state);
     }
@@ -332,9 +384,10 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::expr::root;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_expr::ArrayExprExt;
+    use vortex_expr::root;
     use vortex_session::VortexSession;
 
     use super::*;
@@ -361,6 +414,16 @@ mod tests {
         );
 
         assert!(!expr.as_scalar().is_some_and(|f| f.signature().is_strict()));
+    }
+
+    #[test]
+    fn dtype_of_unknown_value() {
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let expr = dynamic(CompareOperator::Lt, || None, dtype.clone(), true, root());
+
+        let options = expr.as_::<DynamicComparison>();
+        assert_eq!(options.scalar(), None);
+        assert_eq!(options.dtype(), &dtype);
     }
 
     #[test]

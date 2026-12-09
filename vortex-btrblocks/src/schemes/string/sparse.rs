@@ -3,18 +3,17 @@
 
 //! Sparse encoding for null-dominated string arrays.
 
+use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::varbinview::BinaryView;
-use vortex_array::dtype::PType;
 use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::DeferredEstimate;
@@ -25,9 +24,12 @@ use vortex_error::VortexResult;
 use vortex_sparse::Sparse;
 use vortex_sparse::SparseExt as _;
 
+use super::FSSTScheme;
+use super::OnPairScheme;
 use crate::ArrayAndStats;
-use crate::CascadingCompressor;
+use crate::Child;
 use crate::CompressorContext;
+use crate::Encoded;
 use crate::Scheme;
 use crate::SchemeExt;
 use crate::schemes::integer::IntDictScheme;
@@ -104,7 +106,7 @@ impl Scheme for NullDominatedSparseScheme {
         };
         let null_views = (len - value_count) * size_of::<BinaryView>();
         let values = before.saturating_sub(null_views);
-        let indices = value_count * PType::min_unsigned_ptype_for_value(len as u64).byte_width();
+        let indices = value_count * crate::schemes::sparse_index_width(len);
 
         // Without a cascade the values keep all their bytes, so long values bound the ratio well
         // below the fraction of rows that are null.
@@ -127,20 +129,35 @@ impl Scheme for NullDominatedSparseScheme {
 
                 let sample = sample_values(data.array(), exec_ctx)?;
                 let sample_before = uncompressed_size_in_bytes(&sample, exec_ctx)?;
-                let sample_after = compressor
-                    .compress_child(
-                        &sample,
-                        &compress_ctx,
-                        NullDominatedSparseScheme.id(),
-                        0,
-                        exec_ctx,
-                    )?
-                    .nbytes();
+                // Mark subsampled values as a sample so constant detection cannot falsely collapse
+                // a uniform subsample and sample-aware string trainers use their sample settings.
+                let child_ctx = if sample.len() < value_count {
+                    compress_ctx.with_sampling()
+                } else {
+                    // The compressed values are only measured, so this is still a trial.
+                    compress_ctx.with_trial()
+                };
+                let compressed_sample = compressor.compress_child(
+                    &sample,
+                    &child_ctx,
+                    NullDominatedSparseScheme.id(),
+                    0,
+                    exec_ctx,
+                )?;
+                let sample_after = compressed_sample.nbytes();
                 if sample_before == 0 || sample_after == 0 {
                     return Ok(EstimateVerdict::Skip);
                 }
 
-                let compressed_values = values as f64 * sample_after as f64 / sample_before as f64;
+                // Fixed tables (such as an FSST symbol table or OnPair dictionary) are paid once
+                // across all valid values rather than scaling with the subsample ratio.
+                let fixed = FSSTScheme
+                    .fixed_nbytes(&compressed_sample)
+                    .max(OnPairScheme::default().fixed_nbytes(&compressed_sample))
+                    .min(sample_after);
+                let variable = sample_after - fixed;
+                let compressed_values =
+                    fixed as f64 + values as f64 * variable as f64 / sample_before as f64;
                 Ok(EstimateVerdict::Ratio(
                     before as f64 / (compressed_values + indices as f64),
                 ))
@@ -148,51 +165,39 @@ impl Scheme for NullDominatedSparseScheme {
         )))
     }
 
-    fn compress(
+    /// Children: values=0, indices=1. The values are the valid strings alone, so the other string
+    /// schemes apply to them.
+    fn encode(
         &self,
-        compressor: &CascadingCompressor,
         data: &ArrayAndStats,
-        compress_ctx: CompressorContext,
+        _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
+    ) -> VortexResult<Encoded> {
         // We pass None as we only run this pathway for NULL-dominated string arrays.
         let sparse_encoded = Sparse::encode(data.array(), None, exec_ctx)?;
+        let Some(sparse) = sparse_encoded.as_opt::<Sparse>() else {
+            return Ok(Encoded::leaf(sparse_encoded));
+        };
 
-        if let Some(sparse) = sparse_encoded.as_opt::<Sparse>() {
-            // The values are the valid strings alone, so the other string schemes apply to them.
-            let compressed_values = compressor.compress_child(
-                sparse.patches().values(),
-                &compress_ctx,
-                self.id(),
-                0,
-                exec_ctx,
-            )?;
-
-            let indices = sparse
-                .patches()
-                .indices()
-                .clone()
-                .execute::<PrimitiveArray>(exec_ctx)?
-                .narrow(exec_ctx)?;
-            let compressed_indices = compressor.compress_child(
-                &indices.into_array(),
-                &compress_ctx,
-                self.id(),
-                1,
-                exec_ctx,
-            )?;
-
-            Sparse::try_new(
-                compressed_indices,
-                compressed_values,
-                sparse.len(),
-                sparse.fill_scalar().clone(),
-                exec_ctx,
-            )
-            .map(|a| a.into_array())
-        } else {
-            Ok(sparse_encoded)
-        }
+        let indices = sparse
+            .patches()
+            .indices()
+            .clone()
+            .execute::<PrimitiveArray>(exec_ctx)?
+            .narrow(exec_ctx)?;
+        let len = sparse.len();
+        let fill = sparse.fill_scalar().clone();
+        Ok(Encoded::new(
+            vec![
+                Child::new(self, 0, sparse.patches().values().clone()),
+                Child::new(self, 1, indices.into_array()),
+            ],
+            Vec::new(),
+            move |children, exec_ctx| {
+                let [values, indices] = children.compressed()?;
+                Sparse::try_new(indices, values, len, fill, exec_ctx).map(|a| a.into_array())
+            },
+        ))
     }
 }
 
@@ -212,4 +217,96 @@ fn sample_values(array: &ArrayRef, exec_ctx: &mut ExecutionCtx) -> VortexResult<
         })
         .collect::<VortexResult<Vec<_>>>()?;
     Ok(ChunkedArray::try_new(runs, values.dtype().clone())?.into_array())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use vortex_array::ArrayId;
+    use vortex_array::Canonical;
+    use vortex_array::ExecutionCtx;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_compressor::scheme::CompressionEstimate;
+    use vortex_compressor::scheme::EstimateVerdict;
+    use vortex_error::VortexResult;
+    use vortex_sparse::Sparse;
+
+    use super::NullDominatedSparseScheme;
+    use crate::ArrayAndStats;
+    use crate::CascadingCompressor;
+    use crate::CompressorContext;
+    use crate::SESSION;
+    use crate::Scheme;
+
+    static SAW_SAMPLE_CTX: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Debug)]
+    struct SampleProbeScheme;
+
+    impl Scheme for SampleProbeScheme {
+        fn scheme_name(&self) -> &'static str {
+            "vortex.test.string.sample_probe"
+        }
+
+        fn matches(&self, canonical: &Canonical) -> bool {
+            canonical.dtype().is_utf8()
+        }
+
+        fn produced_encodings(&self) -> Vec<ArrayId> {
+            Vec::new()
+        }
+
+        fn expected_compression_ratio(
+            &self,
+            _data: &ArrayAndStats,
+            compress_ctx: CompressorContext,
+            _exec_ctx: &mut ExecutionCtx,
+        ) -> CompressionEstimate {
+            if compress_ctx.is_sample() {
+                SAW_SAMPLE_CTX.store(true, Ordering::Relaxed);
+            }
+            CompressionEstimate::Verdict(EstimateVerdict::Skip)
+        }
+    }
+
+    #[test]
+    fn test_string_sparse_callback_marks_subsampled_values_as_sample() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        SAW_SAMPLE_CTX.store(false, Ordering::Relaxed);
+
+        // 40k rows, 95% null -> 2k valid strings (> 1,024 sample): identical in sampled runs,
+        // distinct outside. Without `with_sampling()`, constant detection collapses the sample
+        // before `SampleProbeScheme` runs.
+        let mut valid_seen = 0usize;
+        let input = VarBinViewArray::from_iter(
+            (0..40_000).map(|i| {
+                (i % 20 == 0).then(|| {
+                    let v = valid_seen;
+                    valid_seen += 1;
+                    if (v % 125) < 64 {
+                        "identical-sampled-string".to_owned()
+                    } else {
+                        format!("unique-unsampled-string-{v:06}")
+                    }
+                })
+            }),
+            DType::Utf8(Nullability::Nullable),
+        )
+        .into_array();
+
+        let compressed =
+            CascadingCompressor::new(vec![&NullDominatedSparseScheme, &SampleProbeScheme])
+                .compress(&input, &mut ctx)?;
+        assert!(SAW_SAMPLE_CTX.load(Ordering::Relaxed));
+        assert!(compressed.is::<Sparse>());
+        assert_arrays_eq!(compressed, input, &mut ctx);
+        Ok(())
+    }
 }

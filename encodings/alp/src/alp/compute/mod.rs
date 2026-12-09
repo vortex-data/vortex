@@ -8,6 +8,8 @@ mod filter;
 mod mask;
 pub(crate) mod nan_count;
 mod predicate;
+#[cfg(test)]
+mod prop_tests;
 mod slice;
 mod take;
 
@@ -29,6 +31,7 @@ mod tests {
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
         crate::initialize(&session);
+        vortex_aggregates::initialize(&session);
         session
     });
 

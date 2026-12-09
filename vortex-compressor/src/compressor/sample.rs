@@ -222,6 +222,12 @@ struct CompressionSample {
     all_invalid: bool,
 }
 
+/// Returns `true` when sampling would evaluate every row of `data` without subsampling.
+fn uses_whole_input(data: &ArrayAndStats, compress_ctx: &CompressorContext) -> bool {
+    compress_ctx.is_sample()
+        || data.array().len() <= (SAMPLE_SIZE as usize) * (SAMPLE_COUNT as usize)
+}
+
 /// Returns the compression sample of `data`, building and caching it on first use.
 ///
 /// The compressor builds `data` with the merged stats options of every scheme it considers, so
@@ -234,9 +240,9 @@ fn compression_sample(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Arc<CompressionSample>> {
     let opts = data.stats_options();
-    // Inside sample compression the sample is `data` itself, which shares its stats cache.
-    // Caching it there would make the cache own a handle to itself.
-    if compress_ctx.is_sample() || opts.merge(scheme_opts) != opts {
+    // When the whole input is used without subsampling, `sample_data` clones `data` and shares
+    // its stats cache; caching the sample inside `data` would create a reference cycle.
+    if uses_whole_input(data, compress_ctx) || opts.merge(scheme_opts) != opts {
         return build_sample(data, opts.merge(scheme_opts), compress_ctx, exec_ctx).map(Arc::new);
     }
     if let Some(sample) = data.get::<CompressionSample>() {
@@ -248,15 +254,16 @@ fn compression_sample(
 
 /// Builds the compression sample of `data` with stats generated using `opts`.
 ///
-/// Inside sample compression the array is already a sample, so it is used whole, sharing the
-/// stats cache when the options match.
+/// When already in sample mode or when `data` is small enough not to be subsampled, the array is
+/// used whole, sharing the stats cache when the options match.
 fn build_sample(
     data: &ArrayAndStats,
     opts: GenerateStatsOptions,
     compress_ctx: &CompressorContext,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<CompressionSample> {
-    let sample_data = if !compress_ctx.is_sample() {
+    let whole_input = uses_whole_input(data, compress_ctx);
+    let sample_data = if !whole_input {
         // `ArrayAndStats` expects a canonical array (so that it can easily compute lazy stats).
         let canonical: Canonical = sample_rows(data.array()).execute(exec_ctx)?;
         ArrayAndStats::new(canonical.into_array(), opts)
@@ -302,21 +309,36 @@ fn sample_rows(array: &ArrayRef) -> ArrayRef {
     sample(array, SAMPLE_SIZE, sample_count)
 }
 
-/// Returns the compressed size of a sample once the `fixed` bytes of its `total` are charged at
-/// the share that the sample's `sample_len` rows make up of the full array's `full_len` rows.
+/// Returns the compressed size of a sample once the `fixed` bytes of its `total` are scaled by
+/// the ratio of `full_chunks / sample_chunks` and charged at the share that `sample_len` rows make
+/// up of `full_len` rows.
 ///
 /// A sample pays in full for bytes that do not grow with the input, such as a symbol table, which
-/// makes a scheme look worse than it is at full size. The amortized share rounds up, so a
-/// non-empty output never becomes a zero-byte one.
-fn amortize_fixed_nbytes(total: u64, fixed: u64, sample_len: usize, full_len: usize) -> u64 {
+/// makes a scheme look worse than it is at full size. Schemes whose fixed metadata repeats once
+/// per physical chunk report `sample_chunks` and `full_chunks` from [`Scheme::fixed_nbytes_chunks`]
+/// so the amortized overhead reflects the full column's actual chunk count. The amortized share
+/// rounds up, so a non-empty output never becomes a zero-byte one.
+pub(super) fn amortize_fixed_nbytes(
+    total: u64,
+    fixed: u64,
+    sample_chunks: usize,
+    full_chunks: usize,
+    sample_len: usize,
+    full_len: usize,
+) -> u64 {
     if sample_len >= full_len {
         return total;
     }
 
     let fixed = fixed.min(total);
-    let amortized = (u128::from(fixed) * sample_len as u128).div_ceil(full_len as u128);
-    // The share is at most `fixed` because `sample_len < full_len`.
-    (total - fixed) + u64::try_from(amortized).unwrap_or(fixed)
+    let sample_chunks = sample_chunks.max(1) as u128;
+    let full_chunks = full_chunks.max(1) as u128;
+    let numerator = u128::from(fixed)
+        .saturating_mul(full_chunks)
+        .saturating_mul(sample_len as u128);
+    let denominator = sample_chunks.saturating_mul(full_len as u128);
+    let amortized = numerator.div_ceil(denominator);
+    (total - fixed).saturating_add(u64::try_from(amortized).unwrap_or(u64::MAX))
 }
 
 /// Estimates a scheme's compression ratio by compressing the array's compression sample.
@@ -327,56 +349,106 @@ fn amortize_fixed_nbytes(total: u64, fixed: u64, sample_len: usize, full_len: us
 /// # Errors
 ///
 /// Returns an error if sample compression fails.
-pub(crate) fn estimate_compression_ratio_with_sampling<S: Scheme + ?Sized>(
+pub(crate) fn estimate_compression_ratio_with_sampling(
     compressor: &CascadingCompressor,
-    scheme: &S,
+    scheme: &dyn Scheme,
     data: &ArrayAndStats,
     compress_ctx: CompressorContext,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<EstimateScore> {
+    // The output is discarded, so this is a trial even when it compresses the whole input.
+    let trial_ctx = compress_ctx.with_trial();
+    Ok(estimate_with_sampling(compressor, scheme, data, trial_ctx, exec_ctx)?.0)
+}
+
+/// Like [`estimate_compression_ratio_with_sampling`], and when estimation compresses the full
+/// `data` without subsampling also returns that compressed array so the caller can reuse it if
+/// this scheme wins instead of compressing `data` a second time.
+pub(super) fn estimate_with_sampling(
+    compressor: &CascadingCompressor,
+    scheme: &dyn Scheme,
+    data: &ArrayAndStats,
+    compress_ctx: CompressorContext,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<(EstimateScore, Option<ArrayRef>)> {
     let sample = compression_sample(data, scheme.stats_options(), &compress_ctx, exec_ctx)?;
 
     // A sample of only nulls compresses to almost nothing whatever the scheme, so its ratio says
     // nothing about how the scheme handles the array's values.
     if sample.all_invalid {
-        return Ok(EstimateScore::ZeroBytes);
+        return Ok((EstimateScore::ZeroBytes, None));
     }
 
+    let whole_input = uses_whole_input(data, &compress_ctx);
+    // A trial over the whole array that is not itself a subsample measures the real output.
+    let exact = whole_input && !compress_ctx.is_sample();
     let error_ctx = trace::enabled_error_context(&compress_ctx);
-    let sample_ctx = compress_ctx.with_sampling();
-
-    let compressed = match scheme.compress(compressor, &sample.data, sample_ctx, exec_ctx) {
-        Ok(compressed) => compressed,
-        Err(err) => {
-            trace::sample_compress_failed(scheme.id(), error_ctx.as_ref(), &err);
-            return Err(err);
-        }
+    // Only mark the trial as a sample when `sample.data` is actually a subsample; otherwise this
+    // compresses the full input directly, so schemes and their children should run in normal mode
+    // and the winner can be reused without re-encoding.
+    let trial_ctx = if whole_input {
+        compress_ctx.clone()
+    } else {
+        compress_ctx.with_sampling()
     };
 
-    let after = amortize_fixed_nbytes(
-        compressed.nbytes(),
-        scheme.fixed_nbytes(&compressed),
-        sample.data.array().len(),
-        data.array().len(),
-    );
-    let score = EstimateScore::from_sample_sizes(sample.before, after);
+    let compressed =
+        match compressor.compress_with_scheme(scheme, &sample.data, &trial_ctx, exec_ctx) {
+            Ok(compressed) => compressed,
+            Err(err) => {
+                trace::sample_compress_failed(scheme.id(), error_ctx.as_ref(), &err);
+                return Err(err);
+            }
+        };
+
+    let fixed = scheme.fixed_nbytes(&compressed);
+    let after = if fixed == 0 || whole_input || sample.data.array().len() >= data.array().len() {
+        compressed.nbytes()
+    } else {
+        let sample_chunks = scheme.fixed_nbytes_chunks(&sample.data, exec_ctx)?;
+        let full_chunks = scheme.fixed_nbytes_chunks(data, exec_ctx)?;
+        amortize_fixed_nbytes(
+            compressed.nbytes(),
+            fixed,
+            sample_chunks,
+            full_chunks,
+            sample.data.array().len(),
+            data.array().len(),
+        )
+    };
+    let score = if exact && after == 0 && sample.before > 0 {
+        // A zero-byte output is then the real result rather than a sample that missed the array's
+        // values. No output is smaller, so score it above every other ratio.
+        EstimateScore::FiniteCompression(f64::MAX)
+    } else {
+        EstimateScore::from_sample_sizes(sample.before, after)
+    };
 
     if matches!(score, EstimateScore::ZeroBytes) {
         trace::zero_byte_sample_result(scheme.id(), sample.before);
     }
 
-    Ok(score)
+    // When `whole_input` is true, `sample.data` is the whole `data` and `trial_ctx` equals
+    // `compress_ctx`, so `compressed` is already the exact output for `data`.
+    let reusable = whole_input.then_some(compressed);
+    Ok((score, reusable))
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use rstest::rstest;
+    use vortex_array::ArrayId;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Chunked;
+    use vortex_array::arrays::Constant;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::chunked::ChunkedArrayExt;
@@ -387,6 +459,9 @@ mod tests {
     use vortex_session::VortexSession;
 
     use super::*;
+    use crate::scheme::CompressionEstimate;
+    use crate::scheme::DeferredEstimate;
+    use crate::scheme::Encoded;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -495,6 +570,77 @@ mod tests {
             .collect::<VortexResult<Vec<_>>>()?;
         let expected = ChunkedArray::try_new(chunks, array.dtype().clone())?.into_array();
         assert_arrays_eq!(sampled, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn small_array_reuses_full_input_sample_without_reencoding() -> VortexResult<()> {
+        static ENCODE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SAW_SAMPLE_CTX: AtomicBool = AtomicBool::new(false);
+
+        #[derive(Debug)]
+        struct CountingSampleScheme;
+
+        impl Scheme for CountingSampleScheme {
+            fn scheme_name(&self) -> &'static str {
+                "vortex.test.counting_sample"
+            }
+
+            fn matches(&self, canonical: &Canonical) -> bool {
+                canonical.dtype().is_int()
+            }
+
+            fn produced_encodings(&self) -> Vec<ArrayId> {
+                Vec::new()
+            }
+
+            fn expected_compression_ratio(
+                &self,
+                _data: &ArrayAndStats,
+                _compress_ctx: CompressorContext,
+                _exec_ctx: &mut ExecutionCtx,
+            ) -> CompressionEstimate {
+                CompressionEstimate::Deferred(DeferredEstimate::Sample)
+            }
+
+            fn encode(
+                &self,
+                data: &ArrayAndStats,
+                compress_ctx: &CompressorContext,
+                _exec_ctx: &mut ExecutionCtx,
+            ) -> VortexResult<Encoded> {
+                ENCODE_CALLS.fetch_add(1, Ordering::Relaxed);
+                if compress_ctx.is_sample() {
+                    SAW_SAMPLE_CTX.store(true, Ordering::Relaxed);
+                }
+                Ok(Encoded::leaf(
+                    ConstantArray::new(0u32, data.array().len()).into_array(),
+                ))
+            }
+        }
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let compressor = CascadingCompressor::new(vec![&CountingSampleScheme]);
+
+        // Arrays at or below the 1,024-row sample threshold are compressed once directly in normal
+        // mode and reused when selected.
+        ENCODE_CALLS.store(0, Ordering::Relaxed);
+        SAW_SAMPLE_CTX.store(false, Ordering::Relaxed);
+        let small = PrimitiveArray::from_iter(0..512u32).into_array();
+        let compressed = compressor.compress(&small, &mut ctx)?;
+        assert!(compressed.is::<Constant>(), "{}", compressed.encoding_id());
+        assert_eq!(ENCODE_CALLS.load(Ordering::Relaxed), 1);
+        assert!(!SAW_SAMPLE_CTX.load(Ordering::Relaxed));
+
+        // Larger arrays subsample first (`is_sample = true`) and then encode the full input once.
+        ENCODE_CALLS.store(0, Ordering::Relaxed);
+        SAW_SAMPLE_CTX.store(false, Ordering::Relaxed);
+        let large = PrimitiveArray::from_iter(0..4_096u32).into_array();
+        let compressed = compressor.compress(&large, &mut ctx)?;
+        assert!(compressed.is::<Constant>(), "{}", compressed.encoding_id());
+        assert_eq!(ENCODE_CALLS.load(Ordering::Relaxed), 2);
+        assert!(SAW_SAMPLE_CTX.load(Ordering::Relaxed));
+
         Ok(())
     }
 }

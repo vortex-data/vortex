@@ -19,13 +19,13 @@ use rand::SeedableRng;
 use rand::distr::uniform::SampleRange;
 use rand::distr::uniform::SampleUniform;
 use rand::rngs::StdRng;
+use vortex_aggregates::min_max;
+use vortex_aggregates::sum;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::min_max;
-use vortex_array::aggregate_fn::fns::sum;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
@@ -39,6 +39,7 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::test_harness::mark_optimized;
 use vortex_array::validity::Validity;
@@ -60,6 +61,7 @@ fn main() {
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
+    vortex_aggregates::initialize(&session);
     vortex_decimal_byte_parts::initialize(&session);
     session
 });
@@ -279,7 +281,11 @@ fn bench_compare(bencher: Bencher, case: Case, value: DecimalValue) {
 
     bench_case(bencher, case, |array, ctx| {
         array
-            .compare(constant.clone(), CompareOperator::Gte)
+            .compare(
+                constant.clone(),
+                CompareOperator::Gte,
+                CompareMode::TOTAL_ORDER,
+            )
             .vortex_expect("compare DecimalByteParts")
             .execute::<BoolArray>(ctx)
             .vortex_expect("execute the comparison")

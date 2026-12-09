@@ -10,6 +10,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use itertools::Itertools;
+use vortex_array::ArrayDataRef;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -23,18 +24,22 @@ use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::listview::ListViewRebuildMode;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
-use vortex_array::expr::BoundLambda;
-use vortex_array::expr::Lambda;
-use vortex_array::expr::display::ExprDisplay;
+use vortex_array::expr::BoundExpression;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::ExecutionArgs;
+use vortex_array::scalar_fn::ReduceNode;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::display::ExprDisplay;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
+use vortex_expr::BoundLambda;
+use vortex_expr::Lambda;
 use vortex_session::registry::CachedId;
 
 /// Apply a lambda to every element of each list, keeping each list's length and validity.
@@ -48,10 +53,10 @@ pub struct ListTransform;
 /// The lambda of a [`ListTransform`], as written or bound to the element's dtype.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ListTransformOptions {
-    /// The lambda as written, in an [`Expression`](vortex_array::expr::Expression).
+    /// The lambda as written, in an [`Expression`](vortex_expr::Expression).
     Lambda(Lambda),
     /// The lambda bound to the element's dtype, in a
-    /// [`BoundExpression`](vortex_array::expr::BoundExpression) or an array.
+    /// [`BoundExpression`] or an array.
     Bound(BoundLambda),
 }
 
@@ -105,6 +110,34 @@ impl ScalarFnVTable for ListTransform {
         Ok(DType::List(Arc::new(element), args[0].nullability()))
     }
 
+    fn supports(
+        &self,
+        supports: SupportsFn<'_>,
+        options: &ListTransformOptions,
+        args: &[DType],
+    ) -> bool {
+        let [list] = args else {
+            return false;
+        };
+
+        match options {
+            ListTransformOptions::Lambda(lambda) => {
+                let Ok(element) = element_dtype(list, lambda.params()) else {
+                    return false;
+                };
+                let Ok(bound) = lambda.bind(&element) else {
+                    return false;
+                };
+
+                bound_expr_supported(supports, bound.body())
+            }
+            ListTransformOptions::Bound(lambda) => {
+                check_bound_to(lambda, list).is_ok()
+                    && bound_expr_supported(supports, lambda.body())
+            }
+        }
+    }
+
     fn bind_options(
         &self,
         options: &ListTransformOptions,
@@ -137,6 +170,29 @@ impl ScalarFnVTable for ListTransform {
         }
     }
 
+    /// `transform(transform(l, f), g) -> transform(l, x -> g(f(x)))`
+    fn reduce<T: ReduceNode>(
+        &self,
+        options: &ListTransformOptions,
+        node: &T,
+    ) -> VortexResult<Option<T>> {
+        let ListTransformOptions::Bound(outer) = options else {
+            return Ok(None);
+        };
+        let inner_node = node.child(0);
+        let Some(ListTransformOptions::Bound(inner)) = inner_node
+            .scalar_fn()
+            .and_then(|scalar_fn| scalar_fn.as_opt::<ListTransform>())
+        else {
+            return Ok(None);
+        };
+        let Some(composed) = compose(outer, inner)? else {
+            return Ok(None);
+        };
+        let composed = ListTransform.bind(ListTransformOptions::Bound(composed));
+        Ok(Some(node.new_node(composed, &[inner_node.child(0)])?))
+    }
+
     fn is_strict(&self, _options: &ListTransformOptions) -> bool {
         true
     }
@@ -147,6 +203,16 @@ impl ScalarFnVTable for ListTransform {
             ListTransformOptions::Bound(lambda) => lambda.is_infallible(),
         }
     }
+}
+
+/// `(x) -> outer(inner(x))`, unless that would compute `inner` more than once or drop its failures.
+fn compose(outer: &BoundLambda, inner: &BoundLambda) -> VortexResult<Option<BoundLambda>> {
+    match outer.param_reads() {
+        0 if inner.is_infallible() => {}
+        1 => {}
+        _ => return Ok(None),
+    }
+    outer.compose(inner)
 }
 
 /// Check that a bound lambda's parameter has the element dtype of a list of this dtype.
@@ -195,6 +261,20 @@ fn transform_list(
         unsafe { ListArray::new_unchecked(values, list.offsets().clone(), list.list_validity()) }
             .into_array(),
     )
+}
+
+fn bound_expr_supported(supports: SupportsFn<'_>, expr: &BoundExpression) -> bool {
+    let Some(scalar_fn) = expr.as_scalar() else {
+        return true;
+    };
+
+    let child_dtypes: Vec<_> = expr.children().iter().map(|c| c.dtype().clone()).collect();
+
+    supports(&ArrayDataRef::from(scalar_fn), &child_dtypes)
+        && expr
+            .children()
+            .iter()
+            .all(|child| bound_expr_supported(supports, child))
 }
 
 /// The lambda over a list view's elements, inside the view's offsets, sizes and validity.

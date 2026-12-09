@@ -41,6 +41,8 @@ use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::optimizer::kernels::ParentReduceKernels;
 use crate::trace_op;
 
+#[cfg(test)]
+mod execute_registry_tests;
 pub mod kernels;
 pub mod rules;
 
@@ -86,7 +88,7 @@ const MAX_OPTIMIZER_REWRITE_PASS: usize = 100;
 /// also sees that state.
 ///
 /// [`ArrayRef::inner_mut`]: crate::ArrayRef::inner_mut
-/// [`Stat::IsConstant`]: crate::expr::stats::Stat::IsConstant
+/// [`Stat::IsConstant`]: crate::stats::Stat::IsConstant
 #[derive(Debug, Default)]
 pub(crate) struct OptimizedState(pub(crate) AtomicBool);
 
@@ -243,7 +245,7 @@ pub(crate) fn optimize_with_kernels(
 ///
 /// The key holds the array, so its address cannot be freed and reused by another array while the
 /// key exists.
-struct ArrayByPtr(ArrayRef);
+pub(crate) struct ArrayByPtr(pub(crate) ArrayRef);
 
 impl PartialEq for ArrayByPtr {
     fn eq(&self, other: &Self) -> bool {
@@ -600,11 +602,11 @@ mod tests {
     use crate::IntoArray;
     use crate::arrays::Primitive;
     use crate::arrays::StructArray;
-    use crate::expr::stats::Precision;
-    use crate::expr::stats::Stat;
-    use crate::expr::stats::StatsProviderExt;
     use crate::optimizer::ArrayOptimizer;
     use crate::scalar::ScalarValue;
+    use crate::stats::Precision;
+    use crate::stats::Stat;
+    use crate::stats::StatsProviderExt;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 

@@ -22,6 +22,7 @@
 //! * We should add a way for the client to negotiate capabilities with the data source, for
 //!   example which encodings it knows about.
 
+pub mod analysis;
 pub mod arrays;
 pub mod execution;
 pub mod plan;
@@ -45,16 +46,17 @@ use selection::Selection;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
-use vortex_array::expr::Expression;
-use vortex_array::expr::root;
-use vortex_array::expr::stats::Precision;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
+use vortex_array::stats::Precision;
 use vortex_array::stats::StatsSet;
 use vortex_array::stream::ArrayStream;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::stream::SendableArrayStream;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_expr::Expression;
+use vortex_expr::root;
 use vortex_session::VortexSession;
 
 /// A sendable stream of partitions.
@@ -263,6 +265,14 @@ pub trait Partition: 'static + Send {
     /// operations should be spawned onto the runtime to enable parallel execution across
     /// threads.
     fn execute(self: Box<Self>) -> VortexResult<SendableArrayStream>;
+}
+
+/// Register this crate's arrays and scalar functions with the session, so that they execute from
+/// its kernel registry.
+pub fn initialize(session: &VortexSession) {
+    let kernels = session.kernels();
+    kernels.register_execute(arrays::shared::Shared);
+    kernels.register_scalar_fn(row_idx::RowIdx);
 }
 
 /// Expressions referring to the global scan row index.
