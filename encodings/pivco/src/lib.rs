@@ -43,6 +43,7 @@
 mod array;
 mod compute;
 mod plugin;
+mod varbin_adaptor;
 
 pub use array::DEFAULT_BLOCK_SIZE;
 pub use array::Pivco;
@@ -55,6 +56,7 @@ pub use array::pivco_id;
 pub use pivco::ByteOptions;
 pub use pivco::PivcoTreeMode;
 pub use pivco::estimate_byte_compressed_bits;
+pub use varbin_adaptor::encode_varbin_adaptor;
 use vortex_array::ArrayVTable;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::Filter;
@@ -86,6 +88,7 @@ pub fn initialize(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Dict.id(), Pivco, TakeExecuteAdaptor(Pivco));
     kernels.register_execute_parent_kernel(Compare.id(), Pivco, CompareExecuteAdaptor(Pivco));
     kernels.register_execute_parent_kernel(Between.id(), Pivco, BetweenExecuteAdaptor(Pivco));
+    varbin_adaptor::register_kernels(session);
 }
 
 #[cfg(test)]

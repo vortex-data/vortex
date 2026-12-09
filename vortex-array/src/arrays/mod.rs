@@ -139,6 +139,10 @@ pub mod varbin;
 pub use varbin::VarBin;
 pub use varbin::VarBinArray;
 
+pub mod varbin_adaptor;
+pub use varbin_adaptor::VarBinAdaptor;
+pub use varbin_adaptor::VarBinAdaptorArray;
+
 pub mod varbinview;
 pub use varbinview::VarBinView;
 pub use varbinview::VarBinViewArray;
@@ -175,6 +179,7 @@ pub(crate) fn initialize(session: &VortexSession) {
     struct_::initialize(session);
     union::initialize(session);
     varbin::initialize(session);
+    varbin_adaptor::initialize(session);
     varbinview::initialize(session);
     variant::initialize(session);
     widen::initialize(session);
@@ -210,6 +215,7 @@ fn register_executes(session: &VortexSession) {
     kernels.register_execute(Struct);
     kernels.register_execute(Union);
     kernels.register_execute(VarBin);
+    kernels.register_execute(VarBinAdaptor);
     kernels.register_execute(VarBinView);
     kernels.register_execute(Variant);
     kernels.register_execute(Widen);

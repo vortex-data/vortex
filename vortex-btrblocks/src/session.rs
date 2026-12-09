@@ -93,6 +93,8 @@ impl Default for CompressionSession {
             // selector keeps whichever is smaller per column.
             &string::FSSTScheme,
             &ONPAIR_SCHEME,
+            // Only where the `unstable` edition permits `vortex.varbin_adaptor` and `vortex.pivco`.
+            &string::PivcoStringScheme,
             &string::NullDominatedSparseScheme,
             #[cfg(feature = "zstd")]
             &string::ZstdScheme,

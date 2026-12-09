@@ -44,6 +44,7 @@ use crate::arrays::RunEnd;
 use crate::arrays::Struct;
 use crate::arrays::Union;
 use crate::arrays::VarBin;
+use crate::arrays::VarBinAdaptor;
 use crate::arrays::VarBinView;
 use crate::arrays::Variant;
 use crate::arrays::widen::WidenPlugin;
@@ -135,6 +136,7 @@ impl Default for ArraySession {
         this.register(Masked);
         this.register(RunEnd);
         this.register(VarBin);
+        this.register(VarBinAdaptor);
         this.register(WidenPlugin);
 
         this
