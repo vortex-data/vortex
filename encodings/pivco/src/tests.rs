@@ -53,6 +53,9 @@ use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_fastlanes::FoR;
+use vortex_fastlanes::FoRArraySlotsExt;
+use vortex_fastlanes::FoRSlots;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_zigzag::ZigZag;
@@ -67,11 +70,13 @@ use crate::PivcoMetadata;
 use crate::PivcoOptions;
 use crate::PivcoPlugin;
 use crate::PivcoTreeMode;
+use crate::compute::PivcoFoRKernel;
 use crate::compute::PivcoZigZagKernel;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     vortex_array::initialize(&session);
+    vortex_fastlanes::initialize(&session);
     vortex_zigzag::initialize(&session);
     crate::initialize(&session);
     session
@@ -1460,6 +1465,30 @@ fn test_compute_pushdowns_execute_without_fallback() -> VortexResult<()> {
         )?
         .vortex_expect("PivcoZigZagKernel must execute ZigZag(Pivco)");
     assert_arrays_eq!(fused_out, signed.into_array(), &mut ctx);
+
+    // 6. Fused `PivcoFoRKernel` executes `FoR(Pivco)` directly without intermediate buffer.
+    let biased_vals =
+        PrimitiveArray::from_iter((0..2_200i64).map(|i| 1_700_000_000i64 + (i % 997)));
+    let for_arr = FoR::encode(biased_vals.clone(), &mut ctx)?;
+    let deltas = for_arr
+        .encoded()
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    let pivco_deltas =
+        Pivco::encode_with_options(&deltas, PivcoOptions::pha().with_block_shift(10), &mut ctx)?;
+    let for_pivco = FoR::try_new(
+        pivco_deltas.clone().into_array(),
+        Scalar::from(1_700_000_000i64),
+    )?;
+    let for_fused_out = PivcoFoRKernel
+        .execute_parent(
+            pivco_deltas.as_view(),
+            for_pivco.as_view(),
+            FoRSlots::ENCODED,
+            &mut ctx,
+        )?
+        .vortex_expect("PivcoFoRKernel must execute FoR(Pivco)");
+    assert_arrays_eq!(for_fused_out, biased_vals.into_array(), &mut ctx);
     Ok(())
 }
 

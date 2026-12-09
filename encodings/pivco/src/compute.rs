@@ -38,6 +38,10 @@ use vortex_buffer::BufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_fastlanes::FoR;
+use vortex_fastlanes::FoRArrayExt;
+use vortex_fastlanes::FoRReferences;
+use vortex_fastlanes::FoRSlots;
 use vortex_mask::Mask;
 use vortex_mask::MaskValues;
 use vortex_zigzag::ZigZag;
@@ -104,6 +108,51 @@ impl ExecuteParentKernel<Pivco> for PivcoZigZagKernel {
                 vortex_bail!("ZigZag parent of Pivco must have signed integer ptype, got {other}")
             }
         };
+        Ok(Some(decoded.into_array()))
+    }
+}
+
+/// Fused parent-execute kernel that decodes `FoR(Pivco)` (with a global reference) in a single
+/// pass with zero intermediate buffer allocation.
+#[derive(Clone, Copy, Debug)]
+pub struct PivcoFoRKernel;
+
+impl ExecuteParentKernel<Pivco> for PivcoFoRKernel {
+    type Parent = FoR;
+
+    fn execute_parent(
+        &self,
+        array: ArrayView<'_, Pivco>,
+        parent: ArrayView<'_, FoR>,
+        child_idx: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if child_idx != FoRSlots::ENCODED || !array.data().is_on_host() {
+            return Ok(None);
+        }
+
+        let FoRReferences::Global(reference) = parent.references() else {
+            return Ok(None);
+        };
+
+        let validity = match Pivco::validity(array)? {
+            Validity::Array(v) if !v.is_canonical() => {
+                Validity::Array(v.execute::<BoolArray>(ctx)?.into_array())
+            }
+            other => other,
+        };
+
+        let data = array.data();
+        let len = array.len();
+        let decoded = match_each_integer_ptype!(parent.dtype().as_ptype(), |T| {
+            let ref_ = reference
+                .as_primitive()
+                .as_::<T>()
+                .vortex_expect("FoR global reference cannot be null");
+            data.decompress_mapped::<T, _>(len, validity, ctx, move |u| {
+                (u as T).wrapping_add(ref_)
+            })?
+        });
         Ok(Some(decoded.into_array()))
     }
 }

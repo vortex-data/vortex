@@ -303,7 +303,7 @@ impl PivcoData {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn try_new_with_cached_tree_bytes(
+    pub(crate) fn try_new_with_cached_tree_bytes(
         block_shift: u8,
         offset: u16,
         last_block_len: u16,

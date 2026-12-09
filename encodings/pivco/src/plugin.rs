@@ -159,13 +159,14 @@ impl ArrayPlugin for PivcoPlugin {
             Validity::from(dtype.nullability())
         };
 
-        let data = PivcoData::try_new(
+        let data = PivcoData::try_new_with_cached_tree_bytes(
             block_shift,
             offset,
             last_block_len,
             0,
             0,
             Arc::new(tree),
+            Arc::from(metadata.tree_bytes),
             buffers[0].clone(),
             buffers[1].clone(),
             buffers[2].clone(),

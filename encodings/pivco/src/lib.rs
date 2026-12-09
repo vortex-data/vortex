@@ -66,9 +66,11 @@ use vortex_array::scalar_fn::ScalarFnVTable as _;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::compare::CompareExecuteAdaptor;
 use vortex_array::session::ArraySessionExt;
+use vortex_fastlanes::FoR;
 use vortex_session::VortexSession;
 use vortex_zigzag::ZigZag;
 
+use crate::compute::PivcoFoRKernel;
 use crate::compute::PivcoZigZagKernel;
 
 /// Register the `vortex.pivco` encoding plugin, parent-reduce rules, and parent-execute kernels.
@@ -79,6 +81,7 @@ pub fn initialize(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Filter.id(), Pivco, FilterExecuteAdaptor(Pivco));
     kernels.register_execute_parent_kernel(Dict.id(), Pivco, TakeExecuteAdaptor(Pivco));
     kernels.register_execute_parent_kernel(ZigZag.id(), Pivco, PivcoZigZagKernel);
+    kernels.register_execute_parent_kernel(FoR.id(), Pivco, PivcoFoRKernel);
     kernels.register_execute_parent_kernel(Compare.id(), Pivco, CompareExecuteAdaptor(Pivco));
 }
 
