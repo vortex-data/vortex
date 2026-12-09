@@ -54,6 +54,7 @@
     "piecewise_sequence_take_primitive": 10,
     "primitive_majority_candidate": 3,
     "probe": 43,
+    "recursive_decode": 1,
     "row_fn_bool_retry": 0,
     "row_fn_output": 0,
     "row_fn_utf8_input": 0,
