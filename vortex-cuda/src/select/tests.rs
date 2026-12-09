@@ -193,7 +193,7 @@ unsafe impl DeviceRepr for BytePair {}
 impl CubFilterable for BytePair {
     fn get_temp_size(len: i64) -> Result<usize, CubError> {
         // Make an undersized CUB scratch fixture independent of its device-specific rounding.
-        Ok(usize::try_from(len).expect("test plan length fits usize"))
+        Ok(if len > 1 { 2 } else { 1 })
     }
 
     unsafe fn filter_bytemask(

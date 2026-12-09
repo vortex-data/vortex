@@ -3,7 +3,6 @@
 
 //! CUDA benchmarks for stable selection with a packed bitmask.
 
-#![expect(clippy::unwrap_used)]
 #![expect(clippy::cast_possible_truncation)]
 
 mod bench_config;
@@ -24,6 +23,7 @@ use mimalloc::MiMalloc;
 use vortex::array::buffer::BufferHandle;
 use vortex::buffer::BitBuffer;
 use vortex::dtype::i256;
+use vortex::error::VortexError;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
@@ -87,7 +87,7 @@ fn upload_inputs<T: DeviceRepr + Send + Sync + 'static>(
     let mut input = ctx.device_alloc(values.len())?;
     ctx.stream()
         .memcpy_htod_borrowed(values, &mut input)
-        .unwrap();
+        .map_err(VortexError::external)?;
     Ok((input, ctx.copy_to_device(mask.inner().as_slice())?))
 }
 
@@ -108,7 +108,7 @@ fn check_slice<T: CubFilterable + DeviceRepr + Eq + Send + Sync>(
     let mut actual = vec![sentinel; values.len()];
     ctx.stream()
         .memcpy_htod_borrowed(&actual, &mut output)
-        .unwrap();
+        .map_err(VortexError::external)?;
     // SAFETY: The mask covers the entire input at its bit offset. Even an offset-zero
     // launch fits in the initialized output, and scratch belongs to this plan.
     unsafe {
@@ -123,7 +123,7 @@ fn check_slice<T: CubFilterable + DeviceRepr + Eq + Send + Sync>(
     }
     ctx.stream()
         .memcpy_dtoh(&output, actual.as_mut_slice())
-        .unwrap();
+        .map_err(VortexError::external)?;
     let (prefix, guard) = actual.split_at(mask.true_count());
     let expected = values
         .iter()
