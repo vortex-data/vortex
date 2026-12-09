@@ -10,6 +10,11 @@ use std::mem::MaybeUninit;
 use std::ops::Range;
 
 use num_traits::AsPrimitive;
+use vortex_alp::ALP;
+use vortex_alp::ALPArrayExt;
+use vortex_alp::ALPFloat;
+use vortex_alp::ALPSlots;
+use vortex_alp::match_each_alp_float_ptype;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::Canonical;
@@ -29,6 +34,8 @@ use vortex_array::dtype::PType;
 use vortex_array::kernel::ExecuteParentKernel;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::cast::CastKernel;
+use vortex_array::scalar_fn::builtin::cast::CastReduce;
 use vortex_array::scalar_fn::builtin::compare::CompareKernel;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
@@ -42,6 +49,9 @@ use vortex_fastlanes::FoR;
 use vortex_fastlanes::FoRArrayExt;
 use vortex_fastlanes::FoRReferences;
 use vortex_fastlanes::FoRSlots;
+use vortex_functions::between::BetweenKernel;
+use vortex_functions::between::BetweenOptions;
+use vortex_functions::between::StrictComparison;
 use vortex_mask::Mask;
 use vortex_mask::MaskValues;
 use vortex_zigzag::ZigZag;
@@ -154,6 +164,49 @@ impl ExecuteParentKernel<Pow2Bin> for Pow2BinFoRKernel {
             })?
         });
         Ok(Some(decoded.into_array()))
+    }
+}
+
+/// Fused parent-execute kernel that decodes `ALP(Pow2Bin)` directly into `f32`/`f64` in a single
+/// pass without allocating an intermediate integer buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct Pow2BinAlpKernel;
+
+impl ExecuteParentKernel<Pow2Bin> for Pow2BinAlpKernel {
+    type Parent = ALP;
+
+    fn execute_parent(
+        &self,
+        array: ArrayView<'_, Pow2Bin>,
+        parent: ArrayView<'_, ALP>,
+        child_idx: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if child_idx != ALPSlots::ENCODED || !array.data().is_on_host() {
+            return Ok(None);
+        }
+
+        let validity = match Pow2Bin::validity(array)? {
+            Validity::Array(v) if !v.is_canonical() => {
+                Validity::Array(v.execute::<BoolArray>(ctx)?.into_array())
+            }
+            other => other,
+        };
+
+        let exponents = parent.exponents();
+        let data = array.data();
+        let len = array.len();
+        let decoded = match_each_alp_float_ptype!(parent.dtype().as_ptype(), |T| {
+            data.decompress_mapped::<T, _>(len, validity, ctx, move |u| {
+                T::decode_single(u as <T as ALPFloat>::ALPInt, exponents)
+            })?
+        });
+
+        let result = match parent.patches() {
+            Some(patches) => decoded.patch(&patches, ctx)?,
+            None => decoded,
+        };
+        Ok(Some(result.into_array()))
     }
 }
 
@@ -714,4 +767,172 @@ fn constant_bool_preserving_validity(
             BoolArray::new(BitBuffer::full(value, len), validity).into_array()
         }
     })
+}
+
+/// Maximum non-negative value representable by an integer [`PType`].
+fn max_nonneg_for_ptype(ptype: PType) -> u64 {
+    match ptype {
+        PType::U8 => u64::from(u8::MAX),
+        PType::U16 => u64::from(u16::MAX),
+        PType::U32 => u64::from(u32::MAX),
+        PType::U64 => u64::MAX,
+        PType::I8 => i8::MAX as u64,
+        PType::I16 => i16::MAX as u64,
+        PType::I32 => i32::MAX as u64,
+        PType::I64 => i64::MAX as u64,
+        _ => 0,
+    }
+}
+
+/// Converts a constant integer scalar bound to `i128`.
+fn bound_to_i128(bound: &ArrayRef, expected_ptype: PType) -> Option<i128> {
+    let scalar = bound.as_constant()?;
+    let pscalar = scalar.as_primitive_opt()?;
+    if pscalar.ptype() != expected_ptype {
+        return None;
+    }
+    let pvalue = pscalar.pvalue()?;
+    if expected_ptype.is_signed_int() {
+        Some(i128::from(pvalue.cast::<i64>().ok()?))
+    } else {
+        Some(i128::from(pvalue.cast::<u64>().ok()?))
+    }
+}
+
+impl BetweenKernel for Pow2Bin {
+    fn between(
+        array: ArrayView<'_, Self>,
+        lower: &ArrayRef,
+        upper: &ArrayRef,
+        options: &BetweenOptions,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let data = array.data();
+        if !data.is_on_host() {
+            return Ok(None);
+        }
+        let ptype = array.dtype().as_ptype();
+        let (Some(lo_i128), Some(hi_i128)) =
+            (bound_to_i128(lower, ptype), bound_to_i128(upper, ptype))
+        else {
+            return Ok(None);
+        };
+
+        let nullability = array.dtype().nullability()
+            | lower.dtype().nullability()
+            | upper.dtype().nullability();
+        let validity = Self::validity(array)?;
+        let len = array.len();
+
+        let lo_inc = match options.lower_strict {
+            StrictComparison::NonStrict => lo_i128,
+            StrictComparison::Strict => lo_i128 + 1,
+        };
+        let hi_inc = match options.upper_strict {
+            StrictComparison::NonStrict => hi_i128,
+            StrictComparison::Strict => hi_i128 - 1,
+        };
+
+        let max_val = i128::from(max_nonneg_for_ptype(ptype));
+        // Validated `Pow2Bin` elements are always in `0..=max_val`.
+        if hi_inc < 0 || lo_inc > max_val || lo_inc > hi_inc {
+            return constant_bool_preserving_validity(len, validity, false, nullability).map(Some);
+        }
+        let lo_u64 = lo_inc.max(0) as u64;
+        let hi_u64 = hi_inc.min(max_val) as u64;
+        if lo_u64 == 0 && hi_u64 >= max_nonneg_for_ptype(ptype) {
+            return constant_bool_preserving_validity(len, validity, true, nullability).map(Some);
+        }
+
+        let eval = |op, val| data.compare_constant_u64(len, val, op);
+        let result = if lo_u64 == hi_u64 {
+            eval(CompareOperator::Eq, lo_u64)?
+        } else if lo_u64 == 0 {
+            eval(CompareOperator::Lte, hi_u64)?
+        } else if hi_u64 >= max_nonneg_for_ptype(ptype) {
+            eval(CompareOperator::Gte, lo_u64)?
+        } else {
+            match (
+                eval(CompareOperator::Gte, lo_u64)?,
+                eval(CompareOperator::Lte, hi_u64)?,
+            ) {
+                (Some(ConstantCompareResult::Constant(false)), _)
+                | (_, Some(ConstantCompareResult::Constant(false))) => {
+                    Some(ConstantCompareResult::Constant(false))
+                }
+                (Some(ConstantCompareResult::Constant(true)), other)
+                | (other, Some(ConstantCompareResult::Constant(true))) => other,
+                (
+                    Some(ConstantCompareResult::Bits(ge)),
+                    Some(ConstantCompareResult::Bits(le)),
+                ) => Some(ConstantCompareResult::Bits(&ge & &le)),
+                _ => None,
+            }
+        };
+
+        match result {
+            Some(ConstantCompareResult::Constant(val)) => {
+                constant_bool_preserving_validity(len, validity, val, nullability).map(Some)
+            }
+            Some(ConstantCompareResult::Bits(bits)) => Ok(Some(
+                BoolArray::new(bits, validity.union_nullability(nullability)).into_array(),
+            )),
+            None => Ok(None),
+        }
+    }
+}
+
+impl CastReduce for Pow2Bin {
+    fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
+        if !array.dtype().eq_ignore_nullability(dtype) {
+            return Ok(None);
+        }
+        let Some(new_validity) =
+            Self::validity(array)?.trivially_cast_nullability(dtype.nullability(), array.len())?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            Self::try_new(dtype.clone(), array.len(), array.data().clone(), new_validity)?
+                .into_array(),
+        ))
+    }
+}
+
+impl CastKernel for Pow2Bin {
+    fn cast(
+        array: ArrayView<'_, Self>,
+        dtype: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if !array.data().is_on_host() {
+            return Ok(None);
+        }
+        if array.dtype().eq_ignore_nullability(dtype) {
+            let new_validity = Self::validity(array)?.cast_nullability(
+                dtype.nullability(),
+                array.len(),
+                ctx,
+            )?;
+            return Ok(Some(
+                Self::try_new(dtype.clone(), array.len(), array.data().clone(), new_validity)?
+                    .into_array(),
+            ));
+        }
+        let DType::Primitive(tgt, tgt_nullability) = *dtype else {
+            return Ok(None);
+        };
+        let src = array.dtype().as_ptype();
+        // Every `Pow2Bin` value is non-negative and in `0..=max_nonneg_for_ptype(src)`.
+        if !tgt.is_int() || max_nonneg_for_ptype(src) > max_nonneg_for_ptype(tgt) {
+            return Ok(None);
+        }
+        let validity = Self::validity(array)?.cast_nullability(tgt_nullability, array.len(), ctx)?;
+        let data = array.data();
+        let len = array.len();
+        let decoded = match_each_integer_ptype!(tgt, |T| {
+            data.decompress_mapped::<T, _>(len, validity, ctx, |u| u as T)?
+        });
+        Ok(Some(decoded.into_array()))
+    }
 }
