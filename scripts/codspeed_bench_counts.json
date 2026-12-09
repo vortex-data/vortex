@@ -146,6 +146,7 @@
     "rle_decode": 0
   },
   "vortex-file": {
+    "list_struct_layout": 2,
     "split_collection": 3
   },
   "vortex-fsst": {
