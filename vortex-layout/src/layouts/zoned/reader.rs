@@ -28,8 +28,8 @@ use crate::LazyReaderChildren;
 use crate::RowSplits;
 use crate::SplitRange;
 use crate::VTable;
+use crate::layouts::zoned::ZoneMapSpec;
 use crate::layouts::zoned::pruning::PruningState;
-use crate::layouts::zoned::spec::ZoneMapSpec;
 use crate::segments::SegmentSource;
 
 pub struct ZonedReader {
@@ -295,6 +295,7 @@ mod test {
     use vortex_io::session::RuntimeSession;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
+    use vortex_scan::execution::zone_map::aggregate_stats_table_dtype;
     use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
 
@@ -306,7 +307,6 @@ mod test {
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::ZonedLayout;
     use crate::layouts::zoned::reader::ZonedReader;
-    use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::plan::physical::Zoned as ZonedPlanEncoding;

@@ -20,7 +20,7 @@ pub(crate) mod operators;
 pub mod pipeline;
 pub mod planning;
 mod retain;
-pub(crate) mod zone_map;
+pub mod zone_map;
 
 mod adaptor;
 mod chunk;
