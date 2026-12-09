@@ -449,19 +449,23 @@ impl ListViewArray {
             return Ok(self.clone());
         }
 
-        let adjusted_offsets = match_each_integer_ptype!(self.offsets().dtype().as_ptype(), |O| {
-            let offset = <O as FromPrimitive>::from_usize(start)
-                .vortex_expect("unable to convert the min offset `start` into a `usize`");
-            let scalar = Scalar::primitive(offset, Nullability::NonNullable);
+        let adjusted_offsets = if start == 0 {
+            self.offsets().clone()
+        } else {
+            match_each_integer_ptype!(self.offsets().dtype().as_ptype(), |O| {
+                let offset = <O as FromPrimitive>::from_usize(start)
+                    .vortex_expect("unable to convert the min offset `start` into a `usize`");
+                let scalar = Scalar::primitive(offset, Nullability::NonNullable);
 
-            self.offsets()
-                .clone()
-                .numeric(
-                    ConstantArray::new(scalar, self.offsets().len()).into_array(),
-                    NumericOperator::Sub,
-                )
-                .vortex_expect("was somehow unable to adjust offsets down by their minimum")
-        });
+                self.offsets()
+                    .clone()
+                    .numeric(
+                        ConstantArray::new(scalar, self.offsets().len()).into_array(),
+                        NumericOperator::Sub,
+                    )
+                    .vortex_expect("was somehow unable to adjust offsets down by their minimum")
+            })
+        };
 
         let sliced_elements = self.elements().slice(start..end)?;
 
@@ -1233,6 +1237,22 @@ mod tests {
         let trimmed = listview.rebuild(ListViewRebuildMode::TrimElements, &mut ctx)?;
 
         // min(offsets) = 0, so nothing to trim; output should equal input.
+        assert_arrays_eq!(trimmed, listview, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_rebuild_trim_elements_trailing_only_reuses_offsets() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements = PrimitiveArray::from_iter([1i32, 2, 3, 4, 99, 98]).into_array();
+        let offsets = PrimitiveArray::from_iter([0u32, 2]).into_array();
+        let sizes = PrimitiveArray::from_iter([2u32, 2]).into_array();
+        let listview =
+            ListViewArray::new(elements, offsets, sizes, Validity::NonNullable, &mut ctx);
+
+        let trimmed = listview.rebuild(ListViewRebuildMode::TrimElements, &mut ctx)?;
+        assert_eq!(trimmed.elements().len(), 4);
+        assert!(ArrayRef::ptr_eq(trimmed.offsets(), listview.offsets()));
         assert_arrays_eq!(trimmed, listview, &mut ctx);
         Ok(())
     }
