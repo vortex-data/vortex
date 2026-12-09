@@ -1073,7 +1073,7 @@ mod tests {
         );
         let codes = tc.draw(
             gs::vecs(gs::optional(
-                gs::integers::<u32>().max_value(values.len() as u32 - 1),
+                gs::integers::<u32>().max_value(u32::try_from(values.len()).unwrap() - 1),
             ))
             .max_size(64),
         );
