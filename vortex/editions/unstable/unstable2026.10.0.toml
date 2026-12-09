@@ -19,6 +19,7 @@ arrays = [
     "vortex.patched.integer",
     "vortex.pivco",
     "vortex.pow2bin",
+    "vortex.varbin_adaptor",
 ]
 layouts = []
 dtypes = [
@@ -37,6 +38,7 @@ arrays = [
     "vortex.patched.integer",
     "vortex.pivco",
     "vortex.pow2bin",
+    "vortex.varbin_adaptor",
 ]
 layouts = []
 dtypes = [

@@ -63,6 +63,7 @@ impl CompressionMode {
                 #[cfg(feature = "zstd")]
                 excluded.extend([
                     string::ZstdScheme.id(),
+                    string::ZstdVarBinScheme.id(),
                     binary::ZstdScheme.id(),
                     binary::ZstdBuffersScheme.id(),
                 ]);
@@ -97,7 +98,10 @@ impl CompressionMode {
                     // No CUDA decoder for PIVCO wavelet trees yet.
                     integer::PivcoScheme.id(),
                     integer::Pow2BinScheme::default().id(),
+                    string::PivcoStringScheme.id(),
                 ]);
+                #[cfg(feature = "zstd")]
+                excluded.push(string::ZstdVarBinScheme.id());
                 // Both binary Zstd schemes are kept. Buffer-level compression preserves binary
                 // arrays' buffer layout for zero-conversion GPU decompression, but belongs to the
                 // opt-in `zstd` edition, so the session's enabled editions decide which of the
@@ -703,6 +707,7 @@ mod tests {
         let builder = BtrBlocksCompressorBuilder::from_session(&session);
         let pivco = integer::PivcoScheme.id();
         let pow2bin = integer::Pow2BinScheme::default().id();
+        let pivco_str = string::PivcoStringScheme.id();
         let has = |preset: &BtrBlocksCompressorBuilder, id| {
             preset.allowed_schemes().iter().any(|s| s.id() == id)
         };
@@ -710,7 +715,10 @@ mod tests {
         assert_eq!(has(&builder.clone().with_compact(), pivco), unstable);
         assert!(!has(&builder.clone().only_cuda_compatible(), pivco));
         assert_eq!(has(&builder, pow2bin), unstable);
-        assert!(!has(&builder.only_cuda_compatible(), pow2bin));
+        assert!(!has(&builder.clone().only_cuda_compatible(), pow2bin));
+        assert_eq!(has(&builder, pivco_str), unstable);
+        assert_eq!(has(&builder.clone().with_compact(), pivco_str), unstable);
+        assert!(!has(&builder.only_cuda_compatible(), pivco_str));
         Ok(())
     }
 
