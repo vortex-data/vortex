@@ -16,6 +16,7 @@ use super::common::create_large_listview;
 use super::common::create_nullable_listview;
 use super::common::create_overlapping_listview;
 use crate::IntoArray;
+use crate::RecursiveCanonical;
 use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
@@ -35,6 +36,39 @@ use crate::optimizer::ArrayOptimizer;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+#[test]
+fn recursive_canonical_trims_elements_before_cast() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let elements = buffer![256u16, 10, 20, 30, 256]
+        .into_array()
+        .cast(DType::from(PType::U8))?;
+    let views = ListViewArray::try_new(
+        elements,
+        buffer![2u32, 1].into_array(),
+        buffer![2u32, 2].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?;
+
+    let result = views
+        .into_array()
+        .execute::<RecursiveCanonical>(&mut ctx)?
+        .0
+        .into_listview();
+    assert_eq!(result.elements().len(), 3);
+    assert_arrays_eq!(
+        result.list_elements_at(0, &mut ctx)?,
+        buffer![20u8, 30],
+        &mut ctx
+    );
+    assert_arrays_eq!(
+        result.list_elements_at(1, &mut ctx)?,
+        buffer![10u8, 20],
+        &mut ctx
+    );
+    Ok(())
+}
 
 #[test]
 fn test_listview_scalar_probe() -> VortexResult<()> {
