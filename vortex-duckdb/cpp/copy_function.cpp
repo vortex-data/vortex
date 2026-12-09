@@ -43,6 +43,9 @@ unique_ptr<FunctionData> copy_to_bind(ClientContext &,
             throw BinderException("Vortex COPY requires EDITION to be a single edition name");
         }
         edition = values[0].GetValue<string>();
+        if (edition.find('\0') != string::npos) {
+            throw BinderException("Vortex COPY EDITION cannot contain a NUL byte");
+        }
         ffi_edition = edition.c_str();
     }
 
