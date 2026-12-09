@@ -169,9 +169,6 @@ use crate::v2::residual::register_residual_predicate;
 ///   DataFusion file pruning, but reports filters as not pushed down so
 ///   DataFusion evaluates them after the scan,
 /// - when enabled, every filter except a dynamic one is reported as pushed down.
-///   The scan evaluates the conjuncts Vortex can convert natively, and filters
-///   raw scan batches with the others in DataFusion, before the final projection
-///   and limit.
 ///
 /// # Observability
 ///
@@ -719,10 +716,6 @@ impl FileSource for VortexSource {
         // A dynamic filter, such as the bound a top-K tightens while it runs, stays with the
         // operator that produces it, which enforces it exactly. A V2 scan also evaluates it, from
         // its current value, to prune and filter what that operator would discard.
-        //
-        // Every other filter is applied exactly by the scan: Vortex evaluates the conjuncts it can
-        // convert, and the opener evaluates the rest in DataFusion on the scanned rows, before
-        // the projection and the limit.
         let mut dynamic = Vec::new();
         let supported_filters = filters
             .into_iter()
