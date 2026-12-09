@@ -11325,6 +11325,7 @@ dependencies = [
  "insta",
  "itertools 0.14.0",
  "mimalloc",
+ "num-traits",
  "parking_lot 0.12.5",
  "pco",
  "rand 0.10.4",
@@ -12282,6 +12283,9 @@ name = "vortex-pivco"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
+ "mimalloc",
+ "num-traits",
  "pivco",
  "prost 0.14.6",
  "rand 0.10.4",
@@ -12289,9 +12293,11 @@ dependencies = [
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-fastlanes",
  "vortex-functions",
  "vortex-mask",
  "vortex-session",
+ "vortex-zigzag",
 ]
 
 [[package]]

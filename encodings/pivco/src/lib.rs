@@ -42,6 +42,7 @@
 mod array;
 mod compute;
 mod plugin;
+mod pow2bin;
 
 pub use array::DEFAULT_BLOCK_SIZE;
 pub use array::Pivco;
@@ -54,6 +55,26 @@ pub use array::pivco_id;
 pub use pivco::ByteOptions;
 pub use pivco::PivcoTreeMode;
 pub use pivco::estimate_byte_compressed_bits;
+pub use pow2bin::DEFAULT_BLOCK_SHIFT;
+pub use pow2bin::EBITS_TABLE;
+pub use pow2bin::MAX_BLOCK_SHIFT;
+pub use pow2bin::MAX_BLOCK_VALUES;
+pub use pow2bin::MAX_SYMS;
+pub use pow2bin::MIN_BLOCK_SHIFT;
+pub use pow2bin::PivcoOptions;
+pub use pow2bin::Pow2Bin;
+pub use pow2bin::Pow2BinArray;
+pub use pow2bin::Pow2BinArrayExt;
+pub use pow2bin::Pow2BinData;
+pub use pow2bin::Pow2BinFoRKernel;
+pub use pow2bin::Pow2BinMetadata;
+pub use pow2bin::Pow2BinPlugin;
+pub use pow2bin::Pow2BinSlots;
+pub use pow2bin::Pow2BinZigZagKernel;
+pub use pow2bin::block_header_stride;
+pub use pow2bin::estimate_compressed_bits;
+pub use pow2bin::pow2_sym_and_ebits;
+pub use pow2bin::pow2bin_id;
 use vortex_array::ArrayVTable;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::Filter;
@@ -85,6 +106,7 @@ pub fn initialize(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Dict.id(), Pivco, TakeExecuteAdaptor(Pivco));
     kernels.register_execute_parent_kernel(Compare.id(), Pivco, CompareExecuteAdaptor(Pivco));
     kernels.register_execute_parent_kernel(Between.id(), Pivco, BetweenExecuteAdaptor(Pivco));
+    pow2bin::initialize(session);
 }
 
 #[cfg(test)]
