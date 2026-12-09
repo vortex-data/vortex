@@ -52,9 +52,9 @@ pub struct FileRefValue<'a> {
 impl FileRefValue<'_> {
     /// Checks the value against the validation rules of the Parquet FILE logical type.
     ///
-    /// A value must resolve to bytes, so it sets `inline` or `uri`. An `offset` requires both
-    /// `uri` and `size`, and neither `offset` nor `size` may be negative. As the spec says, an empty
-    /// string counts as unset.
+    /// A value must resolve to bytes, so it sets `inline` or `uri`. Both `offset` and `size`
+    /// describe a byte range within `uri`, so `size` requires `uri`, `offset` requires both `uri`
+    /// and `size`, and neither may be negative. As the spec says, an empty string counts as unset.
     ///
     /// # Errors
     ///
@@ -77,6 +77,7 @@ impl FileRefValue<'_> {
             );
         }
         if let Some(size) = self.size {
+            vortex_ensure!(has_uri, "a file reference size requires a uri");
             vortex_ensure!(
                 size >= 0,
                 "a file reference size must not be negative, got {size}"
@@ -149,10 +150,6 @@ impl ExtVTable for FileRef {
         metadata.storage_dtype()
     }
 
-    fn validate_metadata(metadata: &Self::Metadata) -> VortexResult<()> {
-        metadata.validate()
-    }
-
     fn unpack_native<'a>(
         ext_dtype: &'a ExtDType<Self>,
         storage_value: &'a ScalarValue,
@@ -168,43 +165,34 @@ impl ExtVTable for FileRef {
         );
 
         let mut value = FileRefValue::default();
-        for (field, field_value) in fields.iter().zip(values) {
+        for (&field, field_value) in fields.iter().zip(values) {
             let Some(field_value) = field_value else {
                 continue;
             };
-            match field {
-                FileRefField::Uri => value.uri = Some(utf8(*field, field_value)?),
-                FileRefField::Offset => value.offset = Some(int64(*field, field_value)?),
-                FileRefField::Size => value.size = Some(int64(*field, field_value)?),
-                FileRefField::ContentType => value.content_type = Some(utf8(*field, field_value)?),
-                FileRefField::Checksum => value.checksum = Some(utf8(*field, field_value)?),
-                FileRefField::Inline => {
-                    let ScalarValue::Binary(bytes) = field_value else {
-                        vortex_bail!(
-                            "file reference field inline must be binary, got {field_value}"
-                        );
-                    };
-                    value.inline = Some(bytes.as_slice());
+            match (field, field_value) {
+                (FileRefField::Uri, ScalarValue::Utf8(v)) => value.uri = Some(v.as_str()),
+                (FileRefField::Offset, ScalarValue::Primitive(PValue::I64(v))) => {
+                    value.offset = Some(*v);
                 }
+                (FileRefField::Size, ScalarValue::Primitive(PValue::I64(v))) => {
+                    value.size = Some(*v);
+                }
+                (FileRefField::ContentType, ScalarValue::Utf8(v)) => {
+                    value.content_type = Some(v.as_str());
+                }
+                (FileRefField::Checksum, ScalarValue::Utf8(v)) => {
+                    value.checksum = Some(v.as_str());
+                }
+                (FileRefField::Inline, ScalarValue::Binary(v)) => {
+                    value.inline = Some(v.as_slice());
+                }
+                (field, other) => vortex_bail!(
+                    "file reference field {field} must be {}, got {other}",
+                    field.dtype()
+                ),
             }
         }
         value.validate()?;
         Ok(value)
     }
-}
-
-/// Reads a string field of a file reference scalar.
-fn utf8(field: FileRefField, value: &ScalarValue) -> VortexResult<&str> {
-    let ScalarValue::Utf8(value) = value else {
-        vortex_bail!("file reference field {field} must be utf8, got {value}");
-    };
-    Ok(value.as_str())
-}
-
-/// Reads an `i64` field of a file reference scalar.
-fn int64(field: FileRefField, value: &ScalarValue) -> VortexResult<i64> {
-    let ScalarValue::Primitive(PValue::I64(value)) = value else {
-        vortex_bail!("file reference field {field} must be i64, got {value}");
-    };
-    Ok(*value)
 }

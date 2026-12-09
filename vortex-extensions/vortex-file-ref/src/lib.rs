@@ -68,14 +68,13 @@ pub fn initialize(session: &VortexSession) {
 
     // `initialize` is idempotent, but an inclusion may only be declared once.
     let id = FileRef.id();
-    let declared = session
-        .editions()
+    let editions = session.editions();
+    if !editions
         .components_in(&UNSTABLE, ComponentKind::DType)
         .iter()
-        .any(|inclusion| inclusion.component_id == id);
-    if !declared {
-        session
-            .editions()
+        .any(|inclusion| inclusion.component_id == id)
+    {
+        editions
             .declare_inclusion(EditionInclusion::new(ComponentKind::DType, &id, UNSTABLE))
             .vortex_expect("the file reference dtype joins the unstable edition once");
     }

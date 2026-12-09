@@ -4,7 +4,6 @@
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-use arrow_array::Array;
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::BinaryViewArray;
 use arrow_array::Int64Array;
@@ -32,6 +31,8 @@ use vortex_array::scalar::PValue;
 use vortex_array::scalar::ScalarValue;
 use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
+use vortex_arrow::test_harness::check_arrow;
+use vortex_arrow::test_harness::check_containers;
 use vortex_edition::ComponentKind;
 use vortex_edition::EditionSessionExt;
 use vortex_edition::UNSTABLE;
@@ -50,6 +51,17 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     initialize(&session);
     session
 });
+
+#[track_caller]
+fn assert_err_contains<T>(result: VortexResult<T>, expected: &str) {
+    let error = result.err().map(|error| error.to_string());
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains(expected)),
+        "expected error containing {expected:?}, got {error:?}"
+    );
+}
 
 /// A file reference dtype over `fields`.
 fn file_ref_dtype(fields: &[FileRefField], nullability: Nullability) -> VortexResult<DType> {
@@ -73,23 +85,38 @@ fn struct_dtype(fields: &[(&str, DType)]) -> DType {
     )
 }
 
+/// A field that names `arrow.parquet.file` over `data_type`, with `metadata` under the metadata
+/// key when it is given.
+fn arrow_file_field(data_type: DataType, metadata: Option<&str>) -> Field {
+    let name = (
+        EXTENSION_TYPE_NAME_KEY.to_string(),
+        ARROW_FILE_EXTENSION_NAME.to_string(),
+    );
+    let metadata = metadata.map(|metadata| {
+        (
+            EXTENSION_TYPE_METADATA_KEY.to_string(),
+            metadata.to_string(),
+        )
+    });
+    Field::new("file", data_type, true)
+        .with_metadata([name].into_iter().chain(metadata).collect::<Metadata>())
+}
+
+/// A struct field that names `arrow.parquet.file`.
+fn arrow_file_struct(children: Vec<Field>, metadata: Option<&str>) -> Field {
+    arrow_file_field(DataType::Struct(Fields::from(children)), metadata)
+}
+
 #[rstest]
 #[case::empty(&[], "at least one field")]
 #[case::duplicate(&[FileRefField::Uri, FileRefField::Size, FileRefField::Uri], "uri more than once")]
 fn metadata_rejects_invalid_field_sets(#[case] fields: &[FileRefField], #[case] expected: &str) {
-    let error = FileRefMetadata::try_new(fields.iter().copied())
-        .err()
-        .map(|error| error.to_string());
-    assert!(
-        error
-            .as_deref()
-            .is_some_and(|error| error.contains(expected)),
-        "{error:?}"
-    );
+    assert_err_contains(FileRefMetadata::try_new(fields.iter().copied()), expected);
 }
 
 /// The storage records the defined fields and their order, so reading a dtype back from its
-/// storage and empty metadata recovers it.
+/// storage and empty metadata recovers it. Unknown protobuf fields are ignored for forward
+/// compatibility, while malformed protobuf bytes are rejected.
 #[rstest]
 #[case::all(&FileRefField::ALL)]
 #[case::inline_only(&[FileRefField::Inline, FileRefField::ContentType])]
@@ -101,6 +128,14 @@ fn dtype_roundtrips_through_storage(#[case] fields: &[FileRefField]) -> VortexRe
     assert!(metadata.is_empty());
     let read = FileRef.deserialize(&metadata, ext.storage_dtype().clone())?;
     assert_eq!(DType::Extension(read), dtype);
+
+    // Unknown protobuf field 1, varint value 1: ignored so future writers can add optional fields.
+    let with_unknown = FileRef.deserialize(&[0x08, 0x01], ext.storage_dtype().clone())?;
+    assert_eq!(DType::Extension(with_unknown), dtype);
+    assert_err_contains(
+        FileRef.deserialize(&[0x08, 0x80], ext.storage_dtype().clone()),
+        "invalid file reference metadata",
+    );
     Ok(())
 }
 
@@ -124,16 +159,7 @@ fn dtype_roundtrips_through_storage(#[case] fields: &[FileRefField]) -> VortexRe
     "vortex.file_ref storage must be"
 )]
 fn read_rejects_other_storage(#[case] storage: DType, #[case] expected: &str) {
-    let error = FileRef
-        .deserialize(&[], storage)
-        .err()
-        .map(|error| error.to_string());
-    assert!(
-        error
-            .as_deref()
-            .is_some_and(|error| error.contains(expected)),
-        "{error:?}"
-    );
+    assert_err_contains(FileRef.deserialize(&[], storage), expected);
 }
 
 #[rstest]
@@ -157,6 +183,10 @@ fn read_rejects_other_storage(#[case] storage: DType, #[case] expected: &str) {
     FileRefValue { size: Some(1), ..Default::default() },
     Some("must set uri or inline")
 )]
+#[case::inline_with_size_without_uri(
+    FileRefValue { inline: Some(b"x"), size: Some(1), ..Default::default() },
+    Some("size requires a uri")
+)]
 #[case::offset_without_uri(
     FileRefValue { inline: Some(b"x"), offset: Some(0), size: Some(1), ..Default::default() },
     Some("offset requires a uri")
@@ -176,16 +206,13 @@ fn read_rejects_other_storage(#[case] storage: DType, #[case] expected: &str) {
 fn values_follow_the_parquet_rules(
     #[case] value: FileRefValue<'_>,
     #[case] expected_error: Option<&str>,
-) {
-    let error = value.validate().err().map(|error| error.to_string());
+) -> VortexResult<()> {
     match expected_error {
-        None => assert_eq!(error, None),
-        Some(expected) => assert!(
-            error
-                .as_deref()
-                .is_some_and(|error| error.contains(expected)),
-            "{error:?}"
-        ),
+        None => value.validate(),
+        Some(expected) => {
+            assert_err_contains(value.validate(), expected);
+            Ok(())
+        }
     }
 }
 
@@ -209,8 +236,9 @@ fn unpacks_storage_values() -> VortexResult<()> {
     };
 
     let value = storage(Some("s3://bucket/key"), Some(4));
+    let unpacked = FileRef::unpack_native(&ext_dtype, &value)?;
     assert_eq!(
-        FileRef::unpack_native(&ext_dtype, &value)?,
+        unpacked,
         FileRefValue {
             uri: Some("s3://bucket/key"),
             offset: Some(4),
@@ -218,29 +246,15 @@ fn unpacks_storage_values() -> VortexResult<()> {
             ..Default::default()
         }
     );
-    assert!(
-        ext_dtype
-            .validate_scalar_value(&storage(None, Some(4)))
-            .is_err()
+    assert_eq!(
+        unpacked.to_string(),
+        r#"{uri: "s3://bucket/key", offset: 4, size: 8}"#
+    );
+    assert_err_contains(
+        ext_dtype.validate_scalar_value(&storage(None, Some(4))),
+        "must set uri or inline",
     );
     Ok(())
-}
-
-/// A field that names `arrow.parquet.file` over a struct of `children`, with `metadata` under the
-/// metadata key when it is given.
-fn arrow_file_field(children: Vec<Field>, metadata: Option<&str>) -> Field {
-    let name = (
-        EXTENSION_TYPE_NAME_KEY.to_string(),
-        ARROW_FILE_EXTENSION_NAME.to_string(),
-    );
-    let metadata = metadata.map(|metadata| {
-        (
-            EXTENSION_TYPE_METADATA_KEY.to_string(),
-            metadata.to_string(),
-        )
-    });
-    Field::new("file", DataType::Struct(Fields::from(children)), true)
-        .with_metadata([name].into_iter().chain(metadata).collect::<Metadata>())
 }
 
 /// A field that names `arrow.parquet.file` imports when it follows the canonical spec, which
@@ -282,7 +296,7 @@ fn imports_fields_in_the_spec(
     assert_eq!(
         SESSION
             .arrow()
-            .from_arrow_field(&arrow_file_field(children, metadata))?,
+            .from_arrow_field(&arrow_file_struct(children, metadata))?,
         file_ref_dtype(expected, Nullability::Nullable)?
     );
     Ok(())
@@ -291,56 +305,47 @@ fn imports_fields_in_the_spec(
 /// A field that names `arrow.parquet.file` but breaks the spec fails to import instead of
 /// importing as plain storage.
 #[rstest]
-#[case::metadata(vec![Field::new("uri", DataType::Utf8, true)], Some("{}"), "must be empty")]
-#[case::no_fields(vec![], None, "at least one field")]
-#[case::unknown_field(vec![Field::new("url", DataType::Utf8, true)], None, "unknown field")]
+#[case::not_a_struct(arrow_file_field(DataType::Utf8, None), "must be a struct")]
+#[case::metadata(
+    arrow_file_struct(vec![Field::new("uri", DataType::Utf8, true)], Some("{}")),
+    "must be empty"
+)]
+#[case::no_fields(arrow_file_struct(vec![], None), "at least one field")]
+#[case::unknown_field(
+    arrow_file_struct(vec![Field::new("url", DataType::Utf8, true)], None),
+    "unknown field"
+)]
 #[case::duplicate(
-    vec![Field::new("uri", DataType::Utf8, true), Field::new("uri", DataType::Utf8, true)],
-    None,
+    arrow_file_struct(
+        vec![
+            Field::new("uri", DataType::Utf8, true),
+            Field::new("uri", DataType::Utf8, true),
+        ],
+        None,
+    ),
     "more than once"
 )]
-#[case::wrong_type(vec![Field::new("size", DataType::Int32, true)], None, "cannot have type")]
-#[case::non_nullable(vec![Field::new("uri", DataType::Utf8, false)], None, "must be nullable")]
+#[case::wrong_type(
+    arrow_file_struct(vec![Field::new("size", DataType::Int32, true)], None),
+    "cannot have type"
+)]
+#[case::non_nullable(
+    arrow_file_struct(vec![Field::new("uri", DataType::Utf8, false)], None),
+    "must be nullable"
+)]
 #[case::nested_extension(
-    vec![Field::new("uri", DataType::Utf8, true).with_metadata(
-        [(EXTENSION_TYPE_NAME_KEY.to_string(), "arrow.json".to_string())].into_iter().collect::<Metadata>()
-    )],
-    None,
+    arrow_file_struct(
+        vec![Field::new("uri", DataType::Utf8, true).with_metadata(
+            [(EXTENSION_TYPE_NAME_KEY.to_string(), "arrow.json".to_string())]
+                .into_iter()
+                .collect::<Metadata>()
+        )],
+        None,
+    ),
     "must not be an extension type"
 )]
-fn rejects_fields_outside_the_spec(
-    #[case] children: Vec<Field>,
-    #[case] metadata: Option<&str>,
-    #[case] expected: &str,
-) {
-    let error = SESSION
-        .arrow()
-        .from_arrow_field(&arrow_file_field(children, metadata))
-        .err()
-        .map(|error| error.to_string());
-    assert!(
-        error
-            .as_deref()
-            .is_some_and(|error| error.contains(expected)),
-        "{error:?}"
-    );
-}
-
-#[test]
-fn rejects_non_struct_storage() {
-    let field = Field::new("file", DataType::Utf8, true).with_metadata(
-        [(
-            EXTENSION_TYPE_NAME_KEY.to_string(),
-            ARROW_FILE_EXTENSION_NAME.to_string(),
-        )]
-        .into_iter()
-        .collect::<Metadata>(),
-    );
-    let error = SESSION.arrow().from_arrow_field(&field).err();
-    assert!(
-        error.is_some_and(|error| error.to_string().contains("must be a struct")),
-        "a non-struct arrow.parquet.file field imported"
-    );
+fn rejects_fields_outside_the_spec(#[case] field: Field, #[case] expected: &str) {
+    assert_err_contains(SESSION.arrow().from_arrow_field(&field), expected);
 }
 
 /// The default export names the canonical extension with empty metadata, and imports back to the
@@ -359,7 +364,7 @@ fn exports_the_canonical_extension() -> VortexResult<()> {
 }
 
 /// A column exports back to the Arrow field and values that it imports from, including string
-/// widths, field order and null rows.
+/// widths, field order, null rows, selections, and nested containers.
 #[test]
 fn arrays_roundtrip_through_arrow() -> VortexResult<()> {
     let children = vec![
@@ -368,7 +373,7 @@ fn arrays_roundtrip_through_arrow() -> VortexResult<()> {
         Field::new("size", DataType::Int64, true),
         Field::new("checksum", DataType::Utf8, true),
     ];
-    let field = arrow_file_field(children.clone(), Some(""));
+    let field = arrow_file_struct(children.clone(), Some(""));
     let array: ArrowArrayRef = Arc::new(ArrowStructArray::try_new(
         Fields::from(children),
         vec![
@@ -387,47 +392,46 @@ fn arrays_roundtrip_through_arrow() -> VortexResult<()> {
     let imported = SESSION
         .arrow()
         .from_arrow_array(Arc::clone(&array), &field)?;
-    assert_eq!(
-        imported.dtype(),
-        &file_ref_dtype(
-            &[
-                FileRefField::Inline,
-                FileRefField::Uri,
-                FileRefField::Size,
-                FileRefField::Checksum,
-            ],
-            Nullability::Nullable,
-        )?
-    );
-
     let mut ctx = SESSION.create_execution_ctx();
-    let exported = imported.execute_arrow(Some(&field), &mut ctx)?;
-    assert_eq!(exported.to_data(), array.to_data());
+    check_arrow(imported.clone(), &field, array, &mut ctx)?;
+    check_containers(imported, &mut ctx)?;
     Ok(())
 }
 
-/// Export refuses an Arrow field whose fields differ from the column's.
-#[test]
-fn export_rejects_other_fields() -> VortexResult<()> {
-    let children = vec![Field::new("uri", DataType::Utf8, true)];
+/// Export refuses an Arrow field whose field set or order differs from the column's.
+#[rstest]
+#[case::extra_field(vec![
+    Field::new("uri", DataType::Utf8, true),
+    Field::new("size", DataType::Int64, true),
+    Field::new("offset", DataType::Int64, true),
+])]
+#[case::reordered_fields(vec![
+    Field::new("size", DataType::Int64, true),
+    Field::new("uri", DataType::Utf8, true),
+])]
+fn export_rejects_other_fields(#[case] target_children: Vec<Field>) -> VortexResult<()> {
+    let children = vec![
+        Field::new("uri", DataType::Utf8, true),
+        Field::new("size", DataType::Int64, true),
+    ];
     let array: ArrowArrayRef = Arc::new(ArrowStructArray::try_new(
         Fields::from(children.clone()),
-        vec![Arc::new(StringArray::from(vec![Some("a")]))],
+        vec![
+            Arc::new(StringArray::from(vec![Some("a")])),
+            Arc::new(Int64Array::from(vec![Some(1)])),
+        ],
         None,
     )?);
     let imported = SESSION
         .arrow()
-        .from_arrow_array(array, &arrow_file_field(children, None))?;
+        .from_arrow_array(array, &arrow_file_struct(children, None))?;
 
-    let target = arrow_file_field(
-        vec![
-            Field::new("uri", DataType::Utf8, true),
-            Field::new("size", DataType::Int64, true),
-        ],
-        None,
-    );
+    let target = arrow_file_struct(target_children, None);
     let mut ctx = SESSION.create_execution_ctx();
-    assert!(imported.execute_arrow(Some(&target), &mut ctx).is_err());
+    assert_err_contains(
+        imported.execute_arrow(Some(&target), &mut ctx),
+        "cannot export file references",
+    );
     Ok(())
 }
 

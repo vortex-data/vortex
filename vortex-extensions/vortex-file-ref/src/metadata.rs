@@ -97,11 +97,18 @@ impl FileRefMetadata {
     ///
     /// Returns an error if `fields` is empty or names a field more than once.
     pub fn try_new(fields: impl IntoIterator<Item = FileRefField>) -> VortexResult<Self> {
-        let metadata = Self {
-            fields: fields.into_iter().collect(),
-        };
-        metadata.validate()?;
-        Ok(metadata)
+        let fields: Arc<[FileRefField]> = fields.into_iter().collect();
+        vortex_ensure!(
+            !fields.is_empty(),
+            "a file reference must define at least one field"
+        );
+        for (index, field) in fields.iter().enumerate() {
+            vortex_ensure!(
+                !fields[..index].contains(field),
+                "a file reference defines field {field} more than once"
+            );
+        }
+        Ok(Self { fields })
     }
 
     /// Metadata that defines every field, in the order that the Parquet FILE logical type lists
@@ -122,21 +129,6 @@ impl FileRefMetadata {
         self.fields.iter().position(|defined| *defined == field)
     }
 
-    /// Checks that at least one field is defined and none is defined twice.
-    pub(crate) fn validate(&self) -> VortexResult<()> {
-        vortex_ensure!(
-            !self.fields.is_empty(),
-            "a file reference must define at least one field"
-        );
-        for (index, field) in self.fields.iter().enumerate() {
-            vortex_ensure!(
-                !self.fields[..index].contains(field),
-                "a file reference defines field {field} more than once"
-            );
-        }
-        Ok(())
-    }
-
     /// Reads the defined fields from the names of a struct storage dtype.
     ///
     /// Only the names are read. The dtype constructors compare the declared storage, including
@@ -145,17 +137,15 @@ impl FileRefMetadata {
         let DType::Struct(fields, _) = storage_dtype else {
             vortex_bail!("file reference storage must be a struct, got {storage_dtype}");
         };
-        Self::try_new(
-            fields
-                .names()
-                .iter()
-                .map(|name| {
-                    let name = name.as_ref();
-                    FileRefField::from_name(name)
-                        .ok_or_else(|| vortex_err!("unknown file reference field {name:?}"))
-                })
-                .collect::<VortexResult<Vec<_>>>()?,
-        )
+        let fields = fields
+            .names()
+            .iter()
+            .map(|name| {
+                FileRefField::from_name(name.as_ref())
+                    .ok_or_else(|| vortex_err!("unknown file reference field {:?}", name.as_ref()))
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        Self::try_new(fields)
     }
 
     /// The struct storage dtype with non-nullable rows.

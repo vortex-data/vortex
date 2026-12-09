@@ -65,12 +65,11 @@ fn is_allowed_arrow_type(field: FileRefField, data_type: &DataType) -> bool {
 /// from a fixed set, with at least one field, and empty extension metadata. A missing metadata key
 /// reads as empty metadata, as Arrow C++ reads it.
 fn validate_arrow_file_field(field: &Field) -> VortexResult<FileRefMetadata> {
-    if let Some(metadata) = field.extension_type_metadata() {
-        vortex_ensure!(
-            metadata.is_empty(),
-            "{ARROW_FILE_EXTENSION_NAME} metadata must be empty, got {metadata:?}"
-        );
-    }
+    let metadata = field.extension_type_metadata().unwrap_or_default();
+    vortex_ensure!(
+        metadata.is_empty(),
+        "{ARROW_FILE_EXTENSION_NAME} metadata must be empty, got {metadata:?}"
+    );
     let DataType::Struct(children) = field.data_type() else {
         vortex_bail!(
             "{ARROW_FILE_EXTENSION_NAME} storage must be a struct, got {}",
@@ -137,22 +136,20 @@ impl ArrowExtVTable for FileRef {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrowExport> {
         let target_metadata = validate_arrow_file_field(target)?;
-        let ext_dtype = array.dtype().as_extension().metadata::<FileRef>();
+        let source_metadata = array.dtype().as_extension().metadata::<FileRef>();
         vortex_ensure!(
-            target_metadata == *ext_dtype,
-            "cannot export file references with fields [{ext_dtype}] to {ARROW_FILE_EXTENSION_NAME} fields [{target_metadata}]"
+            target_metadata == *source_metadata,
+            "cannot export file references with fields [{source_metadata}] to {ARROW_FILE_EXTENSION_NAME} fields [{target_metadata}]"
         );
 
-        let executed = array.execute::<ExtensionArray>(ctx)?;
-        let storage = executed.storage_array().clone();
-        let storage_field = Field::new(
-            String::new(),
-            target.data_type().clone(),
-            target.is_nullable(),
-        );
-        let storage = storage.execute_arrow_with_options(Some(&storage_field), options, ctx)?;
-
-        Ok(ArrowExport::Exported(storage))
+        let storage = array
+            .execute::<ExtensionArray>(ctx)?
+            .storage_array()
+            .clone();
+        let storage_field = Field::new("", target.data_type().clone(), target.is_nullable());
+        storage
+            .execute_arrow_with_options(Some(&storage_field), options, ctx)
+            .map(ArrowExport::Exported)
     }
 
     fn from_arrow_field(
