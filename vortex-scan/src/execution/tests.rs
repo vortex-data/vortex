@@ -160,10 +160,7 @@ async fn source_chunks(
                             StructArray::from_fields(&[(max.to_string().as_str(), maxima)])?
                                 .into_array();
                         let zones = store.flat(&table)?;
-                        Ok(
-                            ZonedPlan::new(data, zones, CHUNK_ROWS as u64, vec![max].into())
-                                .into_plan(),
-                        )
+                        Ok(ZonedPlan::new(data, zones, CHUNK_ROWS, vec![max].into()).into_plan())
                     } else {
                         Ok(data)
                     }
@@ -1208,7 +1205,7 @@ fn zoned_two_column_input(
         Ok(ZonedPlan::new(
             data,
             zones,
-            u64::try_from(ZONE_ROWS)?,
+            usize::try_from(ZONE_ROWS)?,
             vec![min_fn.clone(), max_fn.clone()].into(),
         )
         .into_plan())
@@ -1482,7 +1479,7 @@ fn nullable_struct_with_zones(store: &Store) -> VortexResult<PlanRef> {
         Ok(ZonedPlan::new(
             data,
             store.flat(&table)?,
-            CHUNK_ROWS as u64,
+            CHUNK_ROWS,
             vec![min, max, null_count].into(),
         )
         .into_plan())
@@ -1527,7 +1524,7 @@ fn nullable_struct_with_zones(store: &Store) -> VortexResult<PlanRef> {
         Ok(ZonedPlan::new(
             data,
             store.flat(&table)?,
-            CHUNK_ROWS as u64,
+            CHUNK_ROWS,
             vec![min, max, nan_count].into(),
         )
         .into_plan())

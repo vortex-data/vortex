@@ -9,6 +9,7 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
+use vortex_expr::stats::bind::bind_stats;
 use vortex_expr::stats::bind::binds_any_stat;
 
 use super::ZoneMapStatsBinder;
@@ -75,11 +76,27 @@ impl ZoneMapSpec {
         column_dtype: &DType,
         predicate: &BoundExpression,
     ) -> VortexResult<bool> {
-        let binder = ZoneMapStatsBinder {
+        binds_any_stat(predicate, &self.binder(column_dtype))
+    }
+
+    /// Binds the statistics that `predicate` reads to the fields of the table, where `predicate`
+    /// is a pruning predicate over a column of `column_dtype`. A statistic the table does not
+    /// store is bound as missing.
+    ///
+    /// The result is evaluated with [`ZoneMap::prune_lowered`](super::ZoneMap::prune_lowered).
+    pub fn lower_stats(
+        &self,
+        column_dtype: &DType,
+        predicate: BoundExpression,
+    ) -> VortexResult<BoundExpression> {
+        bind_stats(predicate, &self.binder(column_dtype))
+    }
+
+    fn binder<'a>(&'a self, column_dtype: &'a DType) -> ZoneMapStatsBinder<'a> {
+        ZoneMapStatsBinder {
             column_dtype,
             table_dtype: &self.table_dtype,
             aggregate_fns: &self.aggregate_fns,
-        };
-        binds_any_stat(predicate, &binder)
+        }
     }
 }

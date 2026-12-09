@@ -82,7 +82,7 @@ fn zoned_plan(
     zone_len: NonZeroUsize,
     aggregates: Arc<[AggregateFnRef]>,
 ) -> PlanRef {
-    ZonedPlan::new(data, zones, zone_len.get() as u64, aggregates).into_plan()
+    ZonedPlan::new(data, zones, zone_len.get(), aggregates).into_plan()
 }
 
 #[test]
