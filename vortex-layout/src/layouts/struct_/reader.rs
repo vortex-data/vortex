@@ -256,12 +256,13 @@ impl StructReader {
 
         // Expansion can turn `$.a.b` into `mask($.a, is_not_null($)).b`. Optimizing moves the
         // field read below the mask so the partition reads only `a.b`. The scan has already
-        // declared its dtype, so keep the expanded expression if optimization changes it. The
-        // expanded expression itself can differ: `$.f` of a nullable root is nullable, so its
-        // fields only regain their declared nullability once the partitions step into them.
+        // declared its dtype, so keep the expanded expression if optimization changes it.
+        // `$.f` of a nullable root is nullable, so the optimizer sees wider field dtypes than
+        // the partitions read once they step into the fields. Compare the dtype that the
+        // partitions produce, with every field read at its declared dtype.
         let mut expr = if self.dtype().is_nullable()
             && let Some(optimized) = expanded.try_optimize_recursive()?
-            && optimized.dtype() == expr.dtype()
+            && with_declared_fields(&optimized, self.dtype())?.dtype() == expr.dtype()
         {
             optimized
         } else {
@@ -456,6 +457,29 @@ fn make_struct_item_annotator(
         }
         free_fields(expr).into_iter().map(Item::Field).collect()
     }
+}
+
+/// Rebinds `expr` against the non-nullable form of the nullable struct `root_dtype`, so that each
+/// `$.f` has the declared dtype of field `f`, as it does once the partitions step into the fields.
+fn with_declared_fields(
+    expr: &BoundExpression,
+    root_dtype: &DType,
+) -> VortexResult<BoundExpression> {
+    let root = BoundExpression::new_root(root_dtype.as_nonnullable());
+    Ok(expr
+        .clone()
+        .transform_down(|node| {
+            if node.is_root() {
+                Ok(Transformed {
+                    value: root.clone(),
+                    changed: true,
+                    order: TraversalOrder::Skip,
+                })
+            } else {
+                Ok(Transformed::no(node))
+            }
+        })?
+        .into_inner())
 }
 
 fn step_into_struct_field(
@@ -793,6 +817,7 @@ mod tests {
     use vortex_functions::expr::is_null;
     use vortex_functions::expr::select;
     use vortex_functions::expr::select_exclude;
+    use vortex_functions::expr::zip_expr;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
@@ -1857,6 +1882,23 @@ mod tests {
             Nullability::Nullable,
         );
         let expr = cast(input, target.clone()).bind(reader.dtype())?;
+        let future = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        assert_eq!(block_on(|_| future)?.dtype(), &target);
+        Ok(())
+    }
+
+    #[rstest]
+    fn test_zip_with_nullable_fields_over_nullable_struct(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) -> VortexResult<()> {
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let field = DType::Primitive(PType::I32, Nullability::Nullable);
+        let target = DType::struct_(
+            ["a", "b", "c"].map(|name| (name, field.clone())),
+            Nullability::Nullable,
+        );
+        let expr =
+            zip_expr(lit(true), root(), cast(root(), target.clone())).bind(reader.dtype())?;
         let future = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
         assert_eq!(block_on(|_| future)?.dtype(), &target);
         Ok(())
