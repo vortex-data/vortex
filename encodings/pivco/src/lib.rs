@@ -63,9 +63,14 @@ use vortex_array::arrays::filter::FilterExecuteAdaptor;
 use vortex_array::arrays::slice::SliceReduceAdaptor;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::scalar_fn::builtin::cast::CastExecuteAdaptor;
+use vortex_array::scalar_fn::builtin::cast::CastReduceAdaptor;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::compare::CompareExecuteAdaptor;
 use vortex_array::session::SessionRegisterExt;
+use vortex_functions::between::Between;
+use vortex_functions::between::BetweenExecuteAdaptor;
 use vortex_session::VortexSession;
 
 /// Registers the `vortex.pivco` encoding, its slice rule and its filter, take and compare
@@ -74,9 +79,12 @@ pub fn initialize(session: &VortexSession) {
     session.register_array(Pivco, Pivco);
     let kernels = session.kernels();
     kernels.register_reduce_parent_rule(Slice, Pivco, const { &SliceReduceAdaptor(Pivco) });
+    kernels.register_reduce_parent_rule(Cast, Pivco, const { &CastReduceAdaptor(Pivco) });
+    kernels.register_execute_parent_kernel(Cast.id(), Pivco, CastExecuteAdaptor(Pivco));
     kernels.register_execute_parent_kernel(Filter.id(), Pivco, FilterExecuteAdaptor(Pivco));
     kernels.register_execute_parent_kernel(Dict.id(), Pivco, TakeExecuteAdaptor(Pivco));
     kernels.register_execute_parent_kernel(Compare.id(), Pivco, CompareExecuteAdaptor(Pivco));
+    kernels.register_execute_parent_kernel(Between.id(), Pivco, BetweenExecuteAdaptor(Pivco));
 }
 
 #[cfg(test)]
