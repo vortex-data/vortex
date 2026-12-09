@@ -1453,6 +1453,7 @@ fn test_expr_from_df_array_length(test_schema: Schema) -> DFResult<()> {
 #[case::time32_s(DataType::Time32(ArrowTimeUnit::Second), true)]
 #[case::time64_ns(DataType::Time64(ArrowTimeUnit::Nanosecond), true)]
 // Unsupported types
+#[case::fixed_size_binary(DataType::FixedSizeBinary(3), false)]
 #[case::list(
     DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
     false
@@ -1526,6 +1527,11 @@ fn test_can_be_pushed_down_column_supported(test_schema: Schema) -> DFResult<()>
 #[rstest]
 #[case::interval(DataType::Interval(IntervalUnit::YearMonth))]
 #[case::fixed_size_binary(DataType::FixedSizeBinary(16))]
+#[case::list_of_fixed_size_binary(DataType::List(Arc::new(Field::new(
+    "item",
+    DataType::FixedSizeBinary(3),
+    true,
+))))]
 #[case::decimal32(DataType::Decimal32(1, 2))]
 #[case::decimal64(DataType::Decimal64(1, 2))]
 #[case::decimal128(DataType::Decimal128(1, 2))]
@@ -3064,6 +3070,37 @@ fn test_get_field_on_plugin_export_stays_in_datafusion(
     let expr = get_field_expr(source, path, &schema)?;
     let converter = DefaultExpressionConverter::new(session);
     assert!(converter.try_convert(&expr, &schema)?.is_none());
+    Ok(())
+}
+
+#[rstest]
+#[case::is_null(false)]
+#[case::equality(true)]
+fn test_fixed_size_binary_extension_storage_predicates_stay_in_datafusion(
+    #[case] equality: bool,
+) -> anyhow::Result<()> {
+    let session = VortexSession::default();
+    session.dtypes().register(AnyStorage);
+    let bytes = DType::FixedSizeBinary(3, Nullability::Nullable);
+    let storage = DType::struct_(
+        [("a", bytes.clone()), ("b", bytes)],
+        Nullability::NonNullable,
+    );
+    let holder = DType::Extension(AnyStorage::dtype(storage)?);
+    let holder_field = session.arrow().to_arrow_field("holder", &holder)?;
+    let schema = Schema::new(vec![holder_field]);
+    let source: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("holder", 0));
+    let left = get_field_expr(Arc::clone(&source), &["a"], &schema)?;
+    let predicate: Arc<dyn PhysicalExpr> = if equality {
+        let right = get_field_expr(source, &["b"], &schema)?;
+        Arc::new(df_expr::BinaryExpr::new(left, DFOperator::Eq, right))
+    } else {
+        Arc::new(df_expr::IsNullExpr::new(left))
+    };
+    let converter = DefaultExpressionConverter::new(session);
+
+    assert!(converter.try_convert(&predicate, &schema)?.is_none());
+
     Ok(())
 }
 

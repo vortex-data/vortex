@@ -39,7 +39,6 @@ use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_physical_plan::metrics::MetricBuilder;
 use datafusion_physical_plan::metrics::MetricCategory;
 use object_store::ObjectStore;
-use vortex::expr::Expression;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::layout::LayoutReader;
 use vortex::layout::scan::metrics::ScanMetrics;
@@ -65,6 +64,8 @@ use crate::persistent::pruning::FilePruningCache;
 use crate::persistent::pruning::FilePruningStatistics;
 use crate::persistent::reader::DefaultVortexReaderFactory;
 use crate::persistent::reader::VortexReaderFactory;
+use crate::v2::dynamic_filters::DynamicFilterParts;
+use crate::v2::residual::register_residual_predicate;
 
 /// File scan implementation for reading one or more `.vortex` files.
 ///
@@ -167,9 +168,7 @@ use crate::persistent::reader::VortexReaderFactory;
 /// - when disabled, `VortexSource` still keeps the full predicate for
 ///   DataFusion file pruning, but reports filters as not pushed down so
 ///   DataFusion evaluates them after the scan,
-/// - when enabled, supported filters are pushed into the Vortex scan. If file
-///   adaptation requires residual filtering, DataFusion filters raw scan batches
-///   before the final projection and limit.
+/// - when enabled, every filter except a dynamic one is reported as pushed down.
 ///
 /// # Observability
 ///
@@ -223,8 +222,8 @@ pub struct VortexSource {
     /// The chunks in flight that the V2 scans of all partitions share: about four per core.
     chunk_budget: ChunkBudget,
     /// The Vortex expression of each dynamic filter of the predicate, keyed by the filter.
-    dynamic_filters: Arc<DashMap<DynamicFilterKey, Expression>>,
-    expression_converter: Arc<dyn ExpressionConverter>,
+    dynamic_filters: Arc<DashMap<DynamicFilterKey, DynamicFilterParts>>,
+    pub(crate) expression_converter: Arc<dyn ExpressionConverter>,
     pub(crate) vortex_reader_factory: Option<Arc<dyn VortexReaderFactory>>,
     pub(crate) ordered: bool,
     vx_metrics_registry: Arc<dyn MetricsRegistry>,
@@ -284,6 +283,9 @@ impl VortexSource {
         let indices = (0..full_schema.fields().len()).collect::<Vec<_>>();
         let projection = ProjectionExprs::from_indices(&indices, full_schema);
         let expression_converter = Arc::new(DefaultExpressionConverter::new(session.clone()));
+        // A V2 scan evaluates the dynamic filter conjuncts that Vortex cannot convert as residual
+        // predicates, which execute in this session.
+        register_residual_predicate(&session);
 
         let vx_metrics_registry = Arc::new(DefaultMetricsRegistry::default());
         let scan_metrics = ScanMetrics::new(vx_metrics_registry.as_ref());
@@ -718,22 +720,16 @@ impl FileSource for VortexSource {
         let supported_filters = filters
             .into_iter()
             .map(|expr| {
-                if self.options.scan_v2
-                    && DynamicFilterTracking::classify(&expr).contains_dynamic_filter()
-                {
-                    dynamic.push(Arc::clone(&expr));
-                    Ok(PushedDownPredicate::unsupported(expr))
-                } else if self
-                    .expression_converter
-                    .try_convert(&expr, self.table_schema.table_schema())?
-                    .is_some()
-                {
-                    Ok(PushedDownPredicate::supported(expr))
+                if DynamicFilterTracking::classify(&expr).contains_dynamic_filter() {
+                    if self.options.scan_v2 {
+                        dynamic.push(Arc::clone(&expr));
+                    }
+                    PushedDownPredicate::unsupported(expr)
                 } else {
-                    Ok(PushedDownPredicate::unsupported(expr))
+                    PushedDownPredicate::supported(expr)
                 }
             })
-            .collect::<DFResult<Vec<_>>>()?;
+            .collect::<Vec<_>>();
 
         if dynamic.is_empty()
             && supported_filters
@@ -824,6 +820,7 @@ mod tests {
     use object_store::memory::InMemory;
     use rstest::rstest;
     use vortex::VortexSessionDefault;
+    use vortex::expr::Expression;
 
     use super::*;
     use crate::convert::exprs::ProcessedProjection;

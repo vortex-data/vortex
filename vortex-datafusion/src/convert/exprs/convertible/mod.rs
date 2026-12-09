@@ -113,9 +113,14 @@ impl<'a> ConvertibleCtx<'a> {
         }
     }
 
-    /// Resolve an Arrow field through the session registry; unknown types are unsupported.
+    /// Resolve an Arrow field through the session registry for native pushdown.
     pub fn arrow_dtype(&self, field: &Field) -> DFResult<Option<DType>> {
-        Ok(self.session.arrow().from_arrow_field(field).ok())
+        Ok(self
+            .session
+            .arrow()
+            .from_arrow_field(field)
+            .ok()
+            .filter(can_push_down_dtype))
     }
 
     /// Determine a converted expression's dtype in the current input or lambda scope.
@@ -237,6 +242,37 @@ impl<'a> ConvertibleCtx<'a> {
                     error.with_context(format!("Failed to convert literal {literal}")),
                 ))
             })
+    }
+}
+
+/// Check the logical dtype independently of whether Arrow can transport it.
+pub(super) fn can_push_down_dtype(dtype: &DType) -> bool {
+    !contains_fixed_size_binary(dtype)
+}
+
+/// Inspect logical children but leave extension storage opaque.
+fn contains_fixed_size_binary(dtype: &DType) -> bool {
+    match dtype {
+        DType::FixedSizeBinary(..) => true,
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => {
+            contains_fixed_size_binary(element)
+        }
+        DType::Struct(fields, _) => fields.field_dtypes().any(contains_fixed_size_binary),
+        DType::Map(map, _) => {
+            contains_fixed_size_binary(&map.key_dtype())
+                || contains_fixed_size_binary(&map.value_dtype())
+        }
+        DType::Union(variants, _) => variants
+            .variants()
+            .any(|variant| contains_fixed_size_binary(&variant)),
+        DType::Null
+        | DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::Utf8(_)
+        | DType::Binary(_)
+        | DType::Variant(_)
+        | DType::Extension(_) => false,
     }
 }
 

@@ -86,6 +86,19 @@ impl ArrayPlugin for Patched {
         vec![bool_patches_id(), integer_patches_id(), float_patches_id()]
     }
 
+    fn serialized_id(
+        &self,
+        array: &ArrayRef,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<ArrayId>> {
+        let view = array
+            .as_opt::<Self>()
+            .ok_or_else(|| vortex_err!("Expected Patched array, got {}", array.encoding_id()))?;
+        let (wire_id, _) = view.strategy().to_wire();
+
+        Ok(Some(wire_id))
+    }
+
     fn serialize(
         &self,
         array: &ArrayRef,

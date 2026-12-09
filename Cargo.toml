@@ -15,6 +15,7 @@ members = [
     "vortex-cloud",
     "vortex-array",
     "vortex-functions",
+    "vortex-aggregates",
     "vortex-expr",
     "vortex-extensions/vortex-temporal",
     "vortex-arrow",
@@ -254,7 +255,7 @@ rstest = "0.26.1"
 rstest_reuse = "0.7.0"
 rustc-hash = "2.1.1"
 rustix = { version = "1.1", features = ["fs"] }
-serde = "1.0.221"
+serde = "1.0.228"
 serde_json = "1.0.138"
 serde_test = "1.0.176"
 sha2 = "0.11.0"
@@ -305,6 +306,7 @@ zstd = { version = "0.14.3", default-features = false, features = [
 
 # BEGIN crates published by this project
 vortex = { version = "0.1.0", path = "./vortex" }
+vortex-aggregates = { version = "0.1.0", path = "./vortex-aggregates", default-features = false }
 vortex-alp = { version = "0.1.0", path = "./encodings/alp", default-features = false }
 vortex-array = { version = "0.1.0", path = "./vortex-array", default-features = false }
 vortex-array-macros = { version = "0.1.0", path = "./vortex-array-macros" }

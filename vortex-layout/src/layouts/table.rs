@@ -360,6 +360,7 @@ mod tests {
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
+    use crate::sequence::SequentialChunk;
     use crate::sequence::SequentialStreamAdapter;
     use crate::sequence::SequentialStreamExt;
     use crate::test::SESSION;
@@ -633,9 +634,8 @@ mod tests {
         );
 
         let layout = write(&dispatcher, list).await?;
-        let zoned = layout.as_::<Zoned>();
-        assert_eq!(zoned.zone_len(), 4);
-        assert_eq!(zoned.nzones(), 3);
+        assert_eq!(layout.as_::<Zoned>().zone_maps()[0].zone_len(), 4);
+        assert_eq!(layout.as_::<Zoned>().child_row_count(1), 3);
 
         let data = layout
             .slot(0)?
@@ -782,10 +782,9 @@ mod tests {
             )]),
             Nullability::NonNullable,
         );
-        let stream =
-            futures::stream::poll_fn(|_| -> Poll<Option<VortexResult<(SequenceId, ArrayRef)>>> {
-                panic!("panic while transposing table stream");
-            });
+        let stream = futures::stream::poll_fn(|_| -> Poll<Option<VortexResult<SequentialChunk>>> {
+            panic!("panic while transposing table stream");
+        });
         let strategy = TableStrategy::new(
             Arc::new(FlatLayoutStrategy::default()),
             Arc::new(FlatLayoutStrategy::default()),

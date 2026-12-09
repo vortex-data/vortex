@@ -52,13 +52,15 @@ impl Scheme for RunEndScheme {
         vec![RunEnd.id()]
     }
 
-    /// RunEnd ends (child 1) are monotonically increasing positions with all unique values.
-    /// Dict, RunEnd, RLE, and Sparse are all pointless on such data.
+    /// Dict is excluded on all children so dictionary encoding stays at the root for
+    /// filter/compute pushdown rather than getting inverted under RunEnd (values, child 0), and
+    /// because RunEnd ends (child 1) are monotonically increasing positions with all unique
+    /// values. RunEnd, RLE, and Sparse are also pointless on ends.
     fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
         vec![
             DescendantExclusion {
                 excluded: IntDictScheme.id(),
-                children: ChildSelection::One(1),
+                children: ChildSelection::All,
             },
             DescendantExclusion {
                 excluded: RunEndScheme.id(),

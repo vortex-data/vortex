@@ -14,7 +14,6 @@ pub use array::FixedSizeBinaryDataParts;
 pub use array::FixedSizeBinarySlots;
 
 pub(crate) mod compute;
-pub use compute::rules::FixedSizeBinaryMaskedValidityRule;
 
 mod vtable;
 pub use vtable::FixedSizeBinary;

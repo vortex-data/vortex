@@ -41,6 +41,14 @@ impl ArrayPlugin for WriteOnlyPrimitivePlugin {
         vec![self.id()]
     }
 
+    fn serialized_id(
+        &self,
+        _array: &ArrayRef,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<ArrayId>> {
+        Ok(Some(self.serialized_id))
+    }
+
     fn serialize(
         &self,
         array: &ArrayRef,
@@ -118,11 +126,19 @@ fn serialization_checks_only_write_ids(
         .register(WriteOnlyPrimitivePlugin { serialized_id });
     let array = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
 
+    let id_result = session.array_serialized_id(&array);
     let result = session.array_serialize(&array);
     if accepted {
+        assert_eq!(id_result?, Some(serialized_id));
         assert_eq!(result?.unwrap().serialized_id, serialized_id);
         assert!(!session.arrays().registry().contains_key(&serialized_id));
     } else {
+        let id_error = id_result.expect_err("only declared write IDs may be returned");
+        assert!(
+            id_error
+                .to_string()
+                .contains("produced undeclared serialized ID")
+        );
         let error = result.expect_err("only declared write IDs may be returned");
         assert!(
             error

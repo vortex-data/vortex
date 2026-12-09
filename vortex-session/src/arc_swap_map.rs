@@ -132,6 +132,18 @@ impl<K: Eq + Hash, V, S: BuildHasher> ArcSwapMap<K, V, S> {
         });
     }
 
+    /// Retain only the entries specified by the predicate.
+    pub fn retain(&self, f: impl Fn(&K, &V) -> bool)
+    where
+        K: Clone,
+        V: Clone,
+        S: Clone,
+    {
+        self.modify(|map| {
+            map.retain(|k, v| f(k, v));
+        });
+    }
+
     /// Insert `value` under `key` only if no value is stored there yet.
     ///
     /// Returns `true` if `value` was inserted, or `false` if a value was already

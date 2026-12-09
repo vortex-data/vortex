@@ -36,8 +36,8 @@ It is the fastest and most extensible format for building data systems backed by
   - Apache-2.0 Licensed
 
 - **Integrations**
-  - Arrow, ClickHouse, DataFusion, DuckDB, Spark, Pandas, Polars, & more
-  - Apache Iceberg (coming soon)
+  - Arrow, ClickHouse, DataFusion, DuckDB, Hugging Face Datasets, Pandas, Polars, Spark, & more
+  - Apache Hudi, Apache Paimon, & Apache Iceberg (coming soon)
 
 > 🟢 **Development Status**: Library APIs may change from version to version, but we now consider
 > the file format <ins>_stable_</ins>. From release 0.36.0, all future releases of Vortex should

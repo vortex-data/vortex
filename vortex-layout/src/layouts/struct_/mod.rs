@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! A layout that stores struct fields separately from the struct's validity.
+//!
+//! The child layout reads the stored field. The struct's validity can mask additional rows of
+//! that field in the query result.
+
 mod normalize;
 mod plugin;
+mod pruning;
 mod reader;
 pub mod writer;
 
@@ -141,6 +147,16 @@ impl Layout<Struct> {
         self.dtype()
             .as_struct_fields_opt()
             .vortex_expect("Struct layout dtype must be a struct")
+    }
+
+    /// Logical slot reserved for the struct's optional validity bitmap.
+    pub const fn validity_slot() -> usize {
+        0
+    }
+
+    /// Logical slot holding struct field `field_idx` (stable regardless of nullability).
+    pub const fn field_slot(field_idx: usize) -> usize {
+        field_idx + 1
     }
 
     /// Invokes `per_child` for fields selected by `field_mask`.
