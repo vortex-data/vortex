@@ -30,6 +30,7 @@ use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
 use vortex_array::test_harness::check_metadata;
+use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
@@ -323,7 +324,7 @@ fn rejects_malformed_input() -> VortexResult<()> {
         input.dtype().clone(),
         string.bytes().clone(),
         offsets,
-        vortex_array::validity::Validity::NonNullable,
+        Validity::NonNullable,
     )?
     .into_array();
     assert!(bad.execute::<VarBinViewArray>(&mut ctx).is_err());
@@ -334,7 +335,7 @@ fn rejects_malformed_input() -> VortexResult<()> {
             input.dtype().clone(),
             string.bytes().clone(),
             PrimitiveArray::from_iter(offsets).into_array(),
-            vortex_array::validity::Validity::NonNullable,
+            Validity::NonNullable,
         )?
         .into_array();
         assert!(
@@ -342,5 +343,32 @@ fn rejects_malformed_input() -> VortexResult<()> {
             "{offsets:?} must not serialize"
         );
     }
+    Ok(())
+}
+
+/// A `Utf8` array whose bytes are not UTF-8, as a corrupt file could hold, fails to decode
+/// whether it is decoded whole, filtered or taken, rather than producing an invalid array.
+#[rstest]
+#[case::invalid_byte(vec![0xff, b'a'], vec![0u32, 1, 2])]
+#[case::split_character(vec![0xc3, 0xa9], vec![0u32, 1, 2])]
+fn rejects_invalid_utf8(#[case] bytes: Vec<u8>, #[case] offsets: Vec<u32>) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let bytes = PivcoBytes::encode_with_options(
+        PrimitiveArray::new(Buffer::from(bytes), Validity::NonNullable).as_view(),
+        SMALL_BLOCKS,
+        &mut ctx,
+    )?;
+    let array = PivcoString::try_new(
+        DType::Utf8(Nullability::NonNullable),
+        bytes.into_array(),
+        PrimitiveArray::new(Buffer::from(offsets), Validity::NonNullable).into_array(),
+        Validity::NonNullable,
+    )?
+    .into_array();
+    assert!(array.clone().execute::<VarBinViewArray>(&mut ctx).is_err());
+    let filtered = array.filter(Mask::from_indices(2, vec![0]))?;
+    assert!(filtered.execute::<VarBinViewArray>(&mut ctx).is_err());
+    let taken = array.take(PrimitiveArray::from_iter([0u32]).into_array())?;
+    assert!(taken.execute::<VarBinViewArray>(&mut ctx).is_err());
     Ok(())
 }

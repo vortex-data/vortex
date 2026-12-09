@@ -52,6 +52,7 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
+use vortex_mask::Mask;
 use vortex_session::registry::CachedId;
 
 use crate::ByteOptions;
@@ -293,6 +294,14 @@ impl VTable for PivcoString {
             .execute::<PrimitiveArray>(ctx)?
             .into_buffer::<u8>();
         let mask = view.pivco_string_validity().execute_mask(view.len(), ctx)?;
+        if view.dtype().is_utf8() {
+            validate_utf8_rows(
+                &bytes,
+                view.len(),
+                |i| rebased[i].as_()..rebased[i + 1].as_(),
+                &mask,
+            )?;
+        }
         let mut builder = VarBinViewBuilder::with_capacity_in(
             view.dtype().clone(),
             view.len(),
@@ -358,6 +367,36 @@ fn varbin_scalar(bytes: ByteBuffer, dtype: &DType) -> VortexResult<Scalar> {
 
 /// Executes the `offsets` child, validates monotonicity and bounds, and returns
 /// `(first, last, rebased_u64)` in a single pass and allocation.
+/// Checks that every valid row of a `Utf8` array, `row(i)` of `bytes`, is valid UTF-8.
+///
+/// The bytes come from a file, so decoding them must not trust that they are UTF-8. When the
+/// whole buffer is UTF-8, each valid row only has to start and end on a character boundary.
+pub(crate) fn validate_utf8_rows(
+    bytes: &[u8],
+    len: usize,
+    row: impl Fn(usize) -> Range<usize>,
+    mask: &Mask,
+) -> VortexResult<()> {
+    if mask.all_false() || bytes.is_ascii() {
+        return Ok(());
+    }
+    let is_boundary = |at: usize| at == bytes.len() || (bytes[at] as i8) >= -0x40;
+    let whole = simdutf8::basic::from_utf8(bytes).is_ok();
+    for i in 0..len {
+        if !mask.value(i) {
+            continue;
+        }
+        let range = row(i);
+        let valid = if whole {
+            is_boundary(range.start) && is_boundary(range.end)
+        } else {
+            simdutf8::basic::from_utf8(&bytes[range]).is_ok()
+        };
+        vortex_ensure!(valid, "PivcoStringArray row {i} is not valid UTF-8");
+    }
+    Ok(())
+}
+
 fn widen_and_rebase_offsets(
     offsets: &ArrayRef,
     bytes_len: usize,

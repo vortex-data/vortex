@@ -42,6 +42,7 @@ use super::PivcoString;
 use super::PivcoStringArrayExt;
 use super::PivcoStringArraySlotsExt;
 use super::row_ranges;
+use super::validate_utf8_rows;
 use super::widen_offsets;
 use crate::PivcoBytes;
 use crate::array::map_pivco_err;
@@ -256,6 +257,9 @@ fn gather(
         Ok((scratch, spans))
     })?;
     let mask = validity.execute_mask(n, ctx)?;
+    if dtype.is_utf8() {
+        validate_utf8_rows(&scratch, n, |i| spans[i].clone(), &mask)?;
+    }
     if scratch.len() <= u32::MAX as usize {
         let mut views = BufferMut::<BinaryView>::with_capacity_in(n, ctx.allocator().clone());
         let mut has_outlined = false;
@@ -280,7 +284,7 @@ fn gather(
         let out_validity = Validity::from_mask(mask, dtype.nullability());
         // SAFETY: Every valid view either inlines `<= 12` bytes or points to a valid slice in
         // `buffers[0]`, null views are `BinaryView::empty_view()`, `out_validity` matches `mask`,
-        // and UTF-8 validity is inherited from `PivcoString`.
+        // and every valid `Utf8` row was checked by `validate_utf8_rows` above.
         return Ok(unsafe {
             VarBinViewArray::new_unchecked(views.freeze(), buffers, dtype, out_validity)
         }

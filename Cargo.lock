@@ -12245,6 +12245,7 @@ dependencies = [
  "prost 0.14.6",
  "rand 0.10.4",
  "rstest",
+ "simdutf8",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
