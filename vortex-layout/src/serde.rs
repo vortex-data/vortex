@@ -336,7 +336,6 @@ mod tests {
     use crate::LayoutId;
     use crate::LayoutPlugin;
     use crate::LayoutPluginRef;
-    use crate::layouts::struct_::StructLayout;
     use crate::LayoutRef;
     use crate::LayoutSerialization;
     use crate::VTable;
@@ -346,6 +345,7 @@ mod tests {
     use crate::layouts::flat::FlatLayout;
     use crate::layouts::foreign::foreign_serialization;
     use crate::layouts::foreign::new_foreign_layout;
+    use crate::layouts::struct_::StructLayout;
     use crate::segments::SegmentId;
     use crate::session::LayoutSession;
     use crate::session::LayoutSessionExt;
