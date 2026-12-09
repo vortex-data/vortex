@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! [`VarBinAdaptor`]: `Utf8` and `Binary` arrays whose row bytes are a [`PivcoBytes`] child.
+//! [`VarBinAdaptor`]: `Utf8` and `Binary` arrays whose row bytes are stored in a `u8` child array.
 //!
-//! The rows' bytes are stored back to back in a `u8` child, which [`VarBinAdaptor::encode`] codes
-//! with [`PivcoBytes`], and the row boundaries in an integer `offsets` child, which the cascading
-//! compressor compresses further. Null rows store no bytes.
+//! The rows' bytes are stored back to back in an arbitrary `u8` child (for example a compressed
+//! byte encoding such as `vortex.pivco` or `vortex.zstd`), and the row boundaries in an integer
+//! `offsets` child, which the cascading compressor compresses further. Null rows store no bytes.
 
 use std::fmt::Display;
 use std::fmt::Formatter;
