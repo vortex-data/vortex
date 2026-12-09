@@ -79,7 +79,7 @@ fn map_pivco_err(e: pivco::Error) -> vortex_error::VortexError {
     vortex_err!("{e}")
 }
 
-/// The serialized and in-memory [`ArrayId`] of [`Pivco`] (`"vortex.pow2bin"`).
+/// The serialized and in-memory [`ArrayId`] of [`Pow2Bin`] (`"vortex.pow2bin"`).
 pub fn pow2bin_id() -> ArrayId {
     static ID: CachedId = CachedId::new("vortex.pow2bin");
     *ID
@@ -105,7 +105,7 @@ pub struct Pow2BinMetadata {
     pub has_validity: bool,
 }
 
-/// A [`Pivco`]-encoded Vortex array.
+/// A [`Pow2Bin`]-encoded Vortex array.
 pub type Pow2BinArray = Array<Pow2Bin>;
 
 /// Child slots of a [`Pow2BinArray`].
