@@ -632,7 +632,9 @@ fn test_vortex_scan_zoned_timestamp_filters() -> Result<()> {
         TimeUnit::Microseconds,
         Some("America/New_York".into()),
     );
-    let file = RUNTIME.block_on(write_vortex_file([("t", timestamps.into_array())].into_iter()));
+    let file = RUNTIME.block_on(write_vortex_file(
+        [("t", timestamps.into_array())].into_iter(),
+    ));
     let path = file.path().to_string_lossy();
 
     let result = query_i64_column(
