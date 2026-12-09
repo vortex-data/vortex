@@ -56,14 +56,20 @@ use crate::schemes::integer::SparseScheme;
 
 /// Shared descendant exclusion rules for RLE schemes.
 ///
-/// RLE indices (child 1) and offsets (child 2) are monotonically increasing positions with all
-/// unique values. Dict and Sparse are pointless on such data. Self-exclusion already prevents
-/// RLE on RLE children.
+/// Dict is excluded on all children so dictionary encoding stays at the root for filter/compute
+/// pushdown rather than getting inverted under RLE (values, child 0), and because RLE indices
+/// (child 1) and offsets (child 2) are monotonically increasing positions with all unique values.
+/// Sparse is also pointless on indices and offsets. Self-exclusion already prevents RLE on RLE
+/// children.
 fn rle_descendant_exclusions() -> Vec<DescendantExclusion> {
     vec![
         DescendantExclusion {
             excluded: IntDictScheme.id(),
-            children: ChildSelection::Many(&[1, 2]),
+            children: ChildSelection::All,
+        },
+        DescendantExclusion {
+            excluded: FloatDictScheme.id(),
+            children: ChildSelection::All,
         },
         // RLE indices count up within each chunk, so Delta packs them into a few bits. RunEnd
         // over them would run-length encode already run-length encoded data, which every RLE
