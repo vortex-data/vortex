@@ -375,20 +375,28 @@ impl Matcher for AnyList {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::sync::LazyLock;
 
     use futures::stream;
     use rstest::rstest;
+    use vortex_aggregates::max::Max;
+    use vortex_aggregates::min::Min;
+    use vortex_aggregates::null_count::NullCount;
     use vortex_array::ArrayContext;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::AggregateFnVTableExt;
+    use vortex_array::aggregate_fn::EmptyOptions;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
+    use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSession;
     use vortex_session::VortexSession;
 
@@ -396,6 +404,9 @@ mod tests {
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::table::TableStrategy;
+    use crate::layouts::zoned::Zoned;
+    use crate::layouts::zoned::writer::ZonedLayoutOptions;
+    use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
@@ -403,6 +414,8 @@ mod tests {
     use crate::test::FailingStrategy;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    use crate::test::new_session;
+    use crate::test::read_zone_stats;
 
     fn layout_test_session() -> VortexSession {
         VortexSession::empty()
@@ -454,40 +467,58 @@ mod tests {
         .into_array()
     }
 
-    struct RecordingStrategy {
-        recorded: Arc<parking_lot::Mutex<Vec<Definedness>>>,
+    fn zoned_leaf() -> Arc<dyn LayoutStrategy> {
+        Arc::new(ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions {
+                block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
+                ..Default::default()
+            },
+        ))
     }
 
-    #[async_trait]
-    impl LayoutStrategy for RecordingStrategy {
-        async fn write_stream(
-            &self,
-            ctx: LayoutWriterContext,
-            segment_sink: SegmentSinkRef,
-            stream: SendableSequentialStream,
-            eof: SequencePointer,
-            session: &VortexSession,
-        ) -> VortexResult<LayoutRef> {
-            let dtype = stream.dtype().clone();
-            let recorded = Arc::clone(&self.recorded);
-            let stream = SequentialStreamAdapter::new(
-                dtype,
-                stream.map(move |item| {
-                    let chunk = item?;
-                    recorded.lock().push(chunk.definedness().clone());
-                    Ok(chunk)
-                }),
-            )
-            .sendable();
-            FlatLayoutStrategy::default()
-                .write_stream(ctx, segment_sink, stream, eof, session)
+    /// Write `array` through `strategy` on a single-threaded runtime, returning the layout and the
+    /// segments it was written to.
+    fn write_blocking<S: LayoutStrategy>(
+        strategy: S,
+        array: ArrayRef,
+    ) -> VortexResult<(LayoutRef, Arc<TestSegments>)> {
+        let (ptr, eof) = SequenceId::root().split();
+        let stream = array.to_array_stream().sequenced(ptr);
+        let segments = Arc::new(TestSegments::default());
+        let segments2 = Arc::clone(&segments);
+        let layout = block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            strategy
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    segments2,
+                    stream,
+                    eof,
+                    &session,
+                )
                 .await
-        }
+        })?;
+        Ok((layout, segments))
     }
 
-    /// The elements of a null list are stored but marked absent on the elements child stream.
-    #[tokio::test]
-    async fn elements_of_null_lists_are_absent() -> VortexResult<()> {
+    /// The per-zone minimum and maximum of a zoned elements layout.
+    fn zone_bounds(
+        elements: &LayoutRef,
+        segments: &Arc<TestSegments>,
+    ) -> VortexResult<(ArrayRef, ArrayRef)> {
+        assert!(elements.is::<Zoned>(), "{elements} has no zone map");
+        Ok((
+            read_zone_stats(elements, segments, &Min.bind(Default::default()))?,
+            read_zone_stats(elements, segments, &Max.bind(Default::default()))?,
+        ))
+    }
+
+    /// The elements of a null list are stored but absent, so the elements' zone map covers only
+    /// the elements of valid lists, and does not count the null list's null element.
+    #[test]
+    fn elements_of_null_lists_are_absent() -> VortexResult<()> {
         let list = ListArray::try_new(
             PrimitiveArray::from_option_iter([Some(1i32), Some(100), None, Some(2), Some(3)])
                 .into_array(),
@@ -497,27 +528,41 @@ mod tests {
         )?
         .into_array();
 
-        let recorded = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let strategy = ListLayoutStrategy::default().with_elements(Arc::new(RecordingStrategy {
-            recorded: Arc::clone(&recorded),
-        }));
-        let layout = write(&strategy, list).await?;
+        let (layout, segments) = write_blocking(
+            ListLayoutStrategy::default().with_elements(zoned_leaf()),
+            list,
+        )?;
 
-        assert_eq!(layout.children()?[0].row_count(), 5);
-        assert_eq!(
-            recorded.lock().as_slice(),
-            &[Definedness::try_new(
-                Mask::from_iter([true, false, false, true, true]),
-                Mask::new_true(5),
-            )?]
+        // The elements are stored unchanged, in zones `[1, 100, null]` and `[2, 3]`. In the first
+        // zone, only `1` is present.
+        let elements = &layout.children()?[0];
+        assert_eq!(elements.row_count(), 5);
+        let (min, max) = zone_bounds(elements, &segments)?;
+        let null_count = read_zone_stats(elements, &segments, &NullCount.bind(EmptyOptions))?;
+        let mut ctx = new_session().create_execution_ctx();
+        assert_arrays_eq!(
+            min,
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2)]),
+            &mut ctx
+        );
+        assert_arrays_eq!(
+            max,
+            PrimitiveArray::from_option_iter([Some(1i32), Some(3)]),
+            &mut ctx
+        );
+        assert_arrays_eq!(
+            null_count,
+            PrimitiveArray::from_option_iter([Some(0u64), Some(0)]),
+            &mut ctx
         );
         Ok(())
     }
 
-    /// A list under a nullable struct hands the struct's definedness on to the list writer, which
-    /// marks the elements of the struct's null rows absent.
-    #[tokio::test]
-    async fn list_under_nullable_struct_propagates_definedness_to_elements() -> VortexResult<()> {
+    /// A list zoned in its outer-row space under a nullable struct hands the struct's definedness on
+    /// to the list writer, whose elements' zone map covers only the elements of the struct's valid
+    /// rows.
+    #[test]
+    fn list_under_nullable_struct_aggregates_elements_of_valid_rows() -> VortexResult<()> {
         let list = ListArray::try_new(
             buffer![1i32, 60, 50, 2].into_array(),
             buffer![0u32, 1, 3, 4].into_array(),
@@ -530,25 +575,41 @@ mod tests {
         )?
         .into_array();
 
-        let recorded = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let recorded2 = Arc::clone(&recorded);
         let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
         let strategy = TableStrategy::new(Arc::clone(&flat), Arc::clone(&flat))
             .with_list_layout_factory(move |list_layout: ListLayoutStrategy| {
-                Arc::new(list_layout.with_elements(Arc::new(RecordingStrategy {
-                    recorded: Arc::clone(&recorded2),
-                }))) as Arc<dyn LayoutStrategy>
+                Arc::new(ZonedStrategy::new(
+                    list_layout.with_elements(zoned_leaf()),
+                    Arc::clone(&flat),
+                    ZonedLayoutOptions {
+                        block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
+                        ..Default::default()
+                    },
+                )) as Arc<dyn LayoutStrategy>
             });
-        let layout = write(&strategy, array).await?;
+        let (layout, segments) = write_blocking(strategy, array)?;
 
-        let list_layout = &layout.children()?[1];
+        // Skip the struct's validity child, then the list's zone map to reach the list layout.
+        let list_layout = Arc::clone(&layout.children()?[1]);
+        let list_layout = if list_layout.is::<Zoned>() {
+            Arc::clone(&list_layout.children()?[0])
+        } else {
+            list_layout
+        };
+        // The list in the struct's null row keeps its 60 and 50, but they are absent. The elements
+        // are in zones `[1, 60, 50]` and `[2]`.
         assert_eq!(list_layout.children()?[0].row_count(), 4);
-        assert_eq!(
-            recorded.lock().as_slice(),
-            &[Definedness::try_new(
-                Mask::from_iter([true, false, false, true]),
-                Mask::new_true(4),
-            )?]
+        let (min, max) = zone_bounds(&list_layout.children()?[0], &segments)?;
+        let mut ctx = new_session().create_execution_ctx();
+        assert_arrays_eq!(
+            min,
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2)]),
+            &mut ctx
+        );
+        assert_arrays_eq!(
+            max,
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2)]),
+            &mut ctx
         );
         Ok(())
     }

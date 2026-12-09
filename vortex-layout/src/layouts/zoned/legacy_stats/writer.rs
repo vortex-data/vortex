@@ -11,6 +11,7 @@ use futures::StreamExt as _;
 use parking_lot::Mutex;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -84,8 +85,15 @@ impl LayoutStrategy for LegacyStatsStrategy {
                 let session = compute_session.clone();
                 session.handle().spawn_cpu(move || {
                     let (sequence_id, chunk, defined) = item?.into_parts();
-                    let values =
-                        legacy_stat_values(&chunk, &stats, &mut session.create_execution_ctx())?;
+                    // The legacy stats all describe the logical values: the present rows, null where
+                    // they are undefined. The logical chunk is temporary, so the stats it caches
+                    // are not cached on the stored chunk.
+                    let batch = DefinedBatch::try_new(&chunk, &defined)?;
+                    let values = legacy_stat_values(
+                        batch.logical()?,
+                        &stats,
+                        &mut session.create_execution_ctx(),
+                    )?;
                     Ok::<_, VortexError>((sequence_id, chunk, defined, values))
                 })
             })

@@ -303,7 +303,8 @@ mod tests {
             eof: SequencePointer,
             session: &VortexSession,
         ) -> VortexResult<LayoutRef> {
-            // NB: A fresh context drops the nullable-ancestor flag that the struct writer set.
+            // NB: Drop parent definedness so the zone maps aggregate stored values like
+            // pre-0.89 files.
             let stored_ctx = LayoutWriterContext::new(ctx.array_ctx().clone());
             let stored_ctx = match self.layout {
                 ZoneMapLayout::Zoned => stored_ctx,
@@ -315,9 +316,18 @@ mod tests {
                     ]))
                 }
             };
+            let dtype = stream.dtype().clone();
+            let stored_stream = SequentialStreamAdapter::new(
+                dtype,
+                stream.map_ok(|chunk| {
+                    let (seq, array, _) = chunk.into_parts();
+                    SequentialChunk::fully_defined(seq, array)
+                }),
+            )
+            .sendable();
 
             self.zoned
-                .write_stream(stored_ctx, segment_sink, stream, eof, session)
+                .write_stream(stored_ctx, segment_sink, stored_stream, eof, session)
                 .await
         }
     }
