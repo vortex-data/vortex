@@ -101,6 +101,13 @@ pub trait ExtVTable: 'static + Sized + Send + Sync + Clone + Debug + Eq + Hash {
         Ok(())
     }
 
+    /// Whether this metadata permits a non-nullable dtype, provided its storage does too.
+    ///
+    /// Callers **must** pass metadata accepted by [`Self::validate_metadata`].
+    fn allows_non_nullable(_metadata: &Self::Metadata) -> bool {
+        true
+    }
+
     // Methods related to the extension scalar values.
 
     /// Checks that the storage value belongs to the extension type.

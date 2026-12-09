@@ -178,17 +178,24 @@ pub fn check_generated(
             .get(&dtype.id())
             .vortex_expect("the owning crate registered its dtype");
 
-        for nullability in [Nullability::NonNullable, Nullability::Nullable] {
-            let changed = dtype.with_nullability(nullability);
+        let forms = leaf
+            .dtype()
+            .try_as_nonnullable()
+            .into_iter()
+            .chain([leaf.dtype().as_nullable()]);
+        for changed in forms {
+            let changed = changed.as_extension();
             assert!(changed.eq_ignore_nullability(dtype));
             assert_eq!(
                 changed.storage_dtype(),
-                &dtype.storage_dtype().with_nullability(nullability)
+                &dtype
+                    .storage_dtype()
+                    .with_nullability(changed.nullability())
             );
             assert_eq!(changed.serialize_metadata()?, metadata);
             assert_eq!(
                 plugin.deserialize(&metadata, changed.storage_dtype().clone())?,
-                changed
+                *changed
             );
         }
     }

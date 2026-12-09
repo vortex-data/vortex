@@ -433,7 +433,7 @@ pub struct VisitedLayout<'a> {
 
 impl<'a> VisitedLayout<'a> {
     /// Returns the child types from the layout that the walk started at to this layout, one per
-    /// level (e.g. `[Field("a"), Auxiliary("zones")]`). Empty for the layout that the walk
+    /// level (e.g. `[Field("a"), Auxiliary("zones_0")]`). Empty for the layout that the walk
     /// started at.
     pub fn path(&self) -> &'a [LayoutChildType] {
         self.path

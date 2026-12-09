@@ -633,9 +633,8 @@ mod tests {
         );
 
         let layout = write(&dispatcher, list).await?;
-        let zoned = layout.as_::<Zoned>();
-        assert_eq!(zoned.zone_len(), 4);
-        assert_eq!(zoned.nzones(), 3);
+        assert_eq!(layout.as_::<Zoned>().zone_maps()[0].zone_len(), 4);
+        assert_eq!(layout.as_::<Zoned>().child_row_count(1), 3);
 
         let data = layout
             .slot(0)?

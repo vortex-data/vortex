@@ -137,11 +137,12 @@ impl ArrayPlugin for PivcoBytes {
 
         // `PivcoBytes::try_new` validates the geometry against `len` and, for host buffers, every
         // block offset.
-        let data = PivcoBytesData::try_new(
+        let data = PivcoBytesData::try_new_with_tree_bytes(
             block_size,
             offset,
             last_block_len,
             Arc::new(tree),
+            Arc::from(metadata.tree_bytes),
             buffers[0].clone(),
             buffers[1].clone(),
         )?;

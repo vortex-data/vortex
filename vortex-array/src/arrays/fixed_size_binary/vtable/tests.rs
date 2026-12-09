@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::any::Any;
+use std::ops::Range;
+use std::sync::Arc;
 use std::sync::LazyLock;
 
+use futures::future::BoxFuture;
 use rstest::rstest;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
@@ -19,6 +23,7 @@ use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use crate::assert_arrays_eq;
 use crate::buffer::BufferHandle;
+use crate::buffer::DeviceBuffer;
 use crate::compute::conformance::filter::test_filter_conformance;
 use crate::compute::conformance::mask::test_mask_conformance;
 use crate::compute::conformance::take::test_take_conformance;
@@ -189,6 +194,14 @@ fn slice() -> VortexResult<()> {
     Scalar::null(DType::FixedSizeBinary(2, Nullability::Nullable)),
     FixedSizeBinaryArray::from_option_iter([None::<&[u8]>; 3], 2),
 )]
+#[case::zero_width_value(
+    Scalar::fixed_size_binary(ByteBuffer::empty(), Nullability::NonNullable),
+    FixedSizeBinaryArray::from_iter([b""; 3], 0),
+)]
+#[case::zero_width_null(
+    Scalar::null(DType::FixedSizeBinary(0, Nullability::Nullable)),
+    FixedSizeBinaryArray::from_option_iter([None::<&[u8]>; 3], 0),
+)]
 fn constant_canonicalizes(
     #[case] scalar: Scalar,
     #[case] expected: FixedSizeBinaryArray,
@@ -198,6 +211,11 @@ fn constant_canonicalizes(
         .into_array()
         .execute::<FixedSizeBinaryArray>(&mut ctx)?;
     assert_eq!(array.dtype(), scalar.dtype());
+    assert!(
+        array
+            .buffer_handle()
+            .is_aligned_to(FixedSizeBinaryArray::required_alignment(array.byte_width()))
+    );
     assert_arrays_eq!(array, expected, &mut ctx);
     Ok(())
 }
@@ -285,4 +303,54 @@ fn structural_conformance(#[case] array: ArrayRef) {
     test_take_conformance(&array, &mut ctx);
     test_filter_conformance(&array, &mut ctx);
     test_mask_conformance(&array, &mut ctx);
+}
+
+#[test]
+fn scalar_at_on_device() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = BufferHandle::new_device(Arc::new(DeviceBytes(ByteBuffer::copy_from(b"abcdef"))));
+    let array = FixedSizeBinaryArray::try_new_handle(values, 3, Validity::NonNullable, 2)?;
+
+    assert_eq!(
+        array.into_array().execute_scalar(1, &mut ctx)?,
+        Scalar::fixed_size_binary(ByteBuffer::copy_from(b"def"), Nullability::NonNullable),
+    );
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct DeviceBytes(ByteBuffer);
+
+impl DeviceBuffer for DeviceBytes {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn alignment(&self) -> Alignment {
+        self.0.alignment()
+    }
+
+    fn copy_to_host_sync(&self, alignment: Alignment) -> VortexResult<ByteBuffer> {
+        Ok(self.0.clone().aligned(alignment))
+    }
+
+    fn copy_to_host(
+        &self,
+        alignment: Alignment,
+    ) -> VortexResult<BoxFuture<'static, VortexResult<ByteBuffer>>> {
+        let bytes = self.copy_to_host_sync(alignment)?;
+        Ok(Box::pin(async { Ok(bytes) }))
+    }
+
+    fn slice(&self, range: Range<usize>) -> Arc<dyn DeviceBuffer> {
+        Arc::new(Self(self.0.slice(range)))
+    }
+
+    fn aligned(self: Arc<Self>, alignment: Alignment) -> VortexResult<Arc<dyn DeviceBuffer>> {
+        Ok(Arc::new(Self(self.copy_to_host_sync(alignment)?)))
+    }
 }

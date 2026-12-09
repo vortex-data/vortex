@@ -59,7 +59,7 @@ static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "
 /// NaN; an exact `Stat::NaNCount` statistic shortcircuits the NaN scan in either direction. The
 /// same applies to extension arrays stored as floats.
 ///
-/// The result scalars have the non-nullable version of the array dtype.
+/// The result scalars use the non-nullable form of the array dtype when one exists.
 /// This will update the stats set of the array as a side effect.
 pub fn min_max(
     array: &ArrayRef,
@@ -92,10 +92,10 @@ pub fn min_max(
     let cached_min = array.statistics().get(Stat::Min).as_exact();
     let cached_max = array.statistics().get(Stat::Max).as_exact();
     if let Some((min, max)) = cached_min.zip(cached_max) {
-        let non_nullable_dtype = array.dtype().as_nonnullable();
+        let value_dtype = minmax_value_dtype(array.dtype());
         return Ok(Some(MinMaxResult {
-            min: min.cast(&non_nullable_dtype)?,
-            max: max.cast(&non_nullable_dtype)?,
+            min: min.cast(&value_dtype)?,
+            max: max.cast(&value_dtype)?,
         }));
     }
 
@@ -175,15 +175,13 @@ pub(crate) fn has_nan_values(dtype: &DType) -> bool {
     }
 }
 
-/// A non-nullable NaN scalar of `dtype`, a float or an extension type stored as a float.
+/// A NaN scalar of `dtype`, a float or an extension type stored as a float.
 ///
 /// Returns an error if an extension dtype rejects NaN.
 pub(crate) fn nan_scalar(dtype: &DType) -> VortexResult<Scalar> {
     if let DType::Extension(ext_dtype) = dtype {
-        return Scalar::try_extension_ref(
-            ext_dtype.with_nullability(Nullability::NonNullable),
-            nan_scalar(ext_dtype.storage_dtype())?,
-        );
+        let storage_nan = nan_scalar(ext_dtype.storage_dtype())?;
+        return Scalar::try_new(minmax_value_dtype(dtype), storage_nan.into_value());
     }
 
     Ok(match dtype.as_ptype() {
@@ -234,7 +232,8 @@ impl MinMaxResult {
 
 /// Compute the min and max of an array.
 ///
-/// Returns a nullable struct scalar `{min: T, max: T}` where `T` is the non-nullable input dtype.
+/// Returns a nullable struct scalar `{min: T, max: T}`, where `T` is the non-nullable form of the
+/// input dtype when one exists.
 /// The struct is null when the array is empty or all-null.
 ///
 /// NaN handling for float inputs is controlled by [`NumericalAggregateOpts`]: with `skip_nans` (the
@@ -297,18 +296,22 @@ impl MinMaxPartial {
     }
 }
 
-/// Creates the struct dtype `{min: T, max: T}` (nullable) used for min/max aggregate results.
+/// Creates the nullable struct dtype `{min: T, max: T}` used for min/max aggregate results.
 pub fn make_minmax_dtype(element_dtype: &DType) -> DType {
+    let value_dtype = minmax_value_dtype(element_dtype);
+
     DType::Struct(
-        StructFields::new(
-            NAMES.clone(),
-            vec![
-                element_dtype.as_nonnullable(),
-                element_dtype.as_nonnullable(),
-            ],
-        ),
+        StructFields::new(NAMES.clone(), vec![value_dtype.clone(), value_dtype]),
         Nullability::Nullable,
     )
+}
+
+fn minmax_value_dtype(dtype: &DType) -> DType {
+    if dtype.has_non_nullable_form() {
+        dtype.as_nonnullable()
+    } else {
+        dtype.clone()
+    }
 }
 
 fn minmax_supported_dtype(input_dtype: &DType) -> bool {
@@ -487,8 +490,7 @@ impl AggregateFnVTable for MinMax {
                     }
                     return Ok(());
                 }
-                let non_nullable_dtype = scalar.dtype().as_nonnullable();
-                let cast = scalar.cast(&non_nullable_dtype)?;
+                let cast = scalar.cast(&minmax_value_dtype(scalar.dtype()))?;
                 partial.merge(
                     args,
                     Some(MinMaxResult {

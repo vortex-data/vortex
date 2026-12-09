@@ -284,9 +284,8 @@ impl VTable for PivcoString {
         let array = require_child!(array, array.offsets(), PivcoStringSlots::OFFSETS => Primitive);
         require_validity!(array, PivcoStringSlots::VALIDITY_CHILD);
         let view = array.as_view();
-        let offsets = widen_offsets(view.offsets(), view.bytes().len(), ctx)?;
-        let first = offsets[0];
-        let last = offsets[offsets.len() - 1];
+        let (first, last, rebased) =
+            widen_and_rebase_offsets(view.offsets(), view.bytes().len(), ctx)?;
         // Decodes only the blocks of the bytes the rows span.
         let bytes = view
             .bytes()
@@ -294,7 +293,6 @@ impl VTable for PivcoString {
             .execute::<PrimitiveArray>(ctx)?
             .into_buffer::<u8>();
         let mask = view.pivco_string_validity().execute_mask(view.len(), ctx)?;
-        let rebased: Vec<u64> = offsets.iter().map(|&o| (o - first) as u64).collect();
         let mut builder = VarBinViewBuilder::with_capacity_in(
             view.dtype().clone(),
             view.len(),
@@ -356,6 +354,41 @@ fn varbin_scalar(bytes: ByteBuffer, dtype: &DType) -> VortexResult<Scalar> {
         DType::Binary(nullability) => Ok(Scalar::binary(bytes, *nullability)),
         _ => vortex_bail!("PivcoString scalar of dtype {dtype}"),
     }
+}
+
+/// Executes the `offsets` child, validates monotonicity and bounds, and returns
+/// `(first, last, rebased_u64)` in a single pass and allocation.
+fn widen_and_rebase_offsets(
+    offsets: &ArrayRef,
+    bytes_len: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<(usize, usize, Vec<u64>)> {
+    let offsets = offsets.clone().execute::<PrimitiveArray>(ctx)?;
+    let (first, last, rebased) = match_each_integer_ptype!(offsets.ptype(), |P| {
+        let slice = offsets.as_slice::<P>();
+        let Some(&first_raw) = slice.first() else {
+            vortex_bail!("PivcoString offsets must not be empty");
+        };
+        let first_i128: i128 = first_raw.as_();
+        let first = usize::try_from(first_i128)
+            .map_err(|_| vortex_err!("PivcoString offset {first_i128} out of range"))?;
+        let mut prev = first;
+        let mut out = Vec::with_capacity(slice.len());
+        for &v in slice {
+            let vi: i128 = v.as_();
+            let cur = usize::try_from(vi)
+                .map_err(|_| vortex_err!("PivcoString offset {vi} out of range"))?;
+            vortex_ensure!(cur >= prev, "PivcoString offsets must not decrease");
+            prev = cur;
+            out.push((cur - first) as u64);
+        }
+        (first, prev, out)
+    });
+    vortex_ensure!(
+        first <= last && last <= bytes_len,
+        "PivcoString offset {last} exceeds the {bytes_len} bytes of its bytes child"
+    );
+    Ok((first, last, rebased))
 }
 
 /// Executes the `offsets` child and widens it, checking that the offsets do not decrease and stay

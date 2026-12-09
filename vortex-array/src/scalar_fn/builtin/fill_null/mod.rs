@@ -25,6 +25,7 @@ use crate::arrays::Extension;
 use crate::arrays::Primitive;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::VarBinView;
+use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::kernel::SupportsFn;
 use crate::optimizer::ArrayOptimizer;
@@ -40,6 +41,7 @@ use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
+use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::is_not_null_node;
 
 /// An expression that replaces null values in the input with a fill value.
@@ -61,8 +63,12 @@ impl FillNull {
             input.eq_ignore_nullability(fill_value),
             "fill_null requires input and fill value to have the same base type, got {input} and {fill_value}"
         );
-
-        Ok(input.with_nullability(fill_value.nullability()))
+        if fill_value.is_nullable() {
+            return Ok(input.as_nullable());
+        }
+        input
+            .try_as_nonnullable()
+            .ok_or_else(|| vortex_err!("fill_null cannot make {input} non-nullable"))
     }
 
     /// Returns whether fill_null can execute inputs of `dtype`.
@@ -133,6 +139,11 @@ impl ScalarFnVTable for FillNull {
     ) -> VortexResult<ArrayRef> {
         let input = args.get(0)?;
         let fill_value = args.get(1)?;
+        // A non-nullable input has no nulls to fill. Return it without evaluating the fill, as
+        // `simplify` does, so that a fill that would fail cannot fail only when unoptimized.
+        if !input.dtype().is_nullable() {
+            return input.cast(Self::output_dtype(input.dtype(), fill_value.dtype())?);
+        }
         // Parent kernels decline a fill that is not already constant. Materialize it here so a
         // lazy scalar, such as a literal `ScalarFnArray`, can still fill nulls.
         let fill_was_lazy = !fill_value.is::<Constant>();
@@ -200,10 +211,16 @@ impl ScalarFnVTable for FillNull {
         node: &T,
     ) -> VortexResult<Option<T>> {
         let child = node.child(0);
-        if !child.node_dtype()?.is_nullable() {
+        let child_dtype = child.node_dtype()?;
+        if child_dtype.is_nullable() {
+            return Ok(None);
+        }
+        // A nullable fill makes the result nullable even though the input has no nulls to fill.
+        let output_dtype = Self::output_dtype(&child_dtype, &node.child(1).node_dtype()?)?;
+        if output_dtype == child_dtype {
             return Ok(Some(child));
         }
-        Ok(None)
+        Ok(Some(node.new_node(Cast.bind(output_dtype), &[child])?))
     }
 
     fn validity<T: ReduceNode>(
@@ -307,11 +324,36 @@ fn fill_null_canonical(
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
 
     use super::FillNull;
+    use crate::IntoArray;
+    use crate::VortexSessionExecute;
+    use crate::arrays::BoolArray;
+    use crate::assert_arrays_eq;
+    use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
+    use crate::dtype::Nullability::NonNullable;
     use crate::dtype::Nullability::Nullable;
     use crate::dtype::PType;
+
+    /// The expression optimizer simplifies `fill_null(x, fill)` to `x` when `x` is non-nullable,
+    /// so execution must not evaluate a fill that would fail, or an unoptimized scan errors where
+    /// the optimized one succeeds.
+    #[test]
+    fn non_nullable_input_skips_failing_fill() -> VortexResult<()> {
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let values = BoolArray::from_iter([Some(true), None, Some(false)]).into_array();
+        let input = values.is_not_null()?;
+        // Casting an array with nulls to a non-nullable dtype fails when it executes.
+        let fill = values.cast(DType::Bool(NonNullable))?;
+
+        let result = FillNull::try_new(input, fill)?.into_array();
+
+        assert_arrays_eq!(result, BoolArray::from_iter([true, false, true]), &mut ctx);
+        Ok(())
+    }
 
     #[rstest]
     #[case::fixed_size_binary(DType::FixedSizeBinary(16, Nullable), false)]
