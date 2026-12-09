@@ -80,6 +80,10 @@ vortex-temporal = { workspace = true }
 workspace = true
 
 [[bench]]
+name = "in_list_scan"
+harness = false
+
+[[bench]]
 name = "split_collection"
 harness = false
 
