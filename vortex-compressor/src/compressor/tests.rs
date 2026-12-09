@@ -2425,8 +2425,8 @@ fn wrapped_encoding_builds_from_inner_output() -> VortexResult<()> {
     Ok(())
 }
 
-/// A scheme that claims a high estimated ratio (e.g. from an optimistic sample) but produces an
-/// uncompressed output on the full array.
+/// A sampled scheme that compresses small samples tightly (so sampling estimates a very high
+/// ratio) but falls back to uncompressed output on the full array.
 #[derive(Debug)]
 struct OptimisticWinnerScheme;
 
@@ -2449,25 +2449,40 @@ impl Scheme for OptimisticWinnerScheme {
         _compress_ctx: CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
-        CompressionEstimate::Verdict(EstimateVerdict::Ratio(50.0))
+        CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
     fn encode(
         &self,
         data: &ArrayAndStats,
-        _compress_ctx: &CompressorContext,
+        compress_ctx: &CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        Encoded::of_leaf(data.array().clone(), |array, _| Ok(array))
+        let is_sample = compress_ctx.is_sample();
+        Encoded::of_leaf(data.array().clone(), move |array, _| {
+            if is_sample {
+                Ok(ConstantArray::new(Scalar::from(0i32), array.len()).into_array())
+            } else {
+                Ok(array)
+            }
+        })
     }
 }
 
-/// When the winning scheme's actual full-array compression ratio collapses below the runner-up's
+/// When a sampled winner's actual full-array compression ratio collapses below the runner-up's
 /// estimated ratio, the compressor falls back to the runner-up and keeps the smaller output.
 #[test]
 fn runner_up_fallback_when_winner_collapses() -> VortexResult<()> {
     let compressor = CascadingCompressor::new(vec![&OptimisticWinnerScheme, &IntDictScheme]);
-    let input = alternating_ints();
+    let input = PrimitiveArray::new(
+        [1i32, 2]
+            .into_iter()
+            .cycle()
+            .take(4096)
+            .collect::<Buffer<i32>>(),
+        Validity::NonNullable,
+    )
+    .into_array();
     let mut ctx = SESSION.create_execution_ctx();
     let compressed = compressor.compress(&input, &mut ctx)?;
     assert!(compressed.is::<Dict>(), "{}", compressed.encoding_id());
@@ -2515,8 +2530,17 @@ impl Scheme for FailingRunnerUpScheme {
 /// compression.
 #[test]
 fn runner_up_failure_retains_winning_output() -> VortexResult<()> {
-    let compressor = CascadingCompressor::new(vec![&OptimisticWinnerScheme, &FailingRunnerUpScheme]);
-    let input = alternating_ints();
+    let compressor =
+        CascadingCompressor::new(vec![&OptimisticWinnerScheme, &FailingRunnerUpScheme]);
+    let input = PrimitiveArray::new(
+        [1i32, 2]
+            .into_iter()
+            .cycle()
+            .take(4096)
+            .collect::<Buffer<i32>>(),
+        Validity::NonNullable,
+    )
+    .into_array();
     let mut ctx = SESSION.create_execution_ctx();
     let compressed = compressor.compress(&input, &mut ctx)?;
     assert_arrays_eq!(&compressed, &input, &mut ctx);

@@ -45,6 +45,8 @@ pub(super) struct SelectedScheme {
     pub(super) scheme: &'static dyn Scheme,
     /// Estimate that justified selecting `scheme`.
     pub(super) estimate: WinnerEstimate,
+    /// Whether the winning estimate came from sampling rather than an analytical verdict.
+    pub(super) from_sample: bool,
     /// Compressed output already produced during a full-input trial over `data`, which
     /// `choose_and_compress` can reuse instead of running the scheme a second time.
     pub(super) output: Option<ArrayRef>,
@@ -53,23 +55,26 @@ pub(super) struct SelectedScheme {
     pub(super) runner_up: Option<(&'static dyn Scheme, EstimateScore, Option<ArrayRef>)>,
 }
 
+/// Candidate tracked during scheme selection.
+type Candidate = (&'static dyn Scheme, EstimateScore, Option<ArrayRef>, bool);
+
 /// Updates `best` and `runner_up` with a newly evaluated candidate.
 fn record_candidate(
-    candidate: (&'static dyn Scheme, EstimateScore, Option<ArrayRef>),
-    best: &mut Option<(&'static dyn Scheme, EstimateScore, Option<ArrayRef>)>,
-    runner_up: &mut Option<(&'static dyn Scheme, EstimateScore, Option<ArrayRef>)>,
+    candidate: Candidate,
+    best: &mut Option<Candidate>,
+    runner_up: &mut Option<Candidate>,
 ) {
     if !candidate.1.is_valid() {
         return;
     }
     if best
         .as_ref()
-        .is_none_or(|(_, best_score, _)| candidate.1.beats(*best_score))
+        .is_none_or(|(_, best_score, ..)| candidate.1.beats(*best_score))
     {
         *runner_up = best.replace(candidate);
     } else if runner_up
         .as_ref()
-        .is_none_or(|(_, runner_score, _)| candidate.1.beats(*runner_score))
+        .is_none_or(|(_, runner_score, ..)| candidate.1.beats(*runner_score))
     {
         *runner_up = Some(candidate);
     }
@@ -118,8 +123,8 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<SelectedScheme>> {
-        let mut best: Option<(&'static dyn Scheme, EstimateScore, Option<ArrayRef>)> = None;
-        let mut runner_up: Option<(&'static dyn Scheme, EstimateScore, Option<ArrayRef>)> = None;
+        let mut best: Option<Candidate> = None;
+        let mut runner_up: Option<Candidate> = None;
         let mut deferred: Vec<(&'static dyn Scheme, DeferredEstimate)> = Vec::new();
         // The first `AlwaysUse` scheme is the default, which the other candidates have to beat.
         let mut default: Option<&'static dyn Scheme> = None;
@@ -136,7 +141,7 @@ impl CascadingCompressor {
                     }
                     CompressionEstimate::Verdict(EstimateVerdict::Ratio(ratio)) => {
                         let score = EstimateScore::FiniteCompression(ratio);
-                        record_candidate((scheme, score, None), &mut best, &mut runner_up);
+                        record_candidate((scheme, score, None, false), &mut best, &mut runner_up);
                     }
                     CompressionEstimate::Deferred(deferred_estimate) => {
                         deferred.push((scheme, deferred_estimate));
@@ -151,6 +156,7 @@ impl CascadingCompressor {
                 return Ok(Some(SelectedScheme {
                     scheme: default,
                     estimate: WinnerEstimate::AlwaysUse,
+                    from_sample: false,
                     output: None,
                     runner_up: None,
                 }));
@@ -165,7 +171,7 @@ impl CascadingCompressor {
         deferred.sort_by_key(|(_, estimate)| matches!(estimate, DeferredEstimate::Callback(_)));
         for (scheme, deferred_estimate) in deferred {
             let _span = trace::scheme_eval_span(scheme.id()).entered();
-            let threshold: Option<EstimateScore> = best.as_ref().map(|(_, score, _)| *score);
+            let threshold: Option<EstimateScore> = best.as_ref().map(|(_, score, ..)| *score);
             match deferred_estimate {
                 DeferredEstimate::Sample => {
                     // The default wraps children that run their own scheme selection. Estimate it
@@ -185,7 +191,7 @@ impl CascadingCompressor {
                         default_output = output.clone();
                     }
 
-                    record_candidate((scheme, score, output), &mut best, &mut runner_up);
+                    record_candidate((scheme, score, output, true), &mut best, &mut runner_up);
                 }
                 DeferredEstimate::Callback(callback) => {
                     match callback(self, data, threshold, compress_ctx.clone(), exec_ctx)? {
@@ -194,13 +200,18 @@ impl CascadingCompressor {
                             return Ok(Some(SelectedScheme {
                                 scheme,
                                 estimate: WinnerEstimate::AlwaysUse,
+                                from_sample: false,
                                 output: None,
                                 runner_up: None,
                             }));
                         }
                         EstimateVerdict::Ratio(ratio) => {
                             let score = EstimateScore::FiniteCompression(ratio);
-                            record_candidate((scheme, score, None), &mut best, &mut runner_up);
+                            record_candidate(
+                                (scheme, score, None, false),
+                                &mut best,
+                                &mut runner_up,
+                            );
                         }
                     }
                 }
@@ -210,15 +221,17 @@ impl CascadingCompressor {
         // The default is used when no candidate has a valid estimate, e.g. when every sample holds
         // only nulls.
         Ok(match best {
-            Some((scheme, score, output)) => Some(SelectedScheme {
+            Some((scheme, score, output, from_sample)) => Some(SelectedScheme {
                 scheme,
                 estimate: WinnerEstimate::Score(score),
+                from_sample,
                 output,
-                runner_up,
+                runner_up: runner_up.map(|(s, sc, out, _)| (s, sc, out)),
             }),
             None => default.map(|scheme| SelectedScheme {
                 scheme,
                 estimate: WinnerEstimate::AlwaysUse,
+                from_sample: false,
                 output: default_output,
                 runner_up: None,
             }),

@@ -530,17 +530,21 @@ impl CascadingCompressor {
             }
         };
 
-        // If a sampled winner's actual full-array compression ratio collapses below the
-        // runner-up's estimated ratio (e.g. sampling underestimated ALP's patch rate), try the
-        // runner-up and keep whichever output is smaller. A failing fallback retains the
-        // already-valid winning output rather than failing compression.
+        // If a sampled winner's actual full-array compression ratio collapses (less than half its
+        // sampled estimate) and falls below the runner-up's estimated ratio (e.g. sampling
+        // underestimated ALP's patch rate), try the runner-up and keep whichever output is smaller.
+        // A failing fallback retains the already-valid winning output rather than failing.
         let compressed = if !compress_ctx.is_sample()
+            && selected.from_sample
             && !winner_had_output
             && let Some((fallback_scheme, fallback_score, fallback_output)) = selected.runner_up
             && compressed.nbytes() > 0
-            && fallback_score.beats(EstimateScore::FiniteCompression(
-                before_nbytes as f64 / compressed.nbytes() as f64,
-            )) {
+            && let actual_ratio = before_nbytes as f64 / compressed.nbytes() as f64
+            && winner_estimate
+                .trace_ratio()
+                .is_none_or(|est| actual_ratio * 2.0 < est)
+            && fallback_score.beats(EstimateScore::FiniteCompression(actual_ratio))
+        {
             let candidate = match fallback_output {
                 Some(output) => Some(output),
                 None => {
