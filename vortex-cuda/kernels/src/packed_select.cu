@@ -9,7 +9,8 @@ namespace packed_select {
 constexpr unsigned kWarp = 32;
 constexpr unsigned kThreads = 256;
 constexpr unsigned kWarps = kThreads / kWarp;
-constexpr unsigned kTile = kThreads * 32; // One packed word per thread.
+constexpr unsigned kTile = kThreads * 32;     // One packed word per thread.
+constexpr unsigned kBoundedTile = kWarp * 32; // One packed word per lane of the counting warp.
 constexpr unsigned kFull = 0xffffffffu;
 
 // By-value kernel argument; matches PackedMask in select/native.rs.
@@ -165,6 +166,66 @@ extern "C" __global__ void packed_select_count(Mask mask, uint64_t n, uint64_t *
         const unsigned total = warp_sum(t < kWarps ? totals[t] : 0u);
         if (t == 0) {
             counts[blockIdx.x] = total;
+        }
+    }
+}
+
+extern "C" __global__ void packed_select_bounded_count(Mask mask, uint64_t n, uint64_t *counts) {
+    const unsigned lane = threadIdx.x % kWarp;
+    const unsigned tile = blockIdx.x * kWarps + threadIdx.x / kWarp;
+    const uint64_t first = uint64_t {tile} * kBoundedTile;
+    if (first < n) {
+        const unsigned total = warp_sum(__popc(mask.word(first + lane * 32, n)));
+        if (lane == 0) {
+            counts[tile] = total;
+        }
+    }
+}
+
+extern "C" __global__ void packed_select_bounded_scatter_4(Mask mask,
+                                                           uint64_t n,
+                                                           const uint32_t *__restrict__ input,
+                                                           uint32_t *__restrict__ output,
+                                                           const uint64_t *__restrict__ counts) {
+    __shared__ uint64_t warp_sums[kWarps], base;
+    __shared__ uint32_t bits[kWarp], prefix[kWarp];
+    const unsigned t = threadIdx.x;
+    const unsigned lane = t % kWarp;
+    const unsigned warp = t / kWarp;
+    const uint64_t first = uint64_t {blockIdx.x} * kBoundedTile;
+
+    // Counts are immutable, so no scatter block has to wait on another block's progress.
+    uint64_t sum = 0;
+    for (unsigned i = t; i < blockIdx.x; i += kThreads) {
+        sum += counts[i];
+    }
+#pragma unroll
+    for (unsigned d = kWarp / 2; d != 0; d /= 2) {
+        sum += __shfl_down_sync(kFull, sum, d);
+    }
+    if (lane == 0) {
+        warp_sums[warp] = sum;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const uint64_t total = warp_scan<kWarps>(lane < kWarps ? warp_sums[lane] : uint64_t {0});
+        if (lane == kWarps - 1) {
+            base = total;
+        }
+        const uint32_t word = mask.word(first + lane * 32, n);
+        const unsigned count = __popc(word);
+        bits[lane] = word;
+        prefix[lane] = warp_scan<kWarp>(count) - count;
+    }
+    __syncthreads();
+    constexpr unsigned words_per_warp = kWarp / kWarps;
+    const uint32_t bit = 1u << lane;
+#pragma unroll
+    for (unsigned j = 0; j < words_per_warp; ++j) {
+        const unsigned w = warp * words_per_warp + j;
+        const uint32_t word = bits[w];
+        if (word & bit) {
+            output[base + prefix[w] + __popc(word & (bit - 1))] = input[first + w * 32 + lane];
         }
     }
 }

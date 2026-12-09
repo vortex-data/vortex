@@ -123,9 +123,10 @@ fn check_width<T: CubFilterable + DeviceRepr + Send + Sync + Eq + Debug>(
     value: impl Fn(u16) -> T,
     sentinel: T,
 ) -> VortexResult<()> {
-    // Three tiles need a single scan level. Reuse scratch allocated for a larger plan.
     let len = 2 * TILE_ROWS + 5;
     let values: Vec<_> = (0..u16::try_from(len)?).map(value).collect();
+    // Reuse oversized scratch within one mode for each width. A longer plan across
+    // the bounded/hierarchical cutoff need not have enough capacity.
     check_select(&values, (0, 31), sentinel, len, 4 * TILE_ROWS, |row| {
         mixed_warps(row) || row == len - 1
     })
@@ -156,6 +157,16 @@ fn test_select_unaligned_mask_mixed_warps() -> VortexResult<()> {
 }
 
 #[crate::test]
+fn test_select_shifted_u32_at_tile_boundaries() -> VortexResult<()> {
+    // The last case fills the bounded grid with a three-row final tile. Set bits outside
+    // the shifted mask window must not spill into the sentinel tail.
+    for len in [TILE_ROWS, TILE_ROWS + 1, 1024 * WARP_ROWS + 3] {
+        check_unaligned(len, 39, len, |row| row % 3 != 1)?;
+    }
+    Ok(())
+}
+
+#[crate::test]
 fn test_select_ragged_multilevel_grid() -> VortexResult<()> {
     // 258 tiles: the ragged last tile needs both the carry from the first group of
     // 256 tiles and the local prefix from the preceding tile in the second group.
@@ -167,6 +178,7 @@ fn test_select_ragged_multilevel_grid() -> VortexResult<()> {
 fn test_select_no_rows() -> VortexResult<()> {
     check_unaligned(97, 37, 97, |_| false)?; // Every sentinel must survive.
     check_unaligned(96, 0, 0, |_| false)?; // Nonempty input, genuinely zero output capacity.
+    check_unaligned(TILE_ROWS + 1, 0, 0, |_| false)?;
     check_unaligned(0, 0, 0, |_| false)
 }
 

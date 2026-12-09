@@ -26,6 +26,10 @@ use crate::kernel::checked_grid_dim_x;
 // Match the word per thread and scan group size in packed_select.cu.
 const THREADS: u32 = 256;
 const TILE: usize = THREADS as usize * 32;
+const WARPS: u32 = THREADS / 32;
+const BOUNDED_TILE: usize = 32 * 32;
+// Scatter reads all prior counts. Cap the last block at four u64 reads per thread.
+const MAX_BOUNDED_TILES: usize = 1025;
 const MODULE: &str = "packed_select";
 
 #[repr(C)]
@@ -65,10 +69,11 @@ pub struct SelectPlan {
     len: usize,
     tiles: u32,
     scratch_len: usize,
-    scatter: &'static str,
+    width_suffix: &'static str,
+    bounded: bool,
 }
 
-/// Reusable device storage for tile prefixes; inputs that fit in one tile need none.
+/// Reusable device storage for tile counts or prefix levels.
 pub struct SelectScratch {
     levels: Option<CudaSlice<u64>>,
 }
@@ -76,23 +81,30 @@ pub struct SelectScratch {
 impl SelectPlan {
     /// Plans a select without allocating device memory or reading the mask.
     pub fn new<T: CubFilterable + DeviceRepr>(len: usize) -> VortexResult<Self> {
-        let scatter = scatter_suffix(size_of::<T>())?;
-        let tiles = checked_grid_dim_x(len.div_ceil(TILE))?;
-        let mut scratch_len = 0;
-        let mut level_len = tiles;
-        while level_len > 1 {
-            scratch_len += level_len as usize;
-            level_len = level_len.div_ceil(THREADS);
-        }
+        let width_suffix = scatter_suffix(size_of::<T>())?;
+        let bounded = size_of::<T>() == 4 && len > TILE && len <= MAX_BOUNDED_TILES * BOUNDED_TILE;
+        let tiles = checked_grid_dim_x(len.div_ceil(if bounded { BOUNDED_TILE } else { TILE }))?;
+        let scratch_len = if bounded {
+            tiles as usize
+        } else {
+            let mut entries = 0;
+            let mut level_len = tiles;
+            while level_len > 1 {
+                entries += level_len as usize;
+                level_len = level_len.div_ceil(THREADS);
+            }
+            entries
+        };
         Ok(Self {
             len,
             tiles,
             scratch_len,
-            scatter,
+            width_suffix,
+            bounded,
         })
     }
 
-    /// Allocates all prefix levels on `ctx`, independently of the payload and mask.
+    /// Allocates the planned scratch on `ctx`, independently of the payload and mask.
     pub fn allocate(&self, ctx: &CudaExecutionCtx) -> VortexResult<SelectScratch> {
         let levels = (self.scratch_len != 0)
             .then(|| ctx.device_alloc::<u64>(self.scratch_len))
@@ -101,7 +113,8 @@ impl SelectPlan {
     }
 
     /// Copies selected input records in order to the start of `output`, leaving its tail untouched.
-    /// `input` must match the planned length and width. A larger plan's scratch may be reused.
+    /// `input` must match the planned length and width. Scratch from another plan may be reused
+    /// if its capacity suffices; a longer input does not always require more scratch.
     ///
     /// # Safety
     ///
@@ -118,7 +131,7 @@ impl SelectPlan {
         output: &mut CudaSlice<T>,
         scratch: &mut SelectScratch,
     ) -> VortexResult<()> {
-        vortex_ensure_eq!(self.scatter, scatter_suffix(size_of::<T>())?);
+        vortex_ensure_eq!(self.width_suffix, scatter_suffix(size_of::<T>())?);
         vortex_ensure_eq!(input.len(), self.len);
         let end = bit_offset
             .checked_add(self.len)
@@ -183,11 +196,18 @@ impl SelectPlan {
         let len = self.len as u64;
         let launch_result = (|| {
             if self.tiles > 1 {
-                let count = ctx.load_function_with_suffixes(MODULE, &["count"])?;
-                let scan = ctx.load_function_with_suffixes(MODULE, &["scan"])?;
-                ctx.launch_kernel_config(&count, config(self.tiles), self.len, |args| {
+                let (suffix, blocks) = if self.bounded {
+                    ("bounded_count", self.tiles.div_ceil(WARPS))
+                } else {
+                    ("count", self.tiles)
+                };
+                let count = ctx.load_function_with_suffixes(MODULE, &[suffix])?;
+                ctx.launch_kernel_config(&count, config(blocks), self.len, |args| {
                     args.arg(&mask_arg).arg(&len).arg(&levels);
                 })?;
+            }
+            if !self.bounded && self.tiles > 1 {
+                let scan = ctx.load_function_with_suffixes(MODULE, &["scan"])?;
                 let mut start = 0u64;
                 let mut level_len = self.tiles;
                 while level_len > 1 {
@@ -199,9 +219,14 @@ impl SelectPlan {
                     level_len = blocks;
                 }
             }
-            let scatter = ctx.load_function_with_suffixes(MODULE, &[self.scatter])?;
-            // SAFETY: The suffix matches the checked payload width and alignment. The prefix
-            // hierarchy covers exactly the validated mask window; the caller guarantees capacity.
+            let suffix = if self.bounded {
+                "bounded_scatter_4"
+            } else {
+                self.width_suffix
+            };
+            let scatter = ctx.load_function_with_suffixes(MODULE, &[suffix])?;
+            // SAFETY: The kernel matches the checked width and alignment. Counts and prefixes
+            // cover only the validated mask window; the caller guarantees output capacity.
             ctx.launch_kernel_config(&scatter, config(self.tiles), self.len, |args| {
                 args.arg(&mask_arg)
                     .arg(&len)
@@ -211,5 +236,33 @@ impl SelectPlan {
             })
         })();
         guards.finish_after(launch_result, "packed select buffers")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bounded_select_plan_limits() -> VortexResult<()> {
+        let cap = 1025 * 1024;
+        for (len, bounded, tiles, entries) in [
+            (8192, false, 1, 0),
+            (8193, true, 9, 9),
+            (cap, true, 1025, 1025),
+            (cap + 1, false, 129, 129),
+        ] {
+            let plan = SelectPlan::new::<u32>(len)?;
+            assert_eq!(
+                (plan.bounded, plan.tiles, plan.scratch_len),
+                (bounded, tiles, entries)
+            );
+        }
+        let wide = SelectPlan::new::<u64>(cap)?;
+        assert_eq!(
+            (wide.bounded, wide.tiles, wide.scratch_len),
+            (false, 129, 129)
+        );
+        Ok(())
     }
 }
