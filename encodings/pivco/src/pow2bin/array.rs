@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! [`Pivco`] array definition, [`Pow2BinData`] encapsulated operations, [`VTable`],
+//! [`Pow2Bin`] array definition, [`Pow2BinData`] encapsulated operations, [`VTable`],
 //! [`ValidityVTable`], and [`OperationsVTable`].
 
 #![expect(clippy::cast_possible_truncation)]

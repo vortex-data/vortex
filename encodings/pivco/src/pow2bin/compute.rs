@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Block-skipping `SliceReduce`, `TakeExecute`, `FilterKernel`, fused `ZigZag` parent execution,
-//! and direct spine-walking `CompareKernel` predicate pushdown for [`Pivco`].
+//! and direct spine-walking `CompareKernel` predicate pushdown for [`Pow2Bin`].
 
 #![expect(clippy::cast_possible_truncation)]
 
