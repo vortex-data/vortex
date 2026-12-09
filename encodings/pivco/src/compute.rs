@@ -344,9 +344,8 @@ impl BetweenKernel for Pivco {
             return Ok(None);
         };
 
-        let nullability = array.dtype().nullability()
-            | lower.dtype().nullability()
-            | upper.dtype().nullability();
+        let nullability =
+            array.dtype().nullability() | lower.dtype().nullability() | upper.dtype().nullability();
         let validity = Self::validity(array)?;
 
         let lo = match options.lower_strict {
@@ -406,8 +405,13 @@ impl CastReduce for Pivco {
             return Ok(None);
         };
         Ok(Some(
-            Self::try_new(dtype.clone(), array.len(), array.data().clone(), new_validity)?
-                .into_array(),
+            Self::try_new(
+                dtype.clone(),
+                array.len(),
+                array.data().clone(),
+                new_validity,
+            )?
+            .into_array(),
         ))
     }
 }
@@ -422,14 +426,16 @@ impl CastKernel for Pivco {
             return Ok(None);
         }
         if array.dtype().eq_ignore_nullability(dtype) {
-            let new_validity = Self::validity(array)?.cast_nullability(
-                dtype.nullability(),
-                array.len(),
-                ctx,
-            )?;
+            let new_validity =
+                Self::validity(array)?.cast_nullability(dtype.nullability(), array.len(), ctx)?;
             return Ok(Some(
-                Self::try_new(dtype.clone(), array.len(), array.data().clone(), new_validity)?
-                    .into_array(),
+                Self::try_new(
+                    dtype.clone(),
+                    array.len(),
+                    array.data().clone(),
+                    new_validity,
+                )?
+                .into_array(),
             ));
         }
         let DType::Primitive(tgt, tgt_nullability) = *dtype else {
@@ -449,7 +455,8 @@ impl CastKernel for Pivco {
         ) {
             return Ok(None);
         }
-        let validity = Self::validity(array)?.cast_nullability(tgt_nullability, array.len(), ctx)?;
+        let validity =
+            Self::validity(array)?.cast_nullability(tgt_nullability, array.len(), ctx)?;
         let data = array.data();
         let len = array.len();
         let decoded = match tgt {
