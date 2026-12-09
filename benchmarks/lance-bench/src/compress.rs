@@ -148,7 +148,7 @@ impl Compressor for LanceCompressor {
             .to_str()
             .ok_or_else(|| anyhow!("Failed to convert path to str"))?;
         let reader_iter = RecordBatchIterator::new(batches.into_iter().map(Ok), Arc::clone(schema));
-        let write_params = WriteParams::with_storage_version(LanceFileVersion::Stable);
+        let write_params = WriteParams::with_storage_version(LanceFileVersion::V2_3);
         Dataset::write(reader_iter, path_str, Some(write_params)).await?;
 
         let elapsed = start.elapsed();
