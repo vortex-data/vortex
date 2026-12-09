@@ -11338,6 +11338,7 @@ dependencies = [
  "vortex-compressor",
  "vortex-datetime-parts",
  "vortex-decimal-byte-parts",
+ "vortex-delta",
  "vortex-edition",
  "vortex-elias-fano",
  "vortex-error",

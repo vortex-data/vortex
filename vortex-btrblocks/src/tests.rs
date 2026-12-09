@@ -90,6 +90,7 @@ use crate::ChildPolicy;
 use crate::ChildRequest;
 use crate::SESSION;
 use crate::Scheme;
+use crate::SchemeExt;
 #[cfg(feature = "zstd")]
 use crate::schemes::binary;
 use crate::schemes::binary::VarBinScheme;
@@ -104,6 +105,7 @@ use crate::schemes::integer::BitPackingScheme;
 use crate::schemes::integer::PcoScheme as IntPcoScheme;
 use crate::schemes::integer::RunEndScheme;
 use crate::schemes::integer::SparseScheme as IntSparseScheme;
+use crate::schemes::integer::VORTEX_DELTA_SCHEME;
 #[cfg(feature = "zstd")]
 use crate::schemes::string;
 use crate::schemes::string::FSSTScheme;
@@ -318,8 +320,10 @@ fn test_extreme_timestamps_roundtrip(#[case] unit: TimeUnit) -> VortexResult<()>
 )]
 fn test_delta_unaligned_roundtrip(#[case] input: PrimitiveArray) -> VortexResult<()> {
     // Zero-padding the final chunk used to inflate the delta span and reject this scheme.
+    // Exclude `vortex.delta` (an `unstable` scheme) so this test exercises `fastlanes.delta`.
     let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
         .unrestricted()
+        .exclude_schemes([VORTEX_DELTA_SCHEME.id()])
         .build();
     let input = input.into_array();
     let compressed = assert_roundtrip(&compressor, &input)?;
@@ -391,8 +395,11 @@ fn test_fixed_size_list_drops_null_rows(
     #[case] is_valid: fn(usize) -> bool,
     #[case] sparse: bool,
 ) -> VortexResult<()> {
+    // Exclude `vortex.delta` (an `unstable` scheme) whose 2-bit delta-encoded patch indices make
+    // Sparse smaller than dense even at 5% nulls.
     let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
         .unrestricted()
+        .exclude_schemes([VORTEX_DELTA_SCHEME.id()])
         .build();
     let input = random_byte_lists(rows, is_valid);
     let compressed = assert_roundtrip(&compressor, &input)?;

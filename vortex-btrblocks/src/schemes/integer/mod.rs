@@ -12,6 +12,7 @@ mod rle;
 mod runend;
 mod sequence;
 mod sparse;
+mod vortex_delta;
 mod zigzag;
 
 #[cfg(feature = "pco")]
@@ -34,6 +35,8 @@ pub use sparse::SparseScheme;
 // Re-export builtin schemes from vortex-compressor.
 pub use vortex_compressor::builtins::IntDictScheme;
 pub use vortex_compressor::stats::IntegerStats;
+pub use vortex_delta::VORTEX_DELTA_SCHEME;
+pub use vortex_delta::VortexDeltaScheme;
 pub use zigzag::ZigZagScheme;
 
 /// Threshold for the average run length in an array before we consider run-length encoding.
