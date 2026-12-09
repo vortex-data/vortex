@@ -38,10 +38,12 @@ use super::adaptor::Piece;
 use super::adaptor::ScanAdaptor;
 use super::projection::ProjectionPlanner;
 use crate::execution::filter_expr::FilterExpr;
+use crate::execution::filter_expr::bound_conjuncts;
 use crate::execution::pipeline::Scan;
 use crate::execution::pipeline::Split;
 use crate::plan::Eval;
 use crate::plan::FilterPlan;
+use crate::plan::PlanByPtr;
 use crate::plan::PlanRef;
 use crate::plan::RowIdx;
 use crate::plan::Zoned;
@@ -121,17 +123,28 @@ impl FilterPlans {
         } else {
             expression
         };
-        let expression = FilterExpr::new(expression);
+        let raw = bound_conjuncts(&expression);
+        let (members, preplanned): (Vec<Vec<BoundExpression>>, Vec<Option<PlanRef>>) =
+            if raw.len() <= 1 {
+                (vec![raw], vec![None])
+            } else {
+                group_conjuncts_by_sources(raw, root, session)?
+            };
+        let expression = FilterExpr::from_members(members);
         let conjuncts = expression
             .conjuncts()
             .iter()
+            .zip(preplanned)
             .enumerate()
-            .map(|(idx, expr)| {
+            .map(|(idx, (expr, preplanned))| {
                 // Keep the selection visible to the predicate's leaves when planning reads.
-                let predicate = optimize(
-                    plan_row_idx_expression(expr.clone(), root.clone(), session)?,
-                    session,
-                )?;
+                let predicate = match preplanned {
+                    Some(plan) => plan,
+                    None => optimize(
+                        plan_row_idx_expression(expr.clone(), root.clone(), session)?,
+                        session,
+                    )?,
+                };
                 // Pruning runs per original conjunct rather than per unit: a unit is false
                 // wherever any member is, and a member's metadata-only plan must not be lost to a
                 // sibling's.
@@ -287,6 +300,120 @@ pub(super) fn metadata_only(plan: &PlanRef) -> VortexResult<bool> {
         }
     }
     Ok(true)
+}
+
+/// Collects the data-source leaves read by `plan` (ignoring zone-map pruning tables).
+///
+/// When a conjunct reads any non-boolean data source, boolean leaves (typically shared parent
+/// struct validity masks on nullable shredded Variant sub-structs) are excluded from the overlap
+/// set so independent shredded columns stay in separate adaptive conjunct units.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "PlanByPtr hashes and compares solely by Arc pointer identity"
+)]
+fn collect_data_sources(
+    plan: &PlanRef,
+    all: &mut FxHashSet<PlanByPtr>,
+    non_bool: &mut FxHashSet<PlanByPtr>,
+) -> VortexResult<()> {
+    if plan.is_data_source() {
+        let key = PlanByPtr(plan.clone());
+        if !plan.dtype().is_boolean() {
+            non_bool.insert(key.clone());
+        }
+        all.insert(key);
+        return Ok(());
+    }
+    if let Some(zoned) = plan.as_opt::<Zoned>() {
+        if let Some(data) = zoned.data_plan()? {
+            collect_data_sources(&data, all, non_bool)?;
+        }
+        return Ok(());
+    }
+    for child in plan.children() {
+        collect_data_sources(child?, all, non_bool)?;
+    }
+    Ok(())
+}
+
+/// Groups raw conjuncts into connected components that share physical data-source leaves.
+///
+/// Conjuncts over disjoint shredded Variant fields lower to disjoint data-source leaves and stay
+/// separate so adaptive selectivity reordering evaluates the most selective column first, while
+/// conjuncts over the same column or an unshredded Variant blob share a leaf and remain grouped.
+type GroupedConjuncts = (Vec<Vec<BoundExpression>>, Vec<Option<PlanRef>>);
+
+#[expect(
+    clippy::mutable_key_type,
+    reason = "PlanByPtr hashes and compares solely by Arc pointer identity"
+)]
+fn group_conjuncts_by_sources(
+    raw: Vec<BoundExpression>,
+    root: &PlanRef,
+    session: &VortexSession,
+) -> VortexResult<GroupedConjuncts> {
+    struct Group {
+        members: Vec<usize>,
+        sources: FxHashSet<PlanByPtr>,
+        dynamic: bool,
+    }
+
+    impl Group {
+        fn links(&self, other: &Group) -> bool {
+            !self.dynamic
+                && !other.dynamic
+                && self.sources.iter().any(|src| other.sources.contains(src))
+        }
+    }
+
+    let mut planned: Vec<Option<PlanRef>> = Vec::with_capacity(raw.len());
+    let mut groups: Vec<Group> = Vec::new();
+    for (idx, conjunct) in raw.iter().enumerate() {
+        let plan = optimize(
+            plan_row_idx_expression(conjunct.clone(), root.clone(), session)?,
+            session,
+        )?;
+        let mut all = FxHashSet::default();
+        let mut non_bool = FxHashSet::default();
+        collect_data_sources(&plan, &mut all, &mut non_bool)?;
+        let sources = if non_bool.is_empty() { all } else { non_bool };
+        planned.push(Some(plan));
+
+        let mut group = Group {
+            members: vec![idx],
+            sources,
+            dynamic: DynamicExprUpdates::new(conjunct).is_some(),
+        };
+        let (linked, mut rest): (Vec<_>, Vec<_>) =
+            groups.into_iter().partition(|g| g.links(&group));
+        for g in linked {
+            group.members.extend(g.members);
+            group.sources.extend(g.sources);
+        }
+        group.members.sort_unstable();
+        rest.push(group);
+        rest.sort_unstable_by_key(|g| g.members[0]);
+        groups = rest;
+    }
+
+    let mut raw_opt: Vec<Option<BoundExpression>> = raw.into_iter().map(Some).collect();
+    let mut members_out = Vec::with_capacity(groups.len());
+    let mut preplanned_out = Vec::with_capacity(groups.len());
+    for g in groups {
+        let preplanned = if g.members.len() == 1 {
+            planned[g.members[0]].take()
+        } else {
+            None
+        };
+        let members = g
+            .members
+            .into_iter()
+            .map(|idx| raw_opt[idx].take().vortex_expect("conjunct grouped once"))
+            .collect();
+        members_out.push(members);
+        preplanned_out.push(preplanned);
+    }
+    Ok((members_out, preplanned_out))
 }
 
 /// Evaluates a chunk's conjuncts over its selected rows, then hands the mask to projection.
