@@ -2247,11 +2247,12 @@ async fn test_writer_basic_push() -> VortexResult<()> {
     let st = StructArray::from_fields(&[("strings", strings), ("numbers", numbers)])?.into_array();
     let dtype = st.dtype().clone();
 
-    let mut buf = ByteBufferMut::empty();
-    let mut writer = SESSION.write_options().writer(&mut buf, dtype.clone());
+    let mut writer = SESSION
+        .write_options()
+        .writer(ByteBufferMut::empty(), dtype.clone());
 
     writer.push(st.clone()).await?;
-    let summary = writer.finish().await?;
+    let (summary, buf) = writer.finish().await?;
 
     assert_eq!(summary.row_count(), 4);
 
@@ -2275,14 +2276,15 @@ async fn test_writer_multiple_pushes() -> VortexResult<()> {
 
     let dtype = chunk1.dtype().clone();
 
-    let mut buf = ByteBufferMut::empty();
-    let mut writer = SESSION.write_options().writer(&mut buf, dtype.clone());
+    let mut writer = SESSION
+        .write_options()
+        .writer(ByteBufferMut::empty(), dtype.clone());
 
     writer.push(chunk1).await?;
     writer.push(chunk2).await?;
     writer.push(chunk3).await?;
 
-    let summary = writer.finish().await?;
+    let (summary, buf) = writer.finish().await?;
     assert_eq!(summary.row_count(), 9);
 
     let file = SESSION.open_options().open_buffer(buf)?;
@@ -2312,12 +2314,13 @@ async fn test_writer_push_stream() -> VortexResult<()> {
     let stream = futures::stream::iter(vec![Ok(chunk1), Ok(chunk2)]);
     let sendable_stream = ArrayStreamExt::boxed(ArrayStreamAdapter::new(dtype.clone(), stream));
 
-    let mut buf = ByteBufferMut::empty();
-    let mut writer = SESSION.write_options().writer(&mut buf, dtype.clone());
+    let mut writer = SESSION
+        .write_options()
+        .writer(ByteBufferMut::empty(), dtype.clone());
 
     writer.push_stream(sendable_stream).await?;
 
-    let summary = writer.finish().await?;
+    let (summary, buf) = writer.finish().await?;
     assert_eq!(summary.row_count(), 6);
 
     let file = SESSION.open_options().open_buffer(buf)?;
@@ -2354,7 +2357,7 @@ impl VortexWrite for WatchedWrite {
 }
 
 #[tokio::test]
-async fn test_spawn_writer_writes_between_pushes() -> VortexResult<()> {
+async fn test_writer_writes_between_pushes() -> VortexResult<()> {
     let chunks: Vec<ArrayRef> = (0..8u32)
         .map(|chunk| PrimitiveArray::from_iter(chunk * 1024..(chunk + 1) * 1024).into_array())
         .collect();
@@ -2383,7 +2386,7 @@ async fn test_spawn_writer_writes_between_pushes() -> VortexResult<()> {
     let mut writer = SESSION
         .write_options()
         .with_strategy(strategy)
-        .spawn_writer(WatchedWrite(bytes_send), dtype);
+        .writer(WatchedWrite(bytes_send), dtype);
     for chunk in chunks {
         writer.push(chunk).await?;
     }
@@ -2393,7 +2396,7 @@ async fn test_spawn_writer_writes_between_pushes() -> VortexResult<()> {
         .await
         .map_err(|_| vortex_err!("The write dropped its sink"))?;
 
-    let summary = writer.finish().await?;
+    let (summary, _) = writer.finish().await?;
     assert_eq!(summary.size(), expected.len() as u64);
     Ok(())
 }
@@ -2503,14 +2506,15 @@ async fn test_writer_empty_chunks() -> VortexResult<()> {
 
     let dtype = empty.dtype().clone();
 
-    let mut buf = ByteBufferMut::empty();
-    let mut writer = SESSION.write_options().writer(&mut buf, dtype.clone());
+    let mut writer = SESSION
+        .write_options()
+        .writer(ByteBufferMut::empty(), dtype.clone());
 
     writer.push(empty.clone()).await?;
     writer.push(non_empty).await?;
     writer.push(empty).await?;
 
-    let summary = writer.finish().await?;
+    let (summary, buf) = writer.finish().await?;
     assert_eq!(summary.row_count(), 2);
 
     let file = SESSION.open_options().open_buffer(buf)?;
@@ -2542,14 +2546,15 @@ async fn test_writer_mixed_push_and_stream() -> VortexResult<()> {
     let stream = futures::stream::iter(vec![Ok(chunk2.clone())]);
     let sendable_stream = ArrayStreamExt::boxed(ArrayStreamAdapter::new(dtype.clone(), stream));
 
-    let mut buf = ByteBufferMut::empty();
-    let mut writer = SESSION.write_options().writer(&mut buf, dtype.clone());
+    let mut writer = SESSION
+        .write_options()
+        .writer(ByteBufferMut::empty(), dtype.clone());
 
     writer.push(chunk1).await?;
     writer.push_stream(sendable_stream).await?;
     writer.push(chunk3).await?;
 
-    let summary = writer.finish().await?;
+    let (summary, buf) = writer.finish().await?;
     assert_eq!(summary.row_count(), 6);
 
     let file = SESSION.open_options().open_buffer(buf)?;
@@ -2585,11 +2590,12 @@ async fn test_writer_with_complex_types() -> VortexResult<()> {
 
     let dtype = chunk.dtype().clone();
 
-    let mut buf = ByteBufferMut::empty();
-    let mut writer = SESSION.write_options().writer(&mut buf, dtype.clone());
+    let mut writer = SESSION
+        .write_options()
+        .writer(ByteBufferMut::empty(), dtype.clone());
 
     writer.push(chunk.clone()).await?;
-    let footer = writer.finish().await?;
+    let (footer, buf) = writer.finish().await?;
 
     assert_eq!(footer.row_count(), 3);
 
@@ -2870,14 +2876,13 @@ async fn test_writer_with_statistics() -> VortexResult<()> {
     let array = StructArray::from_fields(&[("numbers", buffer![1u32, 2, 3, 4, 5].into_array())])?
         .into_array();
 
-    let mut buf = ByteBufferMut::empty();
     let mut writer = SESSION
         .write_options()
         .with_file_statistics(pruning_aggregate_fns())
-        .writer(&mut buf, array.dtype().clone());
+        .writer(ByteBufferMut::empty(), array.dtype().clone());
 
     writer.push(array).await?;
-    let summary = writer.finish().await?;
+    let (summary, _) = writer.finish().await?;
 
     let statistics = summary.footer().statistics().expect("requested statistics");
     assert_eq!(statistics.aggregates().len(), 1);
@@ -3087,7 +3092,6 @@ async fn file_sum_is_absent_when_a_chunk_overflows() -> VortexResult<()> {
         StructFields::from_iter([("numbers", DType::from(PType::I64))]),
         Nullability::NonNullable,
     );
-    let mut buf = ByteBufferMut::empty();
     // `Sum` is not in the core editions.
     let mut writer = SESSION
         .write_options()
@@ -3096,7 +3100,7 @@ async fn file_sum_is_absent_when_a_chunk_overflows() -> VortexResult<()> {
             vortex_aggregates::stat_aggregate_fn(Stat::Sum)
                 .vortex_expect("sum has an aggregate fn"),
         ])
-        .writer(&mut buf, dtype);
+        .writer(ByteBufferMut::empty(), dtype);
 
     // The first chunk overflows, so the file sum must not be the second chunk's sum of 2.
     for chunk in [buffer![i64::MAX, 1], buffer![2i64]] {
@@ -3105,7 +3109,7 @@ async fn file_sum_is_absent_when_a_chunk_overflows() -> VortexResult<()> {
             .await?;
     }
 
-    let summary = writer.finish().await?;
+    let (summary, buf) = writer.finish().await?;
     let footer_stats = summary
         .footer()
         .statistics()
@@ -3265,12 +3269,11 @@ async fn test_file_metadata_added_at_finish() -> VortexResult<()> {
         Nullability::NonNullable,
     );
 
-    let mut buf = ByteBufferMut::empty();
     let mut writer = SESSION
         .write_options()
         .with_metadata_segment("schema", ByteBuffer::copy_from(b"create"))
         .with_metadata_segment("bloom", ByteBuffer::copy_from(b"placeholder"))
-        .writer(&mut buf, dtype);
+        .writer(ByteBufferMut::empty(), dtype);
 
     writer
         .push(
@@ -3280,7 +3283,7 @@ async fn test_file_metadata_added_at_finish() -> VortexResult<()> {
         .await?;
 
     // The finish-time value replaces the create-time value for the same key.
-    let summary = writer
+    let (summary, buf) = writer
         .finish_with_metadata([
             ("bloom", ByteBuffer::copy_from(b"bloom-bits")),
             ("min_key", ByteBuffer::copy_from(b"a")),
@@ -3349,13 +3352,12 @@ async fn test_file_metadata_added_at_finish_is_validated() -> VortexResult<()> {
     );
 
     // Each set is in the limits, but the merged set has one segment too many.
-    let mut buf = ByteBufferMut::empty();
     let mut writer = SESSION
         .write_options()
         .with_metadata_segments(
             (0..MAX_METADATA_SEGMENTS).map(|idx| (format!("create-{idx}"), ByteBuffer::empty())),
         )
-        .writer(&mut buf, dtype);
+        .writer(ByteBufferMut::empty(), dtype);
 
     writer
         .push(StructArray::from_fields(&[("numbers", buffer![1u32].into_array())])?.into_array())
@@ -4296,18 +4298,23 @@ mod writer_terminal_error_tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use rstest::rstest;
+    use futures::stream;
+    use parking_lot::Mutex;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::stream::ArrayStreamAdapter;
     use vortex_array::stream::ArrayStreamExt;
     use vortex_buffer::Buffer;
+    use vortex_buffer::ByteBufferMut;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
+    use vortex_io::Backpressure;
     use vortex_io::IoBuf;
     use vortex_io::VortexWrite;
 
     use super::SESSION;
+    use crate::OpenOptionsSessionExt;
     use crate::WriteOptionsSessionExt;
 
     fn make_chunk(values: &[u32]) -> VortexResult<ArrayRef> {
@@ -4347,55 +4354,118 @@ mod writer_terminal_error_tests {
         }
     }
 
-    #[rstest]
-    #[case::inline(false)]
-    #[case::spawned(true)]
+    struct SharedBufWrite(Arc<Mutex<ByteBufferMut>>);
+
+    impl VortexWrite for SharedBufWrite {
+        async fn write_all<B: IoBuf>(&mut self, buffer: B) -> io::Result<B> {
+            self.0.lock().extend_from_slice(buffer.as_slice());
+            Ok(buffer)
+        }
+
+        async fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[tokio::test]
-    async fn test_writer_push_replays_terminal_error(#[case] spawn: bool) -> VortexResult<()> {
+    async fn test_writer_cancel_stops_without_footer() -> VortexResult<()> {
+        let chunk = make_chunk(&[1, 2, 3])?;
+
+        for use_abort in [false, true] {
+            let written = Arc::new(Mutex::new(ByteBufferMut::empty()));
+            let mut writer = SESSION
+                .write_options()
+                .writer(SharedBufWrite(Arc::clone(&written)), chunk.dtype().clone());
+            writer.push(chunk.clone()).await?;
+            writer.push(chunk.clone()).await?;
+
+            if use_abort {
+                tokio::time::timeout(Duration::from_secs(2), writer.abort())
+                    .await
+                    .map_err(|_| vortex_err!("abort hung"))?;
+            } else {
+                drop(writer);
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while Arc::strong_count(&written) > 1 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .map_err(|_| vortex_err!("dropped writer did not release its sink"))?;
+            }
+
+            let bytes = written.lock().clone().freeze();
+            assert!(!bytes.is_empty() && SESSION.open_options().open_buffer(bytes).is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_writer_push_replays_terminal_error() -> VortexResult<()> {
         let chunk = make_chunk(&[1, 2, 3])?;
         let dtype = chunk.dtype().clone();
         let write_calls = Arc::new(AtomicUsize::new(0));
         let msg = "controlled push sink failure";
-        let sink = FailingWrite {
-            write_calls: Arc::clone(&write_calls),
-            message: msg,
-        };
+        let budget = Backpressure::with_limit(1);
+        let _held = budget.reserve_buffered(1).in_progress();
 
-        let options = SESSION.write_options();
-        let mut writer = if spawn {
-            options.spawn_writer(sink, dtype.clone())
-        } else {
-            options.writer(sink, dtype.clone())
-        };
-        let mut first_err = None;
-        // `bounded(1)` plus `futures::select!` branch order can let the first push buffer before
-        // the writer task polls the failing sink, so push until the terminal error surfaces.
-        for _ in 0..4 {
-            if let Err(err) = writer.push(chunk.clone()).await {
-                first_err = Some(err);
-                break;
-            }
-        }
-        assert!(
-            first_err
-                .expect("expected sink failure")
-                .to_string()
-                .contains(msg)
+        let mut writer = SESSION.write_options().with_backpressure(budget).writer(
+            FailingWrite {
+                write_calls: Arc::clone(&write_calls),
+                message: msg,
+            },
+            dtype.clone(),
         );
-        let calls_after_failure = write_calls.load(Ordering::SeqCst);
+
+        // `ready` and `push` must unblock once the write task fails, even under a held limit.
+        tokio::time::timeout(Duration::from_secs(2), writer.ready())
+            .await
+            .map_err(|_| vortex_err!("ready hung after the write task failed"))?;
+        expect_replayed(writer.push(chunk.clone()), msg).await;
+        assert_eq!(write_calls.load(Ordering::SeqCst), 1);
 
         expect_replayed(writer.push(chunk.clone()), msg).await;
-        assert_eq!(write_calls.load(Ordering::SeqCst), calls_after_failure);
-
         let stream = ArrayStreamExt::boxed(ArrayStreamAdapter::new(
             dtype,
-            futures::stream::iter(vec![Ok(chunk)]),
+            stream::iter(vec![Ok(chunk)]),
         ));
         expect_replayed(writer.push_stream(stream), msg).await;
-        assert_eq!(write_calls.load(Ordering::SeqCst), calls_after_failure);
-
         expect_replayed(writer.finish(), msg).await;
-        assert_eq!(write_calls.load(Ordering::SeqCst), calls_after_failure);
+        assert_eq!(write_calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_writer_push_stream_reports_failure_while_input_pending() -> VortexResult<()> {
+        let dtype = make_chunk(&[1, 2, 3])?.dtype().clone();
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let msg = "controlled push_stream sink failure";
+
+        let mut writer = SESSION.write_options().writer(
+            FailingWrite {
+                write_calls: Arc::clone(&write_calls),
+                message: msg,
+            },
+            dtype.clone(),
+        );
+
+        let pending = ArrayStreamExt::boxed(ArrayStreamAdapter::new(
+            dtype.clone(),
+            stream::pending::<VortexResult<ArrayRef>>(),
+        ));
+        expect_replayed(writer.push_stream(pending), msg).await;
+
+        let pending_again = ArrayStreamExt::boxed(ArrayStreamAdapter::new(
+            dtype,
+            stream::pending::<VortexResult<ArrayRef>>(),
+        ));
+        expect_replayed(writer.push_stream(pending_again), msg).await;
+        expect_replayed(writer.finish(), msg).await;
+        assert_eq!(write_calls.load(Ordering::SeqCst), 1);
         Ok(())
     }
 }
