@@ -759,10 +759,6 @@ impl SerializedArray {
         segment: BufferHandle,
         buffer_overrides: &HashMap<u32, ByteBuffer>,
     ) -> VortexResult<Self> {
-        // We align each buffer individually, so we remove alignment requirements on the segment
-        // for host-resident buffers. Device buffers are sliced directly.
-        let segment = segment.ensure_aligned(Alignment::none())?;
-
         // this can't return the validated array because there is no lifetime to give it, so we
         // need to cast it below, which is safe.
         let (fb_buffer, flatbuffer_loc) = Self::validate_array_tree(array_tree)?;
@@ -850,9 +846,6 @@ impl TryFrom<ByteBuffer> for SerializedArray {
         if value.len() < 4 {
             vortex_bail!("SerializedArray buffer is too short");
         }
-
-        // We align each buffer individually, so we remove alignment requirements on the buffer.
-        let value = value.aligned(Alignment::none());
 
         let fb_length = u32::try_from_le_bytes(&value.as_slice()[value.len() - 4..])? as usize;
         if value.len() < 4 + fb_length {
@@ -1374,7 +1367,7 @@ mod tests {
         for buf in serialized {
             concat.extend_from_slice(buf.as_ref());
         }
-        let value = concat.freeze().aligned(Alignment::none());
+        let value = concat.freeze();
 
         // Split the blob into the trailing flatbuffer and the leading data segment, mirroring
         // `SerializedArray::try_from`.

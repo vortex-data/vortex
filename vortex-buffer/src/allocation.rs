@@ -4,7 +4,6 @@
 //! Allocator-backed storage for Vortex buffers.
 
 use std::alloc::Layout;
-use std::any::Any;
 use std::fmt;
 use std::fmt::Debug;
 use std::mem::ManuallyDrop;
@@ -235,18 +234,98 @@ unsafe impl Allocator for StaticBufferAllocator {
 
 static STATIC_ALLOCATOR: BufferAllocatorRef = BufferAllocatorRef(None);
 
-pub(crate) struct Allocation {
-    ptr: NonNull<u8>,
-    layout: Layout,
-    allocator: BufferAllocatorRef,
+/// A value that owns memory a buffer has adopted, and releases it when dropped.
+///
+/// The owner is boxed and held as a raw pointer rather than a `Box`. Pointers into its memory are
+/// derived from the boxed value, and moving a `Box` asserts unique access to its contents, which
+/// would invalidate them. Holding it raw, as `bytes::Bytes::from_owner` does, means nothing moves
+/// it again until it is dropped.
+pub(crate) struct Owner {
+    ptr: NonNull<()>,
+    drop: unsafe fn(NonNull<()>),
 }
 
-// SAFETY: Allocation owns its memory, and its allocator is Send + Sync.
+// SAFETY: the owner is `Send`, and is only ever dropped, never referenced, once boxed.
+unsafe impl Send for Owner {}
+// SAFETY: as above; shared access to an `Owner` reaches nothing.
+unsafe impl Sync for Owner {}
+
+impl Owner {
+    /// Box `owner` for good, and return it along with whatever `view` reads off the boxed value.
+    pub(crate) fn new<O, R>(owner: O, view: impl FnOnce(&mut O) -> R) -> (Self, R)
+    where
+        O: Send + 'static,
+    {
+        unsafe fn drop_box<O>(ptr: NonNull<()>) {
+            // SAFETY: `ptr` came from `Box::into_raw`, and this runs exactly once.
+            drop(unsafe { Box::from_raw(ptr.cast::<O>().as_ptr()) });
+        }
+
+        // SAFETY: `Box::into_raw` always returns a non-null pointer.
+        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(owner))) };
+        let owner = Self {
+            ptr: ptr.cast(),
+            drop: drop_box::<O>,
+        };
+        // SAFETY: `ptr` points to the exclusively owned boxed `O`, and `owner` holds only a raw
+        // pointer until `Drop`, so `view` has unique access and `owner` cleans up on unwind.
+        let view = view(unsafe { &mut *ptr.as_ptr() });
+        (owner, view)
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // SAFETY: `drop` matches the type `ptr` was boxed as, and nothing uses it afterwards.
+        unsafe { (self.drop)(self.ptr) }
+    }
+}
+
+enum AllocationBacking {
+    /// Memory allocated through `allocator` with `layout.align() == align.as_usize()`.
+    Allocated {
+        align: Alignment,
+        allocator: BufferAllocatorRef,
+    },
+    /// Writable memory adopted from a foreign owner; never grown, shrunk, or freed through an
+    /// allocator.
+    Owner(#[expect(dead_code, reason = "held only to keep the memory alive")] Owner),
+}
+
+pub(crate) struct Allocation {
+    ptr: NonNull<u8>,
+    size: usize,
+    backing: AllocationBacking,
+}
+
+// SAFETY: Allocation owns its memory, and its allocator and owner are Send + Sync.
 unsafe impl Send for Allocation {}
 // SAFETY: shared access to Allocation never permits mutation of the allocation.
 unsafe impl Sync for Allocation {}
 
 impl Allocation {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn layout_for(size: usize, align: Alignment) -> Layout {
+        Layout::from_size_align(size, align.as_usize())
+            .unwrap_or_else(|_| unreachable!("Allocation always holds a valid layout"))
+    }
+
+    /// Create a zero-sized allocation with a dangling pointer aligned to `ptr_alignment` and
+    /// byte-aligned growth layout.
+    pub(crate) fn empty(ptr_alignment: Alignment, allocator: BufferAllocatorRef) -> Self {
+        let ptr = NonNull::new(std::ptr::without_provenance_mut(ptr_alignment.as_usize()))
+            .vortex_expect("alignment is non-zero");
+        Self {
+            ptr,
+            size: 0,
+            backing: AllocationBacking::Allocated {
+                align: Alignment::none(),
+                allocator,
+            },
+        }
+    }
+
     pub(crate) fn allocate(layout: Layout, allocator: BufferAllocatorRef) -> Self {
         Self::allocate_impl(layout, allocator, false)
     }
@@ -266,17 +345,31 @@ impl Allocation {
 
         Self {
             ptr,
-            layout,
-            allocator: BufferAllocatorRef::statically_allocated(),
+            size: layout.size(),
+            backing: AllocationBacking::Allocated {
+                align: Alignment::of::<T>(),
+                allocator: BufferAllocatorRef::statically_allocated(),
+            },
+        }
+    }
+
+    /// Adopt `size` bytes at `ptr`, which `owner` keeps alive.
+    pub(crate) fn from_owner(ptr: NonNull<u8>, size: usize, owner: Owner) -> Self {
+        debug_assert!(size > 0);
+        Self {
+            ptr,
+            size,
+            backing: AllocationBacking::Owner(owner),
         }
     }
 
     fn allocate_impl(layout: Layout, allocator: BufferAllocatorRef, zeroed: bool) -> Self {
+        let align = Alignment::new(layout.align());
         if layout.size() == 0 {
             return Self {
                 ptr: layout.dangling_ptr(),
-                layout,
-                allocator,
+                size: 0,
+                backing: AllocationBacking::Allocated { align, allocator },
             };
         }
 
@@ -289,8 +382,8 @@ impl Allocation {
 
         Self {
             ptr: allocation.cast(),
-            layout,
-            allocator,
+            size: layout.size(),
+            backing: AllocationBacking::Allocated { align, allocator },
         }
     }
 
@@ -303,32 +396,95 @@ impl Allocation {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(crate) fn size(&self) -> usize {
-        self.layout.size()
+        self.size
     }
 
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(crate) fn alignment(&self) -> usize {
-        self.layout.align()
+        match &self.backing {
+            AllocationBacking::Allocated { align, .. } => align.as_usize(),
+            AllocationBacking::Owner(_) => 1,
+        }
     }
 
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(crate) fn allocator(&self) -> &BufferAllocatorRef {
-        &self.allocator
+        match &self.backing {
+            AllocationBacking::Allocated { allocator, .. } => allocator,
+            AllocationBacking::Owner(_) => BufferAllocatorRef::static_ref(),
+        }
+    }
+
+    /// Returns whether this allocation supports in-place growth via [`Self::grow`].
+    ///
+    /// Adopted foreign memory cannot be grown through an allocator, and the global allocator
+    /// allocates and copies instead.
+    #[inline]
+    pub(crate) fn can_grow_in_place(&self) -> bool {
+        matches!(
+            &self.backing,
+            AllocationBacking::Allocated { allocator, .. } if !allocator.is_statically_allocated()
+        )
+    }
+
+    /// Returns whether `self` can be handed over to a `Vec<T>` starting at `ptr` without copying:
+    /// either empty, or a block from the global allocator aligned to `T` and no more, a whole
+    /// number of `T`s long, starting at `ptr`.
+    #[inline]
+    pub(crate) fn can_into_vec<T>(&self, ptr: NonNull<T>) -> bool {
+        if self.size == 0 {
+            return true;
+        }
+        matches!(
+            &self.backing,
+            AllocationBacking::Allocated { align, allocator }
+                if allocator.is_statically_allocated()
+                    && align.as_usize() == align_of::<T>()
+                    && self.size.is_multiple_of(size_of::<T>())
+                    && ptr.cast::<u8>() == self.ptr
+        )
+    }
+
+    /// Hand the allocation over to a `Vec<T>` holding its first `len` elements.
+    ///
+    /// ## Safety
+    ///
+    /// - [`Self::can_into_vec`] must have returned `true` for the buffer's start pointer.
+    /// - The first `len` elements of the allocation must be initialized values of `T`.
+    pub(crate) unsafe fn into_vec_unchecked<T>(self, len: usize) -> Vec<T> {
+        if self.size == 0 {
+            debug_assert_eq!(len, 0);
+            return Vec::new();
+        }
+        debug_assert!(self.can_into_vec::<T>(self.ptr.cast()));
+
+        let capacity = self.size / size_of::<T>();
+        // The `Vec` frees the block from here on. `can_into_vec` guarantees the backing is a
+        // statically allocated `Allocated` variant, which holds no `Arc` or `Owner` to drop.
+        let this = ManuallyDrop::new(self);
+        // SAFETY: the block came from the global allocator with exactly
+        // `Layout::array::<T>(capacity)`, and the caller guarantees its first `len` elements.
+        unsafe { Vec::from_raw_parts(this.ptr.cast::<T>().as_ptr(), len, capacity) }
     }
 
     pub(crate) fn grow(&mut self, new_layout: Layout) {
-        let allocation = if self.layout.size() == 0 {
-            self.allocator.allocate(new_layout)
+        let AllocationBacking::Allocated { align, allocator } = &mut self.backing else {
+            unreachable!("adopted memory cannot grow in place");
+        };
+        let allocation = if self.size == 0 {
+            allocator.allocate(new_layout)
         } else {
+            let old_layout = Self::layout_for(self.size, *align);
             // SAFETY: ptr denotes a live block owned by allocator, old_layout fits the block, and
             // the caller only grows the allocation.
-            unsafe { self.allocator.grow(self.ptr, self.layout, new_layout) }
+            unsafe { allocator.grow(self.ptr, old_layout, new_layout) }
         }
         .unwrap_or_else(|_| handle_alloc_error(new_layout));
         self.ptr = allocation.cast();
-        self.layout = new_layout;
+        self.size = new_layout.size();
+        *align = Alignment::new(new_layout.align());
     }
 
     /// Shrink the allocation to `new_size` bytes, keeping its layout alignment.
@@ -336,18 +492,22 @@ impl Allocation {
     /// The first `new_size` bytes are preserved, but the block may move. Returns `false` and
     /// leaves the allocation unchanged if the allocator cannot shrink it.
     pub(crate) fn shrink(&mut self, new_size: usize) -> bool {
-        debug_assert!(new_size > 0 && new_size <= self.layout.size());
-
-        let Ok(new_layout) = Layout::from_size_align(new_size, self.layout.align()) else {
+        debug_assert!(new_size > 0 && new_size <= self.size);
+        let AllocationBacking::Allocated { align, allocator } = &self.backing else {
             return false;
         };
 
+        let Ok(new_layout) = Layout::from_size_align(new_size, align.as_usize()) else {
+            return false;
+        };
+        let old_layout = Self::layout_for(self.size, *align);
+
         // SAFETY: ptr denotes a live block owned by allocator, old_layout fits the block, and the
         // new layout keeps the alignment and is no larger than the old one.
-        match unsafe { self.allocator.shrink(self.ptr, self.layout, new_layout) } {
+        match unsafe { allocator.shrink(self.ptr, old_layout, new_layout) } {
             Ok(allocation) => {
                 self.ptr = allocation.cast();
-                self.layout = new_layout;
+                self.size = new_size;
                 true
             }
             Err(_) => false,
@@ -357,11 +517,14 @@ impl Allocation {
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        if self.layout.size() == 0 {
+        if self.size == 0 {
             return;
         }
-        // SAFETY: ptr and layout describe a live block allocated by self.allocator.
-        unsafe { self.allocator.deallocate(self.ptr, self.layout) }
+        if let AllocationBacking::Allocated { align, allocator } = &self.backing {
+            let layout = Self::layout_for(self.size, *align);
+            // SAFETY: ptr and layout describe a live block allocated by allocator.
+            unsafe { allocator.deallocate(self.ptr, layout) }
+        }
     }
 }
 
@@ -370,9 +533,8 @@ pub(crate) enum BufferBacking {
     Bytes(bytes::Bytes),
     #[cfg(feature = "arrow")]
     Arrow(arrow_buffer::Buffer),
-    External {
-        _owner: Box<dyn Any + Send + Sync>,
-    },
+    /// Read-only memory adopted from an owner.
+    External(#[expect(dead_code, reason = "held only to keep the memory alive")] Owner),
 }
 
 impl BufferBacking {
@@ -381,7 +543,7 @@ impl BufferBacking {
     pub(crate) fn allocator(&self) -> &BufferAllocatorRef {
         match self {
             Self::Owned(allocation) => allocation.allocator(),
-            Self::Bytes(_) | Self::External { .. } => &STATIC_ALLOCATOR,
+            Self::Bytes(_) | Self::External(_) => &STATIC_ALLOCATOR,
             #[cfg(feature = "arrow")]
             Self::Arrow(_) => &STATIC_ALLOCATOR,
         }
@@ -755,6 +917,12 @@ mod tests {
         assert_eq!(buffer.as_slice(), [1, 2, 3]);
         assert_eq!(buffer.as_ptr(), ptr);
         assert_eq!(allocator.shrinks.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn allocation_size_does_not_grow_for_foreign_owners() {
+        assert_eq!(size_of::<super::Allocation>(), 5 * size_of::<usize>());
+        assert_eq!(size_of::<crate::Buffer<u8>>(), 4 * size_of::<usize>());
     }
 
     /// Shares a [`MovingAllocator`] between the buffer and the test.
