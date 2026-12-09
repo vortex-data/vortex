@@ -6,10 +6,12 @@
 
 use arbitrary::Result as AResult;
 use arbitrary::Unstructured;
+use itertools::Itertools;
 use libfuzzer_sys::Corpus;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::Xoshiro256PlusPlus;
+use rand::seq::IndexedRandom;
 use vortex::expr::BoundExpression;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -18,8 +20,6 @@ use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::DType;
-use vortex_array::dtype::Nullability;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -36,13 +36,8 @@ use crate::SESSION;
 use crate::array::assert_array_eq;
 use crate::file::file_input;
 use crate::file::has_duplicate_field_names;
-use crate::tree::MAX_DEPTH;
-use crate::tree::Node;
 use crate::tree::SLOT_BYTES;
-use crate::tree::Table;
-use crate::tree::Tree;
-use crate::tree::build;
-use crate::tree::leaves;
+use crate::tree::grow;
 use crate::variant::VariantRow;
 
 pub fn run_file_scan_expr<I: Iterator<Item = VortexResult<ArrayRef>>>(
@@ -75,35 +70,21 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
         .write(&mut buffer, array.to_array_iterator())?;
     let file = SESSION.open_options().open_buffer(buffer)?;
 
-    let leaves = leaves(dtype);
-    let mut entropy = [0u8; 256];
     let seed = slots
         .first_chunk::<8>()
         .map_or(0, |seed| u64::from_le_bytes(*seed));
-    Xoshiro256PlusPlus::seed_from_u64(seed).fill(&mut entropy);
-    let table = Table::new(&leaves, &mut Unstructured::new(&entropy));
-    let tree = Tree {
-        table: &table,
-        leaves: &leaves,
-        data: &array,
-        slots,
-    };
-    let mut seeds = Node::new(&tree, 0, 0, 0);
+    let mut seeds = Xoshiro256PlusPlus::seed_from_u64(seed);
     let chunk_len = usize::max(slots.len() / SCANS / SLOT_BYTES, 1) * SLOT_BYTES;
     let mut chunks = slots.chunks(chunk_len);
     let mut ctx = SESSION.create_execution_ctx();
 
     for _ in 0..SCANS {
         let chunk = chunks.next().unwrap_or_default();
-        let seed = seeds.rng.random();
-        let tree = Tree {
-            slots: chunk,
-            ..tree
-        };
-        let root = Node::new(&tree, MAX_DEPTH, 0, seed);
-        let Ok((projection, filter)) = get_projection_filter(root) else {
+        let expressions = grow(&array, chunk, seeds.random());
+        let Some(projection) = expressions.last().cloned() else {
             continue;
         };
+        let filter = filter(&expressions, &mut seeds);
         let mut once = |optimize: bool| -> VortexResult<ArrayRef> {
             let (projection, filter) = if optimize {
                 let filter = filter.as_ref().map(BoundExpression::optimize_recursive);
@@ -174,26 +155,16 @@ fn input(u: &mut Unstructured<'_>) -> AResult<(ArrayRef, VortexWriteOptions)> {
     Ok((array, write_settings.write_options()))
 }
 
-fn get_projection_filter(
-    mut root: Node<'_>,
-) -> AResult<(BoundExpression, Option<BoundExpression>)> {
-    let goal = root.goal();
-    let projection = build(root.child(), &goal)?;
-    let filter = (root.below(10) != 0).then(|| filter(&mut root));
-    Ok((projection, filter.transpose()?))
-}
-
-fn filter(root: &mut Node<'_>) -> AResult<BoundExpression> {
-    let mut filter = build(root.child(), &BOOL)?;
-    for _ in 0..3 {
-        let optimized = filter.optimize_recursive();
-        if !optimized.is_ok_and(|optimized| optimized.is::<Literal>()) {
-            break;
-        }
-        filter = build(root.child(), &BOOL)?;
-    }
-    Ok(filter)
+fn filter(
+    expressions: &[BoundExpression],
+    rng: &mut Xoshiro256PlusPlus,
+) -> Option<BoundExpression> {
+    let boolean = |built: &&BoundExpression| built.dtype().is_boolean();
+    let boolean = expressions.iter().filter(boolean).collect_vec();
+    let filter = *boolean.choose(rng)?;
+    let optimized = filter.optimize_recursive();
+    let constant = optimized.is_ok_and(|optimized| optimized.is::<Literal>());
+    (!constant).then(|| filter.clone())
 }
 
 const SCANS: usize = 16;
-const BOOL: DType = DType::Bool(Nullability::Nullable);

@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::ops::RangeInclusive;
 
 use arbitrary::Arbitrary;
+use arbitrary::Error::IncorrectFormat;
 use arbitrary::Unstructured;
 use rand::RngExt;
 use rand::SeedableRng;
@@ -49,12 +50,7 @@ use crate::error::VortexFuzzError;
 use crate::error::VortexFuzzResult;
 use crate::registry::REGISTRY;
 use crate::registry::TYPE_DEPTH;
-use crate::tree::MAX_DEPTH;
-use crate::tree::Node;
-use crate::tree::Table;
-use crate::tree::Tree;
-use crate::tree::build;
-use crate::tree::leaves;
+use crate::tree::grow;
 
 pub const FUZZ_ARRAY_MAX_LEN: usize = 2048;
 const ACTION_ENTROPY_BYTES: usize = 16 * 1024;
@@ -127,17 +123,8 @@ impl<'a> Arbitrary<'a> for FuzzArrayAction {
         Xoshiro256PlusPlus::seed_from_u64(seed.into()).fill(&mut entropy);
         let u = &mut Unstructured::new(&entropy);
 
-        let leaves = leaves(array.dtype());
-        let table = Table::new(&leaves, u);
-        let tree = Tree {
-            table: &table,
-            leaves: &leaves,
-            data: &array,
-            slots: &[],
-        };
-        let mut root = Node::new(&tree, MAX_DEPTH, 0, seed.into());
-        let goal = root.goal();
-        let expression = build(root.child(), &goal)?;
+        let expressions = grow(&array, &[], seed.into());
+        let expression = expressions.last().cloned().ok_or(IncorrectFormat)?;
 
         let strategy = CompressorStrategy::arbitrary(u)?;
         let mut len = array.len();

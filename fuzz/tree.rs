@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Generate a BoundExpression graph. We take entropy as input, generate a
-//! deterministic hash chain from it, and build the tree top-bottom. On every
-//! node we decide whether we want to extend the tree or make a leaf. In both
-//! cases, we supply a list of candidate dtypes and pick a new expression from
-//! Registry which works with these dtypes.
+//! Generate BoundExpressions bottom-up. Start from leaves of input array.
+//! On every step pick a rule from Registry, ask it for calls over dtypes we
+//! have, pick one call and bind it to existing expressions or literals
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
-use arbitrary::Error::IncorrectFormat;
-use arbitrary::Result as AResult;
 use arbitrary::Unstructured;
 use itertools::Itertools;
 use rand::RngExt;
@@ -30,107 +23,71 @@ use vortex_error::VortexExpect;
 use vortex_expr::ArrayExprExt;
 
 use crate::SESSION;
-use crate::registry::Call;
 use crate::registry::REGISTRY;
 use crate::registry::TYPE_DEPTH;
-use crate::registry::Weight;
 use crate::registry::function;
 use crate::registry::hole;
 
-pub(crate) const MAX_DEPTH: usize = 6;
 pub(crate) const SLOT_BYTES: usize = 4;
 const MAX_LEAVES: usize = 64;
-const BRANCHING: u64 = 4;
-const TERMINAL: usize = 100;
+const MAX_RULES: usize = 16;
 /// How many distinct dtypes we generate per Array
 const ARRAY_DISTINCT_DTYPE_LIMIT: usize = 32;
-const TARGETS: usize = 4;
+const LITERAL_DTYPES: usize = 4;
 
-type Entry = (Weight, Vec<Call>);
+pub(crate) fn grow(data: &ArrayRef, slots: &[u8], seed: u64) -> Vec<BoundExpression> {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let leaves = leaves(data.dtype());
+    let literals = (0..LITERAL_DTYPES).filter_map(|_| {
+        let bytes: [u8; 64] = rng.random();
+        REGISTRY
+            .dtype(&mut Unstructured::new(&bytes), TYPE_DEPTH)
+            .ok()
+    });
+    let fixed = leaves.iter().flat_map(|leaf| inner(leaf.dtype()));
+    let fixed = literals.chain(fixed).collect_vec();
 
-pub(crate) struct Table {
-    goals: Vec<DType>,
-    pool: Vec<DType>,
-    synth: Vec<(DType, Entry)>,
-    cache: RefCell<Vec<(DType, Rc<Vec<Entry>>)>>,
-}
-
-impl Table {
-    pub(crate) fn new(leaves: &[BoundExpression], u: &mut Unstructured<'_>) -> Self {
-        let types = REGISTRY.types.iter();
-        let drawn = types
-            .filter_map(|(_, dtype, _)| dtype(u, TYPE_DEPTH).ok())
-            .collect_vec();
-        let leaves = leaves.iter().map(|leaf| leaf.dtype().clone()).collect_vec();
-        let elements = leaves.iter().flat_map(inner).collect_vec();
-        let pool = drawn
-            .into_iter()
-            .chain(leaves)
-            .chain(elements)
-            .unique()
-            .take(ARRAY_DISTINCT_DTYPE_LIMIT)
-            .collect_vec();
-
-        let mut synth = Vec::new();
-        for (weight, rule) in &REGISTRY.synths {
-            let mut groups: Vec<(DType, Vec<Call>)> = Vec::new();
-            for call in rule(&pool) {
-                let Some(result) = supported(&call) else {
-                    continue;
-                };
-                let result = result.as_nullable();
-                match groups.iter_mut().find(|(dtype, _)| *dtype == result) {
-                    Some((_, calls)) => calls.push(call),
-                    None => groups.push((result, vec![call])),
-                }
+    let mut expressions = leaves.clone();
+    let mut slots = slots.as_chunks::<SLOT_BYTES>().0.iter();
+    for _ in 0..rng.random_range(1..=MAX_RULES) {
+        if let Some(slot) = slots.next() {
+            rng = Xoshiro256PlusPlus::seed_from_u64(u32::from_le_bytes(*slot).into());
+        }
+        let built = expressions.iter().rev().map(|built| built.dtype().clone());
+        let pool = built.chain(fixed.iter().cloned()).unique();
+        let pool = pool.take(ARRAY_DISTINCT_DTYPE_LIMIT).collect_vec();
+        let Ok((_, rule)) = REGISTRY.rules.choose_weighted(&mut rng, |(weight, _)| *weight) else {
+            continue;
+        };
+        let Some(call) = rule(&pool).choose(&mut rng).cloned() else {
+            continue;
+        };
+        let children = call.args.iter().map(|arg| {
+            let same = |built: &&BoundExpression| built.dtype().eq_ignore_nullability(arg);
+            let matching = expressions.iter().filter(same).collect_vec();
+            match matching.choose(&mut rng) {
+                Some(built) if rng.random_range(0..4) != 0 => Some((*built).clone()),
+                _ => literal(&leaves, data, &mut rng, arg),
             }
-            let entries = groups.into_iter();
-            synth.extend(entries.map(|(result, calls)| (result, (*weight, calls))));
-        }
-        let results = synth.iter().map(|(result, _)| result.clone());
-        let targets = (0..TARGETS).filter_map(|_| u.arbitrary::<DType>().ok());
-        let goals = pool.iter().cloned().chain(results).chain(targets);
-        Self {
-            goals: goals.unique().collect_vec(),
-            pool,
-            synth,
-            cache: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn candidates(&self, goal: &DType) -> Rc<Vec<Entry>> {
-        let cached = self.cache.borrow();
-        if let Some((_, entries)) = cached.iter().find(|(dtype, _)| dtype == goal) {
-            return Rc::clone(entries);
-        }
-        drop(cached);
-
-        let returns =
-            |call: &Call| supported(call).is_some_and(|result| result.eq_ignore_nullability(goal));
-        let checks = REGISTRY.checks.iter().map(|(weight, rule)| {
-            let calls = rule(goal, &self.pool).into_iter().filter(returns);
-            (*weight, calls.collect_vec())
         });
-        let synths = self
-            .synth
-            .iter()
-            .filter(|(result, _)| result.eq_ignore_nullability(goal))
-            .map(|(_, entry)| entry.clone());
-        let entries = checks.chain(synths).filter(|(_, calls)| !calls.is_empty());
-        let entries = Rc::new(entries.collect_vec());
-        self.cache
-            .borrow_mut()
-            .push((goal.clone(), Rc::clone(&entries)));
-        entries
+        let Some(children) = children.collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        expressions.extend(bind(&call.function, children));
     }
+    expressions
 }
 
-fn supported(call: &Call) -> Option<DType> {
-    if !SESSION.kernels().supports(&call.function, &call.args) {
-        return None;
-    }
-    let bound = call.function.clone().bind_options(&call.args).ok()?;
-    bound.return_dtype(&call.args).ok()
+fn literal(
+    leaves: &[BoundExpression],
+    data: &ArrayRef,
+    rng: &mut Xoshiro256PlusPlus,
+    dtype: &DType,
+) -> Option<BoundExpression> {
+    let bytes: [u8; 256] = rng.random();
+    let sample = |u: &mut Unstructured<'_>, dtype: &DType| sample(leaves, data, u, dtype);
+    let value = REGISTRY.value(&mut Unstructured::new(&bytes), dtype, &sample);
+    bind(&function(vx::lit(value.ok()?)), vec![])
 }
 
 fn bind(function: &ScalarFnRef, children: Vec<BoundExpression>) -> Option<BoundExpression> {
@@ -142,7 +99,7 @@ fn bind(function: &ScalarFnRef, children: Vec<BoundExpression>) -> Option<BoundE
     Some(bound.vortex_expect("supported arguments must bind"))
 }
 
-pub(crate) fn leaves(scope: &DType) -> Vec<BoundExpression> {
+fn leaves(scope: &DType) -> Vec<BoundExpression> {
     let mut leaves = vec![BoundExpression::new_root(scope.clone())];
     let mut index = 0;
     while index < leaves.len() && leaves.len() < MAX_LEAVES {
@@ -159,36 +116,12 @@ pub(crate) fn leaves(scope: &DType) -> Vec<BoundExpression> {
     leaves
 }
 
-pub(crate) fn build(mut node: Node<'_>, goal: &DType) -> AResult<BoundExpression> {
-    let rules = node.tree.table.candidates(goal);
-    let total = rules.iter().map(|(weight, _)| weight).sum::<usize>();
-    if node.depth > 0
-        && node.below(total + TERMINAL) < total
-        && let Ok((_, calls)) = rules.choose_weighted(&mut node.rng, |(weight, _)| *weight)
-    {
-        let call = node.pick(calls);
-        let children = call.args.iter().map(|arg| node.arg(arg));
-        if let Some(expr) = bind(&call.function, children.collect::<AResult<_>>()?) {
-            return Ok(expr);
-        }
-    }
-    let matching = node
-        .tree
-        .leaves
-        .iter()
-        .filter(|leaf| leaf.dtype().eq_ignore_nullability(goal))
-        .collect_vec();
-    if !matching.is_empty() && node.below(4) != 0 {
-        return Ok(node.pick(&matching).clone());
-    }
-    let tree = node.tree;
-    let sample = |u: &mut Unstructured<'_>, dtype: &DType| sample(tree, u, dtype);
-    let literal = node.draw(|u| REGISTRY.value(u, goal, &sample))?;
-    bind(&function(vx::lit(literal)), vec![]).ok_or(IncorrectFormat)
-}
-
-fn sample(tree: &Tree<'_>, u: &mut Unstructured<'_>, dtype: &DType) -> Option<Scalar> {
-    let Tree { leaves, data, .. } = *tree;
+fn sample(
+    leaves: &[BoundExpression],
+    data: &ArrayRef,
+    u: &mut Unstructured<'_>,
+    dtype: &DType,
+) -> Option<Scalar> {
     let same = |other: &DType| other.eq_ignore_nullability(dtype);
     let holds =
         |leaf: &&BoundExpression| same(leaf.dtype()) || inner(leaf.dtype()).iter().any(same);
@@ -228,76 +161,4 @@ fn parts(scalar: &Scalar) -> Vec<Scalar> {
     let fields = scalar.as_struct_opt();
     let fields = fields.as_ref().and_then(|fields| fields.fields_iter());
     fields.map_or_else(Vec::new, Iterator::collect)
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Tree<'a> {
-    pub(crate) table: &'a Table,
-    pub(crate) leaves: &'a [BoundExpression],
-    pub(crate) data: &'a ArrayRef,
-    pub(crate) slots: &'a [u8],
-}
-
-pub(crate) struct Node<'a> {
-    tree: &'a Tree<'a>,
-    depth: usize,
-    index: u64,
-    children: u64,
-    pub(crate) rng: Xoshiro256PlusPlus,
-}
-
-impl<'a> Node<'a> {
-    pub(crate) fn new(tree: &'a Tree<'a>, depth: usize, index: u64, seed: u64) -> Self {
-        let seed = usize::try_from(index)
-            .ok()
-            .and_then(|index| tree.slots.get(index.checked_mul(SLOT_BYTES)?..))
-            .and_then(|rest| rest.first_chunk::<SLOT_BYTES>())
-            .map_or(seed, |slot| {
-                u64::from(u32::from_le_bytes(*slot)) | index << 32
-            });
-        let rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-        Self {
-            tree,
-            depth,
-            index,
-            children: 0,
-            rng,
-        }
-    }
-
-    pub(crate) fn child(&mut self) -> Self {
-        self.children += 1;
-        let index = self
-            .index
-            .saturating_mul(BRANCHING)
-            .saturating_add(self.children);
-        let depth = self.depth.saturating_sub(1);
-        Self::new(self.tree, depth, index, self.rng.random())
-    }
-
-    pub(crate) fn below(&mut self, bound: usize) -> usize {
-        self.rng.random_range(0..bound)
-    }
-
-    pub(crate) fn goal(&mut self) -> DType {
-        let tree = self.tree;
-        self.pick(&tree.table.goals)
-    }
-
-    fn pick<T: Clone>(&mut self, items: &[T]) -> T {
-        items[self.below(items.len())].clone()
-    }
-
-    fn draw<T>(
-        &mut self,
-        make: impl for<'b> FnOnce(&mut Unstructured<'b>) -> AResult<T>,
-    ) -> AResult<T> {
-        let mut bytes = [0u8; 256];
-        self.rng.fill(&mut bytes);
-        make(&mut Unstructured::new(&bytes))
-    }
-
-    fn arg(&mut self, goal: &DType) -> AResult<BoundExpression> {
-        build(self.child(), goal)
-    }
 }

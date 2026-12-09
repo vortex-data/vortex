@@ -18,7 +18,6 @@ use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
 use vortex::functions::variant_get::VariantPath;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -55,11 +54,8 @@ type NewDType = fn(&mut Unstructured<'_>, usize) -> AResult<DType>;
 /// dtype does not belong to this generator. Register for dtypes whose random
 /// values are mostly invalid.
 type NewValue = fn(&mut Unstructured<'_>, &DType) -> AResult<Option<Scalar>>;
-/// Given return dtype R and argument dtypes A..., return expressions valid for
-/// R(A...)
-type Check = fn(&DType, &[DType]) -> Vec<Call>;
 /// Given argument dtypes A..., return expression valid for R(A...) for some R
-type Synth = fn(&[DType]) -> Vec<Call>;
+type Rule = fn(&[DType]) -> Vec<Call>;
 
 #[derive(Clone)]
 pub(crate) struct Call {
@@ -70,10 +66,8 @@ pub(crate) struct Call {
 #[derive(Default)]
 pub(crate) struct Registry {
     pub(crate) types: Vec<(Weight, NewDType, Option<NewValue>)>,
-    /// Weighted generators for given argument and return dtypes
-    pub(crate) checks: Vec<(Weight, Check)>,
     /// Weighted generators for given argument dtypes
-    pub(crate) synths: Vec<(Weight, Synth)>,
+    pub(crate) rules: Vec<(Weight, Rule)>,
 }
 
 impl Registry {
@@ -90,15 +84,9 @@ impl Registry {
     }
 
     /// Add a generator which returns expressions valid for given argument
-    /// dtypes and return dtype. Unlike Synth, Check knows return dtype
-    fn add_check(&mut self, weight: Weight, rule: Check) {
-        self.checks.push((checked(weight), rule));
-    }
-
-    /// Add a generator which returns expressions valid for given argument
-    /// dtypes. Unlike Check, Synth doesn't know expression's return dtype
-    fn add_synth(&mut self, weight: Weight, rule: Synth) {
-        self.synths.push((checked(weight), rule));
+    /// dtypes
+    fn add_rule(&mut self, weight: Weight, rule: Rule) {
+        self.rules.push((checked(weight), rule));
     }
 
     pub(crate) fn dtype(&self, u: &mut Unstructured<'_>, depth: usize) -> AResult<DType> {
@@ -192,10 +180,11 @@ pub(crate) fn function(shape: Expression) -> ScalarFnRef {
     function.vortex_expect("is a scalar function").clone()
 }
 
-fn unary(function: ScalarFnRef, pool: &[DType]) -> Vec<Call> {
-    let calls = pool.iter().map(|dtype| Call {
+fn over(pool: &[DType], keep: fn(&DType) -> bool, shape: Expression, arity: usize) -> Vec<Call> {
+    let function = function(shape);
+    let calls = pool.iter().filter(|dtype| keep(dtype)).map(|dtype| Call {
         function: function.clone(),
-        args: vec![dtype.clone()],
+        args: vec![dtype.clone(); arity],
     });
     calls.collect()
 }
@@ -252,30 +241,29 @@ mod builtin {
         r.add_type(8, new_list);
         r.add_type(8, new_fixed_size_list);
         r.add_type(6, new_map);
-        r.add_check(30, not);
-        r.add_check(15, logic);
-        r.add_check(20, numeric);
-        r.add_check(20, decimal_add);
-        r.add_check(60, lower);
-        r.add_check(30, pack);
-        r.add_check(10, select);
-        r.add_check(10, cast);
-        r.add_check(15, fill_null);
-        r.add_check(5, mask);
-        r.add_check(10, case_when_no_else);
-        r.add_check(20, zip);
-        r.add_check(10, case_when);
-        r.add_check(20, variant_get);
-        r.add_synth(20, null_test);
-        r.add_synth(35, compare);
-        r.add_synth(20, between);
-        r.add_synth(20, like);
-        r.add_synth(5, is_nan);
-        r.add_synth(15, list_contains);
-        r.add_synth(30, list_sum);
-        r.add_synth(20, list_length);
-        r.add_synth(20, byte_length);
-        r.add_synth(30, strpos);
+        r.add_rule(30, not);
+        r.add_rule(15, logic);
+        r.add_rule(20, numeric);
+        r.add_rule(60, lower);
+        r.add_rule(30, pack);
+        r.add_rule(10, select);
+        r.add_rule(10, cast);
+        r.add_rule(15, fill_null);
+        r.add_rule(5, mask);
+        r.add_rule(10, case_when_no_else);
+        r.add_rule(20, zip);
+        r.add_rule(10, case_when);
+        r.add_rule(20, variant_get);
+        r.add_rule(20, null_test);
+        r.add_rule(35, compare);
+        r.add_rule(20, between);
+        r.add_rule(20, like);
+        r.add_rule(5, is_nan);
+        r.add_rule(15, list_contains);
+        r.add_rule(30, list_sum);
+        r.add_rule(20, list_length);
+        r.add_rule(20, byte_length);
+        r.add_rule(30, strpos);
     }
 
     fn flat(u: &mut Unstructured<'_>, _: usize) -> AResult<DType> {
@@ -341,124 +329,115 @@ mod builtin {
         )
     }
 
-    fn narrow(goal: &DType) -> Option<DecimalDType> {
-        let decimal = goal.as_decimal_opt()?;
-        let precision = decimal.precision().checked_sub(1)?;
-        DecimalDType::try_new(precision, decimal.scale()).ok()
+    fn not(pool: &[DType]) -> Vec<Call> {
+        over(pool, DType::is_boolean, vx::not(hole()), 1)
     }
 
-    fn not(goal: &DType, _: &[DType]) -> Vec<Call> {
-        vec![call(vx::not(hole()), vec![goal.clone()])]
-    }
-
-    fn logic(goal: &DType, _: &[DType]) -> Vec<Call> {
+    fn logic(pool: &[DType]) -> Vec<Call> {
         let operators = [BooleanOperator::And, BooleanOperator::Or];
-        let calls = operators
-            .into_iter()
-            .map(|operator| call(vx::boolean(operator, hole(), hole()), vec![goal.clone(); 2]));
-        calls.collect()
-    }
-
-    fn numeric(goal: &DType, _: &[DType]) -> Vec<Call> {
-        let calls = ARITHMETIC
-            .into_iter()
-            .map(|operator| call(vx::numeric(operator, hole(), hole()), vec![goal.clone(); 2]));
-        calls.collect()
-    }
-
-    fn decimal_add(goal: &DType, _: &[DType]) -> Vec<Call> {
-        let Some(narrow) = narrow(goal) else {
-            return Vec::new();
-        };
-        let operators = [NumericOperator::Add, NumericOperator::Sub];
-        let calls = iproduct!(operators, NULLABILITIES).map(|(operator, nullability)| {
-            let operand = DType::Decimal(narrow, nullability);
-            call(vx::numeric(operator, hole(), hole()), vec![operand; 2])
+        let calls = operators.into_iter().flat_map(|operator| {
+            let shape = vx::boolean(operator, hole(), hole());
+            over(pool, DType::is_boolean, shape, 2)
         });
         calls.collect()
     }
 
-    fn lower(goal: &DType, _: &[DType]) -> Vec<Call> {
-        vec![call(vx::lower(hole()), vec![goal.clone()])]
-    }
-
-    fn pack(goal: &DType, _: &[DType]) -> Vec<Call> {
-        let Some(fields) = goal.as_struct_fields_opt() else {
-            return Vec::new();
-        };
-        let calls = NULLABILITIES.into_iter().map(|nullability| {
-            let holes = fields.names().iter().cloned().map(|name| (name, hole()));
-            call(vx::pack(holes, nullability), fields.fields().collect())
+    fn numeric(pool: &[DType]) -> Vec<Call> {
+        let number = |dtype: &DType| dtype.is_primitive() || dtype.is_decimal();
+        let calls = ARITHMETIC.into_iter().flat_map(|operator| {
+            let shape = vx::numeric(operator, hole(), hole());
+            over(pool, number, shape, 2)
         });
         calls.collect()
     }
 
-    fn select(goal: &DType, pool: &[DType]) -> Vec<Call> {
-        let Some(fields) = goal.as_struct_fields_opt() else {
-            return Vec::new();
-        };
-        let names = fields.names().iter().cloned().collect_vec();
-        let extra = FieldName::from(format!("{}_", names.iter().join("")));
-        let unique = names.iter().all_unique();
+    fn lower(pool: &[DType]) -> Vec<Call> {
+        over(pool, DType::is_utf8, vx::lower(hole()), 1)
+    }
+
+    fn pack(pool: &[DType]) -> Vec<Call> {
+        let fields = pool.windows(1).chain(pool.windows(2));
+        let calls = iproduct!(fields, NULLABILITIES).map(|(fields, nullability)| {
+            let names = ["a", "b"].into_iter().take(fields.len());
+            let holes = names.map(|name| (FieldName::from(name), hole()));
+            call(vx::pack(holes, nullability), fields.to_vec())
+        });
+        calls.collect()
+    }
+
+    fn select(pool: &[DType]) -> Vec<Call> {
         let mut calls = Vec::new();
-        for (added, nullability) in iproduct!(pool, NULLABILITIES) {
-            let added = [(extra.clone(), added.clone())];
-            let wide = names.iter().cloned().zip(fields.fields()).chain(added);
-            let wide = DType::Struct(wide.collect(), nullability);
-            if unique {
-                let shape = vx::select(names.clone(), hole());
-                calls.push(call(shape, vec![wide.clone()]));
+        for dtype in pool {
+            let fields = dtype.as_struct_fields_opt();
+            let Some(name) = fields.and_then(|fields| fields.names().iter().next()) else {
+                continue;
+            };
+            if fields.is_some_and(|fields| fields.names().iter().all_unique()) {
+                let shape = vx::select(vec![name.clone()], hole());
+                calls.push(call(shape, vec![dtype.clone()]));
             }
-            let shape = vx::select_exclude(vec![extra.clone()], hole());
-            calls.push(call(shape, vec![wide]));
+            let shape = vx::select_exclude(vec![name.clone()], hole());
+            calls.push(call(shape, vec![dtype.clone()]));
         }
         calls
     }
 
-    fn cast(goal: &DType, pool: &[DType]) -> Vec<Call> {
-        if !goal.is_nested() {
-            return unary(function(vx::cast(hole(), goal.clone())), pool);
-        }
-        let calls = NULLABILITIES.into_iter().map(|nullability| {
-            let to = goal.with_nullability(nullability);
-            call(vx::cast(hole(), to), vec![goal.clone()])
+    fn cast(pool: &[DType]) -> Vec<Call> {
+        let flipped = iproduct!(pool, NULLABILITIES)
+            .map(|(dtype, nullability)| (dtype, dtype.with_nullability(nullability)));
+        let pairs = iproduct!(pool, pool).map(|(from, to)| (from, to.clone()));
+        let calls = pairs
+            .chain(flipped)
+            .map(|(from, to)| call(vx::cast(hole(), to), vec![from.clone()]));
+        calls.collect()
+    }
+
+    fn fill_null(pool: &[DType]) -> Vec<Call> {
+        over(pool, |_| true, vx::fill_null(hole(), hole()), 2)
+    }
+
+    fn mask(pool: &[DType]) -> Vec<Call> {
+        let calls = pool
+            .iter()
+            .map(|any| call(vx::mask(hole(), hole()), vec![any.clone(), MASK]));
+        calls.collect()
+    }
+
+    fn case_when_no_else(pool: &[DType]) -> Vec<Call> {
+        let calls = pool.iter().map(|any| {
+            let shape = vx::case_when_no_else(hole(), hole());
+            call(shape, vec![BOOL, any.clone()])
         });
         calls.collect()
     }
 
-    fn fill_null(goal: &DType, _: &[DType]) -> Vec<Call> {
-        vec![call(vx::fill_null(hole(), hole()), vec![goal.clone(); 2])]
+    fn zip(pool: &[DType]) -> Vec<Call> {
+        let calls = pool.iter().map(|any| {
+            let shape = vx::zip_expr(hole(), hole(), hole());
+            call(shape, vec![any.clone(), any.clone(), BOOL])
+        });
+        calls.collect()
     }
 
-    fn mask(goal: &DType, _: &[DType]) -> Vec<Call> {
-        vec![call(vx::mask(hole(), hole()), vec![goal.clone(), MASK])]
+    fn case_when(pool: &[DType]) -> Vec<Call> {
+        let calls = pool.iter().map(|any| {
+            let shape = vx::case_when(hole(), hole(), hole());
+            call(shape, vec![BOOL, any.clone(), any.clone()])
+        });
+        calls.collect()
     }
 
-    fn case_when_no_else(goal: &DType, _: &[DType]) -> Vec<Call> {
-        let shape = vx::case_when_no_else(hole(), hole());
-        vec![call(shape, vec![BOOL, goal.clone()])]
-    }
-
-    fn zip(goal: &DType, _: &[DType]) -> Vec<Call> {
-        let shape = vx::zip_expr(hole(), hole(), hole());
-        vec![call(shape, vec![goal.clone(), goal.clone(), BOOL])]
-    }
-
-    fn case_when(goal: &DType, _: &[DType]) -> Vec<Call> {
-        let shape = vx::case_when(hole(), hole(), hole());
-        vec![call(shape, vec![BOOL, goal.clone(), goal.clone()])]
-    }
-
-    fn variant_get(goal: &DType, pool: &[DType]) -> Vec<Call> {
+    fn variant_get(pool: &[DType]) -> Vec<Call> {
         if !pool.iter().any(DType::is_variant) {
             return Vec::new();
         }
-        let dtype = (!goal.is_variant()).then(|| goal.as_nullable());
+        let typed = pool.iter().filter(|dtype| !dtype.is_variant());
+        let dtypes = iter::once(None).chain(typed.map(|dtype| Some(dtype.as_nullable())));
         let fields = ["a", "b", ""].into_iter().map(VariantPath::field);
         let indices = (0..4u64).map(|index| VariantPath::from_iter([index.into()]));
         let paths = iter::once(VariantPath::root()).chain(fields).chain(indices);
-        let calls = paths.map(|path| {
-            let shape = vx::variant_get(hole(), path, dtype.clone());
+        let calls = iproduct!(paths, dtypes.collect_vec()).map(|(path, dtype)| {
+            let shape = vx::variant_get(hole(), path, dtype);
             call(shape, vec![VARIANT])
         });
         calls.collect()
@@ -553,9 +532,9 @@ mod temporal {
 
     pub(super) fn register(r: &mut Registry) {
         r.add_type(10, timestamp);
-        r.add_synth(20, to_date);
-        r.add_synth(20, to_time);
-        r.add_synth(20, convert);
+        r.add_rule(20, to_date);
+        r.add_rule(20, to_time);
+        r.add_rule(20, convert);
     }
 
     fn timestamp(u: &mut Unstructured<'_>, _: usize) -> AResult<DType> {
@@ -572,17 +551,17 @@ mod temporal {
     }
 
     fn to_date(pool: &[DType]) -> Vec<Call> {
-        unary(function(timestamp_to_date(hole())), pool)
+        over(pool, DType::is_extension, timestamp_to_date(hole()), 1)
     }
 
     fn to_time(pool: &[DType]) -> Vec<Call> {
-        unary(function(timestamp_to_time(hole())), pool)
+        over(pool, DType::is_extension, timestamp_to_time(hole()), 1)
     }
 
     fn convert(pool: &[DType]) -> Vec<Call> {
         let calls = ZONES
             .into_iter()
-            .flat_map(|zone| unary(function(convert_time_zone(hole(), zone)), pool));
+            .flat_map(|zone| over(pool, DType::is_extension, convert_time_zone(hole(), zone), 1));
         calls.collect()
     }
 }
