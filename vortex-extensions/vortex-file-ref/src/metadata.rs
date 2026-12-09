@@ -150,7 +150,8 @@ impl FileRefMetadata {
                 .names()
                 .iter()
                 .map(|name| {
-                    FileRefField::from_name(name.as_ref())
+                    let name = name.as_ref();
+                    FileRefField::from_name(name)
                         .ok_or_else(|| vortex_err!("unknown file reference field {name:?}"))
                 })
                 .collect::<VortexResult<Vec<_>>>()?,

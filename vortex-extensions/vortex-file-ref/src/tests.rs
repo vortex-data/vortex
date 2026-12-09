@@ -54,8 +54,11 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 /// A file reference dtype over `fields`.
 fn file_ref_dtype(fields: &[FileRefField], nullability: Nullability) -> VortexResult<DType> {
     Ok(DType::Extension(
-        ExtDType::<FileRef>::try_new(FileRefMetadata::try_new(fields.iter().copied())?, nullability)?
-            .erased(),
+        ExtDType::<FileRef>::try_new(
+            FileRefMetadata::try_new(fields.iter().copied())?,
+            nullability,
+        )?
+        .erased(),
     ))
 }
 
@@ -78,7 +81,9 @@ fn metadata_rejects_invalid_field_sets(#[case] fields: &[FileRefField], #[case] 
         .err()
         .map(|error| error.to_string());
     assert!(
-        error.as_deref().is_some_and(|error| error.contains(expected)),
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains(expected)),
         "{error:?}"
     );
 }
@@ -124,7 +129,9 @@ fn read_rejects_other_storage(#[case] storage: DType, #[case] expected: &str) {
         .err()
         .map(|error| error.to_string());
     assert!(
-        error.as_deref().is_some_and(|error| error.contains(expected)),
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains(expected)),
         "{error:?}"
     );
 }
@@ -174,7 +181,9 @@ fn values_follow_the_parquet_rules(
     match expected_error {
         None => assert_eq!(error, None),
         Some(expected) => assert!(
-            error.as_deref().is_some_and(|error| error.contains(expected)),
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains(expected)),
             "{error:?}"
         ),
     }
@@ -310,7 +319,9 @@ fn rejects_fields_outside_the_spec(
         .err()
         .map(|error| error.to_string());
     assert!(
-        error.as_deref().is_some_and(|error| error.contains(expected)),
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains(expected)),
         "{error:?}"
     );
 }
@@ -361,7 +372,11 @@ fn arrays_roundtrip_through_arrow() -> VortexResult<()> {
     let array: ArrowArrayRef = Arc::new(ArrowStructArray::try_new(
         Fields::from(children),
         vec![
-            Arc::new(BinaryViewArray::from(vec![Some(b"png".as_slice()), None, None])),
+            Arc::new(BinaryViewArray::from(vec![
+                Some(b"png".as_slice()),
+                None,
+                None,
+            ])),
             Arc::new(LargeStringArray::from(vec![None, Some("s3://b/k"), None])),
             Arc::new(Int64Array::from(vec![None, Some(42), None])),
             Arc::new(StringArray::from(vec![None, Some("md5:00"), None])),

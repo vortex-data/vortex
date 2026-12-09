@@ -160,7 +160,10 @@ impl ArrowExtVTable for FileRef {
         _session: &ArrowSession,
     ) -> VortexResult<Option<ExtDType<Self>>> {
         let metadata = validate_arrow_file_field(field)?;
-        Ok(Some(ExtDType::try_new(metadata, field.is_nullable().into())?))
+        Ok(Some(ExtDType::try_new(
+            metadata,
+            field.is_nullable().into(),
+        )?))
     }
 
     fn from_arrow_array(

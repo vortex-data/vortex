@@ -180,7 +180,9 @@ impl ExtVTable for FileRef {
                 FileRefField::Checksum => value.checksum = Some(utf8(*field, field_value)?),
                 FileRefField::Inline => {
                     let ScalarValue::Binary(bytes) = field_value else {
-                        vortex_bail!("file reference field inline must be binary, got {field_value}");
+                        vortex_bail!(
+                            "file reference field inline must be binary, got {field_value}"
+                        );
                     };
                     value.inline = Some(bytes.as_slice());
                 }
