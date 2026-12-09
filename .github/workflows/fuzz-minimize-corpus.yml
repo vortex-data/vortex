@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fuzz_target: [file_corruption, file_corruption_v2, file_session, array_ops, row_encode, compress_roundtrip, arrow_roundtrip, variant_file, wire_safety]
+        fuzz_target: [file_corruption, file_corruption_v2, file_session, row_encode, compress_roundtrip, arrow_roundtrip, variant_file, wire_safety]
         include:
           - fuzz_target: compress_gpu
             runner: gpu

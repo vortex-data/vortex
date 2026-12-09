@@ -182,6 +182,18 @@ jobs:
         run: .github/scripts/fuzz/run.sh
         continue-on-error: true
 
+        # array_ops finds a lot more errors when run without len control,
+        # but this bloats corpus a lot, so we don't run it for long and
+        # discard corpus from this specific run
+      - name: Run fuzzing target with long inputs
+        id: long_inputs
+        if: inputs.fuzz_target == 'array_ops' && steps.fuzz.outputs.skipped != 'true'
+        shell: bash
+        env:
+          LONG_INPUTS_TIME: 120
+        run: .github/scripts/fuzz/run-long-inputs.sh
+        continue-on-error: true
+
       - name: Check for crashes
         id: check
         if: always()
@@ -200,7 +212,7 @@ jobs:
       # Minimizing corpus nightly is not enough, otherwise we mostly time out
       # on corpus merge and restart without any corpus at all.
       - name: Minimize corpus
-        if: startsWith(inputs.fuzz_target, 'file_scan_expr')
+        if: startsWith(inputs.fuzz_target, 'file_scan_expr') || inputs.fuzz_target == 'array_ops'
         env:
           MAX_CORPUS_FILES: 2000
           MINIMIZE_DEADLINE: 600
@@ -236,7 +248,7 @@ jobs:
           retention-days: ${{ steps.check.outputs.crashes_found == 'true' && 90 || 7 }}
 
       - name: Fail job if fuzzing failed
-        if: steps.fuzz.outcome == 'failure'
+        if: steps.fuzz.outcome == 'failure' || steps.long_inputs.outcome == 'failure'
         run: exit 1
 
   report:

@@ -14,6 +14,8 @@ pub mod array;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod corruption;
 pub mod error;
+mod registry;
+mod tree;
 // File module only available for native builds (requires vortex-file which uses tokio)
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod file;
