@@ -7,8 +7,8 @@
 #include <stdint.h>
 
 #include "config.cuh"
-#include "runend_search.cuh"
 #include "types.cuh"
+#include "upper_bound.cuh"
 
 constexpr uint32_t MAX_CACHED_RUNS = 512;
 
@@ -65,8 +65,8 @@ __device__ void runend_decode_kernel(const EndsT *const __restrict ends,
         uint64_t first_pos = block_start + offset;
         uint64_t last_pos = (block_end - 1) + offset;
 
-        uint64_t first_run = runend_upper_bound(ends, num_runs, first_pos);
-        uint64_t last_run = runend_upper_bound(ends, num_runs, last_pos);
+        uint64_t first_run = upper_bound(ends, num_runs, first_pos);
+        uint64_t last_run = upper_bound(ends, num_runs, last_pos);
 
         uint32_t total =
             static_cast<uint32_t>(min(last_run - first_run + 1, static_cast<uint64_t>(UINT32_MAX)));
@@ -104,7 +104,7 @@ __device__ void runend_decode_kernel(const EndsT *const __restrict ends,
         uint32_t total = block_total_runs;
         for (uint64_t idx = block_start + threadIdx.x; idx < block_end; idx += blockDim.x) {
             uint64_t pos = idx + offset;
-            uint32_t local_idx = static_cast<uint32_t>(runend_upper_bound(block_ends, total, pos));
+            uint32_t local_idx = static_cast<uint32_t>(upper_bound(block_ends, total, pos));
             if (local_idx >= total) {
                 local_idx = total - 1;
             }
@@ -139,7 +139,7 @@ __device__ void runend_bool_kernel(const EndsT *const __restrict ends,
         for (uint32_t bit = 0; bit < 8; ++bit) {
             const uint64_t row = row_start + bit;
             if (row < output_len) {
-                uint64_t run_idx = runend_upper_bound(ends, num_runs, row + offset);
+                uint64_t run_idx = upper_bound(ends, num_runs, row + offset);
                 if (run_idx >= num_runs) {
                     run_idx = num_runs - 1;
                 }
