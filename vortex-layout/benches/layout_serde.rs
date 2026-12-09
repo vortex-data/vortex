@@ -34,8 +34,6 @@ fn main() {
     divan::main();
 }
 
-/// Builds a synthetic `Chunked(chunks × Struct(cols))` layout where 95% of columns in each chunk
-/// reference the same deduplicated all-null segment.
 fn make_wide_chunked_sparse_layout(chunks: usize, cols: usize) -> LayoutRef {
     let col_dtype = DType::Utf8(Nullability::Nullable);
     let names: FieldNames = (0..cols).map(|i| format!("c{i:03}")).collect();
