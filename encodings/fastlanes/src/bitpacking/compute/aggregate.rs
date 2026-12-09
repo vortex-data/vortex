@@ -14,6 +14,7 @@ use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::match_each_integer_ptype;
@@ -30,10 +31,694 @@ use crate::unpack_iter::BitPacked as BitPackedUnpack;
 
 /// BitPacked-specific `Sum`, `Max`, and `Min` kernel.
 ///
-/// Unpacks each 1,024-element FastLanes chunk into a stack-allocated `[T; 1024]` scratch buffer
-/// and accumulates directly in registers without allocating a full decoded `PrimitiveArray`.
+/// For full 1,024-element all-valid chunks, `Sum` unpacks and accumulates all FastLanes lanes
+/// directly in SIMD registers without materializing or transposing a `[T; 1024]` scratch buffer.
 #[derive(Debug)]
 pub(crate) struct BitPackedAggregateKernel;
+
+macro_rules! unroll_rows {
+    (8, $row:ident, $body:block) => {{
+        { const $row: usize = 0; $body } { const $row: usize = 1; $body }
+        { const $row: usize = 2; $body } { const $row: usize = 3; $body }
+        { const $row: usize = 4; $body } { const $row: usize = 5; $body }
+        { const $row: usize = 6; $body } { const $row: usize = 7; $body }
+    }};
+    (16, $row:ident, $body:block) => {{
+        { const $row: usize = 0; $body }  { const $row: usize = 1; $body }
+        { const $row: usize = 2; $body }  { const $row: usize = 3; $body }
+        { const $row: usize = 4; $body }  { const $row: usize = 5; $body }
+        { const $row: usize = 6; $body }  { const $row: usize = 7; $body }
+        { const $row: usize = 8; $body }  { const $row: usize = 9; $body }
+        { const $row: usize = 10; $body } { const $row: usize = 11; $body }
+        { const $row: usize = 12; $body } { const $row: usize = 13; $body }
+        { const $row: usize = 14; $body } { const $row: usize = 15; $body }
+    }};
+    (32, $row:ident, $body:block) => {{
+        { const $row: usize = 0; $body }  { const $row: usize = 1; $body }
+        { const $row: usize = 2; $body }  { const $row: usize = 3; $body }
+        { const $row: usize = 4; $body }  { const $row: usize = 5; $body }
+        { const $row: usize = 6; $body }  { const $row: usize = 7; $body }
+        { const $row: usize = 8; $body }  { const $row: usize = 9; $body }
+        { const $row: usize = 10; $body } { const $row: usize = 11; $body }
+        { const $row: usize = 12; $body } { const $row: usize = 13; $body }
+        { const $row: usize = 14; $body } { const $row: usize = 15; $body }
+        { const $row: usize = 16; $body } { const $row: usize = 17; $body }
+        { const $row: usize = 18; $body } { const $row: usize = 19; $body }
+        { const $row: usize = 20; $body } { const $row: usize = 21; $body }
+        { const $row: usize = 22; $body } { const $row: usize = 23; $body }
+        { const $row: usize = 24; $body } { const $row: usize = 25; $body }
+        { const $row: usize = 26; $body } { const $row: usize = 27; $body }
+        { const $row: usize = 28; $body } { const $row: usize = 29; $body }
+        { const $row: usize = 30; $body } { const $row: usize = 31; $body }
+    }};
+    (64, $row:ident, $body:block) => {{
+        { const $row: usize = 0; $body }  { const $row: usize = 1; $body }
+        { const $row: usize = 2; $body }  { const $row: usize = 3; $body }
+        { const $row: usize = 4; $body }  { const $row: usize = 5; $body }
+        { const $row: usize = 6; $body }  { const $row: usize = 7; $body }
+        { const $row: usize = 8; $body }  { const $row: usize = 9; $body }
+        { const $row: usize = 10; $body } { const $row: usize = 11; $body }
+        { const $row: usize = 12; $body } { const $row: usize = 13; $body }
+        { const $row: usize = 14; $body } { const $row: usize = 15; $body }
+        { const $row: usize = 16; $body } { const $row: usize = 17; $body }
+        { const $row: usize = 18; $body } { const $row: usize = 19; $body }
+        { const $row: usize = 20; $body } { const $row: usize = 21; $body }
+        { const $row: usize = 22; $body } { const $row: usize = 23; $body }
+        { const $row: usize = 24; $body } { const $row: usize = 25; $body }
+        { const $row: usize = 26; $body } { const $row: usize = 27; $body }
+        { const $row: usize = 28; $body } { const $row: usize = 29; $body }
+        { const $row: usize = 30; $body } { const $row: usize = 31; $body }
+        { const $row: usize = 32; $body } { const $row: usize = 33; $body }
+        { const $row: usize = 34; $body } { const $row: usize = 35; $body }
+        { const $row: usize = 36; $body } { const $row: usize = 37; $body }
+        { const $row: usize = 38; $body } { const $row: usize = 39; $body }
+        { const $row: usize = 40; $body } { const $row: usize = 41; $body }
+        { const $row: usize = 42; $body } { const $row: usize = 43; $body }
+        { const $row: usize = 44; $body } { const $row: usize = 45; $body }
+        { const $row: usize = 46; $body } { const $row: usize = 47; $body }
+        { const $row: usize = 48; $body } { const $row: usize = 49; $body }
+        { const $row: usize = 50; $body } { const $row: usize = 51; $body }
+        { const $row: usize = 52; $body } { const $row: usize = 53; $body }
+        { const $row: usize = 54; $body } { const $row: usize = 55; $body }
+        { const $row: usize = 56; $body } { const $row: usize = 57; $body }
+        { const $row: usize = 58; $body } { const $row: usize = 59; $body }
+        { const $row: usize = 60; $body } { const $row: usize = 61; $body }
+        { const $row: usize = 62; $body } { const $row: usize = 63; $body }
+    }};
+}
+
+/// Zero-materialization in-register sum of one 1,024-element FastLanes `u64` block at width `W`.
+///
+/// On AArch64, explicitly uses 128-bit NEON (`uint64x2_t`) across 8 lanes per pass (4 `q` regs
+/// for `cur`, 4 for `acc`, 1 for `mask` = 9 NEON registers total) with a single hoisted bounds
+/// check, guaranteeing zero scalarization and zero stack spills.
+#[inline(never)]
+fn sum_fl_block_u64<const W: usize>(packed: &[u64]) -> u64 {
+    if W == 0 {
+        return 0;
+    }
+    assert!(packed.len() >= 16 * W);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: `packed.len() >= 16 * W` is asserted above, and `W` is in `1..=52`.
+        unsafe {
+            let ptr = packed.as_ptr();
+            let vmask = vdupq_n_u64((1u64 << W) - 1);
+            let mut vtotal = vdupq_n_u64(0);
+            for half in 0..2usize {
+                let base_l = half * 8;
+                let mut c0 = vld1q_u64(ptr.add(base_l));
+                let mut c1 = vld1q_u64(ptr.add(base_l + 2));
+                let mut c2 = vld1q_u64(ptr.add(base_l + 4));
+                let mut c3 = vld1q_u64(ptr.add(base_l + 6));
+                let mut a0 = vdupq_n_u64(0);
+                let mut a1 = vdupq_n_u64(0);
+                let mut a2 = vdupq_n_u64(0);
+                let mut a3 = vdupq_n_u64(0);
+
+                unroll_rows!(64, ROW, {
+                    let curr_word: usize = (ROW * W) / 64;
+                    let next_word: usize = ((ROW + 1) * W) / 64;
+                    let shift: i64 = ((ROW * W) % 64) as i64;
+                    if next_word > curr_word {
+                        let rem_bits: usize = ((ROW + 1) * W) % 64;
+                        let cur_bits: i64 = (W - rem_bits) as i64;
+                        let vcur_mask = vdupq_n_u64((1u64 << (W - rem_bits)) - 1);
+                        let vsh = vdupq_n_s64(-shift);
+                        let lo0 = vandq_u64(vshlq_u64(c0, vsh), vcur_mask);
+                        let lo1 = vandq_u64(vshlq_u64(c1, vsh), vcur_mask);
+                        let lo2 = vandq_u64(vshlq_u64(c2, vsh), vcur_mask);
+                        let lo3 = vandq_u64(vshlq_u64(c3, vsh), vcur_mask);
+                        if next_word < W {
+                            let off = next_word * 16 + base_l;
+                            let n0 = vld1q_u64(ptr.add(off));
+                            let n1 = vld1q_u64(ptr.add(off + 2));
+                            let n2 = vld1q_u64(ptr.add(off + 4));
+                            let n3 = vld1q_u64(ptr.add(off + 6));
+                            if rem_bits > 0 {
+                                let vrem_mask = vdupq_n_u64((1u64 << rem_bits) - 1);
+                                let vcur_sh = vdupq_n_s64(cur_bits);
+                                a0 = vaddq_u64(a0, vorrq_u64(lo0, vshlq_u64(vandq_u64(n0, vrem_mask), vcur_sh)));
+                                a1 = vaddq_u64(a1, vorrq_u64(lo1, vshlq_u64(vandq_u64(n1, vrem_mask), vcur_sh)));
+                                a2 = vaddq_u64(a2, vorrq_u64(lo2, vshlq_u64(vandq_u64(n2, vrem_mask), vcur_sh)));
+                                a3 = vaddq_u64(a3, vorrq_u64(lo3, vshlq_u64(vandq_u64(n3, vrem_mask), vcur_sh)));
+                            } else {
+                                a0 = vaddq_u64(a0, lo0);
+                                a1 = vaddq_u64(a1, lo1);
+                                a2 = vaddq_u64(a2, lo2);
+                                a3 = vaddq_u64(a3, lo3);
+                            }
+                            #[allow(unused_assignments)]
+                            {
+                                c0 = n0;
+                                c1 = n1;
+                                c2 = n2;
+                                c3 = n3;
+                            }
+                        } else {
+                            a0 = vaddq_u64(a0, lo0);
+                            a1 = vaddq_u64(a1, lo1);
+                            a2 = vaddq_u64(a2, lo2);
+                            a3 = vaddq_u64(a3, lo3);
+                        }
+                    } else if shift == 0 {
+                        a0 = vaddq_u64(a0, vandq_u64(c0, vmask));
+                        a1 = vaddq_u64(a1, vandq_u64(c1, vmask));
+                        a2 = vaddq_u64(a2, vandq_u64(c2, vmask));
+                        a3 = vaddq_u64(a3, vandq_u64(c3, vmask));
+                    } else {
+                        let vsh = vdupq_n_s64(-shift);
+                        a0 = vaddq_u64(a0, vandq_u64(vshlq_u64(c0, vsh), vmask));
+                        a1 = vaddq_u64(a1, vandq_u64(vshlq_u64(c1, vsh), vmask));
+                        a2 = vaddq_u64(a2, vandq_u64(vshlq_u64(c2, vsh), vmask));
+                        a3 = vaddq_u64(a3, vandq_u64(vshlq_u64(c3, vsh), vmask));
+                    }
+                });
+                let s01 = vaddq_u64(a0, a1);
+                let s23 = vaddq_u64(a2, a3);
+                vtotal = vaddq_u64(vtotal, vaddq_u64(s01, s23));
+            }
+            return vgetq_lane_u64(vtotal, 0).wrapping_add(vgetq_lane_u64(vtotal, 1));
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mask: u64 = (1u64 << W) - 1;
+        let mut total = 0u64;
+        for half in 0..2 {
+            let base_l = half * 8;
+            let mut cur = [0u64; 8];
+            cur.copy_from_slice(&packed[base_l..base_l + 8]);
+            let mut acc = [0u64; 8];
+            unroll_rows!(64, ROW, {
+                let curr_word: usize = (ROW * W) / 64;
+                let next_word: usize = ((ROW + 1) * W) / 64;
+                let shift: usize = (ROW * W) % 64;
+                if next_word > curr_word {
+                    let rem_bits: usize = ((ROW + 1) * W) % 64;
+                    let cur_bits: usize = W - rem_bits;
+                    let cur_mask: u64 = (1u64 << cur_bits) - 1;
+                    if next_word < W {
+                        let mut next = [0u64; 8];
+                        let off = next_word * 16 + base_l;
+                        next.copy_from_slice(&packed[off..off + 8]);
+                        let rem_mask: u64 = (1u64 << rem_bits) - 1;
+                        for l in 0..8 {
+                            let lo = (cur[l] >> shift) & cur_mask;
+                            let hi = (next[l] & rem_mask) << cur_bits;
+                            acc[l] = acc[l].wrapping_add(lo | hi);
+                        }
+                        #[allow(unused_assignments)]
+                        {
+                            cur = next;
+                        }
+                    } else {
+                        for l in 0..8 {
+                            let lo = (cur[l] >> shift) & cur_mask;
+                            acc[l] = acc[l].wrapping_add(lo);
+                        }
+                    }
+                } else {
+                    for l in 0..8 {
+                        acc[l] = acc[l].wrapping_add((cur[l] >> shift) & mask);
+                    }
+                }
+            });
+            for v in acc {
+                total = total.wrapping_add(v);
+            }
+        }
+        total
+    }
+}
+
+/// Zero-materialization in-register sum of one 1,024-element FastLanes `u32` block at width `W`.
+#[inline(always)]
+fn sum_fl_block_u32<const W: usize>(packed: &[u32]) -> u64 {
+    if W == 0 {
+        return 0;
+    }
+    if W == 32 {
+        let mut total = 0u64;
+        for &v in &packed[..1024] {
+            total = total.wrapping_add(u64::from(v));
+        }
+        return total;
+    }
+    let mask: u32 = (1u32 << W) - 1;
+    let mut cur = [0u32; 32];
+    cur.copy_from_slice(&packed[0..32]);
+    let mut acc = [0u64; 32];
+    unroll_rows!(32, ROW, {
+        let curr_word: usize = (ROW * W) / 32;
+        let next_word: usize = ((ROW + 1) * W) / 32;
+        let shift: usize = (ROW * W) % 32;
+        if next_word > curr_word {
+            let rem_bits: usize = ((ROW + 1) * W) % 32;
+            let cur_bits: usize = W - rem_bits;
+            let cur_mask: u32 = (1u32 << cur_bits) - 1;
+            if next_word < W {
+                let mut next = [0u32; 32];
+                next.copy_from_slice(&packed[next_word * 32..(next_word + 1) * 32]);
+                let rem_mask: u32 = (1u32 << rem_bits) - 1;
+                for l in 0..32 {
+                    let lo = (cur[l] >> shift) & cur_mask;
+                    let hi = (next[l] & rem_mask) << cur_bits;
+                    acc[l] = acc[l].wrapping_add(u64::from(lo | hi));
+                }
+                #[allow(unused_assignments)]
+                {
+                    cur = next;
+                }
+            } else {
+                for l in 0..32 {
+                    let lo = (cur[l] >> shift) & cur_mask;
+                    acc[l] = acc[l].wrapping_add(u64::from(lo));
+                }
+            }
+        } else {
+            for l in 0..32 {
+                acc[l] = acc[l].wrapping_add(u64::from((cur[l] >> shift) & mask));
+            }
+        }
+    });
+    let mut total = 0u64;
+    for v in acc {
+        total = total.wrapping_add(v);
+    }
+    total
+}
+
+/// Zero-materialization in-register sum of one 1,024-element FastLanes `u16` block at width `W`.
+#[inline(always)]
+fn sum_fl_block_u16<const W: usize>(packed: &[u16]) -> u64 {
+    if W == 0 {
+        return 0;
+    }
+    if W == 16 {
+        let mut total = 0u64;
+        for &v in &packed[..1024] {
+            total = total.wrapping_add(u64::from(v));
+        }
+        return total;
+    }
+    let mask: u16 = (1u16 << W) - 1;
+    let mut cur = [0u16; 64];
+    cur.copy_from_slice(&packed[0..64]);
+    let mut acc = [0u32; 64];
+    unroll_rows!(16, ROW, {
+        let curr_word: usize = (ROW * W) / 16;
+        let next_word: usize = ((ROW + 1) * W) / 16;
+        let shift: usize = (ROW * W) % 16;
+        if next_word > curr_word {
+            let rem_bits: usize = ((ROW + 1) * W) % 16;
+            let cur_bits: usize = W - rem_bits;
+            let cur_mask: u16 = (1u16 << cur_bits) - 1;
+            if next_word < W {
+                let mut next = [0u16; 64];
+                next.copy_from_slice(&packed[next_word * 64..(next_word + 1) * 64]);
+                let rem_mask: u16 = (1u16 << rem_bits) - 1;
+                for l in 0..64 {
+                    let lo = (cur[l] >> shift) & cur_mask;
+                    let hi = (next[l] & rem_mask) << cur_bits;
+                    acc[l] = acc[l].wrapping_add(u32::from(lo | hi));
+                }
+                #[allow(unused_assignments)]
+                {
+                    cur = next;
+                }
+            } else {
+                for l in 0..64 {
+                    let lo = (cur[l] >> shift) & cur_mask;
+                    acc[l] = acc[l].wrapping_add(u32::from(lo));
+                }
+            }
+        } else {
+            for l in 0..64 {
+                acc[l] = acc[l].wrapping_add(u32::from((cur[l] >> shift) & mask));
+            }
+        }
+    });
+    let mut total = 0u64;
+    for v in acc {
+        total = total.wrapping_add(u64::from(v));
+    }
+    total
+}
+
+/// Zero-materialization in-register sum of one 1,024-element FastLanes `u8` block at width `W`.
+#[inline(always)]
+fn sum_fl_block_u8<const W: usize>(packed: &[u8]) -> u64 {
+    if W == 0 {
+        return 0;
+    }
+    if W == 8 {
+        let mut total = 0u64;
+        for &v in &packed[..1024] {
+            total = total.wrapping_add(u64::from(v));
+        }
+        return total;
+    }
+    let mask: u8 = (1u8 << W) - 1;
+    let mut cur = [0u8; 128];
+    cur.copy_from_slice(&packed[0..128]);
+    let mut acc = [0u16; 128];
+    unroll_rows!(8, ROW, {
+        let curr_word: usize = (ROW * W) / 8;
+        let next_word: usize = ((ROW + 1) * W) / 8;
+        let shift: usize = (ROW * W) % 8;
+        if next_word > curr_word {
+            let rem_bits: usize = ((ROW + 1) * W) % 8;
+            let cur_bits: usize = W - rem_bits;
+            let cur_mask: u8 = (1u8 << cur_bits) - 1;
+            if next_word < W {
+                let mut next = [0u8; 128];
+                next.copy_from_slice(&packed[next_word * 128..(next_word + 1) * 128]);
+                let rem_mask: u8 = (1u8 << rem_bits) - 1;
+                for l in 0..128 {
+                    let lo = (cur[l] >> shift) & cur_mask;
+                    let hi = (next[l] & rem_mask) << cur_bits;
+                    acc[l] = acc[l].wrapping_add(u16::from(lo | hi));
+                }
+                #[allow(unused_assignments)]
+                {
+                    cur = next;
+                }
+            } else {
+                for l in 0..128 {
+                    let lo = (cur[l] >> shift) & cur_mask;
+                    acc[l] = acc[l].wrapping_add(u16::from(lo));
+                }
+            }
+        } else {
+            for l in 0..128 {
+                acc[l] = acc[l].wrapping_add(u16::from((cur[l] >> shift) & mask));
+            }
+        }
+    });
+    let mut total = 0u64;
+    for v in acc {
+        total = total.wrapping_add(u64::from(v));
+    }
+    total
+}
+
+fn dispatch_sum_fl_block_u64(bw: usize, packed: &[u64]) -> Option<u64> {
+    Some(match bw {
+        0 => 0,
+        1 => sum_fl_block_u64::<1>(packed),
+        2 => sum_fl_block_u64::<2>(packed),
+        3 => sum_fl_block_u64::<3>(packed),
+        4 => sum_fl_block_u64::<4>(packed),
+        5 => sum_fl_block_u64::<5>(packed),
+        6 => sum_fl_block_u64::<6>(packed),
+        7 => sum_fl_block_u64::<7>(packed),
+        8 => sum_fl_block_u64::<8>(packed),
+        9 => sum_fl_block_u64::<9>(packed),
+        10 => sum_fl_block_u64::<10>(packed),
+        11 => sum_fl_block_u64::<11>(packed),
+        12 => sum_fl_block_u64::<12>(packed),
+        13 => sum_fl_block_u64::<13>(packed),
+        14 => sum_fl_block_u64::<14>(packed),
+        15 => sum_fl_block_u64::<15>(packed),
+        16 => sum_fl_block_u64::<16>(packed),
+        17 => sum_fl_block_u64::<17>(packed),
+        18 => sum_fl_block_u64::<18>(packed),
+        19 => sum_fl_block_u64::<19>(packed),
+        20 => sum_fl_block_u64::<20>(packed),
+        21 => sum_fl_block_u64::<21>(packed),
+        22 => sum_fl_block_u64::<22>(packed),
+        23 => sum_fl_block_u64::<23>(packed),
+        24 => sum_fl_block_u64::<24>(packed),
+        25 => sum_fl_block_u64::<25>(packed),
+        26 => sum_fl_block_u64::<26>(packed),
+        27 => sum_fl_block_u64::<27>(packed),
+        28 => sum_fl_block_u64::<28>(packed),
+        29 => sum_fl_block_u64::<29>(packed),
+        30 => sum_fl_block_u64::<30>(packed),
+        31 => sum_fl_block_u64::<31>(packed),
+        32 => sum_fl_block_u64::<32>(packed),
+        33 => sum_fl_block_u64::<33>(packed),
+        34 => sum_fl_block_u64::<34>(packed),
+        35 => sum_fl_block_u64::<35>(packed),
+        36 => sum_fl_block_u64::<36>(packed),
+        37 => sum_fl_block_u64::<37>(packed),
+        38 => sum_fl_block_u64::<38>(packed),
+        39 => sum_fl_block_u64::<39>(packed),
+        40 => sum_fl_block_u64::<40>(packed),
+        41 => sum_fl_block_u64::<41>(packed),
+        42 => sum_fl_block_u64::<42>(packed),
+        43 => sum_fl_block_u64::<43>(packed),
+        44 => sum_fl_block_u64::<44>(packed),
+        45 => sum_fl_block_u64::<45>(packed),
+        46 => sum_fl_block_u64::<46>(packed),
+        47 => sum_fl_block_u64::<47>(packed),
+        48 => sum_fl_block_u64::<48>(packed),
+        49 => sum_fl_block_u64::<49>(packed),
+        50 => sum_fl_block_u64::<50>(packed),
+        51 => sum_fl_block_u64::<51>(packed),
+        52 => sum_fl_block_u64::<52>(packed),
+        _ => return None,
+    })
+}
+
+fn dispatch_sum_fl_block_u32(bw: usize, packed: &[u32]) -> Option<u64> {
+    Some(match bw {
+        0 => 0,
+        1 => sum_fl_block_u32::<1>(packed),
+        2 => sum_fl_block_u32::<2>(packed),
+        3 => sum_fl_block_u32::<3>(packed),
+        4 => sum_fl_block_u32::<4>(packed),
+        5 => sum_fl_block_u32::<5>(packed),
+        6 => sum_fl_block_u32::<6>(packed),
+        7 => sum_fl_block_u32::<7>(packed),
+        8 => sum_fl_block_u32::<8>(packed),
+        9 => sum_fl_block_u32::<9>(packed),
+        10 => sum_fl_block_u32::<10>(packed),
+        11 => sum_fl_block_u32::<11>(packed),
+        12 => sum_fl_block_u32::<12>(packed),
+        13 => sum_fl_block_u32::<13>(packed),
+        14 => sum_fl_block_u32::<14>(packed),
+        15 => sum_fl_block_u32::<15>(packed),
+        16 => sum_fl_block_u32::<16>(packed),
+        17 => sum_fl_block_u32::<17>(packed),
+        18 => sum_fl_block_u32::<18>(packed),
+        19 => sum_fl_block_u32::<19>(packed),
+        20 => sum_fl_block_u32::<20>(packed),
+        21 => sum_fl_block_u32::<21>(packed),
+        22 => sum_fl_block_u32::<22>(packed),
+        23 => sum_fl_block_u32::<23>(packed),
+        24 => sum_fl_block_u32::<24>(packed),
+        25 => sum_fl_block_u32::<25>(packed),
+        26 => sum_fl_block_u32::<26>(packed),
+        27 => sum_fl_block_u32::<27>(packed),
+        28 => sum_fl_block_u32::<28>(packed),
+        29 => sum_fl_block_u32::<29>(packed),
+        30 => sum_fl_block_u32::<30>(packed),
+        31 => sum_fl_block_u32::<31>(packed),
+        32 => sum_fl_block_u32::<32>(packed),
+        _ => return None,
+    })
+}
+
+fn dispatch_sum_fl_block_u16(bw: usize, packed: &[u16]) -> Option<u64> {
+    Some(match bw {
+        0 => 0,
+        1 => sum_fl_block_u16::<1>(packed),
+        2 => sum_fl_block_u16::<2>(packed),
+        3 => sum_fl_block_u16::<3>(packed),
+        4 => sum_fl_block_u16::<4>(packed),
+        5 => sum_fl_block_u16::<5>(packed),
+        6 => sum_fl_block_u16::<6>(packed),
+        7 => sum_fl_block_u16::<7>(packed),
+        8 => sum_fl_block_u16::<8>(packed),
+        9 => sum_fl_block_u16::<9>(packed),
+        10 => sum_fl_block_u16::<10>(packed),
+        11 => sum_fl_block_u16::<11>(packed),
+        12 => sum_fl_block_u16::<12>(packed),
+        13 => sum_fl_block_u16::<13>(packed),
+        14 => sum_fl_block_u16::<14>(packed),
+        15 => sum_fl_block_u16::<15>(packed),
+        16 => sum_fl_block_u16::<16>(packed),
+        _ => return None,
+    })
+}
+
+fn dispatch_sum_fl_block_u8(bw: usize, packed: &[u8]) -> Option<u64> {
+    Some(match bw {
+        0 => 0,
+        1 => sum_fl_block_u8::<1>(packed),
+        2 => sum_fl_block_u8::<2>(packed),
+        3 => sum_fl_block_u8::<3>(packed),
+        4 => sum_fl_block_u8::<4>(packed),
+        5 => sum_fl_block_u8::<5>(packed),
+        6 => sum_fl_block_u8::<6>(packed),
+        7 => sum_fl_block_u8::<7>(packed),
+        8 => sum_fl_block_u8::<8>(packed),
+        _ => return None,
+    })
+}
+
+/// Sums a global all-valid `BitPacked` array directly in registers without allocating or
+/// transposing any `[T; 1024]` scratch buffers for full chunks, and applies patches via O(1)
+/// `unchecked_unpack_single` delta corrections.
+fn try_sum_global_in_register_i64(
+    array: ArrayView<'_, BitPacked>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<Scalar>> {
+    let BitWidthsView::Global(bw_u8) = array.bit_widths() else {
+        return Ok(None);
+    };
+    let bw = usize::from(bw_u8);
+    if bw > 52 {
+        return Ok(None);
+    }
+    let packed = array.packed_slice::<u64>();
+    let offset = usize::from(array.offset());
+    let len = array.len();
+    let chunk_words = 16 * bw;
+    let mut acc: i128 = 0;
+
+    if bw > 0 {
+        let mut cur_phys = offset;
+        let end_phys = offset + len;
+        if offset > 0 {
+            let first_end = end_phys.min(FL_CHUNK_SIZE);
+            let chunk = &packed[0..chunk_words];
+            for pos in offset..first_end {
+                // SAFETY: `chunk` has `16 * bw` words and `pos < 1024`.
+                let v = unsafe { u64::unchecked_unpack_single(bw, chunk, pos) };
+                acc += i128::from(v as i64);
+            }
+            cur_phys = first_end;
+        }
+        while cur_phys + FL_CHUNK_SIZE <= end_phys {
+            let c = cur_phys / FL_CHUNK_SIZE;
+            let chunk = &packed[c * chunk_words..(c + 1) * chunk_words];
+            let Some(block_sum) = dispatch_sum_fl_block_u64(bw, chunk) else {
+                return Ok(None);
+            };
+            acc += i128::from(block_sum);
+            cur_phys += FL_CHUNK_SIZE;
+        }
+        if cur_phys < end_phys {
+            let c = cur_phys / FL_CHUNK_SIZE;
+            let chunk = &packed[c * chunk_words..(c + 1) * chunk_words];
+            for pos in 0..(end_phys - cur_phys) {
+                // SAFETY: `chunk` has `16 * bw` words and `pos < 1024`.
+                let v = unsafe { u64::unchecked_unpack_single(bw, chunk, pos) };
+                acc += i128::from(v as i64);
+            }
+        }
+    }
+
+    if let Some(p) = array.patches() {
+        let p_offset = p.offset();
+        let idx_prim = p.indices().clone().execute::<PrimitiveArray>(ctx)?;
+        let val_prim = p.values().clone().execute::<PrimitiveArray>(ctx)?;
+        let vals = val_prim.as_slice::<i64>();
+        match_each_unsigned_integer_ptype!(idx_prim.ptype(), |I| {
+            for (&raw_idx, &new_v) in idx_prim.as_slice::<I>().iter().zip(vals.iter()) {
+                let rel_idx = AsPrimitive::<usize>::as_(raw_idx) - p_offset;
+                let old_v = if bw == 0 {
+                    0i64
+                } else {
+                    let phys = offset + rel_idx;
+                    let c = phys / FL_CHUNK_SIZE;
+                    let pos = phys % FL_CHUNK_SIZE;
+                    let chunk = &packed[c * chunk_words..(c + 1) * chunk_words];
+                    // SAFETY: `chunk` has `16 * bw` words and `pos < 1024`.
+                    unsafe { u64::unchecked_unpack_single(bw, chunk, pos) as i64 }
+                };
+                acc += i128::from(new_v) - i128::from(old_v);
+            }
+        });
+    }
+
+    Ok(Some(match i64::try_from(acc) {
+        Ok(v) => Scalar::primitive(v, Nullability::Nullable),
+        Err(_) => Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
+    }))
+}
+
+fn try_sum_global_in_register_u64(
+    array: ArrayView<'_, BitPacked>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<Scalar>> {
+    let BitWidthsView::Global(bw_u8) = array.bit_widths() else {
+        return Ok(None);
+    };
+    let bw = usize::from(bw_u8);
+    if bw > 52 {
+        return Ok(None);
+    }
+    let packed = array.packed_slice::<u64>();
+    let offset = usize::from(array.offset());
+    let len = array.len();
+    let chunk_words = 16 * bw;
+    let mut acc: u128 = 0;
+
+    if bw > 0 {
+        let mut cur_phys = offset;
+        let end_phys = offset + len;
+        if offset > 0 {
+            let first_end = end_phys.min(FL_CHUNK_SIZE);
+            let chunk = &packed[0..chunk_words];
+            for pos in offset..first_end {
+                let v = unsafe { u64::unchecked_unpack_single(bw, chunk, pos) };
+                acc += u128::from(v);
+            }
+            cur_phys = first_end;
+        }
+        while cur_phys + FL_CHUNK_SIZE <= end_phys {
+            let c = cur_phys / FL_CHUNK_SIZE;
+            let chunk = &packed[c * chunk_words..(c + 1) * chunk_words];
+            let Some(block_sum) = dispatch_sum_fl_block_u64(bw, chunk) else {
+                return Ok(None);
+            };
+            acc += u128::from(block_sum);
+            cur_phys += FL_CHUNK_SIZE;
+        }
+        if cur_phys < end_phys {
+            let c = cur_phys / FL_CHUNK_SIZE;
+            let chunk = &packed[c * chunk_words..(c + 1) * chunk_words];
+            for pos in 0..(end_phys - cur_phys) {
+                let v = unsafe { u64::unchecked_unpack_single(bw, chunk, pos) };
+                acc += u128::from(v);
+            }
+        }
+    }
+
+    if let Some(p) = array.patches() {
+        let p_offset = p.offset();
+        let idx_prim = p.indices().clone().execute::<PrimitiveArray>(ctx)?;
+        let val_prim = p.values().clone().execute::<PrimitiveArray>(ctx)?;
+        let vals = val_prim.as_slice::<u64>();
+        match_each_unsigned_integer_ptype!(idx_prim.ptype(), |I| {
+            for (&raw_idx, &new_v) in idx_prim.as_slice::<I>().iter().zip(vals.iter()) {
+                let rel_idx = AsPrimitive::<usize>::as_(raw_idx) - p_offset;
+                let old_v = if bw == 0 {
+                    0u64
+                } else {
+                    let phys = offset + rel_idx;
+                    let c = phys / FL_CHUNK_SIZE;
+                    let pos = phys % FL_CHUNK_SIZE;
+                    let chunk = &packed[c * chunk_words..(c + 1) * chunk_words];
+                    unsafe { u64::unchecked_unpack_single(bw, chunk, pos) }
+                };
+                acc = acc + u128::from(new_v) - u128::from(old_v);
+            }
+        });
+    }
+
+    Ok(Some(match u64::try_from(acc) {
+        Ok(v) => Scalar::primitive(v, Nullability::Nullable),
+        Err(_) => Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable)),
+    }))
+}
 
 impl DynAggregateKernel for BitPackedAggregateKernel {
     fn aggregate(
@@ -84,6 +769,21 @@ impl DynAggregateKernel for BitPackedAggregateKernel {
                 return Ok(Some(zero_sum_scalar(batch.dtype().as_ptype())));
             }
             let ptype = batch.dtype().as_ptype();
+            if matches!(validity, Mask::AllTrue(_)) {
+                match ptype {
+                    PType::I64 => {
+                        if let Some(res) = try_sum_global_in_register_i64(array, ctx)? {
+                            return Ok(Some(res));
+                        }
+                    }
+                    PType::U64 => {
+                        if let Some(res) = try_sum_global_in_register_u64(array, ctx)? {
+                            return Ok(Some(res));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let result = match ptype {
                 PType::U8 => sum_unsigned::<u8>(array, &validity, ctx)?,
                 PType::U16 => sum_unsigned::<u16>(array, &validity, ctx)?,
@@ -181,6 +881,38 @@ where
                 block_bytes.len() / size_of::<T>(),
             )
         };
+
+        // Zero-materialization in-register fast path for full all-valid blocks!
+        if bits.is_none() && start_in_block == 0 && end_in_block == FL_CHUNK_SIZE {
+            let fast_sum = match size_of::<T>() {
+                1 => {
+                    let s = unsafe { std::slice::from_raw_parts(packed_words.as_ptr().cast::<u8>(), packed_words.len()) };
+                    dispatch_sum_fl_block_u8(bw, s)
+                }
+                2 => {
+                    let s = unsafe { std::slice::from_raw_parts(packed_words.as_ptr().cast::<u16>(), packed_words.len()) };
+                    dispatch_sum_fl_block_u16(bw, s)
+                }
+                4 => {
+                    let s = unsafe { std::slice::from_raw_parts(packed_words.as_ptr().cast::<u32>(), packed_words.len()) };
+                    dispatch_sum_fl_block_u32(bw, s)
+                }
+                8 => {
+                    let s = unsafe { std::slice::from_raw_parts(packed_words.as_ptr().cast::<u64>(), packed_words.len()) };
+                    dispatch_sum_fl_block_u64(bw, s)
+                }
+                _ => None,
+            };
+            if let Some(block_sum) = fast_sum {
+                match acc.checked_add(block_sum) {
+                    Some(s) => acc = s,
+                    None => return Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable)),
+                }
+                out_idx += count;
+                continue;
+            }
+        }
+
         // SAFETY: `unchecked_unpack_uninit` initializes all 1,024 elements of `scratch`.
         let unpacked: &[T] = unsafe {
             BitPacking::unchecked_unpack_uninit(bw, packed_words, &mut scratch);
@@ -192,7 +924,7 @@ where
                 if bb.value(out_idx) {
                     match acc.checked_add(v.into()) {
                         Some(s) => acc = s,
-                        None => return Scalar::null(PType::U64.into()),
+                        None => return Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable)),
                     }
                 }
                 out_idx += 1;
@@ -205,7 +937,7 @@ where
             }
             match acc.checked_add(block_sum) {
                 Some(s) => acc = s,
-                None => return Scalar::null(PType::U64.into()),
+                None => return Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable)),
             }
             out_idx += count;
         } else {
@@ -213,12 +945,12 @@ where
             for &v in &unpacked[start_in_block..end_in_block] {
                 match block_sum.checked_add(v.into()) {
                     Some(s) => block_sum = s,
-                    None => return Scalar::null(PType::U64.into()),
+                    None => return Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable)),
                 }
             }
             match acc.checked_add(block_sum) {
                 Some(s) => acc = s,
-                None => return Scalar::null(PType::U64.into()),
+                None => return Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable)),
             }
             out_idx += count;
         }
@@ -272,6 +1004,42 @@ where
                 block_bytes.len() / size_of::<U>(),
             )
         };
+
+        // Zero-materialization in-register fast path for full all-valid non-negative signed blocks!
+        if bits.is_none()
+            && start_in_block == 0
+            && end_in_block == FL_CHUNK_SIZE
+            && bw < size_of::<U>() * 8
+        {
+            let fast_sum = match size_of::<U>() {
+                1 => {
+                    let s = unsafe { std::slice::from_raw_parts(packed_words.as_ptr().cast::<u8>(), packed_words.len()) };
+                    dispatch_sum_fl_block_u8(bw, s)
+                }
+                2 => {
+                    let s = unsafe { std::slice::from_raw_parts(packed_words.as_ptr().cast::<u16>(), packed_words.len()) };
+                    dispatch_sum_fl_block_u16(bw, s)
+                }
+                4 => {
+                    let s = unsafe { std::slice::from_raw_parts(packed_words.as_ptr().cast::<u32>(), packed_words.len()) };
+                    dispatch_sum_fl_block_u32(bw, s)
+                }
+                8 => {
+                    let s = unsafe { std::slice::from_raw_parts(packed_words.as_ptr().cast::<u64>(), packed_words.len()) };
+                    dispatch_sum_fl_block_u64(bw, s)
+                }
+                _ => None,
+            };
+            if let Some(block_sum) = fast_sum {
+                match acc.checked_add(block_sum as i64) {
+                    Some(s) => acc = s,
+                    None => return Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
+                }
+                out_idx += count;
+                continue;
+            }
+        }
+
         let unpacked: &[S] = unsafe {
             BitPacking::unchecked_unpack_uninit(bw, packed_words, &mut scratch);
             std::slice::from_raw_parts(scratch.as_ptr().cast::<S>(), FL_CHUNK_SIZE)
@@ -282,7 +1050,7 @@ where
                 if bb.value(out_idx) {
                     match acc.checked_add(v.into()) {
                         Some(s) => acc = s,
-                        None => return Scalar::null(PType::I64.into()),
+                        None => return Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
                     }
                 }
                 out_idx += 1;
@@ -295,14 +1063,14 @@ where
             }
             match acc.checked_add(block_sum) {
                 Some(s) => acc = s,
-                None => return Scalar::null(PType::I64.into()),
+                None => return Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
             }
             out_idx += count;
         } else {
             for &v in &unpacked[start_in_block..end_in_block] {
                 match acc.checked_add(v.into()) {
                     Some(s) => acc = s,
-                    None => return Scalar::null(PType::I64.into()),
+                    None => return Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
                 }
             }
             out_idx += count;
@@ -377,7 +1145,7 @@ where
                 for &v in header.iter() {
                     match acc.checked_add(v.into()) {
                         Some(s) => acc = s,
-                        None => return Ok(Scalar::null(PType::U64.into())),
+                        None => return Ok(Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable))),
                     }
                 }
                 cur_idx += header.len();
@@ -397,13 +1165,13 @@ where
                     }
                     match acc.checked_add(chunk_acc) {
                         Some(s) => acc = s,
-                        None => return Ok(Scalar::null(PType::U64.into())),
+                        None => return Ok(Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable))),
                     }
                 } else {
                     for &v in chunk.iter() {
                         match acc.checked_add(v.into()) {
                             Some(s) => acc = s,
-                            None => return Ok(Scalar::null(PType::U64.into())),
+                            None => return Ok(Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable))),
                         }
                     }
                 }
@@ -416,7 +1184,7 @@ where
                 for &v in trailer.iter() {
                     match acc.checked_add(v.into()) {
                         Some(s) => acc = s,
-                        None => return Ok(Scalar::null(PType::U64.into())),
+                        None => return Ok(Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable))),
                     }
                 }
             }
@@ -433,7 +1201,7 @@ where
                     if bits.value(idx) {
                         match acc.checked_add(v.into()) {
                             Some(s) => acc = s,
-                            None => return Ok(Scalar::null(PType::U64.into())),
+                            None => return Ok(Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable))),
                         }
                     }
                     idx += 1;
@@ -448,7 +1216,7 @@ where
                     if bits.value(idx) {
                         match acc.checked_add(v.into()) {
                             Some(s) => acc = s,
-                            None => return Ok(Scalar::null(PType::U64.into())),
+                            None => return Ok(Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable))),
                         }
                     }
                     idx += 1;
@@ -462,7 +1230,7 @@ where
                     if bits.value(idx) {
                         match acc.checked_add(v.into()) {
                             Some(s) => acc = s,
-                            None => return Ok(Scalar::null(PType::U64.into())),
+                            None => return Ok(Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable))),
                         }
                     }
                     idx += 1;
@@ -502,7 +1270,7 @@ where
                 for &v in header.iter() {
                     match acc.checked_add(v.into()) {
                         Some(s) => acc = s,
-                        None => return Ok(Scalar::null(PType::I64.into())),
+                        None => return Ok(Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable))),
                     }
                 }
                 cur_idx += header.len();
@@ -522,13 +1290,13 @@ where
                     }
                     match acc.checked_add(chunk_acc) {
                         Some(s) => acc = s,
-                        None => return Ok(Scalar::null(PType::I64.into())),
+                        None => return Ok(Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable))),
                     }
                 } else {
                     for &v in chunk.iter() {
                         match acc.checked_add(v.into()) {
                             Some(s) => acc = s,
-                            None => return Ok(Scalar::null(PType::I64.into())),
+                            None => return Ok(Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable))),
                         }
                     }
                 }
@@ -541,7 +1309,7 @@ where
                 for &v in trailer.iter() {
                     match acc.checked_add(v.into()) {
                         Some(s) => acc = s,
-                        None => return Ok(Scalar::null(PType::I64.into())),
+                        None => return Ok(Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable))),
                     }
                 }
             }
@@ -558,7 +1326,7 @@ where
                     if bits.value(idx) {
                         match acc.checked_add(v.into()) {
                             Some(s) => acc = s,
-                            None => return Ok(Scalar::null(PType::I64.into())),
+                            None => return Ok(Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable))),
                         }
                     }
                     idx += 1;
@@ -573,7 +1341,7 @@ where
                     if bits.value(idx) {
                         match acc.checked_add(v.into()) {
                             Some(s) => acc = s,
-                            None => return Ok(Scalar::null(PType::I64.into())),
+                            None => return Ok(Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable))),
                         }
                     }
                     idx += 1;
@@ -587,7 +1355,7 @@ where
                     if bits.value(idx) {
                         match acc.checked_add(v.into()) {
                             Some(s) => acc = s,
-                            None => return Ok(Scalar::null(PType::I64.into())),
+                            None => return Ok(Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable))),
                         }
                     }
                     idx += 1;

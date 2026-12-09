@@ -16,6 +16,7 @@ use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::Slice;
 use vortex_array::arrays::slice::SliceArraySlotsExt;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::match_each_unsigned_integer_ptype;
@@ -26,6 +27,7 @@ use vortex_mask::Mask;
 use crate::BitPacked;
 use crate::BitPackedArrayExt;
 use crate::BitWidthsView;
+use crate::ChunkDeltaArraySlotsExt;
 use crate::FL_CHUNK_SIZE;
 use crate::FoR;
 use crate::FoRArrayExt;
@@ -155,7 +157,7 @@ impl DynAggregateKernel for FoRAggregateKernel {
                     .and_then(|offset| s_enc.checked_add(offset));
                 return Ok(Some(match total {
                     Some(v) => Scalar::primitive(v, Nullability::Nullable),
-                    None => Scalar::null(PType::U64.into()),
+                    None => Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable)),
                 }));
             } else if ptype.is_signed_int() {
                 let Some(ref_val) = reference.as_primitive().as_::<i64>() else {
@@ -193,13 +195,10 @@ impl DynAggregateKernel for FoRAggregateKernel {
                 let Some(s_enc) = enc_sum.as_primitive().as_::<i64>() else {
                     return Ok(None);
                 };
-                let total = i64::try_from(valid_count)
-                    .ok()
-                    .and_then(|n| n.checked_mul(ref_val))
-                    .and_then(|offset| s_enc.checked_add(offset));
-                return Ok(Some(match total {
-                    Some(v) => Scalar::primitive(v, Nullability::Nullable),
-                    None => Scalar::null(PType::I64.into()),
+                let total_i128 = i128::from(s_enc) + (valid_count as i128) * i128::from(ref_val);
+                return Ok(Some(match i64::try_from(total_i128) {
+                    Ok(v) => Scalar::primitive(v, Nullability::Nullable),
+                    Err(_) => Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
                 }));
             }
             return Ok(None);
@@ -266,6 +265,9 @@ fn bitpacked_max_residual_bound(
     // scanning the full BitPacked array for min/max!
     if let Some(p) = bp.patches() {
         let pvals = p.values().clone().execute::<PrimitiveArray>(ctx)?;
+        if !pvals.all_valid(ctx)? {
+            return Ok(None);
+        }
         if ptype.is_signed_int() {
             let mut pmax = bound as i64;
             let mut has_neg = false;
@@ -358,7 +360,10 @@ fn sum_blocked_for(
                 None => count as u64,
             };
             let Some(next) = valid_in_c.checked_mul(r).and_then(|o| acc.checked_add(o)) else {
-                return Ok(Some(Scalar::null(PType::U64.into())));
+                return Ok(Some(Scalar::null(DType::Primitive(
+                    PType::U64,
+                    Nullability::Nullable,
+                ))));
             };
             acc = next;
             out_idx += count;
@@ -367,9 +372,10 @@ fn sum_blocked_for(
     }
 
     if ptype.is_signed_int() {
-        let Some(mut acc) = enc_sum.as_primitive().as_::<i64>() else {
+        let Some(enc_i64) = enc_sum.as_primitive().as_::<i64>() else {
             return Ok(None);
         };
+        let mut acc: i128 = i128::from(enc_i64);
         let (tmin, tmax) = signed_bounds(ptype);
         let bound_i64 = max_enc_bound as i64;
         let mut out_idx = 0usize;
@@ -392,16 +398,227 @@ fn sum_blocked_for(
                 return Ok(None);
             }
             let valid_in_c = match bits {
-                Some(bb) => bb.slice(out_idx..out_idx + count).true_count() as i64,
-                None => count as i64,
+                Some(bb) => bb.slice(out_idx..out_idx + count).true_count() as i128,
+                None => count as i128,
             };
-            let Some(next) = valid_in_c.checked_mul(r).and_then(|o| acc.checked_add(o)) else {
-                return Ok(Some(Scalar::null(PType::I64.into())));
-            };
-            acc = next;
+            acc += valid_in_c * i128::from(r);
             out_idx += count;
         }
-        return Ok(Some(Scalar::primitive(acc, Nullability::Nullable)));
+        return Ok(Some(match i64::try_from(acc) {
+            Ok(v) => Scalar::primitive(v, Nullability::Nullable),
+            Err(_) => Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
+        }));
+    }
+
+    Ok(None)
+}
+
+/// Zero-allocation helper for `ALPAggregateKernel`: computes the `i64` sum of `encoded` at the
+/// sorted unsigned `indices` (minus `idx_offset`) without materializing a `take()` array.
+///
+/// Supports `FoR(Global, BitPacked(Global))` (with optional `Slice` wrappers) and
+/// `ChunkDelta(bases, ZigZag(BitPacked(Global)))` on all-valid `i64` arrays.
+pub fn sum_i64_at_indices(
+    encoded: &ArrayRef,
+    indices: &PrimitiveArray,
+    idx_offset: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<i64>> {
+    use fastlanes::BitPacking;
+
+    if encoded.dtype().as_ptype() != PType::I64 || !encoded.all_valid(ctx)? {
+        return Ok(None);
+    }
+
+    // Case 1: `FoR(Global, [Slice*] BitPacked(Global, with or without patches))`
+    if let Some(for_arr) = encoded.as_opt::<FoR>()
+        && let FoRReferences::Global(reference) = for_arr.references()
+        && let Some(ref_val) = reference.as_primitive().as_::<i64>()
+    {
+        let mut slice_start = 0usize;
+        let mut cur = for_arr.encoded().clone();
+        while let Some(sl) = cur.as_opt::<Slice>() {
+            slice_start += sl.slice_range().start;
+            cur = sl.child().clone();
+        }
+        if let Some(bp) = cur.as_opt::<BitPacked>()
+            && let BitWidthsView::Global(bw_u8) = bp.bit_widths()
+        {
+            let bw = usize::from(bw_u8);
+            let bp_offset = usize::from(bp.offset()) + slice_start;
+            let packed = bp.packed_slice::<u64>();
+            let chunk_words = 16 * bw;
+            let bp_patches = if let Some(p) = bp.patches() {
+                let po = p.offset();
+                let pi = p.indices().clone().execute::<PrimitiveArray>(ctx)?;
+                let pv = p.values().clone().execute::<PrimitiveArray>(ctx)?;
+                Some((pi, pv, po))
+            } else {
+                None
+            };
+            let mut total: i128 = 0;
+            let mut p_cursor = 0usize;
+            match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
+                for &raw in indices.as_slice::<I>() {
+                    let rel = AsPrimitive::<usize>::as_(raw) - idx_offset;
+                    let logical_in_bp = slice_start + rel;
+                    let mut patched_val: Option<i64> = None;
+                    if let Some((ref pi, ref pv, po)) = bp_patches {
+                        match_each_unsigned_integer_ptype!(pi.ptype(), |PI| {
+                            let pislice = pi.as_slice::<PI>();
+                            while p_cursor < pislice.len()
+                                && (AsPrimitive::<usize>::as_(pislice[p_cursor]) - po)
+                                    < logical_in_bp
+                            {
+                                p_cursor += 1;
+                            }
+                            if p_cursor < pislice.len()
+                                && (AsPrimitive::<usize>::as_(pislice[p_cursor]) - po)
+                                    == logical_in_bp
+                            {
+                                patched_val = Some(pv.as_slice::<i64>()[p_cursor]);
+                            }
+                        });
+                    }
+                    let v = match patched_val {
+                        Some(pv) => pv,
+                        None if bw == 0 => 0i64,
+                        None => {
+                            let phys = bp_offset + rel;
+                            let c = phys / FL_CHUNK_SIZE;
+                            let pos = phys % FL_CHUNK_SIZE;
+                            let chunk = &packed[c * chunk_words..(c + 1) * chunk_words];
+                            // SAFETY: `chunk` has `16 * bw` words and `pos < 1024`.
+                            unsafe { u64::unchecked_unpack_single(bw, chunk, pos) as i64 }
+                        }
+                    };
+                    total += i128::from(v.wrapping_add(ref_val));
+                }
+            });
+            return Ok(i64::try_from(total).ok());
+        }
+    }
+
+    // Case 2: `ChunkDelta(bases, [Slice*] ZigZag([Slice*] BitPacked(Global)))`
+    if let Some(cd) = encoded.as_opt::<crate::ChunkDelta>() {
+        let mut slice_start = 0usize;
+        let mut cur_deltas = cd.deltas().clone();
+        while let Some(sl) = cur_deltas.as_opt::<Slice>() {
+            slice_start += sl.slice_range().start;
+            cur_deltas = sl.child().clone();
+        }
+        if cur_deltas.encoding_id().as_ref() != "vortex.zigzag" {
+            return Ok(None);
+        }
+        let children = cur_deltas.children();
+        let Some(mut encoded_child) = children.first().cloned() else {
+            return Ok(None);
+        };
+        while let Some(sl) = encoded_child.as_opt::<Slice>() {
+            slice_start += sl.slice_range().start;
+            encoded_child = sl.child().clone();
+        }
+        let Some(bp_view) = encoded_child.as_opt::<BitPacked>() else {
+            return Ok(None);
+        };
+        let BitWidthsView::Global(bw_u8) = bp_view.bit_widths() else {
+            return Ok(None);
+        };
+        let bw = usize::from(bw_u8);
+        let cd_offset = cd.offset();
+        let bp_offset = usize::from(bp_view.offset()) + slice_start;
+        if bp_offset % FL_CHUNK_SIZE != 0 {
+            return Ok(None);
+        }
+        let bp_base_chunk = bp_offset / FL_CHUNK_SIZE;
+        let packed = bp_view.packed_slice::<u64>();
+        let chunk_words = 16 * bw;
+        let bases_prim = cd.bases().clone().execute::<PrimitiveArray>(ctx)?;
+        let bases = bases_prim.as_slice::<i64>();
+
+        let bp_patches = if let Some(p) = bp_view.patches() {
+            let po = p.offset();
+            let pi = p.indices().clone().execute::<PrimitiveArray>(ctx)?;
+            let pv = p.values().clone().execute::<PrimitiveArray>(ctx)?;
+            let idxs: Vec<usize> = match_each_unsigned_integer_ptype!(pi.ptype(), |I| {
+                pi.as_slice::<I>()
+                    .iter()
+                    .map(|&v| AsPrimitive::<usize>::as_(v) - po)
+                    .collect()
+            });
+            Some((idxs, pv))
+        } else {
+            None
+        };
+
+        let mut total: i128 = 0;
+        let mut chunk_u64 = [0u64; FL_CHUNK_SIZE];
+        let mut p_cursor = 0usize;
+
+        let n = indices.len();
+        let mut pos = 0usize;
+        match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
+            let idx_slice = indices.as_slice::<I>();
+            while pos < n {
+                let first_abs = cd_offset + (AsPrimitive::<usize>::as_(idx_slice[pos]) - idx_offset);
+                let chunk_idx = first_abs / FL_CHUNK_SIZE;
+                let chunk_start = chunk_idx * FL_CHUNK_SIZE;
+                let chunk_limit = chunk_start + FL_CHUNK_SIZE;
+
+                let mut end = pos + 1;
+                while end < n
+                    && (cd_offset + (AsPrimitive::<usize>::as_(idx_slice[end]) - idx_offset))
+                        < chunk_limit
+                {
+                    end += 1;
+                }
+                let last_in_chunk =
+                    (cd_offset + (AsPrimitive::<usize>::as_(idx_slice[end - 1]) - idx_offset))
+                        - chunk_start;
+
+                let mut acc = bases[chunk_idx];
+                if last_in_chunk == 0 {
+                    total += ((end - pos) as i128) * i128::from(acc);
+                } else {
+                    let phys_chunk = bp_base_chunk + chunk_idx;
+                    if bw == 0 {
+                        chunk_u64[..=last_in_chunk].fill(0);
+                    } else {
+                        let c_packed = &packed[phys_chunk * chunk_words..(phys_chunk + 1) * chunk_words];
+                        unsafe {
+                            u64::unchecked_unpack(bw, c_packed, &mut chunk_u64);
+                        }
+                    }
+                    if let Some((ref pidxs, ref pvals)) = bp_patches {
+                        let p_chunk_start = slice_start + chunk_start;
+                        let p_chunk_end = p_chunk_start + last_in_chunk + 1;
+                        while p_cursor < pidxs.len() && pidxs[p_cursor] < p_chunk_start {
+                            p_cursor += 1;
+                        }
+                        let pv = pvals.as_slice::<u64>();
+                        let mut pc = p_cursor;
+                        while pc < pidxs.len() && pidxs[pc] < p_chunk_end {
+                            chunk_u64[pidxs[pc] - p_chunk_start] = pv[pc];
+                            pc += 1;
+                        }
+                    }
+                    let mut cur_in_chunk = 0usize;
+                    for &raw in &idx_slice[pos..end] {
+                        let target = (cd_offset + (AsPrimitive::<usize>::as_(raw) - idx_offset))
+                            - chunk_start;
+                        while cur_in_chunk < target {
+                            cur_in_chunk += 1;
+                            let u = chunk_u64[cur_in_chunk];
+                            let d = ((u >> 1) as i64) ^ (-((u & 1) as i64));
+                            acc = acc.wrapping_add(d);
+                        }
+                        total += i128::from(acc);
+                    }
+                }
+                pos = end;
+            }
+        });
+        return Ok(i64::try_from(total).ok());
     }
 
     Ok(None)

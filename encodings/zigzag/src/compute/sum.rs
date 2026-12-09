@@ -7,6 +7,7 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::scalar::Scalar;
@@ -67,7 +68,7 @@ where
                 let s: i64 = S::decode(u).into();
                 match acc.checked_add(s) {
                     Some(next) => acc = next,
-                    None => return Scalar::null(PType::I64.into()),
+                    None => return Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
                 }
             }
         }
@@ -77,7 +78,7 @@ where
                 let s: i64 = S::decode(encoded[idx]).into();
                 match acc.checked_add(s) {
                     Some(next) => acc = next,
-                    None => return Scalar::null(PType::I64.into()),
+                    None => return Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
                 }
             }
         }

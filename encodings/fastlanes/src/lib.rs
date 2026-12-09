@@ -30,6 +30,7 @@
 pub use bitpacking::*;
 pub use chunk_delta::*;
 pub use delta::*;
+pub use for_::compute::aggregate::sum_i64_at_indices;
 pub use for_::*;
 pub use rle::*;
 use vortex_array::ExecutionCtx;

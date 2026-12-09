@@ -66,34 +66,44 @@ impl DynAggregateKernel for ALPAggregateKernel {
                 .clone()
                 .execute::<vortex_array::arrays::PrimitiveArray>(ctx)?;
             let p_offset = patches.offset();
-            let rel_idx: vortex_buffer::Buffer<u64> = vortex_array::match_each_unsigned_integer_ptype!(
-                indices.ptype(),
-                |I| {
-                    indices
-                        .as_slice::<I>()
-                        .iter()
-                        .map(|&v| (num_traits::AsPrimitive::<usize>::as_(v) - p_offset) as u64)
-                        .collect()
+            let old_int = if let Some(fast_old) =
+                vortex_fastlanes::sum_i64_at_indices(alp.encoded(), &indices, p_offset, ctx)?
+            {
+                fast_old
+            } else {
+                let rel_idx: vortex_buffer::Buffer<u64> =
+                    vortex_array::match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
+                        indices
+                            .as_slice::<I>()
+                            .iter()
+                            .map(|&v| (num_traits::AsPrimitive::<usize>::as_(v) - p_offset) as u64)
+                            .collect()
+                    });
+                let rel_idx_arr = vortex_array::arrays::PrimitiveArray::new(
+                    rel_idx,
+                    vortex_array::validity::Validity::NonNullable,
+                );
+                let overwritten = alp.encoded().take(rel_idx_arr.into())?;
+                let old_int_sum = sum(&overwritten, ctx)?;
+                if old_int_sum.is_null() {
+                    return Ok(None);
                 }
-            );
-            let rel_idx_arr = vortex_array::arrays::PrimitiveArray::new(
-                rel_idx,
-                vortex_array::validity::Validity::NonNullable,
-            );
-            let overwritten = alp.encoded().take(rel_idx_arr.into())?;
-            let old_int_sum = sum(&overwritten, ctx)?;
-            let new_val_sum = sum(patches.values(), ctx)?;
-            if old_int_sum.is_null() || new_val_sum.is_null() {
+                old_int_sum.as_primitive().as_::<i64>().unwrap_or(0)
+            };
+            let mut new_acc =
+                Accumulator::try_new(Sum, opts, patches.values().dtype().clone())?;
+            new_acc.accumulate(patches.values(), ctx)?;
+            let new_val_sum = new_acc.finish()?;
+            if new_val_sum.is_null() {
                 return Ok(None);
             }
-            let old_int = old_int_sum.as_primitive().as_::<i64>().unwrap_or(0);
             let Some(new_f64) = new_val_sum.as_primitive().as_::<f64>() else {
                 return Ok(None);
             };
             if new_f64.is_nan() && !opts.skip_nans {
                 return Ok(Some(Scalar::primitive(f64::NAN, Nullability::Nullable)));
             }
-            let result = ((int_sum - old_int) as f64) * scale + new_f64;
+            let result = ((i128::from(int_sum) - i128::from(old_int)) as f64) * scale + new_f64;
             return Ok(Some(Scalar::primitive(result, Nullability::Nullable)));
         }
 
@@ -161,5 +171,96 @@ impl DynAggregateKernel for ALPAggregateKernel {
         }
 
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::Accumulator;
+    use vortex_array::aggregate_fn::DynAccumulator;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::aggregate_fn::fns::sum::Sum;
+    use vortex_array::aggregate_fn::fns::sum::sum;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+
+    use crate::alp_encode;
+
+    fn sum_with_opts(
+        arr: &vortex_array::ArrayRef,
+        skip_nans: bool,
+        ctx: &mut vortex_array::ExecutionCtx,
+    ) -> VortexResult<vortex_array::scalar::Scalar> {
+        let mut acc = Accumulator::try_new(
+            Sum,
+            NumericalAggregateOpts { skip_nans },
+            arr.dtype().clone(),
+        )?;
+        acc.accumulate(arr, ctx)?;
+        acc.finish()
+    }
+
+    #[test]
+    fn test_alp_sum_unpatched_and_patched_and_nans() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        vortex_array::initialize(&session);
+        crate::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        // 1. Unpatched f64
+        let vals: Vec<f64> = (0..2048).map(|i| 10.0 + (i as f64) * 0.25).collect();
+        let prim = PrimitiveArray::new(Buffer::from(vals), Validity::NonNullable);
+        let alp = alp_encode(prim.as_view(), None, &mut ctx)?.into_array();
+        let got = sum(&alp, &mut ctx)?.as_primitive().as_::<f64>().unwrap();
+        let exp = sum(&prim.into_array(), &mut ctx)?
+            .as_primitive()
+            .as_::<f64>()
+            .unwrap();
+        assert!((got - exp).abs() < 1e-6, "got={got} exp={exp}");
+
+        // 2. Patched f64 with NaN patch: skip_nans=true vs skip_nans=false
+        let mut vals_nan: Vec<f64> = (0..2048).map(|i| 1.5 + (i % 100) as f64 * 0.1).collect();
+        vals_nan[10] = f64::NAN;
+        vals_nan[500] = 1.23456789012345;
+        let prim_nan = PrimitiveArray::new(Buffer::from(vals_nan), Validity::NonNullable);
+        let alp_nan = alp_encode(prim_nan.as_view(), None, &mut ctx)?.into_array();
+
+        let got_skip = sum_with_opts(&alp_nan, true, &mut ctx)?
+            .as_primitive()
+            .as_::<f64>()
+            .unwrap();
+        let exp_skip = sum_with_opts(&prim_nan.clone().into_array(), true, &mut ctx)?
+            .as_primitive()
+            .as_::<f64>()
+            .unwrap();
+        assert!((got_skip - exp_skip).abs() < 1e-6);
+
+        let got_noskip = sum_with_opts(&alp_nan, false, &mut ctx)?
+            .as_primitive()
+            .as_::<f64>()
+            .unwrap();
+        assert!(got_noskip.is_nan(), "expected NaN with skip_nans=false");
+
+        // 3. Nullable ALP with nulls + slice
+        let vals_null: Vec<f64> = (0..2048).map(|i| (i as f64) * 0.5).collect();
+        let mask: Vec<bool> = (0..2048).map(|i| i % 5 != 0).collect();
+        let prim_null = PrimitiveArray::new(
+            Buffer::from(vals_null),
+            Validity::from_iter(mask),
+        );
+        let alp_null = alp_encode(prim_null.as_view(), None, &mut ctx)?
+            .into_array()
+            .slice(13..1500)?;
+        let exp_slice = prim_null.into_array().slice(13..1500)?;
+        let got_s = sum(&alp_null, &mut ctx)?.as_primitive().as_::<f64>().unwrap();
+        let exp_s = sum(&exp_slice, &mut ctx)?.as_primitive().as_::<f64>().unwrap();
+        assert!((got_s - exp_s).abs() < 1e-6);
+
+        Ok(())
     }
 }

@@ -5,17 +5,30 @@ use vortex_error::VortexResult;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::aggregate_fn::Accumulator;
 use crate::aggregate_fn::AggregateFnRef;
+use crate::aggregate_fn::DynAccumulator;
+use crate::aggregate_fn::NumericalAggregateOpts;
 use crate::aggregate_fn::fns::sum::Sum;
-use crate::aggregate_fn::fns::sum::sum;
 use crate::aggregate_fn::kernels::DynAggregateKernel;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::patched::Patched;
 use crate::arrays::patched::PatchedArrayExt;
 use crate::arrays::patched::PatchedArraySlotsExt;
+use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::scalar::Scalar;
+
+fn sum_with_opts(
+    array: &ArrayRef,
+    opts: NumericalAggregateOpts,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Scalar> {
+    let mut acc = Accumulator::try_new(Sum, opts, array.dtype().clone())?;
+    acc.accumulate(array, ctx)?;
+    acc.finish()
+}
 
 /// Patched-specific `Sum` kernel.
 ///
@@ -44,7 +57,7 @@ impl DynAggregateKernel for PatchedSumKernel {
 
         let num_patches = patched.patch_values().len();
         if num_patches == 0 {
-            return Ok(Some(sum(patched.inner(), ctx)?));
+            return Ok(Some(sum_with_opts(patched.inner(), *opts, ctx)?));
         }
         // Only use the delta-sum fast path when patches are genuinely sparse and inner is not
         // an opaque entropy codec (where `take` would decode full chunks anyway).
@@ -57,7 +70,7 @@ impl DynAggregateKernel for PatchedSumKernel {
             return Ok(None);
         }
 
-        let inner_sum = sum(inner, ctx)?;
+        let inner_sum = sum_with_opts(inner, *opts, ctx)?;
         if inner_sum.is_null() {
             return Ok(None);
         }
@@ -72,8 +85,8 @@ impl DynAggregateKernel for PatchedSumKernel {
             .collect();
         let rel_idx_arr = PrimitiveArray::new(rel_indices, crate::validity::Validity::NonNullable);
         let overwritten = inner.take(rel_idx_arr.into())?;
-        let old_sum = sum(&overwritten, ctx)?;
-        let new_sum = sum(abs_patches.values(), ctx)?;
+        let old_sum = sum_with_opts(&overwritten, *opts, ctx)?;
+        let new_sum = sum_with_opts(abs_patches.values(), *opts, ctx)?;
         if old_sum.is_null() || new_sum.is_null() {
             return Ok(None);
         }
@@ -87,7 +100,7 @@ impl DynAggregateKernel for PatchedSumKernel {
             ) else {
                 return Ok(None);
             };
-            if a.is_nan() || b.is_nan() {
+            if !a.is_finite() || !b.is_finite() {
                 return Ok(None);
             }
             if c.is_nan() && !opts.skip_nans {
@@ -104,10 +117,11 @@ impl DynAggregateKernel for PatchedSumKernel {
             ) else {
                 return Ok(None);
             };
-            let Some(res) = a.checked_sub(b).and_then(|v| v.checked_add(c)) else {
-                return Ok(Some(Scalar::null(PType::I64.into())));
-            };
-            return Ok(Some(Scalar::primitive(res, Nullability::Nullable)));
+            let res_i128 = i128::from(a) - i128::from(b) + i128::from(c);
+            return Ok(Some(match i64::try_from(res_i128) {
+                Ok(res) => Scalar::primitive(res, Nullability::Nullable),
+                Err(_) => Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
+            }));
         }
 
         if ptype.is_unsigned_int() {
@@ -119,11 +133,71 @@ impl DynAggregateKernel for PatchedSumKernel {
                 return Ok(None);
             };
             let Some(res) = a.checked_sub(b).and_then(|v| v.checked_add(c)) else {
-                return Ok(Some(Scalar::null(PType::U64.into())));
+                return Ok(Some(Scalar::null(DType::Primitive(
+                    PType::U64,
+                    Nullability::Nullable,
+                ))));
             };
             return Ok(Some(Scalar::primitive(res, Nullability::Nullable)));
         }
 
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_buffer::Buffer;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+
+    use crate::IntoArray;
+    use crate::VortexSessionExecute;
+    use crate::aggregate_fn::Accumulator;
+    use crate::aggregate_fn::DynAccumulator;
+    use crate::aggregate_fn::NumericalAggregateOpts;
+    use crate::aggregate_fn::fns::sum::Sum;
+    use crate::aggregate_fn::fns::sum::sum;
+    use crate::arrays::Patched;
+    use crate::arrays::PrimitiveArray;
+    use crate::patches::Patches;
+    use crate::validity::Validity;
+
+    #[test]
+    fn test_patched_sum_edge_cases() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        // Inf in inner overwritten by finite patch: must NOT produce NaN (Inf - Inf)!
+        let mut inner_vals = vec![1.0f64; 1024];
+        inner_vals[42] = f64::INFINITY;
+        let inner = PrimitiveArray::new(Buffer::from(inner_vals), Validity::NonNullable).into_array();
+        let p_idx = PrimitiveArray::new(Buffer::from(vec![42u64]), Validity::NonNullable).into_array();
+        let p_val = PrimitiveArray::new(Buffer::from(vec![5.0f64]), Validity::NonNullable).into_array();
+        let patches = Patches::new(1024, 0, p_idx, p_val, None, &mut ctx)?;
+        let patched = Patched::from_array_and_patches(inner, &patches, &mut ctx)?.into_array();
+
+        let got = sum(&patched, &mut ctx)?.as_primitive().as_::<f64>().unwrap();
+        assert!((got - 1028.0).abs() < 1e-9, "got={got}");
+
+        // NaN patch with skip_nans=false must return NaN
+        let inner2 =
+            PrimitiveArray::new(Buffer::from(vec![1.0f64; 1024]), Validity::NonNullable).into_array();
+        let p_idx2 = PrimitiveArray::new(Buffer::from(vec![10u64]), Validity::NonNullable).into_array();
+        let p_val2 = PrimitiveArray::new(Buffer::from(vec![f64::NAN]), Validity::NonNullable).into_array();
+        let patches2 = Patches::new(1024, 0, p_idx2, p_val2, None, &mut ctx)?;
+        let patched2 = Patched::from_array_and_patches(inner2, &patches2, &mut ctx)?.into_array();
+
+        let mut acc = Accumulator::try_new(
+            Sum,
+            NumericalAggregateOpts { skip_nans: false },
+            patched2.dtype().clone(),
+        )?;
+        acc.accumulate(&patched2, &mut ctx)?;
+        let got_nan = acc.finish()?.as_primitive().as_::<f64>().unwrap();
+        assert!(got_nan.is_nan(), "expected NaN when skip_nans=false");
+
+        Ok(())
     }
 }

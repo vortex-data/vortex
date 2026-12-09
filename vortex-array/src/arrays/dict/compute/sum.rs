@@ -13,9 +13,9 @@ use crate::aggregate_fn::kernels::DynAggregateKernel;
 use crate::arrays::Dict;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::dict::DictArraySlotsExt;
+use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
-use crate::match_each_integer_ptype;
 use crate::scalar::Scalar;
 
 /// Maximum dictionary size for histogram-based `Sum` over `Dict` arrays.
@@ -56,11 +56,14 @@ impl DynAggregateKernel for DictSumKernel {
         }
 
         let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+        if !codes.ptype().is_unsigned_int() {
+            return Ok(None);
+        }
         let values = dict.values().clone().execute::<PrimitiveArray>(ctx)?;
         let values_validity = values.validity()?.execute_mask(values.len(), ctx)?;
 
         let mut counts = vec![0u64; values.len()];
-        match_each_integer_ptype!(codes.ptype(), |C| {
+        crate::match_each_unsigned_integer_ptype!(codes.ptype(), |C| {
             count_codes(codes.as_slice::<C>(), &codes_validity, &mut counts);
         });
 
@@ -143,7 +146,7 @@ fn sum_unsigned<T: Copy + Into<u64>>(
         let v: u64 = values[k].into();
         match v.checked_mul(cnt).and_then(|p| acc.checked_add(p)) {
             Some(s) => acc = s,
-            None => return Scalar::null(PType::U64.into()),
+            None => return Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable)),
         }
     }
     Scalar::primitive(acc, Nullability::Nullable)
@@ -166,8 +169,63 @@ fn sum_signed<T: Copy + Into<i64>>(
             .and_then(|p| acc.checked_add(p))
         {
             Some(s) => acc = s,
-            None => return Scalar::null(PType::I64.into()),
+            None => return Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
         }
     }
     Scalar::primitive(acc, Nullability::Nullable)
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_buffer::Buffer;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+
+    use crate::IntoArray;
+    use crate::VortexSessionExecute;
+    use crate::aggregate_fn::Accumulator;
+    use crate::aggregate_fn::DynAccumulator;
+    use crate::aggregate_fn::NumericalAggregateOpts;
+    use crate::aggregate_fn::fns::sum::Sum;
+    use crate::aggregate_fn::fns::sum::sum;
+    use crate::arrays::DictArray;
+    use crate::arrays::PrimitiveArray;
+    use crate::validity::Validity;
+
+    #[test]
+    fn test_dict_sum_edge_cases() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        // Unreferenced NaN in dictionary values must NOT poison skip_nans=false
+        let values = PrimitiveArray::new(
+            Buffer::from(vec![1.5f64, 2.5, f64::NAN]),
+            Validity::NonNullable,
+        )
+        .into_array();
+        let codes = PrimitiveArray::new(Buffer::from(vec![0u32, 1, 0, 1]), Validity::NonNullable)
+            .into_array();
+        let dict = DictArray::try_new(codes, values)?.into_array();
+
+        let mut acc = Accumulator::try_new(
+            Sum,
+            NumericalAggregateOpts { skip_nans: false },
+            dict.dtype().clone(),
+        )?;
+        acc.accumulate(&dict, &mut ctx)?;
+        let res = acc.finish()?.as_primitive().as_::<f64>().unwrap();
+        assert!((res - 8.0).abs() < 1e-12);
+
+        // Integer overflow returns nullable null scalar
+        let ovf_vals = PrimitiveArray::new(Buffer::from(vec![i64::MAX / 2]), Validity::NonNullable)
+            .into_array();
+        let ovf_codes =
+            PrimitiveArray::new(Buffer::from(vec![0u32; 5]), Validity::NonNullable).into_array();
+        let ovf_dict = DictArray::try_new(ovf_codes, ovf_vals)?.into_array();
+        let s = sum(&ovf_dict, &mut ctx)?;
+        assert!(s.is_null() && s.dtype().is_nullable());
+
+        Ok(())
+    }
 }

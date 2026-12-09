@@ -821,15 +821,14 @@ impl DynAggregateKernel for ChunkDeltaAggregateKernel {
             let len = array.len();
 
             // Fused zero-allocation L1 path when `deltas` is `ZigZag(BitPacked(global))` on `i64`:
-            // unpacks each 1,024-value BitPacked chunk onto the stack, applies patches in-place,
-            // zigzag-decodes in registers, and evaluates `L * base + sum((L - i) * d[i])` without
-            // allocating a full `deltas: PrimitiveArray<i64>`!
+            // unpacks and weighted-sums each 1,024-value BitPacked chunk directly in SIMD
+            // registers without allocating a full `deltas: PrimitiveArray<i64>` or `[u64; 1024]`!
             if ptype == PType::I64
                 && matches!(validity, Mask::AllTrue(_))
-                && offset == 0
                 && let Some(fused) = try_sum_fused_zigzag_bp_i64(
                     bases.as_slice::<i64>(),
                     array.deltas(),
+                    offset,
                     len,
                     ctx,
                 )?
@@ -871,12 +870,383 @@ impl DynAggregateKernel for ChunkDeltaAggregateKernel {
     }
 }
 
+const FL_ORDER: [usize; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
+
+macro_rules! unroll_64 {
+    ($row:ident, $body:block) => {{
+        { const $row: usize = 0; $body }  { const $row: usize = 1; $body }
+        { const $row: usize = 2; $body }  { const $row: usize = 3; $body }
+        { const $row: usize = 4; $body }  { const $row: usize = 5; $body }
+        { const $row: usize = 6; $body }  { const $row: usize = 7; $body }
+        { const $row: usize = 8; $body }  { const $row: usize = 9; $body }
+        { const $row: usize = 10; $body } { const $row: usize = 11; $body }
+        { const $row: usize = 12; $body } { const $row: usize = 13; $body }
+        { const $row: usize = 14; $body } { const $row: usize = 15; $body }
+        { const $row: usize = 16; $body } { const $row: usize = 17; $body }
+        { const $row: usize = 18; $body } { const $row: usize = 19; $body }
+        { const $row: usize = 20; $body } { const $row: usize = 21; $body }
+        { const $row: usize = 22; $body } { const $row: usize = 23; $body }
+        { const $row: usize = 24; $body } { const $row: usize = 25; $body }
+        { const $row: usize = 26; $body } { const $row: usize = 27; $body }
+        { const $row: usize = 28; $body } { const $row: usize = 29; $body }
+        { const $row: usize = 30; $body } { const $row: usize = 31; $body }
+        { const $row: usize = 32; $body } { const $row: usize = 33; $body }
+        { const $row: usize = 34; $body } { const $row: usize = 35; $body }
+        { const $row: usize = 36; $body } { const $row: usize = 37; $body }
+        { const $row: usize = 38; $body } { const $row: usize = 39; $body }
+        { const $row: usize = 40; $body } { const $row: usize = 41; $body }
+        { const $row: usize = 42; $body } { const $row: usize = 43; $body }
+        { const $row: usize = 44; $body } { const $row: usize = 45; $body }
+        { const $row: usize = 46; $body } { const $row: usize = 47; $body }
+        { const $row: usize = 48; $body } { const $row: usize = 49; $body }
+        { const $row: usize = 50; $body } { const $row: usize = 51; $body }
+        { const $row: usize = 52; $body } { const $row: usize = 53; $body }
+        { const $row: usize = 54; $body } { const $row: usize = 55; $body }
+        { const $row: usize = 56; $body } { const $row: usize = 57; $body }
+        { const $row: usize = 58; $body } { const $row: usize = 59; $body }
+        { const $row: usize = 60; $body } { const $row: usize = 61; $body }
+        { const $row: usize = 62; $body } { const $row: usize = 63; $body }
+    }};
+}
+
+/// Zero-materialization, **multiply-free** in-register weighted ZigZag sum of one 1,024-element
+/// FastLanes `u64` block for `W <= 15`.
+///
+/// Exploits the linear separability of FastLanes logical indices:
+///   `1024 - idx(o, s, l) = (1024 - 16 * FL_ORDER[o]) - 128 * s - l`
+/// where `o = ROW / 8`, `s = ROW % 8`, `l = lane`.
+/// Thus the 64-row inner loop performs **ZERO multiplications** — only shifts, masks, zigzag
+/// decodes, and adds across 8 lanes per pass (~10 NEON registers, zero stack spills).
+#[inline(never)]
+fn wsum_fl_zigzag_i32<const W: usize>(packed: &[u64]) -> i64 {
+    if W == 0 {
+        return 0;
+    }
+    assert!(packed.len() >= 16 * W);
+    let mask: u64 = (1u64 << W) - 1;
+    let u00 = (packed[0] & mask) as u32;
+    let d00 = ((u00 >> 1) as i32) ^ -((u00 & 1) as i32);
+    let mut total: i64 = -1024 * i64::from(d00);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: `packed.len() >= 16 * W` is asserted above, and `W` is in `1..=15`.
+        unsafe {
+            let ptr = packed.as_ptr();
+            let vmask = vdupq_n_u64(mask);
+            let vone = vdupq_n_u32(1);
+
+            #[inline(always)]
+            unsafe fn zigzag_4(lo: uint64x2_t, hi: uint64x2_t, vone: uint32x4_t) -> int32x4_t {
+                unsafe {
+                    let u = vcombine_u32(vmovn_u64(lo), vmovn_u64(hi));
+                    let shifted = vreinterpretq_s32_u32(vshrq_n_u32::<1>(u));
+                    let sign = vnegq_s32(vreinterpretq_s32_u32(vandq_u32(u, vone)));
+                    veorq_s32(shifted, sign)
+                }
+            }
+
+            for half in 0..2usize {
+                let base_l = half * 8;
+                let mut c0 = vld1q_u64(ptr.add(base_l));
+                let mut c1 = vld1q_u64(ptr.add(base_l + 2));
+                let mut c2 = vld1q_u64(ptr.add(base_l + 4));
+                let mut c3 = vld1q_u64(ptr.add(base_l + 6));
+                let mut l_acc0 = vdupq_n_s32(0);
+                let mut l_acc1 = vdupq_n_s32(0);
+                let mut o_sum0 = vdupq_n_s32(0);
+                let mut o_sum1 = vdupq_n_s32(0);
+                let mut s_sum0 = vdupq_n_s32(0);
+                let mut s_sum1 = vdupq_n_s32(0);
+
+                unroll_64!(ROW, {
+                    let s: usize = ROW % 8;
+                    let o: usize = ROW / 8;
+                    let curr_word: usize = (ROW * W) / 64;
+                    let next_word: usize = ((ROW + 1) * W) / 64;
+                    let shift: i32 = ((ROW * W) % 64) as i32;
+
+                    let (v0, v1, v2, v3) = if next_word > curr_word {
+                        let rem_bits: usize = ((ROW + 1) * W) % 64;
+                        let cur_bits: i32 = (W - rem_bits) as i32;
+                        let vcur_mask = vdupq_n_u64((1u64 << (W - rem_bits)) - 1);
+                        let vsh = vdupq_n_s64(-shift as i64);
+                        let lo0 = vandq_u64(vshlq_u64(c0, vsh), vcur_mask);
+                        let lo1 = vandq_u64(vshlq_u64(c1, vsh), vcur_mask);
+                        let lo2 = vandq_u64(vshlq_u64(c2, vsh), vcur_mask);
+                        let lo3 = vandq_u64(vshlq_u64(c3, vsh), vcur_mask);
+                        if next_word < W {
+                            let off = next_word * 16 + base_l;
+                            let n0 = vld1q_u64(ptr.add(off));
+                            let n1 = vld1q_u64(ptr.add(off + 2));
+                            let n2 = vld1q_u64(ptr.add(off + 4));
+                            let n3 = vld1q_u64(ptr.add(off + 6));
+                            let out = if rem_bits > 0 {
+                                let vrem_mask = vdupq_n_u64((1u64 << rem_bits) - 1);
+                                let vcur_sh = vdupq_n_s64(cur_bits as i64);
+                                (
+                                    vorrq_u64(lo0, vshlq_u64(vandq_u64(n0, vrem_mask), vcur_sh)),
+                                    vorrq_u64(lo1, vshlq_u64(vandq_u64(n1, vrem_mask), vcur_sh)),
+                                    vorrq_u64(lo2, vshlq_u64(vandq_u64(n2, vrem_mask), vcur_sh)),
+                                    vorrq_u64(lo3, vshlq_u64(vandq_u64(n3, vrem_mask), vcur_sh)),
+                                )
+                            } else {
+                                (lo0, lo1, lo2, lo3)
+                            };
+                            #[allow(unused_assignments)]
+                            {
+                                c0 = n0;
+                                c1 = n1;
+                                c2 = n2;
+                                c3 = n3;
+                            }
+                            out
+                        } else {
+                            (lo0, lo1, lo2, lo3)
+                        }
+                    } else if shift == 0 {
+                        (
+                            vandq_u64(c0, vmask),
+                            vandq_u64(c1, vmask),
+                            vandq_u64(c2, vmask),
+                            vandq_u64(c3, vmask),
+                        )
+                    } else {
+                        let vsh = vdupq_n_s64(-shift as i64);
+                        (
+                            vandq_u64(vshlq_u64(c0, vsh), vmask),
+                            vandq_u64(vshlq_u64(c1, vsh), vmask),
+                            vandq_u64(vshlq_u64(c2, vsh), vmask),
+                            vandq_u64(vshlq_u64(c3, vsh), vmask),
+                        )
+                    };
+
+                    let d0 = zigzag_4(v0, v1, vone);
+                    let d1 = zigzag_4(v2, v3, vone);
+
+                    // Multiply-free linear-weight accumulation for s = 0..7:
+                    // Maintain `o_sum = sum_{k=0..s} d[k]` and `s_sum = sum_{k=0..s} (s - k) * d[k]`
+                    // Wait: adding `o_sum` BEFORE adding `d` gives `sum_{k=0..s-1} (7 - k) * d[k]`!
+                    // Then `7 * o_sum - rev_sum = sum_{k=0..7} k * d[k]` with ZERO multiplies!
+                    if s == 0 {
+                        o_sum0 = d0;
+                        o_sum1 = d1;
+                        s_sum0 = vdupq_n_s32(0);
+                        s_sum1 = vdupq_n_s32(0);
+                    } else {
+                        s_sum0 = vaddq_s32(s_sum0, o_sum0);
+                        s_sum1 = vaddq_s32(s_sum1, o_sum1);
+                        o_sum0 = vaddq_s32(o_sum0, d0);
+                        o_sum1 = vaddq_s32(o_sum1, d1);
+                    }
+
+                    if s == 7 {
+                        l_acc0 = vaddq_s32(l_acc0, o_sum0);
+                        l_acc1 = vaddq_s32(l_acc1, o_sum1);
+                        let o_h = i64::from(vaddvq_s32(vaddq_s32(o_sum0, o_sum1)));
+                        let rev_h = i64::from(vaddvq_s32(vaddq_s32(s_sum0, s_sum1)));
+                        // `sum_{k=0..7} k * d[k] = 7 * o_h - rev_h`
+                        // Contribution: `(1024 - 16*FL_ORDER[o]) * o_h - 128 * (7*o_h - rev_h)`
+                        //             = `(128 - 16*FL_ORDER[o]) * o_h + 128 * rev_h`!
+                        let w_o: i64 = 128 - 16 * (FL_ORDER[o] as i64);
+                        total += w_o * o_h + 128 * rev_h;
+                    }
+                });
+
+                let mut l_arr = [0i32; 8];
+                vst1q_s32(l_arr.as_mut_ptr(), l_acc0);
+                vst1q_s32(l_arr.as_mut_ptr().add(4), l_acc1);
+                for l in 0..8 {
+                    total -= ((base_l + l) as i64) * i64::from(l_arr[l]);
+                }
+            }
+            return total;
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for half in 0..2 {
+            let base_l = half * 8;
+            let mut cur = [0u64; 8];
+            cur.copy_from_slice(&packed[base_l..base_l + 8]);
+            let mut l_acc = [0i32; 8];
+            let mut o_sum = [0i32; 8];
+            let mut s_sum = [0i32; 8];
+
+            unroll_64!(ROW, {
+                let s: usize = ROW % 8;
+                let o: usize = ROW / 8;
+                let curr_word: usize = (ROW * W) / 64;
+                let next_word: usize = ((ROW + 1) * W) / 64;
+                let shift: usize = (ROW * W) % 64;
+                let mut d_row = [0i32; 8];
+                if next_word > curr_word {
+                    let rem_bits: usize = ((ROW + 1) * W) % 64;
+                    let cur_bits: usize = W - rem_bits;
+                    let cur_mask: u64 = (1u64 << cur_bits) - 1;
+                    if next_word < W {
+                        let mut next = [0u64; 8];
+                        let off = next_word * 16 + base_l;
+                        next.copy_from_slice(&packed[off..off + 8]);
+                        let rem_mask: u64 = (1u64 << rem_bits) - 1;
+                        for l in 0..8 {
+                            let lo = (cur[l] >> shift) & cur_mask;
+                            let hi = (next[l] & rem_mask) << cur_bits;
+                            let u = (lo | hi) as u32;
+                            d_row[l] = ((u >> 1) as i32) ^ -((u & 1) as i32);
+                        }
+                        #[allow(unused_assignments)]
+                        {
+                            cur = next;
+                        }
+                    } else {
+                        for l in 0..8 {
+                            let u = ((cur[l] >> shift) & cur_mask) as u32;
+                            d_row[l] = ((u >> 1) as i32) ^ -((u & 1) as i32);
+                        }
+                    }
+                } else {
+                    for l in 0..8 {
+                        let u = ((cur[l] >> shift) & mask) as u32;
+                        d_row[l] = ((u >> 1) as i32) ^ -((u & 1) as i32);
+                    }
+                }
+                if s == 0 {
+                    o_sum = d_row;
+                    s_sum = [0i32; 8];
+                } else {
+                    for l in 0..8 {
+                        s_sum[l] = s_sum[l].wrapping_add(o_sum[l]);
+                        o_sum[l] = o_sum[l].wrapping_add(d_row[l]);
+                    }
+                }
+                if s == 7 {
+                    let mut o_h = 0i64;
+                    let mut rev_h = 0i64;
+                    for l in 0..8 {
+                        l_acc[l] = l_acc[l].wrapping_add(o_sum[l]);
+                        o_h += i64::from(o_sum[l]);
+                        rev_h += i64::from(s_sum[l]);
+                    }
+                    let w_o: i64 = 128 - 16 * (FL_ORDER[o] as i64);
+                    total += w_o * o_h + 128 * rev_h;
+                }
+            });
+
+            for l in 0..8 {
+                total -= ((base_l + l) as i64) * i64::from(l_acc[l]);
+            }
+        }
+        total
+    }
+}
+
+/// Zero-materialization in-register weighted ZigZag sum for `16 <= W <= 20` (widening 32->64).
+#[inline(never)]
+fn wsum_fl_zigzag_i64_narrow<const W: usize>(packed: &[u64]) -> i64 {
+    let mask: u64 = (1u64 << W) - 1;
+    let u00 = (packed[0] & mask) as u32;
+    let d00 = ((u00 >> 1) as i32) ^ -((u00 & 1) as i32);
+    let mut total: i64 = -1024 * i64::from(d00);
+
+    for half in 0..2 {
+        let base_l = half * 8;
+        let mut cur = [0u64; 8];
+        cur.copy_from_slice(&packed[base_l..base_l + 8]);
+        let mut wacc = [0i64; 8];
+        let mut sacc = [0i64; 8];
+
+        unroll_64!(ROW, {
+            let base_idx: usize = FL_ORDER[ROW / 8] * 16 + (ROW % 8) * 128;
+            let w_row: i32 = (1024 - base_idx) as i32;
+            let curr_word: usize = (ROW * W) / 64;
+            let next_word: usize = ((ROW + 1) * W) / 64;
+            let shift: usize = (ROW * W) % 64;
+            if next_word > curr_word {
+                let rem_bits: usize = ((ROW + 1) * W) % 64;
+                let cur_bits: usize = W - rem_bits;
+                let cur_mask: u64 = (1u64 << cur_bits) - 1;
+                if next_word < W {
+                    let mut next = [0u64; 8];
+                    let off = next_word * 16 + base_l;
+                    next.copy_from_slice(&packed[off..off + 8]);
+                    let rem_mask: u64 = (1u64 << rem_bits) - 1;
+                    for l in 0..8 {
+                        let lo = (cur[l] >> shift) & cur_mask;
+                        let hi = (next[l] & rem_mask) << cur_bits;
+                        let u = (lo | hi) as u32;
+                        let d = ((u >> 1) as i32) ^ -((u & 1) as i32);
+                        wacc[l] = wacc[l].wrapping_add(i64::from(w_row.wrapping_mul(d)));
+                        sacc[l] = sacc[l].wrapping_add(i64::from(d));
+                    }
+                    #[allow(unused_assignments)]
+                    {
+                        cur = next;
+                    }
+                } else {
+                    for l in 0..8 {
+                        let u = ((cur[l] >> shift) & cur_mask) as u32;
+                        let d = ((u >> 1) as i32) ^ -((u & 1) as i32);
+                        wacc[l] = wacc[l].wrapping_add(i64::from(w_row.wrapping_mul(d)));
+                        sacc[l] = sacc[l].wrapping_add(i64::from(d));
+                    }
+                }
+            } else {
+                for l in 0..8 {
+                    let u = ((cur[l] >> shift) & mask) as u32;
+                    let d = ((u >> 1) as i32) ^ -((u & 1) as i32);
+                    wacc[l] = wacc[l].wrapping_add(i64::from(w_row.wrapping_mul(d)));
+                    sacc[l] = sacc[l].wrapping_add(i64::from(d));
+                }
+            }
+        });
+
+        for l in 0..8 {
+            let lane_idx = (base_l + l) as i64;
+            total += wacc[l] - lane_idx * sacc[l];
+        }
+    }
+    total
+}
+
+fn dispatch_wsum_fl_zigzag(bw: usize, packed: &[u64]) -> Option<i64> {
+    Some(match bw {
+        0 => 0,
+        1 => wsum_fl_zigzag_i32::<1>(packed),
+        2 => wsum_fl_zigzag_i32::<2>(packed),
+        3 => wsum_fl_zigzag_i32::<3>(packed),
+        4 => wsum_fl_zigzag_i32::<4>(packed),
+        5 => wsum_fl_zigzag_i32::<5>(packed),
+        6 => wsum_fl_zigzag_i32::<6>(packed),
+        7 => wsum_fl_zigzag_i32::<7>(packed),
+        8 => wsum_fl_zigzag_i32::<8>(packed),
+        9 => wsum_fl_zigzag_i32::<9>(packed),
+        10 => wsum_fl_zigzag_i32::<10>(packed),
+        11 => wsum_fl_zigzag_i32::<11>(packed),
+        12 => wsum_fl_zigzag_i32::<12>(packed),
+        13 => wsum_fl_zigzag_i32::<13>(packed),
+        14 => wsum_fl_zigzag_i32::<14>(packed),
+        15 => wsum_fl_zigzag_i32::<15>(packed),
+        16 => wsum_fl_zigzag_i64_narrow::<16>(packed),
+        17 => wsum_fl_zigzag_i64_narrow::<17>(packed),
+        18 => wsum_fl_zigzag_i64_narrow::<18>(packed),
+        19 => wsum_fl_zigzag_i64_narrow::<19>(packed),
+        20 => wsum_fl_zigzag_i64_narrow::<20>(packed),
+        _ => return None,
+    })
+}
+
 fn try_sum_fused_zigzag_bp_i64(
     bases: &[i64],
     deltas_arr: &ArrayRef,
+    offset: usize,
     len: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Scalar>> {
+    use fastlanes::BitPacking;
+
     // Peel any lazy `Slice` wrappers around `ZigZag` or `BitPacked` so we can fuse directly!
     let mut slice_start = 0usize;
     let mut cur_deltas = deltas_arr.clone();
@@ -898,112 +1268,200 @@ fn try_sum_fused_zigzag_bp_i64(
     let Some(bp_view) = encoded_child.as_opt::<crate::BitPacked>() else {
         return Ok(None);
     };
-    if !bp_view.bit_widths().is_global() {
+    let crate::BitWidthsView::Global(bw_u8) = bp_view.bit_widths() else {
+        return Ok(None);
+    };
+    let bw = usize::from(bw_u8);
+    let end_pos = offset + len;
+    let bp_phys_start = usize::from(bp_view.offset()) + slice_start;
+    if bp_phys_start % FL_CHUNK_SIZE != 0 {
         return Ok(None);
     }
-    // Apply the accumulated slice directly to BitPacked (O(1) zero-copy slice!)
-    let sliced_bp_arr = if slice_start > 0 || bp_view.len() != len {
-        let Some(reduced) = <crate::BitPacked as SliceReduce>::slice(
-            bp_view,
-            slice_start..(slice_start + len),
-        )?
-        else {
-            return Ok(None);
-        };
-        reduced
-    } else {
-        encoded_child
-    };
-    let Some(bp) = sliced_bp_arr.as_opt::<crate::BitPacked>() else {
-        return Ok(None);
-    };
-    let patches = if let Some(p) = bp.patches() {
+    let bp_base_chunk = bp_phys_start / FL_CHUNK_SIZE;
+    let packed = bp_view.packed_slice::<u64>();
+    let chunk_words = 16 * bw;
+    let num_chunks = end_pos.div_ceil(FL_CHUNK_SIZE);
+
+    let patches = if let Some(p) = bp_view.patches() {
         let p_offset = p.offset();
         let idx_prim = p.indices().clone().execute::<PrimitiveArray>(ctx)?;
-        let idxs: Vec<usize> = match_each_unsigned_integer_ptype!(idx_prim.ptype(), |I| {
-            idx_prim
-                .as_slice::<I>()
-                .iter()
-                .map(|&v| AsPrimitive::<usize>::as_(v) - p_offset)
-                .collect()
-        });
         let vals = p.values().clone().execute::<PrimitiveArray>(ctx)?;
-        Some((idxs, vals))
+        Some((idx_prim, vals, p_offset))
     } else {
         None
     };
 
-    let mut scratch = [const { std::mem::MaybeUninit::<u64>::uninit() }; FL_CHUNK_SIZE];
-    let mut iter = bp.unpacked_chunks::<u64>(&mut scratch)?;
-    if iter.initial().is_some() {
-        return Ok(None);
-    }
-
     let mut sum: i64 = 0;
     let mut patch_cursor = 0usize;
-    let mut c = 0usize;
     let d_limit = 1u64 << 42;
     let b_limit = 1u64 << 52;
 
-    let mut process_chunk = |chunk: &mut [u64], chunk_idx: usize, chunk_len: usize| -> Option<()> {
-        let range_start = chunk_idx * FL_CHUNK_SIZE;
-        let range_end = range_start + chunk_len;
-        if let Some((ref idxs, ref vals)) = patches {
-            let vslice = vals.as_slice::<u64>();
-            while patch_cursor < idxs.len() && idxs[patch_cursor] < range_start {
-                patch_cursor += 1;
-            }
-            while patch_cursor < idxs.len() && idxs[patch_cursor] < range_end {
-                chunk[idxs[patch_cursor] - range_start] = vslice[patch_cursor];
-                patch_cursor += 1;
+    for c in 0..num_chunks {
+        let range_start = c * FL_CHUNK_SIZE;
+        let chunk_end = (range_start + FL_CHUNK_SIZE).min(end_pos);
+        let chunk_len = chunk_end - range_start;
+        let is_full = chunk_len == FL_CHUNK_SIZE && !(c == 0 && offset > 0);
+        let phys_chunk = bp_base_chunk + c;
+        let chunk_packed = if bw == 0 {
+            &[][..]
+        } else {
+            &packed[phys_chunk * chunk_words..(phys_chunk + 1) * chunk_words]
+        };
+
+        // Advance patch cursor to start of this chunk in `bp_view`'s logical coordinate space
+        // (`slice_start + range_start .. slice_start + chunk_end`) with zero allocation!
+        let p_range_start = slice_start + range_start;
+        let p_range_end = slice_start + chunk_end;
+        let (chunk_p_start, chunk_p_end) = if let Some((ref idx_prim, _, p_offset)) = patches {
+            match_each_unsigned_integer_ptype!(idx_prim.ptype(), |I| {
+                let s = idx_prim.as_slice::<I>();
+                while patch_cursor < s.len()
+                    && (AsPrimitive::<usize>::as_(s[patch_cursor]) - p_offset) < p_range_start
+                {
+                    patch_cursor += 1;
+                }
+                let ps = patch_cursor;
+                while patch_cursor < s.len()
+                    && (AsPrimitive::<usize>::as_(s[patch_cursor]) - p_offset) < p_range_end
+                {
+                    patch_cursor += 1;
+                }
+                (ps, patch_cursor)
+            })
+        } else {
+            (0, 0)
+        };
+
+        let b_i64 = bases[c];
+        // Ultra-fast zero-materialization in-register NEON path for full 1,024-element chunks!
+        if is_full && bw <= 20 && b_i64.unsigned_abs() < b_limit {
+            if let Some(mut wsum) = dispatch_wsum_fl_zigzag(bw, chunk_packed) {
+                let mut patches_safe = true;
+                if chunk_p_start < chunk_p_end
+                    && let Some((ref idx_prim, ref vals, p_offset)) = patches
+                {
+                    let vslice = vals.as_slice::<u64>();
+                    match_each_unsigned_integer_ptype!(idx_prim.ptype(), |I| {
+                        let islice = idx_prim.as_slice::<I>();
+                        for pi in chunk_p_start..chunk_p_end {
+                            let pos = (AsPrimitive::<usize>::as_(islice[pi]) - p_offset)
+                                - p_range_start;
+                            if pos == 0 {
+                                continue;
+                            }
+                            let new_u = vslice[pi];
+                            let new_d = ((new_u >> 1) as i64) ^ (-((new_u & 1) as i64));
+                            if new_d.unsigned_abs() >= d_limit {
+                                patches_safe = false;
+                                break;
+                            }
+                            let old_u = if bw == 0 {
+                                0u64
+                            } else {
+                                unsafe { u64::unchecked_unpack_single(bw, chunk_packed, pos) }
+                            };
+                            let old_d = ((old_u >> 1) as i64) ^ (-((old_u & 1) as i64));
+                            wsum = wsum.wrapping_add(
+                                ((FL_CHUNK_SIZE - pos) as i64).wrapping_mul(new_d - old_d),
+                            );
+                        }
+                    });
+                }
+                if patches_safe {
+                    let chunk_sum = (FL_CHUNK_SIZE as i64).wrapping_mul(b_i64).wrapping_add(wsum);
+                    match sum.checked_add(chunk_sum) {
+                        Some(s) => {
+                            sum = s;
+                            continue;
+                        }
+                        None => {
+                            return Ok(Some(Scalar::null(DType::Primitive(
+                                PType::I64,
+                                Nullability::Nullable,
+                            ))));
+                        }
+                    }
+                }
             }
         }
-        let b_i64 = bases[chunk_idx];
-        if b_i64.unsigned_abs() < b_limit {
+
+        // General L1 stack fallback for partial chunks (`offset > 0` or trailer), `bw > 20`, or
+        // extreme values that could wrap `i64`.
+        let mut chunk_u64 = [0u64; FL_CHUNK_SIZE];
+        if bw > 0 {
+            // SAFETY: `chunk_packed` has `16 * bw` words and `chunk_u64` has 1,024 elements.
+            unsafe {
+                u64::unchecked_unpack(bw, chunk_packed, &mut chunk_u64);
+            }
+        }
+        if chunk_p_start < chunk_p_end
+            && let Some((ref idx_prim, ref vals, p_offset)) = patches
+        {
+            let vslice = vals.as_slice::<u64>();
+            match_each_unsigned_integer_ptype!(idx_prim.ptype(), |I| {
+                let islice = idx_prim.as_slice::<I>();
+                for pi in chunk_p_start..chunk_p_end {
+                    let pos =
+                        (AsPrimitive::<usize>::as_(islice[pi]) - p_offset) - p_range_start;
+                    chunk_u64[pos] = vslice[pi];
+                }
+            });
+        }
+
+        if !(c == 0 && offset > 0) && b_i64.unsigned_abs() < b_limit {
             let mut wsum: i64 = 0;
             let mut mag_or: u64 = 0;
             let mut weight = (chunk_len as i64) - 1;
-            for &u in &chunk[1..chunk_len] {
+            for &u in &chunk_u64[1..chunk_len] {
                 let di = ((u >> 1) as i64) ^ (-((u & 1) as i64));
                 wsum = wsum.wrapping_add(weight.wrapping_mul(di));
-                mag_or |= (di ^ (di >> 63)) as u64;
+                mag_or |= di.unsigned_abs();
                 weight -= 1;
             }
             if mag_or < d_limit {
                 let chunk_sum = (chunk_len as i64).wrapping_mul(b_i64).wrapping_add(wsum);
-                sum = sum.checked_add(chunk_sum)?;
-                return Some(());
+                match sum.checked_add(chunk_sum) {
+                    Some(s) => {
+                        sum = s;
+                        continue;
+                    }
+                    None => {
+                        return Ok(Some(Scalar::null(DType::Primitive(
+                            PType::I64,
+                            Nullability::Nullable,
+                        ))));
+                    }
+                }
             }
         }
+
         let mut acc = b_i64;
-        sum = sum.checked_add(acc)?;
-        for &u in &chunk[1..chunk_len] {
+        let emit_start = if c == 0 { offset } else { 0 };
+        if emit_start == 0 {
+            match sum.checked_add(acc) {
+                Some(s) => sum = s,
+                None => {
+                    return Ok(Some(Scalar::null(DType::Primitive(
+                        PType::I64,
+                        Nullability::Nullable,
+                    ))));
+                }
+            }
+        }
+        for (i, &u) in chunk_u64[1..chunk_len].iter().enumerate() {
             let di = ((u >> 1) as i64) ^ (-((u & 1) as i64));
             acc = acc.wrapping_add(di);
-            sum = sum.checked_add(acc)?;
-        }
-        Some(())
-    };
-
-    let mut processed = 0usize;
-    let mut full = iter.full_chunks();
-    while let Some(chunk) = full.next_chunk() {
-        if processed >= len {
-            break;
-        }
-        let chunk_len = (len - processed).min(FL_CHUNK_SIZE);
-        if process_chunk(chunk, c, chunk_len).is_none() {
-            return Ok(Some(Scalar::null(PType::I64.into())));
-        }
-        processed += chunk_len;
-        c += 1;
-    }
-    if processed < len
-        && let Some(trailer) = iter.trailer()
-    {
-        let chunk_len = (len - processed).min(trailer.len());
-        if process_chunk(trailer, c, chunk_len).is_none() {
-            return Ok(Some(Scalar::null(PType::I64.into())));
+            if i + 1 >= emit_start {
+                match sum.checked_add(acc) {
+                    Some(s) => sum = s,
+                    None => {
+                        return Ok(Some(Scalar::null(DType::Primitive(
+                            PType::I64,
+                            Nullability::Nullable,
+                        ))));
+                    }
+                }
+            }
         }
     }
 
@@ -1037,7 +1495,7 @@ fn sum_cd_unsigned<T: NativePType + WrappingAdd + Into<u64>>(
                     if bits.is_none_or(|b| b.value(out_idx)) {
                         match sum.checked_add(acc.into()) {
                             Some(s) => sum = s,
-                            None => return Scalar::null(PType::U64.into()),
+                            None => return Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable)),
                         }
                     }
                     out_idx += 1;
@@ -1047,7 +1505,7 @@ fn sum_cd_unsigned<T: NativePType + WrappingAdd + Into<u64>>(
             if bits.is_none_or(|b| b.value(out_idx)) {
                 match sum.checked_add(acc.into()) {
                     Some(s) => sum = s,
-                    None => return Scalar::null(PType::U64.into()),
+                    None => return Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable)),
                 }
             }
             out_idx += 1;
@@ -1056,7 +1514,7 @@ fn sum_cd_unsigned<T: NativePType + WrappingAdd + Into<u64>>(
                 if bits.is_none_or(|b| b.value(out_idx)) {
                     match sum.checked_add(acc.into()) {
                         Some(s) => sum = s,
-                        None => return Scalar::null(PType::U64.into()),
+                        None => return Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable)),
                     }
                 }
                 out_idx += 1;
@@ -1089,7 +1547,8 @@ fn sum_cd_signed<T: NativePType + WrappingAdd + Into<i64>>(
     // and verify wrap-freedom once per 1,024-value chunk, falling back to exact wrapping prefix
     // sum only if a chunk could wrap.
     let type_bits = T::PTYPE.byte_width() * 8;
-    let max_safe_d_bits = (type_bits.saturating_sub(12)).min(42);
+    let can_use_weighted = type_bits >= 16;
+    let max_safe_d_bits = (type_bits.saturating_sub(13)).min(42);
     let max_safe_b_bits = (type_bits.saturating_sub(2)).min(52);
     let d_limit = 1u64 << max_safe_d_bits;
     let b_limit = 1u64 << max_safe_b_bits;
@@ -1099,7 +1558,7 @@ fn sum_cd_signed<T: NativePType + WrappingAdd + Into<i64>>(
         let chunk_end = min(chunk_start + FL_CHUNK_SIZE, end_pos);
         let chunk_len = chunk_end - chunk_start;
 
-        if bits.is_none() && !(c == 0 && offset > 0) {
+        if can_use_weighted && bits.is_none() && !(c == 0 && offset > 0) {
             let b_i64: i64 = base.into();
             if b_i64.unsigned_abs() < b_limit {
                 let mut wsum: i64 = 0;
@@ -1108,7 +1567,7 @@ fn sum_cd_signed<T: NativePType + WrappingAdd + Into<i64>>(
                 for &d in &deltas[(chunk_start + 1)..chunk_end] {
                     let di: i64 = d.into();
                     wsum = wsum.wrapping_add(weight.wrapping_mul(di));
-                    mag_or |= (di ^ (di >> 63)) as u64;
+                    mag_or |= di.unsigned_abs();
                     weight -= 1;
                 }
                 if mag_or < d_limit {
@@ -1119,7 +1578,7 @@ fn sum_cd_signed<T: NativePType + WrappingAdd + Into<i64>>(
                             out_idx += chunk_len;
                             continue;
                         }
-                        None => return Scalar::null(PType::I64.into()),
+                        None => return Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
                     }
                 }
             }
@@ -1133,7 +1592,7 @@ fn sum_cd_signed<T: NativePType + WrappingAdd + Into<i64>>(
                     if bits.is_none_or(|b| b.value(out_idx)) {
                         match sum.checked_add(acc.into()) {
                             Some(s) => sum = s,
-                            None => return Scalar::null(PType::I64.into()),
+                            None => return Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
                         }
                     }
                     out_idx += 1;
@@ -1143,7 +1602,7 @@ fn sum_cd_signed<T: NativePType + WrappingAdd + Into<i64>>(
             if bits.is_none_or(|b| b.value(out_idx)) {
                 match sum.checked_add(acc.into()) {
                     Some(s) => sum = s,
-                    None => return Scalar::null(PType::I64.into()),
+                    None => return Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
                 }
             }
             out_idx += 1;
@@ -1152,7 +1611,7 @@ fn sum_cd_signed<T: NativePType + WrappingAdd + Into<i64>>(
                 if bits.is_none_or(|b| b.value(out_idx)) {
                     match sum.checked_add(acc.into()) {
                         Some(s) => sum = s,
-                        None => return Scalar::null(PType::I64.into()),
+                        None => return Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
                     }
                 }
                 out_idx += 1;
@@ -1281,6 +1740,69 @@ mod tests {
                 expected_slice.execute_scalar(idx, &mut ctx)?
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sum_kernels_correctness_edge_cases() -> VortexResult<()> {
+        use vortex_array::aggregate_fn::fns::sum::sum;
+
+        let session = VortexSession::empty();
+        vortex_array::initialize(&session);
+        crate::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        // 1. ChunkDelta i8 wrapping (caught the mag_or(-1)==0 bug!)
+        let i8_vals: Vec<i8> = (0..2048).map(|i| (-63i8).wrapping_sub(i as i8)).collect();
+        let orig_i8 = PrimitiveArray::new(Buffer::from(i8_vals), Validity::NonNullable);
+        let cd_i8 = ChunkDelta::compress(&orig_i8)?.into_array();
+        assert_eq!(sum(&cd_i8, &mut ctx)?, sum(&orig_i8.into_array(), &mut ctx)?);
+
+        // 2. ChunkDelta i16 wrapping near i16::MIN/MAX
+        let i16_vals: Vec<i16> = (0..2048).map(|i| 32000i16.wrapping_add((i * 15) as i16)).collect();
+        let orig_i16 = PrimitiveArray::new(Buffer::from(i16_vals), Validity::NonNullable);
+        let cd_i16 = ChunkDelta::compress(&orig_i16)?.into_array();
+        assert_eq!(sum(&cd_i16, &mut ctx)?, sum(&orig_i16.into_array(), &mut ctx)?);
+
+        // 3. ChunkDelta i64 with nulls, slice, and overflow
+        let i64_vals: Vec<i64> = (0..2500).map(|i| 1_000_000 + (i * 13) - (i % 7) * 100).collect();
+        let mask: Vec<bool> = (0..2500).map(|i| i % 4 != 0).collect();
+        let orig_i64 = PrimitiveArray::new(Buffer::from(i64_vals), Validity::from_iter(mask));
+        let cd_i64 = ChunkDelta::compress(&orig_i64)?.into_array();
+        assert_eq!(sum(&cd_i64, &mut ctx)?, sum(&orig_i64.clone().into_array(), &mut ctx)?);
+        let cd_slice = cd_i64.slice(517..2100)?;
+        let orig_slice = orig_i64.into_array().slice(517..2100)?;
+        assert_eq!(sum(&cd_slice, &mut ctx)?, sum(&orig_slice, &mut ctx)?);
+
+        // 4. ChunkDelta i64 overflow -> Nullable null scalar
+        let ovf_vals: Vec<i64> = vec![i64::MAX / 2; 10];
+        let orig_ovf = PrimitiveArray::new(Buffer::from(ovf_vals), Validity::NonNullable);
+        let cd_ovf = ChunkDelta::compress(&orig_ovf)?.into_array();
+        let cd_ovf_sum = sum(&cd_ovf, &mut ctx)?;
+        let exp_ovf_sum = sum(&orig_ovf.into_array(), &mut ctx)?;
+        assert_eq!(cd_ovf_sum, exp_ovf_sum);
+        assert!(cd_ovf_sum.is_null());
+        assert!(cd_ovf_sum.dtype().is_nullable());
+
+        // 5. FoR + BitPacked (including patches, nulls, slices, and wrapping)
+        let for_vals: Vec<i64> = (0..2500)
+            .map(|i| if i == 500 { 10_000_000 } else { 5000 + (i % 64) })
+            .collect();
+        let orig_for = PrimitiveArray::new(Buffer::from(for_vals), Validity::NonNullable);
+        let for_arr = crate::FoR::encode(orig_for.clone(), &mut ctx)?.into_array();
+        assert_eq!(sum(&for_arr, &mut ctx)?, sum(&orig_for.clone().into_array(), &mut ctx)?);
+        let for_slice = for_arr.slice(13..2200)?;
+        let orig_for_slice = orig_for.into_array().slice(13..2200)?;
+        assert_eq!(sum(&for_slice, &mut ctx)?, sum(&orig_for_slice, &mut ctx)?);
+
+        // 6. BitPacked with patches and overflow
+        let bp_ovf = PrimitiveArray::new(Buffer::from(vec![u64::MAX / 2; 16]), Validity::NonNullable);
+        let bp_arr = crate::bitpack_compress::bitpack_encode(&bp_ovf, 63, None, &mut ctx)?.into_array();
+        let bp_sum = sum(&bp_arr, &mut ctx)?;
+        assert_eq!(bp_sum, sum(&bp_ovf.into_array(), &mut ctx)?);
+        assert!(bp_sum.is_null());
+        assert!(bp_sum.dtype().is_nullable());
+
         Ok(())
     }
 }
