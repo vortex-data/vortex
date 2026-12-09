@@ -316,6 +316,7 @@ impl<O: OffsetBuilderPType> VarBinBuilder<O> {
     /// store plus one `memcpy` per value. A caller whose values only exist as a stream can still
     /// use this by pulling from the stream inside `value`: the rows are visited in ascending
     /// order.
+    #[inline(never)]
     pub fn append_valid_slices<'a, F>(
         &mut self,
         num_bytes: usize,
