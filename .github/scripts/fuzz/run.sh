@@ -47,6 +47,7 @@ if [ "${CYCLE_HOURS:-0}" -gt 0 ]; then
     if [ "$REMAINING" -lt "$MIN_FUZZ_TIME" ]; then
       echo "::warning::Skipping $FUZZ_NAME: ${REMAINING}s left before the next scheduled run"
       : > fuzz_output.log
+      echo "skipped=true" >> "$GITHUB_OUTPUT"
       exit 0
     fi
     MAX_TIME=$REMAINING

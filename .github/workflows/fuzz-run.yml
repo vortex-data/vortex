@@ -182,6 +182,15 @@ jobs:
         run: .github/scripts/fuzz/run.sh
         continue-on-error: true
 
+      - name: Run fuzzing target with long inputs
+        id: long_inputs
+        if: inputs.fuzz_target == 'array_ops' && steps.fuzz.outputs.skipped != 'true'
+        shell: bash
+        env:
+          LONG_INPUTS_TIME: 120
+        run: .github/scripts/fuzz/run-long-inputs.sh
+        continue-on-error: true
+
       - name: Check for crashes
         id: check
         if: always()
@@ -236,7 +245,7 @@ jobs:
           retention-days: ${{ steps.check.outputs.crashes_found == 'true' && 90 || 7 }}
 
       - name: Fail job if fuzzing failed
-        if: steps.fuzz.outcome == 'failure'
+        if: steps.fuzz.outcome == 'failure' || steps.long_inputs.outcome == 'failure'
         run: exit 1
 
   report:
