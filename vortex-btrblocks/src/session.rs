@@ -87,6 +87,8 @@ impl Default for CompressionSession {
             &float::FloatDictScheme,
             &float::NullDominatedSparseScheme,
             &float::FloatRLEScheme,
+            // Floats, only where the `unstable` edition permits `vortex.binned`.
+            &float::BinnedFloatScheme,
             #[cfg(feature = "pco")]
             &float::PcoScheme,
             ////////////////////////////////////////////////////////////////////////////////////

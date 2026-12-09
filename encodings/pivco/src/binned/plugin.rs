@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! [`ArrayPlugin`] serialization and deserialization for [`Binned`].
+
+use std::sync::Arc;
+
+use prost::Message;
+use vortex_array::ArrayDeserialization;
+use vortex_array::ArrayId;
+use vortex_array::ArrayPlugin;
+use vortex_array::ArrayRef;
+use vortex_array::ArraySerialization;
+use vortex_array::IntoArray;
+use vortex_array::VTable;
+use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
+use vortex_array::validity::Validity;
+use vortex_array::vtable::ValidityVTable;
+use vortex_buffer::Alignment;
+use vortex_buffer::ByteBufferMut;
+use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
+use vortex_session::VortexSession;
+
+use super::Binned;
+use super::BinnedArraySlotsExt;
+use super::BinnedData;
+use super::BinnedMetadata;
+use super::binned_id;
+
+impl ArrayPlugin for Binned {
+    fn id(&self) -> ArrayId {
+        VTable::id(self)
+    }
+
+    fn serialize(
+        &self,
+        array: &ArrayRef,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<ArraySerialization>> {
+        let view = array
+            .as_opt::<Binned>()
+            .ok_or_else(|| vortex_err!("Binned plugin cannot serialize {}", array.encoding_id()))?;
+        let trimmed = trim_for_wire(view)?;
+        let target = trimmed.as_ref().unwrap_or(array);
+        let has_validity = view.validity_child().is_some();
+        let meta = view.data().to_metadata(has_validity);
+        Ok(Some(ArraySerialization::from_array(
+            binned_id(),
+            target,
+            meta.encode_to_vec(),
+        )))
+    }
+
+    fn deserialize(
+        &self,
+        parts: ArrayDeserialization<'_>,
+        _session: &VortexSession,
+    ) -> VortexResult<ArrayRef> {
+        vortex_ensure_eq!(
+            parts.serialized_id,
+            binned_id(),
+            "Binned plugin does not recognize serialized ID {}",
+            parts.serialized_id
+        );
+        let ArrayDeserialization {
+            dtype,
+            len,
+            metadata,
+            buffers,
+            children,
+            ..
+        } = parts;
+        vortex_ensure!(
+            matches!(
+                dtype,
+                DType::Primitive(PType::F16 | PType::F32 | PType::F64, _)
+            ),
+            "BinnedArray requires a float dtype, got {dtype}"
+        );
+        vortex_ensure_eq!(
+            buffers.len(),
+            2,
+            "BinnedArray expects 2 buffers, got {}",
+            buffers.len()
+        );
+
+        let meta = BinnedMetadata::decode(metadata)?;
+        vortex_ensure_eq!(
+            meta.features,
+            0,
+            "BinnedArray has unsupported feature bits {:#x}",
+            meta.features
+        );
+        vortex_ensure!(
+            !meta.has_validity || dtype.is_nullable(),
+            "Non-nullable BinnedArray cannot have a validity child"
+        );
+        let required_children = 1 + usize::from(meta.has_validity);
+        vortex_ensure_eq!(
+            children.len(),
+            required_children,
+            "BinnedArray expects {required_children} children, got {}",
+            children.len()
+        );
+
+        let tz =
+            u8::try_from(meta.tz).map_err(|_| vortex_err!("Binned tz {} overflows u8", meta.tz))?;
+        let bin_ids = children.get(
+            0,
+            &DType::Primitive(PType::U8, Nullability::NonNullable),
+            len,
+        )?;
+        let validity = if meta.has_validity {
+            Validity::Array(children.get(1, &Validity::DTYPE, len)?)
+        } else {
+            Validity::from(dtype.nullability())
+        };
+
+        let data = BinnedData::try_new(
+            meta.offset as usize,
+            meta.block_size as usize,
+            tz,
+            Arc::from(meta.lowers),
+            Arc::from(meta.ebits),
+            buffers[0].clone(),
+            buffers[1].clone(),
+        )?;
+        Ok(Binned::try_new(dtype.clone(), len, data, bin_ids, validity)?.into_array())
+    }
+}
+
+/// Trims both prefix AND suffix of `raw_bits` and rebases `raw_lane_offsets` to start at `0`
+/// using the trailing end sentinel. Returns `None` (zero copy) when already tightly trimmed.
+fn trim_for_wire(view: vortex_array::ArrayView<'_, Binned>) -> VortexResult<Option<ArrayRef>> {
+    let data = view.data();
+    if view.is_empty() || data.max_ebits() == 0 {
+        return Ok(None);
+    }
+    let offs_host = data.raw_lane_offsets().try_to_host_sync()?;
+    let offs_bytes = offs_host.as_slice();
+    let num_entries = offs_bytes.len() / 4;
+    if num_entries < 5 {
+        return Ok(None);
+    }
+    let read_u32 = |idx: usize| -> usize {
+        u32::from_le_bytes([
+            offs_bytes[idx * 4],
+            offs_bytes[idx * 4 + 1],
+            offs_bytes[idx * 4 + 2],
+            offs_bytes[idx * 4 + 3],
+        ]) as usize
+    };
+    let first_off = read_u32(0);
+    let end_off = read_u32(num_entries - 1);
+    let raw_host = data.raw_bits().try_to_host_sync()?;
+    let raw_slice = raw_host.as_slice();
+    if first_off == 0 && end_off + 16 == raw_slice.len() {
+        return Ok(None);
+    }
+    vortex_ensure!(
+        first_off <= end_off && end_off <= raw_slice.len().saturating_sub(16),
+        "BinnedArray invalid raw_lane_offsets range {first_off}..{end_off} for {} raw bytes",
+        raw_slice.len()
+    );
+
+    let mut rebased =
+        ByteBufferMut::with_capacity_aligned(offs_bytes.len(), Alignment::of::<u32>());
+    for idx in 0..num_entries {
+        let o = read_u32(idx);
+        let rel =
+            u32::try_from(o.checked_sub(first_off).ok_or_else(|| {
+                vortex_err!("BinnedArray non-monotonic offset {o} < {first_off}")
+            })?)?;
+        rebased.extend_from_slice(&rel.to_le_bytes());
+    }
+    let mut trimmed_raw = ByteBufferMut::with_capacity(end_off - first_off + 16);
+    trimmed_raw.extend_from_slice(&raw_slice[first_off..end_off]);
+    trimmed_raw.extend_from_slice(&[0u8; 16]);
+
+    let new_data = BinnedData::try_new(
+        data.offset(),
+        data.block_size(),
+        data.tz(),
+        Arc::from(data.lowers()),
+        Arc::from(data.ebits()),
+        BufferHandle::new_host(rebased.freeze()),
+        BufferHandle::new_host(trimmed_raw.freeze()),
+    )?;
+    Ok(Some(
+        Binned::try_new(
+            view.dtype().clone(),
+            view.len(),
+            new_data,
+            view.bin_ids().clone(),
+            Binned::validity(view)?,
+        )?
+        .into_array(),
+    ))
+}

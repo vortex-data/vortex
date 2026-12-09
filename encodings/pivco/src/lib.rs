@@ -40,6 +40,7 @@
 //! [`pivco-huffman`]: https://github.com/MarcinZukowski/pivco-huffman
 
 mod array;
+pub mod binned;
 mod compute;
 mod plugin;
 mod pow2bin;
@@ -52,6 +53,16 @@ pub use array::PivcoData;
 pub use array::PivcoMetadata;
 pub use array::PivcoSlots;
 pub use array::pivco_id;
+pub use binned::Binned;
+pub use binned::BinnedArray;
+pub use binned::BinnedArraySlotsExt;
+pub use binned::BinnedData;
+pub use binned::BinnedMetadata;
+pub use binned::BinnedSlots;
+pub use binned::DEFAULT_BINNED_BLOCK_SIZE;
+pub use binned::binned_id;
+pub use binned::estimate_learned_f32_bpv;
+pub use binned::estimate_learned_f64_bpv;
 pub use pivco::ByteOptions;
 pub use pivco::PivcoTreeMode;
 pub use pivco::estimate_byte_compressed_bits;
@@ -108,6 +119,7 @@ pub fn initialize(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Compare.id(), Pivco, CompareExecuteAdaptor(Pivco));
     kernels.register_execute_parent_kernel(Between.id(), Pivco, BetweenExecuteAdaptor(Pivco));
     pow2bin::initialize(session);
+    binned::initialize(session);
 }
 
 #[cfg(test)]

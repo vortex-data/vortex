@@ -75,7 +75,10 @@ impl CompressionMode {
                 // Pco compresses integers smaller than Pow2Bin, but Pow2Bin's sampled estimate can
                 // still win the selection (statpopgen grows by 15% when it does).
                 #[cfg(feature = "pco")]
-                excluded.push(integer::Pow2BinScheme::default().id());
+                excluded.extend([
+                    integer::Pow2BinScheme::default().id(),
+                    float::BinnedFloatScheme.id(),
+                ]);
             }
             Self::Cuda => {
                 // Keep ALP-RD, which has a CUDA decoder; FSST, which has a CUDA decoder and direct
@@ -97,6 +100,7 @@ impl CompressionMode {
                     // No CUDA decoder for PIVCO wavelet trees yet.
                     integer::PivcoScheme.id(),
                     integer::Pow2BinScheme::default().id(),
+                    float::BinnedFloatScheme.id(),
                 ]);
                 // Both binary Zstd schemes are kept. Buffer-level compression preserves binary
                 // arrays' buffer layout for zero-conversion GPU decompression, but belongs to the
