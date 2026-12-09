@@ -54,26 +54,18 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
-#include <thrust/binary_search.h>
-#include <thrust/execution_policy.h>
+
 #include <type_traits>
 
 #include "bit_unpack.cuh"
 #include "dynamic_dispatch.h"
 #include "patches.cuh"
+#include "runend_search.cuh"
 #include "types.cuh"
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Primitives
 // ═══════════════════════════════════════════════════════════════════════════
-
-/// Binary search for the first element in `data[0..len)` strictly greater
-/// than `value`. Returns `len` if all elements are ≤ value.
-template <typename T>
-__device__ inline uint64_t upper_bound(const T *data, uint64_t len, uint64_t value) {
-    auto it = thrust::upper_bound(thrust::seq, data, data + len, value);
-    return it - data;
-}
 
 /// Read one element from global memory at `ptype` width, widen to T.
 /// Signed types are sign-extended; unsigned types are zero-extended.
@@ -593,9 +585,10 @@ __device__ void execute_output_stage(T *__restrict output,
 
     if (src.op_code == SourceOp::RUNEND) {
         const T *ends = reinterpret_cast<const T *>(smem + src.params.runend.ends_smem_byte_offset);
-        runend_cursors[threadIdx.x] = upper_bound(ends,
-                                                  src.params.runend.num_runs,
-                                                  block_start + threadIdx.x + src.params.runend.offset);
+        runend_cursors[threadIdx.x] =
+            runend_upper_bound(ends,
+                               src.params.runend.num_runs,
+                               block_start + threadIdx.x + src.params.runend.offset);
     }
 
     for (uint32_t elem_idx = 0; elem_idx < block_len;) {
@@ -702,7 +695,7 @@ __device__ void execute_input_stage(const Stage &stage, char *__restrict smem) {
             // every element.
             const T *ends = reinterpret_cast<const T *>(smem + src.params.runend.ends_smem_byte_offset);
             runend_cursors[threadIdx.x] =
-                upper_bound(ends, src.params.runend.num_runs, threadIdx.x + src.params.runend.offset);
+                runend_upper_bound(ends, src.params.runend.num_runs, threadIdx.x + src.params.runend.offset);
         }
         for (uint32_t elem_idx = threadIdx.x; elem_idx < stage.len; elem_idx += blockDim.x) {
             T val;
