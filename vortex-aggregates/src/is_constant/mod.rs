@@ -15,6 +15,7 @@ mod varbin;
 
 use std::mem;
 
+use vortex_array::AnyCanonical;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::Columnar;
@@ -26,7 +27,14 @@ use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::EmptyOptions;
+use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
+use vortex_array::aggregate_fn::fns::all_non_distinct::has_one_or_fewer_non_null_values;
+use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
+use vortex_array::arrays::Chunked;
 use vortex_array::arrays::Constant;
+use vortex_array::arrays::Dict;
+use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::runend::RunEnd;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
@@ -57,6 +65,8 @@ use self::primitive::check_primitive_constant;
 use self::struct_::check_struct_constant;
 pub use self::supported::supports_is_constant;
 use self::varbin::check_varbinview_constant;
+use crate::dict::is_constant::dict_is_constant;
+use crate::runend::is_constant::run_end_is_constant;
 
 /// Check if two arrays of the same length have equal values at every position (null-safe).
 ///
@@ -126,12 +136,20 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
         return Ok(false);
     }
 
-    // Compute using Accumulator<IsConstant>.
-    let mut acc = Accumulator::try_new(IsConstant, EmptyOptions, array.dtype().clone())?;
-    acc.accumulate(array, ctx)?;
-    let result_scalar = acc.finish()?;
-
-    let result = result_scalar.as_bool().value().unwrap_or(false);
+    let result = if let Some(result) = batch_is_constant(array, ctx)? {
+        result
+    } else if array.dtype().is_nested()
+        && supports_is_constant(array.dtype())
+        && let Some(result) = try_nested_is_constant(array, ctx)?
+    {
+        result
+    } else {
+        // Compute using Accumulator<IsConstant>.
+        let mut acc = Accumulator::try_new(IsConstant, EmptyOptions, array.dtype().clone())?;
+        acc.accumulate(array, ctx)?;
+        let result_scalar = acc.finish()?;
+        result_scalar.as_bool().value().unwrap_or(false)
+    };
 
     // Cache the computed is_constant as a statistic.
     array
@@ -139,6 +157,71 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
         .set(Stat::IsConstant, Precision::Exact(result.into()));
 
     Ok(result)
+}
+
+/// Checks constancy for a non-empty, all-valid nested array without materializing row 0 as a
+/// [`Scalar`]. Returns `None` when the array should fall back to [`Accumulator`].
+fn try_nested_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<bool>> {
+    if has_one_or_fewer_non_null_values(array.dtype()) {
+        return Ok(Some(true));
+    }
+    if let Some(dict) = array.as_opt::<Dict>() {
+        return dict_is_constant(dict, ctx).map(Some);
+    }
+    if let Some(run_end) = array.as_opt::<RunEnd>() {
+        return run_end_is_constant(run_end, ctx).map(Some);
+    }
+    if let Some(chunked) = array.as_opt::<Chunked>() {
+        let mut chunks = chunked.non_empty_chunks();
+        let Some(first) = chunks.next() else {
+            return Ok(Some(false));
+        };
+        if !is_constant(first, ctx)? {
+            return Ok(Some(false));
+        }
+        let representative = first.slice(0..1)?;
+        for chunk in chunks {
+            if !is_constant(chunk, ctx)?
+                || !all_non_distinct(&representative, &chunk.slice(0..1)?, ctx)?
+            {
+                return Ok(Some(false));
+            }
+        }
+        return Ok(Some(true));
+    }
+    if let Some(canonical) = array.as_opt::<AnyCanonical>()
+        && ctx
+            .session()
+            .aggregate_fns()
+            .find_aggregate_kernel(array.encoding_id(), IsConstant.id())
+            .is_none()
+    {
+        return canonical_is_constant(&canonical.into(), ctx).map(Some);
+    }
+    Ok(None)
+}
+
+/// Checks whether a non-empty, all-valid canonical array has equal values in every row.
+fn canonical_is_constant(c: &Canonical, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+    Ok(match c {
+        Canonical::Primitive(p) => check_primitive_constant(p),
+        Canonical::Bool(b) => check_bool_constant(b),
+        Canonical::VarBinView(v) => check_varbinview_constant(v),
+        Canonical::Decimal(d) => check_decimal_constant(d),
+        Canonical::Struct(s) => check_struct_constant(s, ctx)?,
+        Canonical::Extension(e) => check_extension_constant(e, ctx)?,
+        Canonical::List(l) => check_listview_constant(l, ctx)?,
+        Canonical::Map(m) => check_map_constant(m, ctx)?,
+        Canonical::FixedSizeList(f) => check_fixed_size_list_constant(f, ctx)?,
+        Canonical::Null(_) => true,
+        Canonical::FixedSizeBinary(f) => check_fixed_size_binary_constant(f),
+        Canonical::Union(_) => {
+            vortex_bail!("TODO(connor)[Union]: implement IsConstant for Union arrays")
+        }
+        Canonical::Variant(_) => {
+            vortex_bail!("Variant arrays don't support IsConstant")
+        }
+    })
 }
 
 /// Decides whether a non-empty `batch` is constant from its statistics and validity alone, without
@@ -439,27 +522,7 @@ impl AggregateFnVTable for IsConstant {
                     return Ok(());
                 }
 
-                let batch_is_constant = match c {
-                    Canonical::Primitive(p) => check_primitive_constant(p),
-                    Canonical::Bool(b) => check_bool_constant(b),
-                    Canonical::VarBinView(v) => check_varbinview_constant(v),
-                    Canonical::Decimal(d) => check_decimal_constant(d),
-                    Canonical::Struct(s) => check_struct_constant(s, ctx)?,
-                    Canonical::Extension(e) => check_extension_constant(e, ctx)?,
-                    Canonical::List(l) => check_listview_constant(l, ctx)?,
-                    Canonical::Map(m) => check_map_constant(m, ctx)?,
-                    Canonical::FixedSizeList(f) => check_fixed_size_list_constant(f, ctx)?,
-                    Canonical::Null(_) => true,
-                    Canonical::FixedSizeBinary(f) => check_fixed_size_binary_constant(f),
-                    Canonical::Union(_) => {
-                        vortex_bail!("TODO(connor)[Union]: implement IsConstant for Union arrays")
-                    }
-                    Canonical::Variant(_) => {
-                        vortex_bail!("Variant arrays don't support IsConstant")
-                    }
-                };
-
-                if !batch_is_constant {
+                if !canonical_is_constant(c, ctx)? {
                     partial.is_constant = false;
                     return Ok(());
                 }

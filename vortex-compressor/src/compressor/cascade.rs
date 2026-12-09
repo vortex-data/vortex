@@ -250,6 +250,12 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        if let Some(compressed) =
+            self.try_compress_nested_constant(&array, &compress_ctx, exec_ctx)?
+        {
+            return Ok(compressed);
+        }
+
         match array {
             Canonical::Null(null_array) => Ok(null_array.into_array()),
             leaf @ (Canonical::Bool(_)
@@ -385,6 +391,47 @@ impl CascadingCompressor {
         }
     }
 
+    /// Collapses all-null nested arrays to a null [`ConstantArray`] and multi-row constant nested
+    /// arrays to a single-run [`RunEnd`](vortex_array::arrays::RunEnd) wrapping one compressed row.
+    ///
+    /// Returns `None` for non-nested, empty, single-row, or non-constant arrays, or when the
+    /// encoded output is not smaller than the uncompressed input.
+    fn try_compress_nested_constant(
+        &self,
+        canonical: &Canonical,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if !self.allow_constant || canonical.is_empty() || !canonical.dtype().is_nested() {
+            return Ok(None);
+        }
+        if matches!(canonical, Canonical::Union(_) | Canonical::Variant(_)) {
+            return Ok(None);
+        }
+
+        let array = canonical.clone().into_array();
+        if array.all_invalid(exec_ctx)? {
+            return Ok(Some(
+                ConstantArray::new(Scalar::null(array.dtype().clone()), array.len()).into_array(),
+            ));
+        }
+        if compress_ctx.is_sample()
+            || array.len() <= 1
+            || !constant::is_constant_for_compression(&array, self.allow_masked, exec_ctx)?
+        {
+            return Ok(None);
+        }
+
+        let before_nbytes = exact_uncompressed_size(&array, exec_ctx)?;
+        constant::compress_nested_as_constant(
+            &array,
+            before_nbytes,
+            |row, exec_ctx| self.compress_with_ctx(&row, compress_ctx.fresh_root(), exec_ctx),
+            |validity, exec_ctx| self.resolve_validity(validity, compress_ctx, exec_ctx),
+            exec_ctx,
+        )
+    }
+
     /// Compresses a bool, primitive, decimal or string leaf with the best scheme.
     ///
     /// The winning scheme registers the leaf's validity itself. A leaf no scheme compresses keeps
@@ -463,6 +510,7 @@ impl CascadingCompressor {
         // Compare valid values directly so even nullable constants avoid distinct-value counting.
         if self.allow_constant
             && !compress_ctx.is_sample()
+            && !array.dtype().is_nested()
             && constant::is_constant_for_compression(&array, self.allow_masked, exec_ctx)?
         {
             let compressed = constant::compress_as_constant(

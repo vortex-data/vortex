@@ -20,6 +20,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::MaskedArray;
+use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
@@ -32,6 +33,7 @@ use vortex_array::scalar::ScalarValue;
 use vortex_array::validity::Validity;
 use vortex_buffer::BufferString;
 use vortex_buffer::ByteBuffer;
+use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
@@ -175,6 +177,53 @@ pub(crate) fn compress_as_constant(
     trace::record_winner_compress_result(after_nbytes, None, actual_ratio, accepted);
 
     Ok(if accepted { compressed } else { array })
+}
+
+/// Encodes a nested array whose valid rows are all equal as a single-run [`RunEnd`] array wrapping
+/// one compressed row, or a null [`ConstantArray`] if all rows are null.
+///
+/// Returns `None` if the encoded output is not smaller than `before_nbytes`.
+///
+/// # Errors
+///
+/// Returns an error if computing validity, compressing the single row, or building the output
+/// fails.
+pub(crate) fn compress_nested_as_constant(
+    array: &ArrayRef,
+    before_nbytes: u64,
+    compress_row: impl FnOnce(ArrayRef, &mut ExecutionCtx) -> VortexResult<ArrayRef>,
+    compress_validity: impl FnOnce(Validity, &mut ExecutionCtx) -> VortexResult<Validity>,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let _winner_span = trace::winner_compress_span(CONSTANT_SCHEME_ID, before_nbytes).entered();
+    let validity = array.validity()?;
+    let mask = validity.execute_mask(array.len(), exec_ctx)?;
+
+    let Some(first_valid) = mask.first() else {
+        let compressed =
+            ConstantArray::new(Scalar::null(array.dtype().clone()), array.len()).into_array();
+        let after_nbytes = compressed.nbytes();
+        let actual_ratio = (after_nbytes != 0).then(|| before_nbytes as f64 / after_nbytes as f64);
+        trace::record_winner_compress_result(after_nbytes, None, actual_ratio, true);
+        return Ok(Some(compressed));
+    };
+
+    let row = compress_row(array.slice(first_valid..first_valid + 1)?, exec_ctx)?;
+    let repeated =
+        RunEnd::try_new(buffer![array.len() as u64].into_array(), row, exec_ctx)?.into_array();
+    let compressed = if mask.all_true() {
+        repeated
+    } else {
+        let validity = compress_validity(validity, exec_ctx)?;
+        MaskedArray::try_new(repeated, validity, exec_ctx)?.into_array()
+    };
+
+    let after_nbytes = compressed.nbytes();
+    let actual_ratio = (after_nbytes != 0).then(|| before_nbytes as f64 / after_nbytes as f64);
+    let accepted = after_nbytes < before_nbytes;
+    trace::record_winner_compress_result(after_nbytes, None, actual_ratio, accepted);
+
+    Ok(accepted.then_some(compressed))
 }
 
 /// Encodes an array whose valid values are all equal.
