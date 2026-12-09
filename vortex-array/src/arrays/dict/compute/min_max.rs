@@ -7,6 +7,8 @@ use vortex_mask::Mask;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::aggregate_fn::AggregateFnRef;
+use crate::aggregate_fn::fns::max::Max;
+use crate::aggregate_fn::fns::min::Min;
 use crate::aggregate_fn::fns::min_max::MinMax;
 use crate::aggregate_fn::fns::min_max::make_minmax_dtype;
 use crate::aggregate_fn::fns::min_max::min_max;
@@ -30,7 +32,13 @@ impl DynAggregateKernel for DictMinMaxKernel {
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Scalar>> {
-        let Some(options) = aggregate_fn.as_opt::<MinMax>() else {
+        let (options, mode) = if let Some(o) = aggregate_fn.as_opt::<MinMax>() {
+            (*o, 0u8)
+        } else if let Some(o) = aggregate_fn.as_opt::<Min>() {
+            (*o, 1u8)
+        } else if let Some(o) = aggregate_fn.as_opt::<Max>() {
+            (*o, 2u8)
+        } else {
             return Ok(None);
         };
 
@@ -38,22 +46,33 @@ impl DynAggregateKernel for DictMinMaxKernel {
             return Ok(None);
         };
 
-        let struct_dtype = make_minmax_dtype(batch.dtype());
-
         let result = if dict.has_all_values_referenced() {
             // All values are referenced, compute min/max directly on the values array.
-            min_max(dict.values(), ctx, *options)?
+            min_max(dict.values(), ctx, options)?
         } else {
             // Filter to only referenced values, then compute min/max.
             let referenced_mask = dict.compute_referenced_values_mask(true, ctx)?;
             let mask = Mask::from(referenced_mask);
             let filtered_values = dict.values().filter(mask)?;
-            min_max(&filtered_values, ctx, *options)?
+            min_max(&filtered_values, ctx, options)?
         };
 
-        match result {
-            Some(r) => Ok(Some(Scalar::struct_(struct_dtype, vec![r.min, r.max]))),
-            None => Ok(Some(Scalar::null(struct_dtype))),
+        match mode {
+            0 => {
+                let struct_dtype = make_minmax_dtype(batch.dtype());
+                match result {
+                    Some(r) => Ok(Some(Scalar::struct_(struct_dtype, vec![r.min, r.max]))),
+                    None => Ok(Some(Scalar::null(struct_dtype))),
+                }
+            }
+            1 => Ok(Some(match result {
+                Some(r) => r.min.into_nullable(),
+                None => Scalar::null(batch.dtype().as_nullable()),
+            })),
+            _ => Ok(Some(match result {
+                Some(r) => r.max.into_nullable(),
+                None => Scalar::null(batch.dtype().as_nullable()),
+            })),
         }
     }
 }

@@ -18,7 +18,10 @@
 
 use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
+use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::session::ArraySessionExt;
@@ -43,10 +46,25 @@ pub fn initialize(session: &VortexSession) {
     alp::initialize(session);
     alp_rd::initialize(session);
 
-    // Register the ALP-specific NaN count aggregate kernel.
+    // Register the ALP-specific aggregate kernels.
     session.aggregate_fns().register_aggregate_kernel(
         ALP.id(),
         Some(NanCount.id()),
         &compute::nan_count::ALPNanCountKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        ALP.id(),
+        Some(Sum.id()),
+        &compute::aggregate::ALPAggregateKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        ALP.id(),
+        Some(Max.id()),
+        &compute::aggregate::ALPAggregateKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        ALP.id(),
+        Some(Min.id()),
+        &compute::aggregate::ALPAggregateKernel,
     );
 }

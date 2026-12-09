@@ -12,6 +12,7 @@ pub(crate) mod min_max;
 pub(crate) mod rules;
 pub(crate) mod select;
 mod slice;
+pub(crate) mod sum;
 
 pub(super) use select::contains_fallible_scalar_fn;
 use select::select_codes;

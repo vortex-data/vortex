@@ -70,6 +70,7 @@ impl Default for CompressionSession {
             &integer::RunEndScheme,
             &integer::SequenceScheme,
             &integer::IntRLEScheme,
+            &integer::ChunkDeltaScheme,
             &DELTA_SCHEME,
             #[cfg(feature = "pco")]
             &integer::PcoScheme,

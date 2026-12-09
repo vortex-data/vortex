@@ -4,8 +4,10 @@
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::IntoArray;
+use vortex_array::ArrayVTable;
 use vortex_array::arrays::Filter;
 use vortex_array::arrays::Slice;
+use vortex_array::arrays::filter::FilterExecuteAdaptor;
 use vortex_array::arrays::filter::FilterReduceAdaptor;
 use vortex_array::arrays::slice::SliceReduceAdaptor;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
@@ -27,6 +29,7 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
     // TODO: add BetweenReduceAdaptor(FoR)
     kernels.register_reduce_parent_rule(Filter, FoR, const { &FoRFilterPushDownRule });
     kernels.register_reduce_parent_rule(Filter, FoR, const { &FilterReduceAdaptor(FoR) });
+    kernels.register_execute_parent_kernel(Filter.id(), FoR, FilterExecuteAdaptor(FoR));
     kernels.register_reduce_parent_rule(Slice, FoR, const { &SliceReduceAdaptor(FoR) });
     kernels.register_reduce_parent_rule(Cast, FoR, const { &CastReduceAdaptor(FoR) });
     kernels.register_reduce_parent_rule(

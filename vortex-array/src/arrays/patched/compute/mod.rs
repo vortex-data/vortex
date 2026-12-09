@@ -5,6 +5,7 @@ mod compare;
 mod filter;
 #[cfg(test)]
 mod property_tests;
+pub(crate) mod sum;
 mod take;
 mod validity;
 use vortex_error::VortexResult;

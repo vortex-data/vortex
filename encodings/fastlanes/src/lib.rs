@@ -28,6 +28,7 @@
 //! but are not fully binary compatible. See the underlying [fastlanes](https://github.com/spiraldb/fastlanes) crate for more details.
 
 pub use bitpacking::*;
+pub use chunk_delta::*;
 pub use delta::*;
 pub use for_::*;
 pub use rle::*;
@@ -42,6 +43,7 @@ use vortex_error::VortexResult;
 
 mod bitpacking;
 mod block;
+mod chunk_delta;
 mod delta;
 mod for_;
 mod rle;
@@ -49,14 +51,19 @@ mod take_chunks;
 
 pub const FL_CHUNK_SIZE: usize = 1024;
 
+use bitpacking::compute::aggregate::BitPackedAggregateKernel;
 use bitpacking::compute::is_constant::BitPackedIsConstantKernel;
 use delta::compute::is_constant::DeltaIsConstantKernel;
+use for_::compute::aggregate::FoRAggregateKernel;
 use for_::compute::is_constant::FoRIsConstantKernel;
 use for_::compute::is_sorted::FoRIsSortedKernel;
 use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
 use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::session::ArraySessionExt;
@@ -71,10 +78,12 @@ pub fn initialize(session: &VortexSession) {
     } else {
         session.arrays().register(BitPackedPlugin);
     }
+    session.arrays().register(ChunkDelta);
     session.arrays().register(Delta);
     session.arrays().register(FoRPlugin);
     session.arrays().register(RLE);
     bitpacking::initialize(session);
+    chunk_delta::initialize(session);
     delta::initialize(session);
     for_::initialize(session);
     rle::initialize(session);
@@ -99,6 +108,51 @@ pub fn initialize(session: &VortexSession) {
         FoR.id(),
         Some(IsSorted.id()),
         &FoRIsSortedKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        BitPacked.id(),
+        Some(Sum.id()),
+        &BitPackedAggregateKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        BitPacked.id(),
+        Some(Max.id()),
+        &BitPackedAggregateKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        BitPacked.id(),
+        Some(Min.id()),
+        &BitPackedAggregateKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        FoR.id(),
+        Some(Sum.id()),
+        &FoRAggregateKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        FoR.id(),
+        Some(Max.id()),
+        &FoRAggregateKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        FoR.id(),
+        Some(Min.id()),
+        &FoRAggregateKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        ChunkDelta.id(),
+        Some(Sum.id()),
+        &ChunkDeltaAggregateKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        ChunkDelta.id(),
+        Some(Max.id()),
+        &ChunkDeltaAggregateKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        ChunkDelta.id(),
+        Some(Min.id()),
+        &ChunkDeltaAggregateKernel,
     );
 }
 

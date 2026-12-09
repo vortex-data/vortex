@@ -3,6 +3,10 @@
 
 pub use array::*;
 pub use compress::*;
+use vortex_array::ArrayVTable;
+use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::fns::sum::Sum;
+use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::session::ArraySessionExt;
 use vortex_session::VortexSession;
 
@@ -18,4 +22,9 @@ pub fn initialize(session: &VortexSession) {
     session.arrays().register(ZigZag);
     kernel::initialize(session);
     rules::register_parent_rules(session);
+    session.aggregate_fns().register_aggregate_kernel(
+        ZigZag.id(),
+        Some(Sum.id()),
+        &compute::sum::ZigZagSumKernel,
+    );
 }

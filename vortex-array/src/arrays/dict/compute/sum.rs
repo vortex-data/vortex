@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use num_traits::AsPrimitive;
+use vortex_error::VortexResult;
+use vortex_mask::Mask;
+
+use crate::ArrayRef;
+use crate::ExecutionCtx;
+use crate::aggregate_fn::AggregateFnRef;
+use crate::aggregate_fn::fns::sum::Sum;
+use crate::aggregate_fn::kernels::DynAggregateKernel;
+use crate::arrays::Dict;
+use crate::arrays::PrimitiveArray;
+use crate::arrays::dict::DictArraySlotsExt;
+use crate::dtype::Nullability;
+use crate::dtype::PType;
+use crate::match_each_integer_ptype;
+use crate::scalar::Scalar;
+
+/// Maximum dictionary size for histogram-based `Sum` over `Dict` arrays.
+const MAX_DICT_SUM_VALUES: usize = 4096;
+
+/// Dict-specific `Sum` kernel using a code-frequency histogram.
+///
+/// For small primitive dictionaries, counts how many times each dictionary code appears and
+/// accumulates `values[k] * counts[k]` instead of gathering a full decoded array.
+#[derive(Debug)]
+pub(crate) struct DictSumKernel;
+
+impl DynAggregateKernel for DictSumKernel {
+    fn aggregate(
+        &self,
+        aggregate_fn: &AggregateFnRef,
+        batch: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>> {
+        let Some(opts) = aggregate_fn.as_opt::<Sum>() else {
+            return Ok(None);
+        };
+        let Some(dict) = batch.as_opt::<Dict>() else {
+            return Ok(None);
+        };
+        if !batch.dtype().is_primitive() || dict.values().len() > MAX_DICT_SUM_VALUES {
+            return Ok(None);
+        }
+
+        let ptype = batch.dtype().as_ptype();
+        if dict.is_empty() {
+            return Ok(Some(zero_sum(ptype)));
+        }
+
+        let codes_validity = dict.codes().validity()?.execute_mask(dict.len(), ctx)?;
+        if codes_validity.all_false() {
+            return Ok(Some(zero_sum(ptype)));
+        }
+
+        let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+        let values = dict.values().clone().execute::<PrimitiveArray>(ctx)?;
+        let values_validity = values.validity()?.execute_mask(values.len(), ctx)?;
+
+        let mut counts = vec![0u64; values.len()];
+        match_each_integer_ptype!(codes.ptype(), |C| {
+            count_codes(codes.as_slice::<C>(), &codes_validity, &mut counts);
+        });
+
+        let result = match ptype {
+            PType::F32 => sum_float::<f32>(values.as_slice(), &values_validity, &counts, opts.skip_nans),
+            PType::F64 => sum_float::<f64>(values.as_slice(), &values_validity, &counts, opts.skip_nans),
+            PType::U8 => sum_unsigned::<u8>(values.as_slice(), &values_validity, &counts),
+            PType::U16 => sum_unsigned::<u16>(values.as_slice(), &values_validity, &counts),
+            PType::U32 => sum_unsigned::<u32>(values.as_slice(), &values_validity, &counts),
+            PType::U64 => sum_unsigned::<u64>(values.as_slice(), &values_validity, &counts),
+            PType::I8 => sum_signed::<i8>(values.as_slice(), &values_validity, &counts),
+            PType::I16 => sum_signed::<i16>(values.as_slice(), &values_validity, &counts),
+            PType::I32 => sum_signed::<i32>(values.as_slice(), &values_validity, &counts),
+            PType::I64 => sum_signed::<i64>(values.as_slice(), &values_validity, &counts),
+            _ => return Ok(None),
+        };
+        Ok(Some(result))
+    }
+}
+
+fn zero_sum(ptype: PType) -> Scalar {
+    if ptype.is_float() {
+        Scalar::primitive(0.0f64, Nullability::Nullable)
+    } else if ptype.is_unsigned_int() {
+        Scalar::primitive(0u64, Nullability::Nullable)
+    } else {
+        Scalar::primitive(0i64, Nullability::Nullable)
+    }
+}
+
+fn count_codes<C: AsPrimitive<usize>>(codes: &[C], validity: &Mask, counts: &mut [u64]) {
+    match validity {
+        Mask::AllTrue(_) => {
+            for &c in codes {
+                counts[c.as_()] += 1;
+            }
+        }
+        Mask::AllFalse(_) => {}
+        Mask::Values(vals) => {
+            for &idx in vals.indices() {
+                counts[codes[idx].as_()] += 1;
+            }
+        }
+    }
+}
+
+fn sum_float<T: Copy + Into<f64>>(
+    values: &[T],
+    val_validity: &Mask,
+    counts: &[u64],
+    skip_nans: bool,
+) -> Scalar {
+    let mut acc = 0.0f64;
+    for (k, &cnt) in counts.iter().enumerate() {
+        if cnt == 0 || !val_validity.value(k) {
+            continue;
+        }
+        let v: f64 = values[k].into();
+        if v.is_nan() {
+            if skip_nans {
+                continue;
+            }
+            return Scalar::primitive(f64::NAN, Nullability::Nullable);
+        }
+        acc += v * (cnt as f64);
+    }
+    Scalar::primitive(acc, Nullability::Nullable)
+}
+
+fn sum_unsigned<T: Copy + Into<u64>>(
+    values: &[T],
+    val_validity: &Mask,
+    counts: &[u64],
+) -> Scalar {
+    let mut acc = 0u64;
+    for (k, &cnt) in counts.iter().enumerate() {
+        if cnt == 0 || !val_validity.value(k) {
+            continue;
+        }
+        let v: u64 = values[k].into();
+        match v.checked_mul(cnt).and_then(|p| acc.checked_add(p)) {
+            Some(s) => acc = s,
+            None => return Scalar::null(PType::U64.into()),
+        }
+    }
+    Scalar::primitive(acc, Nullability::Nullable)
+}
+
+fn sum_signed<T: Copy + Into<i64>>(
+    values: &[T],
+    val_validity: &Mask,
+    counts: &[u64],
+) -> Scalar {
+    let mut acc = 0i64;
+    for (k, &cnt) in counts.iter().enumerate() {
+        if cnt == 0 || !val_validity.value(k) {
+            continue;
+        }
+        let v: i64 = values[k].into();
+        match i64::try_from(cnt)
+            .ok()
+            .and_then(|c| v.checked_mul(c))
+            .and_then(|p| acc.checked_add(p))
+        {
+            Some(s) => acc = s,
+            None => return Scalar::null(PType::I64.into()),
+        }
+    }
+    Scalar::primitive(acc, Nullability::Nullable)
+}

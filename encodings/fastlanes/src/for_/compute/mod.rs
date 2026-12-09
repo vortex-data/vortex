@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+pub(crate) mod aggregate;
 mod cast;
 mod compare;
 pub(crate) mod is_constant;
@@ -11,11 +12,16 @@ use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::dict::TakeExecute;
+use vortex_array::arrays::filter::FilterKernel;
 use vortex_array::arrays::filter::FilterReduce;
+use vortex_array::match_each_integer_ptype;
+use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
+use crate::FL_CHUNK_SIZE;
 use crate::FoR;
 use crate::FoRReferences;
 use crate::for_::array::FoRArrayExt;
@@ -39,12 +45,52 @@ impl TakeExecute for FoR {
 
 impl FilterReduce for FoR {
     fn filter(array: ArrayView<'_, Self>, mask: &Mask) -> VortexResult<Option<ArrayRef>> {
-        // TODO(mk): support many references.
         let FoRReferences::Global(reference) = array.references() else {
             return Ok(None);
         };
         FoR::try_new(array.encoded().filter(mask.clone())?, reference.clone())
             .map(|a| Some(a.into_array()))
+    }
+}
+
+impl FilterKernel for FoR {
+    fn filter(
+        array: ArrayView<'_, Self>,
+        mask: &Mask,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let FoRReferences::Blocked(refs_arr) = array.references() else {
+            return Ok(None);
+        };
+        let Mask::Values(vals) = mask else {
+            return Ok(None);
+        };
+        if vals.true_count() >= array.len() / 2 {
+            return Ok(None);
+        }
+
+        // Filter the encoded child first (e.g. BitPacked sparse filter), then add per-chunk
+        // references only to the surviving elements.
+        let filtered_encoded = array
+            .encoded()
+            .filter(mask.clone())?
+            .execute::<PrimitiveArray>(ctx)?;
+        let refs = refs_arr.clone().execute::<PrimitiveArray>(ctx)?;
+        let offset = usize::from(array.offset());
+        let indices = vals.indices();
+        let validity = filtered_encoded.validity()?;
+
+        let out = match_each_integer_ptype!(filtered_encoded.ptype(), |T| {
+            let enc_slice = filtered_encoded.as_slice::<T>();
+            let ref_slice = refs.as_slice::<T>();
+            let mut buf = BufferMut::<T>::with_capacity(indices.len());
+            for (&enc_val, &row_idx) in enc_slice.iter().zip(indices.iter()) {
+                let chunk = (offset + row_idx) / FL_CHUNK_SIZE;
+                buf.push(enc_val.wrapping_add(ref_slice[chunk]));
+            }
+            PrimitiveArray::new(buf.freeze(), validity).into_array()
+        });
+        Ok(Some(out))
     }
 }
 

@@ -53,6 +53,9 @@ use crate::arrays::chunked::compute::aggregate::ChunkedArrayAggregate;
 use crate::arrays::dict::compute::is_constant::DictIsConstantKernel;
 use crate::arrays::dict::compute::is_sorted::DictIsSortedKernel;
 use crate::arrays::dict::compute::min_max::DictMinMaxKernel;
+use crate::arrays::Patched;
+use crate::arrays::dict::compute::sum::DictSumKernel;
+use crate::arrays::patched::compute::sum::PatchedSumKernel;
 use crate::arrays::runend::compute::is_constant::RunEndIsConstantKernel;
 use crate::arrays::runend::compute::is_sorted::RunEndIsSortedKernel;
 use crate::arrays::runend::compute::min_max::RunEndMinMaxKernel;
@@ -143,6 +146,10 @@ impl Default for AggregateFnSession {
         // Register the built-in aggregate kernels.
         this.register_aggregate_kernel(Chunked.id(), None::<AggregateFnId>, &ChunkedArrayAggregate);
         this.register_aggregate_kernel(Dict.id(), Some(MinMax.id()), &DictMinMaxKernel);
+        this.register_aggregate_kernel(Dict.id(), Some(Min.id()), &DictMinMaxKernel);
+        this.register_aggregate_kernel(Dict.id(), Some(Max.id()), &DictMinMaxKernel);
+        this.register_aggregate_kernel(Dict.id(), Some(Sum.id()), &DictSumKernel);
+        this.register_aggregate_kernel(Patched.id(), Some(Sum.id()), &PatchedSumKernel);
         this.register_aggregate_kernel(Dict.id(), Some(IsConstant.id()), &DictIsConstantKernel);
         this.register_aggregate_kernel(Dict.id(), Some(IsSorted.id()), &DictIsSortedKernel);
         this.register_aggregate_kernel(RunEnd.id(), Some(MinMax.id()), &RunEndMinMaxKernel);
