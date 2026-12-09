@@ -333,6 +333,7 @@ mod tests {
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
     use vortex_expr::bound::eq;
     use vortex_expr::bound::lit;
     use vortex_expr::bound::root;
@@ -467,8 +468,9 @@ mod tests {
         for (zone_len, table, aggregate_fns, pruned) in cases {
             let aggregate_fns: Arc<[_]> = aggregate_fns.into();
             let spec = ZoneMapSpec::new(&dtype, zone_len, Arc::clone(&aggregate_fns));
-            assert!(spec.stores_stat_of(&dtype, &proof)?);
-            let lowered = spec.lower_stats(&dtype, proof.clone())?;
+            let lowered = spec
+                .try_lower_stats(&dtype, proof.clone())?
+                .ok_or_else(|| vortex_err!("the zone map stores no statistic of the proof"))?;
             let zone_map = ZoneMap::try_new(
                 dtype.clone(),
                 table,

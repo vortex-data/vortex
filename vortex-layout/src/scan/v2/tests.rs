@@ -616,28 +616,19 @@ async fn zone_maps_filter_matches_v1(#[case] filter: Expression) -> VortexResult
     .await
 }
 
-/// A field with several zone maps beneath a nullable struct returns the rows the default scan
-/// returns. The zone maps describe the stored values of the field, also in rows where the struct
-/// is null, so a proof over them is weakened before each zone map evaluates it.
-#[rstest]
-#[case::both_zone_maps(and(gt_eq(x_of_s(), lit(2400i32)), lt(x_of_s(), lit(2500i32))))]
-#[case::only_the_max(gt(x_of_s(), lit(3100i32)))]
-#[case::only_the_min(lt(x_of_s(), lit(650i32)))]
-#[case::nulls(is_null(x_of_s()))]
-#[tokio::test]
-async fn zone_maps_beneath_a_nullable_struct_match_v1(
-    #[case] filter: Expression,
-) -> VortexResult<()> {
-    let session = new_session().with_tokio();
+/// The column of [`two_zone_maps`] as the field `x` of a nullable struct `s`, the only field of
+/// the root. The struct is null in a run of rows and in every seventh row.
+async fn two_zone_maps_beneath_a_nullable_struct(
+    session: &VortexSession,
+) -> VortexResult<(Arc<TestSegments>, LayoutRef)> {
     let segments = Arc::new(TestSegments::default());
-    let x = two_zone_maps_in(&session, &segments).await?;
+    let x = two_zone_maps_in(session, &segments).await?;
     let rows = CHUNKS * CHUNK_ROWS;
     let row_count = u64::try_from(rows)?;
-    // The struct is null in a run of rows that the first filter selects, and in every seventh row.
     let validity =
         BoolArray::from_iter((0..rows).map(|row| row % 7 != 0 && !(2400..2450).contains(&row)));
     let validity = write_chunks_to(
-        &session,
+        session,
         &FlatLayoutStrategy::default(),
         validity.dtype().clone(),
         vec![validity.into_array()],
@@ -654,6 +645,23 @@ async fn zone_maps_beneath_a_nullable_struct_match_v1(
     );
     let s = StructLayout::new(row_count, s_dtype, vec![validity, x]).into_layout();
     let layout = StructLayout::new(row_count, dtype, vec![s]).into_layout();
+    Ok((segments, layout))
+}
+
+/// A field with several zone maps beneath a nullable struct returns the rows the default scan
+/// returns. The zone maps describe the stored values of the field, also in rows where the struct
+/// is null.
+#[rstest]
+#[case::both_zone_maps(and(gt_eq(x_of_s(), lit(2400i32)), lt(x_of_s(), lit(2500i32))))]
+#[case::only_the_max(gt(x_of_s(), lit(3100i32)))]
+#[case::only_the_min(lt(x_of_s(), lit(650i32)))]
+#[case::nulls(is_null(x_of_s()))]
+#[tokio::test]
+async fn zone_maps_beneath_a_nullable_struct_match_v1(
+    #[case] filter: Expression,
+) -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = two_zone_maps_beneath_a_nullable_struct(&session).await?;
     let segments: Arc<dyn SegmentSource> = segments;
 
     assert_same_as_v1(&session, || {
@@ -661,6 +669,28 @@ async fn zone_maps_beneath_a_nullable_struct_match_v1(
             .with_some_filter(Some(filter.clone().bind(layout.dtype())?)))
     })
     .await
+}
+
+/// Beneath a nullable struct both zone maps still prune: the scan reads the two zone tables, the
+/// validity of the struct and the one chunk the zone maps keep.
+#[tokio::test]
+async fn zone_maps_beneath_a_nullable_struct_read_only_the_kept_chunk() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = two_zone_maps_beneath_a_nullable_struct(&session).await?;
+    let source = Arc::new(CountingSegmentSource::new(segments));
+    let scan_source: Arc<dyn SegmentSource> = Arc::<CountingSegmentSource>::clone(&source);
+    let scan = builder(&session, &scan_source, &layout)?.with_some_filter(Some(
+        and(gt_eq(x_of_s(), lit(2400i32)), lt(x_of_s(), lit(2500i32))).bind(layout.dtype())?,
+    ));
+
+    let actual = collect_scan(scan.dtype().clone(), scan).await?;
+
+    // The filter selects `2400..2500`, of which the struct is null in `2400..2450` and in every
+    // seventh row.
+    let selected = (2450..2500).filter(|row| row % 7 != 0).count();
+    assert_eq!(actual.len(), selected);
+    assert_eq!(source.requests(), 4);
+    Ok(())
 }
 
 /// The field `x` of the nullable struct `s`.

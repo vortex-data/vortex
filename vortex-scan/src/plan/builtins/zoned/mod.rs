@@ -175,6 +175,10 @@ impl ZonedPlan {
         zone_maps: Arc<[ZoneMapSpec]>,
     ) -> VortexResult<Self> {
         slots.check_len("Zoned", 1 + zone_maps.len())?;
+        vortex_ensure!(
+            slots.iter().all(Option::is_some),
+            "Zoned plan needs its data child and every zones child"
+        );
         Ok(Self::with_zone_maps(dtype, row_count, slots, zone_maps))
     }
 
@@ -259,10 +263,12 @@ impl ZonedPlan {
     /// statistic that `expression` reads, so its table is never read.
     fn with_pruning(&self, idx: usize, expression: &BoundExpression) -> VortexResult<Option<Self>> {
         let zone_map = &self.data().zone_maps[idx];
-        if !zone_map.is_readable() || !zone_map.stores_stat_of(self.dtype(), expression)? {
+        if !zone_map.is_readable() {
             return Ok(None);
         }
-        let lowered = zone_map.lower_stats(self.dtype(), expression.clone())?;
+        let Some(lowered) = zone_map.try_lower_stats(self.dtype(), expression.clone())? else {
+            return Ok(None);
+        };
         Ok(Some(
             PlanParts {
                 vtable: Zoned,
@@ -333,8 +339,9 @@ impl PlanVTable for Zoned {
     fn slot_name(plan: &Plan<Self>, slot: usize) -> Cow<'_, str> {
         match slot {
             DATA => Cow::Borrowed("data"),
-            _ if plan.zone_maps().len() == 1 => Cow::Borrowed("zones"),
-            _ => Cow::Owned(format!("zones_{}", slot - 1)),
+            1 if plan.zone_maps().len() == 1 => Cow::Borrowed("zones"),
+            _ if slot <= plan.zone_maps().len() => Cow::Owned(format!("zones_{}", slot - 1)),
+            _ => Cow::Owned(format!("slot[{slot}]")),
         }
     }
 
@@ -460,9 +467,10 @@ fn expand_zones(
 /// map that stores a statistic the expression reads. A row is pruned if any of them prunes it.
 ///
 /// If no zone map does, the zones prove nothing about the expression, and it becomes a constant
-/// false that reads nothing. It must not stay unresolved: an expression over several columns is
-/// only run when every column's part of it is answered from metadata, so one unresolved part
-/// would stop the parts of the other columns from pruning.
+/// that reads nothing: unknown, as the expression is over a zone map that stores none of its
+/// statistics. It must not stay unresolved: an expression over several columns is only run when
+/// every column's part of it is answered from metadata, so one unresolved part would stop the
+/// parts of the other columns from pruning.
 ///
 /// Each zone map evaluates the whole expression on its own, and a statistic it does not store is
 /// unknown to it. So an expression that needs statistics of two zone maps at once, such as
@@ -494,7 +502,10 @@ impl PlanParentReduceRule<Zoned> for ExpressionZonedRule {
 }
 
 /// A plan that is true on the rows where any of `plans` is, each a boolean plan of `dtype` over
-/// `row_count` rows. Without plans it is false on every row and reads nothing.
+/// `row_count` rows.
+///
+/// Without plans it reads nothing and is unknown on every row: null, so that an expression which
+/// negates it stays unknown too, or false if `dtype` has no null.
 fn any_of(mut plans: Vec<PlanRef>, dtype: &DType, row_count: u64) -> VortexResult<PlanRef> {
     if plans.len() == 1
         && let Some(plan) = plans.pop()
@@ -507,7 +518,13 @@ fn any_of(mut plans: Vec<PlanRef>, dtype: &DType, row_count: u64) -> VortexResul
         .iter()
         .map(|name| get_item(name.as_str(), root()))
         .reduce(or)
-        .unwrap_or_else(|| lit(Scalar::bool(false, dtype.nullability())))
+        .unwrap_or_else(|| {
+            if dtype.is_nullable() {
+                lit(Scalar::null(dtype.clone()))
+            } else {
+                lit(false)
+            }
+        })
         .bind(&DType::Struct(fields.clone(), Nullability::NonNullable))?;
     let pack = PackPlan::try_new(fields, Nullability::NonNullable, row_count, plans, None)?;
     Ok(EvalPlan::try_new(any, pack.into_plan())?.into_plan())
