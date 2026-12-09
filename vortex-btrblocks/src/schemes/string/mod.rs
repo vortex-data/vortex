@@ -10,6 +10,8 @@ mod sparse;
 mod zstd;
 #[cfg(feature = "zstd")]
 mod zstd_buffers;
+#[cfg(feature = "zstd")]
+mod zstd_varbin;
 
 mod onpair;
 mod pivco;
@@ -25,3 +27,5 @@ pub use vortex_compressor::stats::StringStats;
 pub use zstd::ZstdScheme;
 #[cfg(feature = "zstd")]
 pub use zstd_buffers::ZstdBuffersScheme;
+#[cfg(feature = "zstd")]
+pub use zstd_varbin::ZstdVarBinScheme;
