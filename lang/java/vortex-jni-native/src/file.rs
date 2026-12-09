@@ -26,6 +26,7 @@ use vortex::file::VortexFile;
 use vortex::file::multi::open_cached;
 use vortex::file::multi::parse_uri_or_path;
 use vortex::io::VortexReadAt;
+use vortex::io::filesystem::FileGeneration;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
@@ -134,14 +135,14 @@ fn open_file(
     session: &VortexSession,
     source: Arc<dyn VortexReadAt>,
     cache_key: &str,
-    file_size: Option<u64>,
+    generation: Option<FileGeneration>,
     include_metadata: bool,
 ) -> VortexResult<VortexFile> {
     RUNTIME.block_on(open_cached(
         session,
         Some(cache_key),
         source,
-        file_size,
+        generation,
         &|options| options.with_include_metadata(include_metadata),
     ))
 }
@@ -209,7 +210,7 @@ fn open_readable_file(
         session,
         source,
         cache_key,
-        Some(length),
+        Some(FileGeneration::from_size(length)),
         include_metadata,
     )?)
 }

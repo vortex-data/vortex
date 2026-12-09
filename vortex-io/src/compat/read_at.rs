@@ -10,17 +10,23 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_error::VortexResult;
 
+use crate::CacheScope;
 use crate::CoalesceConfig;
 use crate::ReadAtRequest;
 use crate::ReadAtStream;
 use crate::VortexReadAt;
 use crate::compat::Compat;
+use crate::filesystem::FileGeneration;
 
 /// Compatibility adapter for `VortexReadAt` implementations that are based on Tokio.
 #[deny(clippy::missing_trait_methods)]
 impl<R: VortexReadAt> VortexReadAt for Compat<R> {
     fn uri(&self) -> Option<&Arc<str>> {
         self.inner().uri()
+    }
+
+    fn cache_scope(&self) -> CacheScope {
+        self.inner().cache_scope()
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
@@ -33,6 +39,10 @@ impl<R: VortexReadAt> VortexReadAt for Compat<R> {
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
         Compat::new(self.inner().size()).boxed()
+    }
+
+    fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+        Compat::new(self.inner().generation()).boxed()
     }
 
     fn read_at(

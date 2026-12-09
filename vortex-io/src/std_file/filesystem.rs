@@ -16,6 +16,7 @@ use futures::stream::BoxStream;
 use vortex_error::VortexResult;
 
 use crate::VortexReadAt;
+use crate::filesystem::FileGeneration;
 use crate::filesystem::FileListing;
 use crate::filesystem::FileSystem;
 use crate::runtime::Handle;
@@ -55,6 +56,7 @@ fn walk(dir: &Path, strip_dot: bool, out: &mut Vec<FileListing>) -> io::Result<(
             out.push(FileListing {
                 path: path.to_string_lossy().into_owned(),
                 size: Some(metadata.len()),
+                generation: Some(FileGeneration::from_std_metadata(&metadata)),
             });
         }
     }
@@ -89,6 +91,7 @@ impl FileSystem for StdFileSystem {
                 Ok(metadata) if metadata.is_file() => Ok(Some(FileListing {
                     path,
                     size: Some(metadata.len()),
+                    generation: Some(FileGeneration::from_std_metadata(&metadata)),
                 })),
                 Ok(_) => Ok(None),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),

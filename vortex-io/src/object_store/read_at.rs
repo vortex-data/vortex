@@ -29,10 +29,12 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 
+use crate::CacheScope;
 use crate::CoalesceConfig;
 use crate::ReadAtRequest;
 use crate::ReadAtStream;
 use crate::VortexReadAt;
+use crate::filesystem::FileGeneration;
 use crate::runtime::Handle;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::std_file::read_exact_at;
@@ -195,6 +197,10 @@ impl VortexReadAt for ObjectStoreReadAt {
         Some(&self.uri)
     }
 
+    fn cache_scope(&self) -> CacheScope {
+        CacheScope::object_store(&self.store)
+    }
+
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
         self.coalesce_config
     }
@@ -212,6 +218,16 @@ impl VortexReadAt for ObjectStoreReadAt {
                 .await
                 .map(|h| h.size)
                 .map_err(VortexError::from)
+        }
+        .boxed()
+    }
+
+    fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+        let store = Arc::clone(&self.store);
+        let path = self.path.clone();
+        async move {
+            let meta = store.head(&path).await.map_err(VortexError::from)?;
+            Ok(Some(FileGeneration::from_object_meta(&meta)))
         }
         .boxed()
     }

@@ -94,8 +94,10 @@ fn registry_filesystem(
     static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::default);
 
     let (store, path) = REGISTRY.resolve(url)?;
-    let store = Arc::new(Compat::new(store));
-    let fs: FileSystemRef = Arc::new(ObjectStoreFileSystem::new(store, session.handle()));
+    let fs: FileSystemRef = Arc::new(Compat::new(ObjectStoreFileSystem::new(
+        store,
+        session.handle(),
+    )));
     Ok((path.to_string(), fs))
 }
 
