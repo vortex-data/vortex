@@ -37,6 +37,7 @@ use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::EmptyOptions;
+use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ListView;
@@ -182,6 +183,22 @@ impl AggregateFnVTable for UncompressedSizeInBytes {
         _partial: &Self::Partial,
     ) -> bool {
         false
+    }
+
+    /// The size of the stored batch, which holds a value in every row, absent, undefined or not:
+    /// definedness changes which rows the logical column holds, not the bytes the batch holds.
+    fn try_accumulate_defined(
+        &self,
+        _args: AggregateArgs<'_, Self::Options>,
+        partial: &mut Self::Partial,
+        batch: &DefinedBatch<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let size = uncompressed_size_in_bytes_u64(batch.stored(), ctx)?;
+        *partial = partial
+            .checked_add(size)
+            .ok_or_else(|| vortex_err!("uncompressed size in bytes overflowed u64"))?;
+        Ok(true)
     }
 
     fn accumulate(

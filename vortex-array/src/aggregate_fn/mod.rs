@@ -38,6 +38,7 @@ pub use storage_pushdown::*;
 mod options;
 pub use options::*;
 
+pub mod definedness;
 pub mod fns;
 pub mod kernels;
 pub mod proto;

@@ -16,6 +16,7 @@ use crate::aggregate_fn::AggregateDTypes;
 use crate::aggregate_fn::AggregateFn;
 use crate::aggregate_fn::AggregateFnRef;
 use crate::aggregate_fn::AggregateFnVTable;
+use crate::aggregate_fn::definedness::DefinedBatch;
 use crate::columnar::AnyColumnar;
 use crate::dtype::DType;
 use crate::scalar::Scalar;
@@ -193,7 +194,20 @@ impl<V: AggregateFnVTable> Accumulator<V> {
 /// function is not known at compile time.
 pub trait DynAccumulator: 'static + Send {
     /// Accumulate a new array into the accumulator's state.
+    ///
+    /// A nullable accumulator also accepts batches with the corresponding non-nullable dtype.
     fn accumulate(&mut self, batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()>;
+
+    /// Accumulate the logical column of the batch under its
+    /// [definedness](crate::aggregate_fn::definedness). Aggregates over the same rows can share a
+    /// [`DefinedBatch`] and the statistics computed on its logical column.
+    fn accumulate_defined(
+        &mut self,
+        batch: &DefinedBatch<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
+        self.accumulate(batch.logical()?, ctx)
+    }
 
     /// Drain another accumulator's state into this one, resetting `other`.
     ///
@@ -242,13 +256,27 @@ impl dyn DynAccumulator {
     }
 }
 
+/// Ensures an accumulator configured for `expected` may accept a batch of `actual`.
+///
+/// Nullable accumulators accept both nullable and non-nullable batches of the same top-level type
+/// (with identical nested nullability), allowing callers over columns beneath a nullable ancestor
+/// to construct a nullable accumulator once and feed both unmasked non-nullable chunks and masked
+/// nullable chunks into it.
+fn ensure_batch_dtype_compatible(expected: &DType, actual: &DType) -> VortexResult<()> {
+    vortex_ensure!(
+        actual == expected || (expected.is_nullable() && actual.as_nullable() == *expected),
+        "Input DType mismatch: expected {expected}, got {actual}",
+    );
+    Ok(())
+}
+
 impl<V: AggregateFnVTable> DynAccumulator for Accumulator<V> {
     fn accumulate(&mut self, batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         if self.is_saturated() {
             return Ok(());
         }
 
-        vortex_ensure_eq!(batch.dtype(), &self.dtypes.dtype, "Input DType mismatch");
+        ensure_batch_dtype_compatible(&self.dtypes.dtype, batch.dtype())?;
 
         // Legacy stats bridge: an aggregate still cached under a legacy `Stat` slot consumes that
         // exact stat before kernel dispatch or decode, and otherwise caches its result there.
@@ -295,6 +323,51 @@ impl<V: AggregateFnVTable> DynAccumulator for Accumulator<V> {
             batch.statistics().set(stat, Precision::Exact(value));
         }
         self.fold_partial(batch_partial)
+    }
+
+    fn accumulate_defined(
+        &mut self,
+        batch: &DefinedBatch<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
+        if batch.definedness().all_true() {
+            return self.accumulate(batch.stored(), ctx);
+        }
+        if self.is_saturated() {
+            return Ok(());
+        }
+        ensure_batch_dtype_compatible(&self.dtypes.dtype, batch.stored().dtype())?;
+
+        let was_empty = self.partial.is_none();
+        self.ensure_partial()?;
+        let partial = self.partial.as_mut().vortex_expect("partial materialized");
+        match self.vtable.try_accumulate_defined(
+            self.dtypes.args(&self.options),
+            partial,
+            batch,
+            ctx,
+        ) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                if was_empty {
+                    self.partial = None;
+                }
+            }
+            Err(err) => {
+                if was_empty {
+                    self.partial = None;
+                }
+                return Err(err);
+            }
+        }
+
+        // Accumulate the logical column (present rows, null where undefined). Because `all_true()`
+        // returned above, `logical` is always a fresh wrapper distinct from `batch.stored()`, so
+        // only it caches the logical statistics. `self.accumulate` also validates that the logical
+        // dtype (which becomes nullable when rows are undefined) is compatible with this
+        // accumulator.
+        let logical = batch.logical()?;
+        self.accumulate(logical, ctx)
     }
 
     fn merge_from(&mut self, other: &mut dyn DynAccumulator) -> VortexResult<()> {
