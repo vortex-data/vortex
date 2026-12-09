@@ -702,6 +702,7 @@ mod tests {
             (integer::FoRScheme::default().id(), integer_patches_id()),
             (integer::SparseScheme.id(), integer_patches_id()),
             (float::ALPScheme.id(), float_patches_id()),
+            (float::NullDominatedSparseScheme.id(), float_patches_id()),
         ] {
             let refined = schemes
                 .iter()
