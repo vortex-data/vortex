@@ -39,6 +39,11 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 use parking_lot::Mutex;
+use vortex_aggregates::bounded_max::BoundedMax;
+use vortex_aggregates::bounded_min::BoundedMin;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
+use vortex_aggregates::nan_count::NanCount;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AccumulatorRef;
@@ -185,8 +190,20 @@ impl AggregateStatsAccumulator {
 
         let batch = DefinedBatch::try_new(&rows, &defined)?;
         let mut accumulators = empty_accumulators(&self.aggregate_fns, &self.dtype)?;
+        let all_null = rows.all_invalid(ctx)?;
 
-        for accumulator in &mut accumulators {
+        for (aggregate_fn, accumulator) in self.aggregate_fns.iter().zip_eq(&mut accumulators) {
+            // Min/max/NaN accumulators are no-ops on all-null pieces; skipping them avoids
+            // per-aggregate execution work on sparse all-null zones.
+            if all_null
+                && (aggregate_fn.is::<BoundedMax>()
+                    || aggregate_fn.is::<BoundedMin>()
+                    || aggregate_fn.is::<Max>()
+                    || aggregate_fn.is::<Min>()
+                    || aggregate_fn.is::<NanCount>())
+            {
+                continue;
+            }
             accumulator.accumulate_defined(&batch, ctx)?;
         }
 
