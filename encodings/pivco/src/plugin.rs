@@ -22,7 +22,6 @@ use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
 use vortex_array::vtable::child_to_validity;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
@@ -117,21 +116,13 @@ impl ArrayPlugin for Pivco {
                 dtype.is_nullable(),
                 "Non-nullable PivcoArray cannot have a validity child"
             );
-            vortex_ensure_eq!(
-                children.len(),
-                1,
-                "PivcoArray metadata declares a validity child, got {} children",
-                children.len()
+            vortex_ensure!(
+                !children.is_empty(),
+                "PivcoArray metadata declares a validity child, got 0 children"
             );
             let validity = children.get(0, &Validity::DTYPE, len)?;
             child_to_validity(Some(&validity), Nullability::Nullable)
         } else {
-            if !children.is_empty() {
-                vortex_bail!(
-                    "PivcoArray without validity expects no children, got {}",
-                    children.len()
-                );
-            }
             Validity::from(dtype.nullability())
         };
 

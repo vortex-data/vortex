@@ -497,3 +497,108 @@ fn scalar_at_reports_nullability() -> VortexResult<()> {
     assert!(encoded.execute_scalar(1, &mut ctx)?.is_null());
     Ok(())
 }
+
+#[test]
+fn deserialize_ignores_trailing_children() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = skewed_bytes(2_048, 12);
+    let extra = PrimitiveArray::from_iter([0u8; 4]).into_array();
+
+    // Non-nullable with an unknown trailing child.
+    let prim = primitive(&values, None);
+    let encoded = encode(&prim, ByteOptions::pha());
+    let meta = encoded.data().to_metadata(false)?.encode_to_vec();
+    let buffers = [
+        encoded.data().block_offsets().clone(),
+        encoded.data().payload().clone(),
+    ];
+    let rebuilt = Pivco.deserialize(
+        ArrayDeserialization::new(
+            crate::pivco_id(),
+            encoded.dtype(),
+            encoded.len(),
+            &meta,
+            &buffers,
+            &vec![extra.clone()],
+        ),
+        &SESSION,
+    )?;
+    assert_arrays_eq!(rebuilt, prim, &mut ctx);
+
+    // Nullable with validity child at 0 plus an unknown trailing child at 1.
+    let prim_null = primitive(&values, Some(7));
+    let encoded_null = encode(&prim_null, ByteOptions::pha());
+    let meta_null = encoded_null.data().to_metadata(true)?.encode_to_vec();
+    let buffers_null = [
+        encoded_null.data().block_offsets().clone(),
+        encoded_null.data().payload().clone(),
+    ];
+    let validity_child = encoded_null
+        .as_array()
+        .slots()
+        .first()
+        .and_then(|s| s.clone())
+        .expect("nullable PivcoArray has validity child");
+    let rebuilt_null = Pivco.deserialize(
+        ArrayDeserialization::new(
+            crate::pivco_id(),
+            encoded_null.dtype(),
+            encoded_null.len(),
+            &meta_null,
+            &buffers_null,
+            &vec![validity_child, extra],
+        ),
+        &SESSION,
+    )?;
+    assert_arrays_eq!(rebuilt_null, prim_null, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn raw_blocks_mixed_with_skewed_blocks() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut rng = StdRng::seed_from_u64(99);
+    // Block 0: skewed; Block 1: uniform random (stored raw via RAW_BLOCK_BIT); Block 2: skewed.
+    let block = 2_048;
+    let mut values = skewed_bytes(block, 1);
+    values.extend((0..block).map(|_| rng.random::<u8>()));
+    values.extend(skewed_bytes(block, 2));
+    let prim = primitive(&values, None);
+    let encoded = encode(&prim, ByteOptions::pha().with_block_size(block));
+    let expected = prim.into_array();
+
+    // Point access across skewed and raw blocks.
+    for idx in [0, 100, block, block + 500, 2 * block + 17] {
+        assert_eq!(
+            encoded.as_array().execute_scalar(idx, &mut ctx)?,
+            expected.execute_scalar(idx, &mut ctx)?
+        );
+    }
+
+    // Sparse filter spanning both raw and skewed blocks.
+    let mask = Mask::from_iter((0..values.len()).map(|i| i % 128 == 5));
+    assert_arrays_eq!(
+        encoded.as_array().filter(mask.clone())?,
+        expected.filter(mask)?,
+        &mut ctx
+    );
+
+    // Sparse take with <=4 hits in block 0 and >4 hits in raw block 1.
+    let block_u32 = u32::try_from(block)?;
+    let mut take_indices = vec![3u32, 99, block_u32 + 10];
+    take_indices.extend((0..16u32).map(|k| block_u32 + 50 + k * 17));
+    let indices = PrimitiveArray::from_iter(take_indices).into_array();
+    assert_arrays_eq!(
+        encoded.as_array().take(indices.clone())?,
+        expected.take(indices)?,
+        &mut ctx
+    );
+
+    // Slice crossing the raw block boundaries.
+    assert_arrays_eq!(
+        encoded.as_array().slice(block / 2..block * 2 + 123)?,
+        expected.slice(block / 2..block * 2 + 123)?,
+        &mut ctx
+    );
+    Ok(())
+}
