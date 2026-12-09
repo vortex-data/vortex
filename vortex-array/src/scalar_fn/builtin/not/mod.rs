@@ -26,6 +26,7 @@ use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
 use crate::scalar_fn::EmptyOptions;
 use crate::scalar_fn::ExecutionArgs;
+use crate::scalar_fn::ReduceNode;
 use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
@@ -118,6 +119,13 @@ impl ScalarFnVTable for Not {
         }
     }
 
+    fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
+        Ok(node
+            .child(0)
+            .as_constant()
+            .map(|scalar| node.new_constant(not_scalar(scalar))))
+    }
+
     fn is_strict(&self, _options: &Self::Options) -> bool {
         true
     }
@@ -127,14 +135,20 @@ impl ScalarFnVTable for Not {
     }
 }
 
+/// Inverts a boolean `scalar`, keeping its dtype.
+fn not_scalar(scalar: &Scalar) -> Scalar {
+    match scalar.as_bool().value() {
+        Some(b) => Scalar::bool(!b, scalar.dtype().nullability()),
+        None => Scalar::null(scalar.dtype().clone()),
+    }
+}
+
 /// Inverts a constant or canonical boolean `child`, returning `None` for any other encoding.
 fn not_columnar(child: &ArrayRef, row_count: usize) -> VortexResult<Option<ArrayRef>> {
     if let Some(scalar) = child.as_constant() {
-        let value = match scalar.as_bool().value() {
-            Some(b) => Scalar::bool(!b, child.dtype().nullability()),
-            None => Scalar::null(child.dtype().clone()),
-        };
-        return Ok(Some(ConstantArray::new(value, row_count).into_array()));
+        return Ok(Some(
+            ConstantArray::new(not_scalar(scalar), row_count).into_array(),
+        ));
     }
 
     if let Some(bool) = child.as_opt::<Bool>() {
