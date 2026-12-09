@@ -45,7 +45,6 @@ use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::VarBinView;
 use crate::arrays::listview::ListViewArraySlotsExt;
-#[cfg(debug_assertions)]
 use crate::arrays::primitive::integer_is_strict_sorted;
 use crate::arrays::runend::compress::runend_decode_decimal;
 use crate::arrays::runend::compress::runend_decode_primitive;
@@ -340,23 +339,15 @@ impl RunEndData {
             return Ok(());
         }
 
-        #[cfg(debug_assertions)]
-        {
-            // Run ends must be strictly sorted for binary search to work correctly.
-            let pre_validation = ends.statistics().to_owned();
-
-            let is_sorted = integer_is_strict_sorted(ends, ctx)?;
-
-            // Preserve the original statistics since computing sortedness may have cached new ones.
-            // We don't want to run with different stats in debug mode and outside.
-            ends.statistics().inherit(pre_validation.iter());
-            debug_assert!(is_sorted);
-        }
-
         // Skip host-only validation when ends are not host-resident.
         if !ends.is_host() {
             return Ok(());
         }
+
+        // Run ends must be strictly increasing for binary search and decoding to work correctly.
+        // Ignore cached statistics so untrusted serialized stats cannot bypass validation.
+        let is_sorted = ctx.without_stats(|ctx| integer_is_strict_sorted(ends, ctx))?;
+        vortex_ensure!(is_sorted, "Run ends must be strictly increasing");
 
         let first_run_end = if offset == 0 {
             0
@@ -612,6 +603,8 @@ mod tests {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::i256;
+    use crate::stats::Precision;
+    use crate::stats::Stat;
     use crate::validity::Validity;
     use crate::vtable::VTable;
 
@@ -1087,5 +1080,68 @@ mod tests {
             err.to_string().contains("overflowed usize"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_deserialize_rejects_unsorted_ends() -> VortexResult<()> {
+        let ends = buffer![5u32, 3, 10].into_array();
+        // Even forged statistics on untrusted deserialized children must not bypass validation.
+        ends.statistics()
+            .set(Stat::IsStrictSorted, Precision::exact(true));
+        let values = buffer![1i32, 2, 3].into_array();
+        let metadata = RunEndMetadata {
+            ends_ptype: PType::U32 as i32,
+            num_runs: 3,
+            offset: 0,
+        }
+        .encode_to_vec();
+        let children = vec![ends, values];
+        let result = ArrayPlugin::deserialize(
+            &RunEnd,
+            ArrayDeserialization::new(
+                VTable::id(&RunEnd),
+                &DType::Primitive(PType::I32, Nullability::NonNullable),
+                10,
+                &metadata,
+                &[],
+                &children,
+            ),
+            &SESSION,
+        );
+        assert!(result.is_err_and(|err| {
+            err.to_string()
+                .contains("Run ends must be strictly increasing")
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn test_deserialize_rejects_duplicate_ends() -> VortexResult<()> {
+        let ends = buffer![2u32, 2, 5].into_array();
+        let values = buffer![1i32, 2, 3].into_array();
+        let metadata = RunEndMetadata {
+            ends_ptype: PType::U32 as i32,
+            num_runs: 3,
+            offset: 0,
+        }
+        .encode_to_vec();
+        let children = vec![ends, values];
+        let result = ArrayPlugin::deserialize(
+            &RunEnd,
+            ArrayDeserialization::new(
+                VTable::id(&RunEnd),
+                &DType::Primitive(PType::I32, Nullability::NonNullable),
+                5,
+                &metadata,
+                &[],
+                &children,
+            ),
+            &SESSION,
+        );
+        assert!(result.is_err_and(|err| {
+            err.to_string()
+                .contains("Run ends must be strictly increasing")
+        }));
+        Ok(())
     }
 }
