@@ -59,10 +59,6 @@ pub trait SegmentCache: Send + Sync {
     /// which can reduce read coalescing. This prevents cache hits from registering source reads.
     async fn get(&self, id: SegmentId) -> VortexResult<Option<ByteBuffer>>;
     /// Store a segment in the cache.
-    ///
-    /// The buffer may be a zero-copy slice of a larger coalesced read. An in-memory cache should
-    /// check [`ByteBuffer::backing_capacity`] and [`ByteBuffer::detach`] oversized backings so a
-    /// small cached slice cannot pin a much larger allocation or consume its full weight.
     async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()>;
 }
 
@@ -145,9 +141,6 @@ impl MokaSegmentCache {
         Self(
             CacheBuilder::new(max_capacity_bytes)
                 .name("vortex-segment-cache")
-                // Weight each segment by its retained backing allocation capacity. Because
-                // `FileSegmentCache::put` detaches slices whose excess backing exceeds 25% of
-                // `len()`, disjoint cached slices cannot share a large backing and double-count.
                 .weigher(|_, buffer: &ByteBuffer| {
                     u32::try_from(buffer.backing_capacity().min(u32::MAX as usize))
                         .vortex_expect("must fit")
@@ -211,18 +204,9 @@ impl SegmentCache for FileSegmentCache {
     }
 }
 
-/// Maximum tolerated excess backing capacity relative to a cached slice's visible length before
-/// [`detach_if_oversized`] copies it into a tightly sized buffer.
-///
-/// A divisor of `4` allows up to 25% excess backing capacity (or `alignment_slack`, whichever is
-/// larger) before detaching, bounding wasted cache capacity per entry and ensuring at most one
-/// disjoint non-tiny slice from a shared backing can skip detaching.
+// Detach slices whose excess backing exceeds 25% of len() (or alignment over-allocation).
 const MAX_BACKING_SLACK_DIVISOR: usize = 4;
 
-/// Detaches `buffer` only when its backing allocation significantly exceeds the visible slice.
-///
-/// Tightly allocated buffers (including `BufferMut`'s alignment over-allocation of
-/// `max(alignment, DEFAULT_ALIGNMENT)`) are stored zero-copy.
 fn detach_if_oversized(buffer: ByteBuffer) -> ByteBuffer {
     let alignment_slack = buffer
         .alignment()
@@ -454,14 +438,12 @@ mod tests {
         let shared = MokaSegmentCache::new(1 << 20, SegmentEviction::Lru);
         let file = shared.for_file("file");
 
-        // Tight buffer: weight includes alignment over-allocation.
         let tight = ByteBuffer::copy_from_aligned(vec![1u8; 64], Alignment::new(4096));
         assert!(tight.backing_capacity() > tight.len());
         file.put(SegmentId::from(0), tight.clone()).await?;
         shared.run_pending_tasks().await;
         assert_eq!(shared.weighted_size(), tight.backing_capacity() as u64);
 
-        // Slice within MAX_BACKING_SLACK_DIVISOR is not detached, and its full backing is weighed.
         let backing = ByteBuffer::copy_from_aligned(vec![2u8; 10_000], Alignment::new(64));
         let large_slice = backing.slice(0..8_500);
         file.put(SegmentId::from(1), large_slice.clone()).await?;
@@ -471,7 +453,6 @@ mod tests {
             (tight.backing_capacity() + backing.backing_capacity()) as u64
         );
 
-        // Oversized slice is detached, so weight drops to the detached backing capacity.
         let small_slice = backing.slice(0..128);
         file.put(SegmentId::from(2), small_slice).await?;
         shared.run_pending_tasks().await;
@@ -518,7 +499,6 @@ mod tests {
         assert_eq!(cached, oversized_slice);
         assert!(!shares_allocation(&cached, &coalesced));
 
-        // A tight buffer is cached without copying.
         let tight = ByteBuffer::copy_from_aligned(vec![3u8; 256], Alignment::new(64));
         let tight_adapter = SegmentCacheSourceAdapter::new(
             Arc::new(cache.clone()),
