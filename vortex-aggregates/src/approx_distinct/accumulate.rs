@@ -151,7 +151,6 @@ fn accumulate_bool(
             valid.true_count(),
         ),
     };
-    // At most two distinct values, so insert each once instead of once per row.
     if true_count > 0 {
         sketch.insert(&[TRUE_BYTE]);
     }
@@ -168,7 +167,6 @@ fn accumulate_primitive(
 ) -> VortexResult<()> {
     let validity = array.validity()?.execute_mask(array.len(), ctx)?;
     let values = array.buffer_handle().to_host_sync();
-    // Hashing only sees bytes, so types of the same width share one instantiation.
     match_each_ptype_width!(
         array.ptype(),
         |W| { insert_fixed_width_values::<W>(values, &validity, sketch) },
