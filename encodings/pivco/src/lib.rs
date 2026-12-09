@@ -63,6 +63,7 @@ pub use pow2bin::MAX_SYMS;
 pub use pow2bin::MIN_BLOCK_SHIFT;
 pub use pow2bin::PivcoOptions;
 pub use pow2bin::Pow2Bin;
+pub use pow2bin::Pow2BinAlpKernel;
 pub use pow2bin::Pow2BinArray;
 pub use pow2bin::Pow2BinArrayExt;
 pub use pow2bin::Pow2BinData;

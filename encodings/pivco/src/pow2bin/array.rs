@@ -47,6 +47,15 @@ use vortex_array::IntoArray;
 use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::block::BLOCK_LEN;
+use vortex_array::block::BlockBuf;
+use vortex_array::block::BlockOut;
+use vortex_array::block::BlockSource;
+use vortex_array::block::BlockValidity;
+use vortex_array::block::BlockValue;
+use vortex_array::block::OutputBlockSource;
+use vortex_array::block::SourceBlock;
+use vortex_array::block::Written;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::NativePType;
@@ -69,6 +78,7 @@ use vortex_buffer::BufferMut;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
+use vortex_mask::Mask;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
@@ -1146,9 +1156,9 @@ impl Pow2Bin {
         let mask = validity.execute_mask(len, ctx)?;
 
         let pivco_validity = match &mask {
-            vortex_mask::Mask::AllTrue(_) => pivco::Validity::AllValid,
-            vortex_mask::Mask::AllFalse(_) => pivco::Validity::AllInvalid,
-            vortex_mask::Mask::Values(mv) => {
+            Mask::AllTrue(_) => pivco::Validity::AllValid,
+            Mask::AllFalse(_) => pivco::Validity::AllInvalid,
+            Mask::Values(mv) => {
                 let bb = mv.bit_buffer();
                 pivco::Validity::Bitmask {
                     bytes: bb.inner().as_ref(),
@@ -1254,6 +1264,13 @@ impl VTable for Pow2Bin {
         Pow2BinSlots::NAMES[idx].to_string()
     }
 
+    fn block_source(
+        array: ArrayView<'_, Self>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        pow2bin_block_source(array, ctx)
+    }
+
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         require_validity!(array, Pow2BinSlots::VALIDITY_CHILD);
         let view = array.as_view();
@@ -1283,5 +1300,157 @@ impl OperationsVTable<Pow2Bin> for Pow2Bin {
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         array.data().scalar_at(array.dtype(), array.len(), index)
+    }
+}
+
+fn pow2bin_block_source(
+    array: ArrayView<'_, Pow2Bin>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<Box<dyn BlockSource>>> {
+    let data = array.data();
+    if !data.is_on_host() {
+        return Ok(None);
+    }
+    let validity = Pow2Bin::validity(array)?.execute_mask(array.len(), ctx)?;
+    let len = array.len();
+    let block_values = 1usize << data.block_shift;
+    let ws = DecodeWorkspace::for_tree(&data.tree, block_values);
+    let data = data.clone();
+    Ok(Some(match_each_integer_ptype!(
+        array.dtype().as_ptype(),
+        |T| {
+            Box::new(Pow2BinBlockSource::<T> {
+                data,
+                len,
+                ws,
+                decoded_block: Vec::with_capacity(block_values),
+                cached_block: usize::MAX,
+                validity,
+            }) as Box<dyn BlockSource>
+        }
+    )))
+}
+
+struct Pow2BinBlockSource<T: NativePType> {
+    data: Pow2BinData,
+    len: usize,
+    ws: DecodeWorkspace,
+    decoded_block: Vec<T>,
+    cached_block: usize,
+    validity: Mask,
+}
+
+impl<T: NativePType + BlockValue> Pow2BinBlockSource<T>
+where
+    u64: AsPrimitive<T>,
+{
+    fn ensure_block(&mut self, block_idx: usize) -> VortexResult<()> {
+        if self.cached_block == block_idx {
+            return Ok(());
+        }
+        let block_values = 1usize << self.data.block_shift;
+        let total_end = usize::from(self.data.offset) + self.len;
+        let block_len = (total_end - block_idx * block_values).min(block_values);
+        let reader = self.data.block_reader(self.len)?;
+        self.decoded_block.clear();
+        self.decoded_block.reserve(block_len);
+        let dst = &mut self.decoded_block.spare_capacity_mut()[..block_len];
+        reader
+            .decode_range_into(block_idx, 0, block_len, &mut self.ws, dst, |u| u.as_())
+            .map_err(map_pivco_err)?;
+        // SAFETY: `decode_range_into` initialized all `block_len` elements.
+        unsafe { self.decoded_block.set_len(block_len) };
+        self.cached_block = block_idx;
+        Ok(())
+    }
+
+    fn copy_rows_into(&mut self, rows: Range<usize>, dst: &mut [MaybeUninit<T>]) -> VortexResult<()> {
+        let block_values = 1usize << self.data.block_shift;
+        let mask = block_values - 1;
+        let mut pos = usize::from(self.data.offset) + rows.start;
+        let mut written = 0usize;
+        while written < rows.len() {
+            let block_idx = pos >> self.data.block_shift;
+            let in_block = pos & mask;
+            self.ensure_block(block_idx)?;
+            let avail = (self.decoded_block.len() - in_block).min(rows.len() - written);
+            let src = &self.decoded_block[in_block..in_block + avail];
+            // SAFETY: `src` is valid for `avail` elements and does not alias `dst`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    dst[written..written + avail].as_mut_ptr().cast::<T>(),
+                    avail,
+                );
+            }
+            pos += avail;
+            written += avail;
+        }
+        Ok(())
+    }
+}
+
+impl<T: NativePType + BlockValue> OutputBlockSource for Pow2BinBlockSource<T>
+where
+    u64: AsPrimitive<T>,
+{
+    fn fill_output<'a>(
+        &mut self,
+        rows: Range<usize>,
+        output: BlockOut<'a>,
+        _validity: &mut BlockValidity<'_>,
+    ) -> VortexResult<Written<'a>> {
+        let mut err = None;
+        // SAFETY: `copy_rows_into` initializes all `rows.len()` elements on `Ok(())`.
+        let written = unsafe {
+            output.fill_with::<T>(|dst| {
+                if let Err(e) = self.copy_rows_into(rows, dst) {
+                    err = Some(e);
+                }
+            })
+        };
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok(written)
+    }
+}
+
+impl<T: NativePType + BlockValue> BlockSource for Pow2BinBlockSource<T>
+where
+    u64: AsPrimitive<T>,
+{
+    fn output_source(&mut self) -> Option<&mut dyn OutputBlockSource> {
+        Some(self)
+    }
+
+    fn validity(&self) -> &Mask {
+        &self.validity
+    }
+
+    fn block_offset(&self) -> usize {
+        let block_values = 1usize << self.data.block_shift;
+        let rem = usize::from(self.data.offset) % block_values;
+        if rem == 0 {
+            0
+        } else {
+            (block_values - rem) % BLOCK_LEN
+        }
+    }
+
+    fn fill<'s>(
+        &'s mut self,
+        rows: Range<usize>,
+        scratch: &mut BlockBuf,
+        _validity: &mut BlockValidity<'_>,
+    ) -> VortexResult<SourceBlock<'s>> {
+        let len = rows.len();
+        let out = scratch.values_mut::<T>(len);
+        // SAFETY: `&mut [T]` has identical layout to `&mut [MaybeUninit<T>]`.
+        let out_uninit = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<T>>(), len)
+        };
+        self.copy_rows_into(rows, out_uninit)?;
+        Ok(SourceBlock::Scratch { offset: 0, len })
     }
 }
