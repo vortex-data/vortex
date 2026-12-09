@@ -219,6 +219,34 @@ mod multipart_lifecycle_tests {
         .expect("timed out waiting for background multipart abort");
     }
 
+    #[rstest::rstest]
+    #[case::smol(tokio::runtime::Builder::new_current_thread())]
+    #[case::tokio(tokio::runtime::Builder::new_multi_thread())]
+    fn test_submitted_part_uploads_before_flush(
+        #[case] mut runtime: tokio::runtime::Builder,
+    ) -> VortexResult<()> {
+        runtime.enable_all().build()?.block_on(async {
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let (store, counters) = make_store(UploadBehavior {
+                gate_part: Some((Arc::clone(&entered), Arc::clone(&release))),
+                ..Default::default()
+            });
+            let mut writer = ObjectStoreWrite::new(store, &Path::from("background.vortex")).await?;
+            writer.write_all(vec![1u8; CHUNK_SIZE]).await?;
+
+            // The part starts with no flush.
+            timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .map_err(io::Error::from)?;
+
+            release.notify_one();
+            writer.shutdown().await?;
+            assert_eq!(counters.complete_calls.load(Ordering::SeqCst), 1);
+            Ok(())
+        })
+    }
+
     #[tokio::test]
     async fn test_part_failure_aborts_once_and_rejects_subsequent_calls() -> anyhow::Result<()> {
         let (store, counters) = make_store(UploadBehavior {
@@ -344,10 +372,13 @@ mod multipart_lifecycle_tests {
             ObjectStoreWrite::new(store2, &Path::from("cancel-shutdown.vortex")).await?;
         writer2.write_all(b"payload".to_vec()).await?;
         {
+            // Drive shutdown past the tail part, which uploads in a task, until it waits in
+            // `complete()`.
             let mut shutdown_fut = Box::pin(writer2.shutdown());
-            let poll = poll_fn(|cx| Poll::Ready(shutdown_fut.as_mut().poll(cx))).await;
-            assert!(poll.is_pending());
-            timeout(Duration::from_secs(2), entered2.notified()).await?;
+            tokio::select! {
+                _ = &mut shutdown_fut => panic!("shutdown must wait in the gated complete"),
+                entered = timeout(Duration::from_secs(2), entered2.notified()) => entered?,
+            }
         }
         wait_for_abort(&counters2).await;
         assert!(writer2.shutdown().await.is_err());
@@ -589,16 +620,23 @@ mod bounded_tests {
         Ok(())
     }
 
-    #[rstest]
-    #[case::default(None)]
-    #[case::explicit_zero(Some(0))]
     #[tokio::test]
-    async fn test_unlimited_concurrency(#[case] concurrency: Option<usize>) -> VortexResult<()> {
+    async fn test_default_concurrency_is_bounded() -> VortexResult<()> {
         let directory = tempdir()?;
-        let (mut writer, probe, store) = probed_writer(&directory, false, false, false).await?;
-        if let Some(concurrency) = concurrency {
-            writer = writer.with_concurrency(concurrency);
-        }
+        let (mut writer, probe, _store) = probed_writer(&directory, false, false, false).await?;
+        let data = vec![0u8; (DEFAULT_CONCURRENCY + 1) * CHUNK_SIZE];
+
+        // No part can finish, so the part after the default limit waits for upload capacity.
+        assert!(writer.write_all(data).now_or_never().is_none());
+        assert_eq!(*probe.sizes.lock(), vec![CHUNK_SIZE; DEFAULT_CONCURRENCY]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_unlimited_concurrency() -> VortexResult<()> {
+        let directory = tempdir()?;
+        let (writer, probe, store) = probed_writer(&directory, false, false, false).await?;
+        let mut writer = writer.with_concurrency(0);
         let data = (0u8..=250)
             .cycle()
             .take(9 * CHUNK_SIZE + 31)
