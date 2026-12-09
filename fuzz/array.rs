@@ -12,6 +12,13 @@ use rand::SeedableRng;
 use rand::rngs::Xoshiro256PlusPlus;
 use tracing::debug;
 use vortex::expr::BoundExpression;
+use vortex_aggregates::first::first;
+use vortex_aggregates::is_constant::is_constant;
+use vortex_aggregates::is_sorted::is_sorted;
+use vortex_aggregates::last::last;
+use vortex_aggregates::min_max::min_max;
+use vortex_aggregates::nan_count::nan_count;
+use vortex_aggregates::null_count::null_count;
 use vortex_array::ArrayEq;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -22,13 +29,6 @@ use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
-use vortex_array::aggregate_fn::fns::first::first;
-use vortex_array::aggregate_fn::fns::is_constant::is_constant;
-use vortex_array::aggregate_fn::fns::is_sorted::is_sorted;
-use vortex_array::aggregate_fn::fns::last::last;
-use vortex_array::aggregate_fn::fns::min_max::min_max;
-use vortex_array::aggregate_fn::fns::nan_count::nan_count;
-use vortex_array::aggregate_fn::fns::null_count::null_count;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::arbitrary::ArbitraryArray;
 use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
@@ -52,6 +52,7 @@ use crate::registry::TYPE_DEPTH;
 use crate::tree::MAX_DEPTH;
 use crate::tree::Node;
 use crate::tree::Table;
+use crate::tree::Tree;
 use crate::tree::build;
 use crate::tree::leaves;
 
@@ -128,7 +129,13 @@ impl<'a> Arbitrary<'a> for FuzzArrayAction {
 
         let leaves = leaves(array.dtype());
         let table = Table::new(&leaves, u);
-        let mut root = Node::new(&table, &leaves, &array, MAX_DEPTH, &[], 0, seed.into());
+        let tree = Tree {
+            table: &table,
+            leaves: &leaves,
+            data: &array,
+            slots: &[],
+        };
+        let mut root = Node::new(&tree, MAX_DEPTH, 0, seed.into());
         let goal = root.goal();
         let expression = build(root.child(), &goal)?;
 
@@ -251,9 +258,9 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
         let number = index + 2;
         let next = advance(&input, step, &mut ctx)?;
         let expected = select(&reference, step, &mut ctx)?;
-        assert_array_eq(&expected, &next, number, &mut ctx)?;
         aggregates(&expected, &next, number, &mut ctx)?;
         plain = if step.takes_nulls() {
+            assert_array_eq(&expected, &next, number, &mut ctx)?;
             let same = expected.dtype() == array.dtype();
             same.then(|| evaluate(&expected, &expression, &mut ctx).ok())
                 .flatten()

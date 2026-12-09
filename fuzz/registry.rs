@@ -42,6 +42,12 @@ use vortex_temporal::expr::timestamp_to_time;
 pub(crate) type Weight = usize;
 
 pub(crate) const TYPE_DEPTH: usize = 2;
+/// 1 / NULL_SCALAR_RATIO = probability of null scalar
+const NULL_SCALAR_RATIO: usize = 8;
+/// 1 / DATA_SCALAR_RATIO = probability of scalar taken from input as opposed
+/// to generated randomly
+const DATA_SCALAR_RATIO: usize = 2;
+const MAX_ELEMENTS: usize = 3;
 
 /// Given entropy and remaining nesting depth, generate a dtype
 type NewDType = fn(&mut Unstructured<'_>, usize) -> AResult<DType>;
@@ -49,11 +55,10 @@ type NewDType = fn(&mut Unstructured<'_>, usize) -> AResult<DType>;
 /// dtype does not belong to this generator. Register for dtypes whose random
 /// values are mostly invalid.
 type NewValue = fn(&mut Unstructured<'_>, &DType) -> AResult<Option<Scalar>>;
-/// Given target dtype and dtype candidates, return every call that can
-/// produce target.
+/// Given return dtype R and argument dtypes A..., return expressions valid for
+/// R(A...)
 type Check = fn(&DType, &[DType]) -> Vec<Call>;
-/// Given dtype candidates, return functions which can be invoked with these
-/// dtypes
+/// Given argument dtypes A..., return expression valid for R(A...) for some R
 type Synth = fn(&[DType]) -> Vec<Call>;
 
 #[derive(Clone)]
@@ -65,25 +70,33 @@ pub(crate) struct Call {
 #[derive(Default)]
 pub(crate) struct Registry {
     pub(crate) types: Vec<(Weight, NewDType, Option<NewValue>)>,
+    /// Weighted generators for given argument and return dtypes
     pub(crate) checks: Vec<(Weight, Check)>,
+    /// Weighted generators for given argument dtypes
     pub(crate) synths: Vec<(Weight, Synth)>,
 }
 
 impl Registry {
+    /// Add a type generator from entropy. Value for this dtype is created via
+    /// random_scalar
     fn add_type(&mut self, weight: Weight, dtype: NewDType) {
         self.types.push((checked(weight), dtype, None));
     }
 
-    // Will be used once we add fuzzing for Enum and UUID
-    #[allow(dead_code)]
+    /// Add a type and an optional non-null value generator from entropy
+    #[allow(dead_code)] // Will be used once we add fuzzing for Enum and UUID
     fn add_type_value(&mut self, weight: Weight, dtype: NewDType, value: NewValue) {
         self.types.push((checked(weight), dtype, Some(value)));
     }
 
+    /// Add a generator which returns expressions valid for given argument
+    /// dtypes and return dtype. Unlike Synth, Check knows return dtype
     fn add_check(&mut self, weight: Weight, rule: Check) {
         self.checks.push((checked(weight), rule));
     }
 
+    /// Add a generator which returns expressions valid for given argument
+    /// dtypes. Unlike Check, Synth doesn't know expression's return dtype
     fn add_synth(&mut self, weight: Weight, rule: Synth) {
         self.synths.push((checked(weight), rule));
     }
@@ -100,28 +113,55 @@ impl Registry {
         Err(IncorrectFormat)
     }
 
-    pub(crate) fn value(&self, u: &mut Unstructured<'_>, dtype: &DType) -> AResult<Scalar> {
-        for value in self.types.iter().filter_map(|(.., value)| *value) {
-            if let Some(scalar) = value(u, dtype)? {
-                let null = dtype.is_nullable() && u.ratio(1, 4)?;
-                return Ok(if null {
-                    Scalar::null(dtype.clone())
-                } else {
-                    scalar
-                });
-            }
-        }
-        let DType::Struct(fields, _) = dtype else {
-            return random_scalar(u, dtype);
-        };
-        if dtype.is_nullable() && u.ratio(1, 4)? {
+    /// Given entropy, a target dtype, and a function that chooses a scalar
+    /// from input data, generate a scalar
+    pub(crate) fn value(
+        &self,
+        u: &mut Unstructured<'_>,
+        dtype: &DType,
+        data: &impl Fn(&mut Unstructured<'_>, &DType) -> Option<Scalar>,
+    ) -> AResult<Scalar> {
+        if dtype.is_nullable() && u.ratio(1, NULL_SCALAR_RATIO)? {
             return Ok(Scalar::null(dtype.clone()));
         }
-        let children = fields.fields().map(|field| self.value(u, &field));
-        Ok(Scalar::struct_(
-            dtype.clone(),
-            children.collect::<AResult<Vec<_>>>()?,
-        ))
+        if u.ratio(1, DATA_SCALAR_RATIO)?
+            && let Some(scalar) = data(u, dtype)
+        {
+            return Ok(scalar);
+        }
+        for value in self.types.iter().filter_map(|(.., value)| *value) {
+            if let Some(scalar) = value(u, dtype)? {
+                return Ok(scalar);
+            }
+        }
+        let values = |u: &mut Unstructured<'_>, dtype: &DType, count: usize| {
+            let values = (0..count).map(|_| self.value(u, dtype, data));
+            values.collect::<AResult<Vec<_>>>()
+        };
+        match dtype {
+            DType::List(element, nullability) => {
+                let count = u.int_in_range(0..=MAX_ELEMENTS)?;
+                let children = values(u, element, count)?;
+                Ok(Scalar::list(Arc::clone(element), children, *nullability))
+            }
+            DType::FixedSizeList(element, size, nullability) => {
+                let children = values(u, element, *size as usize)?;
+                let element = Arc::clone(element);
+                Ok(Scalar::fixed_size_list(element, children, *nullability))
+            }
+            DType::Map(map, _) => {
+                let count = u.int_in_range(0..=MAX_ELEMENTS)?;
+                let keys = values(u, &map.key_dtype(), count)?;
+                let items = values(u, &map.value_dtype(), count)?;
+                Ok(Scalar::map(dtype.clone(), keys.into_iter().zip(items)))
+            }
+            DType::Struct(fields, _) => {
+                let children = fields.fields().map(|field| self.value(u, &field, data));
+                let children = children.collect::<AResult<Vec<_>>>()?;
+                Ok(Scalar::struct_(dtype.clone(), children))
+            }
+            _ => random_scalar(u, dtype),
+        }
     }
 }
 
@@ -149,7 +189,7 @@ pub(crate) fn hole() -> Expression {
 
 pub(crate) fn function(shape: Expression) -> ScalarFnRef {
     let function = shape.as_scalar();
-    function.vortex_expect("shape is a scalar function").clone()
+    function.vortex_expect("is a scalar function").clone()
 }
 
 fn unary(function: ScalarFnRef, pool: &[DType]) -> Vec<Call> {
@@ -206,36 +246,36 @@ mod builtin {
         NumericOperator::Div,
     ];
 
-    pub(super) fn register(registry: &mut Registry) {
-        registry.add_type(60, flat);
-        registry.add_type(8, new_struct);
-        registry.add_type(8, new_list);
-        registry.add_type(8, new_fixed_size_list);
-        registry.add_type(6, new_map);
-        registry.add_check(30, not);
-        registry.add_check(15, logic);
-        registry.add_check(20, numeric);
-        registry.add_check(20, decimal_add);
-        registry.add_check(60, lower);
-        registry.add_check(30, pack);
-        registry.add_check(10, select);
-        registry.add_check(10, cast);
-        registry.add_check(15, fill_null);
-        registry.add_check(5, mask);
-        registry.add_check(10, case_when_no_else);
-        registry.add_check(20, zip);
-        registry.add_check(10, case_when);
-        registry.add_check(20, variant_get);
-        registry.add_synth(20, null_test);
-        registry.add_synth(35, compare);
-        registry.add_synth(20, between);
-        registry.add_synth(20, like);
-        registry.add_synth(5, is_nan);
-        registry.add_synth(15, list_contains);
-        registry.add_synth(30, list_sum);
-        registry.add_synth(20, list_length);
-        registry.add_synth(20, byte_length);
-        registry.add_synth(30, strpos);
+    pub(super) fn register(r: &mut Registry) {
+        r.add_type(60, flat);
+        r.add_type(8, new_struct);
+        r.add_type(8, new_list);
+        r.add_type(8, new_fixed_size_list);
+        r.add_type(6, new_map);
+        r.add_check(30, not);
+        r.add_check(15, logic);
+        r.add_check(20, numeric);
+        r.add_check(20, decimal_add);
+        r.add_check(60, lower);
+        r.add_check(30, pack);
+        r.add_check(10, select);
+        r.add_check(10, cast);
+        r.add_check(15, fill_null);
+        r.add_check(5, mask);
+        r.add_check(10, case_when_no_else);
+        r.add_check(20, zip);
+        r.add_check(10, case_when);
+        r.add_check(20, variant_get);
+        r.add_synth(20, null_test);
+        r.add_synth(35, compare);
+        r.add_synth(20, between);
+        r.add_synth(20, like);
+        r.add_synth(5, is_nan);
+        r.add_synth(15, list_contains);
+        r.add_synth(30, list_sum);
+        r.add_synth(20, list_length);
+        r.add_synth(20, byte_length);
+        r.add_synth(30, strpos);
     }
 
     fn flat(u: &mut Unstructured<'_>, _: usize) -> AResult<DType> {
@@ -511,11 +551,11 @@ mod temporal {
 
     const ZONES: [&str; 3] = ["UTC", "America/New_York", "Asia/Tokyo"];
 
-    pub(super) fn register(registry: &mut Registry) {
-        registry.add_type(10, timestamp);
-        registry.add_synth(20, to_date);
-        registry.add_synth(20, to_time);
-        registry.add_synth(20, convert);
+    pub(super) fn register(r: &mut Registry) {
+        r.add_type(10, timestamp);
+        r.add_synth(20, to_date);
+        r.add_synth(20, to_time);
+        r.add_synth(20, convert);
     }
 
     fn timestamp(u: &mut Unstructured<'_>, _: usize) -> AResult<DType> {

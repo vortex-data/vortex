@@ -40,6 +40,7 @@ use crate::tree::MAX_DEPTH;
 use crate::tree::Node;
 use crate::tree::SLOT_BYTES;
 use crate::tree::Table;
+use crate::tree::Tree;
 use crate::tree::build;
 use crate::tree::leaves;
 use crate::variant::VariantRow;
@@ -81,7 +82,13 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
         .map_or(0, |seed| u64::from_le_bytes(*seed));
     Xoshiro256PlusPlus::seed_from_u64(seed).fill(&mut entropy);
     let table = Table::new(&leaves, &mut Unstructured::new(&entropy));
-    let mut seeds = Node::new(&table, &leaves, &array, 0, slots, 0, 0);
+    let tree = Tree {
+        table: &table,
+        leaves: &leaves,
+        data: &array,
+        slots,
+    };
+    let mut seeds = Node::new(&tree, 0, 0, 0);
     let chunk_len = usize::max(slots.len() / SCANS / SLOT_BYTES, 1) * SLOT_BYTES;
     let mut chunks = slots.chunks(chunk_len);
     let mut ctx = SESSION.create_execution_ctx();
@@ -89,7 +96,11 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
     for _ in 0..SCANS {
         let chunk = chunks.next().unwrap_or_default();
         let seed = seeds.rng.random();
-        let root = Node::new(&table, &leaves, &array, MAX_DEPTH, chunk, 0, seed);
+        let tree = Tree {
+            slots: chunk,
+            ..tree
+        };
+        let root = Node::new(&tree, MAX_DEPTH, 0, seed);
         let Ok((projection, filter)) = get_projection_filter(root) else {
             continue;
         };
