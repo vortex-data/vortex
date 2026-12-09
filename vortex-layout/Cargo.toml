@@ -97,6 +97,11 @@ wasm-bindgen = ["dep:uuid"]
 name = "zone_map_prune"
 harness = false
 
+[[bench]]
+name = "zoned_all_null_struct"
+harness = false
+required-features = ["_test-harness"]
+
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 uuid = { workspace = true, features = ["js"], optional = true }
 
