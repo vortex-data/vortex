@@ -90,15 +90,36 @@ impl DynAggregateKernel for ALPAggregateKernel {
                 }
                 old_int_sum.as_primitive().as_::<i64>().unwrap_or(0)
             };
-            let mut new_acc =
-                Accumulator::try_new(Sum, opts, patches.values().dtype().clone())?;
-            new_acc.accumulate(patches.values(), ctx)?;
-            let new_val_sum = new_acc.finish()?;
-            if new_val_sum.is_null() {
-                return Ok(None);
-            }
-            let Some(new_f64) = new_val_sum.as_primitive().as_::<f64>() else {
-                return Ok(None);
+            let new_f64 = if let Some(pv_prim) =
+                patches.values().as_opt::<vortex_array::arrays::Primitive>()
+                && patches.values().all_valid(ctx)?
+                && ptype == PType::F64
+            {
+                let mut s = 0.0f64;
+                let mut saw_nan = false;
+                for &v in pv_prim.as_slice::<f64>() {
+                    if v.is_nan() {
+                        if !opts.skip_nans {
+                            saw_nan = true;
+                            break;
+                        }
+                    } else {
+                        s += v;
+                    }
+                }
+                if saw_nan { f64::NAN } else { s }
+            } else {
+                let mut new_acc =
+                    Accumulator::try_new(Sum, opts, patches.values().dtype().clone())?;
+                new_acc.accumulate(patches.values(), ctx)?;
+                let new_val_sum = new_acc.finish()?;
+                if new_val_sum.is_null() {
+                    return Ok(None);
+                }
+                let Some(v) = new_val_sum.as_primitive().as_::<f64>() else {
+                    return Ok(None);
+                };
+                v
             };
             if new_f64.is_nan() && !opts.skip_nans {
                 return Ok(Some(Scalar::primitive(f64::NAN, Nullability::Nullable)));

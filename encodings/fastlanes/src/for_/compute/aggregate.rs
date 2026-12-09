@@ -430,12 +430,20 @@ pub fn sum_i64_at_indices(
         return Ok(None);
     }
 
-    // Case 1: `FoR(Global, [Slice*] BitPacked(Global, with or without patches))`
-    if let Some(for_arr) = encoded.as_opt::<FoR>()
+    // Peel any outer lazy `Slice` wrappers around `FoR` or `ChunkDelta`!
+    let mut outer_slice_start = 0usize;
+    let mut cur_enc = encoded.clone();
+    while let Some(sl) = cur_enc.as_opt::<Slice>() {
+        outer_slice_start += sl.slice_range().start;
+        cur_enc = sl.child().clone();
+    }
+
+    // Case 1: `[Slice*] FoR(Global, [Slice*] BitPacked(Global, with or without patches))`
+    if let Some(for_arr) = cur_enc.as_opt::<FoR>()
         && let FoRReferences::Global(reference) = for_arr.references()
         && let Some(ref_val) = reference.as_primitive().as_::<i64>()
     {
-        let mut slice_start = 0usize;
+        let mut slice_start = outer_slice_start;
         let mut cur = for_arr.encoded().clone();
         while let Some(sl) = cur.as_opt::<Slice>() {
             slice_start += sl.slice_range().start;
@@ -445,62 +453,78 @@ pub fn sum_i64_at_indices(
             && let BitWidthsView::Global(bw_u8) = bp.bit_widths()
         {
             let bw = usize::from(bw_u8);
+            let mask = if bw == 0 { 0u64 } else { (1u64 << bw) - 1 };
             let bp_offset = usize::from(bp.offset()) + slice_start;
             let packed = bp.packed_slice::<u64>();
             let chunk_words = 16 * bw;
-            let bp_patches = if let Some(p) = bp.patches() {
+            let mut total: i128 = 0;
+
+            if let Some(p) = bp.patches() {
                 let po = p.offset();
                 let pi = p.indices().clone().execute::<PrimitiveArray>(ctx)?;
                 let pv = p.values().clone().execute::<PrimitiveArray>(ctx)?;
-                Some((pi, pv, po))
-            } else {
-                None
-            };
-            let mut total: i128 = 0;
-            let mut p_cursor = 0usize;
-            match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
-                for &raw in indices.as_slice::<I>() {
-                    let rel = AsPrimitive::<usize>::as_(raw) - idx_offset;
-                    let logical_in_bp = slice_start + rel;
-                    let mut patched_val: Option<i64> = None;
-                    if let Some((ref pi, ref pv, po)) = bp_patches {
-                        match_each_unsigned_integer_ptype!(pi.ptype(), |PI| {
-                            let pislice = pi.as_slice::<PI>();
+                let pv_slice = pv.as_slice::<i64>();
+                let mut p_cursor = 0usize;
+                // Hoist BOTH `indices.ptype()` and `pi.ptype()` outside the hot loop!
+                match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
+                    match_each_unsigned_integer_ptype!(pi.ptype(), |PI| {
+                        let pislice = pi.as_slice::<PI>();
+                        for &raw in indices.as_slice::<I>() {
+                            let rel = AsPrimitive::<usize>::as_(raw) - idx_offset;
+                            let logical_in_bp = slice_start + rel;
                             while p_cursor < pislice.len()
                                 && (AsPrimitive::<usize>::as_(pislice[p_cursor]) - po)
                                     < logical_in_bp
                             {
                                 p_cursor += 1;
                             }
-                            if p_cursor < pislice.len()
+                            let v = if p_cursor < pislice.len()
                                 && (AsPrimitive::<usize>::as_(pislice[p_cursor]) - po)
                                     == logical_in_bp
                             {
-                                patched_val = Some(pv.as_slice::<i64>()[p_cursor]);
-                            }
-                        });
-                    }
-                    let v = match patched_val {
-                        Some(pv) => pv,
-                        None if bw == 0 => 0i64,
-                        None => {
-                            let phys = bp_offset + rel;
-                            let c = phys / FL_CHUNK_SIZE;
-                            let pos = phys % FL_CHUNK_SIZE;
-                            let chunk = &packed[c * chunk_words..(c + 1) * chunk_words];
-                            // SAFETY: `chunk` has `16 * bw` words and `pos < 1024`.
-                            unsafe { u64::unchecked_unpack_single(bw, chunk, pos) as i64 }
+                                pv_slice[p_cursor]
+                            } else if bw == 0 {
+                                0i64
+                            } else {
+                                let phys = bp_offset + rel;
+                                let c = phys / FL_CHUNK_SIZE;
+                                let pos = phys % FL_CHUNK_SIZE;
+                                let chunk = &packed[c * chunk_words..(c + 1) * chunk_words];
+                                unsafe {
+                                    crate::bitpacking::compute::aggregate::unpack_single_u64_fast(
+                                        bw, mask, chunk, pos,
+                                    ) as i64
+                                }
+                            };
+                            total += i128::from(v.wrapping_add(ref_val));
                         }
-                    };
-                    total += i128::from(v.wrapping_add(ref_val));
-                }
-            });
+                    });
+                });
+            } else if bw == 0 {
+                total = (indices.len() as i128) * i128::from(ref_val);
+            } else {
+                match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
+                    for &raw in indices.as_slice::<I>() {
+                        let rel = AsPrimitive::<usize>::as_(raw) - idx_offset;
+                        let phys = bp_offset + rel;
+                        let c = phys / FL_CHUNK_SIZE;
+                        let pos = phys % FL_CHUNK_SIZE;
+                        let chunk = &packed[c * chunk_words..(c + 1) * chunk_words];
+                        let v = unsafe {
+                            crate::bitpacking::compute::aggregate::unpack_single_u64_fast(
+                                bw, mask, chunk, pos,
+                            ) as i64
+                        };
+                        total += i128::from(v.wrapping_add(ref_val));
+                    }
+                });
+            }
             return Ok(i64::try_from(total).ok());
         }
     }
 
-    // Case 2: `ChunkDelta(bases, [Slice*] ZigZag([Slice*] BitPacked(Global)))`
-    if let Some(cd) = encoded.as_opt::<crate::ChunkDelta>() {
+    // Case 2: `[Slice*] ChunkDelta(bases, [Slice*] ZigZag([Slice*] BitPacked(Global)))`
+    if let Some(cd) = cur_enc.as_opt::<crate::ChunkDelta>() {
         let mut slice_start = 0usize;
         let mut cur_deltas = cd.deltas().clone();
         while let Some(sl) = cur_deltas.as_opt::<Slice>() {
@@ -525,7 +549,7 @@ pub fn sum_i64_at_indices(
             return Ok(None);
         };
         let bw = usize::from(bw_u8);
-        let cd_offset = cd.offset();
+        let cd_offset = cd.offset() + outer_slice_start;
         let bp_offset = usize::from(bp_view.offset()) + slice_start;
         if bp_offset % FL_CHUNK_SIZE != 0 {
             return Ok(None);
@@ -602,17 +626,50 @@ pub fn sum_i64_at_indices(
                             pc += 1;
                         }
                     }
-                    let mut cur_in_chunk = 0usize;
-                    for &raw in &idx_slice[pos..end] {
-                        let target = (cd_offset + (AsPrimitive::<usize>::as_(raw) - idx_offset))
-                            - chunk_start;
-                        while cur_in_chunk < target {
-                            cur_in_chunk += 1;
-                            let u = chunk_u64[cur_in_chunk];
-                            let d = ((u >> 1) as i64) ^ (-((u & 1) as i64));
-                            acc = acc.wrapping_add(d);
+                    // SIMD-parallel interval-sum formula (zero serial dependency!):
+                    //   sum_{j=0..m-1} (base + sum_{k=1..p_j} d[k])
+                    // = m * base + sum_{j=0..m-1} (m - j) * sum_{k = p_{j-1}+1 ..= p_j} d[k]
+                    // Safe from i64 wrapping whenever |base| < 2^52 and all |d| < 2^42.
+                    let b_i64 = bases[chunk_idx];
+                    let m = end - pos;
+                    let mut use_fast = b_i64.unsigned_abs() < (1u64 << 52);
+                    if use_fast {
+                        let mut mag_or = 0u64;
+                        let mut cur_in_chunk = 0usize;
+                        let mut chunk_total = (m as i128) * i128::from(b_i64);
+                        for (j, &raw) in idx_slice[pos..end].iter().enumerate() {
+                            let target = (cd_offset + (AsPrimitive::<usize>::as_(raw) - idx_offset))
+                                - chunk_start;
+                            if target > cur_in_chunk {
+                                let mut seg_sum: i64 = 0;
+                                for &u in &chunk_u64[(cur_in_chunk + 1)..=target] {
+                                    let d = ((u >> 1) as i64) ^ (-((u & 1) as i64));
+                                    seg_sum = seg_sum.wrapping_add(d);
+                                    mag_or |= u;
+                                }
+                                chunk_total += ((m - j) as i128) * i128::from(seg_sum);
+                                cur_in_chunk = target;
+                            }
                         }
-                        total += i128::from(acc);
+                        if mag_or < (1u64 << 43) {
+                            total += chunk_total;
+                        } else {
+                            use_fast = false;
+                        }
+                    }
+                    if !use_fast {
+                        let mut cur_in_chunk = 0usize;
+                        for &raw in &idx_slice[pos..end] {
+                            let target = (cd_offset + (AsPrimitive::<usize>::as_(raw) - idx_offset))
+                                - chunk_start;
+                            while cur_in_chunk < target {
+                                cur_in_chunk += 1;
+                                let u = chunk_u64[cur_in_chunk];
+                                let d = ((u >> 1) as i64) ^ (-((u & 1) as i64));
+                                acc = acc.wrapping_add(d);
+                            }
+                            total += i128::from(acc);
+                        }
                     }
                 }
                 pos = end;
