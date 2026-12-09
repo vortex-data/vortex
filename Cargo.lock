@@ -11087,6 +11087,7 @@ dependencies = [
  "prost 0.14.6",
  "rand 0.10.4",
  "rstest",
+ "twox-hash",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",

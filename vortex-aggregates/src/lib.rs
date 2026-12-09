@@ -34,6 +34,7 @@ pub mod all_nan;
 pub mod all_non_nan;
 pub mod all_non_null;
 pub mod all_null;
+pub mod approx_distinct;
 pub mod bounded_max;
 pub mod bounded_min;
 pub mod combined;
