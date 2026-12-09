@@ -25,9 +25,9 @@ use crate::LayoutPlugin;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::VTable;
+use crate::layouts::zoned::ZoneMapSpec;
 use crate::layouts::zoned::schema::aggregate_specs_from_fns;
 use crate::layouts::zoned::schema::try_aggregate_fns_from_specs;
-use crate::layouts::zoned::spec::ZoneMapSpec;
 
 /// Serialized zoned-layout metadata.
 ///

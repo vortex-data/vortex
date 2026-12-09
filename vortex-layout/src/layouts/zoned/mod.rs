@@ -22,7 +22,6 @@ mod plugin;
 mod pruning;
 mod reader;
 mod schema;
-mod spec;
 #[cfg(test)]
 mod tests;
 pub mod writer;
@@ -41,7 +40,6 @@ pub use legacy_stats::MAX_IS_TRUNCATED;
 pub use legacy_stats::MIN_IS_TRUNCATED;
 pub use plugin::ZonedMetadata;
 pub(crate) use schema::default_bounded_stat_max_bytes;
-pub use spec::ZoneMapSpec;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_error::VortexExpect;
@@ -51,6 +49,7 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_expr::root;
+pub use vortex_scan::execution::zone_map::ZoneMapSpec;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 

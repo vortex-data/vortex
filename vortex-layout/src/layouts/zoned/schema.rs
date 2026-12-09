@@ -7,12 +7,10 @@ use std::sync::Arc;
 
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::dtype::DType;
-use vortex_array::dtype::Nullability;
-use vortex_array::dtype::StructFields;
 use vortex_array::proto::expr as pb;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+pub(crate) use vortex_scan::execution::zone_map::aggregate_state_dtype;
 use vortex_session::VortexSession;
 
 /// Resolve a stored aggregate spec, returning `Ok(None)` for an unknown aggregate ID when the
@@ -43,20 +41,6 @@ pub(crate) fn unknown_aggregate_spec(id: &str) -> pb::AggregateFn {
         id: id.to_string(),
         metadata: None,
     }
-}
-
-/// Return the auxiliary stats-table schema for a zoned layout.
-pub(crate) fn aggregate_stats_table_dtype(
-    column_dtype: &DType,
-    aggregate_fns: &[AggregateFnRef],
-) -> DType {
-    DType::Struct(
-        StructFields::from_iter(aggregate_fns.iter().filter_map(|aggregate_fn| {
-            aggregate_state_dtype(column_dtype, aggregate_fn)
-                .map(|dtype| (aggregate_fn.to_string(), dtype.as_nullable()))
-        })),
-        Nullability::NonNullable,
-    )
 }
 
 /// Serializes each live [`AggregateFnRef`] into a [`pb::AggregateFn`] for storage in zoned
@@ -96,19 +80,6 @@ pub(crate) fn try_aggregate_fns_from_specs(
         .map(|aggregate_fns| aggregate_fns.map(Arc::from))
 }
 
-pub(crate) fn aggregate_state_dtype(
-    column_dtype: &DType,
-    aggregate_fn: &AggregateFnRef,
-) -> Option<DType> {
-    aggregate_fn.state_dtype(column_dtype).or_else(|| {
-        if let DType::Extension(ext) = column_dtype {
-            aggregate_fn.state_dtype(ext.storage_dtype())
-        } else {
-            None
-        }
-    })
-}
-
 pub(crate) fn default_bounded_stat_max_bytes() -> std::num::NonZeroUsize {
     // SAFETY: 64 is non-zero.
     unsafe { std::num::NonZeroUsize::new_unchecked(64) }
@@ -123,9 +94,6 @@ mod tests {
     use vortex_aggregates::sum::Sum;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
-    use vortex_array::dtype::DType;
-    use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
 
     use super::*;
 
@@ -164,26 +132,5 @@ mod tests {
         let specs = [unknown_aggregate_spec("vortex.test.unknown")];
         assert!(try_aggregate_fns_from_specs(&specs, &session)?.is_none());
         Ok(())
-    }
-
-    #[test]
-    fn aggregate_stats_table_dtype_uses_display_names() {
-        let dtype = aggregate_stats_table_dtype(
-            &DType::Primitive(PType::I32, Nullability::NonNullable),
-            &[
-                Max.bind(NumericalAggregateOpts::skip_nans()),
-                Min.bind(NumericalAggregateOpts::skip_nans()),
-                Sum.bind(NumericalAggregateOpts::skip_nans()),
-            ],
-        );
-
-        assert_eq!(
-            dtype.as_struct_fields().names().as_ref(),
-            &[
-                Max.bind(NumericalAggregateOpts::skip_nans()).to_string(),
-                Min.bind(NumericalAggregateOpts::skip_nans()).to_string(),
-                Sum.bind(NumericalAggregateOpts::skip_nans()).to_string(),
-            ]
-        );
     }
 }

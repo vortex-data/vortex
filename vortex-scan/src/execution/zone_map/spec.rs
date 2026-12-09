@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! The description of a zone map: what a reader prunes with.
+//! The description of a zone map: what a scan prunes with.
 
 use std::sync::Arc;
 
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
+use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
-use vortex_expr::BoundExpression;
 use vortex_expr::stats::bind::binds_any_stat;
 
-use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
-use crate::layouts::zoned::zone_map::ZoneMapStatsBinder;
+use super::ZoneMapStatsBinder;
+use super::aggregate_stats_table_dtype;
 
-/// One zone map of a layout: its zone length and the aggregates its table stores for each zone.
+/// One zone map of a column: its zone length and the aggregates its table stores for each zone.
 #[derive(Clone, Debug)]
 pub struct ZoneMapSpec {
     zone_len: usize,
@@ -25,7 +25,7 @@ pub struct ZoneMapSpec {
 impl ZoneMapSpec {
     /// Describes a zone map over a column of `column_dtype`, whose table stores `aggregate_fns`
     /// in field order for each zone of `zone_len` rows.
-    pub(super) fn new(
+    pub fn new(
         column_dtype: &DType,
         zone_len: usize,
         aggregate_fns: Arc<[AggregateFnRef]>,
@@ -48,7 +48,7 @@ impl ZoneMapSpec {
     }
 
     /// The dtype of the table: one field of states for each aggregate.
-    pub(super) fn table_dtype(&self) -> &DType {
+    pub fn table_dtype(&self) -> &DType {
         &self.table_dtype
     }
 
@@ -57,7 +57,7 @@ impl ZoneMapSpec {
     ///
     /// A zone map has a zero zone length in some old files. Its table has no fields when it
     /// stores no aggregates, or none that has a state for the column.
-    pub(super) fn is_readable(&self) -> bool {
+    pub fn is_readable(&self) -> bool {
         self.zone_len > 0
             && self
                 .table_dtype
@@ -70,7 +70,7 @@ impl ZoneMapSpec {
     ///
     /// A zone map that stores none proves nothing about `predicate`, so its table need not be
     /// read. Only the schema of the table decides this.
-    pub(super) fn stores_stat_of(
+    pub fn stores_stat_of(
         &self,
         column_dtype: &DType,
         predicate: &BoundExpression,
