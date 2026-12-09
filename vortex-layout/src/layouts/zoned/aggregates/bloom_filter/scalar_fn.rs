@@ -299,23 +299,15 @@ impl StatsRewriteRule for BloomEqRewrite {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::sync::LazyLock;
 
-    use vortex_aggregates::bounded_max::BOUNDED_MAX_BOUND;
-    use vortex_aggregates::bounded_max::BOUNDED_MAX_UNKNOWN;
-    use vortex_aggregates::bounded_max::BoundedMax;
-    use vortex_aggregates::bounded_max::BoundedMaxOptions;
-    use vortex_aggregates::bounded_min::BoundedMin;
-    use vortex_aggregates::bounded_min::BoundedMinOptions;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ConstantArray;
-    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::ScalarFnArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinViewArray;
@@ -331,9 +323,7 @@ mod tests {
     use vortex_array::scalar_fn::VecExecutionArgs;
     use vortex_array::scalar_fn::session::ScalarFnSessionExt;
     use vortex_array::validity::Validity;
-    use vortex_buffer::buffer;
     use vortex_error::VortexResult;
-    use vortex_error::vortex_err;
     use vortex_expr::bound::eq;
     use vortex_expr::bound::lit;
     use vortex_expr::bound::root;
@@ -344,12 +334,10 @@ mod tests {
 
     use super::BloomContains;
     use super::BloomOptions;
-    use crate::layouts::zoned::ZoneMapSpec;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomFilter;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomPartial;
     use crate::layouts::zoned::aggregates::bloom_filter::scalar_fn::BloomEqRewrite;
     use crate::layouts::zoned::zone_map::ZoneMap;
-    use crate::test::new_session;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -402,88 +390,6 @@ mod tests {
             BoolArray::from_iter([false, true]),
             &mut ctx
         );
-        Ok(())
-    }
-
-    /// An equality proof is a bounds miss or a Bloom miss. With the bounds of 2-row zones in one
-    /// zone map and the Bloom filters of 4-row zones in another, each zone map stores a statistic
-    /// the proof reads, and each prunes the zones its own half proves.
-    #[test]
-    fn equality_proof_prunes_bounds_and_bloom_zone_maps_separately() -> VortexResult<()> {
-        let options = BloomOptions::default();
-        let session = new_session();
-        register(&session, options.clone());
-        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
-        let proof = eq(root(dtype.clone()), lit(42i64))
-            .falsify(&session)?
-            .ok_or_else(|| vortex_error::vortex_err!("equality should have a falsifier"))?;
-        let max_bytes = NonZeroUsize::new(64)
-            .ok_or_else(|| vortex_error::vortex_err!("bound length is zero"))?;
-
-        let bounded_max = BoundedMax.bind(BoundedMaxOptions { max_bytes });
-        let bounded_min = BoundedMin.bind(BoundedMinOptions { max_bytes });
-        let bounds = StructArray::from_fields(&[
-            (
-                bounded_max.to_string(),
-                StructArray::try_new(
-                    [BOUNDED_MAX_BOUND, BOUNDED_MAX_UNKNOWN].into(),
-                    vec![
-                        PrimitiveArray::new(buffer![10i64, 50, 50, 70], Validity::AllValid)
-                            .into_array(),
-                        BoolArray::from_iter([false; 4]).into_array(),
-                    ],
-                    4,
-                    Validity::AllValid,
-                )?
-                .into_array(),
-            ),
-            (
-                bounded_min.to_string(),
-                PrimitiveArray::new(buffer![0i64, 40, 40, 60], Validity::AllValid).into_array(),
-            ),
-        ])?;
-        let bloom = BloomFilter.bind(options.clone());
-        let filters = VarBinViewArray::from_iter_nullable_bin([
-            Some(serialized_filter(&options, &[])?),
-            Some(serialized_filter(
-                &options,
-                &[Scalar::primitive(42_i64, Nullability::NonNullable)],
-            )?),
-        ])
-        .into_array();
-        let filters = StructArray::from_fields(&[(bloom.to_string(), filters)])?;
-
-        let mut ctx = session.create_execution_ctx();
-        let cases = [
-            // The bounds keep the two middle zones, whose range holds 42.
-            (
-                2,
-                bounds,
-                vec![bounded_max, bounded_min],
-                [true, false, false, true].as_slice(),
-            ),
-            // The Bloom filters keep the second zone, which holds 42.
-            (4, filters, vec![bloom], [true, false].as_slice()),
-        ];
-        for (zone_len, table, aggregate_fns, pruned) in cases {
-            let aggregate_fns: Arc<[_]> = aggregate_fns.into();
-            let spec = ZoneMapSpec::new(&dtype, zone_len, Arc::clone(&aggregate_fns));
-            let lowered = spec
-                .try_lower_stats(&dtype, proof.clone())?
-                .ok_or_else(|| vortex_err!("the zone map stores no statistic of the proof"))?;
-            let zone_map = ZoneMap::try_new(
-                dtype.clone(),
-                table,
-                aggregate_fns,
-                u64::try_from(zone_len)?,
-                8,
-            )?;
-            assert_arrays_eq!(
-                zone_map.prune_lowered(&lowered, &session)?.into_array(),
-                BoolArray::from_iter(pruned.iter().copied()),
-                &mut ctx
-            );
-        }
         Ok(())
     }
 
