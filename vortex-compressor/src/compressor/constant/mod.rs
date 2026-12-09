@@ -4,9 +4,9 @@
 //! Built-in constant detection and encoding.
 //!
 //! Constant arrays are not compressed through a pluggable [`Scheme`]: the compressor always
-//! detects constant leaf arrays itself, before evaluating any registered scheme. Detection is
-//! skipped while compressing samples, since a constant sample does not imply that the full array
-//! is constant.
+//! detects constant leaf and nested arrays itself, before evaluating any registered scheme.
+//! Detection is skipped while compressing samples, since a constant sample does not imply that
+//! the full array is constant.
 //!
 //! [`Scheme`]: crate::scheme::Scheme
 
@@ -18,6 +18,7 @@ use vortex_array::Canonical;
 use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::MaskedArray;
 use vortex_array::arrays::RunEnd;
@@ -101,8 +102,43 @@ pub(crate) fn is_constant_for_compression(
         Columnar::Canonical(Canonical::VarBinView(array)) => {
             is_constant_varbinview(array.as_view(), &mask, first)
         }
+        Columnar::Canonical(_)
+            if array.dtype().is_nested() && supports_is_constant(array.dtype()) =>
+        {
+            is_partially_valid_nested_constant(array, &mask, ctx)?
+        }
         _ => false,
     })
+}
+
+/// Checks whether all valid rows of a partially valid nested array are equal.
+///
+/// Compares the first two valid rows before filtering so non-constant arrays fail without copying.
+fn is_partially_valid_nested_constant(
+    array: &ArrayRef,
+    mask: &Mask,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    let Mask::Values(valid) = mask else {
+        return Ok(true);
+    };
+    let mut indices = valid.bit_buffer().set_indices();
+    let Some(first) = indices.next() else {
+        return Ok(true);
+    };
+    let Some(second) = indices.next() else {
+        return Ok(true);
+    };
+
+    if !all_non_distinct(
+        &array.slice(first..first + 1)?,
+        &array.slice(second..second + 1)?,
+        ctx,
+    )? {
+        return Ok(false);
+    }
+
+    is_constant(&array.filter(mask.clone())?, ctx)
 }
 
 /// Returns `true` if `matches` holds for every valid index in `mask`, stopping at the first index
