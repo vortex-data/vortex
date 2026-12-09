@@ -89,12 +89,12 @@ impl IoRequest {
     pub fn resolve_scattered(self, results: Vec<VortexResult<BufferHandle>>) {
         match self.0 {
             IoRequestInner::Single(req) => {
+                let count = results.len();
                 let mut iter = results.into_iter();
                 let result = match (iter.next(), iter.next()) {
                     (Some(res), None) => validate_sub_result(&req, res),
-                    (first, _) => Err(vortex_err!(
-                        "FileSegmentSource: expected 1 scattered buffer for single request, got {}",
-                        usize::from(first.is_some()) + iter.count()
+                    _ => Err(vortex_err!(
+                        "FileSegmentSource: expected 1 scattered buffer for single request, got {count}",
                     )),
                 };
                 req.resolve(result);
