@@ -3,6 +3,7 @@
 
 //! Benchmarks a filtered scan of `key IN (...)` over a file sorted by `key`, so that zone
 //! pruning decides how much of the file is read and decoded. Each chunk of the file is one zone.
+//! File-level statistics are omitted so the benchmark focuses on zone pruning.
 
 #![expect(clippy::unwrap_used)]
 
@@ -33,6 +34,7 @@ use vortex_file::WriteStrategyBuilder;
 use vortex_functions::expr::in_list_of;
 use vortex_io::session::RuntimeSession;
 use vortex_io::session::RuntimeSessionExt;
+use vortex_layout::scan::repeated_scan::RepeatedScan;
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
@@ -40,8 +42,8 @@ use vortex_session::VortexSession;
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() {
-    // Warm the lazily built scan state outside the measured iterations.
-    scan(filter(MEMBERS[0]));
+    // Initialize the file and runtime outside the measured iterations.
+    scan(&prepare(filter(MEMBERS[0])));
     divan::main();
 }
 
@@ -110,6 +112,7 @@ static FILE: LazyLock<VortexFile> = LazyLock::new(|| {
             SESSION
                 .write_options()
                 .disable_editions()
+                .with_file_statistics(vec![])
                 .with_strategy(strategy)
                 .write(&mut buf, array.to_array_stream()),
         )
@@ -139,23 +142,32 @@ fn filter(members: usize) -> BoundExpression {
         .unwrap()
 }
 
-fn scan(filter: BoundExpression) -> ArrayRef {
-    let scan = FILE
-        .scan()
+static PROJECTION: LazyLock<BoundExpression> =
+    LazyLock::new(|| get_item("payload", root()).bind(FILE.dtype()).unwrap());
+
+fn prepare(filter: BoundExpression) -> RepeatedScan<ArrayRef> {
+    FILE.scan()
         .unwrap()
+        .with_projection(PROJECTION.clone())
         .with_filter(filter)
-        .into_array_stream()
-        .unwrap();
+        .prepare()
+        .unwrap()
+}
+
+fn scan(prepared: &RepeatedScan<ArrayRef>) -> ArrayRef {
+    let scan = prepared.execute_array_stream(None).unwrap();
     RUNTIME.block_on(scan.read_all()).unwrap()
 }
 
 #[divan::bench(args = MEMBERS)]
 fn in_list_scan(bencher: Bencher, members: usize) {
     let filter = filter(members);
+    // Prepare the split ranges on a fresh reader for each sample. The timed scan still
+    // evaluates the zone maps and reads the selected payload.
     bencher
-        .with_inputs(|| filter.clone())
-        .bench_values(|filter| {
-            let rows = scan(filter);
+        .with_inputs(|| prepare(filter.clone()))
+        .bench_refs(|prepared| {
+            let rows = scan(prepared);
             assert_eq!(rows.len(), members);
             rows
         });
