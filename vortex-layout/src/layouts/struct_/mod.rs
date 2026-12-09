@@ -14,6 +14,7 @@ pub mod writer;
 
 use std::sync::Arc;
 
+pub(super) use normalize::normalize_field;
 use reader::StructReader;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Field;
