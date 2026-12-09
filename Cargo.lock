@@ -12295,6 +12295,7 @@ dependencies = [
  "vortex-error",
  "vortex-fastlanes",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-zigzag",

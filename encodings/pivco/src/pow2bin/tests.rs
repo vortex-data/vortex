@@ -294,7 +294,7 @@ fn make_wide_ebits_u64(len: usize, seed: u64) -> PrimitiveArray {
     PrimitiveArray::new(Buffer::from_iter(vals), Validity::NonNullable)
 }
 
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
 fn hegel_pivco_roundtrip_and_ops(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let opts = draw_pivco_options(&tc);
@@ -319,7 +319,7 @@ fn hegel_pivco_roundtrip_and_ops(tc: TestCase) {
     .vortex_expect("pivco roundtrip and ops");
 }
 
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
 fn hegel_pivco_wire_fuzz_deserialize_and_execute(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let opts = draw_pivco_options(&tc);
@@ -1353,7 +1353,7 @@ fn draw_signed_primitive(tc: &TestCase, len: usize) -> PrimitiveArray {
     }
 }
 
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
 fn hegel_zigzag_pivco_compute_ops(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let opts = draw_pivco_options(&tc);

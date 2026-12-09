@@ -78,7 +78,7 @@ independent plugin projects state their own policy.
 changing, so its members and their wire contracts can change under the same IDs. Plugins can add
 members through ordinary edition inclusions.
 
-- `array`: `vortex.fixed_size_binary`, `vortex.pivco`
+- `array`: `vortex.fixed_size_binary`, `vortex.pivco`, `vortex.pow2bin`
 - `layout`: `vortex.zoned.v2`
 - `dtype`: `vortex.duration`, `vortex.enum`
 
