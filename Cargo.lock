@@ -8108,9 +8108,9 @@ dependencies = [
 
 [[package]]
 name = "pivco"
-version = "0.1.0-unstable.3"
+version = "0.1.0-unstable.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47b1160e7a65792ceaf1253cefed6332eb07dc356d8c06a3cb6983780816be19"
+checksum = "a4f5d74c86bd9ed0dcf17cb182e57c64c25c0f33400d398168c6cdee5f684792"
 dependencies = [
  "num-traits",
 ]
