@@ -18,6 +18,7 @@ use super::VarBinAdaptor;
 use super::VarBinAdaptorArrayExt;
 use super::VarBinAdaptorArraySlotsExt;
 use super::VarBinAdaptorMetadata;
+use super::offset_at;
 use super::varbin_adaptor_id;
 use crate::ArrayDeserialization;
 use crate::ArrayId;
@@ -142,13 +143,24 @@ impl ArrayPlugin for VarBinAdaptor {
 
 /// Returns the array with its bytes child sliced to the span of its rows and its offsets rebased
 /// to start at `0`, or `None` when the rows already span the whole child.
+///
+/// Note: when sliced, the rebased offsets are written as a fresh uncompressed `PrimitiveArray`.
 fn trim_bytes(
     view: ArrayView<'_, VarBinAdaptor>,
     session: &VortexSession,
 ) -> VortexResult<Option<ArrayRef>> {
     let mut ctx = session.create_execution_ctx();
+    let bytes_len = view.bytes().len();
+    let last_idx = view.len();
+    // Fast path for the common unsliced case: avoid decoding the entire offsets child when the
+    // endpoints already span `0..bytes_len`.
+    if offset_at(view.offsets(), 0, &mut ctx)? == 0
+        && offset_at(view.offsets(), last_idx, &mut ctx)? == bytes_len
+    {
+        return Ok(None);
+    }
     let offsets = view.offsets().clone().execute::<PrimitiveArray>(&mut ctx)?;
-    let Some((span, rebased)) = rebase_offsets(&offsets, view.bytes().len())? else {
+    let Some((span, rebased)) = rebase_offsets(&offsets, bytes_len)? else {
         return Ok(None);
     };
     Ok(Some(

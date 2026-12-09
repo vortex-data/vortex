@@ -4,7 +4,6 @@
 //! PIVCO-Huffman wavelet-tree compression of string bytes (`vortex.varbin_adaptor`).
 
 use vortex_array::ArrayId;
-use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -19,7 +18,6 @@ use vortex_compressor::scheme::DeferredEstimate;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
 use vortex_pivco::ByteOptions;
-use vortex_pivco::Pivco;
 use vortex_pivco::encode_varbin_adaptor;
 use vortex_pivco::pivco_id;
 
@@ -65,19 +63,6 @@ impl Scheme for PivcoStringScheme {
     /// Children: offsets=0.
     fn num_children(&self) -> usize {
         1
-    }
-
-    /// The tree the bytes are coded with, however many rows it serves.
-    fn fixed_nbytes(&self, compressed: &ArrayRef) -> u64 {
-        compressed
-            .as_opt::<VarBinAdaptor>()
-            .and_then(|string| {
-                string
-                    .bytes()
-                    .as_opt::<Pivco>()
-                    .map(|b| b.data().tree_bytes().len())
-            })
-            .map_or(0, |n| n as u64)
     }
 
     fn expected_compression_ratio(

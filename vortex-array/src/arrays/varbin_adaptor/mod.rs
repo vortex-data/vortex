@@ -59,6 +59,8 @@ use crate::vtable::validity_to_child;
 
 mod compute;
 mod plugin;
+#[cfg(test)]
+mod tests;
 
 pub(crate) fn initialize(session: &VortexSession) {
     compute::register_parent_rules(session);
@@ -222,7 +224,16 @@ fn validate_parts(
         len + 1,
         "VarBinAdaptorArray offsets must hold len + 1 entries"
     );
+    vortex_ensure!(
+        dtype.is_nullable() || slots.validity_child.is_none(),
+        "Non-nullable VarBinAdaptorArray cannot have a validity child"
+    );
     let validity = child_to_validity(slots.validity_child, dtype.nullability());
+    vortex_ensure_eq!(
+        dtype.nullability(),
+        validity.nullability(),
+        "VarBinAdaptorArray validity nullability must match dtype"
+    );
     if let Some(validity_len) = validity.maybe_len() {
         vortex_ensure_eq!(validity_len, len, "VarBinAdaptorArray validity length");
     }
@@ -287,7 +298,7 @@ impl VTable for VarBinAdaptor {
         let view = array.as_view();
         let (first, last, rebased) =
             widen_and_rebase_offsets(view.offsets(), view.bytes().len(), ctx)?;
-        // Decodes only the blocks of the bytes the rows span.
+        // Block-sliceable byte children (such as `vortex.pivco`) decode only the spanned blocks.
         let bytes = view
             .bytes()
             .slice(first..last)?
@@ -337,7 +348,8 @@ impl OperationsVTable<VarBinAdaptor> for VarBinAdaptor {
             "VarBinAdaptorArray row {index} spans {start}..{end}, outside {} bytes",
             array.bytes().len()
         );
-        // Slicing a `PivcoBytes` child keeps only the blocks the row spans, so only they decode.
+        // Slicing a block-sliceable bytes child (such as `vortex.pivco`) keeps only the blocks
+        // the row spans, so only they decode.
         let bytes = array
             .bytes()
             .slice(start..end)?
@@ -367,8 +379,6 @@ fn varbin_scalar(bytes: ByteBuffer, dtype: &DType) -> VortexResult<Scalar> {
     }
 }
 
-/// Executes the `offsets` child, validates monotonicity and bounds, and returns
-/// `(first, last, rebased_u64)` in a single pass and allocation.
 /// Checks that every valid row of a `Utf8` array, `row(i)` of `bytes`, is valid UTF-8.
 ///
 /// The bytes come from a file, so decoding them must not trust that they are UTF-8. When the
@@ -399,6 +409,8 @@ pub fn validate_utf8_rows(
     Ok(())
 }
 
+/// Executes the `offsets` child, validates monotonicity and bounds, and returns
+/// `(first, last, rebased_u64)` in a single pass and allocation.
 fn widen_and_rebase_offsets(
     offsets: &ArrayRef,
     bytes_len: usize,
