@@ -101,7 +101,9 @@ fn write_table(table: &ArrayRef, session: &VortexSession) -> ByteBuffer {
         let table = table.clone();
         async move {
             let mut buf = ByteBufferMut::empty();
-            let strategy = WriteStrategyBuilder::from_session(&session).build();
+            let strategy = WriteStrategyBuilder::from_session(&session)
+                .with_list_layout(true)
+                .build();
             session
                 .write_options()
                 .with_strategy(strategy)

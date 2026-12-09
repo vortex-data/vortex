@@ -4581,3 +4581,44 @@ async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexRes
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn test_write_strategy_with_list_layout_decomposes_list_of_struct() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let elements = StructArray::from_fields(&[
+        ("x", PrimitiveArray::from_iter([1i64, 2, 3, 4]).into_array()),
+        (
+            "y",
+            PrimitiveArray::from_iter([10.5f64, 20.5, 30.5, 40.5]).into_array(),
+        ),
+    ])?
+    .into_array();
+    let list = ListArray::try_new(
+        elements,
+        buffer![0u32, 2, 4].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    let table = StructArray::from_fields(&[("points", list)])?.into_array();
+
+    let strategy = crate::WriteStrategyBuilder::from_session(&SESSION)
+        .with_list_layout(true)
+        .build();
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut buf, table.to_array_stream())
+        .await?;
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let layout_tree = format!("{}", file.footer().layout().display_tree());
+    assert!(
+        layout_tree.contains("vortex.list"),
+        "expected decomposed vortex.list layout, got:\n{layout_tree}"
+    );
+    let result = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(result, table, &mut ctx);
+    Ok(())
+}

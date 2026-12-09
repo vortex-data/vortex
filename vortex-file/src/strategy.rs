@@ -240,6 +240,14 @@ impl WriteStrategyBuilder {
         self
     }
 
+    /// Override whether list columns are decomposed into [`vortex_layout::layouts::list::ListLayout`]
+    /// (separating `elements`, `offsets`, and `validity` so nested struct fields and `list_length`
+    /// can be projected independently).
+    pub fn with_list_layout(mut self, enabled: bool) -> Self {
+        self.use_list_layout = enabled;
+        self
+    }
+
     /// Builds the canonical [`LayoutStrategy`] implementation, with the configured overrides
     /// applied.
     pub fn build(self) -> Arc<dyn LayoutStrategy> {
