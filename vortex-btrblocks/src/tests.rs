@@ -765,12 +765,12 @@ fn compressor_with_patched(schemes: &[&'static dyn Scheme], patched: bool) -> Bt
     builder.build()
 }
 
-/// ALP stores the values it cannot encode as patches, which it keeps as they are, inside ALP or in
-/// a `Patched` array around it when the Patched IDs are allowed.
+/// ALP stores the values it cannot encode as patches, inside ALP or in a `Patched` array around it
+/// when the Patched IDs are allowed. The patches of a `Patched` array are compressed.
 #[rstest]
-fn test_alp_keeps_its_patches(#[values(false, true)] patched: bool) -> VortexResult<()> {
+fn test_alp_patches(#[values(false, true)] patched: bool) -> VortexResult<()> {
     let input = PrimitiveArray::from_iter((0..100_000).map(|i| {
-        if i % 1000 == 0 {
+        if i % 100 == 0 {
             PI
         } else {
             f64::from(i % 1000) / 10.0
@@ -781,11 +781,21 @@ fn test_alp_keeps_its_patches(#[values(false, true)] patched: bool) -> VortexRes
     let compressed = assert_roundtrip(&compressor, &input)?;
 
     let alp = if patched {
-        compressed
+        let patched = compressed
             .as_opt::<Patched>()
-            .ok_or_else(|| vortex_err!("expected Patched, got {}", compressed.encoding_id()))?
-            .inner()
-            .clone()
+            .ok_or_else(|| vortex_err!("expected Patched, got {}", compressed.encoding_id()))?;
+        // Every patch value is PI.
+        assert!(
+            patched.patch_values().is::<Constant>(),
+            "{}",
+            patched.patch_values().encoding_id()
+        );
+        assert!(
+            patched.patch_indices().is::<BitPacked>(),
+            "{}",
+            patched.patch_indices().encoding_id()
+        );
+        patched.inner().clone()
     } else {
         compressed
     };
