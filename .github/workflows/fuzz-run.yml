@@ -200,7 +200,7 @@ jobs:
       # Minimizing corpus nightly is not enough, otherwise we mostly time out
       # on corpus merge and restart without any corpus at all.
       - name: Minimize corpus
-        if: startsWith(inputs.fuzz_target, 'file_scan_expr')
+        if: startsWith(inputs.fuzz_target, 'file_scan_expr') || inputs.fuzz_target == 'array_ops'
         env:
           MAX_CORPUS_FILES: 2000
           MINIMIZE_DEADLINE: 600

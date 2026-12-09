@@ -65,7 +65,7 @@ start_fuzzer() {
     timeout --signal=INT --kill-after=60 "$((budget + 480))" \
     "$GITHUB_WORKSPACE/fuzz-binaries/$FUZZ_TARGET" "$CORPUS_DIR" \
     "${FORK_FLAGS[@]}" "-max_total_time=$budget" "-rss_limit_mb=${RSS_LIMIT_MB:-2048}" \
-    -print_final_stats=1 "${FUZZ_FLAGS[@]}" \
+    -print_final_stats=1 -print_funcs=0 "${FUZZ_FLAGS[@]}" \
     -artifact_prefix="$ARTIFACTS/" \
     "$@" > >(tee -a fuzz_output.log) 2>&1 &
   FUZZ_PID=$!
