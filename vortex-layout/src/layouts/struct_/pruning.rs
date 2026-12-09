@@ -188,6 +188,7 @@ mod tests {
     use crate::sequence::SendableSequentialStream;
     use crate::sequence::SequenceId;
     use crate::sequence::SequencePointer;
+    use crate::sequence::SequentialChunk;
     use crate::sequence::SequentialStreamAdapter;
     use crate::sequence::SequentialStreamExt as _;
     use crate::test::new_session;
@@ -362,7 +363,7 @@ mod tests {
             let stream_chunks = chunks
                 .clone()
                 .into_iter()
-                .map(move |chunk| Ok((sequence_id.advance(), chunk)));
+                .map(move |chunk| Ok(SequentialChunk::fully_defined(sequence_id.advance(), chunk)));
             let layout = strategy
                 .write_stream(
                     ArrayContext::empty().into(),

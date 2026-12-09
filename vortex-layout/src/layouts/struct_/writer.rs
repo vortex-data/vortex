@@ -45,6 +45,7 @@ use crate::layouts::struct_::normalize::normalize_field;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
@@ -128,10 +129,9 @@ impl LayoutStrategy for StructStrategy {
         // StructLayout.
         if struct_dtype.nfields() == 0 && !is_nullable {
             let row_count = stream
-                .try_fold(
-                    0u64,
-                    |acc, (_, arr)| async move { Ok(acc + arr.len() as u64) },
-                )
+                .try_fold(0u64, |acc, chunk| async move {
+                    Ok(acc + chunk.array().len() as u64)
+                })
                 .await?;
             return Ok(StructLayout::new(row_count, dtype, vec![]).into_layout());
         }
@@ -139,7 +139,7 @@ impl LayoutStrategy for StructStrategy {
         // stream<struct_chunk> -> stream<vec<column_chunk>>
         let columns_session = session.clone();
         let columns_vec_stream = stream.map(move |chunk| {
-            let (sequence_id, chunk) = chunk?;
+            let (sequence_id, chunk, _) = chunk?.into_parts();
             let mut sequence_pointer = sequence_id.descend();
             let mut ctx = columns_session.create_execution_ctx();
             let struct_chunk = chunk.execute::<StructArray>(&mut ctx)?;
@@ -149,11 +149,17 @@ impl LayoutStrategy for StructStrategy {
             let mut columns =
                 Vec::with_capacity(struct_chunk.names().len() + usize::from(is_nullable));
             if is_nullable {
-                columns.push((sequence_pointer.advance(), visible.clone().into_array()));
+                columns.push(SequentialChunk::fully_defined(
+                    sequence_pointer.advance(),
+                    visible.clone().into_array(),
+                ));
             }
             for field in struct_chunk.iter_unmasked_fields() {
                 let field = normalize_field(field.clone(), &visible, &mut ctx)?;
-                columns.push((sequence_pointer.advance(), field));
+                columns.push(SequentialChunk::fully_defined(
+                    sequence_pointer.advance(),
+                    field,
+                ));
             }
 
             Ok(columns)
