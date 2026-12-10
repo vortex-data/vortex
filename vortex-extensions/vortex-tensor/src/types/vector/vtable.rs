@@ -78,7 +78,7 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::dtype::extension::ExtDTypePlugin;
+    use vortex_array::dtype::extension::ExtPlugin;
 
     use crate::types::vector::Vector;
 

@@ -35,7 +35,7 @@ mod tests {
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::dtype::extension::ExtDType;
-    use vortex_array::dtype::extension::ExtDTypePlugin;
+    use vortex_array::dtype::extension::ExtPlugin;
     use vortex_array::dtype::extension::ExtVTable;
     use vortex_array::validity::Validity;
     use vortex_arrow::test_harness::check_generated;
