@@ -488,7 +488,8 @@ mod tests {
         Arc::new(ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
+            ZonedLayoutOptions::default()
+                .with_default_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
         ))
     }
 
@@ -595,7 +596,8 @@ mod tests {
                 Arc::new(ZonedStrategy::new(
                     list_layout.with_elements(zoned_leaf()),
                     Arc::clone(&flat),
-                    ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
+                    ZonedLayoutOptions::default()
+                        .with_default_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
                 )) as Arc<dyn LayoutStrategy>
             });
         let (layout, segments) = write_blocking(strategy, array)?;
@@ -649,7 +651,8 @@ mod tests {
         let per_list = ZoneMapOptions::new(zone_len(2), [null_count.clone()]);
         let per_element = ZoneMapOptions::new(zone_len(4), [max.clone()]);
         let elements = FieldPath::from_name("tags").push(Field::ElementType);
-        let options = ZonedLayoutOptions::with_zone_len(zone_len(3))
+        let options = ZonedLayoutOptions::default()
+            .with_default_zone_len(zone_len(3))
             .override_zone_maps_for_field(FieldPath::from_name("tags"), [per_list])
             .override_zone_maps_for_field(elements, [per_element]);
         let leaf = ZonedStrategy::new(

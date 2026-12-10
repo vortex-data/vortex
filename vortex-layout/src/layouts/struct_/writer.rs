@@ -314,7 +314,8 @@ mod tests {
         Arc::new(ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
+            ZonedLayoutOptions::default()
+                .with_default_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
         ))
     }
 
@@ -492,7 +493,8 @@ mod tests {
         )?;
         let array = StructArray::try_from_iter([("c", nested.into_array())])?;
         let zone_len = NonZeroU32::new(3).vortex_expect("non zero");
-        let options = ZonedLayoutOptions::with_zone_len(zone_len)
+        let options = ZonedLayoutOptions::default()
+            .with_default_zone_len(zone_len)
             .override_zone_maps_for_field(FieldPath::from_name("c"), []);
         let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),

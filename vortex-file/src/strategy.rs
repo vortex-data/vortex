@@ -299,7 +299,7 @@ impl WriteStrategyBuilder {
             probe_compressor,
         );
 
-        let zoned = ZonedLayoutOptions::with_zone_len(self.row_block_size);
+        let zoned = ZonedLayoutOptions::default().with_default_zone_len(self.row_block_size);
 
         // 2. calculate stats for each row group
         let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());

@@ -70,8 +70,9 @@ type DTypeMatcher = dyn Fn(&DType) -> bool + Send + Sync;
 /// A column gets the zone maps set for its field path with
 /// [`Self::override_zone_maps_for_field`], or else those of the last
 /// [`Self::override_zone_maps_for_type`] that matches its dtype, or else the default ones, which
-/// are [`default_zone_maps`] unless [`Self::override_default_zone_maps_with`] replaces them. An
-/// empty list writes no zone map, and neither does a zone map with no aggregates.
+/// are [`default_zone_maps`] with 8,192-row zones unless [`Self::with_default_zone_len`] or
+/// [`Self::override_default_zone_maps_with`] replaces them. An empty list writes no zone map, and
+/// neither does a zone map with no aggregates.
 ///
 /// The aggregates of a chosen zone map are not filtered by dtype: a write fails for a column
 /// whose dtype one of them has no state for, rather than leaving it out. An aggregate that has no
@@ -124,7 +125,13 @@ pub struct ZonedLayoutOptions {
 impl Default for ZonedLayoutOptions {
     /// [`default_zone_maps`] with 8,192-row zones for every column.
     fn default() -> Self {
-        Self::with_zone_len(DEFAULT_ZONE_LEN)
+        Self {
+            default_chooser: Arc::new(|dtype| default_zone_maps(dtype, DEFAULT_ZONE_LEN)),
+            type_overrides: Vec::new(),
+            field_overrides: HashMap::new(),
+            concurrency: NonZeroUsize::new(get_available_parallelism().unwrap_or(1))
+                .unwrap_or(NonZeroUsize::MIN),
+        }
     }
 }
 
@@ -138,15 +145,13 @@ impl Debug for ZonedLayoutOptions {
 }
 
 impl ZonedLayoutOptions {
-    /// [`default_zone_maps`] with `zone_len`-row zones for every column.
-    pub fn with_zone_len(zone_len: NonZeroU32) -> Self {
-        Self {
-            default_chooser: Arc::new(move |dtype| default_zone_maps(dtype, zone_len)),
-            type_overrides: Vec::new(),
-            field_overrides: HashMap::new(),
-            concurrency: NonZeroUsize::new(get_available_parallelism().unwrap_or(1))
-                .unwrap_or(NonZeroUsize::MIN),
-        }
+    /// Give the columns that no override covers [`default_zone_maps`] with `zone_len`-row zones.
+    ///
+    /// This is [`Self::override_default_zone_maps_with`] with that choice, so whichever of the
+    /// two is called last sets the default zone maps. It does not change the zone length of an
+    /// override by dtype or by field path.
+    pub fn with_default_zone_len(self, zone_len: NonZeroU32) -> Self {
+        self.override_default_zone_maps_with(move |dtype| default_zone_maps(dtype, zone_len))
     }
 
     /// Write `zone_maps` for the columns whose dtype satisfies `matches`, and leave the zone
@@ -846,7 +851,7 @@ mod tests {
 
     /// Options that write the default zone map of `zone_len`-row zones for every column.
     fn zoned(zone_len: u32) -> ZonedLayoutOptions {
-        ZonedLayoutOptions::with_zone_len(self::zone_len(zone_len))
+        ZonedLayoutOptions::default().with_default_zone_len(self::zone_len(zone_len))
     }
 
     /// Builds the rows in a range of a test column.

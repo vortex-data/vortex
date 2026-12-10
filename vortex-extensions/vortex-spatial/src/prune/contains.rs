@@ -364,7 +364,7 @@ mod tests {
                 ZonedLayoutOptions::default()
                     .override_default_zone_maps_with(move |_| vec![bounds.clone()])
             } else {
-                ZonedLayoutOptions::with_zone_len(zone_len)
+                ZonedLayoutOptions::default().with_default_zone_len(zone_len)
             };
             let strategy = RepartitionStrategy::new(
                 ZonedStrategy::new(

@@ -349,7 +349,7 @@ mod tests {
             let zoned = ZonedStrategy::new(
                 ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                 FlatLayoutStrategy::default(),
-                ZonedLayoutOptions::with_zone_len(
+                ZonedLayoutOptions::default().with_default_zone_len(
                     NonZeroU32::new(u32::try_from(CHUNK_ROWS)?).unwrap_or(NonZeroU32::MIN),
                 ),
             );
