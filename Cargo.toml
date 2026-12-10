@@ -66,6 +66,7 @@ members = [
     "encodings/parquet-variant",
     "encodings/onpair",
     "encodings/elias-fano",
+    "encodings/float-mult",
     # Extensions
     "vortex-extensions/vortex-enum",
     "vortex-extensions/vortex-json",
@@ -326,6 +327,7 @@ vortex-error = { version = "0.1.0", path = "./vortex-error", default-features = 
 vortex-expr = { version = "0.1.0", path = "./vortex-expr", default-features = false }
 vortex-fastlanes = { version = "0.1.0", path = "./encodings/fastlanes", default-features = false }
 vortex-file = { version = "0.1.0", path = "./vortex-file", default-features = false }
+vortex-float-mult = { version = "0.1.0", path = "./encodings/float-mult", default-features = false }
 vortex-fsst = { version = "0.1.0", path = "./encodings/fsst", default-features = false }
 vortex-functions = { version = "0.1.0", path = "./vortex-functions", default-features = false }
 # Path-only: a test-only, unpublished crate, stripped from published dev-dependencies.

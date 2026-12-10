@@ -11054,6 +11054,7 @@ dependencies = [
  "vortex-expr",
  "vortex-fastlanes",
  "vortex-file",
+ "vortex-float-mult",
  "vortex-fsst",
  "vortex-functions",
  "vortex-io",
@@ -11330,6 +11331,7 @@ dependencies = [
  "vortex-elias-fano",
  "vortex-error",
  "vortex-fastlanes",
+ "vortex-float-mult",
  "vortex-fsst",
  "vortex-mask",
  "vortex-onpair",
@@ -11865,6 +11867,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-fastlanes",
+ "vortex-float-mult",
  "vortex-fsst",
  "vortex-functions",
  "vortex-io",
@@ -11882,6 +11885,19 @@ dependencies = [
  "vortex-utils",
  "vortex-zigzag",
  "vortex-zstd",
+]
+
+[[package]]
+name = "vortex-float-mult"
+version = "0.1.0"
+dependencies = [
+ "prost 0.14.6",
+ "rstest",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-session",
+ "vortex-utils",
 ]
 
 [[package]]

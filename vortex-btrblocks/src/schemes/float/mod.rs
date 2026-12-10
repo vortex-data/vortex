@@ -5,6 +5,7 @@
 
 mod alp;
 mod alprd;
+mod float_mult;
 mod rle;
 mod sparse;
 
@@ -13,6 +14,8 @@ mod pco;
 
 pub use alp::ALPScheme;
 pub use alprd::ALPRDScheme;
+pub use float_mult::FLOAT_MULT_SCHEME;
+pub use float_mult::FloatMultScheme;
 #[cfg(feature = "pco")]
 pub use pco::PcoScheme;
 pub use rle::FloatRLEScheme;

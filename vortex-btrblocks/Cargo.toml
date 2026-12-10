@@ -30,6 +30,7 @@ vortex-edition = { workspace = true }
 vortex-elias-fano = { workspace = true }
 vortex-error = { workspace = true }
 vortex-fastlanes = { workspace = true }
+vortex-float-mult = { workspace = true }
 vortex-fsst = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-onpair = { workspace = true }

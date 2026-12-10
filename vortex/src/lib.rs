@@ -356,6 +356,12 @@ pub mod encodings {
         pub use vortex_fastlanes::*;
     }
 
+    /// Lossless floating-point multiplier split encoding.
+    pub mod float_mult {
+        #[doc(no_inline)]
+        pub use vortex_float_mult::*;
+    }
+
     /// Fast Static Symbol Table string encoding.
     pub mod fsst {
         #[doc(no_inline)]

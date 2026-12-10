@@ -202,6 +202,7 @@ pub fn register_default_encodings(session: &VortexSession) {
     vortex_datetime_parts::initialize(session);
     vortex_decimal_byte_parts::initialize(session);
     vortex_fastlanes::initialize(session);
+    vortex_float_mult::initialize(session);
     vortex_sequence::initialize(session);
     vortex_sparse::initialize(session);
 

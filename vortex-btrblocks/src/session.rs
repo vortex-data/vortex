@@ -78,6 +78,7 @@ impl Default for CompressionSession {
             ////////////////////////////////////////////////////////////////////////////////////
             &float::ALPScheme,
             &float::ALPRDScheme,
+            &float::FLOAT_MULT_SCHEME,
             &float::FloatDictScheme,
             &float::NullDominatedSparseScheme,
             &float::FloatRLEScheme,

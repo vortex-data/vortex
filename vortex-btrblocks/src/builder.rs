@@ -84,6 +84,7 @@ impl CompressionMode {
                     boolean::BoolSparseScheme.id(),
                     integer::SparseScheme.id(),
                     integer::IntRLEScheme.id(),
+                    float::FLOAT_MULT_SCHEME.id(),
                     float::FloatRLEScheme.id(),
                     float::NullDominatedSparseScheme.id(),
                     string::NullDominatedSparseScheme.id(),
