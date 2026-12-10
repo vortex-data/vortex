@@ -106,6 +106,17 @@ impl ExecuteParentKernel<Variant> for VariantGetKernel {
                     .dtype()
                     .is_some_and(|dtype| !dtype.is_variant()))
         {
+            if is_core_always_null_variant(array.core_storage()) {
+                return execute_fallback_variant_get(
+                    VariantGetOptions::new(
+                        VariantPath::new(remaining.iter().cloned()),
+                        parent.options.dtype().cloned(),
+                    ),
+                    typed,
+                    ctx,
+                )
+                .map(Some);
+            }
             let typed_mask = typed.validity()?.execute_mask(typed.len(), ctx)?;
             if typed_mask.all_false() {
                 return make_fallback(ctx).map(Some);
@@ -191,6 +202,11 @@ impl ExecuteParentKernel<Variant> for VariantGetKernel {
             return scatter_absent(typed, complete, incomplete, ctx).map(Some);
         }
 
+        // When core storage holds only null variants, no absent row can come from core.
+        if is_core_always_null_variant(array.core_storage()) {
+            return convert_typed(typed, parent.dtype(), ctx).map(Some);
+        }
+
         // Null typed rows are not necessarily missing from the logical variant value;
         // fill those rows from core storage and keep valid typed rows unchanged.
         let typed_mask = typed.validity()?.execute_mask(typed.len(), ctx)?;
@@ -205,6 +221,19 @@ impl ExecuteParentKernel<Variant> for VariantGetKernel {
     }
 }
 
+/// Returns true when `core` is a constant null or constant null-variant, so no absent shredded row
+/// can have a fallback value in core storage.
+fn is_core_always_null_variant(core: &ArrayRef) -> bool {
+    let Some(c) = core.as_constant() else {
+        return false;
+    };
+    if c.is_null() {
+        return true;
+    }
+    c.as_variant_opt()
+        .is_some_and(|v| v.value().is_none_or(|inner| inner.is_null()))
+}
+
 /// Fills the rows of `extracted` that `present` marks absent from the shredded child, with the
 /// extraction of the whole path from `core`. When no absent row holds a value there, `extracted`
 /// is returned as it is.
@@ -215,7 +244,7 @@ fn fill_absent_from_core(
     options: &VariantGetOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    if present.all_true() {
+    if present.all_true() || is_core_always_null_variant(core) {
         return Ok(extracted);
     }
 
@@ -864,6 +893,38 @@ mod tests {
             Validity::AllValid,
         )?;
         assert_arrays_eq!(actual, expected.into_array(), &mut ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::null_scalar(
+        Scalar::null(DType::Variant(Nullability::Nullable)),
+        [None, None, None],
+    )]
+    #[case::variant_null(
+        Scalar::variant(Scalar::null(DType::Null)),
+        [Some(10i32), None, Some(30)],
+    )]
+    #[case::nullable_variant_null(
+        Scalar::variant(Scalar::null(DType::Null)).into_nullable(),
+        [Some(10i32), None, Some(30)],
+    )]
+    fn skips_core_fallback_when_core_is_constant_null_variant(
+        #[case] core_scalar: Scalar,
+        #[case] expected: [Option<i32>; 3],
+    ) -> VortexResult<()> {
+        let typed = PrimitiveArray::from_option_iter([Some(10i32), None, Some(30)]).into_array();
+        let core = ConstantArray::new(core_scalar, 3).into_array();
+        let array = shredded("x", typed, core)?;
+
+        let actual = execute(array, VariantPath::field("x"), Some(nullable_i32()))?;
+
+        let mut ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(
+            actual,
+            PrimitiveArray::from_option_iter(expected).into_array(),
+            &mut ctx
+        );
         Ok(())
     }
 }
