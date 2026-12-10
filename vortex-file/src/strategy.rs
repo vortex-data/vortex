@@ -133,7 +133,6 @@ pub struct WriteStrategyBuilder {
     ///
     /// [`ListLayoutStrategy`]: vortex_layout::layouts::list::writer::ListLayoutStrategy
     use_list_layout: bool,
-    zoned: Option<ZonedLayoutOptions>,
 }
 
 impl WriteStrategyBuilder {
@@ -154,34 +153,15 @@ impl WriteStrategyBuilder {
             use_list_layout: session
                 .enabled_component_ids(ComponentKind::Layout)
                 .contains(&List.id()),
-            zoned: None,
         }
     }
 
-    /// Override the row block size used for row repartitioning and, unless
-    /// [`Self::with_zoned_layout_options`] is set, the zone length of zoned statistics.
+    /// Override the row block size used for row repartitioning and zoned statistics.
     ///
     /// Larger blocks reduce footer/statistics overhead. Smaller blocks can improve pruning and
     /// random-access locality.
     pub fn with_row_block_size(mut self, row_block_size: usize) -> Self {
         self.row_block_size = row_block_size;
-        self
-    }
-
-    /// Override the zone maps written for each column.
-    ///
-    /// By default every column gets one zone map of [`Self::with_row_block_size`] rows holding the
-    /// default pruning aggregates, as [`ZonedLayoutOptions::with_zone_len`] chooses them. Field
-    /// paths are matched after the root struct is split into columns, as for
-    /// [`Self::with_field_writer`].
-    ///
-    /// These options replace that default as a whole, zone length included:
-    /// [`ZonedLayoutOptions::default`] has 8,192-row zones whatever the row block size is.
-    ///
-    /// A write that permits only the legacy `vortex.stats` layout writes one zone per row block,
-    /// so it fails for a column whose zone length is not the row block size.
-    pub fn with_zoned_layout_options(mut self, zoned: ZonedLayoutOptions) -> Self {
-        self.zoned = Some(zoned);
         self
     }
 
@@ -318,11 +298,9 @@ impl WriteStrategyBuilder {
         );
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
-        let zoned = self.zoned.unwrap_or_else(|| {
-            // A zone is at most `u32::MAX` rows, so a longer row block spans several zones.
-            let zone_len = NonZeroU32::try_from(row_block_size).unwrap_or(NonZeroU32::MAX);
-            ZonedLayoutOptions::with_zone_len(zone_len)
-        });
+        // A zone is at most `u32::MAX` rows, so a longer row block spans several zones.
+        let zone_len = NonZeroU32::try_from(row_block_size).unwrap_or(NonZeroU32::MAX);
+        let zoned = ZonedLayoutOptions::with_zone_len(zone_len);
 
         // 2. calculate stats for each row group
         let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());
