@@ -23,6 +23,7 @@ use pyo3::prelude::*;
 use vortex::array::ArrayRef;
 use vortex::array::IntoArray;
 use vortex::array::arrays::ChunkedArray;
+use vortex::array::iter::ArrayIteratorAdapter;
 use vortex::dtype::DType;
 use vortex::error::VortexError;
 use vortex::error::VortexResult;
@@ -61,14 +62,9 @@ pub(super) fn from_arrow(obj: &Borrowed<'_, '_, PyAny>) -> PyVortexResult<PyArra
 
     if obj.is_instance(table_class(py)?)? {
         let stream = RecordBatchStreamReader::from_pyarrow(obj)?;
-        let (dtype, chunks) = import_record_batches(stream)?;
-        let expected_nchunks = chunks.size_hint().0;
-        let array = chunks.process_results(|chunks| {
-            // SAFETY: import_record_batches verifies that every converted batch has dtype.
-            unsafe { ChunkedArray::new_unchecked_sized(chunks, dtype, expected_nchunks) }
-        })?;
+        let array = import_record_batches(stream)?.into_array()?;
 
-        return Ok(PyArrayRef::from(array.into_array()));
+        return Ok(PyArrayRef::from(array));
     }
 
     Err(PyValueError::new_err("Cannot convert object to Vortex array").into())
@@ -96,39 +92,33 @@ fn import_chunked_array(obj: &Borrowed<'_, '_, PyAny>) -> PyVortexResult<PyArray
     let chunks = arrow_chunks
         .into_iter()
         .map(|array| session().arrow().from_arrow_array(array, &field));
-    let (dtype, chunks) = with_chunk_dtype(declared, chunks, || {
+    let imported = ArrowChunks::resolve_dtype(declared, chunks, || {
         Err(PyValueError::new_err("Cannot import an ordered dictionary without any chunks").into())
     })?;
 
-    let expected_nchunks = chunks.size_hint().0;
-    let array = chunks.process_results(|chunks| {
-        // SAFETY: with_chunk_dtype verifies that every converted chunk has dtype.
-        unsafe { ChunkedArray::new_unchecked_sized(chunks, dtype, expected_nchunks) }
-    })?;
-
-    Ok(PyArrayRef::from(array.into_array()))
+    Ok(PyArrayRef::from(imported.into_array()?))
 }
 
 /// Imports a stream of Arrow record batches and resolves its Vortex dtype. Ordered dictionaries
 /// take their variants from the first batch, or from Polars metadata if the stream has no batches.
 pub(crate) fn import_record_batches(
     stream: RecordBatchStreamReader,
-) -> PyVortexResult<(
-    DType,
-    impl Iterator<Item = VortexResult<ArrayRef>> + Send + 'static,
-)> {
+) -> PyVortexResult<ArrowChunks<impl Iterator<Item = VortexResult<ArrayRef>> + Send>> {
     let schema = stream.schema();
     let declared = (!schema_has_ordered_dictionary(&schema))
         .then(|| session().arrow().from_arrow_schema(&schema))
         .transpose()
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let batches = stream.map(|batch| {
+    // The stream reader gives every batch the stream's schema.
+    let stream_schema = Arc::clone(&schema);
+    let batches = stream.map(move |batch| {
         let batch = batch.map_err(VortexError::from)?;
-        let schema = batch.schema();
-        session().arrow().from_arrow_record_batch(batch, &schema)
+        session()
+            .arrow()
+            .from_arrow_record_batch(batch, &stream_schema)
     });
 
-    with_chunk_dtype(declared, batches, move || {
+    ArrowChunks::resolve_dtype(declared, batches, move || {
         dtype_from_empty_polars_stream(&schema)
     })
 }
@@ -245,36 +235,61 @@ fn child_has_ordered_dictionary(data_type: &DataType) -> bool {
     }
 }
 
-/// Returns the dtype of the imported `chunks`, and the chunks, each checked to have that dtype.
-///
-/// The dtype is `declared` if the Arrow type gives it. An ordered dictionary of strings, such as
-/// a Polars `Enum`, imports as `vortex.enum`. With no `declared` dtype, take it from the first
-/// chunk's dictionary values. Only call `empty_dtype` if there are no chunks.
-fn with_chunk_dtype(
-    declared: Option<DType>,
-    mut chunks: impl Iterator<Item = VortexResult<ArrayRef>>,
-    empty_dtype: impl FnOnce() -> PyVortexResult<DType>,
-) -> PyVortexResult<(DType, impl Iterator<Item = VortexResult<ArrayRef>>)> {
-    let (dtype, first) = if let Some(dtype) = declared {
-        (dtype, None)
-    } else if let Some(first) = chunks.next().transpose()? {
-        (first.dtype().clone(), Some(first))
-    } else {
-        (empty_dtype()?, None)
-    };
-    check_arrow_import_dtype(&dtype)?;
+/// Imported Arrow chunks with one resolved Vortex dtype.
+pub(crate) struct ArrowChunks<I> {
+    dtype: DType,
+    /// Every successful item has exactly `dtype`.
+    chunks: I,
+}
 
-    let expected = dtype.clone();
-    let chunks = first.map(Ok).into_iter().chain(chunks).map(move |chunk| {
-        let chunk = chunk?;
-        vortex_ensure_eq!(
-            chunk.dtype(),
-            &expected,
-            "Every Arrow batch must import with the same dtype, so an ordered dictionary must \
-             have the same dictionary values in every batch"
-        );
-        Ok(chunk)
-    });
+impl<I: Iterator<Item = VortexResult<ArrayRef>>> ArrowChunks<I> {
+    /// An Arrow schema leaves ordered dictionary variants unspecified. Read the first chunk to
+    /// resolve them, and consult the empty input's metadata only if there is no chunk.
+    fn resolve_dtype(
+        declared: Option<DType>,
+        mut chunks: I,
+        empty_dtype: impl FnOnce() -> PyVortexResult<DType>,
+    ) -> PyVortexResult<ArrowChunks<impl Iterator<Item = VortexResult<ArrayRef>>>> {
+        let (dtype, first) = if let Some(dtype) = declared {
+            (dtype, None)
+        } else if let Some(first) = chunks.next().transpose()? {
+            (first.dtype().clone(), Some(first))
+        } else {
+            (empty_dtype()?, None)
+        };
+        check_arrow_import_dtype(&dtype)?;
 
-    Ok((dtype, chunks))
+        let expected = dtype.clone();
+        let checked_chunks = chunks.map(move |chunk| {
+            let chunk = chunk?;
+            vortex_ensure_eq!(
+                chunk.dtype(),
+                &expected,
+                "Every Arrow batch must import with the same dtype, so an ordered dictionary must \
+                 have the same dictionary values in every batch"
+            );
+
+            Ok(chunk)
+        });
+        let chunks = first.map(Ok).into_iter().chain(checked_chunks);
+
+        Ok(ArrowChunks { dtype, chunks })
+    }
+
+    fn into_array(self) -> VortexResult<ArrayRef> {
+        let Self { dtype, chunks } = self;
+        let chunk_capacity = chunks.size_hint().0;
+        let array = chunks.process_results(|chunks| {
+            // SAFETY: resolve_dtype takes dtype from the prefetched chunk when present and
+            // checks every other chunk against dtype before process_results yields it.
+            unsafe { ChunkedArray::new_unchecked_sized(chunks, dtype, chunk_capacity) }
+        })?;
+
+        Ok(array.into_array())
+    }
+
+    /// Streams the chunks without collecting them into an array.
+    pub(crate) fn into_array_iterator(self) -> ArrayIteratorAdapter<I> {
+        ArrayIteratorAdapter::new(self.dtype, self.chunks)
+    }
 }

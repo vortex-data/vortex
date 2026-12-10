@@ -22,15 +22,17 @@ def test_array_with_nulls() -> None:
     assert arr.to_arrow_array() == a
 
 
-def test_ordered_dictionary_array_round_trip() -> None:
+@pytest.mark.parametrize("chunked", [False, True], ids=["array", "chunked"])
+def test_ordered_dictionary_array_round_trip(chunked: bool) -> None:
     indices = pa.array([0, None, 2], type=pa.int8())
     column = pa.DictionaryArray.from_arrays(indices, pa.array(["b", "c", "a"]), ordered=True)
 
-    arr = vortex.array(column)
+    arrow = pa.chunked_array([column[:1], column[1:]]) if chunked else column
+    arr = vortex.array(arrow)
 
     assert isinstance(arr.dtype, vortex.ExtensionDType)
     assert arr.dtype.is_nullable()
-    exported = arr.to_arrow_array()
+    exported = arr.to_arrow_array(combine_chunks=True)
     assert isinstance(exported, pa.DictionaryArray)
     assert exported.type.ordered
     assert exported.dictionary.to_pylist() == ["b", "c", "a"]

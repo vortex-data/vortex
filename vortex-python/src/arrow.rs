@@ -177,52 +177,39 @@ impl ToPyArrow for Schema {
     }
 }
 
-/// Import an array and its root field. The field retains flags such as dictionary ordering
-/// that are absent from the array data.
+/// Imports a PyArrow array with its root field, which retains flags such as dictionary ordering.
 pub(crate) fn array_data_and_field_from_pyarrow(
     value: &Borrowed<'_, '_, PyAny>,
 ) -> PyResult<(ArrayData, Field)> {
     let py = value.py();
-    if !value.hasattr(intern!(py, "__arrow_c_array__"))? {
-        return Err(PyValueError::new_err(
-            "Expected __arrow_c_array__ attribute to be set.",
-        ));
+    let array_class = array_class(py)?;
+    if !value.get_type().is_subclass(array_class)? {
+        return Err(PyTypeError::new_err("Expected a pyarrow.Array"));
     }
 
-    let tuple = value.getattr(intern!(py, "__arrow_c_array__"))?.call0()?;
+    // Call PyArrow's exporter directly so a Python override cannot supply the C pointers.
+    let capsules = array_class.call_method1(intern!(py, "__arrow_c_array__"), (value,))?;
+    let (schema_capsule, array_capsule): (Bound<'_, PyCapsule>, Bound<'_, PyCapsule>) =
+        capsules.extract()?;
 
-    if !tuple.is_instance_of::<PyTuple>() {
-        return Err(PyTypeError::new_err(
-            "Expected __arrow_c_array__ to return a tuple.",
-        ));
-    }
-
-    let schema_capsule = tuple.get_item(0)?;
-    let schema_capsule = schema_capsule.cast::<PyCapsule>()?;
-    let array_capsule = tuple.get_item(1)?;
-    let array_capsule = array_capsule.cast::<PyCapsule>()?;
-
-    // SAFETY: The Arrow PyCapsule protocol requires a capsule named "arrow_schema" to hold a
-    // valid ArrowSchema. The capsule remains alive while schema is borrowed.
-    let schema = unsafe {
-        schema_capsule
-            .pointer_checked(Some(SCHEMA_NAME))?
-            .cast::<FFI_ArrowSchema>()
-            .as_ref()
-    };
+    let schema_ptr = schema_capsule
+        .pointer_checked(Some(SCHEMA_NAME))?
+        .cast::<FFI_ArrowSchema>();
+    // SAFETY: PyArrow exported a valid ArrowSchema in this capsule, which remains alive
+    // while Field::try_from reads it.
+    let schema = unsafe { schema_ptr.as_ref() };
     let field = Field::try_from(schema).map_err(to_py_err)?;
 
     let array_ptr = array_capsule
         .pointer_checked(Some(ARRAY_NAME))?
-        .cast::<FFI_ArrowArray>()
-        .as_ptr();
+        .cast::<FFI_ArrowArray>();
 
-    // SAFETY: The Arrow PyCapsule protocol transfers ownership from the "arrow_array" capsule
-    // returned by __arrow_c_array__. This is the first consumer of this capsule.
-    let array = unsafe { FFI_ArrowArray::from_raw(array_ptr) };
-    // SAFETY: PyArrow exported the array and its matching schema in the same call.
-    let data = unsafe { ffi::from_ffi_and_data_type(array, field.data_type().clone()) }
-        .map_err(to_py_err)?;
+    // SAFETY: PyArrow created this live, aligned ArrowArray for this call. No other consumer
+    // has access to the capsule, so from_raw can replace its contents and take ownership.
+    let array = unsafe { FFI_ArrowArray::from_raw(array_ptr.as_ptr()) };
+    let data_type = field.data_type().clone();
+    // SAFETY: The array and its data type come from the same PyArrow export.
+    let data = unsafe { ffi::from_ffi_and_data_type(array, data_type) }.map_err(to_py_err)?;
 
     Ok((data, field))
 }

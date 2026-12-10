@@ -18,7 +18,6 @@ use vortex::array::ArrayRef;
 use vortex::array::Canonical;
 use vortex::array::IntoArray;
 use vortex::array::iter::ArrayIterator;
-use vortex::array::iter::ArrayIteratorAdapter;
 use vortex::array::iter::ArrayIteratorExt;
 use vortex::buffer::Buffer;
 use vortex::compressor::BtrBlocksCompressorBuilder;
@@ -576,13 +575,16 @@ fn write_inner<'py>(
     Ok(())
 }
 
-/// Write input with a known dtype. Prefer to leave Python readers unconsumed until the writer
-/// opens, unless an ordered dictionary needs its first batch to resolve the dtype.
+/// Write input whose dtype is known before the writer opens.
 enum WriteInput<'py> {
     PyIter(Bound<'py, PyArrayIterator>),
     Array(ArrayRef),
-    Arrow(Bound<'py, PyAny>, DType),
-    /// The Arrow stream was already imported to resolve the dictionary variants.
+    /// Its schema gives the dtype, so the reader need not be consumed yet.
+    DeferredArrow {
+        object: Bound<'py, PyAny>,
+        dtype: DType,
+    },
+    /// Its dtype depends on ordered dictionary values that aren't in the schema.
     ImportedArrow(Box<dyn ArrayIterator + Send>),
 }
 
@@ -615,7 +617,10 @@ impl<'py> WriteInput<'py> {
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
             check_arrow_import_dtype(&dtype)?;
 
-            return Ok(Self::Arrow(ob.clone(), dtype));
+            return Ok(Self::DeferredArrow {
+                object: ob.clone(),
+                dtype,
+            });
         }
 
         Err(PyTypeError::new_err(
@@ -628,7 +633,7 @@ impl<'py> WriteInput<'py> {
         match self {
             Self::PyIter(py_iter) => py_iter.get().dtype(),
             Self::Array(array) => array.dtype(),
-            Self::Arrow(_, dtype) => dtype,
+            Self::DeferredArrow { dtype, .. } => dtype,
             Self::ImportedArrow(iter) => iter.dtype(),
         }
     }
@@ -647,20 +652,19 @@ impl<'py> WriteInput<'py> {
                 }))
             }
             Self::Array(array) => Ok(Box::new(array.to_array_iterator())),
-            Self::Arrow(ob, _) => arrow_stream_to_iterator(&ob.as_borrowed()),
+            Self::DeferredArrow { object, .. } => arrow_stream_to_iterator(&object.as_borrowed()),
             Self::ImportedArrow(iter) => Ok(iter),
         }
     }
 }
 
-/// Convert a validated PyArrow table or reader to a Vortex ArrayIterator using Arrow FFI streams.
 fn arrow_stream_to_iterator(
     ob: &Borrowed<'_, '_, PyAny>,
 ) -> PyVortexResult<Box<dyn ArrayIterator + Send>> {
     let arrow_stream = RecordBatchStreamReader::from_pyarrow(ob)?;
-    let (dtype, vortex_iter) = import_record_batches(arrow_stream)?;
+    let chunks = import_record_batches(arrow_stream)?;
 
-    Ok(Box::new(ArrayIteratorAdapter::new(dtype, vortex_iter)))
+    Ok(Box::new(chunks.into_array_iterator()))
 }
 
 #[cfg(test)]

@@ -547,7 +547,7 @@ impl PyVortexDataset {
         Arc::clone(&self_.schema).to_pyarrow(self_.py())
     }
 
-    /// The dtype of the dataset's rows.
+    /// The Vortex row type, including enum variants that are absent from the Arrow schema.
     #[getter]
     #[pyo3(name = "dtype")]
     fn dtype_(self_: PyRef<Self>) -> PyResult<Bound<PyDType>> {
