@@ -173,7 +173,7 @@ fn reopen(layout: &LayoutRef) -> VortexResult<LayoutRef> {
 }
 
 /// The metadata of a zone map that stores `stat` for zones of `zone_len` rows.
-fn zone_map_metadata(stat: Stat, zone_len: u64) -> VortexResult<ZoneMapMetadata> {
+fn zone_map_metadata(stat: Stat, zone_len: u32) -> VortexResult<ZoneMapMetadata> {
     let aggregate_fn =
         vortex_aggregates::stat_aggregate_fn(stat).vortex_expect("stat with an aggregate");
     Ok(ZoneMapMetadata {
@@ -266,7 +266,7 @@ fn a_trailing_child_is_ignored() -> VortexResult<()> {
     "does not have one row for each zone of 5 rows"
 )]
 fn a_malformed_v2_layout_is_rejected(
-    #[case] zone_maps: Vec<(Stat, u64)>,
+    #[case] zone_maps: Vec<(Stat, u32)>,
     #[case] tables: usize,
     #[case] expected: &str,
 ) -> VortexResult<()> {
