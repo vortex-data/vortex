@@ -51,6 +51,7 @@ use vortex_array::proto::expr as pb;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_expr::root;
@@ -277,6 +278,9 @@ impl ZonedLayout {
     ///
     /// Readers and plans prune with every zone map. A layout with several is written as
     /// `vortex.zoned.v2`, which readers of `vortex.zoned` do not read.
+    ///
+    /// Errors if a zone-map child does not have the dtype of its zone map's table, or one row for
+    /// each zone.
     pub(crate) fn try_new_with_zone_maps(
         data: LayoutRef,
         zone_maps: impl IntoIterator<Item = (LayoutRef, NonZeroUsize, Arc<[AggregateFnRef]>)>,
@@ -290,6 +294,11 @@ impl ZonedLayout {
             if zones.dtype() != zone_map.table_dtype() {
                 vortex_bail!("Invalid zone map layout: zones dtype does not match expected dtype");
             }
+            vortex_ensure_eq!(
+                zones.row_count(),
+                row_count.div_ceil(zone_len.get() as u64),
+                "Zone table does not have one row for each zone of {zone_len} rows"
+            );
 
             // Verify that every aggregate is serializable.
             aggregate_specs_from_fns(zone_map.aggregate_fns())?;
