@@ -43,11 +43,12 @@ impl CacheScope {
 
     pub(crate) fn matches(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::ObjectStore(a, p), Self::ObjectStore(b, q)) => {
-                p == q
-                    && a.upgrade()
-                        .zip(b.upgrade())
-                        .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b))
+            (Self::ObjectStore(store, prefix), Self::ObjectStore(other_store, other_prefix)) => {
+                prefix == other_prefix
+                    && store
+                        .upgrade()
+                        .zip(other_store.upgrade())
+                        .is_some_and(|(store, other_store)| Arc::ptr_eq(&store, &other_store))
             }
             (Self::ReaderFactory(a), Self::ReaderFactory(b)) => a
                 .upgrade()
