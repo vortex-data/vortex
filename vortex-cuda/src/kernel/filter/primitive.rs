@@ -7,21 +7,17 @@ use vortex::array::arrays::primitive::PrimitiveDataParts;
 use vortex::dtype::NativePType;
 use vortex::error::VortexResult;
 use vortex::mask::Mask;
-use vortex_cub::filter::CubFilterable;
-use vortex_cuda_driver::DeviceRepr;
 
 use crate::CudaExecutionCtx;
+use crate::filter::FilterElement;
 use crate::kernel::filter::filter_sized;
 
 /// Execute a filter operation over the primitive array on a GPU.
-pub(super) async fn filter_primitive<T>(
+pub(super) async fn filter_primitive<T: NativePType + FilterElement>(
     array: PrimitiveArray,
     mask: Mask,
     ctx: &mut CudaExecutionCtx,
-) -> VortexResult<Canonical>
-where
-    T: NativePType + DeviceRepr + CubFilterable + Send + Sync + 'static,
-{
+) -> VortexResult<Canonical> {
     let PrimitiveDataParts {
         buffer, validity, ..
     } = array.into_data_parts();
