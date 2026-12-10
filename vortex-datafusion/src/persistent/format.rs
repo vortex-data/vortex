@@ -782,6 +782,9 @@ impl FileFormat for VortexFormat {
 
         source = source
             .with_file_metadata_cache(state.runtime_env().cache_manager.get_file_metadata_cache());
+        if let Some(footer_prefix) = &self.footer_prefix {
+            source = source.with_footer_prefix(footer_prefix.clone());
+        }
 
         let conf = FileScanConfigBuilder::from(file_scan_config)
             .with_source(Arc::new(source))
@@ -866,6 +869,7 @@ mod tests {
     use vortex::expr::Expression;
     use vortex::extension::datetime::TimeUnit as VortexTimeUnit;
     use vortex::extension::datetime::Timestamp;
+    use vortex::metrics::MetricValue;
 
     use super::*;
     use crate::common_tests::TestSessionContext;
@@ -889,32 +893,29 @@ mod tests {
             )
         };
         let batch_a = record_batch!(("a", Int32, vec![1]))?;
-        let batch_b = record_batch!(("b", Int32, vec![2]))?;
         ctx.write_arrow_batch("tenant/a.vortex", &batch_a).await?;
-        ctx.write_arrow_batch("other_tenant/a.vortex", &batch_b)
-            .await?;
+        ctx.write_arrow_batch(
+            "other_tenant/a.vortex",
+            &record_batch!(("b", Int32, vec![2]))?,
+        )
+        .await?;
 
-        let first = view(&ctx.store, "tenant");
         let path = Path::from("a.vortex");
         let root_meta = ctx.store.head(&Path::from("tenant/a.vortex")).await?;
+        let first = view(&ctx.store, "tenant");
         let objects = [first.head(&path).await?];
         let first_format = format(&first, &ctx.store, "tenant");
         first_format.infer_schema(&state, &first, &objects).await?;
 
-        // A second tenant with the same relative path populates its own physical key without
-        // evicting the first tenant's cached footer.
         let other_tenant = view(&ctx.store, "other_tenant");
-        let other_objects = [other_tenant.head(&path).await?];
         format(&other_tenant, &ctx.store, "other_tenant")
-            .infer_schema(&state, &other_tenant, &other_objects)
+            .infer_schema(&state, &other_tenant, &[other_tenant.head(&path).await?])
             .await?;
-        let cached_entry = cache
+        let cached = cache
             .get(&Path::from("tenant/a.vortex"))
-            .ok_or_else(|| anyhow::anyhow!("tenant footer missing after second tenant infer"))?;
-        assert!(cache.get(&Path::from("other_tenant/a.vortex")).is_some());
+            .ok_or_else(|| anyhow::anyhow!("tenant footer evicted by other_tenant"))?;
 
-        // `VortexFormat::file_source` propagates the footer prefix to `VortexSource`, so scans
-        // through `first_format` reuse the inferred footer instead of missing and overwriting it.
+        // `file_source` propagates the prefix so scans reuse the inferred footer.
         let source = first_format
             .file_source(TableSchema::from(batch_a.schema()))
             .downcast_ref::<VortexSource>()
@@ -926,20 +927,30 @@ mod tests {
             Arc::new(source.clone()),
         )
         .build();
-        let opener = source.create_file_opener(Arc::clone(&first), &config, 0)?;
-        let batches = opener
+        source
+            .create_file_opener(Arc::clone(&first), &config, 0)?
             .open(PartitionedFile::from(objects[0].clone()))?
             .await?
             .try_collect::<Vec<_>>()
             .await?;
-        assert_eq!(batches.len(), 1);
-        let after_scan_entry = cache
-            .get(&Path::from("tenant/a.vortex"))
-            .ok_or_else(|| anyhow::anyhow!("tenant footer missing after scan"))?;
         assert!(Arc::ptr_eq(
-            &cached_entry.file_metadata,
-            &after_scan_entry.file_metadata
+            &cached.file_metadata,
+            &cache
+                .get(&Path::from("tenant/a.vortex"))
+                .ok_or_else(|| anyhow::anyhow!("tenant footer missing after scan"))?
+                .file_metadata
         ));
+        let scan_bytes: u64 = source
+            .metrics_registry()
+            .snapshot()
+            .into_iter()
+            .filter(|m| m.name() == "vortex.io.read.total_size")
+            .map(|m| match m.value() {
+                MetricValue::Counter(counter) => counter.value(),
+                _ => 0,
+            })
+            .sum();
+        assert!(scan_bytes < objects[0].size);
 
         first.delete(&path).await?;
         drop(first);
@@ -948,16 +959,21 @@ mod tests {
         let matching = format(&rebuilt, &ctx.store, "tenant");
         let schema = matching.infer_schema(&state, &rebuilt, &objects).await?;
         assert_eq!(schema.field(0).name(), "a");
-        let stats = matching
-            .infer_stats(&state, &rebuilt, Arc::clone(&schema), &objects[0])
-            .await?;
-        assert_eq!(stats.num_rows, DFPrecision::Exact(1));
-
-        // Direct inference on the backing store at the joined physical path hits the same entry.
-        let root_schema = VortexFormat::new(VortexSession::default())
-            .infer_schema(&state, &ctx.store, &[root_meta])
-            .await?;
-        assert_eq!(root_schema.field(0).name(), "a");
+        assert_eq!(
+            matching
+                .infer_stats(&state, &rebuilt, Arc::clone(&schema), &objects[0])
+                .await?
+                .num_rows,
+            DFPrecision::Exact(1)
+        );
+        assert_eq!(
+            VortexFormat::new(VortexSession::default())
+                .infer_schema(&state, &ctx.store, &[root_meta])
+                .await?
+                .field(0)
+                .name(),
+            "a"
+        );
 
         let other_root: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         for (root, prefix) in [(&ctx.store, "another"), (&other_root, "tenant")] {

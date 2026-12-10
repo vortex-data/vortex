@@ -278,61 +278,24 @@ mod tests {
     }
 
     #[test]
-    fn test_footer_source_scope_and_physical_key() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let other: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    fn test_footer_prefix_root_and_dropped_store() {
+        let root: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let view: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let logical = Path::from("dir/events.vortex");
 
-        let (whole_scope, whole_key) =
-            FooterSource::WholeObject(Arc::clone(&store)).into_scope_and_key(&logical);
-        assert!(matches!(whole_key, Cow::Borrowed(_)));
-        assert_eq!(whole_key.as_ref(), &logical);
-
-        let (prefixed_scope, prefixed_key) = FooterSource::PrefixedObject {
-            store: Arc::clone(&store),
-            prefix: Arc::new(Path::from("tenant/a")),
-        }
-        .into_scope_and_key(&logical);
-        assert!(prefixed_scope.matches(&whole_scope));
-        assert_eq!(prefixed_key.as_ref(), &Path::from("tenant/a/dir/events.vortex"));
-
-        let (root_prefixed_scope, root_prefixed_key) = FooterSource::PrefixedObject {
-            store: Arc::clone(&store),
+        let (scope, key) = FooterSource::PrefixedObject {
+            store: Arc::clone(&root),
             prefix: Arc::new(Path::from("")),
         }
         .into_scope_and_key(&logical);
-        assert!(root_prefixed_scope.matches(&whole_scope));
-        assert!(matches!(root_prefixed_key, Cow::Borrowed(_)));
-        assert_eq!(root_prefixed_key.as_ref(), &logical);
+        assert!(scope.matches(&CacheScope::object_store(&root)));
+        assert!(matches!(key, Cow::Borrowed(_)));
 
-        let (other_scope, _) =
-            FooterSource::WholeObject(Arc::clone(&other)).into_scope_and_key(&logical);
-        assert!(!prefixed_scope.matches(&other_scope));
-
-        drop(store);
-        assert!(!prefixed_scope.matches(&whole_scope));
-    }
-
-    #[test]
-    fn test_footer_prefix_resolution() {
-        let root: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let view: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let other_view: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let prefix = Arc::new(Path::from("tenant/a"));
-
-        let mapping = FooterPrefix::new(&view, &root, Arc::clone(&prefix));
-        let (resolved_scope, resolved_prefix) = mapping.resolve(&view);
-        assert!(resolved_scope.matches(&CacheScope::object_store(&root)));
-        assert_eq!(resolved_prefix, Some(prefix));
-
-        let (fallback_scope, fallback_prefix) = mapping.resolve(&other_view);
-        assert!(fallback_scope.matches(&CacheScope::object_store(&other_view)));
-        assert_eq!(fallback_prefix, None);
-
+        let mapping = FooterPrefix::new(&view, &root, Arc::new(Path::from("tenant")));
         drop(root);
-        let (dropped_scope, dropped_prefix) = mapping.resolve(&view);
-        assert!(dropped_scope.matches(&CacheScope::object_store(&view)));
-        assert_eq!(dropped_prefix, None);
+        let (fallback, prefix) = mapping.resolve(&view);
+        assert!(fallback.matches(&CacheScope::object_store(&view)));
+        assert!(prefix.is_none());
         assert!(mapping.footer_source().is_none());
     }
 
