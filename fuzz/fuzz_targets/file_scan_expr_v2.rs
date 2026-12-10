@@ -15,6 +15,11 @@ use vortex_io::session::RuntimeSessionExt;
 
 fuzz_target!(|data: &[u8]| -> Corpus {
     run_file_scan_expr(data, |file, projection, filter| {
+        if let Some(filter) = &filter {
+            tracing::debug!(%projection, %filter);
+        } else {
+            tracing::debug!(%projection);
+        }
         let scan = ScanBuilder::new(SESSION.clone(), file.scan_file())
             .with_projection(projection)
             .with_some_filter(filter);

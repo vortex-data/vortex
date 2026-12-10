@@ -12,6 +12,7 @@ use arbitrary::Result as AResult;
 use arbitrary::Unstructured;
 use itertools::Itertools;
 use itertools::iproduct;
+use vortex::dtype::extension::ExtDType;
 use vortex::expr as vx;
 use vortex::expr::Expression;
 use vortex::functions::between::BetweenOptions;
@@ -25,7 +26,7 @@ use vortex_array::dtype::RESERVED_VALIDITY_FIELD_NAME;
 use vortex_array::dtype::StructFields;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar::arbitrary::random_scalar;
+use vortex_array::scalar::arbitrary::random_scalar as random_scalar_base;
 use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
@@ -50,9 +51,8 @@ const MAX_ELEMENTS: usize = 3;
 
 /// Given entropy and remaining nesting depth, generate a dtype
 type NewDType = fn(&mut Unstructured<'_>, usize) -> AResult<DType>;
-/// Given entropy and a dtype, generate a non-null value of that dtype. None if
-/// dtype does not belong to this generator. Register for dtypes whose random
-/// values are mostly invalid.
+/// Given entropy and a dtype, generate a non-null value of that dtype.
+/// Note this can generate Null values (they are non-null).
 type NewValue = fn(&mut Unstructured<'_>, &DType) -> AResult<Option<Scalar>>;
 /// Given argument dtypes A..., return expression valid for R(A...) for some R
 type Rule = fn(&[DType]) -> Vec<Call>;
@@ -77,8 +77,8 @@ impl Registry {
         self.types.push((checked(weight), dtype, None));
     }
 
-    /// Add a type and an optional non-null value generator from entropy
-    #[allow(dead_code)] // Will be used once we add fuzzing for Enum and UUID
+    /// Add a type and a non-null value generator from entropy.
+    /// Register for dtypes whose random values are mostly invalid.
     fn add_type_value(&mut self, weight: Weight, dtype: NewDType, value: NewValue) {
         self.types.push((checked(weight), dtype, Some(value)));
     }
@@ -169,6 +169,11 @@ pub(crate) static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
 fn register(registry: &mut Registry) {
     builtin::register(registry);
     temporal::register(registry);
+    enum_::register(registry);
+}
+
+fn random_scalar(u: &mut Unstructured, dtype: &DType) -> AResult<Scalar> {
+    enum_::random_scalar(u, dtype).or(random_scalar_base(u, dtype))
 }
 
 pub(crate) fn hole() -> Expression {
@@ -550,4 +555,68 @@ mod temporal {
         });
         calls.collect()
     }
+}
+
+mod enum_ {
+    use vortex_enum::Enum;
+    use vortex_enum::EnumMetadata;
+
+    use super::*;
+
+    pub(super) fn register(r: &mut Registry) {
+        r.add_type_value(10, new_enum, enum_value);
+        r.add_rule(10, enum_to_utf8);
+        // r.add_rule(10, utf8_to_enum);
+    }
+
+    fn new_enum(u: &mut Unstructured, _: usize) -> AResult<DType> {
+        let count = u.int_in_range(0..=MAX_ELEMENTS)?;
+        let values = (0..count).map(|i| format!("enum_{}", i));
+        let metadata = EnumMetadata::try_new(values).vortex_expect("enum");
+        let nullability = if count == 0 {
+            Nullability::Nullable
+        } else {
+            Nullability::NonNullable
+        };
+        let dtype = DType::Primitive(PType::U32, nullability);
+        let dtype =
+            ExtDType::<Enum>::try_from_storage(metadata, dtype).vortex_expect("enum extension");
+        Ok(DType::Extension(dtype.erased()))
+    }
+
+    pub(crate) fn random_scalar(u: &mut Unstructured, dtype: &DType) -> AResult<Scalar> {
+        if dtype.as_extension_opt().map(|e| e.is::<Enum>()).is_some() {
+            Ok(enum_value(u, dtype)?.vortex_expect("enum"))
+        } else {
+            AResult::Err(arbitrary::Error::EmptyChoose)
+        }
+    }
+
+    fn enum_value(u: &mut Unstructured, dtype: &DType) -> AResult<Option<Scalar>> {
+        let Some(ext_dtype) = dtype.as_extension_opt() else {
+            return Ok(None);
+        };
+        let Some(metadata) = ext_dtype.metadata_opt::<Enum>() else {
+            return Ok(None);
+        };
+        let len = metadata.len();
+        Ok(Some(if len == 0 {
+            Scalar::null(dtype.clone())
+        } else {
+            let code = u.int_in_range(0..=len - 1)?;
+            metadata.get(code).vortex_expect("enum item").into()
+        }))
+    }
+
+    fn enum_to_utf8(pool: &[DType]) -> Vec<Call> {
+        let keep = DType::is_extension;
+        let expr = vortex_enum::enum_to_utf8(hole());
+        over(pool, keep, expr, 1)
+    }
+
+    // fn utf8_to_enum(pool: &[DType]) -> Vec<Call> {
+    //    let keep = DType::is_extension;
+    //    let expr = vortex_enum::utf8_to_enum(hole(), metadata);
+    //    over(pool, keep, expr, 1)
+    //}
 }
