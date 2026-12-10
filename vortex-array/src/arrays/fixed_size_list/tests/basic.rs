@@ -10,8 +10,14 @@ use vortex_session::VortexSession;
 
 use super::common::create_basic_fsl;
 use super::common::create_nullable_fsl;
+use crate::ArrayDeserialization;
+use crate::ArrayPlugin;
+use crate::ArrayRef;
 use crate::IntoArray;
+use crate::VTable;
 use crate::VortexSessionExecute;
+use crate::arrays::BoolArray;
+use crate::arrays::FixedSizeList;
 use crate::arrays::FixedSizeListArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
@@ -190,4 +196,54 @@ fn test_validation_error_validity_length() {
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert!(err.to_string().contains("does not match"));
+}
+
+#[test]
+fn test_deserialize_invalid_children_count() {
+    let dtype = DType::FixedSizeList(
+        Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
+        2,
+        Nullability::Nullable,
+    );
+
+    let empty_children: Vec<ArrayRef> = Vec::new();
+    let err = ArrayPlugin::deserialize(
+        &FixedSizeList,
+        ArrayDeserialization::new(
+            VTable::id(&FixedSizeList),
+            &dtype,
+            0,
+            &[],
+            &[],
+            &empty_children,
+        ),
+        &SESSION,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("expected 1 or 2 children, got 0"),
+        "unexpected error: {err}"
+    );
+
+    let elements = PrimitiveArray::from_iter([1i32, 2]).into_array();
+    let validity = BoolArray::from_iter([true]).into_array();
+    let extra = BoolArray::from_iter([true]).into_array();
+    let too_many_children = vec![elements, validity, extra];
+    let err = ArrayPlugin::deserialize(
+        &FixedSizeList,
+        ArrayDeserialization::new(
+            VTable::id(&FixedSizeList),
+            &dtype,
+            1,
+            &[],
+            &[],
+            &too_many_children,
+        ),
+        &SESSION,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("expected 1 or 2 children, got 3"),
+        "unexpected error: {err}"
+    );
 }
