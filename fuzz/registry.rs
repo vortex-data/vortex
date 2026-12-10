@@ -12,7 +12,6 @@ use arbitrary::Result as AResult;
 use arbitrary::Unstructured;
 use itertools::Itertools;
 use itertools::iproduct;
-use vortex::dtype::extension::ExtDType;
 use vortex::expr as vx;
 use vortex::expr::Expression;
 use vortex::functions::between::BetweenOptions;
@@ -24,6 +23,7 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::RESERVED_VALIDITY_FIELD_NAME;
 use vortex_array::dtype::StructFields;
+use vortex_array::dtype::extension::ExtDType;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::arbitrary::random_scalar as random_scalar_base;
@@ -51,8 +51,8 @@ const MAX_ELEMENTS: usize = 3;
 
 /// Given entropy and remaining nesting depth, generate a dtype
 type NewDType = fn(&mut Unstructured<'_>, usize) -> AResult<DType>;
-/// Given entropy and a dtype, generate a non-null value of that dtype.
-/// Note this can generate Null values (they are non-null).
+/// Given entropy and a dtype, generate a value of that dtype or return
+/// Ok(None)
 type NewValue = fn(&mut Unstructured<'_>, &DType) -> AResult<Option<Scalar>>;
 /// Given argument dtypes A..., return expression valid for R(A...) for some R
 type Rule = fn(&[DType]) -> Vec<Call>;
@@ -173,7 +173,7 @@ fn register(registry: &mut Registry) {
 }
 
 fn random_scalar(u: &mut Unstructured, dtype: &DType) -> AResult<Scalar> {
-    enum_::random_scalar(u, dtype).or(random_scalar_base(u, dtype))
+    enum_::random_scalar(u, dtype).or_else(|_| random_scalar_base(u, dtype))
 }
 
 pub(crate) fn hole() -> Expression {
@@ -569,14 +569,14 @@ mod enum_ {
         // r.add_rule(10, utf8_to_enum);
     }
 
-    fn new_enum(u: &mut Unstructured, _: usize) -> AResult<DType> {
+    fn new_enum(u: &mut Unstructured<'_>, _: usize) -> AResult<DType> {
         let count = u.int_in_range(0..=MAX_ELEMENTS)?;
-        let values = (0..count).map(|i| format!("enum_{}", i));
+        let values = (0..count).map(|i| format!("enum_{i}"));
         let metadata = EnumMetadata::try_new(values).vortex_expect("enum");
         let nullability = if count == 0 {
             Nullability::Nullable
         } else {
-            Nullability::NonNullable
+            u.arbitrary()?
         };
         let dtype = DType::Primitive(PType::U32, nullability);
         let dtype =
@@ -584,8 +584,9 @@ mod enum_ {
         Ok(DType::Extension(dtype.erased()))
     }
 
-    pub(crate) fn random_scalar(u: &mut Unstructured, dtype: &DType) -> AResult<Scalar> {
-        if dtype.as_extension_opt().map(|e| e.is::<Enum>()).is_some() {
+    pub(super) fn random_scalar(u: &mut Unstructured<'_>, dtype: &DType) -> AResult<Scalar> {
+        let ext_dtype = dtype.as_extension_opt();
+        if ext_dtype.map(|e| e.is::<Enum>()).unwrap_or_default() {
             Ok(enum_value(u, dtype)?.vortex_expect("enum"))
         } else {
             AResult::Err(arbitrary::Error::EmptyChoose)
@@ -600,16 +601,22 @@ mod enum_ {
             return Ok(None);
         };
         let len = metadata.len();
-        Ok(Some(if len == 0 {
-            Scalar::null(dtype.clone())
-        } else {
-            let code = u.int_in_range(0..=len - 1)?;
-            metadata.get(code).vortex_expect("enum item").into()
-        }))
+        if len == 0 {
+            return Ok(Some(Scalar::null(dtype.clone())));
+        }
+        let code = u.int_in_range::<u32>(0..=(len as u32) - 1)?.into();
+        let storage_dtype = DType::Primitive(PType::U32, dtype.nullability());
+        let storage_scalar =
+            Scalar::try_new(storage_dtype, Some(code)).vortex_expect("storage scalar");
+        let scalar = Scalar::extension_ref(ext_dtype.clone(), storage_scalar);
+        Ok(Some(scalar))
     }
 
     fn enum_to_utf8(pool: &[DType]) -> Vec<Call> {
-        let keep = DType::is_extension;
+        let keep = |dtype: &DType| {
+            let ext_dtype = dtype.as_extension_opt();
+            ext_dtype.map(|e| e.is::<Enum>()).unwrap_or_default()
+        };
         let expr = vortex_enum::enum_to_utf8(hole());
         over(pool, keep, expr, 1)
     }

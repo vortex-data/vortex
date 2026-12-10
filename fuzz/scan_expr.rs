@@ -90,6 +90,11 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
             } else {
                 (projection.clone(), filter.clone())
             };
+            if let Some(filter) = &filter {
+                tracing::debug!(%projection, %filter);
+            } else {
+                tracing::debug!(%projection);
+            }
             let dtype = projection.dtype().clone();
             let chunks = scan(&file, projection, filter)?
                 .map(|batch| {

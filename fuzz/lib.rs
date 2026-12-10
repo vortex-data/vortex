@@ -8,6 +8,9 @@
 
 #![expect(clippy::use_debug)]
 
+use std::str::FromStr;
+
+use tracing::level_filters::LevelFilter;
 use vortex_session::VortexSession;
 
 pub mod array;
@@ -32,6 +35,20 @@ const FUZZ_EDITIONS: [vortex::editions::EditionId; 3] = [
     vortex::editions::DEFAULT_PREVIEW_EDITION,
     vortex::editions::UNSTABLE,
 ];
+
+pub fn init_tracing() {
+    let fmt = tracing_subscriber::fmt::format()
+        .with_ansi(false)
+        .without_time() // CI prepends timestamps
+        .compact();
+    let level = std::env::var("RUST_LOG")
+        .map(|v| LevelFilter::from_str(v.as_str()).unwrap())
+        .unwrap_or(LevelFilter::INFO);
+    tracing_subscriber::fmt()
+        .event_format(fmt)
+        .with_max_level(level)
+        .init();
+}
 
 pub fn enable_fuzz_editions(session: &VortexSession) {
     use vortex::editions::EditionSessionExt;
