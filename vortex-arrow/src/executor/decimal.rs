@@ -266,6 +266,8 @@ mod tests {
     use std::sync::LazyLock;
 
     use arrow_array::Array;
+    use arrow_array::Decimal32Array;
+    use arrow_array::Decimal64Array;
     use arrow_array::Decimal128Array;
     use arrow_array::Decimal256Array;
     use arrow_array::StructArray as ArrowStructArray;
@@ -445,7 +447,7 @@ mod tests {
         let arrow = widen(values, 4)?.execute_arrow(None, &mut ctx)?;
         assert_arrow_eq(
             &arrow,
-            Decimal128Array::from(vec![-99, 0, 99]).with_precision_and_scale(4, 1)?,
+            Decimal32Array::from(vec![-99, 0, 99]).with_precision_and_scale(4, 1)?,
         );
 
         Ok(())
@@ -491,7 +493,7 @@ mod tests {
             .vortex_expect("the requested Arrow type fixes the concrete array type");
         assert_arrow_eq(
             arrow.column(0),
-            Decimal128Array::from(vec![1, 2, 3]).with_precision_and_scale(18, 2)?,
+            Decimal64Array::from(vec![1, 2, 3]).with_precision_and_scale(18, 2)?,
         );
 
         Ok(())
