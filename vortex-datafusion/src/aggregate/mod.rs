@@ -66,6 +66,7 @@ use futures::TryStreamExt;
 use futures::stream;
 use futures::stream::BoxStream;
 use vortex::array::ArrayRef;
+use vortex::array::ArrayView;
 use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
@@ -79,6 +80,7 @@ use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::ScalarFn;
 use vortex::array::arrays::Slice;
 use vortex::array::arrays::StructArray;
+use vortex::array::arrays::VarBinViewArray;
 use vortex::array::arrays::chunked::ChunkedArrayExt;
 use vortex::array::arrays::dict::DictArraySlotsExt;
 use vortex::array::arrays::filter::FilterArraySlotsExt;
@@ -211,7 +213,9 @@ impl VortexPartialAggregateExec {
         let group_exprs = agg.group_expr().expr();
         let plan = match group_exprs {
             [(g0, _)] => {
-                let col_idx = match_column(g0.as_ref())?;
+                let Some(col_idx) = match_column_opt(g0.as_ref()) else {
+                    return Ok(None);
+                };
                 let output_type = output_schema.field(0).data_type().clone();
                 if !matches!(output_type, DataType::Utf8View | DataType::Utf8) {
                     return Ok(None);
@@ -232,7 +236,9 @@ impl VortexPartialAggregateExec {
                 if !aggs.iter().all(|a| matches!(a, AggSpec::CountAll)) {
                     return Ok(None);
                 }
-                let col0 = match_column(g0.as_ref())?;
+                let Some(col0) = match_column_opt(g0.as_ref()) else {
+                    return Ok(None);
+                };
                 let type0 = output_schema.field(0).data_type().clone();
                 if !matches!(type0, DataType::Utf8View | DataType::Utf8)
                     || !matches!(
@@ -295,10 +301,6 @@ impl VortexPartialAggregateExec {
 fn match_column_opt(expr: &dyn PhysicalExpr) -> Option<usize> {
     expr.downcast_ref::<df_expr::Column>()
         .map(df_expr::Column::index)
-}
-
-fn match_column(expr: &dyn PhysicalExpr) -> DFResult<usize> {
-    match_column_opt(expr).ok_or_else(|| exec_datafusion_err!("expected column"))
 }
 
 /// Matches `date_part('HOUR', to_timestamp_micros(col))`.
@@ -538,7 +540,9 @@ impl ExecutionPlan for VortexPartialAggregateExec {
 struct StreamState {
     opener: VortexOpener,
     files: VecDeque<PartitionedFile>,
-    next_open: Option<futures::future::BoxFuture<'static, DFResult<BoxStream<'static, DFResult<ScanChunk>>>>>,
+    next_open: Option<
+        futures::future::BoxFuture<'static, DFResult<BoxStream<'static, DFResult<ScanChunk>>>>,
+    >,
     current_stream: Option<BoxStream<'static, DFResult<ScanChunk>>>,
     pending: VecDeque<RecordBatch>,
     agg: PartitionAggState,
@@ -739,10 +743,26 @@ fn accumulate_counts_direct(
                                 let blk = &slice[base..base + 64];
                                 let mut w = word;
                                 for j in (0..64).step_by(4) {
-                                    let b0 = if (w & 1) != 0 { (blk[j] as usize) & 63 } else { 64 };
-                                    let b1 = if (w & 2) != 0 { (blk[j + 1] as usize) & 63 } else { 64 };
-                                    let b2 = if (w & 4) != 0 { (blk[j + 2] as usize) & 63 } else { 64 };
-                                    let b3 = if (w & 8) != 0 { (blk[j + 3] as usize) & 63 } else { 64 };
+                                    let b0 = if (w & 1) != 0 {
+                                        (blk[j] as usize) & 63
+                                    } else {
+                                        64
+                                    };
+                                    let b1 = if (w & 2) != 0 {
+                                        (blk[j + 1] as usize) & 63
+                                    } else {
+                                        64
+                                    };
+                                    let b2 = if (w & 4) != 0 {
+                                        (blk[j + 2] as usize) & 63
+                                    } else {
+                                        64
+                                    };
+                                    let b3 = if (w & 8) != 0 {
+                                        (blk[j + 3] as usize) & 63
+                                    } else {
+                                        64
+                                    };
                                     c0[b0] += 1;
                                     c1[b1] += 1;
                                     c2[b2] += 1;
@@ -1729,6 +1749,93 @@ fn ingest_single_column(
     Ok(())
 }
 
+fn constant_utf8(c: ArrayView<'_, Constant>) -> Option<String> {
+    if c.scalar().is_null() {
+        None
+    } else {
+        c.scalar().as_utf8().value().map(|s| s.as_str().to_owned())
+    }
+}
+
+/// Counts `(Constant, Dict)` or `(Dict, Constant)` string pairs in `O(len + unique_codes)`
+/// without expanding the dictionary to per-row strings.
+fn count_dict_with_const(
+    const_key: Option<String>,
+    dict: DictView,
+    const_is_first: bool,
+    fallback: &mut HashMap<(Option<String>, Option<String>), i64>,
+    ctx: &mut ExecutionCtx,
+) -> DFResult<()> {
+    let len = dict.codes.len();
+    let v_len = dict.values.len();
+    let c_prim = dict
+        .codes
+        .execute::<PrimitiveArray>(ctx)
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+    let mut valid = c_prim
+        .validity()
+        .and_then(|v| v.execute_mask(len, ctx))
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+    if let Some(em) = dict.extra_mask {
+        valid = valid & &em;
+    }
+    let mut counts: HashMap<u32, i64> = HashMap::default();
+    let mut null_cnt: i64 = 0;
+    if valid.all_true() {
+        match_each_integer_ptype!(c_prim.ptype(), |P| {
+            for &code in c_prim.as_slice::<P>() {
+                *counts.entry(code as u32).or_insert(0) += 1;
+            }
+        });
+    } else {
+        match_each_integer_ptype!(c_prim.ptype(), |P| {
+            let slice = c_prim.as_slice::<P>();
+            for (i, &code) in slice.iter().enumerate() {
+                if valid.value(i) {
+                    *counts.entry(code as u32).or_insert(0) += 1;
+                } else {
+                    null_cnt += 1;
+                }
+            }
+        });
+    }
+    let values_vbv = dict
+        .values
+        .execute::<VarBinViewArray>(ctx)
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+    let v_valid = values_vbv
+        .validity()
+        .and_then(|v| v.execute_mask(v_len, ctx))
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+    for (code, cnt) in counts {
+        let idx = code as usize;
+        let s = if v_valid.value(idx) {
+            Some(
+                std::str::from_utf8(values_vbv.bytes_at(idx).as_slice())
+                    .map_err(|e| exec_datafusion_err!("{e}"))?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let pair = if const_is_first {
+            (const_key.clone(), s)
+        } else {
+            (s, const_key.clone())
+        };
+        *fallback.entry(pair).or_insert(0) += cnt;
+    }
+    if null_cnt > 0 {
+        let pair = if const_is_first {
+            (const_key, None)
+        } else {
+            (None, const_key)
+        };
+        *fallback.entry(pair).or_insert(0) += null_cnt;
+    }
+    Ok(())
+}
+
 #[expect(clippy::too_many_arguments)]
 fn ingest_pair_columns(
     arr0: ArrayRef,
@@ -1745,6 +1852,12 @@ fn ingest_pair_columns(
     out: &mut VecDeque<RecordBatch>,
 ) -> DFResult<()> {
     if arr0.is_empty() {
+        return Ok(());
+    }
+    if let (Some(c0), Some(c1)) = (arr0.as_opt::<Constant>(), arr1.as_opt::<Constant>()) {
+        *fallback
+            .entry((constant_utf8(c0), constant_utf8(c1)))
+            .or_insert(0) += arr0.len() as i64;
         return Ok(());
     }
     if let Some(c0) = arr0.as_opt::<Chunked>() {
@@ -1780,149 +1893,160 @@ fn ingest_pair_columns(
 
     let d0 = try_unwrap_dict(arr0.clone(), ctx).map_err(|e| exec_datafusion_err!("{e}"))?;
     let d1 = try_unwrap_dict(arr1.clone(), ctx).map_err(|e| exec_datafusion_err!("{e}"))?;
-    if let (Some(d0), Some(d1)) = (d0, d1) {
-        let same = active.as_ref().is_some_and(|a| {
-            ArrayRef::ptr_eq(&a.values0, &d0.values) && ArrayRef::ptr_eq(&a.values1, &d1.values)
-        });
-        if !same {
-            let v0_len = d0.values.len();
-            let v1_len = d1.values.len();
-            let want_compact = v0_len < usize::from(u16::MAX) && v1_len < usize::from(u16::MAX);
-            let reused_map = if let Some(mut prev) = active.take() {
-                flush_pair_dict(&prev, type0, type1, num_counts, schema, ctx, out)?;
-                match &mut prev.map {
-                    PairCountMap::Compact(m) if want_compact => {
-                        m.clear_for_reuse();
-                        Some(prev.map)
+    match (d0, d1) {
+        (None, Some(d1)) if arr0.is::<Constant>() => {
+            let c0 = arr0.as_::<Constant>();
+            return count_dict_with_const(constant_utf8(c0), d1, true, fallback, ctx);
+        }
+        (Some(d0), None) if arr1.is::<Constant>() => {
+            let c1 = arr1.as_::<Constant>();
+            return count_dict_with_const(constant_utf8(c1), d0, false, fallback, ctx);
+        }
+        (Some(d0), Some(d1)) => {
+            let same = active.as_ref().is_some_and(|a| {
+                ArrayRef::ptr_eq(&a.values0, &d0.values) && ArrayRef::ptr_eq(&a.values1, &d1.values)
+            });
+            if !same {
+                let v0_len = d0.values.len();
+                let v1_len = d1.values.len();
+                let want_compact = v0_len < usize::from(u16::MAX) && v1_len < usize::from(u16::MAX);
+                let reused_map = if let Some(mut prev) = active.take() {
+                    flush_pair_dict(&prev, type0, type1, num_counts, schema, ctx, out)?;
+                    match &mut prev.map {
+                        PairCountMap::Compact(m) if want_compact => {
+                            m.clear_for_reuse();
+                            Some(prev.map)
+                        }
+                        PairCountMap::Wide(m) if !want_compact => {
+                            m.clear_for_reuse();
+                            Some(prev.map)
+                        }
+                        _ => None,
                     }
-                    PairCountMap::Wide(m) if !want_compact => {
-                        m.clear_for_reuse();
-                        Some(prev.map)
+                } else {
+                    None
+                };
+                let v0_valid = d0
+                    .values
+                    .validity()
+                    .and_then(|v| v.execute_mask(v0_len, ctx))
+                    .map_err(|e| exec_datafusion_err!("{e}"))?;
+                let v1_valid = d1
+                    .values
+                    .validity()
+                    .and_then(|v| v.execute_mask(v1_len, ctx))
+                    .map_err(|e| exec_datafusion_err!("{e}"))?;
+                let map = reused_map.unwrap_or_else(|| {
+                    let cap = v1_len.max(1024) * 2;
+                    if want_compact {
+                        PairCountMap::Compact(U32CountMap::new(cap))
+                    } else {
+                        PairCountMap::Wide(U64CountMap::new(cap))
                     }
-                    _ => None,
+                });
+                *active = Some(ActivePairDict {
+                    values0: d0.values,
+                    values0_valid: v0_valid,
+                    values1: d1.values,
+                    values1_valid: v1_valid,
+                    map,
+                });
+            }
+            let Some(acc) = active.as_mut() else {
+                return Err(exec_datafusion_err!("active pair dict not initialized"));
+            };
+            let len = d0.codes.len();
+            let c0_prim = d0
+                .codes
+                .execute::<PrimitiveArray>(ctx)
+                .map_err(|e| exec_datafusion_err!("{e}"))?;
+            let c1_prim = d1
+                .codes
+                .execute::<PrimitiveArray>(ctx)
+                .map_err(|e| exec_datafusion_err!("{e}"))?;
+            let mut v0 = c0_prim
+                .validity()
+                .and_then(|v| v.execute_mask(len, ctx))
+                .map_err(|e| exec_datafusion_err!("{e}"))?;
+            if let Some(em) = d0.extra_mask {
+                v0 = v0 & &em;
+            }
+            let mut v1 = c1_prim
+                .validity()
+                .and_then(|v| v.execute_mask(len, ctx))
+                .map_err(|e| exec_datafusion_err!("{e}"))?;
+            if let Some(em) = d1.extra_mask {
+                v1 = v1 & &em;
+            }
+
+            // Defer `values0_valid` and `values1_valid` checks to flush time so dictionaries that
+            // contain a nullable entry still hit the direct zero-copy integer pair fast path.
+            if v0.all_true() && v1.all_true() {
+                match &mut acc.map {
+                    PairCountMap::Compact(m) => {
+                        match_each_integer_ptype!(c0_prim.ptype(), |P0| {
+                            let s0 = c0_prim.as_slice::<P0>();
+                            match_each_integer_ptype!(c1_prim.ptype(), |P1| {
+                                let s1 = c1_prim.as_slice::<P1>();
+                                for (&a, &b) in s0.iter().zip(s1.iter()) {
+                                    m.add_one(((a as u32) << 16) | (b as u32));
+                                }
+                            });
+                        });
+                    }
+                    PairCountMap::Wide(m) => {
+                        match_each_integer_ptype!(c0_prim.ptype(), |P0| {
+                            let s0 = c0_prim.as_slice::<P0>();
+                            match_each_integer_ptype!(c1_prim.ptype(), |P1| {
+                                let s1 = c1_prim.as_slice::<P1>();
+                                for (&a, &b) in s0.iter().zip(s1.iter()) {
+                                    m.add(((a as u64) << 32) | (b as u64), 1);
+                                }
+                            });
+                        });
+                    }
                 }
             } else {
-                None
-            };
-            let v0_valid = d0
-                .values
-                .validity()
-                .and_then(|v| v.execute_mask(v0_len, ctx))
-                .map_err(|e| exec_datafusion_err!("{e}"))?;
-            let v1_valid = d1
-                .values
-                .validity()
-                .and_then(|v| v.execute_mask(v1_len, ctx))
-                .map_err(|e| exec_datafusion_err!("{e}"))?;
-            let map = reused_map.unwrap_or_else(|| {
-                let cap = v1_len.max(1024) * 2;
-                if want_compact {
-                    PairCountMap::Compact(U32CountMap::new(cap))
-                } else {
-                    PairCountMap::Wide(U64CountMap::new(cap))
-                }
-            });
-            *active = Some(ActivePairDict {
-                values0: d0.values,
-                values0_valid: v0_valid,
-                values1: d1.values,
-                values1_valid: v1_valid,
-                map,
-            });
-        }
-        let Some(acc) = active.as_mut() else {
-            return Err(exec_datafusion_err!("active pair dict not initialized"));
-        };
-        let len = d0.codes.len();
-        let c0_prim = d0
-            .codes
-            .execute::<PrimitiveArray>(ctx)
-            .map_err(|e| exec_datafusion_err!("{e}"))?;
-        let c1_prim = d1
-            .codes
-            .execute::<PrimitiveArray>(ctx)
-            .map_err(|e| exec_datafusion_err!("{e}"))?;
-        let mut v0 = c0_prim
-            .validity()
-            .and_then(|v| v.execute_mask(len, ctx))
-            .map_err(|e| exec_datafusion_err!("{e}"))?;
-        if let Some(em) = d0.extra_mask {
-            v0 = v0 & &em;
-        }
-        let mut v1 = c1_prim
-            .validity()
-            .and_then(|v| v.execute_mask(len, ctx))
-            .map_err(|e| exec_datafusion_err!("{e}"))?;
-        if let Some(em) = d1.extra_mask {
-            v1 = v1 & &em;
-        }
-
-        // Defer `values0_valid` and `values1_valid` checks to flush time so dictionaries that
-        // contain a nullable entry still hit the direct zero-copy integer pair fast path.
-        if v0.all_true() && v1.all_true() {
-            match &mut acc.map {
-                PairCountMap::Compact(m) => {
-                    match_each_integer_ptype!(c0_prim.ptype(), |P0| {
-                        let s0 = c0_prim.as_slice::<P0>();
-                        match_each_integer_ptype!(c1_prim.ptype(), |P1| {
-                            let s1 = c1_prim.as_slice::<P1>();
-                            for (&a, &b) in s0.iter().zip(s1.iter()) {
-                                m.add_one(((a as u32) << 16) | (b as u32));
-                            }
-                        });
-                    });
-                }
-                PairCountMap::Wide(m) => {
-                    match_each_integer_ptype!(c0_prim.ptype(), |P0| {
-                        let s0 = c0_prim.as_slice::<P0>();
-                        match_each_integer_ptype!(c1_prim.ptype(), |P1| {
-                            let s1 = c1_prim.as_slice::<P1>();
-                            for (&a, &b) in s0.iter().zip(s1.iter()) {
-                                m.add(((a as u64) << 32) | (b as u64), 1);
-                            }
-                        });
-                    });
-                }
-            }
-        } else {
-            decode_prim_codes_to_u32(
-                &c0_prim,
-                &v0,
-                &acc.values0_valid,
-                acc.values0.len(),
-                code_buf0,
-            );
-            decode_prim_codes_to_u32(
-                &c1_prim,
-                &v1,
-                &acc.values1_valid,
-                acc.values1.len(),
-                code_buf1,
-            );
-            match &mut acc.map {
-                PairCountMap::Compact(m) => {
-                    for (&c0, &c1) in code_buf0.iter().zip(code_buf1.iter()) {
-                        let k0 = if c0 == NULL_CODE_U32 {
-                            u32::from(u16::MAX)
-                        } else {
-                            c0
-                        };
-                        let k1 = if c1 == NULL_CODE_U32 {
-                            u32::from(u16::MAX)
-                        } else {
-                            c1
-                        };
-                        m.add_one((k0 << 16) | k1);
+                decode_prim_codes_to_u32(
+                    &c0_prim,
+                    &v0,
+                    &acc.values0_valid,
+                    acc.values0.len(),
+                    code_buf0,
+                );
+                decode_prim_codes_to_u32(
+                    &c1_prim,
+                    &v1,
+                    &acc.values1_valid,
+                    acc.values1.len(),
+                    code_buf1,
+                );
+                match &mut acc.map {
+                    PairCountMap::Compact(m) => {
+                        for (&c0, &c1) in code_buf0.iter().zip(code_buf1.iter()) {
+                            let k0 = if c0 == NULL_CODE_U32 {
+                                u32::from(u16::MAX)
+                            } else {
+                                c0
+                            };
+                            let k1 = if c1 == NULL_CODE_U32 {
+                                u32::from(u16::MAX)
+                            } else {
+                                c1
+                            };
+                            m.add_one((k0 << 16) | k1);
+                        }
                     }
-                }
-                PairCountMap::Wide(m) => {
-                    for (&c0, &c1) in code_buf0.iter().zip(code_buf1.iter()) {
-                        m.add(((c0 as u64) << 32) | (c1 as u64), 1);
+                    PairCountMap::Wide(m) => {
+                        for (&c0, &c1) in code_buf0.iter().zip(code_buf1.iter()) {
+                            m.add(((c0 as u64) << 32) | (c1 as u64), 1);
+                        }
                     }
                 }
             }
+            return Ok(());
         }
-        return Ok(());
+        _ => {}
     }
 
     let a0 = execute_arrow_dt(arr0, type0, ctx)?;
@@ -3322,6 +3446,7 @@ impl DistinctByteSet {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::Arc;
 
     use arrow_array::RecordBatch;
@@ -3349,19 +3474,25 @@ mod tests {
     use vortex::VortexSessionDefault;
     use vortex::array::ArrayRef;
     use vortex::array::IntoArray;
+    use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::ChunkedArray;
+    use vortex::array::arrays::ConstantArray;
     use vortex::array::arrays::DictArray;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::StructArray;
     use vortex::array::arrays::VarBinViewArray;
+    use vortex::array::scalar::Scalar;
     use vortex::array::validity::Validity;
     use vortex::buffer::Buffer;
+    use vortex::buffer::buffer;
     use vortex::dtype::DType;
     use vortex::dtype::FieldNames;
     use vortex::dtype::Nullability;
     use vortex::file::WriteOptionsSessionExt;
     use vortex::session::VortexSession;
+    use vortex_utils::aliases::hash_map::HashMap;
 
+    use super::ingest_pair_columns;
     use crate::VortexDistinctCountExec;
     use crate::VortexFormat;
     use crate::VortexPartialAggregateExec;
@@ -3603,5 +3734,134 @@ mod tests {
                 "Mismatch on query {idx}: {sql}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_non_column_group_expr_declines_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let dir_str = write_test_vortex_table(&dir).await;
+
+        let baseline = make_ctx(&dir_str, false).await;
+        let pushed = make_ctx(&dir_str, true).await;
+
+        let queries = [
+            "SELECT upper(collection) AS c, COUNT(*) AS cnt FROM events GROUP BY upper(collection) ORDER BY cnt DESC, c ASC NULLS FIRST",
+            "SELECT upper(collection) AS c, COUNT(DISTINCT did) AS users FROM events GROUP BY upper(collection) ORDER BY users DESC, c ASC NULLS FIRST",
+        ];
+
+        for sql in queries {
+            let expected = baseline.sql(sql).await.unwrap().collect().await.unwrap();
+            let actual = pushed.sql(sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(format_batches(&actual), format_batches(&expected));
+        }
+    }
+
+    #[test]
+    fn test_ingest_pair_columns_constant_and_dict_combinations() {
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Utf8View, true),
+            Field::new("b", DataType::Utf8View, true),
+            Field::new("cnt", DataType::Int64, false),
+        ]));
+
+        let const_a =
+            ConstantArray::new(Scalar::utf8("alpha", Nullability::Nullable), 4).into_array();
+        let const_null =
+            ConstantArray::new(Scalar::null(DType::Utf8(Nullability::Nullable)), 4).into_array();
+        let dict_vals =
+            VarBinViewArray::from_iter_nullable_str([Some("x"), Some("y"), None]).into_array();
+        let dict_codes =
+            PrimitiveArray::from_option_iter([Some(0u32), Some(1), Some(2), None]).into_array();
+        let dict_arr = DictArray::try_new(dict_codes, dict_vals)
+            .unwrap()
+            .into_array();
+
+        let mut active = None;
+        let mut fallback = HashMap::default();
+        let mut code_buf0 = Vec::new();
+        let mut code_buf1 = Vec::new();
+        let mut out = VecDeque::new();
+
+        // (Constant, Constant)
+        ingest_pair_columns(
+            const_a.clone(),
+            const_null,
+            &DataType::Utf8View,
+            &DataType::Utf8View,
+            1,
+            &mut active,
+            &mut fallback,
+            &mut code_buf0,
+            &mut code_buf1,
+            &schema,
+            &mut ctx,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(fallback.get(&(Some("alpha".to_owned()), None)), Some(&4));
+
+        // (Constant, Dict) with both null value and null code
+        fallback.clear();
+        ingest_pair_columns(
+            const_a.clone(),
+            dict_arr,
+            &DataType::Utf8View,
+            &DataType::Utf8View,
+            1,
+            &mut active,
+            &mut fallback,
+            &mut code_buf0,
+            &mut code_buf1,
+            &schema,
+            &mut ctx,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback.get(&(Some("alpha".to_owned()), Some("x".to_owned()))),
+            Some(&1)
+        );
+        assert_eq!(
+            fallback.get(&(Some("alpha".to_owned()), Some("y".to_owned()))),
+            Some(&1)
+        );
+        assert_eq!(fallback.get(&(Some("alpha".to_owned()), None)), Some(&2));
+
+        // (Dict, Constant) with non-null codes
+        fallback.clear();
+        let non_null_codes =
+            PrimitiveArray::new(buffer![0u32, 0, 1, 2], Validity::NonNullable).into_array();
+        let dict_non_null_codes = DictArray::try_new(
+            non_null_codes,
+            VarBinViewArray::from_iter_nullable_str([Some("x"), Some("y"), None]).into_array(),
+        )
+        .unwrap()
+        .into_array();
+        ingest_pair_columns(
+            dict_non_null_codes,
+            const_a,
+            &DataType::Utf8View,
+            &DataType::Utf8View,
+            1,
+            &mut active,
+            &mut fallback,
+            &mut code_buf0,
+            &mut code_buf1,
+            &schema,
+            &mut ctx,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback.get(&(Some("x".to_owned()), Some("alpha".to_owned()))),
+            Some(&2)
+        );
+        assert_eq!(
+            fallback.get(&(Some("y".to_owned()), Some("alpha".to_owned()))),
+            Some(&1)
+        );
+        assert_eq!(fallback.get(&(None, Some("alpha".to_owned()))), Some(&1));
     }
 }
