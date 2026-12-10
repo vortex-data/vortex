@@ -19,6 +19,7 @@ arrays = [
     "vortex.patched.integer",
 ]
 layouts = [
+    "vortex.variant",
     "vortex.zoned.v2",
 ]
 dtypes = [
@@ -37,6 +38,7 @@ arrays = [
     "vortex.patched.integer",
 ]
 layouts = [
+    "vortex.variant",
     "vortex.zoned.v2",
 ]
 dtypes = [
