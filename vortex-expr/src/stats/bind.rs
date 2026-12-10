@@ -62,18 +62,44 @@ pub fn bind_stats<B: StatBinder + ?Sized>(
     predicate: BoundExpression,
     binder: &B,
 ) -> VortexResult<BoundExpression> {
-    Ok(predicate
+    Ok(bind_stats_impl(predicate, binder)?.0)
+}
+
+/// Bind all `vortex.stat` expressions in `predicate` as [`bind_stats`] does, or return `None` if
+/// `binder` binds none of them.
+///
+/// A predicate none of whose statistics `binder` binds reads only missing statistics from it, so
+/// it proves nothing about the data that `binder` describes.
+pub fn try_bind_stats<B: StatBinder + ?Sized>(
+    predicate: BoundExpression,
+    binder: &B,
+) -> VortexResult<Option<BoundExpression>> {
+    let (bound, binds_any) = bind_stats_impl(predicate, binder)?;
+    Ok(binds_any.then_some(bound))
+}
+
+/// Binds the statistics of `predicate`, and reports whether `binder` bound any of them.
+fn bind_stats_impl<B: StatBinder + ?Sized>(
+    predicate: BoundExpression,
+    binder: &B,
+) -> VortexResult<(BoundExpression, bool)> {
+    let mut binds_any = false;
+    let bound = predicate
         .transform_down(|expr| {
             if !expr.is::<StatFn>() {
                 return Ok(Transformed::no(expr));
             }
 
             match bind_stat_fn(&expr, binder)? {
-                Some(bound) => Ok(Transformed::yes(bound)),
+                Some(bound) => {
+                    binds_any = true;
+                    Ok(Transformed::yes(bound))
+                }
                 None => Ok(Transformed::yes(binder.missing_stat(expr.dtype().clone())?)),
             }
         })?
-        .into_inner())
+        .into_inner();
+    Ok((bound, binds_any))
 }
 
 /// Whether `binder` binds any `vortex.stat` expression in `predicate`.
