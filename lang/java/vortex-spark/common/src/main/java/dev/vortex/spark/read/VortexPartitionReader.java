@@ -73,7 +73,7 @@ public final class VortexPartitionReader implements PartitionReader<ColumnarBatc
             dataSource = DataSource.open(session, List.of(readable), io.readConcurrency());
 
             List<Field> fileColumns = dataSource.arrowSchema(allocator).getFields();
-            var options = ScanOptions.builder();
+            var options = ScanOptions.builder().ordered(formatOptions.getBoolean("vortex.read.ordered", false));
             if (io.splitConcurrency() > 0) {
                 options.splitConcurrency(io.splitConcurrency());
             }
