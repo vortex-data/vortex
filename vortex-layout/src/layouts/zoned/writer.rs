@@ -62,14 +62,20 @@ const DEFAULT_ZONE_LEN: NonZeroU32 = NonZeroU32::new(8192).unwrap();
 /// Chooses the zone maps of a column from its dtype.
 type ZoneMapChooser = dyn Fn(&DType) -> Vec<ZoneMapOptions> + Send + Sync;
 
+/// Says whether an override by dtype applies to a column of a dtype.
+type DTypeMatcher = dyn Fn(&DType) -> bool + Send + Sync;
+
 /// Configuration for building zoned layouts: the zone maps written for each column.
 ///
 /// A column gets the zone maps set for its field path with
-/// [`Self::override_zone_maps_for_field`], or else those chosen from its dtype. By default the
-/// dtype chooses [`default_zone_maps`]. An empty list writes no zone map.
+/// [`Self::override_zone_maps_for_field`], or else those of the last
+/// [`Self::override_zone_maps_for_type`] that matches its dtype, or else the default ones, which
+/// are [`default_zone_maps`] unless [`Self::override_default_zone_maps_with`] replaces them. An
+/// empty list writes no zone map, and neither does a zone map with no aggregates.
 ///
-/// Every aggregate of a chosen zone map is stored. A write fails for a column whose dtype an
-/// aggregate has no state for: no aggregate is left out silently.
+/// The aggregates of a chosen zone map are not filtered by dtype: a write fails for a column
+/// whose dtype one of them has no state for, rather than leaving it out. An aggregate that has no
+/// value for any zone of a column is not stored for that column.
 ///
 /// **Note**: a column is written with at most one zone map for now, so a write fails for a
 /// column with more.
@@ -104,8 +110,11 @@ type ZoneMapChooser = dyn Fn(&DType) -> Vec<ZoneMapOptions> + Send + Sync;
 /// ```
 #[derive(Clone)]
 pub struct ZonedLayoutOptions {
-    /// The zone maps of a column that `field_overrides` does not cover.
-    type_zone_maps: Arc<ZoneMapChooser>,
+    /// The zone maps of a column that no override covers.
+    default_chooser: Arc<ZoneMapChooser>,
+    /// The zone maps of the columns whose dtype an override matches. A later override takes
+    /// precedence over an earlier one.
+    type_overrides: Vec<(Arc<DTypeMatcher>, Vec<ZoneMapOptions>)>,
     /// The zone maps of the column at exactly a path, whatever its dtype.
     field_overrides: HashMap<FieldPath, Vec<ZoneMapOptions>>,
     /// Number of chunks to compute aggregate partials in parallel.
@@ -132,7 +141,8 @@ impl ZonedLayoutOptions {
     /// [`default_zone_maps`] with `zone_len`-row zones for every column.
     pub fn with_zone_len(zone_len: NonZeroU32) -> Self {
         Self {
-            type_zone_maps: Arc::new(move |dtype| default_zone_maps(dtype, zone_len)),
+            default_chooser: Arc::new(move |dtype| default_zone_maps(dtype, zone_len)),
+            type_overrides: Vec::new(),
             field_overrides: HashMap::new(),
             concurrency: NonZeroUsize::new(get_available_parallelism().unwrap_or(1))
                 .unwrap_or(NonZeroUsize::MIN),
@@ -143,8 +153,8 @@ impl ZonedLayoutOptions {
     /// maps of every other dtype as they are. An empty list writes no zone map.
     ///
     /// Every matching dtype gets the same zone maps, so each aggregate must have a state for
-    /// each of them. Use [`Self::override_type_zone_maps_with`] to choose zone maps that depend
-    /// on the dtype.
+    /// each of them. Use [`Self::override_default_zone_maps_with`] to choose zone maps that
+    /// depend on the dtype.
     ///
     /// A later override takes precedence over an earlier one that matches the same dtype.
     pub fn override_zone_maps_for_type(
@@ -152,28 +162,22 @@ impl ZonedLayoutOptions {
         matches: impl Fn(&DType) -> bool + Send + Sync + 'static,
         zone_maps: impl IntoIterator<Item = ZoneMapOptions>,
     ) -> Self {
-        let zone_maps = zone_maps.into_iter().collect::<Vec<_>>();
-        let otherwise = self.type_zone_maps;
-        self.type_zone_maps = Arc::new(move |dtype| {
-            if matches(dtype) {
-                zone_maps.clone()
-            } else {
-                otherwise(dtype)
-            }
-        });
+        let zone_maps = zone_maps.into_iter().collect();
+        self.type_overrides.push((Arc::new(matches), zone_maps));
         self
     }
 
-    /// Choose the zone maps of each column from its dtype with `choose`, replacing
-    /// [`default_zone_maps`] and every earlier override by dtype.
+    /// Choose the zone maps of the columns that no override covers from their dtype with
+    /// `choose`, replacing [`default_zone_maps`]. The overrides by dtype and by field path stay
+    /// as they are, whether they are set before or after.
     ///
     /// `choose` can call [`default_zone_maps`] to keep the default for the dtypes it does not
     /// change.
-    pub fn override_type_zone_maps_with(
+    pub fn override_default_zone_maps_with(
         mut self,
         choose: impl Fn(&DType) -> Vec<ZoneMapOptions> + Send + Sync + 'static,
     ) -> Self {
-        self.type_zone_maps = Arc::new(choose);
+        self.default_chooser = Arc::new(choose);
         self
     }
 
@@ -190,7 +194,7 @@ impl ZonedLayoutOptions {
     /// nothing.
     ///
     /// No path addresses the validity of a struct, or the offsets and validity of a list: they
-    /// get the zone maps chosen from their dtype.
+    /// get the zone maps that their dtype has.
     ///
     /// [`Field::ElementType`]: vortex_array::dtype::Field::ElementType
     /// [`ListLayoutStrategy`]: crate::layouts::list::writer::ListLayoutStrategy
@@ -210,13 +214,25 @@ impl ZonedLayoutOptions {
         self
     }
 
-    /// The zone maps of the `dtype` column at `field_path`: its field override, or else those
-    /// chosen from its dtype. A stream that is not a column has no path, and so no override.
+    /// The zone maps to write for the `dtype` column at `field_path`: its field override, or
+    /// else the last override that matches its dtype, or else the default ones. A stream that is
+    /// not a column has no path, and so no field override.
     fn zone_maps(&self, field_path: Option<&FieldPath>, dtype: &DType) -> Vec<ZoneMapOptions> {
-        match field_path.and_then(|field_path| self.field_overrides.get(field_path)) {
+        let field_override = field_path.and_then(|field_path| self.field_overrides.get(field_path));
+        let type_override = || {
+            let overrides = self.type_overrides.iter().rev();
+            overrides
+                .filter(|(matches, _)| matches(dtype))
+                .map(|(_, zone_maps)| zone_maps)
+                .next()
+        };
+        let mut zone_maps = match field_override.or_else(type_override) {
             Some(zone_maps) => zone_maps.clone(),
-            None => (self.type_zone_maps)(dtype),
-        }
+            None => (self.default_chooser)(dtype),
+        };
+        // A zone map with no aggregates has no table to write.
+        zone_maps.retain(|zone_map| !zone_map.aggregates.is_empty());
+        zone_maps
     }
 }
 
@@ -230,18 +246,19 @@ pub struct ZoneMapOptions {
 }
 
 impl ZoneMapOptions {
-    /// A zone map of `zone_len`-row zones holding exactly `aggregates`.
-    pub fn new(zone_len: NonZeroU32, aggregates: impl Into<Arc<[AggregateFnRef]>>) -> Self {
+    /// A zone map of `zone_len`-row zones holding exactly `aggregates`. An aggregate that is
+    /// listed more than once is stored once.
+    pub fn new(zone_len: NonZeroU32, aggregates: impl IntoIterator<Item = AggregateFnRef>) -> Self {
+        let mut unique: Vec<AggregateFnRef> = Vec::new();
+        for aggregate in aggregates {
+            if !unique.contains(&aggregate) {
+                unique.push(aggregate);
+            }
+        }
         Self {
             zone_len,
-            aggregates: aggregates.into(),
+            aggregates: unique.into(),
         }
-    }
-
-    /// Store `aggregate` after the aggregates this zone map already holds.
-    pub fn with_aggregate(mut self, aggregate: AggregateFnRef) -> Self {
-        self.aggregates = self.aggregates.iter().cloned().chain([aggregate]).collect();
-        self
     }
 
     /// The number of rows in each zone. Only the final zone may be shorter.
@@ -262,9 +279,11 @@ impl ZoneMapOptions {
 /// truncated for `Utf8` and `Binary` columns. A dtype that none of them has a state for gets no
 /// zone map.
 pub fn default_zone_maps(dtype: &DType, zone_len: NonZeroU32) -> Vec<ZoneMapOptions> {
+    // A zone map aggregates the nullable column: see `AggregateStatsAccumulator::try_new`.
+    let column_dtype = dtype.as_nullable();
     let aggregates = default_zoned_aggregate_fns(dtype)
         .iter()
-        .filter(|aggregate_fn| zone_map_state_dtype(dtype, aggregate_fn).is_some())
+        .filter(|aggregate_fn| zone_map_state_dtype(&column_dtype, aggregate_fn).is_some())
         .cloned()
         .collect::<Vec<_>>();
     if aggregates.is_empty() {
@@ -353,10 +372,12 @@ impl LayoutStrategy for ZonedStrategy {
         let dtype = stream.dtype().clone();
         // The options name exactly the aggregates to store. One that this dtype has no state
         // for fails the write: dropping it silently would leave a file that prunes worse than
-        // the caller asked for, with nothing in the output saying so.
+        // the caller asked for, with nothing in the output saying so. The accumulator aggregates
+        // the nullable column, so that is the dtype an aggregate needs a state for.
+        let column_dtype = dtype.as_nullable();
         for aggregate_fn in chosen.aggregates.iter() {
             vortex_ensure!(
-                zone_map_state_dtype(&dtype, aggregate_fn).is_some(),
+                zone_map_state_dtype(&column_dtype, aggregate_fn).is_some(),
                 "Aggregate {} has no zone map state for a column of dtype {}",
                 aggregate_fn.id(),
                 dtype
@@ -1068,7 +1089,7 @@ mod tests {
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::default().override_type_zone_maps_with(two_zone_maps),
+            ZonedLayoutOptions::default().override_default_zone_maps_with(two_zone_maps),
         );
 
         let error = write_with(ctx, strategy, buffer![1i32, 2, 3].into_array())
@@ -1117,21 +1138,76 @@ mod tests {
         Ok(())
     }
 
+    /// The default zone maps are those of the columns that no override covers, so replacing
+    /// them keeps an override by dtype that was set before.
+    #[test]
+    fn default_zone_maps_leave_type_overrides_alone() -> VortexResult<()> {
+        let array = StructArray::from_fields(&[
+            ("ints", buffer![1i32, 2, 3, 4, 5, 6].into_array()),
+            (
+                "strings",
+                VarBinViewArray::from_iter_str(["a", "b", "c", "d", "e", "f"]).into_array(),
+            ),
+        ])?
+        .into_array();
+        let options = zoned(3)
+            .override_zone_maps_for_type(DType::is_utf8, [])
+            .override_default_zone_maps_with(|dtype| default_zone_maps(dtype, zone_len(2)));
+        let zoned = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            options,
+        );
+        let (_, layout) = write(
+            TableStrategy::new(Arc::new(FlatLayoutStrategy::default()), Arc::new(zoned)),
+            array,
+        )?;
+
+        let columns = layout.children()?;
+        let zone_len = |column: &LayoutRef| zone_map_of(column).map(|(zone_len, _)| zone_len);
+        assert_eq!(zone_len(&columns[0]), Some(2));
+        assert_eq!(zone_len(&columns[1]), None);
+        Ok(())
+    }
+
+    /// A zone map with no aggregates has no table to write, so it does not count as one of the
+    /// zone maps of its column.
+    #[test]
+    fn a_zone_map_without_aggregates_is_not_written() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let mut zone_maps = vec![ZoneMapOptions::new(zone_len(2), [])];
+        zone_maps.extend(default_zone_maps(&dtype, zone_len(3)));
+        let strategy = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions::default()
+                .override_zone_maps_for_field(FieldPath::root(), zone_maps),
+        );
+
+        let (_, layout) = write(strategy, buffer![1i32, 2, 3].into_array())?;
+
+        assert_eq!(zone_map_of(&layout).map(|(zone_len, _)| zone_len), Some(3));
+        Ok(())
+    }
+
+    /// An aggregate that a zone map lists more than once is stored once.
+    #[test]
+    fn a_repeated_aggregate_is_stored_once() {
+        let max = Max.bind(NumericalAggregateOpts::skip_nans());
+        let zone_map = ZoneMapOptions::new(zone_len(3), [max.clone(), max.clone()]);
+        assert_eq!(zone_map.aggregates(), [max]);
+    }
+
     /// The zone maps name exactly the aggregates to store, so one that the column's dtype has
     /// no state for fails the write and is not left out.
     #[test]
     fn an_aggregate_without_state_for_the_dtype_fails_the_write() {
         let sum = Sum.bind(NumericalAggregateOpts::default());
-        let with_sum = move |dtype: &DType| {
-            default_zone_maps(dtype, zone_len(3))
-                .into_iter()
-                .map(|zone_map| zone_map.with_aggregate(sum.clone()))
-                .collect()
-        };
+        let with_sum = ZoneMapOptions::new(zone_len(3), [sum]);
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            zoned(3).override_type_zone_maps_with(with_sum),
+            zoned(3).override_zone_maps_for_field(FieldPath::root(), [with_sum]),
         );
         let strings = VarBinViewArray::from_iter_str(["a", "b", "c"]).into_array();
 

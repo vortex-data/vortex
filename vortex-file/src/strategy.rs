@@ -158,8 +158,8 @@ impl WriteStrategyBuilder {
         }
     }
 
-    /// Override the row block size used for row repartitioning and, unless [`Self::with_zoned`]
-    /// is set, the zone length of zoned statistics.
+    /// Override the row block size used for row repartitioning and, unless
+    /// [`Self::with_zoned_layout_options`] is set, the zone length of zoned statistics.
     ///
     /// Larger blocks reduce footer/statistics overhead. Smaller blocks can improve pruning and
     /// random-access locality.
@@ -177,7 +177,10 @@ impl WriteStrategyBuilder {
     ///
     /// These options replace that default as a whole, zone length included:
     /// [`ZonedLayoutOptions::default`] has 8,192-row zones whatever the row block size is.
-    pub fn with_zoned(mut self, zoned: ZonedLayoutOptions) -> Self {
+    ///
+    /// A write that permits only the legacy `vortex.stats` layout writes one zone per row block,
+    /// so it fails for a column whose zone length is not the row block size.
+    pub fn with_zoned_layout_options(mut self, zoned: ZonedLayoutOptions) -> Self {
         self.zoned = Some(zoned);
         self
     }
@@ -316,10 +319,9 @@ impl WriteStrategyBuilder {
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
         let zoned = self.zoned.unwrap_or_else(|| {
-            ZonedLayoutOptions::with_zone_len(
-                NonZeroU32::try_from(row_block_size)
-                    .vortex_expect("row block size must fit in a u32"),
-            )
+            // A zone is at most `u32::MAX` rows, so a longer row block spans several zones.
+            let zone_len = NonZeroU32::try_from(row_block_size).unwrap_or(NonZeroU32::MAX);
+            ZonedLayoutOptions::with_zone_len(zone_len)
         });
 
         // 2. calculate stats for each row group

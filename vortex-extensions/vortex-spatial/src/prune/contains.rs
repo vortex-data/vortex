@@ -362,7 +362,7 @@ mod tests {
             let zoned = if record_bounds {
                 let bounds = ZoneMapOptions::new(zone_len, [GeometryAabb.bind(AggregateOptions)]);
                 ZonedLayoutOptions::default()
-                    .override_type_zone_maps_with(move |_| vec![bounds.clone()])
+                    .override_default_zone_maps_with(move |_| vec![bounds.clone()])
             } else {
                 ZonedLayoutOptions::with_zone_len(zone_len)
             };

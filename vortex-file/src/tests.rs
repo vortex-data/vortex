@@ -3917,18 +3917,19 @@ fn zone_len(layout: &dyn DynLayout) -> VortexResult<Option<usize>> {
     Ok(None)
 }
 
-/// `with_zoned` chooses the zone map of each column in the default write strategy: a zone length
-/// other than the row block size, another for one field, and no zone map for a third.
+/// `with_zoned_layout_options` chooses the zone map of each column in the default write strategy:
+/// a zone length other than the row block size, another for one field, and no zone map for a
+/// third.
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
-async fn with_zoned_chooses_each_column_zone_map() -> VortexResult<()> {
+async fn with_zoned_layout_options_chooses_each_column_zone_map() -> VortexResult<()> {
     let column = || PrimitiveArray::from_iter((0..64i32).map(|i| (i * 37) % 23)).into_array();
     let array = StructArray::from_fields(&[("a", column()), ("b", column()), ("c", column())])?
         .into_array();
     let rows = |rows: u32| NonZeroU32::new(rows).vortex_expect("non zero");
     let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
         .with_row_block_size(16)
-        .with_zoned(
+        .with_zoned_layout_options(
             ZonedLayoutOptions::with_zone_len(rows(32))
                 .override_zone_maps_for_field(FieldPath::from_name("b"), [])
                 .override_zone_maps_for_field(
@@ -3950,6 +3951,17 @@ async fn with_zoned_chooses_each_column_zone_map() -> VortexResult<()> {
     assert_eq!(zone_len(columns[1].as_ref())?, None);
     assert_eq!(zone_len(columns[2].as_ref())?, Some(8));
     Ok(())
+}
+
+/// A row block that is longer than the longest zone builds a strategy, whose default zone maps
+/// have the longest zones.
+#[test]
+fn row_block_size_beyond_a_zone_length_builds() {
+    drop(
+        crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+            .with_row_block_size(usize::MAX)
+            .build(),
+    );
 }
 
 #[rstest]

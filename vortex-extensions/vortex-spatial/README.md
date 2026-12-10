@@ -103,7 +103,7 @@ let options = ZonedLayoutOptions::default().override_zone_maps_for_field(
 );
 ```
 
-Pass these options to `WriteStrategyBuilder::with_zoned`, or to `ZonedStrategy::new` when building a strategy by hand. The input chunks of a `ZonedStrategy` need not line up with the zones. This aggregate list replaces the zone defaults for the column, and a write fails if an aggregate has no state for the column's dtype. To set the zone maps of every geometry column by dtype, without naming field paths, use `override_zone_maps_for_type` or `override_type_zone_maps_with`. The [containment tests](src/prune/contains.rs) show how to write a file with zone bounds and use them to prune zones.
+Pass these options to `WriteStrategyBuilder::with_zoned_layout_options`, or to `ZonedStrategy::new` when building a strategy by hand. The input chunks of a `ZonedStrategy` need not line up with the zones. This aggregate list replaces the zone defaults for the column, and a write fails if an aggregate has no state for the column's dtype. To set the zone maps of every geometry column by dtype, without naming field paths, use `override_zone_maps_for_type` or `override_default_zone_maps_with`. The [containment tests](src/prune/contains.rs) show how to write a file with zone bounds and use them to prune zones.
 
 On reads, initialize the spatial extension on the reader's session as well. Filters passed to `VortexFile::scan` automatically use the registered pruning rules and available file or zone statistics. Registering a compute function does not give it a pruning rule. The current spatial rules support:
 
