@@ -36,6 +36,14 @@ use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::block::BLOCK_LEN;
+use vortex_array::block::BlockBuf;
+use vortex_array::block::BlockOut;
+use vortex_array::block::BlockSource;
+use vortex_array::block::BlockValidity;
+use vortex_array::block::OutputBlockSource;
+use vortex_array::block::SourceBlock;
+use vortex_array::block::Written;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
@@ -917,6 +925,13 @@ impl VTable for Pivco {
         PivcoSlots::NAMES[idx].to_string()
     }
 
+    fn block_source(
+        array: ArrayView<'_, Self>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        pivco_block_source(array, ctx)
+    }
+
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         require_validity!(array, PivcoSlots::VALIDITY_CHILD);
         let view = array.as_view();
@@ -951,6 +966,100 @@ impl OperationsVTable<Pivco> for Pivco {
         }
         let value = array.data().get(index)?;
         Ok(Scalar::primitive(value, array.dtype().nullability()))
+    }
+}
+
+fn pivco_block_source(
+    array: ArrayView<'_, Pivco>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<Box<dyn BlockSource>>> {
+    let data = array.data();
+    if !data.is_on_host() {
+        return Ok(None);
+    }
+    let validity = Pivco::validity(array)?.execute_mask(array.len(), ctx)?;
+    let decoder = ByteDecoder::for_tree(data.tree(), data.block_size());
+    Ok(Some(Box::new(PivcoBlockSource {
+        data: data.clone(),
+        decoder,
+        validity,
+    })))
+}
+
+struct PivcoBlockSource {
+    data: PivcoData,
+    decoder: ByteDecoder,
+    validity: Mask,
+}
+
+impl PivcoBlockSource {
+    fn decode_into_slice(&mut self, rows: Range<usize>, out: &mut [u8]) -> VortexResult<()> {
+        let start = self.data.offset() + rows.start;
+        let end = self.data.offset() + rows.end;
+        let decoder = &mut self.decoder;
+        self.data.with_view(|view| {
+            view.decode_range_into(start, end, decoder, out)
+                .map_err(map_pivco_err)
+        })
+    }
+}
+
+impl OutputBlockSource for PivcoBlockSource {
+    fn fill_output<'a>(
+        &mut self,
+        rows: Range<usize>,
+        output: BlockOut<'a>,
+        _validity: &mut BlockValidity<'_>,
+    ) -> VortexResult<Written<'a>> {
+        let mut err = None;
+        // SAFETY: `decode_into_slice` initializes all `rows.len()` bytes on `Ok(())`.
+        let written = unsafe {
+            output.fill_with::<u8>(|dst| {
+                let slice = slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len());
+                if let Err(e) = self.decode_into_slice(rows, slice) {
+                    err = Some(e);
+                }
+            })
+        };
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok(written)
+    }
+}
+
+impl BlockSource for PivcoBlockSource {
+    fn output_source(&mut self) -> Option<&mut dyn OutputBlockSource> {
+        Some(self)
+    }
+
+    fn validity(&self) -> &Mask {
+        &self.validity
+    }
+
+    fn block_offset(&self) -> usize {
+        self.data.offset()
+    }
+
+    fn output_block_len(&self) -> usize {
+        let bs = self.data.block_size();
+        if bs >= BLOCK_LEN && bs.is_multiple_of(BLOCK_LEN) {
+            bs
+        } else {
+            BLOCK_LEN
+        }
+    }
+
+    fn fill<'s>(
+        &'s mut self,
+        rows: Range<usize>,
+        scratch: &mut BlockBuf,
+        _validity: &mut BlockValidity<'_>,
+    ) -> VortexResult<SourceBlock<'s>> {
+        let len = rows.len();
+        let out = scratch.values_mut::<u8>(len);
+        self.decode_into_slice(rows, out)?;
+        Ok(SourceBlock::Scratch { offset: 0, len })
     }
 }
 

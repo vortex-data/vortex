@@ -14,6 +14,7 @@ use vortex_array::ArrayContext;
 use vortex_array::ArrayDeserialization;
 use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
+use vortex_array::ArrayVTable;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
@@ -22,6 +23,8 @@ use vortex_array::arrays::dict::TakeExecute;
 use vortex_array::arrays::filter::FilterKernel;
 use vortex_array::arrays::slice::SliceReduce;
 use vortex_array::assert_arrays_eq;
+use vortex_array::block::BLOCK_LEN;
+use vortex_array::block::BlockProgram;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::compute::conformance::cast::test_cast_conformance;
@@ -854,5 +857,36 @@ fn raw_blocks_mixed_with_skewed_blocks() -> VortexResult<()> {
         expected.slice(block / 2..block * 2 + 123)?,
         &mut ctx
     );
+    Ok(())
+}
+
+#[test]
+fn block_source_direct_and_sliced_output() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = skewed_bytes(9_500, 11);
+
+    for (block_size, expected_output_len) in [(4_096, 4_096), (1_000, BLOCK_LEN)] {
+        for nulls_every in [None, Some(7)] {
+            let prim = primitive(&values, nulls_every);
+            let encoded = encode(&prim, ByteOptions::pha().with_block_size(block_size));
+
+            let source = Pivco::block_source(encoded.as_view(), &mut ctx)?
+                .expect("host PivcoArray provides a BlockSource");
+            assert_eq!(source.output_block_len(), expected_output_len);
+            let out = BlockProgram::new(source, PType::U8, encoded.len())
+                .run(encoded.dtype().nullability(), &mut ctx)?;
+            assert_arrays_eq!(out, prim, &mut ctx);
+
+            // Also verify sliced PivcoArray with non-zero block_offset.
+            let sliced = slice_reduce(encoded.as_array(), 1_300..8_900)?;
+            let sliced_pivco = sliced.as_::<Pivco>();
+            let sliced_source = Pivco::block_source(sliced_pivco, &mut ctx)?
+                .expect("sliced host PivcoArray provides a BlockSource");
+            assert_eq!(sliced_source.output_block_len(), expected_output_len);
+            let sliced_out = BlockProgram::new(sliced_source, PType::U8, sliced.len())
+                .run(sliced.dtype().nullability(), &mut ctx)?;
+            assert_arrays_eq!(sliced_out, prim.into_array().slice(1_300..8_900)?, &mut ctx);
+        }
+    }
     Ok(())
 }
