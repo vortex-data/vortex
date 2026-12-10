@@ -14,7 +14,6 @@ use std::ops::Range;
 use pivco::ByteDecoder;
 use pivco::ByteEncoder;
 use pivco::ByteOptions;
-
 use vortex_array::Array;
 use vortex_array::ArrayEq;
 use vortex_array::ArrayHash;
