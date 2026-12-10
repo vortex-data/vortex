@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! File round-trip and size-bound tests for constant nested columns.
+//!
+//! Covers cross-chunk constant detection, constant prefix replay, and compressor size bounds
+//! through the default `vortex-file` write strategy.
 
 use std::sync::LazyLock;
 
@@ -99,9 +102,9 @@ async fn constant_wide_fixed_size_list_of_nulls() -> VortexResult<()> {
 async fn constant_fixed_size_list_of_u32_compresses_via_compressor() -> VortexResult<()> {
     let width = 16_384u32;
     let chunk = || -> VortexResult<ArrayRef> {
-        let elems: Vec<u32> = (0..width).chain(0..width).collect();
+        let elements: Vec<u32> = (0..width).chain(0..width).collect();
         let fsl = FixedSizeListArray::try_new(
-            PrimitiveArray::from_iter(elems).into_array(),
+            PrimitiveArray::from_iter(elements).into_array(),
             width,
             Validity::NonNullable,
             2,
@@ -126,9 +129,9 @@ async fn constant_fixed_size_list_of_u32_compresses_via_compressor() -> VortexRe
 async fn non_constant_fixed_size_list_replays_constant_prefix_compactly() -> VortexResult<()> {
     let width = 4_096u32;
     let constant_chunk = || -> VortexResult<ArrayRef> {
-        let elems: Vec<u32> = (0..width).chain(0..width).collect();
+        let elements: Vec<u32> = (0..width).chain(0..width).collect();
         let fsl = FixedSizeListArray::try_new(
-            PrimitiveArray::from_iter(elems).into_array(),
+            PrimitiveArray::from_iter(elements).into_array(),
             width,
             Validity::NonNullable,
             2,
@@ -137,9 +140,9 @@ async fn non_constant_fixed_size_list_replays_constant_prefix_compactly() -> Vor
 
         Ok(StructArray::from_fields(&[("vec", fsl)])?.into_array())
     };
-    let different_elems: Vec<u32> = (100..100 + width).collect();
+    let different_elements: Vec<u32> = (100..100 + width).collect();
     let different_fsl = FixedSizeListArray::try_new(
-        PrimitiveArray::from_iter(different_elems).into_array(),
+        PrimitiveArray::from_iter(different_elements).into_array(),
         width,
         Validity::NonNullable,
         1,
@@ -178,11 +181,11 @@ async fn constant_list_view_trims_unreferenced_elements() -> VortexResult<()> {
 
         Ok(StructArray::from_fields(&[("items", wrapped)])?.into_array())
     };
-    let c0 = chunk(&mut ctx)?;
-    let c1 = chunk(&mut ctx)?;
-    let dtype = c0.dtype().clone();
+    let first_chunk = chunk(&mut ctx)?;
+    let second_chunk = chunk(&mut ctx)?;
+    let dtype = first_chunk.dtype().clone();
 
-    let file_size = round_trip_file_bytes(vec![c0, c1], dtype).await?;
+    let file_size = round_trip_file_bytes(vec![first_chunk, second_chunk], dtype).await?;
 
     assert!(
         file_size < 4_096,
@@ -221,11 +224,11 @@ async fn constant_map_round_trips_across_chunks() -> VortexResult<()> {
 
         Ok(StructArray::from_fields(&[("m", map)])?.into_array())
     };
-    let c0 = chunk(&mut ctx)?;
-    let c1 = chunk(&mut ctx)?;
-    let dtype = c0.dtype().clone();
+    let first_chunk = chunk(&mut ctx)?;
+    let second_chunk = chunk(&mut ctx)?;
+    let dtype = first_chunk.dtype().clone();
 
-    round_trip_file_bytes(vec![c0, c1], dtype).await?;
+    round_trip_file_bytes(vec![first_chunk, second_chunk], dtype).await?;
 
     Ok(())
 }

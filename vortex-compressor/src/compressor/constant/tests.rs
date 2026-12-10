@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 
 use rstest::rstest;
 use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
@@ -66,6 +67,16 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 /// Constant detection is built into the compressor, so it must work with no schemes at all.
 fn empty_compressor() -> CascadingCompressor {
     CascadingCompressor::new(Vec::new())
+}
+
+#[track_caller]
+fn expect_single_run_end(compressed: &ArrayRef) -> VortexResult<ArrayView<'_, RunEnd>> {
+    let run_end = compressed
+        .as_opt::<RunEnd>()
+        .ok_or_else(|| vortex_err!("expected RunEnd, got {}", compressed.encoding_id()))?;
+    assert_eq!(run_end.values().len(), 1);
+
+    Ok(run_end)
 }
 
 #[test]
@@ -188,12 +199,10 @@ fn constant_fixed_size_list_of_strings_compresses_to_run_end() -> VortexResult<(
     let mut ctx = SESSION.create_execution_ctx();
 
     let compressed = empty_compressor().compress(&array, &mut ctx)?;
-    let run_end = compressed
-        .as_opt::<RunEnd>()
-        .ok_or_else(|| vortex_err!("expected RunEnd, got {}", compressed.encoding_id()))?;
-    assert_eq!(run_end.values().len(), 1);
+    let run_end = expect_single_run_end(&compressed)?;
     assert!(run_end.values().is::<FixedSizeList>());
     assert_arrays_eq!(compressed, array, &mut ctx);
+
     Ok(())
 }
 
@@ -206,6 +215,7 @@ fn single_row_fixed_size_list_does_not_fold_to_constant() -> VortexResult<()> {
     let compressed = empty_compressor().compress(&array, &mut ctx)?;
     assert!(compressed.is::<FixedSizeList>());
     assert_arrays_eq!(compressed, array, &mut ctx);
+
     Ok(())
 }
 
@@ -219,12 +229,10 @@ fn constant_list_view_trims_and_converts_to_list_under_run_end() -> VortexResult
         .into_array();
 
     let compressed = empty_compressor().compress(&array, &mut ctx)?;
-    let run_end = compressed
-        .as_opt::<RunEnd>()
-        .ok_or_else(|| vortex_err!("expected RunEnd, got {}", compressed.encoding_id()))?;
-    assert_eq!(run_end.values().len(), 1);
+    let run_end = expect_single_run_end(&compressed)?;
     assert!(run_end.values().is::<List>());
     assert_arrays_eq!(compressed, array, &mut ctx);
+
     Ok(())
 }
 
@@ -244,11 +252,9 @@ fn constant_struct_compresses_to_run_end() -> VortexResult<()> {
     .into_array();
 
     let compressed = empty_compressor().compress(&array, &mut ctx)?;
-    let run_end = compressed
-        .as_opt::<RunEnd>()
-        .ok_or_else(|| vortex_err!("expected RunEnd, got {}", compressed.encoding_id()))?;
-    assert_eq!(run_end.values().len(), 1);
+    expect_single_run_end(&compressed)?;
     assert_arrays_eq!(compressed, array, &mut ctx);
+
     Ok(())
 }
 
@@ -314,6 +320,7 @@ fn constant_fixed_size_list_of_nulls_stays_zero_buffer() -> VortexResult<()> {
     assert!(compressed.is::<FixedSizeList>());
     assert_eq!(compressed.nbytes(), 0);
     assert_arrays_eq!(compressed, array, &mut ctx);
+
     Ok(())
 }
 

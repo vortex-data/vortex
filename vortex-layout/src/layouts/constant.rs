@@ -22,6 +22,7 @@ use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::RunEnd;
+use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
@@ -82,21 +83,27 @@ impl ConstantStrategy {
 
 /// The repeated value of a constant run.
 enum ConstantValue {
-    /// A non-nested value or a null value. For nested dtypes, this **must** be null.
+    /// A non-nested constant scalar value.
     Scalar(Scalar),
-    /// A valid, compacted 1-row nested value (`row.len() == 1`, row 0 is valid).
+    /// An all-null nested value of the given data type.
+    NullNested(DType),
+    /// A valid, compacted single-row nested array (`row.len() == 1`, row 0 is valid).
     NestedRow(ArrayRef),
 }
 
 impl ConstantValue {
     fn from_chunk(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
-        if !chunk.dtype().is_nested() || !chunk.is_valid(0, ctx)? {
+        if !chunk.dtype().is_nested() {
             let scalar = match chunk.as_constant() {
                 Some(scalar) => scalar.clone(),
                 None => chunk.execute_scalar(0, ctx)?,
             };
 
             return Ok(Self::Scalar(scalar));
+        }
+
+        if !chunk.is_valid(0, ctx)? {
+            return Ok(Self::NullNested(chunk.dtype().clone()));
         }
 
         // Trim unreferenced list and map elements before recursively canonicalizing row 0 so the
@@ -114,11 +121,6 @@ impl ConstantValue {
     fn matches(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
         match self {
             Self::Scalar(scalar) => {
-                if chunk.dtype().is_nested() {
-                    debug_assert!(scalar.is_null());
-                    return Ok(!chunk.is_valid(0, ctx)?);
-                }
-
                 let other = match chunk.as_constant() {
                     Some(other) => other.clone(),
                     None => chunk.execute_scalar(0, ctx)?,
@@ -126,6 +128,7 @@ impl ConstantValue {
 
                 Ok(*scalar == other)
             }
+            Self::NullNested(_) => Ok(!chunk.is_valid(0, ctx)?),
             Self::NestedRow(row) => {
                 if !chunk.is_valid(0, ctx)? {
                     return Ok(false);
@@ -146,6 +149,9 @@ impl ConstantValue {
 
         let row = match self {
             Self::Scalar(scalar) => return Ok(ConstantArray::new(scalar, len).into_array()),
+            Self::NullNested(dtype) => {
+                return Ok(ConstantArray::new(Scalar::null(dtype), len).into_array());
+            }
             Self::NestedRow(row) => row,
         };
 
@@ -630,9 +636,13 @@ mod tests {
         assert_eq!(single.len(), 1);
 
         let null_value = ConstantValue::from_chunk(&null_chunk, &mut ctx)?;
-        assert!(matches!(null_value, ConstantValue::Scalar(_)));
+        assert!(matches!(null_value, ConstantValue::NullNested(_)));
         assert!(null_value.matches(&null_chunk, &mut ctx)?);
         assert!(!null_value.matches(&chunk, &mut ctx)?);
+
+        let repeated_null = null_value.repeat(4, None, &mut ctx)?;
+        assert!(repeated_null.is::<Constant>());
+        assert_eq!(repeated_null.len(), 4);
 
         Ok(())
     }

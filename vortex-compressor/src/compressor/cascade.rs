@@ -376,10 +376,12 @@ impl CascadingCompressor {
                 } else {
                     variant_array.core_storage().clone()
                 };
+
                 // NB: `ParquetVariant` Arrow export walks `Struct` and `List` encodings directly
                 // to recover shredded field names and wrappers. Collapsing shredded containers to
                 // `Constant` or `RunEnd` breaks that encoding-based walk.
                 let variant_ctx = compress_ctx.fresh_root().with_preserve_nested_structure();
+
                 let core_storage = self
                     .variant_storage
                     .as_deref()
@@ -392,7 +394,7 @@ impl CascadingCompressor {
                         if arr.is::<Variant>() {
                             self.compress_physical_slots(arr, &variant_ctx, exec_ctx)
                         } else {
-                            self.compress_with_ctx(arr, variant_ctx.fresh_root(), exec_ctx)
+                            self.compress_with_ctx(arr, variant_ctx.clone(), exec_ctx)
                         }
                     })
                     .transpose()?;
@@ -403,16 +405,15 @@ impl CascadingCompressor {
     }
 
     /// Collapses all-null nested arrays to a null [`ConstantArray`] and all-valid multi-row
-    /// constant nested arrays to a single-run [`RunEnd`](vortex_array::arrays::RunEnd) wrapping
-    /// one compressed row.
+    /// constant nested arrays to a single-run [`RunEnd`] wrapping one compressed row.
     ///
     /// Partially valid nested arrays are left to structural compression (for example, dense or
-    /// sparse [`FixedSizeList`](vortex_array::arrays::FixedSizeList)), which can compress elements
-    /// and validity without wrapping in both `Masked` and `RunEnd`.
+    /// sparse [`FixedSizeList`]), which can compress elements and validity without wrapping in
+    /// both `Masked` and [`RunEnd`]. Returns `None` when nested constant folding does not apply or
+    /// does not shrink the array.
     ///
-    /// Returns `None` for non-nested, empty, sampled, single-row, partially valid, or non-constant
-    /// arrays, for `Union`/`Variant` arrays, when `compress_ctx` preserves nested container
-    /// encodings, or when the encoded output is not smaller than the uncompressed input.
+    /// [`FixedSizeList`]: vortex_array::arrays::FixedSizeList
+    /// [`RunEnd`]: vortex_array::arrays::RunEnd
     fn try_compress_nested_constant(
         &self,
         canonical: &Canonical,

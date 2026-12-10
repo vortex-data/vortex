@@ -195,6 +195,7 @@ pub(crate) fn compress_nested_as_constant(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let _winner_span = trace::winner_compress_span(CONSTANT_SCHEME_ID, before_nbytes).entered();
+
     let row = compress_row(array.slice(0..1)?, exec_ctx)?;
     let compressed =
         RunEnd::try_new(buffer![array.len() as u64].into_array(), row, exec_ctx)?.into_array();

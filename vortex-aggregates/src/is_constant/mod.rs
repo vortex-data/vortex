@@ -163,9 +163,9 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
 /// Checks constancy for a non-empty, all-valid nested array without materializing row 0 as a
 /// [`Scalar`].
 ///
-/// [`Accumulator<IsConstant>`] builds a [`Scalar`] for row 0, which is prohibitively expensive for
-/// wide nested rows. Returns `None` when the array should fall back to [`Accumulator`], including
-/// canonical encodings that register their own [`IsConstant`] kernel.
+/// [`Accumulator`] builds a [`Scalar`] for row 0, which is prohibitively expensive for wide nested
+/// rows. Returns `None` when the array should fall back to [`Accumulator`], including canonical
+/// encodings that register their own [`IsConstant`] kernel.
 fn try_nested_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<bool>> {
     if has_one_or_fewer_non_null_values(array.dtype()) {
         return Ok(Some(true));
@@ -225,8 +225,8 @@ fn chunked_is_constant(
 }
 
 /// Checks whether a non-empty, all-valid canonical array has equal values in every row.
-fn canonical_is_constant(c: &Canonical, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
-    Ok(match c {
+fn canonical_is_constant(canonical: &Canonical, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+    Ok(match canonical {
         Canonical::Primitive(p) => check_primitive_constant(p),
         Canonical::Bool(b) => check_bool_constant(b),
         Canonical::VarBinView(v) => check_varbinview_constant(v),
