@@ -221,10 +221,6 @@ const PUSHDOWN_ANNOTATION: &str = "";
 /// A subexpression moves into the inner part only when it reads the root, its top function has a
 /// negative cost, and every function in it passes [`is_safe_on_values`]. A check of the top
 /// function alone would let a function below it fail on a value that no selected row uses.
-///
-/// The outer part runs on the struct of inner results, not on the original values. A root that the
-/// outer part reads outside a pushed subexpression therefore moves into the inner part as well, as
-/// one more field of that struct.
 fn split_expression_for_pushdown(
     expr: &BoundExpression,
     nullable_codes: bool,
