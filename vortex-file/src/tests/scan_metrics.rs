@@ -31,7 +31,6 @@ use vortex_layout::layouts::row_idx::row_idx;
 use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_layout::layouts::zoned::writer::ZonedStrategy;
-use vortex_layout::layouts::zoned::writer::default_zone_maps;
 use vortex_layout::scan::metrics::ScanMetrics;
 use vortex_layout::scan::metrics::ScanUsage;
 use vortex_layout::scan::split_by::SplitBy;
@@ -56,15 +55,12 @@ async fn scan_file(values: [[i32; 2]; 4]) -> VortexResult<VortexFile> {
     let dtype = chunks[0].dtype().clone();
     let array =
         ChunkedArray::try_new(chunks.into_iter().map(IntoArray::into_array), dtype)?.into_array();
-    let zone_len = NonZeroU32::new(2).unwrap();
-    let zoned = ZonedLayoutOptions::default()
-        .override_default_zone_maps_with(move |dtype| default_zone_maps(dtype, zone_len));
     let strategy = TableStrategy::new(
         Arc::new(FlatLayoutStrategy::default()),
         Arc::new(ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            zoned,
+            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(2).unwrap()),
         )),
     );
     let mut buffer = ByteBufferMut::empty();

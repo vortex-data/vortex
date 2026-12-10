@@ -422,6 +422,7 @@ mod tests {
     use crate::layouts::table::TableStrategy;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::writer::ZoneMapOptions;
+    use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
@@ -432,7 +433,6 @@ mod tests {
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
     use crate::test::new_session;
     use crate::test::read_zone_stats;
-    use crate::test::zoned_options;
 
     fn layout_test_session() -> VortexSession {
         VortexSession::empty()
@@ -488,7 +488,7 @@ mod tests {
         Arc::new(ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            zoned_options(NonZeroU32::new(3).vortex_expect("non zero")),
+            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
         ))
     }
 
@@ -595,7 +595,7 @@ mod tests {
                 Arc::new(ZonedStrategy::new(
                     list_layout.with_elements(zoned_leaf()),
                     Arc::clone(&flat),
-                    zoned_options(NonZeroU32::new(3).vortex_expect("non zero")),
+                    ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
                 )) as Arc<dyn LayoutStrategy>
             });
         let (layout, segments) = write_blocking(strategy, array)?;
@@ -649,7 +649,7 @@ mod tests {
         let per_list = ZoneMapOptions::new(zone_len(2), [null_count.clone()]);
         let per_element = ZoneMapOptions::new(zone_len(4), [max.clone()]);
         let elements = FieldPath::from_name("tags").push(Field::ElementType);
-        let options = zoned_options(zone_len(3))
+        let options = ZonedLayoutOptions::with_zone_len(zone_len(3))
             .override_zone_maps_for_field(FieldPath::from_name("tags"), [per_list])
             .override_zone_maps_for_field(elements, [per_element]);
         let leaf = ZonedStrategy::new(

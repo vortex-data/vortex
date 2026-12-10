@@ -177,6 +177,7 @@ mod tests {
     use crate::layouts::table::TableStrategy;
     use crate::layouts::zoned::LegacyStats;
     use crate::layouts::zoned::Zoned;
+    use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::scan::scan_builder::ScanBuilder;
     use crate::segments::CountingSegmentSource;
@@ -190,7 +191,6 @@ mod tests {
     use crate::sequence::SequentialStreamAdapter;
     use crate::sequence::SequentialStreamExt as _;
     use crate::test::new_session;
-    use crate::test::zoned_options;
 
     const CHUNK_ROWS: usize = 1000;
     const CHUNKS: usize = 4;
@@ -349,7 +349,7 @@ mod tests {
             let zoned = ZonedStrategy::new(
                 ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                 FlatLayoutStrategy::default(),
-                zoned_options(
+                ZonedLayoutOptions::with_zone_len(
                     NonZeroU32::new(u32::try_from(CHUNK_ROWS)?).unwrap_or(NonZeroU32::MIN),
                 ),
             );

@@ -31,7 +31,6 @@ use vortex_layout::layouts::repartition::RepartitionWriterOptions;
 use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_layout::layouts::zoned::writer::ZonedStrategy;
-use vortex_layout::layouts::zoned::writer::default_zone_maps;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -300,10 +299,7 @@ impl WriteStrategyBuilder {
             probe_compressor,
         );
 
-        // A row block is one zone of the default zone maps.
-        let zone_len = self.row_block_size;
-        let zoned = ZonedLayoutOptions::default()
-            .override_default_zone_maps_with(move |dtype| default_zone_maps(dtype, zone_len));
+        let zoned = ZonedLayoutOptions::with_zone_len(self.row_block_size);
 
         // 2. calculate stats for each row group
         let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());

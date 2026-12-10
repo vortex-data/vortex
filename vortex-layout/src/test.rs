@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -17,8 +16,6 @@ use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
 use crate::LayoutRef;
-use crate::layouts::zoned::writer::ZonedLayoutOptions;
-use crate::layouts::zoned::writer::default_zone_maps;
 use crate::segments::SegmentSource;
 use crate::segments::TestSegments;
 use crate::session::LayoutSession;
@@ -32,12 +29,6 @@ pub fn new_session() -> VortexSession {
     vortex_functions::initialize(&session);
     vortex_aggregates::initialize(&session);
     session
-}
-
-/// Zoned options that give every column the default zone maps in zones of `zone_len` rows.
-pub fn zoned_options(zone_len: NonZeroU32) -> ZonedLayoutOptions {
-    ZonedLayoutOptions::default()
-        .override_default_zone_maps_with(move |dtype| default_zone_maps(dtype, zone_len))
 }
 
 /// A child strategy that fails with [`FailingStrategy::MESSAGE`] without reading its stream, as a

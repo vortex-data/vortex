@@ -69,6 +69,7 @@ use crate::layouts::indexed::tests::fixed_superset::FixedSupersetIndex;
 use crate::layouts::indexed::tests::fixed_superset::INDEX_ROWS;
 use crate::layouts::repartition::RepartitionStrategy;
 use crate::layouts::repartition::RepartitionWriterOptions;
+use crate::layouts::zoned::writer::ZonedLayoutOptions;
 use crate::layouts::zoned::writer::ZonedStrategy;
 use crate::scan::scan_builder::ScanBuilder;
 use crate::segments::SegmentFuture;
@@ -78,7 +79,6 @@ use crate::segments::TestSegments;
 use crate::sequence::SequenceId;
 use crate::sequence::SequentialArrayStreamExt;
 use crate::test::new_session;
-use crate::test::zoned_options;
 
 /// The only index kind these tests attach, standing in for a real plugin.
 fn exact_configs() -> Vec<IndexConfig> {
@@ -957,7 +957,9 @@ async fn probing_loads_only_the_index_chunks_its_filter_cannot_prune() -> Vortex
         ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            zoned_options(NonZeroU32::new(2).ok_or_else(|| vortex_err!("non-zero"))?),
+            ZonedLayoutOptions::with_zone_len(
+                NonZeroU32::new(2).ok_or_else(|| vortex_err!("non-zero"))?,
+            ),
         ),
         RepartitionWriterOptions {
             block_size_minimum: 0,
