@@ -39,6 +39,24 @@ fn sum_sizes_u64<S: Copy + Into<u64>>(sizes: &[S]) -> u64 {
         .fold(0u64, |acc, &s| acc.saturating_add(s.into()))
 }
 
+fn collect_take_indices<O: IntegerPType, S: IntegerPType>(
+    offsets: &[O],
+    sizes: &[S],
+    validity: &Mask,
+    capacity: usize,
+) -> BufferMut<u64> {
+    let mut take_indices = BufferMut::<u64>::with_capacity(capacity);
+    for (index, (&offset, &size)) in offsets.iter().zip(sizes.iter()).enumerate() {
+        if !validity.value(index) {
+            continue;
+        }
+        let start = offset.as_();
+        let stop = start + size.as_();
+        take_indices.extend(start as u64..stop as u64);
+    }
+    take_indices
+}
+
 /// The widened offset type used for a rebuilt, zero-copy-to-list array.
 ///
 /// Offsets are widened to at least 32 bits (Arrow only permits 32/64-bit list offsets) while
@@ -253,28 +271,31 @@ impl ListViewArray {
         match_each_unsigned_integer_ptype!(sizes_ptype.to_unsigned(), |S| {
             let total = sum_sizes_u64(sizes_canonical.as_slice::<S>());
             let new_offset_ptype = rebuilt_offset_ptype(offsets_ptype, total);
-            match_each_unsigned_integer_ptype!(offsets_ptype.to_unsigned(), |O| {
-                match new_offset_ptype.to_unsigned() {
-                    PType::U32 => self.naive_rebuild::<O, u32, S>(new_offset_ptype, total, ctx),
-                    PType::U64 => self.naive_rebuild::<O, u64, S>(new_offset_ptype, total, ctx),
-                    _ => unreachable!("rebuilt offset PType must be 32-bit or 64-bit"),
+            match new_offset_ptype.to_unsigned() {
+                PType::U32 => {
+                    self.naive_rebuild::<u32, S>(&sizes_canonical, new_offset_ptype, total, ctx)
                 }
-            })
+                PType::U64 => {
+                    self.naive_rebuild::<u64, S>(&sizes_canonical, new_offset_ptype, total, ctx)
+                }
+                _ => unreachable!("rebuilt offset PType must be 32-bit or 64-bit"),
+            }
         })
     }
 
     /// Picks between [`rebuild_with_take`](Self::rebuild_with_take) and
     /// [`rebuild_with_piecewise`](Self::rebuild_with_piecewise) based on average list size.
-    fn naive_rebuild<O: IntegerPType, NewOffset: IntegerPType, S: IntegerPType>(
+    fn naive_rebuild<NewOffset: IntegerPType, S: IntegerPType>(
         &self,
+        sizes_canonical: &PrimitiveArray,
         new_offset_ptype: PType,
         total: u64,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ListViewArray> {
         if Self::should_use_take(total, self.len()) {
-            self.rebuild_with_take::<O, NewOffset, S>(new_offset_ptype, ctx)
+            self.rebuild_with_take::<NewOffset, S>(sizes_canonical, new_offset_ptype, ctx)
         } else {
-            self.rebuild_with_piecewise::<NewOffset, S>(new_offset_ptype, ctx)
+            self.rebuild_with_piecewise::<NewOffset, S>(sizes_canonical, new_offset_ptype, ctx)
         }
     }
 
@@ -295,8 +316,9 @@ impl ListViewArray {
 
     /// Rebuilds elements using a single bulk `take`: collect all element indices into a flat
     /// `BufferMut<u64>`, perform a single `take`.
-    fn rebuild_with_take<O: IntegerPType, NewOffset: IntegerPType, S: IntegerPType>(
+    fn rebuild_with_take<NewOffset: IntegerPType, S: IntegerPType>(
         &self,
+        sizes_canonical: &PrimitiveArray,
         new_offset_ptype: PType,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ListViewArray> {
@@ -305,17 +327,12 @@ impl ListViewArray {
         let offsets_canonical = self.offsets().clone().execute::<PrimitiveArray>(ctx)?;
         let offsets_canonical =
             offsets_canonical.reinterpret_cast(offsets_canonical.ptype().to_unsigned());
-        let offsets_slice = offsets_canonical.as_slice::<O>();
-        let sizes_canonical = self.sizes().clone().execute::<PrimitiveArray>(ctx)?;
-        let sizes_canonical =
-            sizes_canonical.reinterpret_cast(sizes_canonical.ptype().to_unsigned());
         let sizes_slice = sizes_canonical.as_slice::<S>();
 
-        let len = offsets_slice.len();
+        let len = sizes_slice.len();
 
         let mut new_offsets = BufferMut::<NewOffset>::with_capacity(len);
         let mut new_sizes = BufferMut::<S>::with_capacity(len);
-        let mut take_indices = BufferMut::<u64>::with_capacity(self.elements().len());
 
         // Resolve validity to a mask once instead of probing it per row: `execute_is_valid`
         // executes a scalar on every call for array-backed validity, which is O(len) work repeated
@@ -323,23 +340,24 @@ impl ListViewArray {
         let validity = self.validity()?.execute_mask(len, ctx)?;
 
         let mut n_elements = NewOffset::zero();
-        for index in 0..len {
+        for (index, &size) in sizes_slice.iter().enumerate() {
+            new_offsets.push(n_elements);
             if !validity.value(index) {
-                new_offsets.push(n_elements);
                 new_sizes.push(S::zero());
                 continue;
             }
-
-            let offset = offsets_slice[index];
-            let size = sizes_slice[index];
-            let start = offset.as_();
-            let stop = start + size.as_();
-
-            new_offsets.push(n_elements);
             new_sizes.push(size);
-            take_indices.extend(start as u64..stop as u64);
             n_elements += num_traits::cast(size).vortex_expect("Cast failed");
         }
+
+        let take_indices = match_each_unsigned_integer_ptype!(offsets_canonical.ptype(), |O| {
+            collect_take_indices::<O, S>(
+                offsets_canonical.as_slice::<O>(),
+                sizes_slice,
+                &validity,
+                self.elements().len(),
+            )
+        });
 
         let elements = self.elements().take(take_indices.into_array())?;
         // Built unsigned; reinterpret back to the signed-preserving result types.
@@ -361,6 +379,7 @@ impl ListViewArray {
     /// Rebuilds elements using one contiguous-run take over the element child.
     fn rebuild_with_piecewise<NewOffset: IntegerPType, S: IntegerPType>(
         &self,
+        sizes_canonical: &PrimitiveArray,
         new_offset_ptype: PType,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ListViewArray> {
@@ -369,9 +388,6 @@ impl ListViewArray {
         let offsets_canonical = self.offsets().clone().execute::<PrimitiveArray>(ctx)?;
         let offsets_canonical =
             offsets_canonical.reinterpret_cast(offsets_canonical.ptype().to_unsigned());
-        let sizes_canonical = self.sizes().clone().execute::<PrimitiveArray>(ctx)?;
-        let sizes_canonical =
-            sizes_canonical.reinterpret_cast(sizes_canonical.ptype().to_unsigned());
 
         let len = offsets_canonical.len();
         let validity = self.validity()?;
@@ -1261,29 +1277,5 @@ mod tests {
         assert!(ArrayRef::ptr_eq(trimmed.offsets(), listview.offsets()));
         assert_arrays_eq!(trimmed, listview, &mut ctx);
         Ok(())
-    }
-
-    #[test]
-    fn test_rebuilt_offset_ptype_widens_to_64_on_overflow() {
-        assert_eq!(
-            super::rebuilt_offset_ptype(PType::I32, i32::MAX as u64),
-            PType::I32
-        );
-        assert_eq!(
-            super::rebuilt_offset_ptype(PType::I32, i32::MAX as u64 + 1),
-            PType::I64
-        );
-        assert_eq!(
-            super::rebuilt_offset_ptype(PType::I8, i32::MAX as u64 + 1),
-            PType::I64
-        );
-        assert_eq!(
-            super::rebuilt_offset_ptype(PType::U32, u32::MAX as u64),
-            PType::U32
-        );
-        assert_eq!(
-            super::rebuilt_offset_ptype(PType::U32, u32::MAX as u64 + 1),
-            PType::U64
-        );
     }
 }

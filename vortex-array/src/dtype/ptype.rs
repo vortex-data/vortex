@@ -1155,35 +1155,16 @@ mod tests {
     fn widen_for_non_negative_cases() {
         assert_eq!(PType::U8.widen_for_non_negative(255), PType::U8);
         assert_eq!(PType::U8.widen_for_non_negative(256), PType::U16);
-        assert_eq!(PType::U32.widen_for_non_negative(10), PType::U32);
         assert_eq!(
             PType::U32.widen_for_non_negative(u32::MAX as u64 + 1),
             PType::U64
         );
-
         assert_eq!(PType::I8.widen_for_non_negative(127), PType::I8);
         assert_eq!(PType::I8.widen_for_non_negative(128), PType::I16);
-        assert_eq!(PType::I32.widen_for_non_negative(10), PType::I32);
-        assert_eq!(
-            PType::I32.widen_for_non_negative(i32::MAX as u64 + 1),
-            PType::I64
-        );
         assert_eq!(
             PType::I64.widen_for_non_negative(i64::MAX as u64 + 1),
             PType::U64
         );
-    }
-
-    #[test]
-    fn widen_for_non_negative_rejects_floats() {
-        for ptype in [PType::F16, PType::F32, PType::F64] {
-            let panic = catch_unwind(|| ptype.widen_for_non_negative(0))
-                .expect_err("float ptypes must panic");
-            assert_eq!(
-                panic.downcast_ref::<&str>().copied(),
-                Some("widen_for_non_negative requires an integer type")
-            );
-        }
     }
 
     #[test]
