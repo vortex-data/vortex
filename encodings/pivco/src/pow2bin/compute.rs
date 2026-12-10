@@ -10,11 +10,6 @@ use std::mem::MaybeUninit;
 use std::ops::Range;
 
 use num_traits::AsPrimitive;
-use vortex_alp::ALP;
-use vortex_alp::ALPArrayExt;
-use vortex_alp::ALPFloat;
-use vortex_alp::ALPSlots;
-use vortex_alp::match_each_alp_float_ptype;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::Canonical;
@@ -31,7 +26,6 @@ use vortex_array::dtype::IntegerPType;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::kernel::ExecuteParentKernel;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::cast::CastKernel;
@@ -45,17 +39,11 @@ use vortex_buffer::BufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
-use vortex_fastlanes::FoR;
-use vortex_fastlanes::FoRArrayExt;
-use vortex_fastlanes::FoRReferences;
-use vortex_fastlanes::FoRSlots;
 use vortex_functions::between::BetweenKernel;
 use vortex_functions::between::BetweenOptions;
 use vortex_functions::between::StrictComparison;
 use vortex_mask::Mask;
 use vortex_mask::MaskValues;
-use vortex_zigzag::ZigZag;
-use vortex_zigzag::ZigZagSlots;
 
 use super::array::ConstantCompareResult;
 use super::array::Pow2Bin;
@@ -69,146 +57,6 @@ const FULL_ARRAY_DECODE_RATIO: usize = 8;
 /// At or below `4` hits in a block, top-down `O(depth)` `decode_value_at` beats rebuilding the
 /// full block wavelet tree.
 const SCALAR_BLOCK_HIT_THRESHOLD: usize = 4;
-
-/// Fused parent-execute kernel that decodes `ZigZag(Pow2Bin)` in a single pass with zero
-/// intermediate unsigned buffer allocation.
-#[derive(Clone, Copy, Debug)]
-pub struct Pow2BinZigZagKernel;
-
-impl ExecuteParentKernel<Pow2Bin> for Pow2BinZigZagKernel {
-    type Parent = ZigZag;
-
-    fn execute_parent(
-        &self,
-        array: ArrayView<'_, Pow2Bin>,
-        parent: ArrayView<'_, ZigZag>,
-        child_idx: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
-        if child_idx != ZigZagSlots::ENCODED || !array.data().is_on_host() {
-            return Ok(None);
-        }
-
-        let validity = match Pow2Bin::validity(array)? {
-            Validity::Array(v) if !v.is_canonical() => {
-                Validity::Array(v.execute::<BoolArray>(ctx)?.into_array())
-            }
-            other => other,
-        };
-
-        let data = array.data();
-        let len = array.len();
-        let decoded = match parent.dtype().as_ptype() {
-            PType::I8 => data.decompress_mapped::<i8, _>(len, validity, ctx, |u| {
-                let v = u as u8;
-                ((v >> 1) as i8) ^ -((v & 1) as i8)
-            })?,
-            PType::I16 => data.decompress_mapped::<i16, _>(len, validity, ctx, |u| {
-                let v = u as u16;
-                ((v >> 1) as i16) ^ -((v & 1) as i16)
-            })?,
-            PType::I32 => data.decompress_mapped::<i32, _>(len, validity, ctx, |u| {
-                let v = u as u32;
-                ((v >> 1) as i32) ^ -((v & 1) as i32)
-            })?,
-            PType::I64 => data.decompress_mapped::<i64, _>(len, validity, ctx, |u| {
-                ((u >> 1) as i64) ^ -((u & 1) as i64)
-            })?,
-            other => {
-                vortex_bail!("ZigZag parent of Pow2Bin must have signed integer ptype, got {other}")
-            }
-        };
-        Ok(Some(decoded.into_array()))
-    }
-}
-
-/// Fused parent-execute kernel that decodes `FoR(Pow2Bin)` (with a global reference) in a single
-/// pass with zero intermediate buffer allocation.
-#[derive(Clone, Copy, Debug)]
-pub struct Pow2BinFoRKernel;
-
-impl ExecuteParentKernel<Pow2Bin> for Pow2BinFoRKernel {
-    type Parent = FoR;
-
-    fn execute_parent(
-        &self,
-        array: ArrayView<'_, Pow2Bin>,
-        parent: ArrayView<'_, FoR>,
-        child_idx: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
-        if child_idx != FoRSlots::ENCODED || !array.data().is_on_host() {
-            return Ok(None);
-        }
-
-        let FoRReferences::Global(reference) = parent.references() else {
-            return Ok(None);
-        };
-
-        let validity = match Pow2Bin::validity(array)? {
-            Validity::Array(v) if !v.is_canonical() => {
-                Validity::Array(v.execute::<BoolArray>(ctx)?.into_array())
-            }
-            other => other,
-        };
-
-        let data = array.data();
-        let len = array.len();
-        let decoded = match_each_integer_ptype!(parent.dtype().as_ptype(), |T| {
-            let ref_ = reference
-                .as_primitive()
-                .as_::<T>()
-                .vortex_expect("FoR global reference cannot be null");
-            data.decompress_mapped::<T, _>(len, validity, ctx, move |u| {
-                (u as T).wrapping_add(ref_)
-            })?
-        });
-        Ok(Some(decoded.into_array()))
-    }
-}
-
-/// Fused parent-execute kernel that decodes `ALP(Pow2Bin)` directly into `f32`/`f64` in a single
-/// pass without allocating an intermediate integer buffer.
-#[derive(Clone, Copy, Debug)]
-pub struct Pow2BinAlpKernel;
-
-impl ExecuteParentKernel<Pow2Bin> for Pow2BinAlpKernel {
-    type Parent = ALP;
-
-    fn execute_parent(
-        &self,
-        array: ArrayView<'_, Pow2Bin>,
-        parent: ArrayView<'_, ALP>,
-        child_idx: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
-        if child_idx != ALPSlots::ENCODED || !array.data().is_on_host() {
-            return Ok(None);
-        }
-
-        let validity = match Pow2Bin::validity(array)? {
-            Validity::Array(v) if !v.is_canonical() => {
-                Validity::Array(v.execute::<BoolArray>(ctx)?.into_array())
-            }
-            other => other,
-        };
-
-        let exponents = parent.exponents();
-        let data = array.data();
-        let len = array.len();
-        let decoded = match_each_alp_float_ptype!(parent.dtype().as_ptype(), |T| {
-            data.decompress_mapped::<T, _>(len, validity, ctx, move |u| {
-                T::decode_single(u as <T as ALPFloat>::ALPInt, exponents)
-            })?
-        });
-
-        let result = match parent.patches() {
-            Some(patches) => decoded.patch(&patches, ctx)?,
-            None => decoded,
-        };
-        Ok(Some(result.into_array()))
-    }
-}
 
 impl SliceReduce for Pow2Bin {
     fn slice(array: ArrayView<'_, Self>, range: Range<usize>) -> VortexResult<Option<ArrayRef>> {

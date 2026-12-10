@@ -47,7 +47,6 @@ use vortex_array::IntoArray;
 use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::block::BLOCK_LEN;
 use vortex_array::block::BlockBuf;
 use vortex_array::block::BlockOut;
 use vortex_array::block::BlockSource;
@@ -1344,6 +1343,38 @@ impl<T: NativePType + BlockValue> Pow2BinBlockSource<T>
 where
     u64: AsPrimitive<T>,
 {
+    fn decode_direct_into(
+        &mut self,
+        rows: Range<usize>,
+        dst: &mut [MaybeUninit<T>],
+    ) -> VortexResult<()> {
+        let block_values = 1usize << self.data.block_shift;
+        let mask = block_values - 1;
+        let total_end = usize::from(self.data.offset) + self.len;
+        let mut pos = usize::from(self.data.offset) + rows.start;
+        let mut written = 0usize;
+        let reader = self.data.block_reader(self.len)?;
+        while written < rows.len() {
+            let block_idx = pos >> self.data.block_shift;
+            let in_block = pos & mask;
+            let block_len = (total_end - block_idx * block_values).min(block_values);
+            let avail = (block_len - in_block).min(rows.len() - written);
+            reader
+                .decode_range_into(
+                    block_idx,
+                    in_block,
+                    in_block + avail,
+                    &mut self.ws,
+                    &mut dst[written..written + avail],
+                    |u| u.as_(),
+                )
+                .map_err(map_pivco_err)?;
+            pos += avail;
+            written += avail;
+        }
+        Ok(())
+    }
+
     fn ensure_block(&mut self, block_idx: usize) -> VortexResult<()> {
         if self.cached_block == block_idx {
             return Ok(());
@@ -1405,10 +1436,10 @@ where
         _validity: &mut BlockValidity<'_>,
     ) -> VortexResult<Written<'a>> {
         let mut err = None;
-        // SAFETY: `copy_rows_into` initializes all `rows.len()` elements on `Ok(())`.
+        // SAFETY: `decode_direct_into` initializes all `rows.len()` elements on `Ok(())`.
         let written = unsafe {
             output.fill_with::<T>(|dst| {
-                if let Err(e) = self.copy_rows_into(rows, dst) {
+                if let Err(e) = self.decode_direct_into(rows, dst) {
                     err = Some(e);
                 }
             })
@@ -1433,13 +1464,11 @@ where
     }
 
     fn block_offset(&self) -> usize {
-        let block_values = 1usize << self.data.block_shift;
-        let rem = usize::from(self.data.offset) % block_values;
-        if rem == 0 {
-            0
-        } else {
-            (block_values - rem) % BLOCK_LEN
-        }
+        usize::from(self.data.offset)
+    }
+
+    fn output_block_len(&self) -> usize {
+        1usize << self.data.block_shift
     }
 
     fn fill<'s>(

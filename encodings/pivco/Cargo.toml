@@ -19,15 +19,12 @@ workspace = true
 num-traits = { workspace = true }
 pivco = { workspace = true }
 prost = { workspace = true }
-vortex-alp = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
-vortex-fastlanes = { workspace = true }
 vortex-functions = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
-vortex-zigzag = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }
@@ -36,6 +33,8 @@ mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness-hegel"] }
+vortex-fastlanes = { workspace = true }
+vortex-zigzag = { workspace = true }
 vortex-hegel = { workspace = true }
 
 [[bench]]

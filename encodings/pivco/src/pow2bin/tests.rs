@@ -40,7 +40,6 @@ use vortex_array::compute::conformance::hegel::draw_validity_for;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::kernel::ExecuteParentKernel;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::compare::CompareKernel;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
@@ -55,12 +54,10 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_fastlanes::FoR;
 use vortex_fastlanes::FoRArraySlotsExt;
-use vortex_fastlanes::FoRSlots;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_zigzag::ZigZag;
 use vortex_zigzag::ZigZagArraySlotsExt;
-use vortex_zigzag::ZigZagSlots;
 use vortex_zigzag::zigzag_encode;
 
 use super::PivcoOptions;
@@ -69,8 +66,6 @@ use super::Pow2BinArrayExt;
 use super::Pow2BinData;
 use super::Pow2BinMetadata;
 use super::Pow2BinPlugin;
-use super::compute::Pow2BinFoRKernel;
-use super::compute::Pow2BinZigZagKernel;
 use crate::PivcoTreeMode;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -1448,7 +1443,7 @@ fn test_compute_pushdowns_execute_without_fallback() -> VortexResult<()> {
         &mut ctx
     );
 
-    // 5. Fused `Pow2BinZigZagKernel` executes `ZigZag(Pivco)` directly without intermediate unsigned buffer.
+    // 5. `ZigZag(Pow2Bin)` executes via `Pow2BinBlockSource` + `BlockProgram`.
     let signed = PrimitiveArray::from_iter((0..2_200i32).map(|i| if i % 2 == 0 { i } else { -i }));
     let zz = zigzag_encode(signed.as_view())?;
     let unsigned = zz.encoded().clone().execute::<PrimitiveArray>(&mut ctx)?;
@@ -1457,18 +1452,11 @@ fn test_compute_pushdowns_execute_without_fallback() -> VortexResult<()> {
         PivcoOptions::pha().with_block_shift(10),
         &mut ctx,
     )?;
-    let fused = ZigZag::try_new(child.clone().into_array())?;
-    let fused_out = Pow2BinZigZagKernel
-        .execute_parent(
-            child.as_view(),
-            fused.as_view(),
-            ZigZagSlots::ENCODED,
-            &mut ctx,
-        )?
-        .vortex_expect("Pow2BinZigZagKernel must execute ZigZag(Pivco)");
-    assert_arrays_eq!(fused_out, signed.into_array(), &mut ctx);
+    let fused = ZigZag::try_new(child.into_array())?.into_array();
+    let fused_out = fused.execute::<PrimitiveArray>(&mut ctx)?;
+    assert_arrays_eq!(fused_out.into_array(), signed.into_array(), &mut ctx);
 
-    // 6. Fused `Pow2BinFoRKernel` executes `FoR(Pivco)` directly without intermediate buffer.
+    // 6. `FoR(Pow2Bin)` executes via `Pow2BinBlockSource` + `BlockProgram`.
     let biased_vals =
         PrimitiveArray::from_iter((0..2_200i64).map(|i| 1_700_000_000i64 + (i % 997)));
     let for_arr = FoR::encode(biased_vals.clone(), &mut ctx)?;
@@ -1478,19 +1466,14 @@ fn test_compute_pushdowns_execute_without_fallback() -> VortexResult<()> {
         .execute::<PrimitiveArray>(&mut ctx)?;
     let pivco_deltas =
         Pow2Bin::encode_with_options(&deltas, PivcoOptions::pha().with_block_shift(10), &mut ctx)?;
-    let for_pivco = FoR::try_new(
-        pivco_deltas.clone().into_array(),
-        Scalar::from(1_700_000_000i64),
-    )?;
-    let for_fused_out = Pow2BinFoRKernel
-        .execute_parent(
-            pivco_deltas.as_view(),
-            for_pivco.as_view(),
-            FoRSlots::ENCODED,
-            &mut ctx,
-        )?
-        .vortex_expect("Pow2BinFoRKernel must execute FoR(Pivco)");
-    assert_arrays_eq!(for_fused_out, biased_vals.into_array(), &mut ctx);
+    let for_pivco =
+        FoR::try_new(pivco_deltas.into_array(), Scalar::from(1_700_000_000i64))?.into_array();
+    let for_fused_out = for_pivco.execute::<PrimitiveArray>(&mut ctx)?;
+    assert_arrays_eq!(
+        for_fused_out.into_array(),
+        biased_vals.into_array(),
+        &mut ctx
+    );
     Ok(())
 }
 

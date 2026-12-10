@@ -16,9 +16,6 @@ pub use array::Pow2BinData;
 pub use array::Pow2BinMetadata;
 pub use array::Pow2BinSlots;
 pub use array::pow2bin_id;
-pub use compute::Pow2BinAlpKernel;
-pub use compute::Pow2BinFoRKernel;
-pub use compute::Pow2BinZigZagKernel;
 pub use pivco::DEFAULT_BLOCK_SHIFT;
 pub use pivco::EBITS_TABLE;
 pub use pivco::MAX_BLOCK_SHIFT;
@@ -29,7 +26,6 @@ pub use pivco::PivcoOptions;
 pub use pivco::block_header_stride;
 pub use pivco::pow2_sym_and_ebits;
 pub use plugin::Pow2BinPlugin;
-use vortex_alp::ALP;
 use vortex_array::ArrayVTable;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::Filter;
@@ -47,11 +43,9 @@ use vortex_array::scalar_fn::builtin::compare::CompareExecuteAdaptor;
 use vortex_array::session::ArraySessionExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
-use vortex_fastlanes::FoR;
 use vortex_functions::between::Between;
 use vortex_functions::between::BetweenExecuteAdaptor;
 use vortex_session::VortexSession;
-use vortex_zigzag::ZigZag;
 
 /// Estimates total compressed payload bits for `counts` under `opts`.
 pub fn estimate_compressed_bits(
@@ -73,9 +67,6 @@ pub(crate) fn initialize(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Cast.id(), Pow2Bin, CastExecuteAdaptor(Pow2Bin));
     kernels.register_execute_parent_kernel(Filter.id(), Pow2Bin, FilterExecuteAdaptor(Pow2Bin));
     kernels.register_execute_parent_kernel(Dict.id(), Pow2Bin, TakeExecuteAdaptor(Pow2Bin));
-    kernels.register_execute_parent_kernel(ZigZag.id(), Pow2Bin, Pow2BinZigZagKernel);
-    kernels.register_execute_parent_kernel(FoR.id(), Pow2Bin, Pow2BinFoRKernel);
-    kernels.register_execute_parent_kernel(ALP.id(), Pow2Bin, Pow2BinAlpKernel);
     kernels.register_execute_parent_kernel(Compare.id(), Pow2Bin, CompareExecuteAdaptor(Pow2Bin));
     kernels.register_execute_parent_kernel(Between.id(), Pow2Bin, BetweenExecuteAdaptor(Pow2Bin));
 }
