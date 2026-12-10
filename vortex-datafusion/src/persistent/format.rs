@@ -872,7 +872,7 @@ mod tests {
         let ctx = TestSessionContext::default();
         let state = ctx.session.state();
         let view = |root: &Arc<dyn ObjectStore>, prefix: &str| -> Arc<dyn ObjectStore> {
-            Arc::new(PrefixStore::new(root.clone(), Path::from(prefix)))
+            Arc::new(PrefixStore::new(Arc::clone(root), Path::from(prefix)))
         };
         let format = |view: &Arc<dyn ObjectStore>, root: &Arc<dyn ObjectStore>, prefix: &str| {
             VortexFormat::new(VortexSession::default()).with_footer_prefix(
