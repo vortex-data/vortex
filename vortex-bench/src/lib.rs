@@ -10,6 +10,7 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 
 use anyhow::bail;
+use agentlogsbench::AgentLogsBenchBenchmark;
 use appian::AppianBenchmark;
 use clap::ValueEnum;
 use clickbench::CLICKBENCH_FILES;
@@ -44,6 +45,7 @@ use vortex::utils::aliases::hash_map::HashMap;
 use crate::spatialbench::SpatialBenchBenchmark;
 use crate::vortex_queries::VortexBenchmark;
 
+pub mod agentlogsbench;
 pub mod appian;
 pub mod benchmark;
 pub mod clickbench;
@@ -442,6 +444,8 @@ where
 /// CLI argument for selecting which benchmark to run.
 #[derive(clap::ValueEnum, Clone, Copy)]
 pub enum BenchmarkArg {
+    #[clap(name = "agentlogsbench")]
+    AgentLogsBench,
     #[clap(name = "appian")]
     Appian,
     #[clap(name = "clickbench")]
@@ -495,6 +499,23 @@ fn row_group_rows(opts: &Opts) -> usize {
 /// Factory function to create a benchmark instance from CLI arguments.
 pub fn create_benchmark(b: BenchmarkArg, opts: &Opts) -> anyhow::Result<Box<dyn Benchmark>> {
     match b {
+        BenchmarkArg::AgentLogsBench => {
+            enable_unstable_bench_variant_edition();
+            let scale_factor = opts
+                .get(SCALE_FACTOR_KEY)
+                .unwrap_or("1m")
+                .to_string();
+            let shredding = opts.get_as::<Shredding>("shredding").unwrap_or_default();
+            let input_dir = opts.get_as::<String>("input-dir");
+            let remote_data_dir = opts.get_as::<String>(REMOTE_DATA_KEY);
+            let benchmark = AgentLogsBenchBenchmark::new(
+                scale_factor,
+                shredding,
+                input_dir,
+                remote_data_dir,
+            )?;
+            Ok(Box::new(benchmark) as _)
+        }
         BenchmarkArg::Appian => {
             let remote_data_dir = opts.get_as::<String>(REMOTE_DATA_KEY);
             let benchmark = AppianBenchmark::with_remote_data_dir(remote_data_dir)?;

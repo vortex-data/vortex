@@ -392,6 +392,9 @@ pub async fn convert_benchmark_to_vortex(
         BenchmarkDataset::JsonBench {
             shredding: Shredding::Inferred,
             ..
+        } | BenchmarkDataset::AgentLogsBench {
+            shredding: Shredding::Inferred,
+            ..
         }
     );
     convert_directory(input_path, compaction, infer_variants).await

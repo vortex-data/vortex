@@ -337,6 +337,14 @@ pub fn benchmark_dataset_dims(d: &BenchmarkDataset) -> (String, Option<String>, 
         BenchmarkDataset::GhArchive => ("gharchive".to_string(), None, None),
         BenchmarkDataset::Appian => ("appian".to_string(), None, None),
         BenchmarkDataset::Job => ("job".to_string(), None, None),
+        BenchmarkDataset::AgentLogsBench {
+            scale_factor,
+            shredding,
+        } => (
+            "agentlogsbench".to_string(),
+            Some(shredding.name().to_string()),
+            Some(scale_factor.clone()),
+        ),
         BenchmarkDataset::JsonBench { n_rows, shredding } => (
             "jsonbench".to_string(),
             Some(shredding.name().to_string()),

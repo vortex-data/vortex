@@ -95,6 +95,11 @@ pub enum BenchmarkDataset {
     GhArchive,
     #[serde(rename = "job")]
     Job,
+    #[serde(rename = "agentlogsbench")]
+    AgentLogsBench {
+        scale_factor: String,
+        shredding: Shredding,
+    },
     #[serde(rename = "jsonbench")]
     JsonBench { n_rows: usize, shredding: Shredding },
     #[serde(rename = "vortex")]
@@ -117,6 +122,7 @@ impl BenchmarkDataset {
             BenchmarkDataset::Fineweb => "fineweb",
             BenchmarkDataset::GhArchive => "gharchive",
             BenchmarkDataset::Job => "job",
+            BenchmarkDataset::AgentLogsBench { .. } => "agentlogsbench",
             BenchmarkDataset::JsonBench { .. } => "jsonbench",
             BenchmarkDataset::VortexQueries => "vortex",
         }
@@ -152,6 +158,15 @@ impl Display for BenchmarkDataset {
             BenchmarkDataset::Fineweb => write!(f, "fineweb"),
             BenchmarkDataset::GhArchive => write!(f, "gharchive"),
             BenchmarkDataset::Job => write!(f, "job"),
+            BenchmarkDataset::AgentLogsBench {
+                scale_factor,
+                shredding,
+            } => {
+                write!(
+                    f,
+                    "agentlogsbench(sf={scale_factor}, shredding={shredding})"
+                )
+            }
             BenchmarkDataset::JsonBench { n_rows, shredding } => {
                 write!(f, "jsonbench(n_rows={n_rows}, shredding={shredding})")
             }
@@ -216,6 +231,7 @@ impl BenchmarkDataset {
             BenchmarkDataset::Fineweb => &["fineweb"],
             BenchmarkDataset::GhArchive => &["events"],
             BenchmarkDataset::Job => crate::job::TABLES,
+            BenchmarkDataset::AgentLogsBench { .. } => &["agent_observations"],
             BenchmarkDataset::JsonBench { .. } => &["bluesky"],
             // See VortexBenchmark::table_specs
             BenchmarkDataset::VortexQueries => &[],

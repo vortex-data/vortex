@@ -48,29 +48,45 @@ impl LayoutStrategy for InferredWriter {
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
-        if !matches!(&dtype, DType::Struct(fields, _) if fields.names().len() == 1 && fields.field("data").is_some_and(|f| f.is_variant()))
-        {
+        let variant_cols: Vec<usize> = match &dtype {
+            DType::Struct(fields, _) => fields
+                .fields()
+                .enumerate()
+                .filter_map(|(i, f)| f.is_variant().then_some(i))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if variant_cols.is_empty() {
             return self.0.write_stream(ctx, sink, stream, eof, session).await;
         }
         let writer_session = session.clone();
-        let mut schema = None;
+        let mut schemas: Vec<Option<Option<DataType>>> = vec![None; variant_cols.len()];
         let mapped = stream.map(move |item| {
             let (id, chunk, defined) = item?.into_parts();
             let mut exec = writer_session.create_execution_ctx();
             let table = chunk.execute::<StructArray>(&mut exec)?;
-            let column = table.unmasked_field_by_name("data")?;
-            let arrow = column.clone().execute_arrow(None, &mut exec)?;
-            let variants = VariantArray::try_new(arrow.as_ref())?;
-            if schema.is_none() && !variants.is_empty() {
-                schema = Some(infer_schema(&variants)?);
+            let names = table.names().clone();
+            let mut fields: Vec<vortex::array::ArrayRef> = (0..names.len())
+                .map(|i| table.unmasked_field(i).clone())
+                .collect();
+            for (slot, &col_idx) in variant_cols.iter().enumerate() {
+                let column = &fields[col_idx];
+                let arrow = column.clone().execute_arrow(None, &mut exec)?;
+                let variants = VariantArray::try_new(arrow.as_ref())?;
+                if schemas[slot].is_none() && !variants.is_empty() {
+                    schemas[slot] = Some(infer_schema(&variants)?);
+                }
+                if let Some(Some(schema)) = &schemas[slot] {
+                    let shredded = shred_variant(&variants, schema)?;
+                    let value =
+                        ParquetVariant::from_arrow_variant(&shredded, &writer_session.arrow())?
+                            .cast(column.dtype().clone())?;
+                    fields[col_idx] = value;
+                }
             }
-            let Some(Some(schema)) = &schema else {
-                return SequentialChunk::try_new(id, table.into_array(), defined);
-            };
-            let shredded = shred_variant(&variants, schema)?;
-            let value = ParquetVariant::from_arrow_variant(&shredded, &writer_session.arrow())?
-                .cast(column.dtype().clone())?;
-            let table = StructArray::from_fields(&[("data", value)])?;
+            let len = table.len();
+            let validity = table.validity()?.clone();
+            let table = StructArray::try_new(names, fields, len, validity)?;
             SequentialChunk::try_new(id, table.into_array(), defined)
         });
         self.0
@@ -97,7 +113,7 @@ fn infer_schema(variants: &VariantArray) -> VortexResult<Option<DataType>> {
         }
     }
 
-    let min_rows = sampled.div_ceil(100).max(1);
+    let min_rows = sampled.div_ceil(10).max(1);
     let mut fields = Vec::new();
     root.collect(&mut Vec::new(), min_rows, &mut fields);
 
@@ -105,7 +121,7 @@ fn infer_schema(variants: &VariantArray) -> VortexResult<Option<DataType>> {
     fields.sort_by(|(left_path, left, _), (right_path, right, _)| {
         right.cmp(left).then_with(|| left_path.cmp(right_path))
     });
-    fields.truncate(64);
+    fields.truncate(128);
     if fields.is_empty() {
         return Ok(None);
     }

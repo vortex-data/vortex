@@ -111,6 +111,10 @@ struct Args {
     #[arg(long, default_value_t = false)]
     explain: bool,
 
+    /// Dump pretty-printed query results for each query to this file for correctness diffing.
+    #[arg(long)]
+    dump_results: Option<PathBuf>,
+
     /// Print the selected query indices, one per line, and exit
     /// Knowledge of query ids lies only in this binary so we need
     /// orchestrator to know whan queries to run one by one.
@@ -181,7 +185,10 @@ async fn main() -> anyhow::Result<()> {
     #[expect(clippy::type_complexity)]
     let collected_plans: Arc<Mutex<Vec<(usize, Format, Arc<dyn ExecutionPlan>)>>> =
         Arc::new(Mutex::new(Vec::new()));
+    let collected_results: Arc<Mutex<Vec<(usize, Format, String)>>> =
+        Arc::new(Mutex::new(Vec::new()));
     let show_metrics = args.show_metrics;
+    let dump_results = args.dump_results.clone();
 
     let mode = if args.explain {
         BenchmarkMode::Explain
@@ -210,6 +217,8 @@ async fn main() -> anyhow::Result<()> {
             },
             |query_idx, (session, format), query| {
                 let plans = Arc::clone(&collected_plans);
+                let results_dump = Arc::clone(&collected_results);
+                let should_dump = dump_results.is_some();
 
                 let labelset = set_labels(benchmark_name.clone(), query_idx, *format);
 
@@ -220,6 +229,19 @@ async fn main() -> anyhow::Result<()> {
                             .with_labelset(get_labelset_from_global())
                             .await?;
                         let time = timer.elapsed();
+
+                        if should_dump {
+                            let mut dump_mut = results_dump.lock();
+                            if !dump_mut
+                                .iter()
+                                .any(|(idx, f, _)| *idx == query_idx && *f == *format)
+                            {
+                                let formatted = pretty_format_batches(&batches)
+                                    .map(|d| d.to_string())
+                                    .unwrap_or_else(|e| format!("<format err: {e}>"));
+                                dump_mut.push((query_idx, *format, formatted));
+                            }
+                        }
 
                         // Store plan for metrics (only store once per query/format combination)
                         if show_metrics {
@@ -246,6 +268,16 @@ async fn main() -> anyhow::Result<()> {
         if show_metrics {
             let plans = collected_plans.lock();
             print_metrics(plans.as_ref());
+        }
+
+        if let Some(dump_path) = dump_results.as_ref() {
+            let mut entries = collected_results.lock();
+            entries.sort_by_key(|(q, f, _)| (*q, format!("{f}")));
+            let mut out = String::new();
+            for (q, f, text) in entries.iter() {
+                out.push_str(&format!("=== Q{q:02} [{f}] ===\n{text}\n\n"));
+            }
+            std::fs::write(dump_path, out)?;
         }
 
         if let Some(path) = args.ingest_output.as_ref() {
