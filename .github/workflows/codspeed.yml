@@ -513,11 +513,6 @@ jobs:
             --bench fsst_cuda \
             --bench runend_cuda \
             --profile bench
-      - name: Package CUB shared library
-        run: |
-          find target/release/build -path '*/out/libvortex_cub.so' \
-            -exec cp {} target/codspeed/walltime/vortex-cuda/libvortex_cub.so \;
-          test -f target/codspeed/walltime/vortex-cuda/libvortex_cub.so
       - name: Package CUDA benchmark executables
         run: tar -C target -I 'zstd -T0 -3' -cf codspeed-cuda-benchmarks.tar.zst codspeed
       - name: Upload benchmark executables
@@ -571,8 +566,6 @@ jobs:
         env:
           CARGO_MANIFEST_DIR: ${{ github.workspace }}/vortex-cuda
         with:
-          # Name the benchmarks: the artifact directory also holds libvortex_cub.so, which a bare
-          # `cargo codspeed run` would try to execute as a benchmark.
           run: >-
             cargo codspeed run
             --bench bitpacked_cuda --bench dynamic_dispatch_cuda --bench alp_cuda

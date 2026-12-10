@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-"""Exercise the Rust CUDA consumers with real std-only bodies and recording NVCC."""
+"""Exercise Rust fatbin compilation and embedding with a recording NVCC."""
 
 import json
 import os
@@ -36,6 +36,8 @@ class CudaCodegenTests(CMakeTest):
             import json, os, sys
             from pathlib import Path
             args = sys.argv[1:]
+            if args == ["--version"]:
+                sys.exit(0)
             environment = {
                 name: os.environ.get(name)
                 for name in ("NVCC_CCBIN", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS")
@@ -45,14 +47,10 @@ class CudaCodegenTests(CMakeTest):
             Path(args[args.index("-o") + 1]).write_bytes(b"\\x00\\xff" + json.dumps(args).encode())
             """,
         )
-        cuda = self.repo / "vortex-cuda"
+        build_rs = self.repo / "vortex-cuda/build.rs"
         functions = "\n".join(
-            production_function(cuda / path, name)
-            for path, name in (
-                ("build.rs", "nvcc_compile_kernel"),
-                ("build.rs", "generate_embedded_kernels"),
-                ("cub/build.rs", "compile_shared_library"),
-            )
+            production_function(build_rs, name)
+            for name in ("is_cuda_available", "nvcc_compile_kernel", "generate_embedded_kernels")
         )
         source = self.write(
             "harness.rs",
@@ -62,13 +60,13 @@ class CudaCodegenTests(CMakeTest):
             fn main() -> io::Result<()> {
                 let root = PathBuf::from(env::args_os().nth(1).unwrap());
                 let output = root.join("output's with spaces");
-                if env::args().nth(2).as_deref() == Some("empty") {
+                if !is_cuda_available() {
                     return generate_embedded_kernels(&output, &[]);
                 }
                 let source = root.join("kernel.cu");
                 let fatbin = nvcc_compile_kernel(&root, &output, &source, "release")?;
                 assert_eq!(fatbin, output.join("kernel.fatbin"));
-                compile_shared_library(&root, &[source], &output);
+
                 generate_embedded_kernels(&output, &[(fatbin, &["alias"])])
             }
             """,
@@ -81,7 +79,7 @@ class CudaCodegenTests(CMakeTest):
             "--generate-code=arch=compute_80,code=[compute_80,sm_80]",
             "--generate-code=arch=compute_90,code=[compute_90]",
         ]
-        outputs = (("--fatbin", "kernel.fatbin"), ("--shared", "libvortex_cub.so"))
+
         ambient = {
             "NVCC_CCBIN": "default-g++",
             "NVCC_PREPEND_FLAGS": "-ccbin=prepend-g++",
@@ -105,28 +103,31 @@ class CudaCodegenTests(CMakeTest):
                 log.unlink(missing_ok=True)
                 self.command(self.harness, self.work, env=env)
                 calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
-                self.assertEqual(len(calls), 2)
-                for call, (mode, name) in zip(calls, outputs, strict=True):
-                    args = call["args"]
-                    self.assertEqual(call["env"], ambient)
-                    self.assertEqual(args.count("--compiler-bindir"), 1 if host_compiler else 0)
-                    if host_compiler:
-                        self.assertEqual(args[args.index("--compiler-bindir") + 1], host_compiler)
-                    self.assertEqual([arg for arg in args if arg.startswith(("-arch", "--generate-code"))], expected)
-                    self.assertNotIn("", args)
-                    self.assertEqual([arg for arg in args if arg in ("--fatbin", "--shared", "--ptx")], [mode])
-                    self.assertEqual(Path(args[args.index("-o") + 1]), self.output / name)
-                    # Reused outputs must contain this invocation, not the previous architecture flags.
-                    self.assertEqual((self.output / name).read_bytes(), b"\x00\xff" + json.dumps(args).encode())
+                self.assertEqual(len(calls), 1)
+                args = calls[0]["args"]
+                self.assertEqual(calls[0]["env"], ambient)
+                self.assertEqual(args.count("--compiler-bindir"), 1 if host_compiler else 0)
+                if host_compiler:
+                    self.assertEqual(args[args.index("--compiler-bindir") + 1], host_compiler)
+                self.assertEqual([arg for arg in args if arg.startswith(("-arch", "--generate-code"))], expected)
+                self.assertNotIn("", args)
+                self.assertEqual([arg for arg in args if arg in ("--fatbin", "--shared", "--ptx")], ["--fatbin"])
+                self.assertIn(str(self.work / "kernel.cu"), args)
+                fatbin = self.output / "kernel.fatbin"
+                self.assertEqual(Path(args[args.index("-o") + 1]), fatbin)
+                # Reused outputs must contain this invocation, not the previous architecture flags.
+                self.assertEqual(fatbin.read_bytes(), b"\x00\xff" + json.dumps(args).encode())
 
-    def test_binary_embedding_and_empty_table_exclude_stale_fatbins(self) -> None:
+    def test_binary_embedding_and_no_nvcc_stub_exclude_stale_fatbins(self) -> None:
         stale = self.output / "stale.fatbin"
         stale.write_bytes(b"\x00\xfe")
-        for empty in (False, True):
-            with self.subTest(empty=empty):
-                self.command(self.harness, self.work, "empty" if empty else "compile")
+        for nvcc_available in (True, False):
+            with self.subTest(nvcc_available=nvcc_available):
+                # Restrict the harness PATH on the second run, leaving the previous outputs in place.
+                env = self.env if nvcc_available else self.env | {"PATH": str(self.output)}
+                self.command(self.harness, self.work, env=env)
                 fatbin = (self.output / "kernel.fatbin").read_bytes()
-                expected = "None" if empty else f'Some(("kernel", &{list(fatbin)}[..]))'
+                expected = f'Some(("kernel", &{list(fatbin)}[..]))' if nvcc_available else "None"
                 source = self.write(
                     "consumer.rs",
                     f"""\
