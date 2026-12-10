@@ -36,10 +36,10 @@ use crate::LayoutWriterContext;
 use crate::VTable;
 use crate::layouts::zoned::AggregateStatsAccumulator;
 use crate::layouts::zoned::LegacyStats;
-use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::ZonedLayout;
 use crate::layouts::zoned::legacy_stats::LegacyStatsStrategy;
 use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
+use crate::layouts::zoned::zoned_v1_id;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -121,9 +121,11 @@ impl LayoutStrategy for ZonedStrategy {
         // sees values the logical column does not contain. Each chunk carries the definedness on its
         // rows, and each zone aggregates its logical column, null in the undefined rows.
 
-        // Readers before `vortex.zoned` only know the legacy `vortex.stats` layout. If the write
-        // does not permit either layout, the column gets no zone map.
-        if !ctx.allows_layout(&Zoned.id()) {
+        // A layout with one zone map is written as `vortex.zoned`, so that is the ID the write
+        // must permit, not the in-memory ID of the layout. Readers before `vortex.zoned` only
+        // know the legacy `vortex.stats` layout. If the write does not permit either layout, the
+        // column gets no zone map.
+        if !ctx.allows_layout(&zoned_v1_id()) {
             if ctx.allows_layout(&LegacyStats.id()) {
                 let legacy = LegacyStatsStrategy::new(
                     Arc::clone(&self.child),
