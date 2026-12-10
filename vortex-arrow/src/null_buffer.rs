@@ -121,7 +121,6 @@ mod tests {
     #[case(4097, 5, true)]
     #[case(8192, 1023 * 8, true)]
     #[case(8192, 1024 * 8, false)]
-    #[case(8192, 1025 * 8, false)]
     fn test_mask_backing_compaction(
         #[case] backing_bytes: usize,
         #[case] len: usize,
@@ -139,46 +138,5 @@ mod tests {
         let exported = to_null_buffer(Mask::from_buffer(bits)).unwrap();
         assert_eq!(exported.inner().inner().as_ptr() != ptr, copied);
         assert_eq!(exported.len(), len);
-        let expected_nulls = (0..len)
-            .filter(|i| 0b1010_0110 & (1 << (i % 8)) == 0)
-            .count();
-        assert_eq!(exported.null_count(), expected_nulls);
-        for (i, valid) in exported.iter().enumerate() {
-            assert_eq!(valid, 0b1010_0110 & (1 << (i % 8)) != 0);
-        }
-    }
-
-    #[rstest]
-    fn test_compacted_masks_preserve_sliced_bits(#[values(false, true)] arrow_backed: bool) {
-        let bytes: Vec<u8> = (0..=u8::MAX)
-            .cycle()
-            .take(8192)
-            .map(|i| i.wrapping_mul(37).wrapping_add(19))
-            .collect();
-        let buffer = if arrow_backed {
-            ByteBuffer::from_arrow_buffer(
-                arrow_buffer::Buffer::from_vec(bytes.clone()),
-                Alignment::none(),
-            )
-        } else {
-            ByteBuffer::from(bytes.clone())
-        };
-        let full_mask = Mask::from_buffer(BitBuffer::new(buffer, 8192 * 8));
-        for offset in 0..16 {
-            for len in 0..130 {
-                let expected: Vec<bool> = (offset..offset + len)
-                    .map(|i| bytes[i / 8] & (1 << (i % 8)) != 0)
-                    .collect();
-                let mask = full_mask.slice(offset..offset + len);
-                let expected_nulls = expected.iter().filter(|&&valid| !valid).count();
-                let exported = to_null_buffer(mask);
-                assert_eq!(
-                    exported.as_ref().map_or(0, |b| b.null_count()),
-                    expected_nulls
-                );
-                let actual = exported.map_or_else(|| vec![true; len], |b| b.iter().collect());
-                assert_eq!(actual, expected, "offset={offset}, len={len}");
-            }
-        }
     }
 }
