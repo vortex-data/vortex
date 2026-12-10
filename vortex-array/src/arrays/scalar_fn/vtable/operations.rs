@@ -9,42 +9,64 @@ use crate::IntoArray;
 use crate::ProbeState;
 use crate::array::ArrayView;
 use crate::array::OperationsVTable;
+use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
+use crate::arrays::ScalarFnArray;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::vtable::ScalarFn;
 use crate::columnar::Columnar;
 use crate::scalar::Scalar;
+use crate::scalar_fn::ScalarFnExecutionStep;
 use crate::scalar_fn::VecExecutionArgs;
 
 impl OperationsVTable<ScalarFn> for ScalarFn {
     type ProbeState = ();
 
     /// The evaluated scalar carries the row's nullness, so no separate validity check is needed.
+    ///
+    /// Like executing the array, this evaluates an input only when the function requests it: the
+    /// function starts with lazy one-row slices of its inputs, and a requested input is replaced
+    /// by the probed scalar of that child. A function that needs only part of an input, such as
+    /// `is_not_null` reading validity, so never evaluates the values, nor fails where they would.
     fn probe_scalar(
         state: &mut ProbeState<'_, ScalarFn>,
         index: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         let array = state.array();
-        let mut inputs = Vec::with_capacity(array.child_count());
-        for slot in 0..array.child_count() {
-            let mut child = state
-                .slot(slot)?
-                .vortex_expect("ScalarFnArray child slot is present");
-            inputs.push(ConstantArray::new(child.execute_scalar(index, ctx)?, 1).into_array());
-        }
+        let scalar_fn = array.scalar_fn();
+        let mut inputs = array
+            .iter_children()
+            .map(|child| match child.as_opt::<Constant>() {
+                Some(constant) => Ok(ConstantArray::new(constant.scalar().clone(), 1).into_array()),
+                None => child.slice(index..index + 1),
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let mut probed = vec![false; inputs.len()];
 
-        let args = VecExecutionArgs::new(inputs, 1);
-        let result = array.scalar_fn().execute(&args, ctx)?;
-
-        let scalar = match result.execute::<Columnar>(ctx)? {
-            Columnar::Canonical(arr) => {
-                tracing::info!(
-                    "Scalar function {} returned non-constant array from execution over all scalar inputs",
-                    array.scalar_fn(),
-                );
-                arr.into_array().execute_scalar(0, ctx)?
+        let result = loop {
+            let args = VecExecutionArgs::new(inputs.clone(), 1);
+            match scalar_fn.execute_step(&args, ctx)?.into_step() {
+                ScalarFnExecutionStep::Done(result) => break result,
+                ScalarFnExecutionStep::ExecuteInput(idx, _) if !probed[idx] => {
+                    probed[idx] = true;
+                    let scalar = state
+                        .slot(idx)?
+                        .vortex_expect("ScalarFnArray child slot is present")
+                        .execute_scalar(index, ctx)?;
+                    inputs[idx] = ConstantArray::new(scalar, 1).into_array();
+                }
+                // The input is already a constant, so the executor brings it to the requested form.
+                ScalarFnExecutionStep::ExecuteInput(..) => {
+                    break ScalarFnArray::try_new_with_len(scalar_fn.clone(), inputs, 1)?
+                        .into_array();
+                }
             }
+        };
+
+        // Inputs the function did not request stay lazy, so the result need not be constant.
+        let scalar = match result.execute::<Columnar>(ctx)? {
+            Columnar::Canonical(arr) => arr.into_array().execute_scalar(0, ctx)?,
             Columnar::Constant(constant) => constant.scalar().clone(),
         };
 
@@ -84,6 +106,7 @@ mod tests {
     use crate::array::Array;
     use crate::array::ArrayParts;
     use crate::arrays::BoolArray;
+    use crate::arrays::ConstantArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::ScalarFnArray;
     use crate::arrays::scalar_fn::array::ScalarFnData;
@@ -95,6 +118,7 @@ mod tests {
     use crate::scalar::Scalar;
     use crate::scalar_fn::TypedScalarFnInstance;
     use crate::scalar_fn::builtin::compare::Compare;
+    use crate::scalar_fn::builtin::is_not_null::IsNotNull;
     use crate::scalar_fn::builtin::literal::Literal;
     use crate::scalar_fn::builtin::numeric::Numeric;
     use crate::scalar_fn::builtin::operators::CompareOperator;
@@ -305,6 +329,27 @@ mod tests {
     fn scalar_fn_probe_preserves_nested_nulls_and_slices() -> VortexResult<()> {
         let array = scalar_nested_add()?;
         test_scalar_probe_consistency(&array, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    /// `is_not_null` reads only its input's validity, so a probe must not evaluate an input whose
+    /// values overflow, just as executing the array does not.
+    #[test]
+    fn scalar_fn_probe_reads_only_needed_inputs() -> VortexResult<()> {
+        let ctx = &mut SESSION.create_execution_ctx();
+        let lhs = buffer![0u16, 1].into_array();
+        let rhs = ConstantArray::new(42114u16, 2).into_array();
+        let sub = TypedScalarFnInstance::new(Numeric, NumericOperator::Sub).erased();
+        let sub = ScalarFnArray::try_new(sub, vec![lhs, rhs])?.into_array();
+        let array = IsNotNull::new(sub).into_array();
+
+        let expected = BoolArray::from_iter([true, true]).into_array();
+        assert_arrays_eq!(array.clone(), expected, ctx);
+        assert_eq!(array.execute_scalar(0, ctx)?, Scalar::from(true));
+        assert_eq!(
+            array.repeated_probe().execute_scalar(1, ctx)?,
+            Scalar::from(true)
+        );
         Ok(())
     }
 
