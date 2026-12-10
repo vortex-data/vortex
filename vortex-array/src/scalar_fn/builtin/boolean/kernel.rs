@@ -4,6 +4,7 @@
 use std::iter::repeat_n;
 
 use vortex_buffer::BitBuffer;
+use vortex_buffer::BitBufferMut;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 use vortex_buffer::read_u64_le;
@@ -21,7 +22,9 @@ use crate::array::VTable;
 use crate::arrays::BoolArray;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
+use crate::arrays::Dict;
 use crate::arrays::ScalarFn;
+use crate::arrays::bool::BoolArrayExt;
 use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
@@ -143,6 +146,12 @@ pub(super) fn execute_boolean(
         );
     }
 
+    if let Some(short_circuited) =
+        try_short_circuit_boolean(&lhs, &lhs_validity, &rhs, op, nullable, ctx)?
+    {
+        return Ok(short_circuited);
+    }
+
     let rhs = rhs.execute::<BoolArray>(ctx)?;
     let rhs_validity = rhs.validity()?;
     kleene_boolean_buffers(
@@ -154,6 +163,108 @@ pub(super) fn execute_boolean(
         nullable,
         ctx,
     )
+}
+
+/// Minimum array length before filtering a lazy RHS under short-circuit boolean evaluation.
+const SHORT_CIRCUIT_FILTER_MIN_LEN: usize = 256;
+
+/// Short-circuits Kleene `Or` / `And` when `lhs` already decides all rows, or filters a lazy
+/// `rhs` (`ScalarFn` / `Dict`) to only the undecided rows when `lhs` decides more than 25%.
+fn try_short_circuit_boolean(
+    lhs: &BoolArray,
+    lhs_validity: &Validity,
+    rhs: &ArrayRef,
+    op: BooleanOperator,
+    nullable: Nullability,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let len = lhs.len();
+    let lhs_bits = lhs.to_bit_buffer();
+    let lhs_valid = lhs_validity.execute_mask(len, ctx)?;
+
+    let decided_bits = match op {
+        BooleanOperator::Or => match &lhs_valid {
+            Mask::AllTrue(_) => lhs_bits,
+            Mask::AllFalse(_) => return Ok(None),
+            Mask::Values(v) => &lhs_bits & v.bit_buffer(),
+        },
+        BooleanOperator::And => match &lhs_valid {
+            Mask::AllTrue(_) => !&lhs_bits,
+            Mask::AllFalse(_) => return Ok(None),
+            Mask::Values(v) => &(!&lhs_bits) & v.bit_buffer(),
+        },
+    };
+
+    let decided_count = decided_bits.true_count();
+    if decided_count == len {
+        let val = matches!(op, BooleanOperator::Or);
+        return Ok(Some(
+            ConstantArray::new(Scalar::bool(val, nullable), len).into_array(),
+        ));
+    }
+
+    if len < SHORT_CIRCUIT_FILTER_MIN_LEN
+        || decided_count == 0
+        || (len - decided_count).saturating_mul(4) >= len.saturating_mul(3)
+        || !(rhs.is::<ScalarFn>() || rhs.is::<Dict>())
+    {
+        return Ok(None);
+    }
+
+    let rem_bits = !&decided_bits;
+    let rem_mask = Mask::from_buffer(rem_bits);
+    let rhs_sub = rhs.filter(rem_mask.clone())?.execute::<BoolArray>(ctx)?;
+    let rhs_sub_valid = rhs_sub.validity()?.execute_mask(rhs_sub.len(), ctx)?;
+    let rhs_sub_bits = rhs_sub.into_bit_buffer();
+
+    let mut out_bits = match op {
+        BooleanOperator::Or => {
+            let mut buf = BitBufferMut::with_capacity(len);
+            buf.append_buffer(&decided_bits);
+            buf
+        }
+        BooleanOperator::And => BitBufferMut::new_unset(len),
+    };
+    let mut out_valid = nullable.is_nullable().then(|| BitBufferMut::new_set(len));
+
+    let Mask::Values(rem_vals) = &rem_mask else {
+        unreachable!("0 < decided_count < len guarantees Mask::Values");
+    };
+
+    match op {
+        BooleanOperator::Or => {
+            for (sub_i, orig_i) in rem_vals.indices().iter().copied().enumerate() {
+                let r_valid = rhs_sub_valid.value(sub_i);
+                let r_val = rhs_sub_bits.value(sub_i);
+                if r_valid && r_val {
+                    out_bits.set(orig_i);
+                } else if !(lhs_valid.value(orig_i) && r_valid)
+                    && let Some(valid) = out_valid.as_mut()
+                {
+                    valid.unset(orig_i);
+                }
+            }
+        }
+        BooleanOperator::And => {
+            for (sub_i, orig_i) in rem_vals.indices().iter().copied().enumerate() {
+                let r_valid = rhs_sub_valid.value(sub_i);
+                let r_val = rhs_sub_bits.value(sub_i);
+                if r_valid && !r_val {
+                    // Already false and valid.
+                } else if lhs_valid.value(orig_i) && r_valid {
+                    out_bits.set(orig_i);
+                } else if let Some(valid) = out_valid.as_mut() {
+                    valid.unset(orig_i);
+                }
+            }
+        }
+    }
+
+    let validity = match out_valid {
+        Some(v) => Validity::from(v.freeze()),
+        None => Validity::NonNullable,
+    };
+    Ok(Some(BoolArray::new(out_bits.freeze(), validity).into_array()))
 }
 
 /// Handles boolean operations where at least one operand is a constant array.
