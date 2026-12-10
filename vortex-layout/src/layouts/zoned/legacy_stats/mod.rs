@@ -241,13 +241,13 @@ mod tests {
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::flat::FlatLayout;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
-    use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::segments::SegmentId;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
     use crate::session::LayoutSession;
+    use crate::test::zoned_options;
 
     /// A zone table none of whose stats converts to an aggregate has nothing to prune with, so
     /// the layout reads and plans its data child directly.
@@ -306,7 +306,7 @@ mod tests {
             let strategy = ZonedStrategy::new(
                 ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                 FlatLayoutStrategy::default(),
-                ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
+                zoned_options(NonZeroU32::new(3).vortex_expect("non zero")),
             );
             let ctx = LayoutWriterContext::from(ArrayContext::empty())
                 .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]));

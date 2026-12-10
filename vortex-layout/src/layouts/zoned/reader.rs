@@ -313,7 +313,6 @@ mod test {
     use crate::layouts::zoned::ZonedLayout;
     use crate::layouts::zoned::ZonedMetadata;
     use crate::layouts::zoned::reader::ZonedReader;
-    use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::layouts::zoned::zoned_v1_id;
     use crate::plan::physical::Zoned as ZonedPlanEncoding;
@@ -324,6 +323,7 @@ mod test {
     use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
     use crate::session::LayoutSession;
+    use crate::test::zoned_options;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -343,7 +343,7 @@ mod test {
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
+            zoned_options(NonZeroU32::new(3).vortex_expect("non zero")),
         );
         let array_stream = ChunkedArray::from_iter([
             buffer![1, 2, 3].into_array(),
@@ -429,7 +429,7 @@ mod test {
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
+            zoned_options(NonZeroU32::new(3).vortex_expect("non zero")),
         );
         let array_stream = ChunkedArray::from_iter([
             PrimitiveArray::new(

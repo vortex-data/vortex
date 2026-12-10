@@ -97,6 +97,7 @@ use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt as _;
 use crate::test::new_session;
+use crate::test::zoned_options;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -195,7 +196,7 @@ fn zoned_table() -> Arc<dyn LayoutStrategy> {
     let zoned = ZonedStrategy::new(
         ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
         FlatLayoutStrategy::default(),
-        ZonedLayoutOptions::with_zone_len(
+        zoned_options(
             u32::try_from(CHUNK_ROWS)
                 .ok()
                 .and_then(NonZeroU32::new)

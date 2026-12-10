@@ -356,7 +356,6 @@ mod tests {
     use crate::layouts::repartition::RepartitionWriterOptions;
     use crate::layouts::table::TableStrategy;
     use crate::layouts::zoned::Zoned;
-    use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
@@ -366,6 +365,7 @@ mod tests {
     use crate::sequence::SequentialStreamExt;
     use crate::test::SESSION;
     use crate::test::new_session;
+    use crate::test::zoned_options;
 
     async fn write<S: LayoutStrategy>(strategy: &S, array: ArrayRef) -> VortexResult<LayoutRef> {
         let segments = Arc::new(TestSegments::default());
@@ -618,7 +618,7 @@ mod tests {
                 let zoned = ZonedStrategy::new(
                     list_layout,
                     Arc::clone(&stats),
-                    ZonedLayoutOptions::with_zone_len(zone_len),
+                    zoned_options(zone_len),
                 );
                 Arc::new(RepartitionStrategy::new(
                     zoned,

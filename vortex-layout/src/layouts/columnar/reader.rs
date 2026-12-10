@@ -858,7 +858,6 @@ mod tests {
     use crate::layouts::repartition::RepartitionWriterOptions;
     use crate::layouts::struct_::StructLayout;
     use crate::layouts::table::TableStrategy;
-    use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::scan::split_by::SplitBy;
     use crate::scan::split_by::register_boundaries;
@@ -870,6 +869,7 @@ mod tests {
     use crate::sequence::SequentialArrayStreamExt;
     use crate::test::SESSION;
     use crate::test::new_session;
+    use crate::test::zoned_options;
 
     #[fixture]
     fn empty_struct() -> (Arc<dyn SegmentSource>, LayoutRef) {
@@ -2538,7 +2538,7 @@ mod tests {
         let zoned = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).unwrap()),
+            zoned_options(NonZeroU32::new(3).unwrap()),
         );
         let strategy = TableStrategy::new(Arc::new(FlatLayoutStrategy::default()), Arc::new(zoned));
         let chunk = |a: [i32; 3], b: [i32; 3]| {

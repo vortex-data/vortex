@@ -300,7 +300,6 @@ mod tests {
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::table::TableStrategy;
     use crate::layouts::zoned::Zoned;
-    use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
@@ -309,12 +308,13 @@ mod tests {
     use crate::test::SESSION;
     use crate::test::new_session;
     use crate::test::read_zone_stats;
+    use crate::test::zoned_options;
 
     fn zoned_leaf() -> Arc<dyn LayoutStrategy> {
         Arc::new(ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
+            zoned_options(NonZeroU32::new(3).vortex_expect("non zero")),
         ))
     }
 
@@ -492,8 +492,8 @@ mod tests {
         )?;
         let array = StructArray::try_from_iter([("c", nested.into_array())])?;
         let zone_len = NonZeroU32::new(3).vortex_expect("non zero");
-        let options = ZonedLayoutOptions::with_zone_len(zone_len)
-            .override_zone_maps_for_field(FieldPath::from_name("c"), []);
+        let options =
+            zoned_options(zone_len).override_zone_maps_for_field(FieldPath::from_name("c"), []);
         let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),

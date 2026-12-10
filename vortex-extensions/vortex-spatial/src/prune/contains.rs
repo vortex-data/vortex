@@ -90,6 +90,7 @@ mod tests {
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::EmptyOptions as AggregateOptions;
     use vortex_array::arrays::StructArray;
+    use vortex_array::dtype::DType;
     use vortex_array::dtype::FieldPath;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::EmptyOptions;
@@ -117,6 +118,7 @@ mod tests {
     use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
     use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
     use vortex_layout::layouts::zoned::writer::ZonedStrategy;
+    use vortex_layout::layouts::zoned::writer::default_zone_maps;
     use vortex_layout::layouts::zoned::zone_map::ZoneMap;
     use vortex_mask::Mask;
 
@@ -364,7 +366,8 @@ mod tests {
                 ZonedLayoutOptions::default()
                     .override_default_zone_maps_with(move |_| vec![bounds.clone()])
             } else {
-                ZonedLayoutOptions::with_zone_len(zone_len)
+                let defaults = move |dtype: &DType| default_zone_maps(dtype, zone_len);
+                ZonedLayoutOptions::default().override_default_zone_maps_with(defaults)
             };
             let strategy = RepartitionStrategy::new(
                 ZonedStrategy::new(

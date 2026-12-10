@@ -124,7 +124,13 @@ pub struct ZonedLayoutOptions {
 impl Default for ZonedLayoutOptions {
     /// [`default_zone_maps`] with 8,192-row zones for every column.
     fn default() -> Self {
-        Self::with_zone_len(DEFAULT_ZONE_LEN)
+        Self {
+            default_chooser: Arc::new(|dtype| default_zone_maps(dtype, DEFAULT_ZONE_LEN)),
+            type_overrides: Vec::new(),
+            field_overrides: HashMap::new(),
+            concurrency: NonZeroUsize::new(get_available_parallelism().unwrap_or(1))
+                .unwrap_or(NonZeroUsize::MIN),
+        }
     }
 }
 
@@ -138,17 +144,6 @@ impl Debug for ZonedLayoutOptions {
 }
 
 impl ZonedLayoutOptions {
-    /// [`default_zone_maps`] with `zone_len`-row zones for every column.
-    pub fn with_zone_len(zone_len: NonZeroU32) -> Self {
-        Self {
-            default_chooser: Arc::new(move |dtype| default_zone_maps(dtype, zone_len)),
-            type_overrides: Vec::new(),
-            field_overrides: HashMap::new(),
-            concurrency: NonZeroUsize::new(get_available_parallelism().unwrap_or(1))
-                .unwrap_or(NonZeroUsize::MIN),
-        }
-    }
-
     /// Write `zone_maps` for the columns whose dtype satisfies `matches`, and leave the zone
     /// maps of every other dtype as they are. An empty list writes no zone map.
     ///
@@ -172,7 +167,7 @@ impl ZonedLayoutOptions {
     /// as they are, whether they are set before or after.
     ///
     /// `choose` can call [`default_zone_maps`] to keep the default for the dtypes it does not
-    /// change.
+    /// change, or to give every column the default zone maps with another zone length.
     pub fn override_default_zone_maps_with(
         mut self,
         choose: impl Fn(&DType) -> Vec<ZoneMapOptions> + Send + Sync + 'static,
@@ -846,7 +841,9 @@ mod tests {
 
     /// Options that write the default zone map of `zone_len`-row zones for every column.
     fn zoned(zone_len: u32) -> ZonedLayoutOptions {
-        ZonedLayoutOptions::with_zone_len(self::zone_len(zone_len))
+        let zone_len = self::zone_len(zone_len);
+        ZonedLayoutOptions::default()
+            .override_default_zone_maps_with(move |dtype| default_zone_maps(dtype, zone_len))
     }
 
     /// Builds the rows in a range of a test column.
