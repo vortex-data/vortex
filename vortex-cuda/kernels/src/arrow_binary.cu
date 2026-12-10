@@ -176,7 +176,7 @@ __device__ void gather_device(const BinaryView *const __restrict views,
 
 } // namespace
 
-// Fill the CUB scan input with per-row binary lengths plus a final zero sentinel. A null validity
+// Fill the scan input with per-row binary lengths plus a final zero sentinel. A null validity
 // pointer marks an all-valid array.
 extern "C" __global__ void arrow_binary_init_scan(const BinaryView *const views,
                                                   const uint8_t *const validity,
