@@ -8,10 +8,9 @@
 //! the dictionary gather/scatter and output allocation cover only the visible
 //! token window:
 //!
-//! 1. `onpair_batch_offsets` (in the CUB shim) regenerates the per-batch
-//!    output offsets (`chunk_offsets`) the decode kernel positions its writes
-//!    with: one fused sweep reduces every 128-token batch's decoded size and
-//!    exclusive-scans the sizes in-kernel via decoupled look-back.
+//! 1. `onpair_batch_offsets` computes the byte offset preceding each 128-token
+//!    batch, followed by the total decoded size. The decode kernel uses these
+//!    offsets (`chunk_offsets`) to position its writes.
 //! 2. `onpair_window_offsets` reads this array's token window from the
 //!    device-resident `codes_offsets` child — the offsets are nondecreasing,
 //!    so the window's min and max are its first and last elements — and
@@ -83,19 +82,17 @@ use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
 use crate::arrow::I32Offsets;
 use crate::arrow::i32_offsets_from_lengths;
-use crate::cub::onpair_batch_offsets;
 use crate::executor::CudaArrayExt;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
 use crate::kernel::checked_grid_dim_x;
 use crate::kernel::encodings::DecodedVarBin;
+use crate::onpair_offsets::TOKENS_PER_BATCH;
+use crate::onpair_offsets::onpair_batch_offsets;
 
 // The kernels fix the dictionary row stride at 16 bytes (two `uint2` reads).
 const _: () = assert!(MAX_TOKEN_SIZE == 16);
 
-/// Tokens per decode batch: one decode-kernel warp emits 128 tokens (4 per
-/// thread). Must match `ONPAIR_TOKENS_PER_BATCH` in `cub/kernels/onpair.cu`.
-const TOKENS_PER_BATCH: usize = 128;
 /// Threads per block for the warp-per-batch kernels (16 warps).
 const BLOCK_THREADS: u32 = 512;
 const WARPS_PER_BLOCK: usize = (BLOCK_THREADS / 32) as usize;
@@ -541,10 +538,9 @@ struct StagedCodes {
     num_tokens: usize,
 }
 
-/// Stage this array's device-decompressed codes and regenerate the decode
-/// kernel's per-batch output offsets from them and the staged dictionary in
-/// one fused sweep (see [`onpair_batch_offsets`]). The caller has validated
-/// that the codes are u8 or u16; the sweep reads them at their native width.
+/// Stage the full nonempty u8 or u16 code stream at its native width. Even a
+/// code outside the visible window must raise `status` if it is out of range;
+/// the caller checks that flag before launching the unchecked decode kernel.
 async fn stage_codes(
     codes: PrimitiveArray,
     dict: &StagedDict,
@@ -559,14 +555,12 @@ async fn stage_codes(
     } = codes.into_data_parts();
     let codes_dev = ctx.ensure_on_device(codes_buffer)?;
 
-    let num_batches = num_tokens.div_ceil(TOKENS_PER_BATCH);
     let chunk_offsets = onpair_batch_offsets(
         &codes_dev,
         code_width,
         &dict.lens,
         dict.dict_size,
         num_tokens,
-        num_batches,
         status,
         ctx,
     )?;
