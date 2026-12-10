@@ -5,6 +5,8 @@ use std::future::ready;
 use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 
@@ -277,6 +279,20 @@ impl LayoutStrategy for DictStrategy {
                     ).await
                 });
 
+                // Whether a present, defined row references every value of this run, known once
+                // the run's values arrive.
+                let all_values_referenced = Arc::new(AtomicBool::new(false));
+                let values_fut = {
+                    let all_values_referenced = Arc::clone(&all_values_referenced);
+                    values_fut
+                        .inspect(move |values| {
+                            if let Ok(values) = values {
+                                all_values_referenced
+                                    .store(values.definedness().all_true(), Ordering::Release);
+                            }
+                        })
+                        .boxed()
+                };
                 let values = Arc::clone(&self.values);
                 let values_eof = eof.split_off();
                 let ctx2 = ctx.clone().with_child_scope();
@@ -294,7 +310,8 @@ impl LayoutStrategy for DictStrategy {
                 });
 
                 yield async move {
-                    try_join!(codes_fut, values_layout)
+                    let (codes_layout, values_layout) = try_join!(codes_fut, values_layout)?;
+                    Ok((codes_layout, values_layout, all_values_referenced.load(Ordering::Acquire)))
                 }.boxed();
             }
         };
@@ -302,9 +319,15 @@ impl LayoutStrategy for DictStrategy {
         let mut child_layouts = child_layouts
             .buffered(usize::MAX)
             .map(|result| {
-                let (codes_layout, values_layout) = result?;
-                // All values are referenced when created via dictionary encoding
-                Ok::<_, VortexError>(DictLayout::new(values_layout, codes_layout).into_layout())
+                let (codes_layout, values_layout, all_values_referenced) = result?;
+                Ok::<_, VortexError>(
+                    DictLayout::new_with_all_values_referenced(
+                        values_layout,
+                        codes_layout,
+                        all_values_referenced,
+                    )
+                    .into_layout(),
+                )
             })
             .try_collect::<Vec<_>>()
             .await?;
@@ -1496,6 +1519,60 @@ mod tests {
         expected_raw.extend(iter::repeat_n("mid", 5));
         expected_raw.extend(iter::repeat_n("hot", 26));
         assert_arrays_eq!(actual, VarBinArray::from(expected_raw), &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn layout_records_whether_visible_rows_reference_every_value() -> VortexResult<()> {
+        // The last row holds the only reference to "c": hiding it leaves "c" unreferenced.
+        for (defined, all_values_referenced) in [
+            (Definedness::new_true(4), true),
+            (
+                Definedness::try_new(
+                    Mask::from_iter([true, true, true, false]),
+                    Mask::new_true(4),
+                )?,
+                false,
+            ),
+        ] {
+            let probe = |chunk: &ArrayRef, ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> {
+                let chunk = chunk.clone().execute::<Canonical>(ctx)?.into_array();
+                Ok(dict_encode(&chunk, ctx)?.into_array())
+            };
+            let strategy = DictStrategy::new(
+                ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+                FlatLayoutStrategy::default(),
+                ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+                DictLayoutOptions::default(),
+                Arc::new(probe),
+            );
+            let values = VarBinArray::from(vec!["a", "b", "a", "c"]).into_array();
+            let dtype = values.dtype().clone();
+            let (mut sequence_id, eof) = SequenceId::root().split();
+            let seq = sequence_id.advance();
+            let layout = block_on(|handle| async move {
+                let session = new_session().with_handle(handle);
+                strategy
+                    .write_stream(
+                        ArrayContext::empty().into(),
+                        Arc::new(TestSegments::default()),
+                        SequentialStreamAdapter::new(
+                            dtype,
+                            futures::stream::once(async move {
+                                SequentialChunk::try_new(seq, values, defined)
+                            }),
+                        )
+                        .sendable(),
+                        eof,
+                        &session,
+                    )
+                    .await
+            })?;
+            assert_eq!(
+                layout.as_::<Dict>().has_all_values_referenced(),
+                all_values_referenced
+            );
+        }
         Ok(())
     }
 

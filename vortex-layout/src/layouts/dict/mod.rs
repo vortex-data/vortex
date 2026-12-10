@@ -146,11 +146,14 @@ impl VTable for Dict {
 }
 
 impl Layout<Dict> {
+    #[cfg(test)]
     pub(crate) fn new(values: LayoutRef, codes: LayoutRef) -> Self {
         Self::new_with_all_values_referenced(values, codes, false)
     }
 
-    fn new_with_all_values_referenced(
+    /// A dictionary layout whose writer records whether every value is referenced by a present,
+    /// defined row, so that readers may use the values without the codes.
+    pub(crate) fn new_with_all_values_referenced(
         values: LayoutRef,
         codes: LayoutRef,
         all_values_referenced: bool,
