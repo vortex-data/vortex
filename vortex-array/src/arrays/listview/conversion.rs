@@ -25,6 +25,8 @@ use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::arrays::listview::ListViewRebuildMode;
 use crate::arrays::struct_::StructArrayExt;
 use crate::builders::PrimitiveBuilder;
+use crate::builtins::ArrayBuiltins;
+use crate::dtype::DType;
 use crate::dtype::IntegerPType;
 use crate::dtype::Nullability;
 use crate::match_each_integer_ptype;
@@ -123,10 +125,25 @@ pub fn list_from_list_view(
     let zctl_array = list_view.rebuild(ListViewRebuildMode::MakeExact, ctx)?;
     debug_assert!(zctl_array.is_zero_copy_to_list());
 
-    let list_offsets = match_each_integer_ptype!(zctl_array.offsets().dtype().as_ptype(), |O| {
-        // SAFETY: We just made the array zero-copyable to `ListArray`, so the safety contract is
-        // upheld.
-        unsafe { build_list_offsets_from_list_view::<O>(&zctl_array, ctx) }
+    let final_offset = if zctl_array.is_empty() {
+        0
+    } else {
+        let last = zctl_array.len() - 1;
+        zctl_array.offset_at(last, ctx) + zctl_array.size_at(last, ctx)
+    };
+
+    let source_ptype = zctl_array.offsets().dtype().as_ptype();
+    let target_ptype = source_ptype.widen_for_non_negative(final_offset as u64);
+    let offsets = if target_ptype != source_ptype {
+        zctl_array
+            .offsets()
+            .cast(DType::Primitive(target_ptype, Nullability::NonNullable))?
+    } else {
+        zctl_array.offsets().clone()
+    };
+
+    let list_offsets = match_each_integer_ptype!(target_ptype, |O| {
+        build_list_offsets_from_list_view::<O>(offsets, final_offset, ctx)
     });
 
     // SAFETY: Because the shape of the `ListViewArray` is zero-copyable to a `ListArray`, we
@@ -143,55 +160,33 @@ pub fn list_from_list_view(
 
 // TODO(connor)[ListView]: We can optimize this by always keeping extra memory in `ListViewArray`
 // offsets for an `n+1`th offset.
-/// Builds a `ListArray` offsets array from a `ListViewArray` by constructing `n + 1` offsets.
-///
-/// The last offset is computed as `last_offset + last_size`, and is zero for an empty array.
-///
-/// # Safety
-///
-/// The `ListViewArray` must have offsets that are sorted, and every size must be equal to the gap
-/// between `offset[i]` and `offset[i + 1]`.
-unsafe fn build_list_offsets_from_list_view<O: IntegerPType>(
-    list_view: &ListViewArray,
+/// Builds a `ListArray` offsets array of length `n + 1` by copying `offsets` and appending
+/// `final_offset`.
+fn build_list_offsets_from_list_view<O: IntegerPType>(
+    offsets: ArrayRef,
+    final_offset: usize,
     ctx: &mut ExecutionCtx,
 ) -> ArrayRef {
-    let len = list_view.len();
+    let len = offsets.len();
     let mut offsets_builder =
         PrimitiveBuilder::<O>::with_capacity_in(Nullability::NonNullable, len + 1, ctx.allocator());
-
-    // Create uninit range for direct memory access.
     let mut offsets_range = offsets_builder.uninit_range(len + 1);
 
-    let offsets = list_view
-        .offsets()
-        .clone()
+    let offsets = offsets
         .execute::<PrimitiveArray>(ctx)
         .vortex_expect("list view offsets must be primitive after rebuild");
     let offsets_slice = offsets.as_slice::<O>();
     debug_assert!(offsets_slice.is_sorted());
 
-    // Copy the existing n offsets.
+    // Copy the existing n offsets and append the final offset.
     offsets_range.copy_from_slice(0, offsets_slice);
 
-    // Append the final offset (last offset + last size).
-    let final_offset = if len != 0 {
-        let last_offset = offsets_slice[len - 1];
-
-        let last_size = list_view.size_at(len - 1, ctx);
-        let last_size =
-            O::from_usize(last_size).vortex_expect("size somehow did not fit into offsets");
-
-        last_offset + last_size
-    } else {
-        O::zero()
-    };
-
+    let final_offset = O::from_usize(final_offset)
+        .vortex_expect("final_offset fits in target_ptype established by widen_for_non_negative");
     offsets_range.set_value(len, final_offset);
 
-    // SAFETY: We have initialized all values in the range.
-    unsafe {
-        offsets_range.finish();
-    }
+    // SAFETY: We initialized indices `0..len` via `copy_from_slice` and index `len` via `set_value`.
+    unsafe { offsets_range.finish() };
 
     offsets_builder.finish_into_primitive().into_array()
 }
@@ -300,6 +295,7 @@ pub fn recursive_list_from_list_view(
 #[cfg(test)]
 mod tests {
 
+    use rstest::rstest;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
@@ -334,6 +330,7 @@ mod tests {
     use crate::arrays::struct_::StructArrayExt;
     use crate::assert_arrays_eq;
     use crate::dtype::FieldNames;
+    use crate::dtype::PType;
     use crate::validity::Validity;
 
     #[test]
@@ -851,6 +848,39 @@ mod tests {
 
         let list_array = list_from_list_view(list_view, &mut SESSION.create_execution_ctx())?;
         assert_eq!(list_array.len(), 0);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::unsigned_u8_to_u16(
+        buffer![0u8, 200u8].into_array(),
+        buffer![200u16, 100u16].into_array(),
+        300,
+        PType::U16
+    )]
+    #[case::signed_i8_to_i16(
+        buffer![0i8, 100i8].into_array(),
+        buffer![100i16, 100i16].into_array(),
+        200,
+        PType::I16
+    )]
+    fn test_listview_to_list_widens_overflowing_final_offset(
+        #[case] offsets: ArrayRef,
+        #[case] sizes: ArrayRef,
+        #[case] num_elements: i32,
+        #[case] expected_ptype: PType,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements = PrimitiveArray::from_iter(0i32..num_elements).into_array();
+        let list_view =
+            ListViewArray::try_new(elements, offsets, sizes, Validity::NonNullable, &mut ctx)?;
+        // SAFETY: offsets and sizes contiguously cover `0..num_elements`.
+        let list_view = unsafe { list_view.with_zero_copy_to_list(true) };
+
+        let list_array = list_from_list_view(list_view.clone(), &mut ctx)?;
+
+        assert_eq!(list_array.offsets().dtype().as_ptype(), expected_ptype);
+        assert_arrays_eq!(list_array, list_view, &mut ctx);
         Ok(())
     }
 }
