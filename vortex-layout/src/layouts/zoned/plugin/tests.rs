@@ -25,11 +25,15 @@ use vortex_session::registry::ReadContext;
 
 use super::v1::ZONED_METADATA_PROTO_VERSION;
 use super::v1::ZonedMetadata;
+use super::zoned_v1_id;
 use crate::LayoutBuildContext;
-use crate::build_from_metadata;
+use crate::LayoutChildren;
+use crate::LayoutDeserialization;
+use crate::LayoutPlugin;
+use crate::LayoutRef;
 use crate::children::OwnedLayoutChildren;
 use crate::layouts::flat::FlatLayout;
-use crate::layouts::zoned::ZonedLayoutEncoding;
+use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::aggregates::bloom_filter::BloomFilter;
 use crate::layouts::zoned::aggregates::bloom_filter::BloomOptions;
 use crate::layouts::zoned::schema::try_aggregate_fns_from_specs;
@@ -37,6 +41,27 @@ use crate::layouts::zoned::schema::unknown_aggregate_spec;
 use crate::segments::SegmentId;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+/// Reads a `vortex.zoned` layout of no rows from `metadata` and `children`, as reading a file does.
+fn read_v1(
+    dtype: &DType,
+    metadata: ZonedMetadata,
+    children: &dyn LayoutChildren,
+    ctx: &LayoutBuildContext<'_>,
+) -> VortexResult<LayoutRef> {
+    LayoutPlugin::deserialize(
+        &Zoned,
+        LayoutDeserialization {
+            serialized_id: zoned_v1_id(),
+            dtype,
+            row_count: 0,
+            metadata: &metadata.serialize(),
+            segment_ids: vec![],
+            children,
+        },
+        ctx,
+    )
+}
 
 fn aggregate_spec(aggregate_fn: AggregateFnRef) -> pb::AggregateFn {
     aggregate_fn.serialize_proto().unwrap()
@@ -137,17 +162,15 @@ fn test_build_rejects_invalid_child_count() {
         array_read_ctx: &build_read_ctx,
     };
 
-    let result = build_from_metadata(
-        &ZonedLayoutEncoding,
+    let result = read_v1(
         &DType::Primitive(PType::I32, Nullability::NonNullable),
-        0,
-        &metadata.serialize(),
-        vec![],
+        metadata,
         children.as_ref(),
         &build_ctx,
     );
 
-    assert!(result.is_err());
+    let error = result.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(error.contains("exactly 2 children"), "{error}");
 }
 
 #[test]
@@ -172,19 +195,11 @@ fn test_build_unknown_aggregate_disables_pruning_when_allowed() -> VortexResult<
         logical_stats: true,
     };
 
-    let layout = build_from_metadata(
-        &ZonedLayoutEncoding,
-        &dtype,
-        0,
-        &metadata.serialize(),
-        vec![],
-        children.as_ref(),
-        &build_ctx,
-    )?;
+    let layout = read_v1(&dtype, metadata, children.as_ref(), &build_ctx)?;
 
     // An unknown aggregate disables zoned pruning while leaving the data child readable, so
     // the index is ignored rather than turned into a hard read error.
-    assert!(!layout.zone_maps()[0].is_readable());
+    assert!(!layout.as_::<Zoned>().zone_maps()[0].is_readable());
     Ok(())
 }
 
@@ -208,15 +223,8 @@ fn test_build_unknown_aggregate_errors_without_allow_unknown() {
         logical_stats: true,
     };
 
-    let result = build_from_metadata(
-        &ZonedLayoutEncoding,
-        &dtype,
-        0,
-        &metadata.serialize(),
-        vec![],
-        children.as_ref(),
-        &build_ctx,
-    );
+    let result = read_v1(&dtype, metadata, children.as_ref(), &build_ctx);
 
-    assert!(result.is_err());
+    let error = result.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(error.contains("unknown aggregate function"), "{error}");
 }

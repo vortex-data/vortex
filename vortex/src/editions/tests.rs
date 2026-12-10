@@ -46,6 +46,7 @@ use vortex_file::OpenOptionsSessionExt;
 use vortex_file::WriteOptionsSessionExt;
 use vortex_file::WriteStrategyBuilder;
 use vortex_io::session::RuntimeSession;
+use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::session::LayoutSession;
 use vortex_sequence::Sequence;
 use vortex_session::VortexSession;
@@ -334,7 +335,7 @@ async fn default_session_writes_every_default_zone_aggregate() -> VortexResult<(
     let mut stack = vec![file.footer().layout().to_layout()];
     while let Some(layout) = stack.pop() {
         let children = layout.children()?;
-        if layout.encoding_id().as_str() == "vortex.zoned"
+        if layout.is::<Zoned>()
             && let Some(DType::Struct(fields, _)) = children.get(1).map(|zones| zones.dtype())
         {
             zone_stat_names.extend(fields.names().iter().map(|name| name.to_string()));

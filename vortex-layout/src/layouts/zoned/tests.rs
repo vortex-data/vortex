@@ -44,13 +44,14 @@ use crate::layouts::flat::FlatLayout;
 use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::ZonedLayout;
+use crate::layouts::zoned::plugin::ZoneMapMetadata;
 use crate::layouts::zoned::plugin::ZonedMetadata;
-use crate::layouts::zoned::plugin::v2::ZoneMapMetadata;
-use crate::layouts::zoned::plugin::v2::ZonedV2Metadata;
-use crate::layouts::zoned::plugin::zoned_v2_id;
+use crate::layouts::zoned::plugin::ZonedV2Metadata;
 use crate::layouts::zoned::schema::unknown_aggregate_spec;
 use crate::layouts::zoned::writer::ZonedLayoutOptions;
 use crate::layouts::zoned::writer::ZonedStrategy;
+use crate::layouts::zoned::zoned_v1_id;
+use crate::layouts::zoned::zoned_v2_id;
 use crate::segments::CountingSegmentSource;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
@@ -328,7 +329,7 @@ fn an_unknown_aggregate_is_written_back(#[case] several: bool) -> VortexResult<(
             logical_stats: true,
         };
         LayoutSerialization {
-            serialized_id: Zoned.id(),
+            serialized_id: zoned_v1_id(),
             metadata: metadata.serialize(),
         }
     };

@@ -14,9 +14,11 @@ use vortex_error::vortex_ensure_eq;
 use vortex_scan::execution::zone_map::ZoneMapSpec;
 use vortex_session::VortexSession;
 
+use super::check_children;
+use super::zoned_v1_id;
 use crate::LayoutDeserialization;
+use crate::LayoutRef;
 use crate::LayoutSerialization;
-use crate::VTable;
 use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::ZonedData;
 use crate::layouts::zoned::ZonedLayout;
@@ -112,26 +114,28 @@ pub(super) fn serialize(
         logical_stats: layout.logical_stats,
     };
     Ok(LayoutSerialization {
-        serialized_id: VTable::id(&Zoned),
+        serialized_id: zoned_v1_id(),
         metadata: metadata.serialize(),
     })
 }
 
-/// Reads the data of a `vortex.zoned` layout.
+/// Reads a `vortex.zoned` layout, whose children are exactly `[data, zones]`.
 pub(super) fn deserialize(
-    parts: &LayoutDeserialization<'_>,
+    parts: LayoutDeserialization<'_>,
     session: &VortexSession,
-) -> VortexResult<ZonedData> {
+) -> VortexResult<LayoutRef> {
     let metadata = ZonedMetadata::deserialize(parts.metadata)?;
     vortex_ensure_eq!(
         parts.children.nchildren(),
         2,
         "ZonedLayout expects exactly 2 children (data, zones)"
     );
-    ZonedData::from_stored(
+    let data = ZonedData::from_stored(
         parts.dtype,
         [(metadata.zone_len as usize, metadata.aggregate_specs)],
         metadata.logical_stats,
         session,
-    )
+    )?;
+    check_children(&parts, &data)?;
+    Ok(parts.into_layout(&Zoned, data))
 }

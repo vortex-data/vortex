@@ -12,9 +12,12 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 
+use super::check_children;
 use super::zoned_v2_id;
 use crate::LayoutDeserialization;
+use crate::LayoutRef;
 use crate::LayoutSerialization;
+use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::ZonedData;
 use crate::layouts::zoned::ZonedLayout;
 
@@ -67,14 +70,14 @@ pub(super) fn serialize(layout: &ZonedLayout) -> VortexResult<LayoutSerializatio
     })
 }
 
-/// Reads the data of a `vortex.zoned.v2` layout.
+/// Reads a `vortex.zoned.v2` layout, whose children are `[data, zones_0, zones_1, ...]`.
 ///
 /// Children after the tables of the zone maps are ignored. The table of a zone map whose
 /// aggregates the session does not know is ignored too.
 pub(super) fn deserialize(
-    parts: &LayoutDeserialization<'_>,
+    parts: LayoutDeserialization<'_>,
     session: &VortexSession,
-) -> VortexResult<ZonedData> {
+) -> VortexResult<LayoutRef> {
     let metadata = ZonedV2Metadata::decode(parts.metadata)?;
     vortex_ensure!(
         parts.children.nchildren() > metadata.zone_maps.len(),
@@ -106,5 +109,6 @@ pub(super) fn deserialize(
             );
         }
     }
-    Ok(data)
+    check_children(&parts, &data)?;
+    Ok(parts.into_layout(&Zoned, data))
 }

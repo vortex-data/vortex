@@ -12,8 +12,8 @@
 //! [`ZonedMetadata`]). During scans, pruning evaluates a falsification predicate against the zones
 //! children and only forwards surviving rows to the underlying `data` child.
 //!
-//! A layout with one zone map is written as `vortex.zoned`, and a layout with several as
-//! `vortex.zoned.v2`.
+//! In memory the layout has the ID [`zoned_v2_id`]. A layout with one zone map is written as
+//! `vortex.zoned` ([`zoned_v1_id`]), and a layout with several as `vortex.zoned.v2`.
 
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
@@ -42,6 +42,8 @@ pub use legacy_stats::LegacyStatsMetadata;
 pub use legacy_stats::MAX_IS_TRUNCATED;
 pub use legacy_stats::MIN_IS_TRUNCATED;
 pub use plugin::ZonedMetadata;
+pub use plugin::zoned_v1_id;
+pub use plugin::zoned_v2_id;
 pub(crate) use schema::default_bounded_stat_max_bytes;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
@@ -54,7 +56,6 @@ use vortex_error::vortex_panic;
 use vortex_expr::root;
 pub use vortex_scan::execution::zone_map::ZoneMapSpec;
 use vortex_session::VortexSession;
-use vortex_session::registry::CachedId;
 
 use crate::Layout;
 use crate::LayoutChildType;
@@ -177,8 +178,7 @@ impl VTable for Zoned {
     type LayoutData = ZonedData;
 
     fn id(&self) -> LayoutId {
-        static ID: CachedId = CachedId::new("vortex.zoned");
-        *ID
+        zoned_v2_id()
     }
 
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
