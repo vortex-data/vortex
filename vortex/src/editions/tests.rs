@@ -48,6 +48,7 @@ use vortex_file::WriteStrategyBuilder;
 use vortex_io::session::RuntimeSession;
 use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::session::LayoutSession;
+use vortex_layout::session::LayoutSessionExt;
 use vortex_sequence::Sequence;
 use vortex_session::VortexSession;
 use vortex_session::registry::Id;
@@ -466,13 +467,14 @@ async fn assert_written_values(
     Ok(())
 }
 
-/// The layout encodings a written file actually contains, depth first.
+/// The layout IDs a written file actually contains, depth first. These are the IDs the file
+/// stores, which an edition declares, not the in-memory IDs of the layouts read from it.
 fn written_layout_ids(session: &VortexSession, buffer: ByteBufferMut) -> VortexResult<Vec<Id>> {
     let file = session.open_options().open_buffer(buffer)?;
     let mut ids = Vec::new();
     let mut stack = vec![file.footer().layout().to_layout()];
     while let Some(layout) = stack.pop() {
-        ids.push(layout.encoding_id());
+        ids.push(session.layout_serialize(layout.as_ref())?.serialized_id);
         stack.extend(layout.children()?);
     }
     ids.sort_unstable();
@@ -548,13 +550,14 @@ async fn writer_restricts_layouts_to_the_enabled_editions() -> VortexResult<()> 
     let written = written_layout_ids(&baseline, write_with(&baseline, array.clone()).await?)?;
     assert!(written.len() > 1, "expected a layout tree, got {written:?}");
 
-    // Declaring every layout the write emits permits the file.
+    // Declaring every layout the write emits permits the file, with the same layouts.
     let members: Vec<_> = written
         .iter()
         .map(|id| (ComponentKind::Layout, *id))
         .collect();
     let session = session_declaring(&members)?;
     let buffer = write_with(&session, array.clone()).await?;
+    assert_eq!(written_layout_ids(&session, buffer.clone())?, written);
     assert_written_values(&session, buffer, array.clone()).await?;
 
     // Dropping one of them fails the write at the layout it may not emit.

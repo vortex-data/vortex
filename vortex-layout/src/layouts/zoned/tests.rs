@@ -146,8 +146,18 @@ fn read(
     children: Vec<LayoutRef>,
     session: &VortexSession,
 ) -> VortexResult<LayoutRef> {
-    let dtype = children[0].dtype().clone();
     let row_count = children[0].row_count();
+    read_rows(serialized, row_count, children, session)
+}
+
+/// Like [`read`], for a layout of `row_count` rows.
+fn read_rows(
+    serialized: &LayoutSerialization,
+    row_count: u64,
+    children: Vec<LayoutRef>,
+    session: &VortexSession,
+) -> VortexResult<LayoutRef> {
+    let dtype = children[0].dtype().clone();
     let read_ctx = ReadContext::new([]);
     Zoned.deserialize(
         LayoutDeserialization {
@@ -265,6 +275,11 @@ fn a_trailing_child_is_ignored() -> VortexResult<()> {
     2,
     "does not have one row for each zone of 5 rows"
 )]
+#[case::a_table_of_another_zone_map(
+    vec![(Stat::Min, 3), (Stat::Max, 2)],
+    2,
+    "Child dtype mismatch: {vortex.max()=i32?} != {vortex.min()=i32?}"
+)]
 fn a_malformed_v2_layout_is_rejected(
     #[case] zone_maps: Vec<(Stat, u32)>,
     #[case] tables: usize,
@@ -292,13 +307,35 @@ fn v2_metadata_must_be_a_protobuf_message() -> VortexResult<()> {
         metadata: vec![0xff],
     };
 
-    let result = read(
+    let error = read(
         &serialized,
         two_zone_maps()?.children()?,
         &VortexSession::empty(),
-    );
+    )
+    .err()
+    .vortex_expect("the layout is rejected");
 
-    assert!(result.is_err());
+    assert!(
+        error
+            .to_string()
+            .contains("failed to decode Protobuf message"),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// The data child has the row count of the layout.
+#[test]
+fn a_v2_layout_needs_data_of_its_row_count() -> VortexResult<()> {
+    let layout = two_zone_maps()?;
+    let session = VortexSession::empty();
+    let serialized = Zoned.serialize(layout.as_ref(), &session)?;
+
+    let error = read_rows(&serialized, ROWS + 1, layout.children()?, &session)
+        .err()
+        .vortex_expect("the layout is rejected");
+
+    assert!(error.to_string().contains("child_row_count(0)"), "{error}");
     Ok(())
 }
 
