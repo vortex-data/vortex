@@ -586,7 +586,7 @@ mod enum_ {
 
     pub(super) fn random_scalar(u: &mut Unstructured<'_>, dtype: &DType) -> AResult<Scalar> {
         let ext_dtype = dtype.as_extension_opt();
-        if ext_dtype.map(|e| e.is::<Enum>()).unwrap_or_default() {
+        if ext_dtype.is_some_and(|e| e.is::<Enum>()) {
             Ok(enum_value(u, dtype)?.vortex_expect("enum"))
         } else {
             AResult::Err(arbitrary::Error::EmptyChoose)
@@ -604,10 +604,11 @@ mod enum_ {
         if len == 0 {
             return Ok(Some(Scalar::null(dtype.clone())));
         }
-        let code = u.int_in_range::<u32>(0..=(len as u32) - 1)?.into();
+        let len: u32 = len.try_into().vortex_expect("overflow");
+        let value = u.int_in_range(0..=len - 1)?.into();
         let storage_dtype = DType::Primitive(PType::U32, dtype.nullability());
         let storage_scalar =
-            Scalar::try_new(storage_dtype, Some(code)).vortex_expect("storage scalar");
+            Scalar::try_new(storage_dtype, Some(value)).vortex_expect("storage scalar");
         let scalar = Scalar::extension_ref(ext_dtype.clone(), storage_scalar);
         Ok(Some(scalar))
     }
@@ -615,7 +616,7 @@ mod enum_ {
     fn enum_to_utf8(pool: &[DType]) -> Vec<Call> {
         let keep = |dtype: &DType| {
             let ext_dtype = dtype.as_extension_opt();
-            ext_dtype.map(|e| e.is::<Enum>()).unwrap_or_default()
+            ext_dtype.is_some_and(|e| e.is::<Enum>())
         };
         let expr = vortex_enum::enum_to_utf8(hole());
         over(pool, keep, expr, 1)

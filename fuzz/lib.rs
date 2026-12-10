@@ -7,6 +7,8 @@
 //! session and runtime initialization and the code that several targets use.
 
 #![expect(clippy::use_debug)]
+// init_tracing()
+#![expect(clippy::unwrap_used)]
 
 use std::str::FromStr;
 

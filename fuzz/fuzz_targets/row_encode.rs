@@ -6,7 +6,6 @@
 //! logical tuple comparison of the row values under the configured [`RowSortField`]s.
 
 #![no_main]
-#![expect(clippy::unwrap_used)]
 #![allow(clippy::use_debug)]
 
 use std::cmp::Ordering;

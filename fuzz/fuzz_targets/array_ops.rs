@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 #![no_main]
-#![expect(clippy::unwrap_used)]
 
 use libfuzzer_sys::Corpus;
 use libfuzzer_sys::fuzz_target;
