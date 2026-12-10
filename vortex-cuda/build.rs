@@ -73,6 +73,17 @@ fn main() {
 
     std::fs::create_dir_all(&kernels_gen).expect("Failed to create kernel output directory");
     let mut kernel_files = Vec::new();
+    let row_offsets: &[&str] = &["arrow_binary", "arrow_offsets", "scan"];
+    // Load the scan, input preparation and validation together on first use.
+    let source = kernels_gen.join("row_offsets.cu");
+    let includes: String = row_offsets
+        .iter()
+        .map(|name| format!("#include \"{name}.cu\"\n"))
+        .collect();
+    std::fs::write(&source, includes).expect("Failed to write row offsets translation unit");
+    let kernel = nvcc_compile_kernel(&kernels_src, &kernels_gen, &source, &profile)
+        .expect("Failed to compile row offsets image");
+    kernel_files.push((kernel, row_offsets));
     if let Ok(entries) = std::fs::read_dir(&kernels_src) {
         for path in entries.flatten().map(|entry| entry.path()) {
             let is_generated = path
@@ -92,12 +103,19 @@ fn main() {
                     if !is_generated {
                         println!("cargo:rerun-if-changed={}", path.display());
                     }
+                    let name = path
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    if row_offsets.contains(&name) {
+                        continue;
+                    }
                     let kernel = nvcc_compile_kernel(&kernels_src, &kernels_gen, &path, &profile)
                         .map_err(|e| {
                             format!("Failed to compile CUDA kernel {}: {}", path.display(), e)
                         })
                         .unwrap();
-                    kernel_files.push(kernel);
+                    kernel_files.push((kernel, &[]));
                 }
                 _ => {}
             }
@@ -110,27 +128,33 @@ fn main() {
 }
 
 /// Embeds only this build's fatbins, excluding stale outputs from previous configurations.
-fn generate_embedded_kernels(out_dir: &Path, kernel_files: &[PathBuf]) -> io::Result<()> {
+fn generate_embedded_kernels(
+    out_dir: &Path,
+    kernel_files: &[(PathBuf, &[&str])],
+) -> io::Result<()> {
     let mut file = File::create(out_dir.join("embedded_kernels.rs"))?;
     if kernel_files.is_empty() {
         writeln!(
             file,
-            "pub(crate) fn embedded_kernel(_module_name: &str) -> Option<&'static [u8]> {{ None }}"
+            "pub(crate) fn embedded_kernel(_module_name: &str) -> Option<(&'static str, &'static [u8])> {{ None }}"
         )?;
         return Ok(());
     }
     writeln!(
         file,
-        "pub(crate) fn embedded_kernel(module_name: &str) -> Option<&'static [u8]> {{"
+        "pub(crate) fn embedded_kernel(module_name: &str) -> Option<(&'static str, &'static [u8])> {{"
     )?;
     writeln!(file, "    match module_name {{")?;
-    for path in kernel_files {
+    for (path, aliases) in kernel_files {
         let Some(module_name) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
+        for alias in *aliases {
+            write!(file, "{alias:?} | ")?;
+        }
         writeln!(
             file,
-            "        {module_name:?} => Some(include_bytes!({:?})),",
+            "{module_name:?} => Some(({module_name:?}, include_bytes!({:?}))),",
             path.to_string_lossy()
         )?;
     }

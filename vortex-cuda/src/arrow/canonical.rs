@@ -83,7 +83,6 @@ use crate::arrow::arrow_schema_for_array;
 use crate::arrow::cuda_decimal_value_type;
 use crate::arrow::list_view::export_device_list_view;
 use crate::arrow::offsets::read_offset_summary;
-use crate::cub::exclusive_sum_i32;
 use crate::device_buffer::CUDF_VALIDITY_BUFFER_PADDING;
 use crate::device_buffer::cuda_aligned_bitmap_view;
 use crate::executor::CudaArrayExt;
@@ -92,6 +91,7 @@ use crate::kernel::DecodedVarBin;
 use crate::kernel::decode_fsst_varbin;
 use crate::kernel::decode_onpair_varbin;
 use crate::kernel::widen_decimal_values;
+use crate::scan::exclusive_sum_i32;
 use crate::stream::zero_padding;
 
 const BITMAP_THREADS_PER_BLOCK: u32 = 256;
@@ -617,7 +617,7 @@ async fn export_binary_buffers(
         len,
         ctx,
     )?;
-    let offsets = exclusive_sum_i32(&scan_input, len + 1, ctx)?;
+    let offsets = exclusive_sum_i32(&scan_input, ctx)?;
     let [status, total] = read_offset_summary(&offsets, summary, ctx).await?;
     // Both view references and offsets must be valid before gather dereferences them.
     check_binary_status(status)?;
@@ -2724,6 +2724,15 @@ mod tests {
         DType::Binary(Nullability::NonNullable),
     )]
     #[case::empty(vec![], DType::Utf8(Nullability::NonNullable))]
+    // Cross multiple scan tiles with a ragged tail and a row pattern that shifts at tile boundaries.
+    #[case::large_ragged_binary(
+        [Some(&b"\xff"[..]), None, Some(&b""[..]), Some(&b"longer binary value"[..]), Some(&b"ab"[..])]
+            .into_iter()
+            .cycle()
+            .take(131_075)
+            .collect(),
+        DType::Binary(Nullability::Nullable),
+    )]
     #[crate::test]
     async fn test_export_fsst_varbin_contents(
         #[case] values: Vec<Option<&'static [u8]>>,
@@ -3228,6 +3237,34 @@ mod tests {
         assert_eq!(exported.array.device_type, ARROW_DEVICE_CUDA);
 
         unsafe { release_exported_array(&raw mut exported.array.array) };
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_export_device_list_view_rebuild_preserves_parent_nulls() -> VortexResult<()> {
+        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let array = ListViewArray::new(
+            primitive_i32_on_device([10, 11, 12, 13, 14], &mut ctx).await?,
+            primitive_i32_on_device([3, 0, 2, 1], &mut ctx).await?,
+            primitive_i32_on_device([2, 0, 0, 2], &mut ctx).await?,
+            Validity::from_iter([true, false, true, true]),
+            ctx.execution_ctx(),
+        )
+        .into_array();
+        let mut exported = array.export_device_array(&mut ctx).await?;
+        let parent = &exported.array;
+        assert_eq!(exported.device_type, ARROW_DEVICE_CUDA);
+        assert_eq!(parent.length, 4);
+        assert_eq!(parent.null_count, 1);
+        assert_eq!(
+            private_data_buffer_bytes(parent, 0)?.as_ref()[0] & 0b1111,
+            0b1101
+        );
+        assert_eq!(private_data_buffer_i32_values(parent, 1)?, [0, 2, 2, 2, 4]);
+        assert_eq!(parent.n_children, 1);
+        let child = unsafe { &**parent.children };
+        assert_eq!(private_data_buffer_i32_values(child, 1)?, [13, 14, 11, 12]);
+        unsafe { release_exported_array(&raw mut exported.array) };
         Ok(())
     }
 

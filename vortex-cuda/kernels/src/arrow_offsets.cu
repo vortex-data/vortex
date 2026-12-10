@@ -6,7 +6,7 @@
 #include <limits.h>
 #include <stdint.h>
 
-// Convert integer lengths to CUB scan input. The final zero makes an exclusive scan produce an
+// Convert integer lengths to i32 scan input. The final zero makes an exclusive scan produce an
 // Arrow offsets array of length len + 1.
 #define GENERATE_FROM_LENGTHS_KERNEL(suffix, LengthT, is_signed)                                             \
     extern "C" __global__ void arrow_offsets_from_lengths_##suffix(const LengthT *__restrict lengths,        \

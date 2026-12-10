@@ -9,12 +9,9 @@ use vortex::array::buffer::BufferHandle;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex_cub::onpair;
-use vortex_cub::scan;
 use vortex_cub::scan::cudaStream_t;
 use vortex_cuda_driver::CudaSlice;
-use vortex_cuda_driver::DevicePtr;
 use vortex_cuda_driver::DevicePtrMut;
-use vortex_cuda_driver::SyncOnDrop;
 
 use crate::CudaExecutionCtx;
 use crate::CudaReadGuards;
@@ -81,52 +78,6 @@ pub(crate) fn onpair_batch_offsets(
     guards.finish_after(launch_result, "CUB onpair buffers")?;
 
     Ok(chunk_offsets)
-}
-
-pub(crate) fn exclusive_sum_i32(
-    input: &CudaSlice<i32>,
-    len: usize,
-    ctx: &mut CudaExecutionCtx,
-) -> VortexResult<CudaSlice<i32>> {
-    let len_i64 = i64::try_from(len)?;
-    let temp_bytes = scan::exclusive_sum_i32_temp_size(len_i64)
-        .map_err(|err| vortex_err!("CUB scan_exclusive_sum_i32_temp_size failed: {err}"))?;
-
-    let mut temp = ctx.device_alloc::<u8>(temp_bytes.max(1))?;
-    let mut output = ctx.device_alloc::<i32>(len)?;
-    let stream = ctx.stream();
-    let stream_ptr = stream.cu_stream() as cudaStream_t;
-    let (input_ptr, record_input) = input
-        .device_ptr(stream)
-        .map_err(|err| vortex_err!("CUB exclusive sum input pointer: {err}"))?;
-    let (output_ptr, record_output) = output
-        .device_ptr_mut(stream)
-        .map_err(|err| vortex_err!("CUB exclusive sum output pointer: {err}"))?;
-    let (temp_ptr, record_temp) = temp
-        .device_ptr_mut(stream)
-        .map_err(|err| vortex_err!("CUB exclusive sum temporary buffer pointer: {err}"))?;
-
-    let launch_result = ctx.launch_external(len, || unsafe {
-        scan::exclusive_sum_i32(
-            temp_ptr as *mut c_void,
-            temp_bytes,
-            input_ptr as *const i32,
-            output_ptr as *mut i32,
-            len_i64,
-            stream_ptr,
-        )
-        .map_err(|err| vortex_err!("CUB scan_exclusive_sum_i32 failed: {err}"))
-    });
-    let finish_result = SyncOnDrop::finish_all([record_input, record_output, record_temp])
-        .map_err(|err| vortex_err!("CUB exclusive sum buffer tracking: {err}"));
-    launch_result.inspect_err(|_| {
-        if let Err(error) = &finish_result {
-            tracing::error!(%error, "Failed to track CUB exclusive sum buffers after launch failure");
-        }
-    })?;
-    finish_result?;
-
-    Ok(output)
 }
 
 #[cfg(test)]
