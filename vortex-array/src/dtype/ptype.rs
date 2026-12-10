@@ -980,7 +980,10 @@ impl PType {
     /// Panics if `self` is not an integer type.
     #[inline]
     pub const fn widen_for_non_negative(self, value: u64) -> Self {
-        assert!(self.is_int(), "widen_for_non_negative requires an integer type");
+        assert!(
+            self.is_int(),
+            "widen_for_non_negative requires an integer type"
+        );
 
         if self.is_signed_int() {
             if value <= i64::MAX as u64 {

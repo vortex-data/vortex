@@ -132,15 +132,14 @@ pub fn list_from_list_view(
         zctl_array.offset_at(last, ctx) + zctl_array.size_at(last, ctx)
     };
 
-    let source_ptype = zctl_array.offsets().dtype().as_ptype();
-    let target_ptype = source_ptype.widen_for_non_negative(final_offset as u64);
-    let zctl_offsets = if target_ptype != source_ptype {
-        zctl_array
-            .offsets()
-            .cast(DType::Primitive(target_ptype, Nullability::NonNullable))?
-    } else {
-        zctl_array.offsets().clone()
-    };
+    let target_ptype = zctl_array
+        .offsets()
+        .dtype()
+        .as_ptype()
+        .widen_for_non_negative(final_offset as u64);
+    let zctl_offsets = zctl_array
+        .offsets()
+        .cast(DType::Primitive(target_ptype, Nullability::NonNullable))?;
 
     let list_offsets = match_each_integer_ptype!(target_ptype, |O| {
         build_list_offsets_from_list_view::<O>(zctl_offsets, final_offset, ctx)
