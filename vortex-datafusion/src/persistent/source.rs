@@ -474,7 +474,11 @@ impl VortexSource {
         }
     }
 
-    fn create_vortex_opener(
+    pub(crate) fn is_scan_v2(&self) -> bool {
+        self.options.scan_v2
+    }
+
+    pub(crate) fn create_vortex_opener(
         &self,
         object_store: Arc<dyn ObjectStore>,
         base_config: &FileScanConfig,
