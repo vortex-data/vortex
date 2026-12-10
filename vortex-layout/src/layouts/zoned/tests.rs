@@ -302,17 +302,27 @@ fn v2_metadata_must_be_a_protobuf_message() -> VortexResult<()> {
     Ok(())
 }
 
+/// A table with one row for each 2-row zone, which holds ints and so is the table of no zone map.
+fn table_of_ints() -> LayoutRef {
+    FlatLayout::new(
+        ROWS.div_ceil(2),
+        column_dtype(),
+        SegmentId::from(1),
+        ReadContext::new([]),
+    )
+    .into_layout()
+}
+
 /// A session that allows unknown plugins reads a zone map whose aggregate it does not know, and
-/// does not prune with it. The table of the zone map is not checked, a zone map after it keeps
-/// its own table, and the layout is written back with the metadata it was read from.
+/// does not prune with it. The dtype of the zone map's table is not checked, a zone map after it
+/// keeps its own table, and the layout is written back with the metadata it was read from.
 #[rstest]
 #[case::v1(false)]
 #[case::v2(true)]
 fn an_unknown_aggregate_is_written_back(#[case] several: bool) -> VortexResult<()> {
     let unknown = unknown_aggregate_spec("vortex.test.unknown");
     let (known_table, ..) = zone_map(Stat::Max, 3, 2);
-    // A table of ints is not the table of any zone map.
-    let mut children = vec![data(), data()];
+    let mut children = vec![data(), table_of_ints()];
     let serialized = if several {
         children.push(known_table);
         v2(vec![
@@ -345,6 +355,35 @@ fn an_unknown_aggregate_is_written_back(#[case] several: bool) -> VortexResult<(
     let written = Zoned.serialize(layout.as_ref(), &session)?;
     assert_eq!(written.serialized_id, serialized.serialized_id);
     assert_eq!(written.metadata, serialized.metadata);
+    Ok(())
+}
+
+/// The number of zones does not depend on the aggregates, so the table of a zone map whose
+/// aggregate the session does not know must still have one row for each zone.
+#[test]
+fn a_table_of_an_unknown_aggregate_must_cover_the_rows() -> VortexResult<()> {
+    let (known_table, ..) = zone_map(Stat::Max, 3, 2);
+    let serialized = v2(vec![
+        ZoneMapMetadata {
+            zone_len: 2,
+            aggregate_specs: vec![unknown_aggregate_spec("vortex.test.unknown")],
+        },
+        zone_map_metadata(Stat::Max, 3)?,
+    ]);
+    let session = VortexSession::empty();
+    session.allow_unknown();
+
+    // The data has one row for each row, not one for each 2-row zone.
+    let error = read(&serialized, vec![data(), data(), known_table], &session)
+        .err()
+        .vortex_expect("the layout is rejected");
+
+    assert!(
+        error
+            .to_string()
+            .contains("does not have one row for each zone of 2 rows"),
+        "{error}"
+    );
     Ok(())
 }
 

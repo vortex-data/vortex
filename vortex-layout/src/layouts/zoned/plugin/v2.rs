@@ -101,14 +101,14 @@ pub(super) fn deserialize(
     vortex_ensure_eq!(parts.children.child_row_count(0), parts.row_count);
     parts.children.child(0, parts.dtype)?;
     for (idx, zone_map) in data.zone_maps.iter().enumerate() {
+        let zone_len = zone_map.zone_len() as u64;
+        vortex_ensure_eq!(
+            parts.children.child_row_count(idx + 1),
+            parts.row_count.div_ceil(zone_len),
+            "Zone map {idx} does not have one row for each zone of {zone_len} rows"
+        );
         // The dtype of a table that stores an unknown aggregate is unknown too.
         if data.has_known_aggregates(idx) {
-            let zone_len = zone_map.zone_len() as u64;
-            vortex_ensure_eq!(
-                parts.children.child_row_count(idx + 1),
-                parts.row_count.div_ceil(zone_len),
-                "Zone map {idx} does not have one row for each zone of {zone_len} rows"
-            );
             parts.children.child(idx + 1, zone_map.table_dtype())?;
         }
     }
