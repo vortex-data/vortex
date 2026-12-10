@@ -19,6 +19,7 @@ use crate::IntoArray;
 use crate::array::ArrayView;
 use crate::arrays::Chunked;
 use crate::arrays::ChunkedArray;
+use crate::arrays::ConstantArray;
 use crate::arrays::FixedSizeList;
 use crate::arrays::FixedSizeListArray;
 use crate::arrays::PiecewiseSequence;
@@ -43,6 +44,7 @@ use crate::executor::Executable;
 use crate::executor::ExecutionCtx;
 use crate::match_each_unsigned_integer_ptype;
 use crate::optimizer::ArrayOptimizer;
+use crate::scalar::Scalar;
 use crate::validity::Validity;
 
 /// Flattens per-chunk take/filter results into a single array. Flat dtypes append directly into
@@ -196,6 +198,13 @@ fn take_chunked(
         return take_chunked_sorted(array, indices_values);
     }
 
+    // `VariantBuilder` can emit a `VariantArray` whose `core_storage` is still a `ChunkedArray`
+    // when chunks have incompatible shredding schemas, so a post-flatten `flat.take(final_take)`
+    // would recurse back into `take_chunked`. Materialize runs directly in output order instead.
+    if array.dtype().is_variant() {
+        return take_chunked_in_order(array, &indices, indices_mask);
+    }
+
     // For a small unsorted fixed-size-list take over a small number of chunks, sorting has lower
     // fixed overhead and lets the nested elements filter in source order. Larger, monotonic, and
     // non-nested takes use bucketing.
@@ -283,6 +292,67 @@ fn take_chunked(
     // validity makes null indices produce null outputs.
     let take_validity = Validity::from_mask(indices_mask, indices.dtype().nullability());
     flat.take(PrimitiveArray::new(final_take.freeze(), take_validity).into_array())
+}
+
+/// Materializes per-chunk runs directly in output order so no post-flatten reorder `take` is
+/// needed. Used for `DType::Variant`, where flattening heterogeneous shredded chunks can produce
+/// a `VariantArray` backed by a `ChunkedArray` whose `take` would otherwise recurse infinitely.
+fn take_chunked_in_order(
+    array: ArrayView<'_, Chunked>,
+    indices: &PrimitiveArray,
+    indices_mask: Mask,
+) -> VortexResult<ArrayRef> {
+    let indices_values = indices.as_slice::<u64>();
+    let n = indices_values.len();
+    let chunk_offsets = array.chunk_offset_values();
+    let out_dtype = array.dtype().union_nullability(indices.dtype().nullability());
+    let run_validity = if out_dtype.is_nullable() {
+        Validity::AllValid
+    } else {
+        Validity::NonNullable
+    };
+    let mut out_chunks: Vec<ArrayRef> = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < n {
+        if !indices_mask.value(pos) {
+            let start = pos;
+            while pos < n && !indices_mask.value(pos) {
+                pos += 1;
+            }
+            out_chunks.push(
+                ConstantArray::new(Scalar::null(out_dtype.clone()), pos - start).into_array(),
+            );
+            continue;
+        }
+        let idx0 = usize::try_from(indices_values[pos])?;
+        if idx0 >= array.len() {
+            vortex_bail!("index {} out of bounds from {} to {}", idx0, 0, array.len());
+        }
+        let chunk_idx = chunk_offsets.partition_point(|&offset| offset <= idx0) - 1;
+        let chunk_start = chunk_offsets[chunk_idx];
+        let chunk_end = chunk_offsets[chunk_idx + 1];
+        let mut local_run = BufferMut::<u64>::with_capacity(1);
+        while pos < n && indices_mask.value(pos) {
+            let idx = usize::try_from(indices_values[pos])?;
+            if idx >= array.len() {
+                vortex_bail!("index {} out of bounds from {} to {}", idx, 0, array.len());
+            }
+            if idx < chunk_start || idx >= chunk_end {
+                break;
+            }
+            local_run.push(u64::try_from(idx - chunk_start)?);
+            pos += 1;
+        }
+        let local_indices =
+            PrimitiveArray::new(local_run.freeze(), run_validity.clone()).into_array();
+        out_chunks.push(array.chunk(chunk_idx).take(local_indices)?);
+    }
+
+    if out_chunks.len() == 1 {
+        return Ok(out_chunks.swap_remove(0));
+    }
+    Ok(ChunkedArray::try_new(out_chunks, out_dtype)?.into_array())
 }
 
 /// Take for strictly increasing, non-nullable indices: every row is selected at most once and in
@@ -934,6 +1004,7 @@ mod tests {
     use crate::arrays::PiecewiseSequenceArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::StructArray;
+    use crate::arrays::VariantArray;
     use crate::arrays::chunked::ChunkedArrayExt;
     use crate::assert_arrays_eq;
     use crate::compute::conformance::take::test_take_conformance;
@@ -2124,5 +2195,79 @@ mod tests {
         )
         .unwrap();
         test_take_conformance(&arr.into_array(), &mut SESSION.create_execution_ctx());
+    }
+
+    #[test]
+    fn test_take_chunked_variant_heterogeneous_shredded_unsorted_and_nullable() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let make_core = |vals: &[i32]| -> VortexResult<ArrayRef> {
+            Ok(ChunkedArray::try_new(
+                vals.iter().map(|&v| {
+                    ConstantArray::new(
+                        Scalar::variant(Scalar::primitive(v, Nullability::NonNullable)),
+                        1,
+                    )
+                    .into_array()
+                }),
+                DType::Variant(Nullability::NonNullable),
+            )?
+            .into_array())
+        };
+
+        // Two Variant chunks with incompatible shredded dtypes (`i32` vs `u64`).
+        let chunk0 = VariantArray::try_new(
+            make_core(&[10, 20])?,
+            Some(buffer![10i32, 20].into_array()),
+        )?
+        .into_array();
+        let chunk1 = VariantArray::try_new(
+            make_core(&[30, 40])?,
+            Some(buffer![30u64, 40].into_array()),
+        )?
+        .into_array();
+        let chunked = ChunkedArray::try_new(
+            vec![chunk0, chunk1],
+            DType::Variant(Nullability::NonNullable),
+        )?
+        .into_array();
+
+        // Unsorted non-nullable take across both heterogeneous chunks.
+        let unsorted = chunked.take(buffer![3u64, 0, 2, 1].into_array())?;
+        assert_eq!(unsorted.len(), 4);
+        assert_eq!(
+            unsorted.execute_scalar(0, &mut ctx)?,
+            Scalar::variant(Scalar::primitive(40u64, Nullability::NonNullable))
+        );
+        assert_eq!(
+            unsorted.execute_scalar(1, &mut ctx)?,
+            Scalar::variant(Scalar::primitive(10i32, Nullability::NonNullable))
+        );
+        assert_eq!(
+            unsorted.execute_scalar(2, &mut ctx)?,
+            Scalar::variant(Scalar::primitive(30u64, Nullability::NonNullable))
+        );
+        assert_eq!(
+            unsorted.execute_scalar(3, &mut ctx)?,
+            Scalar::variant(Scalar::primitive(20i32, Nullability::NonNullable))
+        );
+
+        // Unsorted nullable take over non-nullable Variant chunks.
+        let nullable_indices =
+            PrimitiveArray::from_option_iter([Some(2u64), None, Some(0)]).into_array();
+        let nullable_out = chunked.take(nullable_indices)?;
+        assert_eq!(nullable_out.dtype(), &DType::Variant(Nullability::Nullable));
+        assert_eq!(nullable_out.len(), 3);
+        assert!(nullable_out.execute_scalar(1, &mut ctx)?.is_null());
+        assert_eq!(
+            nullable_out.execute_scalar(0, &mut ctx)?,
+            Scalar::variant(Scalar::primitive(30u64, Nullability::NonNullable))
+                .into_nullable()
+        );
+        assert_eq!(
+            nullable_out.execute_scalar(2, &mut ctx)?,
+            Scalar::variant(Scalar::primitive(10i32, Nullability::NonNullable))
+                .into_nullable()
+        );
+        Ok(())
     }
 }
