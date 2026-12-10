@@ -16,8 +16,7 @@ let session = CudaSession::try_new()?;
 let ctx = session.create_execution_ctx();
 ```
 
-The session lazily loads PTX modules and caches compiled kernels. Multiple execution contexts
-can share a single session.
+The session loads embedded CUDA modules on demand and caches them across execution contexts.
 
 ## Execution Context
 
@@ -42,9 +41,9 @@ The buffer handle tracks the CUDA context and ensures proper cleanup on drop.
 
 ## Kernel Architecture
 
-CUDA kernels are written in C++ and compiled to PTX (NVIDIA's intermediate representation)
-at build time. The build script invokes `nvcc` to produce PTX files that are embedded in the
-binary and loaded at runtime.
+The build script compiles CUDA C++ kernels with `nvcc --fatbin` and embeds the resulting
+images in the binary. These kernels implement stable filtering with packed masks, exclusive
+i32 scans for row offsets, and u64 batch offsets for OnPair decoding.
 
 Kernels typically use a fixed launch configuration optimized for Vortex's common array sizes:
 
@@ -92,16 +91,9 @@ Additional kernels exist for filter, slice, and patch operations.
 
 ## External Libraries
 
-Vortex integrates with NVIDIA libraries for operations that benefit from highly optimized
-implementations:
-
 **nvCOMP** -- NVIDIA's compression library provides GPU-accelerated ZSTD decompression. The
 `vortex-cuda/nvcomp` crate provides Rust bindings that dynamically load `libnvcomp.so` at
 runtime. Currently Linux-only (x86_64 and ARM64).
-
-**CUB** -- NVIDIA's CUDA Unbound library provides GPU primitives. Vortex uses `DeviceSelect`
-for GPU-side filtering operations. The `vortex-cuda/cub` crate compiles a thin wrapper that
-is loaded at runtime.
 
 ## Build Requirements
 
@@ -111,8 +103,8 @@ Building with CUDA support requires:
 - CUDA 12.0 or later (builds target CUDA 12.0.80 for compatibility).
 - Linux (nvCOMP bindings are Linux-only).
 
-If `nvcc` is not available at build time, the crate compiles without PTX generation and GPU
-operations will fail at runtime with an appropriate error.
+If `nvcc` is not available at build time, the crate compiles with an empty kernel table.
+Operations that need an embedded kernel fail at runtime.
 
 ## Integration with Deferred Execution
 

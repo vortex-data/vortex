@@ -33,7 +33,6 @@ members = [
     "vortex-datafusion",
     "vortex-duckdb",
     "vortex-cuda",
-    "vortex-cuda/cub",
     "vortex-cuda/driver",
     "vortex-cuda/ffi",
     "vortex-cuda/gpu-scan-cli",
