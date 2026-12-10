@@ -131,6 +131,11 @@ impl LayoutStrategy for VariantStrategy {
                 if let Some((column, policy)) = policy.take() {
                     let rows = policy.sample_rows(column);
                     if rows > chunk.len() && chunk.nbytes() < MAX_BUFFERED_BYTES {
+                        // Close any open run before waiting for more chunks or splitting
+                        // `sample_eof`: a prior writer can hold an earlier sequence ID that
+                        // blocks sibling columns, and replaying at EOF assigns sequence IDs
+                        // after any earlier run's `run_eof`.
+                        active = None;
                         // Release the input ID before waiting for more chunks. A sibling column
                         // may need to write its segment before the parent can send another row batch.
                         drop(id);
