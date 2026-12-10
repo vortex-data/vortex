@@ -964,6 +964,66 @@ impl VortexOpener {
         }
         Ok(Some((row_count, col_stats)))
     }
+
+    /// Evaluates the exact filtered row count of `file` using whole-file pruning and tautological
+    /// conjunct elimination without reading any data columns.
+    ///
+    /// Returns `Ok(Some(0))` if the file is empty or pruned by whole-file statistics,
+    /// `Ok(Some(row_count))` if no selective filter remains after tautology elimination, and
+    /// `Ok(None)` when a row-level scan is required.
+    pub(crate) async fn exact_filtered_row_count(
+        &self,
+        file: &PartitionedFile,
+    ) -> DFResult<Option<u64>> {
+        if file.range.is_some()
+            || self.limit.is_some()
+            || !self.table_schema.table_partition_cols().is_empty()
+            || file.extensions.get::<VortexAccessPlan>().is_some()
+        {
+            return Ok(None);
+        }
+        let vxf = self.open_vortex_file(file).await?;
+        if vxf.row_count() == 0 {
+            return Ok(Some(0));
+        }
+        let this_file_schema = self.file_physical_schema(file, &vxf)?;
+        let expr_adapter = self.expr_adapter_factory.create(
+            Arc::clone(self.table_schema.file_schema()),
+            Arc::clone(&this_file_schema),
+        )?;
+        let simplifier = PhysicalExprSimplifier::new(&this_file_schema);
+        let (filter, dynamic_filters) = self.split_dynamic_filters();
+        if !dynamic_filters.is_empty() {
+            return Ok(None);
+        }
+        let filter = filter
+            .map(|f| simplifier.simplify(expr_adapter.rewrite(f)?))
+            .transpose()?;
+        let mut native_filters = Vec::new();
+        if let Some(filter) = &filter {
+            for expr in split_conjunction(filter) {
+                match self
+                    .expression_converter
+                    .try_convert(expr, &this_file_schema)?
+                {
+                    Some(converted) => native_filters.push(converted),
+                    None => return Ok(None),
+                }
+            }
+        }
+        let native_filters = simplify_tautological_conjuncts(&vxf, native_filters).await;
+        let native_filter = and_collect(native_filters)
+            .map(|f| f.bind(vxf.dtype())?.optimize_recursive())
+            .transpose()
+            .map_err(|e| exec_datafusion_err!("Failed to bind filter in {}: {e}", file.path()))?;
+        let Some(filter) = native_filter else {
+            return Ok(Some(vxf.row_count()));
+        };
+        if vxf.can_prune_bound_async(&filter).await.unwrap_or(false) {
+            return Ok(Some(0));
+        }
+        Ok(None)
+    }
 }
 
 /// Returns `true` if any layout node in `layout` is a `vortex.indexed` layout.
