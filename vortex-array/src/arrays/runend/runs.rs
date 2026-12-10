@@ -6,7 +6,6 @@
 use std::ops::Range;
 
 use num_traits::AsPrimitive;
-use num_traits::WrappingAdd;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 
@@ -30,7 +29,6 @@ use crate::arrays::runend::RunEndArraySlotsExt;
 use crate::arrays::runend::kernel::slice;
 use crate::arrays::slice::SliceArraySlotsExt;
 use crate::builtins::ArrayBuiltins;
-use crate::dtype::NativePType;
 use crate::dtype::UnsignedPType;
 use crate::match_each_unsigned_integer_ptype;
 use crate::matcher::Matcher;
@@ -181,15 +179,11 @@ fn concat_runs(chunks: &ChunkedArray, ctx: &mut ExecutionCtx) -> VortexResult<Ar
 /// Concatenates the chunks' visible run ends, rebased onto the whole array, and their values.
 ///
 /// The caller checks that the total length fits `O`, and every rebased end is at most that total.
-fn rebase_runs<O: UnsignedPType + NativePType + WrappingAdd>(
+fn rebase_runs<O: UnsignedPType>(
     chunks: Vec<ArrayRef>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(ArrayRef, Vec<ArrayRef>)>
 where
-    usize: AsPrimitive<O>,
-    u8: AsPrimitive<O>,
-    u16: AsPrimitive<O>,
-    u32: AsPrimitive<O>,
     u64: AsPrimitive<O>,
 {
     // A visible run covers at least one row, even when the source retains trailing ends.
@@ -207,31 +201,18 @@ where
         .sum();
     let mut ends = BufferMut::<O>::with_capacity(capacity);
     let mut values = Vec::with_capacity(chunks.len());
-    let mut base = 0usize;
+    let mut base = 0u64;
     for chunk in chunks {
-        let len = chunk.len();
+        let len = chunk.len() as u64;
         if let Some(constant) = chunk.as_opt::<Constant>() {
             ends.push((base + len).as_());
             values.push(ConstantArray::new(constant.scalar().clone(), 1).into_array());
         } else if let Some(runs) = chunk.as_opt::<RunEnd>() {
             let physical = runs.ends().clone().execute::<PrimitiveArray>(ctx)?;
-            let offset = runs.offset();
+            let offset = runs.offset() as u64;
             let visible = match_each_unsigned_integer_ptype!(physical.ptype(), |E| {
-                let physical = physical.as_slice::<E>();
-                let visible = visible_runs(physical, offset, len);
-                // Every visible end but the last lies within the chunk, so rebasing is one
-                // wrapping add: the true result fits `O`, so modular arithmetic yields it.
-                let shift: O = base.wrapping_sub(offset).as_();
-                ends.extend_trusted(physical[visible.clone()].iter().map(|&end| {
-                    let end: O = end.as_();
-                    end.wrapping_add(&shift)
-                }));
-                visible
+                extend_rebased_ends(&mut ends, physical.as_slice::<E>(), offset, len, base)
             });
-            // The last visible run reaches the end of the chunk, where it is clipped.
-            if let Some(last) = ends.last_mut() {
-                *last = (base + len).as_();
-            }
             values.push(runs.values().slice(visible)?);
         } else {
             ends.extend_trusted((base + 1..=base + len).map(AsPrimitive::as_));
@@ -242,14 +223,35 @@ where
     Ok((ends.freeze().into_array(), values))
 }
 
+/// Appends the visible ends from `physical`, rebased onto `base` and clipped at `base + len`.
+fn extend_rebased_ends<E: UnsignedPType + Into<u64>, O: UnsignedPType>(
+    ends: &mut BufferMut<O>,
+    physical: &[E],
+    offset: u64,
+    len: u64,
+    base: u64,
+) -> Range<usize>
+where
+    u64: AsPrimitive<O>,
+{
+    let visible = visible_runs(physical, offset, len);
+    let shift = base.wrapping_sub(offset);
+    // Every visible end but the last lies within the chunk, so rebasing is one
+    // wrapping add: the true result fits `O`, so modular arithmetic yields it.
+    ends.extend_trusted(
+        physical[visible.clone()]
+            .iter()
+            .map(|&end| end.into().wrapping_add(shift).as_()),
+    );
+    // The last visible run reaches the end of the chunk, where it is clipped.
+    if let Some(last) = ends.last_mut() {
+        *last = (base + len).as_();
+    }
+    visible
+}
+
 /// The runs that cover `offset..offset + len`.
-fn visible_runs<E: UnsignedPType + Into<u64>>(
-    ends: &[E],
-    offset: usize,
-    len: usize,
-) -> Range<usize> {
-    let offset = offset as u64;
-    let len = len as u64;
+fn visible_runs<E: UnsignedPType + Into<u64>>(ends: &[E], offset: u64, len: u64) -> Range<usize> {
     // A run ending at the offset contributes no rows, and runs after the first that reaches the
     // end would duplicate the clipped end.
     let start = ends.partition_point(|&e| e.into() <= offset);
