@@ -4,7 +4,6 @@
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::sync::Arc;
-use std::sync::Weak;
 
 use arrow_schema::DataType;
 use arrow_schema::Schema;
@@ -72,7 +71,9 @@ use vortex_arrow::ArrowSessionExt;
 
 use super::cache::CacheScope;
 use super::cache::CachedVortexMetadata;
+use super::cache::FooterPrefix;
 use super::cache::is_cached_metadata_valid;
+use super::cache::join_prefix;
 use super::sink::VortexSink;
 use super::source::VortexSource;
 use crate::PrecisionExt as _;
@@ -134,7 +135,7 @@ pub struct VortexFormat {
     session: VortexSession,
     opts: VortexTableOptions,
     expression_converter: Option<Arc<dyn ExpressionConverter>>,
-    footer_prefix: Option<(Weak<dyn ObjectStore>, CacheScope)>,
+    footer_prefix: Option<FooterPrefix>,
 }
 
 impl Debug for VortexFormat {
@@ -145,6 +146,7 @@ impl Debug for VortexFormat {
                 "has_expression_converter",
                 &self.expression_converter.is_some(),
             )
+            .field("has_footer_prefix", &self.footer_prefix.is_some())
             .finish()
     }
 }
@@ -472,30 +474,28 @@ impl VortexFormat {
         }
     }
 
-    /// Share inferred metadata with readers reporting the same prefixed object source.
-    /// `view` must expose exactly `prefix` in `store` with the same metadata access. Other
-    /// stores passed to inference retain their own identity. Reads always go through `view`
-    /// when it is the supplied store.
+    /// Share cached footers for `view` with readers reporting `store` and `prefix` (as well as
+    /// direct reads of the joined path in `store`).
+    ///
+    /// `view` must expose exactly `prefix` in `store` with the same metadata access. Other stores
+    /// passed to inference or scans retain their own identity. This mapping also propagates into
+    /// [`VortexSource`] instances created by [`FileFormat::file_source`]. Reads always go through
+    /// `view` when it is the supplied store.
     pub fn with_footer_prefix(
         mut self,
         view: &Arc<dyn ObjectStore>,
         store: &Arc<dyn ObjectStore>,
         prefix: Arc<Path>,
     ) -> Self {
-        self.footer_prefix = Some((
-            Arc::downgrade(view),
-            CacheScope::prefixed_store(store, prefix),
-        ));
+        self.footer_prefix = Some(FooterPrefix::new(view, store, prefix));
         self
     }
 
-    fn footer_scope(&self, store: &Arc<dyn ObjectStore>) -> CacheScope {
-        if let Some((view, scope)) = &self.footer_prefix
-            && view.ptr_eq(&Arc::downgrade(store))
-        {
-            return scope.clone();
+    fn footer_target(&self, store: &Arc<dyn ObjectStore>) -> (CacheScope, Option<Arc<Path>>) {
+        match &self.footer_prefix {
+            Some(footer_prefix) => footer_prefix.resolve(store),
+            None => (CacheScope::object_store(store), None),
         }
-        CacheScope::object_store(store)
     }
 
     /// Returns the format-specific configuration that will be copied into the
@@ -544,24 +544,26 @@ impl FileFormat for VortexFormat {
     ) -> DFResult<SchemaRef> {
         let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
 
-        let store_scope = self.footer_scope(store);
+        let (store_scope, footer_prefix) = self.footer_target(store);
         let mut file_schemas = stream::iter(objects.iter().cloned())
             .map(|object| {
                 let store_scope = store_scope.clone();
+                let footer_prefix = footer_prefix.clone();
                 let store = Arc::clone(store);
                 let session = self.session.clone();
                 let opts = self.opts.clone();
                 let cache = Arc::clone(&file_metadata_cache);
 
                 SpawnedTask::spawn(async move {
+                    let cache_key = join_prefix(footer_prefix.as_deref(), &object.location);
                     // Check if we have entry metadata for this file
-                    if let Some(entry) = cache.get(&object.location)
+                    if let Some(entry) = cache.get(cache_key.as_ref())
                         && is_cached_metadata_valid(&entry, &object)
                         && let Some(cached_vortex) = entry
                             .file_metadata
                             .as_any()
                             .downcast_ref::<CachedVortexMetadata>()
-                        && cached_vortex.matches_scope(&store_scope, None)
+                        && cached_vortex.matches_scope(&store_scope)
                     {
                         let inferred_schema = session
                             .arrow()
@@ -585,10 +587,9 @@ impl FileFormat for VortexFormat {
                         .await?;
 
                     // Cache the metadata
-                    let cached_metadata =
-                        Arc::new(CachedVortexMetadata::new(&vxf, store_scope, None));
+                    let cached_metadata = Arc::new(CachedVortexMetadata::new(&vxf, store_scope));
                     let entry = CachedFileMetadataEntry::new(object.clone(), cached_metadata);
-                    cache.put(&object.location, entry);
+                    cache.put(cache_key.as_ref(), entry);
 
                     let inferred_schema = session.arrow().to_arrow_schema(vxf.dtype())?;
                     VortexResult::Ok((object.location, inferred_schema))
@@ -622,23 +623,24 @@ impl FileFormat for VortexFormat {
         object: &ObjectMeta,
     ) -> DFResult<Statistics> {
         let object = object.clone();
-        let store_scope = self.footer_scope(store);
+        let (store_scope, footer_prefix) = self.footer_target(store);
         let store = Arc::clone(store);
         let session = self.session.clone();
         let opts = self.opts.clone();
         let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
 
         SpawnedTask::spawn(async move {
+            let cache_key = join_prefix(footer_prefix.as_deref(), &object.location);
             // Try to get entry metadata first
             let cached_metadata = file_metadata_cache
-                .get(&object.location)
+                .get(cache_key.as_ref())
                 .filter(|entry| is_cached_metadata_valid(entry, &object))
                 .and_then(|entry| {
                     entry
                         .file_metadata
                         .as_any()
                         .downcast_ref::<CachedVortexMetadata>()
-                        .filter(|m| m.matches_scope(&store_scope, None))
+                        .filter(|m| m.matches_scope(&store_scope))
                         .map(|m| {
                             (
                                 m.footer().dtype().clone(),
@@ -673,10 +675,9 @@ impl FileFormat for VortexFormat {
                         })?;
 
                     // Cache the metadata
-                    let file_metadata =
-                        Arc::new(CachedVortexMetadata::new(&vxf, store_scope, None));
+                    let file_metadata = Arc::new(CachedVortexMetadata::new(&vxf, store_scope));
                     let entry = CachedFileMetadataEntry::new(object.clone(), file_metadata);
-                    file_metadata_cache.put(&object.location, entry);
+                    file_metadata_cache.put(cache_key.as_ref(), entry);
 
                     (
                         vxf.dtype().clone(),
@@ -812,6 +813,9 @@ impl FileFormat for VortexFormat {
         if let Some(expression_converter) = &self.expression_converter {
             source = source.with_expression_converter(Arc::clone(expression_converter));
         }
+        if let Some(footer_prefix) = &self.footer_prefix {
+            source = source.with_footer_prefix(footer_prefix.clone());
+        }
         Arc::new(source) as _
     }
 }
@@ -849,6 +853,8 @@ mod tests {
     use arrow_schema::TimeUnit;
     use datafusion::datasource::listing::ListingTable;
     use datafusion_common::ScalarValue;
+    use datafusion_datasource::PartitionedFile;
+    use datafusion_execution::object_store::ObjectStoreUrl;
     use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::projection::ProjectionExprs;
     use object_store::ObjectStoreExt;
@@ -871,6 +877,7 @@ mod tests {
     async fn schema_cache_matches_rebuilt_prefix_views() -> anyhow::Result<()> {
         let ctx = TestSessionContext::default();
         let state = ctx.session.state();
+        let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
         let view = |root: &Arc<dyn ObjectStore>, prefix: &str| -> Arc<dyn ObjectStore> {
             Arc::new(PrefixStore::new(Arc::clone(root), Path::from(prefix)))
         };
@@ -881,14 +888,59 @@ mod tests {
                 Arc::new(Path::from(prefix)),
             )
         };
-        let batch = record_batch!(("a", Int32, vec![1]))?;
-        ctx.write_arrow_batch("tenant/a.vortex", &batch).await?;
+        let batch_a = record_batch!(("a", Int32, vec![1]))?;
+        let batch_b = record_batch!(("b", Int32, vec![2]))?;
+        ctx.write_arrow_batch("tenant/a.vortex", &batch_a).await?;
+        ctx.write_arrow_batch("other_tenant/a.vortex", &batch_b)
+            .await?;
+
         let first = view(&ctx.store, "tenant");
         let path = Path::from("a.vortex");
+        let root_meta = ctx.store.head(&Path::from("tenant/a.vortex")).await?;
         let objects = [first.head(&path).await?];
-        format(&first, &ctx.store, "tenant")
-            .infer_schema(&state, &first, &objects)
+        let first_format = format(&first, &ctx.store, "tenant");
+        first_format.infer_schema(&state, &first, &objects).await?;
+
+        // A second tenant with the same relative path populates its own physical key without
+        // evicting the first tenant's cached footer.
+        let other_tenant = view(&ctx.store, "other_tenant");
+        let other_objects = [other_tenant.head(&path).await?];
+        format(&other_tenant, &ctx.store, "other_tenant")
+            .infer_schema(&state, &other_tenant, &other_objects)
             .await?;
+        let cached_entry = cache
+            .get(&Path::from("tenant/a.vortex"))
+            .ok_or_else(|| anyhow::anyhow!("tenant footer missing after second tenant infer"))?;
+        assert!(cache.get(&Path::from("other_tenant/a.vortex")).is_some());
+
+        // `VortexFormat::file_source` propagates the footer prefix to `VortexSource`, so scans
+        // through `first_format` reuse the inferred footer instead of missing and overwriting it.
+        let source = first_format
+            .file_source(TableSchema::from(batch_a.schema()))
+            .downcast_ref::<VortexSource>()
+            .ok_or_else(|| anyhow::anyhow!("expected VortexSource"))?
+            .clone()
+            .with_file_metadata_cache(Arc::clone(&cache));
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source.clone()),
+        )
+        .build();
+        let opener = source.create_file_opener(Arc::clone(&first), &config, 0)?;
+        let batches = opener
+            .open(PartitionedFile::from(objects[0].clone()))?
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(batches.len(), 1);
+        let after_scan_entry = cache
+            .get(&Path::from("tenant/a.vortex"))
+            .ok_or_else(|| anyhow::anyhow!("tenant footer missing after scan"))?;
+        assert!(Arc::ptr_eq(
+            &cached_entry.file_metadata,
+            &after_scan_entry.file_metadata
+        ));
+
         first.delete(&path).await?;
         drop(first);
 
@@ -896,6 +948,16 @@ mod tests {
         let matching = format(&rebuilt, &ctx.store, "tenant");
         let schema = matching.infer_schema(&state, &rebuilt, &objects).await?;
         assert_eq!(schema.field(0).name(), "a");
+        let stats = matching
+            .infer_stats(&state, &rebuilt, Arc::clone(&schema), &objects[0])
+            .await?;
+        assert_eq!(stats.num_rows, DFPrecision::Exact(1));
+
+        // Direct inference on the backing store at the joined physical path hits the same entry.
+        let root_schema = VortexFormat::new(VortexSession::default())
+            .infer_schema(&state, &ctx.store, &[root_meta])
+            .await?;
+        assert_eq!(root_schema.field(0).name(), "a");
 
         let other_root: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         for (root, prefix) in [(&ctx.store, "another"), (&other_root, "tenant")] {
