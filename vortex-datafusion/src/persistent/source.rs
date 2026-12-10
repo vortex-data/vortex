@@ -10,6 +10,7 @@ use datafusion_common::Result as DFResult;
 use datafusion_common::Statistics;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_groups::FileGroup;
@@ -108,7 +109,6 @@ use crate::v2::residual::register_residual_predicate;
 /// use arrow_schema::Schema;
 /// use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 /// use datafusion_datasource::source::DataSourceExec;
-/// use datafusion_datasource::PartitionedFile;
 /// use datafusion_datasource::TableSchema;
 /// use datafusion_execution::object_store::ObjectStoreUrl;
 /// use vortex::VortexSessionDefault;
@@ -658,16 +658,25 @@ impl FileSource for VortexSource {
                 .is_some_and(|predicate| self.file_pruning_cache.is_static(predicate));
         let pruned_groups = can_prune.then(|| self.prune_file_groups(config)).flatten();
         let input_groups = pruned_groups.as_deref().unwrap_or(&config.file_groups);
-        let file_groups = match FileGroupPartitioner::new()
-            .with_target_partitions(target_partitions)
-            .with_repartition_file_min_size(repartition_file_min_size)
-            .with_preserve_order_within_groups(output_ordering.is_some())
-            .repartition_file_groups(input_groups)
+        let file_groups = if repartition_file_min_size > 0
+            && output_ordering.is_none()
+            && !config.preserve_order
+            && let Some(whole_groups) =
+                try_assign_whole_files(input_groups, target_partitions)
         {
-            Some(groups) => groups,
-            // Pruning still applies when the remaining data is too small to split.
-            None if pruned_groups.is_some() => input_groups.to_vec(),
-            None => return Ok(None),
+            whole_groups
+        } else {
+            match FileGroupPartitioner::new()
+                .with_target_partitions(target_partitions)
+                .with_repartition_file_min_size(repartition_file_min_size)
+                .with_preserve_order_within_groups(output_ordering.is_some())
+                .repartition_file_groups(input_groups)
+            {
+                Some(groups) => groups,
+                // Pruning still applies when the remaining data is too small to split.
+                None if pruned_groups.is_some() => input_groups.to_vec(),
+                None => return Ok(None),
+            }
         };
         let mut repartitioned = if pruned_groups.is_some() {
             // Whole-table counts no longer describe the retained files, even when predicate
@@ -795,6 +804,61 @@ impl FileSource for VortexSource {
             f,
         )
     }
+}
+
+/// Assigns whole files across `target_partitions` without byte-range splitting when there are
+/// already at least `target_partitions` balanced whole files.
+///
+/// Splitting a 32-file table across 32 partitions into 63 byte ranges forces nearly every file
+/// to be opened twice (doubling footer/dictionary/matcher setup) for zero extra parallelism.
+fn try_assign_whole_files(
+    input_groups: &[FileGroup],
+    target_partitions: usize,
+) -> Option<Vec<FileGroup>> {
+    if target_partitions == 0 {
+        return None;
+    }
+    let mut files: Vec<PartitionedFile> = Vec::new();
+    let mut total_size: u64 = 0;
+    let mut max_size: u64 = 0;
+    for group in input_groups {
+        for f in group.files() {
+            if f.range.is_some() {
+                return None;
+            }
+            let sz = f.object_meta.size;
+            total_size = total_size.saturating_add(sz);
+            max_size = max_size.max(sz);
+            files.push(f.clone());
+        }
+    }
+    if files.len() < target_partitions || total_size == 0 {
+        return None;
+    }
+    let avg_size = total_size / (files.len() as u64);
+    if max_size > avg_size.saturating_mul(2).max(1) {
+        return None;
+    }
+
+    // LPT greedy bin packing: sort largest first and place each file in the lightest group.
+    files.sort_by(|a, b| b.object_meta.size.cmp(&a.object_meta.size));
+    let mut bins: Vec<(u64, Vec<PartitionedFile>)> =
+        (0..target_partitions).map(|_| (0, Vec::new())).collect();
+    for f in files {
+        let min_idx = bins
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (sz, _))| *sz)
+            .map(|(i, _)| i)?;
+        bins[min_idx].0 = bins[min_idx].0.saturating_add(f.object_meta.size);
+        bins[min_idx].1.push(f);
+    }
+    Some(
+        bins.into_iter()
+            .filter(|(_, fs)| !fs.is_empty())
+            .map(|(_, fs)| FileGroup::new(fs))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
