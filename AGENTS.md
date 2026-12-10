@@ -268,6 +268,19 @@ When summarizing work in chat, write valid Markdown that can be copied into GitH
 checks you ran and call out any checks you could not run. A chat summary is not a PR description:
 see [Pull Requests](#pull-requests).
 
+## Tracking Issues and Epics
+
+[Epics](.github/ISSUE_TEMPLATE/epic.md) group
+[tracking issues](.github/ISSUE_TEMPLATE/tracking_issue.md) as GitHub sub-issues. Tracking issues
+track changes and link their PRs.
+
+Follow the [human authorship policy](docs/project/contributing.md#tracking-issues-and-epics).
+The author explains the goal and changes in their own words. Help with research, structure, or
+edits, and file human-written issues when asked. Flag missing context, not missing headings.
+
+If asked to write the whole issue, follow
+[Rust's agent instructions](https://github.com/rust-lang/rust/blob/main/AGENTS.md#prohibited-text).
+
 ## Pull Requests
 
 PRs are squash-merged: the title and description become the commit message, so write them as
