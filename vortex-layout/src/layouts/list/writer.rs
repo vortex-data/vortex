@@ -193,8 +193,18 @@ impl LayoutStrategy for ListLayoutStrategy {
         let elements_ctx = ctx.clone().with_field(Field::ElementType);
         let structural_ctx = ctx.without_field_path();
         let mut child_specs = vec![
-            (element_dtype, Arc::clone(&self.elements), elements_rx, elements_ctx),
-            (offsets_dtype, Arc::clone(&self.offsets), offsets_rx, structural_ctx.clone()),
+            (
+                element_dtype,
+                Arc::clone(&self.elements),
+                elements_rx,
+                elements_ctx,
+            ),
+            (
+                offsets_dtype,
+                Arc::clone(&self.offsets),
+                offsets_rx,
+                structural_ctx.clone(),
+            ),
         ];
         if let Some(validity_rx) = validity_rx {
             child_specs.push((
