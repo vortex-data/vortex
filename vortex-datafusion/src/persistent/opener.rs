@@ -270,7 +270,6 @@ impl FileOpener for VortexOpener {
                 .project_schema(self.table_schema.table_schema())?,
         );
         let session = self.session.clone();
-        let cache_scope = self.cache_scope.clone();
         let metrics_registry = Arc::clone(&self.metrics_registry);
         let scan_metrics = self.scan_metrics.clone();
         let labels = vec![
@@ -289,6 +288,10 @@ impl FileOpener for VortexOpener {
         let mut file_pruning_predicate = self.file_pruning_predicate.clone();
         let expr_adapter_factory = Arc::clone(&self.expr_adapter_factory);
         let file_metadata_cache = self.file_metadata_cache.clone();
+        let footer_factory = file_metadata_cache
+            .as_ref()
+            .map(|_| Arc::clone(&self.vortex_reader_factory));
+        let cache_scope = self.cache_scope.clone();
 
         let unified_file_schema = Arc::clone(self.table_schema.file_schema());
         let limit = self.limit;
@@ -359,6 +362,11 @@ impl FileOpener for VortexOpener {
                 .with_metrics_registry(Arc::clone(&metrics_registry))
                 .with_labels(labels);
 
+            let (footer_scope, slice) = footer_factory
+                .as_ref()
+                .and_then(|factory| factory.footer_source(&file))
+                .map(|source| source.into_scope())
+                .unwrap_or((cache_scope, None));
             let cached_footer = file_metadata_cache
                 .as_ref()
                 .and_then(|cache| cache.get(file.path()))
@@ -368,7 +376,7 @@ impl FileOpener for VortexOpener {
                         .file_metadata
                         .as_any()
                         .downcast_ref::<CachedVortexMetadata>()
-                        .filter(|vortex_metadata| vortex_metadata.matches_scope(&cache_scope))
+                        .filter(|metadata| metadata.matches_scope(&footer_scope, slice.as_ref()))
                         .map(|vortex_metadata| vortex_metadata.footer().clone())
                 });
             let footer_cache_hit = cached_footer.is_some();
@@ -390,7 +398,7 @@ impl FileOpener for VortexOpener {
                     file.path(),
                     CachedFileMetadataEntry::new(
                         file.object_meta.clone(),
-                        Arc::new(CachedVortexMetadata::new(&vxf, cache_scope.clone())),
+                        Arc::new(CachedVortexMetadata::new(&vxf, footer_scope, slice)),
                     ),
                 );
             }
@@ -1005,6 +1013,7 @@ mod tests {
     use vortex::expr::pack;
     use vortex::expr::root;
     use vortex::file::WriteOptionsSessionExt;
+    use vortex::io::VortexReadAt;
     use vortex::io::VortexWrite;
     use vortex::io::object_store::ObjectStoreWrite;
     use vortex::layout::scan::metrics::ScanMetrics;
@@ -1657,25 +1666,56 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Debug)]
+    struct IsolatedFactory(DefaultVortexReaderFactory);
+
+    impl VortexReaderFactory for IsolatedFactory {
+        fn create_reader(
+            &self,
+            file: &PartitionedFile,
+            session: &VortexSession,
+        ) -> DFResult<Arc<dyn VortexReadAt>> {
+            self.0.create_reader(file, session)
+        }
+    }
+
+    #[rstest]
+    #[case::default_store(None)]
+    #[case::isolated_factory(Some(false))]
+    #[case::explicit_default_factory(Some(true))]
     #[tokio::test]
-    async fn test_open_populates_file_metadata_cache() -> anyhow::Result<()> {
-        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
-        let file_path = "cached/file.vortex";
-        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)])).unwrap();
-        let data_size =
-            write_arrow_to_vortex(Arc::clone(&object_store), file_path, batch.clone()).await?;
-
-        let file = PartitionedFile::new(file_path.to_string(), data_size);
-        let table_schema = TableSchema::from(batch.schema());
-
-        let cache: Arc<FileMetadataCache> = Arc::new(
-            DefaultCache::<Path, CachedFileMetadataEntry>::new(64 * 1024 * 1024),
-        );
-        let mut opener = make_opener(Arc::clone(&object_store), table_schema, None);
-        opener.file_metadata_cache = Some(Arc::clone(&cache));
+    async fn test_open_populates_file_metadata_cache(
+        #[case] custom_factory_opt_in: Option<bool>,
+    ) -> anyhow::Result<()> {
+        let ctx = TestSessionContext::default();
+        let path = Path::from("cached/file.vortex");
+        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)]))?;
+        ctx.write_arrow_batch(path.clone(), &batch).await?;
+        let file = PartitionedFile::from(ctx.store.head(&path).await?);
+        let state = ctx.session.state();
+        let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let new_opener = || {
+            let mut source = VortexSource::new(TableSchema::from(batch.schema()), SESSION.clone())
+                .with_file_metadata_cache(Arc::clone(&cache));
+            if let Some(opt_in) = custom_factory_opt_in {
+                let default_factory = DefaultVortexReaderFactory::new(Arc::clone(&ctx.store));
+                let factory: Arc<dyn VortexReaderFactory> = if opt_in {
+                    Arc::new(default_factory)
+                } else {
+                    Arc::new(IsolatedFactory(default_factory))
+                };
+                source = source.with_vortex_reader_factory(factory);
+            }
+            let config = FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(source.clone()),
+            )
+            .build();
+            source.create_file_opener(Arc::clone(&ctx.store), &config, 0)
+        };
 
         // The first open misses the cache and must write the parsed footer back.
-        let stream = opener.open(file.clone())?.await?;
+        let stream = new_opener()?.open(file.clone())?.await?;
         let first = stream.try_collect::<Vec<_>>().await?;
         assert_eq!(concat_batches(&batch.schema(), &first)?, batch);
 
@@ -1691,18 +1731,28 @@ mod tests {
                 .is_some()
         );
 
-        // The second open hits the cache and still returns the same data.
-        let stream = opener.open(file.clone())?.await?;
+        let stream = new_opener()?.open(file.clone())?.await?;
         let data = stream.try_collect::<Vec<_>>().await?;
         assert_eq!(data.iter().map(|rb| rb.num_rows()).sum::<usize>(), 3);
         assert_eq!(concat_batches(&batch.schema(), &data)?, batch);
         let second_entry = cache
             .get(file.path())
             .ok_or_else(|| anyhow::anyhow!("footer missing from cache after second open"))?;
-        assert!(Arc::ptr_eq(
-            &entry.file_metadata,
-            &second_entry.file_metadata
-        ));
+        let shares_footer = custom_factory_opt_in != Some(false);
+        assert_eq!(
+            Arc::ptr_eq(&entry.file_metadata, &second_entry.file_metadata),
+            shares_footer
+        );
+
+        ctx.store.delete(&path).await?;
+        let schema = crate::VortexFormat::new(SESSION.clone())
+            .infer_schema(&state, &ctx.store, &[file.object_meta])
+            .await;
+        if shares_footer {
+            assert_eq!(schema?.field(0).name(), "a");
+        } else {
+            assert!(schema.is_err());
+        }
 
         Ok(())
     }
@@ -3131,7 +3181,9 @@ mod tests {
         // Also verify a custom `VortexReaderFactory` on a cloned source does not share source
         // caches or `FileMetadataCache` entries with the default `ObjectStore` path at the same URL.
         let custom_source = Arc::new((*shared_source).clone().with_vortex_reader_factory(
-            Arc::new(DefaultVortexReaderFactory::new(Arc::clone(&store_b))),
+            Arc::new(IsolatedFactory(DefaultVortexReaderFactory::new(
+                Arc::clone(&store_b),
+            ))),
         ));
         let custom_config = FileScanConfigBuilder::new(
             ObjectStoreUrl::parse("memory://shared-store/")?,
