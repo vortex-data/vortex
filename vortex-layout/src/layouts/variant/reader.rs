@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Lazy reader for a [`VariantLayout`](super::VariantLayout) whose shredded dtype lives in a
-//! segment.
+//! Lazy reader for a [`VariantLayout`] whose shredded dtype lives in a segment.
 
 use std::any::Any;
 use std::ops::Range;
@@ -56,22 +55,30 @@ impl VariantReaderInner {
     fn reader_future(self: &Arc<Self>) -> SharedColumnarReader {
         self.reader_fut
             .get_or_init(|| {
-                let inner = Arc::clone(self);
+                let layout = self.layout.clone();
+                let name = Arc::clone(&self.name);
+                let segment_source = Arc::clone(&self.segment_source);
+                let session = self.session.clone();
+                let ctx = self.ctx.clone();
+                // Weak reference avoids an `Arc` cycle (`reader_fut` -> future -> `self`)
+                // if a scan is cancelled while the dtype segment read is pending.
+                let weak = Arc::downgrade(self);
                 async move {
-                    let storage_dtype = inner
-                        .layout
-                        .load_storage_dtype(inner.segment_source.as_ref(), &inner.session)
+                    let storage_dtype = layout
+                        .load_storage_dtype(segment_source.as_ref(), &session)
                         .await?;
                     let reader = Arc::new(ColumnarReader::try_new(
-                        &inner.layout,
+                        &layout,
                         storage_dtype,
-                        Some(inner.layout.data().projection()?),
-                        Arc::clone(&inner.name),
-                        Arc::clone(&inner.segment_source),
-                        &inner.session,
-                        &inner.ctx,
+                        Some(layout.data().projection()?),
+                        name,
+                        segment_source,
+                        &session,
+                        &ctx,
                     )?);
-                    let _ready = inner.ready_reader.get_or_init(|| Arc::clone(&reader));
+                    if let Some(inner) = weak.upgrade() {
+                        let _ready = inner.ready_reader.get_or_init(|| Arc::clone(&reader));
+                    }
                     Ok(reader)
                 }
                 .map(|res| res.map_err(Arc::new))
