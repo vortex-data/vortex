@@ -22,8 +22,6 @@ use datafusion::prelude::SessionContext;
 use datafusion_common::GetExt;
 use datafusion_common::Result as DFResult;
 use datafusion_physical_plan::ExecutionPlan;
-use datafusion_physical_plan::sorts::sort::SortExec;
-use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
 use object_store::gcp::GoogleCloudStorageBuilder;
@@ -50,15 +48,7 @@ impl PhysicalOptimizerRule for VortexTopKPushdown {
         }
         Ok(plan
             .transform_up(|node| {
-                if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>()
-                    && let Some(fused) =
-                        VortexTopKLateMaterializationExec::try_from_sort_merge(merge)?
-                {
-                    return Ok(Transformed::yes(fused));
-                }
-                if let Some(sort) = node.downcast_ref::<SortExec>()
-                    && let Some(fused) = VortexTopKLateMaterializationExec::try_from_sort(sort)?
-                {
+                if let Some(fused) = VortexTopKLateMaterializationExec::try_from_plan(&node)? {
                     return Ok(Transformed::yes(fused));
                 }
                 Ok(Transformed::no(node))

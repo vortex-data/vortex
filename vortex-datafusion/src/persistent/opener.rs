@@ -210,6 +210,109 @@ impl VortexOpener {
             .collect();
         (conjunction_opt(exact.into_iter().cloned()), dynamic)
     }
+
+    /// Opens a [`VortexFile`] and resolves its cached physical Arrow schema, populating the
+    /// opener's `file_metadata_cache` and `file_schemas` caches so subsequent scans reuse them.
+    pub(crate) async fn open_vortex_file_and_schema(
+        &self,
+        file: &PartitionedFile,
+    ) -> DFResult<(VortexFile, SchemaRef)> {
+        let labels = vec![
+            Label::new(PATH_LABEL, file.path().to_string()),
+            Label::new(PARTITION_LABEL, self.partition.to_string()),
+        ];
+        let reader = self
+            .vortex_reader_factory
+            .create_reader(file, &self.session)?;
+        let reader = InstrumentedReadAt::new_with_labels(
+            reader,
+            self.metrics_registry.as_ref(),
+            labels.clone(),
+        );
+        let mut open_opts = self
+            .session
+            .open_options()
+            .with_file_size(file.object_meta.size)
+            .with_metrics_registry(Arc::clone(&self.metrics_registry))
+            .with_labels(labels);
+
+        let cached_footer = self
+            .file_metadata_cache
+            .as_ref()
+            .and_then(|cache| cache.get(file.path()))
+            .filter(|entry| is_cached_metadata_valid(entry, &file.object_meta))
+            .and_then(|entry| {
+                entry
+                    .file_metadata
+                    .as_any()
+                    .downcast_ref::<CachedVortexMetadata>()
+                    .filter(|vortex_metadata| vortex_metadata.matches_scope(&self.cache_scope))
+                    .map(|vortex_metadata| vortex_metadata.footer().clone())
+            });
+        let footer_cache_hit = cached_footer.is_some();
+        if let Some(footer) = cached_footer {
+            open_opts = open_opts.with_footer(footer);
+        }
+
+        let vxf = open_opts
+            .open_read(reader)
+            .await
+            .map_err(|e| exec_datafusion_err!("Failed to open Vortex file {e}"))?;
+
+        if !footer_cache_hit && let Some(cache) = &self.file_metadata_cache {
+            cache.put(
+                file.path(),
+                CachedFileMetadataEntry::new(
+                    file.object_meta.clone(),
+                    Arc::new(CachedVortexMetadata::new(&vxf, self.cache_scope.clone())),
+                ),
+            );
+        }
+
+        let unified_file_schema = self.table_schema.file_schema();
+        let this_file_schema = if let Some(entry) =
+            self.file_schemas.get(&file.object_meta.location)
+            && entry.value().0.matches_meta(&file.object_meta)
+        {
+            Arc::clone(&entry.value().1)
+        } else {
+            let schema = Arc::new(
+                calculate_physical_schema(vxf.dtype(), unified_file_schema, &self.session.arrow())
+                    .map_err(|e| {
+                        exec_datafusion_err!(
+                            "Failed to compute the physical schema of {}: {e}",
+                            file.path()
+                        )
+                    })?,
+            );
+            self.file_schemas.insert(
+                file.object_meta.location.clone(),
+                (
+                    ObjectGeneration::from_meta(&file.object_meta),
+                    Arc::clone(&schema),
+                ),
+            );
+            schema
+        };
+
+        Ok((vxf, this_file_schema))
+    }
+
+    /// Returns a shared [`LayoutReader`] for `vxf` backed by this opener's `segment_sources` and
+    /// `layout_readers` caches.
+    pub(crate) fn shared_layout_reader_for(
+        &self,
+        file: &PartitionedFile,
+        vxf: &VortexFile,
+    ) -> DFResult<Arc<dyn LayoutReader>> {
+        let shared_segments = shared_segment_source(
+            &self.segment_sources,
+            &file.object_meta,
+            vxf.segment_source(),
+        );
+        let shared_vxf = vxf.clone().with_segment_source(shared_segments);
+        shared_layout_reader(&self.layout_readers, &file.object_meta, &shared_vxf)
+    }
 }
 
 /// Replaces every expression in `projection` that one of `filters` equates to a literal with

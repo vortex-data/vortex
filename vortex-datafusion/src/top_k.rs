@@ -1,36 +1,54 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Two-phase Top-K late materialization over Vortex V2 scans.
+//! Two-phase Top-K late materialization with file-wave and zone-map pruning over Vortex scans.
 //!
 //! When DataFusion plans a Top-K (`SortPreservingMergeExec(fetch=K)` above `SortExec(fetch=K)`
-//! above a Vortex V2 `DataSourceExec`) and the scan projects wide or non-sort columns (such as a
-//! shredded `Variant` `payload` or large `input`/`output` text columns), materializing every
-//! filtered row before the Top-K discards almost all of that work.
+//! with an optional intermediate `ProjectionExec`, or a single-partition `SortExec(fetch=K)` over
+//! an optional `CoalescePartitionsExec`) above a Vortex `DataSourceExec`, materializing wide or
+//! non-sort columns across every filtered row before Top-K discards almost all of that work.
 //!
 //! [`VortexTopKLateMaterializationExec`] splits execution into two phases:
-//! 1. **Phase 1**: Deduplicates split file ranges to whole files and scans only the sort-key
-//!    columns plus [`row_index()`] under the original predicate and a shared dynamic Top-K bound
-//!    on the primary sort key, maintaining a bounded global Top-K heap of `(sort_key, file_idx,
-//!    row_idx)`.
-//! 2. **Phase 2**: Materializes the full requested projection (including wide columns) only for
-//!    the `<= K` winning `(file_idx, row_idx)` rows via Vortex point-take
-//!    (`Selection::IncludeByIndex`), then reorders them into the exact global Top-K order.
+//! 1. **Phase 1**: Deduplicates split file ranges to whole files, orders files by primary-key
+//!    statistics, and scans files in adaptive waves under a shared dynamic Top-K bound. For
+//!    single-column `Int64`/`Timestamp` sorts over `ZonedLayout` files with natively convertible
+//!    filters, Phase 1 reads the sort column's fine-grained zone map and evaluates surviving
+//!    coalesced zones in descending/ascending bound order; otherwise it streams narrow
+//!    `(sort_cols, row_index())` batches through [`FileOpener`].
+//! 2. **Phase 2**: Materializes the full requested projection only for the `<= K` winning
+//!    `(file_idx, row_idx)` rows via Vortex point-take (`Selection::IncludeByIndex`), then
+//!    reorders them into the exact global Top-K order.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Formatter;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::Array;
+use arrow_array::ArrayRef as ArrowArrayRef;
+use arrow_array::Int64Array;
 use arrow_array::RecordBatch;
+use arrow_array::RecordBatchOptions;
+use arrow_array::TimestampMicrosecondArray;
+use arrow_array::TimestampMillisecondArray;
+use arrow_array::TimestampNanosecondArray;
+use arrow_array::TimestampSecondArray;
 use arrow_array::UInt32Array;
 use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
+use arrow_array::types::TimestampMicrosecondType;
+use arrow_array::types::TimestampMillisecondType;
+use arrow_array::types::TimestampNanosecondType;
+use arrow_array::types::TimestampSecondType;
+use arrow_array::types::UInt64Type;
 use arrow_schema::DataType;
+use arrow_schema::Field;
 use arrow_schema::SchemaRef;
 use arrow_schema::SortOptions;
+use arrow_schema::TimeUnit;
 use datafusion_common::DataFusionError;
 use datafusion_common::Result as DFResult;
 use datafusion_common::ScalarValue;
@@ -58,47 +76,72 @@ use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_expr::expressions as df_expr;
 use datafusion_physical_expr::projection::ProjectionExpr;
 use datafusion_physical_expr::projection::ProjectionExprs;
+use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr::split_conjunction;
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::utils::conjunction_opt;
 use datafusion_physical_plan::DisplayAs;
 use datafusion_physical_plan::DisplayFormatType;
 use datafusion_physical_plan::ExecutionPlan;
+use datafusion_physical_plan::Partitioning;
 use datafusion_physical_plan::PlanProperties;
+use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::execution_plan::Boundedness;
 use datafusion_physical_plan::execution_plan::EmissionType;
-use datafusion_physical_plan::Partitioning;
 use datafusion_physical_plan::metrics::MetricsSet;
+use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::StreamExt;
 use futures::TryStreamExt;
+use futures::future::try_join_all;
 use futures::stream;
 use parking_lot::Mutex;
+use vortex::array::MaskFuture;
+use vortex::array::VortexSessionExecute;
+use vortex::array::arrays::StructArray;
+use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::buffer::Buffer;
+use vortex::expr::BoundExpression;
+use vortex::expr::and_collect;
+use vortex::expr::get_item;
+use vortex::expr::root;
+use vortex::layout::LayoutRef;
+use vortex::layout::layouts::struct_::Struct;
+use vortex::layout::layouts::zoned::Zoned;
+use vortex::mask::Mask;
 use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
+use vortex_arrow::ExecuteArrowExt;
 use vortex_utils::aliases::hash_map::HashMap;
+use vortex_utils::aliases::hash_set::HashSet;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::VortexAccessPlan;
 use crate::VortexSource;
+use crate::persistent::opener::VortexOpener;
 use crate::row_index::row_index;
 
 /// Upper bound on `LIMIT K` for two-phase Top-K late materialization.
 const MAX_TOP_K_FETCH: usize = 1024;
 
+/// Minimum known table row count to activate within-file zone-ordered Top-K even when all files
+/// overlap or only a single large file is present.
+const MIN_ROWS_FOR_SINGLE_FILE_ZONED_TOPK: usize = 65_536;
+
 /// Internal column name appended to Phase 1 and Phase 2 projections to carry file-local row IDs.
 const ROW_IDX_ALIAS: &str = "__vortex_top_k_row_idx__";
 
-/// Primary sort key descriptor for dynamic Top-K bound pruning.
+/// Primary sort key descriptor for dynamic Top-K bound pruning and zone-ordered Phase 1.
 #[derive(Debug, Clone)]
 struct PrimaryKeySpec {
     /// Column name in the table schema.
     table_col_name: String,
     /// Column index in the table schema.
     table_col_idx: usize,
+    /// Logical Arrow data type of the primary sort column.
+    data_type: DataType,
     /// Index of this key in `phase1_sort_exprs`.
     sort_expr_idx: usize,
     /// Sort direction & null ordering.
@@ -108,7 +151,25 @@ struct PrimaryKeySpec {
     can_prune_non_null: bool,
 }
 
-/// Two-phase Top-K late materialization operator directly over a Vortex V2 [`DataSourceExec`].
+impl PrimaryKeySpec {
+    /// Whether this primary key supports the within-file `ZonedLayout` zone-ordered Phase 1 path.
+    fn supports_zoned_fast_path(&self) -> bool {
+        self.can_prune_non_null
+            && matches!(
+                self.data_type,
+                DataType::Int64
+                    | DataType::Timestamp(
+                        TimeUnit::Second
+                            | TimeUnit::Millisecond
+                            | TimeUnit::Microsecond
+                            | TimeUnit::Nanosecond,
+                        _
+                    )
+            )
+    }
+}
+
+/// Two-phase Top-K late materialization operator directly over a Vortex [`DataSourceExec`].
 pub struct VortexTopKLateMaterializationExec {
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -144,25 +205,53 @@ impl fmt::Debug for VortexTopKLateMaterializationExec {
 }
 
 impl VortexTopKLateMaterializationExec {
-    /// Attempts to replace a `SortPreservingMergeExec(fetch=K)` above `SortExec(fetch=K)` above a
-    /// Vortex V2 `DataSourceExec` with two-phase late materialization.
+    /// Attempts to replace a Top-K `SortPreservingMergeExec` or single-partition `SortExec` over
+    /// a Vortex [`DataSourceExec`] with two-phase late materialization.
+    pub fn try_from_plan(
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+        if let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>() {
+            return Self::try_from_sort_merge(merge);
+        }
+        if let Some(sort) = plan.downcast_ref::<SortExec>() {
+            return Self::try_from_sort(sort);
+        }
+        Ok(None)
+    }
+
+    /// Attempts to replace a `SortPreservingMergeExec(fetch=K)` above `SortExec(fetch=K)` (with
+    /// an optional intermediate `ProjectionExec`) above a Vortex `DataSourceExec` with two-phase
+    /// late materialization.
     pub fn try_from_sort_merge(
         merge: &SortPreservingMergeExec,
     ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
         let Some(fetch) = merge.fetch() else {
             return Ok(None);
         };
-        let Some(sort) = merge.input().downcast_ref::<SortExec>() else {
-            return Ok(None);
-        };
-        if sort.fetch() != Some(fetch) {
-            return Ok(None);
+        if let Some(sort) = merge.input().downcast_ref::<SortExec>() {
+            if sort.fetch() != Some(fetch) {
+                return Ok(None);
+            }
+            return Self::try_build(merge.expr().clone(), fetch, sort.input());
         }
-        Self::try_build(merge.expr().clone(), fetch, sort.input())
+        if let Some(proj) = merge.input().downcast_ref::<ProjectionExec>()
+            && let Some(sort) = proj.input().downcast_ref::<SortExec>()
+            && sort.fetch() == Some(fetch)
+        {
+            let Some(topk) = Self::try_build(sort.expr().clone(), fetch, sort.input())? else {
+                return Ok(None);
+            };
+            return Ok(Some(Arc::new(ProjectionExec::try_new(
+                proj.expr().to_vec(),
+                topk,
+            )?)));
+        }
+        Ok(None)
     }
 
-    /// Attempts to replace a single-partition `SortExec(fetch=K)` directly above a Vortex V2
-    /// `DataSourceExec` with two-phase late materialization.
+    /// Attempts to replace a single-partition `SortExec(fetch=K)` directly above a Vortex
+    /// `DataSourceExec` (or `CoalescePartitionsExec` over one) with two-phase late
+    /// materialization.
     pub fn try_from_sort(sort: &SortExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
         let Some(fetch) = sort.fetch() else {
             return Ok(None);
@@ -182,22 +271,26 @@ impl VortexTopKLateMaterializationExec {
             return Ok(None);
         }
 
-        let Some(source_exec) = input.downcast_ref::<DataSourceExec>() else {
+        let source_plan = if let Some(coal) = input.downcast_ref::<CoalescePartitionsExec>() {
+            coal.input()
+        } else {
+            input
+        };
+        let Some(source_exec) = source_plan.downcast_ref::<DataSourceExec>() else {
             return Ok(None);
         };
         let Some(file_scan_config) = source_exec.data_source().downcast_ref::<FileScanConfig>()
         else {
             return Ok(None);
         };
-        let Some(vortex_source) = file_scan_config.file_source().downcast_ref::<VortexSource>()
+        let Some(vortex_source) = file_scan_config
+            .file_source()
+            .downcast_ref::<VortexSource>()
         else {
             return Ok(None);
         };
 
-        if !vortex_source.is_scan_v2()
-            || !file_scan_config.table_partition_cols().is_empty()
-            || file_scan_config.limit.is_some()
-        {
+        if !file_scan_config.table_partition_cols().is_empty() || file_scan_config.limit.is_some() {
             return Ok(None);
         }
 
@@ -258,9 +351,6 @@ impl VortexTopKLateMaterializationExec {
             }
             false
         });
-        if needed_cols.len() >= orig_proj.len() {
-            return Ok(None);
-        }
 
         // Map original output column index -> Phase 1 column index.
         let mut orig_to_p1: HashMap<usize, usize> = HashMap::with_capacity(needed_cols.len());
@@ -287,11 +377,9 @@ impl VortexTopKLateMaterializationExec {
                                 col.name()
                             ));
                         };
-                        Ok(Transformed::yes(Arc::new(df_expr::Column::new(
-                            col.name(),
-                            p1_idx,
+                        Ok(Transformed::yes(
+                            Arc::new(df_expr::Column::new(col.name(), p1_idx)) as PhysicalExprRef,
                         ))
-                            as PhysicalExprRef))
                     } else {
                         Ok(Transformed::no(node))
                     }
@@ -319,12 +407,13 @@ impl VortexTopKLateMaterializationExec {
                             | DataType::Int64
                             | DataType::UInt32
                             | DataType::UInt64
-                            | DataType::Timestamp(_, None)
+                            | DataType::Timestamp(_, _)
                             | DataType::Date32
                     ) {
                         primary_key = Some(PrimaryKeySpec {
                             table_col_name: field.name().clone(),
                             table_col_idx: table_col.index(),
+                            data_type: field.data_type().clone(),
                             sort_expr_idx: sort_idx,
                             options: se.options,
                             can_prune_non_null: !se.options.nulls_first || !field.is_nullable(),
@@ -350,7 +439,20 @@ impl VortexTopKLateMaterializationExec {
             }
         }
 
-        if !has_heavy_deferred && !has_prunable_file_ranges(&files, primary_key.as_ref()) {
+        let total_known_rows: usize = files
+            .iter()
+            .filter_map(|f| f.statistics.as_ref()?.num_rows.get_value().copied())
+            .sum();
+        let has_large_zoned_candidate = sort_exprs.len() == 1
+            && primary_key
+                .as_ref()
+                .is_some_and(PrimaryKeySpec::supports_zoned_fast_path)
+            && total_known_rows >= MIN_ROWS_FOR_SINGLE_FILE_ZONED_TOPK;
+
+        if !(has_heavy_deferred && needed_cols.len() < orig_proj.len())
+            && !has_prunable_file_ranges(&files, primary_key.as_ref())
+            && !has_large_zoned_candidate
+        {
             return Ok(None);
         }
 
@@ -500,7 +602,7 @@ fn has_prunable_file_ranges(
     files: &[PartitionedFile],
     primary_key: Option<&PrimaryKeySpec>,
 ) -> bool {
-    if files.len() < 4 {
+    if files.len() < 2 {
         return false;
     }
     let Some(pk) = primary_key else {
@@ -583,10 +685,7 @@ struct SharedTopK {
     fetch: usize,
     heap: BinaryHeap<TopKEntry>,
     primary_key: Option<PrimaryKeySpec>,
-    dynamic_filter: Option<(
-        Arc<df_expr::DynamicFilterPhysicalExpr>,
-        PhysicalExprRef,
-    )>,
+    dynamic_filter: Option<(Arc<df_expr::DynamicFilterPhysicalExpr>, PhysicalExprRef)>,
     published_bound: Option<ScalarValue>,
 }
 
@@ -594,10 +693,7 @@ impl SharedTopK {
     fn new(
         fetch: usize,
         primary_key: Option<PrimaryKeySpec>,
-        dynamic_filter: Option<(
-            Arc<df_expr::DynamicFilterPhysicalExpr>,
-            PhysicalExprRef,
-        )>,
+        dynamic_filter: Option<(Arc<df_expr::DynamicFilterPhysicalExpr>, PhysicalExprRef)>,
     ) -> Self {
         Self {
             fetch,
@@ -688,12 +784,7 @@ impl DisplayAs for VortexTopKLateMaterializationExec {
                 )
             }
             DisplayFormatType::TreeRender => {
-                write!(
-                    f,
-                    "fetch={}\nfiles={}",
-                    self.fetch,
-                    self.files.len()
-                )
+                write!(f, "fetch={}\nfiles={}", self.fetch, self.files.len())
             }
         }
     }
@@ -755,11 +846,9 @@ impl ExecutionPlan for VortexTopKLateMaterializationExec {
         let object_store = context
             .runtime_env()
             .object_store(&self.file_scan_config.object_store_url)?;
-        let base_opener = self.vortex_source.create_vortex_opener(
-            object_store,
-            &self.file_scan_config,
-            0,
-        )?;
+        let base_opener =
+            self.vortex_source
+                .create_vortex_opener(object_store, &self.file_scan_config, 0)?;
 
         let files = self.files.clone();
         let fetch = self.fetch;
@@ -799,19 +888,17 @@ impl ExecutionPlan for VortexTopKLateMaterializationExec {
             p1_opener.has_output_ordering = false;
             p1_opener.dynamic_filters = Arc::new(Default::default());
             p1_opener.filter = match (&static_filter, &dyn_filter_pair) {
-                (Some(sf), Some((df, _))) => conjunction_opt([
-                    Arc::clone(sf),
-                    Arc::clone(df) as PhysicalExprRef,
-                ]),
+                (Some(sf), Some((df, _))) => {
+                    conjunction_opt([Arc::clone(sf), Arc::clone(df) as PhysicalExprRef])
+                }
                 (None, Some((df, _))) => Some(Arc::clone(df) as PhysicalExprRef),
                 (Some(sf), None) => Some(Arc::clone(sf)),
                 (None, None) => None,
             };
             let p1_file_pruning = match (&static_file_pruning, &dyn_filter_pair) {
-                (Some(sf), Some((df, _))) => conjunction_opt([
-                    Arc::clone(sf),
-                    Arc::clone(df) as PhysicalExprRef,
-                ]),
+                (Some(sf), Some((df, _))) => {
+                    conjunction_opt([Arc::clone(sf), Arc::clone(df) as PhysicalExprRef])
+                }
                 (None, Some((df, _))) => Some(Arc::clone(df) as PhysicalExprRef),
                 (Some(sf), None) => Some(Arc::clone(sf)),
                 (None, None) => None,
@@ -843,7 +930,12 @@ impl ExecutionPlan for VortexTopKLateMaterializationExec {
 
                 // Skip files strictly pruned by the current global Top-K cutoff.
                 while cursor < ordered_files.len()
-                    && is_file_pruned(&ordered_files[cursor], primary_key.as_ref(), heap_full, bound.as_ref())
+                    && is_file_pruned(
+                        &ordered_files[cursor],
+                        primary_key.as_ref(),
+                        heap_full,
+                        bound.as_ref(),
+                    )
                 {
                     cursor += 1;
                 }
@@ -879,13 +971,32 @@ impl ExecutionPlan for VortexTopKLateMaterializationExec {
                     continue;
                 }
 
+                let static_filter_arc = Arc::new(static_filter.clone());
                 stream::iter(wave)
                     .map(|(file_idx, file)| {
                         let opener = Arc::clone(&p1_opener);
                         let sort_exprs = Arc::clone(&p1_sort_exprs);
                         let topk = Arc::clone(&shared_topk);
                         let pk = Arc::clone(&primary_key_arc);
+                        let static_filter = Arc::clone(&static_filter_arc);
                         async move {
+                            if sort_exprs.len() == 1
+                                && let Some(pk_spec) = pk.as_ref()
+                                && pk_spec.supports_zoned_fast_path()
+                                && try_scan_file_phase1_zoned(
+                                    &opener,
+                                    &file,
+                                    file_idx,
+                                    pk_spec,
+                                    static_filter.as_ref().as_ref(),
+                                    fetch,
+                                    &topk,
+                                )
+                                .await?
+                            {
+                                return Ok::<(), DataFusionError>(());
+                            }
+
                             let mut file_stream = opener.open(file)?.await?;
                             let mut local_heap: BinaryHeap<TopKEntry> =
                                 BinaryHeap::with_capacity(fetch + 1);
@@ -898,7 +1009,7 @@ impl ExecutionPlan for VortexTopKLateMaterializationExec {
                                 }
                                 let row_idx_col = batch
                                     .column(batch.num_columns() - 1)
-                                    .as_primitive::<arrow_array::types::UInt64Type>();
+                                    .as_primitive::<UInt64Type>();
 
                                 let mut sort_arrays = Vec::with_capacity(sort_exprs.len());
                                 for se in sort_exprs.iter() {
@@ -960,7 +1071,8 @@ impl ExecutionPlan for VortexTopKLateMaterializationExec {
                                     // Publish tightened cutoff so other files can prune early,
                                     // without duplicating entries in the global heap.
                                     if let Some(worst) = local_heap.peek() {
-                                        topk.lock().observe_local_cutoff(worst.primary_val.as_ref());
+                                        topk.lock()
+                                            .observe_local_cutoff(worst.primary_val.as_ref());
                                     }
                                 }
                             }
@@ -1017,62 +1129,63 @@ impl ExecutionPlan for VortexTopKLateMaterializationExec {
             let total_winners = winners.len();
 
             // Phase 2: point-take winning rows per file in parallel.
-            let per_file_results: Vec<(Vec<RecordBatch>, Vec<usize>)> =
-                stream::iter(by_file.into_iter())
-                    .map(|(file_idx, mut row_ranks)| {
-                        let opener = Arc::clone(&p2_opener);
-                        let mut file = files[file_idx].clone();
-                        async move {
-                            row_ranks.sort_unstable_by_key(|&(row_idx, _)| row_idx);
-                            let row_to_rank: HashMap<u64, usize> =
-                                row_ranks.iter().copied().collect();
-                            let indices = StrictSortedBuffer::try_new(
-                                row_ranks.iter().map(|&(row_idx, _)| row_idx).collect::<Buffer<u64>>(),
-                            )
-                            .map_err(|e| exec_datafusion_err!("row indices not strictly sorted: {e}"))?;
+            let per_file_results: Vec<(Vec<RecordBatch>, Vec<usize>)> = stream::iter(by_file)
+                .map(|(file_idx, mut row_ranks)| {
+                    let opener = Arc::clone(&p2_opener);
+                    let out_schema = Arc::clone(&schema);
+                    let mut file = files[file_idx].clone();
+                    async move {
+                        row_ranks.sort_unstable_by_key(|&(row_idx, _)| row_idx);
+                        let row_to_rank: HashMap<u64, usize> = row_ranks.iter().copied().collect();
+                        let indices = StrictSortedBuffer::try_new(
+                            row_ranks
+                                .iter()
+                                .map(|&(row_idx, _)| row_idx)
+                                .collect::<Buffer<u64>>(),
+                        )
+                        .map_err(|e| {
+                            exec_datafusion_err!("row indices not strictly sorted: {e}")
+                        })?;
 
-                            file.range = None;
-                            file.extensions.insert(
-                                VortexAccessPlan::default()
-                                    .with_selection(Selection::IncludeByIndex(indices)),
-                            );
+                        file.range = None;
+                        file.extensions.insert(
+                            VortexAccessPlan::default()
+                                .with_selection(Selection::IncludeByIndex(indices)),
+                        );
 
-                            let mut file_stream = opener.open(file)?.await?;
-                            let mut batches = Vec::new();
-                            let mut ranks = Vec::with_capacity(row_ranks.len());
-                            while let Some(batch) = file_stream.try_next().await? {
-                                let n = batch.num_rows();
-                                if n == 0 {
-                                    continue;
-                                }
-                                let r_col = batch
-                                    .column(num_output_cols)
-                                    .as_primitive::<arrow_array::types::UInt64Type>();
-                                for i in 0..n {
-                                    let ridx = r_col.value(i);
-                                    let rank = *row_to_rank.get(&ridx).ok_or_else(|| {
-                                        exec_datafusion_err!(
-                                            "Phase 2 returned unexpected row_idx {ridx}"
-                                        )
-                                    })?;
-                                    ranks.push(rank);
-                                }
-                                // Drop the trailing __vortex_top_k_row_idx__ column.
-                                let cols = batch.columns()[..num_output_cols].to_vec();
-                                let trimmed = RecordBatch::try_new(
-                                    Arc::new(arrow_schema::Schema::new(
-                                        batch.schema().fields()[..num_output_cols].to_vec(),
-                                    )),
-                                    cols,
-                                )?;
-                                batches.push(trimmed);
+                        let mut file_stream = opener.open(file)?.await?;
+                        let mut batches = Vec::new();
+                        let mut ranks = Vec::with_capacity(row_ranks.len());
+                        while let Some(batch) = file_stream.try_next().await? {
+                            let n = batch.num_rows();
+                            if n == 0 {
+                                continue;
                             }
-                            Ok::<(Vec<RecordBatch>, Vec<usize>), DataFusionError>((batches, ranks))
+                            let r_col = batch.column(num_output_cols).as_primitive::<UInt64Type>();
+                            for i in 0..n {
+                                let ridx = r_col.value(i);
+                                let rank = *row_to_rank.get(&ridx).ok_or_else(|| {
+                                    exec_datafusion_err!(
+                                        "Phase 2 returned unexpected row_idx {ridx}"
+                                    )
+                                })?;
+                                ranks.push(rank);
+                            }
+                            // Drop the trailing __vortex_top_k_row_idx__ column.
+                            let cols = batch.columns()[..num_output_cols].to_vec();
+                            let trimmed = RecordBatch::try_new_with_options(
+                                Arc::clone(&out_schema),
+                                cols,
+                                &RecordBatchOptions::new().with_row_count(Some(n)),
+                            )?;
+                            batches.push(trimmed);
                         }
-                    })
-                    .buffer_unordered(concurrency)
-                    .try_collect()
-                    .await?;
+                        Ok::<(Vec<RecordBatch>, Vec<usize>), DataFusionError>((batches, ranks))
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .try_collect()
+                .await?;
 
             let mut all_batches = Vec::new();
             let mut rank_to_pos = vec![0u32; total_winners];
@@ -1098,5 +1211,760 @@ impl ExecutionPlan for VortexTopKLateMaterializationExec {
 
         let s = stream::once(fut);
         Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), s)))
+    }
+}
+
+fn scalar_to_i64_ticks(sv: &ScalarValue, dt: &DataType) -> Option<i64> {
+    match (sv, dt) {
+        (ScalarValue::Int64(Some(v)), DataType::Int64) => Some(*v),
+        (ScalarValue::TimestampSecond(Some(v), _), DataType::Timestamp(TimeUnit::Second, _)) => {
+            Some(*v)
+        }
+        (
+            ScalarValue::TimestampMillisecond(Some(v), _),
+            DataType::Timestamp(TimeUnit::Millisecond, _),
+        ) => Some(*v),
+        (
+            ScalarValue::TimestampMicrosecond(Some(v), _),
+            DataType::Timestamp(TimeUnit::Microsecond, _),
+        ) => Some(*v),
+        (
+            ScalarValue::TimestampNanosecond(Some(v), _),
+            DataType::Timestamp(TimeUnit::Nanosecond, _),
+        ) => Some(*v),
+        _ => None,
+    }
+}
+
+fn i64_opt_to_scalar(val: Option<i64>, dt: &DataType) -> ScalarValue {
+    match dt {
+        DataType::Int64 => ScalarValue::Int64(val),
+        DataType::Timestamp(TimeUnit::Second, tz) => ScalarValue::TimestampSecond(val, tz.clone()),
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+            ScalarValue::TimestampMillisecond(val, tz.clone())
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+            ScalarValue::TimestampMicrosecond(val, tz.clone())
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            ScalarValue::TimestampNanosecond(val, tz.clone())
+        }
+        _ => ScalarValue::Null,
+    }
+}
+
+fn i64_vec_to_arrow(values: Vec<Option<i64>>, dt: &DataType) -> DFResult<ArrowArrayRef> {
+    match dt {
+        DataType::Int64 => Ok(Arc::new(Int64Array::from(values))),
+        DataType::Timestamp(TimeUnit::Second, tz) => Ok(Arc::new(
+            TimestampSecondArray::from(values).with_timezone_opt(tz.clone()),
+        )),
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => Ok(Arc::new(
+            TimestampMillisecondArray::from(values).with_timezone_opt(tz.clone()),
+        )),
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => Ok(Arc::new(
+            TimestampMicrosecondArray::from(values).with_timezone_opt(tz.clone()),
+        )),
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => Ok(Arc::new(
+            TimestampNanosecondArray::from(values).with_timezone_opt(tz.clone()),
+        )),
+        other => Err(exec_datafusion_err!("Unsupported tick DataType: {other:?}")),
+    }
+}
+
+fn extract_i64_ticks_from_arrow(arr: &ArrowArrayRef) -> DFResult<Vec<Option<i64>>> {
+    match arr.data_type() {
+        DataType::Int64 => Ok(arr.as_primitive::<Int64Type>().iter().collect()),
+        DataType::Timestamp(TimeUnit::Second, _) => {
+            Ok(arr.as_primitive::<TimestampSecondType>().iter().collect())
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, _) => Ok(arr
+            .as_primitive::<TimestampMillisecondType>()
+            .iter()
+            .collect()),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => Ok(arr
+            .as_primitive::<TimestampMicrosecondType>()
+            .iter()
+            .collect()),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => Ok(arr
+            .as_primitive::<TimestampNanosecondType>()
+            .iter()
+            .collect()),
+        other => Err(exec_datafusion_err!("Unsupported tick column: {other:?}")),
+    }
+}
+
+/// Inspects a file's root `Struct` layout to find the `Zoned` layout for `col_name`.
+fn find_zoned_child(layout: &LayoutRef, col_name: &str) -> Option<LayoutRef> {
+    let s = layout.as_opt::<Struct>()?;
+    let fields = layout.dtype().as_struct_fields_opt()?;
+    let idx = fields.find(col_name)?;
+    let child_idx = s.slot_to_child(idx + 1)?;
+    let children = layout.children().ok()?;
+    let child = Arc::clone(children.get(child_idx)?);
+    child.is::<Zoned>().then_some(child)
+}
+
+struct CoalescedRange {
+    row_range: Range<u64>,
+    min_val: Option<i64>,
+    max_val: Option<i64>,
+}
+
+/// Coalesces adjacent surviving zones into contiguous ranges of up to `MAX_COALESCED_ZONES`
+/// zones and orders them by bound optimism (`max DESC` / `min ASC`).
+fn coalesce_and_order_zones(
+    surviving_zones: Vec<(u64, Option<i64>, Option<i64>)>,
+    zone_len: u64,
+    row_count: u64,
+    descending: bool,
+) -> VecDeque<CoalescedRange> {
+    const MAX_COALESCED_ZONES: u64 = 16;
+    let max_span = MAX_COALESCED_ZONES * zone_len;
+    let mut ranges: Vec<CoalescedRange> = Vec::new();
+    for (z, z_min, z_max) in surviving_zones {
+        let z_start = z * zone_len;
+        let z_end = (z_start + zone_len).min(row_count);
+        if let Some(last) = ranges.last_mut()
+            && z_start == last.row_range.end
+            && (z_end - last.row_range.start) <= max_span
+        {
+            last.row_range.end = z_end;
+            last.min_val = match (last.min_val, z_min) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                _ => None,
+            };
+            last.max_val = match (last.max_val, z_max) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            };
+        } else {
+            ranges.push(CoalescedRange {
+                row_range: z_start..z_end,
+                min_val: z_min,
+                max_val: z_max,
+            });
+        }
+    }
+
+    ranges.sort_by(|a, b| {
+        if descending {
+            b.max_val
+                .unwrap_or(i64::MAX)
+                .cmp(&a.max_val.unwrap_or(i64::MAX))
+                .then_with(|| a.row_range.start.cmp(&b.row_range.start))
+        } else {
+            a.min_val
+                .unwrap_or(i64::MIN)
+                .cmp(&b.min_val.unwrap_or(i64::MIN))
+                .then_with(|| a.row_range.start.cmp(&b.row_range.start))
+        }
+    });
+    ranges.into()
+}
+
+fn can_bound_beat_threshold(
+    z_min: Option<i64>,
+    z_max: Option<i64>,
+    thresh: i64,
+    descending: bool,
+) -> bool {
+    if descending {
+        z_max.is_none_or(|m| m >= thresh)
+    } else {
+        z_min.is_none_or(|m| m <= thresh)
+    }
+}
+
+fn cmp_i64_top_row(
+    lhs: &(Option<i64>, u64),
+    rhs: &(Option<i64>, u64),
+    descending: bool,
+    nulls_first: bool,
+) -> Ordering {
+    match (lhs.0, rhs.0) {
+        (None, None) => lhs.1.cmp(&rhs.1),
+        (None, Some(_)) => {
+            if nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (Some(_), None) => {
+            if nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (Some(lv), Some(rv)) => {
+            let ord = if descending { rv.cmp(&lv) } else { lv.cmp(&rv) };
+            ord.then_with(|| lhs.1.cmp(&rhs.1))
+        }
+    }
+}
+
+/// Evaluates Phase 1 for a single file using its `ZonedLayout` fine-grained zone map in
+/// descending/ascending zone-bound order, pruning zones against both the live global Top-K
+/// threshold and `LayoutReader::pruning_evaluation` before reading sort-column data blocks.
+///
+/// Returns `Ok(true)` if the file was handled (and its winners merged into `shared_topk`), or
+/// `Ok(false)` to fall back to general [`FileOpener`] Phase 1 scanning.
+async fn try_scan_file_phase1_zoned(
+    opener: &VortexOpener,
+    file: &PartitionedFile,
+    file_idx: usize,
+    pk: &PrimaryKeySpec,
+    static_filter: Option<&PhysicalExprRef>,
+    fetch: usize,
+    shared_topk: &Arc<Mutex<SharedTopK>>,
+) -> DFResult<bool> {
+    if file.range.is_some() || file.extensions.get::<VortexAccessPlan>().is_some() {
+        return Ok(false);
+    }
+    let (vxf, this_file_schema) = opener.open_vortex_file_and_schema(file).await?;
+    let row_count = vxf.row_count();
+    if row_count == 0 {
+        return Ok(true);
+    }
+    let Some(zoned_layout) = find_zoned_child(vxf.footer().layout(), &pk.table_col_name) else {
+        return Ok(false);
+    };
+    let Some(zoned) = zoned_layout.as_opt::<Zoned>() else {
+        return Ok(false);
+    };
+    let Some(fine_zm) = zoned.zone_maps().last() else {
+        return Ok(false);
+    };
+    let zone_len = fine_zm.zone_len() as u64;
+    let num_zones = row_count.div_ceil(zone_len);
+
+    // Adapt and convert the static filter; fall back to FileOpener if any conjunct is residual.
+    let expr_adapter = opener.expr_adapter_factory.create(
+        Arc::clone(opener.table_schema.file_schema()),
+        Arc::clone(&this_file_schema),
+    )?;
+    let simplifier = PhysicalExprSimplifier::new(&this_file_schema);
+    let adapted_filter = static_filter
+        .map(|f| simplifier.simplify(expr_adapter.rewrite(Arc::clone(f))?))
+        .transpose()?;
+    let mut native_filters = Vec::new();
+    if let Some(filter) = &adapted_filter {
+        for expr in split_conjunction(filter) {
+            match opener
+                .expression_converter
+                .try_convert(expr, &this_file_schema)?
+            {
+                Some(converted) => native_filters.push(converted),
+                None => return Ok(false),
+            }
+        }
+    }
+    let native_filter = and_collect(native_filters)
+        .map(|f| f.bind(vxf.dtype())?.optimize_recursive())
+        .transpose()
+        .map_err(|e| exec_datafusion_err!("Bind filter failed: {e}"))?;
+
+    // Read the fine-grained zone table (min, max) for `pk.table_col_name`.
+    let zoned_children = zoned_layout
+        .children()
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+    let zm_layout = Arc::clone(
+        zoned_children
+            .get(zoned.zone_maps().len())
+            .ok_or_else(|| exec_datafusion_err!("Missing zone map child layout"))?,
+    );
+    let zm_reader = zm_layout
+        .new_reader(
+            Arc::from("topk_zones"),
+            vxf.segment_source(),
+            vxf.session(),
+            &Default::default(),
+        )
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+    let zm_len = zm_layout.row_count();
+    let zm_len_usize =
+        usize::try_from(zm_len).map_err(|_| exec_datafusion_err!("Zone map length overflow"))?;
+    let zm_bound = BoundExpression::new_root(zm_layout.dtype().clone());
+    let zm_arr = zm_reader
+        .projection_evaluation(&(0..zm_len), &zm_bound, MaskFuture::new_true(zm_len_usize))
+        .map_err(|e| exec_datafusion_err!("{e}"))?
+        .await
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+    let mut exec_ctx = vxf.session().create_execution_ctx();
+    let zm_struct = zm_arr
+        .execute::<StructArray>(&mut exec_ctx)
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+
+    let find_stat_field = |needle: &str| -> Option<usize> {
+        zm_struct
+            .struct_fields()
+            .names()
+            .iter()
+            .position(|n| n.as_ref().contains(needle))
+    };
+    let (Some(min_idx), Some(max_idx)) = (find_stat_field("min"), find_stat_field("max")) else {
+        return Ok(false);
+    };
+
+    let field_hint = Field::new("", pk.data_type.clone(), true);
+    let min_arrow = zm_struct
+        .unmasked_field(min_idx)
+        .clone()
+        .execute_arrow(Some(&field_hint), &mut exec_ctx)
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+    let max_arrow = zm_struct
+        .unmasked_field(max_idx)
+        .clone()
+        .execute_arrow(Some(&field_hint), &mut exec_ctx)
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+    let zone_mins = extract_i64_ticks_from_arrow(&min_arrow)?;
+    let zone_maxs = extract_i64_ticks_from_arrow(&max_arrow)?;
+
+    let descending = pk.options.descending;
+    let nulls_first = pk.options.nulls_first;
+
+    // Step 1: Collect zones whose sort-column bound can still beat the current global cutoff.
+    let global_thresh = {
+        let guard = shared_topk.lock();
+        guard
+            .published_bound
+            .as_ref()
+            .and_then(|sv| scalar_to_i64_ticks(sv, &pk.data_type))
+    };
+    let mut competitive_zones: Vec<(u64, Option<i64>, Option<i64>)> = (0..num_zones)
+        .filter_map(|z| {
+            let zi = usize::try_from(z).ok()?;
+            let z_min = zone_mins.get(zi).copied().flatten();
+            let z_max = zone_maxs.get(zi).copied().flatten();
+            if let Some(th) = global_thresh
+                && !can_bound_beat_threshold(z_min, z_max, th, descending)
+            {
+                return None;
+            }
+            Some((z, z_min, z_max))
+        })
+        .collect();
+    if competitive_zones.is_empty() {
+        return Ok(true);
+    }
+
+    let layout_reader = opener.shared_layout_reader_for(file, &vxf)?;
+
+    // Step 2: Run `pruning_evaluation` across competitive zones in parallel.
+    let mut surviving_zones: Vec<(u64, Option<i64>, Option<i64>)> = Vec::new();
+    if let Some(nf) = &native_filter {
+        for batch in competitive_zones.chunks(256) {
+            let futs = batch.iter().map(|&(z, z_min, z_max)| {
+                let layout_reader = Arc::clone(&layout_reader);
+                let nf = nf.clone();
+                async move {
+                    let z_start = z * zone_len;
+                    let z_end = (z_start + zone_len).min(row_count);
+                    let z_len = usize::try_from(z_end - z_start)
+                        .map_err(|_| exec_datafusion_err!("Zone length overflow"))?;
+                    let pruned = layout_reader
+                        .pruning_evaluation(&(z_start..z_end), &nf, Mask::new_true(z_len))
+                        .map_err(|e| exec_datafusion_err!("{e}"))?
+                        .await
+                        .map_err(|e| exec_datafusion_err!("{e}"))?;
+                    Ok::<_, DataFusionError>((!pruned.all_false()).then_some((z, z_min, z_max)))
+                }
+            });
+            surviving_zones.extend(try_join_all(futs).await?.into_iter().flatten());
+        }
+    } else {
+        surviving_zones.append(&mut competitive_zones);
+    }
+    if surviving_zones.is_empty() {
+        return Ok(true);
+    }
+
+    // Step 3: Coalesce adjacent surviving zones and evaluate in bound-ordered waves.
+    let mut queue = coalesce_and_order_zones(surviving_zones, zone_len, row_count, descending);
+    let sort_expr = get_item(pk.table_col_name.as_str(), root())
+        .bind(vxf.dtype())
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+
+    let mut local_rows: Vec<(Option<i64>, u64)> = Vec::new();
+    const WAVE_RANGES: usize = 64;
+
+    while !queue.is_empty() {
+        let live_thresh = {
+            let local_th = (local_rows.len() >= fetch)
+                .then(|| local_rows[fetch - 1].0)
+                .flatten();
+            let global_th = shared_topk
+                .lock()
+                .published_bound
+                .as_ref()
+                .and_then(|sv| scalar_to_i64_ticks(sv, &pk.data_type));
+            match (local_th, global_th) {
+                (Some(a), Some(b)) => Some(if descending { a.max(b) } else { a.min(b) }),
+                (a, b) => a.or(b),
+            }
+        };
+        if let Some(th) = live_thresh
+            && !can_bound_beat_threshold(queue[0].min_val, queue[0].max_val, th, descending)
+        {
+            break;
+        }
+
+        let mut wave: Vec<Range<u64>> = Vec::with_capacity(WAVE_RANGES);
+        while wave.len() < WAVE_RANGES {
+            let Some(item) = queue.pop_front() else {
+                break;
+            };
+            if let Some(th) = live_thresh
+                && !can_bound_beat_threshold(item.min_val, item.max_val, th, descending)
+            {
+                queue.clear();
+                break;
+            }
+            wave.push(item.row_range);
+        }
+        if wave.is_empty() {
+            continue;
+        }
+
+        let wave_futs = wave.into_iter().map(|z_range| {
+            let layout_reader = Arc::clone(&layout_reader);
+            let native_filter = native_filter.clone();
+            let sort_expr = sort_expr.clone();
+            let session = vxf.session().clone();
+            let field_hint = field_hint.clone();
+            async move {
+                let z_len = usize::try_from(z_range.end - z_range.start)
+                    .map_err(|_| exec_datafusion_err!("Range length overflow"))?;
+                let final_mask = match &native_filter {
+                    Some(nf) => {
+                        let pruned = layout_reader
+                            .pruning_evaluation(&z_range, nf, Mask::new_true(z_len))
+                            .map_err(|e| exec_datafusion_err!("{e}"))?
+                            .await
+                            .map_err(|e| exec_datafusion_err!("{e}"))?;
+                        if pruned.all_false() {
+                            return Ok::<_, DataFusionError>(Vec::new());
+                        }
+                        layout_reader
+                            .filter_evaluation(&z_range, nf, MaskFuture::ready(pruned))
+                            .map_err(|e| exec_datafusion_err!("{e}"))?
+                            .await
+                            .map_err(|e| exec_datafusion_err!("{e}"))?
+                    }
+                    None => Mask::new_true(z_len),
+                };
+                if final_mask.all_false() {
+                    return Ok::<_, DataFusionError>(Vec::new());
+                }
+                let arr = layout_reader
+                    .projection_evaluation(
+                        &z_range,
+                        &sort_expr,
+                        MaskFuture::ready(final_mask.clone()),
+                    )
+                    .map_err(|e| exec_datafusion_err!("{e}"))?
+                    .await
+                    .map_err(|e| exec_datafusion_err!("{e}"))?;
+                let mut ctx = session.create_execution_ctx();
+                let arrow_vals = arr
+                    .execute_arrow(Some(&field_hint), &mut ctx)
+                    .map_err(|e| exec_datafusion_err!("{e}"))?;
+                let ticks = extract_i64_ticks_from_arrow(&arrow_vals)?;
+                let mut hits = Vec::with_capacity(ticks.len());
+                match final_mask {
+                    Mask::AllTrue(_) => {
+                        for (off, val) in ticks.into_iter().enumerate() {
+                            hits.push((val, z_range.start + off as u64));
+                        }
+                    }
+                    Mask::AllFalse(_) => {}
+                    Mask::Values(mv) => {
+                        for (&idx, val) in mv.indices().iter().zip(ticks) {
+                            hits.push((val, z_range.start + idx as u64));
+                        }
+                    }
+                }
+                Ok(hits)
+            }
+        });
+
+        for hits in try_join_all(wave_futs).await? {
+            local_rows.extend(hits);
+        }
+        local_rows.sort_by(|a, b| cmp_i64_top_row(a, b, descending, nulls_first));
+        local_rows.truncate(fetch);
+
+        if local_rows.len() == fetch
+            && let Some(worst_val) = local_rows[fetch - 1].0
+        {
+            let sv = i64_opt_to_scalar(Some(worst_val), &pk.data_type);
+            shared_topk.lock().observe_local_cutoff(Some(&sv));
+        }
+    }
+
+    if !local_rows.is_empty() {
+        let vals: Vec<Option<i64>> = local_rows.iter().map(|&(v, _)| v).collect();
+        let arr = i64_vec_to_arrow(vals, &pk.data_type)?;
+        let conv = RowConverter::new(vec![SortField::new_with_options(
+            pk.data_type.clone(),
+            pk.options,
+        )])?;
+        let rows = conv.convert_columns(&[arr])?;
+        let entries: Vec<TopKEntry> = local_rows
+            .iter()
+            .enumerate()
+            .map(|(i, &(val, row_idx))| TopKEntry {
+                sort_key: rows.row(i).owned(),
+                primary_val: Some(i64_opt_to_scalar(val, &pk.data_type)),
+                file_idx,
+                row_idx,
+            })
+            .collect();
+        shared_topk.lock().merge_entries(entries);
+    }
+
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use arrow_array::Int64Array;
+    use arrow_array::RecordBatch;
+    use arrow_array::StringArray;
+    use arrow_array::StructArray as ArrowStructArray;
+    use arrow_array::TimestampMicrosecondArray;
+    use arrow_schema::DataType;
+    use arrow_schema::Field;
+    use arrow_schema::Fields;
+    use arrow_schema::Schema;
+    use arrow_schema::TimeUnit;
+    use datafusion::arrow::util::pretty::pretty_format_batches;
+    use datafusion::common::tree_node::Transformed;
+    use datafusion::common::tree_node::TreeNode;
+    use datafusion::config::ConfigOptions;
+    use datafusion::datasource::file_format::FileFormat;
+    use datafusion::datasource::listing::ListingOptions;
+    use datafusion::datasource::listing::ListingTable;
+    use datafusion::datasource::listing::ListingTableConfig;
+    use datafusion::datasource::listing::ListingTableUrl;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::physical_optimizer::PhysicalOptimizerRule;
+    use datafusion::prelude::SessionConfig;
+    use datafusion::prelude::SessionContext;
+    use datafusion_common::Result as DFResult;
+    use datafusion_physical_plan::ExecutionPlan;
+    use datafusion_physical_plan::displayable;
+    use rstest::rstest;
+    use tempfile::TempDir;
+    use vortex::VortexSessionDefault;
+    use vortex::file::WriteOptionsSessionExt;
+    use vortex::file::WriteStrategyBuilder;
+    use vortex::io::session::RuntimeSessionExt;
+    use vortex::session::VortexSession;
+    use vortex_arrow::ArrowSessionExt;
+
+    use super::*;
+    use crate::VortexFormat;
+    use crate::VortexTableOptions;
+
+    #[derive(Debug)]
+    struct TopKRule;
+
+    impl PhysicalOptimizerRule for TopKRule {
+        fn optimize(
+            &self,
+            plan: Arc<dyn ExecutionPlan>,
+            _config: &ConfigOptions,
+        ) -> DFResult<Arc<dyn ExecutionPlan>> {
+            Ok(plan
+                .transform_up(|node| {
+                    if let Some(rewritten) =
+                        VortexTopKLateMaterializationExec::try_from_plan(&node)?
+                    {
+                        return Ok(Transformed::yes(rewritten));
+                    }
+                    Ok(Transformed::no(node))
+                })?
+                .data)
+        }
+
+        fn name(&self) -> &str {
+            "vortex_top_k_late_materialization"
+        }
+
+        fn schema_check(&self) -> bool {
+            true
+        }
+    }
+
+    fn events_schema() -> SchemaRef {
+        let meta_fields = Fields::from(vec![Field::new("detail", DataType::Utf8, false)]);
+        Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+                true,
+            ),
+            Field::new("tag", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+            Field::new("meta", DataType::Struct(meta_fields), false),
+        ]))
+    }
+
+    async fn write_events_file(
+        session: &VortexSession,
+        path: &Path,
+        rows: &[(Option<i64>, i64, &str)],
+    ) -> anyhow::Result<()> {
+        let schema = events_schema();
+        let ts_arr: ArrowArrayRef = Arc::new(
+            TimestampMicrosecondArray::from(rows.iter().map(|r| r.0).collect::<Vec<_>>())
+                .with_timezone_opt(Some(Arc::from("UTC"))),
+        );
+        let tag_arr: ArrowArrayRef =
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1)));
+        let payload_arr: ArrowArrayRef =
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.2)));
+        let detail_arr: ArrowArrayRef = Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| format!("detail:{}", r.2)),
+        ));
+        let meta_fields = Fields::from(vec![Field::new("detail", DataType::Utf8, false)]);
+        let meta_arr: ArrowArrayRef = Arc::new(ArrowStructArray::try_new(
+            meta_fields,
+            vec![detail_arr],
+            None,
+        )?);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![ts_arr, tag_arr, payload_arr, meta_arr],
+        )?;
+        let vx_arr = session.arrow().from_arrow_record_batch(batch, &schema)?;
+
+        let strategy = WriteStrategyBuilder::from_session(session)
+            .with_row_block_size(4)
+            .build();
+        let mut f = tokio::fs::File::create(path).await?;
+        session
+            .write_options()
+            .with_strategy(strategy)
+            .write(&mut f, vx_arr.to_array_stream())
+            .await?;
+        Ok(())
+    }
+
+    async fn make_ctx(
+        dir: &str,
+        scan_v2: bool,
+        enable_pushdown: bool,
+    ) -> anyhow::Result<SessionContext> {
+        let session = VortexSession::default().with_tokio();
+        let config = SessionConfig::new().with_target_partitions(2);
+        let mut builder = SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features();
+        if enable_pushdown {
+            builder = builder.with_physical_optimizer_rule(Arc::new(TopKRule));
+        }
+        let ctx = SessionContext::new_with_state(builder.build());
+        let opts = VortexTableOptions {
+            scan_v2,
+            ..VortexTableOptions::default()
+        };
+        let format: Arc<dyn FileFormat> = Arc::new(VortexFormat::new_with_options(session, opts));
+        let table_path = ListingTableUrl::parse(dir)?;
+        let listing_options = ListingOptions::new(format).with_file_extension(".vortex");
+        let table_cfg = ListingTableConfig::new(table_path)
+            .with_listing_options(listing_options)
+            .with_schema(events_schema());
+        ctx.register_table("events", Arc::new(ListingTable::try_new(table_cfg)?))?;
+        Ok(ctx)
+    }
+
+    fn format_batches(batches: &[RecordBatch]) -> String {
+        pretty_format_batches(batches).unwrap().to_string()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn unified_topk_zoned_and_late_mat_match_standard_datafusion(
+        #[values(false, true)] scan_v2: bool,
+    ) -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let session = VortexSession::default().with_tokio();
+
+        let f0 = vec![
+            (Some(100), 1, "alpha_0"),
+            (Some(150), 2, "beta_1"),
+            (Some(200), 1, "alpha_2"),
+            (Some(250), 2, "gamma_3"),
+            (Some(300), 1, "alpha_4"),
+            (Some(350), 2, "beta_5"),
+        ];
+        let f1 = vec![
+            (Some(1_000), 1, "alpha_6"),
+            (Some(1_100), 2, "beta_7"),
+            (Some(1_200), 1, "gamma_8"),
+            (Some(1_300), 1, "alpha_9"),
+            (None, 2, "null_ts"),
+            (Some(1_400), 2, "beta_10"),
+        ];
+        let f2 = vec![
+            (Some(500), 2, "gamma_11"),
+            (Some(600), 1, "alpha_12"),
+            (Some(1_250), 2, "beta_13"),
+            (Some(1_350), 1, "alpha_14"),
+            (Some(1_500), 1, "alpha_15"),
+            (Some(1_600), 2, "beta_16"),
+        ];
+
+        write_events_file(&session, &dir.path().join("f0.vortex"), &f0).await?;
+        write_events_file(&session, &dir.path().join("f1.vortex"), &f1).await?;
+        write_events_file(&session, &dir.path().join("f2.vortex"), &f2).await?;
+
+        let dir_str = dir.path().to_string_lossy().to_string();
+        let baseline = make_ctx(&dir_str, scan_v2, false).await?;
+        let pushed = make_ctx(&dir_str, scan_v2, true).await?;
+
+        let queries = [
+            // Single-key zoned DESC NULLS LAST (UTC Timestamp)
+            "SELECT ts, tag, payload FROM events ORDER BY ts DESC NULLS LAST LIMIT 5",
+            // Single-key zoned ASC NULLS LAST
+            "SELECT ts, tag, payload FROM events ORDER BY ts ASC NULLS LAST LIMIT 5",
+            // Single-key ASC NULLS FIRST with deferred Struct (must surface NULL row across files)
+            "SELECT ts, tag, meta FROM events ORDER BY ts ASC NULLS FIRST LIMIT 4",
+            // Filtered zoned Top-K
+            "SELECT ts, tag, payload FROM events WHERE tag = 2 ORDER BY ts DESC NULLS LAST LIMIT 4",
+            // Projected Top-K where sort column is projected away above SortExec
+            "SELECT tag, payload FROM events WHERE tag = 1 ORDER BY ts DESC NULLS LAST LIMIT 3",
+            // Multi-column sort with deferred nested Struct column (general Phase 1 + RowConverter)
+            "SELECT tag, ts, meta FROM events ORDER BY tag DESC, ts DESC NULLS LAST LIMIT 5",
+            // LIKE filter + deferred nested Struct column (general Phase 1 late materialization)
+            "SELECT ts, payload, meta FROM events WHERE payload LIKE 'beta%' ORDER BY ts DESC NULLS LAST LIMIT 4",
+        ];
+
+        for (idx, sql) in queries.iter().enumerate() {
+            let df_pushed = pushed.sql(sql).await?;
+            let plan = df_pushed.clone().create_physical_plan().await?;
+            let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+            assert!(
+                plan_str.contains("VortexTopKLateMaterializationExec"),
+                "[scan_v2={scan_v2}] Query {idx} did not use VortexTopKLateMaterializationExec:\n{plan_str}"
+            );
+
+            let expected = baseline.sql(sql).await?.collect().await?;
+            let actual = df_pushed.collect().await?;
+            assert_eq!(
+                format_batches(&actual),
+                format_batches(&expected),
+                "[scan_v2={scan_v2}] Mismatch on query {idx}: {sql}"
+            );
+        }
+
+        Ok(())
     }
 }
