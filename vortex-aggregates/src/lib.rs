@@ -23,6 +23,7 @@ use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::Bool;
 use vortex_array::arrays::Dict;
+use vortex_array::arrays::Patched;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::Widen;
@@ -51,6 +52,7 @@ pub mod min;
 pub mod min_max;
 pub mod nan_count;
 pub mod null_count;
+mod patched;
 mod runend;
 mod stats;
 pub mod sum;
@@ -106,6 +108,16 @@ pub fn initialize(session: &VortexSession) {
         Dict.id(),
         Some(is_sorted::IsSorted.id()),
         &dict::is_sorted::DictIsSortedKernel,
+    );
+    aggregate_fns.register_aggregate_kernel(
+        Dict.id(),
+        Some(sum::Sum.id()),
+        &dict::sum::DictSumKernel,
+    );
+    aggregate_fns.register_aggregate_kernel(
+        Patched.id(),
+        Some(sum::Sum.id()),
+        &patched::sum::PatchedSumKernel,
     );
 
     aggregate_fns.register_aggregate_kernel(
