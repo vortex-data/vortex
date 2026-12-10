@@ -80,8 +80,32 @@ pub fn cast_is_infallible_for_values(from: &DType, to: &DType) -> bool {
         }
         // Every native decimal converts to f64 across the full i8 scale range.
         (DType::Decimal(..), DType::Primitive(PType::F64, _)) => true,
+        (DType::List(from, _), DType::List(to, _)) => cast_is_infallible_child(from, to),
+        (DType::FixedSizeList(from, from_size, _), DType::FixedSizeList(to, to_size, _)) => {
+            from_size == to_size && cast_is_infallible_child(from, to)
+        }
+        (DType::Map(from, _), DType::Map(to, _)) => {
+            (from.keys_sorted() || !to.keys_sorted())
+                && cast_is_infallible_child(&from.key_dtype(), &to.key_dtype())
+                && cast_is_infallible_child(&from.value_dtype(), &to.value_dtype())
+        }
+        (DType::Struct(from, _), DType::Struct(to, _)) => {
+            to.names()
+                .iter()
+                .zip(to.fields())
+                .all(|(name, target)| match from.find(name) {
+                    None => target.is_nullable(),
+                    Some(index) => from
+                        .field_by_index(index)
+                        .is_some_and(|source| cast_is_infallible_child(&source, &target)),
+                })
+        }
         _ => false,
     }
+}
+
+fn cast_is_infallible_child(from: &DType, to: &DType) -> bool {
+    (!from.is_nullable() || to.is_nullable()) && cast_is_infallible_for_values(from, to)
 }
 
 /// Checks that a cast involving an extension dtype changes only its top-level nullability or

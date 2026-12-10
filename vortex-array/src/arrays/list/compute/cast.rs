@@ -14,6 +14,7 @@ use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
+use crate::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 
 impl CastReduce for List {
     fn cast(array: ArrayView<'_, List>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
@@ -27,6 +28,13 @@ impl CastReduce for List {
         else {
             return Ok(None);
         };
+        // A fallible cast must not be pushed onto unreferenced or null-list elements.
+        if !cast_is_infallible_for_values(array.elements().dtype(), target_element_type)
+            || (!target_element_type.is_nullable()
+                && !array.elements().validity()?.definitely_no_nulls())
+        {
+            return Ok(None);
+        }
 
         let new_elements = array.elements().cast((**target_element_type).clone())?;
 
@@ -50,7 +58,16 @@ impl CastKernel for List {
         let validity = array
             .validity()?
             .cast_nullability(dtype.nullability(), array.len(), ctx)?;
-
+        let array = if cast_is_infallible_for_values(array.elements().dtype(), target_element_type)
+            && (target_element_type.is_nullable()
+                || array.elements().validity()?.definitely_no_nulls())
+        {
+            array.into_owned()
+        } else {
+            // Drop unreferenced and null-list elements so a fallible cast does not fail on
+            // values no valid list references.
+            array.into_owned().compact(ctx)?
+        };
         let new_elements = array.elements().cast((**target_element_type).clone())?;
 
         Ok(Some(
@@ -67,6 +84,7 @@ mod tests {
 
     use rstest::rstest;
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::Canonical;
@@ -83,6 +101,7 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
+    use crate::optimizer::ArrayOptimizer;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -187,6 +206,39 @@ mod tests {
                 .map(|c| c.0.into_array())
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_cast_list_ignores_unreferenced_and_null_list_elements() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        // Elements contain out-of-range values before the first list, under the null list, and
+        // after the last list.
+        let list = ListArray::try_new(
+            buffer![256u16, 10, 20, 256, 30, 256].into_array(),
+            buffer![1u32, 3, 4, 5].into_array(),
+            Validity::Array(BoolArray::from_iter([true, false, true]).into_array()),
+            &mut ctx,
+        )?;
+        let target_dtype = DType::List(
+            Arc::new(DType::Primitive(PType::U8, Nullability::NonNullable)),
+            Nullability::Nullable,
+        );
+
+        let casted = list
+            .into_array()
+            .cast(target_dtype)?
+            .optimize_ctx(&session)?;
+        let expected = ListArray::try_new(
+            buffer![10u8, 20, 30].into_array(),
+            buffer![0u32, 2, 2, 3].into_array(),
+            Validity::Array(BoolArray::from_iter([true, false, true]).into_array()),
+            &mut ctx,
+        )?;
+        assert_arrays_eq!(casted, expected, &mut ctx);
+        Ok(())
     }
 
     #[rstest]

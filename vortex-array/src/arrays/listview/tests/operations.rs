@@ -38,35 +38,67 @@ use crate::validity::Validity;
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
 #[test]
-fn recursive_canonical_trims_elements_before_cast() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let elements = buffer![256u16, 10, 20, 30, 256]
-        .into_array()
-        .cast(DType::from(PType::U8))?;
+fn cast_listview_ignores_unreferenced_gap_and_null_list_elements() -> VortexResult<()> {
+    let session = VortexSession::empty();
+    crate::initialize(&session);
+    let mut ctx = session.create_execution_ctx();
+
+    // Unreferenced values appear before the views, in an interior gap, under a null list, and
+    // after the views.
     let views = ListViewArray::try_new(
-        elements,
-        buffer![2u32, 1].into_array(),
-        buffer![2u32, 2].into_array(),
-        Validity::NonNullable,
+        buffer![256u16, 10, 20, 256, 30, 256, 256].into_array(),
+        buffer![4u32, 5, 1].into_array(),
+        buffer![1u32, 1, 2].into_array(),
+        Validity::Array(BoolArray::from_iter([true, false, true]).into_array()),
         &mut ctx,
     )?;
+    let target = DType::List(
+        Arc::new(DType::Primitive(PType::U8, Nullability::NonNullable)),
+        Nullability::Nullable,
+    );
 
-    let result = views
-        .into_array()
+    let casted = views.into_array().cast(target)?.optimize_ctx(&session)?;
+    let result = casted
         .execute::<RecursiveCanonical>(&mut ctx)?
         .0
         .into_listview();
     assert_eq!(result.elements().len(), 3);
     assert_arrays_eq!(
         result.list_elements_at(0, &mut ctx)?,
-        buffer![20u8, 30],
+        buffer![30u8],
         &mut ctx
     );
+    assert!(!result.is_valid(1, &mut ctx)?);
     assert_arrays_eq!(
-        result.list_elements_at(1, &mut ctx)?,
+        result.list_elements_at(2, &mut ctx)?,
         buffer![10u8, 20],
         &mut ctx
     );
+
+    // Nullable elements with unreferenced nulls can cast to non-nullable elements.
+    let nullable_views = ListViewArray::try_new(
+        PrimitiveArray::from_option_iter([None, Some(1i32), None, Some(2)]).into_array(),
+        buffer![1u32, 3].into_array(),
+        buffer![1u32, 1].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?;
+    let non_nullable_target = DType::List(
+        Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
+        Nullability::NonNullable,
+    );
+    let casted_non_null = nullable_views
+        .into_array()
+        .cast(non_nullable_target)?
+        .optimize_ctx(&session)?;
+    let expected = ListViewArray::try_new(
+        buffer![1i32, 2].into_array(),
+        buffer![0u32, 1].into_array(),
+        buffer![1u32, 1].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?;
+    assert_arrays_eq!(casted_non_null, expected, &mut ctx);
     Ok(())
 }
 
