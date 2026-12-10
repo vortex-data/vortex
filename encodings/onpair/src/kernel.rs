@@ -8,6 +8,7 @@ use vortex_array::arrays::dict::TakeExecuteAdaptor;
 use vortex_array::arrays::filter::FilterExecuteAdaptor;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::cast::CastExecuteAdaptor;
 use vortex_array::scalar_fn::builtin::compare::Compare;
@@ -27,6 +28,11 @@ pub(super) fn initialize(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Dict.id(), OnPair, TakeExecuteAdaptor(OnPair));
     kernels.register_execute_parent_kernel(Compare.id(), OnPair, CompareExecuteAdaptor(OnPair));
     kernels.register_execute_parent_kernel(Like.id(), OnPair, LikeExecuteAdaptor(OnPair));
+    kernels.register_execute_parent(
+        Boolean.id(),
+        Like.id(),
+        &[crate::compute::multi_like::onpair_multi_ilike_or],
+    );
     kernels.register_execute_parent_kernel(
         ByteLength.id(),
         OnPair,

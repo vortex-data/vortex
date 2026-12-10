@@ -169,7 +169,7 @@ impl LikeKernel for OnPair {
 
 /// Sentinel state in `AsciiIContainsMatcher::base` marking a dictionary token that contains
 /// a UTF-8 byte which could form U+017F (`ſ`, `C5 BF`) or U+212A (`K`, `E2 84 AA`).
-const FALLBACK_STATE: u8 = u8::MAX;
+pub(super) const FALLBACK_STATE: u8 = u8::MAX;
 
 /// Marks dictionary tokens that may participate in a non-ASCII Unicode simple case-fold of an
 /// ASCII pattern (only `'s'` -> U+017F `C5 BF` and `'k'` -> U+212A `E2 84 AA`).
@@ -264,7 +264,7 @@ fn row_starts_with_ignore_ascii_case<D: DictionaryView>(
 }
 
 /// Sentinel in `first_lower` for a zero-length dictionary token (never matches any ASCII byte).
-const EMPTY_FIRST_BYTE: u8 = u8::MAX;
+pub(super) const EMPTY_FIRST_BYTE: u8 = u8::MAX;
 
 /// Token-level ASCII case-insensitive KMP matcher over compressed OnPair codes.
 ///
@@ -547,7 +547,7 @@ impl AsciiIContainsMatcher {
 }
 
 /// Simple ASCII case-insensitive substring check used only on the rare per-row fallback path.
-fn ascii_icontains_slice(haystack: &[u8], lower_needle: &[u8]) -> bool {
+pub(super) fn ascii_icontains_slice(haystack: &[u8], lower_needle: &[u8]) -> bool {
     let m = lower_needle.len();
     if m == 0 {
         return true;
@@ -579,7 +579,7 @@ fn ascii_icontains_slice(haystack: &[u8], lower_needle: &[u8]) -> bool {
 
 /// The LIKE patterns the kernel answers on the codes.
 #[derive(Debug, PartialEq, Eq)]
-enum Pattern {
+pub(super) enum Pattern {
     /// Only `%`: every value matches.
     Any,
     /// No wildcard: the value equals the literal.
@@ -594,7 +594,7 @@ impl Pattern {
     /// Parses `pattern` as [`Like`](vortex_functions::like::Like) does: `%`
     /// matches any sequence, `\` escapes the next character, and a trailing `\` is a literal
     /// backslash. Returns `None` for patterns with `_`, a suffix, or more than one literal.
-    fn parse(pattern: &[u8]) -> Option<Self> {
+    pub(super) fn parse(pattern: &[u8]) -> Option<Self> {
         let mut literal = Vec::with_capacity(pattern.len());
         let mut leading = false;
         let mut trailing = false;
