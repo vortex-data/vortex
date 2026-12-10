@@ -221,6 +221,8 @@ const PUSHDOWN_ANNOTATION: &str = "";
 /// A subexpression moves into the inner part only when it reads the root, its top function has a
 /// negative cost, and every function in it passes [`is_safe_on_values`]. A check of the top
 /// function alone would let a function below it fail on a value that no selected row uses.
+/// When anything moves, every other root reference moves as itself, because the outer part reads
+/// only the inner part's output.
 fn split_expression_for_pushdown(
     expr: &BoundExpression,
     nullable_codes: bool,
@@ -236,7 +238,13 @@ fn split_expression_for_pushdown(
     );
     let annotations = direct_bound_annotations(expr, |expr: &BoundExpression| {
         let Some(scalar_fn) = expr.as_scalar() else {
-            return vec![];
+            // The outer part runs on the pushed values, so a root that no pushed subexpression
+            // covers is pushed as itself.
+            return if expr.is_root() {
+                vec![PUSHDOWN_ANNOTATION]
+            } else {
+                vec![]
+            };
         };
         let pushable = labels
             .get(&ExactBoundExpr(expr.clone()))
@@ -247,6 +255,9 @@ fn split_expression_for_pushdown(
             vec![]
         }
     });
+    if annotations.keys().all(|node| node.0.is_root()) {
+        return Ok((expr.clone(), None));
+    }
     let partition = partition_bound_annotations(expr.clone(), annotations)?;
     if partition.partitions.is_empty() {
         Ok((partition.root, None))
@@ -856,6 +867,45 @@ mod tests {
                 .unwrap()
                 .into_array();
             assert_arrays_eq!(actual, expected, &mut ctx);
+        })
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "test-only id")]
+    #[test]
+    fn projection_mixing_pushed_and_unpushed_root_reads() -> VortexResult<()> {
+        let array = VarBinArray::from_iter(
+            [Some("abc"), Some("defg"), None]
+                .into_iter()
+                .cycle()
+                .take(9),
+            DType::Utf8(Nullability::Nullable),
+        )
+        .into_array();
+        // `byte_length` is pushed to the values, `like` is not.
+        let expr = pack(
+            [
+                ("len", byte_length(root())),
+                ("like", like(root(), lit("abc"))),
+            ],
+            Nullability::NonNullable,
+        );
+        let expected = array.clone().apply(&expr)?;
+
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let mut ctx = session.create_execution_ctx();
+            let (layout, segments) = write_dict_layout(array, &session).await;
+            assert_eq!(layout.encoding_id(), LayoutId::new("vortex.dict"));
+            let reader = layout.new_reader("".into(), segments, &session, &Default::default())?;
+            let actual = reader
+                .projection_evaluation(
+                    &(0..layout.row_count()),
+                    &expr.bind(reader.dtype())?,
+                    MaskFuture::new_true(usize::try_from(layout.row_count())?),
+                )?
+                .await?;
+            assert_arrays_eq!(actual, expected, &mut ctx);
+            Ok(())
         })
     }
 
