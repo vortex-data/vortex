@@ -272,7 +272,7 @@ impl VortexWriteOptions {
         validate_metadata_segments(&self.metadata)
     }
 
-    /// Check that the enabled editions permit every extension dtype nested in `dtype`.
+    /// Check that the enabled editions permit every edition-gated dtype nested in `dtype`.
     ///
     /// [`Self::write`] performs the same check before it writes any bytes, but callers that open or
     /// truncate the sink first can use this to reject the write before touching it. Does nothing
