@@ -5,31 +5,12 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
-#include <thrust/binary_search.h>
-#include <thrust/execution_policy.h>
 
 #include "config.cuh"
 #include "types.cuh"
+#include "upper_bound.cuh"
 
 constexpr uint32_t MAX_CACHED_RUNS = 512;
-
-/// Binary search for the first element strictly greater than `value`.
-///
-/// Uses `thrust::upper_bound` with sequential execution policy. `thrust::seq`
-/// is chosen as the binary search runs on a single GPU thread. This is
-/// preferred over `thrust::device` as this would spawn an additional kernel
-/// launch.
-/// See:
-/// https://nvidia.github.io/cccl/thrust/api/group__binary__search_1gac85cc9ea00f4bdd8f80ad25fff16741d.html#thrust-upper-bound
-///
-/// Returns the index of the first element that is greater than `value`, or
-/// `len` if no such element exists.
-template <typename T>
-__device__ inline uint64_t upper_bound(const T *data, uint64_t len, uint64_t value) {
-
-    auto it = thrust::upper_bound(thrust::seq, data, data + len, value);
-    return it - data;
-}
 
 // Decodes run-end encoded data on the GPU.
 //
