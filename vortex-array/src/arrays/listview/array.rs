@@ -34,7 +34,6 @@ use crate::arrays::primitive::integer_bounds;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::IntegerPType;
-use crate::dtype::PType;
 use crate::match_each_integer_ptype;
 use crate::match_each_unsigned_integer_ptype;
 use crate::optimizer::ArrayOptimizer;
@@ -578,10 +577,8 @@ pub trait ListViewArrayExt: TypedArrayRef<ListView> {
             offsets_ptype
         } else if elements_len_u64 <= sizes_ptype.max_value_as_u64() {
             sizes_ptype
-        } else if offsets_ptype.is_unsigned_int() {
-            PType::U64
         } else {
-            PType::I64
+            offsets_ptype.widen_for_non_negative(elements_len_u64)
         };
         let add_dtype = DType::from(add_ptype);
         let offsets = self.offsets().cast(add_dtype.clone())?;

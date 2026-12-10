@@ -33,19 +33,26 @@ use crate::scalar::NumericOperator;
 use crate::scalar::Scalar;
 use crate::validity::Validity;
 
+fn sum_sizes_u64<S: Copy + Into<u64>>(sizes: &[S]) -> u64 {
+    sizes
+        .iter()
+        .fold(0u64, |acc, &s| acc.saturating_add(s.into()))
+}
+
 /// The widened offset type used for a rebuilt, zero-copy-to-list array.
 ///
 /// Offsets are widened to at least 32 bits (Arrow only permits 32/64-bit list offsets) while
 /// preserving signedness, since a signed result keeps the array zero-copyable to Arrow's
-/// `ListArray`.
-fn rebuilt_offset_ptype(offsets_ptype: PType) -> PType {
-    match offsets_ptype {
-        PType::U8 | PType::U16 | PType::U32 => PType::U32,
-        PType::U64 => PType::U64,
-        PType::I8 | PType::I16 | PType::I32 => PType::I32,
-        PType::I64 => PType::I64,
-        _ => unreachable!("invalid offsets PType"),
-    }
+/// `ListArray`. If `total_elements` exceeds the 32-bit maximum for that signedness, offsets are
+/// widened to 64 bits so `reinterpret_cast` cannot wrap into negative values or overflow.
+fn rebuilt_offset_ptype(offsets_ptype: PType, total_elements: u64) -> PType {
+    let min_ptype = if offsets_ptype.is_signed_int() {
+        offsets_ptype.max_signed_ptype(PType::I32)
+    } else {
+        offsets_ptype.max_unsigned_ptype(PType::U32)
+    };
+
+    min_ptype.widen_for_non_negative(total_elements)
 }
 
 /// Density threshold to decide whether to rebuild a sparse `ListViewArray`.
@@ -233,6 +240,9 @@ impl ListViewArray {
         let offsets_ptype = self.offsets().dtype().as_ptype();
         let sizes_ptype = self.sizes().dtype().as_ptype();
 
+        let sizes_canonical = self.sizes().clone().execute::<PrimitiveArray>(ctx)?;
+        let sizes_canonical = sizes_canonical.reinterpret_cast(sizes_ptype.to_unsigned());
+
         // One of the main purposes behind adding this "zero-copyable to `ListArray`" optimization
         // is that we want to pass data to systems that expect Arrow data.
         // The arrow specification only allows for `i32` and `i64` offset and sizes types, so in
@@ -241,13 +251,15 @@ impl ListViewArray {
         // TODO(connor)[ListView]: This is true for `sizes` as well, we should do this conversion
         // for sizes as well.
         match_each_unsigned_integer_ptype!(sizes_ptype.to_unsigned(), |S| {
-            match offsets_ptype.to_unsigned() {
-                PType::U8 => self.naive_rebuild::<u8, u32, S>(ctx),
-                PType::U16 => self.naive_rebuild::<u16, u32, S>(ctx),
-                PType::U32 => self.naive_rebuild::<u32, u32, S>(ctx),
-                PType::U64 => self.naive_rebuild::<u64, u64, S>(ctx),
-                _ => unreachable!("invalid offsets PType"),
-            }
+            let total = sum_sizes_u64(sizes_canonical.as_slice::<S>());
+            let new_offset_ptype = rebuilt_offset_ptype(offsets_ptype, total);
+            match_each_unsigned_integer_ptype!(offsets_ptype.to_unsigned(), |O| {
+                match new_offset_ptype.to_unsigned() {
+                    PType::U32 => self.naive_rebuild::<O, u32, S>(new_offset_ptype, total, ctx),
+                    PType::U64 => self.naive_rebuild::<O, u64, S>(new_offset_ptype, total, ctx),
+                    _ => unreachable!("rebuilt offset PType must be 32-bit or 64-bit"),
+                }
+            })
         })
     }
 
@@ -255,20 +267,14 @@ impl ListViewArray {
     /// [`rebuild_with_piecewise`](Self::rebuild_with_piecewise) based on average list size.
     fn naive_rebuild<O: IntegerPType, NewOffset: IntegerPType, S: IntegerPType>(
         &self,
+        new_offset_ptype: PType,
+        total: u64,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ListViewArray> {
-        let sizes_canonical = self.sizes().clone().execute::<PrimitiveArray>(ctx)?;
-        let sizes_canonical =
-            sizes_canonical.reinterpret_cast(sizes_canonical.ptype().to_unsigned());
-        let total: u64 = sizes_canonical
-            .as_slice::<S>()
-            .iter()
-            .map(|s| (*s).as_() as u64)
-            .sum();
         if Self::should_use_take(total, self.len()) {
-            self.rebuild_with_take::<O, NewOffset, S>(ctx)
+            self.rebuild_with_take::<O, NewOffset, S>(new_offset_ptype, ctx)
         } else {
-            self.rebuild_with_piecewise::<NewOffset, S>(ctx)
+            self.rebuild_with_piecewise::<NewOffset, S>(new_offset_ptype, ctx)
         }
     }
 
@@ -291,9 +297,9 @@ impl ListViewArray {
     /// `BufferMut<u64>`, perform a single `take`.
     fn rebuild_with_take<O: IntegerPType, NewOffset: IntegerPType, S: IntegerPType>(
         &self,
+        new_offset_ptype: PType,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ListViewArray> {
-        let new_offset_ptype = rebuilt_offset_ptype(self.offsets().dtype().as_ptype());
         let size_ptype = self.sizes().dtype().as_ptype();
 
         let offsets_canonical = self.offsets().clone().execute::<PrimitiveArray>(ctx)?;
@@ -355,9 +361,9 @@ impl ListViewArray {
     /// Rebuilds elements using one contiguous-run take over the element child.
     fn rebuild_with_piecewise<NewOffset: IntegerPType, S: IntegerPType>(
         &self,
+        new_offset_ptype: PType,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ListViewArray> {
-        let new_offset_ptype = rebuilt_offset_ptype(self.offsets().dtype().as_ptype());
         let size_ptype = self.sizes().dtype().as_ptype();
 
         let offsets_canonical = self.offsets().clone().execute::<PrimitiveArray>(ctx)?;
@@ -1255,5 +1261,29 @@ mod tests {
         assert!(ArrayRef::ptr_eq(trimmed.offsets(), listview.offsets()));
         assert_arrays_eq!(trimmed, listview, &mut ctx);
         Ok(())
+    }
+
+    #[test]
+    fn test_rebuilt_offset_ptype_widens_to_64_on_overflow() {
+        assert_eq!(
+            super::rebuilt_offset_ptype(PType::I32, i32::MAX as u64),
+            PType::I32
+        );
+        assert_eq!(
+            super::rebuilt_offset_ptype(PType::I32, i32::MAX as u64 + 1),
+            PType::I64
+        );
+        assert_eq!(
+            super::rebuilt_offset_ptype(PType::I8, i32::MAX as u64 + 1),
+            PType::I64
+        );
+        assert_eq!(
+            super::rebuilt_offset_ptype(PType::U32, u32::MAX as u64),
+            PType::U32
+        );
+        assert_eq!(
+            super::rebuilt_offset_ptype(PType::U32, u32::MAX as u64 + 1),
+            PType::U64
+        );
     }
 }
