@@ -115,6 +115,7 @@ pub mod aggregate;
 pub mod convert;
 mod persistent;
 mod row_index;
+pub mod top_k;
 pub mod v2;
 
 #[cfg(test)]
@@ -126,6 +127,7 @@ pub use aggregate::VortexFusedSingleAggExec;
 pub use aggregate::VortexPartialAggregateExec;
 pub use persistent::*;
 pub use row_index::row_index;
+pub use top_k::VortexTopKLateMaterializationExec;
 
 /// Internal entry points for benchmarks, not a stable API.
 #[doc(hidden)]

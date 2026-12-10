@@ -12,6 +12,7 @@ use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::Constant;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::IntegerPType;
@@ -305,7 +306,7 @@ where
 
 /// `array` as a [`SharedArray`](crate::arrays::shared::SharedArray), so however many dictionaries use it, it is canonicalized once.
 fn shared(array: ArrayRef) -> ArrayRef {
-    if array.is::<Shared>() {
+    if array.is::<Shared>() || array.is::<Constant>() {
         array
     } else {
         Shared::new(array).into_array()

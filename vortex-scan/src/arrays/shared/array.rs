@@ -48,6 +48,11 @@ impl Display for SharedData {
 #[expect(async_fn_in_trait)]
 /// Access to the source and cached value of a shared array.
 pub trait SharedArrayExt: TypedArrayRef<Shared> {
+    /// Returns whether this shared array has already computed and cached its canonical value.
+    fn is_cached(&self) -> bool {
+        self.cached.get().is_some()
+    }
+
     /// Returns the cached array, or the source before execution.
     fn current_array_ref(&self) -> &ArrayRef {
         match self.cached.get() {

@@ -25,6 +25,7 @@ use datafusion_common::Result as DFResult;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::aggregates::AggregateExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
+use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
 use object_store::gcp::GoogleCloudStorageBuilder;
@@ -39,6 +40,7 @@ use vortex_datafusion::VortexFusedDistinctExec;
 use vortex_datafusion::VortexFusedSingleAggExec;
 use vortex_datafusion::VortexPartialAggregateExec;
 use vortex_datafusion::VortexTableOptions;
+use vortex_datafusion::VortexTopKLateMaterializationExec;
 
 /// Physical optimizer rule that fuses supported `Partial` `AggregateExec` nodes directly above a
 /// Vortex V2 `DataSourceExec` into a dictionary-aware [`VortexPartialAggregateExec`].
@@ -67,6 +69,20 @@ impl PhysicalOptimizerRule for VortexAggregatePushdown {
                         return Ok(Transformed::yes(fused));
                     }
                     if let Some(fused) = VortexDistinctCountExec::try_from_aggregate(agg)? {
+                        return Ok(Transformed::yes(fused));
+                    }
+                }
+                if std::env::var_os("VORTEX_DISABLE_TOPK_LATE_MAT").is_none() {
+                    if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>()
+                        && let Some(fused) =
+                            VortexTopKLateMaterializationExec::try_from_sort_merge(merge)?
+                    {
+                        return Ok(Transformed::yes(fused));
+                    }
+                    if let Some(sort) = node.downcast_ref::<SortExec>()
+                        && let Some(fused) =
+                            VortexTopKLateMaterializationExec::try_from_sort(sort)?
+                    {
                         return Ok(Transformed::yes(fused));
                     }
                 }

@@ -170,6 +170,12 @@ pub(crate) struct VortexOpener {
 pub(crate) type DynamicFilterKey = usize;
 
 impl VortexOpener {
+    /// Updates the file-pruning predicate and resets the pruning cache for a derived opener.
+    pub(crate) fn set_file_pruning_predicate(&mut self, predicate: Option<PhysicalExprRef>) {
+        self.file_pruning_predicate = predicate;
+        self.file_pruning_cache = Arc::new(FilePruningCache::default());
+    }
+
     /// The predicate without its dynamic filters, and each dynamic filter's columns and Vortex
     /// expression. A dynamic filter is converted once, against the table schema, for the whole
     /// scan.

@@ -272,6 +272,7 @@ pub trait Partition: 'static + Send {
 pub fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
     kernels.register_execute(arrays::shared::Shared);
+    arrays::shared::register_kernels(session);
     kernels.register_scalar_fn(row_idx::RowIdx);
 }
 
