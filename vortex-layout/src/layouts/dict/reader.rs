@@ -982,7 +982,10 @@ mod tests {
             Nullability::NonNullable,
         );
         assert_eq!(outer, expected_outer.bind(&pushed_scope(&inner))?);
-        assert_eq!(inner, pushed_inner([byte_length(root()), root()]).bind(&dtype)?);
+        assert_eq!(
+            inner,
+            pushed_inner([byte_length(root()), root()]).bind(&dtype)?
+        );
         test_apply(expr, outer, inner)
     }
 
