@@ -36,6 +36,7 @@ use vortex_array::arrays::List;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::MaskedArray;
 use vortex_array::arrays::Struct;
+use vortex_array::arrays::StructArray as VortexStructArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
@@ -185,7 +186,11 @@ fn export_unshredded_storage_to_target<T: ParquetVariantArrayExt>(
     options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrowArrayRef> {
-    let arrow_variant = parquet_array.to_arrow(options, ctx)?;
+    let pruned = prune_all_null_shredded_storage(parquet_array, ctx)?;
+    let arrow_variant = match &pruned {
+        Some(pruned) => pruned.as_::<ParquetVariant>().to_arrow(options, ctx)?,
+        None => parquet_array.to_arrow(options, ctx)?,
+    };
     let unshredded = unshred_variant(&arrow_variant).map_err(|err| {
         let shadowed = is_shadowed_residual_error(&err);
         let err = VortexError::from(err);
@@ -198,6 +203,179 @@ fn export_unshredded_storage_to_target<T: ParquetVariantArrayExt>(
         }
     })?;
     export_arrow_variant_to_target(&unshredded, target_fields)
+}
+
+/// Small-batch threshold for checking full validity masks when pruning all-null shredded fields
+/// before Arrow export + unshredding (e.g., Top-K late-materialization point-takes).
+const PRUNE_CHECK_VALIDITY_MAX_LEN: usize = 64;
+
+/// Returns `true` when `array` is known to be all-null without decoding its data buffers.
+fn is_all_null_cheap(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+    if array.as_constant().is_some_and(|s| s.is_null()) {
+        return Ok(true);
+    }
+    if matches!(array.validity()?, Validity::AllInvalid) {
+        return Ok(true);
+    }
+    if array.len() <= PRUNE_CHECK_VALIDITY_MAX_LEN && array.dtype().is_nullable() {
+        return array.all_invalid(ctx);
+    }
+    Ok(false)
+}
+
+/// Checks whether a struct represents a Parquet Variant shredded field container
+/// (`Struct { value?, typed_value? }`).
+fn is_shredded_field_struct(st: &ArrayView<'_, Struct>) -> bool {
+    let names = st.names();
+    !names.is_empty()
+        && names.len() <= 2
+        && names
+            .iter()
+            .all(|n| matches!(n.as_ref(), "value" | "typed_value"))
+}
+
+/// Recursively drops all-null shredded fields from an object `typed_value` struct when its
+/// enclosing object has no non-null residual `value` column (so no shadowed-residual conflict
+/// can be hidden).
+fn prune_shredded_object_struct(
+    array: &ArrayRef,
+    parent_has_residual: bool,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let Some(st) = array.as_opt::<Struct>() else {
+        return Ok(None);
+    };
+    let nfields = st.names().len();
+    if nfields <= 1 {
+        return Ok(None);
+    }
+
+    // Verify children have shredded-field container shape (`{ value?, typed_value? }`).
+    let first_field = st.unmasked_field(0);
+    let Some(first_st) = first_field.as_opt::<Struct>() else {
+        return Ok(None);
+    };
+    if !is_shredded_field_struct(&first_st) {
+        return Ok(None);
+    }
+
+    let mut kept_names = Vec::with_capacity(nfields);
+    let mut kept_fields = Vec::with_capacity(nfields);
+    let mut changed = false;
+
+    for i in 0..nfields {
+        let name = st.names()[i].clone();
+        let field = st.unmasked_field(i);
+        let Some(field_st) = field.as_opt::<Struct>() else {
+            kept_names.push(name);
+            kept_fields.push(field.clone());
+            continue;
+        };
+        if !is_shredded_field_struct(&field_st) {
+            kept_names.push(name);
+            kept_fields.push(field.clone());
+            continue;
+        }
+
+        let mut val_child: Option<(usize, &ArrayRef)> = None;
+        let mut tv_child: Option<(usize, &ArrayRef)> = None;
+        for j in 0..field_st.names().len() {
+            match field_st.names()[j].as_ref() {
+                "value" => val_child = Some((j, field_st.unmasked_field(j))),
+                "typed_value" => tv_child = Some((j, field_st.unmasked_field(j))),
+                _ => {}
+            }
+        }
+
+        let val_all_null = match val_child {
+            Some((_, v)) => is_all_null_cheap(v, ctx)?,
+            None => true,
+        };
+        let tv_all_null = match tv_child {
+            Some((_, tv)) => is_all_null_cheap(tv, ctx)?,
+            None => true,
+        };
+
+        if !parent_has_residual && val_all_null && tv_all_null {
+            changed = true;
+            continue;
+        }
+
+        // Recurse into nested shredded object `typed_value` even if this level had a residual.
+        if !tv_all_null
+            && let Some((tv_idx, tv)) = tv_child
+            && let Some(pruned_tv) = prune_shredded_object_struct(tv, !val_all_null, ctx)?
+        {
+            let mut inner_fields: Vec<ArrayRef> = (0..field_st.names().len())
+                .map(|j| field_st.unmasked_field(j).clone())
+                .collect();
+            inner_fields[tv_idx] = pruned_tv;
+            let rebuilt = VortexStructArray::try_new(
+                field_st.names().clone(),
+                inner_fields,
+                field_st.len(),
+                field_st.validity()?.clone(),
+            )?
+            .into_array();
+            kept_names.push(name);
+            kept_fields.push(rebuilt);
+            changed = true;
+            continue;
+        }
+
+        kept_names.push(name);
+        kept_fields.push(field.clone());
+    }
+
+    if !changed {
+        return Ok(None);
+    }
+
+    // Retain at least one field so `parquet_variant_compute::unshred_variant` always receives a
+    // non-empty object `typed_value` struct.
+    if kept_fields.is_empty() {
+        kept_names.push(st.names()[0].clone());
+        kept_fields.push(st.unmasked_field(0).clone());
+        if kept_fields.len() == nfields {
+            return Ok(None);
+        }
+    }
+
+    Ok(Some(
+        VortexStructArray::try_new(
+            kept_names.into(),
+            kept_fields,
+            st.len(),
+            st.validity()?.clone(),
+        )?
+        .into_array(),
+    ))
+}
+
+fn prune_all_null_shredded_storage<T: ParquetVariantArrayExt>(
+    parquet_array: &T,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let Some(typed_value) = parquet_array.typed_value() else {
+        return Ok(None);
+    };
+    let parent_has_residual = match parquet_array.value() {
+        Some(v) => !is_all_null_cheap(v, ctx)?,
+        None => false,
+    };
+    let Some(pruned_tv) = prune_shredded_object_struct(typed_value, parent_has_residual, ctx)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(
+        ParquetVariant::try_new(
+            ParquetVariantArrayExt::parquet_variant_validity(parquet_array),
+            parquet_array.metadata().clone(),
+            parquet_array.value().cloned(),
+            Some(pruned_tv),
+        )?
+        .into_array(),
+    ))
 }
 
 fn export_arrow_variant_to_target(
@@ -240,7 +418,11 @@ fn unshred_storage<T: ParquetVariantArrayExt>(
     options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let arrow_variant = parquet_array.to_arrow(options, ctx)?;
+    let pruned = prune_all_null_shredded_storage(parquet_array, ctx)?;
+    let arrow_variant = match &pruned {
+        Some(pruned) => pruned.as_::<ParquetVariant>().to_arrow(options, ctx)?,
+        None => parquet_array.to_arrow(options, ctx)?,
+    };
     let unshredded = unshred_variant(&arrow_variant)?;
     if parquet_array.as_ref().dtype().is_nullable() {
         ParquetVariant::from_arrow_variant_nullable(&unshredded, &ctx.session().arrow())
@@ -926,8 +1108,11 @@ impl ArrowImportVTable for ParquetVariant {
 mod tests {
     use std::sync::Arc;
 
+    use super::prune_all_null_shredded_storage;
+    use crate::ParquetVariantArraySlotsExt;
     use arrow_array::Array as _;
     use arrow_array::ArrayRef as ArrowArrayRef;
+    use arrow_array::StringArray;
     use arrow_array::StructArray;
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
@@ -939,6 +1124,8 @@ mod tests {
     use parquet_variant::VariantBuilder;
     use parquet_variant_compute::VariantArray as ArrowVariantArray;
     use parquet_variant_compute::VariantArrayBuilder;
+    use parquet_variant_compute::json_to_variant;
+    use parquet_variant_compute::shred_variant;
     use rstest::fixture;
     use rstest::rstest;
     use vortex_array::ArrayRef;
@@ -949,7 +1136,9 @@ mod tests {
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::MaskedArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::Struct;
     use vortex_array::arrays::StructArray as VortexStructArray;
+    use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::VariantArray;
     use vortex_array::assert_arrays_eq;
@@ -1756,6 +1945,49 @@ mod tests {
         let projected = unified.execute_arrow(Some(&projected_field), &mut ctx)?;
         let extra = projected.as_struct().column(0).as_primitive::<Int32Type>();
         assert_eq!(extra.values(), &[1, 1]);
+        Ok(())
+    }
+
+    #[rstest]
+    fn prune_all_null_shredded_fields_preserves_unshredded_export(
+        session: VortexSession,
+    ) -> VortexResult<()> {
+        let mut ctx = session.create_execution_ctx();
+
+        // Build a shredded ParquetVariant where only 1 of 4 shredded fields is populated on the
+        // taken rows (mirroring sparse Top-K point-takes over wide shredded Variant columns).
+        let json = Arc::new(StringArray::from(vec![
+            Some(r#"{"a":"keep","b":null}"#),
+            Some(r#"{"a":"two"}"#),
+        ])) as ArrowArrayRef;
+        let variant = json_to_variant(&json)?;
+        let schema = DataType::Struct(
+            vec![
+                Field::new("a", DataType::Utf8, true),
+                Field::new("b", DataType::Utf8, true),
+                Field::new("c", DataType::Int64, true),
+                Field::new("d", DataType::Boolean, true),
+            ]
+            .into(),
+        );
+        let shredded = shred_variant(&variant, &schema)?;
+        let vortex_arr = ParquetVariant::from_arrow_variant(&shredded, &session.arrow())?;
+        let pv = vortex_arr.as_::<ParquetVariant>();
+
+        let pruned = prune_all_null_shredded_storage(&pv, &mut ctx)?
+            .expect("expected all-null shredded fields to be pruned");
+        let pruned_tv = pruned
+            .as_::<ParquetVariant>()
+            .typed_value()
+            .expect("typed_value present")
+            .as_::<Struct>();
+        // `b` is explicit JSON null (in `value`), while `c` and `d` are absent (all-null) and pruned.
+        assert_eq!(pruned_tv.names().len(), 2);
+
+        let target = session.arrow().to_arrow_field("v", vortex_arr.dtype())?;
+        let exported = vortex_arr.clone().execute_arrow(Some(&target), &mut ctx)?;
+        let restored = session.arrow().from_arrow_array(exported, &target)?;
+        assert_variant_scalars_eq(&restored, &vortex_arr, &session)?;
         Ok(())
     }
 }
