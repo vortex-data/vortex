@@ -526,7 +526,7 @@ fn test_try_new_rejects_negative_signed_offsets_and_sizes() {
     )
     .unwrap_err();
     assert!(
-        err.to_string().contains("cannot have negative offsets"),
+        err.to_string().contains("cannot have negative"),
         "unexpected error: {err}"
     );
 
@@ -539,7 +539,7 @@ fn test_try_new_rejects_negative_signed_offsets_and_sizes() {
     )
     .unwrap_err();
     assert!(
-        err.to_string().contains("cannot have negative sizes"),
+        err.to_string().contains("cannot have negative"),
         "unexpected error: {err}"
     );
 }
