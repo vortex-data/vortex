@@ -7,11 +7,15 @@
 //! wide spans on demand through [`NaturalSplits`], keeping memory independent of the row count a
 //! file declares. Explicit sparse selections use [`Splits::Ranges`] instead.
 
+use std::cmp;
 use std::iter;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
 
+use itertools::Either;
+use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_scan::selection::Selection;
 
 use crate::scan::IDEAL_SPLIT_SIZE;
@@ -23,7 +27,7 @@ const MAX_RANGE_SIZE: u64 = IDEAL_SPLIT_SIZE / 25;
 const MIN_GAP_BETWEEN_RANGES: u64 = IDEAL_SPLIT_SIZE / 2;
 
 /// The way in which we compute splits for a file.
-pub enum Splits {
+pub(crate) enum Splits {
     /// Natural splits computed by the layout reader (e.g., computing splits across different-sized
     /// column chunks).
     Natural(NaturalSplits),
@@ -35,6 +39,33 @@ pub enum Splits {
     Ranges(Vec<Range<u64>>),
 }
 
+impl Splits {
+    /// The row ranges of these splits within `row_range`, in split order.
+    pub(crate) fn ranges(
+        &self,
+        row_range: Option<Range<u64>>,
+    ) -> impl Iterator<Item = Range<u64>> + Send + use<> {
+        match self {
+            Self::Natural(splits) => Either::Left(splits.ranges(row_range)),
+            Self::Ranges(ranges) => {
+                let clamped = match row_range {
+                    None => ranges.clone(),
+                    Some(range) if range.is_empty() => Vec::new(),
+                    Some(range) => ranges
+                        .iter()
+                        .filter_map(|r| {
+                            let start = cmp::max(r.start, range.start);
+                            let end = cmp::min(r.end, range.end);
+                            (start < end).then_some(start..end)
+                        })
+                        .collect(),
+                };
+                Either::Right(clamped.into_iter())
+            }
+        }
+    }
+}
+
 /// The natural splits of a scan: the boundaries that the layout registers, with the spans between
 /// them divided on demand.
 ///
@@ -43,7 +74,7 @@ pub enum Splits {
 /// bytes: a struct with no fields holds its rows in a layout with no children. The splits are
 /// therefore iterated, never collected.
 #[derive(Clone, Debug)]
-pub struct NaturalSplits {
+pub(crate) struct NaturalSplits {
     /// The boundaries that the layout registers, sorted and deduplicated.
     boundaries: Arc<[u64]>,
     /// How the span between two adjacent boundaries is divided.
@@ -55,7 +86,7 @@ pub struct NaturalSplits {
 /// Division only adds split points strictly inside a span, so the splits still cover every row
 /// between the first and the last boundary exactly once.
 #[derive(Clone, Copy, Debug)]
-pub enum Subdivision {
+pub(crate) enum Subdivision {
     /// The span is one split.
     Whole,
     /// A span wider than this many rows is divided into evenly sized splits of at most this many
@@ -80,7 +111,7 @@ impl Subdivision {
 
 impl NaturalSplits {
     /// Create splits from sorted, deduplicated `boundaries`.
-    pub fn new(boundaries: Arc<[u64]>, subdivision: Subdivision) -> Self {
+    pub(crate) fn new(boundaries: Arc<[u64]>, subdivision: Subdivision) -> Self {
         debug_assert!(
             boundaries.windows(2).all(|w| w[0] < w[1]),
             "split boundaries must be strictly increasing"
@@ -92,16 +123,29 @@ impl NaturalSplits {
         }
     }
 
+    /// Create splits after validating that caller-supplied `boundaries` are strictly increasing.
+    pub(crate) fn try_new(boundaries: Arc<[u64]>, subdivision: Subdivision) -> VortexResult<Self> {
+        vortex_ensure!(
+            boundaries.windows(2).all(|w| w[0] < w[1]),
+            "split boundaries must be strictly increasing"
+        );
+
+        Ok(Self {
+            boundaries,
+            subdivision,
+        })
+    }
+
     /// Every split point in ascending order: each boundary, and the points that divide the span
     /// after it.
-    pub fn points(&self) -> impl Iterator<Item = u64> + use<> {
+    pub(crate) fn points(&self) -> impl Iterator<Item = u64> + use<> {
         SplitPoints::after(self.clone(), None)
     }
 
     /// The splits within `row_range` in ascending order, or every split if it is `None`.
     ///
     /// A split that crosses an end of `row_range` is clamped there.
-    pub fn ranges(
+    pub(crate) fn ranges(
         &self,
         row_range: Option<Range<u64>>,
     ) -> impl Iterator<Item = Range<u64>> + Send + use<> {
@@ -188,7 +232,7 @@ impl Iterator for SplitPoints {
 }
 
 /// Attempts to compute split ranges from the given selection.
-pub fn attempt_split_ranges(
+pub(crate) fn attempt_split_ranges(
     selection: &Selection,
     row_range: Option<&Range<u64>>,
 ) -> Option<Vec<Range<u64>>> {
@@ -377,6 +421,13 @@ mod tests {
                 18_446_744_073_709_500_000..u64::MAX,
             ]
         );
+    }
+
+    #[rstest]
+    #[case::duplicate(vec![0, 5, 5, 10])]
+    #[case::unsorted( vec![0, 10, 5])]
+    fn try_new_rejects_non_strictly_increasing_boundaries(#[case] boundaries: Vec<u64>) {
+        assert!(NaturalSplits::try_new(boundaries.into(), Subdivision::Whole).is_err());
     }
 
     fn include(indices: impl IntoIterator<Item = u64>) -> Selection {

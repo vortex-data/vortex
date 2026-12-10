@@ -211,12 +211,9 @@ impl<A: 'static + Send> ScanBuilder<A> {
     /// can compute the boundaries once per file and share them across partitions.
     ///
     /// Takes precedence over [`with_split_by`](Self::with_split_by); boundaries outside the
-    /// scan's row range are clamped during execution. Boundaries must be strictly increasing.
+    /// scan's row range are clamped during execution. Boundaries must be strictly increasing;
+    /// [`prepare`](Self::prepare) rejects invalid boundaries.
     pub fn with_natural_splits(mut self, boundaries: Arc<[u64]>) -> Self {
-        debug_assert!(
-            boundaries.windows(2).all(|w| w[0] < w[1]),
-            "natural split boundaries must be strictly increasing"
-        );
         self.natural_splits = Some(boundaries);
         self
     }
@@ -404,7 +401,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
                 Splits::Ranges(ranges)
             } else if let Some(boundaries) = self.natural_splits {
                 // Caller-supplied full-file boundaries; execution clamps them to the row range.
-                Splits::Natural(NaturalSplits::new(boundaries, Subdivision::Whole))
+                Splits::Natural(NaturalSplits::try_new(boundaries, Subdivision::Whole)?)
             } else {
                 let field_mask = referenced_field_masks(&bound_projection, bound_filter.as_ref())?;
                 let split_range = self

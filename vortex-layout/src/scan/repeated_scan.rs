@@ -223,23 +223,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
         let row_range = intersect_ranges(self.row_range.as_ref(), row_range);
         let row_range = intersect_ranges(row_range.as_ref(), selection_range);
 
-        match &self.splits {
-            Splits::Natural(splits) => Either::Left(splits.ranges(row_range)),
-            Splits::Ranges(ranges) => Either::Right(
-                match row_range {
-                    None => ranges.clone(),
-                    Some(range) => ranges
-                        .iter()
-                        .filter_map(|r| {
-                            let start = cmp::max(r.start, range.start);
-                            let end = cmp::min(r.end, range.end);
-                            (start < end).then_some(start..end)
-                        })
-                        .collect(),
-                }
-                .into_iter(),
-            ),
-        }
+        self.splits.ranges(row_range)
     }
 
     /// The non-empty row masks of the splits within `row_range`, in split order.
@@ -381,8 +365,9 @@ pub(crate) const SPLIT_PREPARE_BATCH: usize = 2048;
 
 /// Prepare split tasks in bounded batches, running refills in CPU tasks off the polling thread.
 ///
-/// The first batch runs on the calling thread, and each subsequent batch is spawned on a CPU task
-/// as soon as the previous batch starts draining so layout walks stay off the polling thread.
+/// The first batch runs on the calling thread and immediately spawns a CPU task for the next
+/// batch; each subsequent batch spawns its successor as it begins draining so layout walks stay
+/// off the polling thread.
 fn prepare_tasks<I>(handle: Handle, mut tasks: I) -> impl Stream<Item = I::Item> + Send + 'static
 where
     I: Iterator + Send + 'static,
