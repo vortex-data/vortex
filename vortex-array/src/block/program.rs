@@ -137,22 +137,22 @@ impl BlockProgram {
         let mut output = BufferMut::<T>::with_capacity_in(len, ctx.allocator().clone());
         let mut changed = OutputValidity::new();
         let dst = cast::uninit_bytes_mut(&mut output.spare_capacity_mut()[..len]);
-        let offset = self.source.block_offset() % BLOCK_LEN;
-        // The source writes its own type into the output's bytes, and a lone op overwrites them
-        // with the output type, which has the same width.
+        // The source writes its own type into the output's bytes, and ops overwrite them in place.
         let source_type = self.types[0];
-        let direct = match self.ops.len() {
-            0 => true,
-            1 => self.in_place(0),
-            _ => false,
-        };
+        let direct = (0..self.ops.len()).all(|i| self.in_place(i));
+        let chunk_len = self.source.output_block_len();
+        vortex_ensure!(
+            chunk_len >= BLOCK_LEN && chunk_len.is_multiple_of(BLOCK_LEN),
+            "BlockSource::output_block_len ({chunk_len}) must be a positive multiple of {BLOCK_LEN}"
+        );
+        let chunk_offset = self.source.block_offset() % chunk_len;
         if direct
             && source_type.byte_width() == size_of::<T>()
             && let Some(source) = self.source.output_source()
         {
             let mut start = 0;
             while start < len {
-                let rows = block_rows(start, len, offset);
+                let rows = chunk_rows(start, len, chunk_offset, chunk_len);
                 let n = rows.len();
                 let bytes = &mut dst[start * size_of::<T>()..rows.end * size_of::<T>()];
                 let address = bytes.as_ptr().cast::<u8>();
@@ -162,41 +162,93 @@ impl BlockProgram {
                     ty: source_type,
                     filled: 0,
                 };
-                let mut window = None;
-                let mut block_validity = BlockValidity::new(validity, start, n, &mut window);
-                let written = source.fill_output(rows.clone(), out, &mut block_validity)?;
-                vortex_ensure!(
-                    written.bytes.as_ptr() == address
-                        && written.bytes.len() == n * size_of::<T>()
-                        && written.ty == source_type,
-                    "source must initialize the supplied output block"
-                );
-                if let [op] = self.ops.as_mut_slice() {
-                    if start == 0 {
-                        trace_op!(record_block_op(
-                            0,
-                            "in_place",
-                            "output",
-                            "output",
-                            source_type,
-                            T::BLOCK_TYPE
-                        ));
-                    }
-                    let span = BlockInOut {
-                        bytes: written.bytes,
-                        len: n,
-                        in_type: source_type,
-                        out_type: T::BLOCK_TYPE,
+                if n <= BLOCK_LEN {
+                    let mut window = None;
+                    let written = {
+                        let mut block_validity =
+                            BlockValidity::new(validity, start, n, &mut window);
+                        source.fill_output(rows.clone(), out, &mut block_validity)?
                     };
-                    let patched = op.process(Block {
-                        values: Values::InPlace(span),
-                        validity: block_validity,
-                        start,
-                    })?;
-                    vortex_ensure_eq!(patched.len, n);
-                    vortex_ensure_eq!(patched.ty, T::BLOCK_TYPE);
+                    vortex_ensure!(
+                        written.bytes.as_ptr() == address
+                            && written.bytes.len() == n * size_of::<T>()
+                            && written.ty == source_type,
+                        "source must initialize the supplied output block"
+                    );
+                    let mut cur_ty = source_type;
+                    for (i, op) in self.ops.iter_mut().enumerate() {
+                        let out_ty = self.types[i + 1];
+                        if start == 0 {
+                            trace_op!(record_block_op(
+                                i, "in_place", "output", "output", cur_ty, out_ty
+                            ));
+                        }
+                        let span = BlockInOut {
+                            bytes: written.bytes,
+                            len: n,
+                            in_type: cur_ty,
+                            out_type: out_ty,
+                        };
+                        let patched = op.process(Block {
+                            values: Values::InPlace(span),
+                            validity: BlockValidity::new(validity, start, n, &mut window),
+                            start,
+                        })?;
+                        vortex_ensure_eq!(patched.len, n);
+                        vortex_ensure_eq!(patched.ty, out_ty);
+                        cur_ty = out_ty;
+                    }
+                    changed.push(validity, start, n, &window);
+                } else {
+                    let mut dummy_window = None;
+                    let mut dummy_validity =
+                        BlockValidity::new(validity, start, 0, &mut dummy_window);
+                    let written = source.fill_output(rows.clone(), out, &mut dummy_validity)?;
+                    vortex_ensure!(
+                        written.bytes.as_ptr() == address
+                            && written.bytes.len() == n * size_of::<T>()
+                            && written.ty == source_type,
+                        "source must initialize the supplied output block"
+                    );
+                    let mut sub = 0;
+                    while sub < n {
+                        let sub_len = (n - sub).min(BLOCK_LEN);
+                        let sub_start = start + sub;
+                        let mut window = None;
+                        let sub_bytes = &mut written.bytes
+                            [sub * size_of::<T>()..(sub + sub_len) * size_of::<T>()];
+                        let mut cur_ty = source_type;
+                        for (i, op) in self.ops.iter_mut().enumerate() {
+                            let out_ty = self.types[i + 1];
+                            if start == 0 && sub == 0 {
+                                trace_op!(record_block_op(
+                                    i, "in_place", "output", "output", cur_ty, out_ty
+                                ));
+                            }
+                            let span = BlockInOut {
+                                bytes: sub_bytes,
+                                len: sub_len,
+                                in_type: cur_ty,
+                                out_type: out_ty,
+                            };
+                            let patched = op.process(Block {
+                                values: Values::InPlace(span),
+                                validity: BlockValidity::new(
+                                    validity,
+                                    sub_start,
+                                    sub_len,
+                                    &mut window,
+                                ),
+                                start: sub_start,
+                            })?;
+                            vortex_ensure_eq!(patched.len, sub_len);
+                            vortex_ensure_eq!(patched.ty, out_ty);
+                            cur_ty = out_ty;
+                        }
+                        changed.push(validity, sub_start, sub_len, &window);
+                        sub += sub_len;
+                    }
                 }
-                changed.push(validity, start, n, &window);
                 start = rows.end;
             }
         } else {
@@ -445,6 +497,10 @@ impl At {
 /// The rows of the block starting at `start`: up to the next multiple of [`BLOCK_LEN`] past
 /// `offset`, so every block lines up with the source's own blocks.
 fn block_rows(start: usize, len: usize, offset: usize) -> Range<usize> {
-    let to_boundary = BLOCK_LEN - (offset + start) % BLOCK_LEN;
+    chunk_rows(start, len, offset, BLOCK_LEN)
+}
+
+fn chunk_rows(start: usize, len: usize, offset: usize, chunk_len: usize) -> Range<usize> {
+    let to_boundary = chunk_len - (offset + start) % chunk_len;
     start..(start + to_boundary).min(len)
 }

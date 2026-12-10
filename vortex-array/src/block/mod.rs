@@ -390,6 +390,14 @@ pub trait BlockSource: Send {
         0
     }
 
+    /// Preferred chunk length for [`OutputBlockSource::fill_output`] when the pipeline writes
+    /// directly into the contiguous output buffer and all ops run in place (for example, a codec's
+    /// native 2048- or 4096-row block size). Sources returning more than [`BLOCK_LEN`] must not
+    /// edit `validity` inside `fill_output`.
+    fn output_block_len(&self) -> usize {
+        BLOCK_LEN
+    }
+
     /// The source's values as a buffer the program may overwrite in place, if the source holds
     /// the only reference to them: a canonical array's own buffer. The program asks at most once,
     /// before any [`fill`](Self::fill), and fills the source no more once it returns `Some`, so a
