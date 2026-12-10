@@ -5,6 +5,7 @@
 
 mod bitpacking;
 mod delta;
+mod elem_lz;
 mod elias_fano;
 mod for_;
 mod pivco;
@@ -21,6 +22,7 @@ mod pco;
 pub(crate) use bitpacking::BITPACKING_V1;
 pub use bitpacking::BitPackingScheme;
 pub use delta::DeltaScheme;
+pub use elem_lz::ElemLZScheme;
 pub use elias_fano::EliasFanoScheme;
 pub(crate) use for_::FOR_V1;
 pub use for_::FoRScheme;

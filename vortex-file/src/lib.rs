@@ -194,6 +194,7 @@ pub fn register_default_encodings(session: &VortexSession) {
     #[cfg(feature = "zstd")]
     vortex_zstd::initialize(session);
 
+    vortex_elem_lz::initialize(session);
     vortex_pco::initialize(session);
     vortex_pivco::initialize(session);
     vortex_pivco_bytes::initialize(session);
