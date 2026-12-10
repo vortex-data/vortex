@@ -6,6 +6,7 @@ mod cast;
 mod compare;
 mod filter;
 mod like;
+pub(crate) mod multi_like;
 mod slice;
 mod take;
 pub(crate) mod uncompressed_size_in_bytes;
