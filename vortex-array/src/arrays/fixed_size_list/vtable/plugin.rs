@@ -79,18 +79,16 @@ impl ArrayPlugin for FixedSizeList {
             vortex_bail!("Expected `DType::FixedSizeList`, got {:?}", dtype);
         };
 
-        let validity = {
-            if children.len() > 2 {
-                vortex_bail!("`FixedSizeList::build` method expected 1 or 2 children")
-            }
-
-            if children.len() == 2 {
-                let validity = children.get(1, &Validity::DTYPE, len)?;
-                Validity::Array(validity)
-            } else {
-                debug_assert_eq!(children.len(), 1);
-                Validity::from(dtype.nullability())
-            }
+        let validity = if children.len() == 1 {
+            Validity::from(dtype.nullability())
+        } else if children.len() == 2 {
+            let validity = children.get(1, &Validity::DTYPE, len)?;
+            Validity::Array(validity)
+        } else {
+            vortex_bail!(
+                "`FixedSizeList::deserialize` expected 1 or 2 children, got {}",
+                children.len()
+            );
         };
 
         let num_elements = len.checked_mul(*list_size as usize).ok_or_else(|| {
@@ -111,5 +109,70 @@ impl ArrayPlugin for FixedSizeList {
             slots,
         ))?
         .into_array())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::LazyLock;
+
+    use vortex_session::VortexSession;
+
+    use crate::ArrayDeserialization;
+    use crate::ArrayPlugin;
+    use crate::ArrayRef;
+    use crate::IntoArray;
+    use crate::VTable;
+    use crate::arrays::BoolArray;
+    use crate::arrays::FixedSizeList;
+    use crate::arrays::PrimitiveArray;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability;
+    use crate::dtype::PType;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn test_deserialize_rejects_empty_children() {
+        let dtype = DType::FixedSizeList(
+            Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
+            2,
+            Nullability::NonNullable,
+        );
+        let children: Vec<ArrayRef> = Vec::new();
+        let err = ArrayPlugin::deserialize(
+            &FixedSizeList,
+            ArrayDeserialization::new(VTable::id(&FixedSizeList), &dtype, 0, &[], &[], &children),
+            &SESSION,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("expected 1 or 2 children, got 0"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_deserialize_rejects_too_many_children() {
+        let dtype = DType::FixedSizeList(
+            Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
+            2,
+            Nullability::Nullable,
+        );
+        let elements = PrimitiveArray::from_iter([1i32, 2]).into_array();
+        let validity = BoolArray::from_iter([true]).into_array();
+        let extra = BoolArray::from_iter([true]).into_array();
+        let children = vec![elements, validity, extra];
+        let err = ArrayPlugin::deserialize(
+            &FixedSizeList,
+            ArrayDeserialization::new(VTable::id(&FixedSizeList), &dtype, 1, &[], &[], &children),
+            &SESSION,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("expected 1 or 2 children, got 3"),
+            "unexpected error: {err}"
+        );
     }
 }
