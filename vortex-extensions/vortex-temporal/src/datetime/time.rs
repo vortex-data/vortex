@@ -172,7 +172,7 @@ mod tests {
     use rstest::rstest;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::Nullable;
-    use vortex_array::dtype::extension::ExtDTypePlugin;
+    use vortex_array::dtype::extension::ExtPlugin;
     use vortex_array::scalar::PValue;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;

@@ -464,7 +464,7 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
     use vortex_array::dtype::extension::ExtDType;
-    use vortex_array::dtype::extension::ExtDTypePlugin;
+    use vortex_array::dtype::extension::ExtPlugin;
     use vortex_array::dtype::extension::ExtVTable;
     use vortex_array::dtype::proto::dtype as pb;
     use vortex_array::dtype::proto::dtype::d_type::DtypeType;
