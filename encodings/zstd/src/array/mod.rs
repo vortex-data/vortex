@@ -896,6 +896,23 @@ impl DecompressedSlice {
         Ok(from..to)
     }
 
+    /// Views over exactly this slice's values, along with the data buffers they reference.
+    ///
+    /// Only the region from [`Self::value_byte_range`] is walked, so neither the views nor the
+    /// buffers cover the values the decompressed frames hold on either side of the slice.
+    fn value_views(&self) -> VortexResult<(Vec<ByteBuffer>, Buffer<BinaryView>)> {
+        let n_values = self.value_range()?.len();
+        let value_bytes = self.bytes.slice(self.value_byte_range()?);
+        let (buffers, views) = try_reconstruct_views(&value_bytes, 0, MAX_BUFFER_LEN)?;
+        vortex_ensure_eq!(
+            views.len(),
+            n_values,
+            "Corrupt zstd metadata: the decompressed frames must hold one value per valid row of \
+             the slice"
+        );
+        Ok((buffers, views))
+    }
+
     /// The length-prefixed region of `bytes` holding exactly this slice's values, along with the
     /// total size of those values once the length prefixes are dropped.
     fn value_bytes(&self) -> VortexResult<(&[u8], usize)> {
@@ -1679,9 +1696,7 @@ impl ZstdData {
             DType::Binary(_) | DType::Utf8(_) => {
                 match slice.validity.execute_mask(slice.n_rows, ctx)?.indices() {
                     AllOr::All => {
-                        let (buffers, all_views) =
-                            try_reconstruct_views(&slice.bytes, 0, MAX_BUFFER_LEN)?;
-                        let valid_views = slice_views(&all_views, slice.value_range()?)?;
+                        let (buffers, valid_views) = slice.value_views()?;
 
                         // SAFETY: we properly construct the views inside `reconstruct_views`
                         Ok(unsafe {
@@ -1700,9 +1715,7 @@ impl ZstdData {
                     )
                     .into_array()),
                     AllOr::Some(valid_indices) => {
-                        let (buffers, all_views) =
-                            try_reconstruct_views(&slice.bytes, 0, MAX_BUFFER_LEN)?;
-                        let valid_views = slice_views(&all_views, slice.value_range()?)?;
+                        let (buffers, valid_views) = slice.value_views()?;
 
                         let mut views = BufferMut::<BinaryView>::zeroed(slice.n_rows);
                         for (view, index) in valid_views.into_iter().zip_eq(valid_indices) {
