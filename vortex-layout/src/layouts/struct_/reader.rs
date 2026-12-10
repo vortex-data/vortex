@@ -703,6 +703,21 @@ impl LayoutReader for StructReader {
         }
     }
 
+    fn exact_row_count(
+        &self,
+        expr: &BoundExpression,
+    ) -> VortexResult<Option<futures::future::BoxFuture<'static, VortexResult<u64>>>> {
+        if self.dtype().is_nullable() {
+            return Ok(None);
+        }
+        match &*self.partition_expr(expr, PartitionMode::Exact)? {
+            Partitioned::Single(name, partition) => {
+                self.field_reader(name)?.exact_row_count(partition)
+            }
+            Partitioned::Multi(_) => Ok(None),
+        }
+    }
+
     fn projection_evaluation(
         &self,
         row_range: &Range<u64>,

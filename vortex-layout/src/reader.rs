@@ -362,6 +362,15 @@ pub trait LayoutReader: 'static + Send + Sync {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<ArrayFuture>;
+
+    /// If this reader can answer the exact count of rows matching `expr` across `0..self.row_count()`
+    /// directly from an exact index without scanning data chunks, returns a future yielding that count.
+    fn exact_row_count(
+        &self,
+        _expr: &BoundExpression,
+    ) -> VortexResult<Option<BoxFuture<'static, VortexResult<u64>>>> {
+        Ok(None)
+    }
 }
 
 /// Future resolving to a projected Vortex array.

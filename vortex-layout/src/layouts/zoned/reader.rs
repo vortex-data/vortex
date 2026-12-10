@@ -238,6 +238,13 @@ impl LayoutReader for ZonedReader {
         self.data_child()?.filter_evaluation(row_range, expr, mask)
     }
 
+    fn exact_row_count(
+        &self,
+        expr: &BoundExpression,
+    ) -> VortexResult<Option<BoxFuture<'static, VortexResult<u64>>>> {
+        self.data_child()?.exact_row_count(expr)
+    }
+
     fn projection_evaluation(
         &self,
         row_range: &Range<u64>,

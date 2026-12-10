@@ -102,9 +102,12 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 pub use self::index::BuiltIndex;
+pub use self::index::CustomIndexPlan;
+pub use self::index::CustomProber;
 pub use self::index::IndexBuilder;
 pub use self::index::IndexExactness;
 pub use self::index::IndexId;
+pub use self::index::IndexProbeContext;
 pub use self::index::IndexQueryPlan;
 pub use self::index::IndexVTable;
 pub use self::index::IndexVTableRef;
