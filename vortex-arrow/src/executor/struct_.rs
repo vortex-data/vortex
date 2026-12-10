@@ -178,9 +178,6 @@ fn create_from_fields(
             )?))
         }
         Err(names) => {
-            // No target fields specified - use preferred types for each child. The inferred field
-            // is what carries any `ARROW:extension:name` metadata, which the executed array's bare
-            // `DataType` cannot, so build the child fields from it rather than from the array.
             let mut arrow_arrays = Vec::with_capacity(vortex_fields.len());
             let mut arrow_fields = Vec::with_capacity(vortex_fields.len());
             for (name, vx_field) in names.iter().zip_eq(vortex_fields.iter()) {
@@ -194,8 +191,7 @@ fn create_from_fields(
                 let arrow_array = vx_field
                     .clone()
                     .execute_arrow_with_options(target, options, ctx)?;
-                // The executed array is authoritative for the physical type; only the metadata and
-                // ordered flag are taken from the inferred field.
+                // Only the Field carries extension metadata and dictionary ordering.
                 arrow_fields.push(Arc::new(
                     Field::new(
                         name.as_ref(),

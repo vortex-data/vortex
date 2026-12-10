@@ -9,7 +9,7 @@ use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::DictionaryArray;
 use arrow_array::LargeStringArray;
 use arrow_array::StringArray;
-use arrow_array::StringViewArray;
+use arrow_array::builder::StringViewBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt32Type;
 use arrow_schema::DataType;
@@ -61,7 +61,10 @@ pub(crate) fn enum_arrow_field(name: &str, nullability: Nullability) -> Field {
     .with_dict_is_ordered(true)
 }
 
-/// Imports an ordered string dictionary as an enum with the same codes and variant order.
+/// Imports an ordered string dictionary without renumbering variants.
+///
+/// Arrow validates live keys against the dictionary. If the field is non-nullable, null keys
+/// become code zero and the enum dtype requires at least one variant.
 pub(crate) fn import_ordered_dictionary(
     array: &dyn Array,
     field: &Field,
@@ -114,9 +117,22 @@ pub(crate) fn export_ordered_dictionary(
 
     let variants = metadata.variants();
     let values: ArrowArrayRef = match values_type.as_ref() {
-        DataType::Utf8 => Arc::new(StringArray::from_iter_values(variants)),
+        DataType::Utf8 => {
+            let byte_len = metadata.variants().map(str::len).sum::<usize>();
+            vortex_ensure!(
+                i32::try_from(byte_len).is_ok(),
+                "Arrow Utf8 dictionary values must fit in i32 offsets, got {byte_len} bytes; use LargeUtf8"
+            );
+            Arc::new(StringArray::from_iter_values(variants))
+        }
         DataType::LargeUtf8 => Arc::new(LargeStringArray::from_iter_values(variants)),
-        DataType::Utf8View => Arc::new(StringViewArray::from_iter_values(variants)),
+        DataType::Utf8View => {
+            let mut builder = StringViewBuilder::with_capacity(variants.len());
+            for variant in variants {
+                builder.try_append_value(variant)?;
+            }
+            Arc::new(builder.finish())
+        }
         values_type => vortex_bail!(
             "vortex.enum must export to an Arrow dictionary of Utf8, LargeUtf8, or Utf8View \
              values, got {values_type}"
@@ -195,7 +211,14 @@ mod tests {
     use arrow_buffer::OffsetBuffer;
     use arrow_schema::Field;
     use rstest::rstest;
+    use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::ExtensionArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::extension::ExtDType;
+    use vortex_enum::Enum;
+    use vortex_enum::EnumMetadata;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
@@ -243,6 +266,21 @@ mod tests {
             .arrow()
             .from_arrow_array(dict, &field);
         assert!(result.is_err_and(|err| err.to_string().contains(message)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_export_rejects_code_outside_variants() -> VortexResult<()> {
+        let dtype =
+            ExtDType::<Enum>::try_new(EnumMetadata::try_new(["a"])?, Nullability::NonNullable)?
+                .erased();
+        let codes = PrimitiveArray::from_iter([1u32]).into_array();
+        let array = ExtensionArray::try_new(dtype, codes)?;
+        let session = VortexSession::empty();
+
+        let result = array.execute_arrow(None, &mut session.create_execution_ctx());
+        assert!(result.is_err_and(|err| err.to_string().contains("Invalid dictionary key")));
 
         Ok(())
     }
