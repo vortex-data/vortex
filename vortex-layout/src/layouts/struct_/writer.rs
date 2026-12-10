@@ -35,9 +35,7 @@ use vortex_error::vortex_bail;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
-use vortex_utils::aliases::DefaultHashBuilder;
 use vortex_utils::aliases::hash_map::HashMap;
-use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::LayoutRef;
 use crate::LayoutStrategy;
@@ -119,12 +117,7 @@ impl LayoutStrategy for StructStrategy {
             vortex_bail!("StructStrategy can only write struct-typed streams, got {dtype}");
         };
 
-        // Check for unique field names at write time.
-        if HashSet::<_, DefaultHashBuilder>::from_iter(struct_dtype.names().iter()).len()
-            != struct_dtype.names().len()
-        {
-            vortex_bail!("StructLayout must have unique field names");
-        }
+        StructLayout::validate_field_names(struct_dtype)?;
         let is_nullable = dtype.is_nullable();
 
         // Optimization: when there are no fields, don't spawn any work and just write a trivial

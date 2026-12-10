@@ -14,6 +14,7 @@ pub mod writer;
 
 use std::sync::Arc;
 
+use itertools::Itertools;
 use reader::StructReader;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Field;
@@ -191,8 +192,17 @@ impl Layout<Struct> {
         let fields = dtype
             .as_struct_fields_opt()
             .ok_or_else(|| vortex_err!("Expected struct dtype"))?;
+        Self::validate_field_names(fields)?;
         let expected = fields.nfields() + usize::from(dtype.is_nullable());
         vortex_ensure_eq!(nchildren, expected);
+        Ok(())
+    }
+
+    /// The reader addresses fields by name, so a struct layout requires unique field names.
+    fn validate_field_names(fields: &StructFields) -> VortexResult<()> {
+        if let Some(name) = fields.names().iter().duplicates().next() {
+            vortex_bail!("StructLayout must have unique field names, but {name} repeats");
+        }
         Ok(())
     }
 
@@ -214,11 +224,15 @@ impl Layout<Struct> {
 mod tests {
     use vortex_array::dtype::FieldName;
     use vortex_array::dtype::PType;
+    use vortex_array::flatbuffers::WriteFlatBufferExt;
     use vortex_session::registry::ReadContext;
 
     use super::*;
+    use crate::LayoutContext;
+    use crate::layout_from_flatbuffer;
     use crate::layouts::flat::FlatLayout;
     use crate::segments::SegmentId;
+    use crate::session::LayoutSession;
 
     fn flat_child(dtype: DType, segment: u32) -> LayoutRef {
         FlatLayout::new(3, dtype, SegmentId::from(segment), ReadContext::new([])).into_layout()
@@ -283,6 +297,43 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn deserialize_rejects_duplicate_field_names() -> VortexResult<()> {
+        let session = VortexSession::empty().with::<LayoutSession>();
+        let i64 = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let layout = StructLayout::new(
+            3,
+            DType::Struct(
+                StructFields::from_iter([("a", i64.clone()), ("b", i64.clone())]),
+                Nullability::NonNullable,
+            ),
+            vec![flat_child(i64.clone(), 0), flat_child(i64.clone(), 1)],
+        )
+        .into_layout();
+        let layout_ctx = LayoutContext::empty();
+        let flatbuffer = layout
+            .flatbuffer_writer(&layout_ctx, &session)
+            .write_flatbuffer_bytes()?;
+
+        let duplicate_names = DType::Struct(
+            StructFields::from_iter([("a", i64), ("a", DType::Utf8(Nullability::NonNullable))]),
+            Nullability::NonNullable,
+        );
+        let error = layout_from_flatbuffer(
+            flatbuffer,
+            &duplicate_names,
+            &ReadContext::new(layout_ctx.to_ids()),
+            &ReadContext::new([]),
+            &session,
+        )
+        .expect_err("a struct layout with duplicate field names is invalid");
+        assert!(
+            error.to_string().contains("unique field names"),
+            "unexpected error: {error}"
+        );
         Ok(())
     }
 }
