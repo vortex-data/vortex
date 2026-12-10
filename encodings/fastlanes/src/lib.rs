@@ -29,6 +29,7 @@
 
 pub use bitpacking::*;
 pub use delta::*;
+pub use for_::compute::aggregate::sum_i64_at_indices;
 pub use for_::*;
 pub use rle::*;
 use vortex_array::ExecutionCtx;
@@ -53,6 +54,7 @@ pub const FL_CHUNK_SIZE: usize = 1024;
 use bitpacking::compute::aggregate::BitPackedAggregateKernel;
 use bitpacking::compute::is_constant::BitPackedIsConstantKernel;
 use delta::compute::is_constant::DeltaIsConstantKernel;
+use for_::compute::aggregate::FoRAggregateKernel;
 use for_::compute::is_constant::FoRIsConstantKernel;
 use for_::compute::is_sorted::FoRIsSortedKernel;
 use vortex_aggregates::is_constant::IsConstant;
@@ -101,6 +103,21 @@ pub fn initialize(session: &VortexSession) {
         Delta.id(),
         Some(IsConstant.id()),
         &DeltaIsConstantKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        FoR.id(),
+        Some(Sum.id()),
+        &FoRAggregateKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        FoR.id(),
+        Some(Max.id()),
+        &FoRAggregateKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        FoR.id(),
+        Some(Min.id()),
+        &FoRAggregateKernel,
     );
     session.aggregate_fns().register_aggregate_kernel(
         FoR.id(),
