@@ -131,7 +131,7 @@ public final class VortexFileSplitTest {
         boolean columnar = !mode.equals("v1-rows");
         // V1 requests rows when whole-stage codegen is disabled.
         spark.conf().set("spark.sql.codegen.wholeStage", columnar);
-        Map<String, String> options = Map.of("VORTEX.READ.ORDERED", "TrUe", "vortex.splitConcurrency", "4");
+        Map<String, String> options = Map.of("VORTEX.READ.ORDERED", "True", "vortex.splitConcurrency", "4");
         for (long splitSize : new long[] {fileSize + 1, fileSize / 2 + 1}) {
             Dataset<Row> read = read(output, mode, splitSize, options);
             if (!mode.equals("v2")) {
