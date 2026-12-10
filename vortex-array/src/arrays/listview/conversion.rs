@@ -134,7 +134,7 @@ pub fn list_from_list_view(
 
     let source_ptype = zctl_array.offsets().dtype().as_ptype();
     let target_ptype = source_ptype.widen_for_non_negative(final_offset as u64);
-    let offsets = if target_ptype != source_ptype {
+    let zctl_offsets = if target_ptype != source_ptype {
         zctl_array
             .offsets()
             .cast(DType::Primitive(target_ptype, Nullability::NonNullable))?
@@ -143,7 +143,7 @@ pub fn list_from_list_view(
     };
 
     let list_offsets = match_each_integer_ptype!(target_ptype, |O| {
-        build_list_offsets_from_list_view::<O>(offsets, final_offset, ctx)
+        build_list_offsets_from_list_view::<O>(zctl_offsets, final_offset, ctx)
     });
 
     // SAFETY: Because the shape of the `ListViewArray` is zero-copyable to a `ListArray`, we
@@ -160,26 +160,26 @@ pub fn list_from_list_view(
 
 // TODO(connor)[ListView]: We can optimize this by always keeping extra memory in `ListViewArray`
 // offsets for an `n+1`th offset.
-/// Builds a `ListArray` offsets array of length `n + 1` by copying `offsets` and appending
+/// Builds a `ListArray` offsets array of length `n + 1` by copying `zctl_offsets` and appending
 /// `final_offset`.
 fn build_list_offsets_from_list_view<O: IntegerPType>(
-    offsets: ArrayRef,
+    zctl_offsets: ArrayRef,
     final_offset: usize,
     ctx: &mut ExecutionCtx,
 ) -> ArrayRef {
-    let len = offsets.len();
+    let len = zctl_offsets.len();
     let mut offsets_builder =
         PrimitiveBuilder::<O>::with_capacity_in(Nullability::NonNullable, len + 1, ctx.allocator());
     let mut offsets_range = offsets_builder.uninit_range(len + 1);
 
-    let offsets = offsets
+    let zctl_offsets = zctl_offsets
         .execute::<PrimitiveArray>(ctx)
         .vortex_expect("list view offsets must be primitive after rebuild");
-    let offsets_slice = offsets.as_slice::<O>();
-    debug_assert!(offsets_slice.is_sorted());
+    let zctl_offsets_slice = zctl_offsets.as_slice::<O>();
+    debug_assert!(zctl_offsets_slice.is_sorted());
 
     // Copy the existing n offsets and append the final offset.
-    offsets_range.copy_from_slice(0, offsets_slice);
+    offsets_range.copy_from_slice(0, zctl_offsets_slice);
 
     let final_offset = O::from_usize(final_offset)
         .vortex_expect("final_offset fits in target_ptype established by widen_for_non_negative");
