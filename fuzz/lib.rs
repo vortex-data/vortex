@@ -39,7 +39,7 @@ const FUZZ_EDITIONS: [vortex::editions::EditionId; 3] = [
 pub fn init_tracing() {
     let fmt = tracing_subscriber::fmt::format()
         .with_ansi(false)
-        .without_time() // CI prepends timestamps
+        .without_time()
         .compact();
     let level = std::env::var("RUST_LOG")
         .map(|v| LevelFilter::from_str(v.as_str()).unwrap())

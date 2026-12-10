@@ -2,25 +2,19 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Fuzz harness for the vortex-row byte encoder.
-//!
 //! Property: comparing two encoded row keys as byte strings yields the same ordering as a
-//! logical tuple comparison of the row values under the configured [`RowSortField`]s. This
-//! must hold across keys produced by *separate* encode calls over different chunks of the
-//! same logical columns — chunks compress to different physical layouts (e.g. decimal value
-//! widths), and sort/top-k operators compare keys across chunks.
+//! logical tuple comparison of the row values under the configured [`RowSortField`]s.
 
 #![no_main]
 #![expect(clippy::unwrap_used)]
 #![allow(clippy::use_debug)]
 
 use std::cmp::Ordering;
-use std::str::FromStr;
 
 use arbitrary::Arbitrary;
 use arbitrary::Unstructured;
 use libfuzzer_sys::Corpus;
 use libfuzzer_sys::fuzz_target;
-use tracing::level_filters::LevelFilter;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
@@ -49,6 +43,7 @@ use vortex_fuzz::SESSION;
 use vortex_fuzz::array::CompressorStrategy;
 use vortex_fuzz::array::arbitrary_array;
 use vortex_fuzz::array::compress_array;
+use vortex_fuzz::init_tracing;
 use vortex_row::RowSortField;
 use vortex_row::compute_row_sizes;
 use vortex_row::convert_columns;
@@ -438,18 +433,7 @@ fn row_keys(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<RowKey
 }
 
 fuzz_target!(
-    init: {
-        let fmt = tracing_subscriber::fmt::format()
-            .with_ansi(false) // Colour output is messed up in raw logs
-            .without_time() // We run fuzzer in CI which prepends timestamps
-            .compact();
-        let level = std::env::var("RUST_LOG").map(
-            |v| LevelFilter::from_str(v.as_str()).unwrap()).unwrap_or(LevelFilter::INFO);
-        tracing_subscriber::fmt()
-            .event_format(fmt)
-            .with_max_level(level)
-            .init();
-    },
+    init: init_tracing(),
     |input: FuzzRowEncode| -> Corpus {
     match run_row_encode(input) {
         Ok(true) => Corpus::Keep,

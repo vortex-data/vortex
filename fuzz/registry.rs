@@ -77,7 +77,7 @@ impl Registry {
         self.types.push((checked(weight), dtype, None));
     }
 
-    /// Add a type and a non-null value generator from entropy.
+    /// Add a type and a value generator from entropy.
     /// Register for dtypes whose random values are mostly invalid.
     fn add_type_value(&mut self, weight: Weight, dtype: NewDType, value: NewValue) {
         self.types.push((checked(weight), dtype, Some(value)));
@@ -172,7 +172,7 @@ fn register(registry: &mut Registry) {
     enum_::register(registry);
 }
 
-fn random_scalar(u: &mut Unstructured, dtype: &DType) -> AResult<Scalar> {
+fn random_scalar(u: &mut Unstructured<'_>, dtype: &DType) -> AResult<Scalar> {
     enum_::random_scalar(u, dtype).or_else(|_| random_scalar_base(u, dtype))
 }
 
@@ -593,7 +593,7 @@ mod enum_ {
         }
     }
 
-    fn enum_value(u: &mut Unstructured, dtype: &DType) -> AResult<Option<Scalar>> {
+    fn enum_value(u: &mut Unstructured<'_>, dtype: &DType) -> AResult<Option<Scalar>> {
         let Some(ext_dtype) = dtype.as_extension_opt() else {
             return Ok(None);
         };
