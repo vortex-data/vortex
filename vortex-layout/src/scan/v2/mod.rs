@@ -6,6 +6,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use futures::FutureExt;
 use vortex_array::dtype::DType;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -26,6 +27,9 @@ use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
 
 use crate::LayoutRef;
+use crate::layouts::variant::contains_variant;
+use crate::layouts::variant::load_variant_dtypes;
+use crate::scan::scan_builder::referenced_field_masks;
 use crate::segments::SegmentSource;
 
 // Match the scan executor's row grid so byte partitions and scan chunks stay aligned.
@@ -161,13 +165,33 @@ impl ScanBuilder {
         self.into_scan_builder().prepare()
     }
 
+    /// Loads any out-of-band layout schemas (such as shredded Variant dtypes) and prepares the scan.
+    pub async fn prepare_async(self) -> VortexResult<PreparedScan> {
+        self.into_scan_builder().prepare_async().await
+    }
+
     fn into_scan_builder(self) -> EngineScanBuilder {
+        let prepare_io = contains_variant(self.file.layout.dtype()).then(|| {
+            let layout = Arc::clone(&self.file.layout);
+            let segments = Arc::clone(&self.file.segments);
+            let session = self.session.clone();
+            let projection = self.projection.clone();
+            let filter = self.filter.clone();
+            async move {
+                let masks = referenced_field_masks(&projection, filter.as_ref())?;
+                load_variant_dtypes(&layout, &masks, segments.as_ref(), &session).await
+            }
+            .boxed()
+        });
         let mut builder = EngineScanBuilder::new(self.session, self.file)
             .with_projection(self.projection)
             .with_some_filter(self.filter)
             .with_selection(self.selection)
             .with_row_offset(self.row_offset)
             .with_skip_unselective_dynamic(self.skip_unselective_dynamic);
+        if let Some(io) = prepare_io {
+            builder = builder.with_prepare_io(io);
+        }
         if let Some(rows) = self.row_range {
             builder = builder.with_row_range(rows);
         }

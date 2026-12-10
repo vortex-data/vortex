@@ -22,6 +22,7 @@ use vortex_array::arrays::variant::decode_unshredded_storage;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
+use vortex_array::flatbuffers::WriteFlatBufferExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -122,18 +123,38 @@ impl LayoutStrategy for VariantStrategy {
                     // A run may write statistics at EOF. Keep it running while later runs consume
                     // their input sequence IDs so an earlier writer can finish.
                     writers.push(session.handle().spawn_nested(move |_| async move {
-                        let layout = writer
-                            .write_stream(ctx, sink, input, run_eof, &session)
-                            .await?;
                         match schema {
                             Some(Shredding {
                                 dtype: shredded,
                                 complete,
-                            }) => Ok(VariantLayout::from_storage(
-                                dtype, shredded, &layout, complete,
-                            )?
-                            .into_layout()),
-                            None => VortexResult::Ok(layout),
+                            }) => {
+                                let (storage_eof, dtype_eof) = run_eof.split();
+                                let layout = writer
+                                    .write_stream(
+                                        ctx,
+                                        Arc::clone(&sink),
+                                        input,
+                                        storage_eof,
+                                        &session,
+                                    )
+                                    .await?;
+                                let buffer = shredded.write_flatbuffer_bytes()?.into_inner();
+                                let dtype_segment =
+                                    sink.write(dtype_eof.downgrade(), vec![buffer]).await?;
+                                Ok(VariantLayout::from_storage(
+                                    dtype,
+                                    shredded,
+                                    dtype_segment,
+                                    &layout,
+                                    complete,
+                                )?
+                                .into_layout())
+                            }
+                            None => {
+                                writer
+                                    .write_stream(ctx, sink, input, run_eof, &session)
+                                    .await
+                            }
                         }
                     }));
                     &active.insert((shredding, sender)).1
