@@ -205,41 +205,24 @@ impl ScalarFnVTable for Select {
         selection: &FieldSelection,
         node: &T,
     ) -> VortexResult<Option<T>> {
-        let child_struct = node.child(0);
-        let struct_dtype = child_struct.node_dtype()?;
-        let struct_nullability = struct_dtype.nullability();
-        let struct_fields = struct_dtype.as_struct_fields_opt().ok_or_else(|| {
-            vortex_err!(
-                "Select child must return a struct dtype, however it was a {}",
-                struct_dtype
-            )
-        })?;
-        if !selection
-            .normalize_to_included_fields(struct_fields.names())?
-            .is_empty()
-        {
+        let child = node.child(0);
+        let dtype = child.node_dtype()?;
+        let names = dtype.as_struct_fields().names();
+        if !selection.normalize_to_included_fields(names)?.is_empty() {
             return Ok(None);
         }
 
-        // An empty selection reads only the input's row validity. Express it separately from the
-        // empty pack so a layout reader can read just the validity. As a reduction, this also
-        // applies to arrays before their input is optimized or executed.
-        let empty_struct = node.new_node(
-            Pack.bind(PackOptions {
-                names: FieldNames::empty(),
-                nullability: struct_nullability,
-            }),
-            &[],
-        )?;
-        if !struct_nullability.is_nullable() {
-            return Ok(Some(empty_struct));
+        let nullability = dtype.nullability();
+        let names = FieldNames::empty();
+        let options = PackOptions { names, nullability };
+        let empty = node.new_node(Pack.bind(options), &[])?;
+        if !nullability.is_nullable() {
+            return Ok(Some(empty));
         }
 
-        let validity = is_not_null_node(&child_struct)?;
-        Ok(Some(node.new_node(
-            Mask.bind(EmptyOptions),
-            &[empty_struct, validity],
-        )?))
+        let validity = is_not_null_node(&child)?;
+        let mask = Mask.bind(EmptyOptions);
+        Ok(Some(node.new_node(mask, &[empty, validity])?))
     }
 
     fn simplify<T: ReduceNode>(
@@ -259,9 +242,8 @@ impl ScalarFnVTable for Select {
         })?;
 
         let included_fields = selection.normalize_to_included_fields(struct_fields.names())?;
-
-        // `reduce` rewrites an empty selection for both expressions and arrays.
         if included_fields.is_empty() {
+            // reduce handles this case
             return Ok(None);
         }
 

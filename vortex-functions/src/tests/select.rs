@@ -267,20 +267,15 @@ fn select_reduces_below_mask() -> VortexResult<()> {
     Ok(())
 }
 
-/// An empty selection from a non-nullable struct does not evaluate its input, before or after
-/// optimization, so an input that would fail to evaluate does not fail the selection.
 #[test]
-fn empty_selection_of_non_nullable_struct_skips_input() -> VortexResult<()> {
-    let input = StructArray::try_new(
-        FieldNames::from(["a"]),
-        vec![buffer![0i32, 1, 2].into_array()],
-        3,
-        Validity::AllInvalid,
-    )?
-    .into_array();
-    let non_nullable = DType::struct_([("a", I32)], Nullability::NonNullable);
-    let selection = select_exclude(["a"], cast(root(), non_nullable)).bind(input.dtype())?;
-    let expected = StructArray::try_new(FieldNames::empty(), vec![], 3, Validity::NonNullable)?;
+fn empty_selection_of_non_nullable() -> VortexResult<()> {
+    let names = FieldNames::from(["a"]);
+    let field = ConstantArray::new(false, 1);
+    let fields = vec![field.into_array()];
+    let input = StructArray::try_new(names, fields, 1, Validity::AllInvalid)?.into_array();
+    let dtype = DType::struct_([("a", I32)], Nullability::NonNullable);
+    let selection = select_exclude(["a"], cast(root(), dtype)).bind(input.dtype())?;
+    let expected = StructArray::try_new(FieldNames::empty(), vec![], 1, Validity::NonNullable)?;
 
     let mut ctx = SESSION.create_execution_ctx();
     assert_arrays_eq!(input.clone().apply_bound(&selection)?, expected, &mut ctx);
