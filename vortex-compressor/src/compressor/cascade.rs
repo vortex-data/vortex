@@ -297,7 +297,7 @@ impl CascadingCompressor {
             }
             Canonical::List(list_view_array) => {
                 // A single-row `ListView` is always contiguous, so converting it to `List` trims
-                // unreferenced elements and keeps `core2025.05.0` compatibility.
+                // unreferenced elements.
                 if list_view_array.is_zero_copy_to_list()
                     || list_view_array.len() <= 1
                     || list_view_array.elements().is_empty()
