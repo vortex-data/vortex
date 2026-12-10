@@ -10,6 +10,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
+use crate::ArrayContext;
 use crate::ArrayRef;
 use crate::array::ArrayId;
 use crate::buffer::BufferHandle;
@@ -161,6 +162,19 @@ pub trait ArrayPlugin: 'static + Send + Sync {
         array: &ArrayRef,
         session: &VortexSession,
     ) -> VortexResult<Option<ArraySerialization>>;
+
+    /// Serialize `array` to its wire representation with access to `ctx`.
+    ///
+    /// The default implementation delegates to [`serialize`](Self::serialize). Plugins whose wire
+    /// representation depends on the permitted array encodings in `ctx` can override this method.
+    fn serialize_with_context(
+        &self,
+        array: &ArrayRef,
+        _ctx: &ArrayContext,
+        session: &VortexSession,
+    ) -> VortexResult<Option<ArraySerialization>> {
+        self.serialize(array, session)
+    }
 
     /// Deserialize one recognized wire representation into the current in-memory array.
     ///

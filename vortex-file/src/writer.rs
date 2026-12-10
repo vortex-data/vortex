@@ -31,6 +31,7 @@ use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::arrays::FixedSizeBinary;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
+use vortex_array::dtype::session::DTypeSessionExt;
 use vortex_array::iter::ArrayIterator;
 use vortex_array::iter::ArrayIteratorExt;
 use vortex_array::session::ArraySessionExt;
@@ -497,6 +498,7 @@ impl VortexWriteOptions {
         let (footer_buffers, metadata, approx_byte_size) = footer
             .clone()
             .into_serializer(&self.session)
+            .with_array_context(ctx.array_ctx().clone())
             .with_layout_context(new_layout_context(&self.session, enforce_editions))
             .with_metadata_segments(metadata)
             .with_offset(write.position())
@@ -614,34 +616,57 @@ fn edition_filter(session: &VortexSession, kind: ComponentKind) -> HashSet<Id> {
 /// Validate edition-gated dtypes nested in the file schema.
 fn validate_dtype_editions(session: &VortexSession, dtype: &DType) -> VortexResult<()> {
     let allowed_dtype_ids = edition_filter(session, ComponentKind::DType);
+    let array_ctx = new_array_context(session, true);
 
     // Even a constant may carry this dtype without using the FixedSizeBinary array encoding.
-    let allow_fixed_size_binary = session
-        .enabled_component_ids(ComponentKind::Array)
-        .contains(&FixedSizeBinary.id());
+    let allow_fixed_size_binary = array_ctx.permits(&FixedSizeBinary.id());
 
     fn validate(
         dtype: &DType,
         allowed: &HashSet<Id>,
         allow_fixed_size_binary: bool,
+        array_ctx: &ArrayContext,
+        session: &VortexSession,
     ) -> VortexResult<()> {
         match dtype {
-            DType::List(element, _) | DType::FixedSizeList(element, ..) => {
-                validate(element, allowed, allow_fixed_size_binary)
-            }
+            DType::List(element, _) | DType::FixedSizeList(element, ..) => validate(
+                element,
+                allowed,
+                allow_fixed_size_binary,
+                array_ctx,
+                session,
+            ),
             DType::Map(map, _) => {
-                validate(&map.key_dtype(), allowed, allow_fixed_size_binary)?;
-                validate(&map.value_dtype(), allowed, allow_fixed_size_binary)
+                validate(
+                    &map.key_dtype(),
+                    allowed,
+                    allow_fixed_size_binary,
+                    array_ctx,
+                    session,
+                )?;
+                validate(
+                    &map.value_dtype(),
+                    allowed,
+                    allow_fixed_size_binary,
+                    array_ctx,
+                    session,
+                )
             }
             DType::Struct(fields, _) => {
                 for field in fields.fields() {
-                    validate(&field, allowed, allow_fixed_size_binary)?;
+                    validate(&field, allowed, allow_fixed_size_binary, array_ctx, session)?;
                 }
                 Ok(())
             }
             DType::Union(variants, _) => {
                 for variant in variants.variants() {
-                    validate(&variant, allowed, allow_fixed_size_binary)?;
+                    validate(
+                        &variant,
+                        allowed,
+                        allow_fixed_size_binary,
+                        array_ctx,
+                        session,
+                    )?;
                 }
                 Ok(())
             }
@@ -652,7 +677,21 @@ fn validate_dtype_editions(session: &VortexSession, dtype: &DType) -> VortexResu
                         extension.id()
                     );
                 }
-                validate(extension.storage_dtype(), allowed, allow_fixed_size_binary)
+                let wire_storage = session
+                    .dtypes()
+                    .registry()
+                    .get(&extension.id())
+                    .map(|plugin| plugin.serialize_storage_dtype(extension, array_ctx));
+                let storage_dtype = wire_storage
+                    .as_ref()
+                    .unwrap_or_else(|| extension.storage_dtype());
+                validate(
+                    storage_dtype,
+                    allowed,
+                    allow_fixed_size_binary,
+                    array_ctx,
+                    session,
+                )
             }
             DType::FixedSizeBinary(..) if !allow_fixed_size_binary => {
                 vortex_bail!("FixedSizeBinary DType not permitted by enabled editions")
@@ -668,7 +707,13 @@ fn validate_dtype_editions(session: &VortexSession, dtype: &DType) -> VortexResu
         }
     }
 
-    validate(dtype, &allowed_dtype_ids, allow_fixed_size_binary)
+    validate(
+        dtype,
+        &allowed_dtype_ids,
+        allow_fixed_size_binary,
+        &array_ctx,
+        session,
+    )
 }
 
 /// The context every layout in the file is interned through.

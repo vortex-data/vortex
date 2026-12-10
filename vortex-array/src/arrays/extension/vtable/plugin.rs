@@ -9,6 +9,7 @@ use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 
 use crate::Array;
+use crate::ArrayContext;
 use crate::ArrayDeserialization;
 use crate::ArrayId;
 use crate::ArrayParts;
@@ -19,6 +20,7 @@ use crate::IntoArray;
 use crate::VTable;
 use crate::array::EmptyArrayData;
 use crate::arrays::Extension;
+use crate::arrays::extension::ExtensionArrayExt;
 use crate::arrays::extension::array::ExtensionSlots;
 use crate::dtype::DType;
 use crate::dtype::session::DTypeSessionExt;
@@ -31,17 +33,37 @@ impl ArrayPlugin for Extension {
     fn serialize(
         &self,
         array: &ArrayRef,
-        _session: &VortexSession,
+        session: &VortexSession,
+    ) -> VortexResult<Option<ArraySerialization>> {
+        self.serialize_with_context(array, &ArrayContext::empty(), session)
+    }
+
+    fn serialize_with_context(
+        &self,
+        array: &ArrayRef,
+        ctx: &ArrayContext,
+        session: &VortexSession,
     ) -> VortexResult<Option<ArraySerialization>> {
         vortex_ensure_eq!(
             array.encoding_id(),
             ArrayPlugin::id(self),
             "Extension plugin cannot serialize an array of another encoding",
         );
-        Ok(Some(ArraySerialization::from_array(
+
+        let ext_array = array.as_::<Extension>();
+        let ext_dtype = ext_array.ext_dtype();
+        let storage = match session.dtypes().registry().get(&ext_dtype.id()) {
+            Some(plugin) => {
+                plugin.serialize_storage(ext_dtype, ext_array.storage_array(), ctx, session)?
+            }
+            None => ext_array.storage_array().clone(),
+        };
+
+        Ok(Some(ArraySerialization::new(
             ArrayPlugin::id(self),
-            array,
             vec![],
+            vec![],
+            vec![storage],
         )))
     }
 

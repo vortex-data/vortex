@@ -5,6 +5,7 @@
 
 use prost::Message;
 use vortex_array::Array;
+use vortex_array::ArrayContext;
 use vortex_array::ArrayDeserialization;
 use vortex_array::ArrayId;
 use vortex_array::ArrayParts;
@@ -35,22 +36,40 @@ impl ArrayPlugin for Sparse {
     fn serialize(
         &self,
         array: &ArrayRef,
-        _session: &VortexSession,
+        session: &VortexSession,
+    ) -> VortexResult<Option<ArraySerialization>> {
+        self.serialize_with_context(array, &ArrayContext::empty(), session)
+    }
+
+    fn serialize_with_context(
+        &self,
+        array: &ArrayRef,
+        ctx: &ArrayContext,
+        session: &VortexSession,
     ) -> VortexResult<Option<ArraySerialization>> {
         vortex_ensure_eq!(
             array.encoding_id(),
             ArrayPlugin::id(self),
             "Sparse plugin cannot serialize an array of another encoding",
         );
-        let array = array.as_::<Sparse>();
-        let patches = array.patches().to_metadata(array.len(), array.dtype())?;
+
+        let sparse = array.as_::<Sparse>();
+        let patches = sparse.patches().to_metadata(sparse.len(), sparse.dtype())?;
         let metadata = SparseMetadata { patches };
+        let fill_value = sparse.fill_scalar();
+        let fill_buffer = ScalarValue::to_proto_bytes_with_context::<Vec<u8>>(
+            fill_value.value(),
+            fill_value.dtype(),
+            ctx,
+            session,
+        )?;
 
         // Note that we DO NOT serialize the fill value since that is stored in the buffers.
-        Ok(Some(ArraySerialization::from_array(
+        Ok(Some(ArraySerialization::new(
             ArrayPlugin::id(self),
-            array.array(),
             metadata.encode_to_vec(),
+            vec![fill_buffer.into()],
+            array.children(),
         )))
     }
 

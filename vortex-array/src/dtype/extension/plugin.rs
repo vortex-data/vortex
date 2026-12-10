@@ -7,6 +7,7 @@ use std::sync::Arc;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
+use crate::ArrayContext;
 use crate::ArrayRef;
 use crate::dtype::DType;
 use crate::dtype::extension::ExtDType;
@@ -20,12 +21,12 @@ use crate::serde::ArrayChildren;
 /// Reference-counted pointer to an extension dtype plugin.
 pub type ExtPluginRef = Arc<dyn ExtPlugin>;
 
-/// Registry trait for ID-based deserialization of extension dtypes, their storage arrays, and
-/// their protobuf scalars.
+/// Registry trait for ID-based serialization and deserialization of extension dtypes, their
+/// storage arrays, and their protobuf scalars.
 ///
 /// Plugins are registered in the session by their [`ExtId`]. When a serialized extension dtype,
 /// `vortex.ext` array, or extension scalar is encountered, the session resolves the ID to the
-/// plugin and delegates wire deserialization to it.
+/// plugin and delegates wire serialization and deserialization to it.
 pub trait ExtPlugin: 'static + Send + Sync + Debug {
     /// Returns the ID for this extension type.
     fn id(&self) -> ExtId;
@@ -77,6 +78,54 @@ pub trait ExtPlugin: 'static + Send + Sync + Debug {
         session: &VortexSession,
     ) -> VortexResult<Option<ScalarValue>> {
         ScalarValue::from_proto(value, ext_dtype.storage_dtype(), session)
+    }
+
+    /// Returns the storage [`DType`] to write on the wire for `ext_dtype` under `ctx`.
+    ///
+    /// The default implementation returns `ext_dtype.storage_dtype()`. Custom plugins that
+    /// migrated their in-memory storage dtype can override this to emit a legacy storage dtype
+    /// when `ctx` does not permit the new one.
+    fn serialize_storage_dtype(&self, ext_dtype: &ExtDTypeRef, _ctx: &ArrayContext) -> DType {
+        ext_dtype.storage_dtype().clone()
+    }
+
+    /// Converts an in-memory extension storage array into the storage array to write on the wire
+    /// under `ctx`.
+    ///
+    /// The default implementation returns `storage` unchanged. Custom plugins overriding
+    /// [`serialize_storage_dtype`](Self::serialize_storage_dtype) must return an array matching
+    /// that wire storage dtype.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `storage` cannot be converted to the wire storage dtype.
+    fn serialize_storage(
+        &self,
+        _ext_dtype: &ExtDTypeRef,
+        storage: &ArrayRef,
+        _ctx: &ArrayContext,
+        _session: &VortexSession,
+    ) -> VortexResult<ArrayRef> {
+        Ok(storage.clone())
+    }
+
+    /// Converts an extension scalar value into the [`ScalarValue`] to write on the wire under
+    /// `ctx`.
+    ///
+    /// The default implementation returns `value` unchanged. Custom plugins overriding
+    /// [`serialize_storage_dtype`](Self::serialize_storage_dtype) must return a value matching
+    /// that wire storage dtype.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `value` cannot be converted to the wire storage dtype.
+    fn serialize_scalar(
+        &self,
+        _ext_dtype: &ExtDTypeRef,
+        value: Option<&ScalarValue>,
+        _ctx: &ArrayContext,
+    ) -> VortexResult<Option<ScalarValue>> {
+        Ok(value.cloned())
     }
 }
 

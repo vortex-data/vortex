@@ -8,6 +8,7 @@ use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 
 use crate::Array;
+use crate::ArrayContext;
 use crate::ArrayDeserialization;
 use crate::ArrayId;
 use crate::ArrayParts;
@@ -30,18 +31,37 @@ impl ArrayPlugin for Constant {
     fn serialize(
         &self,
         array: &ArrayRef,
-        _session: &VortexSession,
+        session: &VortexSession,
+    ) -> VortexResult<Option<ArraySerialization>> {
+        self.serialize_with_context(array, &ArrayContext::empty(), session)
+    }
+
+    fn serialize_with_context(
+        &self,
+        array: &ArrayRef,
+        ctx: &ArrayContext,
+        session: &VortexSession,
     ) -> VortexResult<Option<ArraySerialization>> {
         vortex_ensure_eq!(
             array.encoding_id(),
             ArrayPlugin::id(self),
             "Constant plugin cannot serialize an array of another encoding",
         );
+
+        let constant = array.as_::<Constant>();
+        let buffer = ScalarValue::to_proto_bytes_with_context::<Vec<u8>>(
+            constant.scalar().value(),
+            constant.scalar().dtype(),
+            ctx,
+            session,
+        )?;
+
         // HACK: Because the scalar is stored in the buffers, we do not need to serialize the
         // metadata at all.
-        Ok(Some(ArraySerialization::from_array(
+        Ok(Some(ArraySerialization::new(
             ArrayPlugin::id(self),
-            array,
+            vec![],
+            vec![buffer.into()],
             vec![],
         )))
     }

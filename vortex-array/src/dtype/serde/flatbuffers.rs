@@ -16,6 +16,7 @@ use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
+use crate::ArrayContext;
 use crate::dtype::DType;
 use crate::dtype::DecimalDType;
 use crate::dtype::FieldDType;
@@ -344,6 +345,43 @@ impl TryFrom<ViewedDType> for DType {
     }
 }
 
+impl DType {
+    /// Returns a FlatBuffer writer that resolves extension storage dtypes through `session`
+    /// under `ctx`.
+    pub fn flatbuffer_writer<'a>(
+        &'a self,
+        ctx: &'a ArrayContext,
+        session: &'a VortexSession,
+    ) -> DTypeFlatBufferWriter<'a> {
+        DTypeFlatBufferWriter {
+            dtype: self,
+            ctx,
+            session,
+        }
+    }
+}
+
+/// FlatBuffer serializer for [`DType`] that delegates extension storage dtypes to registered
+/// [`ExtPlugin`](crate::dtype::extension::ExtPlugin)s under an [`ArrayContext`].
+pub struct DTypeFlatBufferWriter<'a> {
+    dtype: &'a DType,
+    ctx: &'a ArrayContext,
+    session: &'a VortexSession,
+}
+
+impl FlatBufferRoot for DTypeFlatBufferWriter<'_> {}
+
+impl WriteFlatBuffer for DTypeFlatBufferWriter<'_> {
+    type Target<'a> = fb::DType<'a>;
+
+    fn write_flatbuffer<'fb>(
+        &self,
+        fbb: &mut FlatBufferBuilder<'fb>,
+    ) -> VortexResult<WIPOffset<Self::Target<'fb>>> {
+        Interner::with_context(self.ctx, self.session).write_dtype(fbb, self.dtype)
+    }
+}
+
 impl FlatBufferRoot for DType {}
 
 impl WriteFlatBuffer for DType {
@@ -382,12 +420,20 @@ enum DTypeKey {
 /// Children are interned before their parent, so equal subtrees have equal offsets and each key
 /// hashes in time proportional to its own fan-out.
 #[derive(Default)]
-struct Interner {
+struct Interner<'a> {
     dtypes: HashMap<DTypeKey, UOffsetT>,
     shared: FlatBufferInterner,
+    context: Option<(&'a ArrayContext, &'a VortexSession)>,
 }
 
-impl Interner {
+impl<'a> Interner<'a> {
+    fn with_context(ctx: &'a ArrayContext, session: &'a VortexSession) -> Self {
+        Self {
+            context: Some((ctx, session)),
+            ..Self::default()
+        }
+    }
+
     fn write_dtype<'fb>(
         &mut self,
         fbb: &mut FlatBufferBuilder<'fb>,
@@ -427,11 +473,23 @@ impl Interner {
                     *n,
                 )
             }
-            DType::Extension(ext) => DTypeKey::Extension(
-                self.shared.write_string(fbb, ext.id().as_ref()),
-                self.write_dtype(fbb, ext.storage_dtype())?.value(),
-                self.shared.write_bytes(fbb, &ext.serialize_metadata()?),
-            ),
+            DType::Extension(ext) => {
+                let storage_dtype = self
+                    .context
+                    .and_then(|(ctx, session)| {
+                        session
+                            .dtypes()
+                            .registry()
+                            .get(&ext.id())
+                            .map(|plugin| plugin.serialize_storage_dtype(ext, ctx))
+                    })
+                    .unwrap_or_else(|| ext.storage_dtype().clone());
+                DTypeKey::Extension(
+                    self.shared.write_string(fbb, ext.id().as_ref()),
+                    self.write_dtype(fbb, &storage_dtype)?.value(),
+                    self.shared.write_bytes(fbb, &ext.serialize_metadata()?),
+                )
+            }
         };
 
         if let Some(&offset) = self.dtypes.get(&key) {

@@ -6,6 +6,7 @@
 mod common;
 
 mod integration {
+    mod ext_serialize_downgrade;
     mod issue_8819_footer_segment_oob;
     mod single_thread_runtime;
     mod test_write_table;

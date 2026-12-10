@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use vortex_array::ArrayContext;
 use vortex_array::flatbuffers::FlatBuffer;
 use vortex_array::flatbuffers::FlatBufferRoot;
 use vortex_array::flatbuffers::WriteFlatBuffer;
@@ -35,6 +36,7 @@ pub struct FooterSerializer {
     metadata: HashMap<String, ByteBuffer>,
     exclude_dtype: bool,
     offset: u64,
+    array_ctx: ArrayContext,
     layout_ctx: LayoutContext,
     session: VortexSession,
 }
@@ -46,9 +48,16 @@ impl FooterSerializer {
             metadata: HashMap::default(),
             exclude_dtype: false,
             offset: 0,
+            array_ctx: ArrayContext::empty(),
             layout_ctx: LayoutContext::default(),
             session,
         }
+    }
+
+    /// Serialize extension dtypes and statistics through `array_ctx`.
+    pub fn with_array_context(mut self, array_ctx: ArrayContext) -> Self {
+        self.array_ctx = array_ctx;
+        self
     }
 
     /// Serialize layouts through `layout_ctx`.
@@ -135,7 +144,13 @@ impl FooterSerializer {
         let dtype_segment = if self.exclude_dtype {
             None
         } else {
-            let (buffer, dtype_segment) = write_flatbuffer(&mut self.offset, self.footer.dtype())?;
+            let (buffer, dtype_segment) = write_flatbuffer(
+                &mut self.offset,
+                &self
+                    .footer
+                    .dtype()
+                    .flatbuffer_writer(&self.array_ctx, &self.session),
+            )?;
             buffers.push(buffer);
             Some(dtype_segment)
         };
@@ -157,7 +172,10 @@ impl FooterSerializer {
             None => None,
             Some(stats) if stats.is_empty() => None,
             Some(stats) => {
-                let (buffer, stats_segment) = write_flatbuffer(&mut self.offset, stats)?;
+                let (buffer, stats_segment) = write_flatbuffer(
+                    &mut self.offset,
+                    &stats.flatbuffer_writer(self.footer.dtype(), &self.array_ctx, &self.session),
+                )?;
                 buffers.push(buffer);
                 Some(stats_segment)
             }

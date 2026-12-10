@@ -15,6 +15,7 @@ use flatbuffers::WIPOffset;
 use itertools::Itertools;
 use prost::encoding::decode_varint;
 use prost::encoding::encode_varint;
+use vortex_array::ArrayContext;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
@@ -487,6 +488,50 @@ impl<'a> IntoIterator for &'a FileStatistics {
     }
 }
 
+impl FileStatistics {
+    /// Returns a FlatBuffer writer that routes extension scalar statistics through `session`
+    /// under `ctx`.
+    pub(crate) fn flatbuffer_writer<'a>(
+        &'a self,
+        file_dtype: &'a DType,
+        ctx: &'a ArrayContext,
+        session: &'a VortexSession,
+    ) -> FileStatisticsFlatBufferWriter<'a> {
+        FileStatisticsFlatBufferWriter {
+            stats: self,
+            file_dtype,
+            ctx,
+            session,
+        }
+    }
+}
+
+/// FlatBuffer serializer for [`FileStatistics`] that routes extension scalars through registered
+/// [`ExtPlugin`](vortex_array::dtype::extension::ExtPlugin)s under an [`ArrayContext`].
+pub(crate) struct FileStatisticsFlatBufferWriter<'a> {
+    stats: &'a FileStatistics,
+    file_dtype: &'a DType,
+    ctx: &'a ArrayContext,
+    session: &'a VortexSession,
+}
+
+impl FlatBufferRoot for FileStatisticsFlatBufferWriter<'_> {}
+
+impl WriteFlatBuffer for FileStatisticsFlatBufferWriter<'_> {
+    type Target<'a> = fb::FileStatistics<'a>;
+
+    fn write_flatbuffer<'fb>(
+        &self,
+        fbb: &mut FlatBufferBuilder<'fb>,
+    ) -> VortexResult<WIPOffset<Self::Target<'fb>>> {
+        write_file_statistics_flatbuffer(
+            self.stats,
+            fbb,
+            Some((self.file_dtype, self.ctx, self.session)),
+        )
+    }
+}
+
 impl FlatBufferRoot for FileStatistics {}
 
 impl WriteFlatBuffer for FileStatistics {
@@ -496,86 +541,124 @@ impl WriteFlatBuffer for FileStatistics {
         &self,
         fbb: &mut FlatBufferBuilder<'fb>,
     ) -> VortexResult<WIPOffset<Self::Target<'fb>>> {
-        // The legacy `ArrayStats` format has a fixed slot per stat rather than open-ended
-        // aggregates.
-        let field_stats = self
+        write_file_statistics_flatbuffer(self, fbb, None)
+    }
+}
+
+fn write_file_statistics_flatbuffer<'fb>(
+    stats: &FileStatistics,
+    fbb: &mut FlatBufferBuilder<'fb>,
+    context: Option<(&DType, &ArrayContext, &VortexSession)>,
+) -> VortexResult<WIPOffset<fb::FileStatistics<'fb>>> {
+    // The legacy `ArrayStats` format has a fixed slot per stat rather than open-ended
+    // aggregates.
+    let field_stats = match context {
+        Some((file_dtype, ctx, session)) => {
+            let legacy_dtypes: Vec<DType> = match file_dtype.as_struct_fields_opt() {
+                Some(struct_fields) => struct_fields.fields().collect(),
+                None => vec![file_dtype.clone()],
+            };
+            stats
+                .legacy_aggregates
+                .iter()
+                .enumerate()
+                .map(|(i, aggregates)| {
+                    let stats_set = aggregates.to_stats_set();
+                    match legacy_dtypes.get(i) {
+                        Some(field_dtype) => {
+                            stats_set.write_flatbuffer_with_context(fbb, field_dtype, ctx, session)
+                        }
+                        None => stats_set.write_flatbuffer(fbb),
+                    }
+                })
+                .collect::<VortexResult<Vec<_>>>()?
+        }
+        None => stats
             .legacy_aggregates
             .iter()
             .map(|aggregates| aggregates.to_stats_set().write_flatbuffer(fbb))
-            .collect::<VortexResult<Vec<_>>>()?;
-        let field_stats = fbb.create_vector(field_stats.as_slice());
+            .collect::<VortexResult<Vec<_>>>()?,
+    };
+    let field_stats = fbb.create_vector(field_stats.as_slice());
 
-        if !self.write_nested {
-            return Ok(fb::FileStatistics::create(
-                fbb,
-                &fb::FileStatisticsArgs {
-                    field_stats: Some(field_stats),
-                    ..Default::default()
-                },
-            ));
-        }
-
-        // Aggregate functions and the lists of them recorded per entry are dictionary-encoded, so
-        // each distinct function and list is written once however many entries use it.
-        let mut specs = Dictionary::<&AggregateFnRef>::new("aggregate functions");
-        let mut sets = Dictionary::<Vec<u16>>::new("aggregate sets");
-        let mut entry_sets = Vec::with_capacity(self.aggregates.len());
-        let mut partials = Vec::new();
-        for field_aggregates in self.aggregates.iter() {
-            let mut set = Vec::new();
-            // Values without a partial state (e.g. from legacy statistics) can't be written.
-            for stat in field_aggregates.iter() {
-                let Some(partial) = stat.partial() else {
-                    continue;
-                };
-                set.push(specs.intern(stat.aggregate_fn())?);
-                let partial = ScalarValue::to_proto_bytes::<Vec<u8>>(partial.value());
-                encode_varint(partial.len() as u64, &mut partials);
-                partials.extend_from_slice(&partial);
-            }
-            entry_sets.push(sets.intern(set)?);
-        }
-
-        let aggregate_specs = specs
-            .values
-            .into_iter()
-            .map(|aggregate_fn| {
-                let options = aggregate_fn.serialize_options()?;
-                let id = fbb.create_string(aggregate_fn.id().as_ref());
-                let options = (!options.is_empty()).then(|| fbb.create_vector(options.as_slice()));
-                Ok(fb::AggregateSpec::create(
-                    fbb,
-                    &fb::AggregateSpecArgs {
-                        id: Some(id),
-                        options,
-                    },
-                ))
-            })
-            .collect::<VortexResult<Vec<_>>>()?;
-        let aggregate_specs = fbb.create_vector(aggregate_specs.as_slice());
-        let aggregate_sets = sets
-            .values
-            .iter()
-            .map(|set| {
-                let specs = fbb.create_vector(set.as_slice());
-                fb::AggregateSet::create(fbb, &fb::AggregateSetArgs { specs: Some(specs) })
-            })
-            .collect::<Vec<_>>();
-        let aggregate_sets = fbb.create_vector(aggregate_sets.as_slice());
-        let entry_sets = fbb.create_vector(entry_sets.as_slice());
-        let partials = fbb.create_vector(partials.as_slice());
-
-        Ok(fb::FileStatistics::create(
+    if !stats.write_nested {
+        return Ok(fb::FileStatistics::create(
             fbb,
             &fb::FileStatisticsArgs {
                 field_stats: Some(field_stats),
-                aggregate_specs: Some(aggregate_specs),
-                aggregate_sets: Some(aggregate_sets),
-                entry_sets: Some(entry_sets),
-                partials: Some(partials),
+                ..Default::default()
             },
-        ))
+        ));
     }
+
+    // Aggregate functions and the lists of them recorded per entry are dictionary-encoded, so
+    // each distinct function and list is written once however many entries use it.
+    let mut specs = Dictionary::<&AggregateFnRef>::new("aggregate functions");
+    let mut sets = Dictionary::<Vec<u16>>::new("aggregate sets");
+    let mut entry_sets = Vec::with_capacity(stats.aggregates.len());
+    let mut partials = Vec::new();
+    for field_aggregates in stats.aggregates.iter() {
+        let mut set = Vec::new();
+        // Values without a partial state (e.g. from legacy statistics) can't be written.
+        for stat in field_aggregates.iter() {
+            let Some(partial) = stat.partial() else {
+                continue;
+            };
+            set.push(specs.intern(stat.aggregate_fn())?);
+            let partial = match context {
+                Some((_, ctx, session)) => ScalarValue::to_proto_bytes_with_context::<Vec<u8>>(
+                    partial.value(),
+                    partial.dtype(),
+                    ctx,
+                    session,
+                )?,
+                None => ScalarValue::to_proto_bytes::<Vec<u8>>(partial.value()),
+            };
+            encode_varint(partial.len() as u64, &mut partials);
+            partials.extend_from_slice(&partial);
+        }
+        entry_sets.push(sets.intern(set)?);
+    }
+
+    let aggregate_specs = specs
+        .values
+        .into_iter()
+        .map(|aggregate_fn| {
+            let options = aggregate_fn.serialize_options()?;
+            let id = fbb.create_string(aggregate_fn.id().as_ref());
+            let options = (!options.is_empty()).then(|| fbb.create_vector(options.as_slice()));
+            Ok(fb::AggregateSpec::create(
+                fbb,
+                &fb::AggregateSpecArgs {
+                    id: Some(id),
+                    options,
+                },
+            ))
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+    let aggregate_specs = fbb.create_vector(aggregate_specs.as_slice());
+    let aggregate_sets = sets
+        .values
+        .iter()
+        .map(|set| {
+            let specs = fbb.create_vector(set.as_slice());
+            fb::AggregateSet::create(fbb, &fb::AggregateSetArgs { specs: Some(specs) })
+        })
+        .collect::<Vec<_>>();
+    let aggregate_sets = fbb.create_vector(aggregate_sets.as_slice());
+    let entry_sets = fbb.create_vector(entry_sets.as_slice());
+    let partials = fbb.create_vector(partials.as_slice());
+
+    Ok(fb::FileStatistics::create(
+        fbb,
+        &fb::FileStatisticsArgs {
+            field_stats: Some(field_stats),
+            aggregate_specs: Some(aggregate_specs),
+            aggregate_sets: Some(aggregate_sets),
+            entry_sets: Some(entry_sets),
+            partials: Some(partials),
+        },
+    ))
 }
 
 #[cfg(test)]

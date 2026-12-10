@@ -261,7 +261,7 @@ impl ArraySerializationTree {
             vortex_bail!("Serialized array ID {serialized_id} not permitted by ctx");
         }
 
-        let serialization = serialize_checked(source, serialized_id, session)?;
+        let serialization = serialize_checked(source, serialized_id, ctx, session)?;
 
         let children = serialization
             .children
@@ -367,7 +367,7 @@ impl ArraySerializationTree {
         serialized_id: ArrayId,
         exec_ctx: &mut Option<ExecutionCtx>,
     ) -> VortexResult<FallbackTree> {
-        let serialization = serialize_checked(source, serialized_id, session)?;
+        let serialization = serialize_checked(source, serialized_id, ctx, session)?;
         let mut children = Vec::with_capacity(serialization.children.len());
 
         for child in &serialization.children {
@@ -413,9 +413,10 @@ impl ArraySerializationTree {
 fn serialize_checked(
     array: &ArrayRef,
     expected_id: ArrayId,
+    ctx: &ArrayContext,
     session: &VortexSession,
 ) -> VortexResult<ArraySerialization> {
-    let Some(serialization) = session.array_serialize(array)? else {
+    let Some(serialization) = session.array_serialize_with_context(array, ctx)? else {
         vortex_bail!(
             "Array {} does not support serialization",
             array.encoding_id()

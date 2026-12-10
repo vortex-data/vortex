@@ -8,6 +8,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
 
+use crate::ArrayContext;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
@@ -33,6 +34,20 @@ impl WriteFlatBuffer for StatsSetRef<'_> {
     }
 }
 
+impl StatsSet {
+    /// Writes this [`StatsSet`] as a FlatBuffer, routing `min`/`max` extension scalars for `dtype`
+    /// through their registered [`ExtPlugin`](crate::dtype::extension::ExtPlugin) under `ctx`.
+    pub fn write_flatbuffer_with_context<'fb>(
+        &self,
+        fbb: &mut FlatBufferBuilder<'fb>,
+        dtype: &DType,
+        ctx: &ArrayContext,
+        session: &VortexSession,
+    ) -> VortexResult<WIPOffset<fba::ArrayStats<'fb>>> {
+        write_stats_set_flatbuffer(self, fbb, Some((dtype, ctx, session)))
+    }
+}
+
 impl WriteFlatBuffer for StatsSet {
     type Target<'t> = fba::ArrayStats<'t>;
 
@@ -41,63 +56,80 @@ impl WriteFlatBuffer for StatsSet {
         &self,
         fbb: &mut FlatBufferBuilder<'fb>,
     ) -> VortexResult<WIPOffset<Self::Target<'fb>>> {
-        let (min_precision, min) = match self.get(Stat::Min) {
-            Precision::Exact(min) => (
-                fba::Precision::Exact,
-                Some(fbb.create_vector(&ScalarValue::to_proto_bytes::<Vec<u8>>(Some(&min)))),
-            ),
-            Precision::Inexact(min) => (
-                fba::Precision::Inexact,
-                Some(fbb.create_vector(&ScalarValue::to_proto_bytes::<Vec<u8>>(Some(&min)))),
-            ),
-            Precision::Absent => (fba::Precision::Inexact, None),
-        };
-
-        let (max_precision, max) = match self.get(Stat::Max) {
-            Precision::Exact(max) => (
-                fba::Precision::Exact,
-                Some(fbb.create_vector(&ScalarValue::to_proto_bytes::<Vec<u8>>(Some(&max)))),
-            ),
-            Precision::Inexact(max) => (
-                fba::Precision::Inexact,
-                Some(fbb.create_vector(&ScalarValue::to_proto_bytes::<Vec<u8>>(Some(&max)))),
-            ),
-            Precision::Absent => (fba::Precision::Inexact, None),
-        };
-
-        let sum = self.get(Stat::Sum).as_exact().map(|sum| {
-            let sum = canonicalize_nan_sum(sum);
-            fbb.create_vector(&ScalarValue::to_proto_bytes::<Vec<u8>>(Some(&sum)))
-        });
-
-        let stat_args = &fba::ArrayStatsArgs {
-            min,
-            min_precision,
-            max,
-            max_precision,
-            sum,
-            is_sorted: self
-                .get_as::<bool>(Stat::IsSorted, &DType::Bool(Nullability::NonNullable))
-                .as_exact(),
-            is_strict_sorted: self
-                .get_as::<bool>(Stat::IsStrictSorted, &DType::Bool(Nullability::NonNullable))
-                .as_exact(),
-            is_constant: self
-                .get_as::<bool>(Stat::IsConstant, &DType::Bool(Nullability::NonNullable))
-                .as_exact(),
-            null_count: self
-                .get_as::<u64>(Stat::NullCount, &PType::U64.into())
-                .as_exact(),
-            uncompressed_size_in_bytes: self
-                .get_as::<u64>(Stat::UncompressedSizeInBytes, &PType::U64.into())
-                .as_exact(),
-            nan_count: self
-                .get_as::<u64>(Stat::NaNCount, &PType::U64.into())
-                .as_exact(),
-        };
-
-        Ok(fba::ArrayStats::create(fbb, stat_args))
+        write_stats_set_flatbuffer(self, fbb, None)
     }
+}
+
+fn write_stats_set_flatbuffer<'fb>(
+    stats: &StatsSet,
+    fbb: &mut FlatBufferBuilder<'fb>,
+    context: Option<(&DType, &ArrayContext, &VortexSession)>,
+) -> VortexResult<WIPOffset<fba::ArrayStats<'fb>>> {
+    let encode_value = |value: &ScalarValue| -> VortexResult<Vec<u8>> {
+        match context {
+            Some((dtype, ctx, session)) => {
+                ScalarValue::to_proto_bytes_with_context(Some(value), dtype, ctx, session)
+            }
+            None => Ok(ScalarValue::to_proto_bytes(Some(value))),
+        }
+    };
+
+    let (min_precision, min) = match stats.get(Stat::Min) {
+        Precision::Exact(min) => (
+            fba::Precision::Exact,
+            Some(fbb.create_vector(&encode_value(&min)?)),
+        ),
+        Precision::Inexact(min) => (
+            fba::Precision::Inexact,
+            Some(fbb.create_vector(&encode_value(&min)?)),
+        ),
+        Precision::Absent => (fba::Precision::Inexact, None),
+    };
+
+    let (max_precision, max) = match stats.get(Stat::Max) {
+        Precision::Exact(max) => (
+            fba::Precision::Exact,
+            Some(fbb.create_vector(&encode_value(&max)?)),
+        ),
+        Precision::Inexact(max) => (
+            fba::Precision::Inexact,
+            Some(fbb.create_vector(&encode_value(&max)?)),
+        ),
+        Precision::Absent => (fba::Precision::Inexact, None),
+    };
+
+    let sum = stats.get(Stat::Sum).as_exact().map(|sum| {
+        let sum = canonicalize_nan_sum(sum);
+        fbb.create_vector(&ScalarValue::to_proto_bytes::<Vec<u8>>(Some(&sum)))
+    });
+
+    let stat_args = &fba::ArrayStatsArgs {
+        min,
+        min_precision,
+        max,
+        max_precision,
+        sum,
+        is_sorted: stats
+            .get_as::<bool>(Stat::IsSorted, &DType::Bool(Nullability::NonNullable))
+            .as_exact(),
+        is_strict_sorted: stats
+            .get_as::<bool>(Stat::IsStrictSorted, &DType::Bool(Nullability::NonNullable))
+            .as_exact(),
+        is_constant: stats
+            .get_as::<bool>(Stat::IsConstant, &DType::Bool(Nullability::NonNullable))
+            .as_exact(),
+        null_count: stats
+            .get_as::<u64>(Stat::NullCount, &PType::U64.into())
+            .as_exact(),
+        uncompressed_size_in_bytes: stats
+            .get_as::<u64>(Stat::UncompressedSizeInBytes, &PType::U64.into())
+            .as_exact(),
+        nan_count: stats
+            .get_as::<u64>(Stat::NaNCount, &PType::U64.into())
+            .as_exact(),
+    };
+
+    Ok(fba::ArrayStats::create(fbb, stat_args))
 }
 
 /// Replace a NaN float sum with the canonical quiet NaN of its width.

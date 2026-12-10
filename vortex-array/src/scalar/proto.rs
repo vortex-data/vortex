@@ -16,6 +16,7 @@ use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
+use crate::ArrayContext;
 use crate::dtype::DType;
 use crate::dtype::PType;
 use crate::dtype::half::f16;
@@ -88,6 +89,124 @@ impl ScalarValue {
             .encode(&mut buf)
             .vortex_expect("Failed to encode scalar value");
         buf
+    }
+
+    /// Serialize an optional [`ScalarValue`] of `dtype` to protobuf, routing extension scalars
+    /// through their registered [`ExtPlugin`](crate::dtype::extension::ExtPlugin) under `ctx`.
+    pub fn to_proto_with_context(
+        this: Option<&Self>,
+        dtype: &DType,
+        ctx: &ArrayContext,
+        session: &VortexSession,
+    ) -> VortexResult<pb::ScalarValue> {
+        let Some(value) = this else {
+            return Ok(pb::ScalarValue {
+                kind: Some(Kind::NullValue(0)),
+            });
+        };
+
+        match dtype {
+            DType::Extension(ext) => match session.dtypes().registry().get(&ext.id()) {
+                Some(plugin) => {
+                    let wire_value = plugin.serialize_scalar(ext, Some(value), ctx)?;
+                    let wire_storage = plugin.serialize_storage_dtype(ext, ctx);
+                    Self::to_proto_with_context(wire_value.as_ref(), &wire_storage, ctx, session)
+                }
+                None => Self::to_proto_with_context(Some(value), ext.storage_dtype(), ctx, session),
+            },
+            DType::List(element_dtype, _) | DType::FixedSizeList(element_dtype, ..) => {
+                let ScalarValue::Tuple(elements) = value else {
+                    return Ok(pb::ScalarValue::from(value));
+                };
+                let values = elements
+                    .iter()
+                    .map(|elem| {
+                        Self::to_proto_with_context(elem.as_ref(), element_dtype, ctx, session)
+                    })
+                    .collect::<VortexResult<Vec<_>>>()?;
+                Ok(pb::ScalarValue {
+                    kind: Some(Kind::ListValue(ListValue { values })),
+                })
+            }
+            DType::Struct(fields, _) => {
+                let ScalarValue::Tuple(elements) = value else {
+                    return Ok(pb::ScalarValue::from(value));
+                };
+                vortex_ensure_eq!(
+                    elements.len(),
+                    fields.nfields(),
+                    "Struct scalar has the wrong number of fields"
+                );
+                let values = elements
+                    .iter()
+                    .zip(fields.fields())
+                    .map(|(elem, field_dtype)| {
+                        Self::to_proto_with_context(elem.as_ref(), &field_dtype, ctx, session)
+                    })
+                    .collect::<VortexResult<Vec<_>>>()?;
+                Ok(pb::ScalarValue {
+                    kind: Some(Kind::ListValue(ListValue { values })),
+                })
+            }
+            DType::Map(map, _) => {
+                let ScalarValue::Tuple(entries) = value else {
+                    return Ok(pb::ScalarValue::from(value));
+                };
+                let entry_dtype = map.entries_dtype();
+                let values = entries
+                    .iter()
+                    .map(|entry| {
+                        Self::to_proto_with_context(entry.as_ref(), &entry_dtype, ctx, session)
+                    })
+                    .collect::<VortexResult<Vec<_>>>()?;
+                Ok(pb::ScalarValue {
+                    kind: Some(Kind::ListValue(ListValue { values })),
+                })
+            }
+            DType::Union(variants, _) => {
+                let ScalarValue::Union(union_val) = value else {
+                    return Ok(pb::ScalarValue::from(value));
+                };
+                let type_id = union_val.type_id();
+                let child_index = variants.tag_to_child_index(type_id).ok_or_else(|| {
+                    vortex_err!(
+                        "union type ID {type_id} is not present in {:?}",
+                        variants.type_ids()
+                    )
+                })?;
+                let child_dtype = variants
+                    .variant_by_index(child_index)
+                    .ok_or_else(|| vortex_err!("union child index {child_index} out of bounds"))?;
+                let child_proto = Self::to_proto_with_context(
+                    union_val.child_value(),
+                    &child_dtype,
+                    ctx,
+                    session,
+                )?;
+                Ok(pb::ScalarValue {
+                    kind: Some(Kind::UnionValue(Box::new(PbUnionValue {
+                        type_id: u32::from(type_id),
+                        value: Some(Box::new(child_proto)),
+                    }))),
+                })
+            }
+            _ => Ok(pb::ScalarValue::from(value)),
+        }
+    }
+
+    /// Serialize an optional [`ScalarValue`] of `dtype` to protobuf bytes under `ctx`.
+    pub fn to_proto_bytes_with_context<B: Default + bytes::BufMut>(
+        value: Option<&ScalarValue>,
+        dtype: &DType,
+        ctx: &ArrayContext,
+        session: &VortexSession,
+    ) -> VortexResult<B> {
+        let proto = Self::to_proto_with_context(value, dtype, ctx, session)?;
+        let mut buf = B::default();
+        proto
+            .encode(&mut buf)
+            .vortex_expect("Failed to encode scalar value");
+        Ok(buf)
     }
 }
 

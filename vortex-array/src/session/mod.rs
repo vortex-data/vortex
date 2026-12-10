@@ -175,6 +175,15 @@ pub trait ArraySessionExt: SessionExt {
 
     /// Serialize an array using a plugin from the registry.
     fn array_serialize(&self, array: &ArrayRef) -> VortexResult<Option<ArraySerialization>> {
+        self.array_serialize_with_context(array, &crate::ArrayContext::empty())
+    }
+
+    /// Serialize an array using a plugin from the registry with access to `ctx`.
+    fn array_serialize_with_context(
+        &self,
+        array: &ArrayRef,
+        ctx: &crate::ArrayContext,
+    ) -> VortexResult<Option<ArraySerialization>> {
         let Some(plugin) = self.arrays().serializer(&array.encoding_id()) else {
             vortex_bail!(
                 "Array {} is not registered for serialization",
@@ -182,7 +191,8 @@ pub trait ArraySessionExt: SessionExt {
             );
         };
 
-        let Some(serialization) = plugin.serialize(array, &self.session())? else {
+        let Some(serialization) = plugin.serialize_with_context(array, ctx, &self.session())?
+        else {
             return Ok(None);
         };
         vortex_ensure!(
