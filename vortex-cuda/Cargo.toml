@@ -127,6 +127,10 @@ name = "onpair_cuda"
 harness = false
 
 [[bench]]
+name = "offsets_cuda"
+harness = false
+
+[[bench]]
 name = "list_view_cuda"
 harness = false
 
