@@ -31,12 +31,17 @@ fn downgrade_field(field: &FieldRef) -> FieldRef {
     }
 }
 
-/// Downgrade Arrow `*View` types to their non-view equivalents so the JS
-/// `apache-arrow` library can decode them.
+/// Downgrade Arrow types that the JS `apache-arrow` library cannot decode accurately.
+///
+/// `*View` types become `Large*`, and `Decimal32`/`Decimal64` widen to `Decimal128` because
+/// Arrow JS 21.2.0 formats 8-byte decimals through `BigUint64Array`, losing the sign bit.
 pub(crate) fn downgrade_arrow_type(dt: DataType) -> DataType {
     match dt {
         DataType::Utf8View => DataType::LargeUtf8,
         DataType::BinaryView => DataType::LargeBinary,
+        DataType::Decimal32(precision, scale) | DataType::Decimal64(precision, scale) => {
+            DataType::Decimal128(precision, scale)
+        }
         DataType::Struct(fields) => DataType::Struct(fields.iter().map(downgrade_field).collect()),
         DataType::List(field) => DataType::List(downgrade_field(&field)),
         DataType::LargeList(field) => DataType::LargeList(downgrade_field(&field)),
@@ -148,6 +153,7 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::Array;
+    use arrow_array::Decimal128Array;
     use arrow_array::cast::AsArray;
     use arrow_ipc::writer::StreamWriter;
     use arrow_schema::DataType;
@@ -155,6 +161,7 @@ mod tests {
     use arrow_schema::Fields;
     use vortex::VortexSessionDefault;
     use vortex::array::IntoArray;
+    use vortex::array::arrays::DecimalArray;
     use vortex::array::arrays::ExtensionArray;
     use vortex::array::arrays::FixedSizeListArray;
     use vortex::array::arrays::ListViewArray;
@@ -163,6 +170,7 @@ mod tests {
     use vortex::array::arrays::StructArray;
     use vortex::array::arrays::VarBinArray;
     use vortex::array::arrays::VarBinViewArray;
+    use vortex::array::dtype::DecimalDType;
     use vortex::array::dtype::Nullability;
     use vortex::array::dtype::extension::ExtDType;
     use vortex::array::validity::Validity;
@@ -420,6 +428,75 @@ mod tests {
         assert_eq!(batch.num_rows(), 1);
         assert_eq!(batch.num_columns(), 1);
         assert_eq!(batch.column(0).data_type(), &DataType::FixedSizeBinary(16));
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_to_record_batch_widens_small_decimals_for_js() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let neg_dec64 = DecimalArray::new(
+            buffer![-1i64, 42i64],
+            DecimalDType::new(10, 0),
+            Validity::NonNullable,
+            &mut ctx,
+        )
+        .into_array();
+        let nested_dec32 = StructArray::try_new(
+            ["amount"].into(),
+            vec![
+                DecimalArray::new(
+                    buffer![-125i32, 300i32],
+                    DecimalDType::new(9, 2),
+                    Validity::NonNullable,
+                    &mut ctx,
+                )
+                .into_array(),
+            ],
+            2,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let root = StructArray::try_new(
+            ["balance", "nested"].into(),
+            vec![neg_dec64, nested_dec32],
+            2,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let dtype = root.dtype().clone();
+
+        let schema = Arc::new(dtype_to_schema(&session, &dtype, "value")?);
+        assert_eq!(
+            schema.field_with_name("balance")?.data_type(),
+            &DataType::Decimal128(10, 0)
+        );
+        assert_eq!(
+            schema.field_with_name("nested")?.data_type(),
+            &DataType::Struct(Fields::from(vec![Field::new(
+                "amount",
+                DataType::Decimal128(9, 2),
+                false,
+            )]))
+        );
+
+        let batch = array_to_record_batch(&session, root, &dtype, &schema)?;
+        let balance = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("Decimal128Array");
+        assert_eq!(balance.value(0), -1);
+        assert_eq!(balance.value(1), 42);
+
+        let nested_col = batch.column(1).as_struct();
+        let amount = nested_col
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("Decimal128Array");
+        assert_eq!(amount.value(0), -125);
+        assert_eq!(amount.value(1), 300);
         Ok(())
     }
 }
