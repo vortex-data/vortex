@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -60,6 +62,59 @@ const WRITER_ROWS: [&str; 3] = [
 fn writer_rows(session: &VortexSession) -> VortexResult<ArrayRef> {
     let json: ArrowArrayRef = Arc::new(StringArray::from(WRITER_ROWS.to_vec()));
     ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &session.arrow())
+}
+
+/// Like `variant_scalars_equal`, but treats signed integers of different widths (`I8`..`I64`)
+/// with the same value as equal, matching Parquet Variant shredding widening small JSON integers
+/// into `Int64`.
+fn variant_scalars_equal_with_int_widening(lhs: &Scalar, rhs: &Scalar) -> bool {
+    if lhs.is_null() || rhs.is_null() {
+        return lhs.is_null() && rhs.is_null();
+    }
+    match (lhs.dtype(), rhs.dtype()) {
+        (DType::Variant(_), DType::Variant(_)) => {
+            match (lhs.as_variant().value(), rhs.as_variant().value()) {
+                (Some(l), Some(r)) => variant_scalars_equal_with_int_widening(l, r),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        (DType::Struct(..), DType::Struct(..)) => {
+            let lhs_struct = lhs.as_struct();
+            let rhs_struct = rhs.as_struct();
+            let lhs_names = lhs_struct.names();
+            let rhs_names = rhs_struct.names();
+            if lhs_names.len() != rhs_names.len() {
+                return false;
+            }
+            let Some(lhs_fields) = lhs_struct.fields_iter() else {
+                return false;
+            };
+            let mut rhs_indices: BTreeMap<&str, VecDeque<usize>> = BTreeMap::new();
+            for (idx, name) in rhs_names.iter().enumerate() {
+                rhs_indices.entry(name.as_ref()).or_default().push_back(idx);
+            }
+            lhs_names.iter().zip(lhs_fields).all(|(name, lhs_field)| {
+                let Some(rhs_idx) = rhs_indices
+                    .get_mut(name.as_ref())
+                    .and_then(VecDeque::pop_front)
+                else {
+                    return false;
+                };
+                rhs_struct
+                    .field_by_idx(rhs_idx)
+                    .is_some_and(|rhs_field| {
+                        variant_scalars_equal_with_int_widening(&lhs_field, &rhs_field)
+                    })
+            })
+        }
+        (DType::Primitive(lp, _), DType::Primitive(rp, _))
+            if lp.is_signed_int() && rp.is_signed_int() =>
+        {
+            lhs.as_primitive().as_::<i64>() == rhs.as_primitive().as_::<i64>()
+        }
+        _ => variant_scalars_equal(lhs, rhs),
+    }
 }
 
 /// A writer with a shredding policy writes an unshredded Variant with the Variant layout
@@ -166,7 +221,7 @@ async fn inferred_schema_spans_input_chunks(
     assert!(shredded.dtype().as_struct_fields().field("kind").is_some());
     assert_eq!(variant.len(), raw.len());
     for row in 0..raw.len() {
-        assert!(variant_scalars_equal(
+        assert!(variant_scalars_equal_with_int_widening(
             &variant.execute_scalar(row, &mut ctx)?,
             &raw.execute_scalar(row, &mut ctx)?
         ));
@@ -266,7 +321,7 @@ async fn shredding_replays_the_probe_in_order(
     let mut ctx = session.create_execution_ctx();
     assert_eq!(read.len(), input.len());
     for row in 0..input.len() {
-        assert!(variant_scalars_equal(
+        assert!(variant_scalars_equal_with_int_widening(
             &read.execute_scalar(row, &mut ctx)?,
             &input.execute_scalar(row, &mut ctx)?
         ));
@@ -423,7 +478,7 @@ async fn writer_shreds_parquet_variant_beside_constant_chunks(
     let mut ctx = session.create_execution_ctx();
     assert_eq!(read.len(), input.len());
     for row in 0..input.len() {
-        assert!(variant_scalars_equal(
+        assert!(variant_scalars_equal_with_int_widening(
             &read.execute_scalar(row, &mut ctx)?,
             &input.execute_scalar(row, &mut ctx)?
         ));

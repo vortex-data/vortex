@@ -16,6 +16,7 @@ use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_arrow::ArrowExportOptions;
 use vortex_error::VortexResult;
@@ -33,9 +34,9 @@ const MAX_TRACKED_NODES: usize = 16_384;
 /// Shreds the object fields that a sample of the values has in common.
 ///
 /// The schema is inferred from a bounded prefix of unshredded rows. It shreds each object field that
-/// holds a string in every sampled row that has it, and that enough sampled rows have. A field
-/// that also holds values of other types is not shredded, and stays in the residual binary
-/// value.
+/// holds a single consistent scalar type (`Utf8`, `Bool`, `Int64`, or `Float64`) across every
+/// sampled row that has it, and that enough sampled rows have. A field that holds mixed types is
+/// not shredded and stays in the residual binary value.
 #[derive(Clone, Debug)]
 pub struct InferredShredding {
     max_sampled_rows: usize,
@@ -143,7 +144,7 @@ impl InferredShredding {
         root.collect(&mut Vec::new(), min_rows.max(1), &mut fields);
 
         // The fields in the most rows, and of those the ones that sort first.
-        fields.sort_by(|(left_path, left), (right_path, right)| {
+        fields.sort_by(|(left_path, left, _), (right_path, right, _)| {
             right.cmp(left).then_with(|| left_path.cmp(right_path))
         });
         fields.truncate(self.max_fields);
@@ -152,32 +153,74 @@ impl InferredShredding {
         }
 
         let mut shredded = Shredded::default();
-        for (path, _) in fields {
-            shredded.insert(&path);
+        for (path, _, kind) in fields {
+            shredded.insert(&path, kind);
         }
         Ok(Some(shredded.dtype()))
+    }
+}
+
+/// Scalar leaf types inferred for automatic Variant shredding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScalarKind {
+    Utf8,
+    Bool,
+    Int64,
+    Float64,
+}
+
+impl ScalarKind {
+    const ALL: [Self; 4] = [Self::Utf8, Self::Bool, Self::Int64, Self::Float64];
+
+    fn of(variant: &PqVariant<'_, '_>) -> Option<Self> {
+        Some(match variant {
+            PqVariant::String(_) | PqVariant::ShortString(_) => Self::Utf8,
+            PqVariant::BooleanTrue | PqVariant::BooleanFalse => Self::Bool,
+            PqVariant::Int8(_)
+            | PqVariant::Int16(_)
+            | PqVariant::Int32(_)
+            | PqVariant::Int64(_) => Self::Int64,
+            PqVariant::Float(_) | PqVariant::Double(_) => Self::Float64,
+            _ => return None,
+        })
+    }
+
+    fn dtype(self) -> DType {
+        match self {
+            Self::Utf8 => DType::Utf8(Nullability::Nullable),
+            Self::Bool => DType::Bool(Nullability::Nullable),
+            Self::Int64 => DType::Primitive(PType::I64, Nullability::Nullable),
+            Self::Float64 => DType::Primitive(PType::F64, Nullability::Nullable),
+        }
     }
 }
 
 /// The tree of the fields to shred, which becomes the schema.
 #[derive(Default)]
 struct Shredded {
-    /// The fields of the object at this path. A path without fields is a string.
+    /// The inferred scalar type at this path, if it is a leaf to shred.
+    kind: Option<ScalarKind>,
+    /// The fields of the object at this path.
     fields: BTreeMap<String, Shredded>,
 }
 
 impl Shredded {
-    fn insert(&mut self, path: &[String]) {
-        if let Some((name, rest)) = path.split_first() {
-            self.fields.entry(name.clone()).or_default().insert(rest);
+    fn insert(&mut self, path: &[String], kind: ScalarKind) {
+        match path.split_first() {
+            Some((name, rest)) => self
+                .fields
+                .entry(name.clone())
+                .or_default()
+                .insert(rest, kind),
+            None => self.kind = Some(kind),
         }
     }
 
     /// A field is only shredded if no sampled row holds an object at it, so a path with fields
-    /// is never a string as well.
+    /// never has a scalar kind as well.
     fn dtype(&self) -> DType {
-        if self.fields.is_empty() {
-            return DType::Utf8(Nullability::Nullable);
+        if let Some(kind) = self.kind {
+            return kind.dtype();
         }
         DType::Struct(
             StructFields::from_iter(
@@ -216,11 +259,11 @@ fn collect_shreddable_chunks(
 /// What the sampled rows hold at one path.
 #[derive(Default)]
 struct Node {
-    /// How many rows hold a string.
-    strings: usize,
+    /// How many rows hold each consistent scalar kind.
+    scalars: [usize; ScalarKind::ALL.len()],
     /// How many rows hold an object.
     objects: usize,
-    /// How many rows hold a value of any other non-null type.
+    /// How many rows hold a value of any other non-null type (e.g. lists, timestamps, decimals).
     others: usize,
     /// The fields of the objects at this path.
     fields: BTreeMap<String, Node>,
@@ -237,7 +280,6 @@ impl Node {
         match variant {
             // A Variant null is in no typed column, and fits beside any.
             PqVariant::Null => {}
-            PqVariant::String(_) | PqVariant::ShortString(_) => self.strings += 1,
             PqVariant::Object(object) => {
                 self.objects += 1;
                 if depth < max_depth {
@@ -257,28 +299,50 @@ impl Node {
                     }
                 }
             }
-            _ => self.others += 1,
+            other => match ScalarKind::of(other) {
+                Some(kind) => self.scalars[kind as usize] += 1,
+                None => self.others += 1,
+            },
         }
         Ok(())
     }
 
-    /// Appends the fields to shred under this path, each with the number of rows that have it.
+    fn uniform_scalar(&self) -> Option<(ScalarKind, usize)> {
+        if self.objects != 0 || self.others != 0 {
+            return None;
+        }
+        let mut found = None;
+        for (kind, count) in ScalarKind::ALL.into_iter().zip(self.scalars) {
+            if count > 0 {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((kind, count));
+            }
+        }
+        found
+    }
+
+    /// Appends the fields to shred under this path, each with the number of rows and inferred kind.
     fn collect(
         &self,
         path: &mut Vec<String>,
         min_rows: usize,
-        fields: &mut Vec<(Vec<String>, usize)>,
+        fields: &mut Vec<(Vec<String>, usize, ScalarKind)>,
     ) {
-        // A path that holds a string in every row that has it. The root is not a field.
-        if !path.is_empty() && self.objects == 0 && self.others == 0 && self.strings >= min_rows {
-            fields.push((path.clone(), self.strings));
+        if !path.is_empty()
+            && let Some((kind, rows)) = self.uniform_scalar()
+            && rows >= min_rows
+        {
+            fields.push((path.clone(), rows, kind));
             return;
         }
 
         // Only descend into objects when no sampled row at this path holds a scalar or list;
         // otherwise shredding this path as a struct would force those non-object rows into the
         // residual and mark the chunk incomplete.
-        if self.strings == 0 && self.others == 0 && self.objects >= min_rows {
+        let any_scalar = self.scalars.iter().any(|&c| c > 0);
+        if !any_scalar && self.others == 0 && self.objects >= min_rows {
             for (name, field) in &self.fields {
                 path.push(name.clone());
                 field.collect(path, min_rows, fields);

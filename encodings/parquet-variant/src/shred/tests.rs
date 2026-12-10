@@ -11,6 +11,7 @@ use rstest::rstest;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::VariantArray;
@@ -53,6 +54,18 @@ fn variants() -> VortexResult<ArrayRef> {
 
 fn utf8() -> DType {
     DType::Utf8(Nullability::Nullable)
+}
+
+fn boolean() -> DType {
+    DType::Bool(Nullability::Nullable)
+}
+
+fn int64() -> DType {
+    DType::Primitive(PType::I64, Nullability::Nullable)
+}
+
+fn float64() -> DType {
+    DType::Primitive(PType::F64, Nullability::Nullable)
 }
 
 fn object(fields: &[(&str, DType)]) -> DType {
@@ -114,14 +127,55 @@ fn infers_the_fields_of_one_type() -> VortexResult<()> {
 
 #[test]
 fn infers_from_a_bounded_sample() -> VortexResult<()> {
-    // Sampling only row 0 sees `commit.rev` as a string before row 1 introduces an integer.
+    // Sampling only row 0 sees `commit.rev` as a string and `time_us` as an integer before later
+    // rows introduce conflicting types.
     let policy = InferredShredding::default().with_max_sampled_rows(1);
     assert_eq!(
         inferred(&policy)?,
         Some(object(&[
             ("commit", object(&[("collection", utf8()), ("rev", utf8())])),
             ("kind", utf8()),
+            ("time_us", int64()),
         ]))
+    );
+    Ok(())
+}
+
+#[test]
+fn infers_and_shreds_bool_int64_and_float64_scalars() -> VortexResult<()> {
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"ok":true,"count":10,"score":1.5,"mixed_num":1}"#,
+        r#"{"ok":false,"count":20,"score":2.25,"mixed_num":2.5}"#,
+        r#"{"ok":null,"count":30,"score":3.0,"mixed_num":3}"#,
+    ]));
+    let array = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let schema = InferredShredding::default()
+        .infer_schema(&array, &mut SESSION.create_execution_ctx())?;
+    assert_eq!(
+        schema,
+        Some(object(&[
+            ("count", int64()),
+            ("ok", boolean()),
+            ("score", float64()),
+        ]))
+    );
+
+    let shredded = shred_into(array.clone(), schema.ok_or_else(|| vortex_err!("missing"))?)?;
+    let mut ctx = SESSION.create_execution_ctx();
+    assert_arrays_eq!(
+        get(shredded.clone(), &["ok"], boolean())?,
+        get(array.clone(), &["ok"], boolean())?.execute::<BoolArray>(&mut ctx)?,
+        &mut ctx
+    );
+    assert_arrays_eq!(
+        get(shredded.clone(), &["count"], int64())?,
+        get(array.clone(), &["count"], int64())?.execute::<PrimitiveArray>(&mut ctx)?,
+        &mut ctx
+    );
+    assert_arrays_eq!(
+        get(shredded, &["score"], float64())?,
+        get(array, &["score"], float64())?.execute::<PrimitiveArray>(&mut ctx)?,
+        &mut ctx
     );
     Ok(())
 }
@@ -186,10 +240,10 @@ fn shreds_by_the_inferred_schema() -> VortexResult<()> {
 }
 
 #[rstest]
-#[case::integer(DType::Primitive(PType::I64, Nullability::Nullable))]
-#[case::boolean(DType::Bool(Nullability::Nullable))]
+#[case::unsigned(DType::Primitive(PType::U64, Nullability::Nullable))]
+#[case::binary(DType::Binary(Nullability::Nullable))]
 #[case::variant(DType::Variant(Nullability::Nullable))]
-fn shreds_strings_alone(#[case] leaf: DType) -> VortexResult<()> {
+fn rejects_unsupported_shredding_leaf_types(#[case] leaf: DType) -> VortexResult<()> {
     // Unsupported schemas must fail even if no input row matches the requested field.
     assert!(shred_into(variants()?, object(&[("time_us", leaf)])).is_err());
     Ok(())
