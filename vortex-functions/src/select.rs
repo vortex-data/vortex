@@ -200,6 +200,48 @@ impl ScalarFnVTable for Select {
         result.into_array().execute(ctx)
     }
 
+    fn reduce<T: ReduceNode>(
+        &self,
+        selection: &FieldSelection,
+        node: &T,
+    ) -> VortexResult<Option<T>> {
+        let child_struct = node.child(0);
+        let struct_dtype = child_struct.node_dtype()?;
+        let struct_nullability = struct_dtype.nullability();
+        let struct_fields = struct_dtype.as_struct_fields_opt().ok_or_else(|| {
+            vortex_err!(
+                "Select child must return a struct dtype, however it was a {}",
+                struct_dtype
+            )
+        })?;
+        if !selection
+            .normalize_to_included_fields(struct_fields.names())?
+            .is_empty()
+        {
+            return Ok(None);
+        }
+
+        // An empty selection reads only the input's row validity. Express it separately from the
+        // empty pack so a layout reader can read just the validity. As a reduction, this also
+        // applies to arrays before their input is optimized or executed.
+        let empty_struct = node.new_node(
+            Pack.bind(PackOptions {
+                names: FieldNames::empty(),
+                nullability: struct_nullability,
+            }),
+            &[],
+        )?;
+        if !struct_nullability.is_nullable() {
+            return Ok(Some(empty_struct));
+        }
+
+        let validity = is_not_null_node(&child_struct)?;
+        Ok(Some(node.new_node(
+            Mask.bind(EmptyOptions),
+            &[empty_struct, validity],
+        )?))
+    }
+
     fn simplify<T: ReduceNode>(
         &self,
         selection: &FieldSelection,
@@ -218,24 +260,9 @@ impl ScalarFnVTable for Select {
 
         let included_fields = selection.normalize_to_included_fields(struct_fields.names())?;
 
-        // An empty selection still needs the input's row validity. Express it separately from the
-        // empty pack so a layout reader can read just the validity.
+        // `reduce` rewrites an empty selection for both expressions and arrays.
         if included_fields.is_empty() {
-            let empty_struct = node.new_node(
-                Pack.bind(PackOptions {
-                    names: FieldNames::empty(),
-                    nullability: struct_nullability,
-                }),
-                &[],
-            )?;
-            if !struct_nullability.is_nullable() {
-                return Ok(Some(empty_struct));
-            }
-
-            let validity = is_not_null_node(&child_struct)?;
-            return Ok(Some(
-                node.new_node(Mask.bind(EmptyOptions), &[empty_struct, validity])?,
-            ));
+            return Ok(None);
         }
 
         // Selecting below the mask keeps the same fields and row validity. The reader can then
