@@ -132,7 +132,7 @@ impl AgentLogsBenchBenchmark {
 #[async_trait::async_trait]
 impl Benchmark for AgentLogsBenchBenchmark {
     fn doc_path(&self) -> &'static str {
-        "vortex-bench/sql/agentlogsbench/datafusion.sql"
+        "vortex-bench/sql/agentlogsbench/README.md"
     }
 
     fn queries(&self) -> anyhow::Result<Vec<(usize, String)>> {
