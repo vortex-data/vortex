@@ -256,6 +256,11 @@ val sparkJvmArgs =
 tasks.withType<Test>().configureEach {
     classpath += project(":vortex-jni").tasks.named("shadowJar").get().outputs.files
     jvmArgs(sparkJvmArgs)
+    // Spark's launcher opens these packages for Kryo's reflective serializers.
+    jvmArgs(
+        "--add-opens=java.base/java.lang.invoke=ALL-UNNAMED",
+        "--add-opens=java.base/java.util=ALL-UNNAMED",
+    )
 }
 
 tasks.register<JavaExec>("jmh") {
