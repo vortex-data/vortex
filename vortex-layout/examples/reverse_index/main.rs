@@ -20,6 +20,7 @@
 //! cargo run -p vortex-layout --example reverse_index
 //! ```
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use roaring::RoaringBitmap;
@@ -415,7 +416,8 @@ fn demo_session() -> VortexResult<VortexSession> {
 /// A write strategy that attaches a [`ReverseIndex`] to the `value` field, chunked into blocks of
 /// 4 rows so the 12-row demo column spans three blocks.
 fn demo_write_strategy(session: &VortexSession) -> Arc<dyn LayoutStrategy> {
-    const BLOCK_LEN: usize = 4;
+    const ROW_BLOCK_SIZE: NonZeroU32 = NonZeroU32::new(4).unwrap();
+    const BLOCK_LEN: usize = ROW_BLOCK_SIZE.get() as usize;
     let data = RepartitionStrategy::new(
         ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
         RepartitionWriterOptions {
@@ -433,7 +435,7 @@ fn demo_write_strategy(session: &VortexSession) -> Arc<dyn LayoutStrategy> {
     .with_data_block_len(BLOCK_LEN as u64);
 
     WriteStrategyBuilder::from_session(session)
-        .with_row_block_size(BLOCK_LEN)
+        .with_row_block_size(ROW_BLOCK_SIZE)
         .with_field_writer(FieldPath::from_name(VALUE_FIELD), Arc::new(indexed))
         .build()
 }

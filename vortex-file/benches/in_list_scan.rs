@@ -7,6 +7,7 @@
 
 #![expect(clippy::unwrap_used)]
 
+use std::num::NonZeroU32;
 use std::sync::LazyLock;
 
 use divan::Bencher;
@@ -47,7 +48,8 @@ fn main() {
     divan::main();
 }
 
-const ROWS_PER_CHUNK: usize = 32;
+const ROW_BLOCK_SIZE: NonZeroU32 = NonZeroU32::new(32).unwrap();
+const ROWS_PER_CHUNK: usize = ROW_BLOCK_SIZE.get() as usize;
 const ALL_CHUNKS: &[usize] = &[0, 1, 2, 3];
 const ROWS: usize = ALL_CHUNKS.len() * ROWS_PER_CHUNK;
 
@@ -103,7 +105,7 @@ static FILE: LazyLock<VortexFile> = LazyLock::new(|| {
     .unwrap()
     .into_array();
     let strategy = WriteStrategyBuilder::from_session(&SESSION)
-        .with_row_block_size(ROWS_PER_CHUNK)
+        .with_row_block_size(ROW_BLOCK_SIZE)
         .with_data_block_target_bytes(None)
         .build();
     let mut buf = ByteBufferMut::empty();

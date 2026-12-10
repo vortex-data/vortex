@@ -4,7 +4,6 @@
 //! This module defines the default layout strategy for a Vortex file.
 
 use std::num::NonZeroU32;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use vortex_array::dtype::FieldPath;
@@ -13,7 +12,6 @@ use vortex_btrblocks::SchemeExt;
 use vortex_btrblocks::schemes::integer::IntDictScheme;
 use vortex_edition::ComponentKind;
 use vortex_edition::EditionSessionExt;
-use vortex_error::VortexExpect;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::VTable;
 use vortex_layout::layouts::buffered::BufferedStrategy;
@@ -37,6 +35,7 @@ use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
 const ONE_MEG: u64 = 1 << 20;
+const DEFAULT_ROW_BLOCK_SIZE: NonZeroU32 = NonZeroU32::new(8192).unwrap();
 
 /// How the compressor was configured on [`WriteStrategyBuilder`].
 enum CompressorConfig {
@@ -122,7 +121,7 @@ fn coalesce_then_compress(
 /// layouts.
 pub struct WriteStrategyBuilder {
     compressor: CompressorConfig,
-    row_block_size: usize,
+    row_block_size: NonZeroU32,
     data_block_target_bytes: Option<u64>,
     dict_max_bytes: usize,
     column_buffer_bytes: u64,
@@ -143,7 +142,7 @@ impl WriteStrategyBuilder {
             compressor: CompressorConfig::BtrBlocks(BtrBlocksCompressorBuilder::from_session(
                 session,
             )),
-            row_block_size: 8192,
+            row_block_size: DEFAULT_ROW_BLOCK_SIZE,
             data_block_target_bytes: Some(ONE_MEG),
             dict_max_bytes: DictLayoutConstraints::default().max_bytes,
             column_buffer_bytes: 2 * ONE_MEG,
@@ -160,7 +159,9 @@ impl WriteStrategyBuilder {
     ///
     /// Larger blocks reduce footer/statistics overhead. Smaller blocks can improve pruning and
     /// random-access locality.
-    pub fn with_row_block_size(mut self, row_block_size: usize) -> Self {
+    ///
+    /// A row block is one zone of the zoned statistics, and a zone holds at most `u32::MAX` rows.
+    pub fn with_row_block_size(mut self, row_block_size: NonZeroU32) -> Self {
         self.row_block_size = row_block_size;
         self
     }
@@ -244,6 +245,7 @@ impl WriteStrategyBuilder {
     /// Builds the canonical [`LayoutStrategy`] implementation, with the configured overrides
     /// applied.
     pub fn build(self) -> Arc<dyn LayoutStrategy> {
+        let row_block_len = self.row_block_size.get() as usize;
         let flat: Arc<dyn LayoutStrategy> = if let Some(flat) = self.flat_strategy {
             flat
         } else {
@@ -262,13 +264,13 @@ impl WriteStrategyBuilder {
         let codes = coalesce_then_compress(
             buffered.clone(),
             compressors.codes,
-            self.row_block_size,
+            row_block_len,
             self.data_block_target_bytes,
         );
         let fallback = coalesce_then_compress(
             buffered,
             Arc::clone(&compressors.full),
-            self.row_block_size,
+            row_block_len,
             self.data_block_target_bytes,
         );
         let full_compressor = compressors.full;
@@ -292,15 +294,12 @@ impl WriteStrategyBuilder {
                     max_bytes: self.dict_max_bytes,
                     ..Default::default()
                 },
-                probe_len: self.row_block_size,
+                probe_len: row_block_len,
             },
             probe_compressor,
         );
 
-        let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
-        // A zone is at most `u32::MAX` rows, so a longer row block spans several zones.
-        let zone_len = NonZeroU32::try_from(row_block_size).unwrap_or(NonZeroU32::MAX);
-        let zoned = ZonedLayoutOptions::with_zone_len(zone_len);
+        let zoned = ZonedLayoutOptions::with_zone_len(self.row_block_size);
 
         // 2. calculate stats for each row group
         let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());
@@ -312,7 +311,7 @@ impl WriteStrategyBuilder {
                 // No minimum block size in bytes
                 block_size_minimum: 0,
                 // Always repartition into 8K row blocks
-                block_len_multiple: self.row_block_size,
+                block_len_multiple: row_block_len,
                 block_size_target: None,
                 canonicalize: false,
             },
@@ -340,7 +339,7 @@ impl WriteStrategyBuilder {
                         zoned,
                         RepartitionWriterOptions {
                             block_size_minimum: 0,
-                            block_len_multiple: row_block_size.get(),
+                            block_len_multiple: row_block_len,
                             block_size_target: None,
                             canonicalize: false,
                         },

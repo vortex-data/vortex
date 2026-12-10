@@ -9,6 +9,7 @@ mod scan_metrics;
 use std::fs;
 use std::io;
 use std::iter;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -417,7 +418,7 @@ async fn test_fixed_size_binary_filtered_file_round_trip() -> VortexResult<()> {
         .with_strategy(
             // Keep each chunk in a separate block so the scan can prune the first one.
             crate::WriteStrategyBuilder::from_session(&SESSION)
-                .with_row_block_size(below_filter.len())
+                .with_row_block_size(NonZeroU32::try_from(u32::try_from(below_filter.len())?)?)
                 .with_data_block_target_bytes(None)
                 .build(),
         )
@@ -532,7 +533,7 @@ async fn decimal_writer_uses_default_or_session_restrictions(
     }
     .into_array();
     let strategy = crate::strategy::WriteStrategyBuilder::from_session(&session)
-        .with_row_block_size(256)
+        .with_row_block_size(NonZeroU32::new(256).unwrap())
         .with_data_block_target_bytes(None);
     let strategy = if explicit_compressor {
         strategy.with_btrblocks_builder(BtrBlocksCompressorBuilder::from_session(&session))
@@ -2469,7 +2470,7 @@ async fn test_column_buffer_bytes_writes_chunks_while_open(
 
     let mut builder = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
         .with_compressor(keep_uncompressed)
-        .with_row_block_size(CHUNK_ROWS as usize)
+        .with_row_block_size(NonZeroU32::new(CHUNK_ROWS as u32).unwrap())
         .with_data_block_target_bytes(None);
     if let Some(bytes) = column_buffer_bytes {
         builder = builder.with_column_buffer_bytes(bytes);
@@ -3901,17 +3902,6 @@ async fn probe_compressor_override_is_independent() -> VortexResult<()> {
     Ok(())
 }
 
-/// A row block that is longer than the longest zone builds a strategy, whose default zone maps
-/// have the longest zones.
-#[test]
-fn row_block_size_beyond_a_zone_length_builds() {
-    drop(
-        crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
-            .with_row_block_size(usize::MAX)
-            .build(),
-    );
-}
-
 #[rstest]
 #[case::embedded_dtype(false)]
 #[case::external_dtype(true)]
@@ -4509,7 +4499,7 @@ async fn test_narrowing_cast_filter_over_row_subset() -> VortexResult<()> {
         options
             .with_strategy(
                 crate::WriteStrategyBuilder::from_session(&SESSION)
-                    .with_row_block_size(16)
+                    .with_row_block_size(NonZeroU32::new(16).unwrap())
                     .with_data_block_target_bytes(None)
                     .build(),
             )
