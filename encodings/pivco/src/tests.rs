@@ -16,15 +16,22 @@ use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::dict::TakeExecute;
+use vortex_array::arrays::filter::FilterKernel;
 use vortex_array::arrays::slice::SliceReduce;
 use vortex_array::assert_arrays_eq;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::compute::conformance::consistency::test_array_consistency;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::compare::CompareKernel;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::serde::ArrayChildren;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
@@ -48,6 +55,15 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     crate::initialize(&session);
     session
 });
+
+const OPERATORS: [CompareOperator; 6] = [
+    CompareOperator::Eq,
+    CompareOperator::NotEq,
+    CompareOperator::Lt,
+    CompareOperator::Lte,
+    CompareOperator::Gt,
+    CompareOperator::Gte,
+];
 
 /// Mostly `b'a'`, then `b'b'`, digits, and a long tail of every other byte.
 fn skewed_bytes(len: usize, seed: u64) -> Vec<u8> {
@@ -237,6 +253,117 @@ fn slice_after_raw_block_clears_entry_zero_raw_bit() -> VortexResult<()> {
         prim.into_array().slice(1_000..2_000)?,
         &mut SESSION.create_execution_ctx()
     );
+    Ok(())
+}
+
+#[test]
+fn pushdowns_execute_without_fallback() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let len = 20_000;
+    let values = skewed_bytes(len, 6);
+    for nulls_every in [None, Some(11)] {
+        let prim = primitive(&values, nulls_every);
+        let canonical = prim.clone().into_array();
+        let encoded = encode(&prim, ByteOptions::op_pha().with_block_size(2048));
+        for offset_slice in [0..len, 1_500..17_333] {
+            let lhs = <Pivco as SliceReduce>::slice(encoded.as_view(), offset_slice.clone())?
+                .vortex_expect("slice");
+            let lhs = lhs.as_::<Pivco>();
+            let expected_base = canonical.slice(offset_slice)?;
+            let n = lhs.len();
+
+            for value in [0u8, b'0', b'5', b'a', b'b', 200, u8::MAX] {
+                let rhs = ConstantArray::new(Scalar::from(value), n).into_array();
+                for op in OPERATORS {
+                    let actual = <Pivco as CompareKernel>::compare(lhs, &rhs, op, &mut ctx)?
+                        .vortex_expect("compare pushes down on an order-preserving tree");
+                    let expected =
+                        expected_base
+                            .clone()
+                            .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
+                    assert_arrays_eq!(actual, expected, &mut ctx);
+                }
+            }
+
+            let mask = Mask::from_iter((0..n).map(|i| i % 37 == 0 || (2_000..2_090).contains(&i)));
+            let filtered = <Pivco as FilterKernel>::filter(lhs, &mask, &mut ctx)?
+                .vortex_expect("sparse filter pushes down");
+            assert_arrays_eq!(filtered, expected_base.filter(mask)?, &mut ctx);
+
+            let indices = PrimitiveArray::from_iter([
+                u32::try_from(n - 1)?,
+                0,
+                1_024,
+                1_025,
+                1_026,
+                1_027,
+                1_028,
+                1_029,
+                7,
+                3_100,
+                3,
+            ]);
+            let taken = <Pivco as TakeExecute>::take(lhs, &indices.clone().into_array(), &mut ctx)?
+                .vortex_expect("sparse take pushes down");
+            assert_arrays_eq!(taken, expected_base.take(indices.into_array())?, &mut ctx);
+
+            let nullable_indices =
+                PrimitiveArray::from_option_iter([Some(5u16), None, Some(4_000), Some(5)]);
+            let taken = <Pivco as TakeExecute>::take(
+                lhs,
+                &nullable_indices.clone().into_array(),
+                &mut ctx,
+            )?
+            .vortex_expect("take with null indices pushes down");
+            assert_arrays_eq!(
+                taken,
+                expected_base.take(nullable_indices.into_array())?,
+                &mut ctx
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn range_compare_falls_back_on_huffman_trees() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = skewed_bytes(5_000, 7);
+    let prim = primitive(&values, Some(13));
+    let encoded = encode(&prim, ByteOptions::pha());
+    assert!(!encoded.data().is_order_preserving());
+    let rhs = ConstantArray::new(Scalar::from(b'5'), values.len()).into_array();
+    for op in OPERATORS {
+        let pushed = <Pivco as CompareKernel>::compare(encoded.as_view(), &rhs, op, &mut ctx)?;
+        assert_eq!(
+            pushed.is_some(),
+            matches!(op, CompareOperator::Eq | CompareOperator::NotEq),
+            "{op:?}"
+        );
+        // Every operator still answers correctly through the default path.
+        let actual =
+            encoded
+                .clone()
+                .into_array()
+                .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
+        let expected =
+            prim.clone()
+                .into_array()
+                .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
+        assert_arrays_eq!(actual, expected, &mut ctx);
+    }
+    Ok(())
+}
+
+#[test]
+fn dense_filter_and_take_fall_back() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = skewed_bytes(4_096, 8);
+    let encoded = encode(&primitive(&values, None), ByteOptions::pha());
+    let mask = Mask::from_iter((0..values.len()).map(|i| i % 2 == 0));
+    assert!(<Pivco as FilterKernel>::filter(encoded.as_view(), &mask, &mut ctx)?.is_none());
+    let indices = PrimitiveArray::from_iter(0..1_000u32).into_array();
+    assert!(<Pivco as TakeExecute>::take(encoded.as_view(), &indices, &mut ctx)?.is_none());
     Ok(())
 }
 
