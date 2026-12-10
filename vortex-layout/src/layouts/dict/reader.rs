@@ -221,6 +221,9 @@ const PUSHDOWN_ANNOTATION: &str = "";
 /// A subexpression moves into the inner part only when it reads the root, its top function has a
 /// negative cost, and every function in it passes [`is_safe_on_values`]. A check of the top
 /// function alone would let a function below it fail on a value that no selected row uses.
+///
+/// The outer part reads only the packed inner part, so once any subexpression moves, every root
+/// outside the moved subexpressions moves as well, as itself.
 fn split_expression_for_pushdown(
     expr: &BoundExpression,
     nullable_codes: bool,
@@ -236,7 +239,11 @@ fn split_expression_for_pushdown(
     );
     let annotations = direct_bound_annotations(expr, |expr: &BoundExpression| {
         let Some(scalar_fn) = expr.as_scalar() else {
-            return vec![];
+            return if expr.is_root() {
+                vec![PUSHDOWN_ANNOTATION]
+            } else {
+                vec![]
+            };
         };
         let pushable = labels
             .get(&ExactBoundExpr(expr.clone()))
@@ -247,6 +254,9 @@ fn split_expression_for_pushdown(
             vec![]
         }
     });
+    if annotations.keys().all(|node| node.0.is_root()) {
+        return Ok((expr.clone(), None));
+    }
     let partition = partition_bound_annotations(expr.clone(), annotations)?;
     if partition.partitions.is_empty() {
         Ok((partition.root, None))
@@ -1266,6 +1276,18 @@ mod tests {
         0..3,
         byte_length(fill_null(root(), lit("x"))),
         buffer![1u64, 1, 2].into_array(),
+    )]
+    #[case::unsafe_root_read_beside_pushed_subtree(
+        // `byte_length($)` moves below the dictionary while `fill_null($, "x")` stays above it.
+        VarBinViewArray::from_iter_str(["a", "bc"]).into_array(),
+        PrimitiveArray::from_option_iter([Some(0u8), None, Some(1)]).into_array(),
+        0..3,
+        numeric(
+            NumericOperator::Add,
+            byte_length(root()),
+            byte_length(fill_null(root(), lit("x"))),
+        ),
+        PrimitiveArray::from_option_iter([Some(2u64), None, Some(4)]).into_array(),
     )]
     fn test_dict_reader_projection_keeps_unsafe_subtree_above_dictionary(
         #[case] values: ArrayRef,
