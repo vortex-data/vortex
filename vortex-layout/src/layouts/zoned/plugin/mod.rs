@@ -12,7 +12,6 @@ use std::any::Any;
 
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
-use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -22,7 +21,6 @@ pub(super) use self::v2::ZoneMapMetadata;
 #[cfg(test)]
 pub(super) use self::v2::ZonedV2Metadata;
 use super::Zoned;
-use super::ZonedData;
 use crate::DynLayout;
 use crate::LayoutBuildContext;
 use crate::LayoutDeserialization;
@@ -47,20 +45,6 @@ pub fn zoned_v1_id() -> LayoutId {
 pub fn zoned_v2_id() -> LayoutId {
     static ID: CachedId = CachedId::new("vortex.zoned.v2");
     *ID
-}
-
-/// Checks the children that both serialized IDs have: the data, and the table of each zone map
-/// whose aggregates the session knows.
-fn check_children(parts: &LayoutDeserialization<'_>, data: &ZonedData) -> VortexResult<()> {
-    vortex_ensure_eq!(parts.children.child_row_count(0), parts.row_count);
-    parts.children.child(0, parts.dtype)?;
-    for (idx, zone_map) in data.zone_maps.iter().enumerate() {
-        // The dtype of a table that stores an unknown aggregate is unknown too.
-        if data.has_known_aggregates(idx) {
-            parts.children.child(idx + 1, zone_map.table_dtype())?;
-        }
-    }
-    Ok(())
 }
 
 impl LayoutPlugin for Zoned {

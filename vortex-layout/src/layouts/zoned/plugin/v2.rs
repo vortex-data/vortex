@@ -12,7 +12,6 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 
-use super::check_children;
 use super::zoned_v2_id;
 use crate::LayoutDeserialization;
 use crate::LayoutRef;
@@ -26,7 +25,7 @@ use crate::layouts::zoned::ZonedLayout;
 /// The table of zone map `i` is child `i + 1`. There is at least one zone map.
 ///
 /// `logical_stats` is true when the statistics of every zone map describe the logical column, as
-/// it is for a [`ZonedMetadata`].
+/// it is for a [`ZonedMetadata`](super::v1::ZonedMetadata).
 #[derive(Clone, PartialEq, Message)]
 pub(crate) struct ZonedV2Metadata {
     #[prost(message, repeated, tag = "1")]
@@ -99,7 +98,10 @@ pub(super) fn deserialize(
         })
         .collect::<VortexResult<Vec<_>>>()?;
     let data = ZonedData::from_stored(parts.dtype, zone_maps, metadata.logical_stats, session)?;
+    vortex_ensure_eq!(parts.children.child_row_count(0), parts.row_count);
+    parts.children.child(0, parts.dtype)?;
     for (idx, zone_map) in data.zone_maps.iter().enumerate() {
+        // The dtype of a table that stores an unknown aggregate is unknown too.
         if data.has_known_aggregates(idx) {
             let zone_len = zone_map.zone_len() as u64;
             vortex_ensure_eq!(
@@ -107,8 +109,8 @@ pub(super) fn deserialize(
                 parts.row_count.div_ceil(zone_len),
                 "Zone map {idx} does not have one row for each zone of {zone_len} rows"
             );
+            parts.children.child(idx + 1, zone_map.table_dtype())?;
         }
     }
-    check_children(&parts, &data)?;
     Ok(parts.into_layout(&Zoned, data))
 }

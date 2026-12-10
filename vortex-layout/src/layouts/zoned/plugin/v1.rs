@@ -14,7 +14,6 @@ use vortex_error::vortex_ensure_eq;
 use vortex_scan::execution::zone_map::ZoneMapSpec;
 use vortex_session::VortexSession;
 
-use super::check_children;
 use super::zoned_v1_id;
 use crate::LayoutDeserialization;
 use crate::LayoutRef;
@@ -136,6 +135,11 @@ pub(super) fn deserialize(
         metadata.logical_stats,
         session,
     )?;
-    check_children(&parts, &data)?;
+    vortex_ensure_eq!(parts.children.child_row_count(0), parts.row_count);
+    parts.children.child(0, parts.dtype)?;
+    // The dtype of a table that stores an unknown aggregate is unknown too.
+    if data.has_known_aggregates(0) {
+        parts.children.child(1, data.zone_maps[0].table_dtype())?;
+    }
     Ok(parts.into_layout(&Zoned, data))
 }
