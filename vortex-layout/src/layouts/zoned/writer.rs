@@ -184,8 +184,16 @@ impl ZonedLayoutOptions {
     /// the column it is set for. A struct has no zone maps of its own, so a path to a struct
     /// matches nothing.
     ///
-    /// **Note**: only struct fields extend the path for now, so the elements and offsets of a
-    /// list column are written under the list's own path and take its override.
+    /// The path of a list column is that of its lists, and [`Field::ElementType`] extends it to
+    /// their elements, which a [`ListLayoutStrategy`] writes as a column of their own. Without
+    /// that strategy the list is written as one column, and a path to its elements matches
+    /// nothing.
+    ///
+    /// No path addresses the validity of a struct, or the offsets and validity of a list: they
+    /// get the zone maps chosen from their dtype.
+    ///
+    /// [`Field::ElementType`]: vortex_array::dtype::Field::ElementType
+    /// [`ListLayoutStrategy`]: crate::layouts::list::writer::ListLayoutStrategy
     pub fn override_zone_maps_for_field(
         mut self,
         field_path: impl Into<FieldPath>,
@@ -203,9 +211,9 @@ impl ZonedLayoutOptions {
     }
 
     /// The zone maps of the `dtype` column at `field_path`: its field override, or else those
-    /// chosen from its dtype.
-    fn zone_maps(&self, field_path: &FieldPath, dtype: &DType) -> Vec<ZoneMapOptions> {
-        match self.field_overrides.get(field_path) {
+    /// chosen from its dtype. A stream that is not a column has no path, and so no override.
+    fn zone_maps(&self, field_path: Option<&FieldPath>, dtype: &DType) -> Vec<ZoneMapOptions> {
+        match field_path.and_then(|field_path| self.field_overrides.get(field_path)) {
             Some(zone_maps) => zone_maps.clone(),
             None => (self.type_zone_maps)(dtype),
         }

@@ -29,7 +29,8 @@ pub struct LayoutWriterContext {
     array_ctx: ArrayContext,
     allowed_aggregates: Option<Arc<HashSet<AggregateFnId>>>,
     allowed_layouts: Option<Arc<HashSet<LayoutId>>>,
-    field_path: FieldPath,
+    /// The path of the column this write produces, or `None` if it produces no column.
+    field_path: Option<FieldPath>,
     backpressure: Backpressure,
 }
 
@@ -45,7 +46,7 @@ impl LayoutWriterContext {
             array_ctx,
             allowed_aggregates: None,
             allowed_layouts: None,
-            field_path: FieldPath::root(),
+            field_path: Some(FieldPath::root()),
             backpressure,
         }
     }
@@ -88,16 +89,29 @@ impl LayoutWriterContext {
     }
 
     /// Marks this write as the child `field` of the column written so far.
+    ///
+    /// A write that produces no column, as [`Self::without_field_path`] marks it, has no children
+    /// that do.
     pub fn with_field(self, field: impl Into<Field>) -> Self {
         Self {
-            field_path: self.field_path.push(field),
+            field_path: self.field_path.map(|field_path| field_path.push(field)),
             ..self
         }
     }
 
-    /// Returns the path from the root of the write to the column this write produces.
-    pub fn field_path(&self) -> &FieldPath {
-        &self.field_path
+    /// Marks this write as one that produces no column of the written dtype, such as the validity
+    /// of a struct or the offsets of a list. No field path addresses it.
+    pub fn without_field_path(self) -> Self {
+        Self {
+            field_path: None,
+            ..self
+        }
+    }
+
+    /// Returns the path from the root of the write to the column this write produces, or `None`
+    /// if it produces a stream that is not a column, as [`Self::without_field_path`] marks it.
+    pub fn field_path(&self) -> Option<&FieldPath> {
+        self.field_path.as_ref()
     }
 
     /// Returns the array serialization context.

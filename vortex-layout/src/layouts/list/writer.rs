@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use async_channel::Receiver;
 use async_channel::Sender;
 use async_channel::bounded;
 use async_trait::async_trait;
@@ -25,6 +24,7 @@ use vortex_array::arrays::list::ListDataParts;
 use vortex_array::arrays::listview::list_from_list_view;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::Field;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::matcher::Matcher;
@@ -188,24 +188,28 @@ impl LayoutStrategy for ListLayoutStrategy {
 
         // Spawn a writer per child sub-stream, concurrently.
         let handle = session.handle();
-        let mut child_specs: Vec<(DType, Arc<dyn LayoutStrategy>, Receiver<ChildChunk>)> = vec![
-            (element_dtype, Arc::clone(&self.elements), elements_rx),
-            (offsets_dtype, Arc::clone(&self.offsets), offsets_rx),
+        // The elements are the column at the list's path extended by `Field::ElementType`. The
+        // offsets and the validity are no columns of the list, so no field path addresses them.
+        let elements_ctx = ctx.clone().with_field(Field::ElementType);
+        let structural_ctx = ctx.without_field_path();
+        let mut child_specs = vec![
+            (element_dtype, Arc::clone(&self.elements), elements_rx, elements_ctx),
+            (offsets_dtype, Arc::clone(&self.offsets), offsets_rx, structural_ctx.clone()),
         ];
         if let Some(validity_rx) = validity_rx {
             child_specs.push((
                 DType::Bool(Nullability::NonNullable),
                 Arc::clone(&self.validity),
                 validity_rx,
+                structural_ctx,
             ));
         }
 
         let layout_futures: Vec<_> = child_specs
             .into_iter()
-            .map(|(child_dtype, strategy, rx)| {
+            .map(|(child_dtype, strategy, rx, ctx)| {
                 let child_stream = SequentialStreamAdapter::new(child_dtype, rx.boxed()).sendable();
                 let child_eof = eof.split_off();
-                let ctx = ctx.clone();
                 let segment_sink = Arc::clone(&segment_sink);
                 let session = session.clone();
                 handle.spawn_nested(move |_| async move {
@@ -385,6 +389,7 @@ mod tests {
     use vortex_aggregates::null_count::NullCount;
     use vortex_array::ArrayContext;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::AggregateFnRef;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::EmptyOptions;
     use vortex_array::arrays::BoolArray;
@@ -392,6 +397,7 @@ mod tests {
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::dtype::FieldPath;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::validity::Validity;
@@ -405,6 +411,7 @@ mod tests {
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::table::TableStrategy;
     use crate::layouts::zoned::Zoned;
+    use crate::layouts::zoned::writer::ZoneMapOptions;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::segments::TestSegments;
@@ -605,6 +612,57 @@ mod tests {
             PrimitiveArray::from_option_iter([Some(1i32), Some(2)]),
             &mut ctx
         );
+        Ok(())
+    }
+
+    /// The zone length and the aggregates of the zone map that `layout` holds, if any.
+    fn zone_map_of(layout: &LayoutRef) -> Option<(usize, Vec<AggregateFnRef>)> {
+        let zone_map = layout.as_opt::<Zoned>()?.zone_maps().first()?;
+        Some((zone_map.zone_len(), zone_map.aggregate_fns().to_vec()))
+    }
+
+    /// Zone maps set for the path of a list column are those of its lists, and
+    /// `Field::ElementType` extends the path to their elements. No path addresses the offsets or
+    /// the validity of the lists, which keep the zone maps chosen from their dtype.
+    #[test]
+    fn field_paths_tell_a_list_from_its_elements() -> VortexResult<()> {
+        let lists = ListArray::try_new(
+            buffer![1i32, 2, 3, 4, 5, 6, 7, 8].into_array(),
+            buffer![0u32, 2, 4, 6, 8].into_array(),
+            Validity::from_iter([true, false, true, true]),
+            &mut SESSION.create_execution_ctx(),
+        )?;
+        let array = StructArray::try_from_iter([("tags", lists.into_array())])?;
+        let zone_len = |rows: u32| NonZeroU32::new(rows).vortex_expect("non zero");
+        let null_count = NullCount.bind(EmptyOptions);
+        let max = Max.bind(Default::default());
+        let per_list = ZoneMapOptions::new(zone_len(2), [null_count.clone()]);
+        let per_element = ZoneMapOptions::new(zone_len(4), [max.clone()]);
+        let elements = FieldPath::from_name("tags").push(Field::ElementType);
+        let options = ZonedLayoutOptions::with_zone_len(zone_len(3))
+            .override_zone_maps_for_field(FieldPath::from_name("tags"), [per_list])
+            .override_zone_maps_for_field(elements, [per_element]);
+        let leaf = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            options.clone(),
+        );
+        let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+        let strategy = TableStrategy::new(Arc::clone(&flat), Arc::new(leaf))
+            .with_list_layout_factory(move |list_layout: ListLayoutStrategy| {
+                let zoned = ZonedStrategy::new(list_layout, Arc::clone(&flat), options.clone());
+                Arc::new(zoned) as Arc<dyn LayoutStrategy>
+            });
+        let (layout, _) = write_blocking(strategy, array.into_array())?;
+
+        // The zoned lists hold the list layout: its elements, offsets and validity.
+        let lists = Arc::clone(&layout.children()?[0]);
+        let children = lists.children()?[0].children()?;
+        let zone_len_of = |layout: &LayoutRef| zone_map_of(layout).map(|(zone_len, _)| zone_len);
+        assert_eq!(zone_map_of(&lists), Some((2, vec![null_count])));
+        assert_eq!(zone_map_of(&children[0]), Some((4, vec![max])));
+        assert_eq!(zone_len_of(&children[1]), Some(3));
+        assert_eq!(zone_len_of(&children[2]), Some(3));
         Ok(())
     }
 
