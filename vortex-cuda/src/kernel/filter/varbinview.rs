@@ -63,6 +63,10 @@ mod tests {
         VarBinViewArray::from_iter_str(["alpha", "bravo", "charlie", "delta"]),
         Mask::from_iter([true, false, true, false])
     )]
+    #[case::mixed_inline_and_referenced(
+        VarBinViewArray::from_iter_str(["a long out-of-line string", "skip this long string", "tiny", "another referenced string"]),
+        Mask::from_iter([true, false, true, true])
+    )]
     #[case::planets(
         VarBinViewArray::from_iter_str(
             ["mercury", "venus", "earth", "mars", "jupiter", "saturn", "uranus", "neptune", "pluto"]

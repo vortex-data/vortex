@@ -13,6 +13,7 @@ mod device_read_at;
 pub mod dynamic_dispatch;
 pub mod executor;
 mod file;
+mod filter;
 pub mod hybrid_dispatch;
 mod kernel;
 pub mod layout;
@@ -166,7 +167,11 @@ pub fn cuda_session() -> vortex::session::VortexSession {
 /// Stable packed-mask filtering for CUDA benchmark fixtures.
 #[cfg(feature = "_test-harness")]
 #[doc(hidden)]
-pub mod filter_test_harness;
+pub mod filter_test_harness {
+    pub use crate::filter::FilterElement;
+    pub use crate::filter::FilterPlan;
+    pub use crate::filter::FilterScratch;
+}
 
 /// Standalone offset primitives for CUDA test and benchmark fixtures.
 #[cfg(feature = "_test-harness")]
