@@ -6,7 +6,6 @@ use std::sync::LazyLock;
 
 use rstest::rstest;
 use vortex_array::ArrayRef;
-use vortex_array::ArrayView;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
@@ -22,15 +21,11 @@ use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::NullArray;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::arrays::RunEnd;
-use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinViewArray;
-use vortex_array::arrays::runend::RunEndArraySlotsExt;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
-use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::extension::ExtDType;
@@ -67,16 +62,6 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 /// Constant detection is built into the compressor, so it must work with no schemes at all.
 fn empty_compressor() -> CascadingCompressor {
     CascadingCompressor::new(Vec::new())
-}
-
-#[track_caller]
-fn expect_single_run_end(compressed: &ArrayRef) -> VortexResult<ArrayView<'_, RunEnd>> {
-    let run_end = compressed
-        .as_opt::<RunEnd>()
-        .ok_or_else(|| vortex_err!("expected RunEnd, got {}", compressed.encoding_id()))?;
-    assert_eq!(run_end.values().len(), 1);
-
-    Ok(run_end)
 }
 
 #[test]
@@ -189,7 +174,7 @@ fn detach_scalar_copies_bytes_nested_in_lists() -> VortexResult<()> {
 }
 
 #[test]
-fn constant_fixed_size_list_of_strings_compresses_to_run_end() -> VortexResult<()> {
+fn constant_fixed_size_list_of_strings_does_not_fold_to_constant() -> VortexResult<()> {
     let elements = VarBinViewArray::from_iter_str(std::iter::repeat_n(
         "a constant longer than twelve bytes",
         200,
@@ -199,8 +184,7 @@ fn constant_fixed_size_list_of_strings_compresses_to_run_end() -> VortexResult<(
     let mut ctx = SESSION.create_execution_ctx();
 
     let compressed = empty_compressor().compress(&array, &mut ctx)?;
-    let run_end = expect_single_run_end(&compressed)?;
-    assert!(run_end.values().is::<FixedSizeList>());
+    assert!(compressed.is::<FixedSizeList>());
     assert_arrays_eq!(compressed, array, &mut ctx);
 
     Ok(())
@@ -220,86 +204,29 @@ fn single_row_fixed_size_list_does_not_fold_to_constant() -> VortexResult<()> {
 }
 
 #[test]
-fn constant_list_view_trims_and_converts_to_list_under_run_end() -> VortexResult<()> {
+fn single_row_list_view_trims_and_converts_to_list() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let elements = PrimitiveArray::from_iter(0u32..100).into_array();
-    let offsets = PrimitiveArray::from_iter([20u32; 8]).into_array();
-    let sizes = PrimitiveArray::from_iter([16u32; 8]).into_array();
+    let offsets = PrimitiveArray::from_iter([20u32]).into_array();
+    let sizes = PrimitiveArray::from_iter([16u32]).into_array();
     let array = ListViewArray::try_new(elements, offsets, sizes, Validity::NonNullable, &mut ctx)?
         .into_array();
 
     let compressed = empty_compressor().compress(&array, &mut ctx)?;
-    let run_end = expect_single_run_end(&compressed)?;
-    assert!(run_end.values().is::<List>());
+    assert!(compressed.is::<List>());
     assert_arrays_eq!(compressed, array, &mut ctx);
 
     Ok(())
 }
 
 #[test]
-fn constant_struct_compresses_to_run_end() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let array = StructArray::try_new(
-        FieldNames::from(["a", "b"]),
-        vec![
-            PrimitiveArray::from_iter([42i32; 64]).into_array(),
-            VarBinViewArray::from_iter_str(std::iter::repeat_n("repeated value!!", 64))
-                .into_array(),
-        ],
-        64,
-        Validity::NonNullable,
-    )?
-    .into_array();
-
-    let compressed = empty_compressor().compress(&array, &mut ctx)?;
-    expect_single_run_end(&compressed)?;
-    assert_arrays_eq!(compressed, array, &mut ctx);
-
-    Ok(())
-}
-
-#[test]
-fn all_null_nested_array_collapses_to_constant_null() -> VortexResult<()> {
+fn all_null_fixed_size_list_collapses_to_constant_null() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let elements = PrimitiveArray::from_iter(0u32..64).into_array();
     let array = FixedSizeListArray::new(elements, 16, Validity::AllInvalid, 4).into_array();
 
     let compressed = empty_compressor().compress(&array, &mut ctx)?;
-
     assert!(compressed.is::<Constant>());
-    assert_arrays_eq!(compressed, array, &mut ctx);
-
-    Ok(())
-}
-
-#[test]
-fn single_row_all_null_nested_array_collapses_to_constant_null() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let elements = PrimitiveArray::from_iter(0u32..16).into_array();
-    let array = FixedSizeListArray::new(elements, 16, Validity::AllInvalid, 1).into_array();
-
-    let compressed = empty_compressor().compress(&array, &mut ctx)?;
-
-    assert!(compressed.is::<Constant>());
-    assert_arrays_eq!(compressed, array, &mut ctx);
-
-    Ok(())
-}
-
-#[test]
-fn partially_valid_nested_array_keeps_structural_encoding() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let elements = VarBinViewArray::from_iter_str(std::iter::repeat_n(
-        "a constant longer than twelve bytes",
-        64,
-    ))
-    .into_array();
-    let validity = Validity::from_iter((0..32).map(|i| i % 3 != 0));
-    let array = FixedSizeListArray::new(elements, 2, validity, 32).into_array();
-
-    let compressed = empty_compressor().compress(&array, &mut ctx)?;
-
-    assert!(compressed.is::<FixedSizeList>());
     assert_arrays_eq!(compressed, array, &mut ctx);
 
     Ok(())

@@ -4,9 +4,9 @@
 //! Built-in constant detection and encoding.
 //!
 //! Constant arrays are not compressed through a pluggable [`Scheme`]: the compressor always
-//! detects constant leaf and nested arrays itself, before evaluating any registered scheme.
-//! Detection is skipped while compressing samples, since a constant sample does not imply that
-//! the full array is constant.
+//! detects constant leaf arrays itself, before evaluating any registered scheme. Detection is
+//! skipped while compressing samples, since a constant sample does not imply that the full array
+//! is constant.
 //!
 //! [`Scheme`]: crate::scheme::Scheme
 
@@ -20,7 +20,6 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::MaskedArray;
-use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
@@ -33,7 +32,6 @@ use vortex_array::scalar::ScalarValue;
 use vortex_array::validity::Validity;
 use vortex_buffer::BufferString;
 use vortex_buffer::ByteBuffer;
-use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
@@ -177,35 +175,6 @@ pub(crate) fn compress_as_constant(
     trace::record_winner_compress_result(after_nbytes, None, actual_ratio, accepted);
 
     Ok(if accepted { compressed } else { array })
-}
-
-/// Encodes an all-valid constant nested array as a single-run [`RunEnd`] array wrapping one
-/// compressed row, recording the result in the trace.
-///
-/// Returns `None` if the encoded output is not smaller than `before_nbytes`.
-///
-/// # Errors
-///
-/// Returns an error if slicing, compressing the single row, or building the [`RunEnd`] array
-/// fails.
-pub(crate) fn compress_nested_as_constant(
-    array: &ArrayRef,
-    before_nbytes: u64,
-    compress_row: impl FnOnce(ArrayRef, &mut ExecutionCtx) -> VortexResult<ArrayRef>,
-    exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    let _winner_span = trace::winner_compress_span(CONSTANT_SCHEME_ID, before_nbytes).entered();
-
-    let row = compress_row(array.slice(0..1)?, exec_ctx)?;
-    let compressed =
-        RunEnd::try_new(buffer![array.len() as u64].into_array(), row, exec_ctx)?.into_array();
-
-    let after_nbytes = compressed.nbytes();
-    let actual_ratio = (after_nbytes != 0).then(|| before_nbytes as f64 / after_nbytes as f64);
-    let accepted = after_nbytes < before_nbytes;
-    trace::record_winner_compress_result(after_nbytes, None, actual_ratio, accepted);
-
-    Ok(accepted.then_some(compressed))
 }
 
 /// Encodes an array whose valid values are all equal.

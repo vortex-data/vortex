@@ -3,8 +3,6 @@
 
 //! Core cascading compression flow.
 
-use vortex_aggregates::is_constant::is_constant;
-use vortex_aggregates::is_constant::supports_is_constant;
 use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayId;
@@ -252,12 +250,6 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        if let Some(compressed) =
-            self.try_compress_nested_constant(&array, &compress_ctx, exec_ctx)?
-        {
-            return Ok(compressed);
-        }
-
         match array {
             Canonical::Null(null_array) => Ok(null_array.into_array()),
             leaf @ (Canonical::Bool(_)
@@ -376,25 +368,19 @@ impl CascadingCompressor {
                 } else {
                     variant_array.core_storage().clone()
                 };
-
-                // NB: `ParquetVariant` Arrow export walks `Struct` and `List` encodings directly
-                // to recover shredded field names and wrappers. Collapsing shredded containers to
-                // `Constant` or `RunEnd` breaks that encoding-based walk.
-                let variant_ctx = compress_ctx.fresh_root().with_preserve_nested_structure();
-
                 let core_storage = self
                     .variant_storage
                     .as_deref()
                     .unwrap_or(self)
-                    .compress_physical_slots(&core_storage, &variant_ctx, exec_ctx)?;
+                    .compress_physical_slots(&core_storage, exec_ctx)?;
                 let shredded = variant_array
                     .shredded()
                     .map(|arr| {
                         // Avoid stack-overflow for variant shredded values
                         if arr.is::<Variant>() {
-                            self.compress_physical_slots(arr, &variant_ctx, exec_ctx)
+                            self.compress_physical_slots(arr, exec_ctx)
                         } else {
-                            self.compress_with_ctx(arr, variant_ctx.clone(), exec_ctx)
+                            self.compress_with_ctx(arr, compress_ctx.fresh_root(), exec_ctx)
                         }
                     })
                     .transpose()?;
@@ -402,58 +388,6 @@ impl CascadingCompressor {
                 Ok(VariantArray::try_new(core_storage, shredded)?.into_array())
             }
         }
-    }
-
-    /// Collapses all-null nested arrays to a null [`ConstantArray`] and all-valid multi-row
-    /// constant nested arrays to a single-run [`RunEnd`] wrapping one compressed row.
-    ///
-    /// Partially valid nested arrays are left to structural compression (for example, dense or
-    /// sparse [`FixedSizeList`]), which can compress elements and validity without wrapping in
-    /// both `Masked` and [`RunEnd`]. Returns `None` when nested constant folding does not apply or
-    /// does not shrink the array.
-    ///
-    /// [`FixedSizeList`]: vortex_array::arrays::FixedSizeList
-    /// [`RunEnd`]: vortex_array::arrays::RunEnd
-    fn try_compress_nested_constant(
-        &self,
-        canonical: &Canonical,
-        compress_ctx: &CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
-        if !self.allow_constant
-            || compress_ctx.is_sample()
-            || compress_ctx.preserve_nested_structure()
-            || canonical.is_empty()
-            || !canonical.dtype().is_nested()
-            || matches!(canonical, Canonical::Union(_) | Canonical::Variant(_))
-        {
-            return Ok(None);
-        }
-
-        let array = canonical.clone().into_array();
-
-        if array.all_invalid(exec_ctx)? {
-            return Ok(Some(
-                ConstantArray::new(Scalar::null(array.dtype().clone()), array.len()).into_array(),
-            ));
-        }
-
-        if array.len() <= 1
-            || !array.all_valid(exec_ctx)?
-            || !supports_is_constant(array.dtype())
-            || !is_constant(&array, exec_ctx)?
-        {
-            return Ok(None);
-        }
-
-        let before_nbytes = exact_uncompressed_size(&array, exec_ctx)?;
-
-        constant::compress_nested_as_constant(
-            &array,
-            before_nbytes,
-            |row, exec_ctx| self.compress_with_ctx(&row, compress_ctx.fresh_root(), exec_ctx),
-            exec_ctx,
-        )
     }
 
     /// Compresses a bool, primitive, decimal or string leaf with the best scheme.
@@ -529,7 +463,8 @@ impl CascadingCompressor {
 
         // Constant detection is built into the compressor: a constant leaf always short-circuits
         // scheme selection. Samples are exempt because a constant sample does not imply that the
-        // full array is constant.
+        // full array is constant. Valid nested arrays are also exempt so they compress structurally
+        // instead of serializing a nested `Scalar` as uncompressed Protobuf in `ConstantArray`.
         //
         // Compare valid values directly so even nullable constants avoid distinct-value counting.
         if self.allow_constant

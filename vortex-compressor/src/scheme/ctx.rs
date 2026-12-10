@@ -27,10 +27,6 @@ pub struct CompressorContext {
     /// Whether we're compressing only to measure a ratio, with the output discarded.
     is_trial: bool,
 
-    /// Whether nested containers must keep their container encodings (e.g. `Struct`/`List` inside
-    /// a `Variant` shredded tree) rather than collapsing to `Constant` or `RunEnd`.
-    preserve_nested_structure: bool,
-
     /// Remaining cascade depth allowed.
     allowed_cascading: usize,
 
@@ -55,7 +51,6 @@ impl CompressorContext {
         Self {
             is_sample: false,
             is_trial: false,
-            preserve_nested_structure: false,
             allowed_cascading: MAX_CASCADE,
             merged_stats_options: GenerateStatsOptions::default(),
             cascade_history: Vec::new(),
@@ -134,23 +129,11 @@ impl CompressorContext {
         self
     }
 
-    /// Whether nested containers must preserve their container encodings.
-    pub(crate) fn preserve_nested_structure(&self) -> bool {
-        self.preserve_nested_structure
-    }
-
-    /// Returns a context that preserves nested container encodings.
-    pub(crate) fn with_preserve_nested_structure(mut self) -> Self {
-        self.preserve_nested_structure = true;
-        self
-    }
-
-    /// Returns a fresh root context, preserving sampling, trial, and structure flags from `self`.
+    /// Returns a fresh root context, preserving sampling and trial mode from `self`.
     pub(crate) fn fresh_root(&self) -> Self {
         Self {
             is_sample: self.is_sample,
             is_trial: self.is_trial,
-            preserve_nested_structure: self.preserve_nested_structure,
             ..Self::new()
         }
     }
