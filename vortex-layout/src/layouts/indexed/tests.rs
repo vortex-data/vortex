@@ -1208,6 +1208,62 @@ fn row_locator_count_rows_and_blocks() {
     assert_eq!(blocks.count(10), 6);
 }
 
+#[tokio::test]
+async fn exact_row_count_from_exact_index_and_custom_prober() -> VortexResult<()> {
+    // 1. Standard exact index answers exact_row_count via RowLocator::count.
+    let session = session_with_exact_index();
+    let strategy = IndexedStrategy::new(
+        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+        exact_configs(),
+    );
+    let (layout, segments) = write_with(&session, strategy).await?;
+    let reader = layout.new_reader("".into(), segments, &session, &Default::default())?;
+    let filter = eq(root(), lit("alpha")).bind(reader.dtype())?;
+    let count = reader
+        .exact_row_count(&filter)?
+        .expect("exact index should provide exact_row_count")
+        .await?;
+    assert_eq!(count, 1);
+
+    // 2. CustomProber answers exact_row_count via probe_count() without calling probe_rows().
+    let rows_calls = Arc::new(AtomicUsize::new(0));
+    let count_calls = Arc::new(AtomicUsize::new(0));
+    let custom_ref =
+        custom_prober::CustomTestIndex::new_ref(Arc::clone(&rows_calls), Arc::clone(&count_calls));
+    let custom_session = new_session();
+    custom_session.indexes().register(custom_ref.clone());
+    let custom_strategy = IndexedStrategy::new(
+        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+        vec![IndexConfig::with_defaults(custom_ref)],
+    );
+    let (custom_layout, custom_segments) = write_with(&custom_session, custom_strategy).await?;
+    let custom_reader = custom_layout.new_reader(
+        "".into(),
+        custom_segments,
+        &custom_session,
+        &Default::default(),
+    )?;
+    let filter = eq(root(), lit("alpha")).bind(custom_reader.dtype())?;
+
+    let exact_cnt = custom_reader
+        .exact_row_count(&filter)?
+        .expect("custom prober should provide exact_row_count")
+        .await?;
+    assert_eq!(exact_cnt, 5);
+    assert_eq!(count_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(rows_calls.load(Ordering::Relaxed), 0);
+
+    // Filter evaluation exercises probe_rows().
+    let mask = custom_reader
+        .filter_evaluation(&(0..12), &filter, MaskFuture::new_true(12))?
+        .await?;
+    assert_eq!(mask.true_count(), 5);
+    assert_eq!(rows_calls.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
 /// A test-only sorted value index, present to exercise the [`super::IndexExactness::Exact`] path
 /// that a real posting-list index kind (such as an n-gram index) would rarely reach for equality
 /// queries.
@@ -1790,6 +1846,171 @@ mod fixed_superset {
 
         fn buffered_bytes(&self) -> u64 {
             0
+        }
+    }
+}
+
+mod custom_prober {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use futures::FutureExt;
+    use futures::future::BoxFuture;
+    use vortex_array::ArrayRef;
+    use vortex_array::ExecutionCtx;
+    use vortex_array::IntoArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_error::VortexResult;
+    use vortex_expr::BoundExpression;
+    use vortex_session::VortexSession;
+
+    use crate::layouts::indexed::CustomIndexPlan;
+    use crate::layouts::indexed::CustomProber;
+    use crate::layouts::indexed::IndexBuilder;
+    use crate::layouts::indexed::IndexExactness;
+    use crate::layouts::indexed::IndexId;
+    use crate::layouts::indexed::IndexProbeContext;
+    use crate::layouts::indexed::IndexQueryPlan;
+    use crate::layouts::indexed::IndexVTable;
+    use crate::layouts::indexed::IndexVTableRef;
+    use crate::layouts::indexed::RowLocator;
+
+    #[derive(Debug)]
+    struct CountingCustomProber {
+        rows_calls: Arc<AtomicUsize>,
+        count_calls: Arc<AtomicUsize>,
+    }
+
+    impl CustomProber for CountingCustomProber {
+        fn probe_rows(&self) -> BoxFuture<'static, VortexResult<RowLocator>> {
+            self.rows_calls.fetch_add(1, Ordering::Relaxed);
+            async { Ok(RowLocator::Runs(Arc::from([(0, 3), (8, 10)]))) }.boxed()
+        }
+
+        fn probe_count(&self) -> Option<BoxFuture<'static, VortexResult<u64>>> {
+            self.count_calls.fetch_add(1, Ordering::Relaxed);
+            Some(async { Ok(5) }.boxed())
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct CustomTestIndex {
+        rows_calls: Arc<AtomicUsize>,
+        count_calls: Arc<AtomicUsize>,
+    }
+
+    impl CustomTestIndex {
+        pub fn new_ref(
+            rows_calls: Arc<AtomicUsize>,
+            count_calls: Arc<AtomicUsize>,
+        ) -> IndexVTableRef {
+            IndexVTableRef::new(Self {
+                rows_calls,
+                count_calls,
+            })
+        }
+    }
+
+    pub struct EmptyBuilder;
+
+    impl IndexBuilder for EmptyBuilder {
+        type Options = ();
+        type Chunk = ();
+
+        fn push(&mut self, _: &ArrayRef, _: u64, _: &mut ExecutionCtx) -> VortexResult<()> {
+            Ok(())
+        }
+
+        fn finish(self) -> VortexResult<Option<(Vec<()>, ())>> {
+            Ok(Some((vec![()], ())))
+        }
+
+        fn buffered_bytes(&self) -> u64 {
+            0
+        }
+    }
+
+    impl IndexVTable for CustomTestIndex {
+        type Options = ();
+        type Builder = EmptyBuilder;
+        type Query = ();
+        type Chunk = ();
+
+        fn id(&self) -> IndexId {
+            IndexId::from("test.custom_prober")
+        }
+
+        fn serialize_options(&self, _: &()) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn deserialize_options(&self, _: &[u8]) -> VortexResult<()> {
+            Ok(())
+        }
+
+        fn index_dtype(&self, _: &DType, _: &()) -> Option<DType> {
+            Some(DType::Primitive(PType::U32, Nullability::NonNullable))
+        }
+
+        fn builder(
+            &self,
+            _: &DType,
+            _: &(),
+            _: Option<u64>,
+            _: &VortexSession,
+        ) -> VortexResult<Self::Builder> {
+            Ok(EmptyBuilder)
+        }
+
+        fn plan(
+            &self,
+            _: &BoundExpression,
+            _: &DType,
+            _: &DType,
+            _: &(),
+        ) -> VortexResult<Option<IndexQueryPlan<()>>> {
+            Ok(None)
+        }
+
+        fn plan_custom(
+            &self,
+            _expr: &BoundExpression,
+            _dtype: &DType,
+            _options: &(),
+            ctx: &IndexProbeContext,
+        ) -> VortexResult<Option<CustomIndexPlan>> {
+            assert_eq!(ctx.data_row_count(), 12);
+            assert!(ctx.index_reader(&self.id())?.is_some());
+            Ok(Some(CustomIndexPlan {
+                exactness: IndexExactness::Exact,
+                prober: Arc::new(CountingCustomProber {
+                    rows_calls: Arc::clone(&self.rows_calls),
+                    count_calls: Arc::clone(&self.count_calls),
+                }),
+            }))
+        }
+
+        fn encode(&self, _: &(), _: &(), _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+            Ok(PrimitiveArray::from_iter([0u32]).into_array())
+        }
+
+        fn decode(&self, _: ArrayRef, _: &(), _: &mut ExecutionCtx) -> VortexResult<()> {
+            Ok(())
+        }
+
+        fn resolve(
+            &self,
+            _: &(),
+            _: &[Arc<()>],
+            _: u64,
+            _: &(),
+            _: &mut ExecutionCtx,
+        ) -> VortexResult<RowLocator> {
+            Ok(RowLocator::empty_rows())
         }
     }
 }

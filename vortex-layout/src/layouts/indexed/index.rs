@@ -9,6 +9,7 @@ use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use roaring::RoaringBitmap;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -20,6 +21,10 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::Id;
 
+use crate::LayoutReaderRef;
+use crate::LazyReaderChildren;
+use crate::layouts::indexed::IndexSpec;
+use crate::layouts::indexed::IndexedLayout;
 use crate::layouts::indexed::reader::OpenArgs;
 use crate::layouts::indexed::reader::OpenIndex;
 use crate::layouts::indexed::reader::open_index;
@@ -147,6 +152,85 @@ pub trait IndexVTable: 'static + Send + Sync + Debug {
         options: &Self::Options,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<RowLocator>;
+
+    /// Optional multi-stage async probe hook for indexes that span multiple auxiliary children or
+    /// implement custom pruning/counting over their index layout readers.
+    ///
+    /// Returning `Ok(None)` falls back to the standard [`plan`](Self::plan) + [`resolve`](Self::resolve)
+    /// single-stage chunk scan.
+    fn plan_custom(
+        &self,
+        _expr: &BoundExpression,
+        _dtype: &DType,
+        _options: &Self::Options,
+        _ctx: &IndexProbeContext,
+    ) -> VortexResult<Option<CustomIndexPlan>> {
+        Ok(None)
+    }
+}
+
+/// Context passed to [`IndexVTable::plan_custom`], providing access to the enclosing
+/// `vortex.indexed` layout's auxiliary index child readers and session.
+#[derive(Clone)]
+pub struct IndexProbeContext {
+    pub(crate) layout: IndexedLayout,
+    pub(crate) children: Arc<LazyReaderChildren>,
+    pub(crate) session: VortexSession,
+}
+
+impl IndexProbeContext {
+    /// The enclosing `vortex.indexed` layout.
+    pub fn layout(&self) -> &IndexedLayout {
+        &self.layout
+    }
+
+    /// The active [`VortexSession`].
+    pub fn session(&self) -> &VortexSession {
+        &self.session
+    }
+
+    /// Total row count of the indexed data child.
+    pub fn data_row_count(&self) -> u64 {
+        self.layout.row_count()
+    }
+
+    /// Look up an auxiliary index spec by its [`IndexId`].
+    pub fn index_spec(&self, id: &IndexId) -> Option<&IndexSpec> {
+        self.layout.indexes().iter().find(|spec| spec.id() == *id)
+    }
+
+    /// Open (or reuse) the [`LayoutReaderRef`] for an auxiliary index child by its [`IndexId`].
+    pub fn index_reader(&self, id: &IndexId) -> VortexResult<Option<LayoutReaderRef>> {
+        let Some(pos) = self
+            .layout
+            .indexes()
+            .iter()
+            .position(|spec| spec.id() == *id)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::clone(self.children.get(pos + 1)?)))
+    }
+}
+
+/// Asynchronous prober returned by [`IndexVTable::plan_custom`].
+pub trait CustomProber: Send + Sync {
+    /// Resolve matching rows in the data child's row space.
+    fn probe_rows(&self) -> BoxFuture<'static, VortexResult<RowLocator>>;
+
+    /// Optional fast path returning the exact count of matching rows without materializing a
+    /// [`RowLocator`] (for example from a term dictionary's `doc_freq`).
+    fn probe_count(&self) -> Option<BoxFuture<'static, VortexResult<u64>>> {
+        None
+    }
+}
+
+/// Plan returned by [`IndexVTable::plan_custom`].
+pub struct CustomIndexPlan {
+    /// Whether the probe result is exact or a superset.
+    pub exactness: IndexExactness,
+    /// The async prober executing this query against the index child layouts.
+    pub prober: Arc<dyn CustomProber>,
 }
 
 /// Shared handle to a registered index kind, erasing its [`IndexVTable`] types.
@@ -278,9 +362,12 @@ pub enum IndexExactness {
 
 /// Where an index located its matches, in the data child's row space.
 ///
-/// Roaring bitmaps and sorted row intervals (`Runs`) are `u32`-keyed, which caps a single layout
-/// at `u32::MAX` rows. That is far above any practical Vortex file, and [`RowLocator::mask_for`]
-/// errors rather than truncating if it is ever exceeded.
+/// Both variants are roaring bitmaps: postings are naturally set-like, intersect and union
+/// cheaply, and expand into a [`Mask`] by walking runs in sorted order.
+///
+/// Roaring bitmaps are `u32`-keyed, which caps a single layout at `u32::MAX` rows. That is far
+/// above any practical Vortex file, and [`RowLocator::mask_for`] errors rather than truncating if
+/// it is ever exceeded.
 #[derive(Clone, Debug)]
 pub enum RowLocator {
     /// Row positions local to the data child.
