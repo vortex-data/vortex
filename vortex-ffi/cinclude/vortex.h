@@ -783,19 +783,19 @@ const vx_array *vx_array_from_arrow(const vx_session *session,
 /**
  * Return the UTF-8 string at `index` in a canonical Utf8 array.
  *
- * Check validity with [`vx_array_get_validity`]; the bytes of null rows are unspecified.
+ * Check validity with `vx_array_get_validity`; the bytes of null rows are unspecified.
  * Errors if the index is out of bounds or the array is not a canonical Utf8 array.
  *
  * # Safety
  *
- * The pointer and view lifetime requirements are the same as for [`vx_array_binary_at`].
+ * The pointer and view lifetime requirements are the same as for `vx_array_binary_at`.
  */
 vx_view vx_array_utf8_at(const vx_array *array, size_t index, vx_error **error_out);
 
 /**
  * Return the bytes at `index` in a canonical Binary or FixedSizeBinary array.
  *
- * Check validity with [`vx_array_get_validity`]; the bytes of null rows are unspecified.
+ * Check validity with `vx_array_get_validity`; the bytes of null rows are unspecified.
  * The returned view borrows `array`.
  *
  * Errors if the index is out of bounds, the array is not canonical, the type does not match,
@@ -1037,9 +1037,11 @@ uint32_t vx_dtype_fixed_size_list_size(const vx_dtype *dtype);
 /**
  * Return the byte width of a fixed-size binary data type.
  *
+ * Panics if `dtype` is not a fixed-size binary data type.
+ *
  * # Safety
  *
- * `dtype` must be a live fixed-size binary data type.
+ * `dtype` must be a live data type handle.
  */
 uint32_t vx_dtype_fixed_size_binary_width(const vx_dtype *dtype);
 

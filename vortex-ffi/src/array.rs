@@ -490,8 +490,9 @@ pub unsafe extern "C" fn vx_array_new_fixed_size_binary(
                 "fixed-size binary byte count must fit in usize, got {len} rows of {byte_width} bytes"
             )
         })?;
-        vortex_ensure!(
-            values.len == expected_len,
+        vortex_ensure_eq!(
+            values.len,
+            expected_len,
             "expected {expected_len} bytes for fixed-size binary values, got {}",
             values.len
         );
@@ -602,12 +603,12 @@ fn fixed_size_binary_view_at(array: &ArrayRef, index: usize) -> VortexResult<vx_
 
 /// Return the UTF-8 string at `index` in a canonical Utf8 array.
 ///
-/// Check validity with [`vx_array_get_validity`]; the bytes of null rows are unspecified.
+/// Check validity with `vx_array_get_validity`; the bytes of null rows are unspecified.
 /// Errors if the index is out of bounds or the array is not a canonical Utf8 array.
 ///
 /// # Safety
 ///
-/// The pointer and view lifetime requirements are the same as for [`vx_array_binary_at`].
+/// The pointer and view lifetime requirements are the same as for `vx_array_binary_at`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_array_utf8_at(
     array: *const vx_array,
@@ -624,7 +625,7 @@ pub unsafe extern "C" fn vx_array_utf8_at(
 
 /// Return the bytes at `index` in a canonical Binary or FixedSizeBinary array.
 ///
-/// Check validity with [`vx_array_get_validity`]; the bytes of null rows are unspecified.
+/// Check validity with `vx_array_get_validity`; the bytes of null rows are unspecified.
 /// The returned view borrows `array`.
 ///
 /// Errors if the index is out of bounds, the array is not canonical, the type does not match,
@@ -918,6 +919,9 @@ mod tests {
                 vx_dtype_fixed_size_binary_width(dtype) as usize,
                 bytes.len()
             );
+            let view = vx_array_binary_at(field, 0, &raw mut error);
+            assert_no_error(error);
+            assert_eq!(view.as_bytes()?, bytes);
             let value = vx_array_get_scalar(session, field, 0, &raw mut error);
             assert_no_error(error);
             assert!(!vx_scalar_is_null(value));

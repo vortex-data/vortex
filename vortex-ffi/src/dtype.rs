@@ -295,9 +295,11 @@ pub unsafe extern "C" fn vx_dtype_fixed_size_list_size(dtype: *const vx_dtype) -
 
 /// Return the byte width of a fixed-size binary data type.
 ///
+/// Panics if `dtype` is not a fixed-size binary data type.
+///
 /// # Safety
 ///
-/// `dtype` must be a live fixed-size binary data type.
+/// `dtype` must be a live data type handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_fixed_size_binary_width(dtype: *const vx_dtype) -> u32 {
     vx_dtype::as_ref(dtype)
@@ -652,6 +654,7 @@ mod tests {
             DType::Decimal(DecimalDType::new(10, 2), true.into()),
             DType::Utf8(false.into()),
             DType::Binary(true.into()),
+            DType::FixedSizeBinary(4, true.into()),
             DType::FixedSizeList(
                 Arc::new(DType::Primitive(vortex::dtype::PType::U8, false.into())),
                 4,
@@ -668,6 +671,9 @@ mod tests {
                 DType::Decimal(..) => assert_eq!(variant, vx_dtype_variant::DTYPE_DECIMAL),
                 DType::Utf8(_) => assert_eq!(variant, vx_dtype_variant::DTYPE_UTF8),
                 DType::Binary(_) => assert_eq!(variant, vx_dtype_variant::DTYPE_BINARY),
+                DType::FixedSizeBinary(..) => {
+                    assert_eq!(variant, vx_dtype_variant::DTYPE_FIXED_SIZE_BINARY)
+                }
                 DType::FixedSizeList(..) => {
                     assert_eq!(variant, vx_dtype_variant::DTYPE_FIXED_SIZE_LIST)
                 }
