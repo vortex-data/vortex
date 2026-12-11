@@ -8,6 +8,9 @@
 //! `Edition::Unstable`.
 
 use ::alp::ENCODE_CHUNK_SIZE;
+use fearless_simd::Simd;
+use fearless_simd::dispatch;
+use fearless_simd_macros::simd;
 use num_traits::Zero;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
@@ -22,6 +25,7 @@ use vortex_array::validity::Validity;
 use vortex_buffer::BitBufferView;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
+use vortex_buffer::simd_level;
 use vortex_compute::lane_kernels::for_each_mask_word;
 use vortex_compute::lane_kernels::low_bits_mask;
 use vortex_error::VortexResult;
@@ -55,6 +59,12 @@ pub(crate) trait ALPMultiplier: ALPFloat + NativePType {
     fn into_f64(self) -> f64;
     fn decode_multiplier(encoded: Self::ALPInt, multiplier: Self) -> Self;
     fn encode_multiplier(value: Self, multiplier: Self) -> Option<Self::ALPInt>;
+    fn inv_multiplier(multiplier: Self) -> Self;
+    fn encode_multiplier_fast(
+        value: Self,
+        multiplier: Self,
+        inv_multiplier: Self,
+    ) -> (Self::ALPInt, bool);
     fn to_alp_int_bits(self) -> Self::ALPInt;
     fn alp_int_span_bits(min: Self::ALPInt, max: Self::ALPInt) -> u32;
 }
@@ -112,6 +122,21 @@ impl ALPMultiplier for f32 {
         #[expect(clippy::cast_possible_truncation)]
         let q = q_f as i32;
         (((q as f32) * multiplier).to_bits() == value.to_bits()).then_some(q)
+    }
+
+    #[inline]
+    fn inv_multiplier(multiplier: f32) -> f32 {
+        1.0_f32 / multiplier
+    }
+
+    #[inline]
+    fn encode_multiplier_fast(value: f32, multiplier: f32, inv_multiplier: f32) -> (i32, bool) {
+        let q_f = (value * inv_multiplier).round();
+        #[expect(clippy::cast_possible_truncation)]
+        let q = q_f as i32;
+        let ok = q_f.abs() <= Self::MAX_EXACT_INT
+            && ((q as f32) * multiplier).to_bits() == value.to_bits();
+        (q, ok)
     }
 
     #[inline]
@@ -173,6 +198,21 @@ impl ALPMultiplier for f64 {
         #[expect(clippy::cast_possible_truncation)]
         let q = q_f as i64;
         (((q as f64) * multiplier).to_bits() == value.to_bits()).then_some(q)
+    }
+
+    #[inline]
+    fn inv_multiplier(multiplier: f64) -> f64 {
+        1.0_f64 / multiplier
+    }
+
+    #[inline]
+    fn encode_multiplier_fast(value: f64, multiplier: f64, inv_multiplier: f64) -> (i64, bool) {
+        let q_f = (value * inv_multiplier).round();
+        #[expect(clippy::cast_possible_truncation)]
+        let q = q_f as i64;
+        let ok = q_f.abs() <= Self::MAX_EXACT_INT
+            && ((q as f64) * multiplier).to_bits() == value.to_bits();
+        (q, ok)
     }
 
     #[inline]
@@ -289,6 +329,26 @@ where
     Ok((scale, encoded_array, patches))
 }
 
+#[simd]
+fn encode_chunk_simd<S: Simd, T: ALPMultiplier>(
+    _: S,
+    values: &[T],
+    multiplier: T,
+    inv_multiplier: T,
+    out: &mut [std::mem::MaybeUninit<T::ALPInt>],
+    is_exc: &mut [u8],
+) -> usize {
+    let mut exc_count = 0usize;
+    for ((&v, dst), flag) in values.iter().zip(out.iter_mut()).zip(is_exc.iter_mut()) {
+        let (q, ok) = T::encode_multiplier_fast(v, multiplier, inv_multiplier);
+        dst.write(q);
+        let exc = u8::from(!ok);
+        *flag = exc;
+        exc_count += usize::from(exc);
+    }
+    exc_count
+}
+
 fn encode_all_valid<T: ALPMultiplier>(
     values: &[T],
     multiplier: T,
@@ -297,28 +357,69 @@ fn encode_all_valid<T: ALPMultiplier>(
     patch_values: &mut Vec<T>,
     chunk_offsets: &mut Vec<u64>,
 ) {
+    let inv_multiplier = T::inv_multiplier(multiplier);
+    let level = simd_level();
     let mut fill_value: Option<T::ALPInt> = None;
     let mut pending_patch_fills = 0usize;
+    let mut is_exc = [0u8; ENCODE_CHUNK_SIZE];
 
-    for (chunk_idx, chunk_values) in values.chunks(ENCODE_CHUNK_SIZE).enumerate() {
+    for (chunk_idx, (chunk_values, chunk_out)) in values
+        .chunks(ENCODE_CHUNK_SIZE)
+        .zip(encoded.chunks_mut(ENCODE_CHUNK_SIZE))
+        .enumerate()
+    {
         let chunk_base = chunk_idx * ENCODE_CHUNK_SIZE;
+        let chunk_len = chunk_values.len();
         chunk_offsets.push(patch_indices.len() as u64);
 
-        for (local_idx, &v) in chunk_values.iter().enumerate() {
-            let idx = chunk_base + local_idx;
+        let exc_flags = &mut is_exc[..chunk_len];
+        let exc_count = dispatch!(level, simd => encode_chunk_simd::<_, T>(
+            simd,
+            chunk_values,
+            multiplier,
+            inv_multiplier,
+            chunk_out,
+            exc_flags,
+        ));
+
+        if exc_count == 0 {
+            if fill_value.is_none() && chunk_len > 0 {
+                // SAFETY: `encode_chunk_simd` initialized every element of `chunk_out`.
+                fill_value = Some(unsafe { chunk_out[0].assume_init() });
+            }
+            continue;
+        }
+
+        if fill_value.is_none() {
+            for (local_idx, &flag) in exc_flags.iter().enumerate() {
+                if flag == 0 {
+                    // SAFETY: `encode_chunk_simd` initialized every element of `chunk_out`.
+                    fill_value = Some(unsafe { chunk_out[local_idx].assume_init() });
+                    break;
+                }
+            }
+        }
+
+        for (local_idx, &flag) in exc_flags.iter().enumerate() {
+            if flag == 0 {
+                continue;
+            }
+            let v = chunk_values[local_idx];
+            // Re-check with exact division in case `v * inv_multiplier` differed by 1 ULP.
             if let Some(q) = T::encode_multiplier(v, multiplier) {
                 if fill_value.is_none() {
                     fill_value = Some(q);
                 }
-                encoded[idx].write(q);
+                chunk_out[local_idx].write(q);
             } else {
+                let idx = chunk_base + local_idx;
                 patch_indices.push(idx as u64);
                 patch_values.push(v);
                 if let Some(fill) = fill_value {
-                    encoded[idx].write(fill);
+                    chunk_out[local_idx].write(fill);
                 } else {
                     pending_patch_fills = patch_indices.len();
-                    encoded[idx].write(T::ALPInt::zero());
+                    chunk_out[local_idx].write(T::ALPInt::zero());
                 }
             }
         }
@@ -454,23 +555,34 @@ fn estimate_multiplier_typed<T: ALPMultiplier>(
     let finite_f64: Vec<f64> = finite.iter().copied().map(T::into_f64).collect();
     let candidates = candidate_bases(&finite_f64, T::ESTIMATE_EPSILON);
 
-    let best = candidates
-        .into_iter()
-        .filter_map(|base| {
-            let m = T::from_f64_multiplier(base).ok()?;
-            let score = score_multiplier(&finite, m)?;
-            Some((score, m))
-        })
-        .filter(|(score, _)| score.estimated_bits + 2.0 < f64::from(T::SOURCE_BITS))
-        .min_by(|(left, _), (right, _)| {
-            left.estimated_bits
-                .total_cmp(&right.estimated_bits)
-                .then_with(|| left.patch_count.cmp(&right.patch_count))
-                .then_with(|| left.span_bits.cmp(&right.span_bits))
-        })
-        .map(|(_, m)| m.into_f64());
+    let max_bits = f64::from(T::SOURCE_BITS) - 2.0;
+    let mut best: Option<(MultiplierScore, T)> = None;
+    for base in candidates {
+        let Ok(m) = T::from_f64_multiplier(base) else {
+            continue;
+        };
+        let cutoff = best.as_ref().map_or(max_bits, |(s, _)| s.estimated_bits);
+        let Some(score) = score_multiplier(&finite, m, cutoff) else {
+            continue;
+        };
+        if score.estimated_bits >= max_bits {
+            continue;
+        }
+        let is_better = match &best {
+            None => true,
+            Some((cur, _)) => score
+                .estimated_bits
+                .total_cmp(&cur.estimated_bits)
+                .then_with(|| score.patch_count.cmp(&cur.patch_count))
+                .then_with(|| score.span_bits.cmp(&cur.span_bits))
+                .is_lt(),
+        };
+        if is_better {
+            best = Some((score, m));
+        }
+    }
 
-    Ok(best)
+    Ok(best.map(|(_, m)| m.into_f64()))
 }
 
 fn sample_all_valid<T: Copy>(values: &[T], max_sample: usize, block: usize) -> Vec<T> {
@@ -503,13 +615,32 @@ struct MultiplierScore {
     span_bits: u32,
 }
 
-fn score_multiplier<T: ALPMultiplier>(values: &[T], multiplier: T) -> Option<MultiplierScore> {
+fn score_multiplier<T: ALPMultiplier>(
+    values: &[T],
+    multiplier: T,
+    cutoff_bits: f64,
+) -> Option<MultiplierScore> {
+    let inv_multiplier = T::inv_multiplier(multiplier);
+    let patch_bits = f64::from(T::SOURCE_BITS) + 16.0;
+    let n = values.len();
+    #[expect(clippy::cast_possible_truncation)]
+    let max_patches = ((cutoff_bits / patch_bits) * (n as f64))
+        .ceil()
+        .clamp(1.0, n as f64) as usize;
+    let patch_limit = (n / 2).min(max_patches);
+
     let mut patch_count = 0usize;
     let mut min_q: Option<T::ALPInt> = None;
     let mut max_q: Option<T::ALPInt> = None;
 
     for &v in values {
-        if let Some(q) = T::encode_multiplier(v, multiplier) {
+        let (q, ok) = T::encode_multiplier_fast(v, multiplier, inv_multiplier);
+        let encoded = if ok {
+            Some(q)
+        } else {
+            T::encode_multiplier(v, multiplier)
+        };
+        if let Some(q) = encoded {
             min_q = Some(match min_q {
                 Some(cur) if cur <= q => cur,
                 _ => q,
@@ -520,18 +651,21 @@ fn score_multiplier<T: ALPMultiplier>(values: &[T], multiplier: T) -> Option<Mul
             });
         } else {
             patch_count += 1;
+            if patch_count >= patch_limit {
+                return None;
+            }
         }
     }
 
     let (min_q, max_q) = (min_q?, max_q?);
-    let patch_ratio = patch_count as f64 / values.len() as f64;
+    let patch_ratio = patch_count as f64 / n as f64;
     if patch_ratio >= 0.5 {
         return None;
     }
 
     let span_bits = T::alp_int_span_bits(min_q, max_q);
     // Account for encoded integer bit-width plus patched value + index overhead.
-    let estimated_bits = f64::from(span_bits) + patch_ratio * (f64::from(T::SOURCE_BITS) + 16.0);
+    let estimated_bits = f64::from(span_bits) + patch_ratio * patch_bits;
 
     Some(MultiplierScore {
         estimated_bits,
@@ -542,15 +676,17 @@ fn score_multiplier<T: ALPMultiplier>(values: &[T], multiplier: T) -> Option<Mul
 
 fn candidate_bases(values: &[f64], epsilon: f64) -> Vec<f64> {
     let mut candidates = Vec::with_capacity(112);
+    // Test GCD-derived bases first so `score_multiplier` establishes a tight cutoff before
+    // sweeping the power-of-2 / power-of-10 grids.
+    if let Some(base) = approximate_common_divisor(values, epsilon) {
+        push_candidate(&mut candidates, snap_base(base));
+        push_candidate(&mut candidates, base);
+    }
     for exponent in -12..=12 {
         push_candidate(&mut candidates, 10.0_f64.powi(exponent));
     }
     for exponent in -40..=40 {
         push_candidate(&mut candidates, 2.0_f64.powi(exponent));
-    }
-    if let Some(base) = approximate_common_divisor(values, epsilon) {
-        push_candidate(&mut candidates, snap_base(base));
-        push_candidate(&mut candidates, base);
     }
     candidates
 }
