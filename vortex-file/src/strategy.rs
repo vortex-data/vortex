@@ -303,9 +303,6 @@ impl WriteStrategyBuilder {
         );
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
-        // The metadata of a zoned layout stores its zone length as a `u32`, so a row block of
-        // more rows is written as several zones of `u32::MAX` rows. The legacy `vortex.stats`
-        // writer cannot split a block, and fails the write at such a block.
         let zone_len = NonZeroU32::try_from(row_block_size).unwrap_or(NonZeroU32::MAX);
         let zoned = ZonedLayoutOptions::with_one_default_zone(zone_len);
 
