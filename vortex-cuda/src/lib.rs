@@ -180,8 +180,12 @@ pub mod offsets_test_harness {
     use crate::CudaExecutionCtx;
     pub use crate::prefix_scan::exclusive_sum_i32;
 
-    /// Compute offsets for a nonempty stream of 128-token batches, including the trailing total.
-    /// Supply a zeroed status word; an out-of-range code sets it to one.
+    /// Return the decoded byte offset of each 128-token batch, followed by the total byte count.
+    ///
+    /// The fixture supplies the full nonempty code buffer at its native width (one or two bytes).
+    /// Initialize `status[0]` to zero for a fresh scan, or pass a prior status to preserve it.
+    /// Valid codes leave it unchanged. An invalid code contributes no bytes and raises the status
+    /// to at least one.
     pub fn onpair_batch_offsets(
         codes: &BufferHandle,
         code_width: u32,

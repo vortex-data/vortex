@@ -7,6 +7,7 @@
 // that reread a bounded prefix for medium inputs, and descriptor lookback for larger inputs.
 
 #include "uint4_tile.cuh"
+#include "warp_scan.cuh"
 
 #include <cuda/atomic>
 #include <cuda_runtime.h>
@@ -14,40 +15,12 @@
 
 namespace {
 
-constexpr uint32_t WARP = 32;
+using warp_scan::FULL_MASK;
+using warp_scan::inclusive_scan_warp;
+using warp_scan::sum_warp_lanes;
+using warp_scan::WARP;
+
 constexpr uint32_t WARPS = 8;
-constexpr uint32_t FULL_MASK = 0xffffffffu;
-
-/// Returns each lane's inclusive sum within its group of `Width` consecutive lanes.
-///
-/// The whole warp must participate. `Width` must be a power of two no larger than `WARP`.
-template <uint32_t Width>
-__device__ uint32_t inclusive_scan_warp(uint32_t value) {
-    const uint32_t lane = threadIdx.x % Width;
-#pragma unroll
-    for (uint32_t step = 1; step < Width; step *= 2) {
-        const uint32_t earlier = __shfl_up_sync(FULL_MASK, value, step, Width);
-        if (lane >= step) {
-            value += earlier;
-        }
-    }
-    return value;
-}
-
-/// Sums one value per lane of a full warp.
-///
-/// Only lane zero is guaranteed to receive the warp total.
-__device__ uint32_t sum_warp_lanes(uint32_t value) {
-#if __CUDA_ARCH__ >= 800
-    return __reduce_add_sync(FULL_MASK, value);
-#else
-#pragma unroll
-    for (uint32_t step = WARP / 2; step > 0; step /= 2) {
-        value += __shfl_down_sync(FULL_MASK, value, step);
-    }
-    return value;
-#endif
-}
 
 /// Writes a seeded exclusive scan of one tile, with up to four words per thread.
 ///
