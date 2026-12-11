@@ -5,6 +5,7 @@ mod constant;
 mod decimal;
 mod find;
 mod kernel;
+mod patched;
 mod primitive;
 mod widen;
 
@@ -22,6 +23,7 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Decimal;
+use vortex_array::arrays::Patched;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::Widen;
@@ -54,7 +56,7 @@ use vortex_session::registry::CachedId;
 
 use crate::builtins::ArrayFunctions;
 
-/// Registers [`Between`] and its kernels for vortex-array's canonical encodings.
+/// Registers [`Between`] and its kernels for vortex-array's encodings.
 pub(crate) fn initialize(session: &VortexSession) {
     session.register_scalar_fn(Between);
     let kernels = session.kernels();
@@ -64,6 +66,7 @@ pub(crate) fn initialize(session: &VortexSession) {
         BetweenExecuteAdaptor(Primitive),
     );
     kernels.register_execute_parent_kernel(Between.id(), Decimal, BetweenExecuteAdaptor(Decimal));
+    kernels.register_execute_parent_kernel(Between.id(), Patched, BetweenExecuteAdaptor(Patched));
     kernels.register_reduce_parent_rule(
         Between,
         Constant,

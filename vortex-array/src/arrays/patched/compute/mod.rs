@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+mod cast;
 mod compare;
+mod fill_null;
 mod filter;
+mod mask;
+mod not;
 #[cfg(test)]
 mod property_tests;
 mod take;
@@ -13,9 +17,37 @@ use crate::ArrayRef;
 use crate::ArrayView;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::arrays::patched::PatchStrategy;
 use crate::arrays::patched::Patched;
 use crate::arrays::patched::PatchedArrayExt;
+use crate::arrays::patched::PatchedArraySlotsExt;
 use crate::patches::Patches;
+
+/// Apply the elementwise `op` to `inner` and to the patch values, keeping the patch positions.
+///
+/// Exact for an `op` that maps each row independently and fails only on rows that reach the
+/// result: the patched rows of `inner` are hidden.
+pub(super) fn map_children(
+    array: ArrayView<'_, Patched>,
+    op: impl Fn(&ArrayRef) -> VortexResult<ArrayRef>,
+) -> VortexResult<ArrayRef> {
+    let inner = op(array.inner())?;
+    let strategy = PatchStrategy::replace(inner.dtype())?;
+    let mapped = Patched::from_relative(
+        inner,
+        array.patch_indices().clone(),
+        op(array.patch_values())?,
+        array.patch_chunk_offsets().clone(),
+        array.offset,
+        strategy,
+        false,
+    )?;
+    // Both arrays use identical position children and cover the same physical rows.
+    mapped
+        .positions_checked
+        .store(Some(array.share_position_check()));
+    Ok(mapped.into_array())
+}
 
 pub(super) fn select_rows(
     array: ArrayView<'_, Patched>,
@@ -44,8 +76,10 @@ mod tests {
     use crate::VortexSessionExecute;
     use crate::arrays::Patched;
     use crate::arrays::PrimitiveArray;
+    use crate::compute::conformance::cast::test_cast_conformance;
     use crate::compute::conformance::consistency::test_array_consistency;
     use crate::compute::conformance::filter::test_filter_conformance;
+    use crate::compute::conformance::mask::test_mask_conformance;
     use crate::compute::conformance::take::test_take_conformance;
     use crate::optimizer::ArrayOptimizer;
     use crate::patches::Patches;
@@ -100,5 +134,7 @@ mod tests {
         test_array_consistency(&array, &mut ctx);
         test_filter_conformance(&array, &mut ctx);
         test_take_conformance(&array, &mut ctx);
+        test_cast_conformance(&array, &mut ctx);
+        test_mask_conformance(&array, &mut ctx);
     }
 }
