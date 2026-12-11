@@ -641,6 +641,7 @@ mod tests {
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
@@ -1153,13 +1154,15 @@ mod tests {
         )?
         .into_array();
 
-        let one_scalar = Scalar::extension_ref(ext_dtype, Scalar::from(1.0f64));
+        let one_value = Scalar::extension_ref(ext_dtype, Scalar::from(1.0f64))
+            .into_value()
+            .vortex_expect("non-null extension scalar");
         chunked
             .statistics()
-            .set(Stat::Min, Precision::Exact(one_scalar.clone().into_value()));
+            .set(Stat::Min, Precision::Exact(one_value.clone()));
         chunked
             .statistics()
-            .set(Stat::Max, Precision::Exact(one_scalar.into_value()));
+            .set(Stat::Max, Precision::Exact(one_value));
 
         assert!(!is_constant(&chunked, &mut ctx)?);
         Ok(())
