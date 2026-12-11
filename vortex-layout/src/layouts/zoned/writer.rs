@@ -55,7 +55,7 @@ use crate::sequence::SequentialStreamExt;
 const DEFAULT_ZONE_LEN: NonZeroU32 = NonZeroU32::new(8192).unwrap();
 
 /// Says whether an override by dtype applies to a column of a dtype.
-type DTypeMatcher = dyn Fn(&DType) -> bool + Send + Sync;
+type DTypeMatcher = Arc<dyn Fn(&DType) -> bool + Send + Sync>;
 
 /// The aggregates stored in a zone map.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -125,7 +125,7 @@ impl ZoneMapOptions {
 ///
 /// A column gets the zone maps of the last [`Self::with_type_zone_maps`] that matches its dtype,
 /// or else the default ones. The default is one zone map of the default pruning aggregates in
-/// 8,192-row zones, unless [`Self::default_with_zone_len`] or [`Self::with_default_zone_maps`]
+/// 8,192-row zones, unless [`Self::with_one_default_zone`] or [`Self::with_default_zone_maps`]
 /// sets another. An empty list writes no zone map.
 ///
 /// A zone map stores either the default pruning aggregates for the dtype of its column or exactly
@@ -170,7 +170,7 @@ pub struct ZonedLayoutOptions {
     default: Vec<ZoneMapOptions>,
     /// The zone maps of the columns whose dtype an override matches. A later override takes
     /// precedence over an earlier one.
-    type_overrides: Vec<(Arc<DTypeMatcher>, Vec<ZoneMapOptions>)>,
+    type_overrides: Vec<(DTypeMatcher, Vec<ZoneMapOptions>)>,
     /// Number of chunks to compute aggregate partials in parallel.
     concurrency: NonZeroUsize,
 }
@@ -178,13 +178,13 @@ pub struct ZonedLayoutOptions {
 impl Default for ZonedLayoutOptions {
     /// The default pruning aggregates in 8,192-row zones for every column.
     fn default() -> Self {
-        Self::default_with_zone_len(DEFAULT_ZONE_LEN)
+        Self::with_one_default_zone(DEFAULT_ZONE_LEN)
     }
 }
 
 impl ZonedLayoutOptions {
     /// The default pruning aggregates in `zone_len`-row zones for every column.
-    pub fn default_with_zone_len(zone_len: NonZeroU32) -> Self {
+    pub fn with_one_default_zone(zone_len: NonZeroU32) -> Self {
         Self {
             default: vec![ZoneMapOptions::default_with_zone_len(zone_len)],
             type_overrides: Vec::new(),
@@ -835,7 +835,7 @@ mod tests {
 
     /// Options that write the default zone map of `zone_len`-row zones for every column.
     fn zoned(zone_len: u32) -> ZonedLayoutOptions {
-        ZonedLayoutOptions::default_with_zone_len(self::zone_len(zone_len))
+        ZonedLayoutOptions::with_one_default_zone(self::zone_len(zone_len))
     }
 
     /// Builds the rows in a range of a test column.

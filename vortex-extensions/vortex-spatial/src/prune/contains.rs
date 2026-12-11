@@ -363,7 +363,7 @@ mod tests {
                 let bounds = ZoneMapOptions::new(zone_len, [GeometryAabb.bind(AggregateOptions)]);
                 ZonedLayoutOptions::default().with_default_zone_maps([bounds])
             } else {
-                ZonedLayoutOptions::default_with_zone_len(zone_len)
+                ZonedLayoutOptions::with_one_default_zone(zone_len)
             };
             let strategy = RepartitionStrategy::new(
                 ZonedStrategy::new(

@@ -618,7 +618,7 @@ mod tests {
                 let zoned = ZonedStrategy::new(
                     list_layout,
                     Arc::clone(&stats),
-                    ZonedLayoutOptions::default_with_zone_len(zone_len),
+                    ZonedLayoutOptions::with_one_default_zone(zone_len),
                 );
                 Arc::new(RepartitionStrategy::new(
                     zoned,

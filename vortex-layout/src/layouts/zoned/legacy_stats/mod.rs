@@ -306,7 +306,7 @@ mod tests {
             let strategy = ZonedStrategy::new(
                 ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                 FlatLayoutStrategy::default(),
-                ZonedLayoutOptions::default_with_zone_len(
+                ZonedLayoutOptions::with_one_default_zone(
                     NonZeroU32::new(3).vortex_expect("non zero"),
                 ),
             );

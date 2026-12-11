@@ -194,7 +194,7 @@ fn zoned_table() -> Arc<dyn LayoutStrategy> {
     let zoned = ZonedStrategy::new(
         ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
         FlatLayoutStrategy::default(),
-        ZonedLayoutOptions::default_with_zone_len(
+        ZonedLayoutOptions::with_one_default_zone(
             u32::try_from(CHUNK_ROWS)
                 .ok()
                 .and_then(NonZeroU32::new)

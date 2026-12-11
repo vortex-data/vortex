@@ -161,9 +161,10 @@ impl WriteStrategyBuilder {
     /// Larger blocks reduce footer/statistics overhead. Smaller blocks can improve pruning and
     /// random-access locality.
     ///
-    /// A zone holds at most `u32::MAX` rows, so a longer row block is written with zones of that
-    /// length. A write that permits only the legacy `vortex.stats` layout writes one zone per
-    /// row block, and fails at a block that is longer than that.
+    /// The metadata of a zoned layout stores its zone length as a `u32`, so a row block of more
+    /// rows is written with zones of `u32::MAX` rows. A write that permits only the legacy
+    /// `vortex.stats` layout writes one zone per row block, and fails at a block that is longer
+    /// than that.
     pub fn with_row_block_size(mut self, row_block_size: usize) -> Self {
         self.row_block_size = row_block_size;
         self
@@ -302,10 +303,11 @@ impl WriteStrategyBuilder {
         );
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
-        // A zone is at most `u32::MAX` rows, so a longer row block spans several zones. The legacy
-        // `vortex.stats` writer cannot split a block, and fails the write at such a block.
+        // The metadata of a zoned layout stores its zone length as a `u32`, so a row block of
+        // more rows is written as several zones of `u32::MAX` rows. The legacy `vortex.stats`
+        // writer cannot split a block, and fails the write at such a block.
         let zone_len = NonZeroU32::try_from(row_block_size).unwrap_or(NonZeroU32::MAX);
-        let zoned = ZonedLayoutOptions::default_with_zone_len(zone_len);
+        let zoned = ZonedLayoutOptions::with_one_default_zone(zone_len);
 
         // 2. calculate stats for each row group
         let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());
