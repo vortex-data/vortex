@@ -11228,6 +11228,7 @@ dependencies = [
  "vortex-array",
  "vortex-buffer",
  "vortex-decimal-byte-parts",
+ "vortex-enum",
  "vortex-error",
  "vortex-expr",
  "vortex-fsst",
