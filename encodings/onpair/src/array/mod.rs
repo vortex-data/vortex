@@ -186,7 +186,7 @@ pub struct OnPairData {
     /// [`CompactDictionary::validate_safety`] against `dict_bytes`.
     /// The `Arc` cell is shared only between arrays with identical dictionary
     /// bytes and logically identical offsets (slice / filter / cast keep both).
-    dictionary: Arc<OnceLock<CompactDictionary<OnPairDictionaryStorage>>>,
+    dictionary: Arc<OnceLock<(CompactDictionary<OnPairDictionaryStorage>, Buffer<u32>)>>,
 }
 
 impl OnPairData {
@@ -208,10 +208,10 @@ impl OnPairData {
         dict_bytes: BufferHandle,
         offsets: Buffer<u32>,
     ) -> VortexResult<Self> {
-        let dictionary = build_dictionary(dict_bytes.as_host().clone(), offsets)?;
+        let dictionary = build_dictionary(dict_bytes.as_host().clone(), offsets.clone())?;
         Ok(Self {
             dict_bytes,
-            dictionary: Arc::new(OnceLock::from(dictionary)),
+            dictionary: Arc::new(OnceLock::from((dictionary, offsets))),
         })
     }
 
@@ -268,16 +268,29 @@ pub fn dict_view<'a>(
     array: ArrayView<'a, OnPair>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<CompactDictionaryView<'a>> {
+    Ok(dict_parts(array, ctx)?.2)
+}
+
+/// Returns `(dict_bytes_live, dict_offsets, dict_view)` for `array`'s dictionary, where
+/// `dict_bytes_live` covers only `[0..offsets[num_tokens]]` (excluding trailing read padding).
+pub(crate) fn dict_parts<'a>(
+    array: ArrayView<'a, OnPair>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<(&'a [u8], &'a [u32], CompactDictionaryView<'a>)> {
     let data = array.data();
-    let dictionary = match data.dictionary.get() {
-        Some(dictionary) => dictionary,
+    let (dictionary, offsets) = match data.dictionary.get() {
+        Some(entry) => entry,
         None => {
             let widened = collect_widened::<u32>(array.dict_offsets(), ctx)?;
-            let dictionary = build_dictionary(data.dict_bytes().clone(), widened)?;
-            data.dictionary.get_or_init(|| dictionary)
+            let dictionary = build_dictionary(data.dict_bytes().clone(), widened.clone())?;
+            data.dictionary.get_or_init(|| (dictionary, widened))
         }
     };
-    Ok(dictionary.as_view())
+    let view = dictionary.as_view();
+    let offsets_slice = offsets.as_slice();
+    let live_end = offsets_slice.last().copied().unwrap_or(0) as usize;
+    let bytes_live = &data.dict_bytes().as_slice()[..live_end];
+    Ok((bytes_live, offsets_slice, view))
 }
 
 impl Display for OnPairData {

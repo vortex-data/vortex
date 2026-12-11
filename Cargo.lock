@@ -12203,6 +12203,7 @@ name = "vortex-onpair"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "memchr",
  "mimalloc",
  "num-traits",
  "onpair",
