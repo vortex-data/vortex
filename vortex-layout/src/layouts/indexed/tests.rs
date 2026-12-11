@@ -5,7 +5,7 @@
 //!
 //! Concrete index kinds live elsewhere (see the `reverse_index` example under
 //! `examples/reverse_index/`), so these exercise the machinery through a test-only
-//! [`exact_value::ExactValueIndex`] instead.
+//! [`mock_index::MockIndexPlugin`] instead.
 
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
@@ -62,11 +62,9 @@ use crate::LayoutStrategy;
 use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
 use crate::layouts::flat::Flat;
 use crate::layouts::flat::writer::FlatLayoutStrategy;
-use crate::layouts::indexed::tests::exact_value::DecliningIndex;
-use crate::layouts::indexed::tests::exact_value::Entries;
-use crate::layouts::indexed::tests::exact_value::ExactValueIndex;
-use crate::layouts::indexed::tests::fixed_superset::FixedSupersetIndex;
-use crate::layouts::indexed::tests::fixed_superset::INDEX_ROWS;
+use crate::layouts::indexed::tests::mock_index::INDEX_ROWS;
+use crate::layouts::indexed::tests::mock_index::MockChunk;
+use crate::layouts::indexed::tests::mock_index::MockIndexPlugin;
 use crate::layouts::repartition::RepartitionStrategy;
 use crate::layouts::repartition::RepartitionWriterOptions;
 use crate::layouts::zoned::writer::ZonedLayoutOptions;
@@ -82,7 +80,7 @@ use crate::test::new_session;
 
 /// The only index kind these tests attach, standing in for a real plugin.
 fn exact_configs() -> Vec<IndexConfig> {
-    vec![IndexConfig::with_defaults(ExactValueIndex::new_ref())]
+    vec![IndexConfig::with_defaults(MockIndexPlugin::exact_value())]
 }
 
 /// Small enough that a 12-row file spans three blocks, making the row/block granularity
@@ -114,7 +112,7 @@ const ROWS: [&str; 12] = [
 /// index registries.
 fn session_with_exact_index() -> VortexSession {
     let session = new_session();
-    session.indexes().register(ExactValueIndex::new_ref());
+    session.indexes().register(MockIndexPlugin::exact_value());
     session
 }
 
@@ -266,7 +264,7 @@ async fn unregistered_index_kind_falls_back_to_the_data_child() -> VortexResult<
     // Written by a session that knows the exact value index...
     let (layout, segments) = write(
         &session_with_exact_index(),
-        vec![IndexConfig::with_defaults(ExactValueIndex::new_ref())],
+        vec![IndexConfig::with_defaults(MockIndexPlugin::exact_value())],
     )
     .await?;
 
@@ -291,7 +289,7 @@ async fn exact_index_answers_the_filter_itself() -> VortexResult<()> {
     let session = session_with_exact_index();
     let (layout, segments) = write(
         &session,
-        vec![IndexConfig::with_defaults(ExactValueIndex::new_ref())],
+        vec![IndexConfig::with_defaults(MockIndexPlugin::exact_value())],
     )
     .await?;
 
@@ -391,7 +389,7 @@ async fn every_builder_declining_writes_no_wrapper() -> VortexResult<()> {
     let session = new_session();
     let (layout, segments) = write(
         &session,
-        vec![IndexConfig::with_defaults(DecliningIndex::new_ref())],
+        vec![IndexConfig::with_defaults(MockIndexPlugin::declining())],
     )
     .await?;
 
@@ -411,8 +409,8 @@ async fn one_builder_declining_leaves_the_others_intact() -> VortexResult<()> {
     let (layout, segments) = write(
         &session,
         vec![
-            IndexConfig::with_defaults(DecliningIndex::new_ref()),
-            IndexConfig::with_defaults(ExactValueIndex::new_ref()),
+            IndexConfig::with_defaults(MockIndexPlugin::declining()),
+            IndexConfig::with_defaults(MockIndexPlugin::exact_value()),
         ],
     )
     .await?;
@@ -448,11 +446,11 @@ async fn multiple_superset_claims_intersect() -> VortexResult<()> {
     let (layout, segments) = write(
         &session,
         vec![
-            IndexConfig::with_defaults(FixedSupersetIndex::new_ref(
+            IndexConfig::with_defaults(MockIndexPlugin::fixed_superset(
                 "test.idx.fixed_a",
                 RoaringBitmap::from_iter([1u32, 2, 9]),
             )),
-            IndexConfig::with_defaults(FixedSupersetIndex::new_ref(
+            IndexConfig::with_defaults(MockIndexPlugin::fixed_superset(
                 "test.idx.fixed_b",
                 RoaringBitmap::from_iter([2u32, 9, 10]),
             )),
@@ -488,11 +486,11 @@ async fn exact_claim_discards_a_preceding_superset_claim() -> VortexResult<()> {
     let (layout, segments) = write(
         &session,
         vec![
-            IndexConfig::with_defaults(FixedSupersetIndex::new_ref(
+            IndexConfig::with_defaults(MockIndexPlugin::fixed_superset(
                 "test.idx.fixed_empty",
                 RoaringBitmap::new(),
             )),
-            IndexConfig::with_defaults(ExactValueIndex::new_ref()),
+            IndexConfig::with_defaults(MockIndexPlugin::exact_value()),
         ],
     )
     .await?;
@@ -536,11 +534,13 @@ async fn writer_rejects_an_index_that_does_not_match_its_declared_dtype() -> Vor
     let session = new_session();
     let result = write(
         &session,
-        vec![IndexConfig::with_defaults(FixedSupersetIndex::declaring(
-            "test.idx.misdeclared",
-            RoaringBitmap::from_iter([2u32]),
-            i64_dtype(),
-        ))],
+        vec![IndexConfig::with_defaults(
+            MockIndexPlugin::fixed_superset_declaring(
+                "test.idx.misdeclared",
+                RoaringBitmap::from_iter([2u32]),
+                i64_dtype(),
+            ),
+        )],
     )
     .await;
 
@@ -560,7 +560,7 @@ async fn index_whose_stored_dtype_no_longer_matches_its_kind_is_skipped() -> Vor
     let rows = RoaringBitmap::from_iter([2u32]);
     let (layout, segments) = write(
         &session,
-        vec![IndexConfig::with_defaults(FixedSupersetIndex::new_ref(
+        vec![IndexConfig::with_defaults(MockIndexPlugin::fixed_superset(
             id,
             rows.clone(),
         ))],
@@ -577,7 +577,7 @@ async fn index_whose_stored_dtype_no_longer_matches_its_kind_is_skipped() -> Vor
     // The same file, read by a kind that now declares a different schema.
     let spec = &layout.as_::<Indexed>().indexes()[0];
     let changed = IndexSpec::new(
-        FixedSupersetIndex::declaring(id, rows, i64_dtype()),
+        MockIndexPlugin::fixed_superset_declaring(id, rows, i64_dtype()),
         spec.options().to_vec(),
         spec.index_dtype().clone(),
         spec.partitioning().cloned(),
@@ -675,15 +675,15 @@ async fn transient_index_read_recovers_on_retry() -> VortexResult<()> {
 fn exact_value_index_roundtrips(
     #[case] entries: Vec<(&'static str, RoaringBitmap)>,
 ) -> VortexResult<()> {
-    let vtable = ExactValueIndex::new_ref();
+    let vtable = MockIndexPlugin::exact_value();
     let kind = vtable
-        .as_opt::<ExactValueIndex>()
-        .ok_or_else(|| vortex_err!("new_ref makes an ExactValueIndex"))?;
+        .as_opt::<MockIndexPlugin>()
+        .ok_or_else(|| vortex_err!("exact_value makes a MockIndexPlugin"))?;
     let mut ctx = new_session().create_execution_ctx();
     check_roundtrip(
         kind,
         &DType::Utf8(Nullability::Nullable),
-        &Entries::new(entries),
+        &MockChunk::entries(entries),
         &(),
         &mut ctx,
     )
@@ -691,15 +691,15 @@ fn exact_value_index_roundtrips(
 
 #[test]
 fn fixed_superset_index_roundtrips() -> VortexResult<()> {
-    let vtable = FixedSupersetIndex::new_ref("test.idx.fixed", RoaringBitmap::new());
+    let vtable = MockIndexPlugin::fixed_superset("test.idx.fixed", RoaringBitmap::new());
     let kind = vtable
-        .as_opt::<FixedSupersetIndex>()
-        .ok_or_else(|| vortex_err!("new_ref makes a FixedSupersetIndex"))?;
+        .as_opt::<MockIndexPlugin>()
+        .ok_or_else(|| vortex_err!("fixed_superset makes a MockIndexPlugin"))?;
     let mut ctx = new_session().create_execution_ctx();
     check_roundtrip(
         kind,
         &DType::Utf8(Nullability::NonNullable),
-        &(),
+        &MockChunk::Fixed,
         &(),
         &mut ctx,
     )
@@ -716,12 +716,10 @@ async fn indexed_layout_metadata() -> VortexResult<()> {
         &session,
         partitioned_strategy(vec![
             partitioned(
-                IndexConfig::with_defaults(ExactValueIndex::declining_partitions_containing(
-                    ROWS[5],
-                )),
+                IndexConfig::with_defaults(MockIndexPlugin::exact_value_declining_if(ROWS[5])),
                 BLOCK_LEN as u64,
             )?,
-            IndexConfig::with_defaults(FixedSupersetIndex::new_ref(
+            IndexConfig::with_defaults(MockIndexPlugin::fixed_superset(
                 "test.idx.fixed",
                 RoaringBitmap::from_iter([2u32]),
             )),
@@ -765,7 +763,7 @@ async fn partitioned_index_answers_like_an_unpartitioned_one(
     let (layout, segments) = write_with(
         &session,
         partitioned_strategy(vec![partitioned(
-            IndexConfig::with_defaults(ExactValueIndex::new_ref()),
+            IndexConfig::with_defaults(MockIndexPlugin::exact_value()),
             partition_len,
         )?]),
     )
@@ -833,7 +831,7 @@ impl CountingFixture {
         let (layout, segments) = write_with(
             &session,
             partitioned_strategy(vec![partitioned(
-                IndexConfig::with_defaults(ExactValueIndex::new_ref()),
+                IndexConfig::with_defaults(MockIndexPlugin::exact_value()),
                 BLOCK_LEN as u64,
             )?]),
         )
@@ -975,11 +973,9 @@ async fn probing_loads_only_the_index_chunks_its_filter_cannot_prune() -> Vortex
         IndexedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             index,
-            vec![IndexConfig::with_defaults(FixedSupersetIndex::probing(
-                "test.idx.probing",
-                rows,
-                7,
-            ))],
+            vec![IndexConfig::with_defaults(
+                MockIndexPlugin::fixed_superset_probing("test.idx.probing", rows, 7),
+            )],
         ),
     )
     .await?;
@@ -1097,7 +1093,7 @@ async fn declined_partition_prunes_nothing_and_defers_to_the_data_child() -> Vor
     let (layout, segments) = write_with(
         &session,
         partitioned_strategy(vec![partitioned(
-            IndexConfig::with_defaults(ExactValueIndex::declining_partitions_containing(ROWS[5])),
+            IndexConfig::with_defaults(MockIndexPlugin::exact_value_declining_if(ROWS[5])),
             BLOCK_LEN as u64,
         )?]),
     )
@@ -1150,7 +1146,7 @@ async fn partition_len_must_align_with_the_data_block_len(
 ) -> VortexResult<()> {
     let session = session_with_exact_index();
     let configs = vec![partitioned(
-        IndexConfig::with_defaults(ExactValueIndex::new_ref()),
+        IndexConfig::with_defaults(MockIndexPlugin::exact_value()),
         partition_len,
     )?];
     let mut strategy = IndexedStrategy::new(
@@ -1166,14 +1162,9 @@ async fn partition_len_must_align_with_the_data_block_len(
     Ok(())
 }
 
-/// A test-only sorted value index, present to exercise the [`super::IndexExactness::Exact`] path
-/// that a real posting-list index kind (such as an n-gram index) would rarely reach for equality
-/// queries.
-///
-/// One row per distinct string, sorted, with a roaring posting list of the rows holding it. That
-/// makes equality answerable outright, so `filter_evaluation` returns the index's mask and the
-/// data child is never decoded for that conjunct.
-mod exact_value {
+/// Configurable test-only [`super::IndexVTable`] covering the exact posting-list, always-declining,
+/// and fixed-superset behaviors exercised by this suite without duplicating the plugin boilerplate.
+mod mock_index {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -1181,6 +1172,7 @@ mod exact_value {
     use vortex_array::ArrayRef;
     use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
+    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::struct_::StructArrayExt;
@@ -1188,6 +1180,7 @@ mod exact_value {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::Nullability::NonNullable;
+    use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
     use vortex_array::scalar_fn::builtin::compare::Compare;
     use vortex_array::scalar_fn::builtin::literal::Literal;
@@ -1198,397 +1191,6 @@ mod exact_value {
     use vortex_error::vortex_err;
     use vortex_expr::BoundExpression;
     use vortex_expr::col;
-    use vortex_expr::eq;
-    use vortex_expr::lit;
-    use vortex_session::VortexSession;
-    use vortex_session::registry::CachedId;
-
-    use crate::layouts::indexed::IndexBuilder;
-    use crate::layouts::indexed::IndexExactness;
-    use crate::layouts::indexed::IndexId;
-    use crate::layouts::indexed::IndexQueryPlan;
-    use crate::layouts::indexed::IndexVTable;
-    use crate::layouts::indexed::IndexVTableRef;
-    use crate::layouts::indexed::RowLocator;
-
-    pub const EXACT_VALUE_ID: &str = "test.idx.exact_value";
-    pub const DECLINING_ID: &str = "test.idx.declining";
-    const KEY_FIELD: &str = "key";
-    const POSTINGS_FIELD: &str = "postings";
-
-    fn index_fields() -> StructFields {
-        let names: FieldNames = vec![KEY_FIELD, POSTINGS_FIELD].into();
-        StructFields::new(
-            names,
-            vec![DType::Utf8(NonNullable), DType::Binary(NonNullable)],
-        )
-    }
-
-    fn index_dtype() -> DType {
-        DType::Struct(index_fields(), NonNullable)
-    }
-
-    #[derive(Debug)]
-    pub struct ExactValueIndex {
-        /// Write-side only: decline any partition holding this value. Reading is unaffected, so a
-        /// session with the plain kind registered reads files written with this one.
-        decline_if_contains: Option<&'static str>,
-    }
-
-    impl ExactValueIndex {
-        pub fn new_ref() -> IndexVTableRef {
-            IndexVTableRef::new(Self {
-                decline_if_contains: None,
-            })
-        }
-
-        pub fn declining_partitions_containing(value: &'static str) -> IndexVTableRef {
-            IndexVTableRef::new(Self {
-                decline_if_contains: Some(value),
-            })
-        }
-    }
-
-    /// A run of index entries: sorted, distinct keys and the rows holding each.
-    #[derive(Debug)]
-    pub struct Entries {
-        keys: Vec<String>,
-        postings: Vec<RoaringBitmap>,
-    }
-
-    impl Entries {
-        pub fn new(entries: impl IntoIterator<Item = (&'static str, RoaringBitmap)>) -> Self {
-            let (keys, postings) = entries
-                .into_iter()
-                .map(|(key, rows)| (key.to_string(), rows))
-                .unzip();
-            Self { keys, postings }
-        }
-    }
-
-    impl IndexVTable for ExactValueIndex {
-        type Options = ();
-        type Builder = Builder;
-        /// The value whose rows are wanted.
-        type Query = String;
-        type Chunk = Entries;
-
-        fn id(&self) -> IndexId {
-            static ID: CachedId = CachedId::new(EXACT_VALUE_ID);
-            *ID
-        }
-
-        fn serialize_options(&self, _options: &()) -> Vec<u8> {
-            vec![]
-        }
-
-        fn deserialize_options(&self, _options: &[u8]) -> VortexResult<()> {
-            Ok(())
-        }
-
-        fn index_dtype(&self, dtype: &DType, _options: &()) -> Option<DType> {
-            matches!(dtype, DType::Utf8(_)).then(index_dtype)
-        }
-
-        fn builder(
-            &self,
-            _dtype: &DType,
-            _options: &(),
-            _data_block_len: Option<u64>,
-            _session: &VortexSession,
-        ) -> VortexResult<Builder> {
-            Ok(Builder {
-                postings: BTreeMap::new(),
-                decline_if_contains: self.decline_if_contains,
-            })
-        }
-
-        fn plan(
-            &self,
-            expr: &BoundExpression,
-            _dtype: &DType,
-            index_dtype: &DType,
-            _options: &(),
-        ) -> VortexResult<Option<IndexQueryPlan<String>>> {
-            // Only `<column> == <utf8 literal>`.
-            // Strings compare the same in each compare mode, so only the operator matters.
-            if !expr.is::<Compare>() || expr.as_::<Compare>().operator() != CompareOperator::Eq {
-                return Ok(None);
-            }
-            if !expr.child(0).is_root() || !expr.child(1).is::<Literal>() {
-                return Ok(None);
-            }
-            let Some(value) = expr.child(1).as_::<Literal>().as_utf8().value() else {
-                return Ok(None);
-            };
-            let value = value.to_string();
-
-            Ok(Some(IndexQueryPlan {
-                exactness: IndexExactness::Exact,
-                filter: eq(col(KEY_FIELD), lit(value.clone())).bind(index_dtype)?,
-                query: value,
-            }))
-        }
-
-        fn encode(
-            &self,
-            chunk: &Entries,
-            _options: &(),
-            _ctx: &mut ExecutionCtx,
-        ) -> VortexResult<ArrayRef> {
-            let mut lists = Vec::with_capacity(chunk.postings.len());
-            for bitmap in &chunk.postings {
-                let mut buffer = Vec::with_capacity(bitmap.serialized_size());
-                bitmap
-                    .serialize_into(&mut buffer)
-                    .map_err(|err| vortex_err!("Failed to serialize postings: {err}"))?;
-                lists.push(buffer);
-            }
-
-            Ok(StructArray::try_new_with_dtype(
-                vec![
-                    VarBinViewArray::from_iter_str(&chunk.keys).into_array(),
-                    VarBinViewArray::from_iter_bin(lists).into_array(),
-                ],
-                index_fields(),
-                chunk.keys.len(),
-                Validity::NonNullable,
-            )?
-            .into_array())
-        }
-
-        fn decode(
-            &self,
-            chunk: ArrayRef,
-            _options: &(),
-            ctx: &mut ExecutionCtx,
-        ) -> VortexResult<Entries> {
-            let entries = chunk.execute::<StructArray>(ctx)?;
-            let keys = entries
-                .unmasked_field_by_name(KEY_FIELD)?
-                .clone()
-                .execute::<VarBinViewArray>(ctx)?;
-            let lists = entries
-                .unmasked_field_by_name(POSTINGS_FIELD)?
-                .clone()
-                .execute::<VarBinViewArray>(ctx)?;
-
-            let mut decoded = Entries {
-                keys: Vec::with_capacity(keys.len()),
-                postings: Vec::with_capacity(keys.len()),
-            };
-            for idx in 0..keys.len() {
-                decoded
-                    .keys
-                    .push(String::from_utf8_lossy(keys.bytes_at(idx).as_slice()).into_owned());
-                decoded.postings.push(
-                    RoaringBitmap::deserialize_from(lists.bytes_at(idx).as_slice())
-                        .map_err(|err| vortex_err!("Failed to deserialize postings: {err}"))?,
-                );
-            }
-            Ok(decoded)
-        }
-
-        fn resolve(
-            &self,
-            query: &String,
-            chunks: &[Arc<Entries>],
-            _data_row_count: u64,
-            _options: &(),
-            _ctx: &mut ExecutionCtx,
-        ) -> VortexResult<RowLocator> {
-            for chunk in chunks {
-                if let Ok(idx) = chunk.keys.binary_search(query) {
-                    return Ok(RowLocator::Rows(chunk.postings[idx].clone()));
-                }
-            }
-            Ok(RowLocator::empty_rows())
-        }
-    }
-
-    pub struct Builder {
-        /// Sorted by construction, which is what gives the key column a useful zone map.
-        postings: BTreeMap<String, RoaringBitmap>,
-        decline_if_contains: Option<&'static str>,
-    }
-
-    impl IndexBuilder for Builder {
-        type Options = ();
-        type Chunk = Entries;
-
-        fn push(
-            &mut self,
-            chunk: &ArrayRef,
-            row_offset: u64,
-            ctx: &mut ExecutionCtx,
-        ) -> VortexResult<()> {
-            let values = chunk.clone().execute::<VarBinViewArray>(ctx)?;
-            let validity = values
-                .varbinview_validity()
-                .execute_mask(values.len(), ctx)?;
-
-            for idx in 0..values.len() {
-                if !validity.value(idx) {
-                    continue;
-                }
-                let value = String::from_utf8_lossy(values.bytes_at(idx).as_slice()).into_owned();
-                self.postings
-                    .entry(value)
-                    .or_default()
-                    .insert(u32::try_from(row_offset + idx as u64)?);
-            }
-            Ok(())
-        }
-
-        fn finish(self) -> VortexResult<Option<(Vec<Entries>, ())>> {
-            if self
-                .decline_if_contains
-                .is_some_and(|value| self.postings.contains_key(value))
-            {
-                return Ok(None);
-            }
-            let (keys, postings) = self.postings.into_iter().unzip();
-            Ok(Some((vec![Entries { keys, postings }], ())))
-        }
-
-        fn buffered_bytes(&self) -> u64 {
-            self.postings
-                .values()
-                .map(|bitmap| bitmap.serialized_size() as u64)
-                .sum()
-        }
-    }
-
-    /// A kind that always declines at `finish`.
-    ///
-    /// Standing in for "the index would not be worth its bytes", so the decline paths are testable
-    /// without a fixture large enough to trip a real threshold.
-    #[derive(Debug)]
-    pub struct DecliningIndex;
-
-    impl DecliningIndex {
-        pub fn new_ref() -> IndexVTableRef {
-            IndexVTableRef::new(Self)
-        }
-    }
-
-    impl IndexVTable for DecliningIndex {
-        type Options = ();
-        type Builder = DecliningBuilder;
-        type Query = ();
-        type Chunk = ();
-
-        fn id(&self) -> IndexId {
-            static ID: CachedId = CachedId::new(DECLINING_ID);
-            *ID
-        }
-
-        fn serialize_options(&self, _options: &()) -> Vec<u8> {
-            vec![]
-        }
-
-        fn deserialize_options(&self, _options: &[u8]) -> VortexResult<()> {
-            Ok(())
-        }
-
-        fn index_dtype(&self, dtype: &DType, _options: &()) -> Option<DType> {
-            matches!(dtype, DType::Utf8(_)).then(index_dtype)
-        }
-
-        fn builder(
-            &self,
-            _dtype: &DType,
-            _options: &(),
-            _data_block_len: Option<u64>,
-            _session: &VortexSession,
-        ) -> VortexResult<DecliningBuilder> {
-            Ok(DecliningBuilder)
-        }
-
-        fn plan(
-            &self,
-            _expr: &BoundExpression,
-            _dtype: &DType,
-            _index_dtype: &DType,
-            _options: &(),
-        ) -> VortexResult<Option<IndexQueryPlan<()>>> {
-            Ok(None)
-        }
-
-        fn encode(
-            &self,
-            _chunk: &(),
-            _options: &(),
-            _ctx: &mut ExecutionCtx,
-        ) -> VortexResult<ArrayRef> {
-            vortex_bail!("a declining index never builds content to encode")
-        }
-
-        fn decode(
-            &self,
-            _chunk: ArrayRef,
-            _options: &(),
-            _ctx: &mut ExecutionCtx,
-        ) -> VortexResult<()> {
-            Ok(())
-        }
-
-        fn resolve(
-            &self,
-            _query: &(),
-            _chunks: &[Arc<()>],
-            _data_row_count: u64,
-            _options: &(),
-            _ctx: &mut ExecutionCtx,
-        ) -> VortexResult<RowLocator> {
-            Ok(RowLocator::empty_rows())
-        }
-    }
-
-    pub struct DecliningBuilder;
-
-    impl IndexBuilder for DecliningBuilder {
-        type Options = ();
-        type Chunk = ();
-
-        fn push(
-            &mut self,
-            _chunk: &ArrayRef,
-            _row_offset: u64,
-            _ctx: &mut ExecutionCtx,
-        ) -> VortexResult<()> {
-            Ok(())
-        }
-
-        fn finish(self) -> VortexResult<Option<(Vec<()>, ())>> {
-            Ok(None)
-        }
-
-        fn buffered_bytes(&self) -> u64 {
-            0
-        }
-    }
-}
-
-/// A test-only index kind that always claims any expression with `Superset` exactness and answers
-/// with a fixed locator supplied at construction, ignoring both the expression and the data.
-///
-/// Real superset-only kinds (bloom filters, n-gram indexes) derive their locator from the data;
-/// this one is a stand-in that hands a test exact, known masks to combine, so its assertions are
-/// about the reader's sibling-combination logic rather than any kind's own indexing correctness.
-mod fixed_superset {
-    use std::sync::Arc;
-
-    use roaring::RoaringBitmap;
-    use vortex_array::ArrayRef;
-    use vortex_array::ExecutionCtx;
-    use vortex_array::IntoArray;
-    use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::dtype::DType;
-    use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
-    use vortex_error::VortexResult;
-    use vortex_expr::BoundExpression;
     use vortex_expr::eq;
     use vortex_expr::lit;
     use vortex_expr::root;
@@ -1602,58 +1204,134 @@ mod fixed_superset {
     use crate::layouts::indexed::IndexVTableRef;
     use crate::layouts::indexed::RowLocator;
 
-    /// Rows of the index child, holding `0..INDEX_ROWS` as `i32`s.
+    pub const EXACT_VALUE_ID: &str = "test.idx.exact_value";
+    pub const DECLINING_ID: &str = "test.idx.declining";
+    /// Rows of a fixed-superset index child, holding `0..INDEX_ROWS` as `i32`s.
     pub const INDEX_ROWS: i32 = 12;
+    const KEY_FIELD: &str = "key";
+    const POSTINGS_FIELD: &str = "postings";
+
+    fn exact_index_fields() -> StructFields {
+        let names: FieldNames = vec![KEY_FIELD, POSTINGS_FIELD].into();
+        StructFields::new(
+            names,
+            vec![DType::Utf8(NonNullable), DType::Binary(NonNullable)],
+        )
+    }
+
+    fn exact_index_dtype() -> DType {
+        DType::Struct(exact_index_fields(), NonNullable)
+    }
 
     #[derive(Debug)]
-    pub struct FixedSupersetIndex {
+    enum MockBehavior {
+        /// Sorted distinct-string posting list answering `<column> == <utf8 literal>` with
+        /// `IndexExactness::Exact`, optionally declining partitions containing a sentinel value.
+        ExactValue {
+            decline_if_contains: Option<&'static str>,
+        },
+        /// Always declines at `finish`, standing in for an index not worth its bytes.
+        Declining,
+        /// Unconditionally claims any Utf8 expression with `IndexExactness::Superset` and a fixed
+        /// row bitmap, probing `root() == probe` against an `i32` index child (`0..INDEX_ROWS`).
+        FixedSuperset { rows: RoaringBitmap, probe: i32 },
+    }
+
+    #[derive(Debug)]
+    pub struct MockIndexPlugin {
         id: &'static str,
-        rows: RoaringBitmap,
-        /// What [`IndexVTable::index_dtype`] claims; the builder always writes `i32`s regardless.
         declared: DType,
-        /// The index row value the plan's filter selects, so a zone-mapped index child can prune
-        /// every chunk but the one holding it.
-        probe: i32,
+        behavior: MockBehavior,
     }
 
-    impl FixedSupersetIndex {
-        pub fn new_ref(id: &'static str, rows: RoaringBitmap) -> IndexVTableRef {
-            Self::declaring(
-                id,
-                rows,
-                DType::Primitive(PType::I32, Nullability::NonNullable),
-            )
+    impl MockIndexPlugin {
+        pub fn exact_value() -> IndexVTableRef {
+            IndexVTableRef::new(Self {
+                id: EXACT_VALUE_ID,
+                declared: exact_index_dtype(),
+                behavior: MockBehavior::ExactValue {
+                    decline_if_contains: None,
+                },
+            })
         }
 
-        /// A kind that declares `declared` as its index dtype, standing in for a builder that
-        /// emits something other than it declared, or a newer version of a kind whose schema has
-        /// changed since a file was written.
-        pub fn declaring(id: &'static str, rows: RoaringBitmap, declared: DType) -> IndexVTableRef {
+        pub fn exact_value_declining_if(value: &'static str) -> IndexVTableRef {
+            IndexVTableRef::new(Self {
+                id: EXACT_VALUE_ID,
+                declared: exact_index_dtype(),
+                behavior: MockBehavior::ExactValue {
+                    decline_if_contains: Some(value),
+                },
+            })
+        }
+
+        pub fn declining() -> IndexVTableRef {
+            IndexVTableRef::new(Self {
+                id: DECLINING_ID,
+                declared: exact_index_dtype(),
+                behavior: MockBehavior::Declining,
+            })
+        }
+
+        pub fn fixed_superset(id: &'static str, rows: RoaringBitmap) -> IndexVTableRef {
+            Self::fixed_superset_declaring(id, rows, DType::Primitive(PType::I32, NonNullable))
+        }
+
+        pub fn fixed_superset_declaring(
+            id: &'static str,
+            rows: RoaringBitmap,
+            declared: DType,
+        ) -> IndexVTableRef {
             IndexVTableRef::new(Self {
                 id,
-                rows,
                 declared,
-                probe: 0,
+                behavior: MockBehavior::FixedSuperset { rows, probe: 0 },
             })
         }
 
-        /// A kind whose plans select only the index row holding `probe`.
-        pub fn probing(id: &'static str, rows: RoaringBitmap, probe: i32) -> IndexVTableRef {
+        pub fn fixed_superset_probing(
+            id: &'static str,
+            rows: RoaringBitmap,
+            probe: i32,
+        ) -> IndexVTableRef {
             IndexVTableRef::new(Self {
                 id,
-                rows,
-                declared: DType::Primitive(PType::I32, Nullability::NonNullable),
-                probe,
+                declared: DType::Primitive(PType::I32, NonNullable),
+                behavior: MockBehavior::FixedSuperset { rows, probe },
             })
         }
     }
 
-    impl IndexVTable for FixedSupersetIndex {
+    #[derive(Debug)]
+    pub enum MockQuery {
+        Exact(String),
+        Fixed(RoaringBitmap),
+    }
+
+    #[derive(Debug)]
+    pub enum MockChunk {
+        Entries {
+            keys: Vec<String>,
+            postings: Vec<RoaringBitmap>,
+        },
+        Fixed,
+    }
+
+    impl MockChunk {
+        pub fn entries(entries: impl IntoIterator<Item = (&'static str, RoaringBitmap)>) -> Self {
+            let (keys, postings) = entries
+                .into_iter()
+                .map(|(key, rows)| (key.to_string(), rows))
+                .unzip();
+            Self::Entries { keys, postings }
+        }
+    }
+
+    impl IndexVTable for MockIndexPlugin {
         type Options = ();
-        type Builder = Builder;
-        /// The fixed rows to answer with.
-        type Query = RoaringBitmap;
-        type Chunk = ();
+        type Builder = MockIndexBuilder;
+        type Query = MockQuery;
+        type Chunk = MockChunk;
 
         fn id(&self) -> IndexId {
             IndexId::from(self.id)
@@ -1677,77 +1355,224 @@ mod fixed_superset {
             _options: &(),
             _data_block_len: Option<u64>,
             _session: &VortexSession,
-        ) -> VortexResult<Builder> {
-            Ok(Builder)
+        ) -> VortexResult<MockIndexBuilder> {
+            Ok(match &self.behavior {
+                MockBehavior::ExactValue {
+                    decline_if_contains,
+                } => MockIndexBuilder::Exact {
+                    postings: BTreeMap::new(),
+                    decline_if_contains: *decline_if_contains,
+                },
+                MockBehavior::Declining => MockIndexBuilder::Declining,
+                MockBehavior::FixedSuperset { .. } => MockIndexBuilder::Fixed,
+            })
         }
 
         fn plan(
             &self,
-            _expr: &BoundExpression,
+            expr: &BoundExpression,
             _dtype: &DType,
             index_dtype: &DType,
             _options: &(),
-        ) -> VortexResult<Option<IndexQueryPlan<RoaringBitmap>>> {
-            Ok(Some(IndexQueryPlan {
-                exactness: IndexExactness::Superset,
-                filter: eq(root(), lit(self.probe)).bind(index_dtype)?,
-                query: self.rows.clone(),
-            }))
+        ) -> VortexResult<Option<IndexQueryPlan<MockQuery>>> {
+            match &self.behavior {
+                MockBehavior::ExactValue { .. } => {
+                    if !expr.is::<Compare>()
+                        || expr.as_::<Compare>().operator() != CompareOperator::Eq
+                    {
+                        return Ok(None);
+                    }
+                    if !expr.child(0).is_root() || !expr.child(1).is::<Literal>() {
+                        return Ok(None);
+                    }
+                    let Some(value) = expr.child(1).as_::<Literal>().as_utf8().value() else {
+                        return Ok(None);
+                    };
+                    let value = value.to_string();
+                    Ok(Some(IndexQueryPlan {
+                        exactness: IndexExactness::Exact,
+                        filter: eq(col(KEY_FIELD), lit(value.clone())).bind(index_dtype)?,
+                        query: MockQuery::Exact(value),
+                    }))
+                }
+                MockBehavior::Declining => Ok(None),
+                MockBehavior::FixedSuperset { rows, probe } => Ok(Some(IndexQueryPlan {
+                    exactness: IndexExactness::Superset,
+                    filter: eq(root(), lit(*probe)).bind(index_dtype)?,
+                    query: MockQuery::Fixed(rows.clone()),
+                })),
+            }
         }
 
         fn encode(
             &self,
-            _chunk: &(),
+            chunk: &MockChunk,
             _options: &(),
             _ctx: &mut ExecutionCtx,
         ) -> VortexResult<ArrayRef> {
-            Ok(PrimitiveArray::from_iter(0..INDEX_ROWS).into_array())
+            match (&self.behavior, chunk) {
+                (MockBehavior::ExactValue { .. }, MockChunk::Entries { keys, postings }) => {
+                    let mut lists = Vec::with_capacity(postings.len());
+                    for bitmap in postings {
+                        let mut buffer = Vec::with_capacity(bitmap.serialized_size());
+                        bitmap
+                            .serialize_into(&mut buffer)
+                            .map_err(|err| vortex_err!("Failed to serialize postings: {err}"))?;
+                        lists.push(buffer);
+                    }
+                    Ok(StructArray::try_new_with_dtype(
+                        vec![
+                            VarBinViewArray::from_iter_str(keys).into_array(),
+                            VarBinViewArray::from_iter_bin(lists).into_array(),
+                        ],
+                        exact_index_fields(),
+                        keys.len(),
+                        Validity::NonNullable,
+                    )?
+                    .into_array())
+                }
+                (MockBehavior::FixedSuperset { .. }, MockChunk::Fixed) => {
+                    Ok(PrimitiveArray::from_iter(0..INDEX_ROWS).into_array())
+                }
+                (MockBehavior::Declining, _) => {
+                    vortex_bail!("a declining index never builds content to encode")
+                }
+                _ => vortex_bail!("mismatched mock index chunk variant"),
+            }
         }
 
         fn decode(
             &self,
-            _chunk: ArrayRef,
+            chunk: ArrayRef,
             _options: &(),
-            _ctx: &mut ExecutionCtx,
-        ) -> VortexResult<()> {
-            Ok(())
+            ctx: &mut ExecutionCtx,
+        ) -> VortexResult<MockChunk> {
+            match self.behavior {
+                MockBehavior::ExactValue { .. } => {
+                    let entries = chunk.execute::<StructArray>(ctx)?;
+                    let keys = entries
+                        .unmasked_field_by_name(KEY_FIELD)?
+                        .clone()
+                        .execute::<VarBinViewArray>(ctx)?;
+                    let lists = entries
+                        .unmasked_field_by_name(POSTINGS_FIELD)?
+                        .clone()
+                        .execute::<VarBinViewArray>(ctx)?;
+
+                    let mut decoded_keys = Vec::with_capacity(keys.len());
+                    let mut decoded_postings = Vec::with_capacity(keys.len());
+                    for idx in 0..keys.len() {
+                        decoded_keys.push(
+                            String::from_utf8_lossy(keys.bytes_at(idx).as_slice()).into_owned(),
+                        );
+                        decoded_postings.push(
+                            RoaringBitmap::deserialize_from(lists.bytes_at(idx).as_slice())
+                                .map_err(|err| {
+                                    vortex_err!("Failed to deserialize postings: {err}")
+                                })?,
+                        );
+                    }
+                    Ok(MockChunk::Entries {
+                        keys: decoded_keys,
+                        postings: decoded_postings,
+                    })
+                }
+                MockBehavior::Declining | MockBehavior::FixedSuperset { .. } => {
+                    Ok(MockChunk::Fixed)
+                }
+            }
         }
 
         fn resolve(
             &self,
-            query: &RoaringBitmap,
-            _chunks: &[Arc<()>],
+            query: &MockQuery,
+            chunks: &[Arc<MockChunk>],
             _data_row_count: u64,
             _options: &(),
             _ctx: &mut ExecutionCtx,
         ) -> VortexResult<RowLocator> {
-            Ok(RowLocator::Rows(query.clone()))
+            match query {
+                MockQuery::Exact(needle) => {
+                    for chunk in chunks {
+                        if let MockChunk::Entries { keys, postings } = chunk.as_ref()
+                            && let Ok(idx) = keys.binary_search(needle)
+                        {
+                            return Ok(RowLocator::Rows(postings[idx].clone()));
+                        }
+                    }
+                    Ok(RowLocator::empty_rows())
+                }
+                MockQuery::Fixed(rows) => Ok(RowLocator::Rows(rows.clone())),
+            }
         }
     }
 
-    /// Builds one chunk that encodes as `0..INDEX_ROWS`, so the layout has real content for `plan`'s
-    /// filter to select; the values themselves are never decoded.
-    pub struct Builder;
+    pub enum MockIndexBuilder {
+        Exact {
+            /// Sorted by construction, which is what gives the key column a useful zone map.
+            postings: BTreeMap<String, RoaringBitmap>,
+            decline_if_contains: Option<&'static str>,
+        },
+        Declining,
+        Fixed,
+    }
 
-    impl IndexBuilder for Builder {
+    impl IndexBuilder for MockIndexBuilder {
         type Options = ();
-        type Chunk = ();
+        type Chunk = MockChunk;
 
         fn push(
             &mut self,
-            _chunk: &ArrayRef,
-            _row_offset: u64,
-            _ctx: &mut ExecutionCtx,
+            chunk: &ArrayRef,
+            row_offset: u64,
+            ctx: &mut ExecutionCtx,
         ) -> VortexResult<()> {
+            let Self::Exact { postings, .. } = self else {
+                return Ok(());
+            };
+            let values = chunk.clone().execute::<VarBinViewArray>(ctx)?;
+            let validity = values
+                .varbinview_validity()
+                .execute_mask(values.len(), ctx)?;
+
+            for idx in 0..values.len() {
+                if !validity.value(idx) {
+                    continue;
+                }
+                let value = String::from_utf8_lossy(values.bytes_at(idx).as_slice()).into_owned();
+                postings
+                    .entry(value)
+                    .or_default()
+                    .insert(u32::try_from(row_offset + idx as u64)?);
+            }
             Ok(())
         }
 
-        fn finish(self) -> VortexResult<Option<(Vec<()>, ())>> {
-            Ok(Some((vec![()], ())))
+        fn finish(self) -> VortexResult<Option<(Vec<MockChunk>, ())>> {
+            match self {
+                Self::Exact {
+                    postings,
+                    decline_if_contains,
+                } => {
+                    if decline_if_contains.is_some_and(|value| postings.contains_key(value)) {
+                        return Ok(None);
+                    }
+                    let (keys, postings) = postings.into_iter().unzip();
+                    Ok(Some((vec![MockChunk::Entries { keys, postings }], ())))
+                }
+                Self::Declining => Ok(None),
+                Self::Fixed => Ok(Some((vec![MockChunk::Fixed], ()))),
+            }
         }
 
         fn buffered_bytes(&self) -> u64 {
-            0
+            match self {
+                Self::Exact { postings, .. } => postings
+                    .values()
+                    .map(|bitmap| bitmap.serialized_size() as u64)
+                    .sum(),
+                Self::Declining | Self::Fixed => 0,
+            }
         }
     }
 }
