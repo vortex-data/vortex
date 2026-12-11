@@ -39,6 +39,7 @@ pub mod bounded_min;
 pub mod combined;
 pub mod count;
 mod dict;
+mod extension;
 pub mod first;
 mod fixed_size_bytes;
 pub mod is_compound_sorted;

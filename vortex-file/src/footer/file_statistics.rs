@@ -412,13 +412,6 @@ fn aggregate_stats_from_partials(
         let Some(aggregate_fn) = &aggregate_fns[usize::from(spec)] else {
             continue;
         };
-        if !dtype.holds(Claim::Ord)
-            && (aggregate_fn.is::<vortex_aggregates::min::Min>()
-                || aggregate_fn.is::<vortex_aggregates::max::Max>())
-        {
-            skipped = true;
-            continue;
-        }
         let Some(partial_dtype) = aggregate_fn.state_dtype(dtype) else {
             // Old files can hold aggregates over dtypes that lack a claim the aggregate now
             // requires. Any other rejection means the footer does not match its schema.

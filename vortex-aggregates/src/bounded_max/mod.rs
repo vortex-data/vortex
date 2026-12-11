@@ -16,6 +16,7 @@ use vortex_array::aggregate_fn::AggregateFnSatisfaction;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
@@ -34,6 +35,8 @@ use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
+use crate::extension::into_storage_scalar;
+use crate::extension::wrap_storage_scalar;
 use crate::max::Max;
 use crate::min_max::MinMax;
 use crate::min_max::columnar_min_max;
@@ -97,7 +100,7 @@ impl BoundedMaxPartial {
     fn final_scalar(&self, args: AggregateArgs<'_, BoundedMaxOptions>) -> VortexResult<Scalar> {
         let dtype = args.return_dtype.clone();
         match &self.state {
-            BoundedMaxState::Value(max) => max.cast(&dtype),
+            BoundedMaxState::Value(max) => wrap_storage_scalar(max, &dtype),
             BoundedMaxState::Empty | BoundedMaxState::Unknown => Ok(Scalar::null(dtype)),
         }
     }
@@ -199,9 +202,11 @@ impl AggregateFnVTable for BoundedMax {
 
     fn partial_from_scalar(
         &self,
-        _args: AggregateArgs<'_, Self::Options>,
+        args: AggregateArgs<'_, Self::Options>,
         scalar: &Scalar,
     ) -> VortexResult<Self::Partial> {
+        args.dtype.require_claim(Claim::Ord, "bounded_max")?;
+
         // A null partial means the producing accumulator saw nothing valid.
         let state = if scalar.is_null() {
             BoundedMaxState::Empty
@@ -227,7 +232,7 @@ impl AggregateFnVTable for BoundedMax {
             } else if bound.is_null() {
                 BoundedMaxState::Empty
             } else {
-                BoundedMaxState::Value(bound)
+                BoundedMaxState::Value(into_storage_scalar(bound))
             }
         };
         Ok(BoundedMaxPartial { state })
@@ -259,7 +264,7 @@ impl AggregateFnVTable for BoundedMax {
             BoundedMaxState::Value(max) => Ok(Scalar::struct_(
                 dtype,
                 vec![
-                    max.cast(&bound_dtype)?,
+                    wrap_storage_scalar(max, &bound_dtype)?,
                     Scalar::bool(false, Nullability::NonNullable),
                 ],
             )),
@@ -288,6 +293,9 @@ impl AggregateFnVTable for BoundedMax {
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
+        if !batch.dtype().holds(Claim::Ord) {
+            return Ok(false);
+        }
         // `min_max` computes both extrema in one pass and caches both on `batch`, so a
         // `BoundedMin` over the same batch reads the cached value instead of a second scan.
         if let Some(result) = min_max(batch, ctx, NumericalAggregateOpts::default())? {
@@ -303,6 +311,7 @@ impl AggregateFnVTable for BoundedMax {
         batch: &Columnar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        batch.dtype().require_claim(Claim::Ord, "bounded_max")?;
         // Delegate to the existing min_max implementation for now. A dedicated bounded-max
         // aggregate would avoid computing min when only max is needed.
         let Some(result) = columnar_min_max(batch, NumericalAggregateOpts::default(), ctx)? else {
@@ -331,7 +340,7 @@ impl AggregateFnVTable for BoundedMax {
 /// Merge the byte-bounded upper bound of `max` into `partial`.
 fn merge_max(partial: &mut BoundedMaxPartial, max: Scalar, max_bytes: usize) -> VortexResult<()> {
     match truncate_max(max, max_bytes)? {
-        Some(bound) => partial.merge_bound(bound),
+        Some(bound) => partial.merge_bound(into_storage_scalar(bound)),
         None => partial.unknown(),
     }
     Ok(())

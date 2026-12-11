@@ -15,6 +15,8 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::Claim;
+use vortex_array::dtype::Claims;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -104,6 +106,10 @@ impl ExtVTable for NonZero {
         );
 
         Ok(())
+    }
+
+    fn claims(_metadata: &Self::Metadata) -> Claims {
+        Claims::none().with(Claim::Ord)
     }
 
     fn unpack_native<'a>(
@@ -196,6 +202,10 @@ impl ExtVTable for NullableOnlyI32 {
 
     fn allows_non_nullable(_metadata: &Self::Metadata) -> bool {
         false
+    }
+
+    fn claims(_metadata: &Self::Metadata) -> Claims {
+        Claims::none().with(Claim::Ord)
     }
 
     fn unpack_native<'a>(

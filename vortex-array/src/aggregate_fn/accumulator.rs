@@ -86,7 +86,7 @@ impl<V: AggregateFnVTable> Accumulator<V> {
     /// Take the accumulated partial state, leaving the accumulator empty.
     ///
     /// Returns `None` if nothing was accumulated.
-    pub(crate) fn take_partial(&mut self) -> Option<V::Partial> {
+    pub fn take_partial(&mut self) -> Option<V::Partial> {
         self.partial.take()
     }
 

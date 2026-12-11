@@ -14,6 +14,7 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnSatisfaction;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::partial_ord::partial_min;
 use vortex_array::scalar::Scalar;
@@ -28,6 +29,8 @@ use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
+use crate::extension::into_storage_scalar;
+use crate::extension::wrap_storage_scalar;
 use crate::min::Min;
 use crate::min_max::MinMax;
 use crate::min_max::columnar_min_max;
@@ -153,14 +156,16 @@ impl AggregateFnVTable for BoundedMin {
 
     fn partial_from_scalar(
         &self,
-        _args: AggregateArgs<'_, Self::Options>,
+        args: AggregateArgs<'_, Self::Options>,
         scalar: &Scalar,
     ) -> VortexResult<Self::Partial> {
+        args.dtype.require_claim(Claim::Ord, "bounded_min")?;
+
         // A null partial means the producing accumulator saw nothing valid.
         let state = if scalar.is_null() {
             BoundedMinState::Empty
         } else {
-            BoundedMinState::Value(scalar.clone())
+            BoundedMinState::Value(into_storage_scalar(scalar.clone()))
         };
         Ok(BoundedMinPartial { state })
     }
@@ -185,7 +190,7 @@ impl AggregateFnVTable for BoundedMin {
         let dtype = args.dtype.as_nullable();
         match &partial.state {
             BoundedMinState::Empty => Ok(Scalar::null(dtype)),
-            BoundedMinState::Value(min) => min.cast(&dtype),
+            BoundedMinState::Value(min) => wrap_storage_scalar(min, &dtype),
         }
     }
 
@@ -204,6 +209,9 @@ impl AggregateFnVTable for BoundedMin {
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
+        if !batch.dtype().holds(Claim::Ord) {
+            return Ok(false);
+        }
         // `min_max` computes both extrema in one pass and caches both on `batch`, so a
         // `BoundedMax` over the same batch reads the cached value instead of a second scan.
         if let Some(result) = min_max(batch, ctx, NumericalAggregateOpts::default())? {
@@ -219,6 +227,7 @@ impl AggregateFnVTable for BoundedMin {
         batch: &Columnar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        batch.dtype().require_claim(Claim::Ord, "bounded_min")?;
         // Delegate to the existing min_max implementation for now. A dedicated bounded-min
         // aggregate would avoid computing max when only min is needed.
         let Some(result) = columnar_min_max(batch, NumericalAggregateOpts::default(), ctx)? else {
@@ -247,7 +256,7 @@ impl AggregateFnVTable for BoundedMin {
 /// Merge the byte-bounded lower bound of `min` into `partial`.
 fn merge_min(partial: &mut BoundedMinPartial, min: Scalar, max_bytes: usize) -> VortexResult<()> {
     if let Some(bound) = truncate_min(min, max_bytes)? {
-        partial.merge(bound);
+        partial.merge(into_storage_scalar(bound));
     }
     Ok(())
 }

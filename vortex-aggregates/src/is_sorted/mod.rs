@@ -28,8 +28,12 @@ use vortex_array::aggregate_fn::AggregateArgs;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
+use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::arrays::Constant;
+use vortex_array::arrays::Extension;
+use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
@@ -51,14 +55,20 @@ use self::fixed_size_binary::check_fixed_size_binary_sorted;
 use self::fixed_size_list::check_fixed_size_list_sorted;
 use self::primitive::check_primitive_sorted;
 use self::varbin::check_varbinview_sorted;
+use crate::extension::accumulate_storage;
+use crate::extension::claimed_storage_dtype;
+use crate::extension::into_storage_scalar;
+use crate::extension::storage_dtype;
+use crate::extension::wrap_storage_scalar;
 use crate::fixed_size_bytes::is_fixed_size_bytes;
 
 /// Compute whether an array is sorted in non-decreasing order.
 ///
 /// Nulls sort before valid values. Empty arrays and arrays of length 1 are sorted.
-/// Returns `false` for struct, list, extension, and fixed-size list arrays of length 2 or more,
+/// Returns `false` for struct, list, and fixed-size list arrays of length 2 or more,
 /// whatever their encoding, except fixed-size lists of non-nullable `u8`. Those lists and
-/// fixed-size binary arrays are ordered lexicographically by unsigned byte.
+/// fixed-size binary arrays are ordered lexicographically by unsigned byte. Extension values
+/// require an ordering claim and a supported storage type.
 pub fn is_sorted(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
     is_sorted_impl(array, false, ctx)
 }
@@ -83,6 +93,10 @@ fn is_sorted_impl(array: &ArrayRef, strict: bool, ctx: &mut ExecutionCtx) -> Vor
         return Ok(true);
     }
 
+    if !array.dtype().holds(Claim::Ord) {
+        return Ok(false);
+    }
+
     // Short-circuit using cached array statistics.
     if let Precision::Exact(value) = array.statistics().get_as::<bool>(stat) {
         return Ok(value);
@@ -95,7 +109,7 @@ fn is_sorted_impl(array: &ArrayRef, strict: bool, ctx: &mut ExecutionCtx) -> Vor
         return Ok(result);
     }
 
-    // Unsupported dtypes, such as structs, lists and extensions, are reported as unsorted whatever
+    // Unsupported dtypes, such as structs and lists, are reported as unsorted whatever
     // their encoding, so that the verdict does not depend on how the values are encoded.
     if IsSorted
         .return_dtype(&IsSortedOptions { strict }, array.dtype())
@@ -289,48 +303,27 @@ impl AggregateFnVTable for IsSorted {
         }
     }
 
-    fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        match input_dtype {
-            DType::FixedSizeList(..) if is_fixed_size_bytes(input_dtype) => {
-                Some(DType::Bool(Nullability::NonNullable))
-            }
-            DType::Null
-            | DType::List(..)
-            | DType::FixedSizeList(..)
-            | DType::Map(..)
-            | DType::Struct(..)
-            | DType::Union(..)
-            | DType::Variant(..)
-            | DType::Extension(_) => None,
-            DType::Bool(_)
-            | DType::Primitive(..)
-            | DType::Decimal(..)
-            | DType::Utf8(_)
-            | DType::Binary(_)
-            | DType::FixedSizeBinary(..) => Some(DType::Bool(Nullability::NonNullable)),
+    fn return_dtype(&self, _options: &Self::Options, mut input_dtype: &DType) -> Option<DType> {
+        while input_dtype.is_extension() {
+            input_dtype = claimed_storage_dtype(input_dtype, Claim::Ord)?;
         }
+
+        let supported = is_fixed_size_bytes(input_dtype)
+            || matches!(
+                input_dtype,
+                DType::Bool(_)
+                    | DType::Primitive(..)
+                    | DType::Decimal(..)
+                    | DType::Utf8(_)
+                    | DType::Binary(_)
+                    | DType::FixedSizeBinary(..)
+            );
+        supported.then_some(DType::Bool(Nullability::NonNullable))
     }
 
-    fn partial_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        match input_dtype {
-            DType::FixedSizeList(..) if is_fixed_size_bytes(input_dtype) => {
-                Some(make_is_sorted_partial_dtype(input_dtype))
-            }
-            DType::Null
-            | DType::List(..)
-            | DType::FixedSizeList(..)
-            | DType::Map(..)
-            | DType::Struct(..)
-            | DType::Union(..)
-            | DType::Variant(..)
-            | DType::Extension(_) => None,
-            DType::Bool(_)
-            | DType::Primitive(..)
-            | DType::Decimal(..)
-            | DType::Utf8(_)
-            | DType::Binary(_)
-            | DType::FixedSizeBinary(..) => Some(make_is_sorted_partial_dtype(input_dtype)),
-        }
+    fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+        self.return_dtype(options, input_dtype)
+            .map(|_| make_is_sorted_partial_dtype(input_dtype))
     }
 
     fn empty_partial(
@@ -342,9 +335,11 @@ impl AggregateFnVTable for IsSorted {
 
     fn partial_from_scalar(
         &self,
-        _args: AggregateArgs<'_, Self::Options>,
+        args: AggregateArgs<'_, Self::Options>,
         scalar: &Scalar,
     ) -> VortexResult<Self::Partial> {
+        args.dtype.require_claim(Claim::Ord, "is_sorted")?;
+
         // A null struct means the producing accumulator was empty.
         if scalar.is_null() {
             return Ok(IsSortedPartial::empty());
@@ -359,8 +354,8 @@ impl AggregateFnVTable for IsSorted {
         // The scalar's own strict flag is ignored: strictness comes from the options.
         Ok(IsSortedPartial {
             is_sorted,
-            first_value: scalar.as_struct().field_by_idx(2),
-            last_value: scalar.as_struct().field_by_idx(3),
+            first_value: scalar.as_struct().field_by_idx(2).map(into_storage_scalar),
+            last_value: scalar.as_struct().field_by_idx(3).map(into_storage_scalar),
         })
     }
 
@@ -434,7 +429,7 @@ impl AggregateFnVTable for IsSorted {
         let first_value = partial
             .first_value
             .clone()
-            .unwrap_or_else(|| Scalar::null(args.dtype.as_nullable()));
+            .unwrap_or_else(|| Scalar::null(storage_dtype(args.dtype).as_nullable()));
         // A partial that saw a single value carries it as both boundaries.
         let last_value = partial
             .last_value
@@ -445,8 +440,8 @@ impl AggregateFnVTable for IsSorted {
             vec![
                 Scalar::bool(partial.is_sorted, Nullability::NonNullable),
                 Scalar::bool(args.options.strict, Nullability::NonNullable),
-                first_value,
-                last_value,
+                wrap_storage_scalar(&first_value, &args.dtype.as_nullable())?,
+                wrap_storage_scalar(&last_value, &args.dtype.as_nullable())?,
             ],
         ))
     }
@@ -467,7 +462,15 @@ impl AggregateFnVTable for IsSorted {
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
+        if !batch.dtype().holds(Claim::Ord) {
+            return Ok(false);
+        }
         if !state.is_sorted || batch.is_empty() {
+            return Ok(true);
+        }
+
+        if let Some(array) = batch.as_opt::<Extension>() {
+            accumulate_storage(self, args, state, array.storage_array(), ctx)?;
             return Ok(true);
         }
 
@@ -482,6 +485,16 @@ impl AggregateFnVTable for IsSorted {
         Ok(true)
     }
 
+    fn try_accumulate_defined(
+        &self,
+        args: AggregateArgs<'_, Self::Options>,
+        state: &mut Self::Partial,
+        batch: &DefinedBatch<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        crate::extension::try_accumulate_defined(self, args, state, batch, Claim::Ord, ctx)
+    }
+
     fn accumulate(
         &self,
         args: AggregateArgs<'_, Self::Options>,
@@ -489,6 +502,8 @@ impl AggregateFnVTable for IsSorted {
         batch: &Columnar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        batch.dtype().require_claim(Claim::Ord, "is_sorted")?;
+
         if !partial.is_sorted {
             return Ok(());
         }
@@ -500,7 +515,7 @@ impl AggregateFnVTable for IsSorted {
                 }
 
                 // Constant arrays are sorted but not strict sorted (if len > 1).
-                let value = c.scalar().clone().into_nullable();
+                let value = into_storage_scalar(c.scalar().clone()).into_nullable();
                 if args.options.strict && c.len() > 1 {
                     partial.is_sorted = false;
                 }
@@ -532,6 +547,10 @@ impl AggregateFnVTable for IsSorted {
             Columnar::Canonical(c) => {
                 if c.is_empty() {
                     return Ok(());
+                }
+
+                if let Canonical::Extension(array) = c {
+                    return accumulate_storage(self, args, partial, array.storage_array(), ctx);
                 }
 
                 let array_ref = c.clone().into_array();
@@ -589,7 +608,7 @@ impl AggregateFnVTable for IsSorted {
                         check_fixed_size_list_sorted(f, args.options.strict, ctx)?
                     }
                     Canonical::Null(_) => !args.options.strict,
-                    // Struct, List, other FixedSizeLists and Extension should have been filtered
+                    // Struct, List and other FixedSizeLists should have been filtered
                     // out by return_dtype
                     _ => unreachable!(),
                 };

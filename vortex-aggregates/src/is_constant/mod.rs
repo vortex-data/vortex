@@ -3,7 +3,6 @@
 
 mod bool;
 mod decimal;
-mod extension;
 mod fixed_size_binary;
 mod fixed_size_list;
 mod list;
@@ -26,8 +25,12 @@ use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::EmptyOptions;
+use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::arrays::Constant;
+use vortex_array::arrays::Extension;
+use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
@@ -48,7 +51,6 @@ use vortex_session::registry::CachedId;
 
 use self::bool::check_bool_constant;
 use self::decimal::check_decimal_constant;
-use self::extension::check_extension_constant;
 use self::fixed_size_binary::check_fixed_size_binary_constant;
 use self::fixed_size_list::check_fixed_size_list_constant;
 use self::list::check_listview_constant;
@@ -57,6 +59,11 @@ use self::primitive::check_primitive_constant;
 use self::struct_::check_struct_constant;
 pub use self::supported::supports_is_constant;
 use self::varbin::check_varbinview_constant;
+use crate::extension::accumulate_storage;
+use crate::extension::claimed_storage_dtype;
+use crate::extension::into_storage_scalar;
+use crate::extension::storage_dtype;
+use crate::extension::wrap_storage_scalar;
 
 /// Check if two arrays of the same length have equal values at every position (null-safe).
 ///
@@ -89,15 +96,13 @@ fn arrays_value_equal(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> Vor
     Ok(eq_result.true_count() == valid_count)
 }
 
-/// Compute whether an array has constant values.
-///
-/// An array is constant IFF at least one of the following conditions apply:
-/// 1. It has at least one element (**Note** - an empty array isn't constant).
-/// 2. It's encoded as a [`ConstantArray`](vortex_array::arrays::ConstantArray) or [`NullArray`](vortex_array::arrays::NullArray)
-/// 3. Has an exact statistic attached to it, saying its constant.
-/// 4. Is all invalid.
-/// 5. Is all valid AND has minimum and maximum statistics that are equal.
+/// Returns whether the array is known to be constant. Empty arrays and types without
+/// equality return false, even when the storage carries a cached constant statistic.
 pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+    if !array.dtype().holds(Claim::Eq) {
+        return Ok(false);
+    }
+
     // Short-circuit using cached array statistics.
     if let Precision::Exact(value) = array.statistics().get_as::<bool>(Stat::IsConstant) {
         return Ok(value);
@@ -108,8 +113,7 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
         return Ok(false);
     }
 
-    // The aggregate does not support null and variant dtypes. Such an array is constant if it has
-    // one value, is constant-encoded or is all null. A null-dtype array is always all null.
+    // The aggregate has no state for the null dtype. A nonempty null array is all null.
     if IsConstant
         .return_dtype(&EmptyOptions, array.dtype())
         .is_none()
@@ -156,7 +160,8 @@ fn batch_is_constant(batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<O
     }
 
     let stats = batch.statistics();
-    if let Precision::Exact(min) = stats.get(Stat::Min)
+    if batch.dtype().holds(Claim::Ord)
+        && let Precision::Exact(min) = stats.get(Stat::Min)
         && let Precision::Exact(max) = stats.get(Stat::Max)
         && min == max
         && (Stat::NaNCount.dtype(batch.dtype()).is_none()
@@ -279,18 +284,18 @@ impl AggregateFnVTable for IsConstant {
         Ok(EmptyOptions)
     }
 
-    fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        match input_dtype {
-            DType::Null | DType::Variant(..) => None,
-            _ => Some(DType::Bool(Nullability::NonNullable)),
+    fn return_dtype(&self, _options: &Self::Options, mut input_dtype: &DType) -> Option<DType> {
+        while input_dtype.is_extension() {
+            input_dtype = claimed_storage_dtype(input_dtype, Claim::Eq)?;
         }
+
+        let supported = input_dtype.holds(Claim::Eq) && !matches!(input_dtype, DType::Null);
+        supported.then_some(DType::Bool(Nullability::NonNullable))
     }
 
-    fn partial_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        match input_dtype {
-            DType::Null | DType::Variant(..) => None,
-            _ => Some(make_is_constant_partial_dtype(input_dtype)),
-        }
+    fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+        self.return_dtype(options, input_dtype)
+            .map(|_| make_is_constant_partial_dtype(input_dtype))
     }
 
     fn empty_partial(
@@ -302,9 +307,11 @@ impl AggregateFnVTable for IsConstant {
 
     fn partial_from_scalar(
         &self,
-        _args: AggregateArgs<'_, Self::Options>,
+        args: AggregateArgs<'_, Self::Options>,
         scalar: &Scalar,
     ) -> VortexResult<Self::Partial> {
+        args.dtype.require_claim(Claim::Eq, "is_constant")?;
+
         // A null struct means the producing accumulator was empty.
         if scalar.is_null() {
             return Ok(IsConstantPartial::empty());
@@ -318,7 +325,7 @@ impl AggregateFnVTable for IsConstant {
 
         Ok(IsConstantPartial {
             is_constant,
-            first_value: scalar.as_struct().field_by_idx(1),
+            first_value: scalar.as_struct().field_by_idx(1).map(into_storage_scalar),
         })
     }
 
@@ -346,7 +353,7 @@ impl AggregateFnVTable for IsConstant {
         // Only a constant partial that saw no values is the empty (null) state: a non-constant
         // verdict stands regardless of whether a value was observed.
         let first_value = match &partial.first_value {
-            Some(first_value) => first_value.clone().cast(&element_dtype)?,
+            Some(first_value) => wrap_storage_scalar(first_value, &element_dtype)?,
             None if partial.is_constant => return Ok(Scalar::null(dtype)),
             None => Scalar::null(element_dtype),
         };
@@ -375,7 +382,15 @@ impl AggregateFnVTable for IsConstant {
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
+        if !batch.dtype().holds(Claim::Eq) {
+            return Ok(false);
+        }
         if !state.is_constant || batch.is_empty() {
+            return Ok(true);
+        }
+
+        if let Some(array) = batch.as_opt::<Extension>() {
+            accumulate_storage(self, args, state, array.storage_array(), ctx)?;
             return Ok(true);
         }
 
@@ -392,6 +407,16 @@ impl AggregateFnVTable for IsConstant {
         Ok(true)
     }
 
+    fn try_accumulate_defined(
+        &self,
+        args: AggregateArgs<'_, Self::Options>,
+        state: &mut Self::Partial,
+        batch: &DefinedBatch<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        crate::extension::try_accumulate_defined(self, args, state, batch, Claim::Eq, ctx)
+    }
+
     fn accumulate(
         &self,
         args: AggregateArgs<'_, Self::Options>,
@@ -399,6 +424,8 @@ impl AggregateFnVTable for IsConstant {
         batch: &Columnar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        batch.dtype().require_claim(Claim::Eq, "is_constant")?;
+
         if !partial.is_constant {
             return Ok(());
         }
@@ -409,7 +436,7 @@ impl AggregateFnVTable for IsConstant {
                     return Ok(());
                 }
 
-                partial.check_value(c.scalar().clone().into_nullable());
+                partial.check_value(into_storage_scalar(c.scalar().clone()).into_nullable());
                 Ok(())
             }
             Columnar::Canonical(c) => {
@@ -417,12 +444,15 @@ impl AggregateFnVTable for IsConstant {
                     return Ok(());
                 }
 
-                // Convert to ArrayRef for DynArrayData methods.
+                if let Canonical::Extension(array) = c {
+                    return accumulate_storage(self, args, partial, array.storage_array(), ctx);
+                }
+
                 let array_ref = c.clone().into_array();
 
                 let all_invalid = array_ref.all_invalid(ctx)?;
                 if all_invalid {
-                    partial.check_value(Scalar::null(args.dtype.as_nullable()));
+                    partial.check_value(Scalar::null(storage_dtype(args.dtype).as_nullable()));
                     return Ok(());
                 }
 
@@ -445,7 +475,7 @@ impl AggregateFnVTable for IsConstant {
                     Canonical::VarBinView(v) => check_varbinview_constant(v),
                     Canonical::Decimal(d) => check_decimal_constant(d),
                     Canonical::Struct(s) => check_struct_constant(s, ctx)?,
-                    Canonical::Extension(e) => check_extension_constant(e, ctx)?,
+                    Canonical::Extension(_) => unreachable!(),
                     Canonical::List(l) => check_listview_constant(l, ctx)?,
                     Canonical::Map(m) => check_map_constant(m, ctx)?,
                     Canonical::FixedSizeList(f) => check_fixed_size_list_constant(f, ctx)?,

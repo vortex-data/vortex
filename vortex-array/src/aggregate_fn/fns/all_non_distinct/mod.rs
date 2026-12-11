@@ -20,6 +20,7 @@ use std::sync::LazyLock;
 
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_mask::Mask;
 use vortex_session::registry::CachedId;
@@ -56,6 +57,7 @@ use crate::arrays::UnionArray;
 use crate::arrays::struct_::StructArrayExt;
 use crate::arrays::union::UnionArrayExt;
 use crate::arrays::union::UnionArraySlotsExt;
+use crate::dtype::Claim;
 use crate::dtype::DType;
 use crate::dtype::FieldNames;
 use crate::dtype::Nullability;
@@ -88,6 +90,8 @@ pub fn all_non_distinct(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> V
         );
     }
 
+    ensure_equality(a.dtype())?;
+
     if a.is_empty() {
         return Ok(true);
     }
@@ -108,6 +112,29 @@ pub fn all_non_distinct(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> V
     let result = acc.finish()?;
 
     Ok(result.as_bool().value().unwrap_or(false))
+}
+
+// Variant and union have dedicated identity checks. Containers support those checks for their
+// children. Comparing extension storage requires the logical type to claim equality.
+pub(crate) fn supports_equality(dtype: &DType) -> bool {
+    match dtype {
+        DType::Variant(_) => true,
+        DType::Union(variants, _) => variants.variants().all(|child| supports_equality(&child)),
+        DType::Struct(fields, _) => fields.field_dtypes().all(supports_equality),
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => supports_equality(element),
+        DType::Map(map, _) => {
+            supports_equality(&map.key_dtype()) && supports_equality(&map.value_dtype())
+        }
+        _ => dtype.holds(Claim::Eq),
+    }
+}
+
+fn ensure_equality(dtype: &DType) -> VortexResult<()> {
+    vortex_ensure!(
+        supports_equality(dtype),
+        "all_non_distinct requires the Eq claim, but {dtype} does not hold it"
+    );
+    Ok(())
 }
 
 static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["lhs", "rhs"]));
@@ -148,7 +175,8 @@ impl AggregateFnVTable for AllNonDistinct {
             DType::Struct(fields, _) if fields.nfields() == 2 => {
                 let lhs = fields.fields().next()?;
                 let rhs = fields.fields().nth(1)?;
-                (lhs == rhs).then(|| DType::Bool(Nullability::NonNullable))
+                (lhs == rhs && supports_equality(&lhs))
+                    .then_some(DType::Bool(Nullability::NonNullable))
             }
             _ => None,
         }
@@ -215,6 +243,8 @@ impl AggregateFnVTable for AllNonDistinct {
         batch: &Columnar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        ensure_equality(batch.dtype())?;
+
         if !partial.all_non_distinct {
             return Ok(());
         }
