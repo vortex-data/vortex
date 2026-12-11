@@ -151,7 +151,7 @@ jobs:
         shell: bash
         run: |
           cargo nextest run --cargo-profile ci --locked --workspace --no-fail-fast \
-            --exclude vortex-cuda --exclude vortex-cub --exclude vortex-nvcomp \
+            --exclude vortex-cuda --exclude vortex-nvcomp \
             --exclude gpu-scan-cli --exclude vortex-test-e2e-cuda --exclude vortex-python-cuda \
             --exclude vortex-duckdb --exclude duckdb-bench --exclude vortex-sqllogictest \
             --exclude vortex-bench --exclude lance-bench --exclude datafusion-bench --exclude vortex-datafusion \
@@ -198,7 +198,7 @@ jobs:
         --exclude vortex-bench
         --exclude vortex-python
         --exclude vortex-fuzz --exclude vortex-cuda --exclude vortex-cuda-ffi
-        --exclude vortex-nvcomp --exclude vortex-cub --exclude vortex-test-e2e-cuda --exclude vortex-python-cuda
+        --exclude vortex-nvcomp --exclude vortex-test-e2e-cuda --exclude vortex-python-cuda
         --exclude duckdb-bench
         --exclude lance-bench --exclude datafusion-bench --exclude random-access-bench
         --exclude compress-bench --exclude xtask --exclude vortex-datafusion
@@ -673,7 +673,6 @@ jobs:
                 -p vortex-file \
                 -p vortex-cuda \
                 -p vortex-cuda-ffi \
-                -p vortex-cub \
                 -p vortex-nvcomp \
                 -p vortex-test-e2e-cuda \
                 -p vortex-python-cuda \

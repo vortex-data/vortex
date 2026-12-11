@@ -11477,17 +11477,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vortex-cub"
-version = "0.1.0"
-dependencies = [
- "bindgen",
- "libloading",
- "paste",
- "vortex-array",
- "vortex-cuda-macros",
-]
-
-[[package]]
 name = "vortex-cuda"
 version = "0.1.0"
 dependencies = [
@@ -11514,7 +11503,6 @@ dependencies = [
  "vortex",
  "vortex-array",
  "vortex-arrow",
- "vortex-cub",
  "vortex-cuda",
  "vortex-cuda-driver",
  "vortex-cuda-macros",
