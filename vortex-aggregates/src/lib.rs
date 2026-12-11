@@ -18,7 +18,6 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
-use vortex_array::aggregate_fn::ExtensionStoragePushdown;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::Bool;
@@ -26,7 +25,6 @@ use vortex_array::arrays::Dict;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::Widen;
-use vortex_array::dtype::extension::ExtVTable;
 use vortex_array::stats::Stat;
 use vortex_session::VortexSession;
 
@@ -166,26 +164,6 @@ pub fn initialize(session: &VortexSession) {
         sum_v2::SumV2.id(),
         &sum_v2::BoolGroupedSumV2EncodingKernel,
     );
-}
-
-/// Push the comparison-based aggregates [`IsSorted`](is_sorted::IsSorted) and
-/// [`MinMax`](min_max::MinMax) down into the storage of extension type `ext`, through
-/// [`ExtensionStoragePushdown`].
-///
-/// Only call this when comparing two values of `ext` is the same as comparing their storage, as
-/// for the temporal types and for UUIDs, which are stored big-endian. See
-/// [`ExtensionStoragePushdown`] for how to check.
-///
-/// # Example
-///
-/// Registering one pair by hand and binding it like any other aggregate:
-pub fn register_storage_ordered<E: ExtVTable>(session: &VortexSession, ext: E) {
-    let aggregate_fns = session.aggregate_fns();
-    aggregate_fns.register(ExtensionStoragePushdown::new(
-        is_sorted::IsSorted,
-        ext.clone(),
-    ));
-    aggregate_fns.register(ExtensionStoragePushdown::new(min_max::MinMax, ext));
 }
 
 /// Return the aggregate function backing `stat`, if the statistic has a stat slot.

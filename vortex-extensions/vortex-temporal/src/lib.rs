@@ -31,18 +31,13 @@ use crate::datetime::Duration;
 use crate::datetime::Time;
 use crate::datetime::Timestamp;
 
-/// Register temporal dtypes, functions, and storage-ordered aggregates with a session.
+/// Register temporal dtypes and functions with a session.
 pub fn initialize(session: &VortexSession) {
     let dtypes = session.dtypes();
     dtypes.register(Date);
     dtypes.register(Duration);
     dtypes.register(Time);
     dtypes.register(Timestamp);
-
-    vortex_aggregates::register_storage_ordered(session, Date);
-    vortex_aggregates::register_storage_ordered(session, Duration);
-    vortex_aggregates::register_storage_ordered(session, Time);
-    vortex_aggregates::register_storage_ordered(session, Timestamp);
 
     session.register_scalar_fn(change_time_unit::ChangeTimeUnit);
     session.register_scalar_fn(convert_time_zone::ConvertTimeZone);
