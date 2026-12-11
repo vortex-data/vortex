@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+// Expand run-end encoded values and validity bits into a contiguous output slice.
+// The slice offset maps output rows back to positions in the original run sequence.
+
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -12,33 +15,11 @@
 
 constexpr uint32_t MAX_CACHED_RUNS = 512;
 
-// Decodes run-end encoded data on the GPU.
-//
-// Run-end stores data as pairs of (value, end_position) where each run contains
-// repeated values from the previous end position to the current end position.
-//
-// Steps:
-// 1. Each CUDA block processes a contiguous chunk of output elements (elements_per_block).
-//
-// 2. Block Initialization (Thread 0 only):
-//    - Compute the global position range [block_start + offset, block_end + offset) for this block
-//    - Use binary search (upper_bound) to find the first and last runs that overlap this range
-//    - Store the run range in shared memory (block_first_run, block_num_runs)
-//
-// 3. Shared Memory Caching:
-//    - If the number of runs for this block fits in shared memory (< MAX_CACHED_RUNS),
-//      all threads cooperatively load the relevant ends[] and values[] into shared memory
-//    - This is to reduce global memory access during decoding
-//
-// 4. Decoding:
-//    a) Cached path: Each thread decodes multiple elements using a forward scan.
-//       Since thread positions are strided (idx += blockDim.x), and positions are monotonically
-//       increasing across iterations, we maintain a current_run index that only moves forward.
-//
-//    b) Fallback path: If too many runs span this block (exceeds MAX_CACHED_RUNS),
-//       fall back to binary search in global memory for each element.
-//
-// TODO(0ax1): Investigate whether there are faster solutions.
+/// Writes the decoded value for each row in the output slice.
+///
+/// Each block finds the runs covering its first and last rows. With fewer than `MAX_CACHED_RUNS`
+/// it caches those ends and values in shared memory so each thread can advance a cursor. Otherwise
+/// threads binary-search the same run range in global memory.
 template <typename ValueT, typename EndsT>
 __device__ void runend_decode_kernel(const EndsT *const __restrict ends,
                                      uint64_t num_runs,

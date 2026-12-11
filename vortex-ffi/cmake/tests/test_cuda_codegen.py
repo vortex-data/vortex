@@ -29,7 +29,7 @@ class CudaCodegenTests(CMakeTest):
             for name, value in rust_toolchain_environment().items()
             if not name.startswith("NVCC_") and name not in ("VORTEX_CUDA_ARCH_FLAGS", "VORTEX_CUDA_HOST_COMPILER")
         }
-        self.env.update(PATH=str(self.work) + os.pathsep + self.env.get("PATH", ""), PROFILE="release")
+        self.env["PATH"] = str(self.work) + os.pathsep + self.env.get("PATH", "")
         self.executable(
             "nvcc",
             """\
@@ -126,8 +126,10 @@ class CudaCodegenTests(CMakeTest):
                 # Restrict the harness PATH on the second run, leaving the previous outputs in place.
                 env = self.env if nvcc_available else self.env | {"PATH": str(self.output)}
                 self.command(self.harness, self.work, env=env)
-                fatbin = (self.output / "kernel.fatbin").read_bytes()
-                expected = f'Some(("kernel", &{list(fatbin)}[..]))' if nvcc_available else "None"
+                expected = "None"
+                if nvcc_available:
+                    fatbin = (self.output / "kernel.fatbin").read_bytes()
+                    expected = f'Some(("kernel", &{list(fatbin)}[..]))'
                 source = self.write(
                     "consumer.rs",
                     f"""\
