@@ -132,10 +132,10 @@ impl ZoneMapOptions {
 
 /// Configuration for building zoned layouts: the zone maps written for each column.
 ///
-/// A column gets the zone maps of the last [`Self::with_type`] that matches its dtype, or else the
-/// default ones. The default is one zone map of the default pruning aggregates in 8,192-row
-/// zones, unless [`Self::with_zone_len`] or [`Self::with_default_zone_maps`] sets another. An
-/// empty list writes no zone map.
+/// A column gets the zone maps of the last [`Self::with_type_zone_maps`] that matches its dtype,
+/// or else the default ones. The default is one zone map of the default pruning aggregates in
+/// 8,192-row zones, unless [`Self::with_zone_len`] or [`Self::with_default_zone_maps`] sets
+/// another. An empty list writes no zone map.
 ///
 /// A zone map stores either the default pruning aggregates for the dtype of its column or exactly
 /// the aggregates it lists: see [`ZoneMapAggregates`]. An aggregate that has no value for any zone
@@ -167,11 +167,11 @@ impl ZoneMapOptions {
 /// let max_only = ZoneMapOptions::new(zone_len, [Max.bind(NumericalAggregateOpts::skip_nans())]);
 /// let options = ZonedLayoutOptions::default()
 ///     // No zone maps for binary columns.
-///     .without_type(DType::is_binary)
+///     .without_type_zone_maps(DType::is_binary)
 ///     // The default aggregates in coarse zones for string columns.
-///     .with_type(DType::is_utf8, [ZoneMapOptions::with_zone_len(zone_len)])
+///     .with_type_zone_maps(DType::is_utf8, [ZoneMapOptions::with_zone_len(zone_len)])
 ///     // One coarse zone map holding only the max for floating point columns.
-///     .with_type(DType::is_float, [max_only]);
+///     .with_type_zone_maps(DType::is_float, [max_only]);
 /// ```
 #[derive(Clone)]
 pub struct ZonedLayoutOptions {
@@ -230,8 +230,8 @@ impl ZonedLayoutOptions {
         }
     }
 
-    /// No zone maps for any column, for [`Self::with_type`] to add them to the columns that need
-    /// them.
+    /// No zone maps for any column, for [`Self::with_type_zone_maps`] to add them to the columns
+    /// that need them.
     pub fn empty() -> Self {
         Self::default().with_default_zone_maps([])
     }
@@ -253,7 +253,7 @@ impl ZonedLayoutOptions {
     /// state for each of them.
     ///
     /// A later override takes precedence over an earlier one that matches the same dtype.
-    pub fn with_type(
+    pub fn with_type_zone_maps(
         mut self,
         matches: impl Fn(&DType) -> bool + Send + Sync + 'static,
         zone_maps: impl IntoIterator<Item = ZoneMapOptions>,
@@ -264,8 +264,11 @@ impl ZonedLayoutOptions {
     }
 
     /// Write no zone map for the columns whose dtype satisfies `matches`.
-    pub fn without_type(self, matches: impl Fn(&DType) -> bool + Send + Sync + 'static) -> Self {
-        self.with_type(matches, [])
+    pub fn without_type_zone_maps(
+        self,
+        matches: impl Fn(&DType) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.with_type_zone_maps(matches, [])
     }
 
     /// Set the number of chunks whose aggregate partials are computed in parallel.
@@ -1114,9 +1117,9 @@ mod tests {
         let nan_count = NanCount.bind(EmptyOptions);
         let nan_count_only = ZoneMapOptions::new(zone_len(2), [nan_count.clone()]);
         let options = zoned(3)
-            .without_type(DType::is_primitive)
-            .with_type(DType::is_float, [nan_count_only])
-            .without_type(DType::is_utf8);
+            .without_type_zone_maps(DType::is_primitive)
+            .with_type_zone_maps(DType::is_float, [nan_count_only])
+            .without_type_zone_maps(DType::is_utf8);
         let zoned = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
@@ -1147,7 +1150,7 @@ mod tests {
         ])?
         .into_array();
         let options = zoned(3)
-            .without_type(DType::is_utf8)
+            .without_type_zone_maps(DType::is_utf8)
             .with_default_zone_maps([ZoneMapOptions::with_zone_len(zone_len(2))]);
         let zoned = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
@@ -1175,7 +1178,7 @@ mod tests {
         ])?
         .into_array();
         let by_twos = [ZoneMapOptions::with_zone_len(zone_len(2))];
-        let options = ZonedLayoutOptions::empty().with_type(DType::is_float, by_twos);
+        let options = ZonedLayoutOptions::empty().with_type_zone_maps(DType::is_float, by_twos);
         let zoned = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
