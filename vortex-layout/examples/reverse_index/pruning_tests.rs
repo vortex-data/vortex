@@ -9,7 +9,6 @@
 //! behavior is already covered by `vortex-datafusion`'s own test suite, so re-proving it here only
 //! bought this crate's tests a `datafusion` dev-dependency and a much slower compile.
 
-use std::num::NonZeroU32;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -163,9 +162,8 @@ fn indexed_write_strategy(
     )
     .with_data_block_len(block_len as u64);
 
-    let row_block_size = u32::try_from(block_len).unwrap();
     WriteStrategyBuilder::from_session(session)
-        .with_row_block_size(NonZeroU32::new(row_block_size).unwrap())
+        .with_row_block_size(block_len)
         .with_field_writer(FieldPath::from_name(VALUE_FIELD), Arc::new(indexed))
         .build()
 }

@@ -218,7 +218,6 @@ impl VTable for ParquetVariant {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
     use std::sync::Arc;
     use std::sync::LazyLock;
 
@@ -694,7 +693,7 @@ mod tests {
     async fn test_file_roundtrip_mixed_shredding_exports_to_arrow(
         #[case] first: VortexResult<ArrayRef>,
         #[case] second: VortexResult<ArrayRef>,
-        #[case] row_block_size: Option<u32>,
+        #[case] row_block_size: Option<usize>,
         #[case] requires_unify: bool,
         parquet_variant_file_session: VortexResult<VortexSession>,
     ) -> VortexResult<()> {
@@ -703,7 +702,7 @@ mod tests {
         let expected = ChunkedArray::try_new([first?, second?], dtype.clone())?.into_array();
         let mut strategy = vortex_file::WriteStrategyBuilder::from_session(&session);
         if let Some(size) = row_block_size {
-            strategy = strategy.with_row_block_size(NonZeroU32::try_from(size)?);
+            strategy = strategy.with_row_block_size(size);
         }
 
         let mut bytes = ByteBufferMut::empty();

@@ -6,7 +6,6 @@
 mod plugin;
 
 use std::any::Any;
-use std::num::NonZeroU32;
 use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
@@ -539,17 +538,19 @@ fn serialized_payloads<'a>(tree: fba::Array<'_>, chunks: &'a [ByteBuffer]) -> Ve
 /// A GPU scan decodes at most one block per batch, and every batch pays fixed costs: kernel
 /// launches, device-to-host readbacks that size string outputs, and stream synchronization. Blocks
 /// of millions of rows amortize those costs; smaller blocks leave the GPU idle between launches.
-pub const DEFAULT_CUDA_BLOCK_ROWS: usize = DEFAULT_BLOCK_ROWS.get() as usize;
-const DEFAULT_BLOCK_ROWS: NonZeroU32 = NonZeroU32::new(8 * 1024 * 1024).unwrap();
+pub const DEFAULT_CUDA_BLOCK_ROWS: usize = 8 * 1024 * 1024;
 
 /// Build a CUDA-flat writer using only CUDA-compatible, session-enabled array encodings.
 ///
-/// Requires [`register_cuda_layout`]. Writes row blocks of `block_rows` rows, at most `u32::MAX`,
-/// or [`DEFAULT_CUDA_BLOCK_ROWS`] for zero, without outer dictionaries or byte coalescing,
-/// retaining per-block dictionary compression.
+/// Requires [`register_cuda_layout`]. Writes row blocks of `block_rows` rows, or
+/// [`DEFAULT_CUDA_BLOCK_ROWS`] for zero, without outer dictionaries or byte coalescing, retaining
+/// per-block dictionary compression.
 pub fn cuda_write_strategy(session: &VortexSession, block_rows: usize) -> Arc<dyn LayoutStrategy> {
-    let block_rows = u32::try_from(block_rows).unwrap_or(u32::MAX);
-    let block_rows = NonZeroU32::new(block_rows).unwrap_or(DEFAULT_BLOCK_ROWS);
+    let block_rows = if block_rows == 0 {
+        DEFAULT_CUDA_BLOCK_ROWS
+    } else {
+        block_rows
+    };
     let builder = BtrBlocksCompressorBuilder::from_session(session).only_cuda_compatible();
     // An opaque compressor keeps IntDict; disabling the probe avoids u16-sized outer blocks.
     WriteStrategyBuilder::from_session(session)

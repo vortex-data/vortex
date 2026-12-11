@@ -13,7 +13,6 @@
 
 #![expect(clippy::unwrap_used)]
 
-use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -56,8 +55,7 @@ fn main() {
     divan::main();
 }
 
-const ROW_BLOCK_SIZE: NonZeroU32 = NonZeroU32::new(1024).unwrap();
-const ROWS_PER_CHUNK: usize = ROW_BLOCK_SIZE.get() as usize;
+const ROWS_PER_CHUNK: usize = 1024;
 
 /// (columns, chunks) configurations.
 const CONFIGS: &[(usize, usize)] = &[
@@ -115,7 +113,7 @@ fn make_file(columns: usize, chunks: usize) -> VortexFile {
 
     let strategy = vortex_file::WriteStrategyBuilder::from_session(&SESSION)
         .with_compressor(uncompressed)
-        .with_row_block_size(ROW_BLOCK_SIZE)
+        .with_row_block_size(ROWS_PER_CHUNK)
         .with_data_block_target_bytes(None)
         .build();
 

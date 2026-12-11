@@ -3,7 +3,6 @@
 
 #![no_main]
 
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use arbitrary::Arbitrary;
@@ -145,9 +144,8 @@ fn roundtrip(case: Case) -> VortexResult<()> {
     vortex_ensure!(!expected.is_empty(), "Case must contain at least one row");
 
     let blocks = [1, 2, 3, 8, 8192];
-    let block = NonZeroU32::new(blocks[usize::from(case.block) % blocks.len()]);
     let strategy = WriteStrategyBuilder::from_session(&SESSION)
-        .with_row_block_size(block.vortex_expect("row block sizes are not zero"))
+        .with_row_block_size(blocks[usize::from(case.block) % blocks.len()])
         .build();
     let input = ChunkedArray::try_new(chunks, dtype)?.into_array();
     let mut bytes = Vec::new();

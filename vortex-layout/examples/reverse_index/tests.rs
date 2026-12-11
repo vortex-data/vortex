@@ -4,7 +4,6 @@
 //! End-to-end tests: write a column indexed by [`ReverseIndex`], then probe it.
 
 use std::io::Write;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use goldenfile::Mint;
@@ -63,8 +62,7 @@ use crate::ReverseIndex;
 
 /// Small enough that a 12-row file spans three blocks, making the row/block granularity
 /// difference visible in a single assertion.
-const ROW_BLOCK_SIZE: NonZeroU32 = NonZeroU32::new(4).unwrap();
-const BLOCK_LEN: usize = ROW_BLOCK_SIZE.get() as usize;
+const BLOCK_LEN: usize = 4;
 
 const VALUE_FIELD: &str = "value";
 
@@ -160,7 +158,7 @@ fn strategy(session: &VortexSession, configs: Vec<IndexConfig>) -> Arc<dyn Layou
         .with_data_block_len(BLOCK_LEN as u64);
 
     WriteStrategyBuilder::from_session(session)
-        .with_row_block_size(ROW_BLOCK_SIZE)
+        .with_row_block_size(BLOCK_LEN)
         .with_field_writer(FieldPath::from_name(VALUE_FIELD), Arc::new(indexed))
         .build()
 }

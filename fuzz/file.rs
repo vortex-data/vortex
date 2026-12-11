@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::num::NonZeroU16;
-use std::num::NonZeroU32;
 use std::panic;
 use std::sync::Arc;
 use std::sync::Once;
@@ -33,7 +32,7 @@ use crate::array::arbitrary_array;
 #[derive(Debug, Clone, Copy)]
 pub struct WriteSettings {
     pub scheme_mask: u32,
-    pub row_block_size: NonZeroU16,
+    pub row_block_size: u16,
     pub dict_max_bytes: u16,
     pub file_statistics: bool,
     pub include_padding: bool,
@@ -54,7 +53,7 @@ impl<'a> Arbitrary<'a> for WriteSettings {
             // When entropy is exhausted, first and second return 0.
             // We don't want row_block_size to be 1 in this case since this
             // produces very slow inputs.
-            row_block_size: NonZeroU16::MIN.saturating_add(8191 - ((first >> 32) as u16 & 0x1fff)),
+            row_block_size: 8192 - ((first >> 32) as u16 & 0x1fff),
             dict_max_bytes: (first >> 45) as u16,
             file_statistics: first & 1 << 61 != 0,
             include_padding: first & 1 << 62 != 0,
@@ -90,7 +89,7 @@ impl WriteSettings {
                 self.max_variable_length_statistics_size,
             ));
         let strategy = WriteStrategyBuilder::from_session(&SESSION)
-            .with_row_block_size(NonZeroU32::from(self.row_block_size))
+            .with_row_block_size(usize::from(self.row_block_size))
             .with_data_block_target_bytes(
                 self.data_block_target_bytes
                     .map(|bytes| u64::from(bytes.get())),
