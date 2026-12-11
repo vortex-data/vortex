@@ -3901,8 +3901,7 @@ async fn probe_compressor_override_is_independent() -> VortexResult<()> {
     Ok(())
 }
 
-/// A row block that is longer than the longest zone builds a strategy, whose default zone maps
-/// have the longest zones.
+/// Building a strategy does not panic for a row block that is longer than the longest zone.
 #[test]
 fn row_block_size_beyond_a_zone_length_builds() {
     drop(

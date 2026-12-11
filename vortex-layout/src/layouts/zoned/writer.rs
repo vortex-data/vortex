@@ -78,8 +78,8 @@ type DTypeMatcher = dyn Fn(&DType) -> bool + Send + Sync;
 /// whose dtype one of them has no state for, rather than leaving it out. An aggregate that has no
 /// value for any zone of a column is not stored for that column.
 ///
-/// **Note**: a column is written with at most one zone map for now, so a write fails for a
-/// column with more.
+/// **Note**: a column is written with at most one zone map for now, so a write that permits a
+/// zoned layout fails for a column with more.
 ///
 /// The input chunks need not line up with the zones: the writer cuts each chunk at the zone
 /// boundaries and merges the partials of zones that span chunks.
@@ -91,16 +91,16 @@ type DTypeMatcher = dyn Fn(&DType) -> bool + Send + Sync;
 /// bounds.
 ///
 /// ```
-/// use std::num::NonZeroU32;
-///
-/// use vortex_aggregates::max::Max;
-/// use vortex_array::aggregate_fn::AggregateFnVTableExt;
-/// use vortex_array::aggregate_fn::NumericalAggregateOpts;
-/// use vortex_array::dtype::DType;
-/// use vortex_array::dtype::FieldPath;
-/// use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
-/// use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
-///
+/// # use std::num::NonZeroU32;
+/// #
+/// # use vortex_aggregates::max::Max;
+/// # use vortex_array::aggregate_fn::AggregateFnVTableExt;
+/// # use vortex_array::aggregate_fn::NumericalAggregateOpts;
+/// # use vortex_array::dtype::DType;
+/// # use vortex_array::dtype::FieldPath;
+/// # use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
+/// # use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
+/// #
 /// let zone_len = NonZeroU32::new(65_536).unwrap();
 /// let max_only = ZoneMapOptions::new(zone_len, [Max.bind(NumericalAggregateOpts::skip_nans())]);
 /// let options = ZonedLayoutOptions::default()
@@ -198,8 +198,11 @@ impl ZonedLayoutOptions {
     /// that strategy the list is written as one column, and a path to its elements matches
     /// nothing.
     ///
-    /// No path addresses the validity of a struct, or the offsets and validity of a list: they
+    /// No path addresses a stream that is not a column: the validity of a struct, the offsets and
+    /// validity of a list, a zone table, an index, or the codes and values of a dictionary. They
     /// get the zone maps that their dtype has.
+    ///
+    /// A path that no column is written at is ignored, and the write does not report it.
     ///
     /// [`Field::ElementType`]: vortex_array::dtype::Field::ElementType
     /// [`ListLayoutStrategy`]: crate::layouts::list::writer::ListLayoutStrategy
@@ -341,6 +344,18 @@ impl LayoutStrategy for ZonedStrategy {
         // sees values the logical column does not contain. Each chunk carries the definedness on its
         // rows, and each zone aggregates its logical column, null in the undefined rows.
 
+        // A layout with one zone map is written as `vortex.zoned`, so that is the ID the write
+        // must permit, not the in-memory ID of the layout. Readers before `vortex.zoned` only
+        // know the legacy `vortex.stats` layout. If the write does not permit either layout, the
+        // column gets no zone map, however many were chosen for it.
+        let allows_zoned = ctx.allows_layout(&zoned_v1_id());
+        if !allows_zoned && !ctx.allows_layout(&LegacyStats.id()) {
+            return self
+                .child
+                .write_stream(ctx, segment_sink, stream, eof, session)
+                .await;
+        }
+
         // Neither `vortex.zoned` nor the legacy `vortex.stats` layout holds more than one zone
         // table.
         let [chosen] = chosen.as_slice() else {
@@ -351,25 +366,14 @@ impl LayoutStrategy for ZonedStrategy {
         };
         let zone_len = NonZeroUsize::try_from(chosen.zone_len)?;
 
-        // A layout with one zone map is written as `vortex.zoned`, so that is the ID the write
-        // must permit, not the in-memory ID of the layout. Readers before `vortex.zoned` only
-        // know the legacy `vortex.stats` layout. If the write does not permit either layout, the
-        // column gets no zone map.
-        if !ctx.allows_layout(&zoned_v1_id()) {
-            if ctx.allows_layout(&LegacyStats.id()) {
-                let legacy = LegacyStatsStrategy::new(
-                    Arc::clone(&self.child),
-                    Arc::clone(&self.stats),
-                    zone_len,
-                    self.options.concurrency,
-                );
-                return legacy
-                    .write_stream(ctx, segment_sink, stream, eof, session)
-                    .await;
-            }
-
-            return self
-                .child
+        if !allows_zoned {
+            let legacy = LegacyStatsStrategy::new(
+                Arc::clone(&self.child),
+                Arc::clone(&self.stats),
+                zone_len,
+                self.options.concurrency,
+            );
+            return legacy
                 .write_stream(ctx, segment_sink, stream, eof, session)
                 .await;
         }
@@ -471,9 +475,16 @@ impl LayoutStrategy for ZonedStrategy {
             .into_array()
             .to_array_stream()
             .sequenced(eof.split_off());
+        // The zone table is not the column, so no field path addresses it.
         let zones_layout = self
             .stats
-            .write_stream(ctx, Arc::clone(&segment_sink), stats_stream, eof, session)
+            .write_stream(
+                ctx.without_field_path(),
+                Arc::clone(&segment_sink),
+                stats_stream,
+                eof,
+                session,
+            )
             .await?;
 
         Ok(ZonedLayout::try_new(data_layout, zones_layout, zone_len, aggregate_fns)?.into_layout())
@@ -550,6 +561,7 @@ mod tests {
     use super::*;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::file_stats::contains_variant;
+    use crate::layouts::flat::Flat;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::table::TableStrategy;
     use crate::layouts::zoned::Zoned;
@@ -1105,6 +1117,51 @@ mod tests {
             error.to_string().contains("at most one zone map"),
             "{error}"
         );
+    }
+
+    /// A write that permits no zoned layout writes no zone map, so it does not matter that a
+    /// column has more of them than a layout holds.
+    #[test]
+    fn several_zone_maps_write_none_where_no_zoned_layout_is_permitted() -> VortexResult<()> {
+        let two_zone_maps = |dtype: &DType| {
+            let mut zone_maps = default_zone_maps(dtype, zone_len(3));
+            zone_maps.extend(default_zone_maps(dtype, zone_len(5)));
+            zone_maps
+        };
+        let strategy = ZonedStrategy::new(
+            FlatLayoutStrategy::default(),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions::default().override_default_zone_maps_with(two_zone_maps),
+        );
+        let ctx = LayoutWriterContext::new(ArrayContext::empty())
+            .with_allowed_layouts(HashSet::from_iter([Flat.id()]));
+
+        let (_, layout) = write_with(ctx, strategy, buffer![1i32, 2, 3].into_array())?;
+
+        assert!(layout.is::<Flat>());
+        Ok(())
+    }
+
+    /// The zone table of a column is not that column, so the field override of the column does
+    /// not reach a zoned strategy that writes the zone table.
+    #[test]
+    fn a_field_path_does_not_address_the_zone_table() -> VortexResult<()> {
+        let max = Max.bind(NumericalAggregateOpts::skip_nans());
+        let max_only = ZoneMapOptions::new(zone_len(2), [max]);
+        let options = zoned(3).override_zone_maps_for_field(FieldPath::root(), [max_only]);
+        let zone_tables = ZonedStrategy::new(
+            FlatLayoutStrategy::default(),
+            FlatLayoutStrategy::default(),
+            options.clone(),
+        );
+        let strategy = ZonedStrategy::new(FlatLayoutStrategy::default(), zone_tables, options);
+
+        let (_, layout) = write(strategy, buffer![1i32, 2, 3, 4, 5, 6].into_array())?;
+
+        assert_eq!(zone_map_of(&layout).map(|(len, _)| len), Some(2));
+        let zone_table = &layout.children()?[1];
+        assert_eq!(zone_map_of(zone_table).map(|(len, _)| len), Some(3));
+        Ok(())
     }
 
     /// A dtype override replaces the zone maps of the dtypes it matches and leaves the others

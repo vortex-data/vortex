@@ -261,7 +261,9 @@ impl LayoutStrategy for DictStrategy {
                 };
                 let codes = Arc::clone(&self.codes);
                 let codes_eof = eof.split_off();
-                let ctx2 = ctx.clone().with_child_scope();
+                // Neither the codes nor the values are the column, so no field path addresses
+                // them.
+                let ctx2 = ctx.clone().with_child_scope().without_field_path();
                 if let Some((uncompressed, compressed)) = codes_probe {
                     ctx2.backpressure().record_ratio(uncompressed, compressed);
                 }
@@ -279,7 +281,7 @@ impl LayoutStrategy for DictStrategy {
 
                 let values = Arc::clone(&self.values);
                 let values_eof = eof.split_off();
-                let ctx2 = ctx.clone().with_child_scope();
+                let ctx2 = ctx.clone().with_child_scope().without_field_path();
                 let segment_sink2 = Arc::clone(&segment_sink);
                 let dtype2 = dtype2.clone();
                 let session2 = session.clone();
