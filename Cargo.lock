@@ -11695,6 +11695,7 @@ dependencies = [
  "vortex",
  "vortex-array",
  "vortex-duckdb",
+ "vortex-json",
  "vortex-sequence",
  "vortex-spatial",
  "vortex-utils",

@@ -34,8 +34,8 @@ use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::dtype::Nullability::Nullable;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::extension::ExtDTypeRef;
-use vortex_array::dtype::extension::ForeignExtDType;
 use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -45,6 +45,7 @@ use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::scalar_fn::builtin::operators::FloatOrder;
 use vortex_array::stats::Stat;
+use vortex_array::test_harness::OrderedExtension;
 use vortex_array::validity::Validity;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -63,7 +64,6 @@ use vortex_expr::stats::bind::StatBinder;
 use vortex_expr::stats::bind::bind_stats;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_session::VortexSession;
-use vortex_session::registry::CachedId;
 use vortex_temporal::datetime::Date;
 use vortex_temporal::datetime::TimeUnit;
 
@@ -87,16 +87,15 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     vortex_temporal::initialize(&session);
     session
 });
-static F64_EXT_ID: CachedId = CachedId::new("test.f64_ext");
-static NESTED_EXT_ID: CachedId = CachedId::new("test.nested_f64_ext");
 
 fn prim(pt: PType, n: Nullability) -> DType {
     DType::Primitive(pt, n)
 }
 
 fn f64_ext(n: Nullability) -> ExtDTypeRef {
-    ForeignExtDType::from_parts(*F64_EXT_ID, vec![], prim(PType::F64, n))
+    ExtDType::<OrderedExtension>::try_new(prim(PType::F64, n), n)
         .vortex_expect("valid f64 ext dtype")
+        .erased()
 }
 
 fn ext_f64(v: f64, n: Nullability) -> Scalar {
@@ -773,8 +772,9 @@ fn test_zone_pruning_soundness(tc: TestCase) {
 }
 
 fn nested_f64_ext(n: Nullability) -> ExtDTypeRef {
-    ForeignExtDType::from_parts(*NESTED_EXT_ID, vec![], DType::Extension(f64_ext(n)))
+    ExtDType::<OrderedExtension>::try_new(DType::Extension(f64_ext(n)), n)
         .vortex_expect("valid nested f64 ext dtype")
+        .erased()
 }
 
 fn nested_ext_f64(v: f64, n: Nullability) -> Scalar {
