@@ -3,10 +3,8 @@
 
 //! CUDA executor for OnPair decompression.
 //!
-//! Decoding runs entirely on the GPU. A sliced array keeps its whole `codes`
-//! child, so the lightweight prefix sweep covers the retained stream, while
-//! the dictionary gather/scatter and output allocation cover only the visible
-//! token window:
+//! A slice retains its whole `codes` child. The GPU counts decoded bytes across that
+//! stream to locate the slice, but allocates and writes bytes only for the visible window:
 //!
 //! 1. `onpair_batch_offsets` computes the byte offset preceding each 128-token
 //!    batch, followed by the total decoded size. The decode kernel uses these
@@ -374,8 +372,7 @@ async fn decode_window<C>(
 where
     C: NativePType + DeviceRepr + Send + Sync + 'static,
 {
-    // Corruption flag raised by the batch-sizes kernel for a code outside the
-    // dictionary; checked before the unchecked decode kernel is allowed to run.
+    // Check for out-of-range codes before allowing the decode kernel to index the dictionary.
     let mut status = ctx.device_alloc::<u32>(1)?;
     ctx.stream()
         .memset_zeros(&mut status)
@@ -390,10 +387,8 @@ where
     let padded_view = dict.dict_padded.cuda_view::<u8>()?;
     let lens_view = dict.lens.cuda_view::<u8>()?;
 
-    // The readback scratch: the fused window-offsets kernel writes the token
-    // window into slots 0..2, the byte window into slots 2..4, and packs the
-    // sweep's outputs — the decoded heap size and the corruption status flag
-    // — into slots 4..6, so one readback gates the decode kernel.
+    // The window-offsets kernel packs the token bounds, byte bounds, total decoded size,
+    // and status into one buffer so a single readback gates the decode kernel.
     let mut scratch = ctx.device_alloc::<u64>(6)?;
 
     // Token and byte bounds of this array's rows, resolved on device by one
@@ -538,9 +533,10 @@ struct StagedCodes {
     num_tokens: usize,
 }
 
-/// Stage the full nonempty u8 or u16 code stream at its native width. Even a
-/// code outside the visible window must raise `status` if it is out of range;
-/// the caller checks that flag before launching the unchecked decode kernel.
+/// Stage the codes at their native width and compute each batch's decoded byte offset.
+///
+/// Offsets are relative to the retained stream, not the slice. An invalid code anywhere
+/// in that stream raises `status`, which the caller checks before decoding.
 async fn stage_codes(
     codes: PrimitiveArray,
     dict: &StagedDict,
