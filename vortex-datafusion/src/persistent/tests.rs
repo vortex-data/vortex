@@ -1139,7 +1139,8 @@ async fn test_copy_fixed_shape_tensor_column() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Infer table `t` from a JSON file and a file containing `other`, both with column `value`.
+/// Infer table `t` from a JSON file and a file containing `other`, both with column `value`, child
+/// `s.b` holding the same strings, and plain columns `id` and `s.a`.
 async fn json_table_with_other_file(other: ArrayRef) -> anyhow::Result<TestSessionContext> {
     let session = VortexSession::default();
     vortex_json::initialize(&session);
@@ -1153,7 +1154,11 @@ async fn json_table_with_other_file(other: ArrayRef) -> anyhow::Result<TestSessi
     let json = ExtensionArray::new(json_dtype, strings).into_array();
 
     for (path, column) in [("table/json.vortex", json), ("table/other.vortex", other)] {
-        let array = StructArray::from_fields(&[("value", column)])?.into_array();
+        let id = buffer![1i32].into_array();
+        let nested = StructArray::from_fields(&[("a", id.clone()), ("b", column.clone())])?;
+        let array =
+            StructArray::from_fields(&[("id", id), ("value", column), ("s", nested.into_array())])?
+                .into_array();
         let mut writer = ObjectStoreWrite::new(Arc::clone(&ctx.store), &path.into()).await?;
         session
             .write_options()
@@ -1189,6 +1194,39 @@ async fn test_scan_rejects_plain_file_in_extension_column() -> anyhow::Result<()
         ),
         "{error}"
     );
+
+    Ok(())
+}
+
+/// The plain file scans for a query that reads neither `value` nor `s.b`, and still fails for a
+/// query whose projection or filter reads either one.
+#[tokio::test]
+async fn test_scan_checks_only_read_columns_and_children() -> anyhow::Result<()> {
+    let plain_strings = VarBinArray::from(vec![r#"{"x":2}"#]).into_array();
+    let ctx = json_table_with_other_file(plain_strings).await?;
+
+    for sql in ["SELECT id FROM t", "SELECT get_field(s, 'a') FROM t"] {
+        let batches = ctx.session.sql(sql).await?.collect().await?;
+        let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert_eq!(rows, 2, "{sql}");
+    }
+
+    for (sql, field) in [
+        ("SELECT value FROM t", "value"),
+        (
+            "SELECT id FROM t WHERE character_length(value) > 0",
+            "value",
+        ),
+        ("SELECT get_field(s, 'b') FROM t", "s.b"),
+    ] {
+        let error = ctx.session.sql(sql).await?.collect().await.expect_err(sql);
+        assert!(
+            error.to_string().contains(&format!(
+                "Failed to compute the physical schema of table/other.vortex: Execution error: Field {field} must name no Arrow extension type"
+            )),
+            "{sql}: {error}"
+        );
+    }
 
     Ok(())
 }
