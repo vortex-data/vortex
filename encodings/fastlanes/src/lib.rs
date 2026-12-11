@@ -50,12 +50,16 @@ mod take_chunks;
 
 pub const FL_CHUNK_SIZE: usize = 1024;
 
+use bitpacking::compute::aggregate::BitPackedAggregateKernel;
 use bitpacking::compute::is_constant::BitPackedIsConstantKernel;
 use delta::compute::is_constant::DeltaIsConstantKernel;
 use for_::compute::is_constant::FoRIsConstantKernel;
 use for_::compute::is_sorted::FoRIsSortedKernel;
 use vortex_aggregates::is_constant::IsConstant;
 use vortex_aggregates::is_sorted::IsSorted;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
+use vortex_aggregates::sum::Sum;
 use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
@@ -73,6 +77,21 @@ pub fn initialize(session: &VortexSession) {
     rle::initialize(session);
 
     // Register the encoding-specific aggregate kernels.
+    session.aggregate_fns().register_aggregate_kernel(
+        BitPacked.id(),
+        Some(Sum.id()),
+        &BitPackedAggregateKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        BitPacked.id(),
+        Some(Max.id()),
+        &BitPackedAggregateKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        BitPacked.id(),
+        Some(Min.id()),
+        &BitPackedAggregateKernel,
+    );
     session.aggregate_fns().register_aggregate_kernel(
         BitPacked.id(),
         Some(IsConstant.id()),
