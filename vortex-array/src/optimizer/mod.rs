@@ -115,6 +115,15 @@ pub(crate) fn mark_decoded_optimized(array: &ArrayRef) {
     array.optimized_state().mark_optimized();
 }
 
+/// Runs the reduce rules of `array`'s own node, the first rewrite the optimizer tries on it, unless
+/// the optimizer has marked it. Like the optimizer, this tries no rule on a marked array.
+pub(crate) fn reduce_unoptimized(array: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
+    if array.optimized_state().is_optimized() {
+        return Ok(None);
+    }
+    array.reduce()
+}
+
 /// The parent-reduce kernels [`ArrayOptimizer`] optimizes with, from [`AsOptimizerKernels`].
 ///
 /// A [`VortexSession`] snapshots its registered kernels for each call. An [`ExecutionCtx`] reuses

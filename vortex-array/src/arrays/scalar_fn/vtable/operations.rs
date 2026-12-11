@@ -4,20 +4,40 @@
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
+use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::ProbeState;
+use crate::RepeatedArrayProbe;
 use crate::array::ArrayView;
 use crate::array::OperationsVTable;
 use crate::arrays::ConstantArray;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::vtable::ScalarFn;
 use crate::columnar::Columnar;
+use crate::optimizer::reduce_unoptimized;
 use crate::scalar::Scalar;
 use crate::scalar_fn::VecExecutionArgs;
 
+/// What a repeated probe over a scalar function array keeps between reads: a probe over the
+/// array that the function's reduce rules rewrite it to, which is read in its place.
+#[derive(Default)]
+pub struct ScalarFnProbeState {
+    /// `None` until the rules have been tried, then `Some(None)` if none of them applies.
+    reduced: Option<Option<RepeatedArrayProbe>>,
+}
+
+/// The array that `array`'s reduce rules rewrite it to, if any rule applies.
+///
+/// Execution tries these rules before it evaluates any child, and a rule may drop a child, such
+/// as the operand of a null check that cannot be null. The probe tries them first too, so it
+/// never evaluates, or fails on, a child that execution skips.
+fn reduce(array: ArrayView<'_, ScalarFn>) -> VortexResult<Option<ArrayRef>> {
+    reduce_unoptimized(array.array())
+}
+
 impl OperationsVTable<ScalarFn> for ScalarFn {
-    type ProbeState = ();
+    type ProbeState = ScalarFnProbeState;
 
     /// The evaluated scalar carries the row's nullness, so no separate validity check is needed.
     fn probe_scalar(
@@ -26,6 +46,28 @@ impl OperationsVTable<ScalarFn> for ScalarFn {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         let array = state.array();
+        let reduced = match state.retained() {
+            None => reduce(array)?.map(|reduced| reduced.execute_scalar(index, ctx)),
+            Some(retained) => {
+                let reduced = match &mut retained.reduced {
+                    Some(reduced) => reduced,
+                    slot @ None => slot.insert(reduce(array)?.map(RepeatedArrayProbe::new)),
+                };
+                reduced
+                    .as_mut()
+                    .map(|reduced| reduced.execute_scalar(index, ctx))
+            }
+        };
+        if let Some(scalar) = reduced {
+            // A rule may rewrite a nullable array to a non-nullable one.
+            let scalar = scalar?;
+            return Ok(if array.dtype().is_nullable() {
+                scalar.into_nullable()
+            } else {
+                scalar
+            });
+        }
+
         let mut inputs = Vec::with_capacity(array.child_count());
         for slot in 0..array.child_count() {
             let mut child = state
@@ -89,12 +131,16 @@ mod tests {
     use crate::arrays::scalar_fn::array::ScalarFnData;
     use crate::arrays::scalar_fn::vtable::ScalarFn;
     use crate::assert_arrays_eq;
+    use crate::builtins::ArrayBuiltins;
     use crate::compute::conformance::consistency::test_scalar_probe_consistency;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::scalar::NumericOperator;
     use crate::scalar::Scalar;
     use crate::scalar_fn::TypedScalarFnInstance;
     use crate::scalar_fn::builtin::compare::Compare;
+    use crate::scalar_fn::builtin::is_not_null::IsNotNull;
     use crate::scalar_fn::builtin::literal::Literal;
     use crate::scalar_fn::builtin::numeric::Numeric;
     use crate::scalar_fn::builtin::operators::CompareOperator;
@@ -316,6 +362,27 @@ mod tests {
         assert!(!array.all_invalid(ctx)?);
         assert_eq!(array.valid_count(ctx)?, 7);
         assert_eq!(array.invalid_count(ctx)?, 3);
+        Ok(())
+    }
+
+    /// A null check over a non-nullable operand is `true` without evaluating the operand, here a
+    /// cast that fails, whether the array is executed or probed.
+    #[test]
+    fn probe_skips_operands_that_reduce_drops() -> VortexResult<()> {
+        let ctx = &mut SESSION.create_execution_ctx();
+        let input = PrimitiveArray::new(buffer![0i32, 1], Validity::from_iter([false, true]));
+        let failing_cast = input
+            .into_array()
+            .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?;
+        let array = IsNotNull::new(failing_cast).into_array();
+
+        let expected = BoolArray::from_iter([true, true]);
+        assert_arrays_eq!(array, expected, ctx);
+        assert_eq!(array.execute_scalar(0, ctx)?, Scalar::from(true));
+        let mut repeated = array.repeated_probe();
+        for index in 0..2 {
+            assert_eq!(repeated.execute_scalar(index, ctx)?, Scalar::from(true));
+        }
         Ok(())
     }
 }
