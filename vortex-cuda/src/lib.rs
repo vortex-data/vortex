@@ -19,7 +19,7 @@ mod kernel;
 pub mod layout;
 mod pinned;
 mod pooled_read_at;
-mod scan;
+mod prefix_scan;
 mod session;
 mod stream;
 mod stream_pool;
@@ -180,7 +180,7 @@ pub mod offsets_test_harness {
 
     use crate::CudaExecutionCtx;
     use crate::cub;
-    pub use crate::scan::exclusive_sum_i32;
+    pub use crate::prefix_scan::exclusive_sum_i32;
 
     /// Compute offsets for 128-token batches, including the trailing total.
     /// Supply a zeroed status word; an out-of-range code sets it to one.

@@ -38,7 +38,7 @@ use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
 use crate::CudaExecutionCtx;
 use crate::executor::CudaArrayExt;
-use crate::scan::exclusive_sum_i32;
+use crate::prefix_scan::exclusive_sum_i32;
 
 /// Export a Vortex list-view as an Arrow Device array with `List` layout using device kernels.
 ///

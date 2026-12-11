@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Generates Rust bindings and embeds compiled CUDA kernels for the runtime loader.
+
 #![expect(clippy::unwrap_used)]
 #![expect(clippy::expect_used)]
 #![expect(clippy::use_debug)]
@@ -73,7 +75,7 @@ fn main() {
 
     std::fs::create_dir_all(&kernels_gen).expect("Failed to create kernel output directory");
     let mut kernel_files = Vec::new();
-    let row_offsets: &[&str] = &["arrow_binary", "arrow_offsets", "scan"];
+    let row_offsets: &[&str] = &["arrow_binary", "arrow_offsets", "prefix_scan"];
     // Load the scan, input preparation and validation together on first use.
     let source = kernels_gen.join("row_offsets.cu");
     let includes: String = row_offsets
