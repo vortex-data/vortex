@@ -60,6 +60,9 @@ impl CompressionMode {
         match self {
             Self::All => {}
             Self::Default => {
+                // `BoolPivcoScheme` trades CPU decode time on validity bitmaps for space; keep it
+                // in `CompressionMode::Compact` alongside `Zstd` and `Pco`.
+                excluded.push(boolean::BoolPivcoScheme.id());
                 #[cfg(feature = "zstd")]
                 excluded.extend([
                     string::ZstdScheme.id(),
@@ -82,6 +85,7 @@ impl CompressionMode {
                 excluded.extend([
                     boolean::BoolRunEndScheme.id(),
                     boolean::BoolSparseScheme.id(),
+                    boolean::BoolPivcoScheme.id(),
                     integer::SparseScheme.id(),
                     integer::IntRLEScheme.id(),
                     float::FloatRLEScheme.id(),
