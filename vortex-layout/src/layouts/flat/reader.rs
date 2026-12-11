@@ -16,10 +16,11 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
-use vortex_array::expr::BoundExpression;
 use vortex_array::serde::SerializedArray;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_expr::ArrayExprExt;
+use vortex_expr::BoundExpression;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -38,9 +39,16 @@ use crate::segments::SegmentSource;
 const EXPR_EVAL_THRESHOLD: f64 = 0.2;
 
 pub struct FlatReader {
-    layout: FlatLayout,
     name: Arc<str>,
     segment_source: Arc<dyn SegmentSource>,
+    inner: Arc<FlatReaderInner>,
+}
+
+/// The layout and session that evaluations borrow through one per-reader `Arc`. The session,
+/// array context and dtype are shared across a file's readers, so cloning them per evaluation
+/// would contend on their reference counts across scan threads.
+struct FlatReaderInner {
+    layout: FlatLayout,
     session: VortexSession,
 }
 
@@ -52,38 +60,40 @@ impl FlatReader {
         session: VortexSession,
     ) -> Self {
         Self {
-            layout,
             name,
             segment_source,
-            session,
+            inner: Arc::new(FlatReaderInner { layout, session }),
         }
     }
 
     /// Register the segment request and return a future that would resolve into the deserialised array.
     fn array_future(&self) -> SharedArrayFuture {
-        let row_count =
-            usize::try_from(self.layout.row_count()).vortex_expect("row count must fit in usize");
+        let row_count = usize::try_from(self.inner.layout.row_count())
+            .vortex_expect("row count must fit in usize");
 
         // We create the segment_fut here to ensure we give the segment reader visibility into
         // how to prioritize this segment, even if the `array` future has already been initialized.
         // This is gross... see the function's TODO for a maybe better solution?
-        let segment_fut = self.segment_source.request(self.layout.segment_id());
+        let segment_fut = self.segment_source.request(self.inner.layout.segment_id());
 
-        let ctx = self.layout.array_ctx().clone();
-        let session = self.session.clone();
-        let dtype = self.layout.dtype().clone();
-        let array_tree = self.layout.array_tree().cloned();
+        let inner = Arc::clone(&self.inner);
         async move {
             let segment = segment_fut.await?;
-            let parts = if let Some(array_tree) = array_tree {
+            let layout = &inner.layout;
+            let parts = if let Some(array_tree) = layout.array_tree() {
                 // Use the pre-stored flatbuffer from layout metadata combined with segment buffers.
-                SerializedArray::from_flatbuffer_and_segment(array_tree, segment)?
+                SerializedArray::from_flatbuffer_and_segment(array_tree.clone(), segment)?
             } else {
                 // Parse the flatbuffer from the segment itself.
                 SerializedArray::try_from(segment)?
             };
             parts
-                .decode(&dtype, row_count, &ctx, &session)
+                .decode(
+                    layout.dtype(),
+                    row_count,
+                    layout.array_ctx(),
+                    &inner.session,
+                )
                 .map_err(Arc::new)
         }
         .boxed()
@@ -97,11 +107,11 @@ impl LayoutReader for FlatReader {
     }
 
     fn dtype(&self) -> &DType {
-        self.layout.dtype()
+        self.inner.layout.dtype()
     }
 
     fn row_count(&self) -> u64 {
-        self.layout.row_count()
+        self.inner.layout.row_count()
     }
 
     fn register_splits(
@@ -110,7 +120,7 @@ impl LayoutReader for FlatReader {
         split_range: &SplitRange,
         splits: &mut RowSplits,
     ) -> VortexResult<()> {
-        split_range.check_bounds(self.layout.row_count())?;
+        split_range.check_bounds(self.inner.layout.row_count())?;
         splits.push(split_range.root_row_range().end);
         Ok(())
     }
@@ -137,7 +147,7 @@ impl LayoutReader for FlatReader {
         let name = Arc::clone(&self.name);
         let array = self.array_future();
         let expr = expr.clone();
-        let session = self.session.clone();
+        let inner = Arc::clone(&self.inner);
 
         Ok(MaskFuture::new(mask.len(), async move {
             // TODO(ngates): if the mask density is low enough, or if the mask is dense within a range
@@ -158,14 +168,14 @@ impl LayoutReader for FlatReader {
                 // after this.
                 let array = array.apply_bound(&expr)?;
                 let array = array.filter(mask.clone())?;
-                let mut ctx = session.create_execution_ctx();
+                let mut ctx = inner.session.create_execution_ctx();
                 let array_mask = array.fill_null(false)?.execute::<Mask>(&mut ctx)?;
 
                 mask.intersect_by_rank(&array_mask)
             } else {
                 // Run over the full array, with a simpler bitand at the end.
                 let array = array.apply_bound(&expr)?;
-                let mut ctx = session.create_execution_ctx();
+                let mut ctx = inner.session.create_execution_ctx();
                 let array_mask = array.fill_null(false)?.execute::<Mask>(&mut ctx)?;
 
                 mask.bitand(&array_mask)
@@ -203,7 +213,7 @@ impl LayoutReader for FlatReader {
             // Wait for the mask first: a chunk without selected rows needs no decode.
             let mask = mask.await?;
             if mask.all_false() {
-                return Ok(Canonical::empty(expr.dtype()).into_array());
+                return Canonical::try_empty(expr.dtype()).map(IntoArray::into_array);
             }
 
             let mut array = array.clone().await?;
@@ -245,12 +255,12 @@ mod test {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
-    use vortex_array::expr::gt;
-    use vortex_array::expr::lit;
-    use vortex_array::expr::root;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_expr::gt;
+    use vortex_expr::lit;
+    use vortex_expr::root;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
 

@@ -27,14 +27,36 @@ fn draw_bits(tc: &TestCase, len: usize) -> Vec<bool> {
     }
 }
 
+fn split_slices_randomly(tc: &TestCase, slices: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    let mut uncoalesced = Vec::with_capacity(slices.len());
+    for (start, end) in slices {
+        let mut cursor = start;
+        while end - cursor > 1 && tc.draw(gs::booleans()) {
+            let mid = tc.draw(
+                gs::integers::<usize>()
+                    .min_value(cursor + 1)
+                    .max_value(end - 1),
+            );
+            uncoalesced.push((cursor, mid));
+            cursor = mid;
+        }
+        uncoalesced.push((cursor, end));
+    }
+    uncoalesced
+}
+
 fn build_mask(tc: &TestCase, bits: &[bool]) -> Mask {
     let len = bits.len();
-    match tc.draw(gs::integers::<u8>().max_value(4)) {
+    match tc.draw(gs::integers::<u8>().max_value(5)) {
         0 if bits.iter().all(|&b| b) => Mask::new_true(len),
         0 if !bits.iter().any(|&b| b) => Mask::new_false(len),
         0 | 1 => Mask::from_iter(bits.iter().copied()),
         2 => Mask::from_indices(len, model_indices(bits)),
-        3 => Mask::from_slices(len, model_slices(bits)),
+        3 => Mask::from_slices(len, split_slices_randomly(tc, model_slices(bits))),
+        4 => {
+            let slices = split_slices_randomly(tc, model_slices(bits));
+            Mask::from_buffer_with_slices(BitBuffer::from(bits), slices)
+        }
         _ => {
             let offset = tc.draw(gs::integers::<usize>().max_value(63));
             let mut source = vec![true; offset];
@@ -152,13 +174,13 @@ fn assert_values_match(mask: &Mask, bits: &[bool], indices: &[usize], slices: &[
     assert_eq!((0..len).map(|i| values.value(i)).collect::<Vec<_>>(), bits);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask(tc: TestCase) {
     let (mask, bits) = draw_mask(&tc);
     assert_matches_model(&mask, &bits);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_eq(tc: TestCase) {
     let (lhs, lhs_bits) = draw_mask(&tc);
     let rhs_bits = if tc.draw(gs::booleans()) {
@@ -175,9 +197,26 @@ fn mask_eq(tc: TestCase) {
 
     assert_eq!(lhs == rhs, lhs_bits == rhs_bits);
     assert_eq!(rhs == lhs, lhs_bits == rhs_bits);
+    if lhs == rhs && !lhs.is_empty() {
+        assert_eq!(lhs.slices(), rhs.slices());
+    }
 }
 
-#[hegel::test]
+#[test]
+fn test_adjacent_slices_coalesce_canonically() {
+    let from_slices = Mask::from_slices(6, vec![(1, 3), (3, 4), (4, 5)]);
+    let canonical = Mask::from_slices(6, vec![(1, 5)]);
+    assert_eq!(from_slices, canonical);
+    assert_eq!(from_slices.slices(), canonical.slices());
+    assert_eq!(from_slices.slices(), AllOr::Some(&[(1, 5)][..]));
+
+    let from_buffer =
+        Mask::from_buffer_with_slices(canonical.to_bit_buffer(), vec![(1, 2), (2, 4), (4, 5)]);
+    assert_eq!(from_buffer, canonical);
+    assert_eq!(from_buffer.slices(), canonical.slices());
+}
+
+#[vortex_hegel::test]
 fn mask_slice(tc: TestCase) {
     let (mask, bits) = draw_mask(&tc);
     let end = tc.draw(gs::integers::<usize>().max_value(bits.len()));
@@ -185,7 +224,7 @@ fn mask_slice(tc: TestCase) {
     assert_matches_model(&mask.slice(start..end), &bits[start..end]);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_limit(tc: TestCase) {
     let (mask, bits) = draw_mask(&tc);
     let limit = tc.draw(gs::integers::<usize>().max_value(bits.len() + 2));
@@ -203,7 +242,7 @@ fn mask_limit(tc: TestCase) {
     assert_matches_model(&mask.limit(limit), &expected);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_bitops(tc: TestCase) {
     let len = draw_len(&tc);
     let (lhs, lhs_bits) = draw_mask_of_len(&tc, len);
@@ -230,7 +269,7 @@ fn mask_bitops(tc: TestCase) {
     assert_matches_model(&!lhs, &not);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_concat(tc: TestCase) {
     let count = tc.draw(gs::integers::<usize>().max_value(4));
     let (masks, bits): (Vec<Mask>, Vec<Vec<bool>>) = (0..count)
@@ -245,7 +284,7 @@ fn mask_concat(tc: TestCase) {
     assert_matches_model(&Mask::from_iter(masks), &expected);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_from_excluded(tc: TestCase) {
     let len = draw_len(&tc);
     let bits = draw_bits(&tc, len);
@@ -260,7 +299,7 @@ fn mask_from_excluded(tc: TestCase) {
     assert_matches_model(&Mask::from_excluded_indices(len, excluded), &bits);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_from_intersection(tc: TestCase) {
     let len = draw_len(&tc);
     let lhs = draw_bits(&tc, len);
@@ -274,7 +313,7 @@ fn mask_from_intersection(tc: TestCase) {
     assert_matches_model(&mask, &expected);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_valid_counts(tc: TestCase) {
     let (mask, bits) = draw_mask(&tc);
     let mut indices: Vec<usize> =
@@ -287,7 +326,7 @@ fn mask_valid_counts(tc: TestCase) {
     assert_eq!(mask.valid_counts_for_indices(&indices), expected);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_intersect_by_rank(tc: TestCase) {
     let (mask, bits) = draw_mask(&tc);
     let (rank, rank_bits) = draw_mask_of_len(&tc, mask.true_count());
@@ -377,16 +416,19 @@ fn test_mask_values_cached_representations() {
 }
 
 #[rstest]
-#[case::adjacent_runs(vec![(1, 3), (3, 4), (6, 8)])]
-#[case::all_false(vec![])]
-#[case::all_true(vec![(0, 8)])]
-fn mask_from_buffer_with_slices(#[case] slices: Vec<(usize, usize)>) {
+#[case::adjacent_runs(vec![(1, 3), (3, 4), (6, 8)], vec![(1, 4), (6, 8)])]
+#[case::all_false(vec![], vec![])]
+#[case::all_true(vec![(0, 8)], vec![(0, 8)])]
+fn mask_from_buffer_with_slices(
+    #[case] slices: Vec<(usize, usize)>,
+    #[case] expected_slices: Vec<(usize, usize)>,
+) {
     let buffer =
         BitBuffer::from_iter((0..8).map(|i| slices.iter().any(|&(s, e)| (s..e).contains(&i))));
-    let mask = Mask::from_buffer_with_slices(buffer.clone(), slices.clone());
+    let mask = Mask::from_buffer_with_slices(buffer.clone(), slices);
     assert_eq!(mask, Mask::from_buffer(buffer));
     if let Some(values) = mask.values() {
-        assert_eq!(values.cached_slices(), Some(slices.as_slice()));
+        assert_eq!(values.cached_slices(), Some(expected_slices.as_slice()));
     }
 }
 

@@ -17,6 +17,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::ExecutionResult;
 use vortex_array::IntoArray;
 use vortex_array::arrays::Primitive;
+use vortex_array::block::BlockSource;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::dtype::DType;
@@ -39,6 +40,7 @@ use vortex_error::vortex_panic;
 use vortex_session::VortexSession;
 
 use crate::BitPackedArrayExt;
+use crate::BitPackedArraySlotsExt;
 use crate::BitPackedData;
 use crate::BitPackedDataParts;
 use crate::BitWidths;
@@ -53,6 +55,7 @@ use crate::bitpacking::array::BitPackedSlots;
 use crate::bitpacking::array::BitPackedSlotsView;
 use crate::bitpacking::array::PATCH_SLOTS;
 use crate::bitpacking::array::validate_block_offsets;
+use crate::block::packed_source;
 mod kernels;
 mod operations;
 mod rules;
@@ -102,12 +105,13 @@ impl VTable for BitPacked {
         slots: &[Option<ArrayRef>],
     ) -> VortexResult<()> {
         vortex_ensure_eq!(slots.len(), BitPackedSlots::COUNT);
+        let ptype = PType::try_from(dtype)?;
         let bp_slots = BitPackedSlotsView::from_slots(slots);
         match (data.global_bit_width, bp_slots.block_offsets) {
             (Some(_), None) => {}
             (None, Some(block_offsets)) => validate_block_offsets(
                 block_offsets,
-                dtype.as_ptype(),
+                ptype,
                 (len + data.offset as usize).div_ceil(FL_CHUNK_SIZE),
                 data.packed.len(),
             )?,
@@ -121,7 +125,7 @@ impl VTable for BitPacked {
             PatchesData::patches_from_slots(data.patches_data.as_ref(), len, slots, PATCH_SLOTS);
         BitPackedData::validate(
             &data.packed,
-            dtype.as_ptype(),
+            ptype,
             &validity,
             patches.as_ref(),
             data.global_bit_width,
@@ -199,7 +203,7 @@ impl VTable for BitPacked {
         require_validity!(array, BitPackedSlots::VALIDITY_CHILD);
         require_opt_child!(
             array,
-            array.slots()[BitPackedSlots::BLOCK_OFFSETS].as_ref(),
+            array.block_offsets(),
             BitPackedSlots::BLOCK_OFFSETS => Primitive
         );
 
@@ -208,6 +212,13 @@ impl VTable for BitPacked {
             BitWidthsView::Blocked(offsets) => unpack_array_blocked(array.as_view(), offsets, ctx)?,
         };
         Ok(ExecutionResult::done(decoded.into_array()))
+    }
+
+    fn block_source(
+        array: ArrayView<'_, Self>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        packed_source(array, ctx)
     }
 }
 

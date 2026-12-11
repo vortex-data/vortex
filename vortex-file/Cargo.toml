@@ -31,6 +31,7 @@ prost = { workspace = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
 tracing = { workspace = true }
 url = { workspace = true }
+vortex-aggregates = { workspace = true }
 vortex-alp = { workspace = true }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
@@ -45,6 +46,7 @@ vortex-error = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-fastlanes = { workspace = true }
 vortex-fsst = { workspace = true }
+vortex-functions = { workspace = true }
 vortex-io = { workspace = true }
 vortex-layout = { workspace = true }
 vortex-mask = { workspace = true }
@@ -72,6 +74,7 @@ vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-io = { workspace = true, features = ["tokio"] }
 vortex-layout = { workspace = true, features = ["_test-harness"] }
 vortex-scan = { workspace = true }
+vortex-temporal = { workspace = true }
 
 [lints]
 workspace = true

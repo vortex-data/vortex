@@ -13,10 +13,11 @@ use std::ops::Range;
 
 use itertools::Itertools as _;
 use vortex_buffer::BitBuffer;
-use vortex_error::VortexExpect as _;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
+use vortex_error::vortex_panic;
 use vortex_mask::Mask;
 use vortex_mask::MaskValues;
 
@@ -24,16 +25,19 @@ use crate::ArrayRef;
 use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::arrays::Bool;
 use crate::arrays::BoolArray;
 use crate::arrays::ChunkedArray;
 use crate::arrays::ConstantArray;
+use crate::arrays::bool::BoolArrayExt;
+use crate::arrays::bool::bool_bounds;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::patches::Patches;
 use crate::scalar::Scalar;
-use crate::scalar_fn::fns::binary::Binary;
-use crate::scalar_fn::fns::operators::Operator;
+use crate::scalar_fn::builtin::boolean::Boolean;
+use crate::scalar_fn::builtin::operators::BooleanOperator;
 
 /// Validity information for an array.
 #[derive(Clone)]
@@ -290,9 +294,36 @@ impl Validity {
         }
     }
 
-    /// Logically & two Validity values of the same length
+    /// Intersect two validities of the same length. Host boolean bitmaps are combined once
+    /// so repeated reads can reuse the result.
     #[inline]
     pub fn and(self, rhs: Validity) -> VortexResult<Validity> {
+        if let (Validity::Array(lhs), Validity::Array(rhs)) = (&self, &rhs)
+            && let (Some(lhs_bits), Some(rhs_bits)) = (lhs.as_opt::<Bool>(), rhs.as_opt::<Bool>())
+            && !lhs_bits.dtype().is_nullable()
+            && !rhs_bits.dtype().is_nullable()
+            && lhs.is_host()
+            && rhs.is_host()
+        {
+            vortex_ensure_eq!(
+                lhs.len(),
+                rhs.len(),
+                "Cannot AND validities of different lengths"
+            );
+            return Ok(Validity::Array(
+                BoolArray::new(
+                    &lhs_bits.to_bit_buffer() & &rhs_bits.to_bit_buffer(),
+                    Validity::NonNullable,
+                )
+                .into_array(),
+            ));
+        }
+        self.and_lazy(rhs)
+    }
+
+    /// Conjoin validities for an output whose kernel does not need to read the validity bits.
+    #[inline]
+    pub(crate) fn and_lazy(self, rhs: Validity) -> VortexResult<Validity> {
         Ok(match (self, rhs) {
             // Should be pretty clear
             (Validity::NonNullable, Validity::NonNullable) => Validity::NonNullable,
@@ -309,7 +340,7 @@ impl Validity {
             | (Validity::AllValid, Validity::AllValid) => Validity::AllValid,
             // Here we actually have to do some work
             (Validity::Array(lhs), Validity::Array(rhs)) => {
-                Validity::Array(Binary::try_new(lhs, rhs, Operator::And)?.into_array())
+                Validity::Array(Boolean::try_new(lhs, rhs, BooleanOperator::And)?.into_array())
             }
         })
     }
@@ -381,24 +412,26 @@ impl Validity {
     /// Returns `None` when the array contains invalid values (so the cast cannot be performed),
     /// either because it is [`Validity::AllInvalid`] or because the validity array's minimum is
     /// `false`.
+    ///
+    /// The result depends on the statistics of the validity array, which can come from untrusted
+    /// input. An encoding must not depend on this result for memory safety. An encoding that does
+    /// not validate the values at null rows, such as `VarBin`, must read the validity values
+    /// itself before it makes those rows valid.
     #[inline]
-    pub fn into_non_nullable(self, len: usize, ctx: &mut ExecutionCtx) -> Option<Validity> {
-        match self {
+    pub fn into_non_nullable(
+        self,
+        len: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Validity>> {
+        Ok(match self {
             _ if len == 0 => Some(Validity::NonNullable),
             Self::NonNullable => Some(Self::NonNullable),
             Self::AllValid => Some(Self::NonNullable),
             Self::AllInvalid => None,
-            Self::Array(is_valid) => {
-                is_valid
-                    .statistics()
-                    .compute_min::<bool>(ctx)
-                    .vortex_expect("validity array must support min")
-                    .then(|| {
-                        // min true => all true
-                        Self::NonNullable
-                    })
-            }
-        }
+            Self::Array(is_valid) => bool_bounds(&is_valid, ctx)?
+                .is_some_and(|bounds| bounds.all_true)
+                .then_some(Self::NonNullable),
+        })
     }
 
     /// Convert into a non-nullable variant without running execution.
@@ -430,8 +463,8 @@ impl Validity {
     /// Returns `Err` when nullability cannot be cast (for example, casting to non-nullable while
     /// invalid values are present).
     ///
-    /// [`CastKernel`]: crate::scalar_fn::fns::cast::CastKernel
-    /// [`CastReduce`]: crate::scalar_fn::fns::cast::CastReduce
+    /// [`CastKernel`]: crate::scalar_fn::builtin::cast::CastKernel
+    /// [`CastReduce`]: crate::scalar_fn::builtin::cast::CastReduce
     #[inline]
     pub fn cast_nullability(
         self,
@@ -440,7 +473,7 @@ impl Validity {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Validity> {
         match nullability {
-            Nullability::NonNullable => self.into_non_nullable(len, ctx).ok_or_else(|| {
+            Nullability::NonNullable => self.into_non_nullable(len, ctx)?.ok_or_else(|| {
                 vortex_err!("Cannot cast array with invalid values to non-nullable type.")
             }),
             Nullability::Nullable => Ok(self.into_nullable()),
@@ -469,7 +502,7 @@ impl Validity {
     /// };
     /// ```
     ///
-    /// [`CastReduce`]: crate::scalar_fn::fns::cast::CastReduce
+    /// [`CastReduce`]: crate::scalar_fn::builtin::cast::CastReduce
     #[inline]
     pub fn trivially_cast_nullability(
         self,
@@ -540,36 +573,52 @@ impl From<&Nullability> for Validity {
 impl Validity {
     /// Concatenate one or more validities together.
     ///
-    /// Returns None if the vector is empty.
-    pub fn concat(validities: Vec<(Validity, usize)>) -> Option<Self> {
+    /// Returns `Ok(None)` if the vector is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any [`Validity::Array`] does not have dtype
+    /// [`DType::Bool(Nullability::NonNullable)`](DType::Bool) or has a length different from its
+    /// paired chunk length.
+    pub fn concat(validities: Vec<(Validity, usize)>) -> VortexResult<Option<Self>> {
         let mut validity_kinds = validities
             .iter()
             .map(|(v, _)| std::mem::discriminant(v))
             .unique();
-        let validity_kind = validity_kinds.next()?;
+        let Some(validity_kind) = validity_kinds.next() else {
+            return Ok(None);
+        };
         if validity_kinds.next().is_none() {
             // If there is only one kind of validity and its not Validity::Array, avoid constructing
             // a Validity::Array.
             if validity_kind == std::mem::discriminant(&Validity::AllValid) {
-                return Some(Validity::AllValid);
+                return Ok(Some(Validity::AllValid));
             }
             if validity_kind == std::mem::discriminant(&Validity::AllInvalid) {
-                return Some(Validity::AllInvalid);
+                return Ok(Some(Validity::AllInvalid));
             }
             if validity_kind == std::mem::discriminant(&Validity::NonNullable) {
-                return Some(Validity::NonNullable);
+                return Ok(Some(Validity::NonNullable));
             }
         }
 
-        Some(Validity::Array(
-            unsafe {
-                ChunkedArray::new_unchecked(
-                    validities.into_iter().map(|(v, len)| v.to_array(len)),
-                    DType::Bool(Nullability::NonNullable),
-                )
-            }
-            .into_array(),
-        ))
+        let chunks = validities
+            .into_iter()
+            .map(|(v, len)| {
+                if let Validity::Array(a) = &v {
+                    vortex_ensure_eq!(
+                        a.len(),
+                        len,
+                        "Validity::Array length must equal chunk length",
+                    );
+                }
+                Ok(v.to_array(len))
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+
+        Ok(Some(Validity::Array(
+            ChunkedArray::try_new(chunks, Self::DTYPE)?.into_array(),
+        )))
     }
 }
 
@@ -584,16 +633,22 @@ impl Validity {
         }
     }
 
+    /// Creates a [`Validity`] from a [`Mask`] and target [`Nullability`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nullability` is [`Nullability::NonNullable`] and `mask` contains any `false`
+    /// entries.
     pub fn from_mask(mask: Mask, nullability: Nullability) -> Self {
+        if mask.all_true() {
+            return nullability.into();
+        }
         assert!(
-            nullability == Nullability::Nullable || matches!(mask, Mask::AllTrue(_)),
+            nullability == Nullability::Nullable,
             "NonNullable validity must be AllValid",
         );
         match mask {
-            Mask::AllTrue(_) => match nullability {
-                Nullability::NonNullable => Validity::NonNullable,
-                Nullability::Nullable => Validity::AllValid,
-            },
+            Mask::AllTrue(_) => vortex_panic!("all_true mask handled above"),
             Mask::AllFalse(_) => Validity::AllInvalid,
             Mask::Values(values) => Validity::Array(values.into_array()),
         }
@@ -623,20 +678,45 @@ mod tests {
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_buffer::BitBuffer;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
     use crate::ArrayRef;
+    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::Bool;
+    use crate::arrays::ConstantArray;
+    use crate::arrays::FixedSizeListArray;
     use crate::arrays::PrimitiveArray;
+    use crate::builtins::ArrayBuiltins;
+    use crate::dtype::DType;
     use crate::dtype::Nullability;
+    use crate::scalar::Scalar;
     use crate::validity::BoolArray;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    /// Two validities that already hold their bits are conjoined at once, into bits.
+    #[test]
+    fn and_of_two_bool_validities_is_their_word_wise_and() -> VortexResult<()> {
+        let lhs = Validity::Array(BoolArray::from_iter([true, true, false, true]).into_array());
+        let rhs = Validity::Array(BoolArray::from_iter([true, false, false, true]).into_array());
+
+        let and = lhs.and(rhs)?;
+
+        assert!(matches!(&and, Validity::Array(array) if array.is::<Bool>()));
+        assert_eq!(
+            and.execute_mask(4, &mut SESSION.create_execution_ctx())?,
+            Mask::from_iter([true, false, false, true])
+        );
+        Ok(())
+    }
 
     #[rstest]
     #[case(Validity::AllValid, 5, &[2, 4], Validity::AllValid, Validity::AllValid)]
@@ -754,6 +834,35 @@ mod tests {
     }
 
     #[rstest]
+    #[case(Nullability::NonNullable)]
+    #[case(Nullability::Nullable)]
+    fn test_from_mask_empty_all_false(#[case] nullability: Nullability) {
+        let validity = Validity::from_mask(Mask::AllFalse(0), nullability);
+        match nullability {
+            Nullability::NonNullable => assert!(matches!(validity, Validity::NonNullable)),
+            Nullability::Nullable => assert!(matches!(validity, Validity::AllValid)),
+        }
+    }
+
+    #[test]
+    fn test_from_mask_empty_bool_array() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let empty_bool = BoolArray::new(BitBuffer::empty(), Validity::NonNullable).into_array();
+        let mask = empty_bool.execute::<Mask>(&mut ctx)?;
+        assert!(matches!(mask, Mask::AllFalse(0)));
+
+        assert!(matches!(
+            Validity::from_mask(mask.clone(), Nullability::NonNullable),
+            Validity::NonNullable
+        ));
+        assert!(matches!(
+            Validity::from_mask(mask, Nullability::Nullable),
+            Validity::AllValid
+        ));
+        Ok(())
+    }
+
+    #[rstest]
     #[case(
         Validity::AllValid,
         PrimitiveArray::new(buffer![0, 1], Validity::from_iter(vec![true, false])).into_array(),
@@ -823,9 +932,56 @@ mod tests {
         #[case] lhs: Validity,
         #[case] rhs: Validity,
         #[case] expected: bool,
-    ) -> vortex_error::VortexResult<()> {
+    ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         assert_eq!(lhs.mask_eq(&rhs, 3, &mut ctx)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn concat_rejects_non_bool_validity_array() {
+        let bad = Validity::Array(PrimitiveArray::from_iter([1i32, 2]).into_array());
+        assert!(Validity::concat(vec![(bad, 2)]).is_err());
+    }
+
+    #[test]
+    fn concat_rejects_nullable_bool_validity_array() {
+        let bad = Validity::Array(BoolArray::from_iter([Some(true), None]).into_array());
+        assert!(Validity::concat(vec![(bad, 2)]).is_err());
+    }
+
+    #[test]
+    fn concat_rejects_mismatched_validity_array_length() {
+        let bad = Validity::Array(BoolArray::from_iter([true, false]).into_array());
+        let err = Validity::concat(vec![(bad, 5)]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Validity::Array length must equal chunk length"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn validity_and_mismatched_lengths_returns_err() {
+        let lhs = Validity::Array(BoolArray::from_iter([true, false]).into_array());
+        let rhs = Validity::Array(BoolArray::from_iter([true, false, true]).into_array());
+        assert!(lhs.and(rhs).is_err());
+    }
+
+    #[test]
+    fn cast_to_non_nullable_reports_failing_lazy_validity() -> VortexResult<()> {
+        let fsl = FixedSizeListArray::new(buffer![1i32].into_array(), 1, Validity::AllValid, 1)
+            .into_array();
+        let mask = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 1)
+            .into_array()
+            .cast(DType::Bool(Nullability::NonNullable))?;
+        let non_nullable = fsl.dtype().as_nonnullable();
+        let cast = fsl.mask(mask)?.cast(non_nullable)?;
+
+        assert!(
+            cast.execute::<Canonical>(&mut SESSION.create_execution_ctx())
+                .is_err()
+        );
         Ok(())
     }
 }

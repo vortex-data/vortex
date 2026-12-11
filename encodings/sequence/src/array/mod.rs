@@ -9,6 +9,8 @@ use std::hash::Hasher;
 use num_traits::AsPrimitive;
 use num_traits::Zero;
 use smallvec::smallvec;
+use vortex_aggregates::is_sorted::IsSortedOptions;
+use vortex_aggregates::is_sorted::SortDirection;
 use vortex_array::Array;
 use vortex_array::ArrayEq;
 use vortex_array::ArrayHash;
@@ -21,21 +23,19 @@ use vortex_array::EqMode;
 use vortex_array::ExecutionCtx;
 use vortex_array::ExecutionResult;
 use vortex_array::ProbeState;
-use vortex_array::aggregate_fn::fns::is_sorted::IsSortedOptions;
-use vortex_array::aggregate_fn::fns::is_sorted::SortDirection;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::expr::stats::Precision as StatPrecision;
-use vortex_array::expr::stats::Stat;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::match_each_pvalue;
 use vortex_array::proto::scalar::ScalarValue as ProtoScalarValue;
 use vortex_array::scalar::PValue;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
+use vortex_array::stats::Precision as StatPrecision;
+use vortex_array::stats::Stat;
 use vortex_array::stats::StatsSet;
 use vortex_array::validity::Validity;
 use vortex_array::vtable::OperationsVTable;
@@ -503,7 +503,7 @@ impl Sequence {
     }
 }
 
-/// Whether a sequence of at least two elements with this step is sorted in the direction
+/// Returns true if a sequence of at least two elements with this step is sorted in the direction
 /// and strictness of `options`.
 fn step_is_sorted<T: PartialOrd + Zero>(step: T, options: IsSortedOptions) -> bool {
     let zero = T::zero();
@@ -530,14 +530,14 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::expr::stats::Precision as StatPrecision;
-    use vortex_array::expr::stats::Stat;
-    use vortex_array::expr::stats::StatsProviderExt;
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar::PValue;
     use vortex_array::scalar::Scalar;
     use vortex_array::serde::SerializeOptions;
     use vortex_array::serde::SerializedArray;
+    use vortex_array::stats::Precision as StatPrecision;
+    use vortex_array::stats::Stat;
+    use vortex_array::stats::StatsProviderExt;
     use vortex_buffer::ByteBufferMut;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;

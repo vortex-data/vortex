@@ -1,0 +1,135 @@
+name: Fuzzer Issue Autofix
+
+# Run the Fuzzer Fix Automation when an issue gets the "fuzzer" label. This
+# covers issues that people file or label manually. Issues that the fuzz
+# pipeline files do not start this workflow, because the pipeline uses
+# GITHUB_TOKEN and events from that token do not trigger workflows. The
+# attempt-fix job in fuzz-run.yml fixes those issues instead.
+#
+# The trigger is "labeled" only. An issue that is opened with labels also sends
+# one "labeled" event for each label, so an "opened" trigger only adds a second
+# run for each new issue. GitHub cannot filter issue events by label name, so
+# each label event on any issue still starts a run that the gate job skips.
+#
+# A gate job runs first, WITHOUT the claude-automation environment, so untrusted
+# triggers are rejected before the write-capable App token is minted. The
+# "fuzzer" label alone is not a trust boundary: applying a label only needs
+# triage permission, which is below write. The gate also rejects an issue whose
+# author does not have write access, because that author can edit the issue body
+# after a maintainer adds the label. To fix such an issue, a maintainer files a
+# new issue with the crash details.
+
+on:
+  issues:
+    types: [labeled]
+
+jobs:
+  gate:
+    name: "Gate Fuzzer Autofix Trigger"
+    # Cheap pre-filter: only fuzzer-labeled issues are in scope. The trust
+    # decision (who triggered this, is the content trusted) is made in the
+    # script below, before any environment or write-capable token is attached.
+    if: github.event.label.name == 'fuzzer'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+      reason: ${{ steps.gate.outputs.reason }}
+    steps:
+      - name: Decide whether this trigger is trusted
+        id: gate
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9
+        env:
+          # Optional extra trusted report-author login (e.g. a dedicated
+          # fuzz-report App bot). github-actions[bot] is always trusted.
+          EXTRA_TRUSTED_AUTHOR: ${{ vars.FUZZ_REPORT_BOT_LOGIN }}
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const issue = context.payload.issue ?? {};
+            const sender = context.payload.sender?.login ?? '';
+            const author = issue.user?.login ?? '';
+
+            // Issues authored by the trusted fuzz-report bot carry trusted
+            // content, so a label event on them is safe regardless of who
+            // applied the label.
+            const trustedAuthors = ['github-actions[bot]'];
+            if (process.env.EXTRA_TRUSTED_AUTHOR) {
+              trustedAuthors.push(process.env.EXTRA_TRUSTED_AUTHOR);
+            }
+
+            const hasWriteAccess = async (username) => {
+              if (!username) {
+                return false;
+              }
+
+              let permission = 'none';
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  username,
+                });
+                permission = data.permission;
+              } catch (error) {
+                if (error.status !== 404) {
+                  throw error;
+                }
+              }
+
+              return ['admin', 'maintain', 'write'].includes(permission);
+            };
+
+            let reason = '';
+            if (!trustedAuthors.includes(author)) {
+              // Otherwise the person who added the label and the person who
+              // opened the issue must each have write-or-higher access. Triage
+              // can apply labels but is not trusted to run write-capable
+              // automation on attacker-controlled issue content.
+              //
+              // The check on the author is necessary because the fix job reads
+              // the issue body again when it runs. An author can edit the body
+              // after a maintainer reads it and adds the label. Only the author
+              // and users with write access can edit the body, so this check
+              // makes sure that all possible editors are trusted.
+              if (!(await hasWriteAccess(sender))) {
+                reason = 'actor_lacks_write';
+              } else if (!(await hasWriteAccess(author))) {
+                reason = 'author_lacks_write';
+              }
+            }
+
+            core.setOutput('should_run', reason ? 'false' : 'true');
+            core.setOutput('reason', reason || 'allowed');
+            core.notice(
+              `fuzzer autofix gate: ${reason || 'allowed'} ` +
+              `(sender=${sender}, author=${author})`
+            );
+
+  autofix:
+    name: "Autofix Fuzzer Issue"
+    needs: gate
+    if: needs.gate.outputs.should_run == 'true'
+    # Keyed on the issue so only one fix attempt per issue runs at a time; a
+    # repeat fuzzer-label trigger waits for the running attempt instead of
+    # cancelling it. This sits on the job, not the workflow, because every
+    # label event starts a run: at workflow level, every other label event on
+    # the issue would wait behind the fix only to be skipped.
+    concurrency:
+      group: fuzzer-fix-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      # The reusable workflow downloads the crash artifact (actions: read) and
+      # comments on the issue with GITHUB_TOKEN. It pushes the fix branch and
+      # opens the pull request with a GitHub App token, not with GITHUB_TOKEN.
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: read
+      id-token: write
+    uses: ./.github/workflows/fuzz-fix-issue.yml
+    with:
+      issue_number: ${{ github.event.issue.number }}
+    secrets: inherit

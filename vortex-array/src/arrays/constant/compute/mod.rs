@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-mod between;
 mod cast;
 mod fill_null;
 mod filter;
@@ -9,7 +8,6 @@ mod not;
 pub(crate) mod rules;
 mod slice;
 mod take;
-pub(crate) mod uncompressed_size;
 
 #[cfg(test)]
 mod test {

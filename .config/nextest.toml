@@ -1,14 +1,7 @@
 [profile.default]
 slow-timeout = { period = "30s", terminate-after = 5 }
 
-# Spatial tests concurrently call INSTALL spatial which fails
-[test-groups]
-duckdb-extension-install = { max-threads = 1 }
-
-[[profile.default.overrides]]
-filter = 'test(compress_large_int | fsst_compress_offsets_overflow_i32)'
-priority = 100
-
-[[profile.default.overrides]]
-filter = 'package(vortex-duckdb) & (test(spatial_) | test(test_geometry))'
-test-group = 'duckdb-extension-install'
+# The nightly Hegel run multiplies every property test's cases by VORTEX_HEGEL_SCALE, so a test
+# may run for many minutes. Stop one only after 30 minutes.
+[profile.hegel-nightly]
+slow-timeout = { period = "60s", terminate-after = 30 }

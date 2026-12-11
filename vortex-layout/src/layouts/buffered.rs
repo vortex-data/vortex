@@ -17,6 +17,7 @@ use crate::LayoutWriterContext;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt as _;
 
@@ -47,7 +48,7 @@ impl LayoutStrategy for BufferedStrategy {
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
         let buffer_size = self.buffer_size;
-        let buffered_bytes = ctx.buffered_bytes_tracker().clone();
+        let backpressure = ctx.backpressure().clone();
 
         let buffered_stream = try_stream! {
             let stream = stream.peekable();
@@ -57,17 +58,17 @@ impl LayoutStrategy for BufferedStrategy {
             let mut chunks = VecDeque::new();
 
             while let Some(chunk) = stream.as_mut().next().await {
-                let (sequence_id, chunk) = chunk?;
+                let (sequence_id, chunk, defined) = chunk?.into_parts();
                 let chunk_size = chunk.nbytes();
                 nbytes += chunk_size;
-                chunks.push_back((chunk, buffered_bytes.reserve(chunk_size)));
+                chunks.push_back((chunk, defined, backpressure.reserve_buffered(chunk_size)));
 
                 // If this is the last element, flush everything.
                 if stream.as_mut().peek().await.is_none() {
                     let mut sequence_ptr = sequence_id.descend();
-                    while let Some((chunk, reservation)) = chunks.pop_front() {
+                    while let Some((chunk, defined, reservation)) = chunks.pop_front() {
                         drop(reservation);
-                        yield (sequence_ptr.advance(), chunk)
+                        yield SequentialChunk::try_new(sequence_ptr.advance(), chunk, defined)?
                     }
                     break;
                 }
@@ -80,12 +81,12 @@ impl LayoutStrategy for BufferedStrategy {
                 // This avoids small tail stragglers being flushed at the end of the file.
                 let mut sequence_ptr = sequence_id.descend();
                 while nbytes > buffer_size {
-                    let Some((chunk, reservation)) = chunks.pop_front() else {
+                    let Some((chunk, defined, reservation)) = chunks.pop_front() else {
                         break;
                     };
                     nbytes -= reservation.bytes();
                     drop(reservation);
-                    yield (sequence_ptr.advance(), chunk)
+                    yield SequentialChunk::try_new(sequence_ptr.advance(), chunk, defined)?
                 }
             }
         };

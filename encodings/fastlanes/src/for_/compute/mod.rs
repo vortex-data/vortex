@@ -5,6 +5,7 @@ mod cast;
 mod compare;
 pub(crate) mod is_constant;
 pub(crate) mod is_sorted;
+mod list_contains;
 
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
@@ -69,6 +70,7 @@ mod test {
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
         crate::initialize(&session);
+        vortex_aggregates::initialize(&session);
         session
     });
 
@@ -132,6 +134,7 @@ mod tests {
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
         crate::initialize(&session);
+        vortex_aggregates::initialize(&session);
         session
     });
 

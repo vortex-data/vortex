@@ -20,6 +20,7 @@ use crate::aggregate_fn::AggregateFn;
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnRef;
 use crate::aggregate_fn::AggregateFnSatisfaction;
+use crate::aggregate_fn::definedness::DefinedBatch;
 use crate::dtype::DType;
 use crate::proto::expr as pb;
 use crate::scalar::Scalar;
@@ -169,12 +170,6 @@ pub trait AggregateFnVTable: 'static + Sized + Clone + Send + Sync {
     /// Returns `None` if the aggregate function cannot be applied to the input dtype.
     fn return_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType>;
 
-    /// If this aggregate should be computed as a default zone statistic for `input_dtype`, return
-    /// the bound aggregate to store. Default: not a zone-map default.
-    fn zone_stat_default(&self, _input_dtype: &DType) -> Option<AggregateFnRef> {
-        None
-    }
-
     /// DType of the intermediate partial accumulator state.
     ///
     /// Use a struct dtype when multiple fields are needed
@@ -240,6 +235,8 @@ pub trait AggregateFnVTable: 'static + Sized + Clone + Send + Sync {
     ///
     /// This is useful for aggregates that only depend on array metadata (e.g., validity)
     /// rather than the encoded data, avoiding unnecessary decompression.
+    ///
+    /// When `args.dtype` is nullable, `batch` may still have the corresponding non-nullable dtype.
     fn try_accumulate(
         &self,
         _args: AggregateArgs<'_, Self::Options>,
@@ -250,7 +247,35 @@ pub trait AggregateFnVTable: 'static + Sized + Clone + Send + Sync {
         Ok(false)
     }
 
+    /// Try to accumulate `batch` under its [definedness](crate::aggregate_fn::definedness),
+    /// handling the absent and undefined rows itself.
+    ///
+    /// Some row is absent or undefined. Returns `true` if the batch was handled, or `false` to
+    /// accumulate [`DefinedBatch::logical`] instead: the present rows, null where they are
+    /// undefined. When returning `false`, the partial state must be unchanged.
+    ///
+    /// The logical column is lazy, but it can copy the batch. An aggregate can override this to
+    /// read the stored batch with the masks and so avoid the copy, for example a sum that skips the
+    /// rows that are absent or undefined.
+    ///
+    /// The logical column has the input dtype made nullable when some present row is undefined, so
+    /// callers that may encounter undefined rows construct a nullable accumulator (nullable
+    /// accumulators accept non-nullable batches as well). An aggregate whose result is not a
+    /// function of the logical values, such as the size of the stored array, overrides this to
+    /// define its own semantics.
+    fn try_accumulate_defined(
+        &self,
+        _args: AggregateArgs<'_, Self::Options>,
+        _state: &mut Self::Partial,
+        _batch: &DefinedBatch<'_>,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        Ok(false)
+    }
+
     /// Accumulate a new canonical array into the partial state.
+    ///
+    /// When `args.dtype` is nullable, `batch` may still have the corresponding non-nullable dtype.
     fn accumulate(
         &self,
         args: AggregateArgs<'_, Self::Options>,

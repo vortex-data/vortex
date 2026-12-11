@@ -6,6 +6,10 @@ earlier editions in the same family. See [Using editions](using-editions.md) for
 
 ## Frozen `core` editions
 
+A format must be in a frozen `core` edition before the default compressor emits it without extra
+configuration; see [Compression](design.md#compression) for how the compressor filters schemes
+against enabled editions.
+
 The origin of every edition below is `vortex`. Each minimum refers to the shared version of the
 Vortex Rust crates, including the `vortex` crate.
 
@@ -23,7 +27,8 @@ Minimum Vortex Rust crate version: `0.36.0`.
 
 ### `core2025.06.0`
 
-Minimum Vortex Rust crate version: `0.40.0`.
+Minimum Vortex Rust crate version: `0.42.0`. Earlier releases `0.40.0` and `0.41.x` do not register
+`vortex.pco` or `vortex.zstd` in the default read path.
 
 - `array`: `vortex.pco`, `vortex.sequence`, `vortex.zstd`
 
@@ -73,9 +78,17 @@ independent plugin projects state their own policy.
 changing, so its members and their wire contracts can change under the same IDs. Plugins can add
 members through ordinary edition inclusions.
 
+- `array`: `vortex.fixed_size_binary`
+- `dtype`: `vortex.duration`, `vortex.enum`
+
 ### `preview2026.08.0`
 
-This edition currently adds no components.
+- `array`: `fastlanes.delta`
+- `aggregate`: `vortex.uncompressed_size_in_bytes`
+
+### `preview2026.11.0`
+
+- `array`: `vortex.decimal_byte_parts.v2`, `vortex.widen`
 
 ### `tensor2026.04.0`
 

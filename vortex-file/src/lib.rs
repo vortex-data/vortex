@@ -103,14 +103,12 @@
 //! when it needs more bytes or a file size, and returns [`Footer`] once all required footer segments
 //! are available. [`VortexOpenOptions`] drives this state machine for ordinary file opens.
 
-mod counting;
 mod file;
 pub mod flatbuffers;
 mod footer;
 pub mod multi;
 mod open;
 mod pruning;
-mod read;
 /// Segment sources, caches, and sinks used by file readers and writers.
 pub mod segments;
 mod source;
@@ -121,15 +119,14 @@ mod tests;
 pub mod v2;
 mod writer;
 
-pub use counting::CountingVortexWrite;
 pub use file::*;
 pub use footer::*;
 pub use forever_constant::*;
 pub use open::*;
 pub use strategy::*;
 use vortex_array::arrays::Patched;
-use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::session::ArraySessionExt;
+pub use vortex_io::CountingVortexWrite;
 use vortex_session::VortexSession;
 pub use writer::*;
 
@@ -190,6 +187,7 @@ mod forever_constant {
 /// Registration covers reading: a session can decode every encoding registered here. The
 /// writer is gated separately by the editions enabled on its session.
 pub fn register_default_encodings(session: &VortexSession) {
+    vortex_aggregates::initialize(session);
     vortex_bytebool::initialize(session);
     vortex_fsst::initialize(session);
     vortex_onpair::initialize(session);
@@ -198,9 +196,7 @@ pub fn register_default_encodings(session: &VortexSession) {
     vortex_zstd::initialize(session);
 
     vortex_pco::initialize(session);
-    if use_experimental_patches() {
-        session.arrays().register(Patched);
-    }
+    session.arrays().register(Patched);
 
     vortex_alp::initialize(session);
     vortex_datetime_parts::initialize(session);
@@ -287,11 +283,16 @@ pub(crate) fn enable_all_registered_array_encodings(session: &VortexSession) {
 
 #[cfg(test)]
 mod default_encoding_tests {
+    use std::sync::Arc;
+
     use vortex_array::VTable as _;
     use vortex_array::arrays::Filter;
     use vortex_array::optimizer::kernels::ArrayKernelsExt as _;
+    use vortex_array::scalar_fn::ScalarFnVTable;
+    use vortex_array::scalar_fn::session::ScalarFnSessionExt as _;
     use vortex_array::session::ArraySessionExt as _;
     use vortex_fsst::FSST;
+    use vortex_functions::byte_length::ByteLength;
     use vortex_onpair::OnPair;
     use vortex_session::VortexSession;
 
@@ -314,5 +315,26 @@ mod default_encoding_tests {
                 .kernels()
                 .has_execute_parent(Filter.id(), OnPair.id())
         );
+    }
+
+    #[test]
+    fn register_default_encodings_preserves_scalar_fn_registrations() {
+        let session = VortexSession::empty();
+        let id = ScalarFnVTable::id(&ByteLength);
+        session.scalar_fns().register(ByteLength);
+        let registered = session
+            .scalar_fns()
+            .registry()
+            .get(&id)
+            .expect("scalar fn should be registered");
+
+        register_default_encodings(&session);
+
+        let after = session
+            .scalar_fns()
+            .registry()
+            .get(&id)
+            .expect("scalar fn should still be registered");
+        assert!(Arc::ptr_eq(&registered, &after));
     }
 }

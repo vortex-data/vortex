@@ -36,18 +36,20 @@ pin-project-lite = { workspace = true }
 prost = { workspace = true }
 roaring = { workspace = true }
 rustc-hash = { workspace = true }
-sketches-ddsketch = { workspace = true }
 smallvec = { workspace = true }
 termtree = { workspace = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
 tracing = { workspace = true }
 twox-hash = { workspace = true }
+vortex-aggregates = { workspace = true }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
 vortex-btrblocks = { workspace = true }
 vortex-buffer = { workspace = true }
+vortex-decimal-byte-parts = { workspace = true }
 vortex-error = { workspace = true }
 vortex-expr = { workspace = true }
+vortex-functions = { workspace = true }
 vortex-io = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-metrics = { workspace = true }
@@ -79,6 +81,8 @@ vortex-buffer = { workspace = true }
 vortex-edition = { workspace = true }
 vortex-file = { path = "../vortex-file" }
 vortex-io = { path = "../vortex-io", features = ["tokio", "object_store"] }
+vortex-temporal = { workspace = true }
+vortex-zstd = { workspace = true }
 
 [features]
 default = ["wasm-bindgen"]
@@ -91,6 +95,10 @@ wasm-bindgen = ["dep:uuid"]
 
 [[bench]]
 name = "zone_map_prune"
+harness = false
+
+[[bench]]
+name = "layout_serde"
 harness = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -107,6 +115,16 @@ harness = false
 [[bench]]
 name = "pipeline_scan"
 harness = false
+
+[[bench]]
+name = "list_read"
+harness = false
+required-features = ["_test-harness"]
+
+[[bench]]
+name = "flat_filter"
+harness = false
+required-features = ["_test-harness"]
 
 [lints]
 workspace = true

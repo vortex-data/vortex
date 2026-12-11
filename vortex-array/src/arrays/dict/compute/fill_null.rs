@@ -5,6 +5,7 @@ use vortex_error::VortexResult;
 
 use super::Dict;
 use super::DictArray;
+use super::select::has_fallible_scalar_fn;
 use crate::ArrayRef;
 use crate::Canonical;
 use crate::ExecutionCtx;
@@ -20,8 +21,9 @@ use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::scalar::Scalar;
-use crate::scalar_fn::fns::fill_null::FillNullKernel;
-use crate::scalar_fn::fns::operators::Operator;
+use crate::scalar_fn::builtin::fill_null::FillNullKernel;
+use crate::scalar_fn::builtin::operators::CompareMode;
+use crate::scalar_fn::builtin::operators::CompareOperator;
 
 impl FillNullKernel for Dict {
     fn fill_null(
@@ -29,14 +31,19 @@ impl FillNullKernel for Dict {
         fill_value: &Scalar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        if !array.has_all_values_referenced() && has_fallible_scalar_fn(array.values()) {
+            return Ok(None);
+        }
+
         // If the fill value already exists in the dictionary, we can simply rewrite the null codes
         // to point to the value.
         let found_fill_values = array
             .values()
             .clone()
-            .binary(
+            .compare(
                 ConstantArray::new(fill_value.clone(), array.values().len()).into_array(),
-                Operator::Eq,
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
             )?
             .execute::<BoolArray>(ctx)?;
 
@@ -80,6 +87,12 @@ impl FillNullKernel for Dict {
         // Fill the nulls of the values. Note that the precondition of this function states that the
         // fill value is non-null, so we do not have to worry about the nullability.
         let values = array.values().clone().fill_null(fill_value.clone())?;
+        // Non-nullable values keep their dtype when filled, and the codes are no longer nullable,
+        // so the values carry the nullability of the fill.
+        let values_dtype = values
+            .dtype()
+            .with_nullability(fill_value.dtype().nullability());
+        let values = values.cast(values_dtype)?;
 
         // SAFETY: invariants are still satisfied after patching nulls.
         unsafe {
@@ -114,7 +127,7 @@ mod tests {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::scalar::Scalar;
-    use crate::scalar_fn::fns::fill_null::FillNullKernel;
+    use crate::scalar_fn::builtin::fill_null::FillNullKernel;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -204,5 +217,26 @@ mod tests {
             .vortex_expect("operation should succeed in test");
         assert_arrays_eq!(filled, PrimitiveArray::from_iter([10, 20, 20]), &mut ctx);
         assert!(filled.all_valid(&mut ctx).unwrap());
+    }
+
+    #[test]
+    fn nullable_fill_widens_non_nullable_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dict = DictArray::try_new(
+            PrimitiveArray::from_option_iter([Some(0u8), None, Some(1)]).into_array(),
+            buffer![10i32, 20].into_array(),
+        )?;
+
+        let fill = Scalar::primitive(20i32, Nullability::Nullable);
+        let filled = <Dict as FillNullKernel>::fill_null(dict.as_view(), &fill, &mut ctx)?
+            .vortex_expect("kernel should fill the dictionary codes");
+        assert_eq!(filled.dtype(), fill.dtype());
+        assert_arrays_eq!(
+            filled,
+            PrimitiveArray::from_option_iter([Some(10i32), Some(20), Some(20)]),
+            &mut ctx
+        );
+
+        Ok(())
     }
 }

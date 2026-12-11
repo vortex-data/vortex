@@ -39,6 +39,20 @@ format, and I/O.
 | `vortex-file`             | `.vortex` file reading and writing                                            |
 | `vortex-scan`             | Table scan with filter and projection pushdown                                |
 | `vortex-expr`             | Expression representation and optimization                                    |
+| `vortex-functions`        | Built-in scalar functions outside core `vortex-array`                         |
+
+## Extension Crates
+
+Concrete extension dtypes and their operations live in separate crates under `/vortex-extensions/`.
+
+| Crate             | Role                                                        |
+| ----------------- | ----------------------------------------------------------- |
+| `vortex-enum`     | Enum extension dtype (`vortex.enum`)                        |
+| `vortex-json`     | JSON extension dtype (`vortex.json`)                        |
+| `vortex-spatial`  | GeoArrow / spatial extension dtypes                         |
+| `vortex-temporal` | Date, time, timestamp, and duration dtypes and operations   |
+| `vortex-tensor`   | Fixed-shape and vector tensor extension dtypes              |
+| `vortex-uuid`     | UUID extension dtype (`vortex.uuid`) and encodings          |
 
 ## Encodings
 
@@ -63,22 +77,21 @@ and registers itself with the session. The standard encodings are bundled into t
 
 Language bindings expose Vortex to non-Rust environments.
 
-| Directory          | Role                                  |
-| ------------------ | ------------------------------------- |
-| `vortex-python/`   | Python bindings via PyO3 and Maturin  |
-| `java/vortex-jni/` | Java JNI bindings                     |
-| `vortex-ffi/`      | C FFI bindings (generates `vortex.h`) |
-| `vortex-cxx/`      | C++ wrapper around the C FFI          |
+| Directory               | Role                                  |
+| ----------------------- | ------------------------------------- |
+| `vortex-python/`        | Python bindings via PyO3 and Maturin  |
+| `lang/java/vortex-jni/` | Java JNI bindings                     |
+| `vortex-ffi/`           | C FFI bindings (generates `vortex.h`) |
 
 ## Integrations
 
 Query engine integrations allow Vortex files to be queried through existing analytics engines.
 
-| Crate / Directory    | Engine     | Notes                                         |
-|----------------------|------------|-----------------------------------------------|
-| `vortex-datafusion/` | DataFusion | `TableProvider` and `FileFormat` integration  |
-| `vortex-duckdb/`     | DuckDB     | Table function integration                    |
-| `java/vortex-spark/` | Spark      | Versioned Spark file-source connector via JNI |
+| Crate / Directory         | Engine     | Notes                                         |
+|---------------------------|------------|-----------------------------------------------|
+| `vortex-datafusion/`      | DataFusion | `TableProvider` and `FileFormat` integration  |
+| `vortex-duckdb/`          | DuckDB     | Table function integration                    |
+| `lang/java/vortex-spark/` | Spark      | Versioned Spark file-source connector via JNI |
 
 ## Other Crates
 

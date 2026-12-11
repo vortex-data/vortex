@@ -14,12 +14,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fuzz_target: [array_ops, file_io, compress_roundtrip]
+        fuzz_target: [array_ops, file_corruption, file_corruption_v2, file_session, file_scan_expr, file_scan_expr_v2, compress_roundtrip, arrow_roundtrip, row_encode, variant_file, wire_safety]
     timeout-minutes: 120
+    env:
+      FUZZ_TARGET: ${{ matrix.fuzz_target }}
     runs-on: >-
-      ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/region=us-east-1/runner=arm64-medium/extras=s3-cache', github.run_id)
-          || 'ubuntu-latest' }}
+      ${{ github.repository == 'vortex-data/vortex' && format(
+            'runs-on={0}/region={1}/runner=arm64-medium/extras=s3-cache',
+            github.run_id, vars.CI_REGION || 'us-east-1'
+          ) || 'ubuntu-latest' }}
     steps:
       - parallel:
           - uses: runs-on/action@v2
@@ -43,39 +46,17 @@ jobs:
               AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_FUZZ_SECRET_ACCESS_KEY }}
               AWS_REGION: "us-east-1"
               AWS_ENDPOINT_URL: "https://01e9655179bbec953276890b183039bc.r2.cloudflarestorage.com"
-            run: |
-              CORPUS_KEY="${{ matrix.fuzz_target }}_corpus.tar.zst"
-              CORPUS_DIR="fuzz/corpus/${{ matrix.fuzz_target }}"
+            run: .github/scripts/fuzz/coverage-corpus.sh
 
-              if python3 scripts/s3-download.py "s3://vortex-fuzz-corpus/$CORPUS_KEY" "$CORPUS_KEY"; then
-                echo "Downloaded corpus successfully"
-                tar -xf "$CORPUS_KEY"
-              else
-                echo "No corpus found for ${{ matrix.fuzz_target }}, creating empty directory"
-                mkdir -p "$CORPUS_DIR"
-              fi
-
+      # setup-prebuild installs llvm-tools.
       - name: Ensure llvm-tools are installed
-        run: |
-          rustup component add llvm-tools --toolchain $NIGHTLY_TOOLCHAIN || \
-            rustup component add llvm-tools-preview --toolchain $NIGHTLY_TOOLCHAIN
-
-          # Verify llvm-profdata is accessible (cargo-fuzz needs it for coverage merging)
-          RUST_SYSROOT="$(rustc +$NIGHTLY_TOOLCHAIN --print sysroot)"
-          RUST_HOST="$(rustc +$NIGHTLY_TOOLCHAIN --print host-tuple)"
-          LLVM_TOOLS_BIN="${RUST_SYSROOT}/lib/rustlib/${RUST_HOST}/bin"
-          LLVM_PROFDATA="${LLVM_TOOLS_BIN}/llvm-profdata"
-          if [ ! -f "$LLVM_PROFDATA" ]; then
-            echo "ERROR: llvm-profdata not found at $LLVM_PROFDATA"
-            echo "Listing bin directory:"
-            ls -la "$LLVM_TOOLS_BIN" || echo "Directory does not exist"
-            exit 1
-          fi
-          echo "Found llvm-profdata at $LLVM_PROFDATA"
+        run: .github/scripts/fuzz/check-llvm-tools.sh
 
       - uses: ./.github/actions/setup-fuzz-linker
 
+      # The CI images include cargo-fuzz.
       - name: Install cargo-fuzz
+        if: github.repository != 'vortex-data/vortex'
         uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
         with:
           tool: cargo-fuzz
@@ -83,42 +64,11 @@ jobs:
       - name: Generate coverage data
         run: |
           cargo +$NIGHTLY_TOOLCHAIN fuzz coverage --release --debug-assertions \
-            ${{ matrix.fuzz_target }} \
-            -- -rss_limit_mb=4096
+            "$FUZZ_TARGET" \
+            -- -rss_limit_mb=4096 --corruption-files=fuzz/corruption_files
 
       - name: Generate coverage report
-        run: |
-          COVERAGE_DIR="fuzz/coverage/${{ matrix.fuzz_target }}"
-
-          # llvm tools are installed via rustup's llvm-tools component
-          RUST_SYSROOT="$(rustc +$NIGHTLY_TOOLCHAIN --print sysroot)"
-          RUST_HOST="$(rustc +$NIGHTLY_TOOLCHAIN --print host-tuple)"
-          LLVM_TOOLS_BIN="${RUST_SYSROOT}/lib/rustlib/${RUST_HOST}/bin"
-
-          # cargo-fuzz coverage places the binary at:
-          #   target/<triple>/coverage/<triple>/release/<fuzz_target>
-          FUZZ_BIN="target/${RUST_HOST}/coverage/${RUST_HOST}/release/${{ matrix.fuzz_target }}"
-
-          if [ ! -f "$FUZZ_BIN" ]; then
-            echo "ERROR: Could not find fuzz binary at $FUZZ_BIN"
-            echo "Searching for binary in target directories..."
-            find target -name "${{ matrix.fuzz_target }}" -type f 2>/dev/null || true
-            exit 1
-          fi
-
-          echo "Using fuzz binary: $FUZZ_BIN"
-
-          # HTML report for download
-          "$LLVM_TOOLS_BIN/llvm-cov" show "$FUZZ_BIN" \
-            --format=html \
-            --instr-profile="$COVERAGE_DIR/coverage.profdata" \
-            --ignore-filename-regex='(\.cargo|rustc|registry)' \
-            --output-dir=coverage_html/
-
-          # Text summary to job log
-          "$LLVM_TOOLS_BIN/llvm-cov" report "$FUZZ_BIN" \
-            --instr-profile="$COVERAGE_DIR/coverage.profdata" \
-            --ignore-filename-regex='(\.cargo|rustc|registry)'
+        run: .github/scripts/fuzz/coverage-report.sh
 
       - name: Upload coverage report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7

@@ -33,10 +33,12 @@ use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::block::BlockSource;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::half;
+use vortex_array::require_validity;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::vtable::OperationsVTable;
@@ -47,7 +49,9 @@ use vortex_array::vtable::validity_to_child;
 use vortex_buffer::BufferMut;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexError;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
@@ -196,7 +200,16 @@ impl VTable for Pco {
         PcoSlots::NAMES[idx].to_string()
     }
 
+    fn block_source(
+        array: ArrayView<'_, Self>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        crate::block::pco_source(array, ctx)
+    }
+
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
+        require_validity!(array, PcoSlots::VALIDITY_CHILD);
+
         let unsliced_validity = array.unsliced_validity();
         Ok(ExecutionResult::done(
             array
@@ -212,7 +225,11 @@ pub(crate) fn number_type_from_dtype(dtype: &DType) -> NumberType {
 }
 
 pub(crate) fn number_type_from_ptype(ptype: PType) -> NumberType {
-    match ptype {
+    try_number_type_from_ptype(ptype).vortex_expect("PType not supported by Pco")
+}
+
+fn try_number_type_from_ptype(ptype: PType) -> VortexResult<NumberType> {
+    Ok(match ptype {
         PType::F16 => NumberType::F16,
         PType::F32 => NumberType::F32,
         PType::F64 => NumberType::F64,
@@ -222,8 +239,8 @@ pub(crate) fn number_type_from_ptype(ptype: PType) -> NumberType {
         PType::U16 => NumberType::U16,
         PType::U32 => NumberType::U32,
         PType::U64 => NumberType::U64,
-        _ => unreachable!("PType not supported by Pco: {:?}", ptype),
-    }
+        PType::U8 | PType::I8 => vortex_bail!("PType not supported by Pco: {ptype}"),
+    })
 }
 
 fn collect_valid(
@@ -306,10 +323,7 @@ pub struct PcoSlots {
 pub trait PcoArrayExt: TypedArrayRef<Pco> {
     /// Reconstruct the unsliced [`Validity`] from the validity slot.
     fn unsliced_validity(&self) -> Validity {
-        child_to_validity(
-            self.slots()[PcoSlots::VALIDITY_CHILD].as_ref(),
-            self.dtype().nullability(),
-        )
+        child_to_validity(self.validity_child(), self.dtype().nullability())
     }
 }
 impl<T: TypedArrayRef<Pco>> PcoArrayExt for T {}
@@ -339,8 +353,8 @@ impl Display for PcoData {
 impl PcoData {
     /// Validate dtype, validity, slice, and Pco component invariants.
     pub fn validate(&self, dtype: &DType, len: usize, validity: &Validity) -> VortexResult<()> {
-        let _ = number_type_from_ptype(self.ptype);
-        vortex_ensure_eq!(dtype.as_ptype(), self.ptype);
+        try_number_type_from_ptype(self.ptype)?;
+        vortex_ensure_eq!(PType::try_from(dtype)?, self.ptype);
         vortex_ensure_eq!(dtype.nullability(), validity.nullability());
         vortex_ensure!(
             self.slice_start <= self.slice_stop && self.slice_stop <= self.unsliced_n_rows,
@@ -677,6 +691,12 @@ impl PcoData {
         self.slice_stop == self.slice_start
     }
 
+    /// Returns the total byte size of all Pco chunk metadata buffers.
+    #[inline]
+    pub fn chunk_metas_nbytes(&self) -> u64 {
+        self.chunk_metas.iter().map(|meta| meta.len() as u64).sum()
+    }
+
     pub(crate) fn slice_start(&self) -> usize {
         self.slice_start
     }
@@ -725,9 +745,14 @@ mod tests {
 
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
     use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
@@ -800,6 +825,133 @@ mod tests {
             data.validate(pco.dtype(), pco.len(), &Validity::NonNullable)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_all_null_slice_keeps_all_invalid_validity() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = PrimitiveArray::new(Buffer::<u32>::zeroed(1024), Validity::AllInvalid);
+        let pco = Pco::from_primitive(values.as_view(), 0, 128, &mut ctx)?;
+        let decoded = pco.slice(10..20)?.execute::<PrimitiveArray>(&mut ctx)?;
+        assert!(matches!(decoded.validity()?, Validity::AllInvalid));
+        Ok(())
+    }
+
+    fn assert_err_contains(result: VortexResult<()>, expected: &str) {
+        let err = result.expect_err("expected validation failure").to_string();
+        assert!(
+            err.contains(expected),
+            "expected error containing {expected:?}, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_corruption_guards() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = PrimitiveArray::from_iter([10u32, 20, 30, 40]);
+        let pco = Pco::from_primitive(values.as_view(), 0, 2, &mut ctx)?;
+        let base = pco.data().clone();
+        let dtype = DType::Primitive(PType::U32, Nullability::NonNullable);
+        let nullable_dtype = DType::Primitive(PType::U32, Nullability::Nullable);
+        let len = pco.len();
+
+        // Wrong ptype.
+        assert_err_contains(
+            base.validate(
+                &DType::Primitive(PType::I32, Nullability::NonNullable),
+                len,
+                &Validity::NonNullable,
+            ),
+            "PType::try_from(dtype)? == self.ptype",
+        );
+
+        // Wrong nullability.
+        assert_err_contains(
+            base.validate(&nullable_dtype, len, &Validity::NonNullable),
+            "dtype.nullability() == validity.nullability()",
+        );
+
+        // Invalid slice range: slice_start > slice_stop.
+        let mut bad = base.clone();
+        bad.slice_start = 3;
+        bad.slice_stop = 2;
+        assert_err_contains(
+            bad.validate(&dtype, 0, &Validity::NonNullable),
+            "invalid slice range 3..2 for 4 rows",
+        );
+
+        // Invalid slice range: slice_stop > unsliced_n_rows.
+        let mut bad = base.clone();
+        bad.slice_stop = bad.unsliced_n_rows + 1;
+        assert_err_contains(
+            bad.validate(
+                &dtype,
+                bad.slice_stop - bad.slice_start,
+                &Validity::NonNullable,
+            ),
+            "invalid slice range 0..5 for 4 rows",
+        );
+
+        // Length mismatch against slice span.
+        assert_err_contains(
+            base.validate(&dtype, len - 1, &Validity::NonNullable),
+            "self.slice_stop - self.slice_start == len",
+        );
+
+        // Validity length mismatch.
+        let short_validity = Validity::Array(BoolArray::from_iter([true, false]).into_array());
+        assert_err_contains(
+            base.validate(&nullable_dtype, len, &short_validity),
+            "validity_len == self.unsliced_n_rows",
+        );
+
+        // chunk_metas count != metadata.chunks count.
+        let mut bad = base.clone();
+        bad.chunk_metas.pop();
+        assert_err_contains(
+            bad.validate(&dtype, len, &Validity::NonNullable),
+            "self.chunk_metas.len() == self.metadata.chunks.len()",
+        );
+
+        // pages count != total pages in metadata.
+        let mut bad = base.clone();
+        bad.pages.pop();
+        assert_err_contains(
+            bad.validate(&dtype, len, &Validity::NonNullable),
+            "page count does not match metadata",
+        );
+
+        // Empty page (n_values == 0).
+        let mut bad = base.clone();
+        bad.metadata.chunks[0].pages[0].n_values = 0;
+        assert_err_contains(
+            bad.validate(&dtype, len, &Validity::NonNullable),
+            "contains an empty page",
+        );
+
+        // Total n_values > unsliced_n_rows.
+        let mut bad = base.clone();
+        bad.metadata.chunks[0].pages[0].n_values = u32::try_from(len + 1)?;
+        assert_err_contains(
+            bad.validate(&dtype, len, &Validity::NonNullable),
+            "values for only 4 rows",
+        );
+
+        // Non-null validity requires n_values == unsliced_n_rows.
+        let mut bad = base.clone();
+        bad.metadata.chunks[0].pages[0].n_values -= 1;
+        assert_err_contains(
+            bad.validate(&dtype, len, &Validity::NonNullable),
+            "Pco value count must match the row count of a non-null array",
+        );
+
+        // All-invalid validity requires n_values == 0.
+        assert_err_contains(
+            base.validate(&nullable_dtype, len, &Validity::AllInvalid),
+            "Pco contains values for an all-null array",
+        );
+
         Ok(())
     }
 }

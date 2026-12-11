@@ -25,7 +25,6 @@ use vortex_session::VortexSession;
 use crate::dtype::DType;
 use crate::dtype::FieldNames;
 use crate::dtype::Nullability;
-use crate::dtype::PType;
 use crate::dtype::StructFields;
 use crate::dtype::UnionVariants;
 use crate::dtype::decimal::DecimalDType;
@@ -33,6 +32,20 @@ use crate::dtype::extension::ExtDTypeRef;
 use crate::dtype::extension::ExtId;
 use crate::dtype::extension::ForeignExtDType;
 use crate::dtype::session::DTypeSessionExt;
+
+impl<'de> Deserialize<'de> for DecimalDType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "DecimalDType")]
+        struct Fields {
+            precision: u8,
+            scale: i8,
+        }
+
+        let fields = Fields::deserialize(deserializer)?;
+        Self::try_new(fields.precision, fields.scale).map_err(de::Error::custom)
+    }
+}
 
 /// Serialize Nullability as a boolean
 impl Serialize for Nullability {
@@ -96,6 +109,13 @@ impl Serialize for DType {
             }
             DType::Utf8(n) => serializer.serialize_newtype_variant("DType", 4, "Utf8", n),
             DType::Binary(n) => serializer.serialize_newtype_variant("DType", 5, "Binary", n),
+            DType::FixedSizeBinary(size, n) => {
+                let mut state =
+                    serializer.serialize_tuple_variant("DType", 13, "FixedSizeBinary", 2)?;
+                state.serialize_field(size)?;
+                state.serialize_field(n)?;
+                state.end()
+            }
             DType::List(element_dtype, n) => {
                 let mut state = serializer.serialize_tuple_variant("DType", 6, "List", 2)?;
                 state.serialize_field(element_dtype.as_ref())?;
@@ -186,11 +206,31 @@ impl<'de> DeserializeSeed<'de> for DTypeSerde<'_, DType> {
             "List",
             "FixedSizeList",
             "Struct",
-            "Union",
-            "Variant",
             "Extension",
+            "Variant",
+            "Union",
             "Map",
+            "FixedSizeBinary",
         ];
+
+        #[derive(Deserialize)]
+        #[serde(variant_identifier)]
+        enum DTypeVariant {
+            Null,
+            Bool,
+            Primitive,
+            Decimal,
+            Utf8,
+            Binary,
+            List,
+            FixedSizeList,
+            Struct,
+            Extension,
+            Variant,
+            Union,
+            Map,
+            FixedSizeBinary,
+        }
 
         struct DTypeVisitor<'a> {
             session: &'a VortexSession,
@@ -207,61 +247,81 @@ impl<'de> DeserializeSeed<'de> for DTypeSerde<'_, DType> {
             where
                 A: EnumAccess<'de>,
             {
-                let (variant, access) = data.variant::<Cow<'_, str>>()?;
-                match variant.as_ref() {
-                    "Null" => {
+                let (variant, access) = data.variant::<DTypeVariant>()?;
+                match variant {
+                    DTypeVariant::Null => {
                         access.unit_variant()?;
                         Ok(DType::Null)
                     }
-                    "Bool" => {
+                    DTypeVariant::Bool => {
                         let n = access.newtype_variant()?;
                         Ok(DType::Bool(n))
                     }
-                    "Primitive" => {
-                        #[derive(Deserialize)]
-                        struct Fields(PType, Nullability);
-                        let Fields(ptype, n) = access.newtype_variant()?;
-                        Ok(DType::Primitive(ptype, n))
-                    }
-                    "Decimal" => {
-                        #[derive(Deserialize)]
-                        struct Fields(DecimalDType, Nullability);
-                        let Fields(decimal, n) = access.newtype_variant()?;
-                        Ok(DType::Decimal(decimal, n))
-                    }
-                    "Utf8" => {
+                    DTypeVariant::Primitive => access.tuple_variant(
+                        2,
+                        Tuple2Visitor::new(
+                            DType::Primitive,
+                            "Primitive tuple (ptype, nullability)",
+                        ),
+                    ),
+                    DTypeVariant::Decimal => access.tuple_variant(
+                        2,
+                        Tuple2Visitor::new(DType::Decimal, "Decimal tuple (decimal, nullability)"),
+                    ),
+                    DTypeVariant::Utf8 => {
                         let n = access.newtype_variant()?;
                         Ok(DType::Utf8(n))
                     }
-                    "Binary" => {
+                    DTypeVariant::Binary => {
                         let n = access.newtype_variant()?;
                         Ok(DType::Binary(n))
                     }
-                    "List" => access.newtype_variant_seed(ListFieldsSeed {
-                        session: self.session,
-                    }),
-                    "FixedSizeList" => access.newtype_variant_seed(FixedSizeListFieldsSeed {
-                        session: self.session,
-                    }),
-                    "Map" => access.newtype_variant_seed(MapFieldsSeed {
-                        session: self.session,
-                    }),
-                    "Struct" => access.newtype_variant_seed(StructFieldsSeed {
-                        session: self.session,
-                    }),
-                    "Union" => access.newtype_variant_seed(UnionFieldsSeed {
-                        session: self.session,
-                    }),
-                    "Variant" => {
+                    DTypeVariant::FixedSizeBinary => access.tuple_variant(
+                        2,
+                        Tuple2Visitor::new(
+                            DType::FixedSizeBinary,
+                            "FixedSizeBinary tuple (size, nullability)",
+                        ),
+                    ),
+                    DTypeVariant::List => access.tuple_variant(
+                        2,
+                        ListVisitor {
+                            session: self.session,
+                        },
+                    ),
+                    DTypeVariant::FixedSizeList => access.tuple_variant(
+                        3,
+                        FixedSizeListVisitor {
+                            session: self.session,
+                        },
+                    ),
+                    DTypeVariant::Map => access.tuple_variant(
+                        4,
+                        MapVisitor {
+                            session: self.session,
+                        },
+                    ),
+                    DTypeVariant::Struct => access.tuple_variant(
+                        2,
+                        StructVisitor {
+                            session: self.session,
+                        },
+                    ),
+                    DTypeVariant::Union => access.tuple_variant(
+                        2,
+                        UnionVisitor {
+                            session: self.session,
+                        },
+                    ),
+                    DTypeVariant::Variant => {
                         let n = access.newtype_variant()?;
                         Ok(DType::Variant(n))
                     }
-                    "Extension" => {
+                    DTypeVariant::Extension => {
                         let ext = access
                             .newtype_variant_seed(DTypeSerde::<ExtDTypeRef>::new(self.session))?;
                         Ok(DType::Extension(ext))
                     }
-                    _ => Err(de::Error::unknown_variant(&variant, VARIANTS)),
                 }
             }
         }
@@ -276,247 +336,189 @@ impl<'de> DeserializeSeed<'de> for DTypeSerde<'_, DType> {
     }
 }
 
-struct MapFieldsSeed<'a> {
+struct Tuple2Visitor<A, B, F> {
+    build: F,
+    expected: &'static str,
+    _marker: PhantomData<(A, B)>,
+}
+
+impl<A, B, F> Tuple2Visitor<A, B, F> {
+    fn new(build: F, expected: &'static str) -> Self {
+        Self {
+            build,
+            expected,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<'de, A, B, F> Visitor<'de> for Tuple2Visitor<A, B, F>
+where
+    A: Deserialize<'de>,
+    B: Deserialize<'de>,
+    F: FnOnce(A, B) -> DType,
+{
+    type Value = DType;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str(self.expected)
+    }
+
+    fn visit_seq<S>(self, mut seq: S) -> Result<Self::Value, S::Error>
+    where
+        S: SeqAccess<'de>,
+    {
+        let first = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+        let second = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+        Ok((self.build)(first, second))
+    }
+}
+
+struct MapVisitor<'a> {
     session: &'a VortexSession,
 }
 
-impl<'de> DeserializeSeed<'de> for MapFieldsSeed<'_> {
+impl<'de> Visitor<'de> for MapVisitor<'_> {
     type Value = DType;
 
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("Map tuple (key_dtype, value_dtype, keys_sorted, nullability)")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
     where
-        D: Deserializer<'de>,
+        A: SeqAccess<'de>,
     {
-        struct MapVisitor<'a> {
-            session: &'a VortexSession,
-        }
+        let key = seq
+            .next_element_seed(DTypeSerde::<DType>::new(self.session))?
+            .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+        let value = seq
+            .next_element_seed(DTypeSerde::<DType>::new(self.session))?
+            .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+        let keys_sorted = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+        let nullability = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(3, &self))?;
 
-        impl<'de> Visitor<'de> for MapVisitor<'_> {
-            type Value = DType;
-
-            fn expecting(&self, f: &mut Formatter) -> fmt::Result {
-                f.write_str("Map tuple (key_dtype, value_dtype, keys_sorted, nullability)")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let key = seq
-                    .next_element_seed(DTypeSerde::<DType>::new(self.session))?
-                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                let value = seq
-                    .next_element_seed(DTypeSerde::<DType>::new(self.session))?
-                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
-                let keys_sorted = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
-                let nullability = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(3, &self))?;
-
-                DType::map(key, value, keys_sorted, nullability)
-                    .map_err(|error| de::Error::custom(error.to_string()))
-            }
-        }
-
-        deserializer.deserialize_tuple(
-            4,
-            MapVisitor {
-                session: self.session,
-            },
-        )
+        DType::map(key, value, keys_sorted, nullability)
+            .map_err(|error| de::Error::custom(error.to_string()))
     }
 }
 
 // ============================================================================
-// Helper seeds for nested DType variants (with session)
+// Helper visitors for nested DType variants (with session)
 // ============================================================================
 
-struct ListFieldsSeed<'a> {
+struct ListVisitor<'a> {
     session: &'a VortexSession,
 }
 
-impl<'de> DeserializeSeed<'de> for ListFieldsSeed<'_> {
+impl<'de> Visitor<'de> for ListVisitor<'_> {
     type Value = DType;
 
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("List tuple (element_dtype, nullability)")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
     where
-        D: Deserializer<'de>,
+        A: SeqAccess<'de>,
     {
-        struct ListVisitor<'a> {
-            session: &'a VortexSession,
-        }
-
-        impl<'de> Visitor<'de> for ListVisitor<'_> {
-            type Value = DType;
-
-            fn expecting(&self, f: &mut Formatter) -> fmt::Result {
-                f.write_str("List tuple (element_dtype, nullability)")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let element_dtype = seq
-                    .next_element_seed(DTypeSerde::<DType>::new(self.session))?
-                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                let nullability = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
-                Ok(DType::List(Arc::new(element_dtype), nullability))
-            }
-        }
-
-        deserializer.deserialize_tuple(
-            2,
-            ListVisitor {
-                session: self.session,
-            },
-        )
+        let element_dtype = seq
+            .next_element_seed(DTypeSerde::<DType>::new(self.session))?
+            .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+        let nullability = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+        Ok(DType::List(Arc::new(element_dtype), nullability))
     }
 }
 
-struct FixedSizeListFieldsSeed<'a> {
+struct FixedSizeListVisitor<'a> {
     session: &'a VortexSession,
 }
 
-impl<'de> DeserializeSeed<'de> for FixedSizeListFieldsSeed<'_> {
+impl<'de> Visitor<'de> for FixedSizeListVisitor<'_> {
     type Value = DType;
 
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("FixedSizeList tuple (element_dtype, size, nullability)")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
     where
-        D: Deserializer<'de>,
+        A: SeqAccess<'de>,
     {
-        struct FixedSizeListVisitor<'a> {
-            session: &'a VortexSession,
-        }
-
-        impl<'de> Visitor<'de> for FixedSizeListVisitor<'_> {
-            type Value = DType;
-
-            fn expecting(&self, f: &mut Formatter) -> fmt::Result {
-                f.write_str("FixedSizeList tuple (element_dtype, size, nullability)")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let element_dtype = seq
-                    .next_element_seed(DTypeSerde::<DType>::new(self.session))?
-                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                let size = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
-                let nullability = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
-                Ok(DType::FixedSizeList(
-                    Arc::new(element_dtype),
-                    size,
-                    nullability,
-                ))
-            }
-        }
-
-        deserializer.deserialize_tuple(
-            3,
-            FixedSizeListVisitor {
-                session: self.session,
-            },
-        )
+        let element_dtype = seq
+            .next_element_seed(DTypeSerde::<DType>::new(self.session))?
+            .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+        let size = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+        let nullability = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+        Ok(DType::FixedSizeList(
+            Arc::new(element_dtype),
+            size,
+            nullability,
+        ))
     }
 }
 
-struct StructFieldsSeed<'a> {
+struct StructVisitor<'a> {
     session: &'a VortexSession,
 }
 
-impl<'de> DeserializeSeed<'de> for StructFieldsSeed<'_> {
+impl<'de> Visitor<'de> for StructVisitor<'_> {
     type Value = DType;
 
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("Struct tuple (fields, nullability)")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
     where
-        D: Deserializer<'de>,
+        A: SeqAccess<'de>,
     {
-        struct StructVisitor<'a> {
-            session: &'a VortexSession,
-        }
-
-        impl<'de> Visitor<'de> for StructVisitor<'_> {
-            type Value = DType;
-
-            fn expecting(&self, f: &mut Formatter) -> fmt::Result {
-                f.write_str("Struct tuple (fields, nullability)")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let fields = seq
-                    .next_element_seed(DTypeSerde::<StructFields>::new(self.session))?
-                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                let nullability = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
-                Ok(DType::Struct(fields, nullability))
-            }
-        }
-
-        deserializer.deserialize_tuple(
-            2,
-            StructVisitor {
-                session: self.session,
-            },
-        )
+        let fields = seq
+            .next_element_seed(DTypeSerde::<StructFields>::new(self.session))?
+            .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+        let nullability = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+        Ok(DType::Struct(fields, nullability))
     }
 }
 
-struct UnionFieldsSeed<'a> {
+struct UnionVisitor<'a> {
     session: &'a VortexSession,
 }
 
-impl<'de> DeserializeSeed<'de> for UnionFieldsSeed<'_> {
+impl<'de> Visitor<'de> for UnionVisitor<'_> {
     type Value = DType;
 
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("Union tuple (variants, nullability)")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
     where
-        D: Deserializer<'de>,
+        A: SeqAccess<'de>,
     {
-        struct UnionVisitor<'a> {
-            session: &'a VortexSession,
-        }
-
-        impl<'de> Visitor<'de> for UnionVisitor<'_> {
-            type Value = DType;
-
-            fn expecting(&self, f: &mut Formatter) -> fmt::Result {
-                f.write_str("Union tuple (variants, nullability)")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let variants = seq
-                    .next_element_seed(DTypeSerde::<UnionVariants>::new(self.session))?
-                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                let nullability = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
-                Ok(DType::Union(variants, nullability))
-            }
-        }
-
-        deserializer.deserialize_tuple(
-            2,
-            UnionVisitor {
-                session: self.session,
-            },
-        )
+        let variants = seq
+            .next_element_seed(DTypeSerde::<UnionVariants>::new(self.session))?
+            .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+        let nullability = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+        Ok(DType::Union(variants, nullability))
     }
 }
 
@@ -538,6 +540,24 @@ impl<'de> DeserializeSeed<'de> for DTypeSerde<'_, UnionVariants> {
 
             fn expecting(&self, f: &mut Formatter) -> fmt::Result {
                 f.write_str("struct UnionVariants")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let names: FieldNames = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let dtypes = seq
+                    .next_element_seed(DTypeSerde::<Vec<DType>>::new(self.session))?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                let type_ids: Vec<u8> = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+
+                UnionVariants::try_new(names, dtypes, type_ids)
+                    .map_err(|e| de::Error::custom(e.to_string()))
             }
 
             fn visit_map<V>(self, mut map: V) -> Result<Self::Value, V::Error>
@@ -604,6 +624,13 @@ impl<'de> DeserializeSeed<'de> for DTypeSerde<'_, StructFields> {
     {
         const FIELDS: &[&str] = &["names", "dtypes"];
 
+        fn build_struct_fields<E: de::Error>(
+            names: FieldNames,
+            dtypes: Vec<DType>,
+        ) -> Result<StructFields, E> {
+            StructFields::try_new(names, dtypes).map_err(|e| de::Error::custom(e.to_string()))
+        }
+
         struct StructFieldsInnerVisitor<'a> {
             session: &'a VortexSession,
         }
@@ -613,6 +640,20 @@ impl<'de> DeserializeSeed<'de> for DTypeSerde<'_, StructFields> {
 
             fn expecting(&self, f: &mut Formatter) -> fmt::Result {
                 f.write_str("struct StructFields")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let names: FieldNames = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let dtypes = seq
+                    .next_element_seed(DTypeSerde::<Vec<DType>>::new(self.session))?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+
+                build_struct_fields(names, dtypes)
             }
 
             fn visit_map<V>(self, mut map: V) -> Result<Self::Value, V::Error>
@@ -647,7 +688,7 @@ impl<'de> DeserializeSeed<'de> for DTypeSerde<'_, StructFields> {
                 let names = names.ok_or_else(|| de::Error::missing_field("names"))?;
                 let dtypes = dtypes.ok_or_else(|| de::Error::missing_field("dtypes"))?;
 
-                Ok(StructFields::new(names, dtypes))
+                build_struct_fields(names, dtypes)
             }
         }
 
@@ -745,6 +786,23 @@ impl<'de> DeserializeSeed<'de> for DTypeSerde<'_, ExtDTypeRef> {
                 f.write_str("struct ExtDType")
             }
 
+            fn visit_seq<A>(self, mut seq: A) -> Result<ExtDTypeRef, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let id: Arc<str> = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let storage_dtype = seq
+                    .next_element_seed(DTypeSerde::<DType>::new(self.session))?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                let metadata: Vec<u8> = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+
+                deserialize_ext_dtype(self.session, &id, storage_dtype, metadata)
+            }
+
             fn visit_map<V>(self, mut map: V) -> Result<ExtDTypeRef, V::Error>
             where
                 V: MapAccess<'de>,
@@ -781,32 +839,42 @@ impl<'de> DeserializeSeed<'de> for DTypeSerde<'_, ExtDTypeRef> {
                 }
 
                 let id = id.ok_or_else(|| de::Error::missing_field("id"))?;
-                #[expect(clippy::disallowed_methods, reason = "interning a dynamic id")]
-                let id = ExtId::new(&id);
                 let storage_dtype =
                     storage_dtype.ok_or_else(|| de::Error::missing_field("storage_dtype"))?;
                 let metadata = metadata.ok_or_else(|| de::Error::missing_field("metadata"))?;
 
-                if let Some(vtable) = self.session.dtypes().registry().get(&id) {
-                    vtable.deserialize(&metadata, storage_dtype).map_err(|e| {
-                        de::Error::custom(format!(
-                            "failed to deserialize extension dtype {}: {}",
-                            id, e
-                        ))
-                    })
-                } else if self.session.allows_unknown() {
-                    ForeignExtDType::from_parts(id, metadata, storage_dtype).map_err(|e| {
-                        de::Error::custom(format!(
-                            "failed to deserialize unknown extension dtype: {}",
-                            e
-                        ))
-                    })
-                } else {
-                    Err(de::Error::custom(format!(
-                        "unknown extension dtype id: {}",
-                        id
-                    )))
-                }
+                deserialize_ext_dtype(self.session, &id, storage_dtype, metadata)
+            }
+        }
+
+        fn deserialize_ext_dtype<E: de::Error>(
+            session: &VortexSession,
+            id: &str,
+            storage_dtype: DType,
+            metadata: Vec<u8>,
+        ) -> Result<ExtDTypeRef, E> {
+            #[expect(clippy::disallowed_methods, reason = "interning a dynamic id")]
+            let id = ExtId::new(id);
+
+            if let Some(vtable) = session.dtypes().registry().get(&id) {
+                vtable.deserialize(&metadata, storage_dtype).map_err(|e| {
+                    de::Error::custom(format!(
+                        "failed to deserialize extension dtype {}: {}",
+                        id, e
+                    ))
+                })
+            } else if session.allows_unknown() {
+                ForeignExtDType::from_parts(id, metadata, storage_dtype).map_err(|e| {
+                    de::Error::custom(format!(
+                        "failed to deserialize unknown extension dtype: {}",
+                        e
+                    ))
+                })
+            } else {
+                Err(de::Error::custom(format!(
+                    "unknown extension dtype id: {}",
+                    id
+                )))
             }
         }
 

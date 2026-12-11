@@ -14,8 +14,10 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::List;
+use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListView;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::list::ListArrayExt;
@@ -26,11 +28,12 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::matcher::Matcher;
-use vortex_array::scalar_fn::fns::operators::Operator;
+use vortex_array::scalar::NumericOperator;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_io::session::RuntimeSessionExt;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::LayoutRef;
@@ -42,14 +45,14 @@ use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::layouts::list::ListLayout;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
-use crate::sequence::SequenceId;
 use crate::sequence::SequencePointer;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStream;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
 /// Item carried on each child sub-stream: a sequenced, materialized chunk.
-type ChildChunk = VortexResult<(SequenceId, ArrayRef)>;
+type ChildChunk = VortexResult<SequentialChunk>;
 
 /// Strategy for writing list-typed arrays, with a fallback for non-list dtypes.
 ///
@@ -168,6 +171,9 @@ impl LayoutStrategy for ListLayoutStrategy {
             (None, None)
         };
 
+        // Stored elements of null or absent lists are preserved physically while each child
+        // stream carries its derived `Definedness` so downstream statistics track logical
+        // reachability without copying or dropping elements.
         // Transpose the list column into its child sub-streams and rebase offsets to global
         // positions. Kept joined with the child writers below so producer errors surface rather
         // than being hidden as an early channel close.
@@ -229,11 +235,26 @@ impl LayoutStrategy for ListLayoutStrategy {
 /// sub-streams, rebasing each chunk's local `offsets` to global `u64` positions so the single
 /// `offsets` child indexes into the concatenated `elements` child.
 ///
+/// The elements are written as they are stored, including the elements of null lists. A reader
+/// never sees those elements, so the elements' definedness marks them as not present (see
+/// [`Definedness::list_elements`]) and aggregates skip them. Here the null list in row 1 owns the
+/// element `999`:
+///
+/// ```text
+/// list validity:     [valid,    null,   valid]
+/// stored lists:      [[10, 11], [999],  [30] ]
+/// stored elements:   [10, 11, 999, 30]
+/// present elements:  [T,  T,  F,   T ]
+/// ```
+///
+/// The elements' statistics are then min 10, max 30 and null count 0. Aggregating the stored
+/// elements would report max 999, and reading `999` as null would report null count 1.
+///
 /// `first_chunk` establishes nonempty input; `stream` contains the remaining chunks.
 /// `validity_tx` is `Some` exactly when the list is nullable. Errors surface to the caller, which
 /// joins this against the child writers, rather than being hidden as an early channel close.
 async fn transpose_list_column(
-    first_chunk: (SequenceId, ArrayRef),
+    first_chunk: SequentialChunk,
     stream: SendableSequentialStream,
     session: VortexSession,
     elements_tx: Sender<ChildChunk>,
@@ -245,14 +266,16 @@ async fn transpose_list_column(
     let mut first = true;
     let mut chunks = futures::stream::iter([Ok(first_chunk)]).chain(stream);
     while let Some(chunk) = chunks.next().await {
-        let (sequence_id, array) = chunk?;
+        let (sequence_id, array, defined) = chunk?.into_parts();
         let mut sp = sequence_id.descend();
+        let list = canonicalize_to_list(array, &mut exec_ctx)?;
+        let elements_definedness = defined.list_elements(&list, &mut exec_ctx)?;
         let ListDataParts {
             elements,
             offsets,
             validity,
             ..
-        } = canonicalize_to_list_parts(array, &mut exec_ctx)?;
+        } = list.into_data_parts();
         let n_elements = elements.len() as u64;
         let row_count = offsets.len().saturating_sub(1);
         let offsets = global_offsets(offsets, element_base, first, &mut exec_ctx)?;
@@ -260,10 +283,17 @@ async fn transpose_list_column(
         first = false;
 
         if elements_tx
-            .send(Ok((sp.advance(), elements)))
+            .send(SequentialChunk::try_new(
+                sp.advance(),
+                elements,
+                elements_definedness,
+            ))
             .await
             .is_err()
-            || offsets_tx.send(Ok((sp.advance(), offsets))).await.is_err()
+            || offsets_tx
+                .send(Ok(SequentialChunk::fully_defined(sp.advance(), offsets)))
+                .await
+                .is_err()
         {
             vortex_bail!("list child writer finished before all chunks were sent");
         }
@@ -271,8 +301,15 @@ async fn transpose_list_column(
             let validity = validity
                 .execute_mask(row_count, &mut exec_ctx)?
                 .into_array();
+            // The validity column is absent where the lists are absent.
+            let validity_definedness =
+                Definedness::try_new(defined.present().clone(), Mask::new_true(defined.len()))?;
             if validity_tx
-                .send(Ok((sp.advance(), validity)))
+                .send(SequentialChunk::try_new(
+                    sp.advance(),
+                    validity,
+                    validity_definedness,
+                ))
                 .await
                 .is_err()
             {
@@ -283,11 +320,8 @@ async fn transpose_list_column(
     Ok(())
 }
 
-/// Canonicalize a list-dtype array into [`ListDataParts`].
-fn canonicalize_to_list_parts(
-    array: ArrayRef,
-    exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<ListDataParts> {
+/// Canonicalize a list-dtype array into a [`ListArray`].
+fn canonicalize_to_list(array: ArrayRef, exec_ctx: &mut ExecutionCtx) -> VortexResult<ListArray> {
     let canonical = array.execute_until::<AnyList>(exec_ctx)?;
     let list = if let Some(list) = canonical.as_opt::<List>() {
         list.into_owned()
@@ -298,7 +332,7 @@ fn canonicalize_to_list_parts(
     };
     // Sliced lists can retain unused elements, and rebuilding a list view can leave a lazy
     // elements slice. Normalize both before passing their children to serializing strategies.
-    Ok(list.reset_offsets(false, exec_ctx)?.into_data_parts())
+    list.reset_offsets(false, exec_ctx)
 }
 
 /// Rebase a chunk's local `offsets` into global `u64` positions for the whole-column `offsets`
@@ -317,7 +351,7 @@ fn global_offsets(
         widened
     } else {
         let base = ConstantArray::new(element_base, widened.len()).into_array();
-        widened.binary(base, Operator::Add)?
+        widened.numeric(base, NumericOperator::Add)?
     };
     let based = if first {
         based
@@ -341,20 +375,28 @@ impl Matcher for AnyList {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::sync::LazyLock;
 
     use futures::stream;
     use rstest::rstest;
+    use vortex_aggregates::max::Max;
+    use vortex_aggregates::min::Min;
+    use vortex_aggregates::null_count::NullCount;
     use vortex_array::ArrayContext;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::AggregateFnVTableExt;
+    use vortex_array::aggregate_fn::EmptyOptions;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
+    use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSession;
     use vortex_session::VortexSession;
 
@@ -362,12 +404,18 @@ mod tests {
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::table::TableStrategy;
+    use crate::layouts::zoned::Zoned;
+    use crate::layouts::zoned::writer::ZonedLayoutOptions;
+    use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::segments::TestSegments;
+    use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
     use crate::session::LayoutSession;
     use crate::test::FailingStrategy;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    use crate::test::new_session;
+    use crate::test::read_zone_stats;
 
     fn layout_test_session() -> VortexSession {
         VortexSession::empty()
@@ -417,6 +465,153 @@ mod tests {
         )
         .unwrap()
         .into_array()
+    }
+
+    fn zoned_leaf() -> Arc<dyn LayoutStrategy> {
+        Arc::new(ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions {
+                block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
+                ..Default::default()
+            },
+        ))
+    }
+
+    /// Write `array` through `strategy` on a single-threaded runtime, returning the layout and the
+    /// segments it was written to.
+    fn write_blocking<S: LayoutStrategy>(
+        strategy: S,
+        array: ArrayRef,
+    ) -> VortexResult<(LayoutRef, Arc<TestSegments>)> {
+        let (ptr, eof) = SequenceId::root().split();
+        let stream = array.to_array_stream().sequenced(ptr);
+        let segments = Arc::new(TestSegments::default());
+        let segments2 = Arc::clone(&segments);
+        let layout = block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            strategy
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    segments2,
+                    stream,
+                    eof,
+                    &session,
+                )
+                .await
+        })?;
+        Ok((layout, segments))
+    }
+
+    /// The per-zone minimum and maximum of a zoned elements layout.
+    fn zone_bounds(
+        elements: &LayoutRef,
+        segments: &Arc<TestSegments>,
+    ) -> VortexResult<(ArrayRef, ArrayRef)> {
+        assert!(elements.is::<Zoned>(), "{elements} has no zone map");
+        Ok((
+            read_zone_stats(elements, segments, &Min.bind(Default::default()))?,
+            read_zone_stats(elements, segments, &Max.bind(Default::default()))?,
+        ))
+    }
+
+    /// The elements of a null list are stored but absent, so the elements' zone map covers only
+    /// the elements of valid lists, and does not count the null list's null element.
+    #[test]
+    fn elements_of_null_lists_are_absent() -> VortexResult<()> {
+        let list = ListArray::try_new(
+            PrimitiveArray::from_option_iter([Some(1i32), Some(100), None, Some(2), Some(3)])
+                .into_array(),
+            buffer![0u32, 1, 3, 5].into_array(),
+            Validity::from_iter([true, false, true]),
+            &mut SESSION.create_execution_ctx(),
+        )?
+        .into_array();
+
+        let (layout, segments) = write_blocking(
+            ListLayoutStrategy::default().with_elements(zoned_leaf()),
+            list,
+        )?;
+
+        // The elements are stored unchanged, in zones `[1, 100, null]` and `[2, 3]`. In the first
+        // zone, only `1` is present.
+        let elements = &layout.children()?[0];
+        assert_eq!(elements.row_count(), 5);
+        let (min, max) = zone_bounds(elements, &segments)?;
+        let null_count = read_zone_stats(elements, &segments, &NullCount.bind(EmptyOptions))?;
+        let mut ctx = new_session().create_execution_ctx();
+        assert_arrays_eq!(
+            min,
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2)]),
+            &mut ctx
+        );
+        assert_arrays_eq!(
+            max,
+            PrimitiveArray::from_option_iter([Some(1i32), Some(3)]),
+            &mut ctx
+        );
+        assert_arrays_eq!(
+            null_count,
+            PrimitiveArray::from_option_iter([Some(0u64), Some(0)]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    /// A list zoned in its outer-row space under a nullable struct hands the struct's definedness on
+    /// to the list writer, whose elements' zone map covers only the elements of the struct's valid
+    /// rows.
+    #[test]
+    fn list_under_nullable_struct_aggregates_elements_of_valid_rows() -> VortexResult<()> {
+        let list = ListArray::try_new(
+            buffer![1i32, 60, 50, 2].into_array(),
+            buffer![0u32, 1, 3, 4].into_array(),
+            Validity::NonNullable,
+            &mut SESSION.create_execution_ctx(),
+        )?;
+        let array = StructArray::try_from_iter_with_validity(
+            [("l", list.into_array())],
+            Validity::from_iter([true, false, true]),
+        )?
+        .into_array();
+
+        let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+        let strategy = TableStrategy::new(Arc::clone(&flat), Arc::clone(&flat))
+            .with_list_layout_factory(move |list_layout: ListLayoutStrategy| {
+                Arc::new(ZonedStrategy::new(
+                    list_layout.with_elements(zoned_leaf()),
+                    Arc::clone(&flat),
+                    ZonedLayoutOptions {
+                        block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
+                        ..Default::default()
+                    },
+                )) as Arc<dyn LayoutStrategy>
+            });
+        let (layout, segments) = write_blocking(strategy, array)?;
+
+        // Skip the struct's validity child, then the list's zone map to reach the list layout.
+        let list_layout = Arc::clone(&layout.children()?[1]);
+        let list_layout = if list_layout.is::<Zoned>() {
+            Arc::clone(&list_layout.children()?[0])
+        } else {
+            list_layout
+        };
+        // The list in the struct's null row keeps its 60 and 50, but they are absent. The elements
+        // are in zones `[1, 60, 50]` and `[2]`.
+        assert_eq!(list_layout.children()?[0].row_count(), 4);
+        let (min, max) = zone_bounds(&list_layout.children()?[0], &segments)?;
+        let mut ctx = new_session().create_execution_ctx();
+        assert_arrays_eq!(
+            min,
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2)]),
+            &mut ctx
+        );
+        assert_arrays_eq!(
+            max,
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2)]),
+            &mut ctx
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -470,7 +665,7 @@ mod tests {
     ) -> VortexResult<()> {
         let segments = Arc::new(TestSegments::default());
         let (_, eof) = SequenceId::root().split();
-        let empty = stream::empty::<VortexResult<(SequenceId, ArrayRef)>>().boxed();
+        let empty = stream::empty::<VortexResult<SequentialChunk>>().boxed();
         let stream = SequentialStreamAdapter::new(i32_list_dtype(nullable), empty).sendable();
         let session = layout_test_session();
 

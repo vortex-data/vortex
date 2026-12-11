@@ -6,118 +6,123 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use itertools::Itertools;
+use futures::future::try_join_all;
 use tracing::trace;
 use vortex_array::ArrayRef;
 use vortex_array::MaskFuture;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
-use vortex_array::expr::BoundExpression;
 use vortex_buffer::BitBufferMut;
-use vortex_error::VortexError;
 use vortex_error::VortexResult;
-use vortex_error::vortex_ensure;
-use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
+use vortex_expr::BoundExpression;
+use vortex_expr::Expression;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::Layout;
 use crate::LayoutReader;
+use crate::LayoutReaderContext;
 use crate::LayoutReaderRef;
 use crate::LazyReaderChildren;
 use crate::RowSplits;
 use crate::SplitRange;
 use crate::VTable;
-use crate::layouts::zoned::ZonedData;
 use crate::layouts::zoned::pruning::PruningState;
+use crate::layouts::zoned::spec::ZoneMapSpec;
 use crate::segments::SegmentSource;
 
 pub struct ZonedReader {
     dtype: DType,
     row_count: u64,
-    zone_len: usize,
     name: Arc<str>,
     lazy_children: Arc<LazyReaderChildren>,
-    pruning: PruningState,
+    /// The pruning state of each zone map the reader prunes with, in child order.
+    pruning: Vec<PruningState>,
 }
 
 impl ZonedReader {
-    pub(super) fn try_new<V>(
-        layout: Layout<V>,
-        zone_count: usize,
+    /// Creates the reader of `layout`, whose child `i + 1` holds zone map `i` of `zone_maps` once
+    /// it is read through `zones_projection`.
+    ///
+    /// The reader prunes with every zone map that is [readable](ZoneMapSpec::is_readable). A
+    /// layout with none has nothing to prune with, so its reader is the reader of its data child.
+    pub(super) fn new_reader<V: VTable>(
+        layout: &Layout<V>,
+        zone_maps: &[ZoneMapSpec],
+        zones_projection: &Expression,
         name: Arc<str>,
         segment_source: Arc<dyn SegmentSource>,
-        session: VortexSession,
-        ctx: crate::LayoutReaderContext,
-    ) -> VortexResult<Self>
-    where
-        V: VTable<LayoutData = ZonedData>,
-    {
-        let aggregate_fns = layout.aggregate_fns();
-        let dtypes = vec![layout.dtype().clone(), layout.stats_table_dtype.clone()];
-        let names = vec![Arc::clone(&name), format!("{}.zones", name).into()];
+        session: &VortexSession,
+        ctx: &LayoutReaderContext,
+    ) -> VortexResult<LayoutReaderRef> {
+        if !zone_maps.iter().any(ZoneMapSpec::is_readable) {
+            return layout
+                .slot(0)?
+                .ok_or_else(|| vortex_err!("Zoned layout has no data child"))?
+                .new_reader(name, segment_source, session, ctx);
+        }
+
+        let mut dtypes = Vec::with_capacity(1 + zone_maps.len());
+        let mut names = Vec::with_capacity(1 + zone_maps.len());
+        dtypes.push(layout.dtype().clone());
+        names.push(Arc::clone(&name));
+        for zones_child in 1..=zone_maps.len() {
+            dtypes.push(V::child_dtype(layout, zones_child)?);
+            names.push(format!("{name}.{}", V::child_type(layout, zones_child).name()).into());
+        }
         let lazy_children = Arc::new(LazyReaderChildren::new(
             Arc::clone(layout.children()),
             dtypes,
             names,
-            Arc::clone(&segment_source),
+            segment_source,
             session.clone(),
-            ctx,
+            ctx.clone(),
         ));
-        let dtype = layout.dtype().clone();
-        let row_count = layout.row_count();
-        let zone_len = layout.zone_len;
 
-        // A zone count that disagrees with `row_count` / `zone_len` would index past the mask.
-        vortex_ensure!(
-            zone_len > 0,
-            "zoned layout reader requires a non-zero zone length"
-        );
-        let expected_zones = row_count.div_ceil(zone_len as u64);
-        vortex_ensure_eq!(
-            zone_count as u64,
-            expected_zones,
-            "zoned layout zone count must cover {row_count} rows of {zone_len}-row zones"
-        );
+        let mut pruning = Vec::with_capacity(zone_maps.len());
+        for (idx, zone_map) in zone_maps.iter().enumerate() {
+            if zone_map.is_readable() {
+                pruning.push(PruningState::try_new(
+                    layout,
+                    zone_map,
+                    idx + 1,
+                    zones_projection.clone(),
+                    Arc::clone(&lazy_children),
+                    session.clone(),
+                )?);
+            }
+        }
 
-        Ok(Self {
-            pruning: PruningState::new(
-                layout,
-                zone_count,
-                aggregate_fns,
-                Arc::clone(&lazy_children),
-                session,
-            ),
-            dtype,
-            row_count,
-            zone_len,
+        Ok(Arc::new(Self {
+            pruning,
+            dtype: layout.dtype().clone(),
+            row_count: layout.row_count(),
             name,
             lazy_children,
-        })
+        }))
     }
 
     fn data_child(&self) -> VortexResult<&LayoutReaderRef> {
         self.lazy_children.get(0)
     }
+}
 
-    /// Get the range of zone IDs containing a row range.
-    pub(crate) fn zone_range(&self, row_range: &Range<u64>) -> Range<u64> {
-        // Callers rely on `zone_len > 0`. `new_reader` never constructs a `ZonedReader` for a
-        // zero-length zone map (it reads the data child directly), so this holds by construction.
-        debug_assert!(self.zone_len > 0, "zone_len must be > 0");
-
-        let zone_len_u64 = self.zone_len as u64;
-        let zone_start = row_range.start / zone_len_u64;
-        let zone_end = row_range.end.div_ceil(zone_len_u64);
-        zone_start..zone_end
+/// Returns the rows of `row_range` that lie in zones which `pruned_zones` does not prune.
+///
+/// `pruned_zones` has one value for each zone of `zone_len` rows.
+fn kept_rows(pruned_zones: &Mask, zone_len: u64, row_range: &Range<u64>) -> VortexResult<Mask> {
+    let mut kept = BitBufferMut::with_capacity(usize::try_from(row_range.end - row_range.start)?);
+    for zone in row_range.start / zone_len..row_range.end.div_ceil(zone_len) {
+        // The part of the zone that lies in the row range.
+        let start = zone.saturating_mul(zone_len).max(row_range.start);
+        let end = (zone + 1).saturating_mul(zone_len).min(row_range.end);
+        kept.append_n(
+            !pruned_zones.value(usize::try_from(zone)?),
+            usize::try_from(end - start)?,
+        );
     }
-
-    /// Get the row index for the first row in a zone with the given `zone_index`.
-    pub(crate) fn first_row_offset(&self, zone_idx: u64) -> u64 {
-        zone_idx
-            .saturating_mul(self.zone_len as u64)
-            .min(self.row_count)
-    }
+    Ok(Mask::from(kept.freeze()))
 }
 
 impl LayoutReader for ZonedReader {
@@ -154,53 +159,57 @@ impl LayoutReader for ZonedReader {
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
         trace!("Stats pruning evaluation: {} - {}", &self.name, expr);
+        // No row is left to prune, so neither the zone table nor the data child is needed.
+        if mask.all_false() {
+            return Ok(MaskFuture::ready(mask));
+        }
+
         let data_eval = self
             .data_child()?
             .pruning_evaluation(row_range, expr, mask.clone())?;
 
-        let Some(pruning_mask_future) = self.pruning.pruning_mask_future(expr.clone()) else {
+        // Every zone map that can prune `expr` is asked for here, which registers the reads of
+        // their tables before any is polled, so the segment source can coalesce them.
+        let pruning: Vec<_> = self
+            .pruning
+            .iter()
+            .filter_map(|pruning| Some((pruning.zone_len(), pruning.pruning_futures(expr)?)))
+            .collect();
+        if pruning.is_empty() {
             trace!("Stats pruning evaluation: not prune-able {expr}");
             return Ok(data_eval);
-        };
-
-        let row_count = row_range.end - row_range.start;
-        let zone_range = self.zone_range(row_range);
-        let zone_lengths: Vec<_> = zone_range
-            .clone()
-            .map(|zone_idx| {
-                // Figure out the range in the mask that corresponds to the zone
-                let start = usize::try_from(
-                    self.first_row_offset(zone_idx)
-                        .saturating_sub(row_range.start),
-                )?;
-                let end = usize::try_from(
-                    self.first_row_offset(zone_idx + 1)
-                        .saturating_sub(row_range.start)
-                        .min(row_count),
-                )?;
-                Ok::<_, VortexError>(end - start)
-            })
-            .try_collect()?;
+        }
 
         let name = Arc::clone(&self.name);
         let expr = expr.clone();
+        let row_range = row_range.clone();
 
         Ok(MaskFuture::new(mask.len(), async move {
             trace!("Invoking stats pruning evaluation {}: {}", name, expr);
 
-            let pruning_mask = pruning_mask_future.await?.mask()?;
-
-            let mut builder = BitBufferMut::with_capacity(mask.len());
-            for (zone_idx, &zone_length) in zone_range.clone().zip_eq(&zone_lengths) {
-                builder.append_n(!pruning_mask.value(usize::try_from(zone_idx)?), zone_length);
-            }
-
-            let stats_mask = Mask::from(builder.freeze());
-            assert_eq!(stats_mask.len(), mask.len(), "Mask length mismatch");
-
-            // Intersect the masks.
             let mask_density = mask.density();
-            let mut stats_mask = mask.bitand(&stats_mask);
+            let mut stats_mask = mask;
+
+            // The tables that are not read yet are read at once, rather than one round trip
+            // after another.
+            let unread = pruning
+                .iter()
+                .map(|(_, futures)| &futures.zone_map)
+                .filter(|zone_map| zone_map.peek().is_none())
+                .cloned();
+            try_join_all(unread).await?;
+
+            // Keep a row only if no zone map prunes it. Once every row is pruned, the zone maps
+            // that are left are not evaluated.
+            for (zone_len, futures) in pruning {
+                if stats_mask.all_false() {
+                    break;
+                }
+                let pruned_zones = futures.result.await?.mask()?;
+                let kept = kept_rows(&pruned_zones, zone_len, &row_range)?;
+                assert_eq!(kept.len(), stats_mask.len(), "Mask length mismatch");
+                stats_mask = stats_mask.bitand(&kept);
+            }
 
             // Forward to data child for further pruning.
             if !stats_mask.all_false() {
@@ -247,7 +256,13 @@ mod test {
     use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
+    use futures::FutureExt;
+    use futures::StreamExt;
+    use futures::future;
+    use futures::join;
     use rstest::fixture;
     use rstest::rstest;
     use vortex_array::ArrayContext;
@@ -257,37 +272,46 @@ mod test {
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
-    use vortex_array::expr::gt;
-    use vortex_array::expr::is_not_null;
-    use vortex_array::expr::lit;
-    use vortex_array::expr::root;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::stats::Stat;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
+    use vortex_expr::and;
+    use vortex_expr::gt;
+    use vortex_expr::gt_eq;
+    use vortex_expr::is_not_null;
+    use vortex_expr::lit;
+    use vortex_expr::lt;
+    use vortex_expr::root;
     use vortex_io::runtime::Handle;
     use vortex_io::runtime::single::block_on;
+    use vortex_io::segments::SegmentFuture;
+    use vortex_io::segments::SegmentId;
     use vortex_io::session::RuntimeSession;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
 
-    use crate::LayoutBuildContext;
     use crate::LayoutRef;
     use crate::LayoutStrategy;
-    use crate::VTable;
-    use crate::children::OwnedLayoutChildren;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
+    use crate::layouts::flat::FlatLayout;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
-    use crate::layouts::zoned::LegacyStats;
-    use crate::layouts::zoned::LegacyStatsLayoutEncoding;
-    use crate::layouts::zoned::LegacyStatsMetadata;
-    use crate::layouts::zoned::ZoneMapSchema;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::ZonedLayout;
+    use crate::layouts::zoned::reader::ZonedReader;
+    use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
+    use crate::plan::physical::Zoned as ZonedPlanEncoding;
+    use crate::scan::metrics::ScanUsage;
+    use crate::scan::scan_builder::ScanBuilder;
     use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
@@ -458,81 +482,6 @@ mod test {
         })
     }
 
-    #[rstest]
-    #[case::zero_zone_len(0, [true; 9])]
-    #[case::zoned_reader(
-        3,
-        [false, false, false, false, false, false, true, true, true]
-    )]
-    fn test_legacy_zoned_reader(
-        #[from(stats_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
-        #[case] zone_len: u32,
-        #[case] expected: [bool; 9],
-    ) -> VortexResult<()> {
-        let zoned_layout = layout.as_::<Zoned>();
-        let children = OwnedLayoutChildren::layout_children(vec![
-            layout
-                .slot(0)?
-                .vortex_expect("ZonedLayout always has a data child"),
-            layout
-                .slot(1)?
-                .vortex_expect("ZonedLayout always has a stats child"),
-        ]);
-        let session = VortexSession::empty();
-        let read_ctx = ReadContext::new([]);
-        let build_ctx = LayoutBuildContext {
-            session: &session,
-            array_read_ctx: &read_ctx,
-        };
-        let legacy_layout = <LegacyStats as VTable>::build(
-            &LegacyStatsLayoutEncoding,
-            layout.dtype(),
-            layout.row_count(),
-            &LegacyStatsMetadata {
-                zone_len,
-                zone_map_schema: zoned_layout.zone_map_schema.clone(),
-            },
-            vec![],
-            children.as_ref(),
-            &build_ctx,
-        )?
-        .into_layout();
-
-        block_on(|handle| async {
-            let row_count = legacy_layout.row_count();
-            let session = session_with_handle(handle);
-            let reader =
-                legacy_layout.new_reader("".into(), segments, &session, &Default::default())?;
-
-            let expr = gt(root(), lit(7)).bind(reader.dtype())?;
-            let result = reader
-                .pruning_evaluation(
-                    &(0..row_count),
-                    &expr,
-                    Mask::new_true(row_count.try_into().unwrap()),
-                )?
-                .await?;
-
-            assert_eq!(result, Mask::from_iter(expected));
-
-            let root = root().bind(reader.dtype())?;
-            let projected = reader
-                .projection_evaluation(
-                    &(0..row_count),
-                    &root,
-                    MaskFuture::new_true(row_count.try_into().unwrap()),
-                )?
-                .await?;
-            let mut ctx = SESSION.create_execution_ctx();
-            assert_arrays_eq!(
-                projected,
-                buffer![1i32, 2, 3, 4, 5, 6, 7, 8, 9].into_array(),
-                &mut ctx
-            );
-            Ok(())
-        })
-    }
-
     /// A zone map whose zone count disagrees with `row_count` / `zone_len` is
     /// rejected on open. The fixture has 9 rows and 3 zones, so zone lengths 2 and 5 are invalid.
     #[rstest]
@@ -543,15 +492,11 @@ mod test {
         #[from(stats_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
         #[case] zone_len: usize,
     ) {
-        let zoned = layout.as_::<Zoned>();
-        let ZoneMapSchema::AggregateFns(aggregate_fns) = &zoned.zone_map_schema else {
-            unreachable!("ZonedStrategy writes aggregate functions")
-        };
         let invalid_layout = ZonedLayout::try_new(
             layout.slot(0).unwrap().vortex_expect("data child"),
             layout.slot(1).unwrap().vortex_expect("zones child"),
             NonZeroUsize::new(zone_len).vortex_expect("non zero"),
-            Arc::clone(aggregate_fns),
+            Arc::clone(layout.as_::<Zoned>().zone_maps()[0].aggregate_fns()),
         )
         .unwrap()
         .into_layout();
@@ -561,5 +506,141 @@ mod test {
             invalid_layout.new_reader("".into(), segments, &session, &Default::default())
         })
         .unwrap();
+    }
+
+    /// A zone map none of whose aggregates has a state for the column has nothing to prune with,
+    /// so the layout reads and plans its data child directly.
+    #[test]
+    fn stateless_aggregates_read_data_child() -> VortexResult<()> {
+        // An integer column has no NaN count.
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let aggregate_fns = Arc::from([vortex_aggregates::stat_aggregate_fn(Stat::NaNCount)
+            .vortex_expect("NaN count aggregate")]);
+        let read_ctx = ReadContext::new([]);
+        let data = FlatLayout::new(9, dtype.clone(), SegmentId::from(0), read_ctx.clone());
+        let zones = FlatLayout::new(
+            3,
+            aggregate_stats_table_dtype(&dtype, &aggregate_fns),
+            SegmentId::from(1),
+            read_ctx,
+        );
+        let layout = ZonedLayout::try_new(
+            data.into_layout(),
+            zones.into_layout(),
+            NonZeroUsize::new(3).vortex_expect("non zero"),
+            aggregate_fns,
+        )?
+        .into_layout();
+
+        assert!(!layout.new_plan()?.is::<ZonedPlanEncoding>());
+
+        let session = VortexSession::empty().with::<LayoutSession>();
+        let reader = layout.new_reader(
+            "".into(),
+            Arc::new(TestSegments::default()),
+            &session,
+            &Default::default(),
+        )?;
+        assert!(!reader.as_any().is::<ZonedReader>());
+        Ok(())
+    }
+
+    #[rstest]
+    fn minimal_session_range_scan_prunes_excluded_zones(
+        #[from(stats_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) -> VortexResult<()> {
+        let usage = Arc::new(ScanUsage::default());
+
+        block_on(|handle| async {
+            let session = session_with_handle(handle);
+            let reader = layout.new_reader("".into(), segments, &session, &Default::default())?;
+            let filter =
+                and(gt_eq(root(), lit(7i32)), lt(root(), lit(10i32))).bind(reader.dtype())?;
+            let mut stream = ScanBuilder::new(session.clone(), reader)
+                .with_filter(filter)
+                .with_usage(Arc::clone(&usage))
+                .into_stream()?;
+
+            let mut ctx = session.create_execution_ctx();
+            let mut values = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let prim = chunk?.execute::<PrimitiveArray>(&mut ctx)?;
+                values.extend(prim.into_buffer::<i32>().iter().copied());
+            }
+
+            assert_eq!(values, vec![7, 8, 9]);
+            let snapshot = usage.snapshot();
+            assert_eq!(snapshot.splits_pruned, 2);
+            assert_eq!(snapshot.splits_empty_after_predicate, 0);
+            Ok(())
+        })
+    }
+
+    struct FailOnceZoneSource {
+        inner: Arc<dyn SegmentSource>,
+        target: SegmentId,
+        calls: AtomicUsize,
+    }
+
+    impl SegmentSource for FailOnceZoneSource {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            if id == self.target && self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return future::ready(Err(vortex_err!("transient zone map read error"))).boxed();
+            }
+            self.inner.request(id)
+        }
+    }
+
+    #[rstest]
+    fn transient_zone_map_read_recovers_on_retry(
+        #[from(stats_layout)] (data, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = session_with_handle(handle);
+            let zones_segment = layout
+                .slot(1)?
+                .ok_or_else(|| vortex_err!("zoned layout missing zones child"))?
+                .segment_ids()[0];
+            let source = Arc::new(FailOnceZoneSource {
+                inner: data,
+                target: zones_segment,
+                calls: AtomicUsize::new(0),
+            });
+            let reader = layout.new_reader(
+                "zoned".into(),
+                Arc::clone(&source) as Arc<dyn SegmentSource>,
+                &session,
+                &Default::default(),
+            )?;
+            let expr = gt(root(), lit(7)).bind(reader.dtype())?;
+            let equivalent = gt(root(), lit(7)).bind(reader.dtype())?;
+            let expected =
+                Mask::from_iter([false, false, false, false, false, false, true, true, true]);
+
+            assert!(
+                reader
+                    .pruning_evaluation(&(0..9), &expr, Mask::new_true(9))?
+                    .await
+                    .is_err()
+            );
+            assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+
+            // Retry with the same expression and an equivalent expression concurrently:
+            // both must succeed and share a single successful zone-map load.
+            let same_fut = reader.pruning_evaluation(&(0..9), &expr, Mask::new_true(9))?;
+            let equiv_fut = reader.pruning_evaluation(&(0..9), &equivalent, Mask::new_true(9))?;
+            let (same_res, equiv_res) = join!(same_fut, equiv_fut);
+            assert_eq!(same_res?, expected);
+            assert_eq!(equiv_res?, expected);
+            assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+
+            // Subsequent pruning requests hit the cache without reading the zone map again.
+            let cached = reader
+                .pruning_evaluation(&(0..9), &expr, Mask::new_true(9))?
+                .await?;
+            assert_eq!(cached, expected);
+            assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+            Ok(())
+        })
     }
 }

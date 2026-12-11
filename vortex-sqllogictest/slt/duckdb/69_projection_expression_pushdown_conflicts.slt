@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# str has storage_index=1. This tests cases where column_index (i.e. 0 in
+# SELECT strlen(str)) is different from storage_index.
+statement ok
+CREATE TABLE pep_test (before INTEGER, str VARCHAR, after INTEGER);
+
+statement ok
+INSERT INTO pep_test VALUES (0, 'Hello', 0), (1, 'Hi', 1), (2, 'Hey', 2);
+
+statement ok
+COPY (SELECT * FROM pep_test) TO '${TMP_FILE}';
+
+# strlen with str, no pushdown
+query TI rowsort
+SELECT str, strlen(str) AS l FROM '${TMP_FILE}'
+WHERE strlen(str) > 3;
+----
+Hello 5
+
+# explain: bare str in SELECT conflicts with strlen(), no pushdown
+query TT
+EXPLAIN (FORMAT json)
+SELECT str, strlen(str) FROM '${TMP_FILE}';
+----
+<!REGEX>:SELECT projections
+
+# str as part of multi-arg ||, conflict
+query TT
+EXPLAIN (FORMAT json)
+SELECT strlen(str), str || '!' FROM '${TMP_FILE}';
+----
+<!REGEX>:SELECT projections

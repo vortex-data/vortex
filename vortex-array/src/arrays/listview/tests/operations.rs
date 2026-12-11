@@ -11,12 +11,13 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use super::common::create_basic_listview;
+use super::common::create_empty_lists_listview;
 use super::common::create_large_listview;
 use super::common::create_nullable_listview;
-use crate::ArrayRef;
+use super::common::create_overlapping_listview;
 use crate::IntoArray;
+use crate::RecursiveCanonical;
 use crate::VortexSessionExecute;
-use crate::aggregate_fn::fns::is_constant::is_constant;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::ListView;
@@ -26,6 +27,7 @@ use crate::arrays::listview::ListViewArrayExt;
 use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::assert_arrays_eq;
 use crate::builtins::ArrayBuiltins;
+use crate::compute::conformance::consistency::test_scalar_probe_consistency;
 use crate::compute::conformance::mask::test_mask_conformance;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
@@ -34,6 +36,55 @@ use crate::optimizer::ArrayOptimizer;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+#[test]
+fn recursive_canonical_trims_elements_before_cast() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let elements = buffer![256u16, 10, 20, 30, 256]
+        .into_array()
+        .cast(DType::from(PType::U8))?;
+    let views = ListViewArray::try_new(
+        elements,
+        buffer![2u32, 1].into_array(),
+        buffer![2u32, 2].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?;
+
+    let result = views
+        .into_array()
+        .execute::<RecursiveCanonical>(&mut ctx)?
+        .0
+        .into_listview();
+    assert_eq!(result.elements().len(), 3);
+    assert_arrays_eq!(
+        result.list_elements_at(0, &mut ctx)?,
+        buffer![20u8, 30],
+        &mut ctx
+    );
+    assert_arrays_eq!(
+        result.list_elements_at(1, &mut ctx)?,
+        buffer![10u8, 20],
+        &mut ctx
+    );
+    Ok(())
+}
+
+#[test]
+fn test_listview_scalar_probe() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    for array in [
+        create_basic_listview(),
+        create_nullable_listview(),
+        create_overlapping_listview(),
+        create_empty_lists_listview(),
+    ] {
+        let array = array.into_array();
+        test_scalar_probe_consistency(&array, &mut ctx);
+        test_scalar_probe_consistency(&array.slice(1..array.len())?, &mut ctx);
+    }
+    Ok(())
+}
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // Slice tests
@@ -526,239 +577,6 @@ fn test_cast_large_dataset() {
         &mut ctx,
     );
     assert_arrays_eq!(result_list, expected, &mut SESSION.create_execution_ctx());
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////
-// Zip tests
-////////////////////////////////////////////////////////////////////////////////////////////////////
-
-#[test]
-fn test_zip_widens_false_element_nullability() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    // [[1, 2], [3], [4]]
-    let if_true = ListViewArray::new(
-        buffer![1i32, 2, 3, 4].into_array(),
-        buffer![0u32, 2, 3].into_array(),
-        buffer![2u32, 1, 1].into_array(),
-        Validity::NonNullable,
-        &mut ctx,
-    )
-    .into_array();
-    // [[10, null], [30], [40]]
-    let if_false = ListViewArray::new(
-        PrimitiveArray::from_option_iter([Some(10i32), None, Some(30), Some(40)]).into_array(),
-        buffer![0u32, 2, 3].into_array(),
-        buffer![2u32, 1, 1].into_array(),
-        Validity::NonNullable,
-        &mut ctx,
-    )
-    .into_array();
-    let mask = Mask::from_iter([false, true, false]);
-
-    let result = mask
-        .into_array()
-        .zip(if_true, if_false)?
-        .execute::<ArrayRef>(&mut SESSION.create_execution_ctx())?;
-    assert!(result.is::<ListView>());
-    assert_eq!(
-        result.dtype(),
-        &DType::List(
-            Arc::new(DType::Primitive(PType::I32, Nullability::Nullable)),
-            Nullability::NonNullable,
-        )
-    );
-
-    // [[10, null], [3], [40]]
-    let expected = ListViewArray::new(
-        PrimitiveArray::from_option_iter([Some(10i32), None, Some(3), Some(40)]).into_array(),
-        buffer![0u32, 2, 3].into_array(),
-        buffer![2u32, 1, 1].into_array(),
-        Validity::NonNullable,
-        &mut ctx,
-    )
-    .into_array();
-    assert_arrays_eq!(result, expected, &mut ctx);
-    Ok(())
-}
-
-#[test]
-fn test_zip_widens_true_element_nullability() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    // [[1, null], [3], [4]]
-    let if_true = ListViewArray::new(
-        PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), Some(4)]).into_array(),
-        buffer![0u32, 2, 3].into_array(),
-        buffer![2u32, 1, 1].into_array(),
-        Validity::NonNullable,
-        &mut ctx,
-    )
-    .into_array();
-    // [[10], [20], [30]]
-    let if_false = ListViewArray::new(
-        buffer![10i32, 20, 30].into_array(),
-        buffer![0u32, 1, 2].into_array(),
-        buffer![1u32, 1, 1].into_array(),
-        Validity::NonNullable,
-        &mut ctx,
-    )
-    .into_array();
-    let mask = Mask::from_iter([true, false, true]);
-
-    let result = mask
-        .into_array()
-        .zip(if_true, if_false)?
-        .execute::<ArrayRef>(&mut SESSION.create_execution_ctx())?;
-    assert!(result.is::<ListView>());
-    assert_eq!(
-        result.dtype(),
-        &DType::List(
-            Arc::new(DType::Primitive(PType::I32, Nullability::Nullable)),
-            Nullability::NonNullable,
-        )
-    );
-
-    // [[1, null], [20], [4]]
-    let expected = ListViewArray::new(
-        PrimitiveArray::from_option_iter([Some(1i32), None, Some(20), Some(4)]).into_array(),
-        buffer![0u32, 2, 3].into_array(),
-        buffer![2u32, 1, 1].into_array(),
-        Validity::NonNullable,
-        &mut ctx,
-    )
-    .into_array();
-    assert_arrays_eq!(result, expected, &mut ctx);
-    Ok(())
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////
-// Constant tests
-////////////////////////////////////////////////////////////////////////////////////////////////////
-
-// Parameterized tests for is_constant scenarios.
-#[rstest]
-#[case::different_sizes(
-    buffer![1i32, 2, 3, 4],
-    buffer![0i32, 1, 2],
-    buffer![1i32, 1, 2], // Different sizes
-    Validity::NonNullable,
-    false
-)]
-#[case::different_elements(
-    buffer![1i32, 2, 3, 4],
-    buffer![0i32, 2],
-    buffer![2i32, 2], // Same size, different elements
-    Validity::NonNullable,
-    false
-)]
-#[case::same_empty_lists(
-    buffer![99i32], // Dummy element
-    buffer![0i32, 0, 0],
-    buffer![0i32, 0, 0], // All empty lists
-    Validity::NonNullable,
-    true
-)]
-#[case::single_list(
-    buffer![1i32, 2, 3],
-    buffer![0i32],
-    buffer![3i32],
-    Validity::NonNullable,
-    true
-)]
-#[case::overlapping_different(
-    buffer![1i32, 2, 3, 4],
-    buffer![0i32, 1, 2], // Overlapping but different
-    buffer![2i32, 2, 2],
-    Validity::NonNullable,
-    false
-)]
-fn test_is_constant_basic(
-    #[case] elements: vortex_buffer::Buffer<i32>,
-    #[case] offsets: vortex_buffer::Buffer<i32>,
-    #[case] sizes: vortex_buffer::Buffer<i32>,
-    #[case] validity: Validity,
-    #[case] expected: bool,
-) {
-    let listview = ListViewArray::new(
-        elements.into_array(),
-        offsets.into_array(),
-        sizes.into_array(),
-        validity,
-        &mut SESSION.create_execution_ctx(),
-    )
-    .into_array();
-
-    let mut ctx = SESSION.create_execution_ctx();
-    assert_eq!(is_constant(&listview, &mut ctx).unwrap(), expected);
-}
-
-#[test]
-fn test_constant_with_constant_elements() {
-    // Test with ConstantArray as elements - all lists point to same constant value.
-    // Logical lists: [[42,42], [42,42], [42,42]]
-    let elements = ConstantArray::new(42i32, 10).into_array();
-    let offsets = buffer![0i32, 2, 4].into_array();
-    let sizes = buffer![2i32, 2, 2].into_array();
-
-    let listview = unsafe {
-        ListViewArray::new_unchecked(elements, offsets, sizes, Validity::NonNullable)
-            .with_zero_copy_to_list(true)
-    }
-    .into_array();
-
-    // All lists contain [42, 42] so should be constant.
-    let mut ctx = SESSION.create_execution_ctx();
-    assert!(is_constant(&listview, &mut ctx).unwrap());
-}
-
-#[test]
-fn test_constant_with_nulls() {
-    // Test nullable ListView scenarios.
-    // Logical lists: [[1,2], [3,4]] (validity varies by case)
-    let elements = buffer![1i32, 2, 3, 4].into_array();
-    let offsets = buffer![0i32, 2].into_array();
-    let sizes = buffer![2i32, 2].into_array();
-
-    // Case 1: Mixed valid and null - not constant.
-    let validity_mixed = Validity::Array(BoolArray::from_iter(vec![true, false]).into_array());
-    let listview_mixed = unsafe {
-        ListViewArray::new_unchecked(
-            elements.clone(),
-            offsets.clone(),
-            sizes.clone(),
-            validity_mixed,
-        )
-        .with_zero_copy_to_list(true)
-    }
-    .into_array();
-    let mut ctx = SESSION.create_execution_ctx();
-    assert!(!is_constant(&listview_mixed, &mut ctx).unwrap());
-
-    // Case 2: All nulls - should be constant.
-    let validity_all_null = Validity::AllInvalid;
-    let listview_all_null = unsafe {
-        ListViewArray::new_unchecked(elements, offsets, sizes, validity_all_null)
-            .with_zero_copy_to_list(true)
-    }
-    .into_array();
-    let mut ctx2 = SESSION.create_execution_ctx();
-    assert!(is_constant(&listview_all_null, &mut ctx2).unwrap());
-}
-
-#[test]
-fn test_constant_repeated_same_lists() {
-    let mut ctx = SESSION.create_execution_ctx();
-    // Test multiple lists that are identical (overlapping).
-    // Logical lists: [[10,20,30], [10,20,30], [10,20,30], [10,20,30]]
-    let elements = buffer![10i32, 20, 30].into_array();
-    let offsets = buffer![0i32, 0, 0, 0].into_array(); // All point to same start.
-    let sizes = buffer![3i32, 3, 3, 3].into_array(); // All same size.
-
-    let listview =
-        ListViewArray::new(elements, offsets, sizes, Validity::NonNullable, &mut ctx).into_array();
-
-    // All lists are [10, 20, 30] so should be constant.
-    let mut ctx = SESSION.create_execution_ctx();
-    assert!(is_constant(&listview, &mut ctx).unwrap());
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

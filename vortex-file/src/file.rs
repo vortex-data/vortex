@@ -14,20 +14,22 @@ use itertools::Itertools;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
-use vortex_array::expr::Expression;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_expr::BoundExpression;
+use vortex_expr::Expression;
 use vortex_layout::LayoutReader;
 use vortex_layout::scan::layout::LayoutReaderDataSource;
 use vortex_layout::scan::metrics::ScanUsage;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::SplitBy;
-use vortex_layout::scan::v2::ScanCache;
 use vortex_layout::scan::v2::ScanFile;
-use vortex_layout::scan::v2::SegmentLocation;
 use vortex_layout::segments::SegmentSource;
 use vortex_layout::segments::UsageSegmentSource;
 use vortex_scan::DataSourceRef;
+use vortex_scan::prepare::ScanCache;
+use vortex_scan::prepare::SegmentLocation;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -66,18 +68,6 @@ pub struct VortexFile {
 struct FileScanCache {
     locations: Arc<[SegmentLocation]>,
     plans: ScanCache,
-}
-
-fn segment_locations(footer: &Footer) -> Arc<[SegmentLocation]> {
-    footer
-        .segment_specs_with_metadata()
-        .iter()
-        .map(|spec| SegmentLocation {
-            offset: spec.offset,
-            length: spec.length,
-            alignment: spec.alignment,
-        })
-        .collect()
 }
 
 fn layout_reader(
@@ -131,7 +121,7 @@ impl VortexFile {
     /// [`scan_file`](Self::scan_file) will share its segment locations and a [`ScanCache`].
     pub fn with_caching(self) -> Self {
         let scan_cache = FileScanCache {
-            locations: segment_locations(&self.footer),
+            locations: self.footer.segment_locations(),
             plans: ScanCache::default(),
         };
         Self {
@@ -165,6 +155,11 @@ impl VortexFile {
     /// Statistics can be used for query optimization and data exploration.
     pub fn file_stats(&self) -> Option<&FileStatistics> {
         self.footer.statistics()
+    }
+
+    /// The user-defined metadata segments loaded for this file.
+    pub(crate) fn metadata(&self) -> &Arc<HashMap<String, ByteBuffer>> {
+        &self.metadata
     }
 
     /// Returns the user-defined metadata segments loaded for this file.
@@ -286,7 +281,7 @@ impl VortexFile {
     pub fn scan_file(&self) -> ScanFile {
         let (locations, cache) = match &self.scan_cache {
             Some(cache) => (Arc::clone(&cache.locations), Some(cache.plans.clone())),
-            None => (segment_locations(&self.footer), None),
+            None => (self.footer.segment_locations(), None),
         };
         ScanFile {
             layout: Arc::clone(self.footer.layout()),
@@ -314,13 +309,35 @@ impl VortexFile {
         )
     }
 
+    /// Returns whether file statistics rule out a predicate already bound to this file's dtype.
+    /// This does not construct a layout reader or read data segments.
+    pub fn can_prune_bound(&self, filter: &BoundExpression) -> VortexResult<bool> {
+        vortex_ensure!(
+            filter.is_root_bound_to(self.dtype()),
+            "File pruning predicate is bound to a different dtype"
+        );
+        let Some(stats) = self.footer.statistics() else {
+            return Ok(false);
+        };
+        is_falsified_by_file_stats(filter, self.row_count(), stats, &self.session)
+    }
+
     /// Return the file's natural row splits as root-coordinate ranges.
     ///
     /// These are the ranges that the default [`SplitBy`] would use for an all-fields scan.
     pub fn splits(&self) -> VortexResult<Vec<Range<u64>>> {
+        self.splits_for(&[FieldMask::All])
+    }
+
+    /// Return the natural row splits of the fields in `field_mask` as root-coordinate ranges.
+    ///
+    /// These are the ranges that the default [`SplitBy`] would use for a scan of those fields. Only
+    /// the layouts of the selected fields are read, so this is much cheaper than [`Self::splits`]
+    /// for a scan of a few columns of a wide file.
+    pub fn splits_for(&self, field_mask: &[FieldMask]) -> VortexResult<Vec<Range<u64>>> {
         let reader = self.layout_reader()?;
         Ok(SplitBy::default()
-            .splits(reader.as_ref(), &(0..reader.row_count()), &[FieldMask::All])?
+            .splits(reader.as_ref(), &(0..reader.row_count()), field_mask)?
             .into_iter()
             .tuple_windows()
             .map(|(start, end)| start..end)

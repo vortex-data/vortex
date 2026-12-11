@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+query I
+COPY (SELECT string_lists::VARCHAR[4] AS string_lists FROM (VALUES
+    (['first', 'second', 'third', 'fourth']),
+    (['fifth', 'sixth', 'first', 'second']),
+    (['third', 'fourth', 'fifth', 'sixth'])
+) t(string_lists)) TO '${TMP_FILE}';
+----
+3
+
+query ?
+SELECT string_lists FROM '${TMP_FILE}';
+----
+[first, second, third, fourth]
+[fifth, sixth, first, second]
+[third, fourth, fifth, sixth]
+
+query III
+SELECT array_length(string_lists), len(string_lists), length(string_lists)
+FROM '${TMP_FILE}';
+----
+4 4 4
+4 4 4
+4 4 4

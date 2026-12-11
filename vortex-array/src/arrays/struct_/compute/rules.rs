@@ -8,6 +8,7 @@ use vortex_session::VortexSession;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::array::ArrayView;
+use crate::array::VTable;
 use crate::arrays::ConstantArray;
 use crate::arrays::Dict;
 use crate::arrays::Slice;
@@ -23,10 +24,10 @@ use crate::builtins::ArrayBuiltins;
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::scalar::Scalar;
-use crate::scalar_fn::fns::cast::Cast;
-use crate::scalar_fn::fns::get_item::GetItem;
-use crate::scalar_fn::fns::mask::Mask as MaskFn;
-use crate::scalar_fn::fns::mask::MaskReduceAdaptor;
+use crate::scalar_fn::builtin::cast::Cast;
+use crate::scalar_fn::builtin::get_item::GetItem;
+use crate::scalar_fn::builtin::mask::Mask as MaskFn;
+use crate::scalar_fn::builtin::mask::MaskReduceAdaptor;
 use crate::validity::Validity;
 
 pub(crate) fn register_parent_rules(session: &VortexSession) {
@@ -36,6 +37,7 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
     kernels.register_reduce_parent_rule(MaskFn, Struct, const { &MaskReduceAdaptor(Struct) });
     kernels.register_reduce_parent_rule(Slice, Struct, const { &SliceReduceAdaptor(Struct) });
     kernels.register_reduce_parent_rule(Dict, Struct, const { &TakeReduceAdaptor(Struct) });
+    kernels.register_execute_parent_kernel(Dict.id(), Struct, TakeReduceAdaptor(Struct));
 }
 
 /// Casts a struct by casting its fields, when the cast only changes what the validity can hold.

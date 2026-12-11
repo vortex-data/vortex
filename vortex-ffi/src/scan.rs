@@ -16,7 +16,7 @@ use futures::StreamExt;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::VortexSessionExecute;
-use vortex::array::expr::stats::Precision;
+use vortex::array::stats::Precision;
 use vortex::array::stream::SendableArrayStream;
 use vortex::buffer::Buffer;
 use vortex::error::VortexResult;
@@ -108,6 +108,7 @@ pub enum vx_scan_selection_include {
 pub struct vx_scan_selection {
     /// Used only when "include" is not VX_SELECTION_INCLUDE_ALL.
     /// If set, must point to an array of len "idx_len" row_indices.
+    /// May be NULL when idx_len is 0.
     pub idx: *const u64,
     /// Used only when "include" is not VX_SELECTION_INCLUDE_ALL
     pub idx_len: usize,
@@ -157,6 +158,15 @@ pub struct vx_estimate {
     pub estimate: u64,
 }
 
+fn selection_indices(selection: &vx_scan_selection) -> VortexResult<StrictSortedBuffer<u64>> {
+    if selection.idx_len == 0 {
+        return StrictSortedBuffer::try_new(Buffer::empty());
+    }
+    vortex_ensure!(!selection.idx.is_null());
+    let buf = unsafe { slice::from_raw_parts(selection.idx, selection.idx_len) };
+    StrictSortedBuffer::try_new(Buffer::copy_from(buf))
+}
+
 fn scan_request(opts: *const vx_scan_options) -> VortexResult<ScanRequest> {
     if opts.is_null() {
         return Ok(ScanRequest::default());
@@ -179,16 +189,10 @@ fn scan_request(opts: *const vx_scan_options) -> VortexResult<ScanRequest> {
     let selection = match selection.include {
         vx_scan_selection_include::VX_SELECTION_INCLUDE_ALL => Selection::All,
         vx_scan_selection_include::VX_SELECTION_INCLUDE_RANGE => {
-            vortex_ensure!(!selection.idx.is_null());
-            let buf = unsafe { slice::from_raw_parts(selection.idx, selection.idx_len) };
-            let buf = Buffer::copy_from(buf);
-            Selection::IncludeByIndex(StrictSortedBuffer::try_new(buf)?)
+            Selection::IncludeByIndex(selection_indices(selection)?)
         }
         vx_scan_selection_include::VX_SELECTION_EXCLUDE_RANGE => {
-            vortex_ensure!(!selection.idx.is_null());
-            let buf = unsafe { slice::from_raw_parts(selection.idx, selection.idx_len) };
-            let buf = Buffer::copy_from(buf);
-            Selection::ExcludeByIndex(StrictSortedBuffer::try_new(buf)?)
+            Selection::ExcludeByIndex(selection_indices(selection)?)
         }
     };
 
@@ -240,16 +244,17 @@ fn write_estimate<T: Into<u64>>(estimate: Precision<T>, out: &mut vx_estimate) {
 ///
 /// Returns NULL and writes an error to "*err" on failure.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_data_source_scan(
+pub unsafe extern "C" fn vx_data_source_scan(
     data_source: *const vx_data_source,
     options: *const vx_scan_options,
     estimate: *mut vx_estimate,
     err: *mut *mut vx_error,
 ) -> *mut vx_scan {
     try_or(err, ptr::null_mut(), || {
+        let data_source = vx_data_source::try_as_ref(data_source)?;
         let request = scan_request(options)?;
         RUNTIME.block_on(async {
-            let scan = vx_data_source::as_ref(data_source).scan(request).await?;
+            let scan = data_source.scan(request).await?;
             if !estimate.is_null() {
                 write_estimate(scan.partition_count().map(|v| v as u64), unsafe {
                     &mut *estimate
@@ -264,12 +269,12 @@ pub unsafe extern "C-unwind" fn vx_data_source_scan(
 /// This function will fail if called after vx_scan_next_partition.
 /// On error returns NULL and sets "err".
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scan_dtype(
+pub unsafe extern "C" fn vx_scan_dtype(
     scan: *const vx_scan,
     err: *mut *mut vx_error,
 ) -> *const vx_dtype {
     try_or(err, ptr::null(), || {
-        let scan = vx_scan::as_ref(scan);
+        let scan = vx_scan::try_as_ref(scan)?;
         let VxScan::Pending(scan) = scan else {
             vortex_bail!("dtype unavailable: scan already started");
         };
@@ -288,39 +293,29 @@ pub unsafe extern "C-unwind" fn vx_scan_dtype(
 /// should synchronise on calls to this function and dispatch each produced
 /// partition to a dedicated worker thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scan_next_partition(
+pub unsafe extern "C" fn vx_scan_next_partition(
     scan: *mut vx_scan,
     err: *mut *mut vx_error,
 ) -> *mut vx_partition {
-    let scan = vx_scan::as_mut(scan);
-    let scan = &mut *scan;
-    unsafe {
-        let ptr = scan as *mut VxScan;
-
-        let on_finish = || -> VortexResult<*mut vx_partition> {
-            ptr::write(ptr, VxScan::Finished);
-            Ok(ptr::null_mut())
-        };
-
-        let on_stream = |mut stream: PartitionStream| -> VortexResult<*mut vx_partition> {
+    try_or_default(err, || {
+        let scan = vx_scan::try_as_mut(scan)?;
+        let owned = std::mem::replace(scan, VxScan::Finished);
+        let mut next = |mut stream: PartitionStream| -> VortexResult<*mut vx_partition> {
             match RUNTIME.block_on(stream.next()) {
                 Some(partition) => {
-                    let partition = VxPartitionScan::Pending(partition?);
-                    let partition = vx_partition::new(partition);
-                    ptr::write(ptr, VxScan::Started(stream));
+                    let partition = vx_partition::new(VxPartitionScan::Pending(partition?));
+                    *scan = VxScan::Started(stream);
                     Ok(partition)
                 }
-                None => on_finish(),
+                None => Ok(ptr::null_mut()),
             }
         };
-
-        let owned = ptr::replace(ptr, VxScan::Finished);
-        try_or_default(err, || match owned {
-            VxScan::Pending(scan) => on_stream(scan.partitions()),
-            VxScan::Started(stream) => on_stream(stream),
-            VxScan::Finished => on_finish(),
-        })
-    }
+        match owned {
+            VxScan::Pending(pending) => next(pending.partitions()),
+            VxScan::Started(stream) => next(stream),
+            VxScan::Finished => Ok(ptr::null_mut()),
+        }
+    })
 }
 
 /// Get partition's estimated row count.
@@ -329,13 +324,14 @@ pub unsafe extern "C-unwind" fn vx_scan_next_partition(
 /// On success, returns 0.
 /// On error, return 1 and sets "error".
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_partition_row_count(
+pub unsafe extern "C" fn vx_partition_row_count(
     partition: *const vx_partition,
     count: *mut vx_estimate,
     err: *mut *mut vx_error,
 ) -> c_int {
     try_or(err, 1, || {
-        let partition = vx_partition::as_ref(partition);
+        vortex_ensure!(!count.is_null(), "null count");
+        let partition = vx_partition::try_as_ref(partition)?;
         let VxPartitionScan::Pending(partition) = partition else {
             vortex_bail!("row count unavailable: partition already started");
         };
@@ -344,33 +340,35 @@ pub unsafe extern "C-unwind" fn vx_partition_row_count(
     })
 }
 
-/// Scan partition to ArrowArrayStream.
-/// Consumes partition fully: subsequent calls to vx_partition_scan_arrow or
-/// vx_partition_next are undefined behaviour.
-/// This call blocks current thread until underlying stream is fully consumed.
+/// Export a partition as an Arrow C Data Interface `ArrowArrayStream`.
 ///
-/// Caller must not free partition after calling this function.
+/// Consumes `partition` unconditionally: subsequent calls to `vx_partition_scan_arrow` or
+/// `vx_partition_next` are undefined behaviour, and the caller must not free `partition` after
+/// calling this function.
 ///
-/// On success, sets "stream" and returns 0.
-/// On error, sets "err" and returns 1, freeing the partition.
+/// The returned stream iterates lazily and retains its own handle to `session`, so the caller may
+/// free `session` after this function returns.
+///
+/// On success, writes `stream` and returns 0.
+/// On error, sets `err` and returns 1, freeing `partition`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_partition_scan_arrow(
+pub unsafe extern "C" fn vx_partition_scan_arrow(
     session: *const vx_session,
     partition: *mut vx_partition,
     stream: *mut FFI_ArrowArrayStream,
     err: *mut *mut vx_error,
 ) -> c_int {
     try_or(err, 1, || {
-        let partition = match *vx_partition::into_box(partition) {
+        let partition = match *vx_partition::try_into_box(partition)? {
             VxPartitionScan::Pending(partition) => partition,
             _ => vortex_bail!(
                 "Can't consume partition into ArrowArrayStream: partition already being consumed"
             ),
         };
+        vortex_ensure!(!stream.is_null(), "null arrow stream");
+        let session = vx_session::try_as_ref(session)?.clone();
         let array_stream = partition.execute()?;
         let dtype = array_stream.dtype();
-
-        let session = vx_session::as_ref(session);
 
         let schema = session.arrow().to_arrow_schema(dtype)?;
         let schema = Arc::new(schema);
@@ -406,37 +404,29 @@ pub unsafe extern "C-unwind" fn vx_partition_scan_arrow(
 ///
 /// This function is not thread-safe: call from one thread per partition.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_partition_next(
+pub unsafe extern "C" fn vx_partition_next(
     partition: *mut vx_partition,
     err: *mut *mut vx_error,
 ) -> *const vx_array {
-    let partition = vx_partition::as_mut(partition);
-    unsafe {
-        let ptr = partition as *mut VxPartitionScan;
-
-        let on_finish = || -> VortexResult<*const vx_array> {
-            ptr::write(ptr, VxPartitionScan::Finished);
-            Ok(ptr::null_mut())
-        };
-
-        let on_stream = |mut stream: SendableArrayStream| -> VortexResult<*const vx_array> {
+    try_or_default(err, || {
+        let partition = vx_partition::try_as_mut(partition)?;
+        let owned = std::mem::replace(partition, VxPartitionScan::Finished);
+        let mut next = |mut stream: SendableArrayStream| -> VortexResult<*const vx_array> {
             match RUNTIME.block_on(stream.next()) {
                 Some(array) => {
                     let array = vx_array::new(array?);
-                    ptr::write(ptr, VxPartitionScan::Started(stream));
+                    *partition = VxPartitionScan::Started(stream);
                     Ok(array)
                 }
-                None => on_finish(),
+                None => Ok(ptr::null()),
             }
         };
-
-        let owned = ptr::replace(ptr, VxPartitionScan::Finished);
-        try_or_default(err, || match owned {
-            VxPartitionScan::Pending(partition) => on_stream(partition.execute()?),
-            VxPartitionScan::Started(stream) => on_stream(stream),
-            VxPartitionScan::Finished => on_finish(),
-        })
-    }
+        match owned {
+            VxPartitionScan::Pending(pending) => next(pending.execute()?),
+            VxPartitionScan::Started(stream) => next(stream),
+            VxPartitionScan::Finished => Ok(ptr::null()),
+        }
+    })
 }
 
 // Object store error: Generic LocalFileSystem error: Unable to convert
@@ -445,9 +435,15 @@ pub unsafe extern "C-unwind" fn vx_partition_next(
 #[cfg(not(windows))]
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
     use std::ptr;
+    use std::sync::Arc;
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
+    use arrow_array::ffi_stream::FFI_ArrowArrayStream;
+    use rstest::rstest;
     use tempfile::NamedTempFile;
     use vortex::VortexSessionDefault;
     use vortex::array::IntoArray;
@@ -456,6 +452,10 @@ mod tests {
     use vortex::array::arrays::VarBinView;
     use vortex::array::arrays::VarBinViewArray;
     use vortex::array::validity::Validity;
+    use vortex::error::VortexResult;
+    use vortex::scan::selection::Selection;
+    use vortex::session::SessionExt;
+    use vortex::session::SessionVar;
     use vortex::session::VortexSession;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::struct_::StructArrayExt;
@@ -483,6 +483,7 @@ mod tests {
     use crate::scan::vx_partition_free;
     use crate::scan::vx_partition_next;
     use crate::scan::vx_partition_row_count;
+    use crate::scan::vx_partition_scan_arrow;
     use crate::scan::vx_scan_free;
     use crate::scan::vx_scan_next_partition;
     use crate::scan::vx_scan_options;
@@ -490,6 +491,7 @@ mod tests {
     use crate::scan::vx_scan_selection_include;
     use crate::session::vx_session_free;
     use crate::session::vx_session_new;
+    use crate::session::vx_session_new_with;
     use crate::sink::vx_array_sink_close;
     use crate::sink::vx_array_sink_open_file;
     use crate::sink::vx_array_sink_push;
@@ -804,6 +806,30 @@ mod tests {
         unsafe { vx_array_free(array) };
     }
 
+    #[rstest]
+    #[case(vx_scan_selection_include::VX_SELECTION_INCLUDE_RANGE, true)]
+    #[case(vx_scan_selection_include::VX_SELECTION_EXCLUDE_RANGE, false)]
+    fn test_empty_selection_with_null_pointer(
+        #[case] include: vx_scan_selection_include,
+        #[case] expect_include: bool,
+    ) -> VortexResult<()> {
+        let opts = vx_scan_options {
+            selection: vx_scan_selection {
+                idx: ptr::null(),
+                idx_len: 0,
+                include,
+            },
+            ..Default::default()
+        };
+        let request = super::scan_request(&raw const opts)?;
+        match (expect_include, request.selection) {
+            (true, Selection::IncludeByIndex(indices))
+            | (false, Selection::ExcludeByIndex(indices)) => assert!(indices.is_empty()),
+            (_, other) => panic!("unexpected selection: {other:?}"),
+        }
+        Ok(())
+    }
+
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_limit() {
@@ -866,5 +892,93 @@ mod tests {
             vx_data_source_free(ds);
             vx_session_free(session);
         }
+    }
+
+    #[derive(Debug)]
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct SessionLifetimeGuard(#[allow(dead_code)] Arc<DropCounter>);
+
+    impl SessionVar for SessionLifetimeGuard {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    fn export_partition_with_tracked_session()
+    -> (FFI_ArrowArrayStream, Arc<AtomicUsize>, NamedTempFile) {
+        unsafe {
+            let source_session = vx_session_new();
+            let (sample, _) = write_sample(source_session);
+            let path = vx_view::from_str(sample.path().to_str().unwrap());
+            let ds_options = vx_data_source_options {
+                paths: &raw const path,
+                paths_len: 1,
+            };
+
+            let mut error = ptr::null_mut();
+            let ds = vx_data_source_new(source_session, &raw const ds_options, &raw mut error);
+            assert_no_error(error);
+
+            let scan_ptr = vx_data_source_scan(ds, ptr::null(), ptr::null_mut(), &raw mut error);
+            assert_no_error(error);
+
+            let partition = vx_scan_next_partition(scan_ptr, &raw mut error);
+            assert_no_error(error);
+            assert!(!partition.is_null());
+
+            // Attach the lifetime guard to a separate session used only for Arrow export, so
+            // freeing it leaves the exported stream as the sole owner.
+            let alive = Arc::new(AtomicUsize::new(1));
+            let alive_ref = Arc::clone(&alive);
+            let export_session =
+                vx_session_new_with(|session| {
+                    drop(session.get_or_insert_with(|| {
+                        SessionLifetimeGuard(Arc::new(DropCounter(alive_ref)))
+                    }));
+                    session
+                });
+
+            let mut stream = FFI_ArrowArrayStream::empty();
+            let rc =
+                vx_partition_scan_arrow(export_session, partition, &raw mut stream, &raw mut error);
+            assert_no_error(error);
+            assert_eq!(rc, 0);
+
+            vx_session_free(export_session);
+            vx_scan_free(scan_ptr);
+            vx_data_source_free(ds);
+            vx_session_free(source_session);
+
+            (stream, alive, sample)
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_partition_scan_arrow_retains_session_until_early_disposal() {
+        let (stream, alive, _sample) = export_partition_with_tracked_session();
+        assert_eq!(
+            alive.load(Ordering::SeqCst),
+            1,
+            "exported Arrow stream must own a session handle before any poll"
+        );
+        drop(stream);
+        assert_eq!(
+            alive.load(Ordering::SeqCst),
+            0,
+            "disposing the exported Arrow stream must release its session handle"
+        );
     }
 }

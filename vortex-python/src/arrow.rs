@@ -19,8 +19,8 @@ use arrow_array::StructArray;
 use arrow_array::ffi;
 use arrow_array::ffi::FFI_ArrowArray;
 use arrow_array::ffi::FFI_ArrowSchema;
-use arrow_array::ffi_stream::ArrowArrayStreamReader;
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
+use arrow_array::ffi_stream::RecordBatchStreamReader;
 use arrow_data::ArrayData;
 use arrow_schema::ArrowError;
 use arrow_schema::DataType;
@@ -231,6 +231,26 @@ impl ToPyArrow for ArrayData {
     }
 }
 
+/// Export an Arrow [`ArrayData`] to pyarrow using an explicit [`Field`] schema so field-level
+/// metadata such as `ARROW:extension:name` and `ARROW:extension:metadata` is preserved.
+pub(crate) fn array_data_with_field_to_pyarrow(
+    data: &ArrayData,
+    field: &Field,
+    py: Python,
+) -> PyResult<Py<PyAny>> {
+    let array = FFI_ArrowArray::new(data);
+    let schema = FFI_ArrowSchema::try_from(field).map_err(to_py_err)?;
+
+    let array = array_class(py)?.call_method1(
+        intern!(py, "_import_from_c"),
+        (
+            addr_of!(array) as Py_uintptr_t,
+            addr_of!(schema) as Py_uintptr_t,
+        ),
+    )?;
+    Ok(array.unbind())
+}
+
 impl<'py> FromPyArrow<'_, 'py> for RecordBatch {
     fn from_pyarrow(value: &Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         let py = value.py();
@@ -282,11 +302,11 @@ impl<'py> FromPyArrow<'_, 'py> for RecordBatch {
         // the output schema with the schema from the capsule.
         let schema = Arc::new(Schema::try_from(schema_ptr).map_err(to_py_err)?);
         let (_fields, columns, nulls) = array.into_parts();
-        assert_eq!(
-            nulls.map(|n| n.null_count()).unwrap_or_default(),
-            0,
-            "Cannot convert nullable StructArray to RecordBatch, see StructArray documentation"
-        );
+        if nulls.is_some_and(|n| n.null_count() > 0) {
+            return Err(PyValueError::new_err(
+                "Cannot convert nullable StructArray to RecordBatch, see StructArray documentation",
+            ));
+        }
 
         RecordBatch::try_new_with_options(schema, columns, &options).map_err(to_py_err)
     }
@@ -302,8 +322,8 @@ impl ToPyArrow for RecordBatch {
     }
 }
 
-/// Supports conversion from `pyarrow.RecordBatchReader` to [ArrowArrayStreamReader].
-impl<'py> FromPyArrow<'_, 'py> for ArrowArrayStreamReader {
+/// Supports conversion from `pyarrow.RecordBatchReader` to [RecordBatchStreamReader].
+impl<'py> FromPyArrow<'_, 'py> for RecordBatchStreamReader {
     fn from_pyarrow(value: &Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         let py = value.py();
         if !value.hasattr(intern!(py, "__arrow_c_stream__"))? {
@@ -322,7 +342,7 @@ impl<'py> FromPyArrow<'_, 'py> for ArrowArrayStreamReader {
 
         let stream = unsafe { FFI_ArrowArrayStream::from_raw(array_ptr) };
 
-        let stream_reader = ArrowArrayStreamReader::try_new(stream)
+        let stream_reader = RecordBatchStreamReader::try_new(stream)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
 
         Ok(stream_reader)

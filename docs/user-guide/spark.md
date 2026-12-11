@@ -61,6 +61,19 @@ Maven:
 The connector registers itself as `vortex`; no session extension or catalog configuration is
 required.
 
+### Session Extensions
+
+The optional session extensions add an optimizer rule for dynamic pruning:
+
+```shell
+spark-shell --conf spark.sql.extensions=dev.vortex.spark.VortexSparkSessionExtensions
+```
+
+The rule drops each dynamic pruning filter whose filtering plan holds dynamic pruning filters of
+its own. Without the rule, a common table expression joined with itself makes the query plan grow
+exponentially with the depth of the joins. A dynamic pruning filter only skips rows that the join
+drops, so the result does not change.
+
 ## Reading Vortex Files
 
 Read a file, directory, or set of paths with the DataFrame API:
@@ -146,11 +159,23 @@ aggregations on the bucket columns can skip the shuffle. Spark's session catalog
 `years`, `months`, `days`, and `hours` transforms for every file format. To partition by time,
 derive the column and partition by it, for example `withColumn("year", year(col("ts")))`.
 
-| Option                    | Default | Description                                                              |
-|---------------------------|---------|--------------------------------------------------------------------------|
-| `batch.size`              | `2048`  | Rows buffered per write batch; range 1–65536.                            |
-| `vortex.write.batch.size` | —       | Rows buffered per write batch for Vortex alone, overriding `batch.size`. |
-| `vortex.write.compact`    | `false` | Write with the compact strategy: smaller files, slower reads.            |
+| Option                     | Default | Description                                                              |
+|----------------------------|---------|--------------------------------------------------------------------------|
+| `batch.size`               | `2048`  | Rows buffered per write batch; range 1–65536.                            |
+| `vortex.write.batch.size`  | —       | Rows buffered per write batch for Vortex alone, overriding `batch.size`. |
+| `vortex.write.batch.bytes` | —       | Also flush a write batch once its Arrow buffers reach this many bytes.   |
+| `vortex.write.compact`     | `false` | Write with the compact strategy: smaller files, slower reads.            |
+
+The byte limit counts the capacity Arrow has allocated, including nested buffers. It is checked
+after each complete row, so one large row can exceed it, and null values are only allocated when
+the batch is written. It bounds the open batch, not the process: native code may still hold
+earlier batches and compression buffers.
+
+The writer keeps each column's buffer sizes from one batch to the next, so steady data does not
+regrow them every batch. When a batch uses less than a quarter of a buffer of a string or binary
+field, or of the buffers holding a list or map's elements, that field starts the next batch small
+again, so one batch of outlier values does not inflate every later one. After a batch that reaches
+`vortex.write.batch.bytes`, every column starts the next batch small.
 
 ## Spark SQL
 

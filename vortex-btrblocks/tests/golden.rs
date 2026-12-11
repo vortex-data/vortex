@@ -37,7 +37,6 @@ use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::TemporalArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::display::EncodingSummaryExtractor;
@@ -48,7 +47,6 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::i256;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::validity::Validity;
 use vortex_btrblocks::BtrBlocksCompressor;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
@@ -61,8 +59,15 @@ use vortex_edition::EditionSessionExt;
 use vortex_edition::declarations::core::CORE_2026_08_3;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::TimeUnit;
 
-static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    vortex_aggregates::initialize(&session);
+    vortex_temporal::initialize(&session);
+    session
+});
 
 /// Number of values in each numeric corpus entry: comfortably above the 1024-value sampling
 /// threshold so scheme selection runs on sampled estimates, as it does for real file chunks.
@@ -372,7 +377,13 @@ fn binary_low_cardinality() -> ArrayRef {
 fn decimal_prices() -> ArrayRef {
     let mut rng = StdRng::seed_from_u64(115);
     let values: Buffer<i64> = (0..N).map(|_| rng.random_range(0..10_000_000i64)).collect();
-    DecimalArray::new(values, DecimalDType::new(12, 2), Validity::NonNullable).into_array()
+    DecimalArray::new(
+        values,
+        DecimalDType::new(12, 2),
+        Validity::NonNullable,
+        &mut SESSION.create_execution_ctx(),
+    )
+    .into_array()
 }
 
 /// Prices like [`decimal_prices`], with a tenth of the rows null, whose null slots hold values
@@ -396,6 +407,7 @@ fn decimal_null_slot_values() -> ArrayRef {
         values,
         DecimalDType::new(12, 2),
         Validity::Array(BoolArray::from_iter(validity).into_array()),
+        &mut SESSION.create_execution_ctx(),
     )
     .into_array()
 }
@@ -406,7 +418,13 @@ fn decimal_negative() -> ArrayRef {
     let values: Buffer<i64> = (0..N)
         .map(|_| rng.random_range(-100_000..=100_000i64))
         .collect();
-    DecimalArray::new(values, DecimalDType::new(10, 2), Validity::NonNullable).into_array()
+    DecimalArray::new(
+        values,
+        DecimalDType::new(10, 2),
+        Validity::NonNullable,
+        &mut SESSION.create_execution_ctx(),
+    )
+    .into_array()
 }
 
 /// Decimals at a precision whose canonical width is `i256`, with values from 2^64 to 2^100: they
@@ -416,7 +434,13 @@ fn decimal_wide_p40() -> ArrayRef {
     let values: Buffer<i256> = (0..N)
         .map(|_| i256::from_i128(rng.random_range(1i128 << 64..1i128 << 100)))
         .collect();
-    DecimalArray::new(values, DecimalDType::new(40, 2), Validity::NonNullable).into_array()
+    DecimalArray::new(
+        values,
+        DecimalDType::new(40, 2),
+        Validity::NonNullable,
+        &mut SESSION.create_execution_ctx(),
+    )
+    .into_array()
 }
 
 /// Near-monotone microsecond timestamps: TemporalScheme (datetime-parts) habitat.

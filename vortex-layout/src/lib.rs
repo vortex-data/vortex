@@ -16,6 +16,7 @@
 //! split strategy, and task concurrency settings, then produces array streams or iterators.
 pub mod arrays;
 pub mod layouts;
+pub mod lowering;
 pub mod plan;
 
 pub use children::*;
@@ -25,12 +26,15 @@ pub use reader::*;
 pub use reader_context::*;
 pub use serde::*;
 pub use strategy::*;
+use vortex_session::VortexSession;
 use vortex_session::registry::Interner;
 pub use vtable::*;
 pub mod aliases;
+pub use vortex_scan::analysis;
 mod children;
 pub mod display;
 mod encoding;
+pub mod expr_cache;
 pub mod flatbuffers;
 mod layout;
 pub mod partition;
@@ -47,3 +51,9 @@ mod test;
 mod vtable;
 
 pub type LayoutContext = Interner;
+
+/// Register this crate's scalar functions with the session, so that they execute from its kernel
+/// registry.
+pub fn initialize(session: &VortexSession) {
+    layouts::zoned::aggregates::bloom_filter::initialize(session);
+}

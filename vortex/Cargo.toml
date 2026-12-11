@@ -19,6 +19,7 @@ all-features = true
 workspace = true
 
 [dependencies]
+vortex-aggregates = { workspace = true }
 vortex-alp = { workspace = true }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
@@ -30,11 +31,13 @@ vortex-datetime-parts = { workspace = true }
 vortex-decimal-byte-parts = { workspace = true }
 vortex-edition = { workspace = true }
 vortex-elias-fano = { workspace = true }
+vortex-enum = { workspace = true }
 vortex-error = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-fastlanes = { workspace = true }
 vortex-file = { workspace = true, optional = true }
 vortex-fsst = { workspace = true }
+vortex-functions = { workspace = true }
 vortex-io = { workspace = true }
 vortex-ipc = { workspace = true }
 vortex-layout = { workspace = true }
@@ -46,6 +49,7 @@ vortex-scan = { workspace = true }
 vortex-sequence = { workspace = true }
 vortex-session = { workspace = true }
 vortex-sparse = { workspace = true }
+vortex-temporal = { workspace = true }
 vortex-utils = { workspace = true }
 vortex-uuid = { workspace = true }
 vortex-zigzag = { workspace = true }
@@ -60,6 +64,7 @@ fastlanes = { workspace = true }
 mimalloc = { workspace = true }
 parquet = { workspace = true }
 rand = { workspace = true }
+rstest = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
@@ -96,7 +101,12 @@ wasm-bindgen = [
     "vortex-layout/wasm-bindgen",
 ]
 pretty = ["vortex-array/table-display"]
-serde = ["vortex-array/serde", "vortex-buffer/serde", "vortex-mask/serde"]
+serde = [
+    "vortex-array/serde",
+    "vortex-buffer/serde",
+    "vortex-mask/serde",
+    "vortex-temporal/serde",
+]
 # Exposes experimental row-function APIs without compatibility guarantees.
 unstable_row_fns = ["vortex-array/unstable_row_fns"]
 
@@ -117,4 +127,13 @@ test = false
 
 [[bench]]
 name = "pipeline"
+harness = false
+
+[[bench]]
+name = "write_compression"
+harness = false
+test = false
+
+[[bench]]
+name = "filter_chunked"
 harness = false

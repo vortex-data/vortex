@@ -38,12 +38,15 @@ use crate::IntoArray;
 use crate::TypedArrayRef;
 use crate::array_slots;
 use crate::arrays::Bool;
-use crate::arrays::DecimalArray;
+use crate::arrays::Decimal;
+use crate::arrays::ListView;
 use crate::arrays::ListViewArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
-use crate::arrays::VarBinViewArray;
+use crate::arrays::VarBinView;
 use crate::arrays::listview::ListViewArraySlotsExt;
+#[cfg(debug_assertions)]
+use crate::arrays::primitive::integer_is_strict_sorted;
 use crate::arrays::runend::compress::runend_decode_decimal;
 use crate::arrays::runend::compress::runend_decode_primitive;
 use crate::arrays::runend::compress::runend_decode_varbinview;
@@ -153,7 +156,7 @@ impl VTable for RunEnd {
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         let array = require_child!(array, array.ends(), RunEndSlots::ENDS => Primitive);
         let array = require_child!(array, array.values(), RunEndSlots::VALUES => AnyCanonical);
-        run_end_canonicalize(&array, ctx).map(ExecutionResult::done)
+        run_end_canonicalize(array, ctx).map(ExecutionResult::done)
     }
 }
 
@@ -214,6 +217,28 @@ pub trait RunEndArrayExt: TypedArrayRef<RunEnd> {
 }
 
 impl<T: TypedArrayRef<RunEnd>> RunEndArrayExt for T {}
+
+pub(crate) trait RunEndArrayOwnedExt {
+    /// Returns the parts of the array. Moves the children out when this handle owns the array,
+    /// and clones them otherwise.
+    fn into_parts(self) -> RunEndDataParts;
+}
+
+impl RunEndArrayOwnedExt for Array<RunEnd> {
+    fn into_parts(self) -> RunEndDataParts {
+        match self.try_into_parts() {
+            Ok(parts) => {
+                let RunEndSlots { ends, values } = RunEndSlots::from_slots(parts.slots);
+                parts.data.into_parts(ends, values)
+            }
+            Err(array) => RunEndDataParts {
+                ends: array.ends().clone(),
+                values: array.values().clone(),
+                offset: array.offset(),
+            },
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct RunEnd;
@@ -320,12 +345,9 @@ impl RunEndData {
             // Run ends must be strictly sorted for binary search to work correctly.
             let pre_validation = ends.statistics().to_owned();
 
-            let is_sorted = ends
-                .statistics()
-                .compute_is_strict_sorted(ctx)
-                .unwrap_or(false);
+            let is_sorted = integer_is_strict_sorted(ends, ctx)?;
 
-            // Preserve the original statistics since compute_is_strict_sorted may have mutated them.
+            // Preserve the original statistics since computing sortedness may have cached new ones.
             // We don't want to run with different stats in debug mode and outside.
             ends.statistics().inherit(pre_validation.iter());
             debug_assert!(is_sorted);
@@ -355,8 +377,8 @@ impl RunEndData {
     ) -> VortexResult<bool> {
         // DType validation
         vortex_ensure!(
-            ends.dtype().is_unsigned_int(),
-            "run ends must be unsigned integers, was {}",
+            ends.dtype().is_unsigned_int() && !ends.dtype().is_nullable(),
+            "run ends must be non-nullable unsigned integers, was {}",
             ends.dtype(),
         );
         vortex_ensure_eq!(ends.len(), values.len());
@@ -364,6 +386,7 @@ impl RunEndData {
         // Handle empty run-ends
         if ends.is_empty() {
             vortex_ensure_eq!(offset, 0, "non-zero offset provided for empty RunEndArray");
+            vortex_ensure_eq!(length, 0, "non-zero length provided for empty RunEndArray");
             return Ok(false);
         }
 
@@ -476,43 +499,49 @@ impl ValidityVTable<RunEnd> for RunEnd {
     }
 }
 
+/// Decodes a run-end array into its canonical form.
+///
+/// The ends must already be a primitive array, and the values must already be canonical, as
+/// `RunEnd::execute` requires.
 pub(super) fn run_end_canonicalize(
-    array: &RunEndArray,
+    array: RunEndArray,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let pends = array.ends().clone().execute_as("ends", ctx)?;
+    if !matches!(
+        array.dtype(),
+        DType::Bool(_)
+            | DType::Primitive(..)
+            | DType::Decimal(..)
+            | DType::Utf8(_)
+            | DType::Binary(_)
+            | DType::List(..)
+    ) {
+        return Ok(array.to_dict(ctx)?.into_array());
+    }
 
-    Ok(match array.dtype() {
-        DType::Bool(_) => {
-            let bools = array.values().clone().execute_as("values", ctx)?;
-            runend_decode_bools(pends, bools, array.offset(), array.len(), ctx)?
-        }
+    let len = array.len();
+    let RunEndDataParts {
+        ends,
+        values,
+        offset,
+    } = array.into_parts();
+    let pends = ends.downcast::<Primitive>();
+
+    Ok(match values.dtype() {
+        DType::Bool(_) => runend_decode_bools(pends, values.downcast::<Bool>(), offset, len, ctx)?,
         DType::Primitive(..) => {
-            let pvalues = array.values().clone().execute_as("values", ctx)?;
-            runend_decode_primitive(pends, pvalues, array.offset(), array.len(), ctx)?
+            runend_decode_primitive(pends, values.downcast::<Primitive>(), offset, len, ctx)?
         }
         DType::Decimal(..) => {
-            let values = array
-                .values()
-                .clone()
-                .execute_as::<DecimalArray>("values", ctx)?;
-            runend_decode_decimal(pends, values, array.offset(), array.len(), ctx)?
+            runend_decode_decimal(pends, values.downcast::<Decimal>(), offset, len, ctx)?
         }
         DType::Utf8(_) | DType::Binary(_) => {
-            let values = array
-                .values()
-                .clone()
-                .execute_as::<VarBinViewArray>("values", ctx)?;
-            runend_decode_varbinview(pends, values, array.offset(), array.len(), ctx)?
+            runend_decode_varbinview(pends, values.downcast::<VarBinView>(), offset, len, ctx)?
         }
         DType::List(..) => {
-            let values = array
-                .values()
-                .clone()
-                .execute_as::<ListViewArray>("values", ctx)?;
-            runend_decode_listview(pends, values, array.offset(), array.len())?.into_array()
+            runend_decode_listview(pends, values.downcast::<ListView>(), offset, len)?.into_array()
         }
-        _ => array.to_dict(ctx)?.into_array(),
+        dtype => vortex_panic!("RunEnd values of type {dtype} decode through a dictionary"),
     })
 }
 
@@ -570,6 +599,7 @@ mod tests {
     use crate::arrays::DictArray;
     use crate::arrays::ListArray;
     use crate::arrays::ListViewArray;
+    use crate::arrays::PrimitiveArray;
     use crate::arrays::VarBinViewArray;
     use crate::arrays::listview::ListViewArraySlotsExt;
     use crate::arrays::runend::RunEnd;
@@ -1009,5 +1039,37 @@ mod tests {
                 && err.to_string().contains("exceeds usize range")
         }));
         Ok(())
+    }
+
+    #[test]
+    fn test_try_new_rejects_nullable_ends() {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ends = PrimitiveArray::new(
+            buffer![1u32, 3, 6],
+            Validity::from_iter([false, true, true]),
+        )
+        .into_array();
+        let values = buffer![1i32, 5, 5].into_array();
+
+        let err = RunEnd::try_new_offset_length(ends, values, 0, 6, &mut ctx).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("run ends must be non-nullable unsigned integers"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_try_new_rejects_empty_ends_with_nonzero_length() {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ends = PrimitiveArray::empty::<u32>(Nullability::NonNullable).into_array();
+        let values = PrimitiveArray::empty::<i32>(Nullability::NonNullable).into_array();
+
+        let err = RunEnd::try_new_offset_length(ends, values, 0, 1, &mut ctx).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("non-zero length provided for empty RunEndArray"),
+            "unexpected error: {err}"
+        );
     }
 }

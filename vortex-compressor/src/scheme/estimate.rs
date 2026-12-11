@@ -60,13 +60,19 @@ pub enum EstimateVerdict {
     /// Do not use this scheme for this array.
     Skip,
 
-    /// Always use this scheme, as it is definitively the best choice.
+    /// Use this scheme unless another scheme is estimated to compress better.
     ///
-    /// Some examples include decimal byte parts and temporal decomposition.
+    /// Some examples include decimal byte parts and the built-in fixed-size list and extension
+    /// storage defaults.
     ///
-    /// The compressor will select this scheme immediately without evaluating further candidates.
-    /// Schemes that return `AlwaysUse` must be mutually exclusive per canonical type (enforced by
-    /// [`Scheme::matches`]), otherwise the winner depends silently on registration order.
+    /// The scheme is the default for the array. When every other candidate skips, the compressor
+    /// selects it without evaluating it. Otherwise it samples the default, which the other
+    /// candidates have to beat, and falls back to the default when no candidate has a valid
+    /// estimate, e.g. when every sample holds only nulls. Schemes that return `AlwaysUse` must be
+    /// mutually exclusive per canonical type (enforced by [`Scheme::matches`]), otherwise the
+    /// default depends silently on registration order.
+    ///
+    /// From a [`DeferredEstimate::Callback`], `AlwaysUse` selects the scheme immediately.
     ///
     /// [`Scheme::matches`]: crate::scheme::Scheme::matches
     AlwaysUse,
@@ -101,12 +107,11 @@ pub enum DeferredEstimate {
 pub enum EstimateScore {
     /// A finite compression ratio. Higher means a smaller amount of data, so it is better.
     FiniteCompression(f64),
-    /// Trial compression produced a 0-byte output, or sampled only null values.
+    /// Compressing a subsample produced a 0-byte output, or the sample held only null values.
     ///
-    /// This has no finite ratio and is not eligible for scheme selection.
-    ///
-    /// TODO(connor): A zero-byte sample usually means the sampler happened to hit an all-null
-    /// sample. Improve this logic so we can distinguish real zero-byte wins from sampling artifacts.
+    /// This usually means the sample missed the array's values, so it has no finite ratio and is
+    /// not eligible for scheme selection. A 0-byte output of the whole array is a real result and
+    /// is scored as the largest [`FiniteCompression`](Self::FiniteCompression) ratio instead.
     ZeroBytes,
 }
 

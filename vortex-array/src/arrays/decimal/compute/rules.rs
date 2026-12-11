@@ -1,91 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::ops::Range;
-
-use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use crate::ArrayRef;
-use crate::IntoArray;
-use crate::array::ArrayView;
 use crate::arrays::Decimal;
-use crate::arrays::DecimalArray;
 use crate::arrays::Masked;
 use crate::arrays::Slice;
-use crate::arrays::slice::SliceReduce;
+use crate::arrays::fixed_width::FixedWidthMaskedValidityRule;
 use crate::arrays::slice::SliceReduceAdaptor;
-use crate::match_each_decimal_value_type;
 use crate::optimizer::kernels::ArrayKernelsExt;
-use crate::optimizer::rules::ArrayParentReduceRule;
-use crate::scalar_fn::fns::cast::Cast;
-use crate::scalar_fn::fns::cast::CastReduceAdaptor;
-use crate::scalar_fn::fns::mask::Mask as MaskFn;
-use crate::scalar_fn::fns::mask::MaskReduceAdaptor;
+use crate::scalar_fn::builtin::cast::Cast;
+use crate::scalar_fn::builtin::cast::CastReduceAdaptor;
+use crate::scalar_fn::builtin::mask::Mask as MaskFn;
+use crate::scalar_fn::builtin::mask::MaskReduceAdaptor;
 
 pub(crate) fn register_parent_rules(session: &VortexSession) {
     let kernels = session.kernels();
-    kernels.register_reduce_parent_rule(Masked, Decimal, const { &DecimalMaskedValidityRule });
+    kernels.register_reduce_parent_rule(Masked, Decimal, const { &FixedWidthMaskedValidityRule });
     kernels.register_reduce_parent_rule(Cast, Decimal, const { &CastReduceAdaptor(Decimal) });
     kernels.register_reduce_parent_rule(MaskFn, Decimal, const { &MaskReduceAdaptor(Decimal) });
     kernels.register_reduce_parent_rule(Slice, Decimal, const { &SliceReduceAdaptor(Decimal) });
-}
-
-/// Rule to push down validity masking from MaskedArray parent into DecimalArray child.
-///
-/// When a DecimalArray is wrapped by a MaskedArray, this rule merges the mask's validity
-/// with the DecimalArray's existing validity, eliminating the need for the MaskedArray wrapper.
-#[derive(Default, Debug)]
-pub struct DecimalMaskedValidityRule;
-
-impl ArrayParentReduceRule<Decimal> for DecimalMaskedValidityRule {
-    type Parent = Masked;
-
-    fn reduce_parent(
-        &self,
-        array: ArrayView<'_, Decimal>,
-        parent: ArrayView<'_, Masked>,
-        _child_idx: usize,
-    ) -> VortexResult<Option<ArrayRef>> {
-        // Merge the parent's validity mask into the child's validity
-        // TODO(joe): make this lazy
-        let masked_array = match_each_decimal_value_type!(array.values_type(), |D| {
-            // SAFETY: Since we are only flipping some bits in the validity, all invariants that
-            // were upheld are still upheld.
-            unsafe {
-                DecimalArray::new_unchecked(
-                    array.buffer::<D>(),
-                    array.decimal_dtype(),
-                    array.validity()?.and(parent.validity()?)?,
-                )
-            }
-            .into_array()
-        });
-
-        Ok(Some(masked_array))
-    }
-}
-
-impl SliceReduce for Decimal {
-    fn slice(array: ArrayView<'_, Self>, range: Range<usize>) -> VortexResult<Option<ArrayRef>> {
-        let byte_width = array.values_type().byte_width();
-        let byte_range = range.start * byte_width..range.end * byte_width;
-        let values = array.buffer_handle().slice(byte_range);
-        let validity = array.validity()?.slice(range)?;
-
-        // SAFETY: Slicing on element boundaries preserves the buffer alignment, values type,
-        // decimal precision and scale, and validity length invariants.
-        let result = unsafe {
-            DecimalArray::new_unchecked_handle(
-                values,
-                array.values_type(),
-                array.decimal_dtype(),
-                validity,
-            )
-            .into_array()
-        };
-        Ok(Some(result))
-    }
 }
 
 #[cfg(test)]
@@ -110,11 +44,11 @@ mod tests {
     use crate::VortexSessionExecute;
     use crate::arrays::Decimal;
     use crate::arrays::DecimalArray;
+    use crate::arrays::MaskedArray;
     use crate::assert_arrays_eq;
     use crate::buffer::BufferHandle;
     use crate::buffer::DeviceBuffer;
     use crate::dtype::DecimalDType;
-    use crate::dtype::DecimalType;
     use crate::match_each_decimal_value_type;
     use crate::optimizer::ArrayOptimizer;
     use crate::validity::Validity;
@@ -161,31 +95,19 @@ mod tests {
 
     // Exercise composed byte offsets at every storage width without allowing a host copy.
     #[rstest]
-    fn test_slice_buffer_handle(
-        #[values(
-            DecimalType::I8,
-            DecimalType::I16,
-            DecimalType::I32,
-            DecimalType::I64,
-            DecimalType::I128,
-            DecimalType::I256
-        )]
-        values_type: DecimalType,
-    ) -> VortexResult<()> {
+    fn test_slice_buffer_handle(#[values(2, 4, 9, 18, 38, 76)] precision: u8) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DecimalDType::new(precision, 1);
+        let values_type = dtype.canonical_values_type();
         let bytes = match_each_decimal_value_type!(values_type, |D| {
             Buffer::<D>::from_iter([-12i8, 34, -56, 78, 90, 12].map(|value| value.as_()))
                 .into_byte_buffer()
         });
         let handle = BufferHandle::new_device(Arc::new(TestDeviceBuffer(bytes.clone())));
         let validity = Validity::from_iter([true, false, true, false, true, true]);
-        let array = DecimalArray::try_new_handle(
-            handle,
-            values_type,
-            DecimalDType::new(3, 1),
-            validity.clone(),
-        )?
-        .into_array();
+        let array =
+            DecimalArray::try_new_handle(handle, values_type, dtype, validity.clone(), &mut ctx)?
+                .into_array();
         let sliced = array.slice(1..5)?;
 
         let range = 1..3;
@@ -215,6 +137,37 @@ mod tests {
         assert_arrays_eq!(
             decimal.validity()?.to_array(nested.len()),
             validity.to_array(array.len()).slice(original_range)?,
+            &mut ctx
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_masked_pushdown_preserves_device_buffer() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DecimalDType::new(5, 1);
+        let values_type = dtype.canonical_values_type();
+        let bytes = Buffer::<i32>::from_iter([10, 20, 30, 40]).into_byte_buffer();
+        let handle = BufferHandle::new_device(Arc::new(TestDeviceBuffer(bytes)));
+        let array = DecimalArray::try_new_handle(
+            handle,
+            values_type,
+            dtype,
+            Validity::NonNullable,
+            &mut ctx,
+        )?
+        .into_array();
+
+        let mask = Validity::from_iter([true, false, true, false]);
+        let masked = MaskedArray::try_new(array, mask.clone(), &mut ctx)?.into_array();
+        let reduced = masked.optimize_ctx(&SESSION)?;
+        let decimal = reduced.as_::<Decimal>();
+
+        assert!(decimal.buffer_handle().is_on_device());
+        assert_arrays_eq!(
+            decimal.validity()?.to_array(reduced.len()),
+            mask.to_array(4),
             &mut ctx
         );
 

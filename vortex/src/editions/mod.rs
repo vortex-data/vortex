@@ -33,6 +33,8 @@ pub use vortex_edition::EditionMember;
 pub use vortex_edition::EditionSession;
 pub use vortex_edition::EditionSessionExt;
 pub use vortex_edition::EnabledEditions;
+pub use vortex_edition::declarations::DEFAULT_CORE_EDITION;
+pub use vortex_edition::declarations::DEFAULT_PREVIEW_EDITION;
 pub use vortex_edition::declarations::core;
 pub use vortex_edition::declarations::core::CORE_2025_05_0;
 pub use vortex_edition::declarations::core::CORE_2025_06_0;
@@ -43,16 +45,11 @@ pub use vortex_edition::declarations::core::CORE_2026_08_2;
 pub use vortex_edition::declarations::core::CORE_2026_08_3;
 pub use vortex_edition::declarations::preview;
 pub use vortex_edition::declarations::preview::PREVIEW_2026_08_0;
+pub use vortex_edition::declarations::preview::PREVIEW_2026_11_0;
 pub use vortex_edition::declarations::unstable;
 pub use vortex_edition::declarations::unstable::UNSTABLE;
 use vortex_error::VortexExpect;
 use vortex_session::VortexSession;
-
-/// The `core` edition enabled for writing by the default Vortex session.
-pub const DEFAULT_CORE_EDITION: EditionId = CORE_2026_08_3;
-
-/// The newest `preview` edition. The default Vortex session registers it but does not enable it.
-pub const DEFAULT_PREVIEW_EDITION: EditionId = PREVIEW_2026_08_0;
 
 /// Register the Vortex edition families and declarations with the session's
 /// [`EditionSession`].

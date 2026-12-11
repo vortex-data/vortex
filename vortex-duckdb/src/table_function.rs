@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use custom_labels::CURRENT_LABELSET;
 use futures::future::BoxFuture;
 use itertools::Itertools;
@@ -38,10 +38,11 @@ use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
 use vortex::expr::col;
 use vortex::expr::proto::ExprSerializeProtoExt;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use vortex::metrics::tracing::get_global_labels;
 use vortex::proto::expr as expr_pb;
 use vortex::scalar::Scalar;
+use vortex::scan::analysis::referenced_field_paths;
 use vortex::scan::planning::driver::Run;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -122,13 +123,13 @@ impl Clone for BindState {
         Self {
             dtype: self.dtype.clone(),
             first_file_row_count: self.first_file_row_count,
-            filters: vec![],
+            filters: self.filters.clone(),
             columns: self.columns.clone(),
             has_non_optional_filter: AtomicBool::new(
                 self.has_non_optional_filter.load(Ordering::Relaxed),
             ),
             aggregates: self.aggregates.clone(),
-            no_footer_caches: false,
+            no_footer_caches: self.no_footer_caches,
         }
     }
 }
@@ -187,6 +188,8 @@ pub struct GlobalState {
     pub file_row_number_column_pos: Option<usize>,
     /// Whether the scan runs on the planner-driven V2 executor.
     pub scan_v2: bool,
+    /// Whether initialization probes the legacy layout pruning path.
+    pub layout_pruning: bool,
 
     // Following fields are used only in aggregate scans.
     pub aggregate_state: Mutex<AggregateState>,
@@ -353,6 +356,10 @@ pub fn init_global(init_input: &TableInitInput) -> VortexResult<GlobalState> {
     );
 
     let projection = optimize_and_bind(projection, &bind_data.dtype)?;
+    let scan_v2 = crate::scan_v2();
+    // For projections without input fields, the layout probe starts zone reads before V2
+    // planning. Keep that overlap for count-only and constant-projection scans.
+    let layout_pruning = !scan_v2 || referenced_field_paths(&projection)?.iter().next().is_none();
     Ok(GlobalState {
         projection,
         filter,
@@ -361,7 +368,8 @@ pub fn init_global(init_input: &TableInitInput) -> VortexResult<GlobalState> {
         aggregate_state: Mutex::new(AggregateState::default()),
         row_count: AtomicU64::new(0),
         file_row_number_column_pos,
-        scan_v2: crate::scan_v2(),
+        scan_v2,
+        layout_pruning,
     })
 }
 
@@ -398,7 +406,7 @@ fn build_partials(
 }
 
 pub fn init_local(bind_data: &BindState, global: &GlobalState) -> LocalState {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         unsafe {
             use custom_labels::sys;
@@ -480,12 +488,15 @@ pub fn pushdown_complex_filter(
     bind_data: &mut BindState,
     expr: &ExpressionRef,
 ) -> VortexResult<bool> {
-    debug!(%expr, "pushing down expression");
-
     let Some(expr) = try_from_bound_expression(expr, &bind_data.columns)? else {
-        debug!(%expr, "failed to push down expression");
         return Ok(false);
     };
+
+    // DuckDB must keep evaluating the filter if Vortex cannot bind it to the scan dtype.
+    if let Err(error) = expr.return_dtype(&bind_data.dtype) {
+        debug!(%expr, %error, "leaving filter to DuckDB");
+        return Ok(false);
+    }
 
     // Only table filters may be optional, any complex filter is
     // non-optional by definition.
@@ -495,6 +506,7 @@ pub fn pushdown_complex_filter(
 
     debug!(%expr, "pushed down expression");
     bind_data.filters.push(expr);
+
     Ok(true)
 }
 
@@ -823,4 +835,24 @@ pub fn deserialize(
         field.projection_expr = Some(expr);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex::expr::col;
+    use vortex::expr::gt;
+    use vortex::expr::lit;
+
+    use super::BindState;
+
+    #[test]
+    fn test_bind_state_clone_preserves_filters_and_cache_flag() {
+        let mut state = BindState::empty();
+        state.filters = vec![gt(col("a"), lit(10i32))];
+        state.no_footer_caches = true;
+
+        let cloned = state.clone();
+        assert_eq!(cloned.filters, state.filters);
+        assert!(cloned.no_footer_caches);
+    }
 }

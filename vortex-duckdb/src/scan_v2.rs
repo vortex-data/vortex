@@ -22,16 +22,13 @@ use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 use vortex::array::ArrayRef;
+use vortex::array::buffer::BufferHandle;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::io::request::IoConsumer;
 use vortex::io::request::IoRequestId;
-use vortex::io::request::IoResult;
 use vortex::io::request::IoService;
 use vortex::io::runtime::BlockingRuntime as _;
-use vortex::layout::scan::v2::ChunkPlanner;
-use vortex::layout::scan::v2::PreparedScan;
-use vortex::layout::scan::v2::PrunePlanner;
 use vortex::layout::scan::v2::ScanBuilder;
 use vortex::mask::Mask;
 use vortex::scan::planning::driver::Progress;
@@ -40,13 +37,16 @@ use vortex::scan::planning::planner::Planner;
 use vortex::scan::planning::planner::PlannerOutput;
 use vortex::scan::planning::planner::State;
 use vortex::scan::planning::planner::WorkScope;
+use vortex::scan::prepare::ChunkPlanner;
+use vortex::scan::prepare::PreparedScan;
+use vortex::scan::prepare::PrunePlanner;
 use vortex::scan::selection::Selection;
 
 use crate::RUNTIME;
 
 /// The chunks a thread runs beside each other on its run, so one chunk's reads overlap another's
 /// compute.
-const CHUNKS_PER_THREAD: usize = 1;
+const CHUNKS_PER_THREAD: usize = 2;
 
 /// One file's V2 scan, shared by the threads scanning it.
 pub(crate) struct FileScan {
@@ -240,7 +240,7 @@ impl PartPlanner {
 }
 
 impl IoConsumer for PartPlanner {
-    fn set_io_result(&mut self, _request: IoRequestId, _result: IoResult) {}
+    fn set_io_result(&mut self, _request: IoRequestId, _result: BufferHandle) {}
 }
 
 impl Planner for PartPlanner {

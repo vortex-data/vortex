@@ -12,13 +12,12 @@ use crate::Canonical;
 use crate::Columnar;
 use crate::ExecutionCtx;
 use crate::IntoArray;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::min_max::min_max;
 use crate::array::ArrayView;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFn;
 use crate::arrays::Widen;
+use crate::arrays::primitive::integer_bounds;
 use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
@@ -32,9 +31,8 @@ use crate::dtype::PType;
 use crate::kernel::ExecuteParentKernel;
 use crate::scalar::NumericOperator;
 use crate::scalar::Scalar;
-use crate::scalar_fn::fns::binary::Binary;
-use crate::scalar_fn::fns::binary::execute_numeric;
-use crate::scalar_fn::fns::operators::Operator;
+use crate::scalar_fn::builtin::numeric::Numeric;
+use crate::scalar_fn::builtin::numeric::execute_numeric;
 
 /// Runs checked add, subtract, multiply and divide of a [`Widen`] with another `Widen` or a
 /// constant at the smallest integer type that holds both operands and every result.
@@ -54,22 +52,16 @@ use crate::scalar_fn::fns::operators::Operator;
 pub(crate) struct WidenNumericKernel;
 
 impl ExecuteParentKernel<Widen> for WidenNumericKernel {
-    type Parent = ExactScalarFn<Binary>;
+    type Parent = ExactScalarFn<Numeric>;
 
     fn execute_parent(
         &self,
         array: ArrayView<'_, Widen>,
-        parent: ScalarFnArrayView<'_, Binary>,
+        parent: ScalarFnArrayView<'_, Numeric>,
         child_idx: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let operator = match parent.options {
-            Operator::Add => NumericOperator::Add,
-            Operator::Sub => NumericOperator::Sub,
-            Operator::Mul => NumericOperator::Mul,
-            Operator::Div => NumericOperator::Div,
-            _ => return Ok(None),
-        };
+        let operator = *parent.options;
 
         let DType::Primitive(logical_ptype, _) = array.dtype() else {
             return Ok(None);
@@ -152,13 +144,13 @@ fn smallest_arithmetic_ptype(
 
 /// Returns the extrema of the valid values of an integer array, or `None` when no row is valid.
 ///
-/// [`min_max`] reads the exact cached `Min` and `Max` statistics of `array`. Without them it scans
+/// [`integer_bounds`] reads the exact `Min` and `Max` statistics of `array`. Without them it scans
 /// `array` once and caches the result on it.
 fn valid_value_interval(
     array: &ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<RangeInclusive<i128>>> {
-    let Some(bounds) = min_max(array, ctx, NumericalAggregateOpts::default())? else {
+    let Some(bounds) = integer_bounds(array, ctx)? else {
         return Ok(None);
     };
 

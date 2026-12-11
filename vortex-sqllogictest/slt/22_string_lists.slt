@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+query I
+COPY (SELECT * FROM (VALUES
+    (['apple', 'banana', 'cherry']),
+    (['date', 'elderberry']),
+    (['fig', 'grape', 'honeydew', 'kiwi']),
+    (['lemon', 'mango', 'nectarine'])
+) t(string_list)) TO '${TMP_FILE}';
+----
+4
+
+query ? rowsort
+SELECT string_list FROM '${TMP_FILE}';
+----
+[apple, banana, cherry]
+[date, elderberry]
+[fig, grape, honeydew, kiwi]
+[lemon, mango, nectarine]

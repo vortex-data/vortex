@@ -19,8 +19,10 @@ use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Patched;
 use vortex_array::arrays::PiecewiseSequenceArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::PType;
@@ -32,6 +34,7 @@ use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_buffer::buffer;
+use vortex_fastlanes::BitPacked;
 use vortex_fastlanes::BitPackedArrayExt;
 use vortex_fastlanes::BitPackedData;
 use vortex_fastlanes::bitpack_compress::bitpack_to_best_bit_width;
@@ -461,6 +464,73 @@ fn patched_take_10k_adversarial(bencher: Bencher) {
         })
 }
 
+const HEAVY_PATCHED_LEN: usize = 64 * CHUNK_SIZE;
+const HEAVY_PATCHED_BIT_WIDTH: u8 = 6;
+const HEAVY_PATCHED_STRIDE: usize = 97;
+
+fn heavy_patched_fixture(selectivity_pct: usize, sorted: bool) -> (ArrayRef, ArrayRef) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = PrimitiveArray::from_iter((0..HEAVY_PATCHED_LEN).map(|index| {
+        if index.is_multiple_of(HEAVY_PATCHED_STRIDE) {
+            (500 + (index % 1_000)) as i16
+        } else {
+            (index % (1 << HEAVY_PATCHED_BIT_WIDTH)) as i16
+        }
+    }))
+    .into_array();
+    let packed = BitPackedData::encode(&values, HEAVY_PATCHED_BIT_WIDTH, &mut ctx).unwrap();
+    assert_eq!(
+        packed.patches().unwrap().num_patches(),
+        HEAVY_PATCHED_LEN.div_ceil(HEAVY_PATCHED_STRIDE)
+    );
+    let packed = packed.into_array();
+
+    let mut rng = StdRng::seed_from_u64(0);
+    let count = HEAVY_PATCHED_LEN * selectivity_pct / 100;
+    let range = Uniform::new(0, HEAVY_PATCHED_LEN as u32).unwrap();
+    let mut raw_indices: Vec<u32> = (&mut rng).sample_iter(range).take(count).collect();
+    if sorted {
+        raw_indices.sort_unstable();
+    }
+    let indices = PrimitiveArray::from_iter(raw_indices).into_array();
+    mark_optimized(&packed, &SESSION).unwrap();
+    mark_optimized(&indices, &SESSION).unwrap();
+
+    (packed, indices)
+}
+
+#[divan::bench(args = [1, 10])]
+fn patched_take_heavy_sorted(bencher: Bencher, selectivity_pct: usize) {
+    let (packed, indices) = heavy_patched_fixture(selectivity_pct, true);
+
+    bencher
+        .counter(ItemsCount::new(indices.len()))
+        .with_inputs(|| (indices.clone(), SESSION.create_execution_ctx()))
+        .bench_refs(|(indices, ctx)| {
+            packed
+                .take(indices.clone())
+                .unwrap()
+                .execute::<RecursiveCanonical>(ctx)
+                .unwrap()
+        });
+}
+
+#[divan::bench(args = [1, 10])]
+fn patched_take_heavy_random(bencher: Bencher, selectivity_pct: usize) {
+    let (packed, indices) = heavy_patched_fixture(selectivity_pct, false);
+
+    bencher
+        .counter(ItemsCount::new(indices.len()))
+        .with_inputs(|| (indices.clone(), SESSION.create_execution_ctx()))
+        .bench_refs(|(indices, ctx)| {
+            packed
+                .take(indices.clone())
+                .unwrap()
+                .execute::<RecursiveCanonical>(ctx)
+                .unwrap()
+        });
+}
+
 // These are the element runs emitted by a sparse FSL gather.
 fn embedding_runs_fixture(dimension: usize, ptype: PType, bit_width: u8) -> (ArrayRef, ArrayRef) {
     const ROWS: usize = 512;
@@ -496,6 +566,25 @@ fn embedding_runs_fixture(dimension: usize, ptype: PType, bit_width: u8) -> (Arr
 fn embedding_runs(bencher: Bencher, dimension: usize) {
     let (packed, indices) = embedding_runs_fixture(dimension, PType::U32, 16);
     bench_piecewise_take(bencher, packed, indices);
+}
+
+// The same runs appended to a builder through a lazy take, as an Arrow export of a fixed-size-list
+// take does.
+#[divan::bench(args = [1024])]
+fn embedding_runs_append(bencher: Bencher, dimension: usize) {
+    let (packed, indices) = embedding_runs_fixture(dimension, PType::U32, 16);
+    mark_optimized(&packed, &SESSION).unwrap();
+    mark_optimized(&indices, &SESSION).unwrap();
+
+    bencher
+        .counter(ItemsCount::new(indices.len()))
+        .with_inputs(|| SESSION.create_execution_ctx())
+        .bench_refs(|ctx| {
+            let lazy = packed.take(indices.clone()).unwrap();
+            let mut builder = builder_with_capacity_in(lazy.dtype(), lazy.len(), ctx.allocator());
+            lazy.append_to_builder(builder.as_mut(), ctx).unwrap();
+            builder.finish()
+        });
 }
 
 #[divan::bench(args = [512, 1024, 2048, 4096])]
@@ -595,4 +684,41 @@ fn bench_piecewise_take(bencher: Bencher, packed: ArrayRef, indices: ArrayRef) {
                 .execute::<RecursiveCanonical>(ctx)
                 .unwrap()
         });
+}
+
+/// Sliced integer telemetry with an outlier every 211 rows, patched by a Patched wrapper over
+/// BitPacked: 32K rows, with partial chunks at both ends of the slice.
+#[divan::bench]
+fn patched_packed_decode(bencher: Bencher) {
+    let rows = 1u32 << 15;
+    let mut ctx = SESSION.create_execution_ctx();
+    let reading = |row: u32| {
+        if (row as usize).is_multiple_of(211) {
+            rows + row
+        } else {
+            row.wrapping_mul(2_654_435_761) >> 23
+        }
+    };
+    let values = PrimitiveArray::from_iter((0..rows).map(reading));
+    let native = BitPackedData::encode(&values.into_array(), 9, &mut ctx).unwrap();
+    let patches = native.patches().unwrap();
+    let inner = BitPacked::try_new(
+        native.packed().clone(),
+        PType::U32,
+        Validity::NonNullable,
+        None,
+        9,
+        native.len(),
+        native.offset(),
+    )
+    .unwrap();
+    let patched = Patched::from_array_and_patches(inner.into_array(), &patches, &mut ctx)
+        .unwrap()
+        .into_array()
+        .slice(31..rows as usize - 49)
+        .unwrap();
+    bencher
+        .counter(ItemsCount::new(patched.len()))
+        .with_inputs(|| (patched.clone(), SESSION.create_execution_ctx()))
+        .bench_values(|(array, mut ctx)| array.execute::<PrimitiveArray>(&mut ctx).unwrap());
 }

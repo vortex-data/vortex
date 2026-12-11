@@ -6,7 +6,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hasher;
 
-use vortex_array::AnyCanonical;
+use vortex_array::AnyColumnar;
 use vortex_array::Array;
 use vortex_array::ArrayEq;
 use vortex_array::ArrayHash;
@@ -20,11 +20,12 @@ use vortex_array::ExecutionResult;
 use vortex_array::IntoArray;
 use vortex_array::array_slots;
 use vortex_array::arrays::Primitive;
-use vortex_array::arrays::TemporalArray;
+use vortex_array::block::BlockOp;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
 use vortex_array::require_child;
+use vortex_array::require_spine;
 use vortex_array::smallvec::smallvec;
 use vortex_array::vtable::VTable;
 use vortex_array::vtable::ValidityChild;
@@ -35,8 +36,11 @@ use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_session::registry::CachedId;
+use vortex_temporal::arrays::TemporalArray;
 
 use crate::TemporalParts;
+use crate::block::days_block_op;
+use crate::block::time_block_op;
 use crate::canonical::decode_to_temporal;
 use crate::split_temporal;
 
@@ -132,10 +136,32 @@ impl VTable for DateTimeParts {
     }
 
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
-        let array = require_child!(array, array.days(), DateTimePartsSlots::DAYS => Primitive);
+        // With a single day and one constant time component, only one column needs decoding.
+        // Its validity is also the result's, since both constants are non-null.
+        let array = if array.days().as_constant().is_some_and(|day| !day.is_null()) {
+            if array.seconds().as_constant().is_some() {
+                require_spine!(array, array.subseconds(), DateTimePartsSlots::SUBSECONDS => AnyColumnar)
+            } else if array.subseconds().as_constant().is_some() {
+                require_spine!(array, array.seconds(), DateTimePartsSlots::SECONDS => AnyColumnar)
+            } else {
+                array
+            }
+        } else {
+            array
+        };
+
+        // Seconds and subseconds are often constant, so they stay constant to keep the decode
+        // fast path.
         let array =
-            require_child!(array, array.seconds(), DateTimePartsSlots::SECONDS => AnyCanonical);
-        let array = require_child!(array, array.subseconds(), DateTimePartsSlots::SUBSECONDS => AnyCanonical);
+            require_child!(array, array.seconds(), DateTimePartsSlots::SECONDS => AnyColumnar);
+        let array = require_child!(
+            array,
+            array.subseconds(),
+            DateTimePartsSlots::SUBSECONDS => AnyColumnar
+        );
+        // Days last, as the spine: once the time parts are executed, the executor can combine
+        // blocks of an encoded days child with them without materializing days.
+        let array = require_spine!(array, array.days(), DateTimePartsSlots::DAYS => Primitive);
 
         let dtype = array.dtype().clone();
         let parts = array.into_parts();
@@ -143,6 +169,37 @@ impl VTable for DateTimeParts {
         Ok(ExecutionResult::done(
             decode_to_temporal(parts, &dtype, ctx)?.into_array(),
         ))
+    }
+
+    fn block_op(
+        array: ArrayView<'_, Self>,
+        slot_idx: usize,
+        child_dtype: &DType,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockOp>>> {
+        Ok(match slot_idx {
+            DateTimePartsSlots::DAYS => days_block_op(
+                array.dtype(),
+                child_dtype,
+                array.seconds(),
+                array.subseconds(),
+            ),
+            DateTimePartsSlots::SECONDS => time_block_op(
+                array.dtype(),
+                child_dtype,
+                array.days(),
+                array.subseconds(),
+                true,
+            ),
+            DateTimePartsSlots::SUBSECONDS => time_block_op(
+                array.dtype(),
+                child_dtype,
+                array.days(),
+                array.seconds(),
+                false,
+            ),
+            _ => None,
+        })
     }
 }
 
@@ -184,7 +241,7 @@ impl DateTimePartsOwnedExt for Array<DateTimeParts> {
                 }
             }
             Err(array) => {
-                let view = DateTimePartsSlotsView::from_slots(array.as_ref().slots());
+                let view = array.slots_view();
                 DateTimePartsParts {
                     days: view.days.clone(),
                     seconds: view.seconds.clone(),

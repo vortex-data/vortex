@@ -153,11 +153,14 @@ impl<'a, T: Copy, D: ChunkDecoder<T>> ChunkedFilter<'a, T, D> {
     /// Filters chunk by chunk from the bitmap `bits`.
     fn push_bitmap(&mut self, offset: usize, bits: &BitBuffer) {
         let len = bits.len();
+        if len == 0 {
+            return;
+        }
         let bits_bytes = bits.inner().as_slice();
         let mut words = [0u64; CHUNK_WORDS];
         let mut indices = [0usize; MAX_SPARSE_VALUES];
 
-        for chunk_idx in 0..(offset + len).div_ceil(FILTER_CHUNK_LEN) {
+        for chunk_idx in (offset / FILTER_CHUNK_LEN)..(offset + len).div_ceil(FILTER_CHUNK_LEN) {
             // The range `start..end` of the array that falls within this chunk, which begins at
             // index `chunk_offset` within the chunk.
             let chunk_start = chunk_idx * FILTER_CHUNK_LEN;
@@ -433,13 +436,8 @@ mod tests {
         assert_eq!(filtered.as_slice(), expected);
     }
 
-    #[rstest]
-    fn filter_chunked_matches_expected(
-        #[values(0.001, 0.01, 0.05, 0.2, 0.5, 0.9, 0.999)] density: f64,
-        #[values(0, 3, 1000)] offset: usize,
-        #[values(0, 5)] bit_offset: usize,
-        #[values(Cached::Bitmap, Cached::Slices, Cached::Indices)] cached: Cached,
-    ) {
+    /// Filters a random selection of the given density, for values of every width.
+    fn check_random(density: f64, offset: usize, bit_offset: usize, cached: Cached) {
         let mut rng = StdRng::seed_from_u64(42);
         let bits = (0..5000 + bit_offset)
             .map(|_| rng.random_bool(density))
@@ -453,14 +451,8 @@ mod tests {
         check::<u128>(&bits, offset, cached);
     }
 
-    /// Runs of selected values, some of which cross chunk boundaries.
-    #[rstest]
-    fn filter_chunked_runs_matches_expected(
-        #[values(9, 12, 200, 3000)] run_len: usize,
-        #[values(1, 16, 64, 1500)] gap: usize,
-        #[values(0, 3, 1000)] offset: usize,
-        #[values(Cached::Bitmap, Cached::Slices, Cached::Indices)] cached: Cached,
-    ) {
+    /// Filters runs of selected values, some of which cross chunk boundaries.
+    fn check_runs(run_len: usize, gap: usize, offset: usize, cached: Cached) {
         let bits = (0..5000)
             .map(|i| i % (run_len + gap) < run_len)
             .collect::<BitBuffer>();
@@ -470,6 +462,69 @@ mod tests {
         check::<u32>(&bits, offset, cached);
         check::<u64>(&bits, offset, cached);
         check::<u128>(&bits, offset, cached);
+    }
+
+    #[rstest]
+    #[cfg_attr(miri, ignore = "too slow under Miri, which runs a subset")]
+    fn filter_chunked_matches_expected(
+        #[values(0.001, 0.01, 0.05, 0.2, 0.5, 0.9, 0.999)] density: f64,
+        #[values(0, 3, 1000)] offset: usize,
+        #[values(0, 5)] bit_offset: usize,
+        #[values(Cached::Bitmap, Cached::Slices, Cached::Indices)] cached: Cached,
+    ) {
+        check_random(density, offset, bit_offset, cached);
+    }
+
+    #[rstest]
+    #[cfg_attr(miri, ignore = "too slow under Miri, which runs a subset")]
+    fn filter_chunked_runs_matches_expected(
+        #[values(9, 12, 200, 3000)] run_len: usize,
+        #[values(1, 16, 64, 1500)] gap: usize,
+        #[values(0, 3, 1000)] offset: usize,
+        #[values(Cached::Bitmap, Cached::Slices, Cached::Indices)] cached: Cached,
+    ) {
+        check_runs(run_len, gap, offset, cached);
+    }
+
+    /// A subset of [`filter_chunked_matches_expected`] small enough for Miri that still reaches
+    /// every chunk strategy for every width and representation, at aligned and unaligned offsets.
+    #[rstest]
+    // Empty chunks, and an offset that skips most of the first chunk.
+    #[case(0.001, 1000, 0)]
+    // Sparse chunks for values of 4 or more bytes, dense ones for narrower values.
+    #[case(0.05, 3, 5)]
+    // Dense chunks, compacted with byte compress or a bitmap walk depending on the width.
+    #[case(0.5, 0, 5)]
+    // Full chunks among nearly full ones.
+    #[case(0.999, 3, 0)]
+    fn filter_chunked_strategies(
+        #[case] density: f64,
+        #[case] offset: usize,
+        #[case] bit_offset: usize,
+        #[values(Cached::Bitmap, Cached::Slices, Cached::Indices)] cached: Cached,
+    ) {
+        check_random(density, offset, bit_offset, cached);
+    }
+
+    /// A subset of [`filter_chunked_runs_matches_expected`] small enough for Miri.
+    #[rstest]
+    // Short runs that make dense chunks of many slices.
+    #[case(9, 16, 3)]
+    // Short runs that make sparse chunks.
+    #[case(9, 1500, 1000)]
+    // Nearly dense runs, long enough in bytes to copy as runs only for values of 8 or more bytes.
+    #[case(12, 1, 1000)]
+    // Runs that cross chunk boundaries.
+    #[case(200, 64, 0)]
+    // Runs that cover whole chunks, between whole empty chunks.
+    #[case(3000, 1500, 3)]
+    fn filter_chunked_run_strategies(
+        #[case] run_len: usize,
+        #[case] gap: usize,
+        #[case] offset: usize,
+        #[values(Cached::Bitmap, Cached::Slices, Cached::Indices)] cached: Cached,
+    ) {
+        check_runs(run_len, gap, offset, cached);
     }
 
     #[rstest]
@@ -483,5 +538,18 @@ mod tests {
             check::<u8>(&bits, offset, cached);
             check::<u64>(&bits, offset, cached);
         }
+    }
+
+    #[rstest]
+    fn test_filter_chunked_offset_past_first_chunk(
+        #[values(FILTER_CHUNK_LEN, FILTER_CHUNK_LEN + 1, FILTER_CHUNK_LEN * 2 + 37)] offset: usize,
+        #[values(Cached::Bitmap, Cached::Slices, Cached::Indices)] cached: Cached,
+    ) {
+        let bits = (0..2500).map(|i| i % 5 == 0).collect::<BitBuffer>();
+        check::<u8>(&bits, offset, cached);
+        check::<u64>(&bits, offset, cached);
+
+        let empty = BitBuffer::empty();
+        check::<u64>(&empty, offset, cached);
     }
 }

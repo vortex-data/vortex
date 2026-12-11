@@ -1,52 +1,60 @@
 {
   "vortex": {
     "common_encoding_tree_throughput": 8,
+    "filter_chunked": 22,
     "pipeline": 0,
     "single_encoding_throughput": 28,
-    "take_union": 4
+    "take_union": 4,
+    "write_compression": 3
   },
-  "vortex-alp": {
-    "alp_compress": 36
-  },
-  "vortex-array": {
+  "vortex-aggregates": {
+    "accumulator_construction": 2,
+    "aggregate_definedness": 6,
     "aggregate_grouped": 18,
     "aggregate_max": 15,
-    "aggregate_sum": 14,
+    "aggregate_sum": 15,
+    "is_compound_sorted": 15,
+    "run_end_null_count": 24,
+    "run_end_sum": 1,
+    "widen_aggregates": 2
+  },
+  "vortex-alp": {
+    "alp_chain_decode": 4,
+    "alp_compress": 36,
+    "alp_fsl_take": 2,
+    "alp_rd_take_chunked": 4,
+    "alp_slice_take": 2
+  },
+  "vortex-array": {
+    "array_drop": 2,
     "binary_ops": 7,
-    "bool_zip": 2,
-    "cast_decimal": 6,
-    "cast_primitive": 6,
+    "block_program": 3,
+    "cast_decimal": 8,
+    "cast_primitive": 7,
     "chunk_array_builder": 31,
     "chunked_dict_builder": 24,
     "chunked_fsl_canonicalize": 6,
     "chunked_nested_canonicalize": 10,
     "compare": 9,
-    "compare_sorted": 3,
+    "compare_sorted": 2,
     "copy_to_canonical_width": 0,
     "dict_compare": 16,
-    "dict_compress": 25,
+    "dict_compress": 31,
     "dict_mask": 16,
     "dict_unreferenced_mask": 10,
-    "expr_case_when": 28,
-    "expr_large_struct_pack": 4,
-    "expr_optimize": 1,
-    "filter_bool": 47,
+    "filter_bool": 51,
     "filter_fixed_width": 30,
     "filter_fsl": 4,
     "filter_list": 12,
     "interleave": 18,
     "kleene_bool": 14,
-    "like": 7,
-    "list_contains_set": 4,
-    "list_length": 6,
-    "list_sum": 11,
     "listview_builder_extend": 4,
     "listview_rebuild": 9,
-    "listview_zip": 2,
     "patches_lookup": 10,
     "piecewise_sequence_take_primitive": 10,
-    "primitive_zip": 2,
-    "probe": 6,
+    "primitive_majority_candidate": 3,
+    "probe": 43,
+    "recursive_decode": 1,
     "row_fn_bool_retry": 0,
     "row_fn_output": 0,
     "row_fn_utf8_input": 0,
@@ -54,11 +62,9 @@
     "run_end_decode": 29,
     "run_end_decode_primitive": 12,
     "run_end_filter": 8,
-    "run_end_null_count": 24,
-    "run_end_sum": 1,
     "run_end_take": 5,
     "scalar_at_struct": 2,
-    "scalar_construction": 10,
+    "scalar_construction": 8,
     "scalar_fn_probe": 8,
     "scalar_subtract": 0,
     "search_sorted": 1,
@@ -66,7 +72,7 @@
     "take_chunked": 0,
     "take_filter": 32,
     "take_fsl": 12,
-    "take_patches": 36,
+    "take_patches": 43,
     "take_primitive": 25,
     "take_struct": 3,
     "take_varbin": 1,
@@ -74,12 +80,11 @@
     "varbinview_compact": 4,
     "varbinview_fill_null": 2,
     "varbinview_try_new": 6,
-    "varbinview_zip": 2,
-    "widen": 17,
+    "widen": 15,
     "widen_decimal": 9
   },
   "vortex-arrow": {
-    "to_arrow": 131
+    "to_arrow": 137
   },
   "vortex-buffer": {
     "allocation": 35,
@@ -101,7 +106,11 @@
   "vortex-compute": {
     "lane_kernels": 7
   },
+  "vortex-datafusion": {
+    "nested_schema": 2
+  },
   "vortex-datetime-parts": {
+    "date_time_parts_decode": 3,
     "split_temporal": 6
   },
   "vortex-decimal-byte-parts": {
@@ -110,7 +119,13 @@
     "dbp_split": 0
   },
   "vortex-elias-fano": {
+    "elias_fano_decode": 1,
     "unary": 20
+  },
+  "vortex-expr": {
+    "expr_large_struct_pack": 4,
+    "expr_optimize": 1,
+    "stats_rewrite": 8
   },
   "vortex-fastlanes": {
     "bitpack_blocked": 0,
@@ -118,28 +133,49 @@
     "bitpack_compare": 2,
     "bitpack_compare_sweep": 56,
     "bitpacking_filter": 0,
-    "bitpacking_take": 40,
+    "bitpacking_list_contains": 5,
+    "bitpacking_take": 46,
     "canonicalize_bench": 14,
     "cast_bitpacked": 6,
+    "chunked_fsl_take": 2,
     "compute_between": 11,
     "delta_decode": 6,
     "for_decode": 0,
     "for_encode": 0,
-    "patched_search": 6
+    "for_stack_decode": 1,
+    "patched_search": 6,
+    "rle_decode": 0
   },
   "vortex-file": {
     "split_collection": 3
   },
   "vortex-fsst": {
     "chunked_dict_fsst_builder": 12,
-    "fsst_compress": 22,
+    "fsst_compress": 30,
+    "fsst_dict_take": 2,
     "fsst_like": 14,
     "fsst_take": 24,
     "fsst_url_compare": 8
   },
+  "vortex-functions": {
+    "bool_zip": 2,
+    "case_when": 28,
+    "like": 7,
+    "list_contains_set": 10,
+    "list_length": 6,
+    "list_sum": 20,
+    "list_transform": 9,
+    "listview_zip": 2,
+    "primitive_zip": 2,
+    "varbinview_zip": 2,
+    "zip_dtypes": 9
+  },
   "vortex-layout": {
     "aggregate_partial_merge": 3,
     "bloom_filter": 8,
+    "flat_filter": 1,
+    "layout_serde": 4,
+    "list_read": 3,
     "pipeline_scan": 9,
     "zone_map_prune": 15
   },
@@ -150,9 +186,15 @@
     "valid_counts": 6
   },
   "vortex-onpair": {
-    "decode": 9
+    "decode": 9,
+    "take": 2
+  },
+  "vortex-parquet-variant": {
+    "parquet_variant_extract": 6,
+    "parquet_variant_probe": 12
   },
   "vortex-pco": {
+    "pco_decode": 1,
     "scalar": 4
   },
   "vortex-row": {
@@ -162,7 +204,8 @@
     "sequence_probe": 2
   },
   "vortex-sparse": {
-    "sparse_canonical": 6,
+    "sparse_canonical": 7,
+    "sparse_dict_codes": 4,
     "sparse_pushdown": 5
   },
   "vortex-spatial": {
@@ -180,5 +223,11 @@
     "cosine_similarity": 9,
     "inner_product": 6,
     "l2_norm": 6
+  },
+  "vortex-temporal": {
+    "timestamp_compare": 1
+  },
+  "vortex-zigzag": {
+    "zigzag_decode": 1
   }
 }

@@ -2,14 +2,18 @@ name: Typo check
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
-  cancel-in-progress: true
+  # Cancel outdated runs on PRs, but let all develop commits complete.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' }}
 
 permissions:
   contents: read
 
 on:
+  push:
+    branches: [develop]
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
+  merge_group: { }
 
 env:
   CLICOLOR: 1
@@ -24,4 +28,4 @@ jobs:
       - name: Checkout Actions Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Spell Check Repo
-        uses: crate-ci/typos@7f9d0819ca1c008ade73f4b41fa9d258d48f605b  # v1.51.1
+        uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888  # v1.52.2

@@ -28,7 +28,6 @@ arc-swap = { workspace = true }
 arcref = { workspace = true }
 arrow-buffer = { workspace = true }
 bytes = { workspace = true }
-cfg-if = { workspace = true }
 enum-iterator = { workspace = true }
 fearless_simd = { workspace = true }
 fearless_simd_macros = { workspace = true }
@@ -36,11 +35,10 @@ flatbuffers = { workspace = true }
 futures = { workspace = true, features = ["alloc", "async-await", "std"] }
 goldenfile = { workspace = true, optional = true }
 half = { workspace = true, features = ["num-traits"] }
+hegeltest = { workspace = true, optional = true }
 humansize = { workspace = true }
 inventory = { workspace = true }
 itertools = { workspace = true }
-jiff = { workspace = true }
-memchr = { workspace = true }
 num-traits = { workspace = true }
 num_enum = { workspace = true }
 parking_lot = { workspace = true }
@@ -52,8 +50,6 @@ primitive-types = { workspace = true, optional = true, features = [
 prost = { workspace = true }
 prost-types = { workspace = true }
 rand = { workspace = true }
-regex = { workspace = true }
-regex-syntax = { workspace = true }
 rstest = { workspace = true, optional = true }
 rstest_reuse = { workspace = true, optional = true }
 rustc-hash = { workspace = true }
@@ -78,6 +74,7 @@ arbitrary = ["dep:arbitrary", "dep:primitive-types"]
 canonical_counter = []
 table-display = ["dep:tabled"]
 _test-harness = ["dep:goldenfile", "dep:rstest", "dep:rstest_reuse"]
+_test-harness-hegel = ["_test-harness", "dep:hegeltest"]
 serde = ["dep:serde", "vortex-buffer/serde", "vortex-mask/serde"]
 # Exposes experimental row-function APIs without compatibility guarantees.
 unstable_row_fns = []
@@ -86,6 +83,7 @@ unstable_row_fns = []
 allocator-api2 = { workspace = true }
 divan = { workspace = true }
 futures = { workspace = true, features = ["executor"] }
+hegeltest = { workspace = true }
 insta = { workspace = true }
 mimalloc = { workspace = true }
 rand_distr = { workspace = true }
@@ -93,23 +91,27 @@ rstest = { workspace = true }
 serde_json = { workspace = true }
 serde_test = { workspace = true }
 test-with = { workspace = true }
+vortex-aggregates = { path = "../vortex-aggregates" }
 vortex-array = { path = ".", features = [
     "_test-harness",
     "table-display",
     "unstable_row_fns",
 ] }
 vortex-bench-support = { workspace = true }
+# Path-only to avoid a publish cycle with vortex-functions -> vortex-array.
+vortex-functions = { path = "../vortex-functions" }
+vortex-hegel = { workspace = true }
 
 [[bench]]
-name = "aggregate_max"
+name = "array_drop"
 harness = false
 
 [[bench]]
-name = "aggregate_sum"
+name = "recursive_decode"
 harness = false
 
 [[bench]]
-name = "aggregate_grouped"
+name = "block_program"
 harness = false
 
 [[bench]]
@@ -141,10 +143,6 @@ name = "compare_sorted"
 harness = false
 
 [[bench]]
-name = "is_sorted"
-harness = false
-
-[[bench]]
 name = "binary_ops"
 harness = false
 
@@ -162,14 +160,6 @@ harness = false
 
 [[bench]]
 name = "kleene_bool"
-harness = false
-
-[[bench]]
-name = "like"
-harness = false
-
-[[bench]]
-name = "list_contains_set"
 harness = false
 
 [[bench]]
@@ -209,21 +199,6 @@ name = "varbinview_compact"
 harness = false
 
 [[bench]]
-name = "expr_large_struct_pack"
-path = "benches/expr/large_struct_pack.rs"
-harness = false
-
-[[bench]]
-name = "expr_case_when"
-path = "benches/expr/case_when_bench.rs"
-harness = false
-
-[[bench]]
-name = "expr_optimize"
-path = "benches/expr/optimize_bench.rs"
-harness = false
-
-[[bench]]
 name = "chunked_dict_builder"
 harness = false
 required-features = ["_test-harness"]
@@ -255,27 +230,11 @@ name = "dict_unreferenced_mask"
 harness = false
 
 [[bench]]
-name = "varbinview_zip"
-harness = false
-
-[[bench]]
 name = "varbinview_try_new"
 harness = false
 
 [[bench]]
 name = "varbinview_fill_null"
-harness = false
-
-[[bench]]
-name = "bool_zip"
-harness = false
-
-[[bench]]
-name = "primitive_zip"
-harness = false
-
-[[bench]]
-name = "listview_zip"
 harness = false
 
 [[bench]]
@@ -323,14 +282,6 @@ name = "filter_list"
 harness = false
 
 [[bench]]
-name = "list_length"
-harness = false
-
-[[bench]]
-name = "list_sum"
-harness = false
-
-[[bench]]
 name = "listview_rebuild"
 harness = false
 
@@ -355,7 +306,7 @@ name = "widen_decimal"
 harness = false
 
 [[bench]]
-name = "run_end_null_count"
+name = "primitive_majority_candidate"
 harness = false
 
 [[bench]]
@@ -372,10 +323,6 @@ harness = false
 
 [[bench]]
 name = "run_end_filter"
-harness = false
-
-[[bench]]
-name = "run_end_sum"
 harness = false
 
 [[bench]]

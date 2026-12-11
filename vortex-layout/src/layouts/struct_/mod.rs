@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! A layout that stores struct fields separately from the struct's validity.
+//!
+//! The child layout reads the stored field. The struct's validity can mask additional rows of
+//! that field in the query result.
+
+mod normalize;
+mod plugin;
+mod pruning;
 mod reader;
 pub mod writer;
 
 use std::sync::Arc;
 
 use reader::StructReader;
-use vortex_array::EmptyMetadata;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldMask;
@@ -23,9 +30,9 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 pub use writer::StructStrategy;
 
+use crate::EmptyLayoutData;
 use crate::Layout;
 use crate::LayoutChildType;
-use crate::LayoutDeserializeArgs;
 use crate::LayoutId;
 use crate::LayoutParts;
 use crate::LayoutReaderContext;
@@ -33,9 +40,9 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
+use crate::lowering::slots_from_layout;
 use crate::plan::physical::PackPlan;
 use crate::plan::physical::PlanRef;
-use crate::plan::physical::PlanSlots;
 use crate::segments::SegmentSource;
 
 /// Struct layout vtable.
@@ -49,34 +56,11 @@ pub use Struct as StructLayoutEncoding;
 pub type StructLayout = Layout<Struct>;
 
 impl VTable for Struct {
-    type LayoutData = ();
-    type Metadata = EmptyMetadata;
+    type LayoutData = EmptyLayoutData;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.struct");
         *ID
-    }
-
-    fn metadata(_layout: &Layout<Self>) -> Self::Metadata {
-        EmptyMetadata
-    }
-
-    fn deserialize(
-        &self,
-        args: &LayoutDeserializeArgs<'_>,
-        _metadata: &EmptyMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        Layout::<Struct>::validate_children(args.dtype, args.children.nchildren())?;
-
-        for idx in 0..args.children.nchildren() {
-            let child_row_count = args.children.child_row_count(idx);
-            vortex_ensure_eq!(
-                child_row_count,
-                args.row_count,
-                "Struct child {idx} row count does not match parent"
-            );
-        }
-        Ok(())
     }
 
     fn nslots(layout: &Layout<Self>) -> usize {
@@ -136,7 +120,7 @@ impl VTable for Struct {
                 layout.struct_fields().clone(),
                 layout.dtype().nullability(),
                 layout.row_count(),
-                PlanSlots::from_layout(&layout.to_layout()),
+                slots_from_layout(&layout.to_layout()),
             )
         };
         Ok(plan.into_plan())
@@ -153,7 +137,7 @@ impl Layout<Struct> {
             row_count,
             Vec::new(),
             OwnedLayoutChildren::layout_children(children),
-            (),
+            EmptyLayoutData,
         )
         .into_typed()
     }
@@ -163,6 +147,16 @@ impl Layout<Struct> {
         self.dtype()
             .as_struct_fields_opt()
             .vortex_expect("Struct layout dtype must be a struct")
+    }
+
+    /// Logical slot reserved for the struct's optional validity bitmap.
+    pub const fn validity_slot() -> usize {
+        0
+    }
+
+    /// Logical slot holding struct field `field_idx` (stable regardless of nullability).
+    pub const fn field_slot(field_idx: usize) -> usize {
+        field_idx + 1
     }
 
     /// Invokes `per_child` for fields selected by `field_mask`.

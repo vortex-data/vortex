@@ -68,7 +68,7 @@ and dynamically reorders them so that the most selective predicates are evaluate
 means that as a scan progresses, it learns the most efficient evaluation order for the filter.
 
 Filters are evaluated in two stages. First, pruning evaluation uses statistics stored in a
-`ZonedLayout` auxiliary `zones` child to eliminate entire row zones without reading the underlying
+`ZonedLayout` auxiliary zones child to eliminate entire row zones without reading the underlying
 data child. These pruning predicates are falsification checks derived from the original filter, for
 example by comparing a zone's min/max values against the requested predicate. Second, filter
 evaluation materializes only the filter-referenced columns and computes a row mask of matching
@@ -88,5 +88,5 @@ pipeline.
 
 Query engines integrate with the Scan API by translating their internal plan representations into
 scan requests and consuming the resulting array stream in their preferred format. Integrations
-exist for DuckDB, DataFusion, Spark, and Trino, with each engine converting its native filter
-and projection representations into Vortex [expressions](expressions.md).
+exist for ClickHouse, DuckDB, DataFusion, Spark, and Trino, with each engine converting its native
+filter and projection representations into Vortex [expressions](expressions.md).

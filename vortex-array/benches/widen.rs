@@ -5,7 +5,8 @@
 //!
 //! Each case runs one operation on a `Widen` with logical dtype `i64` over an `i16` child.
 //! The `decode` case measures materialization separately from the operations that can use
-//! the narrower child directly.
+//! the narrower child directly. The aggregate cases are in
+//! `vortex-aggregates/benches/widen_aggregates.rs`.
 
 use std::sync::LazyLock;
 
@@ -19,9 +20,6 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::min_max;
-use vortex_array::aggregate_fn::fns::sum;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
@@ -35,15 +33,18 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::memory::MemorySession;
 use vortex_array::optimizer::kernels::KernelSession;
-use vortex_array::scalar_fn::fns::between::BetweenOptions;
-use vortex_array::scalar_fn::fns::between::StrictComparison;
-use vortex_array::scalar_fn::fns::operators::Operator;
+use vortex_array::scalar::NumericOperator;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::test_harness::mark_optimized;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_functions::between::BetweenOptions;
+use vortex_functions::between::StrictComparison;
+use vortex_functions::builtins::ArrayFunctions;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -66,10 +67,13 @@ fn main() {
 // The session variables are created here, so that no timed case pays for their default
 // constructors. No case serializes, so the session needs no `ArraySession`.
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    VortexSession::empty()
+    let session = VortexSession::empty()
         .with::<KernelSession>()
         .with::<AggregateFnSession>()
-        .with::<MemorySession>()
+        .with::<MemorySession>();
+    vortex_aggregates::initialize(&session);
+    vortex_functions::initialize(&session);
+    session
 });
 
 // The decoded values hold 256 KiB. The inputs are sized so that every case does a few
@@ -90,8 +94,8 @@ const INCLUSIVE: BetweenOptions = BetweenOptions {
 
 /// The buffers of one input, shared by every iteration.
 ///
-/// `sum` caches its result as a statistic on the array that it reads, and later kernels read
-/// statistics of their operands, such as the extrema. A reused array would hide that work. So each
+/// Kernels cache statistics on the arrays that they read, and later kernels read statistics of
+/// their operands, such as the extrema. A reused array would hide that work. So each
 /// iteration builds new arrays from these buffers, which shares the memory but not the statistics,
 /// and no case clones a built `ArrayRef`.
 struct Values {
@@ -197,7 +201,12 @@ fn compare_in_range(bencher: Bencher) {
     bench_case(
         bencher,
         || (values.widen(), constant(0)),
-        |(array, zero), ctx| execute_canonical(array.binary(zero, Operator::Lt), ctx),
+        |(array, zero), ctx| {
+            execute_canonical(
+                array.compare(zero, CompareOperator::Lt, CompareMode::TOTAL_ORDER),
+                ctx,
+            )
+        },
     );
 }
 
@@ -281,35 +290,12 @@ fn slice(bencher: Bencher) {
 }
 
 #[divan::bench]
-fn sum(bencher: Bencher) {
-    let values = Values::random(0, LEN);
-    bench_case(
-        bencher,
-        || values.widen(),
-        |array, ctx| sum::sum(&array, ctx).vortex_expect("sum is valid for every benchmark input"),
-    );
-}
-
-#[divan::bench]
-fn min_max(bencher: Bencher) {
-    let values = Values::random(0, LEN);
-    bench_case(
-        bencher,
-        || values.widen(),
-        |array, ctx| {
-            min_max::min_max(&array, ctx, NumericalAggregateOpts::default())
-                .vortex_expect("min_max is valid for every benchmark input")
-        },
-    );
-}
-
-#[divan::bench]
 fn add_constant(bencher: Bencher) {
     let values = Values::random(0, LEN);
     bench_case(
         bencher,
         || (values.widen(), constant(1)),
-        |(array, one), ctx| execute_canonical(array.binary(one, Operator::Add), ctx),
+        |(array, one), ctx| execute_canonical(array.numeric(one, NumericOperator::Add), ctx),
     );
 }
 
@@ -320,7 +306,7 @@ fn add_widen(bencher: Bencher) {
     bench_case(
         bencher,
         || (lhs.widen(), rhs.widen()),
-        |(lhs, rhs), ctx| execute_canonical(lhs.binary(rhs, Operator::Add), ctx),
+        |(lhs, rhs), ctx| execute_canonical(lhs.numeric(rhs, NumericOperator::Add), ctx),
     );
 }
 
@@ -332,7 +318,7 @@ fn add_canonical(bencher: Bencher) {
     bench_case(
         bencher,
         || (lhs.widen(), rhs.canonical()),
-        |(lhs, rhs), ctx| execute_canonical(lhs.binary(rhs, Operator::Add), ctx),
+        |(lhs, rhs), ctx| execute_canonical(lhs.numeric(rhs, NumericOperator::Add), ctx),
     );
 }
 

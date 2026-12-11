@@ -15,9 +15,9 @@ use crate::arrays::runend::array::RunEndArrayExt;
 use crate::arrays::runend::array::RunEndArraySlotsExt;
 use crate::arrays::runend::decompress_bool::runend_decode_bools;
 use crate::builtins::ArrayBuiltins;
-use crate::scalar_fn::fns::binary::CompareKernel;
-use crate::scalar_fn::fns::operators::CompareOperator;
-use crate::scalar_fn::fns::operators::Operator;
+use crate::scalar_fn::builtin::compare::CompareKernel;
+use crate::scalar_fn::builtin::operators::CompareMode;
+use crate::scalar_fn::builtin::operators::CompareOperator;
 
 impl CompareKernel for RunEnd {
     fn compare(
@@ -28,9 +28,10 @@ impl CompareKernel for RunEnd {
     ) -> VortexResult<Option<ArrayRef>> {
         // If the RHS is constant, then we just need to compare against our encoded values.
         if let Some(const_scalar) = rhs.as_constant() {
-            let values = lhs.values().binary(
+            let values = lhs.values().compare(
                 ConstantArray::new(const_scalar.clone(), lhs.values().len()).into_array(),
-                Operator::from(operator),
+                operator,
+                CompareMode::TOTAL_ORDER,
             )?;
             return runend_decode_bools(
                 lhs.ends().clone().execute::<PrimitiveArray>(ctx)?,
@@ -63,7 +64,8 @@ mod test {
     use crate::arrays::runend::RunEndArray;
     use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
-    use crate::scalar_fn::fns::operators::Operator;
+    use crate::scalar_fn::builtin::operators::CompareMode;
+    use crate::scalar_fn::builtin::operators::CompareOperator;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -81,7 +83,11 @@ mod test {
         let arr = ree_array(&mut ctx);
         let res = arr
             .into_array()
-            .binary(ConstantArray::new(5, 12).into_array(), Operator::Eq)
+            .compare(
+                ConstantArray::new(5, 12).into_array(),
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
         let expected = BoolArray::from_iter([
             false, false, false, false, false, false, false, false, true, true, true, true,

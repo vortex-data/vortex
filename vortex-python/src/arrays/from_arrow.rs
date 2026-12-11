@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use arrow_array::RecordBatchReader;
-use arrow_array::ffi_stream::ArrowArrayStreamReader;
+use arrow_array::ffi_stream::RecordBatchStreamReader;
 use arrow_array::make_array;
 use arrow_data::ArrayData as ArrowArrayData;
 use arrow_schema::DataType;
@@ -23,6 +23,7 @@ use crate::arrow::FromPyArrow;
 use crate::classes::array_class;
 use crate::classes::chunked_array_class;
 use crate::classes::table_class;
+use crate::dtype::check_arrow_import_dtype;
 use crate::error::PyVortexError;
 use crate::error::PyVortexResult;
 use crate::session::session;
@@ -40,6 +41,8 @@ pub(super) fn from_arrow(obj: &Borrowed<'_, '_, PyAny>) -> PyVortexResult<PyArra
         let enc_array = session()
             .arrow()
             .from_arrow_array(arrow_array, is_nullable)?;
+        check_arrow_import_dtype(enc_array.dtype())?;
+
         Ok(PyArrayRef::from(enc_array))
     } else if obj.is_instance(chunked_array)? {
         let chunks: Vec<Bound<PyAny>> = obj.getattr(intern!(py, "chunks"))?.extract()?;
@@ -60,6 +63,8 @@ pub(super) fn from_arrow(obj: &Borrowed<'_, '_, PyAny>) -> PyVortexResult<PyArra
             .arrow()
             .from_arrow_field(&Field::new("_", arrow_dtype, is_nullable))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        check_arrow_import_dtype(&dtype)?;
+
         let encoded_chunks = arrow_chunks
             .into_iter()
             .map(|arrow_array| -> PyVortexResult<_> {
@@ -84,11 +89,13 @@ pub(super) fn from_arrow(obj: &Borrowed<'_, '_, PyAny>) -> PyVortexResult<PyArra
         })?;
         Ok(PyArrayRef::from(array.into_array()))
     } else if obj.is_instance(table)? {
-        let array_stream = ArrowArrayStreamReader::from_pyarrow(&obj.as_borrowed())?;
+        let array_stream = RecordBatchStreamReader::from_pyarrow(&obj.as_borrowed())?;
         let dtype = session()
             .arrow()
             .from_arrow_schema(array_stream.schema().as_ref())
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        check_arrow_import_dtype(&dtype)?;
+
         let encoded_chunks = array_stream.into_iter().map(|b| {
             b.map_err(VortexError::from).and_then(|b| {
                 let schema = b.schema();

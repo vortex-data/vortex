@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_aggregates::is_sorted::IsSorted;
+use vortex_aggregates::is_sorted::is_sorted_with_options;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
-use vortex_array::aggregate_fn::fns::is_sorted::is_sorted_with_options;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::scalar::Scalar;
@@ -62,11 +62,11 @@ mod test {
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_aggregates::is_sorted::IsSortedOptions;
+    use vortex_aggregates::is_sorted::SortDirection;
+    use vortex_aggregates::is_sorted::is_sorted_with_options;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::aggregate_fn::fns::is_sorted::IsSortedOptions;
-    use vortex_array::aggregate_fn::fns::is_sorted::SortDirection;
-    use vortex_array::aggregate_fn::fns::is_sorted::is_sorted_with_options;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;

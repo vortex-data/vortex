@@ -24,12 +24,14 @@ use crate::array::ArrayId;
 use crate::array::ArrayPlugin;
 use crate::array::ArrayPluginRef;
 use crate::array::ArraySerialization;
+use crate::array::VTable;
 use crate::arrays::Bool;
 use crate::arrays::Chunked;
 use crate::arrays::Constant;
 use crate::arrays::Decimal;
 use crate::arrays::Dict;
 use crate::arrays::Extension;
+use crate::arrays::FixedSizeBinary;
 use crate::arrays::FixedSizeList;
 use crate::arrays::List;
 use crate::arrays::ListView;
@@ -44,6 +46,9 @@ use crate::arrays::VarBin;
 use crate::arrays::VarBinView;
 use crate::arrays::Variant;
 use crate::arrays::widen::WidenPlugin;
+use crate::optimizer::kernels::ArrayKernelsExt;
+use crate::scalar_fn::ScalarFnVTable;
+use crate::scalar_fn::session::ScalarFnSessionExt;
 
 /// Registry of array encodings.
 pub type ArrayRegistry = ArcSwapMap<Id, ArrayPluginRef>;
@@ -98,6 +103,7 @@ impl Default for ArraySession {
         this.register(Primitive);
         this.register(Decimal);
         this.register(VarBinView);
+        this.register(FixedSizeBinary);
         this.register(ListView);
         this.register(Map);
         this.register(FixedSizeList);
@@ -137,6 +143,32 @@ pub trait ArraySessionExt: SessionExt {
         self.get::<ArraySession>()
     }
 
+    /// Resolve the wire ID that [`Self::array_serialize`] would choose for `array`.
+    ///
+    /// Returns `Ok(None)` when the registered plugin cannot serialize `array`, and returns an
+    /// error when no serializer is registered for `array.encoding_id()`.
+    fn array_serialized_id(&self, array: &ArrayRef) -> VortexResult<Option<ArrayId>> {
+        let Some(plugin) = self.arrays().serializer(&array.encoding_id()) else {
+            vortex_bail!(
+                "Array {} is not registered for serialization",
+                array.encoding_id()
+            );
+        };
+
+        let Some(serialized_id) = plugin.serialized_id(array, &self.session())? else {
+            return Ok(None);
+        };
+
+        vortex_ensure!(
+            plugin.write_ids().contains(&serialized_id),
+            "array serializer {} produced undeclared serialized ID {}",
+            array.encoding_id(),
+            serialized_id,
+        );
+
+        Ok(Some(serialized_id))
+    }
+
     /// Serialize an array using a plugin from the registry.
     fn array_serialize(&self, array: &ArrayRef) -> VortexResult<Option<ArraySerialization>> {
         let Some(plugin) = self.arrays().serializer(&array.encoding_id()) else {
@@ -160,6 +192,37 @@ pub trait ArraySessionExt: SessionExt {
 }
 
 impl<S: SessionExt> ArraySessionExt for S {}
+
+/// Registers an array encoding or scalar function with every session registry it needs, so a
+/// session can both deserialize it and execute it.
+pub trait SessionRegisterExt: SessionExt {
+    /// Register an array encoding: `plugin` reads and writes its arrays, in
+    /// [`arrays`](ArraySessionExt::arrays), and `vtable`'s `execute` runs them, in
+    /// [`kernels`](ArrayKernelsExt::kernels).
+    ///
+    /// An encoding's vtable is usually its own plugin, so most callers pass it twice:
+    /// `session.register_array(Zstd, Zstd)`. A separate plugin, such as one that reads older
+    /// serialized ids, serializes the arrays of `vtable` under the same id.
+    fn register_array<P: ArrayPlugin, V: VTable>(&self, plugin: P, vtable: V) {
+        debug_assert_eq!(
+            plugin.id(),
+            vtable.id(),
+            "the plugin must serialize the arrays of the vtable"
+        );
+        self.arrays().register(plugin);
+        self.kernels().register_execute(vtable);
+    }
+
+    /// Register a scalar function: its vtable for lookup by id, in
+    /// [`scalar_fns`](ScalarFnSessionExt::scalar_fns), and its execution and its own `supports`,
+    /// in [`kernels`](ArrayKernelsExt::kernels).
+    fn register_scalar_fn<F: ScalarFnVTable>(&self, scalar_fn: F) {
+        self.scalar_fns().register(scalar_fn.clone());
+        self.kernels().register_scalar_fn(scalar_fn);
+    }
+}
+
+impl<S: SessionExt> SessionRegisterExt for S {}
 
 #[cfg(test)]
 mod tests;

@@ -229,6 +229,24 @@ def test_counts_from_logs(tmp_path: Path):
     assert shards.counts_from_logs([log]) == {"vortex-buffer": {"buffer": 2}}
 
 
+def test_counts_from_logs_does_not_double_duplicate_runs(tmp_path: Path):
+    run = (
+        "2026-01-01T00:00:00.0Z Running vortex-buffer buffer\n"
+        "2026-01-01T00:00:00.0Z Measured: vortex-buffer/benches/buffer.rs::a\n"
+        "2026-01-01T00:00:00.0Z Measured: vortex-buffer/benches/buffer.rs::b\n"
+        "2026-01-01T00:00:00.0Z Done running buffer\n"
+    )
+    partial = (
+        "2026-01-01T00:00:00.0Z Running vortex-buffer buffer\n"
+        "2026-01-01T00:00:00.0Z Measured: vortex-buffer/benches/buffer.rs::a\n"
+    )
+    first = tmp_path / "run1.txt"
+    second = tmp_path / "run2.txt"
+    first.write_text(run + partial)
+    second.write_text(run)
+    assert shards.counts_from_logs([first, second]) == {"vortex-buffer": {"buffer": 2}}
+
+
 def test_durations_include_the_whole_target_and_ignore_incomplete_runs(tmp_path: Path):
     log = tmp_path / "job.txt"
     log.write_text(
@@ -251,3 +269,36 @@ def test_durations_use_the_median_of_complete_runs(tmp_path: Path):
         )
         logs.append(log)
     assert shards.durations_from_logs(logs) == {"vortex-datetime-parts": {"split_temporal": 4.0}}
+
+
+def test_cpu_feature_targets_select_tagged_benches_and_reject_empty(tmp_path: Path):
+    (tmp_path / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
+    _write_package(tmp_path, "crates/a", "pkg-a", ["tagged", "untagged"])
+    (tmp_path / "crates/a/benches").mkdir()
+    (tmp_path / "crates/a/benches/tagged.rs").write_text("#[vortex_bench_support::cpu_features]\nfn bench() {}\n")
+    (tmp_path / "crates/a/benches/untagged.rs").write_text("fn bench() {}\n")
+
+    (tmp_path / "crates/b").mkdir()
+    (tmp_path / "crates/b/Cargo.toml").write_text(
+        '[package]\nname = "pkg-b"\n\n[[bench]]\nname = "custom"\npath = "perf/custom.rs"\n'
+    )
+    (tmp_path / "crates/b/perf").mkdir()
+    (tmp_path / "crates/b/perf/custom.rs").write_text("#[vortex_bench_support::cpu_features(avx2)]\nfn b() {}\n")
+
+    targets = shards.discover_cpu_feature_targets(tmp_path)
+    assert targets == [("pkg-a", "tagged"), ("pkg-b", "custom")]
+    assert shards.cpu_feature_outputs(targets) == {
+        "packages": "-p pkg-a -p pkg-b",
+        "benches": "--bench custom --bench tagged",
+    }
+
+    (tmp_path / "crates/a/benches/tagged.rs").write_text("fn bench() {}\n")
+    (tmp_path / "crates/b/perf/custom.rs").write_text("fn b() {}\n")
+    with pytest.raises(SystemExit, match="cpu_features"):
+        shards.discover_cpu_feature_targets(tmp_path)
+
+
+def test_workspace_has_cpu_feature_targets():
+    outputs = shards.cpu_feature_outputs(shards.discover_cpu_feature_targets())
+    assert "-p vortex-array" in outputs["packages"]
+    assert "--bench take_primitive" in outputs["benches"]

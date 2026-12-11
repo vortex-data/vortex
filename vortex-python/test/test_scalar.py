@@ -7,6 +7,7 @@ import uuid
 import zoneinfo
 from typing import Literal
 
+import pyarrow as pa
 import pytest
 
 import vortex as vx
@@ -117,13 +118,16 @@ def test_time_scalar(unit: Literal["ns", "us", "ms"], expected: int) -> None:
     scalar = vx.scalar(datetime.time(1, 2, 3, 500_000), dtype=vx.time(unit))
     assert isinstance(scalar, vx.ExtensionScalar)
     assert scalar.dtype == vx.time(unit)
-    assert scalar.as_py() == expected
+    assert scalar.storage() == expected
+    assert scalar.as_py() == datetime.time(1, 2, 3, 500_000)
 
 
 def test_time_scalar_defaults_to_microseconds() -> None:
     scalar = vx.scalar(datetime.time(0, 0, 1, 7))
+    assert isinstance(scalar, vx.ExtensionScalar)
     assert scalar.dtype == vx.time("us")
-    assert scalar.as_py() == 1_000_007
+    assert scalar.storage() == 1_000_007
+    assert scalar.as_py() == datetime.time(0, 0, 1, 7)
 
 
 def test_time_scalar_rejects_precision_loss() -> None:
@@ -147,13 +151,104 @@ def test_date_scalar(unit: Literal["days", "ms"], expected: int) -> None:
     scalar = vx.scalar(datetime.date(1970, 1, 2), dtype=vx.date(unit))
     assert isinstance(scalar, vx.ExtensionScalar)
     assert scalar.dtype == vx.date(unit)
-    assert scalar.as_py() == expected
+    assert scalar.storage() == expected
+    assert scalar.as_py() == datetime.date(1970, 1, 2)
 
 
 def test_date_scalar_defaults_to_days() -> None:
     scalar = vx.scalar(datetime.date(1969, 12, 31))
+    assert isinstance(scalar, vx.ExtensionScalar)
     assert scalar.dtype == vx.date("days")
-    assert scalar.as_py() == -1
+    assert scalar.storage() == -1
+    assert scalar.as_py() == datetime.date(1969, 12, 31)
+
+
+def test_date_scalar_as_unzoned_timestamp() -> None:
+    scalar = vx.scalar(datetime.date(1970, 1, 2), dtype=vx.timestamp("ms"))
+    assert isinstance(scalar, vx.ExtensionScalar)
+    assert scalar.storage() == 86_400_000
+
+    with pytest.raises(ValueError):
+        vx.scalar(datetime.date(9999, 12, 31), dtype=vx.timestamp("ns"))
+
+
+def test_temporal_scalar_dtype_hint_changes_unit_exactly() -> None:
+    source = vx.scalar(
+        datetime.datetime(1970, 1, 1, 0, 0, 1),
+        dtype=vx.timestamp("us"),
+    )
+    converted = vx.scalar(source, dtype=vx.timestamp("ns"))
+    assert isinstance(converted, vx.ExtensionScalar)
+    assert converted.storage() == 1_000_000_000
+
+    coarser = vx.scalar(
+        datetime.datetime(1970, 1, 1, 0, 0, 0, 1000),
+        dtype=vx.timestamp("us"),
+    )
+    with pytest.raises(ValueError):
+        vx.scalar(coarser, dtype=vx.timestamp("ms"))
+
+
+def test_temporal_scalar_dtype_hint_preserves_nullability() -> None:
+    source = vx.scalar(None, dtype=vx.timestamp("us", nullable=True))
+    target_dtype = vx.timestamp("ns", nullable=True)
+
+    converted = vx.scalar(source, dtype=target_dtype)
+    assert converted.dtype == target_dtype
+    assert converted.as_py() is None
+
+
+def test_temporal_scalar_dtype_hint_requires_equal_timestamp_zones() -> None:
+    source = vx.scalar(
+        datetime.datetime(1970, 1, 1, tzinfo=datetime.UTC),
+        dtype=vx.timestamp("us", tz="UTC"),
+    )
+    converted = vx.scalar(source, dtype=vx.timestamp("ns", tz="UTC"))
+    assert converted.dtype == vx.timestamp("ns", tz="UTC")
+
+    with pytest.raises(ValueError):
+        vx.scalar(source, dtype=vx.timestamp("ns", tz="America/New_York"))
+
+
+_EPOCH_ORDINAL = datetime.date(1970, 1, 1).toordinal()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        datetime.date(1, 1, 1),
+        datetime.date(1600, 2, 29),
+        datetime.date(1900, 2, 28),
+        datetime.date(1900, 3, 1),
+        datetime.date(1969, 3, 1),
+        datetime.date(2000, 2, 29),
+        datetime.date(2000, 3, 1),
+        datetime.date(2024, 2, 29),
+        datetime.date(2100, 3, 1),
+        datetime.date(9999, 12, 31),
+    ],
+)
+def test_date_scalar_matches_python_calendar(value: datetime.date) -> None:
+    scalar = vx.scalar(value)
+    assert isinstance(scalar, vx.ExtensionScalar)
+    assert scalar.storage() == value.toordinal() - _EPOCH_ORDINAL
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        datetime.datetime(1, 1, 1),
+        datetime.datetime(1900, 3, 1, 12, 30, 15, 7),
+        datetime.datetime(1969, 12, 31, 23, 59, 59, 999_999),
+        datetime.datetime(2024, 2, 29, 6, 0, 0, 1),
+        datetime.datetime(9999, 12, 31, 23, 59, 59, 999_999),
+    ],
+)
+def test_timestamp_scalar_matches_python_calendar(value: datetime.datetime) -> None:
+    expected = (value - datetime.datetime(1970, 1, 1)) // datetime.timedelta(microseconds=1)
+    scalar = vx.scalar(value)
+    assert isinstance(scalar, vx.ExtensionScalar)
+    assert scalar.storage() == expected
 
 
 @pytest.mark.parametrize(
@@ -166,15 +261,21 @@ def test_date_scalar_defaults_to_days() -> None:
     ],
 )
 def test_timestamp_scalar(unit: Literal["s", "ms", "us", "ns"], expected: int) -> None:
-    scalar = vx.scalar(datetime.datetime(1970, 1, 2, 0, 0, 1), dtype=vx.timestamp(unit))
+    value = datetime.datetime(1970, 1, 2, 0, 0, 1)
+    scalar = vx.scalar(value, dtype=vx.timestamp(unit))
+    assert isinstance(scalar, vx.ExtensionScalar)
     assert scalar.dtype == vx.timestamp(unit)
-    assert scalar.as_py() == expected
+    assert scalar.storage() == expected
+    assert scalar.as_py() == value
 
 
 def test_timestamp_scalar_defaults_to_microseconds() -> None:
-    scalar = vx.scalar(datetime.datetime(1970, 1, 1, 0, 0, 0, 5))
+    value = datetime.datetime(1970, 1, 1, 0, 0, 0, 5)
+    scalar = vx.scalar(value)
+    assert isinstance(scalar, vx.ExtensionScalar)
     assert scalar.dtype == vx.timestamp("us")
-    assert scalar.as_py() == 5
+    assert scalar.storage() == 5
+    assert scalar.as_py() == value
 
 
 def test_timestamp_scalar_stores_aware_values_as_utc() -> None:
@@ -183,15 +284,25 @@ def test_timestamp_scalar_stores_aware_values_as_utc() -> None:
     except zoneinfo.ZoneInfoNotFoundError:
         pytest.skip("tz database unavailable")
     # 1970-01-01 is EST, five hours behind UTC.
-    scalar = vx.scalar(datetime.datetime(1970, 1, 1, tzinfo=zone))
+    value = datetime.datetime(1970, 1, 1, tzinfo=zone)
+    scalar = vx.scalar(value)
+    assert isinstance(scalar, vx.ExtensionScalar)
     assert scalar.dtype == vx.timestamp("us", tz="America/New_York")
-    assert scalar.as_py() == 5 * 3_600_000_000
+    assert scalar.storage() == 5 * 3_600_000_000
+
+    result = scalar.as_py()
+    assert isinstance(result, datetime.datetime)
+    assert result == value
+    assert result.utcoffset() == value.utcoffset()
 
 
 def test_timestamp_scalar_utc() -> None:
-    scalar = vx.scalar(datetime.datetime(1970, 1, 1, 0, 0, 1, tzinfo=datetime.UTC))
+    value = datetime.datetime(1970, 1, 1, 0, 0, 1, tzinfo=datetime.UTC)
+    scalar = vx.scalar(value)
+    assert isinstance(scalar, vx.ExtensionScalar)
     assert scalar.dtype == vx.timestamp("us", tz="UTC")
-    assert scalar.as_py() == 1_000_000
+    assert scalar.storage() == 1_000_000
+    assert scalar.as_py() == value
 
 
 def test_timestamp_scalar_rejects_fixed_offset_timezone() -> None:
@@ -210,6 +321,66 @@ def test_timestamp_scalar_rejects_mismatched_timezone() -> None:
 def test_timestamp_scalar_rejects_precision_loss() -> None:
     with pytest.raises(ValueError, match="without losing precision"):
         _ = vx.scalar(datetime.datetime(1970, 1, 1, 0, 0, 0, 1), dtype=vx.timestamp("s"))
+
+
+def test_duration_scalar_defaults_to_microseconds() -> None:
+    value = datetime.timedelta(seconds=1, microseconds=500)
+    scalar = vx.scalar(value)
+    assert isinstance(scalar, vx.ExtensionScalar)
+    assert scalar.dtype == vx.duration("us")
+    assert scalar.storage() == 1_000_500
+    assert scalar.as_py() == value
+
+
+@pytest.mark.parametrize(
+    "unit,expected",
+    [
+        ("s", -2),
+        ("ms", -2_000),
+        ("us", -2_000_000),
+        ("ns", -2_000_000_000),
+    ],
+)
+def test_duration_scalar_respects_dtype_unit(unit: str, expected: int) -> None:
+    value = datetime.timedelta(seconds=-2)
+    scalar = vx.scalar(value, dtype=vx.duration(unit))  # ty: ignore[invalid-argument-type]
+    assert isinstance(scalar, vx.ExtensionScalar)
+    assert scalar.dtype == vx.duration(unit)  # ty: ignore[invalid-argument-type]
+    assert scalar.storage() == expected
+    assert scalar.as_py() == value
+
+
+def test_duration_scalar_rejects_precision_loss() -> None:
+    with pytest.raises(ValueError, match="without losing precision"):
+        _ = vx.scalar(datetime.timedelta(microseconds=1), dtype=vx.duration("s"))
+
+
+def test_duration_scalar_handles_large_and_min_timedelta() -> None:
+    large = datetime.timedelta(days=999_999_999)
+    scalar = vx.scalar(large, dtype=vx.duration("s"))
+    assert isinstance(scalar, vx.ExtensionScalar)
+    assert scalar.storage() == 999_999_999 * 86_400
+    assert scalar.as_py() == large
+
+    min_i64_us = datetime.timedelta(days=-106_751_992, seconds=71_945, microseconds=224_192)
+    scalar = vx.scalar(min_i64_us, dtype=vx.duration("us"))
+    assert isinstance(scalar, vx.ExtensionScalar)
+    assert scalar.storage() == -(2**63)
+    assert scalar.as_py() == min_i64_us
+
+
+def test_duration_scalar_keeps_pandas_nanoseconds() -> None:
+    pd = pytest.importorskip("pandas")
+    value = pd.Timedelta(microseconds=1, nanoseconds=1)
+    scalar = vx.scalar(value, dtype=vx.duration("ns"))
+    assert isinstance(scalar, vx.ExtensionScalar)
+    assert scalar.storage() == 1_001
+
+    result = scalar.as_py()
+    assert isinstance(result, pd.Timedelta)
+    assert result == value
+    with pytest.raises(ValueError, match="without losing precision"):
+        _ = vx.scalar(value)
 
 
 @pytest.mark.parametrize(
@@ -260,7 +431,17 @@ def test_uuid_scalar() -> None:
     scalar = vx.scalar(value)
     assert isinstance(scalar, vx.ExtensionScalar)
     assert "vortex.uuid" in repr(scalar.dtype)
-    assert scalar.as_py() == list(value.bytes)
+    assert scalar.storage() == list(value.bytes)
+    assert scalar.as_py() == value
+
+
+def test_nullable_uuid_scalar() -> None:
+    value = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    scalar = vx.scalar([value, None])
+    assert isinstance(scalar, vx.ListScalar)
+    assert scalar.element(0) == value
+    assert scalar.element(1) is None
+    assert scalar.as_py() == [value, None]
 
 
 def test_list_scalar_with_dtype() -> None:
@@ -281,14 +462,22 @@ def test_timestamp_scalar_pytz_zone() -> None:
     pytz = pytest.importorskip("pytz")
     value = pytz.timezone("America/New_York").localize(datetime.datetime(1970, 1, 1))
     scalar = vx.scalar(value)
+    assert isinstance(scalar, vx.ExtensionScalar)
     assert scalar.dtype == vx.timestamp("us", tz="America/New_York")
-    assert scalar.as_py() == 5 * 3_600_000_000
+    assert scalar.storage() == 5 * 3_600_000_000
+    assert scalar.as_py() == value
 
 
 def test_timestamp_scalar_keeps_pandas_nanoseconds() -> None:
     pd = pytest.importorskip("pandas")
     value = pd.Timestamp("1970-01-01 00:00:00.000001001")
-    assert vx.scalar(value, dtype=vx.timestamp("ns")).as_py() == 1_001
+    scalar = vx.scalar(value, dtype=vx.timestamp("ns"))
+    assert isinstance(scalar, vx.ExtensionScalar)
+    assert scalar.storage() == 1_001
+
+    result = scalar.as_py()
+    assert isinstance(result, pd.Timestamp)
+    assert result == value
     with pytest.raises(ValueError, match="without losing precision"):
         _ = vx.scalar(value)
 
@@ -314,3 +503,29 @@ def test_datetime_scalar_rejects_unknown_timezone():
     value = datetime.datetime(1970, 1, 1, tzinfo=InvalidTimezone())
     with pytest.raises(RuntimeError, match="Not/A/Timezone"):
         vx.scalar(value)
+
+
+@pytest.mark.parametrize(
+    "arrow_type",
+    [
+        pa.date32(),
+        pa.date64(),
+        pa.time32("s"),
+        pa.time32("ms"),
+        pa.time64("us"),
+        pa.time64("ns"),
+        pa.timestamp("s"),
+        pa.timestamp("ms", tz="UTC"),
+        pa.timestamp("us", tz="+07:30"),
+        pa.timestamp("ns"),
+        pa.duration("s"),
+        pa.duration("ms"),
+        pa.duration("us"),
+        pa.duration("ns"),
+    ],
+)
+def test_temporal_as_py_matches_pyarrow(arrow_type: pa.DataType) -> None:
+    expected = pa.array([1, None, 1_001], type=arrow_type)
+    array = vx.array(expected)
+    # The pyarrow stubs type `to_pylist` only for concrete Arrow types, not a generic `DataType`.
+    assert [array.scalar_at(i).as_py() for i in range(len(array))] == expected.to_pylist()  # ty: ignore[invalid-argument-type]

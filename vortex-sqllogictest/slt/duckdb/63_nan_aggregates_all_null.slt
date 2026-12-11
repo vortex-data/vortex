@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+statement ok
+SET disabled_optimizers='statistics_propagation';
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES (CAST(NULL AS DOUBLE)), (CAST(NULL AS DOUBLE))) AS t(x)
+) TO '${TMP_FILE}';
+
+query IRR
+SELECT count(x), sum(x), max(x) FROM '${TMP_FILE}';
+----
+0 NULL NULL
+
+query R
+SELECT min(x) FROM '${TMP_FILE}';
+----
+NULL

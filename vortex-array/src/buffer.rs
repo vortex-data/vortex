@@ -5,6 +5,8 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::ops::Deref;
+use std::ops::DerefMut;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -19,6 +21,7 @@ use vortex_utils::dyn_traits::DynHash;
 use crate::ArrayEq;
 use crate::ArrayHash;
 use crate::EqMode;
+use crate::dtype::NativePType;
 
 /// A handle to a buffer allocation.
 ///
@@ -51,6 +54,13 @@ pub trait DeviceBuffer: 'static + Send + Sync + Debug + DynEq + DynHash {
 
     /// Returns the alignment of the buffer.
     fn alignment(&self) -> Alignment;
+
+    /// Returns true if the underlying device pointer satisfies the given alignment.
+    ///
+    /// Defaults to checking the buffer's declared [`Self::alignment`].
+    fn is_aligned(&self, alignment: Alignment) -> bool {
+        self.alignment().is_aligned_to(alignment)
+    }
 
     /// Returns true if the buffer is empty.
     fn is_empty(&self) -> bool {
@@ -120,6 +130,23 @@ impl PartialEq for dyn DeviceBuffer {
 }
 impl Eq for dyn DeviceBuffer {}
 
+/// Buffer which allows you to change elements but not length.
+pub struct BoundedBufferMut<'a, T>(&'a mut [T]);
+
+impl<T> Deref for BoundedBufferMut<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.0
+    }
+}
+
+impl<T> DerefMut for BoundedBufferMut<'_, T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.0
+    }
+}
+
 impl BufferHandle {
     /// Create a new handle to a host [`ByteBuffer`].
     pub fn new_host(byte_buffer: ByteBuffer) -> Self {
@@ -162,9 +189,17 @@ impl BufferHandle {
         }
     }
 
-    /// Returns true if the buffer is aligned to the given alignment.
+    /// Returns true if the buffer's declared alignment satisfies the given alignment.
     pub fn is_aligned_to(&self, alignment: Alignment) -> bool {
         self.alignment().is_aligned_to(alignment)
+    }
+
+    /// Returns true if the underlying host or device pointer satisfies the given alignment.
+    pub fn is_ptr_aligned(&self, alignment: Alignment) -> bool {
+        match &self.0 {
+            Inner::Host(bytes) => bytes.is_aligned(alignment),
+            Inner::Device(device) => device.is_aligned(alignment),
+        }
     }
 
     /// Ensure the buffer satisfies the requested alignment.
@@ -254,6 +289,15 @@ impl BufferHandle {
             Inner::Host(buffer) => Some(buffer),
             Inner::Device(_) => None,
         }
+    }
+
+    pub(crate) fn try_bounded_mut<T: NativePType>(&mut self) -> Option<BoundedBufferMut<'_, T>> {
+        let Inner::Host(buffer) = &mut self.0 else {
+            return None;
+        };
+        let bytes = buffer.try_as_mut_slice()?;
+        let (prefix, values, suffix) = unsafe { bytes.align_to_mut::<T>() };
+        (prefix.is_empty() && suffix.is_empty()).then_some(BoundedBufferMut(values))
     }
 
     /// Downcast this handle as a handle to a device buffer, or `None`.

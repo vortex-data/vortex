@@ -4,16 +4,17 @@
 //! FastLanes Delta integer encoding.
 
 use vortex_array::ArrayId;
-use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_compressor::builtins::BinaryDictScheme;
+use vortex_compressor::builtins::DecimalDictScheme;
 use vortex_compressor::builtins::FloatDictScheme;
 use vortex_compressor::builtins::IntDictScheme;
 use vortex_compressor::builtins::StringDictScheme;
+use vortex_compressor::sample_aligned_chunks;
 use vortex_compressor::scheme::AncestorExclusion;
 use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
@@ -26,8 +27,9 @@ use vortex_fastlanes::Delta;
 use vortex_fastlanes::FL_CHUNK_SIZE;
 
 use crate::ArrayAndStats;
-use crate::CascadingCompressor;
+use crate::Child;
 use crate::CompressorContext;
+use crate::Encoded;
 use crate::GenerateStatsOptions;
 use crate::Scheme;
 use crate::SchemeExt;
@@ -72,6 +74,9 @@ const DELTA_PENALTY: f64 = 0.95;
 /// Minimum length before Delta is worth considering (one FastLanes chunk).
 const MIN_DELTA_LEN: usize = 1024;
 
+/// Number of whole FastLanes chunks Delta's estimate delta-encodes, instead of the whole array.
+const SAMPLE_CHUNKS: u32 = 4;
+
 /// Penalized compression ratio for `len` values of `full_width` bits whose transposed residuals
 /// need `delta_bits` bits each.
 ///
@@ -114,26 +119,16 @@ impl Scheme for DeltaScheme {
         }]
     }
 
-    /// Delta over dictionary codes just adds indirection: codes are compact integers with no
-    /// monotone structure, so (like FoR/Sequence) skip the codes child.
+    /// Delta directly over dictionary codes just adds indirection because codes are compact
+    /// integers with no monotone structure. Keep the exclusion direct-parent-only so deeper
+    /// monotone descendants under codes (such as `RunEnd` ends or `RLE` indices) remain eligible.
     fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
         vec![
-            AncestorExclusion {
-                ancestor: IntDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: FloatDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: StringDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: BinaryDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
+            AncestorExclusion::direct_parent(IntDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::direct_parent(FloatDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::direct_parent(StringDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::direct_parent(BinaryDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::direct_parent(DecimalDictScheme.id(), ChildSelection::One(1)),
         ]
     }
 
@@ -153,20 +148,35 @@ impl Scheme for DeltaScheme {
         }
 
         // Estimating Delta needs the real transposed-delta span, so defer to a callback that
-        // delta-encodes the array and measures the residual range.
+        // delta-encodes a sample of whole FastLanes chunks and measures the residual range.
         let min_ratio = self.min_ratio;
         CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
-            move |_compressor, data, best_so_far, _ctx, exec_ctx| {
-                let primitive = data.array().clone().execute::<PrimitiveArray>(exec_ctx)?;
-                let full_width = primitive.ptype().bit_width() as f64;
-                let len = primitive.len();
+            move |_compressor, data, best_so_far, ctx, exec_ctx| {
+                let full_width = data.array().dtype().as_ptype().bit_width() as f64;
+                let len = data.array_len();
 
-                // Delta's best case is residuals collapsing to a single bit. If even that, after
-                // the penalty, can't beat the incumbent, skip before doing the encode work.
+                // Delta's best case is constant residuals (0 delta bits, paying only for bases).
+                // If even that, after the penalty, can't beat the incumbent, skip before doing the
+                // encode work.
                 let threshold = best_so_far.and_then(EstimateScore::finite_ratio);
-                if threshold.is_some_and(|t| penalized_ratio(len, full_width, 1.0) <= t) {
+                if threshold.is_some_and(|t| penalized_ratio(len, full_width, 0.0) <= t) {
                     return Ok(EstimateVerdict::Skip);
                 }
+
+                // Delta encodes each FastLanes chunk on its own, with fresh bases, so whole
+                // aligned chunks have the same residuals as those rows in the full encode (except
+                // where leading nulls are filled from the previous chunk). A sample can miss rare
+                // outliers, such as a series restarting, but the cascade under Delta patches
+                // those rather than widening every residual for them. Inside another scheme's
+                // sample the array is already small, so measure it whole.
+                let sampled = if ctx.is_sample() {
+                    None
+                } else {
+                    sample_aligned_chunks(data.array(), FL_CHUNK_SIZE, SAMPLE_CHUNKS)
+                };
+                let primitive = sampled
+                    .unwrap_or_else(|| data.array().clone())
+                    .execute::<PrimitiveArray>(exec_ctx)?;
 
                 // Measure the actual FastLanes transposed-delta span. This is the lane-stride
                 // difference that gets bit-packed, not the lag-1 difference (which the transpose
@@ -176,11 +186,12 @@ impl Scheme for DeltaScheme {
                     ArrayAndStats::new(deltas.into_array(), GenerateStatsOptions::default());
                 let span = delta_stats.integer_stats(exec_ctx).erased().max_minus_min();
 
-                // Bits needed to FoR-pack the residuals. A zero span means constant deltas, which
-                // SequenceScheme already captures more cheaply, so defer to it.
+                // Bits needed to FoR-pack the residuals. A zero span means all sampled residuals
+                // are identical (e.g. piecewise-constant chunks), so `deltas` collapses to a
+                // constant (0 delta bits) and only the bases child costs space.
                 let delta_bits = match span.checked_ilog2() {
                     Some(l) => (l + 1) as f64,
-                    None => return Ok(EstimateVerdict::Skip),
+                    None => 0.0,
                 };
 
                 let ratio = penalized_ratio(len, full_width, delta_bits);
@@ -192,39 +203,76 @@ impl Scheme for DeltaScheme {
         )))
     }
 
-    fn compress(
+    /// Children: bases=0, deltas=1. Delta stores the input's validity, which is registered.
+    fn encode(
         &self,
-        compressor: &CascadingCompressor,
         data: &ArrayAndStats,
-        compress_ctx: CompressorContext,
+        _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
+    ) -> VortexResult<Encoded> {
         let primitive = data.array().clone().execute::<PrimitiveArray>(exec_ctx)?;
         let len = primitive.len();
         let (bases, deltas) = vortex_fastlanes::delta_compress(&primitive, exec_ctx)?;
 
-        let compressed_bases = compressor.compress_child(
-            &bases.into_array(),
-            &compress_ctx,
-            self.id(),
-            0,
-            exec_ctx,
-        )?;
-        let compressed_deltas = compressor.compress_child(
-            &deltas.into_array(),
-            &compress_ctx,
-            self.id(),
-            1,
-            exec_ctx,
-        )?;
-
-        Delta::try_new(
-            compressed_bases,
-            compressed_deltas,
-            primitive.validity()?,
-            0,
-            len,
+        Ok(Encoded::new(
+            vec![
+                Child::new(self, 0, bases.into_array()),
+                Child::new(self, 1, deltas.into_array()),
+            ],
+            Vec::new(),
+            move |children, _| {
+                let [bases, deltas] = children.compressed()?;
+                Delta::try_new(bases, deltas, children.validity()?, 0, len)
+                    .map(IntoArray::into_array)
+            },
         )
-        .map(IntoArray::into_array)
+        .with_validity(primitive.validity()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_error::VortexResult;
+    use vortex_fastlanes::Delta;
+    use vortex_fastlanes::delta_compress;
+
+    use crate::ArrayAndStats;
+    use crate::BtrBlocksCompressorBuilder;
+    use crate::GenerateStatsOptions;
+    use crate::SESSION;
+
+    #[test]
+    fn test_delta_wins_full_compressor_on_zero_span_constant_lanes() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // Each 1024-row FastLanes u64 chunk has 16 lanes of 64 elements, so holding each 64-row
+        // lane constant at a distinct pseudo-random value gives `span == 0`.
+        let input = PrimitiveArray::from_iter(
+            (0..65_536u64).map(|i| (i / 64).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+        );
+
+        let (_bases, deltas) = delta_compress(&input, &mut ctx)?;
+        let span = ArrayAndStats::new(deltas.into_array(), GenerateStatsOptions::default())
+            .integer_stats(&mut ctx)
+            .erased()
+            .max_minus_min();
+        assert_eq!(span, 0);
+
+        let input = input.into_array();
+        let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+            .unrestricted()
+            .build();
+        let compressed = compressor.compress(&input, &mut ctx)?;
+        assert!(
+            compressed.is::<Delta>(),
+            "expected Delta, got {}",
+            compressed.encoding_id()
+        );
+        assert!(compressed.nbytes() < input.nbytes() / 50);
+        assert_arrays_eq!(compressed, input, &mut ctx);
+        Ok(())
     }
 }

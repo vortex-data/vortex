@@ -15,17 +15,20 @@ use divan::counter::ItemsCount;
 use itertools::iproduct;
 use mimalloc::MiMalloc;
 use vortex_array::ArrayRef;
+use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::WidenArray;
 use vortex_array::builders::VarBinBuilder;
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::dtype::DType;
@@ -35,14 +38,17 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::memory::MemorySession;
 use vortex_array::optimizer::kernels::KernelSession;
+use vortex_array::scalar::Scalar;
 use vortex_array::session::ArraySession;
 use vortex_array::session::ArraySessionExt;
+use vortex_array::test_harness::mark_decoded;
 use vortex_array::test_harness::mark_optimized;
 use vortex_array::validity::Validity;
 use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
 use vortex_buffer::Buffer;
 use vortex_decimal_byte_parts::DecimalByteParts;
+use vortex_error::VortexExpect;
 use vortex_fsst::fsst_compress;
 use vortex_fsst::fsst_train_compressor;
 use vortex_onpair::DEFAULT_CONFIG;
@@ -64,6 +70,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .with::<KernelSession>()
         .with::<AggregateFnSession>()
         .with::<MemorySession>();
+    vortex_aggregates::initialize(&session);
     vortex_decimal_byte_parts::initialize(&session);
     vortex_fsst::initialize(&session);
     vortex_onpair::initialize(&session);
@@ -114,7 +121,7 @@ fn array() -> ArrayRef {
         ),
         (
             "decimal",
-            DecimalArray::from_iter(0i64..1024, DecimalDType::new(19, 2)).into_array(),
+            DecimalArray::from_iter(0i128..1024, DecimalDType::new(19, 2)).into_array(),
         ),
     ])
     .unwrap()
@@ -260,9 +267,7 @@ const STRING_VALIDITIES: &[StringValidity] =
 const ARROW_STRING_LAYOUTS: &[ArrowStringLayout] =
     &[ArrowStringLayout::Offset, ArrowStringLayout::View];
 
-// CPU simulation charges each instrumented 100,000-row case far more than the 1 ms per-iteration
-// budget. 32,768 rows still span four zstd frames when flat and fill four 8,192-row chunks.
-const STRING_ROWS: usize = if cfg!(codspeed) { 32_768 } else { 100_000 };
+const STRING_ROWS: usize = 32_768;
 const STRING_CHUNKS: usize = 4;
 const DICTIONARY_SIZE: usize = 2_048;
 const SPARSE_DICTIONARY_ROWS: usize = 1_024;
@@ -498,6 +503,155 @@ fn append_to_view_builder(bencher: Bencher, case: StringCase) {
 }
 
 #[derive(Clone, Copy)]
+enum DictStructure {
+    Dict,
+    Chunked,
+    Flat,
+    Nested,
+    ChunkedWithConstants,
+}
+
+impl Display for DictStructure {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Dict => "dict",
+            Self::Chunked => "chunked",
+            Self::Flat => "flat",
+            Self::Nested => "nested",
+            Self::ChunkedWithConstants => "chunked_constants",
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DictExportCase {
+    structure: DictStructure,
+    validity: StringValidity,
+}
+
+impl Display for DictExportCase {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.structure, self.validity)
+    }
+}
+
+const DICT_EXPORT_CASES: &[DictExportCase] = &[
+    DictExportCase {
+        structure: DictStructure::Dict,
+        validity: StringValidity::NonNullable,
+    },
+    DictExportCase {
+        structure: DictStructure::Chunked,
+        validity: StringValidity::NonNullable,
+    },
+    DictExportCase {
+        structure: DictStructure::Chunked,
+        validity: StringValidity::Nullable,
+    },
+    DictExportCase {
+        structure: DictStructure::Flat,
+        validity: StringValidity::NonNullable,
+    },
+    DictExportCase {
+        structure: DictStructure::Nested,
+        validity: StringValidity::NonNullable,
+    },
+    DictExportCase {
+        structure: DictStructure::ChunkedWithConstants,
+        validity: StringValidity::NonNullable,
+    },
+];
+const DICT_ROWS: usize = 2048;
+const DICT_CHUNKS: usize = 4;
+const DICT_VALUES: usize = 64;
+
+fn dict_chunk(len: usize, validity: StringValidity) -> ArrayRef {
+    let code = |index: usize| u8::try_from(index % DICT_VALUES).unwrap();
+    let codes = match validity {
+        StringValidity::NonNullable => PrimitiveArray::from_iter((0..len).map(code)).into_array(),
+        StringValidity::Nullable => PrimitiveArray::from_option_iter(
+            (0..len).map(|index| (!index.is_multiple_of(7)).then(|| code(index))),
+        )
+        .into_array(),
+    };
+    let values = structured_strings(DICT_VALUES, StringValidity::NonNullable);
+    DictArray::try_new(codes, values.into_array())
+        .unwrap()
+        .into_array()
+}
+
+fn dict_array(case: DictExportCase) -> ArrayRef {
+    let dtype = DType::Utf8(case.validity.nullability());
+    // The existing 2,048-row chunked export takes about 1 ms under CodSpeed.
+    let rows = match case.structure {
+        DictStructure::Nested | DictStructure::ChunkedWithConstants => 1024,
+        _ => DICT_ROWS,
+    };
+    let chunk_len = rows / DICT_CHUNKS;
+    let dict_chunks = |count| {
+        ChunkedArray::try_new(
+            (0..count).map(|_| dict_chunk(chunk_len, case.validity)),
+            dtype.clone(),
+        )
+        .unwrap()
+        .into_array()
+    };
+    let array = match case.structure {
+        DictStructure::Dict => dict_chunk(rows, case.validity),
+        DictStructure::Chunked => dict_chunks(DICT_CHUNKS),
+        DictStructure::Nested => ChunkedArray::try_new(
+            [dict_chunks(DICT_CHUNKS / 2), dict_chunks(DICT_CHUNKS / 2)],
+            dtype,
+        )
+        .unwrap()
+        .into_array(),
+        DictStructure::ChunkedWithConstants => {
+            let constant = Scalar::utf8("constant", case.validity.nullability());
+            let chunks = (0..DICT_CHUNKS).map(|i| {
+                if i.is_multiple_of(2) {
+                    dict_chunk(chunk_len, case.validity)
+                } else {
+                    ConstantArray::new(constant.clone(), chunk_len).into_array()
+                }
+            });
+            ChunkedArray::try_new(chunks, dtype).unwrap().into_array()
+        }
+        DictStructure::Flat => {
+            let mut ctx = SESSION.create_execution_ctx();
+            ChunkedArray::try_new(
+                (0..DICT_CHUNKS).map(|_| {
+                    dict_chunk(chunk_len, case.validity)
+                        .execute::<Canonical>(&mut ctx)
+                        .unwrap()
+                        .into_array()
+                }),
+                dtype,
+            )
+            .unwrap()
+            .into_array()
+        }
+    };
+    // Marked as a reader marks what it returns, so the export sees the chunks a scan hands it.
+    mark_decoded(&array);
+
+    array
+}
+
+#[divan::bench(args = DICT_EXPORT_CASES)]
+fn dictionary_export(bencher: Bencher, case: DictExportCase) {
+    let array = dict_array(case);
+    let field = Field::new(
+        "value",
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        array.dtype().is_nullable(),
+    );
+    bencher
+        .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
+        .input_counter(|(array, _)| ItemsCount::new(array.len()))
+        .bench_values(|(array, mut ctx)| array.execute_arrow(Some(&field), &mut ctx).unwrap());
+}
+
+#[derive(Clone, Copy)]
 enum DecimalExportCase {
     CanonicalI64P18,
     /// The values of `CanonicalI64P18` under a dtype whose canonical width is `i128`.
@@ -527,12 +681,14 @@ impl DecimalExportCase {
                 spread_values::<i64>(-MAX_P18, MAX_P18),
                 decimal_dtype,
                 Validity::NonNullable,
+                &mut SESSION.create_execution_ctx(),
             )
             .into_array(),
             Self::CanonicalI128P38 => DecimalArray::new(
                 spread_values::<i128>(-MAX_P18, MAX_P18),
                 decimal_dtype,
                 Validity::NonNullable,
+                &mut SESSION.create_execution_ctx(),
             )
             .into_array(),
             Self::MspI32P18 => decimal_byte_parts(
@@ -605,7 +761,11 @@ fn spread_values<T: TryFrom<i64>>(min: i64, max: i64) -> Buffer<T> {
 }
 
 fn decimal_byte_parts(msp: PrimitiveArray, decimal_dtype: DecimalDType) -> ArrayRef {
-    DecimalByteParts::try_new(msp.into_array(), decimal_dtype)
+    let logical_dtype = DType::Primitive(PType::I64, msp.dtype().nullability());
+    let msp = WidenArray::try_new(msp.into_array(), logical_dtype)
+        .vortex_expect("benchmark MSP is narrower than i64")
+        .into_array();
+    DecimalByteParts::try_new(msp, decimal_dtype)
         .unwrap()
         .into_array()
 }

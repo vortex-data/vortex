@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+mod plugin;
 mod reader;
 pub mod writer;
 
@@ -8,7 +9,7 @@ use std::env;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-use vortex_array::ProstMetadata;
+pub use plugin::FlatLayoutMetadata;
 use vortex_array::dtype::DType;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
@@ -20,7 +21,6 @@ use vortex_session::registry::ReadContext;
 
 use crate::Layout;
 use crate::LayoutChildType;
-use crate::LayoutDeserializeArgs;
 use crate::LayoutId;
 use crate::LayoutParts;
 use crate::LayoutReaderContext;
@@ -30,7 +30,7 @@ use crate::children::OwnedLayoutChildren;
 use crate::layouts::flat::reader::FlatReader;
 use crate::plan::physical::FilterPlan;
 use crate::plan::physical::PlanRef;
-use crate::plan::physical::SegmentScanPlan;
+use crate::plan::physical::SegmentScan;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
 
@@ -56,12 +56,18 @@ pub struct FlatData {
     array_tree: Option<ByteBuffer>,
 }
 
+/// The layout tree already shows a flat layout's segment and buffers.
+impl std::fmt::Display for FlatData {
+    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
+}
+
 /// A terminal layout storing one serialized array segment.
 pub type FlatLayout = Layout<Flat>;
 
 impl VTable for Flat {
     type LayoutData = FlatData;
-    type Metadata = ProstMetadata<FlatLayoutMetadata>;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.flat");
@@ -72,33 +78,6 @@ impl VTable for Flat {
     /// indivisible and split collection can skip materializing flat children.
     fn is_indivisible(&self) -> bool {
         true
-    }
-
-    fn metadata(layout: &Layout<Self>) -> Self::Metadata {
-        ProstMetadata(FlatLayoutMetadata {
-            array_encoding_tree: layout.array_tree.as_ref().map(|bytes| bytes.to_vec()),
-        })
-    }
-
-    fn deserialize(
-        &self,
-        args: &LayoutDeserializeArgs<'_>,
-        metadata: &FlatLayoutMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        if args.segment_ids.len() != 1 {
-            vortex_bail!("Flat layout must have exactly one segment ID");
-        }
-        if args.children.nchildren() != 0 {
-            vortex_bail!("Flat layout must not have children");
-        }
-        Ok(FlatData {
-            segment_id: args.segment_ids[0],
-            ctx: args.array_read_ctx.clone(),
-            array_tree: metadata
-                .array_encoding_tree
-                .as_ref()
-                .map(|bytes| ByteBuffer::from(bytes.clone())),
-        })
     }
 
     fn child_dtype(_layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
@@ -127,7 +106,7 @@ impl VTable for Flat {
     /// A flat layout plans a [`Filter`](crate::plan::physical::Filter) over its segment scan, so
     /// the scan returns only the rows it is executed with.
     fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
-        let scan = SegmentScanPlan::new(
+        let scan = SegmentScan::new_plan(
             layout.dtype().clone(),
             layout.row_count(),
             layout.segment_id(),
@@ -182,10 +161,4 @@ impl Layout<Flat> {
     pub fn array_tree(&self) -> Option<&ByteBuffer> {
         self.array_tree.as_ref()
     }
-}
-
-#[derive(prost::Message)]
-pub struct FlatLayoutMetadata {
-    #[prost(optional, bytes, tag = "1")]
-    pub(crate) array_encoding_tree: Option<Vec<u8>>,
 }

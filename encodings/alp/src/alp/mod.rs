@@ -7,17 +7,15 @@ pub use ::alp::ALPFloat;
 pub use ::alp::Exponents;
 pub use array::*;
 pub use compress::alp_encode;
-pub use decompress::decompress_into_array;
 use vortex_session::VortexSession;
 
 mod array;
+mod block;
 mod compress;
 pub(crate) mod compute;
 mod decompress;
 mod ops;
 mod rules;
-
-pub(crate) use array::ALPPatchedPlugin;
 
 pub(crate) fn initialize(session: &VortexSession) {
     rules::initialize(session);

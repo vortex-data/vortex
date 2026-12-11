@@ -14,6 +14,7 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Schema;
+use datafusion_common::HashMap;
 use datafusion_common::Result as DFResult;
 use datafusion_common::exec_datafusion_err;
 use vortex::dtype::DType;
@@ -27,7 +28,7 @@ use vortex_arrow::ArrowSession;
 /// Other fields use [`ArrowSession::to_arrow_field`].
 ///
 /// Reference fields **must** preserve the extension identity of the data, including nested fields
-/// and encoded values. [`ensure_extension_type_matches`] defines the accepted matches. Run-end
+/// and encoded values. `ensure_extension_type_matches` defines the accepted matches. Run-end
 /// wrapper fields and map entries fields must name no extension, since their values carry the
 /// identity. Dtypes that the session cannot export also fail.
 ///
@@ -163,12 +164,21 @@ fn calculate_physical_field_type(
 
         DataType::Struct(logical_fields) => {
             if let DType::Struct(struct_dtype, _) = storage_dtype {
+                let mut children_by_name = HashMap::<_, _>::with_capacity_and_hasher(
+                    logical_fields.len(),
+                    Default::default(),
+                );
+                for field in logical_fields {
+                    children_by_name
+                        .entry(field.name().as_str())
+                        .or_insert(field.as_ref());
+                }
                 let physical_fields: Vec<Field> = struct_dtype
                     .names()
                     .iter()
                     .zip(struct_dtype.fields())
                     .map(|(name, field_dtype)| {
-                        match logical_fields.iter().find(|f| f.name() == name.as_ref()) {
+                        match children_by_name.get::<str>(name.as_ref()).copied() {
                             Some(logical_child) => {
                                 let arrow_type = calculate_physical_field_type(
                                     &field_dtype,
@@ -446,6 +456,7 @@ mod tests {
 
     use arrow_schema::FieldRef;
     use arrow_schema::Fields;
+    use arrow_schema::Metadata;
     use arrow_schema::TimeUnit as ArrowTimeUnit;
     use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
     use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
@@ -498,7 +509,7 @@ mod tests {
             vec![Field::new("col", DataType::Int32, false)],
             [("table".to_string(), "metadata".to_string())]
                 .into_iter()
-                .collect(),
+                .collect::<Metadata>(),
         );
         let dtype = DType::Struct(
             StructFields::from_iter([(
@@ -682,11 +693,11 @@ mod tests {
     #[test]
     fn test_map_schema_conversion_preserves_reference_fields() {
         let key = Field::new("custom_key", DataType::Int32, false)
-            .with_metadata([("key_metadata".to_owned(), "key_value".to_owned())].into());
+            .with_metadata([("key_metadata".to_owned(), "key_value".to_owned())]);
         let value = Field::new("custom_value", DataType::Utf8, true)
-            .with_metadata([("value_metadata".to_owned(), "value_value".to_owned())].into());
+            .with_metadata([("value_metadata".to_owned(), "value_value".to_owned())]);
         let entries = Field::new_struct("custom_entries", vec![key, value], false)
-            .with_metadata([("entries_metadata".to_owned(), "entries_value".to_owned())].into());
+            .with_metadata([("entries_metadata".to_owned(), "entries_value".to_owned())]);
         let logical_schema = Schema::new(vec![Field::new(
             "map_col",
             DataType::Map(Arc::new(entries), true),
@@ -808,7 +819,7 @@ mod tests {
     fn test_list_family_conversion_preserves_element_metadata() -> DFResult<()> {
         let elem = || {
             Field::new("item", DataType::Int32, true)
-                .with_metadata([("elem_meta".to_owned(), "v".to_owned())].into())
+                .with_metadata([("elem_meta".to_owned(), "v".to_owned())])
         };
         let logical_schema = Schema::new(vec![
             Field::new("list_col", DataType::List(Arc::new(elem())), true),

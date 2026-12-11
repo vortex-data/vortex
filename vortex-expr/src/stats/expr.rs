@@ -3,24 +3,25 @@
 
 //! Expression constructors for statistics backed by aggregate functions.
 
+use vortex_aggregates::all_nan::AllNan;
+use vortex_aggregates::all_non_nan::AllNonNan;
+use vortex_aggregates::all_non_null::AllNonNull;
+use vortex_aggregates::all_null::AllNull;
+use vortex_aggregates::min_max::MinMax;
+use vortex_aggregates::nan_count::NanCount;
+use vortex_aggregates::null_count::NullCount;
+use vortex_aggregates::sum::Sum;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::all_nan::AllNan;
-use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
-use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
-use vortex_array::aggregate_fn::fns::all_null::AllNull;
-use vortex_array::aggregate_fn::fns::min_max::MinMax;
-use vortex_array::aggregate_fn::fns::nan_count::NanCount;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::aggregate_fn::fns::sum::Sum;
-use vortex_array::expr::BoundExpression;
-use vortex_array::expr::Expression;
-use vortex_array::scalar_fn::ScalarFnVTableExt;
-pub use vortex_array::scalar_fn::fns::stat::StatFn;
-pub use vortex_array::scalar_fn::fns::stat::StatOptions;
 use vortex_error::VortexExpect;
+
+use crate::BoundExpression;
+use crate::Expression;
+use crate::ScalarFnExprExt;
+pub use crate::stats::stat_fn::StatFn;
+pub use crate::stats::stat_fn::StatOptions;
 
 /// Creates an expression that reads a stored aggregate statistic for `expr`.
 ///
@@ -116,7 +117,8 @@ fn bound_nan_count(expr: BoundExpression) -> BoundExpression {
 /// the input dtype.
 pub mod bound {
     use vortex_array::aggregate_fn::AggregateFnRef;
-    use vortex_array::expr::BoundExpression;
+
+    use crate::BoundExpression;
 
     /// Creates a bound expression that reads a stored aggregate statistic.
     pub fn stat(expr: BoundExpression, aggregate_fn: AggregateFnRef) -> BoundExpression {
@@ -168,6 +170,9 @@ pub mod bound {
 mod tests {
     use std::sync::LazyLock;
 
+    use rstest::rstest;
+    use vortex_aggregates::stat_aggregate_fn;
+    use vortex_array::ArrayRef;
     use vortex_array::Canonical;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
@@ -180,13 +185,11 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::expr::bound as bound_expr;
-    use vortex_array::expr::root;
-    use vortex_array::expr::stats::Precision;
-    use vortex_array::expr::stats::Stat;
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
@@ -201,6 +204,10 @@ mod tests {
     use super::null_count;
     use super::stat;
     use super::sum;
+    use crate::ArrayExprExt;
+    use crate::Expression;
+    use crate::bound as bound_expr;
+    use crate::root;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -215,7 +222,7 @@ mod tests {
             bound.dtype(),
             &DType::Primitive(PType::I64, Nullability::Nullable)
         );
-        assert_eq!(bound, sum(vortex_array::expr::root()).bind(&input_dtype)?);
+        assert_eq!(bound, sum(crate::root()).bind(&input_dtype)?);
         Ok(())
     }
 
@@ -308,99 +315,63 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn stat_expr_reads_cached_all_null_from_null_count() -> VortexResult<()> {
-        let array = PrimitiveArray::from_option_iter::<i32, _>([None, None, None]).into_array();
-        array
-            .statistics()
-            .set(Stat::NullCount, Precision::exact(ScalarValue::from(3u64)));
+    #[rstest]
+    #[case::all_null_exact_full(
+        PrimitiveArray::from_option_iter::<i32, _>([None, None, None]).into_array(),
+        Precision::exact(ScalarValue::from(3u64)),
+        all_null(root()),
+        Some(true),
+    )]
+    #[case::all_null_inexact_low(
+        PrimitiveArray::from_option_iter::<i32, _>([None, Some(2), None]).into_array(),
+        Precision::inexact(ScalarValue::from(2u64)),
+        all_null(root()),
+        Some(false),
+    )]
+    #[case::all_null_inexact_full(
+        PrimitiveArray::from_option_iter::<i32, _>([None, Some(2), None]).into_array(),
+        Precision::inexact(ScalarValue::from(3u64)),
+        all_null(root()),
+        None,
+    )]
+    #[case::all_non_null_exact_zero(
+        buffer![1i32, 2, 3].into_array(),
+        Precision::exact(ScalarValue::from(0u64)),
+        all_non_null(root()),
+        Some(true),
+    )]
+    #[case::all_non_null_inexact_zero(
+        buffer![1i32, 2, 3].into_array(),
+        Precision::inexact(ScalarValue::from(0u64)),
+        all_non_null(root()),
+        Some(true),
+    )]
+    #[case::all_non_null_inexact_nonzero(
+        PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), None]).into_array(),
+        Precision::inexact(ScalarValue::from(2u64)),
+        all_non_null(root()),
+        None,
+    )]
+    fn test_stat_expr_derives_null_predicates_from_null_count(
+        #[case] array: ArrayRef,
+        #[case] stat_value: Precision<ScalarValue>,
+        #[case] expr: Expression,
+        #[case] expected: Option<bool>,
+    ) -> VortexResult<()> {
+        let len = array.len();
+        array.statistics().set(Stat::NullCount, stat_value);
 
-        let result = array.apply(&all_null(root()))?;
+        let result = array.apply(&expr)?;
 
-        let expected =
-            ConstantArray::new(Scalar::bool(true, Nullability::Nullable), 3).into_array();
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
-
-        Ok(())
-    }
-
-    #[test]
-    fn stat_expr_reads_cached_all_null_false_from_inexact_low_null_count() -> VortexResult<()> {
-        let array = PrimitiveArray::from_option_iter::<i32, _>([None, Some(2), None]).into_array();
-        array
-            .statistics()
-            .set(Stat::NullCount, Precision::inexact(ScalarValue::from(2u64)));
-
-        let result = array.apply(&all_null(root()))?;
-
-        let expected =
-            ConstantArray::new(Scalar::bool(false, Nullability::Nullable), 3).into_array();
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
-
-        Ok(())
-    }
-
-    #[test]
-    fn stat_expr_returns_null_for_inexact_full_null_count_as_all_null() -> VortexResult<()> {
-        let array = PrimitiveArray::from_option_iter::<i32, _>([None, Some(2), None]).into_array();
-        array
-            .statistics()
-            .set(Stat::NullCount, Precision::inexact(ScalarValue::from(3u64)));
-
-        let result = array.apply(&all_null(root()))?;
-
-        let expected =
-            ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 3).into_array();
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
-
-        Ok(())
-    }
-
-    #[test]
-    fn stat_expr_reads_cached_all_non_null_from_null_count() -> VortexResult<()> {
-        let array = buffer![1i32, 2, 3].into_array();
-        array
-            .statistics()
-            .set(Stat::NullCount, Precision::exact(ScalarValue::from(0u64)));
-
-        let result = array.apply(&all_non_null(root()))?;
-
-        let expected =
-            ConstantArray::new(Scalar::bool(true, Nullability::Nullable), 3).into_array();
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
-
-        Ok(())
-    }
-
-    #[test]
-    fn stat_expr_reads_cached_all_non_null_true_from_inexact_zero_null_count() -> VortexResult<()> {
-        let array = buffer![1i32, 2, 3].into_array();
-        array
-            .statistics()
-            .set(Stat::NullCount, Precision::inexact(ScalarValue::from(0u64)));
-
-        let result = array.apply(&all_non_null(root()))?;
-
-        let expected =
-            ConstantArray::new(Scalar::bool(true, Nullability::Nullable), 3).into_array();
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
-
-        Ok(())
-    }
-
-    #[test]
-    fn stat_expr_returns_null_for_inexact_nonzero_null_count_as_all_non_null() -> VortexResult<()> {
-        let array =
-            PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), None]).into_array();
-        array
-            .statistics()
-            .set(Stat::NullCount, Precision::inexact(ScalarValue::from(2u64)));
-
-        let result = array.apply(&all_non_null(root()))?;
-
-        let expected =
-            ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 4).into_array();
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+        let expected_scalar = match expected {
+            Some(v) => Scalar::bool(v, Nullability::Nullable),
+            None => Scalar::null(DType::Bool(Nullability::Nullable)),
+        };
+        assert_arrays_eq!(
+            result,
+            ConstantArray::new(expected_scalar, len),
+            &mut SESSION.create_execution_ctx()
+        );
 
         Ok(())
     }
@@ -418,89 +389,60 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn stat_expr_reads_cached_all_nan_from_nan_count() -> VortexResult<()> {
-        let array =
-            PrimitiveArray::from_option_iter([Some(f32::NAN), Some(f32::NAN), Some(f32::NAN)])
-                .into_array();
-        array
-            .statistics()
-            .set(Stat::NaNCount, Precision::exact(ScalarValue::from(3u64)));
+    #[rstest]
+    #[case::all_nan_exact_full(
+        PrimitiveArray::from_option_iter([Some(f32::NAN), Some(f32::NAN), Some(f32::NAN)])
+            .into_array(),
+        Precision::exact(ScalarValue::from(3u64)),
+        all_nan(root()),
+        Some(true),
+    )]
+    #[case::all_nan_inexact_low(
+        PrimitiveArray::from_option_iter([Some(f32::NAN), Some(1.0f32), Some(f32::NAN)])
+            .into_array(),
+        Precision::inexact(ScalarValue::from(2u64)),
+        all_nan(root()),
+        Some(false),
+    )]
+    #[case::all_nan_inexact_full(
+        PrimitiveArray::from_option_iter([Some(f32::NAN), Some(1.0f32), Some(f32::NAN)])
+            .into_array(),
+        Precision::inexact(ScalarValue::from(3u64)),
+        all_nan(root()),
+        None,
+    )]
+    #[case::all_non_nan_inexact_zero(
+        buffer![1.0f32, 2.0, 3.0].into_array(),
+        Precision::inexact(ScalarValue::from(0u64)),
+        all_non_nan(root()),
+        Some(true),
+    )]
+    #[case::all_non_nan_inexact_nonzero(
+        PrimitiveArray::from_option_iter([Some(1.0f32), Some(f32::NAN), Some(3.0)]).into_array(),
+        Precision::inexact(ScalarValue::from(1u64)),
+        all_non_nan(root()),
+        None,
+    )]
+    fn test_stat_expr_derives_nan_predicates_from_nan_count(
+        #[case] array: ArrayRef,
+        #[case] stat_value: Precision<ScalarValue>,
+        #[case] expr: Expression,
+        #[case] expected: Option<bool>,
+    ) -> VortexResult<()> {
+        let len = array.len();
+        array.statistics().set(Stat::NaNCount, stat_value);
 
-        let result = array.apply(&all_nan(root()))?;
+        let result = array.apply(&expr)?;
 
-        let expected =
-            ConstantArray::new(Scalar::bool(true, Nullability::Nullable), 3).into_array();
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
-
-        Ok(())
-    }
-
-    #[test]
-    fn stat_expr_reads_cached_all_nan_false_from_inexact_low_nan_count() -> VortexResult<()> {
-        let array =
-            PrimitiveArray::from_option_iter([Some(f32::NAN), Some(1.0f32), Some(f32::NAN)])
-                .into_array();
-        array
-            .statistics()
-            .set(Stat::NaNCount, Precision::inexact(ScalarValue::from(2u64)));
-
-        let result = array.apply(&all_nan(root()))?;
-
-        let expected =
-            ConstantArray::new(Scalar::bool(false, Nullability::Nullable), 3).into_array();
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
-
-        Ok(())
-    }
-
-    #[test]
-    fn stat_expr_returns_null_for_inexact_full_nan_count_as_all_nan() -> VortexResult<()> {
-        let array =
-            PrimitiveArray::from_option_iter([Some(f32::NAN), Some(1.0f32), Some(f32::NAN)])
-                .into_array();
-        array
-            .statistics()
-            .set(Stat::NaNCount, Precision::inexact(ScalarValue::from(3u64)));
-
-        let result = array.apply(&all_nan(root()))?;
-
-        let expected =
-            ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 3).into_array();
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
-
-        Ok(())
-    }
-
-    #[test]
-    fn stat_expr_reads_cached_all_non_nan_true_from_inexact_zero_nan_count() -> VortexResult<()> {
-        let array = buffer![1.0f32, 2.0, 3.0].into_array();
-        array
-            .statistics()
-            .set(Stat::NaNCount, Precision::inexact(ScalarValue::from(0u64)));
-
-        let result = array.apply(&all_non_nan(root()))?;
-
-        let expected =
-            ConstantArray::new(Scalar::bool(true, Nullability::Nullable), 3).into_array();
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
-
-        Ok(())
-    }
-
-    #[test]
-    fn stat_expr_returns_null_for_inexact_nonzero_nan_count_as_all_non_nan() -> VortexResult<()> {
-        let array = PrimitiveArray::from_option_iter([Some(1.0f32), Some(f32::NAN), Some(3.0)])
-            .into_array();
-        array
-            .statistics()
-            .set(Stat::NaNCount, Precision::inexact(ScalarValue::from(1u64)));
-
-        let result = array.apply(&all_non_nan(root()))?;
-
-        let expected =
-            ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 3).into_array();
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+        let expected_scalar = match expected {
+            Some(v) => Scalar::bool(v, Nullability::Nullable),
+            None => Scalar::null(DType::Bool(Nullability::Nullable)),
+        };
+        assert_arrays_eq!(
+            result,
+            ConstantArray::new(expected_scalar, len),
+            &mut SESSION.create_execution_ctx()
+        );
 
         Ok(())
     }
@@ -515,12 +457,14 @@ mod tests {
             .statistics()
             .set(Stat::Max, Precision::exact(ScalarValue::from(3i32)));
 
-        let min_result = array.clone().apply(&stat(
-            root(),
-            Stat::Min
-                .aggregate_fn()
-                .vortex_expect("min should have an aggregate function"),
-        ))?;
+        let min_result = array
+            .clone()
+            .apply(&stat(
+                root(),
+                stat_aggregate_fn(Stat::Min).vortex_expect("min should have an aggregate function"),
+            ))?
+            .execute::<Canonical>(&mut SESSION.create_execution_ctx())?
+            .into_array();
         let expected_min =
             ConstantArray::new(Scalar::primitive(1i32, Nullability::Nullable), 3).into_array();
         assert_arrays_eq!(
@@ -529,12 +473,13 @@ mod tests {
             &mut SESSION.create_execution_ctx()
         );
 
-        let max_result = array.apply(&stat(
-            root(),
-            Stat::Max
-                .aggregate_fn()
-                .vortex_expect("max should have an aggregate function"),
-        ))?;
+        let max_result = array
+            .apply(&stat(
+                root(),
+                stat_aggregate_fn(Stat::Max).vortex_expect("max should have an aggregate function"),
+            ))?
+            .execute::<Canonical>(&mut SESSION.create_execution_ctx())?
+            .into_array();
         let expected_max =
             ConstantArray::new(Scalar::primitive(3i32, Nullability::Nullable), 3).into_array();
         assert_arrays_eq!(

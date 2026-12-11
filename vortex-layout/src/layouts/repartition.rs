@@ -8,18 +8,21 @@ use async_stream::try_stream;
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use futures::pin_mut;
+use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
+use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::DType;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_io::Backpressure;
+use vortex_io::BackpressureReservation;
 use vortex_session::VortexSession;
 
 use crate::LayoutRef;
@@ -28,6 +31,7 @@ use crate::LayoutWriterContext;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
@@ -80,6 +84,12 @@ impl RepartitionWriterOptions {
 ///
 /// Each emitted block (except the last) is at least `block_size_minimum` bytes and contains a
 /// multiple of `block_len_multiple` rows.
+///
+/// The strategy reserves the blocks that it holds as uncompressed bytes, because a repartition
+/// comes before compression in the default strategy. It counts them in a new child of its
+/// [backpressure](LayoutWriterContext::backpressure) scope, which it also gives to its child strategy. So
+/// the blocks that it holds use the compression ratio that the strategies below it measure. It
+/// releases the reservation of an emitted block after the child takes the block.
 #[derive(Clone)]
 pub struct RepartitionStrategy {
     child: Arc<dyn LayoutStrategy>,
@@ -113,10 +123,10 @@ impl LayoutStrategy for RepartitionStrategy {
             SequentialStreamAdapter::new(
                 dtype.clone(),
                 stream.map(move |chunk| {
-                    let (sequence_id, chunk) = chunk?;
+                    let (sequence_id, chunk, defined) = chunk?.into_parts();
                     let mut ctx = canonicalize_session.create_execution_ctx();
                     let canonical = chunk.execute::<Canonical>(&mut ctx)?.into_array();
-                    VortexResult::Ok((sequence_id, canonical))
+                    SequentialChunk::try_new(sequence_id, canonical, defined)
                 }),
             )
             .sendable()
@@ -133,49 +143,66 @@ impl LayoutStrategy for RepartitionStrategy {
         let block_len = options.effective_block_len(&dtype);
         let block_size_minimum = options.block_size_minimum;
         let repartition_session = session.clone();
+        let ctx = ctx.with_child_scope();
+        let backpressure = ctx.backpressure().clone();
 
         let repartitioned_stream = try_stream! {
             let canonical_stream = stream.peekable();
             pin_mut!(canonical_stream);
 
             let mut ctx = repartition_session.create_execution_ctx();
-            let mut chunks = ChunksBuffer::new(block_size_minimum, block_len);
+            let mut chunks = ChunksBuffer::new(block_size_minimum, block_len, backpressure);
             while let Some(chunk) = canonical_stream.as_mut().next().await {
-                let (sequence_id, chunk) = chunk?;
+                let (sequence_id, chunk, defined) = chunk?.into_parts();
                 let mut sequence_pointer = sequence_id.descend();
                 let mut offset = 0;
                 while offset < chunk.len() {
                     let end = (offset + block_len).min(chunk.len());
                     let sliced = chunk.slice(offset..end)?;
-                    chunks.push_back(sliced, &mut ctx)?;
+                    chunks.push_back(sliced, defined.slice(offset..end), &mut ctx)?;
                     offset = end;
 
                     if chunks.have_enough() {
-                        let output_chunks = chunks.collect_exact_blocks(&mut ctx)?;
+                        let (output, reservations) = chunks.collect_exact_blocks(&mut ctx)?;
+                        let (output_chunks, output_defined): (Vec<_>, Vec<_>) =
+                            output.into_iter().unzip();
                         assert!(!output_chunks.is_empty());
                         let chunked =
                             ChunkedArray::try_new(output_chunks, dtype_clone.clone())?;
                         if !chunked.is_empty() {
                             let canonical = chunked.into_array().execute::<Canonical>(&mut ctx)?.into_array();
-                            yield (
+                            yield SequentialChunk::try_new(
                                 sequence_pointer.advance(),
                                 canonical,
-                            )
+                                Definedness::concat(output_defined.iter())?,
+                            )?
                         }
+
+                        // The stream resumes when the child asks for the next block, so the
+                        // child counts the emitted block before these reservations release it.
+                        drop(reservations);
                     }
                 }
                 if canonical_stream.as_mut().peek().await.is_none() {
-                    let to_flush = ChunkedArray::try_new(
-                        chunks.data.drain(..).map(|(arr, _)| arr),
-                        dtype_clone.clone(),
-                    )?;
+                    let mut output_chunks = Vec::with_capacity(chunks.data.len());
+                    let mut flush_defined = Vec::with_capacity(chunks.data.len());
+                    let mut reservations = Vec::with_capacity(chunks.data.len());
+                    for (arr, defined, reservation) in chunks.data.drain(..) {
+                        output_chunks.push(arr);
+                        flush_defined.push(defined);
+                        reservations.push(reservation);
+                    }
+                    let to_flush = ChunkedArray::try_new(output_chunks, dtype_clone.clone())?;
                     if !to_flush.is_empty() {
                         let canonical = to_flush.into_array().execute::<Canonical>(&mut ctx)?.into_array();
-                        yield (
+                        yield SequentialChunk::try_new(
                             sequence_pointer.advance(),
                             canonical,
-                        )
+                            Definedness::concat(flush_defined.iter())?,
+                        )?
                     }
+
+                    drop(reservations);
                 }
             }
         };
@@ -192,29 +219,35 @@ impl LayoutStrategy for RepartitionStrategy {
     }
 }
 
+/// Whole blocks removed from [`ChunksBuffer`], paired with their byte reservations.
+type ExactBlocks = (Vec<(ArrayRef, Definedness)>, Vec<BackpressureReservation>);
+
 /// Buffers blocks until they hold enough rows and bytes to emit.
 ///
 /// Bytes are the exact uncompressed size of each block, not the buffers it holds: a view array
 /// read from Arrow points into whole decompressed pages, which `nbytes()` would count in full.
 struct ChunksBuffer {
-    /// Each entry stores the chunk and the size snapshot taken at push time.
+    /// Each entry stores the chunk, the definedness on its rows, and a reservation of the size
+    /// snapshot taken at push time.
     /// This avoids accounting mismatches when interior-mutable arrays (e.g. `SharedArray`)
     /// change their reported size after being pushed.
-    data: VecDeque<(ArrayRef, u64)>,
+    data: VecDeque<(ArrayRef, Definedness, BackpressureReservation)>,
     row_count: usize,
     nbytes: u64,
     block_size_minimum: u64,
     block_len_multiple: usize,
+    backpressure: Backpressure,
 }
 
 impl ChunksBuffer {
-    fn new(block_size_minimum: u64, block_len_multiple: usize) -> Self {
+    fn new(block_size_minimum: u64, block_len_multiple: usize, backpressure: Backpressure) -> Self {
         Self {
             data: Default::default(),
             row_count: 0,
             nbytes: 0,
             block_size_minimum,
             block_len_multiple,
+            backpressure,
         }
     }
 
@@ -222,51 +255,70 @@ impl ChunksBuffer {
         self.nbytes >= self.block_size_minimum && self.row_count >= self.block_len_multiple
     }
 
-    fn collect_exact_blocks(&mut self, ctx: &mut ExecutionCtx) -> VortexResult<Vec<ArrayRef>> {
+    /// Removes the leading whole blocks, and returns them with the reservations of their bytes.
+    ///
+    /// A chunk that is split counts in full in the returned reservations, and its remainder gets
+    /// a new reservation. So the bytes are counted twice until the caller drops the returned
+    /// reservations, but they are never not counted.
+    fn collect_exact_blocks(&mut self, ctx: &mut ExecutionCtx) -> VortexResult<ExactBlocks> {
         let nblocks = self.row_count / self.block_len_multiple;
         let mut res = Vec::with_capacity(self.data.len());
+        let mut reservations = Vec::with_capacity(self.data.len());
         let mut remaining = nblocks * self.block_len_multiple;
         while remaining > 0 {
-            let (chunk, _) = self
+            let (chunk, defined, reservation) = self
                 .pop_front()
                 .vortex_expect("must have at least one chunk");
+            reservations.push(reservation);
             let len = chunk.len();
 
             if len > remaining {
                 let left = chunk.slice(0..remaining)?;
                 let right = chunk.slice(remaining..len)?;
-                self.push_front(right, ctx)?;
-                res.push(left);
+                self.push_front(right, defined.slice(remaining..len), ctx)?;
+                res.push((left, defined.slice(0..remaining)));
                 remaining = 0;
             } else {
-                res.push(chunk);
+                res.push((chunk, defined));
                 remaining -= len;
             }
         }
-        Ok(res)
+        Ok((res, reservations))
     }
 
-    fn push_back(&mut self, chunk: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    fn push_back(
+        &mut self,
+        chunk: ArrayRef,
+        defined: Definedness,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
         let nb = exact_size(&chunk, ctx)?;
         self.row_count += chunk.len();
         self.nbytes += nb;
-        self.data.push_back((chunk, nb));
+        self.data
+            .push_back((chunk, defined, self.backpressure.reserve_pending(nb)));
         Ok(())
     }
 
-    fn push_front(&mut self, chunk: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    fn push_front(
+        &mut self,
+        chunk: ArrayRef,
+        defined: Definedness,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
         let nb = exact_size(&chunk, ctx)?;
         self.row_count += chunk.len();
         self.nbytes += nb;
-        self.data.push_front((chunk, nb));
+        self.data
+            .push_front((chunk, defined, self.backpressure.reserve_pending(nb)));
         Ok(())
     }
 
-    fn pop_front(&mut self) -> Option<(ArrayRef, u64)> {
+    fn pop_front(&mut self) -> Option<(ArrayRef, Definedness, BackpressureReservation)> {
         let res = self.data.pop_front();
-        if let Some((chunk, nb)) = res.as_ref() {
+        if let Some((chunk, _, reservation)) = res.as_ref() {
             self.row_count -= chunk.len();
-            self.nbytes -= nb;
+            self.nbytes -= reservation.bytes();
         }
         res
     }
@@ -289,22 +341,30 @@ mod tests {
 
     use vortex_array::ArrayContext;
     use vortex_array::IntoArray;
+    use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::arrays::VariantArray;
     use vortex_array::arrays::varbinview::BinaryView;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::NonNullable;
     use vortex_array::dtype::PType;
+    use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_buffer::ByteBuffer;
+    use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_expr::root;
+    use vortex_io::Backpressure;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
+    use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
     use super::*;
@@ -427,6 +487,57 @@ mod tests {
         assert_eq!(last.row_count(), 1000 - 132 * (nchildren as u64 - 1));
 
         Ok(())
+    }
+
+    #[test]
+    fn repartition_merges_differently_shredded_variants() -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            let core = ConstantArray::new(Scalar::variant(Scalar::from(0i32)), 1).into_array();
+            let first = VariantArray::try_new(core.clone(), Some(buffer![10i32].into_array()))?;
+            let second = VariantArray::try_new(core, Some(buffer![20i64].into_array()))?;
+            let input = ChunkedArray::try_new(
+                vec![first.into_array(), second.into_array()],
+                DType::Variant(NonNullable),
+            )?;
+            // The flat writer accepts exactly one block, so these rows must be combined.
+            let strategy = RepartitionStrategy::new(
+                FlatLayoutStrategy::default(),
+                RepartitionWriterOptions {
+                    block_size_minimum: 0,
+                    block_len_multiple: 2,
+                    block_size_target: None,
+                    canonicalize: false,
+                },
+            );
+            let segments = Arc::new(TestSegments::default());
+            let (ptr, eof) = SequenceId::root().split();
+            let layout = strategy
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    Arc::<TestSegments>::clone(&segments),
+                    input.into_array().to_array_stream().sequenced(ptr),
+                    eof,
+                    &session,
+                )
+                .await?;
+            assert_eq!(layout.row_count(), 2);
+
+            let reader = layout.new_reader("".into(), segments, &session, &Default::default())?;
+            let expr = root().bind(reader.dtype())?;
+            let result = reader
+                .projection_evaluation(&(0..2), &expr, MaskFuture::new_true(2))?
+                .await?;
+            let mut ctx = session.create_execution_ctx();
+            let expected = [Scalar::from(10i32), Scalar::from(20i64)];
+            for (row, value) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    result.execute_scalar(row, &mut ctx)?,
+                    Scalar::variant(value)
+                );
+            }
+            Ok(())
+        })
     }
 
     #[test]
@@ -557,6 +668,41 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn chunks_buffer_reserves_held_bytes() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let tracker = Backpressure::new();
+        let mut buf = ChunksBuffer::new(0, 6, tracker.clone());
+
+        buf.push_back(
+            buffer![1u64, 2, 3, 4].into_array(),
+            Definedness::new_true(4),
+            &mut ctx,
+        )?;
+        buf.push_back(
+            buffer![5u64, 6, 7, 8].into_array(),
+            Definedness::new_true(4),
+            &mut ctx,
+        )?;
+        assert_eq!(tracker.pending_bytes(), 64);
+
+        // The split chunk counts in full until the caller drops the returned reservations, and
+        // its remainder has its own reservation.
+        let (blocks, reservations) = buf.collect_exact_blocks(&mut ctx)?;
+        assert_eq!(
+            blocks.iter().map(|(block, _)| block.len()).sum::<usize>(),
+            6
+        );
+        assert_eq!(tracker.pending_bytes(), 80);
+
+        drop(reservations);
+        assert_eq!(tracker.pending_bytes(), 16);
+
+        drop(buf);
+        assert_eq!(tracker.pending_bytes(), 0);
+        Ok(())
+    }
+
     /// Regression test: `SharedArray` slices sharing an `Arc<Mutex<SharedState>>` can
     /// transition from Source to Cached when any one of them is canonicalized. This caused
     /// `pop_front` to panic with `attempt to subtract with overflow` because the buffer's
@@ -576,9 +722,13 @@ mod tests {
         let s1 = arr.slice(0..block_len)?;
         let s2 = arr.slice(block_len..n)?;
 
-        let mut buf = ChunksBuffer::new(0, block_len);
-        buf.push_back(s1, &mut ctx)?;
-        buf.push_back(s2, &mut ctx)?;
+        let mut buf = ChunksBuffer::new(0, block_len, Backpressure::new());
+        let (d1, d2) = (
+            Definedness::new_true(s1.len()),
+            Definedness::new_true(s2.len()),
+        );
+        buf.push_back(s1, d1, &mut ctx)?;
+        buf.push_back(s2, d2, &mut ctx)?;
 
         let _output = buf.pop_front().unwrap();
 
@@ -592,6 +742,92 @@ mod tests {
         assert_eq!(buf.nbytes, 0);
         assert_eq!(buf.row_count, 0);
 
+        Ok(())
+    }
+
+    /// Blocks cut across input chunks keep the definedness on each of their rows.
+    #[test]
+    fn exact_blocks_carry_the_definedness_on_their_rows() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut buf = ChunksBuffer::new(0, 3, Backpressure::new());
+        buf.push_back(
+            buffer![1i32, 2].into_array(),
+            Definedness::try_new(Mask::from_iter([true, false]), Mask::new_true(2))?,
+            &mut ctx,
+        )?;
+        buf.push_back(
+            buffer![3i32, 4, 5, 6].into_array(),
+            Definedness::try_new(
+                Mask::from_iter([false, true, true, false]),
+                Mask::new_true(4),
+            )?,
+            &mut ctx,
+        )?;
+
+        let (blocks, _reservations) = buf.collect_exact_blocks(&mut ctx)?;
+        let defined_masks: Vec<_> = blocks.iter().map(|(_, defined)| defined.clone()).collect();
+        assert_eq!(
+            Definedness::concat(defined_masks.iter())?,
+            Definedness::try_new(
+                Mask::from_iter([true, false, false, true, true, false]),
+                Mask::new_true(6),
+            )?
+        );
+        assert!(
+            blocks
+                .iter()
+                .all(|(block, defined)| block.len() == defined.len())
+        );
+        Ok(())
+    }
+
+    /// A split chunk with mixed definedness gives each part the definedness of its rows, and the
+    /// remainder that stays in the buffer holds its own reservation.
+    #[test]
+    fn split_chunk_keeps_definedness_and_reserves_remainder() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let tracker = Backpressure::new();
+        let mut buf = ChunksBuffer::new(0, 4, tracker.clone());
+        buf.push_back(
+            buffer![1i32, 2].into_array(),
+            Definedness::try_new(Mask::from_iter([true, false]), Mask::new_true(2))?,
+            &mut ctx,
+        )?;
+        buf.push_back(
+            buffer![3i32, 4, 5, 6].into_array(),
+            Definedness::try_new(
+                Mask::from_iter([false, true, true, false]),
+                Mask::new_true(4),
+            )?,
+            &mut ctx,
+        )?;
+        assert_eq!(tracker.pending_bytes(), 24);
+
+        let (blocks, reservations) = buf.collect_exact_blocks(&mut ctx)?;
+        let defined_masks: Vec<_> = blocks.iter().map(|(_, defined)| defined.clone()).collect();
+        assert_eq!(
+            Definedness::concat(defined_masks.iter())?,
+            Definedness::try_new(
+                Mask::from_iter([true, false, false, true]),
+                Mask::new_true(4),
+            )?
+        );
+        assert_eq!(tracker.pending_bytes(), 32);
+
+        drop(reservations);
+        assert_eq!(tracker.pending_bytes(), 8);
+
+        let (remainder, defined, reservation) = buf
+            .pop_front()
+            .vortex_expect("remainder stays in the buffer");
+        assert_arrays_eq!(remainder, buffer![5i32, 6].into_array(), &mut ctx);
+        assert_eq!(
+            defined,
+            Definedness::try_new(Mask::from_iter([true, false]), Mask::new_true(2))?
+        );
+
+        drop(reservation);
+        assert_eq!(tracker.pending_bytes(), 0);
         Ok(())
     }
 }

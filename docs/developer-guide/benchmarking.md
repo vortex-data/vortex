@@ -95,10 +95,9 @@ Choose inputs that exercise useful work. A zero-byte allocation or a compaction 
 can measure mostly the benchmark harness. For tiny operations, repeat a fixed amount of work and
 black-box each result. Size inputs by bytes when comparing element types of different widths.
 
-Keep each iteration below 1 ms so the suite remains practical to run. This is the cost of one
-closure invocation, not the total time of the benchmark binary. Check the per-iteration `HEAD`
-value in the CodSpeed report before merging a new benchmark. Reduce the input size, split a larger
-workload into parameterized cases, or keep it local if it cannot fit this budget.
+Every CodSpeed benchmark MUST run in less than 1 ms per iteration so the suite remains practical to
+run (see [CodSpeed](#codspeed)). Reduce the input size, split a larger workload into parameterized
+cases, or keep it local if it cannot fit this budget.
 
 For CPU kernels, keep the working set within the runner's L2 cache unless memory bandwidth is the
 intended measurement. `vortex-array/benches/filter_fixed_width.rs` shows how sizing by bytes keeps
@@ -139,14 +138,22 @@ removing, or reordering earlier benchmarks can change the allocator state seen b
 
 ## CodSpeed
 
+:::{note}
+All CodSpeed benchmarks MUST run in less than 1 ms per iteration (one closure invocation, not the
+total time of the benchmark binary). Check the per-iteration `HEAD` value in the CodSpeed report
+before merging a new benchmark. Reduce the input size, split a larger workload into parameterized
+cases, or exclude it from CodSpeed with `#[cfg(not(codspeed))]` if it cannot fit this budget.
+:::
+
 [`.github/workflows/codspeed.yml`](https://github.com/vortex-data/vortex/blob/develop/.github/workflows/codspeed.yml)
 defines the measurement jobs. Rust CPU benchmarks use two instruments:
 
 - [CPU simulation](https://codspeed.io/docs/instruments/cpu) runs benchmarks without
   `#[vortex_bench_support::cpu_features]`. It estimates cycles from one execution's instruction
   trace, including cache and memory access costs. Divan's sampling settings have no effect.
-- [Walltime](https://codspeed.io/docs/instruments/walltime) runs CPU feature variants on dedicated
-  AVX2, AVX-512, and NEON machines. It measures elapsed time, so sampling and machine state matter.
+- [Walltime](https://codspeed.io/docs/instruments/walltime) runs AVX2 and AVX-512 builds on the
+  same x86 CPU family and the NEON build on AArch64. Runtime dispatch can select AVX-512 in
+  both x86 builds. Walltime measures elapsed time, so sampling and machine state matter.
 
 ### Give short benchmarks enough measured work
 
@@ -246,11 +253,17 @@ Lance, DuckDB native).
 Before running SQL benchmarks, test data must be generated:
 
 ```bash
-uv run --project bench-orchestrator vx-bench prepare-data <benchmark> --format parquet,vortex
+uv run --project benchmarks/bench-orchestrator vx-bench prepare-data <benchmark> --format parquet,vortex
 ```
 
 The data generator creates base Parquet data and converts it to each requested format. Scale
 factors are configurable per suite (e.g. `--opt scale-factor=10.0` for TPC-H SF=10).
+
+### Unstable Encodings
+
+`vortex_bench::enable_unstable_encodings` enables the newest `preview` edition and the
+`unstable` edition on benchmark sessions. The compressor can then use preview formats such as
+`fastlanes.delta` and `vortex.decimal_byte_parts.v2`.
 
 ### Running SQL Benchmarks
 
@@ -266,17 +279,17 @@ cargo run --release --bin duckdb-bench -- <benchmark>
 The `bench-orchestrator` is a Python CLI tool (`vx-bench`) that coordinates running SQL
 benchmarks across multiple engines, stores results, and provides comparison tooling.
 
-See [`bench-orchestrator/README.md`](https://github.com/vortex-data/vortex/blob/develop/bench-orchestrator/README.md) for installation,
+See [`benchmarks/bench-orchestrator/README.md`](https://github.com/vortex-data/vortex/blob/develop/benchmarks/bench-orchestrator/README.md) for installation,
 commands, and example workflows.
 
 For CI, the reusable SQL workflow now drives `vx-bench` directly:
 
 ```bash
-uv run --project bench-orchestrator vx-bench prepare-data tpch \
+uv run --project benchmarks/bench-orchestrator vx-bench prepare-data tpch \
   --formats-json '["parquet","vortex","vortex-compact"]' \
   --opt scale-factor=1.0
 
-uv run --project bench-orchestrator vx-bench run tpch \
+uv run --project benchmarks/bench-orchestrator vx-bench run tpch \
   --targets-json '[{"engine":"datafusion","format":"parquet"},{"engine":"duckdb","format":"vortex"}]' \
   --output results.json \
   --no-build
@@ -284,10 +297,16 @@ uv run --project bench-orchestrator vx-bench run tpch \
 
 ## CI Benchmarks
 
-Benchmarks run automatically on all commits to `develop` and can be run on-demand for PRs:
+Benchmarks run automatically on `develop` and can be run on-demand for PRs:
 
-- **Post-commit** -- compression, string encoding, random access, and SQL benchmarks run on every
-  commit to `develop`, with results uploaded for historical tracking.
+- **Post-commit** -- compression, string encoding, random access, and SQL benchmarks run on
+  `develop` at most every three hours, benchmarking its HEAD whenever new commits have landed, with
+  results uploaded for historical tracking. One run covers every commit since the previous one.
+- **Post-commit for one PR** -- `action/bench-on-merge` runs the post-commit benchmarks on the
+  PR's own merge commit once it merges, so its effect is not mixed with other commits'. Unlike the
+  other labels, it stays on the PR, and it can also be added after the merge. `action/bench-all`,
+  `action/bench-sql`, `action/bench-sql-compact`, and `action/bench-sql-extended` add it to PRs
+  from this repository.
 - **Random access** -- `action/bench-random-access` runs only the random-access benchmark.
 - **Random access (S3)** -- `action/bench-random-access-s3` runs the random-access benchmark
   against data uploaded to S3 instead of local disk.
@@ -298,6 +317,12 @@ Benchmarks run automatically on all commits to `develop` and can be run on-deman
 - **SQL** -- `action/bench-sql` runs the `pr` preset, a quick core subset of the SQL benchmarks
   that includes TPC-DS SF=10 on NVMe and excludes `vortex-compact`, Clickbench Sorted, Appian,
   JOB, nested TPC-H, statpopgen, FineWeb on S3, TPC-H SF=10 on S3, and Vortex queries.
+- **SQL Scan** -- `action/bench-scan` runs the `pr-scan` preset: ClickBench and TPC-H SF=1 on
+  NVMe with every valid Vortex integration and scan engine, each combination on a machine of its
+  own. Vortex targets name both axes, such as `datafusion:vortex [file, v2]`: the integration is
+  `file` (DataFusion `ListingTable`, DuckDB `MultiFileReader`) or `datasource` (DataFusion
+  `VortexTable` over a Vortex `DataSource`), and the scan engine is `v1` (LayoutReader) or `v2`
+  (plans). Use it on PRs that change either path.
 - **SQL Extended** -- `action/bench-sql-extended` runs the `pr-full` preset: every regular SQL
   benchmark, including `vortex-compact` and DuckDB-format targets.
 - **SQL Compact** -- `action/bench-sql-compact` runs the `pr-compact` preset, which benchmarks
@@ -306,6 +331,15 @@ Benchmarks run automatically on all commits to `develop` and can be run on-deman
   and the `pr-all` SQL preset, the union of the `pr`, `pr-compact`, and `pr-full` coverage, without
   repeating shared jobs. Do not combine it with other benchmark labels;
   GPU compression is the only exception.
+
+To benchmark some SQL benchmarks or queries, run the `PR SQL Benchmarks` workflow by hand on the
+PR's branch, from the Actions tab or with
+`gh workflow run pr-bench-sql.yml --ref <branch> -f benchmarks='polarsignals tpch-nvme:q1-4'`.
+`benchmarks` lists benchmarks separated by spaces, each a `group` printed by
+`vx-bench matrix pr-all` and optionally followed by queries: `polarsignals` runs all its queries,
+`tpch-nvme:q1,2` runs queries 1 and 2, and `tpch-nvme:q1-4` runs queries 1 to 4. They run at the
+coverage of `matrix_preset`, `pr-all` by default, and the results are posted on the branch's open
+PR, in a comment of their own when they cover only some queries.
 
 All CI benchmarks run on dedicated instances with the `release_debug` profile and
 `-C target-cpu=native` to produce representative numbers.

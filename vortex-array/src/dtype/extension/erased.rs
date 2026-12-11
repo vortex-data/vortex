@@ -13,6 +13,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
+use crate::dtype::Claims;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::extension::ExtDType;
@@ -47,6 +48,10 @@ impl ExtDTypeRef {
         self.0.storage_dtype()
     }
 
+    pub(crate) fn claims(&self) -> Claims {
+        self.0.claims()
+    }
+
     /// Returns the nullability of the storage dtype.
     pub fn nullability(&self) -> Nullability {
         self.storage_dtype().nullability()
@@ -55,6 +60,11 @@ impl ExtDTypeRef {
     /// Returns true if the storage dtype is nullable.
     pub fn is_nullable(&self) -> bool {
         self.nullability().is_nullable()
+    }
+
+    /// Whether the dtype is already non-nullable or can be narrowed.
+    pub(crate) fn has_non_nullable_form(&self) -> bool {
+        self.0.has_non_nullable_form()
     }
 
     /// Returns a new [`ExtDTypeRef`] with the given nullability.
