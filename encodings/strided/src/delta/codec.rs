@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Encode and decode kernels for [`StridedDelta`](crate::StridedDelta).
+//! Encode and decode kernels for [`StridedDelta`].
 
 use num_traits::WrappingAdd;
 use num_traits::WrappingSub;

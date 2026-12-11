@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Encode and decode kernels for [`StridedXor`](crate::StridedXor).
+//! Encode and decode kernels for [`StridedXor`].
 
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
