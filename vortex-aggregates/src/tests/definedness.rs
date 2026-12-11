@@ -15,7 +15,6 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
-use vortex_array::aggregate_fn::ExtensionStoragePushdown;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::aggregate_fn::definedness::Definedness;
@@ -35,6 +34,8 @@ use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::Claim;
+use vortex_array::dtype::Claims;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::MapDType;
@@ -95,7 +96,7 @@ fn ctx() -> ExecutionCtx {
     SESSION.create_execution_ctx()
 }
 
-/// Minimal u64-backed extension type for exercising `ExtensionStoragePushdown` with definedness.
+/// Minimal u64-backed extension type for exercising ordered aggregates with definedness.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct TestU64Ext;
 
@@ -123,6 +124,10 @@ impl ExtVTable for TestU64Ext {
         storage_dtype: &DType,
     ) -> VortexResult<Self::Metadata> {
         PType::try_from(storage_dtype)
+    }
+
+    fn claims(_metadata: &Self::Metadata) -> Claims {
+        Claims::none().with(Claim::Ord)
     }
 
     fn storage_dtype(metadata: &Self::Metadata) -> DType {
@@ -184,8 +189,6 @@ fn all_aggregates() -> Vec<AggregateFnRef> {
         SumV2.bind(opts),
         SumV2.bind(nans),
         UncompressedSizeInBytes.bind(EmptyOptions),
-        ExtensionStoragePushdown::new(MinMax, TestU64Ext).bind(opts),
-        ExtensionStoragePushdown::new(IsSorted, TestU64Ext).bind(IsSortedOptions { strict: false }),
     ]
 }
 
@@ -370,7 +373,7 @@ fn invalid_definedness_and_dtype_inputs() -> VortexResult<()> {
     assert!(DefinedBatch::try_new(&batch, &Definedness::new_true(2)).is_err());
     assert!(Definedness::try_new(Mask::new_true(2), Mask::new_true(3)).is_err());
 
-    // Non-nullable accumulators reject undefined rows, including through `ExtensionStoragePushdown`.
+    // Non-nullable accumulators reject undefined rows, including on extension storage.
     let ext_batch = ExtensionArray::new(
         ExtDType::<TestU64Ext>::try_new(PType::U64, Nullability::NonNullable)?.erased(),
         buffer![1u64, 2, 3].into_array(),
@@ -379,11 +382,7 @@ fn invalid_definedness_and_dtype_inputs() -> VortexResult<()> {
     let definedness = from_defined(Mask::from_iter([true, false, true]));
     for (aggregate, input) in [
         (Sum.bind(NumericalAggregateOpts::default()), &batch),
-        (
-            ExtensionStoragePushdown::new(MinMax, TestU64Ext)
-                .bind(NumericalAggregateOpts::default()),
-            &ext_batch,
-        ),
+        (MinMax.bind(NumericalAggregateOpts::default()), &ext_batch),
     ] {
         let mut acc = aggregate.accumulator(input.dtype())?;
         let err = acc
@@ -589,33 +588,29 @@ fn definedness_and_nullable_accumulators_preserve_dtypes() -> VortexResult<()> {
 fn uncompressed_size_ignores_definedness() -> VortexResult<()> {
     let mut ctx = ctx();
     let batches = non_nullable_batches(&mut ctx)?;
-    for size in [
-        UncompressedSizeInBytes.bind(EmptyOptions),
-        ExtensionStoragePushdown::new(UncompressedSizeInBytes, TestU64Ext).bind(EmptyOptions),
-    ] {
-        let mut exercised = false;
-        for batch in &batches {
-            if size.return_dtype(batch.dtype()).is_none() {
-                continue;
-            }
-            let mut defined_acc = size.accumulator(batch.dtype())?;
-            defined_acc.accumulate_defined(
-                &DefinedBatch::try_new(
-                    batch,
-                    &Definedness::try_new(
-                        Mask::from_iter((0..batch.len()).map(|i| i % 3 != 2)),
-                        Mask::from_iter((0..batch.len()).map(|i| i % 2 == 0)),
-                    )?,
-                )?,
-                &mut ctx,
-            )?;
-            let mut stored = size.accumulator(batch.dtype())?;
-            stored.accumulate(batch, &mut ctx)?;
-            assert_eq!(defined_acc.finish()?, stored.finish()?, "{}", batch.dtype());
-            exercised = true;
+    let size = UncompressedSizeInBytes.bind(EmptyOptions);
+    let mut exercised = false;
+    for batch in &batches {
+        if size.return_dtype(batch.dtype()).is_none() {
+            continue;
         }
-        assert!(exercised, "missing a supported input for {size}");
+        let mut defined_acc = size.accumulator(batch.dtype())?;
+        defined_acc.accumulate_defined(
+            &DefinedBatch::try_new(
+                batch,
+                &Definedness::try_new(
+                    Mask::from_iter((0..batch.len()).map(|i| i % 3 != 2)),
+                    Mask::from_iter((0..batch.len()).map(|i| i % 2 == 0)),
+                )?,
+            )?,
+            &mut ctx,
+        )?;
+        let mut stored = size.accumulator(batch.dtype())?;
+        stored.accumulate(batch, &mut ctx)?;
+        assert_eq!(defined_acc.finish()?, stored.finish()?, "{}", batch.dtype());
+        exercised = true;
     }
+    assert!(exercised, "missing a supported input for {size}");
     Ok(())
 }
 

@@ -487,11 +487,13 @@ mod tests {
     use vortex_aggregates::sum::Sum;
     use vortex_array::ArrayContext;
     use vortex_array::ArrayRef;
+    use vortex_array::EmptyMetadata;
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::aggregate_fn::definedness::Definedness;
     use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinViewArray;
@@ -511,7 +513,9 @@ mod tests {
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSession;
     use vortex_io::session::RuntimeSessionExt;
+    use vortex_json::Json;
     use vortex_mask::Mask;
+    use vortex_temporal::arrays::TemporalArray;
     use vortex_temporal::datetime::TimeUnit;
     use vortex_temporal::datetime::Timestamp;
     use vortex_utils::aliases::hash_set::HashSet;
@@ -617,6 +621,62 @@ mod tests {
                 .await
         })?;
         Ok((layout, segments))
+    }
+
+    fn json_array() -> VortexResult<ArrayRef> {
+        let storage =
+            VarBinViewArray::from_iter_nullable_str([Some(r#"{"b":2}"#), None, Some(r#"{"a":1}"#)]);
+        Ok(
+            ExtensionArray::try_from_storage::<Json>(EmptyMetadata, storage.into_array())?
+                .into_array(),
+        )
+    }
+
+    #[rstest]
+    #[case::unordered(json_array()?, false)]
+    #[case::ordered(
+        TemporalArray::new_timestamp(buffer![2i64, 1, 3].into_array(), TimeUnit::Milliseconds, None).into_array(),
+        true,
+    )]
+    fn zone_map_writes_min_max_only_for_ord(
+        #[case] array: ArrayRef,
+        #[case] has_bounds: bool,
+    ) -> VortexResult<()> {
+        let dtype = array.dtype().as_nullable();
+        let (layout, _) = write_chunks(
+            LayoutWriterContext::new(ArrayContext::empty()),
+            [(array, Definedness::new_true(3))],
+        )?;
+        let children = layout.children()?;
+        let fields = children[1].dtype().as_struct_fields();
+        for aggregate in [
+            Min.bind(NumericalAggregateOpts::skip_nans()),
+            Max.bind(NumericalAggregateOpts::skip_nans()),
+        ] {
+            assert_eq!(
+                fields.field(aggregate.to_string().as_str()),
+                has_bounds.then(|| dtype.clone())
+            );
+        }
+        assert!(
+            fields
+                .field(NullCount.bind(EmptyOptions).to_string().as_str())
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_zones_omit_unordered_bounds() -> VortexResult<()> {
+        let ctx = LayoutWriterContext::new(ArrayContext::empty())
+            .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]));
+        let (layout, _) = write_chunks(ctx, [(json_array()?, Definedness::new_true(3))])?;
+        let children = layout.children()?;
+        let fields = children[1].dtype().as_struct_fields();
+        assert!(fields.field(Stat::Min.name()).is_none());
+        assert!(fields.field(Stat::Max.name()).is_none());
+        assert!(fields.field(Stat::NullCount.name()).is_some());
+        Ok(())
     }
 
     /// Under a nullable ancestor, each zone aggregates its logical column, null in the rows the

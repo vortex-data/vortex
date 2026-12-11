@@ -44,7 +44,6 @@ pub fn initialize(session: &VortexSession) {
     session.dtypes().register(Enum);
     session.register_scalar_fn(EnumToUtf8);
     session.register_scalar_fn(Utf8ToEnum);
-    vortex_aggregates::register_storage_ordered(session, Enum);
 }
 
 /// A session with enum support registered for tests.
@@ -65,10 +64,8 @@ mod tests {
     use vortex_array::Canonical;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::aggregate_fn::AggregateFnVTable;
-    use vortex_array::aggregate_fn::ExtensionStoragePushdown;
+    use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
-    use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinViewArray;
@@ -171,15 +168,7 @@ mod tests {
     fn test_aggregates_follow_variant_order() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let metadata = EnumMetadata::try_new(["red", "green"])?;
-        let is_sorted = ExtensionStoragePushdown::new(IsSorted, Enum);
-        let options = is_sorted
-            .serialize(&IsSortedOptions { strict: false })?
-            .vortex_expect("IsSorted supports serialization");
-        let is_sorted = SESSION
-            .aggregate_fns()
-            .find_plugin(&is_sorted.id())
-            .vortex_expect("initialize registers sortedness for enums")
-            .deserialize(&options, &SESSION)?;
+        let is_sorted = IsSorted.bind(IsSortedOptions { strict: false });
 
         for (codes, expected_sorted) in [([0u32, 1], true), ([1, 0], false)] {
             let storage = PrimitiveArray::new(Buffer::copy_from(codes), Validity::NonNullable);

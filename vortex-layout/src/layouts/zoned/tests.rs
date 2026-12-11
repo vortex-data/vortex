@@ -8,10 +8,21 @@ use std::sync::Arc;
 
 use prost::Message;
 use rstest::rstest;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
 use vortex_array::ArrayContext;
+use vortex_array::EmptyMetadata;
 use vortex_array::IntoArray;
+use vortex_array::MaskFuture;
+use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::StructArray;
+use vortex_array::arrays::VarBinViewArray;
+use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -28,6 +39,7 @@ use vortex_io::runtime::Handle;
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::RuntimeSession;
 use vortex_io::session::RuntimeSessionExt;
+use vortex_json::Json;
 use vortex_mask::Mask;
 use vortex_scan::execution::zone_map::aggregate_stats_table_dtype;
 use vortex_session::VortexSession;
@@ -48,6 +60,7 @@ use crate::layouts::zoned::ZonedLayout;
 use crate::layouts::zoned::plugin::ZoneMapMetadata;
 use crate::layouts::zoned::plugin::ZonedMetadata;
 use crate::layouts::zoned::plugin::ZonedV2Metadata;
+use crate::layouts::zoned::schema::aggregate_specs_from_fns;
 use crate::layouts::zoned::schema::unknown_aggregate_spec;
 use crate::layouts::zoned::writer::ZoneMapOptions;
 use crate::layouts::zoned::writer::ZonedLayoutOptions;
@@ -403,6 +416,79 @@ fn an_unknown_aggregate_is_written_back(
     assert_eq!(written.serialized_id, serialized.serialized_id);
     assert_eq!(written.metadata, serialized.metadata);
     Ok(())
+}
+
+#[test]
+fn old_zoned_json_min_max_leaves_data_readable() -> VortexResult<()> {
+    block_on(|handle| async move {
+        let session = session_with_handle(handle);
+        vortex_json::initialize(&session);
+        let storage = VarBinViewArray::from_iter_nullable_str([Some("2"), None, Some("1")]);
+        let array = ExtensionArray::try_from_storage::<Json>(EmptyMetadata, storage.into_array())?
+            .into_array();
+        let dtype = array.dtype();
+        let options = NumericalAggregateOpts::skip_nans();
+        let aggregate_fns = [Max.bind(options), Min.bind(options)];
+        let metadata = ZonedMetadata {
+            zone_len: 3,
+            logical_stats: true,
+            aggregate_specs: aggregate_specs_from_fns(&aggregate_fns)?,
+        };
+
+        let segments = Arc::new(TestSegments::default());
+        let flat = FlatLayoutStrategy::default();
+        let (ptr, eof) = SequenceId::root().split();
+        let (zones_ptr, zones_eof) = SequenceId::root().split();
+        let data = flat
+            .write_stream(
+                ArrayContext::empty().into(),
+                Arc::<TestSegments>::clone(&segments),
+                array.clone().to_array_stream().sequenced(ptr),
+                eof,
+                &session,
+            )
+            .await?;
+
+        let mut exec = session.create_execution_ctx();
+        let zones = StructArray::from_fields(&[
+            (
+                aggregate_fns[0].to_string(),
+                array
+                    .slice(0..1)?
+                    .execute::<ExtensionArray>(&mut exec)?
+                    .into_array(),
+            ),
+            (
+                aggregate_fns[1].to_string(),
+                array
+                    .slice(2..3)?
+                    .execute::<ExtensionArray>(&mut exec)?
+                    .into_array(),
+            ),
+        ])?
+        .into_array();
+        let zones = flat
+            .write_stream(
+                ArrayContext::empty().into(),
+                Arc::<TestSegments>::clone(&segments),
+                zones.to_array_stream().sequenced(zones_ptr),
+                zones_eof,
+                &session,
+            )
+            .await?;
+        let serialized = LayoutSerialization {
+            serialized_id: zoned_v1_id(),
+            metadata: metadata.serialize(),
+        };
+        let layout = read(&serialized, vec![data, zones], &session)?;
+        assert!(!layout.as_::<Zoned>().zone_maps()[0].is_readable());
+        let reader = layout.new_reader("col".into(), segments, &session, &Default::default())?;
+        let result = reader
+            .projection_evaluation(&(0..3), &root().bind(dtype)?, MaskFuture::new_true(3))?
+            .await?;
+        assert_arrays_eq!(result, array, &mut exec);
+        Ok(())
+    })
 }
 
 /// The number of zones does not depend on the aggregates, so the table of a zone map whose
