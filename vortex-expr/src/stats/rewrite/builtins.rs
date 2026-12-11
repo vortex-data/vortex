@@ -1029,6 +1029,15 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn pruning_skips_unclaimed_literal_bounds() {
+        let literal = crate::bound::lit(Scalar::null(DType::Variant(Nullability::Nullable)));
+
+        assert!(super::min(&literal, &SESSION).is_none());
+        assert!(super::max(&literal, &SESSION).is_none());
+        assert!(super::null_count(&literal, &SESSION).is_some());
+    }
+
     #[rstest]
     #[case::f32_finite(Scalar::from(1.0f32), true, Some(0), Some(false))]
     #[case::f32_nan(Scalar::from(f32::NAN), false, Some(1), Some(true))]
