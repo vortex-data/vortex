@@ -12157,6 +12157,7 @@ dependencies = [
  "vortex-file",
  "vortex-functions",
  "vortex-io",
+ "vortex-json",
  "vortex-mask",
  "vortex-metrics",
  "vortex-scan",
