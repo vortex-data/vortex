@@ -26,8 +26,7 @@ use vortex_expr::ArrayExprExt;
 use vortex_expr::traversal::NodeExt;
 use vortex_expr::traversal::Transformed;
 use vortex_expr::traversal::TraversalOrder;
-use vortex_functions::expr::bound_ext_pack;
-use vortex_functions::ext_pack::ExtPack;
+use vortex_functions::expr::bound_ext_pack_root;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -90,7 +89,7 @@ impl ExtensionReader {
 
         // Detach identity so an unchanged expression such as a literal does not keep its own weak
         // cache key alive.
-        let rebound = rebind_to_storage(expr, self.layout.ext_dtype(), &self.storage_root)?
+        let rebound = rebind_to_storage(expr, self.layout.ext_dtype())?
             .map(|rebound| rebound.detach_identity());
         Ok(self.rebound.get_or_insert_with(expr, || rebound))
     }
@@ -169,9 +168,16 @@ impl LayoutReader for ExtensionReader {
     }
 
     fn can_prune_file(&self, expr: &BoundExpression) -> VortexResult<bool> {
-        match self.storage_expr(expr)? {
-            Some(storage_expr) => self.storage.can_prune_file(&storage_expr),
-            None => Ok(false),
+        if let Some(storage_expr) = self.storage_expr(expr)? {
+            return self.storage.can_prune_file(&storage_expr);
+        }
+
+        match expr.as_opt::<Boolean>().copied() {
+            Some(BooleanOperator::And) => Ok(self.can_prune_file(&expr.children()[0])?
+                || self.can_prune_file(&expr.children()[1])?),
+            Some(BooleanOperator::Or) => Ok(self.can_prune_file(&expr.children()[0])?
+                && self.can_prune_file(&expr.children()[1])?),
+            _ => Ok(false),
         }
     }
 
@@ -185,9 +191,15 @@ impl LayoutReader for ExtensionReader {
     }
 
     fn split_pruning_is_statistics(&self, expr: &BoundExpression) -> VortexResult<bool> {
-        match self.storage_expr(expr)? {
-            Some(storage_expr) => self.storage.split_pruning_is_statistics(&storage_expr),
-            None => Ok(true),
+        if let Some(storage_expr) = self.storage_expr(expr)? {
+            return self.storage.split_pruning_is_statistics(&storage_expr);
+        }
+
+        match expr.as_opt::<Boolean>().copied() {
+            Some(BooleanOperator::And | BooleanOperator::Or) => Ok(self
+                .split_pruning_is_statistics(&expr.children()[0])?
+                && self.split_pruning_is_statistics(&expr.children()[1])?),
+            _ => Ok(true),
         }
     }
 
@@ -265,12 +277,13 @@ impl LayoutReader for ExtensionReader {
 /// Rebinds `expr` from an extension root to its storage root via [`ExtPack`] optimization.
 ///
 /// Returns `None` if any use of the root still requires reconstructing extension values.
+///
+/// [`ExtPack`]: vortex_functions::ext_pack::ExtPack
 pub(super) fn rebind_to_storage(
     expr: &BoundExpression,
     ext_dtype: &ExtDTypeRef,
-    storage_root: &BoundExpression,
 ) -> VortexResult<Option<BoundExpression>> {
-    let packed = bound_ext_pack(ext_dtype.clone(), storage_root.clone());
+    let packed = bound_ext_pack_root(ext_dtype.clone());
     let substituted = expr
         .clone()
         .transform_down(|node| {
@@ -290,13 +303,17 @@ pub(super) fn rebind_to_storage(
         _ => substituted,
     };
 
-    if contains_ext_pack(&optimized) {
+    if contains_expr(&optimized, &packed) {
         return Ok(None);
     }
 
     Ok(Some(optimized))
 }
 
-fn contains_ext_pack(expr: &BoundExpression) -> bool {
-    expr.is::<ExtPack>() || expr.children().iter().any(contains_ext_pack)
+fn contains_expr(expr: &BoundExpression, target: &BoundExpression) -> bool {
+    expr == target
+        || expr
+            .children()
+            .iter()
+            .any(|child| contains_expr(child, target))
 }

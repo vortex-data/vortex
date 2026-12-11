@@ -312,11 +312,12 @@ pub fn ext_pack(ext_dtype: ExtDTypeRef, storage: Expression) -> Expression {
     ExtPack.new_expr(ext_dtype, [storage])
 }
 
-/// Creates a bound expression that wraps a storage expression into an extension dtype.
-pub fn bound_ext_pack(ext_dtype: ExtDTypeRef, storage: BoundExpression) -> BoundExpression {
+/// Creates a bound expression that wraps the matching storage root into `ext_dtype`.
+pub fn bound_ext_pack_root(ext_dtype: ExtDTypeRef) -> BoundExpression {
+    let storage_root = BoundExpression::new_root(ext_dtype.storage_dtype().clone());
     ExtPack
-        .try_new_bound_expr(ext_dtype, [storage])
-        .vortex_expect("extension-pack expressions require a matching storage child")
+        .try_new_bound_expr(ext_dtype, [storage_root])
+        .vortex_expect("storage root always matches its extension dtype")
 }
 
 /// Creates an expression that computes the number of elements in each list

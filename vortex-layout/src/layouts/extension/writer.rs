@@ -7,13 +7,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use vortex_array::VortexSessionExecute;
-use vortex_array::scalar_fn::EmptyOptions;
-use vortex_array::scalar_fn::ScalarFnVTable;
-use vortex_array::scalar_fn::VecExecutionArgs;
+use vortex_array::dtype::DType;
+use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
-use vortex_functions::ext_storage::ExtStorage;
+use vortex_expr::ArrayExprExt;
+use vortex_functions::expr::bound_ext_storage;
 use vortex_session::VortexSession;
 
 use super::Extension;
@@ -77,15 +76,12 @@ impl LayoutStrategy for ExtensionStrategy {
         }
 
         let storage_dtype = ext_dtype.storage_dtype().clone();
-        let storage_session = session.clone();
+        let storage_expr = bound_ext_storage(BoundExpression::new_root(DType::Extension(
+            ext_dtype.clone(),
+        )));
         let storage_chunks = stream.map(move |chunk| {
             let (sequence_id, chunk, defined) = chunk?.into_parts();
-            let len = chunk.len();
-            let storage = ExtStorage.execute(
-                &EmptyOptions,
-                &VecExecutionArgs::new(vec![chunk], len),
-                &mut storage_session.create_execution_ctx(),
-            )?;
+            let storage = chunk.apply_bound(&storage_expr)?;
             SequentialChunk::try_new(sequence_id, storage, defined)
         });
         let storage_stream = SequentialStreamAdapter::new(storage_dtype, storage_chunks).sendable();

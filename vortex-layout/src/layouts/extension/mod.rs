@@ -18,9 +18,9 @@ pub mod writer;
 use std::any::Any;
 use std::sync::Arc;
 
+use prost::Message;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::extension::ExtDTypeRef;
-use vortex_array::expr::BoundExpression;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -28,7 +28,7 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
-use vortex_functions::expr::bound_ext_pack;
+use vortex_functions::expr::bound_ext_pack_root;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 pub use writer::ExtensionStrategy;
@@ -112,6 +112,10 @@ impl VTable for Extension {
         *ID
     }
 
+    fn nslots(_layout: &Layout<Self>) -> usize {
+        1
+    }
+
     fn child_dtype(layout: &Layout<Self>, slot: usize) -> VortexResult<DType> {
         vortex_ensure_eq!(
             slot,
@@ -147,13 +151,17 @@ impl VTable for Extension {
 
     fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
         let storage = layout.storage()?.new_plan()?;
-        let ext_dtype = layout.ext_dtype().clone();
-        let storage_root = BoundExpression::new_root(ext_dtype.storage_dtype().clone());
-        let pack = bound_ext_pack(ext_dtype, storage_root);
+        let pack = bound_ext_pack_root(layout.ext_dtype().clone());
 
         Ok(EvalPlan::try_new(pack, storage)?.into_plan())
     }
 }
+
+/// Wire metadata for `vortex.extension`.
+///
+/// Decoded as a protobuf message so future ignorable fields remain readable under the same ID.
+#[derive(prost::Message)]
+struct ExtensionMetadata {}
 
 impl LayoutPlugin for Extension {
     fn as_any(&self) -> &dyn Any {
@@ -193,12 +201,7 @@ impl LayoutPlugin for Extension {
             "{} plugin does not recognize the serialized ID",
             LayoutPlugin::id(self)
         );
-        vortex_ensure!(
-            parts.metadata.is_empty(),
-            "{} layout has no metadata, got {} bytes",
-            LayoutPlugin::id(self),
-            parts.metadata.len()
-        );
+        ExtensionMetadata::decode(parts.metadata)?;
         vortex_ensure!(
             parts.dtype.is_extension(),
             "extension layout requires an extension dtype, got {}",
@@ -209,10 +212,9 @@ impl LayoutPlugin for Extension {
             0,
             "extension layout must have no direct segments"
         );
-        vortex_ensure_eq!(
-            parts.children.nchildren(),
-            1,
-            "extension layout must have exactly one storage child"
+        vortex_ensure!(
+            parts.children.nchildren() >= 1,
+            "extension layout requires a storage child, got 0"
         );
         vortex_ensure_eq!(
             parts.children.child_row_count(STORAGE_SLOT),

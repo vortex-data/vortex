@@ -38,6 +38,7 @@ use vortex_expr::transform::partition_bound;
 use vortex_expr::traversal::NodeExt;
 use vortex_expr::traversal::Transformed;
 use vortex_expr::traversal::TraversalOrder;
+use vortex_functions::ext_pack::ExtPack;
 use vortex_functions::is_null::IsNull;
 use vortex_functions::select::Select;
 use vortex_mask::Mask;
@@ -384,9 +385,9 @@ fn expand_struct_root(
         Some(validity) => mask(expr, validity.clone()),
         None => expr,
     };
-    let parent_is_cast = Cell::new(false);
-    let with_dtype = |expanded: BoundExpression, node: &BoundExpression, under_cast: bool| {
-        if under_cast && expanded.dtype() != node.dtype() {
+    let parent_needs_exact_dtype = Cell::new(false);
+    let with_dtype = |expanded: BoundExpression, node: &BoundExpression, needs_exact: bool| {
+        if needs_exact && expanded.dtype() != node.dtype() {
             cast(expanded, node.dtype().clone())
         } else {
             expanded
@@ -395,11 +396,13 @@ fn expand_struct_root(
 
     Ok(expr
         .transform_down(|node| {
-            let is_cast = node.as_scalar().is_some_and(|f| f.is::<Cast>());
-            let under_cast = parent_is_cast.replace(is_cast);
+            let needs_exact_child = node
+                .as_scalar()
+                .is_some_and(|f| f.is::<Cast>() || f.is::<ExtPack>());
+            let needs_exact = parent_needs_exact_dtype.replace(needs_exact_child);
             if node.is_root() {
                 return Ok(Transformed {
-                    value: with_dtype(expanded_root.clone(), &node, under_cast),
+                    value: with_dtype(expanded_root.clone(), &node, needs_exact),
                     changed: true,
                     order: TraversalOrder::Skip,
                 });
@@ -441,7 +444,7 @@ fn expand_struct_root(
                     .collect();
                 let selected = pack(names.into_iter().zip(children), Nullability::NonNullable);
                 return Ok(Transformed {
-                    value: with_dtype(with_validity(selected), &node, under_cast),
+                    value: with_dtype(with_validity(selected), &node, needs_exact),
                     changed: true,
                     order: TraversalOrder::Skip,
                 });

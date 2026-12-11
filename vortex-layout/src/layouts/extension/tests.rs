@@ -21,7 +21,6 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::dtype::extension::ExtDTypeRef;
 use vortex_array::dtype::extension::ForeignExtDType;
-use vortex_array::expr::BoundExpression;
 use vortex_array::field_path;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
@@ -34,9 +33,11 @@ use vortex_expr::fill_null;
 use vortex_expr::get_item;
 use vortex_expr::gt;
 use vortex_expr::lit;
+use vortex_expr::or;
 use vortex_expr::pack;
 use vortex_expr::root;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
+use vortex_functions::expr::ext_pack;
 use vortex_functions::expr::ext_storage;
 use vortex_mask::Mask;
 use vortex_session::registry::CachedId;
@@ -178,10 +179,13 @@ async fn test_storage_reads_use_field_layouts() -> VortexResult<()> {
 
 #[tokio::test]
 async fn test_mixed_conjunct_still_prunes_storage_predicate() -> VortexResult<()> {
-    let storage = StructArray::try_from_iter([
-        ("value", buffer![1i32, 2, 30, 40].into_array()),
-        ("other", buffer![10i64, 20, 300, 400].into_array()),
-    ])?;
+    let storage = StructArray::try_from_iter_with_validity(
+        [
+            ("value", buffer![1i32, 2, 30, 40].into_array()),
+            ("other", buffer![10i64, 20, 300, 400].into_array()),
+        ],
+        Validity::from_iter([false, true, true, true]),
+    )?;
     let ext_dtype = extension_dtype(storage.dtype())?;
     let array = ExtensionArray::try_new(ext_dtype.clone(), storage.into_array())?.into_array();
     let zoned = ZonedStrategy::new(
@@ -192,8 +196,11 @@ async fn test_mixed_conjunct_still_prunes_storage_predicate() -> VortexResult<()
             ..Default::default()
         },
     );
-    let strategy = TableStrategy::new(Arc::new(FlatLayoutStrategy::default()), Arc::new(zoned))
-        .with_extension_layout([ext_dtype.id()]);
+    let strategy = TableStrategy::new(
+        Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())),
+        Arc::new(zoned),
+    )
+    .with_extension_layout([ext_dtype.id()]);
     let (layout, segments) = write(&strategy, vec![array.slice(0..2)?, array.slice(2..4)?]).await?;
 
     let source = Arc::new(CountingSegmentSource::new(segments));
@@ -210,20 +217,26 @@ async fn test_mixed_conjunct_still_prunes_storage_predicate() -> VortexResult<()
             [Scalar::from(5i32), Scalar::from(50i64)],
         ),
     );
-    let mixed = and(
-        gt(get_item("value", ext_storage(root())), lit(20i32)),
-        gt(
-            get_item("value", ext_storage(fill_null(root(), lit(fallback)))),
-            lit(0i32),
-        ),
-    )
-    .bind(layout.dtype())?;
+    let storage_pred = gt(get_item("value", ext_storage(root())), lit(20i32));
+    let whole_pred = gt(
+        get_item("value", ext_storage(fill_null(root(), lit(fallback)))),
+        lit(0i32),
+    );
 
-    let pruned = reader
-        .split_pruning_evaluation(&(0..4), &mixed, Mask::new_true(4))?
+    let mixed_and = and(storage_pred.clone(), whole_pred.clone()).bind(layout.dtype())?;
+    assert!(rebind_to_storage(&mixed_and, &ext_dtype)?.is_none());
+    let pruned_and = reader
+        .split_pruning_evaluation(&(0..4), &mixed_and, Mask::new_true(4))?
         .await?;
-    assert_eq!(pruned, Mask::from_iter([false, false, true, true]));
+    assert_eq!(pruned_and, Mask::from_iter([false, false, true, true]));
     assert_eq!(source.requests(), 1);
+
+    let mixed_or = or(storage_pred, whole_pred).bind(layout.dtype())?;
+    assert!(rebind_to_storage(&mixed_or, &ext_dtype)?.is_none());
+    let pruned_or = reader
+        .split_pruning_evaluation(&(0..4), &mixed_or, Mask::new_true(4))?
+        .await?;
+    assert_eq!(pruned_or, Mask::new_true(4));
 
     Ok(())
 }
@@ -285,7 +298,6 @@ fn test_mixed_projection_keeps_extension_scope() -> VortexResult<()> {
     let storage = StructArray::try_from_iter([("value", buffer![1i32].into_array())])?;
     let ext_dtype = extension_dtype(storage.dtype())?;
     let dtype = DType::Extension(ext_dtype.clone());
-    let storage_root = BoundExpression::new_root(storage.dtype().clone());
     let projection = pack(
         [
             ("point", root()),
@@ -295,8 +307,38 @@ fn test_mixed_projection_keeps_extension_scope() -> VortexResult<()> {
     )
     .bind(&dtype)?;
 
-    assert!(rebind_to_storage(&projection, &ext_dtype, &storage_root)?.is_none());
+    assert!(rebind_to_storage(&projection, &ext_dtype)?.is_none());
 
+    // A caller-authored ext_pack over a projected storage field still rebinds to storage.
+    let other_ext = ForeignExtDType::from_parts(
+        *CachedId::new("test.wrapped_value"),
+        Vec::new(),
+        DType::Primitive(PType::I32, Nullability::NonNullable),
+    )?;
+    let caller_pack = ext_pack(other_ext, get_item("value", ext_storage(root()))).bind(&dtype)?;
+    assert!(rebind_to_storage(&caller_pack, &ext_dtype)?.is_some());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_ext_pack_projection_on_nullable_struct_layout() -> VortexResult<()> {
+    let storage = StructArray::try_from_iter_with_validity(
+        [("x", buffer![1i32, 99, 3].into_array())],
+        Validity::from_iter([true, false, true]),
+    )?;
+    let ext_dtype = extension_dtype(storage.dtype())?;
+    let expected =
+        ExtensionArray::try_new(ext_dtype.clone(), storage.clone().into_array())?.into_array();
+
+    let (layout, segments) = write(&flat_table(), vec![storage.into_array()]).await?;
+    let reader = layout.new_reader("struct".into(), segments, &SESSION, &Default::default())?;
+    let projection = ext_pack(ext_dtype, root()).bind(layout.dtype())?;
+    let actual = reader
+        .projection_evaluation(&(0..3), &projection, MaskFuture::ready(Mask::new_true(3)))?
+        .await?;
+
+    assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
     Ok(())
 }
 
@@ -355,16 +397,16 @@ async fn test_whole_value_filter_and_mixed_projection_fallbacks() -> VortexResul
 }
 
 #[rstest]
-#[case::non_empty_metadata(
+#[case::invalid_metadata_protobuf(
     DType::Extension(extension_dtype(&DType::Struct(
         StructFields::from_iter([("x", DType::Primitive(PType::I32, Nullability::NonNullable))]),
         Nullability::NonNullable,
     ))?),
-    &[1u8][..],
+    &[0xffu8][..],
     vec![],
     1,
     2,
-    "has no metadata",
+    "failed to decode Protobuf message",
 )]
 #[case::non_extension_dtype(
     DType::Primitive(PType::I32, Nullability::NonNullable),
@@ -394,18 +436,7 @@ async fn test_whole_value_filter_and_mixed_projection_fallbacks() -> VortexResul
     vec![],
     0,
     2,
-    "extension layout must have exactly one storage child",
-)]
-#[case::two_children(
-    DType::Extension(extension_dtype(&DType::Struct(
-        StructFields::from_iter([("x", DType::Primitive(PType::I32, Nullability::NonNullable))]),
-        Nullability::NonNullable,
-    ))?),
-    &[][..],
-    vec![],
-    2,
-    2,
-    "extension layout must have exactly one storage child",
+    "extension layout requires a storage child",
 )]
 #[case::row_count_mismatch(
     DType::Extension(extension_dtype(&DType::Struct(
@@ -463,6 +494,46 @@ fn test_deserialize_rejects_invalid_layouts(
         err.to_string().contains(expected_err),
         "expected error containing {expected_err:?}, got {err}"
     );
+
+    Ok(())
+}
+
+#[test]
+fn test_deserialize_ignores_unknown_metadata_and_trailing_children() -> VortexResult<()> {
+    let storage_dtype = DType::Struct(
+        StructFields::from_iter([("x", DType::Primitive(PType::I32, Nullability::NonNullable))]),
+        Nullability::NonNullable,
+    );
+    let dtype = DType::Extension(extension_dtype(&storage_dtype)?);
+    let children = OwnedLayoutChildren::layout_children(vec![
+        FlatLayout::new(2, storage_dtype, SegmentId::from(0), ReadContext::new([])).into_layout(),
+        FlatLayout::new(
+            99,
+            DType::Primitive(PType::U64, Nullability::NonNullable),
+            SegmentId::from(1),
+            ReadContext::new([]),
+        )
+        .into_layout(),
+    ]);
+    let read_ctx = ReadContext::new([]);
+    // Tag 1 (varint) = 42: a valid unknown protobuf field.
+    let parts = LayoutDeserialization {
+        serialized_id: VTable::id(&Extension),
+        dtype: &dtype,
+        row_count: 2,
+        metadata: &[0x08, 42],
+        segment_ids: Vec::new(),
+        children: children.as_ref(),
+    };
+    let ctx = LayoutBuildContext {
+        session: &SESSION,
+        array_read_ctx: &read_ctx,
+    };
+
+    let layout = Extension.deserialize(parts, &ctx)?;
+    let ext = layout.as_::<Extension>();
+    assert_eq!(layout.nslots(), 1);
+    assert_eq!(ext.storage()?.row_count(), 2);
 
     Ok(())
 }

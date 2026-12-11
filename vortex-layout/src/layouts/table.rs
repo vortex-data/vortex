@@ -83,7 +83,7 @@ impl TableDispatch for VariantDispatch {
     }
 }
 
-struct ExtensionDispatch(Arc<HashSet<ExtId>>);
+struct ExtensionDispatch(HashSet<ExtId>);
 
 impl TableDispatch for ExtensionDispatch {
     fn dispatch(&self, dtype: &DType, table: &TableStrategy) -> Option<Arc<dyn LayoutStrategy>> {
@@ -309,7 +309,7 @@ impl TableStrategy {
         if ids.is_empty() {
             return self;
         }
-        self.with_dispatcher(ExtensionDispatch(Arc::new(ids)))
+        self.with_dispatcher(ExtensionDispatch(ids))
     }
 }
 

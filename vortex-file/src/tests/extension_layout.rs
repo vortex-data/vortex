@@ -19,6 +19,7 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::dtype::extension::ForeignExtDType;
 use vortex_array::dtype::session::DTypeSessionExt;
+use vortex_array::field_path;
 use vortex_array::scalar::Scalar;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::validity::Validity;
@@ -182,6 +183,11 @@ async fn test_extension_layout_policy(
     if let Some(extension) = layout.as_opt::<Extension>() {
         assert!(extension.storage()?.is::<Struct>());
     }
+    let field_sizes = file.footer().compressed_field_sizes()?;
+    assert_eq!(
+        field_sizes.get(&field_path!(point.x)).is_some(),
+        unstable && opted_in
+    );
 
     let actual = file
         .scan()?
