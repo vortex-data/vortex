@@ -48,6 +48,7 @@ use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::display::ExprDisplay;
 use vortex_buffer::BufferMut;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -300,6 +301,60 @@ impl ScalarFnVTable for CaseWhen {
         options: &Self::Options,
         node: &T,
     ) -> VortexResult<Option<T>> {
+        // The CASE takes the union of its branches' nullabilities, so a simplified branch can be
+        // less nullable than it. Cast the rewrite back so that it keeps the CASE's dtype.
+        let node_dtype = node.node_dtype()?;
+        let keep_dtype = |rewritten: T| -> VortexResult<T> {
+            if rewritten.node_dtype()? == node_dtype {
+                return Ok(rewritten);
+            }
+            node.new_node(Cast.bind(node_dtype.clone()), &[rewritten])
+        };
+
+        // Fold constant WHEN conditions: drop false/null branches and truncate at the first
+        // unconditionally true branch.
+        let num_pairs = options.num_when_then_pairs as usize;
+        let mut kept_children = Vec::with_capacity(options.num_children());
+        let mut changed = false;
+        let mut fallback = None;
+        for i in 0..num_pairs {
+            let when = node.child(i * 2);
+            let then = node.child(i * 2 + 1);
+            if let Some(cond) = when.as_constant() {
+                changed = true;
+                if cond.as_bool().value() == Some(true) {
+                    fallback = Some(then);
+                    break;
+                }
+                continue;
+            }
+            kept_children.push(when);
+            kept_children.push(then);
+        }
+        if changed {
+            let else_branch =
+                fallback.or_else(|| options.has_else.then(|| node.child(num_pairs * 2)));
+            if kept_children.is_empty() {
+                let result = else_branch
+                    .unwrap_or_else(|| node.new_constant(Scalar::null(node_dtype.clone())));
+                return keep_dtype(result).map(Some);
+            }
+            let new_pairs = u32::try_from(kept_children.len() / 2)
+                .vortex_expect("kept pairs cannot exceed original u32 pair count");
+            let has_else = else_branch.is_some();
+            if let Some(els) = else_branch {
+                kept_children.push(els);
+            }
+            let rewritten = node.new_node(
+                CaseWhen.bind(CaseWhenOptions {
+                    num_when_then_pairs: new_pairs,
+                    has_else,
+                }),
+                &kept_children,
+            )?;
+            return keep_dtype(rewritten).map(Some);
+        }
+
         // Rewrite the COALESCE-shaped CASE WHEN into `fill_null`, which references `x`
         // once and lowers to a single fill kernel instead of a `zip`/merge that resolves
         // `x` twice (once for the `is_null` predicate, once for the value branch).
@@ -331,16 +386,6 @@ impl ScalarFnVTable for CaseWhen {
 
         let Some(scalar) = fill.as_constant() else {
             return Ok(None);
-        };
-
-        // The CASE takes the union of its branches' nullabilities, so `x` and `fill_null(x, c)`
-        // can be less nullable than it. Cast the rewrite back so that it keeps the CASE's dtype.
-        let node_dtype = node.node_dtype()?;
-        let keep_dtype = |rewritten: T| -> VortexResult<T> {
-            if rewritten.node_dtype()? == node_dtype {
-                return Ok(rewritten);
-            }
-            node.new_node(Cast.bind(node_dtype.clone()), &[rewritten])
         };
 
         if scalar.is_null() {

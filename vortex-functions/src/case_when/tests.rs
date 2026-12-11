@@ -512,10 +512,15 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
                 "non-nullable COALESCE must rewrite to fill_null, root or a cast of root, got {optimized}"
             );
         }
+    } else if !input.dtype().is_nullable() {
+        assert!(
+            optimized == bound_root || optimized == widened,
+            "non-nullable COALESCE with constant condition must collapse to root or a cast of root, got {optimized}"
+        );
     } else {
         assert!(
             optimized.is::<CaseWhen>(),
-            "unsupported or nested-nullability-widening COALESCE must stay CaseWhen, got {optimized}"
+            "unsupported or nested-nullability-widening nullable COALESCE must stay CaseWhen, got {optimized}"
         );
     }
 
@@ -1041,4 +1046,66 @@ fn test_child_names_and_arity(
         .map(|i| CaseWhen.child_name(&options, i).to_string())
         .collect();
     assert_eq!(names, expected_names);
+}
+
+#[test]
+fn test_simplify_folds_constant_when_conditions() -> VortexResult<()> {
+    let scope = DType::Struct(
+        StructFields::new(
+            ["p", "x", "y"].into(),
+            vec![
+                DType::Bool(Nullability::Nullable),
+                DType::Utf8(Nullability::NonNullable),
+                DType::Utf8(Nullability::Nullable),
+            ],
+        ),
+        Nullability::NonNullable,
+    );
+    let null_bool = lit(Scalar::null(DType::Bool(Nullability::Nullable)));
+
+    // `CASE WHEN null THEN "" END` folds to nullable null.
+    let folded_null = case_when_no_else(null_bool.clone(), lit(""))
+        .bind(&scope)?
+        .optimize_recursive()?;
+    assert_eq!(
+        folded_null,
+        lit(Scalar::null(DType::Utf8(Nullability::Nullable))).bind(&scope)?
+    );
+
+    // `CASE WHEN true THEN "" END` folds to nullable `""` (preserving missing-ELSE nullability).
+    let folded_true = case_when_no_else(lit(true), lit(""))
+        .bind(&scope)?
+        .optimize_recursive()?;
+    assert_eq!(
+        folded_true,
+        lit(Scalar::utf8("", Nullability::Nullable)).bind(&scope)?
+    );
+
+    // `CASE WHEN false THEN x ELSE y END` folds to `y`.
+    let folded_false = case_when(lit(false), col("x"), col("y"))
+        .bind(&scope)?
+        .optimize_recursive()?;
+    assert_eq!(folded_false, col("y").bind(&scope)?);
+
+    // `CASE WHEN p THEN x WHEN null THEN y WHEN true THEN "" WHEN p THEN y END`
+    // drops the null branch and truncates after the true branch (turning it into ELSE),
+    // preserving the original nullable dtype.
+    let truncated = nested_case_when(
+        vec![
+            (col("p"), col("x")),
+            (null_bool, col("y")),
+            (lit(true), lit("")),
+            (col("p"), col("y")),
+        ],
+        None,
+    )
+    .bind(&scope)?
+    .optimize_recursive()?;
+    assert_eq!(truncated.dtype(), &DType::Utf8(Nullability::Nullable));
+    assert_eq!(
+        truncated.to_string(),
+        "cast(CASE WHEN $.p THEN $.x ELSE \"\" END as utf8?)"
+    );
+
+    Ok(())
 }

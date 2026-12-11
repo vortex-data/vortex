@@ -115,6 +115,9 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
         };
         let difference = match (&plain, &optimized) {
             (Err(_), Err(_)) => None,
+            // A scan can legitimately avoid an error that unoptimized full evaluation hits, for
+            // example via zone pruning, conjunct ordering, or dead-branch elimination.
+            (Ok(_), Err(_)) | (Err(_), Ok(_)) if expected.is_err() => None,
             (Ok(_), Err(error)) => Some(format!("only optimized scan failed: {error}")),
             (Err(error), Ok(_)) => Some(format!("only plain scan failed: {error}")),
             (Ok(plain), Ok(optimized)) => differs("scan against optimized scan", plain, optimized),
