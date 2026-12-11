@@ -10,6 +10,7 @@ use datafusion::arrow::array::Array;
 use datafusion::arrow::array::DictionaryArray;
 use datafusion::arrow::array::FixedSizeBinaryArray;
 use datafusion::arrow::array::Int32Array;
+use datafusion::arrow::array::Int64Array;
 use datafusion::arrow::array::ListArray;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::array::RunArray;
@@ -20,6 +21,7 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::datatypes::Field;
 use datafusion::arrow::datatypes::Int32Type;
 use datafusion::arrow::datatypes::Schema;
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::datatypes::UInt32Type;
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::datasource::provider::DefaultTableFactory;
@@ -42,11 +44,17 @@ use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_expr::Operator;
+use datafusion_expr::ScalarUDF;
+use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::PhysicalExprRef;
+use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_expr::expressions as df_expr;
 use datafusion_physical_expr::projection::ProjectionExpr;
 use datafusion_physical_expr::projection::ProjectionExprs;
+use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
+use datafusion_physical_expr_adapter::PhysicalExprAdapter;
+use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::collect;
 use datafusion_physical_plan::display::DisplayableExecutionPlan;
@@ -57,6 +65,7 @@ use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
+use parking_lot::Mutex;
 use rstest::rstest;
 use vortex::VortexSessionDefault;
 use vortex::array::ArrayRef;
@@ -1220,7 +1229,8 @@ async fn test_copy_fixed_shape_tensor_column() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Infer table `t` from a JSON file and a file containing `other`, both with column `value`.
+/// Infer table `t` from a JSON file and a file containing `other`, both with column `value`, child
+/// `s.b` holding the same strings, and plain columns `id` and `s.a`.
 async fn json_table_with_other_file(other: ArrayRef) -> anyhow::Result<TestSessionContext> {
     let session = VortexSession::default();
     vortex_json::initialize(&session);
@@ -1234,7 +1244,11 @@ async fn json_table_with_other_file(other: ArrayRef) -> anyhow::Result<TestSessi
     let json = ExtensionArray::new(json_dtype, strings).into_array();
 
     for (path, column) in [("table/json.vortex", json), ("table/other.vortex", other)] {
-        let array = StructArray::from_fields(&[("value", column)])?.into_array();
+        let id = buffer![1i32].into_array();
+        let nested = StructArray::from_fields(&[("a", id.clone()), ("b", column.clone())])?;
+        let array =
+            StructArray::from_fields(&[("id", id), ("value", column), ("s", nested.into_array())])?
+                .into_array();
         let mut writer = ObjectStoreWrite::new(Arc::clone(&ctx.store), &path.into()).await?;
         session
             .write_options()
@@ -1270,6 +1284,285 @@ async fn test_scan_rejects_plain_file_in_extension_column() -> anyhow::Result<()
         ),
         "{error}"
     );
+
+    Ok(())
+}
+
+/// The plain file scans for a query that reads neither `value` nor `s.b`, and still fails for a
+/// query whose projection or filter reads either one.
+#[tokio::test]
+async fn test_scan_checks_only_read_columns_and_children() -> anyhow::Result<()> {
+    let plain_strings = VarBinArray::from(vec![r#"{"x":2}"#]).into_array();
+    let ctx = json_table_with_other_file(plain_strings).await?;
+
+    for sql in ["SELECT id FROM t", "SELECT get_field(s, 'a') FROM t"] {
+        let batches = ctx.session.sql(sql).await?.collect().await?;
+        let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert_eq!(rows, 2, "{sql}");
+    }
+
+    for (sql, field) in [
+        ("SELECT value FROM t", "value"),
+        (
+            "SELECT id FROM t WHERE character_length(value) > 0",
+            "value",
+        ),
+        ("SELECT get_field(s, 'b') FROM t", "s.b"),
+    ] {
+        let error = ctx.session.sql(sql).await?.collect().await.expect_err(sql);
+        assert!(
+            error.to_string().contains(&format!(
+                "Failed to compute the physical schema of table/other.vortex: Execution error: Field {field} must name no Arrow extension type"
+            )),
+            "{sql}: {error}"
+        );
+    }
+
+    Ok(())
+}
+
+/// Scan `file` through `source` narrowed to `projection`, with `expr_adapter` if given.
+async fn scan_projection(
+    ctx: &TestSessionContext,
+    source: &VortexSource,
+    projection: &ProjectionExprs,
+    file: &str,
+    expr_adapter: Option<Arc<dyn PhysicalExprAdapterFactory>>,
+) -> anyhow::Result<RecordBatch> {
+    let source = source
+        .try_pushdown_projection(projection)?
+        .expect("projection accepted");
+    let meta = ctx.store.head(&file.into()).await?;
+    let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+        .with_file(PartitionedFile::new(file, meta.size))
+        .with_expr_adapter(expr_adapter)
+        .build();
+    let plan = DataSourceExec::from_data_source(config);
+    let schema = plan.schema();
+    let batches = collect(plan, ctx.session.task_ctx()).await?;
+    Ok(concat_batches(&schema, &batches)?)
+}
+
+/// Write `struct.vortex`, which stores `s: {a, b}` and `id`, and return a source over the table
+/// `s: {a}, id`.
+async fn struct_file_with_unread_child(
+    ctx: &TestSessionContext,
+) -> anyhow::Result<(SchemaRef, VortexSource)> {
+    let a = Field::new("a", DataType::Int32, false);
+    let b = Field::new("b", DataType::Int32, false);
+    let stored = arrow_array::StructArray::new(
+        vec![a.clone(), b].into(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            Arc::new(Int32Array::from(vec![10, 20])),
+        ],
+        None,
+    );
+    let id = Field::new("id", DataType::Int32, false);
+    let batch = RecordBatch::try_from_iter(vec![
+        ("s", Arc::new(stored) as Arc<dyn Array>),
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![7, 8])) as Arc<dyn Array>,
+        ),
+    ])?;
+    ctx.write_arrow_batch("struct.vortex", &batch).await?;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new_struct("s", vec![a], false),
+        id,
+    ]));
+    let source = VortexSource::new(
+        TableSchema::from(Arc::clone(&schema)),
+        VortexSession::default(),
+    );
+    Ok((schema, source))
+}
+
+/// Reading `s` whole and reading only `s.a` narrow the table's `s: {a}` to the same schema, but
+/// prune the file's `s: {a, b}` differently. Projections of one source share its per-file schema
+/// cache, so neither read may reuse the physical schema of the other, in either order.
+#[rstest]
+#[tokio::test]
+async fn test_projections_of_one_source_keep_their_file_schemas(
+    #[values(false, true)] whole_first: bool,
+) -> anyhow::Result<()> {
+    let ctx = TestSessionContext::default();
+    let (schema, source) = struct_file_with_unread_child(&ctx).await?;
+    let s: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("s", 0));
+    let read_a = ScalarFunctionExpr::try_new(
+        Arc::new(ScalarUDF::from(GetFieldFunc::new())),
+        vec![Arc::clone(&s), df_expr::lit("a")],
+        &schema,
+        Arc::new(ConfigOptions::new()),
+    )?;
+    let whole = ProjectionExprs::from_indices(&[0], &schema);
+    let leaf = ProjectionExprs::from(vec![ProjectionExpr::new(Arc::new(read_a), "a")]);
+
+    let a = Arc::new(Int32Array::from(vec![1, 2])) as Arc<dyn Array>;
+    let whole_expected = RecordBatch::try_new(
+        Arc::new(whole.project_schema(&schema)?),
+        vec![Arc::new(arrow_array::StructArray::new(
+            vec![Field::new("a", DataType::Int32, false)].into(),
+            vec![Arc::clone(&a)],
+            None,
+        ))],
+    )?;
+    let leaf_expected = RecordBatch::try_new(Arc::new(leaf.project_schema(&schema)?), vec![a])?;
+
+    let mut reads = vec![(whole, whole_expected), (leaf, leaf_expected)];
+    if !whole_first {
+        reads.reverse();
+    }
+    for (projection, expected) in reads {
+        let result = scan_projection(&ctx, &source, &projection, "struct.vortex", None).await?;
+        assert_eq!(result, expected, "{projection:?}");
+    }
+
+    Ok(())
+}
+
+/// Reading `s['a']` checks and converts only `a`, but an explicit cast of the whole struct still
+/// converts every child: an unread child that fails the cast or the table's type check fails the
+/// query, as it does when the query reads `s` whole.
+#[rstest]
+#[case::cast_overflows_unread_child(
+    DataType::Int64,
+    DataType::Int8,
+    "While casting struct field 'b'"
+)]
+#[case::unread_child_mismatches_table(
+    DataType::Utf8,
+    DataType::Utf8,
+    "Failed to compute the physical schema of cast.vortex: Execution error: Failed to convert dtype to arrow: Vortex DType is i64 which is not compatible with Utf8"
+)]
+#[tokio::test]
+async fn test_explicit_struct_cast_converts_unread_children(
+    #[case] table_b: DataType,
+    #[case] cast_b: DataType,
+    #[case] expected_error: &str,
+    #[values(false, true)] projection_pushdown: bool,
+    #[values(false, true)] scan_v2: bool,
+) -> anyhow::Result<()> {
+    let ctx = TestSessionContext::default();
+    let stored = arrow_array::StructArray::new(
+        vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]
+        .into(),
+        vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(Int64Array::from(vec![1000])),
+        ],
+        None,
+    );
+    let batch = RecordBatch::try_from_iter(vec![("s", Arc::new(stored) as Arc<dyn Array>)])?;
+    ctx.write_arrow_batch("cast.vortex", &batch).await?;
+
+    let schema = Arc::new(Schema::new(vec![Field::new_struct(
+        "s",
+        vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", table_b, false),
+        ],
+        false,
+    )]));
+    let source = VortexSource::new(
+        TableSchema::from(Arc::clone(&schema)),
+        VortexSession::default(),
+    )
+    .with_options(crate::VortexTableOptions {
+        scan_v2,
+        projection_pushdown,
+        ..Default::default()
+    });
+    let read_a = |struct_expr: Arc<dyn PhysicalExpr>| -> anyhow::Result<ProjectionExprs> {
+        let read: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            Arc::new(ScalarUDF::from(GetFieldFunc::new())),
+            vec![struct_expr, df_expr::lit("a")],
+            &schema,
+            Arc::new(ConfigOptions::new()),
+        )?);
+        Ok(ProjectionExprs::from(vec![ProjectionExpr::new(read, "a")]))
+    };
+    let s: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("s", 0));
+    let cast_type = DataType::Struct(
+        vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", cast_b, false),
+        ]
+        .into(),
+    );
+    let cast_s = Arc::new(df_expr::CastExpr::new(Arc::clone(&s), cast_type, None));
+
+    let field_read = scan_projection(&ctx, &source, &read_a(s)?, "cast.vortex", None).await?;
+    assert_eq!(
+        field_read.column(0).as_ref(),
+        &Int64Array::from(vec![1]) as &dyn Array
+    );
+
+    let error = scan_projection(&ctx, &source, &read_a(cast_s)?, "cast.vortex", None)
+        .await
+        .expect_err("the cast converts the unread child");
+    assert!(error.to_string().contains(expected_error), "{error}");
+
+    Ok(())
+}
+
+/// An expression adapter factory that records the logical schema of each adapter it creates.
+#[derive(Debug, Default)]
+struct RecordingAdapterFactory {
+    logical_schemas: Mutex<Vec<SchemaRef>>,
+}
+
+impl PhysicalExprAdapterFactory for RecordingAdapterFactory {
+    fn create(
+        &self,
+        logical_file_schema: SchemaRef,
+        physical_file_schema: SchemaRef,
+    ) -> DFResult<Arc<dyn PhysicalExprAdapter>> {
+        self.logical_schemas
+            .lock()
+            .push(Arc::clone(&logical_file_schema));
+        DefaultPhysicalExprAdapterFactory.create(logical_file_schema, physical_file_schema)
+    }
+}
+
+/// A custom adapter can rewrite an expression to read a column that it does not reference, so it
+/// gets the whole table schema, even when the projection reads one child of one column.
+#[tokio::test]
+async fn test_custom_expr_adapter_gets_whole_table_schema() -> anyhow::Result<()> {
+    let ctx = TestSessionContext::default();
+    let (schema, source) = struct_file_with_unread_child(&ctx).await?;
+    let s: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("s", 0));
+    let read_a = ScalarFunctionExpr::try_new(
+        Arc::new(ScalarUDF::from(GetFieldFunc::new())),
+        vec![s, df_expr::lit("a")],
+        &schema,
+        Arc::new(ConfigOptions::new()),
+    )?;
+    let leaf = ProjectionExprs::from(vec![ProjectionExpr::new(Arc::new(read_a), "a")]);
+    let factory = Arc::new(RecordingAdapterFactory::default());
+
+    let result = scan_projection(
+        &ctx,
+        &source,
+        &leaf,
+        "struct.vortex",
+        Some(Arc::clone(&factory) as Arc<dyn PhysicalExprAdapterFactory>),
+    )
+    .await?;
+
+    assert_eq!(
+        result.column(0).as_ref(),
+        &Int32Array::from(vec![1, 2]) as &dyn Array
+    );
+    let logical_schemas = factory.logical_schemas.lock();
+    assert!(!logical_schemas.is_empty());
+    for logical in logical_schemas.iter() {
+        assert_eq!(logical, &schema);
+    }
 
     Ok(())
 }
