@@ -9,6 +9,7 @@
 //!
 //! [`is_constant`]: super::is_constant
 
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::scalar_fn::builtin::compare::comparable;
 
@@ -21,6 +22,9 @@ use vortex_array::scalar_fn::builtin::compare::comparable;
 /// [`Compare`]: vortex_array::scalar_fn::builtin::compare::Compare
 /// [`is_constant`]: super::is_constant
 pub fn supports_is_constant(dtype: &DType) -> bool {
+    if !dtype.holds(Claim::Eq) {
+        return false;
+    }
     match dtype {
         DType::Null
         | DType::Bool(_)

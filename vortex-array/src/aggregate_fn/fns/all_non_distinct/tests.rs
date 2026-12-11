@@ -1445,9 +1445,9 @@ fn test_variant_repeated_field_names_and_extension_storage() -> VortexResult<()>
         .execute::<Canonical>(&mut ctx)?
         .into_array();
 
-    assert!(accumulate_all_non_distinct(&[const_equal])?);
-    assert!(accumulate_all_non_distinct(&[canon_equal])?);
-    assert!(!accumulate_all_non_distinct(&[const_distinct])?);
-    assert!(!accumulate_all_non_distinct(&[canon_distinct])?);
+    // A foreign extension does not claim Eq, even when its storage has an identity check.
+    for batch in [const_equal, canon_equal, const_distinct, canon_distinct] {
+        assert!(accumulate_all_non_distinct(&[batch]).is_err());
+    }
     Ok(())
 }
