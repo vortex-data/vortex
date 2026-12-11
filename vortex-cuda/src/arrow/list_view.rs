@@ -37,8 +37,8 @@ use super::canonical::export_list_layout;
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
 use crate::CudaExecutionCtx;
-use crate::cub::exclusive_sum_i32;
 use crate::executor::CudaArrayExt;
+use crate::prefix_scan::exclusive_sum_i32;
 
 /// Export a Vortex list-view as an Arrow Device array with `List` layout using device kernels.
 ///
@@ -162,11 +162,9 @@ where
     S: NativePType + DeviceRepr + Send + Sync + 'static,
 {
     let mut status = new_list_view_status(ctx)?;
-    let scan_len = list_len + 1;
-
     let scan_input = init_list_view_rebuild_scan::<S>(&sizes, &mut status, list_len, ctx)?;
     let output_offsets = BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(
-        exclusive_sum_i32(&scan_input, scan_len, ctx)?,
+        exclusive_sum_i32(&scan_input, ctx)?,
     )?));
 
     validate_list_view_rebuild_offsets::<S>(&sizes, &output_offsets, &mut status, list_len, ctx)?;
