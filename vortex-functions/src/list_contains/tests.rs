@@ -20,10 +20,12 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::DictArray;
+use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
+use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::builder_with_capacity_in;
@@ -34,16 +36,22 @@ use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::dtype::extension::ForeignExtDType;
 use vortex_array::dtype::i256;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar::PValue;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::ArrayReduceNode;
+use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::VecExecutionArgs;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::FloatOrder;
+use vortex_array::test_harness::ExpectedOutcome;
+use vortex_array::test_harness::assert_execution_paths;
 use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
@@ -61,6 +69,9 @@ use vortex_expr::lit;
 use vortex_expr::proto::ExprSerializeProtoExt;
 use vortex_expr::root;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
+use vortex_temporal::datetime::TimeUnit;
+use vortex_temporal::datetime::Timestamp;
 
 use super::InList;
 use super::ListContains;
@@ -85,6 +96,136 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 
 const DEFAULT: MembershipOptions = MembershipOptions::list_contains(CompareMode::TOTAL_ORDER);
 const SQL: MembershipOptions = MembershipOptions::in_list(CompareMode::TOTAL_ORDER);
+
+#[test]
+fn list_contains_rejects_types_without_eq() -> VortexResult<()> {
+    let needle = opaque_scalar(1000)?;
+    let element_dtype = needle.dtype().clone();
+    let list = Scalar::list(
+        Arc::new(element_dtype.clone()),
+        vec![needle.clone()],
+        Nullability::NonNullable,
+    );
+    let list = ConstantArray::new(list, 1).into_array();
+    let needle = ConstantArray::new(needle, 1).into_array();
+    for (function, result) in [
+        (
+            "list_contains",
+            ListContains::try_new(list.clone(), needle.clone()),
+        ),
+        ("in_list", InList::try_new(needle, list)),
+    ] {
+        let error = result.expect_err("membership requires Eq at binding");
+        let expected =
+            format!("{function} requires the Eq claim, but {element_dtype} does not hold it");
+        assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+    }
+    Ok(())
+}
+
+fn opaque_scalar(value: i64) -> VortexResult<Scalar> {
+    static EXT_ID: CachedId = CachedId::new("test.opaque");
+    let value = Scalar::from(value);
+    let dtype = ForeignExtDType::from_parts(*EXT_ID, vec![], value.dtype().clone())?;
+    Ok(Scalar::extension_ref(dtype, value))
+}
+
+#[test]
+fn direct_list_contains_rejects_mismatched_constant_needle() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let needle = Scalar::from(1i64);
+    let element = opaque_scalar(1)?;
+    let expected = format!(
+        "Element type {} of list does not match search value {}",
+        element.dtype(),
+        needle.dtype()
+    );
+    let list = Scalar::list(
+        Arc::new(element.dtype().clone()),
+        vec![element],
+        Nullability::NonNullable,
+    );
+    let args = VecExecutionArgs::new(
+        vec![
+            ConstantArray::new(list, 1).into_array(),
+            ConstantArray::new(needle, 1).into_array(),
+        ],
+        1,
+    );
+
+    let error = ListContains
+        .execute(&CompareMode::TOTAL_ORDER, &args, &mut ctx)
+        .expect_err("the needle must match the list element dtype");
+    assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+    Ok(())
+}
+
+#[test]
+fn list_contains_checks_eq_without_binding() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let needle = opaque_scalar(1)?;
+    let dtype = needle.dtype().clone();
+    let expected = format!("list_contains requires the Eq claim, but {dtype} does not hold it");
+    let list = Scalar::list(
+        Arc::new(dtype),
+        vec![needle.clone()],
+        Nullability::NonNullable,
+    );
+    let options = CompareMode::TOTAL_ORDER;
+    let constant_list = ConstantArray::new(list.clone(), 1).into_array();
+    let needle_array = ConstantArray::new(needle.clone(), 1).into_array();
+
+    for input in [
+        constant_list.clone(),
+        constant_list
+            .clone()
+            .execute::<ListViewArray>(&mut ctx)?
+            .into_array(),
+    ] {
+        let args = VecExecutionArgs::new(vec![input, needle_array.clone()], 1);
+        let error = ListContains
+            .execute(&options, &args, &mut ctx)
+            .expect_err("list_contains requires Eq at execution");
+        assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+    }
+
+    let operands = StructArray::from_fields(&[("list", constant_list), ("needle", needle_array)])?
+        .into_array();
+    let node = ArrayReduceNode::new(&operands);
+    assert!(ListContains.reduce(&options, &node)?.is_none());
+
+    let prepared = PreparedSetData::try_new(list)?;
+    let error = prepared
+        .contains_scalar(&needle, &DEFAULT, &mut ctx)
+        .expect_err("a prepared set requires Eq before materializing its haystack");
+    assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+
+    Ok(())
+}
+
+#[test]
+fn list_contains_accepts_types_with_eq() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased();
+    let list = ListArray::try_new(
+        ExtensionArray::new(dtype.clone(), buffer![1000i64, 2000, 3000].into_array()).into_array(),
+        buffer![0u32, 2, 3].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    let needle = ExtensionArray::new(dtype, buffer![2000i64, 1000].into_array()).into_array();
+    assert_execution_paths(
+        &[list, needle],
+        |inputs| {
+            ListContains::try_new(inputs[0].clone(), inputs[1].clone()).map(IntoArray::into_array)
+        },
+        ExpectedOutcome::Array(BoolArray::from_iter([true, false]).into_array()),
+        &mut ctx,
+    );
+
+    Ok(())
+}
 
 fn membership_expr(list: Expression, needle: Expression, options: MembershipOptions) -> Expression {
     if options.sql_null_semantics {
