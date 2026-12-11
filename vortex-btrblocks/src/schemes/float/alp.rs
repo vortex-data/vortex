@@ -134,11 +134,18 @@ impl ALPScheme {
                 let cand_patches = candidate.patches().as_ref().map_or(0, |p| p.num_patches());
                 let cand_bits = encoded_span_bits(candidate.encoded());
 
-                // Prefer classic pow-10 ALP on ties (and small bit-width differences) so existing
-                // decimal columns keep using frozen `vortex.alp`.
-                if cand_patches < classic_patches
-                    || (cand_patches == 0 && classic_patches == 0 && cand_bits + 4 <= classic_bits)
-                {
+                // Compare total estimated bit cost (encoded integer span + patch storage) and
+                // require at least a 5% win so decimal columns stay on frozen `vortex.alp` and
+                // slightly fewer patches cannot hide a much wider encoded integer span.
+                let classic_cost = alp_estimated_bits(
+                    primitive.len(),
+                    classic_bits,
+                    classic_patches,
+                    primitive.ptype(),
+                );
+                let cand_cost =
+                    alp_estimated_bits(primitive.len(), cand_bits, cand_patches, primitive.ptype());
+                if cand_cost.saturating_mul(100) < classic_cost.saturating_mul(95) {
                     alp_encoded = candidate;
                 }
             }
@@ -168,6 +175,11 @@ impl ALPScheme {
             },
         ))
     }
+}
+
+fn alp_estimated_bits(len: usize, span_bits: u32, num_patches: usize, ptype: PType) -> u128 {
+    let patch_bits = (ptype.bit_width() + 16) as u128;
+    (len as u128) * u128::from(span_bits) + (num_patches as u128) * patch_bits
 }
 
 fn encoded_span_bits(encoded: &ArrayRef) -> u32 {
@@ -430,5 +442,17 @@ mod tests {
         });
         assert!(!has_multiplier_alp);
         Ok(())
+    }
+
+    #[test]
+    fn float_mult_cost_rejects_wider_ints_with_fewer_patches() {
+        let len = 65_536;
+        let classic = super::alp_estimated_bits(len, 16, 100, super::PType::F64);
+        let wider_cand = super::alp_estimated_bits(len, 24, 90, super::PType::F64);
+        assert!(wider_cand.saturating_mul(100) >= classic.saturating_mul(95));
+
+        let real_win = super::alp_estimated_bits(len, 16, 2_500, super::PType::F64);
+        let classic_heavy_patches = super::alp_estimated_bits(len, 16, 17_000, super::PType::F64);
+        assert!(real_win.saturating_mul(100) < classic_heavy_patches.saturating_mul(95));
     }
 }
