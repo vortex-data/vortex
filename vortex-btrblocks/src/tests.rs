@@ -90,6 +90,7 @@ use crate::ChildPolicy;
 use crate::ChildRequest;
 use crate::SESSION;
 use crate::Scheme;
+use crate::SchemeExt;
 #[cfg(feature = "zstd")]
 use crate::schemes::binary;
 use crate::schemes::binary::VarBinScheme;
@@ -99,6 +100,7 @@ use crate::schemes::float::ALPRDScheme;
 use crate::schemes::float::ALPScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::float::PcoScheme as FloatPcoScheme;
+use crate::schemes::integer::AffineScheme;
 use crate::schemes::integer::BitPackingScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::integer::PcoScheme as IntPcoScheme;
@@ -318,8 +320,11 @@ fn test_extreme_timestamps_roundtrip(#[case] unit: TimeUnit) -> VortexResult<()>
 )]
 fn test_delta_unaligned_roundtrip(#[case] input: PrimitiveArray) -> VortexResult<()> {
     // Zero-padding the final chunk used to inflate the delta span and reject this scheme.
+    // Exclude Affine (an UNSTABLE scheme) since it legitimately compresses linear sequences smaller
+    // than Delta when unrestricted.
     let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
         .unrestricted()
+        .exclude_schemes([AffineScheme.id()])
         .build();
     let input = input.into_array();
     let compressed = assert_roundtrip(&compressor, &input)?;
@@ -352,8 +357,11 @@ fn test_delta_chosen_for_restarting_series() -> VortexResult<()> {
     }))
     .into_array();
 
+    // Exclude Affine (an UNSTABLE scheme) since it legitimately compresses constant-step grids
+    // smaller than Delta when unrestricted.
     let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
         .unrestricted()
+        .exclude_schemes([AffineScheme.id()])
         .build();
     let compressed = assert_roundtrip(&compressor, &input)?;
     assert!(compressed.is::<Delta>());
