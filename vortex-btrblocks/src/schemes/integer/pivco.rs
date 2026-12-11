@@ -92,7 +92,14 @@ impl Scheme for PivcoScheme {
                 if !estimate.is_worthwhile() {
                     return Ok(EstimateVerdict::Skip);
                 }
-                let ratio = 8.0 / estimate.pivco_bpv.max(MIN_RATIO_DENOMINATOR_BPV);
+                let validity_bpv =
+                    if matches!(data.array_as_primitive().validity()?, Validity::Array(_)) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                let ratio = (8.0 + validity_bpv)
+                    / (estimate.pivco_bpv + validity_bpv).max(MIN_RATIO_DENOMINATOR_BPV);
                 if best_so_far
                     .and_then(EstimateScore::finite_ratio)
                     .is_some_and(|best| ratio <= best)
@@ -113,14 +120,15 @@ impl Scheme for PivcoScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let mut estimate_err = None;
+        let default_opts = || ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE);
         let CachedChoice(opts) =
             *data.get_or_insert_with(|| match estimate(data.array_as_primitive(), exec_ctx) {
                 Ok(estimate) => {
-                    CachedChoice(estimate.map_or_else(ByteOptions::pha, |estimate| estimate.opts))
+                    CachedChoice(estimate.map_or_else(default_opts, |estimate| estimate.opts))
                 }
                 Err(err) => {
                     estimate_err = Some(err);
-                    CachedChoice(ByteOptions::pha())
+                    CachedChoice(default_opts())
                 }
             });
         if let Some(err) = estimate_err {
@@ -224,9 +232,9 @@ fn estimate(
             .map_err(|e| vortex_err!("PIVCO estimate: {e}"))?;
         Ok(bits as f64 / sample_len as f64)
     };
-    let mut opts = ByteOptions::pha();
+    let mut opts = ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE);
     let mut content_bpv = bpv(opts)?;
-    let order_preserving = ByteOptions::op_pha();
+    let order_preserving = ByteOptions::op_pha().with_block_size(DEFAULT_BLOCK_SIZE);
     let order_preserving_bpv = bpv(order_preserving)?;
     if order_preserving_bpv <= content_bpv + ORDER_PRESERVING_MAX_PENALTY_BPV {
         opts = order_preserving;
@@ -269,6 +277,7 @@ mod tests {
     use vortex_array::assert_arrays_eq;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_pivco::Pivco;
     use vortex_session::VortexSession;
@@ -277,6 +286,7 @@ mod tests {
     use crate::CascadingCompressor;
     use crate::schemes::integer::BitPackingScheme;
     use crate::schemes::integer::IntDictScheme;
+    use crate::schemes::integer::SparseScheme;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -338,6 +348,24 @@ mod tests {
         let wide =
             PrimitiveArray::from_iter(skewed(20_000).into_iter().map(u16::from)).into_array();
         assert!(!compressor.compress(&wide, &mut ctx)?.is::<Pivco>());
+        Ok(())
+    }
+
+    #[test]
+    fn null_heavy_column_accounts_for_validity_bitmap() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let compressor = CascadingCompressor::new(vec![&SparseScheme, &PivcoScheme]);
+        let values: Vec<Option<u8>> = (0..20_000usize)
+            .map(|i| (i % 100 == 0).then(|| u8::try_from(i % 251).vortex_expect("fits in u8")))
+            .collect();
+        let input = PrimitiveArray::from_option_iter(values).into_array();
+        let compressed = compressor.compress(&input, &mut ctx)?;
+        assert!(
+            !compressed.is::<Pivco>(),
+            "expected SparseScheme to beat PivcoScheme on 99%-null column, got {}",
+            compressed.display_tree()
+        );
+        assert_arrays_eq!(compressed, input, &mut ctx);
         Ok(())
     }
 }
