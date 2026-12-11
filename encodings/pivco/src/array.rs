@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use pivco::ByteDecoder;
 use pivco::ByteOptions;
+use pivco::BytePredicate;
 use pivco::BytesView;
+use pivco::DecodeWorkspace;
 use pivco::EncodedBytes;
 use pivco::MAX_BYTE_BLOCK_SIZE;
 use pivco::PivcoTree;
@@ -559,6 +561,50 @@ impl PivcoData {
         Ok(PrimitiveArray::new(out.freeze(), validity))
     }
 
+    /// Decodes the array's `len` bytes block by block and maps each byte through `map` straight
+    /// into a `Buffer<T>`, avoiding a full-length intermediate `u8` buffer.
+    pub(crate) fn decompress_mapped<T: vortex_array::dtype::NativePType>(
+        &self,
+        len: usize,
+        validity: Validity,
+        ctx: &mut ExecutionCtx,
+        mut map: impl FnMut(u8) -> T,
+    ) -> VortexResult<PrimitiveArray> {
+        if len == 0 {
+            return Ok(PrimitiveArray::new(Buffer::<T>::empty(), validity));
+        }
+        let mut out = BufferMut::<T>::with_capacity_in(len, ctx.allocator().clone());
+        let start = self.offset;
+        let end = self.offset + len;
+        self.with_view(|view| {
+            let block_size = view.block_size();
+            let first_block = start / block_size;
+            let end_block = end.div_ceil(block_size);
+            let mut decoder = ByteDecoder::for_tree(&self.tree, block_size);
+            for block in first_block..end_block {
+                let block_start = block * block_size;
+                let block_len = view.block_len(block);
+                let lo = start.saturating_sub(block_start);
+                let hi = (end - block_start).min(block_len);
+                let slice = if view.block_is_raw(block) {
+                    &view.block_payload(block)[lo..hi]
+                } else {
+                    let decoded = decoder
+                        .decode_block_slice(
+                            view.block_tree(block),
+                            view.block_payload(block),
+                            block_len,
+                        )
+                        .map_err(map_pivco_err)?;
+                    &decoded[lo..hi]
+                };
+                out.extend(slice.iter().map(|&b| map(b)));
+            }
+            Ok(())
+        })?;
+        Ok(PrimitiveArray::new(out.freeze(), validity))
+    }
+
     /// Metadata-only slice: keeps the blocks overlapping `range` by slicing the block offsets,
     /// without reading or copying the payload.
     pub(crate) fn slice(&self, len: usize, range: Range<usize>) -> VortexResult<Self> {
@@ -592,6 +638,34 @@ impl PivcoData {
                 .slice(4 * first_block..4 * (end_block + 1)),
             self.payload.clone(),
         )
+    }
+
+    /// Evaluates `pred` over the array's `len` bytes by walking only each block's tree spine,
+    /// returning `None` when the tree cannot answer it (an ordering predicate on a Huffman tree).
+    pub(crate) fn evaluate_predicate(
+        &self,
+        len: usize,
+        pred: BytePredicate,
+    ) -> VortexResult<Option<BitBuffer>> {
+        let ordering = !matches!(pred, BytePredicate::Eq(_) | BytePredicate::NotEq(_));
+        if ordering && !self.tree.is_order_preserving() {
+            return Ok(None);
+        }
+        if len == 0 {
+            return Ok(Some(BitBuffer::new(ByteBuffer::empty(), 0)));
+        }
+        let bits = self.with_view(|view| {
+            let mut ws = DecodeWorkspace::for_tree(&self.tree, self.block_size);
+            let mut out = vec![0u8; view.len().div_ceil(8)];
+            view.evaluate_predicate_into(pred, &mut ws, &mut out)
+                .map_err(map_pivco_err)?;
+            Ok(out)
+        })?;
+        Ok(Some(BitBuffer::new_with_offset(
+            ByteBuffer::from(bits),
+            len,
+            self.offset,
+        )))
     }
 }
 
