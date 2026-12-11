@@ -294,9 +294,8 @@ impl Scheme for PatchedSparseScheme {
     }
 }
 
-/// [`SparseScheme`] for the CUDA preset, which also stays off string and decimal dictionary
-/// codes. Null-filled sparse codes turn those dictionaries into sparse strings or decimals, which
-/// the GPU cannot decode.
+/// [`SparseScheme`] for the CUDA preset. It stays off string and decimal dictionary codes, which
+/// would become sparse strings or decimals that the GPU can't decode.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) struct CudaSparseScheme;
 
