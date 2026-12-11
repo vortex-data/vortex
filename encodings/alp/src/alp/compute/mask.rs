@@ -23,7 +23,7 @@ impl MaskReduce for ALP {
         }
         let masked_encoded = array.encoded().clone().mask(mask.clone())?;
         Ok(Some(
-            ALP::new(masked_encoded, array.exponents(), None).into_array(),
+            ALP::new_with_scale(masked_encoded, array.scale(), None).into_array(),
         ))
     }
 }
@@ -42,7 +42,7 @@ impl MaskKernel for ALP {
             .transpose()?
             .flatten();
         Ok(Some(
-            ALP::try_new(masked_encoded, array.exponents(), masked_patches)?.into_array(),
+            ALP::try_new_with_scale(masked_encoded, array.scale(), masked_patches)?.into_array(),
         ))
     }
 }

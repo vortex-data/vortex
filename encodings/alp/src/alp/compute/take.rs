@@ -25,7 +25,7 @@ impl TakeExecute for ALP {
             .transpose()?
             .flatten();
         Ok(Some(
-            ALP::try_new(taken_encoded, array.exponents(), taken_patches)?.into_array(),
+            ALP::try_new_with_scale(taken_encoded, array.scale(), taken_patches)?.into_array(),
         ))
     }
 }

@@ -15,6 +15,7 @@ use vortex_functions::between::BetweenReduce;
 
 use crate::ALP;
 use crate::ALPFloat;
+use crate::ALPScale;
 use crate::alp::array::ALPArrayExt;
 use crate::alp::compute::predicate::apply_patch_predicate;
 use crate::alp::compute::predicate::encoded_bound;
@@ -35,6 +36,10 @@ impl BetweenReduce for ALP {
 
         // Patched rows need their exact values, which the execute kernel below supplies.
         if array.patches().is_some() {
+            return Ok(None);
+        }
+
+        if !matches!(array.scale(), ALPScale::Exponents(_)) {
             return Ok(None);
         }
 
@@ -66,6 +71,9 @@ impl BetweenKernel for ALP {
         let Some(patches) = array.patches() else {
             return Ok(None);
         };
+        if !matches!(array.scale(), ALPScale::Exponents(_)) {
+            return Ok(None);
+        }
         let (Some(lower), Some(upper)) = (lower.as_constant(), upper.as_constant()) else {
             return Ok(None);
         };
