@@ -384,15 +384,9 @@ pub fn aggregate_stats_table_dtype(
     )
 }
 
-/// Returns an aggregate state dtype, resolving extension storage types when needed.
+/// Returns the state dtype supported by the aggregate for this logical column.
 pub fn aggregate_state_dtype(column_dtype: &DType, aggregate_fn: &AggregateFnRef) -> Option<DType> {
-    aggregate_fn.state_dtype(column_dtype).or_else(|| {
-        if let DType::Extension(ext) = column_dtype {
-            aggregate_fn.state_dtype(ext.storage_dtype())
-        } else {
-            None
-        }
-    })
+    aggregate_fn.state_dtype(column_dtype)
 }
 
 #[cfg(test)]

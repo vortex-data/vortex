@@ -17,7 +17,7 @@ use vortex_session::VortexSession;
 use crate::layouts::file_stats::contains_variant;
 
 /// Resolve a stored aggregate spec, returning `Ok(None)` for an unknown aggregate ID when the
-/// session allows unknown plugins.
+/// session allows unknown plugins or the ID belongs to the retired storage adapter.
 ///
 /// The built-in aggregates resolve even when the session does not register them.
 ///
@@ -30,10 +30,23 @@ fn aggregate_fn_from_spec(
     #[expect(clippy::disallowed_methods, reason = "interning a dynamic id")]
     let id = AggregateFnId::new(spec.id.as_str());
     let aggregate_fn = vortex_aggregates::resolve_aggregate_fn(id, spec.metadata(), session)?;
-    if aggregate_fn.is_none() && !session.allows_unknown() {
+    if aggregate_fn.is_none()
+        && !session.allows_unknown()
+        && !is_retired_storage_aggregate(&spec.id)
+    {
         vortex_bail!("unknown aggregate function id: {}", spec.id);
     }
     Ok(aggregate_fn)
+}
+
+/// Returns whether `id` names an aggregate of the removed `ExtensionStoragePushdown` adapter.
+///
+/// The adapter ran any aggregate `A` on the storage of any extension type `E` under the ID
+/// `A[E]`, so third-party types could have written such IDs too. No session can resolve them now.
+fn is_retired_storage_aggregate(id: &str) -> bool {
+    id.strip_suffix(']')
+        .and_then(|rest| rest.split_once('['))
+        .is_some_and(|(aggregate, ext)| !aggregate.is_empty() && !ext.is_empty())
 }
 
 /// Construct a spec referencing an aggregate ID that no session resolves, for exercising the
@@ -67,7 +80,7 @@ pub(crate) fn aggregate_specs_from_fns(
 /// Returns:
 ///
 /// - `Ok(Some(fns))`: all resolved, so the zone map can be rebuilt.
-/// - `Ok(None)`: an aggregate is unknown but unknown plugins are allowed (see
+/// - `Ok(None)`: an aggregate is retired or unknown plugins are allowed (see
 ///   [`VortexSession::allows_unknown`]). The caller should disable pruning and scan only the `data`
 ///   child, which still returns correct results.
 /// - `Err(..)`: any other failure (an unknown aggregate while disallowed, or undeserializable

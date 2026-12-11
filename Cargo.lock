@@ -11880,6 +11880,7 @@ dependencies = [
  "vortex-fsst",
  "vortex-functions",
  "vortex-io",
+ "vortex-json",
  "vortex-layout",
  "vortex-mask",
  "vortex-metrics",
