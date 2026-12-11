@@ -21,10 +21,8 @@ use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::field_path;
 use vortex_array::scalar::Scalar;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_arrow::ArrowSessionExt;
@@ -181,17 +179,11 @@ struct CheckShreddingSample {
 }
 
 impl VariantShreddingPolicy for CheckShreddingSample {
-    fn sample_rows(&self, _column: &FieldPath) -> usize {
-        self.rows
+    fn sample_rows(&self, _run_rows: u64, last_chunk: Option<&VariantArray>) -> Option<usize> {
+        last_chunk.is_none().then_some(self.rows)
     }
 
-    fn schema(
-        &self,
-        column: &FieldPath,
-        sample: &ArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<DType>> {
-        assert!(column.is_root());
+    fn schema(&self, sample: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<DType>> {
         assert_arrays_eq!(sample.clone(), self.expected, ctx);
         self.calls.fetch_add(1, Ordering::Relaxed);
         Ok(None)
@@ -274,43 +266,30 @@ async fn shredding_replays_the_probe_in_order(
     Ok(())
 }
 
-/// A single policy sees logical paths, regardless of chunking or the physical storage tree.
+/// A single policy independently infers schemas for each Variant column in a struct table
+/// without re-entering a shredded Variant's internal core storage.
 #[rstest]
-#[case::both(true, true)]
-#[case::payload_only(true, false)]
-#[case::other_only(false, true)]
-#[case::neither(false, false)]
 #[tokio::test]
-async fn test_file_variant_shredding_for_each_field(
+async fn test_file_variant_shredding_infers_independent_column_schemas(
     parquet_variant_file_session: VortexResult<VortexSession>,
-    #[case] shred_payload: bool,
-    #[case] shred_other: bool,
 ) -> VortexResult<()> {
     let session = parquet_variant_file_session?;
     crate::initialize(&session);
-    let raw = writer_rows(&session)?;
-    let event = VxStruct::from_fields(&[("payload", raw.clone())])?.into_array();
-    let table = VxStruct::from_fields(&[("event", event), ("other", raw)])?.into_array();
+    let payload_rows = writer_rows(&session)?;
+    let tag_json: ArrowArrayRef = Arc::new(StringArray::from(vec![
+        r#"{"tag":"alpha"}"#,
+        r#"{"tag":"beta"}"#,
+        r#"{"tag":"gamma"}"#,
+    ]));
+    let other_rows =
+        ParquetVariant::from_arrow_variant(&json_to_variant(&tag_json)?, &session.arrow())?;
+    let event = VxStruct::from_fields(&[("payload", payload_rows)])?.into_array();
+    let table = VxStruct::from_fields(&[("event", event), ("other", other_rows)])?.into_array();
     let input = ChunkedArray::try_new(vec![table.clone(), table.clone()], table.dtype().clone())?
         .into_array();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&calls);
-    let schema = DType::struct_(
-        [("kind", DType::Utf8(Nullability::Nullable))],
-        Nullability::Nullable,
-    );
+
     let strategy = WriteStrategyBuilder::from_session(&session)
-        .with_variant_shredding(move |column: &FieldPath| {
-            count.fetch_add(1, Ordering::Relaxed);
-            let enabled = if *column == field_path!(event.payload) {
-                shred_payload
-            } else if *column == field_path!(other) {
-                shred_other
-            } else {
-                return Err(vortex_err!("unexpected logical column {column}"));
-            };
-            Ok(enabled.then(|| schema.clone()))
-        })
+        .with_variant_shredding(InferredShredding::default())
         .build();
     let mut bytes = ByteBufferMut::empty();
     session
@@ -320,18 +299,29 @@ async fn test_file_variant_shredding_for_each_field(
         .await?;
     let file = session.open_options().open_buffer(bytes)?;
     let fields = file.footer().layout().children()?;
-    assert_eq!(
-        fields[0].children()?[0].is::<VariantLayoutEncoding>(),
-        shred_payload
-    );
-    assert_eq!(fields[1].is::<VariantLayoutEncoding>(), shred_other);
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    let payload_layout = &fields[0].children()?[0];
+    let other_layout = &fields[1];
+    assert!(payload_layout.is::<VariantLayoutEncoding>());
+    assert!(other_layout.is::<VariantLayoutEncoding>());
+
+    let payload_shredded = payload_layout
+        .as_::<VariantLayoutEncoding>()
+        .load_shredded_dtype(file.segment_source().as_ref(), &session)
+        .await?;
+    let other_shredded = other_layout
+        .as_::<VariantLayoutEncoding>()
+        .load_shredded_dtype(file.segment_source().as_ref(), &session)
+        .await?;
+    assert!(payload_shredded.as_struct_fields().field("kind").is_some());
+    assert!(payload_shredded.as_struct_fields().field("tag").is_none());
+    assert!(other_shredded.as_struct_fields().field("tag").is_some());
+    assert!(other_shredded.as_struct_fields().field("kind").is_none());
     Ok(())
 }
 
 #[rstest]
 #[tokio::test]
-async fn path_policy_respects_write_edition(
+async fn policy_respects_write_edition(
     #[values(false, true)] allow_layout: bool,
 ) -> VortexResult<()> {
     let session = file_session_with_layout_edition(allow_layout)?;
@@ -350,8 +340,7 @@ async fn path_policy_respects_write_edition(
     let calls = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&calls);
     let strategy = WriteStrategyBuilder::from_session(&session)
-        .with_variant_shredding(move |column: &FieldPath| {
-            assert!(column.is_root());
+        .with_variant_shredding(move |_sample: &ArrayRef, _ctx: &mut ExecutionCtx| {
             count.fetch_add(1, Ordering::Relaxed);
             Ok(None)
         })
@@ -363,6 +352,153 @@ async fn path_policy_respects_write_edition(
         .write(&mut bytes, input.to_array_stream())
         .await?;
     assert_eq!(calls.load(Ordering::Relaxed), usize::from(allow_layout));
+    Ok(())
+}
+
+/// When later chunks drift in shape, type, new fields, or transition from unshredded scalars
+/// to objects, `InferredShredding` re-samples at its interval and writes a new `VariantLayout`
+/// run with the adapted schema while preserving every value.
+#[rstest]
+#[case::shape_shift(
+    &[r#"{"a":"x"}"#, r#"{"a":"y"}"#],
+    &[r#"{"b":"p"}"#, r#"{"b":"q"}"#],
+    Some(&["a"][..]),
+    &["b"][..],
+)]
+#[case::type_drift(
+    &[r#"{"a":"x","b":"y"}"#, r#"{"a":"w","b":"v"}"#],
+    &[r#"{"a":42,"b":"z"}"#, r#"{"a":99,"b":"u"}"#],
+    Some(&["a", "b"][..]),
+    &["b"][..],
+)]
+#[case::additive_drift(
+    &[r#"{"a":"x"}"#, r#"{"a":"y"}"#],
+    &[r#"{"a":"x","extra":"p"}"#, r#"{"a":"y","extra":"q"}"#],
+    Some(&["a"][..]),
+    &["a", "extra"][..],
+)]
+#[case::unshredded_recovery(
+    &["1", "2"],
+    &[r#"{"a":"hello"}"#, r#"{"a":"world"}"#],
+    None,
+    &["a"][..],
+)]
+#[tokio::test]
+async fn inferred_shredding_adapts_to_schema_drift(
+    parquet_variant_file_session: VortexResult<VortexSession>,
+    #[case] first_rows: &[&str],
+    #[case] second_rows: &[&str],
+    #[case] expected_first_fields: Option<&[&str]>,
+    #[case] expected_second_fields: &[&str],
+) -> VortexResult<()> {
+    let session = parquet_variant_file_session?;
+    crate::initialize(&session);
+    let make_chunk = |rows: &[&str]| -> VortexResult<ArrayRef> {
+        let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values(rows));
+        ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &session.arrow())
+    };
+    let c0 = make_chunk(first_rows)?;
+    let c1 = make_chunk(second_rows)?;
+    let input =
+        ChunkedArray::try_new([c0, c1], DType::Variant(Nullability::NonNullable))?.into_array();
+
+    let policy = InferredShredding::default()
+        .with_max_sampled_rows(first_rows.len())
+        .with_resample_interval(first_rows.len() as u64);
+    let strategy = WriteStrategyBuilder::from_session(&session)
+        .with_variant_shredding(policy)
+        .build();
+    let mut bytes = ByteBufferMut::empty();
+    session
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut bytes, input.to_array_stream())
+        .await?;
+
+    let file = session.open_options().open_buffer(bytes)?;
+    let runs = file.footer().layout().children()?;
+    assert_eq!(runs.len(), 2);
+
+    match expected_first_fields {
+        Some(names) => {
+            assert!(runs[0].is::<VariantLayoutEncoding>());
+            let dtype = runs[0]
+                .as_::<VariantLayoutEncoding>()
+                .load_shredded_dtype(file.segment_source().as_ref(), &session)
+                .await?;
+            let actual_names: Vec<_> = dtype
+                .as_struct_fields()
+                .names()
+                .iter()
+                .map(|n| n.as_ref())
+                .collect();
+            assert_eq!(actual_names, names);
+        }
+        None => assert!(!runs[0].is::<VariantLayoutEncoding>()),
+    }
+
+    assert!(runs[1].is::<VariantLayoutEncoding>());
+    let second_dtype = runs[1]
+        .as_::<VariantLayoutEncoding>()
+        .load_shredded_dtype(file.segment_source().as_ref(), &session)
+        .await?;
+    let second_names: Vec<_> = second_dtype
+        .as_struct_fields()
+        .names()
+        .iter()
+        .map(|n| n.as_ref())
+        .collect();
+    assert_eq!(second_names, expected_second_fields);
+
+    let read = file.scan()?.into_array_stream()?.read_all().await?;
+    let mut ctx = session.create_execution_ctx();
+    assert_eq!(read.len(), input.len());
+    for row in 0..input.len() {
+        assert!(variant_scalars_equal(
+            &read.execute_scalar(row, &mut ctx)?,
+            &input.execute_scalar(row, &mut ctx)?
+        ));
+    }
+    Ok(())
+}
+
+/// Resampling a stable single-chunk stream keeps the active `VariantLayout` run open when the
+/// inferred schema does not change.
+#[rstest]
+#[tokio::test]
+async fn resample_keeps_single_run_when_schema_is_unchanged(
+    parquet_variant_file_session: VortexResult<VortexSession>,
+) -> VortexResult<()> {
+    let session = parquet_variant_file_session?;
+    crate::initialize(&session);
+    let make_chunk = |rows: &[&str]| -> VortexResult<ArrayRef> {
+        let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values(rows));
+        ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &session.arrow())
+    };
+    let input = ChunkedArray::try_new(
+        [
+            make_chunk(&[r#"{"a":"x"}"#, r#"{"a":"y"}"#])?,
+            make_chunk(&[r#"{"a":"z"}"#, r#"{"a":"w"}"#])?,
+        ],
+        DType::Variant(Nullability::NonNullable),
+    )?
+    .into_array();
+
+    let policy = InferredShredding::default()
+        .with_max_sampled_rows(2)
+        .with_resample_interval(2);
+    let strategy = WriteStrategyBuilder::from_session(&session)
+        .with_variant_shredding(policy)
+        .build();
+    let mut bytes = ByteBufferMut::empty();
+    session
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut bytes, input.to_array_stream())
+        .await?;
+
+    let file = session.open_options().open_buffer(bytes)?;
+    assert!(file.footer().layout().is::<VariantLayoutEncoding>());
     Ok(())
 }
 
