@@ -22,7 +22,6 @@ use vortex_array::arrays::variant::decode_unshredded_storage;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
-use vortex_array::dtype::FieldPath;
 use vortex_array::flatbuffers::WriteFlatBufferExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -62,7 +61,7 @@ use crate::sequence::SequentialStreamExt;
 /// it may lead to unreadable files in the future.
 #[derive(Clone)]
 pub struct VariantStrategy {
-    shredding: Option<(FieldPath, Arc<dyn VariantShreddingPolicy>)>,
+    shredding: Option<Arc<dyn VariantShreddingPolicy>>,
     /// Writes the struct of the core storage and the shredded child.
     storage: Arc<dyn LayoutStrategy>,
     /// Writes a Variant stream that is not shredded.
@@ -80,13 +79,9 @@ impl VariantStrategy {
         }
     }
 
-    /// Applies a schema policy to unshredded batches of this logical column.
-    pub fn with_shredding(
-        mut self,
-        column: FieldPath,
-        policy: Arc<dyn VariantShreddingPolicy>,
-    ) -> Self {
-        self.shredding = Some((column, policy));
+    /// Applies a schema policy to unshredded batches of this Variant stream.
+    pub fn with_shredding(mut self, policy: Arc<dyn VariantShreddingPolicy>) -> Self {
+        self.shredding = Some(policy);
         self
     }
 }
@@ -114,8 +109,10 @@ impl LayoutStrategy for VariantStrategy {
                 .await;
         }
         let dtype = stream.dtype().clone();
-        let mut policy = self.shredding.as_ref();
-        let mut schema = None;
+        let policy = self.shredding.as_deref();
+        let mut pending_sample = policy.and_then(|policy| policy.sample_rows(0, None));
+        let mut schema: Option<DType> = None;
+        let mut run_rows: u64 = 0;
         let mut writers = Vec::new();
         let mut active = None;
         let mut all_sent = true;
@@ -124,25 +121,23 @@ impl LayoutStrategy for VariantStrategy {
             if chunk.is_empty() {
                 continue;
             }
+            let chunk_rows = chunk.len();
             let mut exec = session.create_execution_ctx();
             let mut variant = chunk.clone().execute::<VariantArray>(&mut exec)?;
-            if variant.shredded().is_none()
-                && VariantShred::can_shred(variant.core_storage(), session)
-            {
-                if let Some((column, policy)) = policy.take() {
-                    let rows = policy.sample_rows(column);
-                    if rows > chunk.len() && chunk.nbytes() < MAX_BUFFERED_BYTES {
+            let policy_handled = policy.is_some()
+                && variant.shredded().is_none()
+                && VariantShred::can_shred(variant.core_storage(), session);
+            if let Some(policy) = policy.filter(|_| policy_handled) {
+                if let Some(rows) = pending_sample.take() {
+                    run_rows = 0;
+                    if rows > chunk_rows && chunk.nbytes() < MAX_BUFFERED_BYTES {
                         // Close any open run before waiting for more chunks or splitting
                         // `sample_eof`: a prior writer can hold an earlier sequence ID that
                         // blocks sibling columns, and replaying at EOF assigns sequence IDs
                         // after any earlier run's `run_eof`.
                         active = None;
-                        // Release the input ID before waiting for more chunks. A sibling column
-                        // may need to write its segment before the parent can send another row batch.
                         drop(id);
                         drop(variant);
-                        // Split the sequence pointer only when buffering across chunks so earlier
-                        // pre-shredded runs never wait on an unused sample pointer.
                         let sample_eof = eof.split_off();
                         let (sample, replay) = sample_prefix(
                             chunk,
@@ -154,21 +149,26 @@ impl LayoutStrategy for VariantStrategy {
                             &mut exec,
                         )
                         .await?;
-                        schema = policy.schema(column, &sample, &mut exec)?;
+                        schema = policy.schema(&sample, &mut exec)?;
                         stream = replay;
                         continue;
                     }
-                    let sample = variant.core_storage().slice(0..rows.min(chunk.len()))?;
-                    schema = policy.schema(column, &sample, &mut exec)?;
+                    let sample = chunk.slice(0..rows.min(chunk_rows))?;
+                    schema = policy.schema(&sample, &mut exec)?;
                 }
-                if let Some(schema) = &schema {
-                    variant =
-                        VariantShred::try_new(variant.core_storage().clone(), schema.clone())?
-                            .into_array()
-                            .execute::<VariantArray>(&mut exec)?;
+                if let Some(active_schema) = &schema {
+                    variant = VariantShred::try_new(
+                        variant.core_storage().clone(),
+                        active_schema.clone(),
+                    )?
+                    .into_array()
+                    .execute::<VariantArray>(&mut exec)?;
                 }
+                run_rows = run_rows.saturating_add(chunk_rows as u64);
+                pending_sample = policy.sample_rows(run_rows, Some(&variant));
             }
-            let (shredding, array) = storage_chunk(chunk, &variant, &mut exec)?;
+            let (shredding, array) = storage_chunk(&variant, &mut exec)?;
+            drop(variant);
             let sender = match &active {
                 Some((previous, sender)) if previous == &shredding => sender,
                 _ => {
@@ -185,11 +185,11 @@ impl LayoutStrategy for VariantStrategy {
                     let run_eof = eof.split_off();
                     let session = session.clone();
                     let dtype = dtype.clone();
-                    let schema = shredding.clone();
+                    let run_schema = shredding.clone();
                     // A run may write statistics at EOF. Keep it running while later runs consume
                     // their input sequence IDs so an earlier writer can finish.
                     writers.push(session.handle().spawn_nested(move |_| async move {
-                        match schema {
+                        match run_schema {
                             Some(Shredding {
                                 dtype: shredded,
                                 complete,
@@ -261,14 +261,13 @@ struct Shredding {
 }
 
 fn storage_chunk(
-    chunk: ArrayRef,
     variant: &VariantArray,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(Option<Shredding>, ArrayRef)> {
-    let Some(shredded) = variant.shredded() else {
-        return Ok((None, chunk));
-    };
     let core = variant.core_storage();
+    let Some(shredded) = variant.shredded() else {
+        return Ok((None, core.clone()));
+    };
     let complete = is_complete(core, shredded, ctx)?;
     let shredded = if complete && core.dtype().is_nullable() {
         shredded

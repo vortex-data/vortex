@@ -161,22 +161,19 @@ impl WriteStrategyBuilder {
     /// Chooses typed fields for Variant columns when the write edition permits the Variant layout.
     /// By default the writer preserves the shredding supplied by the input.
     ///
-    /// A policy may select a fixed schema, infer one from a bounded sample spanning input chunks,
-    /// or return `None` for a column. For example, to shred only `event.payload.kind` when
-    /// `event.payload` is a Variant column:
+    /// A policy may select a fixed schema, infer one from a bounded sample spanning input chunks
+    /// (and re-sample on schema drift), or return `None` to leave a column unshredded. For
+    /// example, to shred a `kind` string field across Variant columns:
     ///
     /// ```
-    /// use vortex_array::dtype::{DType, FieldPath, Nullability::Nullable};
-    /// use vortex_array::field_path;
+    /// use vortex_array::dtype::{DType, Nullability::Nullable};
     /// use vortex_file::WriteStrategyBuilder;
+    /// use vortex_functions::variant_shred::FixedShredding;
     /// # use vortex_session::VortexSession;
     /// # fn example(session: &VortexSession) {
-    /// let payload = field_path!(event.payload);
     /// let schema = DType::struct_([("kind", DType::Utf8(Nullable))], Nullable);
     /// let strategy = WriteStrategyBuilder::from_session(session)
-    ///     .with_variant_shredding(move |column: &FieldPath| {
-    ///         Ok((column == &payload).then(|| schema.clone()))
-    ///     })
+    ///     .with_variant_shredding(FixedShredding::new(schema))
     ///     .build();
     /// # }
     /// ```
