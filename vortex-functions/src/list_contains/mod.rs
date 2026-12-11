@@ -573,11 +573,21 @@ fn probe_membership(
         .vortex_expect("membership needle slot is present")
         .execute_scalar(index, ctx)?;
 
-    Ok(Some(compute_contains_scalar(
-        &list_scalar,
-        &needle_scalar,
+    if FloatNormalization::try_new(options.compare_mode, needle_scalar.dtype())?.is_identity() {
+        return Ok(Some(compute_contains_scalar(
+            &list_scalar,
+            &needle_scalar,
+            options,
+        )?));
+    }
+
+    let result = compute_list_contains(
+        &ConstantArray::new(list_scalar, 1).into_array(),
+        &ConstantArray::new(needle_scalar, 1).into_array(),
         options,
-    )?))
+        ctx,
+    )?;
+    Ok(Some(result.execute_scalar(0, ctx)?))
 }
 
 fn compute_contains_scalar(
