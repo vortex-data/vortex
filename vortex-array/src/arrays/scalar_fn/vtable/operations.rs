@@ -10,6 +10,7 @@ use crate::ProbeState;
 use crate::array::ArrayView;
 use crate::array::OperationsVTable;
 use crate::arrays::ConstantArray;
+use crate::arrays::dict::compute::select::contains_fallible_scalar_fn;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::vtable::ScalarFn;
 use crate::columnar::Columnar;
@@ -17,18 +18,44 @@ use crate::scalar::Scalar;
 use crate::scalar_fn::VecExecutionArgs;
 
 impl OperationsVTable<ScalarFn> for ScalarFn {
-    type ProbeState = ();
+    /// For each child, whether it contains a fallible scalar function.
+    type ProbeState = Option<Box<[bool]>>;
 
     /// The evaluated scalar carries the row's nullness, so no separate validity check is needed.
+    ///
+    /// A function need not read every child's value: `is_not_null` reads only validity, and
+    /// `case_when` reads only the selected branch. Probing a child evaluates its value, so only
+    /// children without fallible scalar functions are probed. The function receives a lazy slice
+    /// of each other child, so the row fails only if execution of the whole array would.
     fn probe_scalar(
         state: &mut ProbeState<'_, ScalarFn>,
         index: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         let array = state.array();
+        let fallible_children = || {
+            array
+                .iter_children()
+                .map(contains_fallible_scalar_fn)
+                .collect::<Box<[bool]>>()
+        };
+        let (retained, mut children) = state.split();
+        let computed;
+        let fallible: &[bool] = match retained {
+            Some(cached) => cached.get_or_insert_with(fallible_children),
+            None => {
+                computed = fallible_children();
+                &computed
+            }
+        };
+
         let mut inputs = Vec::with_capacity(array.child_count());
-        for slot in 0..array.child_count() {
-            let mut child = state
+        for (slot, &fallible) in fallible.iter().enumerate() {
+            if fallible {
+                inputs.push(array.get_child(slot).slice(index..index + 1)?);
+                continue;
+            }
+            let mut child = children
                 .slot(slot)?
                 .vortex_expect("ScalarFnArray child slot is present");
             inputs.push(ConstantArray::new(child.execute_scalar(index, ctx)?, 1).into_array());
@@ -39,10 +66,12 @@ impl OperationsVTable<ScalarFn> for ScalarFn {
 
         let scalar = match result.execute::<Columnar>(ctx)? {
             Columnar::Canonical(arr) => {
-                tracing::info!(
-                    "Scalar function {} returned non-constant array from execution over all scalar inputs",
-                    array.scalar_fn(),
-                );
+                if !fallible.contains(&true) {
+                    tracing::info!(
+                        "Scalar function {} returned non-constant array from execution over all scalar inputs",
+                        array.scalar_fn(),
+                    );
+                }
                 arr.into_array().execute_scalar(0, ctx)?
             }
             Columnar::Constant(constant) => constant.scalar().clone(),
@@ -89,12 +118,16 @@ mod tests {
     use crate::arrays::scalar_fn::array::ScalarFnData;
     use crate::arrays::scalar_fn::vtable::ScalarFn;
     use crate::assert_arrays_eq;
+    use crate::builtins::ArrayBuiltins;
     use crate::compute::conformance::consistency::test_scalar_probe_consistency;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::scalar::NumericOperator;
     use crate::scalar::Scalar;
     use crate::scalar_fn::TypedScalarFnInstance;
     use crate::scalar_fn::builtin::compare::Compare;
+    use crate::scalar_fn::builtin::is_not_null::IsNotNull;
     use crate::scalar_fn::builtin::literal::Literal;
     use crate::scalar_fn::builtin::numeric::Numeric;
     use crate::scalar_fn::builtin::operators::CompareOperator;
@@ -305,6 +338,21 @@ mod tests {
     fn scalar_fn_probe_preserves_nested_nulls_and_slices() -> VortexResult<()> {
         let array = scalar_nested_add()?;
         test_scalar_probe_consistency(&array, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    #[test]
+    fn scalar_fn_probe_skips_child_values_the_function_does_not_read() -> VortexResult<()> {
+        let ctx = &mut SESSION.create_execution_ctx();
+        // Casting `i64::MAX` to `i32` fails, but `is_not_null` reads only the cast's validity.
+        let cast = PrimitiveArray::from_option_iter([Some(i64::MAX), None])
+            .into_array()
+            .cast(DType::Primitive(PType::I32, Nullability::Nullable))?;
+        let array = IsNotNull::new(cast).into_array();
+
+        assert_arrays_eq!(array, BoolArray::from_iter([true, false]), ctx);
+        assert_eq!(array.execute_scalar(0, ctx)?, Scalar::from(true));
+        test_scalar_probe_consistency(&array, ctx);
         Ok(())
     }
 
