@@ -102,17 +102,11 @@ impl ZoneMapOptions {
     }
 
     /// A zone map of `zone_len`-row zones holding exactly `aggregates`: see
-    /// [`ZoneMapAggregates::Explicit`]. An aggregate that is listed more than once is stored once.
+    /// [`ZoneMapAggregates::Explicit`].
     pub fn new(zone_len: NonZeroU32, aggregates: impl IntoIterator<Item = AggregateFnRef>) -> Self {
-        let mut unique: Vec<AggregateFnRef> = Vec::new();
-        for aggregate in aggregates {
-            if !unique.contains(&aggregate) {
-                unique.push(aggregate);
-            }
-        }
         Self {
             zone_len,
-            aggregates: ZoneMapAggregates::Explicit(unique.into()),
+            aggregates: ZoneMapAggregates::Explicit(aggregates.into_iter().collect()),
         }
     }
 
@@ -1185,14 +1179,6 @@ mod tests {
 
         assert_eq!(zone_map_of(&layout).map(|(zone_len, _)| zone_len), Some(3));
         Ok(())
-    }
-
-    /// An aggregate that a zone map lists more than once is stored once.
-    #[test]
-    fn a_repeated_aggregate_is_stored_once() {
-        let max = Max.bind(NumericalAggregateOpts::skip_nans());
-        let zone_map = ZoneMapOptions::new(zone_len(3), [max.clone(), max.clone()]);
-        assert_eq!(zone_map, ZoneMapOptions::new(zone_len(3), [max]));
     }
 
     /// The zone maps name exactly the aggregates to store, so one that the column's dtype has
