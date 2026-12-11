@@ -17,9 +17,10 @@ constexpr uint32_t MAX_CACHED_RUNS = 512;
 
 /// Writes the decoded value for each row in the output slice.
 ///
-/// Each block finds the runs covering its first and last rows. With fewer than `MAX_CACHED_RUNS`
-/// it caches those ends and values in shared memory so each thread can advance a cursor. Otherwise
-/// threads binary-search the same run range in global memory.
+/// Each block finds the runs covering its first and last rows. If there are fewer than
+/// `MAX_CACHED_RUNS`, it caches their ends and values in shared memory. Each thread visits rows
+/// in increasing order, so its cursor only moves forward through the cached runs. For larger
+/// run ranges, threads use binary search in global memory instead.
 template <typename ValueT, typename EndsT>
 __device__ void runend_decode_kernel(const EndsT *const __restrict ends,
                                      uint64_t num_runs,
