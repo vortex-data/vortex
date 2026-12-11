@@ -5,6 +5,7 @@ use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 use vortex_buffer::ByteBuffer;
+use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
@@ -26,9 +27,9 @@ pub(super) fn take_byte_records<I: UnsignedPType>(
         |W| {
             let records = Buffer::<[u8; W]>::from_byte_buffer(values.clone());
             debug_assert_eq!(records.len(), record_count);
-            Ok(take_values(records.as_slice(), indices, allocator)
-                .into_byte_buffer()
-                .aligned(alignment))
+            let taken = take_values(records.as_slice(), indices, allocator)
+                .ok_or_else(|| out_of_bounds_err(indices, record_count))?;
+            Ok(taken.into_byte_buffer().aligned(alignment))
         },
         _ => {
             let output_len = indices
@@ -36,16 +37,29 @@ pub(super) fn take_byte_records<I: UnsignedPType>(
                 .checked_mul(byte_width)
                 .ok_or_else(|| vortex_err!("Fixed-width take output length overflows usize"))?;
             let mut result = BufferMut::<u8>::with_capacity_in(output_len, allocator.clone());
-            for index in indices {
-                let index = index.as_();
-                assert!(
-                    index < record_count,
-                    "take index {index} out of bounds for length {record_count}"
-                );
+            for &index in indices {
+                let Some(index) = index.to_usize().filter(|&i| i < record_count) else {
+                    return Err(vortex_err!(
+                        "take index {index} out of bounds for length {record_count}"
+                    ));
+                };
                 let start = index * byte_width;
                 result.extend_from_slice(&values[start..start + byte_width]);
             }
             Ok(result.freeze().into_byte_buffer().aligned(alignment))
         }
     )
+}
+
+#[cold]
+fn out_of_bounds_err<I: UnsignedPType>(indices: &[I], len: usize) -> VortexError {
+    if let Some(index) = indices
+        .iter()
+        .copied()
+        .find(|index| index.to_usize().is_none_or(|i| i >= len))
+    {
+        vortex_err!("take index {index} out of bounds for length {len}")
+    } else {
+        vortex_err!("take index out of bounds for length {len}")
+    }
 }

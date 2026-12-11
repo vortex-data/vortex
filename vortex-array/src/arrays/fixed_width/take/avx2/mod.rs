@@ -33,7 +33,8 @@ use crate::dtype::PType;
 use crate::dtype::UnsignedPType;
 use crate::match_each_unsigned_integer_ptype;
 
-/// Takes the specified indices into a new [`Buffer`] using AVX2 SIMD.
+/// Takes the specified indices into a new [`Buffer`] using AVX2 SIMD, returning `None` if any
+/// index is out of bounds for `buffer`.
 ///
 /// An AVX2 gather only moves raw bytes, so signedness and float-ness are irrelevant — only the
 /// byte width of `V` matters. Any 4-byte value rides the gather through the `u32` lane and any
@@ -51,13 +52,12 @@ pub(super) unsafe fn take_avx2<V: FixedWidthTakeValue, I: UnsignedPType>(
     buffer: &[V],
     indices: &[I],
     allocator: &BufferAllocatorRef,
-) -> Buffer<V> {
+) -> Option<Buffer<V>> {
     if buffer.is_empty() {
-        assert!(
-            indices.is_empty(),
-            "cannot take a non-empty set of indices from an empty buffer"
-        );
-        return BufferMut::empty_aligned_in(Alignment::of::<V>(), allocator.clone()).freeze();
+        if !indices.is_empty() {
+            return None;
+        }
+        return Some(BufferMut::empty_aligned_in(Alignment::of::<V>(), allocator.clone()).freeze());
     }
 
     // Dispatch on the gather lane width. The index type must still be concretized to select the
@@ -97,15 +97,15 @@ const fn i32_gather_can_address(values_len: usize) -> bool {
 /// integer type the gather intrinsics operate on. The caller must pair them so that
 /// `size_of::<Out>() == size_of::<Lane>()` (the only caller, [`take_avx2`], picks `Lane` from
 /// `size_of::<Out>()`). Each valid lane copies the initialized representation of an existing
-/// `Out`; invalid lanes are masked and cause a panic before the output buffer is initialized.
-/// Gather instructions tolerate the source's potentially weaker alignment.
+/// `Out`; invalid lanes are masked and return `None` before the output buffer is marked
+/// initialized. Gather instructions tolerate the source's potentially weaker alignment.
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn exec_take<Out, Lane, Idx, Gather>(
     values: &[Out],
     indices: &[Idx],
     allocator: &BufferAllocatorRef,
-) -> Buffer<Out>
+) -> Option<Buffer<Out>>
 where
     Out: FixedWidthTakeValue,
     Idx: UnsignedPType,
@@ -156,15 +156,15 @@ where
 
     // Invalid lanes were masked before gathering, so it is safe to defer the bounds failure until
     // after the SIMD loop and avoid a conditional branch on every iteration.
-    assert!(
-        // SAFETY: `exec_take` is only called by `take_avx2`, whose caller guarantees AVX2 support.
-        unsafe { _mm256_movemask_epi8(all_indices_valid) } == -1,
-        "take index out of bounds"
-    );
+    // SAFETY: `exec_take` is only called by `take_avx2`, whose caller guarantees AVX2 support.
+    if unsafe { _mm256_movemask_epi8(all_indices_valid) } != -1 {
+        return None;
+    }
 
     // Remainder.
     while offset < indices_len {
-        buf_uninit[offset].write(values[indices[offset].as_()]);
+        let value = *values.get(indices[offset].to_usize()?)?;
+        buf_uninit[offset].write(value);
         offset += 1;
     }
 
@@ -176,5 +176,5 @@ where
     // Do not expose the temporary SIMD over-alignment as part of the returned buffer.
     buffer = buffer.aligned(Alignment::of::<Out>());
 
-    buffer.freeze()
+    Some(buffer.freeze())
 }

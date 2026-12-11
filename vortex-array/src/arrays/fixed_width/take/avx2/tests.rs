@@ -3,9 +3,6 @@
 
 #![cfg(all(target_arch = "x86_64", not(miri)))]
 
-use std::panic::RefUnwindSafe;
-use std::panic::catch_unwind;
-
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 
@@ -23,13 +20,16 @@ fn take_avx2_if_supported<V: FixedWidthTakeValue, I: UnsignedPType>(
 
     // SAFETY: AVX2 support was detected above, and `FixedWidthTakeValue` guarantees that every
     // byte in the values is initialized.
-    Some(unsafe { take_avx2(values, indices, &BufferAllocatorRef::statically_allocated()) })
+    let result = unsafe { take_avx2(values, indices, &BufferAllocatorRef::statically_allocated()) };
+    assert!(result.is_some(), "indices should be in bounds");
+    result
 }
 
-fn assert_avx2_take_panics<V, I>(values: &[V], indices: &[I], expected: &str)
+#[track_caller]
+fn assert_avx2_take_out_of_bounds<V, I>(values: &[V], indices: &[I])
 where
-    V: FixedWidthTakeValue + RefUnwindSafe,
-    I: UnsignedPType + RefUnwindSafe,
+    V: FixedWidthTakeValue,
+    I: UnsignedPType,
 {
     if !is_x86_feature_detected!("avx2") {
         return;
@@ -37,17 +37,11 @@ where
 
     // SAFETY: AVX2 support was detected above, and `FixedWidthTakeValue` guarantees that every
     // byte in the values is initialized.
-    let result = catch_unwind(|| unsafe {
-        take_avx2(values, indices, &BufferAllocatorRef::statically_allocated())
-    });
-    let Err(payload) = result else {
-        panic!("take should panic for an invalid index");
-    };
-    let message = payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
-    assert_eq!(message, Some(expected));
+    let result = unsafe { take_avx2(values, indices, &BufferAllocatorRef::statically_allocated()) };
+    assert!(
+        result.is_none(),
+        "take should reject an out-of-bounds index"
+    );
 }
 
 macro_rules! test_cases {
@@ -76,11 +70,7 @@ macro_rules! test_cases {
                     let values: Vec<$VAL> = vec![];
                     let indices: Vec<$IDX> = (0..127).collect();
 
-                    assert_avx2_take_panics(
-                        &values,
-                        &indices,
-                        "cannot take a non-empty set of indices from an empty buffer",
-                    );
+                    assert_avx2_take_out_of_bounds(&values, &indices);
                 }
 
                 #[test]
@@ -89,7 +79,7 @@ macro_rules! test_cases {
                     let values: Vec<$VAL> = (1..=127).map(|x| x as $VAL).collect();
                     let indices: Vec<$IDX> = (127..=254).collect();
 
-                    assert_avx2_take_panics(&values, &indices, "take index out of bounds");
+                    assert_avx2_take_out_of_bounds(&values, &indices);
                 }
             )+
         }
@@ -155,7 +145,7 @@ fn invalid_index_only_in_simd_block() {
     let values = vec![10u32, 20, 30];
     let indices = vec![3u32, 0, 1, 2, 0, 1, 2, 0, 1];
 
-    assert_avx2_take_panics(&values, &indices, "take index out of bounds");
+    assert_avx2_take_out_of_bounds(&values, &indices);
 }
 
 #[test]
@@ -215,7 +205,7 @@ fn u32_max_index_in_u32_lane() {
     // The first eight indices execute in the SIMD loop; the scalar remainder is valid.
     let indices = vec![0, u32::MAX, 2, 3, 4, 5, 6, 7, 0];
 
-    assert_avx2_take_panics(&values, &indices, "take index out of bounds");
+    assert_avx2_take_out_of_bounds(&values, &indices);
 }
 
 #[test]
@@ -224,7 +214,7 @@ fn u64_max_index_in_u32_lane() {
     // The first four indices execute in the SIMD loop; the scalar remainder is valid.
     let indices = vec![0, u64::MAX, 2, 3, 0];
 
-    assert_avx2_take_panics(&values, &indices, "take index out of bounds");
+    assert_avx2_take_out_of_bounds(&values, &indices);
 }
 
 #[test]
@@ -233,5 +223,5 @@ fn u64_max_index_in_u64_lane() {
     // The first four indices execute in the SIMD loop; the scalar remainder is valid.
     let indices = vec![0, u64::MAX, 2, 3, 0];
 
-    assert_avx2_take_panics(&values, &indices, "take index out of bounds");
+    assert_avx2_take_out_of_bounds(&values, &indices);
 }
