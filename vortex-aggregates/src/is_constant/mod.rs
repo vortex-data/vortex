@@ -15,7 +15,9 @@ mod varbin;
 
 use std::mem;
 
+use vortex_array::AnyCanonical;
 use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
 use vortex_array::Canonical;
 use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
@@ -26,7 +28,16 @@ use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::EmptyOptions;
+use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
+use vortex_array::aggregate_fn::fns::all_non_distinct::has_one_or_fewer_non_null_values;
+use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
+use vortex_array::arrays::Chunked;
 use vortex_array::arrays::Constant;
+use vortex_array::arrays::Dict;
+use vortex_array::arrays::List;
+use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::listview::list_view_from_list;
+use vortex_array::arrays::runend::RunEnd;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
@@ -57,6 +68,8 @@ use self::primitive::check_primitive_constant;
 use self::struct_::check_struct_constant;
 pub use self::supported::supports_is_constant;
 use self::varbin::check_varbinview_constant;
+use crate::dict::is_constant::dict_is_constant;
+use crate::runend::is_constant::run_end_is_constant;
 
 /// Check if two arrays of the same length have equal values at every position (null-safe).
 ///
@@ -126,12 +139,20 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
         return Ok(false);
     }
 
-    // Compute using Accumulator<IsConstant>.
-    let mut acc = Accumulator::try_new(IsConstant, EmptyOptions, array.dtype().clone())?;
-    acc.accumulate(array, ctx)?;
-    let result_scalar = acc.finish()?;
-
-    let result = result_scalar.as_bool().value().unwrap_or(false);
+    let result = if let Some(result) = batch_is_constant(array, ctx)? {
+        result
+    } else if array.dtype().is_nested()
+        && supports_is_constant(array.dtype())
+        && let Some(result) = try_nested_is_constant(array, ctx)?
+    {
+        result
+    } else {
+        // Compute using Accumulator<IsConstant>.
+        let mut acc = Accumulator::try_new(IsConstant, EmptyOptions, array.dtype().clone())?;
+        acc.accumulate(array, ctx)?;
+        let result_scalar = acc.finish()?;
+        result_scalar.as_bool().value().unwrap_or(false)
+    };
 
     // Cache the computed is_constant as a statistic.
     array
@@ -139,6 +160,111 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
         .set(Stat::IsConstant, Precision::Exact(result.into()));
 
     Ok(result)
+}
+
+/// Checks constancy for a non-empty, all-valid nested array without materializing row 0 as a
+/// [`Scalar`].
+///
+/// [`Accumulator`] builds a [`Scalar`] for row 0, which is prohibitively expensive for wide nested
+/// rows. Returns `None` when the array should fall back to [`Accumulator`], including canonical
+/// encodings that register their own [`IsConstant`] kernel.
+fn try_nested_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<bool>> {
+    if has_one_or_fewer_non_null_values(array.dtype()) {
+        return Ok(Some(true));
+    }
+
+    if let Some(dict) = array.as_opt::<Dict>() {
+        return dict_is_constant(dict, ctx).map(Some);
+    }
+
+    if let Some(run_end) = array.as_opt::<RunEnd>() {
+        return run_end_is_constant(run_end, ctx).map(Some);
+    }
+
+    if let Some(chunked) = array.as_opt::<Chunked>() {
+        return chunked_is_constant(chunked, ctx).map(Some);
+    }
+
+    if ctx
+        .session()
+        .aggregate_fns()
+        .find_aggregate_kernel(array.encoding_id(), IsConstant.id())
+        .is_some()
+    {
+        return Ok(None);
+    }
+
+    if let Some(list) = array.as_opt::<List>() {
+        let list_view = list_view_from_list(list.into_owned(), ctx)?;
+        return check_listview_constant(&list_view, ctx).map(Some);
+    }
+
+    if let Some(canonical) = array.as_opt::<AnyCanonical>() {
+        return canonical_is_constant(&canonical.into(), ctx).map(Some);
+    }
+
+    Ok(None)
+}
+
+/// Checks whether a non-empty chunked array has equal values across every non-empty chunk without
+/// materializing row 0 as a [`Scalar`].
+fn chunked_is_constant(
+    chunked: ArrayView<'_, Chunked>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    let mut chunks = chunked.non_empty_chunks();
+    let Some(first) = chunks.next() else {
+        return Ok(false);
+    };
+
+    if !is_constant(first, ctx)? {
+        return Ok(false);
+    }
+
+    let representative = first.slice(0..1)?;
+
+    for chunk in chunks {
+        if !is_constant(chunk, ctx)?
+            || !all_non_distinct(&representative, &chunk.slice(0..1)?, ctx)?
+        {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+/// Checks whether a non-empty, all-valid canonical array has equal values in every row.
+fn canonical_is_constant(canonical: &Canonical, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+    Ok(match canonical {
+        Canonical::Primitive(p) => check_primitive_constant(p),
+        Canonical::Bool(b) => check_bool_constant(b),
+        Canonical::VarBinView(v) => check_varbinview_constant(v),
+        Canonical::Decimal(d) => check_decimal_constant(d),
+        Canonical::Struct(s) => check_struct_constant(s, ctx)?,
+        Canonical::Extension(e) => check_extension_constant(e, ctx)?,
+        Canonical::List(l) => check_listview_constant(l, ctx)?,
+        Canonical::Map(m) => check_map_constant(m, ctx)?,
+        Canonical::FixedSizeList(f) => check_fixed_size_list_constant(f, ctx)?,
+        Canonical::Null(_) => true,
+        Canonical::FixedSizeBinary(f) => check_fixed_size_binary_constant(f),
+        Canonical::Union(_) => {
+            vortex_bail!("TODO(connor)[Union]: implement IsConstant for Union arrays")
+        }
+        Canonical::Variant(_) => {
+            vortex_bail!("Variant arrays don't support IsConstant")
+        }
+    })
+}
+
+/// Returns whether `dtype` (unwrapping extension storage types) is a floating-point type that
+/// can hold `NaN` values skipped by `Min`/`Max` statistics.
+fn is_float_or_float_extension(dtype: &DType) -> bool {
+    match dtype {
+        DType::Primitive(ptype, _) => ptype.is_float(),
+        DType::Extension(ext) => is_float_or_float_extension(ext.storage_dtype()),
+        _ => false,
+    }
 }
 
 /// Decides whether a non-empty `batch` is constant from its statistics and validity alone, without
@@ -156,11 +282,12 @@ fn batch_is_constant(batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<O
     }
 
     let stats = batch.statistics();
+    let nan_free = !is_float_or_float_extension(batch.dtype())
+        || stats.get_as::<u64>(Stat::NaNCount) == Precision::exact(0u64);
     if let Precision::Exact(min) = stats.get(Stat::Min)
         && let Precision::Exact(max) = stats.get(Stat::Max)
         && min == max
-        && (Stat::NaNCount.dtype(batch.dtype()).is_none()
-            || stats.get_as::<u64>(Stat::NaNCount) == Precision::exact(0u64))
+        && nan_free
     {
         return Ok(Some(true));
     }
@@ -439,27 +566,7 @@ impl AggregateFnVTable for IsConstant {
                     return Ok(());
                 }
 
-                let batch_is_constant = match c {
-                    Canonical::Primitive(p) => check_primitive_constant(p),
-                    Canonical::Bool(b) => check_bool_constant(b),
-                    Canonical::VarBinView(v) => check_varbinview_constant(v),
-                    Canonical::Decimal(d) => check_decimal_constant(d),
-                    Canonical::Struct(s) => check_struct_constant(s, ctx)?,
-                    Canonical::Extension(e) => check_extension_constant(e, ctx)?,
-                    Canonical::List(l) => check_listview_constant(l, ctx)?,
-                    Canonical::Map(m) => check_map_constant(m, ctx)?,
-                    Canonical::FixedSizeList(f) => check_fixed_size_list_constant(f, ctx)?,
-                    Canonical::Null(_) => true,
-                    Canonical::FixedSizeBinary(f) => check_fixed_size_binary_constant(f),
-                    Canonical::Union(_) => {
-                        vortex_bail!("TODO(connor)[Union]: implement IsConstant for Union arrays")
-                    }
-                    Canonical::Variant(_) => {
-                        vortex_bail!("Variant arrays don't support IsConstant")
-                    }
-                };
-
-                if !batch_is_constant {
+                if !canonical_is_constant(c, ctx)? {
                     partial.is_constant = false;
                     return Ok(());
                 }
@@ -514,6 +621,7 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::ListViewArray;
     use vortex_array::arrays::PrimitiveArray;
@@ -527,6 +635,8 @@ mod tests {
     use vortex_array::dtype::MapDType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::dtype::extension::ExtId;
+    use vortex_array::dtype::extension::ForeignExtDType;
     use vortex_array::scalar::Scalar;
     use vortex_array::stats::Precision;
     use vortex_array::stats::Stat;
@@ -534,6 +644,7 @@ mod tests {
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
@@ -1024,6 +1135,39 @@ mod tests {
             array.statistics().get_as::<bool>(Stat::IsConstant),
             Precision::Absent
         );
+        Ok(())
+    }
+
+    #[test]
+    fn float_extension_with_cached_extrema_and_nan_is_not_constant() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        #[expect(clippy::disallowed_methods, reason = "test-only ID")]
+        let ext_dtype = ForeignExtDType::from_parts(
+            ExtId::new("test.f64_ext"),
+            vec![],
+            DType::Primitive(PType::F64, Nullability::NonNullable),
+        )?;
+        let chunk_one =
+            ExtensionArray::new(ext_dtype.clone(), buffer![1.0f64].into_array()).into_array();
+        let chunk_nan =
+            ExtensionArray::new(ext_dtype.clone(), buffer![f64::NAN].into_array()).into_array();
+        let chunked = ChunkedArray::try_new(
+            vec![chunk_one, chunk_nan],
+            DType::Extension(ext_dtype.clone()),
+        )?
+        .into_array();
+
+        let one_value = Scalar::extension_ref(ext_dtype, Scalar::from(1.0f64))
+            .into_value()
+            .vortex_expect("non-null extension scalar");
+        chunked
+            .statistics()
+            .set(Stat::Min, Precision::Exact(one_value.clone()));
+        chunked
+            .statistics()
+            .set(Stat::Max, Precision::Exact(one_value));
+
+        assert!(!is_constant(&chunked, &mut ctx)?);
         Ok(())
     }
 }

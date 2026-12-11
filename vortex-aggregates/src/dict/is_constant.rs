@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
@@ -38,43 +39,41 @@ impl DynAggregateKernel for DictIsConstantKernel {
             return Ok(None);
         };
 
-        if batch.is_empty() {
-            return Ok(Some(IsConstant::make_partial(batch, false, ctx)?));
-        }
-
-        // If codes are constant, only one dictionary value is referenced (or all codes are null) -> constant.
-        if is_constant(dict.codes(), ctx)? {
-            return Ok(Some(IsConstant::make_partial(batch, true, ctx)?));
-        }
-
-        // Codes are non-constant and non-empty. If any code is null, there is at least one null
-        // code and at least one valid code, so the dict is constant only if every referenced
-        // dictionary value is also null.
-        if !dict.codes().all_valid(ctx)? {
-            let result = if !dict.values().dtype().is_nullable() {
-                false
-            } else if dict.has_all_values_referenced() {
-                dict.values().all_invalid(ctx)?
-            } else {
-                let referenced_mask = dict.compute_referenced_values_mask(true, ctx)?;
-                let mask = Mask::from(referenced_mask);
-                let filtered_values = dict.values().filter(mask)?;
-                filtered_values.all_invalid(ctx)?
-            };
-            return Ok(Some(IsConstant::make_partial(batch, result, ctx)?));
-        }
-
-        // All codes are valid; check the values array, filtering to only referenced values if needed.
-        let result = if dict.has_all_values_referenced() {
-            is_constant(dict.values(), ctx)?
-        } else {
-            let referenced_mask = dict.compute_referenced_values_mask(true, ctx)?;
-            let mask = Mask::from(referenced_mask);
-            let filtered_values = dict.values().filter(mask)?;
-            is_constant(&filtered_values, ctx)?
-        };
-
+        let result = dict_is_constant(dict, ctx)?;
         Ok(Some(IsConstant::make_partial(batch, result, ctx)?))
+    }
+}
+
+/// Checks whether `dict` is constant without constructing an [`IsConstant`] partial scalar.
+pub(crate) fn dict_is_constant(
+    dict: ArrayView<'_, Dict>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    if dict.is_empty() {
+        return Ok(false);
+    }
+
+    // Equal dictionary codes select the same value. If all codes are null, all rows are null.
+    if is_constant(dict.codes(), ctx)? {
+        return Ok(true);
+    }
+
+    let has_null_codes = !dict.codes().all_valid(ctx)?;
+    if has_null_codes && !dict.values().dtype().is_nullable() {
+        return Ok(false);
+    }
+
+    let referenced = if dict.has_all_values_referenced() {
+        dict.values().clone()
+    } else {
+        let mask = Mask::from(dict.compute_referenced_values_mask(true, ctx)?);
+        dict.values().filter(mask)?
+    };
+
+    if has_null_codes {
+        referenced.all_invalid(ctx)
+    } else {
+        is_constant(&referenced, ctx)
     }
 }
 

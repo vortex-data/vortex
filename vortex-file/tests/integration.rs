@@ -7,6 +7,7 @@ mod common;
 
 mod integration {
     mod issue_8819_footer_segment_oob;
+    mod nested_constant;
     mod single_thread_runtime;
     mod test_write_table;
 }

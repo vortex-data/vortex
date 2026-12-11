@@ -17,6 +17,7 @@ use vortex_array::arrays::Extension;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
+use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::UnionArray;
 use vortex_array::arrays::Variant;
@@ -24,12 +25,14 @@ use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
+use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::listview::list_from_list_view;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::union::UnionArrayExt;
 use vortex_array::arrays::union::UnionArraySlotsExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
+use vortex_array::dtype::PType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -296,7 +299,14 @@ impl CascadingCompressor {
                 )
             }
             Canonical::List(list_view_array) => {
-                if list_view_array.is_zero_copy_to_list() || list_view_array.elements().is_empty() {
+                // A single-row `ListView` is always contiguous, so converting it to `List` trims
+                // unreferenced elements as long as its size fits in the offset integer type.
+                if list_view_array.is_zero_copy_to_list()
+                    || list_view_array.is_empty()
+                    || list_view_array.elements().is_empty()
+                    || (list_view_array.len() == 1
+                        && single_row_size_fits_offsets(&list_view_array, exec_ctx))
+                {
                     let list_array = list_from_list_view(list_view_array, exec_ctx)?;
                     self.compress_list_array(list_array, compress_ctx, exec_ctx)
                 } else {
@@ -458,11 +468,13 @@ impl CascadingCompressor {
 
         // Constant detection is built into the compressor: a constant leaf always short-circuits
         // scheme selection. Samples are exempt because a constant sample does not imply that the
-        // full array is constant.
+        // full array is constant. Valid nested arrays are also exempt so they compress structurally
+        // instead of serializing a nested `Scalar` as uncompressed Protobuf in `ConstantArray`.
         //
         // Compare valid values directly so even nullable constants avoid distinct-value counting.
         if self.allow_constant
             && !compress_ctx.is_sample()
+            && !array.dtype().is_nested()
             && constant::is_constant_for_compression(&array, self.allow_masked, exec_ctx)?
         {
             let compressed = constant::compress_as_constant(
@@ -639,6 +651,23 @@ impl CascadingCompressor {
             return scheme.compress(self, data, compress_ctx.clone(), exec_ctx);
         }
         self.compress_encoded(scheme.id(), encoded, compress_ctx, exec_ctx)
+    }
+}
+
+/// Returns whether a 1-row `ListView` can be converted to `List` without overflowing its offset
+/// integer type when appending the final offset.
+fn single_row_size_fits_offsets(list_view: &ListViewArray, ctx: &mut ExecutionCtx) -> bool {
+    let size = list_view.size_at(0, ctx);
+    match list_view.offsets().dtype().as_ptype() {
+        PType::U8 => u8::try_from(size).is_ok(),
+        PType::U16 => u16::try_from(size).is_ok(),
+        PType::U32 => u32::try_from(size).is_ok(),
+        PType::U64 => u64::try_from(size).is_ok(),
+        PType::I8 => i8::try_from(size).is_ok(),
+        PType::I16 => i16::try_from(size).is_ok(),
+        PType::I32 => i32::try_from(size).is_ok(),
+        PType::I64 => i64::try_from(size).is_ok(),
+        _ => false,
     }
 }
 
