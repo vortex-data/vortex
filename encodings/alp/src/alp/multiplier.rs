@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Arbitrary-multiplier ALP (`vortex.float_mult`) encoding and base estimation.
+//!
+//! TODO: Move the slice-level multiplier estimation and encode/decode primitives upstream into
+//! `spiraldb/alp` once the `vortex.float_mult` heuristic and wire contract stabilize out of
+//! `Edition::Unstable`.
 
 use ::alp::ENCODE_CHUNK_SIZE;
 use num_traits::Zero;
