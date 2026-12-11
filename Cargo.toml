@@ -131,6 +131,7 @@ base16ct = "1.0.0"
 base64 = "0.23.1"
 bigdecimal = "0.4.8"
 bindgen = "0.72.0"
+binned = { version = "=0.1.0-unstable.1", features = ["std"] }
 bit-vec = "0.10.1"
 bitvec = "1.0.1"
 bytes = "1.11.1"
