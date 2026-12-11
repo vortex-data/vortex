@@ -113,6 +113,7 @@ impl ScalarFnVTable for ExtStorage {
 
     fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
         let child = node.child(0);
+
         if let Some(scalar) = child.as_constant() {
             return Ok(Some(
                 node.new_constant(scalar.as_extension().to_storage_scalar()),

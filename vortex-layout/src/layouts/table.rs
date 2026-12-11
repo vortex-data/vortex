@@ -91,6 +91,7 @@ impl TableDispatch for ExtensionDispatch {
         if !self.0.contains(&ext_dtype.id()) || !ext_dtype.storage_dtype().is_struct() {
             return None;
         }
+
         Some(Arc::new(ExtensionStrategy::new(
             Arc::new(table.struct_strategy()),
             Arc::clone(&table.leaf),
@@ -309,6 +310,7 @@ impl TableStrategy {
         if ids.is_empty() {
             return self;
         }
+
         self.with_dispatcher(ExtensionDispatch(ids))
     }
 }

@@ -12,7 +12,6 @@ use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ExtensionArray;
-use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
@@ -20,6 +19,7 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::dtype::extension::ExtDTypeRef;
+use vortex_array::dtype::extension::ExtId;
 use vortex_array::dtype::extension::ForeignExtDType;
 use vortex_array::field_path;
 use vortex_array::scalar::Scalar;
@@ -110,8 +110,31 @@ fn flat_table() -> TableStrategy {
     TableStrategy::new(Arc::clone(&flat), flat)
 }
 
+fn zoned_extension_table(ext_id: ExtId) -> TableStrategy {
+    let chunked_flat = ChunkedLayoutStrategy::new(FlatLayoutStrategy::default());
+    let zoned = ZonedStrategy::new(
+        chunked_flat.clone(),
+        FlatLayoutStrategy::default(),
+        ZonedLayoutOptions {
+            block_size: NonZeroUsize::new(2).vortex_expect("two rows per zone"),
+            ..Default::default()
+        },
+    );
+
+    TableStrategy::new(Arc::new(chunked_flat), Arc::new(zoned)).with_extension_layout([ext_id])
+}
+
 fn extension_dtype(storage_dtype: &DType) -> VortexResult<ExtDTypeRef> {
     ForeignExtDType::from_parts(*EXTENSION_ID, vec![], storage_dtype.clone())
+}
+
+fn struct_ext_dtype() -> VortexResult<DType> {
+    let storage = DType::Struct(
+        StructFields::from_iter([("x", DType::Primitive(PType::I32, Nullability::NonNullable))]),
+        Nullability::NonNullable,
+    );
+
+    Ok(DType::Extension(extension_dtype(&storage)?))
 }
 
 #[tokio::test]
@@ -122,16 +145,7 @@ async fn test_storage_reads_use_field_layouts() -> VortexResult<()> {
     ])?;
     let ext_dtype = extension_dtype(storage.dtype())?;
     let array = ExtensionArray::try_new(ext_dtype.clone(), storage.into_array())?.into_array();
-    let zoned = ZonedStrategy::new(
-        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
-        FlatLayoutStrategy::default(),
-        ZonedLayoutOptions {
-            block_size: NonZeroUsize::new(2).vortex_expect("two rows per zone"),
-            ..Default::default()
-        },
-    );
-    let strategy = TableStrategy::new(Arc::new(FlatLayoutStrategy::default()), Arc::new(zoned))
-        .with_extension_layout([ext_dtype.id()]);
+    let strategy = zoned_extension_table(ext_dtype.id());
     let (layout, segments) = write(&strategy, vec![array.slice(0..2)?, array.slice(2..4)?]).await?;
 
     let source = Arc::new(CountingSegmentSource::new(segments));
@@ -188,19 +202,7 @@ async fn test_mixed_conjunct_still_prunes_storage_predicate() -> VortexResult<()
     )?;
     let ext_dtype = extension_dtype(storage.dtype())?;
     let array = ExtensionArray::try_new(ext_dtype.clone(), storage.into_array())?.into_array();
-    let zoned = ZonedStrategy::new(
-        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
-        FlatLayoutStrategy::default(),
-        ZonedLayoutOptions {
-            block_size: NonZeroUsize::new(2).vortex_expect("two rows per zone"),
-            ..Default::default()
-        },
-    );
-    let strategy = TableStrategy::new(
-        Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())),
-        Arc::new(zoned),
-    )
-    .with_extension_layout([ext_dtype.id()]);
+    let strategy = zoned_extension_table(ext_dtype.id());
     let (layout, segments) = write(&strategy, vec![array.slice(0..2)?, array.slice(2..4)?]).await?;
 
     let source = Arc::new(CountingSegmentSource::new(segments));
@@ -339,116 +341,16 @@ async fn test_ext_pack_projection_on_nullable_struct_layout() -> VortexResult<()
         .await?;
 
     assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_whole_value_filter_and_mixed_projection_fallbacks() -> VortexResult<()> {
-    let storage = StructArray::try_from_iter_with_validity(
-        [
-            ("x", buffer![1i32, 99, 3].into_array()),
-            ("y", buffer![10i64, 990, 30].into_array()),
-        ],
-        Validity::from_iter([true, false, true]),
-    )?;
-    let ext_dtype = extension_dtype(storage.dtype())?;
-    let array = ExtensionArray::try_new(ext_dtype.clone(), storage.into_array())?.into_array();
-    let strategy = flat_table().with_extension_layout([ext_dtype.id()]);
-    let (layout, segments) = write(&strategy, vec![array.clone()]).await?;
-
-    let reader = layout.new_reader("point".into(), segments, &SESSION, &Default::default())?;
-    let fallback = Scalar::extension_ref(
-        ext_dtype.clone(),
-        Scalar::struct_(
-            ext_dtype.storage_dtype().clone(),
-            [Scalar::from(5i32), Scalar::from(50i64)],
-        ),
-    );
-    let filter = gt(
-        get_item("x", ext_storage(fill_null(root(), lit(fallback)))),
-        lit(2i32),
-    )
-    .bind(layout.dtype())?;
-
-    let matched = reader
-        .filter_evaluation(&(0..3), &filter, MaskFuture::ready(Mask::new_true(3)))?
-        .await?;
-    assert_eq!(matched, Mask::from_iter([false, true, true]));
-
-    let projection = pack(
-        [("point", root()), ("x", get_item("x", ext_storage(root())))],
-        Nullability::NonNullable,
-    )
-    .bind(layout.dtype())?;
-    let projected = reader
-        .projection_evaluation(&(0..3), &projection, MaskFuture::ready(matched))?
-        .await?;
-    let expected = StructArray::try_from_iter([
-        ("point", array.slice(1..3)?),
-        (
-            "x",
-            PrimitiveArray::from_option_iter([None, Some(3i32)]).into_array(),
-        ),
-    ])?
-    .into_array();
-    assert_arrays_eq!(projected, expected, &mut SESSION.create_execution_ctx());
 
     Ok(())
 }
 
 #[rstest]
-#[case::invalid_metadata_protobuf(
-    DType::Extension(extension_dtype(&DType::Struct(
-        StructFields::from_iter([("x", DType::Primitive(PType::I32, Nullability::NonNullable))]),
-        Nullability::NonNullable,
-    ))?),
-    &[0xffu8][..],
-    vec![],
-    1,
-    2,
-    "failed to decode Protobuf message",
-)]
-#[case::non_extension_dtype(
-    DType::Primitive(PType::I32, Nullability::NonNullable),
-    &[][..],
-    vec![],
-    1,
-    2,
-    "extension layout requires an extension dtype",
-)]
-#[case::direct_segments(
-    DType::Extension(extension_dtype(&DType::Struct(
-        StructFields::from_iter([("x", DType::Primitive(PType::I32, Nullability::NonNullable))]),
-        Nullability::NonNullable,
-    ))?),
-    &[][..],
-    vec![SegmentId::from(0)],
-    1,
-    2,
-    "extension layout must have no direct segments",
-)]
-#[case::zero_children(
-    DType::Extension(extension_dtype(&DType::Struct(
-        StructFields::from_iter([("x", DType::Primitive(PType::I32, Nullability::NonNullable))]),
-        Nullability::NonNullable,
-    ))?),
-    &[][..],
-    vec![],
-    0,
-    2,
-    "extension layout requires a storage child",
-)]
-#[case::row_count_mismatch(
-    DType::Extension(extension_dtype(&DType::Struct(
-        StructFields::from_iter([("x", DType::Primitive(PType::I32, Nullability::NonNullable))]),
-        Nullability::NonNullable,
-    ))?),
-    &[][..],
-    vec![],
-    1,
-    4,
-    "extension layout storage row count must match the parent",
-)]
+#[case::invalid_metadata_protobuf(struct_ext_dtype()?, &[0xffu8][..], vec![],                  1, 2, "failed to decode Protobuf message")]
+#[case::non_extension_dtype(DType::Primitive(PType::I32, Nullability::NonNullable), &[][..], vec![], 1, 2, "extension layout requires an extension dtype")]
+#[case::direct_segments(          struct_ext_dtype()?, &[][..],       vec![SegmentId::from(0)], 1, 2, "extension layout must have no direct segments")]
+#[case::zero_children(            struct_ext_dtype()?, &[][..],       vec![],                  0, 2, "extension layout requires a storage child")]
+#[case::row_count_mismatch(       struct_ext_dtype()?, &[][..],       vec![],                  1, 4, "extension layout storage row count must match the parent")]
 fn test_deserialize_rejects_invalid_layouts(
     #[case] dtype: DType,
     #[case] metadata: &[u8],

@@ -92,6 +92,7 @@ impl ScalarFnVTable for ExtPack {
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let storage = args.get(0)?;
+
         if let Some(scalar) = storage.as_constant()
             && let Ok(ext_scalar) = Scalar::try_extension_ref(ext_dtype.clone(), scalar.clone())
         {
@@ -107,6 +108,7 @@ impl ScalarFnVTable for ExtPack {
         node: &T,
     ) -> VortexResult<Option<T>> {
         let child = node.child(0);
+
         if let Some(scalar) = child.as_constant() {
             return Ok(Scalar::try_extension_ref(ext_dtype.clone(), scalar.clone())
                 .ok()
@@ -174,6 +176,7 @@ mod tests {
         let result = storage.apply(&ext_pack(dtype, root()))?;
 
         assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+
         Ok(())
     }
 
@@ -181,6 +184,7 @@ mod tests {
     fn rejects_mismatched_storage_dtype() {
         let dtype = ext_dtype(Nullability::NonNullable);
         let storage_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+
         assert!(ext_pack(dtype, root()).bind(&storage_dtype).is_err());
     }
 
@@ -242,6 +246,7 @@ mod tests {
 
         let result = input.apply(&expr)?;
         assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+
         Ok(())
     }
 

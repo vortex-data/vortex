@@ -91,6 +91,7 @@ impl ExtensionReader {
         // cache key alive.
         let rebound = rebind_to_storage(expr, self.layout.ext_dtype())?
             .map(|rebound| rebound.detach_identity());
+
         Ok(self.rebound.get_or_insert_with(expr, || rebound))
     }
 
@@ -107,6 +108,7 @@ impl ExtensionReader {
 
         Ok(async move {
             let storage = storage.await?;
+
             Ok(ExtensionArray::try_new(ext_dtype, storage)?.into_array())
         }
         .boxed())
@@ -145,6 +147,7 @@ impl ExtensionReader {
             } else {
                 &lhs | &rhs
             };
+
             Ok(mask.bitand(&combined))
         }))
     }
@@ -248,6 +251,7 @@ impl LayoutReader for ExtensionReader {
                 .apply_bound(&expr)?
                 .fill_null(false)?
                 .execute::<Mask>(&mut session.create_execution_ctx())?;
+
             Ok(input.intersect_by_rank(&predicate))
         }))
     }
@@ -270,6 +274,7 @@ impl LayoutReader for ExtensionReader {
         }
 
         let expr = expr.clone();
+
         Ok(async move { values.await?.apply_bound(&expr) }.boxed())
     }
 }
@@ -290,6 +295,7 @@ pub(super) fn rebind_to_storage(
             if !node.is_root() {
                 return Ok(Transformed::no(node));
             }
+
             Ok(Transformed {
                 value: packed.clone(),
                 order: TraversalOrder::Skip,

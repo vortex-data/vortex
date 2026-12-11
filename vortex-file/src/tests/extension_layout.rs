@@ -200,65 +200,59 @@ async fn test_extension_layout_policy(
     Ok(())
 }
 
-#[rstest]
-#[case::whole_value(point(), None, None)]
-#[case::field(get_item("x", ext_storage(point())), None, Some(vec![Some(1), None, Some(3)]))]
-#[case::storage_filter(
-    get_item("x", ext_storage(point())),
-    Some(gt(get_item("x", ext_storage(point())), lit(2i32))),
-    Some(vec![Some(3)]),
-)]
-#[case::null_filter(
-    get_item("x", ext_storage(point())),
-    Some(is_not_null(point())),
-    Some(vec![Some(1), Some(3)]),
-)]
-#[case::whole_value_filter(
-    get_item("x", ext_storage(point())),
-    Some(gt(
-        get_item("x", ext_storage(fill_null(point(), lit(fallback_point()?)))),
-        lit(2i32),
-    )),
-    Some(vec![None, Some(3)]),
-)]
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
-async fn test_nullable_extension_layout_scans(
-    #[case] projection: Expression,
-    #[case] filter: Option<Expression>,
-    #[case] expected_field: Option<Vec<Option<i32>>>,
-) -> VortexResult<()> {
+async fn test_nullable_extension_layout_scans() -> VortexResult<()> {
     let session = session(true, true)?;
     let points = points(Validity::from_iter([true, false, true]))?;
     let file = write_points(&session, points.clone()).await?;
-    let expected = expected_field.map_or(points, |field| {
-        PrimitiveArray::from_option_iter(field).into_array()
-    });
+    let field_x = get_item("x", ext_storage(point()));
 
-    assert_classic_and_v2_scan(&session, &file, projection, filter, expected).await
-}
-
-#[tokio::test]
-#[cfg_attr(miri, ignore)]
-async fn test_nullable_extension_layout_mixed_projection() -> VortexResult<()> {
-    let session = session(true, true)?;
-    let points = points(Validity::from_iter([true, false, true]))?;
-    let file = write_points(&session, points.clone()).await?;
-    let projection = pack(
-        [
-            ("point", point()),
-            ("x", get_item("x", ext_storage(point()))),
-        ],
-        Nullability::NonNullable,
-    );
-    let expected = StructArray::try_from_iter([
-        ("point", points),
+    let cases = [
+        (point(), None, points.clone()),
         (
-            "x",
+            field_x.clone(),
+            None,
             PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)]).into_array(),
         ),
-    ])?
-    .into_array();
+        (
+            field_x.clone(),
+            Some(gt(field_x.clone(), lit(2i32))),
+            PrimitiveArray::from_option_iter([Some(3i32)]).into_array(),
+        ),
+        (
+            field_x.clone(),
+            Some(is_not_null(point())),
+            PrimitiveArray::from_option_iter([Some(1i32), Some(3)]).into_array(),
+        ),
+        (
+            field_x.clone(),
+            Some(gt(
+                get_item("x", ext_storage(fill_null(point(), lit(fallback_point()?)))),
+                lit(2i32),
+            )),
+            PrimitiveArray::from_option_iter([None, Some(3i32)]).into_array(),
+        ),
+        (
+            pack(
+                [("point", point()), ("x", field_x)],
+                Nullability::NonNullable,
+            ),
+            None,
+            StructArray::try_from_iter([
+                ("point", points),
+                (
+                    "x",
+                    PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)]).into_array(),
+                ),
+            ])?
+            .into_array(),
+        ),
+    ];
 
-    assert_classic_and_v2_scan(&session, &file, projection, None, expected).await
+    for (projection, filter, expected) in cases {
+        assert_classic_and_v2_scan(&session, &file, projection, filter, expected).await?;
+    }
+
+    Ok(())
 }
