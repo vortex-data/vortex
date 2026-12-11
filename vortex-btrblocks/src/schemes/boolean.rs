@@ -29,7 +29,6 @@ use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_pivco::ByteOptions;
-use vortex_pivco::DEFAULT_BLOCK_SIZE;
 use vortex_pivco::Pivco;
 use vortex_pivco::estimate_byte_compressed_bits;
 use vortex_pivco::pivco_id;
@@ -258,6 +257,9 @@ impl Scheme for BoolSparseScheme {
     }
 }
 
+/// Block size for [`BoolPivcoScheme`] (`8,192` rows = `1,024` bitmap bytes = 32 rANS stripes),
+/// matching DataFusion's default 8,192-row batch size so sliced scans never decode a block twice.
+const PIVCO_BOOL_BLOCK_SIZE: usize = 8_192;
 /// Minimum boolean length for [`BoolPivcoScheme`]; shorter bitmaps stay with lighter schemes.
 const PIVCO_BOOL_MIN_LEN: usize = 1024;
 /// Minimum compression ratio over raw 1-bit bitpacking (`>= 10%` savings) required for
@@ -303,15 +305,29 @@ impl Scheme for BoolPivcoScheme {
         if true_count == 0 || false_count == 0 {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         }
+        // `pivco` PHA is a memoryless byte-level Bernoulli model (no cross-byte run model).
+        // When minority bits cluster into multi-row runs (`avg minority run >= 1.5`), yield to
+        // `BoolRunEndScheme` whose `ends` child compresses recursively via Delta/Sequence/FoR.
+        let n_minor = true_count.min(false_count);
+        let bits = data
+            .array()
+            .as_opt::<Bool>()
+            .vortex_expect("boolean input")
+            .to_bit_buffer();
+        let runs = u64::try_from(bool_run_count(&bits)).unwrap_or(u64::MAX);
+        if runs.saturating_mul(3) <= n_minor.saturating_mul(4) {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
         let mut counts = [0u64; 256];
         counts[0] = false_count;
         counts[1] = true_count;
-        let opts = ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE);
-        let Ok((bits, _)) = estimate_byte_compressed_bits(&counts, len, DEFAULT_BLOCK_SIZE, opts)
+        let opts = ByteOptions::pha().with_block_size(PIVCO_BOOL_BLOCK_SIZE);
+        let Ok((bits, _)) =
+            estimate_byte_compressed_bits(&counts, len, PIVCO_BOOL_BLOCK_SIZE, opts)
         else {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         };
-        let num_blocks = len.div_ceil(DEFAULT_BLOCK_SIZE);
+        let num_blocks = len.div_ceil(PIVCO_BOOL_BLOCK_SIZE);
         let est_bytes =
             bits.div_ceil(8) + (num_blocks + 1) * 4 + PIVCO_BOOL_METADATA_OVERHEAD_BYTES;
         let nbytes = data.array().nbytes();
@@ -329,7 +345,8 @@ impl Scheme for BoolPivcoScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let array = data.array().as_opt::<Bool>().vortex_expect("boolean input");
-        let encoded = Pivco::encode_bool(array, exec_ctx)?;
+        let opts = ByteOptions::pha().with_block_size(PIVCO_BOOL_BLOCK_SIZE);
+        let encoded = Pivco::encode_bool_with_options(array, opts, exec_ctx)?;
         Ok(Encoded::leaf(encoded.into_array()))
     }
 }
@@ -348,7 +365,6 @@ mod tests {
     use vortex_pivco::Pivco;
     use vortex_sparse::Sparse;
 
-    use super::BoolPivcoScheme;
     use super::BoolRunEndScheme;
     use super::BoolSparseScheme;
     use super::runend_bytes_per_run;
@@ -388,7 +404,6 @@ mod tests {
         let input = BoolArray::from_iter((0..65_536).map(|i| i % 22 == 0)).into_array();
         let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
             .unrestricted()
-            .exclude_schemes([BoolPivcoScheme.id()])
             .build();
 
         let compressed = compressor.compress(&input, &mut ctx)?;
@@ -496,6 +511,7 @@ mod tests {
         // 4.55% scattered exceptions: 8,192 B raw, ~5,962 B BoolSparse, ~2,720 B BoolPivco (PHA).
         let scattered = BoolArray::from_iter((0..65_536).map(|i| i % 22 == 0)).into_array();
         let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+            .with_compact()
             .unrestricted()
             .build();
 
@@ -540,6 +556,17 @@ mod tests {
         let compressed_bal = compressor.compress(&balanced, &mut ctx)?;
         assert!(!compressed_bal.is::<Pivco>());
         assert_arrays_eq!(compressed_bal, balanced, &mut ctx);
+
+        // Periodic/run-heavy sparse bitmap (5% true in runs of 8, like Cartesian-product tables)
+        // yields to BoolRunEndScheme rather than paying memoryless rANS overhead.
+        let run_heavy = BoolArray::from_iter((0..65_536).map(|i| (i % 160) < 8)).into_array();
+        let compressed_runs = compressor.compress(&run_heavy, &mut ctx)?;
+        assert!(
+            compressed_runs.is::<RunEnd>(),
+            "expected RunEnd on run-heavy sparse bools, got {}",
+            compressed_runs.encoding_id()
+        );
+        assert_arrays_eq!(compressed_runs, run_heavy, &mut ctx);
         Ok(())
     }
 }

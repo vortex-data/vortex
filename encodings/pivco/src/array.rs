@@ -16,7 +16,6 @@ use pivco::ByteDecoder;
 use pivco::ByteOptions;
 use pivco::BytePredicate;
 use pivco::BytesView;
-use pivco::DecodeWorkspace;
 use pivco::EncodedBytes;
 use pivco::MAX_BYTE_BLOCK_SIZE;
 use pivco::PivcoTree;
@@ -676,13 +675,7 @@ impl PivcoData {
         if len == 0 {
             return Ok(Some(BitBuffer::new(ByteBuffer::empty(), 0)));
         }
-        let bits = self.with_view(|view| {
-            let mut ws = DecodeWorkspace::for_tree(&self.tree, self.block_size);
-            let mut out = vec![0u8; view.len().div_ceil(8)];
-            view.evaluate_predicate_into(pred, &mut ws, &mut out)
-                .map_err(map_pivco_err)?;
-            Ok(out)
-        })?;
+        let bits = self.with_view(|view| view.evaluate_predicate(pred).map_err(map_pivco_err))?;
         Ok(Some(BitBuffer::new_with_offset(
             ByteBuffer::from(bits),
             len,
