@@ -155,7 +155,8 @@ __device__ void scatter_batches(const uint32_t *input,
         const uint32_t word = __shfl_sync(FULL_MASK, bits, word_lane);
         const unsigned shift = 4 * (lane % 8);
         const unsigned keep = (word >> shift) & 15;
-        unsigned slot = __shfl_sync(FULL_MASK, before, word_lane) - start + __popc(word & ((1u << shift) - 1));
+        unsigned slot =
+            __shfl_sync(FULL_MASK, before, word_lane) - start + __popc(word & ((1u << shift) - 1));
         const uint64_t row = first + 4 * lane;
         uint4 v;
         // Masked-off payloads may be uninitialized. A full nibble also proves all four
