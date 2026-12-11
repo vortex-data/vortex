@@ -123,6 +123,7 @@ mod tests {
     use super::i32_offsets_from_lengths;
     use crate::CudaSession;
 
+    /// Checks that negative lengths and overflowing intermediate offsets are rejected.
     #[crate::test]
     async fn test_i32_offsets_from_lengths_rejects_invalid_lengths() -> VortexResult<()> {
         let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;

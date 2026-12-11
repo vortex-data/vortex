@@ -4,8 +4,8 @@
 use super::*;
 use crate::CudaSession;
 
+/// Builds signed inputs whose prefix sums wrap at different positions in successive tiles.
 fn signed_values(len: usize) -> Vec<i32> {
-    // Start below i32::MIN, then cross 2^32 repeatedly with a period that doesn't divide TILE.
     [i32::MIN, -1, i32::MAX, i32::MAX, 7, -3, 42]
         .into_iter()
         .cycle()
@@ -13,12 +13,14 @@ fn signed_values(len: usize) -> Vec<i32> {
         .collect()
 }
 
+/// Copies a scan fixture to device memory on the test stream.
 fn upload(input: &[i32], ctx: &CudaExecutionCtx) -> VortexResult<CudaSlice<i32>> {
     ctx.stream()
         .clone_htod(input)
         .map_err(|e| vortex_err!("Uploading scan input: {e}"))
 }
 
+/// Compares each device prefix with the low 32 bits of the CPU reference sum.
 fn check_output(
     input: &[i32],
     output: &CudaSlice<i32>,
@@ -42,6 +44,7 @@ fn check_output(
     Ok(())
 }
 
+/// Checks empty inputs, scan size boundaries, and a slice not aligned for vector loads.
 #[crate::test]
 fn test_scan_boundaries() -> VortexResult<()> {
     let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
@@ -79,6 +82,7 @@ fn test_scan_boundaries() -> VortexResult<()> {
     Ok(())
 }
 
+/// Checks that a prefix carries across more than one level of tile totals.
 #[crate::test]
 fn test_scan_multilevel() -> VortexResult<()> {
     let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
@@ -89,6 +93,7 @@ fn test_scan_multilevel() -> VortexResult<()> {
     check_output(&values, &output, &ctx)
 }
 
+/// Checks sweep prefixes when a predecessor has not published its tile sum.
 #[crate::test]
 fn test_sweep_forced_help() -> VortexResult<()> {
     let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
@@ -113,6 +118,7 @@ fn test_sweep_forced_help() -> VortexResult<()> {
     Ok(())
 }
 
+/// Checks that each scan result can be read on the other stream without an explicit wait.
 #[crate::test]
 fn test_scan_independent_streams() -> VortexResult<()> {
     let mut first = CudaSession::create_execution_ctx(&crate::cuda_session())?;
