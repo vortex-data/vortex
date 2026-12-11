@@ -1,17 +1,60 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Stable filtering with packed, least-significant-bit-first masks.
+//! Copies fixed-width records selected by a packed mask, preserving input order.
+//!
+//! A single tile scatters directly. With multiple tiles, each tile's output starts after all
+//! records selected by earlier tiles. The kernels in `kernels/src/packed_filter.cu` find that
+//! offset by summing earlier tile counts for bounded four-byte inputs, or by scanning groups
+//! of tile counts for the general case.
+//!
+//! Example: starting at bit 1 of `0b0001_0100`, the records `[10, 20, 30, 40]` see bits
+//! `[0, 1, 0, 1]` (least-significant bit first). The filter writes `[20, 40]` and leaves any
+//! remaining output slots untouched.
 
-#[path = "embedded.rs"]
-mod backend;
+use vortex::dtype::i256;
+use vortex::error::VortexError;
+use vortex::error::VortexResult;
+use vortex::error::vortex_bail;
+use vortex::error::vortex_ensure;
+use vortex::error::vortex_ensure_eq;
+use vortex::error::vortex_err;
+use vortex_cuda_driver::CudaSlice;
+use vortex_cuda_driver::CudaView;
+use vortex_cuda_driver::DevicePtr;
+use vortex_cuda_driver::DevicePtrMut;
+use vortex_cuda_driver::DeviceRepr;
+use vortex_cuda_driver::DeviceSlice;
+use vortex_cuda_driver::LaunchConfig;
+use vortex_cuda_driver::PushKernelArg;
 
-pub use backend::FilterElement;
-pub use backend::FilterPlan;
-#[cfg(any(test, feature = "_test-harness"))]
-pub use backend::FilterScratch;
+use crate::CudaExecutionCtx;
+use crate::CudaReadGuards;
+use crate::kernel::checked_grid_dim_x;
 
-// Keep the supported payloads identical for both backends.
+// Each counting thread handles one 32-bit mask word in packed_filter.cu.
+const THREADS_PER_BLOCK: u32 = 256;
+const WARPS_PER_BLOCK: u32 = THREADS_PER_BLOCK / 32;
+const ROWS_PER_TILE: usize = THREADS_PER_BLOCK as usize * 32;
+const ROWS_PER_BOUNDED_TILE: usize = 32 * 32;
+// The last scatter block reads at most four preceding counts per thread.
+const MAX_BOUNDED_TILES: usize = 1025;
+
+#[repr(C)]
+struct PackedMask {
+    data: u64,
+    bytes: u64,
+    shift: u32,
+    _padding: u32,
+}
+
+// SAFETY: Matches the device Mask parameter, including the tail padding. Its device address
+// is protected by a read guard until both count and scatter have been enqueued.
+unsafe impl DeviceRepr for PackedMask {}
+
+/// A fixed-width device payload supported by packed-mask filtering.
+pub trait FilterElement: DeviceRepr + Copy + 'static {}
+
 impl FilterElement for u8 {}
 impl FilterElement for i8 {}
 impl FilterElement for u16 {}
@@ -23,7 +66,621 @@ impl FilterElement for i64 {}
 impl FilterElement for f32 {}
 impl FilterElement for f64 {}
 impl FilterElement for i128 {}
-impl FilterElement for vortex::dtype::i256 {}
+impl FilterElement for i256 {}
+
+/// The shape of a stable packed-mask filter for a fixed input length and record width.
+pub struct FilterPlan {
+    len: usize,
+    record_width: usize,
+    num_tiles: u32,
+    scratch_entries: usize,
+    reread_tile_counts: bool,
+    scatter_kernel: &'static str,
+}
+
+/// Reusable device storage for tile counts or prefix levels.
+pub struct FilterScratch {
+    levels: Option<CudaSlice<u64>>,
+}
+
+impl FilterPlan {
+    /// Plans a filter for `len` records of type `T` without reading the mask.
+    ///
+    /// A single tile needs no scratch. Larger four-byte inputs can use one count per tile while
+    /// rereading earlier counts is cheap; other multi-tile plans reserve space for each scan level.
+    pub fn new<T: FilterElement>(len: usize) -> VortexResult<Self> {
+        let record_width = size_of::<T>();
+        let reread_tile_counts = record_width == 4
+            && len > ROWS_PER_TILE
+            && len <= MAX_BOUNDED_TILES * ROWS_PER_BOUNDED_TILE;
+        let scatter_kernel = match record_width {
+            1 => "scatter_1",
+            2 => "scatter_2",
+            4 if reread_tile_counts => "bounded_scatter_4",
+            4 if len > ROWS_PER_TILE => "hierarchical_scatter_4",
+            4 => "scatter_4",
+            8 => "scatter_8",
+            16 => "scatter_16",
+            32 => "scatter_32",
+            _ => vortex_bail!("Unsupported packed filter record width: {record_width}"),
+        };
+        let rows_per_tile = if reread_tile_counts {
+            ROWS_PER_BOUNDED_TILE
+        } else {
+            ROWS_PER_TILE
+        };
+        let num_tiles = checked_grid_dim_x(len.div_ceil(rows_per_tile))?;
+        let scratch_entries = if reread_tile_counts {
+            num_tiles as usize
+        } else {
+            let mut entries = 0;
+            let mut level_len = num_tiles;
+            while level_len > 1 {
+                entries += level_len as usize;
+                level_len = level_len.div_ceil(THREADS_PER_BLOCK);
+            }
+            entries
+        };
+        Ok(Self {
+            len,
+            record_width,
+            num_tiles,
+            scratch_entries,
+            reread_tile_counts,
+            scatter_kernel,
+        })
+    }
+
+    /// Allocates reusable scratch on `ctx`; empty and single-tile plans need none.
+    ///
+    /// Scratch can serve another plan in the same context if it has enough `u64` entries.
+    /// A longer input need not require more entries: switching away from rereading counts
+    /// also switches to larger tiles.
+    pub fn allocate(&self, ctx: &CudaExecutionCtx) -> VortexResult<FilterScratch> {
+        let levels = (self.scratch_entries != 0)
+            .then(|| ctx.device_alloc::<u64>(self.scratch_entries))
+            .transpose()?;
+        Ok(FilterScratch { levels })
+    }
+
+    /// Copies selected records in order to the start of `output`, leaving its tail untouched.
+    ///
+    /// Bit `bit_offset + i` selects input row `i`. The input must match the planned length
+    /// and record width. The passes run on `ctx`'s stream; tracked accesses on other streams
+    /// wait for them without a host-side synchronization.
+    ///
+    /// # Safety
+    ///
+    /// `output` must hold at least as many records as there are set bits in the mask window.
+    /// The mask bytes (including leading bytes of a shifted word) and selected inputs must be
+    /// initialized. All buffers must belong to `ctx`'s CUDA context. During execution, the
+    /// mask and input must remain unchanged and
+    /// not alias either writable buffer. Accesses not managed by the driver must be ordered
+    /// with respect to the enqueued work.
+    pub unsafe fn enqueue<T: FilterElement>(
+        &self,
+        ctx: &mut CudaExecutionCtx,
+        input: CudaView<'_, T>,
+        mask: CudaView<'_, u8>,
+        bit_offset: usize,
+        output: &mut CudaSlice<T>,
+        scratch: &mut FilterScratch,
+    ) -> VortexResult<()> {
+        vortex_ensure_eq!(self.record_width, size_of::<T>());
+        vortex_ensure_eq!(input.len(), self.len);
+        let end_bit = bit_offset
+            .checked_add(self.len)
+            .ok_or_else(|| vortex_err!("Packed filter mask bit range overflows"))?;
+        let end_byte = end_bit.div_ceil(8);
+        vortex_ensure!(end_byte <= mask.len(), "Packed filter mask is too short");
+        if self.len == 0 {
+            return Ok(());
+        }
+
+        let stream = ctx.stream().clone();
+        let context = stream.context().cu_ctx();
+        vortex_ensure!(
+            input.stream().context().cu_ctx() == context
+                && mask.stream().context().cu_ctx() == context
+                && output.context().cu_ctx() == context,
+            "Packed filter buffers belong to a different CUDA context"
+        );
+        // Unlike tracked slice arguments, pointers embedded in a struct or passed as scalars
+        // need explicit guards. Track scratch once across all its writes and the final read.
+        let mut guards = CudaReadGuards::with_capacity(3);
+        let levels_ptr = if self.scratch_entries == 0 {
+            0
+        } else {
+            let levels = scratch
+                .levels
+                .as_mut()
+                .filter(|levels| levels.len() >= self.scratch_entries)
+                .ok_or_else(|| {
+                    vortex_err!("Packed filter scratch needs {} u64s", self.scratch_entries)
+                })?;
+            vortex_ensure!(
+                levels.context().cu_ctx() == context,
+                "Packed filter scratch context mismatch"
+            );
+            let (ptr, guard) = levels
+                .device_ptr_mut(&stream)
+                .map_err(VortexError::external)?;
+            guards.push(guard);
+            ptr
+        };
+        let (input_ptr, guard) = input.device_ptr(&stream).map_err(VortexError::external)?;
+        guards.push(guard);
+        let alignment = size_of::<T>().min(16) as u64;
+        vortex_ensure!(
+            input_ptr.is_multiple_of(alignment)
+                && output.device_address().is_multiple_of(alignment),
+            "Packed filter payloads require {alignment}-byte alignment"
+        );
+        // Skip whole words, not bytes, to preserve aligned 32-bit loads for shifted masks.
+        let window = mask.slice(bit_offset / 32 * 4..end_byte);
+        let (data, guard) = window
+            .into_device_ptr(&stream)
+            .map_err(VortexError::external)?;
+        guards.push(guard);
+        let mask_arg = PackedMask {
+            data,
+            bytes: window.len() as u64,
+            shift: u32::try_from(bit_offset % 32)?,
+            _padding: 0,
+        };
+        // SAFETY: The checked views cover the plan, and the caller guarantees output capacity.
+        // Finish the pointer guards even if a later launch fails after an earlier one succeeds.
+        let launch_result =
+            unsafe { self.launch_tiles(ctx, mask_arg, input_ptr, output, levels_ptr) };
+        guards.finish_after(launch_result, "packed filter buffers")
+    }
+
+    /// Enqueues the count, scan, and scatter passes needed by this plan on one stream.
+    ///
+    /// A single tile starts at slot zero and needs only scatter. With multiple tiles, scatter
+    /// either sums the earlier counts directly or uses the scanned counts. In the latter case,
+    /// adding the prefix from each scan level gives the tile's first output slot.
+    ///
+    /// # Safety
+    ///
+    /// The pointers must refer to the validated input, mask window, and scratch for this plan
+    /// under the buffer and ordering requirements of [`Self::enqueue`]. Their stream guards
+    /// must cover every launch, including launches queued before an error.
+    unsafe fn launch_tiles<T: FilterElement>(
+        &self,
+        ctx: &mut CudaExecutionCtx,
+        mask_arg: PackedMask,
+        input_ptr: u64,
+        output: &mut CudaSlice<T>,
+        levels_ptr: u64,
+    ) -> VortexResult<()> {
+        let len = self.len as u64;
+        if self.num_tiles > 1 {
+            let (count_kernel, num_blocks) = if self.reread_tile_counts {
+                ("bounded_count", self.num_tiles.div_ceil(WARPS_PER_BLOCK))
+            } else {
+                ("count", self.num_tiles)
+            };
+            let count = ctx.load_function_with_suffixes("packed_filter", &[count_kernel])?;
+            ctx.launch_kernel_config(&count, tile_launch_config(num_blocks), self.len, |args| {
+                args.arg(&mask_arg).arg(&len).arg(&levels_ptr);
+            })?;
+            if !self.reread_tile_counts {
+                let scan = ctx.load_function_with_suffixes("packed_filter", &["scan"])?;
+                let mut level_start = 0u64;
+                let mut level_len = self.num_tiles;
+                while level_len > 1 {
+                    let num_groups = level_len.div_ceil(THREADS_PER_BLOCK);
+                    ctx.launch_kernel_config(
+                        &scan,
+                        tile_launch_config(num_groups),
+                        level_len as usize,
+                        |args| {
+                            args.arg(&levels_ptr).arg(&level_start).arg(&level_len);
+                        },
+                    )?;
+                    level_start += u64::from(level_len);
+                    level_len = num_groups;
+                }
+            }
+        }
+        let scatter = ctx.load_function_with_suffixes("packed_filter", &[self.scatter_kernel])?;
+        ctx.launch_kernel_config(
+            &scatter,
+            tile_launch_config(self.num_tiles),
+            self.len,
+            |args| {
+                args.arg(&mask_arg)
+                    .arg(&len)
+                    .arg(&input_ptr)
+                    .arg(output)
+                    .arg(&levels_ptr);
+            },
+        )
+    }
+}
+
+/// Configures a one-dimensional grid of 256-thread blocks for the packed filter kernels.
+///
+/// `num_blocks` is at most the tile count checked during planning. The kernels declare their
+/// shared storage statically, so none of these launches request dynamic shared memory.
+fn tile_launch_config(num_blocks: u32) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (num_blocks, 1, 1),
+        block_dim: (THREADS_PER_BLOCK, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    //! Stable filtering, output bounds, and stream lifetimes through the shared filter API.
+
+    use std::fmt::Debug;
+    use std::sync::Arc;
+
+    use rstest::rstest;
+    use vortex::dtype::i256;
+    use vortex::error::VortexError;
+    use vortex::error::VortexResult;
+    use vortex_cuda_driver::CudaSlice;
+    use vortex_cuda_driver::CudaView;
+    use vortex_cuda_driver::DeviceRepr;
+    use vortex_cuda_driver::sys::CUevent_flags;
+
+    use super::FilterElement;
+    use super::FilterPlan;
+    use super::FilterScratch;
+    use crate::CudaExecutionCtx;
+    use crate::CudaKernelEvents;
+    use crate::CudaSession;
+    use crate::LaunchStrategy;
+
+    const WARP_ROWS: usize = 32 * 32;
+    const TILE_ROWS: usize = 256 * 32;
+    // One full warp beyond the bounded four-byte route.
+    const FULL_END_LEN: usize = 1026 * WARP_ROWS;
+    const SENTINEL: u32 = u32::MAX;
+
+    /// Uploads a typed fixture on its owner's stream.
+    ///
+    /// Copy into a typed allocation so wide records such as `i256` need no `ValidAsZeroBits` bound.
+    /// The tracked copy also orders a subsequent read on the launch stream.
+    fn upload<T: DeviceRepr + Send + Sync + 'static>(
+        ctx: &CudaExecutionCtx,
+        values: &[T],
+    ) -> VortexResult<CudaSlice<T>> {
+        let mut device = ctx.device_alloc(values.len())?;
+        ctx.stream()
+            .memcpy_htod_borrowed(values, &mut device)
+            .map_err(VortexError::external)?;
+        Ok(device)
+    }
+
+    /// Checks a device filter against the rows selected in order by a host predicate.
+    ///
+    /// Bits outside the mask window stay set and unused output slots must retain `sentinel`.
+    /// Upload, launch, and readback use different streams; dropping the inputs and scratch before
+    /// readback exercises their tracked lifetimes without an intervening host wait.
+    fn check_filter<T: FilterElement + Send + Sync + Eq + Debug>(
+        values: &[T],
+        input_prefix: usize,
+        (byte_prefix, bit_offset): (usize, usize),
+        sentinel: T,
+        capacity: usize,
+        scratch_rows: usize,
+        keep: impl Fn(usize) -> bool,
+    ) -> VortexResult<()> {
+        let rows = &values[input_prefix..];
+        let len = rows.len();
+
+        let mut packed = vec![0xffu8; byte_prefix + (bit_offset + len).div_ceil(8)];
+        let mut expected = Vec::new();
+        for (row, &value) in rows.iter().enumerate() {
+            if keep(row) {
+                expected.push(value);
+            } else {
+                let bit = bit_offset + row;
+                packed[byte_prefix + bit / 8] &= !(1 << (bit % 8));
+            }
+        }
+        assert!(expected.len() <= capacity);
+        expected.resize(capacity, sentinel);
+
+        let owner = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let mut launch = owner.fork()?;
+        assert_ne!(owner.stream().cu_stream(), launch.stream().cu_stream());
+        let reader = owner
+            .stream()
+            .context()
+            .new_stream()
+            .map_err(VortexError::external)?;
+        let input = upload(&owner, values)?;
+        let mask = upload(&owner, &packed)?;
+        let mut output = upload(&owner, &vec![sentinel; capacity])?;
+        let plan = FilterPlan::new::<T>(len)?;
+        let mut scratch = FilterPlan::new::<T>(scratch_rows)?.allocate(&owner)?;
+        // SAFETY: The mask covers exactly the requested bit range (up to byte rounding), and
+        // its popcount fits in output. The buffers are distinct, in the same context, and all
+        // cross-stream accesses, including frees, go through the driver.
+        unsafe {
+            plan.enqueue(
+                &mut launch,
+                input.slice(input_prefix..),
+                mask.slice(byte_prefix..),
+                bit_offset,
+                &mut output,
+                &mut scratch,
+            )?;
+        }
+        drop(scratch);
+        drop(input);
+        drop(mask);
+
+        if capacity == 0 {
+            // There is no address to copy from. Surface any asynchronous fault from a stray write.
+            return launch.stream().synchronize().map_err(VortexError::external);
+        }
+        // Read on a third stream: neither the launch nor the frees on the owner stream are a fence here.
+        let actual = reader.clone_dtoh(&output).map_err(VortexError::external)?;
+        assert_eq!(actual.len(), expected.len());
+        for (slot, (got, want)) in actual.into_iter().zip(expected).enumerate() {
+            assert_eq!(got, want, "output slot {slot}, bit offset {bit_offset}");
+        }
+        Ok(())
+    }
+
+    /// Checks a mask view that starts one byte into its allocation.
+    ///
+    /// Each input value is its row index, so a misplaced selection or carry is visible in the
+    /// output. The view ends at the last required byte, even when the last word is incomplete.
+    fn check_unaligned(
+        len: usize,
+        bit_offset: usize,
+        capacity: usize,
+        keep: impl Fn(usize) -> bool,
+    ) -> VortexResult<()> {
+        let values: Vec<_> = (0..u32::try_from(len)?).collect();
+        check_filter(&values, 0, (1, bit_offset), SENTINEL, capacity, len, keep)
+    }
+
+    /// Selects full warps interleaved with sparse ones.
+    ///
+    /// The first full warp follows a partially selected warp, so its contiguous copy must land
+    /// at a compacted, nonzero position rather than at its original row index.
+    fn mixed_warps(row: usize) -> bool {
+        row / WARP_ROWS % 3 == 1 || row.is_multiple_of(5)
+    }
+
+    /// Checks that every supported scatter width preserves complete records.
+    ///
+    /// The mask starts at bit 31 of an aligned word, so each logical word spans two physical ones.
+    /// The last selected row is the first row beyond a single tile. Wide payloads vary in their
+    /// high and low bits, and scratch from a larger plan is reused.
+    #[rstest]
+    #[case::u8(|r| u8::try_from(r % 251).expect("fits a byte"), u8::MAX)]
+    #[case::u16(|r| r, u16::MAX)]
+    #[case::u32(u32::from, u32::MAX)]
+    #[case::u64(|r| u64::from(r) << 32 | u64::from(!r), u64::MAX)]
+    #[case::i128(|r| i128::from(r) << 80 | i128::from(!r), i128::MIN)]
+    #[case::i256(
+        |r| i256::from_parts(u128::from(r) << 80 | u128::from(!r), -1 - i128::from(r)),
+        i256::MIN,
+    )]
+    #[crate::test]
+    fn test_filter_aligned_shift_31_all_widths<T: FilterElement + Send + Sync + Eq + Debug>(
+        #[case] value: fn(u16) -> T,
+        #[case] sentinel: T,
+    ) -> VortexResult<()> {
+        let len = TILE_ROWS + 1;
+        let values: Vec<_> = (0..u16::try_from(len)?).map(value).collect();
+        check_filter(&values, 0, (0, 31), sentinel, len, 4 * TILE_ROWS, |row| {
+            mixed_warps(row) || row == len - 1
+        })
+    }
+
+    /// Checks stable compaction across the four-byte filter's tile boundaries.
+    ///
+    /// The largest bounded grid ends with just three rows here. In the 258-tile grid the
+    /// last row needs both a carry from the first 256
+    /// tiles and a local prefix in the second group. Keeping it makes either missing carry visible.
+    #[rstest]
+    #[case::exact_single_tile(TILE_ROWS, 0)]
+    #[case::last_bounded_tile_grid(1024 * WARP_ROWS + 3, 39)]
+    #[case::ragged_multilevel_grid(257 * TILE_ROWS + 19, 7)]
+    #[crate::test]
+    fn test_filter_u32_at_tile_boundaries(
+        #[case] len: usize,
+        #[case] offset: usize,
+    ) -> VortexResult<()> {
+        check_unaligned(len, offset, len, |row| mixed_warps(row) || row == len - 1)
+    }
+
+    /// Checks a fully selected final warp at the end of exact-size allocations.
+    ///
+    /// Beyond the bounded cutoff the aligned case permits vector copies. Shifting only the source
+    /// or only the compacted destination must prevent an unaligned vector access at the boundary.
+    #[rstest]
+    #[case::aligned(0, 0)]
+    #[case::shifted_source(1, 0)]
+    #[case::shifted_destination(0, 1)]
+    #[crate::test]
+    fn test_filter_full_warp_at_allocation_end(
+        #[case] input_prefix: usize,
+        #[case] drop_first: usize,
+    ) -> VortexResult<()> {
+        let values: Vec<_> = (0..u32::try_from(FULL_END_LEN + input_prefix)?).collect();
+        check_filter(
+            &values,
+            input_prefix,
+            (1, 39),
+            SENTINEL,
+            FULL_END_LEN - drop_first,
+            FULL_END_LEN,
+            |row| row >= drop_first,
+        )
+    }
+
+    /// Checks that mixed batches read only selected payloads.
+    ///
+    /// Every four-bit selection pattern occurs in the first batch and the last nibble is clipped.
+    /// Only selected rows are initialized: the host comparison checks their order, while CUDA
+    /// initcheck can detect a read from a hole even if it leaves no trace in the output.
+    #[crate::test]
+    fn test_filter_initcheck_selected_payload_only() -> VortexResult<()> {
+        let len = FULL_END_LEN + 3;
+        let offset = 39;
+        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let stream = ctx.stream().clone();
+
+        let mut input = ctx.device_alloc::<u32>(len)?;
+        assert_eq!(input.device_address() % 16, 0);
+        let mut packed = vec![0u8; (offset + len).div_ceil(8)];
+        let mut expected = Vec::new();
+
+        let batch = (0..128).filter(|row| (row / 4) & (1 << (row % 4)) != 0);
+        for row in batch.chain([len - 3, len - 1]) {
+            let bit = offset + row;
+            packed[bit / 8] |= 1 << (bit % 8);
+            let value = u32::try_from(row)?;
+            stream
+                .memcpy_htod(&[value], &mut input.slice_mut(row..row + 1))
+                .map_err(VortexError::external)?;
+            expected.push(value);
+        }
+        // Use ordinary HtoD copies so initcheck can track which bytes the fixture initializes.
+        let mask = stream.clone_htod(&packed).map_err(VortexError::external)?;
+        expected.resize(expected.len() + 4, SENTINEL);
+        let mut output = stream
+            .clone_htod(&vec![SENTINEL; expected.len()])
+            .map_err(VortexError::external)?;
+        let plan = FilterPlan::new::<u32>(len)?;
+        let mut scratch = plan.allocate(&ctx)?;
+        // SAFETY: Distinct allocations on this stream; the shifted mask selects only initialized
+        // input, and its popcount fits in output.
+        unsafe {
+            plan.enqueue(
+                &mut ctx,
+                input.as_view(),
+                mask.as_view(),
+                offset,
+                &mut output,
+                &mut scratch,
+            )?;
+        }
+        assert_eq!(
+            stream.clone_dtoh(&output).map_err(VortexError::external)?,
+            expected
+        );
+        Ok(())
+    }
+
+    /// Checks empty input and nonempty masks that select nothing.
+    ///
+    /// The nonempty window is surrounded by set padding bits. None is a row, so even a
+    /// zero-capacity output must be safe. Empty input needs no launch.
+    #[rstest]
+    #[case::shifted_all_false(TILE_ROWS + 1, 37)]
+    #[case::empty_input(0, 0)]
+    #[crate::test]
+    fn test_filter_no_rows(#[case] len: usize, #[case] offset: usize) -> VortexResult<()> {
+        check_unaligned(len, offset, 0, |_| false)
+    }
+
+    /// A two-byte record with byte alignment.
+    ///
+    /// An odd address is valid for this Rust type but not for a two-byte scatter. This lets the
+    /// alignment test reach the device-address check without creating a misaligned Rust view.
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    struct BytePair([u8; 2]);
+
+    // SAFETY: Exactly two bytes, with no padding or invalid bit patterns.
+    unsafe impl DeviceRepr for BytePair {}
+
+    impl FilterElement for BytePair {}
+
+    /// Rejects kernel launches during argument validation tests.
+    ///
+    /// Requesting event flags happens before submission, so a missing guard fails the test without
+    /// allowing a kernel to access an invalid view.
+    #[derive(Debug)]
+    struct NoLaunch;
+
+    impl LaunchStrategy for NoLaunch {
+        /// Rejects the launch before any arguments reach the device.
+        ///
+        /// The executor requests event flags before submission, even when timing is disabled.
+        fn event_flags(&self) -> Option<CUevent_flags> {
+            panic!("invalid filter arguments reached kernel launch")
+        }
+
+        /// Rejects an unexpected completion callback.
+        ///
+        /// Validation failures must not produce either a kernel launch or a timing event.
+        fn on_complete(&self, _: &CudaKernelEvents, _: usize) -> VortexResult<()> {
+            unreachable!("no kernel can have launched")
+        }
+    }
+
+    /// Checks that invalid filter arguments are rejected before device work is submitted.
+    ///
+    /// Each call changes one property of a valid fixture. In particular, the wrong-width plan
+    /// gets its own correctly sized scratch, so a scratch-capacity error cannot mask the mismatch.
+    #[crate::test]
+    fn test_filter_rejects_invalid_arguments_before_launch() -> VortexResult<()> {
+        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?
+            .with_launch_strategy(Arc::new(NoLaunch));
+        let len = TILE_ROWS + 1;
+        let bytes = upload(&ctx, &vec![0u8; 2 * len + 1])?;
+        let pairs = |offset| {
+            // SAFETY: Both views span initialized bytes, and BytePair has alignment one.
+            unsafe { bytes.slice(offset..).transmute::<BytePair>(len) }
+                .expect("input covers both views")
+        };
+        let input = pairs(0);
+        let mask = upload(&ctx, &vec![0u8; len.div_ceil(8)])?;
+        let mut output = upload(&ctx, &vec![BytePair([0xff; 2]); len])?;
+        let plan = FilterPlan::new::<BytePair>(len)?;
+        let mut scratch = plan.allocate(&ctx)?;
+        let mut tiny = FilterPlan::new::<BytePair>(1)?.allocate(&ctx)?;
+        let wrong_width = FilterPlan::new::<u32>(len)?;
+        let mut width_scratch = wrong_width.allocate(&ctx)?;
+
+        let mut enqueue = |plan: &FilterPlan,
+                           input: CudaView<'_, BytePair>,
+                           mask: CudaView<'_, u8>,
+                           scratch: &mut FilterScratch| {
+            // SAFETY: Distinct allocations in one context; output fits every row. Even the
+            // shortened views have full backing storage. NoLaunch forbids device access if a
+            // host guard regresses, including a load through the odd payload address.
+            unsafe { plan.enqueue(&mut ctx, input, mask, 0, &mut output, scratch) }
+        };
+        let full = mask.as_view();
+        let short = mask.slice(..mask.len() - 1);
+        for (result, guard) in [
+            (
+                enqueue(&plan, input, short, &mut scratch),
+                "mask is too short",
+            ),
+            (
+                enqueue(&plan, input.slice(..len - 1), full, &mut scratch),
+                "self.len",
+            ),
+            (enqueue(&plan, input, full, &mut tiny), "scratch"),
+            (enqueue(&plan, pairs(1), full, &mut scratch), "alignment"),
+            (
+                enqueue(&wrong_width, input, full, &mut width_scratch),
+                "self.record_width",
+            ),
+        ] {
+            let error = result.expect_err("invalid arguments must be rejected");
+            assert!(
+                error.to_string().contains(guard),
+                "expected {guard}: {error}"
+            );
+        }
+
+        Ok(())
+    }
+}
