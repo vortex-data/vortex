@@ -199,8 +199,8 @@ impl ZonedLayoutOptions {
     /// nothing.
     ///
     /// No path addresses a stream that is not a column: the validity of a struct, the offsets and
-    /// validity of a list, a zone table, an index, or the codes and values of a dictionary. They
-    /// get the zone maps that their dtype has.
+    /// validity of a list, a zone table, or an index. They get the zone maps that their dtype has.
+    /// The codes and values of a dictionary keep the path of their column.
     ///
     /// A path that no column is written at is ignored, and the write does not report it.
     ///
