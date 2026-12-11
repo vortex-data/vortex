@@ -15,6 +15,7 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::FixedSizeListArray;
+    use vortex_array::arrays::ListArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builtins::ArrayBuiltins;
@@ -40,6 +41,7 @@ mod tests {
     use vortex_functions::between::BetweenOptions;
     use vortex_functions::between::StrictComparison;
     use vortex_functions::expr::between;
+    use vortex_functions::list_contains::ListContains;
     use vortex_json::Json;
     use vortex_session::VortexSession;
     use vortex_temporal::arrays::TemporalArray;
@@ -167,6 +169,51 @@ mod tests {
         };
         let expr = between(root(), root(), root(), options);
         assert_missing_claim(expr, &vector_dtype()?, "between", "Ord");
+
+        Ok(())
+    }
+
+    #[test]
+    fn list_contains_requires_eq() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        vortex_array::initialize(&session);
+        vortex_functions::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+        let elements = Vector::try_new_vector_array(
+            FixedSizeListArray::try_new(
+                buffer![1.0f32, 2.0, 1.0, 3.0, 4.0, 5.0].into_array(),
+                2,
+                Validity::NonNullable,
+                3,
+            )?
+            .into_array(),
+        )?;
+        let list = ListArray::try_new(
+            elements,
+            buffer![0u32, 2, 3].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?
+        .into_array();
+        let needle = Vector::try_new_vector_array(
+            FixedSizeListArray::try_new(
+                buffer![1.0f32, 3.0, 4.0, 6.0].into_array(),
+                2,
+                Validity::NonNullable,
+                2,
+            )?
+            .into_array(),
+        )?;
+
+        assert_execution_paths(
+            &[list, needle],
+            |inputs| {
+                ListContains::try_new(inputs[0].clone(), inputs[1].clone())
+                    .map(IntoArray::into_array)
+            },
+            ExpectedOutcome::Array(BoolArray::from_iter([true, false]).into_array()),
+            &mut ctx,
+        );
 
         Ok(())
     }

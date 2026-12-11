@@ -15,6 +15,7 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnRef;
@@ -156,6 +157,8 @@ impl PreparedSetData {
         normalization: FloatNormalization,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<&'a ElementSet> {
+        self.element_dtype()
+            .require_claim(Claim::Eq, "list_contains")?;
         self.0.sets[normalization.index()]
             .get_or_init(|| ElementSet::try_new(self.list(), normalization, ctx).map_err(Arc::new))
             .as_ref()
@@ -287,7 +290,7 @@ impl PreparedSetData {
                 needle_dtype,
             );
         }
-        Ok(())
+        element_dtype.require_claim(Claim::Eq, "list_contains")
     }
 }
 
