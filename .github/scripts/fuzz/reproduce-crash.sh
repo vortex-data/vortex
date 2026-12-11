@@ -25,7 +25,7 @@ reproduce() {
 }
 
 CRASHES=("$ARTIFACTS"/crash-* "$ARTIFACTS"/leak-* "$ARTIFACTS"/timeout-* "$ARTIFACTS"/oom-*)
-for crash in "${CRASHES[@]:0:21}"; do
+for crash in "${CRASHES[@]:0:50}"; do
   while [ "$(jobs -rp | wc -l)" -ge "${REPRO_JOBS:-1}" ]; do
     wait -n
   done
