@@ -28,6 +28,11 @@ use vortex_compressor::scheme::DescendantExclusion;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_pivco::ByteOptions;
+use vortex_pivco::DEFAULT_BLOCK_SIZE;
+use vortex_pivco::Pivco;
+use vortex_pivco::estimate_byte_compressed_bits;
+use vortex_pivco::pivco_id;
 use vortex_sparse::Sparse;
 use vortex_sparse::SparseExt;
 
@@ -253,6 +258,82 @@ impl Scheme for BoolSparseScheme {
     }
 }
 
+/// Minimum boolean length for [`BoolPivcoScheme`]; shorter bitmaps stay with lighter schemes.
+const PIVCO_BOOL_MIN_LEN: usize = 1024;
+/// Minimum compression ratio over raw 1-bit bitpacking (`>= 10%` savings) required for
+/// [`BoolPivcoScheme`] to engage, avoiding framing overhead on near-balanced bitmaps.
+const PIVCO_BOOL_MIN_RATIO: f64 = 1.10;
+/// Fixed framing overhead (protobuf metadata + 2-leaf tree) per encoded boolean array.
+const PIVCO_BOOL_METADATA_OVERHEAD_BYTES: usize = 24;
+
+/// PIVCO-Huffman adaptive skewed-bitmap compression (`PHA`: sparse minority indices + 32-lane
+/// static Bernoulli byte-rANS) for non-nullable boolean arrays, including validity bitmaps.
+///
+/// Tracks Shannon binary entropy `H(p)` across the `1%–15%` density range where `BoolSparseScheme`
+/// breaks even on `u16`/`u32` exception indices, while decoding straight into a packed `BitBuffer`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct BoolPivcoScheme;
+
+impl Scheme for BoolPivcoScheme {
+    fn scheme_name(&self) -> &'static str {
+        "vortex.bool.pivco"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        canonical.dtype() == &DType::Bool(Nullability::NonNullable)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        vec![pivco_id()]
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        let len = data.array_len();
+        if len < PIVCO_BOOL_MIN_LEN {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+        let stats = data.bool_stats(exec_ctx);
+        let true_count = u64::from(stats.true_count());
+        let false_count = u64::from(stats.value_count()).saturating_sub(true_count);
+        if true_count == 0 || false_count == 0 {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+        let mut counts = [0u64; 256];
+        counts[0] = false_count;
+        counts[1] = true_count;
+        let opts = ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE);
+        let Ok((bits, _)) = estimate_byte_compressed_bits(&counts, len, DEFAULT_BLOCK_SIZE, opts)
+        else {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        };
+        let num_blocks = len.div_ceil(DEFAULT_BLOCK_SIZE);
+        let est_bytes =
+            bits.div_ceil(8) + (num_blocks + 1) * 4 + PIVCO_BOOL_METADATA_OVERHEAD_BYTES;
+        let nbytes = data.array().nbytes();
+        let ratio = nbytes as f64 / est_bytes.max(1) as f64;
+        if ratio < PIVCO_BOOL_MIN_RATIO {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+        CompressionEstimate::Verdict(EstimateVerdict::Ratio(ratio))
+    }
+
+    fn encode(
+        &self,
+        data: &ArrayAndStats,
+        _compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        let array = data.array().as_opt::<Bool>().vortex_expect("boolean input");
+        let encoded = Pivco::encode_bool(array, exec_ctx)?;
+        Ok(Encoded::leaf(encoded.into_array()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -264,8 +345,10 @@ mod tests {
     use vortex_compressor::builtins::IntDictScheme;
     use vortex_compressor::scheme::ChildSelection;
     use vortex_error::VortexResult;
+    use vortex_pivco::Pivco;
     use vortex_sparse::Sparse;
 
+    use super::BoolPivcoScheme;
     use super::BoolRunEndScheme;
     use super::BoolSparseScheme;
     use super::runend_bytes_per_run;
@@ -305,6 +388,7 @@ mod tests {
         let input = BoolArray::from_iter((0..65_536).map(|i| i % 22 == 0)).into_array();
         let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
             .unrestricted()
+            .exclude_schemes([BoolPivcoScheme.id()])
             .build();
 
         let compressed = compressor.compress(&input, &mut ctx)?;
@@ -404,5 +488,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_bool_pivco_beats_sparse_on_scattered_and_skewed_bitmaps() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // 4.55% scattered exceptions: 8,192 B raw, ~5,962 B BoolSparse, ~2,720 B BoolPivco (PHA).
+        let scattered = BoolArray::from_iter((0..65_536).map(|i| i % 22 == 0)).into_array();
+        let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+            .unrestricted()
+            .build();
+
+        let compressed = compressor.compress(&scattered, &mut ctx)?;
+        assert!(
+            compressed.is::<Pivco>(),
+            "expected Pivco to beat Sparse on 4.55% scattered bools, got {}",
+            compressed.encoding_id()
+        );
+        assert!(compressed.nbytes() < 3_500);
+        assert_arrays_eq!(compressed, scattered, &mut ctx);
+
+        // 5% deterministic random validity bitmap (262,144 rows): Sparse skips (> 1.0 b/r),
+        // BoolPivco compresses ~2.7x below raw bitpacking.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let thresh = u64::from(u32::MAX) / 20;
+        let random_5pct = BoolArray::from_iter((0..262_144).map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 32) < thresh
+        }))
+        .into_array();
+        let compressed_5pct = compressor.compress(&random_5pct, &mut ctx)?;
+        assert!(
+            compressed_5pct.is::<Pivco>(),
+            "expected Pivco on 5% random bools, got {}",
+            compressed_5pct.encoding_id()
+        );
+        assert!(compressed_5pct.nbytes() * 2 < random_5pct.nbytes());
+        assert_arrays_eq!(compressed_5pct, random_5pct, &mut ctx);
+
+        // 50/50 balanced random bitmap stays raw bitpacked (BoolPivco skips).
+        let mut s2 = 0x9e37_79b9_7f4a_7c15u64;
+        let balanced = BoolArray::from_iter((0..65_536).map(|_| {
+            s2 = s2
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (s2 >> 63) != 0
+        }))
+        .into_array();
+        let compressed_bal = compressor.compress(&balanced, &mut ctx)?;
+        assert!(!compressed_bal.is::<Pivco>());
+        assert_arrays_eq!(compressed_bal, balanced, &mut ctx);
+        Ok(())
     }
 }

@@ -57,6 +57,8 @@ impl Default for CompressionSession {
         let schemes: Vec<&'static dyn Scheme> = vec![
             &boolean::BoolRunEndScheme,
             &boolean::BoolSparseScheme,
+            // Only where the `unstable` edition permits `vortex.pivco`.
+            &boolean::BoolPivcoScheme,
             ////////////////////////////////////////////////////////////////////////////////////
             // Integer schemes.
             ////////////////////////////////////////////////////////////////////////////////////
