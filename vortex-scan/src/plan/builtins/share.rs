@@ -7,6 +7,7 @@ use std::ops::Range;
 use vortex_array::ArrayRef;
 use vortex_array::EmptyMetadata;
 use vortex_array::IntoArray;
+use vortex_array::arrays::Constant;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -124,7 +125,12 @@ impl PlanVTable for Share {
         let mask = mask.clone();
         let source = WholeSource::new(plan.dtype().clone(), move |whole, cx| {
             let whole = whole.optimize_ctx(cx.session())?;
-            let value = cache.insert(&shared, Shared::new(whole).into_array());
+            let wrapped = if whole.is::<Constant>() || whole.is::<Shared>() {
+                whole
+            } else {
+                Shared::new(whole).into_array()
+            };
+            let value = cache.insert(&shared, wrapped);
             selected_rows(&value, &rows, &mask)
         });
         Ok(Some(compiler.join_with(vec![chain], |_| UNBOUNDED, source)))
