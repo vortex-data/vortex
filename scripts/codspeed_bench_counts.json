@@ -23,7 +23,8 @@
     "alp_compress": 36,
     "alp_fsl_take": 2,
     "alp_rd_take_chunked": 4,
-    "alp_slice_take": 2
+    "alp_slice_take": 2,
+    "float_mult_decode": 5
   },
   "vortex-array": {
     "array_drop": 2,
