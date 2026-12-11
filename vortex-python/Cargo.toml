@@ -40,6 +40,7 @@ glob = { workspace = true }
 itertools = { workspace = true }
 log = { workspace = true }
 memmap2 = { workspace = true }
+moka = { workspace = true, features = ["sync"] }
 object_store = { workspace = true, features = [
     "fs",
     "aws",
