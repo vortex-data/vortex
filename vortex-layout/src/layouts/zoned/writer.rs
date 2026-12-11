@@ -87,14 +87,14 @@ pub struct ZoneMapOptions {
 impl Default for ZoneMapOptions {
     /// The default pruning aggregates in 8,192-row zones.
     fn default() -> Self {
-        Self::with_zone_len(DEFAULT_ZONE_LEN)
+        Self::default_with_zone_len(DEFAULT_ZONE_LEN)
     }
 }
 
 impl ZoneMapOptions {
     /// A zone map of `zone_len`-row zones holding the default pruning aggregates for the dtype of
     /// its column: see [`ZoneMapAggregates::Default`].
-    pub fn with_zone_len(zone_len: NonZeroU32) -> Self {
+    pub fn default_with_zone_len(zone_len: NonZeroU32) -> Self {
         Self {
             zone_len,
             aggregates: ZoneMapAggregates::Default,
@@ -131,8 +131,8 @@ impl ZoneMapOptions {
 ///
 /// A column gets the zone maps of the last [`Self::with_type_zone_maps`] that matches its dtype,
 /// or else the default ones. The default is one zone map of the default pruning aggregates in
-/// 8,192-row zones, unless [`Self::with_zone_len`] or [`Self::with_default_zone_maps`] sets
-/// another. An empty list writes no zone map.
+/// 8,192-row zones, unless [`Self::default_with_zone_len`] or [`Self::with_default_zone_maps`]
+/// sets another. An empty list writes no zone map.
 ///
 /// A zone map stores either the default pruning aggregates for the dtype of its column or exactly
 /// the aggregates it lists: see [`ZoneMapAggregates`]. An aggregate that has no value for any zone
@@ -166,7 +166,7 @@ impl ZoneMapOptions {
 ///     // No zone maps for binary columns.
 ///     .without_type_zone_maps(DType::is_binary)
 ///     // The default aggregates in coarse zones for string columns.
-///     .with_type_zone_maps(DType::is_utf8, [ZoneMapOptions::with_zone_len(zone_len)])
+///     .with_type_zone_maps(DType::is_utf8, [ZoneMapOptions::default_with_zone_len(zone_len)])
 ///     // One coarse zone map holding only the max for floating point columns.
 ///     .with_type_zone_maps(DType::is_float, [max_only]);
 /// ```
@@ -184,15 +184,15 @@ pub struct ZonedLayoutOptions {
 impl Default for ZonedLayoutOptions {
     /// The default pruning aggregates in 8,192-row zones for every column.
     fn default() -> Self {
-        Self::with_zone_len(DEFAULT_ZONE_LEN)
+        Self::default_with_zone_len(DEFAULT_ZONE_LEN)
     }
 }
 
 impl ZonedLayoutOptions {
     /// The default pruning aggregates in `zone_len`-row zones for every column.
-    pub fn with_zone_len(zone_len: NonZeroU32) -> Self {
+    pub fn default_with_zone_len(zone_len: NonZeroU32) -> Self {
         Self {
-            default: vec![ZoneMapOptions::with_zone_len(zone_len)],
+            default: vec![ZoneMapOptions::default_with_zone_len(zone_len)],
             type_overrides: Vec::new(),
             concurrency: NonZeroUsize::new(get_available_parallelism().unwrap_or(1))
                 .unwrap_or(NonZeroUsize::MIN),
@@ -841,7 +841,7 @@ mod tests {
 
     /// Options that write the default zone map of `zone_len`-row zones for every column.
     fn zoned(zone_len: u32) -> ZonedLayoutOptions {
-        ZonedLayoutOptions::with_zone_len(self::zone_len(zone_len))
+        ZonedLayoutOptions::default_with_zone_len(self::zone_len(zone_len))
     }
 
     /// Builds the rows in a range of a test column.
@@ -1034,7 +1034,8 @@ mod tests {
             .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]))
     )]
     fn several_zone_maps_per_column_are_rejected(#[case] ctx: LayoutWriterContext) {
-        let two_zone_maps = [3, 5].map(|rows| ZoneMapOptions::with_zone_len(zone_len(rows)));
+        let two_zone_maps =
+            [3, 5].map(|rows| ZoneMapOptions::default_with_zone_len(zone_len(rows)));
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
@@ -1055,7 +1056,8 @@ mod tests {
     /// column has more of them than a layout holds.
     #[test]
     fn several_zone_maps_write_none_where_no_zoned_layout_is_permitted() -> VortexResult<()> {
-        let two_zone_maps = [3, 5].map(|rows| ZoneMapOptions::with_zone_len(zone_len(rows)));
+        let two_zone_maps =
+            [3, 5].map(|rows| ZoneMapOptions::default_with_zone_len(zone_len(rows)));
         let strategy = ZonedStrategy::new(
             FlatLayoutStrategy::default(),
             FlatLayoutStrategy::default(),
@@ -1120,7 +1122,7 @@ mod tests {
         .into_array();
         let options = zoned(3)
             .without_type_zone_maps(DType::is_utf8)
-            .with_default_zone_maps([ZoneMapOptions::with_zone_len(zone_len(2))]);
+            .with_default_zone_maps([ZoneMapOptions::default_with_zone_len(zone_len(2))]);
         let zoned = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
@@ -1146,7 +1148,7 @@ mod tests {
             ("floats", buffer![1f64, 2., 3., 4., 5., 6.].into_array()),
         ])?
         .into_array();
-        let by_twos = [ZoneMapOptions::with_zone_len(zone_len(2))];
+        let by_twos = [ZoneMapOptions::default_with_zone_len(zone_len(2))];
         let options = ZonedLayoutOptions::empty().with_type_zone_maps(DType::is_float, by_twos);
         let zoned = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
@@ -1171,7 +1173,7 @@ mod tests {
     fn a_zone_map_without_aggregates_is_not_written() -> VortexResult<()> {
         let zone_maps = [
             ZoneMapOptions::new(zone_len(2), []),
-            ZoneMapOptions::with_zone_len(zone_len(3)),
+            ZoneMapOptions::default_with_zone_len(zone_len(3)),
         ];
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),

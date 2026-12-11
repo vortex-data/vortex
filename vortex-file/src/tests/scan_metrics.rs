@@ -60,7 +60,7 @@ async fn scan_file(values: [[i32; 2]; 4]) -> VortexResult<VortexFile> {
         Arc::new(ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(2).unwrap()),
+            ZonedLayoutOptions::default_with_zone_len(NonZeroU32::new(2).unwrap()),
         )),
     );
     let mut buffer = ByteBufferMut::empty();

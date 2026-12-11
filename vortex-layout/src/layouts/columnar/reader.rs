@@ -2538,7 +2538,7 @@ mod tests {
         let zoned = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).unwrap()),
+            ZonedLayoutOptions::default_with_zone_len(NonZeroU32::new(3).unwrap()),
         );
         let strategy = TableStrategy::new(Arc::new(FlatLayoutStrategy::default()), Arc::new(zoned));
         let chunk = |a: [i32; 3], b: [i32; 3]| {

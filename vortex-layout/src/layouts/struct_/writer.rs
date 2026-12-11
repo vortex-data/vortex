@@ -308,7 +308,7 @@ mod tests {
         Arc::new(ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
+            ZonedLayoutOptions::default_with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
         ))
     }
 

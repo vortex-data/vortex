@@ -957,7 +957,7 @@ async fn probing_loads_only_the_index_chunks_its_filter_cannot_prune() -> Vortex
         ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::with_zone_len(
+            ZonedLayoutOptions::default_with_zone_len(
                 NonZeroU32::new(2).ok_or_else(|| vortex_err!("non-zero"))?,
             ),
         ),

@@ -305,7 +305,7 @@ impl WriteStrategyBuilder {
         // A zone is at most `u32::MAX` rows, so a longer row block spans several zones. The legacy
         // `vortex.stats` writer cannot split a block, and fails the write at such a block.
         let zone_len = NonZeroU32::try_from(row_block_size).unwrap_or(NonZeroU32::MAX);
-        let zoned = ZonedLayoutOptions::with_zone_len(zone_len);
+        let zoned = ZonedLayoutOptions::default_with_zone_len(zone_len);
 
         // 2. calculate stats for each row group
         let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());
