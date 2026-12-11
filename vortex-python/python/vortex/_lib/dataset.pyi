@@ -5,6 +5,7 @@ import pyarrow
 
 from . import CosStore, HfStore
 from .arrays import Array
+from .dtype import DType
 from .expr import Expr
 from .store import ObjectStore
 
@@ -13,6 +14,8 @@ class VortexDataset:
     def concurrency(self) -> int | None: ...
     @property
     def file_count(self) -> int: ...
+    @property
+    def dtype(self) -> DType: ...
     def to_array(
         self,
         columns: list[str] | list[int] | None = None,
