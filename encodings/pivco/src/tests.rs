@@ -856,3 +856,92 @@ fn raw_blocks_mixed_with_skewed_blocks() -> VortexResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn test_bool_roundtrip_ops_and_serde() -> VortexResult<()> {
+    use vortex_array::arrays::BoolArray;
+    use vortex_buffer::BitBuffer;
+    let mut ctx = SESSION.create_execution_ctx();
+    let len = 40_000;
+    for nullable in [false, true] {
+        let bits = BitBuffer::from_iter((0..len).map(|i| i % 22 == 0));
+        let validity = if nullable {
+            Validity::from_iter((0..len).map(|i| i % 17 != 0))
+        } else {
+            Validity::NonNullable
+        };
+        let bool_arr = BoolArray::new(bits, validity);
+        let encoded = Pivco::encode_bool(bool_arr.as_view(), &mut ctx)?;
+        let expected = bool_arr.into_array();
+
+        assert_eq!(encoded.dtype(), expected.dtype());
+        if !nullable {
+            assert!(encoded.nbytes() * 2 < expected.nbytes());
+        } else {
+            assert!(encoded.nbytes() < expected.nbytes());
+        }
+        assert_arrays_eq!(encoded.as_array(), expected, &mut ctx);
+
+        // Slice across multiple 16 KiB blocks.
+        let slice_range = 100..25_000;
+        let sliced = encoded.as_array().slice(slice_range.clone())?;
+        assert_arrays_eq!(sliced, expected.slice(slice_range)?, &mut ctx);
+
+        // Scalar access.
+        for idx in [0, 17, 22, 16_384, 39_999] {
+            assert_eq!(
+                encoded.as_array().execute_scalar(idx, &mut ctx)?,
+                expected.execute_scalar(idx, &mut ctx)?
+            );
+        }
+
+        // Sparse filter & take.
+        let mask = Mask::from_iter((0..len).map(|i| i % 97 == 3));
+        assert_arrays_eq!(
+            encoded.as_array().filter(mask.clone())?,
+            expected.filter(mask)?,
+            &mut ctx
+        );
+        let indices =
+            PrimitiveArray::from_iter([0u32, 17, 22, 16_384, 33_000, 39_999]).into_array();
+        assert_arrays_eq!(
+            encoded.as_array().take(indices.clone())?,
+            expected.take(indices)?,
+            &mut ctx
+        );
+
+        // Compare pushdown against bool constants.
+        for rhs_val in [false, true] {
+            let rhs = ConstantArray::new(Scalar::bool(rhs_val, Nullability::NonNullable), len)
+                .into_array();
+            for op in [
+                CompareOperator::Eq,
+                CompareOperator::NotEq,
+                CompareOperator::Lt,
+                CompareOperator::Lte,
+                CompareOperator::Gt,
+                CompareOperator::Gte,
+            ] {
+                assert_arrays_eq!(
+                    encoded
+                        .as_array()
+                        .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?,
+                    expected.compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?,
+                    &mut ctx
+                );
+            }
+        }
+    }
+
+    // Empty and constant edge cases.
+    for bits in [
+        BitBuffer::new(ByteBuffer::empty(), 0),
+        BitBuffer::full(false, 2048),
+        BitBuffer::full(true, 2048),
+    ] {
+        let arr = BoolArray::new(bits, Validity::NonNullable);
+        let enc = Pivco::encode_bool(arr.as_view(), &mut ctx)?;
+        assert_arrays_eq!(enc.as_array(), arr.into_array(), &mut ctx);
+    }
+    Ok(())
+}
