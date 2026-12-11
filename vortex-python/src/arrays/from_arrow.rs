@@ -38,7 +38,6 @@ use crate::arrow::array_data_and_field_from_pyarrow;
 use crate::classes::array_class;
 use crate::classes::chunked_array_class;
 use crate::classes::table_class;
-use crate::dtype::check_arrow_import_dtype;
 use crate::error::PyVortexResult;
 use crate::session::session;
 
@@ -50,8 +49,14 @@ pub(super) fn from_arrow(obj: &Borrowed<'_, '_, PyAny>) -> PyVortexResult<PyArra
         let (data, field) = array_data_and_field_from_pyarrow(obj)?;
         let array = make_array(data);
         let field = field.with_nullable(array.is_nullable());
-        let array = session().arrow().from_arrow_array(array, &field)?;
-        check_arrow_import_dtype(array.dtype())?;
+        let arrow = session().arrow();
+        if !has_ordered_dictionary(&field) {
+            arrow
+                .from_arrow_field(&field)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        }
+
+        let array = arrow.from_arrow_array(array, &field)?;
 
         return Ok(PyArrayRef::from(array));
     }
@@ -257,7 +262,6 @@ impl<I: Iterator<Item = VortexResult<ArrayRef>>> ArrowChunks<I> {
         } else {
             (empty_dtype()?, None)
         };
-        check_arrow_import_dtype(&dtype)?;
 
         let expected = dtype.clone();
         let checked_chunks = chunks.map(move |chunk| {
