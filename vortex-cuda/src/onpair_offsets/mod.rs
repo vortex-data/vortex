@@ -165,7 +165,6 @@ mod tests {
     use rstest::rstest;
     use vortex::array::buffer::BufferHandle;
     use vortex::buffer::buffer;
-
     use vortex::error::VortexResult;
     use vortex::error::vortex_err;
     use vortex_cuda_driver::DeviceRepr;
