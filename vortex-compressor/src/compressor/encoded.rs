@@ -94,7 +94,7 @@ impl CascadingCompressor {
                 self.compress_child(&child.array, compress_ctx, scheme, index, exec_ctx)
             }
             (ChildDecision::Compress, ChildKind::Validity) => Ok(self
-                .compress_bitmap(&child.array, exec_ctx)?
+                .compress_bitmap(&child.array, compress_ctx, exec_ctx)?
                 .unwrap_or(child.array)),
         }
     }

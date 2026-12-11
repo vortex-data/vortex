@@ -24,12 +24,16 @@ use vortex_array::scalar::Scalar;
 use vortex_compressor::builtins::IntDictScheme;
 use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
+use vortex_compressor::scheme::DeferredEstimate;
 use vortex_compressor::scheme::DescendantExclusion;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_sparse::Sparse;
 use vortex_sparse::SparseExt;
+use vortex_strided::StridedXor;
+use vortex_strided::StridedXorArraySlotsExt;
+use vortex_strided::strided_xor_encode;
 
 use crate::ArrayAndStats;
 use crate::Child;
@@ -251,6 +255,202 @@ impl Scheme for BoolSparseScheme {
             },
         ))
     }
+}
+
+/// Common small periodic strides probed on flat 1D boolean arrays when no structural stride hint
+/// is present.
+const BOOL_PROBE_STRIDES: &[usize] = &[2, 3, 4, 7, 8, 12, 16, 24, 32, 60, 64];
+
+/// Maximum number of leading bits inspected by the 1D boolean periodicity probe.
+const BOOL_PROBE_WINDOW: usize = 512;
+
+/// Target bit count for the stride-preserving contiguous trial sample.
+const BOOL_TARGET_SAMPLE_BITS: usize = 32_768;
+
+/// Maximum vertical flip rate for `StridedXorScheme` to run a trial compression.
+const MAX_XOR_FLIP_RATE: f64 = 0.25;
+
+/// Strided vertical XOR encoding for 2D / periodic boolean arrays and validity bitmaps.
+///
+/// Computes `xor[i] = bit[i] ^ bit[i - stride]` and cascades the sparse flip bitmap through
+/// downstream boolean schemes (such as [`BoolSparseScheme`] or [`BoolRunEndScheme`]).
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct StridedXorScheme;
+
+impl Scheme for StridedXorScheme {
+    fn scheme_name(&self) -> &'static str {
+        "vortex.bool.strided_xor"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        matches!(canonical, Canonical::Bool(_))
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        vec![StridedXor.id()]
+    }
+
+    /// Children: xors=0.
+    fn num_children(&self) -> usize {
+        1
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        if compress_ctx.finished_cascading() {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+
+        let bool_array = data.array().as_opt::<Bool>().vortex_expect("boolean input");
+        let Some(stride) = resolve_bool_stride(&bool_array.into_owned(), &compress_ctx) else {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        };
+
+        let scheme = *self;
+        CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
+            move |compressor, data, _threshold, compress_ctx, exec_ctx| {
+                let len = data.array_len();
+                let sample_rows = (BOOL_TARGET_SAMPLE_BITS / stride).clamp(4, 32);
+                let sample_len = (sample_rows * stride).min(len);
+
+                let (sample_array, sample_ctx) = if sample_len < len {
+                    let sliced = data
+                        .array()
+                        .slice(0..sample_len)?
+                        .execute::<Canonical>(exec_ctx)?
+                        .into_array();
+                    (sliced, compress_ctx.with_sampling())
+                } else {
+                    (data.array().clone(), compress_ctx.with_trial())
+                };
+
+                let sample_before = sample_array.nbytes();
+                if sample_before == 0 {
+                    return Ok(EstimateVerdict::Skip);
+                }
+
+                let sample_bool = sample_array.as_::<Bool>().into_owned();
+                let encoded = strided_xor_encode(&sample_bool, stride, 0, exec_ctx)?;
+                let xors_bits = encoded.xors().as_::<Bool>().to_bit_buffer();
+                // Check flip rate after the seed row; skip early if vertical flips are too dense.
+                if xors_bits.len() > stride {
+                    let residual_len = xors_bits.len() - stride;
+                    let flips = xors_bits.count_range(stride, xors_bits.len());
+                    if (flips as f64 / residual_len as f64) >= MAX_XOR_FLIP_RATE {
+                        return Ok(EstimateVerdict::Skip);
+                    }
+                }
+
+                let sample_encoded =
+                    encode_xor_with_stride(&scheme, &sample_bool, stride, exec_ctx)?;
+                let compressed = compressor.compress_encoded(
+                    scheme.id(),
+                    sample_encoded,
+                    &sample_ctx,
+                    exec_ctx,
+                )?;
+                let sample_after = compressed.nbytes();
+                if sample_after == 0 || sample_after >= sample_before {
+                    return Ok(EstimateVerdict::Skip);
+                }
+                Ok(EstimateVerdict::Ratio(
+                    sample_before as f64 / sample_after as f64,
+                ))
+            },
+        )))
+    }
+
+    fn encode(
+        &self,
+        data: &ArrayAndStats,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        let bool_array = data
+            .array()
+            .as_opt::<Bool>()
+            .vortex_expect("boolean input")
+            .into_owned();
+        let Some(stride) = resolve_bool_stride(&bool_array, compress_ctx) else {
+            return Ok(Encoded::leaf(data.array().clone()));
+        };
+        encode_xor_with_stride(self, &bool_array, stride, exec_ctx)
+    }
+}
+
+fn encode_xor_with_stride(
+    scheme: &StridedXorScheme,
+    bool_array: &vortex_array::arrays::BoolArray,
+    stride: usize,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<Encoded> {
+    let encoded = strided_xor_encode(bool_array, stride, 0, exec_ctx)?;
+    let xors = encoded.xors().clone();
+    let validity = bool_array.validity()?;
+    let len = bool_array.len();
+    Ok(Encoded::new(
+        vec![Child::new(scheme, 0, xors)],
+        Vec::new(),
+        move |children, _exec_ctx| {
+            let [xors] = children.compressed()?;
+            let validity = children.validity()?;
+            StridedXor::try_new(xors, stride, 0, 0, len, validity).map(IntoArray::into_array)
+        },
+    )
+    .with_validity(validity))
+}
+
+fn resolve_bool_stride(
+    bool_array: &vortex_array::arrays::BoolArray,
+    compress_ctx: &CompressorContext,
+) -> Option<usize> {
+    let len = bool_array.len();
+    if let Some(hint) = compress_ctx.stride_hint() {
+        return (hint >= 2 && len >= hint.saturating_mul(2)).then_some(hint);
+    }
+
+    if compress_ctx.is_sample()
+        || !compress_ctx.cascade_history().is_empty()
+        || len < BOOL_PROBE_WINDOW * 2
+    {
+        return None;
+    }
+
+    let bits = bool_array.to_bit_buffer();
+    let window = len.min(BOOL_PROBE_WINDOW);
+    let ones = bits.count_range(0, window);
+    let raw_minority = ones.min(window - ones) as f64 / window as f64;
+    let stride1_rate = flip_rate(&bits, window, 1);
+    let baseline = raw_minority.min(stride1_rate);
+
+    let mut best_stride = None;
+    let mut best_rate = (baseline * 0.5).min(0.20);
+    for &stride in BOOL_PROBE_STRIDES {
+        if window < stride * 3 {
+            continue;
+        }
+        let rate = flip_rate(&bits, window, stride);
+        if rate < best_rate {
+            best_rate = rate;
+            best_stride = Some(stride);
+        }
+    }
+    best_stride
+}
+
+fn flip_rate(bits: &vortex_buffer::BitBuffer, window: usize, stride: usize) -> f64 {
+    let count = window.saturating_sub(stride);
+    if count == 0 {
+        return 1.0;
+    }
+    let flips = (stride..window)
+        .filter(|&i| bits.value(i) ^ bits.value(i - stride))
+        .count();
+    flips as f64 / count as f64
 }
 
 #[cfg(test)]

@@ -39,6 +39,8 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
         EditionMember::array(&"vortex.patched.float"),
         EditionMember::array(&"vortex.patched.integer"),
         EditionMember::array(&"vortex.pivco"),
+        EditionMember::array(&"vortex.strided_delta"),
+        EditionMember::array(&"vortex.strided_xor"),
         EditionMember::dtype(&"vortex.duration"),
         EditionMember::dtype(&"vortex.enum"),
         EditionMember::layout(&"vortex.variant"),

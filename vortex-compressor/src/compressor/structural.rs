@@ -27,6 +27,7 @@ use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::primitive::PrimitiveSlots;
 use vortex_array::arrays::varbinview::VarBinViewSlots;
+use vortex_array::match_each_integer_ptype;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -66,9 +67,14 @@ impl CascadingCompressor {
     pub(super) fn compress_bitmap(
         &self,
         bitmap: &ArrayRef,
+        compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let compressed = self.compress(bitmap, exec_ctx)?;
+        let compressed = self.compress_with_ctx(
+            bitmap,
+            compress_ctx.fresh_root_preserving_stride(),
+            exec_ctx,
+        )?;
         let must_replace = !self.allow_constant && bitmap.is::<Constant>();
         Ok((must_replace || compressed.nbytes() < bitmap.nbytes()).then_some(compressed))
     }
@@ -183,19 +189,24 @@ impl CascadingCompressor {
     ) -> VortexResult<ArrayRef> {
         let list_array = list_array.reset_offsets(true, exec_ctx)?;
 
-        let compressed_elems =
-            self.compress_with_ctx(list_array.elements(), compress_ctx.fresh_root(), exec_ctx)?;
+        let list_offsets_primitive = list_array
+            .offsets()
+            .clone()
+            .execute::<PrimitiveArray>(exec_ctx)?
+            .narrow(exec_ctx)?;
+        let elem_stride = detect_uniform_list_stride(&list_offsets_primitive);
+
+        let compressed_elems = self.compress_with_ctx(
+            list_array.elements(),
+            compress_ctx.fresh_root_with_stride(elem_stride),
+            exec_ctx,
+        )?;
 
         // Start from a fresh root context (preserving sampling mode) so root exclusion rules
         // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
         let offset_ctx = compress_ctx
             .fresh_root()
             .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::OFFSETS);
-        let list_offsets_primitive = list_array
-            .offsets()
-            .clone()
-            .execute::<PrimitiveArray>(exec_ctx)?
-            .narrow(exec_ctx)?;
         let compressed_offsets = self.compress_canonical(
             Canonical::Primitive(list_offsets_primitive),
             offset_ctx,
@@ -224,19 +235,32 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let compressed_elems =
-            self.compress_with_ctx(list_view.elements(), compress_ctx.fresh_root(), exec_ctx)?;
+        let list_view_offsets_primitive = list_view
+            .offsets()
+            .clone()
+            .execute::<PrimitiveArray>(exec_ctx)?
+            .narrow(exec_ctx)?;
+        let list_view_sizes_primitive = list_view
+            .sizes()
+            .clone()
+            .execute::<PrimitiveArray>(exec_ctx)?
+            .narrow(exec_ctx)?;
+        let elem_stride = detect_uniform_listview_stride(
+            &list_view_offsets_primitive,
+            &list_view_sizes_primitive,
+        );
+
+        let compressed_elems = self.compress_with_ctx(
+            list_view.elements(),
+            compress_ctx.fresh_root_with_stride(elem_stride),
+            exec_ctx,
+        )?;
 
         // Start from a fresh root context (preserving sampling mode) so root exclusion rules
         // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
         let offset_ctx = compress_ctx
             .fresh_root()
             .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::OFFSETS);
-        let list_view_offsets_primitive = list_view
-            .offsets()
-            .clone()
-            .execute::<PrimitiveArray>(exec_ctx)?
-            .narrow(exec_ctx)?;
         let compressed_offsets = self.compress_canonical(
             Canonical::Primitive(list_view_offsets_primitive),
             offset_ctx,
@@ -246,11 +270,6 @@ impl CascadingCompressor {
         let sizes_ctx = compress_ctx
             .fresh_root()
             .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::SIZES);
-        let list_view_sizes_primitive = list_view
-            .sizes()
-            .clone()
-            .execute::<PrimitiveArray>(exec_ctx)?
-            .narrow(exec_ctx)?;
         let compressed_sizes = self.compress_canonical(
             Canonical::Primitive(list_view_sizes_primitive),
             sizes_ctx,
@@ -309,4 +328,58 @@ impl CascadingCompressor {
         // preserving the parent array's logical values and statistics.
         unsafe { array.clone().with_slots(slots) }
     }
+}
+
+/// Returns `Some(stride)` if `offsets` represents at least 2 lists all having the same constant
+/// length `stride >= 2` (i.e. `offsets[i + 1] - offsets[i] == stride` for all `i`).
+fn detect_uniform_list_stride(offsets: &PrimitiveArray) -> Option<usize> {
+    if offsets.len() < 3 || !offsets.ptype().is_int() {
+        return None;
+    }
+    match_each_integer_ptype!(offsets.ptype(), |T| {
+        let slice = offsets.as_slice::<T>();
+        let first = i128::from(slice[1]) - i128::from(slice[0]);
+        if first < 2 {
+            return None;
+        }
+        let stride = usize::try_from(first).ok()?;
+        for pair in slice[1..].windows(2) {
+            if i128::from(pair[1]) - i128::from(pair[0]) != first {
+                return None;
+            }
+        }
+        Some(stride)
+    })
+}
+
+/// Returns `Some(stride)` if `offsets` and `sizes` represent at least 2 contiguous equal-sized
+/// lists of length `stride >= 2` starting at offset 0.
+fn detect_uniform_listview_stride(
+    offsets: &PrimitiveArray,
+    sizes: &PrimitiveArray,
+) -> Option<usize> {
+    let n = sizes.len();
+    if n < 2 || offsets.len() != n || !offsets.ptype().is_int() || !sizes.ptype().is_int() {
+        return None;
+    }
+    let stride_i128 = match_each_integer_ptype!(sizes.ptype(), |S| {
+        let s_slice = sizes.as_slice::<S>();
+        let first = i128::from(s_slice[0]);
+        if first < 2 {
+            return None;
+        }
+        if s_slice[1..].iter().any(|&v| i128::from(v) != first) {
+            return None;
+        }
+        first
+    });
+    let stride = usize::try_from(stride_i128).ok()?;
+    let contiguous = match_each_integer_ptype!(offsets.ptype(), |O| {
+        let o_slice = offsets.as_slice::<O>();
+        o_slice
+            .iter()
+            .enumerate()
+            .all(|(i, &off)| i128::from(off) == (i as i128) * stride_i128)
+    });
+    contiguous.then_some(stride)
 }

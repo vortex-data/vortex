@@ -205,6 +205,7 @@ pub fn register_default_encodings(session: &VortexSession) {
     vortex_fastlanes::initialize(session);
     vortex_sequence::initialize(session);
     vortex_sparse::initialize(session);
+    vortex_strided::initialize(session);
 
     #[cfg(feature = "tensor")]
     vortex_tensor::initialize(session);
