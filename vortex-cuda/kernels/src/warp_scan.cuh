@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-// Warp-local sums for the prefix scan and OnPair offset kernels.
+// Warp-local prefix sums and reductions shared by the prefix scan and OnPair offset kernels.
+//
+// These helpers communicate only within a full warp. Callers that need a block-wide result
+// combine the warp results separately.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -14,8 +17,8 @@ constexpr uint32_t FULL_MASK = 0xffffffffu;
 
 /// Returns each lane's inclusive sum within its group of `Width` consecutive lanes.
 ///
-/// The whole warp must participate, even for a subgroup scan. Addition stays in the input
-/// type so callers can scan either 32-bit tile sizes or 64-bit totals without conversion.
+/// `Width` must be a power of two from 1 to 32. All 32 lanes participate, but each group
+/// starts a new sum at its first lane. The sum uses the input type, preserving 64-bit totals.
 template <uint32_t Width, typename T>
 __device__ inline T inclusive_scan_warp(T value) {
     static_assert(Width > 0 && Width <= WARP && (Width & (Width - 1)) == 0);
@@ -32,7 +35,8 @@ __device__ inline T inclusive_scan_warp(T value) {
 
 /// Sums one 32-bit value per lane of a full warp.
 ///
-/// Only lane zero is guaranteed to receive the total on architectures using the shuffle fallback.
+/// All 32 lanes must participate. Only lane zero is guaranteed to receive the total;
+/// broadcast its result if other lanes need it too.
 __device__ inline uint32_t sum_warp_lanes(uint32_t value) {
 #if __CUDA_ARCH__ >= 800
     return __reduce_add_sync(FULL_MASK, value);

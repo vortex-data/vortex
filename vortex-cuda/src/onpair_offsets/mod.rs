@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Per-batch decoded byte offsets for OnPair code streams.
+//! Locates each 128-token OnPair batch in the decoded byte stream without decoding the tokens.
 //!
-//! One warp counts decoded bytes for a batch of up to 128 tokens. One block handles a tile
-//! of 16 batches. If the stream fits in a tile, its offsets are final; otherwise each tile
-//! adds the total byte count of the tiles before it. Stream offsets are `u64` because the
-//! decoded stream can exceed 4 GiB.
+//! Batch `i` occupies the byte range `offsets[i]..offsets[i + 1]`. The kernels in
+//! `kernels/src/onpair_offsets.cu` count bytes for up to 16 batches per tile. When there
+//! is more than one tile, a `u64` scan combines their totals so offsets can exceed 4 GiB.
 //!
-//! Example: if three batches decode to 300, 240, and 20 bytes, the offsets are
-//! `[0, 300, 540, 560]`: three batch starts followed by the total decoded byte count.
+//! Example: three batches that decode to 300, 240, and 20 bytes produce `[0, 300, 540, 560]`.
+//! The second batch occupies `300..540`; the final offset is the total decoded byte count.
 
 use vortex::array::buffer::BufferHandle;
 use vortex::buffer::Alignment;
@@ -33,7 +32,9 @@ const NULL_TOTALS_PTR: u64 = 0;
 
 /// Compute the starting byte offset of each batch in a nonempty code stream.
 ///
-/// Each valid code contributes `lens[code]` decoded bytes; the last offset is the total.
+/// Reads the first `num_tokens` codes at their native width (one or two bytes). Each valid
+/// code contributes `lens[code]` bytes, including in a short final batch. The result has one
+/// entry per batch plus a trailing total.
 /// Initialize `status[0]` to zero for a fresh scan, or pass a prior status to preserve it.
 /// An out-of-range code contributes zero bytes and raises the status to at least one.
 pub(crate) fn onpair_batch_offsets(
@@ -112,8 +113,9 @@ pub(crate) fn onpair_batch_offsets(
 
 /// Replace decoded byte totals with their exclusive prefixes in place.
 ///
-/// Each block scans one group. When there are multiple groups, scanning their totals on the
-/// same stream supplies each group's starting offset without relying on block scheduling order.
+/// Each block handles up to 256 totals. If they fit in one block, its prefixes are final.
+/// Otherwise, recursively scanning the group totals gives each group the byte count to add
+/// to its local prefixes. Launch order on the same stream orders these passes.
 fn scan_tile_totals(totals: &mut CudaSlice<u64>, ctx: &mut CudaExecutionCtx) -> VortexResult<()> {
     let num_totals = totals.len();
     let num_totals_u32 = u32::try_from(num_totals)?;

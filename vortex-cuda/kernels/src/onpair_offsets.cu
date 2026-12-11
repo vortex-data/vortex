@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-// Reconstruct OnPair batch byte offsets from token codes and dictionary lengths.
-// Each tile scans its batch sizes in u32. For multi-tile inputs, a separate u64 scan
-// supplies the starting byte offset of each tile, including the base for the trailing total.
+// Compute the starting byte offset of each OnPair batch from dictionary lengths.
+//
+// One warp counts bytes for up to 128 codes. A block combines 16 warps' counts to find the
+// batch starts within its tile. A single tile needs no further work. For longer streams,
+// the Rust onpair_offsets module scans the tile totals and adds each tile's starting offset.
 
 #include "warp_scan.cuh"
 
@@ -21,8 +23,9 @@ constexpr uint32_t SCAN_WARPS = SCAN_THREADS / WARP;
 
 /// Writes tile-relative batch starts and the final tile's byte count in the trailing offset.
 ///
-/// Launch one warp per batch in the tile. Missing tokens and out-of-range codes contribute
-/// zero bytes; only out-of-range codes raise `status` to at least one.
+/// Launch one block of `BATCHES_PER_TILE` full warps per tile, even for a short final tile.
+/// Missing tokens and out-of-range codes contribute zero bytes; only invalid codes raise
+/// `status` to at least one.
 template <typename CodeT>
 __device__ inline void write_tile_offsets(const CodeT *__restrict codes,
                                           const uint8_t *__restrict lens,
@@ -81,7 +84,8 @@ __device__ inline void write_tile_offsets(const CodeT *__restrict codes,
 
 /// Computes tile-relative batch offsets from 8-bit codes.
 ///
-/// A single tile needs no `tile_totals` buffer: its local offsets are already final.
+/// For a single tile, `tile_totals` may be null: the batch starts and trailing total are
+/// already final. Otherwise provide one `uint64_t` per tile for the next scan.
 extern "C" __global__ void onpair_offsets_u8(const uint8_t *codes,
                                              const uint8_t *lens,
                                              uint32_t dict_size,
@@ -94,7 +98,8 @@ extern "C" __global__ void onpair_offsets_u8(const uint8_t *codes,
 
 /// Computes tile-relative batch offsets from 16-bit codes.
 ///
-/// Only the code width changes: dictionary lengths are still bytes, so tile sums fit in u32.
+/// Uses the same launch and output layout as `onpair_offsets_u8`. Only the code is wider:
+/// it still selects a one-byte dictionary length, so even a full tile's byte count fits in u32.
 extern "C" __global__ void onpair_offsets_u16(const uint16_t *codes,
                                               const uint8_t *lens,
                                               uint32_t dict_size,
@@ -107,8 +112,9 @@ extern "C" __global__ void onpair_offsets_u16(const uint16_t *codes,
 
 /// Replaces each total with its exclusive prefix within the group.
 ///
-/// Lanes beyond `len` contribute zero. When there are multiple groups, each block writes its
-/// sum to the disjoint `parent` buffer for the next scan level; the root needs no parent.
+/// Launch one `SCAN_THREADS` block per group, rounding up. Lanes beyond `len` contribute
+/// zero. With multiple groups, each block writes its total to a separate `parent` buffer;
+/// for a single group, `parent` may be null.
 extern "C" __global__ void onpair_offsets_scan_tile_totals(uint64_t *values, uint64_t *parent, uint32_t len) {
     const uint64_t elem = uint64_t {blockIdx.x} * SCAN_THREADS + threadIdx.x;
     const uint32_t warp = threadIdx.x / WARP;
@@ -139,7 +145,8 @@ extern "C" __global__ void onpair_offsets_scan_tile_totals(uint64_t *values, uin
 
 /// Adds each group's starting offset to its group-relative prefixes in place.
 ///
-/// The parent scan must finish first: `parents[g]` must exclude group `g`'s own total.
+/// Use the same grid and block size as `onpair_offsets_scan_tile_totals`. The parent scan
+/// must finish first: `parents[g]` counts bytes in groups before `g`, not in `g` itself.
 extern "C" __global__ void
 onpair_offsets_add_group_prefixes(uint64_t *values, const uint64_t *parents, uint32_t len) {
     const uint64_t elem = uint64_t {blockIdx.x} * SCAN_THREADS + threadIdx.x;
@@ -150,8 +157,8 @@ onpair_offsets_add_group_prefixes(uint64_t *values, const uint64_t *parents, uin
 
 /// Adds each tile's starting byte offset to its batch offsets.
 ///
-/// The last batch also updates the trailing offset, turning the final tile's byte count
-/// into the byte count for the entire input.
+/// Launch one thread per batch in blocks of `SCAN_THREADS`, rounding up. The last batch
+/// also adds its tile's starting offset to the trailing entry, yielding the total byte count.
 extern "C" __global__ void
 onpair_offsets_add_tile_prefixes(uint64_t *offsets, const uint64_t *tile_prefix, uint64_t num_batches) {
     const uint64_t batch = uint64_t {blockIdx.x} * SCAN_THREADS + threadIdx.x;
