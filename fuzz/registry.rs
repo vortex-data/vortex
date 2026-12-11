@@ -231,16 +231,16 @@ mod builtin {
         r.add_rule(10, cast);
         r.add_rule(15, fill_null);
         r.add_rule(5, mask);
-        r.add_rule(10, case_when_no_else);
+        r.add_rule(8, case_when_no_else);
         r.add_rule(20, zip);
-        r.add_rule(10, case_when);
+        r.add_rule(8, case_when);
         r.add_rule(20, variant_get);
         r.add_rule(20, null_test);
         r.add_rule(35, compare);
         r.add_rule(20, between);
         r.add_rule(20, like);
         r.add_rule(5, is_nan);
-        r.add_rule(15, list_contains);
+        r.add_rule(10, list_contains);
         r.add_rule(30, list_sum);
         r.add_rule(20, list_length);
         r.add_rule(20, byte_length);
@@ -560,7 +560,7 @@ mod enum_ {
         r.add_type(10, new_enum);
         r.add_ext_scalar_generator((Enum.id(), enum_value));
         r.add_rule(10, enum_to_utf8);
-        // r.add_rule(10, utf8_to_enum);
+        r.add_rule(10, utf8_to_enum);
     }
 
     fn new_enum(u: &mut Unstructured<'_>, _: usize) -> AResult<DType> {
@@ -592,18 +592,23 @@ mod enum_ {
         Ok(Scalar::extension_ref(ext_dtype.clone(), storage_scalar))
     }
 
+    fn is_enum(dtype: &DType) -> bool {
+        let dtype = dtype.as_extension_opt();
+        dtype.is_some_and(|e| e.is::<Enum>())
+    }
+
     fn enum_to_utf8(pool: &[DType]) -> Vec<Call> {
-        let is_enum = |dtype: &DType| {
-            let ext_dtype = dtype.as_extension_opt();
-            ext_dtype.is_some_and(|e| e.is::<Enum>())
-        };
         let expr = vortex_enum::enum_to_utf8(hole());
         over(pool, is_enum, expr, 1)
     }
 
-    // fn utf8_to_enum(pool: &[DType]) -> Vec<Call> {
-    //    let is_utf8 = DType::is_utf8;
-    //    let expr = vortex_enum::utf8_to_enum(hole(), metadata);
-    //    over(pool, is_utf8, expr, 1)
-    //}
+    fn utf8_to_enum(pool: &[DType]) -> Vec<Call> {
+        let dtype = pool.iter().find(|d| is_enum(d));
+        let Some(dtype) = dtype else {
+            return vec![];
+        };
+        let metadata = dtype.as_extension().metadata::<Enum>();
+        let expr = vortex_enum::utf8_to_enum(hole(), metadata.clone());
+        over(pool, DType::is_utf8, expr, 1)
+    }
 }
