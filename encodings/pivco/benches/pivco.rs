@@ -18,6 +18,7 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::session::ArraySession;
 use vortex_array::test_harness::mark_optimized;
 use vortex_pivco::ByteOptions;
+use vortex_pivco::DEFAULT_BLOCK_SIZE;
 use vortex_pivco::Pivco;
 use vortex_session::VortexSession;
 
@@ -47,10 +48,13 @@ fn skewed(opts: ByteOptions) -> ArrayRef {
         })
         .collect();
     let prim = PrimitiveArray::from_iter(values);
-    let array =
-        Pivco::encode_with_options(prim.as_view(), opts, &mut SESSION.create_execution_ctx())
-            .unwrap()
-            .into_array();
+    let array = Pivco::encode_with_options(
+        prim.as_view(),
+        opts.with_block_size(DEFAULT_BLOCK_SIZE),
+        &mut SESSION.create_execution_ctx(),
+    )
+    .unwrap()
+    .into_array();
     mark_optimized(&array, &SESSION).unwrap();
     array
 }

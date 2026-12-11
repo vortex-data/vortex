@@ -205,6 +205,42 @@ fn sliced_array_serializes_only_its_blocks() -> VortexResult<()> {
 }
 
 #[test]
+fn slice_after_raw_block_clears_entry_zero_raw_bit() -> VortexResult<()> {
+    // Block 0 is incompressible random bytes (stored raw, setting RAW_BLOCK_BIT on offset[1]);
+    // block 1 is skewed (compressed). Slicing into block 1 must clear entry 0's RAW_BLOCK_BIT
+    // when host_trim rebases block_offsets for serialization.
+    let mut rng = StdRng::seed_from_u64(17);
+    let mut values = Vec::with_capacity(2_000);
+    values.extend((0..1_000).map(|_| rng.random::<u8>()));
+    values.extend(std::iter::repeat_n(b'a', 1_000));
+    let prim = PrimitiveArray::from_iter(values);
+    let encoded = encode(&prim, ByteOptions::pha().with_block_size(1_000));
+    let raw_offsets = encoded.data().block_offsets().to_host_sync();
+    let entry1 = u32::from_le_bytes(raw_offsets.as_slice().as_chunks::<4>().0[1]);
+    assert_ne!(
+        entry1 & (1u32 << 31),
+        0,
+        "expected block 0 to be stored raw"
+    );
+
+    let sliced = encoded.into_array().slice(1_000..2_000)?;
+    let roundtripped = serde_roundtrip(&sliced)?;
+    let rebased_offsets = roundtripped
+        .as_::<Pivco>()
+        .data()
+        .block_offsets()
+        .to_host_sync();
+    let entry0 = u32::from_le_bytes(rebased_offsets.as_slice().as_chunks::<4>().0[0]);
+    assert_eq!(entry0, 0);
+    assert_arrays_eq!(
+        roundtripped,
+        prim.into_array().slice(1_000..2_000)?,
+        &mut SESSION.create_execution_ctx()
+    );
+    Ok(())
+}
+
+#[test]
 fn nulls_are_coded_as_the_most_common_valid_byte() -> VortexResult<()> {
     // Nulls hide a value (`200`) that would otherwise widen the tree.
     let values: Vec<Option<u8>> = (0..4_000)
