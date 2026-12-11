@@ -9,13 +9,11 @@
 //! `kernels/src/prefix_scan.cu`.
 
 use vortex::error::VortexResult;
-use vortex::error::vortex_err;
 use vortex_cuda_driver::CudaFunction;
 use vortex_cuda_driver::CudaSlice;
 use vortex_cuda_driver::CudaView;
 use vortex_cuda_driver::LaunchConfig;
 use vortex_cuda_driver::PushKernelArg;
-use vortex_cuda_driver::sys::CUdevice_attribute;
 
 use crate::CudaExecutionCtx;
 use crate::kernel::checked_grid_dim_x;
@@ -27,26 +25,11 @@ const WORDS_PER_THREAD: usize = 4;
 const TILE: usize = THREADS as usize * WORDS_PER_THREAD;
 const REREAD_THREADS: u32 = WARP * WARP;
 const REREAD_TILE: usize = REREAD_THREADS as usize * WORDS_PER_THREAD;
-// On SM90, inputs larger than TILE but no larger than REREAD_LIMIT use one kernel launch.
-// Each block sums the lengths before its tile; the cap limits that reread to 31 tiles.
+// Each block rereads the lengths before its tile. Cap that work at 31 preceding tiles.
 const REREAD_LIMIT: usize = 32 * REREAD_TILE;
 const LOOKBACK_THREADS: u32 = 2 * WARP;
 const LOOKBACK_STRIPES: usize = 24;
 const LOOKBACK_TILE: usize = LOOKBACK_THREADS as usize * LOOKBACK_STRIPES * WORDS_PER_THREAD;
-
-/// Returns whether the active device has compute capability 9.0.
-fn is_sm90(ctx: &CudaExecutionCtx) -> VortexResult<bool> {
-    let attribute = |attr| {
-        ctx.stream()
-            .context()
-            .attribute(attr)
-            .map_err(|e| vortex_err!("Querying scan device capability: {e}"))
-    };
-    Ok(
-        attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)? == 9
-            && attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)? == 0,
-    )
-}
 
 /// Returns one exclusive prefix sum per input element.
 ///
@@ -58,18 +41,16 @@ pub fn exclusive_sum_i32(
     exclusive_sum_i32_view(input.as_view(), ctx)
 }
 
-/// Selects an exclusive scan for the input length and the active device.
+/// Selects an exclusive scan by input length.
 fn exclusive_sum_i32_view(
     input: CudaView<'_, i32>,
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<CudaSlice<i32>> {
-    if input.len() > TILE && is_sm90(ctx)? {
-        if input.len() <= REREAD_LIMIT {
-            return scan_by_rereading_prefix(input, ctx);
-        }
-        return scan_with_lookback(input, ctx);
+    match input.len() {
+        ..=TILE => scan_with_tile_totals(input, ctx),
+        len if len <= REREAD_LIMIT => scan_by_rereading_prefix(input, ctx),
+        _ => scan_with_lookback(input, ctx),
     }
-    scan_with_tile_totals(input, ctx)
 }
 
 /// Scans each tile in one launch by rereading the input preceding it.
@@ -192,6 +173,8 @@ fn scan_with_tile_totals(
 
 #[cfg(test)]
 mod tests {
+    use vortex::error::vortex_err;
+
     use super::*;
     use crate::CudaSession;
 
@@ -225,7 +208,10 @@ mod tests {
         let len = input.len();
         let mut expected = 0i32;
         for (i, (&value, prefix)) in input.iter().zip(actual).enumerate() {
-            assert_eq!(prefix, expected, "exclusive prefix at {i} for input length {len}");
+            assert_eq!(
+                prefix, expected,
+                "exclusive prefix at {i} for input length {len}"
+            );
             expected = expected.wrapping_add(value);
         }
         Ok(())
@@ -284,9 +270,7 @@ mod tests {
     #[crate::test]
     fn test_lookback_forced_fallback() -> VortexResult<()> {
         let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
-        if !is_sm90(&ctx)? {
-            return Ok(());
-        }
+
         // Exercise the warp ownership boundary in the final tile as well as an exact full tile.
         for len in [LOOKBACK_TILE + LOOKBACK_TILE / 2 + 1, 2 * LOOKBACK_TILE] {
             let values = signed_values(len);
@@ -298,7 +282,8 @@ mod tests {
         // must help; tile 33 must cross a full predecessor window before it can help tile zero.
         let values = signed_values(67 * LOOKBACK_TILE + 4);
         let input = upload(&values, &ctx)?;
-        let fallback = ctx.load_function_with_suffixes("prefix_scan", &["lookback_force_fallback"])?;
+        let fallback =
+            ctx.load_function_with_suffixes("prefix_scan", &["lookback_force_fallback"])?;
         for offset in [0, 1] {
             let output = launch_lookback(input.slice(offset..), &mut ctx, &fallback)?;
             check_exclusive_sum(&values[offset..], &output, &ctx)?;
