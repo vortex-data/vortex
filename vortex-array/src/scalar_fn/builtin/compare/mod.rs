@@ -136,7 +136,7 @@ impl Compare {
     ///
     /// The operands must have the same logical dtype, ignoring nullability, even when they are
     /// empty or null. Extension dtypes must match, including their metadata; storage dtypes are
-    /// distinct.
+    /// distinct. The operand dtype must hold the [claim required by the operator](CompareOperator::required_claim).
     ///
     /// Use [`CompareMode::TOTAL_ORDER`] when the comparison must keep `-0.0` and `+0.0` distinct,
     /// as compression must.
@@ -210,10 +210,11 @@ impl ScalarFnVTable for Compare {
         fmt_infix(options, expr, f)
     }
 
-    fn return_dtype(&self, _options: &CompareOptions, arg_dtypes: &[DType]) -> VortexResult<DType> {
+    fn return_dtype(&self, options: &CompareOptions, arg_dtypes: &[DType]) -> VortexResult<DType> {
         let lhs = &arg_dtypes[0];
         let rhs = &arg_dtypes[1];
         validate_comparison_dtypes(lhs, rhs)?;
+        lhs.require_claim(options.operator.required_claim(), options.operator)?;
 
         Ok(DType::Bool((lhs.is_nullable() || rhs.is_nullable()).into()))
     }
@@ -221,11 +222,13 @@ impl ScalarFnVTable for Compare {
     fn supports(
         &self,
         _supports: SupportsFn<'_>,
-        _options: &CompareOptions,
+        options: &CompareOptions,
         args: &[DType],
     ) -> bool {
         match args {
-            [lhs, rhs] => lhs.eq_ignore_nullability(rhs) && comparable(lhs),
+            [lhs, rhs] => {
+                lhs.eq_ignore_nullability(rhs) && lhs.holds(options.operator.required_claim())
+            }
             _ => false,
         }
     }
@@ -292,7 +295,8 @@ pub trait CompareKernel: VTable {
     /// Compares `lhs` with `rhs`, or returns `None` to use the default comparison path.
     ///
     /// Operand dtypes must match, ignoring nullability. [`CompareExecuteAdaptor`] checks this before
-    /// dispatch; direct callers must satisfy the same requirement.
+    /// dispatch. Direct callers must satisfy the same requirement. Kernels that compare extension
+    /// storage must decline the comparison if its required claim is missing.
     fn compare(
         lhs: ArrayView<'_, Self>,
         rhs: &ArrayRef,
@@ -341,6 +345,9 @@ where
         };
 
         validate_comparison_dtypes(array.dtype(), other.dtype())?;
+        array
+            .dtype()
+            .require_claim(cmp_op.required_claim(), cmp_op)?;
 
         let len = array.len();
         let nullable = array.dtype().is_nullable() || other.dtype().is_nullable();
@@ -391,6 +398,7 @@ pub(crate) fn execute_compare(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     validate_comparison_dtypes(lhs.dtype(), rhs.dtype())?;
+    lhs.dtype().require_claim(op.required_claim(), op)?;
 
     let nullable = lhs.dtype().is_nullable() || rhs.dtype().is_nullable();
 
@@ -513,9 +521,15 @@ fn extension_storage(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<A
 
 /// Compares scalars with matching dtypes, ignoring nullability.
 ///
-/// Returns null if either operand is null, and an error if the operand dtypes differ.
+/// Returns null if either operand is null.
+///
+/// # Errors
+///
+/// Returns an error if the dtypes differ or lack the claim required by the operator.
 pub fn scalar_cmp(lhs: &Scalar, rhs: &Scalar, operator: CompareOperator) -> VortexResult<Scalar> {
     validate_comparison_dtypes(lhs.dtype(), rhs.dtype())?;
+    lhs.dtype()
+        .require_claim(operator.required_claim(), operator)?;
 
     if lhs.is_null() | rhs.is_null() {
         return Ok(Scalar::null(DType::Bool(Nullability::Nullable)));

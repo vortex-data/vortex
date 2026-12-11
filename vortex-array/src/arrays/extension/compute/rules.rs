@@ -210,6 +210,10 @@ mod tests {
             DType::Primitive(PType::I64, Nullability::NonNullable)
         }
 
+        fn claims(_metadata: &Self::Metadata) -> crate::dtype::Claims {
+            crate::dtype::Claims::none().with(crate::dtype::Claim::Ord)
+        }
+
         fn unpack_native<'a>(
             _extension_dtype: &'a ExtDType<Self>,
             _storage_value: &'a ScalarValue,
