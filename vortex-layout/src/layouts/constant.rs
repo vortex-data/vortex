@@ -663,7 +663,7 @@ mod tests {
 
         let value = ConstantValue::from_chunk(&chunk, &mut ctx)?;
         assert!(matches!(value, ConstantValue::NestedRow(_)));
-        if let ConstantValue::NestedRow(ref row) = value {
+        if let ConstantValue::NestedRow(row) = &value {
             let chunk_ptr = chunk.as_::<FixedSizeList>().elements().buffer_handles()[0]
                 .as_host()
                 .as_ptr();
