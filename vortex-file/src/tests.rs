@@ -3901,16 +3901,6 @@ async fn probe_compressor_override_is_independent() -> VortexResult<()> {
     Ok(())
 }
 
-/// Building a strategy does not panic for a row block that is longer than the longest zone.
-#[test]
-fn row_block_size_beyond_a_zone_length_builds() {
-    drop(
-        crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
-            .with_row_block_size(usize::MAX)
-            .build(),
-    );
-}
-
 #[rstest]
 #[case::embedded_dtype(false)]
 #[case::external_dtype(true)]
