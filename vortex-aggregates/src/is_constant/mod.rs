@@ -185,18 +185,21 @@ fn try_nested_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexRes
         return chunked_is_constant(chunked, ctx).map(Some);
     }
 
+    if ctx
+        .session()
+        .aggregate_fns()
+        .find_aggregate_kernel(array.encoding_id(), IsConstant.id())
+        .is_some()
+    {
+        return Ok(None);
+    }
+
     if let Some(list) = array.as_opt::<List>() {
         let list_view = list_view_from_list(list.into_owned(), ctx)?;
         return check_listview_constant(&list_view, ctx).map(Some);
     }
 
-    if let Some(canonical) = array.as_opt::<AnyCanonical>()
-        && ctx
-            .session()
-            .aggregate_fns()
-            .find_aggregate_kernel(array.encoding_id(), IsConstant.id())
-            .is_none()
-    {
+    if let Some(canonical) = array.as_opt::<AnyCanonical>() {
         return canonical_is_constant(&canonical.into(), ctx).map(Some);
     }
 

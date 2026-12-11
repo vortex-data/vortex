@@ -50,7 +50,7 @@ use crate::sequence::SequentialStreamExt;
 ///
 /// This strategy reads chunks while they all hold the same value. If the stream ends in this
 /// state, it writes one chunk with the `constant` strategy: a [`ConstantArray`] for non-nested or
-/// null values, or a [`DictArray`] with constant `0u8` codes wrapping one (optionally compressed)
+/// null values, or a [`DictArray`] with constant `0u64` codes wrapping one (optionally compressed)
 /// row for valid nested values. If a chunk holds a different value, it gives the stream to the
 /// `child` strategy, with the constant prefix first.
 ///
@@ -165,14 +165,23 @@ impl ConstantValue {
         }
 
         let codes =
-            ConstantArray::new(Scalar::primitive(0u8, Nullability::NonNullable), len).into_array();
+            ConstantArray::new(Scalar::primitive(0u64, Nullability::NonNullable), len).into_array();
         Ok(DictArray::try_new(codes, row)?.into_array())
     }
 }
 
 /// Recursively canonicalizes, compacts, and copies host buffers into fresh allocations so a
 /// retained representative does not pin the first input chunk's backing buffers.
+///
+/// All-invalid subtrees collapse to a null [`ConstantArray`] before canonicalizing so hidden
+/// children under a null parent are not evaluated.
 fn compact_and_detach(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    if array.all_invalid(ctx)? {
+        return Ok(
+            ConstantArray::new(Scalar::null(array.dtype().clone()), array.len()).into_array(),
+        );
+    }
+
     let canonical = array.execute::<Canonical>(ctx)?.compact(ctx)?.into_array();
     let slots = canonical
         .slots()
