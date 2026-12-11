@@ -11346,6 +11346,7 @@ dependencies = [
  "vortex-onpair",
  "vortex-parquet-variant",
  "vortex-pco",
+ "vortex-pivco",
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
