@@ -10,6 +10,7 @@ mod chunked;
 mod dict;
 mod haystack;
 mod normalize;
+mod patched;
 mod runend;
 
 mod in_list;
@@ -38,6 +39,7 @@ use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::ListViewArray;
+use vortex_array::arrays::Patched;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::ScalarFnArray;
@@ -83,7 +85,8 @@ use vortex_session::registry::CachedId;
 
 use crate::list_contains::normalize::FloatNormalization;
 
-/// Registers the membership predicates and their rules for chunked, dictionary, and run-end needles.
+/// Registers the membership predicates and their rules for chunked, dictionary, run-end and
+/// patched needles.
 pub(crate) fn initialize(session: &VortexSession) {
     session.register_scalar_fn(ListContains);
     session.register_scalar_fn(InList);
@@ -120,6 +123,13 @@ pub(crate) fn initialize(session: &VortexSession) {
         RunEnd,
         const { &ListContainsElementReduceAdaptor(RunEnd) },
     );
+    for membership in [ListContains.id(), InList.id()] {
+        kernels.register_execute_parent_kernel(
+            membership,
+            Patched,
+            ListContainsElementExecuteAdaptor(Patched),
+        );
+    }
 }
 
 /// Tests ordinary membership in a list.
