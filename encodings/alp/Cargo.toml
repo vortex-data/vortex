@@ -60,3 +60,7 @@ harness = false
 [[bench]]
 name = "alp_fsl_take"
 harness = false
+
+[[bench]]
+name = "float_mult_decode"
+harness = false
