@@ -11978,6 +11978,7 @@ dependencies = [
  "vortex-btrblocks",
  "vortex-buffer",
  "vortex-cuda",
+ "vortex-enum",
  "vortex-error",
  "vortex-expr",
  "vortex-file",
