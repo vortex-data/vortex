@@ -5,12 +5,16 @@ use std::ffi::CStr;
 use std::ffi::c_char;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 
 use num_traits::AsPrimitive;
 use vortex::error::VortexExpect;
 use vortex::error::vortex_err;
 use vortex::file::Footer;
 
+use crate::column_statistics::ColumnStatistics;
+use crate::column_statistics::MergedStatistics;
+use crate::column_statistics::merged_statistics;
 use crate::convert::can_push_expression;
 use crate::copy::CopyFunctionBind;
 use crate::copy::CopyFunctionGlobal;
@@ -246,6 +250,20 @@ pub unsafe extern "C-unwind" fn duckdb_reader_open(
     })
 }
 
+unsafe fn write_column_statistics(
+    stats: ColumnStatistics,
+    row_count: u64,
+    stats_out: *mut cpp::duckdb_column_statistics,
+) {
+    let stats_out = unsafe { &mut *stats_out };
+    stats_out.min = stats.min.map_or(ptr::null_mut(), |v| v.into_ptr());
+    stats_out.max = stats.max.map_or(ptr::null_mut(), |v| v.into_ptr());
+    stats_out.max_string_length = stats.max_string_length;
+    stats_out.has_null = stats.has_null;
+    stats_out.row_count = row_count;
+    stats_out.type_ = stats.logical_type.into_ptr();
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_reader_get_statistics(
     file: *const c_void,
@@ -263,13 +281,7 @@ pub unsafe extern "C-unwind" fn duckdb_reader_get_statistics(
     let Some(stats) = reader_get_statistics(file, bind, &name) else {
         return false;
     };
-    let stats_out = unsafe { &mut *stats_out };
-    stats_out.row_count = file.reader().row_count();
-    stats_out.min = stats.min.map_or(ptr::null_mut(), |v| v.into_ptr());
-    stats_out.max = stats.max.map_or(ptr::null_mut(), |v| v.into_ptr());
-    stats_out.max_string_length = stats.max_string_length;
-    stats_out.has_null = stats.has_null;
-    stats_out.type_ = stats.logical_type.into_ptr();
+    unsafe { write_column_statistics(stats, file.reader().row_count(), stats_out) };
     true
 }
 
@@ -317,12 +329,73 @@ pub unsafe extern "C-unwind" fn duckdb_footer_get_statistics(
     let Some(stats) = footer_get_statistics(footer, &name) else {
         return false;
     };
-    let stats_out = unsafe { &mut *stats_out };
-    stats_out.min = stats.min.map_or(ptr::null_mut(), |v| v.into_ptr());
-    stats_out.max = stats.max.map_or(ptr::null_mut(), |v| v.into_ptr());
-    stats_out.max_string_length = stats.max_string_length;
-    stats_out.has_null = stats.has_null;
-    stats_out.type_ = stats.logical_type.into_ptr();
+    unsafe { write_column_statistics(stats, 0, stats_out) };
+    true
+}
+
+/// The statistics of the columns of the files at the `count` paths, if the footers of all of
+/// them are cached, as a handle for [`duckdb_merged_statistics_get`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_scan_merged_statistics(
+    paths: *const *const c_char,
+    path_lens: *const usize,
+    count: usize,
+) -> cpp::duckdb_vx_data {
+    if count == 0 || paths.is_null() || path_lens.is_null() {
+        return ptr::null_mut();
+    }
+    let paths = unsafe { std::slice::from_raw_parts(paths, count) };
+    let path_lens = unsafe { std::slice::from_raw_parts(path_lens, count) };
+    let Some(paths) = paths
+        .iter()
+        .zip(path_lens)
+        .map(|(&path, &len)| {
+            if len == 0 {
+                return Some("");
+            }
+            if path.is_null() {
+                return None;
+            }
+            let path = unsafe { std::slice::from_raw_parts(path.cast::<u8>(), len) };
+            str::from_utf8(path).ok()
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return ptr::null_mut();
+    };
+    match merged_statistics(&paths) {
+        Some(merged) => Data::from(Box::new(merged)).as_ptr(),
+        None => ptr::null_mut(),
+    }
+}
+
+/// Writes the statistics of the column called `name` from the handle of
+/// [`duckdb_scan_merged_statistics`] to `stats_out`, returning false when it has none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_merged_statistics_get(
+    merged: *const c_void,
+    name: *const c_char,
+    len: usize,
+    stats_out: *mut cpp::duckdb_column_statistics,
+) -> bool {
+    let merged =
+        unsafe { merged.cast::<Arc<MergedStatistics>>().as_ref() }.vortex_expect("null pointer");
+    let name = if len == 0 {
+        &[]
+    } else if name.is_null() {
+        return false;
+    } else {
+        unsafe { std::slice::from_raw_parts(name.cast::<u8>(), len) }
+    };
+    let Some(stats) = str::from_utf8(name)
+        .ok()
+        .and_then(|name| merged.column(name))
+    else {
+        return false;
+    };
+    // The distinct count of each file says little about the count of all files, so the row
+    // count DuckDB estimates it from is left unknown.
+    unsafe { write_column_statistics(stats, 0, stats_out) };
     true
 }
 
@@ -352,7 +425,9 @@ pub unsafe extern "C-unwind" fn duckdb_reader_has_projection_expression(
     index: usize,
 ) -> bool {
     let bind = unsafe { bind.cast::<BindState>().as_ref() }.vortex_expect("null pointer");
-    bind.columns[index].projection_expr.is_some()
+    bind.columns
+        .get(index)
+        .is_some_and(|col| col.projection_expr.is_some())
 }
 
 #[unsafe(no_mangle)]
