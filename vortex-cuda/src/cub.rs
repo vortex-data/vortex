@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! CUDA wrappers around CUB scan primitives.
+//! Computes decoded byte offsets for OnPair batches using CUB.
 
 use std::ffi::c_void;
 

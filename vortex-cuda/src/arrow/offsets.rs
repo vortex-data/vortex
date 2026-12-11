@@ -23,7 +23,7 @@ use vortex_cuda_driver::PushKernelArg;
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
 use crate::executor::CudaExecutionCtx;
-use crate::scan::exclusive_sum_i32;
+use crate::prefix_scan::exclusive_sum_i32;
 
 pub(crate) struct I32Offsets {
     pub(crate) buffer: BufferHandle,

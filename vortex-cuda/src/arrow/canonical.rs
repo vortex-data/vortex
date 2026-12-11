@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Exports Vortex arrays as Arrow device arrays backed by CUDA buffers.
+
 use std::mem;
 use std::mem::size_of;
 use std::ptr;
@@ -91,7 +93,7 @@ use crate::kernel::DecodedVarBin;
 use crate::kernel::decode_fsst_varbin;
 use crate::kernel::decode_onpair_varbin;
 use crate::kernel::widen_decimal_values;
-use crate::scan::exclusive_sum_i32;
+use crate::prefix_scan::exclusive_sum_i32;
 use crate::stream::zero_padding;
 
 const BITMAP_THREADS_PER_BLOCK: u32 = 256;

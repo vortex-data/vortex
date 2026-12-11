@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+// Prepares row lengths for the GPU scan and checks that the resulting offsets fit in Arrow i32.
+
 #include "config.cuh"
 
 #include <limits.h>

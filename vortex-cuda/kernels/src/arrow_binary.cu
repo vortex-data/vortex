@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+// Converts binary views into a contiguous Arrow values buffer on the GPU.
+//
+// The kernels validate view references and emit row lengths for the scan, then gather the
+// payload bytes using the resulting offsets.
+
 #include "config.cuh"
 
 #include <limits.h>
