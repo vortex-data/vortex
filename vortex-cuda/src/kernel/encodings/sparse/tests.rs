@@ -8,11 +8,13 @@ use rstest::rstest;
 use vortex::VortexSessionDefault;
 use vortex::array::ArrayRef;
 use vortex::array::IntoArray;
+use vortex::array::arrays::DictArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::assert_arrays_eq;
 use vortex::buffer::Buffer;
 use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::dtype::Nullability;
+use vortex::dtype::half::f16;
 use vortex::encodings::sparse::Sparse;
 use vortex::error::VortexResult;
 use vortex::scalar::Scalar;
@@ -105,6 +107,33 @@ async fn test_cuda_sparse_non_nullable_f64() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let sparse =
         Sparse::try_new(indices, values, 256, Scalar::from(0.5f64), &mut ctx)?.into_array();
+
+    let gpu_result = decode_on_gpu(sparse.clone()).await?;
+    assert_arrays_eq!(
+        gpu_result,
+        sparse.execute::<PrimitiveArray>(&mut ctx)?,
+        &mut ctx
+    );
+    Ok(())
+}
+
+#[crate::test]
+async fn test_cuda_sparse_dict_f16_patches() -> VortexResult<()> {
+    let indices = Buffer::from(vec![2u16, 40, 41, 900]).into_array();
+    let values = DictArray::try_new(
+        Buffer::from(vec![1u8, 0, 1, 1]).into_array(),
+        Buffer::from(vec![f16::from_f32(-0.5), f16::from_f32(3.25)]).into_array(),
+    )?
+    .into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+    let sparse = Sparse::try_new(
+        indices,
+        values,
+        1000,
+        Scalar::from(f16::from_f32(1.0)),
+        &mut ctx,
+    )?
+    .into_array();
 
     let gpu_result = decode_on_gpu(sparse.clone()).await?;
     assert_arrays_eq!(
