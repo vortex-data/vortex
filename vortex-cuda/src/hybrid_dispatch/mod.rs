@@ -47,7 +47,7 @@
 //!   ZonedReader (zone-map pruning, skips whole chunks)
 //!     └── CudaFlatReader (per chunk)
 //!           └── try_gpu_dispatch
-//!                 └── FilterExecutor (CUB DeviceSelect on full output)
+//!                 └── FilterExecutor (packed-mask filter on full output)
 //! ```
 
 use tracing::trace;
@@ -365,7 +365,7 @@ mod tests {
         Ok(())
     }
 
-    /// Filter(FoR(BP), mask) — FoR+BP fuses via dyn dispatch, then CUB filters the result.
+    /// Filter(FoR(BP), mask) — FoR+BP fuses via dyn dispatch, then the mask filters the result.
     #[crate::test]
     async fn test_filter_fused_child() -> VortexResult<()> {
         let mut cpu_ctx = SESSION.create_execution_ctx();

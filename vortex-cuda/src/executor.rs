@@ -159,8 +159,7 @@ impl CudaExecutionCtx {
     /// Perform an external kernel launch, recording events if the configured [`LaunchStrategy`]
     /// requests them.
     ///
-    /// We use CUB and NVCOMP routines, and those don't match the normal launch entrypoints, so
-    /// we bracket the whole call rather than each kernel the routine launches internally.
+    /// nvCOMP launches its own kernels, so we bracket the whole call rather than each kernel.
     pub fn launch_external<F: FnMut() -> VortexResult<()>>(
         &self,
         len: usize,
