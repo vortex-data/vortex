@@ -110,11 +110,10 @@ pub fn arbitrary_array(
     len: RangeInclusive<usize>,
 ) -> arbitrary::Result<ArrayRef> {
     let dtype = REGISTRY.dtype(u, TYPE_DEPTH)?;
-    let ext_generators = REGISTRY.ext_generators.to_vec();
     let config = ArbitraryArrayConfig {
         dtype,
         len,
-        ext_generators,
+        ext_generators: &REGISTRY.ext_generators,
     };
     Ok(ArbitraryArray::arbitrary_with_config(u, &config)?.0)
 }

@@ -36,7 +36,7 @@ pub type ExtScalarGen = (ExtId, fn(&mut Unstructured, &ExtDTypeRef) -> Result<Sc
 
 /// Generates a random scalar for a dtype.
 /// Extensions generate a random storage scalar. If that's undesirable, pass a
-/// function to extension_generators.
+/// function to ext_generators.
 pub fn random_scalar(
     u: &mut Unstructured,
     dtype: &DType,

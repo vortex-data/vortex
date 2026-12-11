@@ -357,7 +357,7 @@ impl LogicalKind {
                     &ArbitraryArrayConfig {
                         dtype: dtype.clone(),
                         len: len..=len,
-                        ext_generators: vec![],
+                        ext_generators: &[],
                     },
                 )?
                 .0

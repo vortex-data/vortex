@@ -33,7 +33,6 @@ impl<'a> Arbitrary<'a> for ArbitraryRunEndArray {
         let ptype: PType = u.arbitrary()?;
         let nullability: Nullability = u.arbitrary()?;
         let dtype = DType::Primitive(ptype, nullability);
-        // TODO?
         Self::with_dtype(u, &dtype, &[])
     }
 }
@@ -61,7 +60,7 @@ impl ArbitraryRunEndArray {
                 &ArbitraryArrayConfig {
                     dtype: dtype.clone(),
                     len: 0..=0,
-                    ext_generators: ext_generators.to_vec(),
+                    ext_generators,
                 },
             )?
             .0;
@@ -75,7 +74,7 @@ impl ArbitraryRunEndArray {
             &ArbitraryArrayConfig {
                 dtype: dtype.clone(),
                 len: num_runs..=num_runs,
-                ext_generators: ext_generators.to_vec(),
+                ext_generators,
             },
         )?
         .0;

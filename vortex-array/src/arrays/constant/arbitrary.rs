@@ -17,7 +17,6 @@ pub struct ArbitraryConstantArray(pub ConstantArray);
 impl<'a> Arbitrary<'a> for ArbitraryConstantArray {
     fn arbitrary(u: &mut Unstructured<'a>) -> Result<Self> {
         let dtype: DType = u.arbitrary()?;
-        // TODO? doesn't cover extensions
         Self::with_dtype(u, &dtype, &[])
     }
 }

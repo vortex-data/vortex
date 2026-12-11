@@ -78,7 +78,6 @@ fn random_comparison(
     };
     let scalar = match sampled {
         Some(scalar) => scalar,
-        // TODO
         None => random_scalar(u, dtype, &[])?,
     };
     Ok(Compare.new_expr(

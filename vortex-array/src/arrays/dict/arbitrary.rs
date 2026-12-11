@@ -29,7 +29,6 @@ pub struct ArbitraryDictArray(pub DictArray);
 impl<'a> Arbitrary<'a> for ArbitraryDictArray {
     fn arbitrary(u: &mut Unstructured<'a>) -> Result<Self> {
         let dtype: DType = u.arbitrary()?;
-        // TODO?
         Self::with_dtype(u, &dtype, None, &[])
     }
 }
@@ -49,7 +48,7 @@ impl ArbitraryDictArray {
             &ArbitraryArrayConfig {
                 dtype: dtype.clone(),
                 len: values_len..=values_len,
-                ext_generators: ext_generators.to_vec(),
+                ext_generators,
             },
         )?
         .0;

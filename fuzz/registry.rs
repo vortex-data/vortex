@@ -12,7 +12,6 @@ use arbitrary::Result as AResult;
 use arbitrary::Unstructured;
 use itertools::Itertools;
 use itertools::iproduct;
-use vortex::dtype::extension::ExtDTypePlugin;
 use vortex::dtype::extension::ExtDTypeRef;
 use vortex::expr as vx;
 use vortex::expr::Expression;
@@ -79,8 +78,8 @@ impl Registry {
         self.types.push((checked(weight), dtype));
     }
 
-    fn add_ext_scalar_generators(&mut self, generators: &[ExtScalarGen]) {
-        self.ext_generators.extend_from_slice(generators);
+    fn add_ext_scalar_generator(&mut self, generator: ExtScalarGen) {
+        self.ext_generators.push(generator);
     }
 
     /// Add a generator which returns expressions valid for given argument
@@ -357,12 +356,11 @@ mod builtin {
     }
 
     fn cast(pool: &[DType]) -> Vec<Call> {
-        // You can cast any NonNullable to Nullable but not vice versa
+        // Skip dtypes which have no non-nullable form
         let flipped = pool
             .iter()
-            .filter(|dtype| dtype.try_as_nonnullable().is_some());
-        let flipped = iproduct!(flipped, NULLABILITIES)
-            .map(|(dtype, nullability)| (dtype, dtype.with_nullability(nullability)));
+            .filter_map(|from| Some((from, from.try_as_nonnullable()?)))
+            .flat_map(|(from, to)| [(from, to.as_nullable()), (from, to)]);
         let pairs = iproduct!(pool, pool).map(|(from, to)| (from, to.clone()));
         let calls = pairs
             .chain(flipped)
@@ -552,6 +550,7 @@ mod temporal {
 }
 
 mod enum_ {
+    use vortex_array::dtype::extension::ExtVTable;
     use vortex_enum::Enum;
     use vortex_enum::EnumMetadata;
 
@@ -559,7 +558,7 @@ mod enum_ {
 
     pub(super) fn register(r: &mut Registry) {
         r.add_type(10, new_enum);
-        r.add_ext_scalar_generators(&[(Enum.id(), enum_value)]);
+        r.add_ext_scalar_generator((Enum.id(), enum_value));
         r.add_rule(10, enum_to_utf8);
         // r.add_rule(10, utf8_to_enum);
     }
@@ -573,26 +572,24 @@ mod enum_ {
         } else {
             u.arbitrary()?
         };
-        let dtype = DType::Primitive(PType::U32, nullability);
-        let dtype =
-            ExtDType::<Enum>::try_from_storage(metadata, dtype).vortex_expect("enum extension");
-        Ok(DType::Extension(dtype.erased()))
+        let storage = DType::Primitive(PType::U32, nullability);
+        let ext_dtype =
+            ExtDType::<Enum>::try_from_storage(metadata, storage).vortex_expect("enum extension");
+        Ok(DType::Extension(ext_dtype.erased()))
     }
 
-    fn enum_value(u: &mut Unstructured<'_>, dtype: &ExtDTypeRef) -> AResult<Scalar> {
-        let metadata = dtype.metadata::<Enum>();
+    fn enum_value(u: &mut Unstructured<'_>, ext_dtype: &ExtDTypeRef) -> AResult<Scalar> {
+        let metadata = ext_dtype.metadata::<Enum>();
         let len = metadata.len();
         if len == 0 {
-            let dtype = DType::Extension(dtype.clone());
-            return Ok(Scalar::null(dtype));
+            return Ok(Scalar::null(DType::Extension(ext_dtype.clone())));
         }
         let len: u32 = len.try_into().vortex_expect("overflow");
         let value = u.int_in_range(0..=len - 1)?.into();
-        let storage_dtype = DType::Primitive(PType::U32, dtype.nullability());
+        let storage_dtype = ext_dtype.storage_dtype().clone();
         let storage_scalar =
             Scalar::try_new(storage_dtype, Some(value)).vortex_expect("storage scalar");
-        let scalar = Scalar::extension_ref(dtype.clone(), storage_scalar);
-        Ok(scalar)
+        Ok(Scalar::extension_ref(ext_dtype.clone(), storage_scalar))
     }
 
     fn enum_to_utf8(pool: &[DType]) -> Vec<Call> {

@@ -426,7 +426,7 @@ fn arbitrary_gpu_source_array(u: &mut Unstructured<'_>, len: usize) -> Result<Ar
         &ArbitraryArrayConfig {
             dtype,
             len: len..=len,
-            ext_generators: vec![],
+            ext_generators: &[],
         },
     )?
     .0)
@@ -459,7 +459,7 @@ fn arbitrary_dict_with_garbage_null_codes(
         &ArbitraryArrayConfig {
             dtype,
             len: values_len..=values_len,
-            ext_generators: vec![],
+            ext_generators: &[],
         },
     )?
     .0;
