@@ -469,7 +469,9 @@ impl PivcoData {
         let offsets = self.block_offsets.try_to_host_sync()?;
         let first = le_u32_at(offsets.as_slice(), 0)?;
         let last = le_u32_at(offsets.as_slice(), num_blocks)?;
-        if first == 0 && last == self.payload.len() {
+        // A slice that drops a raw block leaves that block's `RAW_BLOCK_BIT` on entry `0`, so
+        // check the whole entry: entry `0` describes no block and must be exactly `0` on the wire.
+        if le_u32_entry(offsets.as_slice(), 0)? == 0 && last == self.payload.len() {
             return Ok(self.clone());
         }
         vortex_ensure!(
@@ -480,12 +482,14 @@ impl PivcoData {
         let base = u32::try_from(first)?;
         let mut rebased =
             ByteBufferMut::with_capacity_aligned(offsets.len(), Alignment::of::<u32>());
-        for word in offsets.as_slice().as_chunks::<4>().0 {
+        for (i, word) in offsets.as_slice().as_chunks::<4>().0.iter().enumerate() {
             let entry = u32::from_le_bytes(*word);
             let rel = (entry & BLOCK_OFFSET_MASK)
                 .checked_sub(base)
                 .ok_or_else(|| vortex_err!("PivcoArray block offsets are not monotonic"))?;
-            rebased.extend_from_slice(&(rel | (entry & RAW_BLOCK_BIT)).to_le_bytes());
+            // Entry `0`'s flag belongs to a block before the slice, which is not serialized.
+            let raw = if i == 0 { 0 } else { entry & RAW_BLOCK_BIT };
+            rebased.extend_from_slice(&(rel | raw).to_le_bytes());
         }
         let payload = self.payload.try_to_host_sync()?;
         let trimmed =
@@ -624,7 +628,11 @@ impl Pivco {
         array: ArrayView<'_, Primitive>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<PivcoArray> {
-        Self::encode_with_options(array, ByteOptions::pha(), ctx)
+        Self::encode_with_options(
+            array,
+            ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE),
+            ctx,
+        )
     }
 
     /// Encodes a `u8` [`PrimitiveArray`] with explicit [`ByteOptions`].

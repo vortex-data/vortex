@@ -475,3 +475,28 @@ fn raw_blocks_mixed_with_skewed_blocks() -> VortexResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn slice_after_raw_block_serializes_zero_first_offset() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut rng = StdRng::seed_from_u64(7);
+    // Block 0: skewed; Block 1: uniform random, stored raw; Block 2: skewed.
+    let block = 2_048;
+    let mut values = skewed_bytes(block, 3);
+    values.extend((0..block).map(|_| rng.random::<u8>()));
+    values.extend(skewed_bytes(block, 4));
+    let prim = primitive(&values, None);
+    let encoded = encode(&prim, ByteOptions::pha().with_block_size(block));
+
+    // Starting in block 2 drops raw block 1, whose flag sits on block 2's leading offset.
+    let range = 2 * block + 5..values.len();
+    let part = serde_roundtrip(&slice_reduce(&encoded.into_array(), range.clone())?)?;
+    let offsets = part
+        .as_::<Pivco>()
+        .data()
+        .block_offsets()
+        .try_to_host_sync()?;
+    assert_eq!(offsets.as_slice()[..4], [0; 4]);
+    assert_arrays_eq!(part, prim.slice(range)?, &mut ctx);
+    Ok(())
+}

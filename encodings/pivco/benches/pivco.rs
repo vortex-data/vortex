@@ -18,6 +18,7 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::session::ArraySession;
 use vortex_array::test_harness::mark_optimized;
 use vortex_pivco::ByteOptions;
+use vortex_pivco::DEFAULT_BLOCK_SIZE;
 use vortex_pivco::Pivco;
 use vortex_session::VortexSession;
 
@@ -55,9 +56,13 @@ fn skewed(opts: ByteOptions) -> ArrayRef {
     array
 }
 
-#[divan::bench(args = [("pha", ByteOptions::pha()), ("op_pha", ByteOptions::op_pha())])]
-fn decode(bencher: Bencher, (_, opts): (&str, ByteOptions)) {
-    let array = skewed(opts);
+#[divan::bench(args = ["pha", "op_pha"])]
+fn decode(bencher: Bencher, mode: &str) {
+    let opts = match mode {
+        "pha" => ByteOptions::pha(),
+        _ => ByteOptions::op_pha(),
+    };
+    let array = skewed(opts.with_block_size(DEFAULT_BLOCK_SIZE));
     bencher
         .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
         .bench_values(|(array, mut ctx)| array.execute::<PrimitiveArray>(&mut ctx).unwrap());

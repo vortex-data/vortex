@@ -6,8 +6,7 @@
 //! [`PivcoArray`] codes a `u8` column with the 256-symbol PIVCO-Huffman byte codec from the
 //! [`pivco`] crate: length-limited Huffman wavelet trees with SIMD bottom-up decode (`PH`), plus
 //! adaptive coding of skewed node bitmaps (`PHA`) that goes below one bit per value on skewed
-//! columns. An optional order-preserving tree (`OP-PHA`) answers `<`, `<=`, `>` and `>=` on the
-//! encoded bitmaps.
+//! columns. An optional order-preserving tree (`OP-PHA`) keeps codes in byte order.
 //!
 //! The array stores the tree in its metadata and two buffers: per-block `u32` offsets and the
 //! concatenated block payloads. Every read goes through a zero-copy [`pivco::BytesView`] over
@@ -18,9 +17,8 @@
 //! | Decode | Whole blocks straight into the output buffer |
 //! | Slice | Metadata only: slices the block offsets |
 //! | Scalar access | `O(depth)` walk of one block |
-//! | Filter, take | Grouped by block at up to 1/8 selectivity, else decode and gather |
-//! | `==`, `!=` against a constant | Spine walk, without decoding |
-//! | `<`, `<=`, `>`, `>=` against a constant | Spine walk on order-preserving trees |
+//!
+//! Every other operation, such as filter, take and comparisons, decodes the array first.
 //!
 //! The encoding is a member of the `unstable` edition: its wire format may change. Register it
 //! with [`initialize`]:
