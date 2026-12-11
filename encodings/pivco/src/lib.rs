@@ -18,6 +18,10 @@
 //! | Decode | Whole blocks straight into the output buffer |
 //! | Slice | Metadata only: slices the block offsets |
 //! | Scalar access | `O(depth)` walk of one block |
+//! | Filter, take | Grouped by block at up to 1/8 selectivity, else decode and gather |
+//! | `==`, `!=` against a constant | Spine walk, without decoding |
+//! | `<`, `<=`, `>`, `>=`, `between` against constants | Spine walk on order-preserving trees |
+//! | Widening `cast` | Decodes directly into the target primitive type |
 //!
 //! The encoding is a member of the `unstable` edition: its wire format may change. Register it
 //! with [`initialize`]:
@@ -51,17 +55,37 @@ pub use array::pivco_id;
 pub use pivco::ByteOptions;
 pub use pivco::PivcoTreeMode;
 pub use pivco::estimate_byte_compressed_bits;
+use vortex_array::ArrayVTable;
+use vortex_array::arrays::Dict;
+use vortex_array::arrays::Filter;
 use vortex_array::arrays::Slice;
+use vortex_array::arrays::dict::TakeExecuteAdaptor;
+use vortex_array::arrays::filter::FilterExecuteAdaptor;
 use vortex_array::arrays::slice::SliceReduceAdaptor;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
+use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::scalar_fn::builtin::cast::CastExecuteAdaptor;
+use vortex_array::scalar_fn::builtin::cast::CastReduceAdaptor;
+use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::compare::CompareExecuteAdaptor;
 use vortex_array::session::SessionRegisterExt;
+use vortex_functions::between::Between;
+use vortex_functions::between::BetweenExecuteAdaptor;
 use vortex_session::VortexSession;
 
-/// Registers the `vortex.pivco` encoding and its slice rule with the session.
+/// Registers the `vortex.pivco` encoding, its slice rule and its filter, take and compare
+/// kernels with the session.
 pub fn initialize(session: &VortexSession) {
     session.register_array(Pivco, Pivco);
     let kernels = session.kernels();
     kernels.register_reduce_parent_rule(Slice, Pivco, const { &SliceReduceAdaptor(Pivco) });
+    kernels.register_reduce_parent_rule(Cast, Pivco, const { &CastReduceAdaptor(Pivco) });
+    kernels.register_execute_parent_kernel(Cast.id(), Pivco, CastExecuteAdaptor(Pivco));
+    kernels.register_execute_parent_kernel(Filter.id(), Pivco, FilterExecuteAdaptor(Pivco));
+    kernels.register_execute_parent_kernel(Dict.id(), Pivco, TakeExecuteAdaptor(Pivco));
+    kernels.register_execute_parent_kernel(Compare.id(), Pivco, CompareExecuteAdaptor(Pivco));
+    kernels.register_execute_parent_kernel(Between.id(), Pivco, BetweenExecuteAdaptor(Pivco));
 }
 
 #[cfg(test)]
