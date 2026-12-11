@@ -461,10 +461,10 @@ mod tests {
     #[case::u8(|r| u8::try_from(r % 251).expect("fits a byte"), u8::MAX)]
     #[case::u16(|r| r, u16::MAX)]
     #[case::u32(u32::from, u32::MAX)]
-    #[case::u64(|r| u64::from(r) << 32 | u64::from(!r), u64::MAX)]
-    #[case::i128(|r| i128::from(r) << 80 | i128::from(!r), i128::MIN)]
+    #[case::u64(|r: u16| u64::from(r) << 32 | u64::from(!r), u64::MAX)]
+    #[case::i128(|r: u16| i128::from(r) << 80 | i128::from(!r), i128::MIN)]
     #[case::i256(
-        |r| i256::from_parts(u128::from(r) << 80 | u128::from(!r), -1 - i128::from(r)),
+        |r: u16| i256::from_parts(u128::from(r) << 80 | u128::from(!r), -1 - i128::from(r)),
         i256::MIN,
     )]
     #[crate::test]
