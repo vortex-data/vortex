@@ -870,8 +870,12 @@ mod tests {
         let session = test_session();
 
         let mut file_bytes = ByteBufferMut::empty();
-        let values = (0i32..65_536)
-            .map(|value| value.wrapping_mul(1_664_525).wrapping_add(1_013_904_223))
+        let mut state = 1_013_904_223u32;
+        let values = (0..65_536)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                state.cast_signed()
+            })
             .collect::<Vec<_>>();
         let array = Buffer::from(values).into_array();
         session
