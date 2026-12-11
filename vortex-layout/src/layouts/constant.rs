@@ -176,7 +176,7 @@ impl ConstantValue {
 /// All-invalid subtrees collapse to a null [`ConstantArray`] before canonicalizing so hidden
 /// children under a null parent are not evaluated.
 fn compact_and_detach(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-    if array.all_invalid(ctx)? {
+    if !array.is_empty() && array.dtype().is_nullable() && array.all_invalid(ctx)? {
         return Ok(
             ConstantArray::new(Scalar::null(array.dtype().clone()), array.len()).into_array(),
         );
@@ -701,6 +701,18 @@ mod tests {
         let repeated_null = null_value.repeat(4, None, &mut ctx)?;
         assert!(repeated_null.is::<Constant>());
         assert_eq!(repeated_null.len(), 4);
+
+        let empty_elements = FixedSizeListArray::try_new(
+            PrimitiveArray::empty::<u32>(NonNullable).into_array(),
+            0,
+            Validity::AllValid,
+            2,
+        )?
+        .into_array();
+        assert!(matches!(
+            ConstantValue::from_chunk(&empty_elements, &mut ctx)?,
+            ConstantValue::NestedRow(_)
+        ));
 
         let constant_bytes =
             ConstantArray::new(Scalar::binary(vec![7u8; 256], NonNullable), 10).into_array();
