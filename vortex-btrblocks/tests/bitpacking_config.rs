@@ -233,24 +233,20 @@ fn edition_selects_patch_wire_format(
         .into_array()
     };
     let ids = compress_roundtrip(builder, &input)?;
-    if scheme.id() == ALPScheme.id() {
-        let has_alp = ids.contains(&vortex_alp::ALP.id())
-            || (unstable && ids.contains(&vortex_alp::float_mult_id()));
-        assert!(has_alp, "{ids:?}");
-    } else {
-        let expected = if scheme.id() == FoRScheme::v1().id() {
-            for_v1_id()
-        } else if scheme.id() == SparseScheme.id() {
-            if unstable {
-                wire_id
-            } else {
-                vortex_sparse::Sparse.id()
-            }
+    let expected = if scheme.id() == ALPScheme.id() {
+        vortex_alp::ALP.id()
+    } else if scheme.id() == FoRScheme::v1().id() {
+        for_v1_id()
+    } else if scheme.id() == SparseScheme.id() {
+        if unstable {
+            wire_id
         } else {
-            bitpacked_v1_id()
-        };
-        assert!(ids.contains(&expected), "{ids:?}");
-    }
+            vortex_sparse::Sparse.id()
+        }
+    } else {
+        bitpacked_v1_id()
+    };
+    assert!(ids.contains(&expected), "{ids:?}");
     assert_eq!(ids.contains(&wire_id), unstable, "{ids:?}");
     Ok(())
 }

@@ -363,19 +363,26 @@ mod tests {
     }
 
     #[rstest]
-    #[case::f64_unstable(false, false, true, true)]
-    #[case::f32_unstable(true, false, true, true)]
-    #[case::f64_core(false, false, false, false)]
-    #[case::f64_preview(false, true, false, false)]
-    fn alp_scheme_uses_float_mult_only_in_unstable(
+    #[case::f64_unrestricted(false, false, false, true, true)]
+    #[case::f32_unrestricted(true, false, false, true, true)]
+    #[case::f64_core(false, false, false, false, false)]
+    #[case::f64_preview(false, true, false, false, false)]
+    #[case::f64_unstable(false, false, true, false, false)]
+    fn alp_scheme_uses_float_mult_only_when_allowed(
         #[case] single: bool,
         #[case] preview: bool,
         #[case] unstable: bool,
+        #[case] unrestricted: bool,
         #[case] expect_multiplier: bool,
     ) -> VortexResult<()> {
         let session = make_session(preview, unstable)?;
         let mut ctx = session.create_execution_ctx();
-        let compressor = BtrBlocksCompressorBuilder::from_session(&session).build();
+        let builder = BtrBlocksCompressorBuilder::from_session(&session);
+        let compressor = if unrestricted {
+            builder.unrestricted().build()
+        } else {
+            builder.build()
+        };
 
         let len = 4096usize;
         let input = if single {
@@ -429,6 +436,7 @@ mod tests {
         let session = make_session(true, true)?;
         let mut ctx = session.create_execution_ctx();
         let compressor = BtrBlocksCompressorBuilder::from_session(&session)
+            .unrestricted()
             .only_cuda_compatible()
             .build();
         let mult = 1.0_f64 / 53.0;

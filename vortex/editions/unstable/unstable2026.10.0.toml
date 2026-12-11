@@ -14,7 +14,6 @@ immutable = false
 [added]
 arrays = [
     "vortex.fixed_size_binary",
-    "vortex.float_mult",
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",
@@ -34,7 +33,6 @@ aggregates = []
 [components]
 arrays = [
     "vortex.fixed_size_binary",
-    "vortex.float_mult",
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",
