@@ -26,6 +26,7 @@ use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 use vortex_array::scalar_fn::builtin::fill_null::fill_dtype_matches;
+use vortex_array::scalar_fn::builtin::fill_null::result_fill_value;
 use vortex_array::scalar_fn::builtin::fill_null::short_circuit;
 use vortex_array::validity::Validity;
 use vortex_error::VortexExpect;
@@ -85,7 +86,8 @@ impl ExecuteParentKernel<Struct> for StructFillNullKernel {
             return Ok(None);
         };
         let arr = array.array().clone();
-        if let Some(result) = short_circuit(&arr, fill_value)? {
+        let fill_value = result_fill_value(arr.dtype(), fill_value)?;
+        if let Some(result) = short_circuit(&arr, &fill_value)? {
             return Ok(Some(result));
         }
         if !FillNull::supports_dtype(arr.dtype()) {
@@ -93,7 +95,6 @@ impl ExecuteParentKernel<Struct> for StructFillNullKernel {
         }
 
         let nullability = fill_value.dtype().nullability();
-        let fill_value = fill_value.cast(&array.dtype().with_nullability(nullability))?;
         let fill_struct = fill_value.as_struct();
         let fill_fields = fill_struct
             .fields_iter()
@@ -159,7 +160,8 @@ impl<V: VTable> ExecuteParentKernel<V> for ZipFillNullKernel {
             return Ok(None);
         };
         let arr = array.array().clone();
-        if let Some(result) = short_circuit(&arr, fill_value)? {
+        let fill_value = result_fill_value(arr.dtype(), fill_value)?;
+        if let Some(result) = short_circuit(&arr, &fill_value)? {
             return Ok(Some(result));
         }
         if !FillNull::supports_dtype(arr.dtype()) {
@@ -167,10 +169,8 @@ impl<V: VTable> ExecuteParentKernel<V> for ZipFillNullKernel {
         }
 
         let len = arr.len();
-        let result_dtype = arr
-            .dtype()
-            .with_nullability(fill_value.dtype().nullability());
-        let fill = ConstantArray::new(fill_value.cast(&result_dtype)?, len).into_array();
+        let result_dtype = fill_value.dtype().clone();
+        let fill = ConstantArray::new(fill_value, len).into_array();
         let is_valid = arr.validity()?.to_array(len);
 
         Zip::try_new(arr, fill, is_valid)?
@@ -569,8 +569,8 @@ mod tests {
     }
 
     /// The fills the nested fill_null kernels of this crate declare. A fill whose nested
-    /// nullability differs from the input's is not declared: fill_null would return the dtype of
-    /// the fill rather than the declared return dtype.
+    /// nullability differs from the input's is not declared: the kernels cast it to the return
+    /// dtype, which fails where it holds a null that the input dtype does not allow.
     #[rstest]
     #[case::struct_(DType::struct_([("a", i32_dtype())], Nullability::Nullable), None, true)]
     #[case::list(list(i32_dtype(), Nullability::Nullable), None, true)]

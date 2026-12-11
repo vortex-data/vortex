@@ -194,6 +194,7 @@ impl ScalarFnVTable for FillNull {
             return Ok(FillNull::try_new(input, fill_value)?.into_array());
         };
 
+        let fill_scalar = &result_fill_value(input.dtype(), fill_scalar)?;
         match columnar {
             ColumnarView::Canonical(canonical) => fill_null_canonical(canonical, fill_scalar, ctx),
             ColumnarView::Constant(constant) => fill_null_constant(constant, fill_scalar),
