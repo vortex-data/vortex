@@ -7,54 +7,28 @@
 
 use std::ops::Range;
 
-use vortex_array::ExecutionCtx;
 use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use vortex_error::VortexResult;
-use vortex_mask::Mask;
 
-use super::byte_rows_sorted;
 use crate::is_sorted::IsSortedOptions;
-use crate::is_sorted::NullOrder;
 
 /// Check whether fixed-size binary values are sorted by byte.
 pub(super) fn check_fixed_size_binary_sorted(
     array: &FixedSizeBinaryArray,
+    valid_rows: Range<usize>,
     options: &IsSortedOptions,
-    ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
-    let validity = array.validity()?.execute_mask(array.len(), ctx)?;
-    if validity.all_false() {
-        return Ok(!options.strict || validity.len() < 2);
-    }
-
     let byte_width = array.byte_width() as usize;
     if byte_width == 0 {
-        return Ok(zero_width_rows_are_sorted(&validity, options));
+        // All non-null zero-width values are equal, and `valid_rows.len() >= 2`.
+        return Ok(!options.strict);
     }
 
     let bytes = array.buffer_handle().try_to_host_sync()?;
-    Ok(byte_rows_sorted(
-        |range: Range<usize>| {
-            bytes[range.start * byte_width..range.end * byte_width].chunks_exact(byte_width)
-        },
-        &validity,
-        options,
+    Ok(options.is_sorted(
+        bytes[valid_rows.start * byte_width..valid_rows.end * byte_width].chunks_exact(byte_width),
     ))
-}
-
-fn zero_width_rows_are_sorted(validity: &Mask, options: &IsSortedOptions) -> bool {
-    let nulls = validity.false_count();
-    let valid = validity.true_count();
-
-    // All values are equal, so the valid rows must be grouped where the null order puts them.
-    let grouped = match options.null_order {
-        NullOrder::First => validity.first().is_none_or(|first| first == nulls),
-        NullOrder::Last => validity.last().is_none_or(|last| last + 1 == valid),
-    };
-
-    // Strict order allows at most one null and one value.
-    grouped && (!options.strict || (nulls <= 1 && valid <= 1))
 }
 
 #[cfg(test)]

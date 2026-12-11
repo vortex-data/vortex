@@ -12,7 +12,6 @@ mod fixed_size_list;
 mod primitive;
 mod varbin;
 
-use std::cmp::Reverse;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -164,32 +163,27 @@ impl IsSortedOptions {
         }
     }
 
-    /// Checks if a nullable iterator is sorted, with nulls placed according to `null_order`.
-    ///
-    /// Every case is checked as ascending. [`Reverse`] around the values flips their order, and
-    /// around the whole `Option` it also moves the nulls after every value. `Reverse` is free at
-    /// runtime, so all four cases cost one `Option` comparison per pair.
-    ///
-    /// TODO (joacoc): I'm looking for alternatives to avoid using reverse here. Alternatives
-    /// are for example, checking nulls in another place, instead of comparing `Option`s here. In a
-    /// sorted array the nulls form one block at the end chosen by `null_order`, so a popcount over
-    /// that block checks their placement, and the values in between can be checked as a plain
-    /// slice, without `Reverse` or per-element validity.
-    fn is_nullable_sorted<T: PartialOrd>(&self, iter: impl Iterator<Item = Option<T>>) -> bool {
-        let ascending = self.with_direction(SortDirection::Asc);
-        match (self.direction, self.null_order) {
-            // `None` already compares below every `Some`.
-            (SortDirection::Asc, NullOrder::First) => ascending.is_sorted(iter),
-            // Reversing the values inside `Option` flips their order and keeps the nulls first.
-            (SortDirection::Desc, NullOrder::First) => {
-                ascending.is_sorted(iter.map(|value| value.map(Reverse)))
+    /// Returns valid rows range when null count and placement satisfy `options`,
+    /// or `None` if the validity mask already violates the sort order.
+    fn valid_range(&self, validity: &Mask) -> Option<Range<usize>> {
+        let nulls = validity.false_count();
+        if self.strict && nulls > 1 {
+            return None;
+        }
+
+        let valid = validity.true_count();
+        match self.null_order {
+            NullOrder::First => {
+                if validity.first().is_some_and(|first| first != nulls) {
+                    return None;
+                }
+                Some(nulls..validity.len())
             }
-            // Reversing the whole `Option` flips the values and moves the nulls last.
-            (SortDirection::Desc, NullOrder::Last) => ascending.is_sorted(iter.map(Reverse)),
-            // Reversing twice keeps the values ascending, and the outer `Reverse` moves the nulls
-            // last.
-            (SortDirection::Asc, NullOrder::Last) => {
-                ascending.is_sorted(iter.map(|value| Reverse(value.map(Reverse))))
+            NullOrder::Last => {
+                if validity.last().is_some_and(|last| last + 1 != valid) {
+                    return None;
+                }
+                Some(0..valid)
             }
         }
     }
@@ -735,20 +729,25 @@ impl AggregateFnVTable for IsSorted {
                 // Check within-batch sortedness.
                 let batch_is_sorted = match c {
                     _ if c.len() == 1 => true,
-                    Canonical::Primitive(p) => check_primitive_sorted(p, args.options, ctx)?,
-                    Canonical::Bool(b) => check_bool_sorted(b, args.options, ctx)?,
-                    Canonical::VarBinView(v) => check_varbinview_sorted(v, args.options, ctx)?,
-                    Canonical::Decimal(d) => check_decimal_sorted(d, args.options, ctx)?,
-                    Canonical::FixedSizeBinary(f) => {
-                        check_fixed_size_binary_sorted(f, args.options, ctx)?
-                    }
-                    Canonical::FixedSizeList(f) => {
-                        check_fixed_size_list_sorted(f, args.options, ctx)?
-                    }
                     Canonical::Null(_) => !args.options.strict,
-                    // Struct, List, other FixedSizeLists and Extension should have been filtered
-                    // out by return_dtype
-                    _ => unreachable!(),
+                    _ => {
+                        let validity = array_ref.validity()?.execute_mask(array_ref.len(), ctx)?;
+                        match args.options.valid_range(&validity) {
+                            None => false,
+                            Some(valid_rows) if valid_rows.len() <= 1 => true,
+                            Some(valid_rows) => match c {
+                                Canonical::Primitive(p) => check_primitive_sorted(p, valid_rows, args.options),
+                                Canonical::Bool(b) => check_bool_sorted(b, valid_rows, args.options),
+                                Canonical::VarBinView(v) => check_varbinview_sorted(v, valid_rows, args.options),
+                                Canonical::Decimal(d) => check_decimal_sorted(d, valid_rows, args.options),
+                                Canonical::FixedSizeBinary(f) => check_fixed_size_binary_sorted(f, valid_rows, args.options)?,
+                                Canonical::FixedSizeList(f) => check_fixed_size_list_sorted(f, valid_rows, args.options, ctx)?,
+                                // Struct, List, other FixedSizeLists and Extension should have been
+                                // filtered out by return_dtype.
+                                _ => unreachable!(),
+                            },
+                        }
+                    }
                 };
 
                 if !batch_is_sorted {
@@ -812,35 +811,6 @@ where
     T: Iterator + ?Sized,
     T::Item: PartialOrd,
 {
-}
-
-fn byte_rows_sorted<'a, I: Iterator<Item = &'a [u8]>>(
-    rows: impl FnOnce(Range<usize>) -> I,
-    validity: &Mask,
-    options: &IsSortedOptions,
-) -> bool {
-    let nulls = validity.false_count();
-    let valid = validity.true_count();
-    if options.strict && nulls > 1 {
-        return false;
-    }
-
-    let valid_rows = match options.null_order {
-        NullOrder::First => {
-            if validity.first().is_some_and(|first| first != nulls) {
-                return false;
-            }
-            nulls..validity.len()
-        }
-        NullOrder::Last => {
-            if validity.last().is_some_and(|last| last + 1 != valid) {
-                return false;
-            }
-            0..valid
-        }
-    };
-
-    options.is_sorted(rows(valid_rows))
 }
 
 #[cfg(test)]
