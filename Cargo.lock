@@ -11077,6 +11077,7 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
+ "vortex-strided",
  "vortex-temporal",
  "vortex-utils",
  "vortex-uuid",
@@ -11349,6 +11350,7 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
+ "vortex-strided",
  "vortex-temporal",
  "vortex-utils",
  "vortex-zigzag",
@@ -11889,6 +11891,7 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
+ "vortex-strided",
  "vortex-temporal",
  "vortex-tensor",
  "vortex-utils",
@@ -12507,6 +12510,23 @@ dependencies = [
  "vortex",
  "vortex-datafusion",
  "vortex-duckdb",
+]
+
+[[package]]
+name = "vortex-strided"
+version = "0.1.0"
+dependencies = [
+ "num-traits",
+ "prost 0.14.6",
+ "rstest",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-fastlanes",
+ "vortex-mask",
+ "vortex-session",
+ "vortex-sparse",
+ "vortex-zigzag",
 ]
 
 [[package]]

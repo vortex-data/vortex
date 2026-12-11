@@ -263,7 +263,13 @@ impl CascadingCompressor {
             Canonical::Struct(struct_array) => {
                 let fields = struct_array
                     .iter_unmasked_fields()
-                    .map(|field| self.compress_with_ctx(field, compress_ctx.fresh_root(), exec_ctx))
+                    .map(|field| {
+                        self.compress_with_ctx(
+                            field,
+                            compress_ctx.fresh_root_preserving_stride(),
+                            exec_ctx,
+                        )
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
 
                 Ok(StructArray::try_new(
@@ -565,8 +571,13 @@ impl CascadingCompressor {
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let compressed_elems =
-            self.compress_with_ctx(fsl_array.elements(), compress_ctx.fresh_root(), exec_ctx)?;
+        let elem_stride = (fsl_array.len() >= 2 && fsl_array.list_size() >= 2)
+            .then_some(fsl_array.list_size() as usize);
+        let compressed_elems = self.compress_with_ctx(
+            fsl_array.elements(),
+            compress_ctx.fresh_root_with_stride(elem_stride),
+            exec_ctx,
+        )?;
         Ok(FixedSizeListArray::try_new(
             compressed_elems,
             fsl_array.list_size(),

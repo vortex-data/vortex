@@ -18,6 +18,8 @@ arrays = [
     "vortex.patched.float",
     "vortex.patched.integer",
     "vortex.pivco",
+    "vortex.strided_delta",
+    "vortex.strided_xor",
 ]
 layouts = [
     "vortex.variant",
@@ -38,6 +40,8 @@ arrays = [
     "vortex.patched.float",
     "vortex.patched.integer",
     "vortex.pivco",
+    "vortex.strided_delta",
+    "vortex.strided_xor",
 ]
 layouts = [
     "vortex.variant",

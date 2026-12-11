@@ -33,6 +33,11 @@ pub struct CompressorContext {
     /// Merged stats options from all eligible schemes at this compression site.
     merged_stats_options: GenerateStatsOptions,
 
+    /// Optional structural row stride (in elements) inherited from an enclosing 2D container
+    /// such as a [`FixedSizeList`](vortex_array::arrays::FixedSizeList) or constant-stride
+    /// [`List`](vortex_array::arrays::List).
+    stride_hint: Option<usize>,
+
     // TODO(connor): Replace this with an `im::Vector`
     /// The cascade chain: `(scheme_id, child_index)` pairs from root to current depth.
     /// Used for self-exclusion, push rules ([`descendant_exclusions`]), and pull rules
@@ -53,6 +58,7 @@ impl CompressorContext {
             is_trial: false,
             allowed_cascading: MAX_CASCADE,
             merged_stats_options: GenerateStatsOptions::default(),
+            stride_hint: None,
             cascade_history: Vec::new(),
         }
     }
@@ -74,6 +80,18 @@ impl CompressorContext {
     /// the output that is kept, such as trying a candidate that itself runs nested trials.
     pub fn is_trial(&self) -> bool {
         self.is_trial
+    }
+
+    /// Returns the structural stride hint (in elements) propagated from an enclosing container,
+    /// if any.
+    pub fn stride_hint(&self) -> Option<usize> {
+        self.stride_hint
+    }
+
+    /// Returns a context with the given structural stride hint.
+    pub fn with_stride_hint(mut self, stride_hint: Option<usize>) -> Self {
+        self.stride_hint = stride_hint;
+        self
     }
 
     /// Returns the merged stats generation options for this compression site.
@@ -138,6 +156,21 @@ impl CompressorContext {
         }
     }
 
+    /// Returns a fresh root context preserving sampling and trial mode and setting `stride_hint`.
+    pub(crate) fn fresh_root_with_stride(&self, stride_hint: Option<usize>) -> Self {
+        Self {
+            is_sample: self.is_sample,
+            is_trial: self.is_trial,
+            stride_hint,
+            ..Self::new()
+        }
+    }
+
+    /// Returns a fresh root context preserving sampling mode, trial mode, and `stride_hint`.
+    pub(crate) fn fresh_root_preserving_stride(&self) -> Self {
+        self.fresh_root_with_stride(self.stride_hint)
+    }
+
     /// Descends one level in the cascade, recording the current scheme and which child is
     /// being compressed.
     ///
@@ -148,6 +181,7 @@ impl CompressorContext {
             .allowed_cascading
             .checked_sub(1)
             .vortex_expect("cannot descend: cascade depth exhausted");
+        self.stride_hint = None;
         self.cascade_history.push((id, child_index));
         self
     }

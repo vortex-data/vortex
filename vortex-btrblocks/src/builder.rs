@@ -82,8 +82,10 @@ impl CompressionMode {
                 excluded.extend([
                     boolean::BoolRunEndScheme.id(),
                     boolean::BoolSparseScheme.id(),
+                    boolean::StridedXorScheme.id(),
                     integer::SparseScheme.id(),
                     integer::IntRLEScheme.id(),
+                    integer::StridedDeltaScheme.id(),
                     float::FloatRLEScheme.id(),
                     float::NullDominatedSparseScheme.id(),
                     string::NullDominatedSparseScheme.id(),

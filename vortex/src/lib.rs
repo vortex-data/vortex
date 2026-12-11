@@ -399,6 +399,12 @@ pub mod encodings {
         pub use vortex_sparse::*;
     }
 
+    /// Strided vertical delta and XOR encodings.
+    pub mod strided {
+        #[doc(no_inline)]
+        pub use vortex_strided::*;
+    }
+
     /// UUID extension dtype, with Arrow canonical `arrow.uuid` interoperability.
     pub mod uuid {
         #[doc(no_inline)]

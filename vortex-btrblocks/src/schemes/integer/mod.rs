@@ -11,6 +11,7 @@ mod rle;
 mod runend;
 mod sequence;
 mod sparse;
+mod strided;
 mod zigzag;
 
 #[cfg(feature = "pco")]
@@ -29,6 +30,7 @@ pub(crate) use rle::rle_encode;
 pub use runend::RunEndScheme;
 pub use sequence::SequenceScheme;
 pub use sparse::SparseScheme;
+pub use strided::StridedDeltaScheme;
 // Re-export builtin schemes from vortex-compressor.
 pub use vortex_compressor::builtins::IntDictScheme;
 pub use vortex_compressor::stats::IntegerStats;

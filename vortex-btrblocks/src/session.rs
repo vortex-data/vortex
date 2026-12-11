@@ -57,6 +57,7 @@ impl Default for CompressionSession {
         let schemes: Vec<&'static dyn Scheme> = vec![
             &boolean::BoolRunEndScheme,
             &boolean::BoolSparseScheme,
+            &boolean::StridedXorScheme,
             ////////////////////////////////////////////////////////////////////////////////////
             // Integer schemes.
             ////////////////////////////////////////////////////////////////////////////////////
@@ -71,6 +72,7 @@ impl Default for CompressionSession {
             &integer::SequenceScheme,
             &integer::IntRLEScheme,
             &DELTA_SCHEME,
+            &integer::StridedDeltaScheme,
             #[cfg(feature = "pco")]
             &integer::PcoScheme,
             ////////////////////////////////////////////////////////////////////////////////////

@@ -61,6 +61,7 @@ members = [
     "encodings/pco",
     "encodings/pivco",
     "encodings/sparse",
+    "encodings/strided",
     "encodings/zigzag",
     "encodings/zstd",
     "encodings/bytebool",
@@ -348,6 +349,7 @@ vortex-sequence = { version = "0.1.0", path = "encodings/sequence", default-feat
 vortex-session = { version = "0.1.0", path = "./vortex-session", default-features = false }
 vortex-sparse = { version = "0.1.0", path = "./encodings/sparse", default-features = false }
 vortex-spatial = { version = "0.1.0", path = "./vortex-extensions/vortex-spatial", default-features = false }
+vortex-strided = { version = "0.1.0", path = "./encodings/strided", default-features = false }
 vortex-temporal = { version = "0.1.0", path = "./vortex-extensions/vortex-temporal", default-features = false }
 vortex-tensor = { version = "0.1.0", path = "./vortex-extensions/vortex-tensor", default-features = false }
 vortex-utils = { version = "0.1.0", path = "./vortex-utils", default-features = false }
