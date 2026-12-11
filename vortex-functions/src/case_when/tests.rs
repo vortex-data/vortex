@@ -1042,3 +1042,64 @@ fn test_child_names_and_arity(
         .collect();
     assert_eq!(names, expected_names);
 }
+
+#[test]
+fn test_case_when_probe_skips_unselected_failing_branch() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let when = BoolArray::from_iter([true, false]).into_array();
+    let then_val = PrimitiveArray::from_iter([1i32, 2]).into_array();
+    let else_val = PrimitiveArray::from_iter([i64::MAX, 42])
+        .into_array()
+        .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?;
+
+    let array = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: true,
+        }),
+        [when, then_val, else_val],
+    )?
+    .into_array();
+
+    assert_arrays_eq!(array, PrimitiveArray::from_iter([1i32, 42]), &mut ctx);
+    assert_eq!(array.execute_scalar(0, &mut ctx)?, Scalar::from(1i32));
+    assert_eq!(array.execute_scalar(1, &mut ctx)?, Scalar::from(42i32));
+    let mut probe = array.repeated_probe();
+    assert_eq!(probe.execute_scalar(0, &mut ctx)?, Scalar::from(1i32));
+    assert_eq!(probe.execute_scalar(1, &mut ctx)?, Scalar::from(42i32));
+    Ok(())
+}
+
+#[test]
+fn test_repeated_null_check_skips_unrelated_failing_row() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let when = BoolArray::from_iter([true, false]).into_array();
+    let then_val = PrimitiveArray::from_option_iter([Some(1i32), None]).into_array();
+    let else_val = PrimitiveArray::from_iter([0i64, i64::MAX])
+        .into_array()
+        .cast(DType::Primitive(PType::I32, Nullability::Nullable))?;
+
+    let case = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: true,
+        }),
+        [when, then_val, else_val],
+    )?
+    .into_array();
+
+    let not_null = case.is_not_null()?;
+    assert_eq!(not_null.execute_scalar(0, &mut ctx)?, Scalar::from(true));
+    assert_eq!(
+        not_null.repeated_probe().execute_scalar(0, &mut ctx)?,
+        Scalar::from(true)
+    );
+
+    let null_check = ScalarFnArray::try_new(IsNull.bind(EmptyOptions), [case])?.into_array();
+    assert_eq!(null_check.execute_scalar(0, &mut ctx)?, Scalar::from(false));
+    assert_eq!(
+        null_check.repeated_probe().execute_scalar(0, &mut ctx)?,
+        Scalar::from(false)
+    );
+    Ok(())
+}

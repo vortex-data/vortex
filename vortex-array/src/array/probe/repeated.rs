@@ -8,13 +8,10 @@ use vortex_error::vortex_err;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
-use crate::IntoArray;
 use crate::array::probe::ArrayProbe;
 use crate::array::probe::array::check_bounds;
 use crate::array::probe::array::check_dtype;
 use crate::array::probe::array::child_of;
-use crate::arrays::BoolArray;
-use crate::arrays::ScalarFn;
 use crate::scalar::Scalar;
 use crate::validity::Validity;
 
@@ -95,23 +92,14 @@ impl ResolvedValidity {
     }
 
     /// The resolved validity of `array`.
-    fn resolve(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+    fn resolve(array: &ArrayRef) -> VortexResult<Self> {
         if !array.dtype().is_nullable() {
             return Ok(Self::Uniform(true));
         }
         Ok(match array.validity()? {
             Validity::NonNullable | Validity::AllValid => Self::Uniform(true),
             Validity::AllInvalid => Self::Uniform(false),
-            Validity::Array(validity) => {
-                // ScalarFn validity is lazy; materialize it once instead of once per row.
-                // TODO(myrrc): remove this once the probing API can specify validity.
-                let validity = if array.is::<ScalarFn>() {
-                    validity.execute::<BoolArray>(ctx)?.into_array()
-                } else {
-                    validity
-                };
-                Self::Array(RepeatedArrayProbe::new(validity))
-            }
+            Validity::Array(validity) => Self::Array(RepeatedArrayProbe::new(validity)),
         })
     }
 }
@@ -176,7 +164,7 @@ impl<S> RepeatedState<S> {
     ) -> VortexResult<bool> {
         let validity = match &mut self.validity {
             Some(validity) => validity,
-            slot @ None => slot.insert(ResolvedValidity::resolve(array, ctx)?),
+            slot @ None => slot.insert(ResolvedValidity::resolve(array)?),
         };
         validity.is_valid(index, ctx)
     }

@@ -26,26 +26,34 @@ impl OperationsVTable<ScalarFn> for ScalarFn {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         let array = state.array();
-        let mut inputs = Vec::with_capacity(array.child_count());
-        for slot in 0..array.child_count() {
-            let mut child = state
-                .slot(slot)?
-                .vortex_expect("ScalarFnArray child slot is present");
-            inputs.push(ConstantArray::new(child.execute_scalar(index, ctx)?, 1).into_array());
-        }
 
-        let args = VecExecutionArgs::new(inputs, 1);
-        let result = array.scalar_fn().execute(&args, ctx)?;
+        let scalar = match array.scalar_fn().probe_scalar(state, index, ctx)? {
+            Some(scalar) => scalar,
+            None => {
+                let mut inputs = Vec::with_capacity(array.child_count());
+                for slot in 0..array.child_count() {
+                    let mut child = state
+                        .slot(slot)?
+                        .vortex_expect("ScalarFnArray child slot is present");
+                    inputs.push(
+                        ConstantArray::new(child.execute_scalar(index, ctx)?, 1).into_array(),
+                    );
+                }
 
-        let scalar = match result.execute::<Columnar>(ctx)? {
-            Columnar::Canonical(arr) => {
-                tracing::info!(
-                    "Scalar function {} returned non-constant array from execution over all scalar inputs",
-                    array.scalar_fn(),
-                );
-                arr.into_array().execute_scalar(0, ctx)?
+                let args = VecExecutionArgs::new(inputs, 1);
+                let result = array.scalar_fn().execute(&args, ctx)?;
+
+                match result.execute::<Columnar>(ctx)? {
+                    Columnar::Canonical(arr) => {
+                        tracing::info!(
+                            "Scalar function {} returned non-constant array from execution over all scalar inputs",
+                            array.scalar_fn(),
+                        );
+                        arr.into_array().execute_scalar(0, ctx)?
+                    }
+                    Columnar::Constant(constant) => constant.scalar().clone(),
+                }
             }
-            Columnar::Constant(constant) => constant.scalar().clone(),
         };
 
         debug_assert_eq!(
@@ -84,17 +92,23 @@ mod tests {
     use crate::array::Array;
     use crate::array::ArrayParts;
     use crate::arrays::BoolArray;
+    use crate::arrays::ConstantArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::ScalarFnArray;
     use crate::arrays::scalar_fn::array::ScalarFnData;
     use crate::arrays::scalar_fn::vtable::ScalarFn;
     use crate::assert_arrays_eq;
+    use crate::builtins::ArrayBuiltins;
     use crate::compute::conformance::consistency::test_scalar_probe_consistency;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::scalar::NumericOperator;
     use crate::scalar::Scalar;
     use crate::scalar_fn::TypedScalarFnInstance;
     use crate::scalar_fn::builtin::compare::Compare;
+    use crate::scalar_fn::builtin::fill_null::FillNull;
+    use crate::scalar_fn::builtin::is_not_null::IsNotNull;
     use crate::scalar_fn::builtin::literal::Literal;
     use crate::scalar_fn::builtin::numeric::Numeric;
     use crate::scalar_fn::builtin::operators::CompareOperator;
@@ -305,6 +319,33 @@ mod tests {
     fn scalar_fn_probe_preserves_nested_nulls_and_slices() -> VortexResult<()> {
         let array = scalar_nested_add()?;
         test_scalar_probe_consistency(&array, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    #[test]
+    fn scalar_fn_probe_skips_unread_fallible_children() -> VortexResult<()> {
+        let ctx = &mut SESSION.create_execution_ctx();
+        let failing_cast = PrimitiveArray::from_option_iter([Some(i64::MAX), None])
+            .into_array()
+            .cast(DType::Primitive(PType::I32, Nullability::Nullable))?;
+
+        let is_not_null = IsNotNull::new(failing_cast.clone()).into_array();
+        assert_arrays_eq!(is_not_null, BoolArray::from_iter([true, false]), ctx);
+        test_scalar_probe_consistency(&is_not_null, ctx);
+
+        let non_nullable = PrimitiveArray::from_iter([1i32, 2]).into_array();
+        let fill_null = FillNull::try_new(non_nullable, failing_cast.clone())?.into_array();
+        assert_arrays_eq!(fill_null, PrimitiveArray::from_iter([1i32, 2]), ctx);
+        test_scalar_probe_consistency(&fill_null, ctx);
+
+        let masked = failing_cast.mask(ConstantArray::new(false, 2).into_array())?;
+        assert_arrays_eq!(
+            masked,
+            PrimitiveArray::from_option_iter([None::<i32>, None]),
+            ctx
+        );
+        test_scalar_probe_consistency(&masked, ctx);
+
         Ok(())
     }
 

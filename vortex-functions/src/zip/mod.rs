@@ -25,6 +25,7 @@ pub use kernel::*;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::ProbeState;
 use vortex_array::arrays::Bool;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Chunked;
@@ -35,6 +36,7 @@ use vortex_array::arrays::ListView;
 use vortex_array::arrays::Map;
 use vortex_array::arrays::Null;
 use vortex_array::arrays::Primitive;
+use vortex_array::arrays::ScalarFn;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::VarBinView;
@@ -48,6 +50,7 @@ use vortex_array::dtype::StructFields;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -60,6 +63,7 @@ use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::display::ExprDisplay;
 use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
+use vortex_error::VortexExpect as _;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -225,6 +229,34 @@ impl ScalarFnVTable for Zip {
             unreachable!("trivial masks returned above");
         };
         zip_impl(&if_true, &if_false, &mask, ctx)
+    }
+
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        state: &mut ProbeState<'_, ScalarFn>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>> {
+        let selected_slot = if state
+            .slot(2)?
+            .vortex_expect("Zip mask slot is present")
+            .execute_scalar(index, ctx)?
+            .as_bool()
+            .value()
+            .unwrap_or(false)
+        {
+            0
+        } else {
+            1
+        };
+
+        let value = state
+            .slot(selected_slot)?
+            .vortex_expect("Zip branch slot is present")
+            .execute_scalar(index, ctx)?;
+
+        Ok(Some(value.cast(state.array().dtype())?))
     }
 
     fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {

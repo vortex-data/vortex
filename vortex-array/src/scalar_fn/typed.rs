@@ -24,9 +24,12 @@ use vortex_error::vortex_ensure;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::ProbeState;
+use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
 use crate::dtype::DType;
 use crate::dtype::FieldName;
+use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ArrayReduceNode;
 use crate::scalar_fn::ChildName;
@@ -116,6 +119,12 @@ pub(super) trait DynScalarFn: 'static + Send + Sync + super::sealed::Sealed {
         args: &dyn ExecutionArgs,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ScalarFnExecutionResult>;
+    fn probe_scalar(
+        &self,
+        state: &mut ProbeState<'_, ScalarFn>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>>;
     fn return_dtype(&self, arg_types: &[DType]) -> VortexResult<DType>;
     fn bind_options(&self, arg_types: &[DType]) -> VortexResult<Option<ScalarFnRef>>;
     fn reduce_expression<'a>(
@@ -214,6 +223,15 @@ impl<V: ScalarFnVTable> DynScalarFn for TypedScalarFnInstance<V> {
             }
         }
         Ok(result)
+    }
+
+    fn probe_scalar(
+        &self,
+        state: &mut ProbeState<'_, ScalarFn>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>> {
+        V::probe_scalar(&self.vtable, &self.options, state, index, ctx)
     }
 
     fn return_dtype(&self, arg_dtypes: &[DType]) -> VortexResult<DType> {

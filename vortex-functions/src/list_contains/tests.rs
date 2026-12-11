@@ -27,6 +27,7 @@ use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::builder_with_capacity_in;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::compute::conformance::hegel::draw_validity_for;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
@@ -1455,5 +1456,64 @@ fn test_constant_needle_ignores_null_value_bits(
         BoolArray::from_iter([null_element_result, Some(true), Some(false), Some(false)]),
         &mut ctx
     );
+    Ok(())
+}
+
+#[test]
+fn test_probe_skips_failing_needle_on_null_or_empty_list() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let failing_needle = PrimitiveArray::from_iter([i64::MAX, i64::MAX])
+        .into_array()
+        .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?;
+
+    let null_list_dtype = DType::List(
+        Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
+        Nullability::Nullable,
+    );
+    let null_lists = ConstantArray::new(Scalar::null(null_list_dtype), 2).into_array();
+
+    let contains = ListContains::try_new(null_lists.clone(), failing_needle.clone())?.into_array();
+    assert_arrays_eq!(contains, BoolArray::from_iter([None, None]), &mut ctx);
+    assert!(contains.execute_scalar(0, &mut ctx)?.is_null());
+    assert!(
+        contains
+            .repeated_probe()
+            .execute_scalar(1, &mut ctx)?
+            .is_null()
+    );
+
+    let in_list = InList::try_new(failing_needle.clone(), null_lists)?.into_array();
+    assert_arrays_eq!(in_list, BoolArray::from_iter([None, None]), &mut ctx);
+    assert!(in_list.execute_scalar(0, &mut ctx)?.is_null());
+    assert!(
+        in_list
+            .repeated_probe()
+            .execute_scalar(1, &mut ctx)?
+            .is_null()
+    );
+
+    let empty_list = Scalar::list(
+        Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
+        vec![],
+        Nullability::NonNullable,
+    );
+    let empty_lists = ConstantArray::new(empty_list, 2).into_array();
+    let empty_contains = ListContains::try_new(empty_lists, failing_needle)?.into_array();
+    assert_arrays_eq!(
+        empty_contains,
+        BoolArray::from_iter([false, false]),
+        &mut ctx
+    );
+    assert_eq!(
+        empty_contains.execute_scalar(0, &mut ctx)?,
+        Scalar::from(false)
+    );
+    assert_eq!(
+        empty_contains
+            .repeated_probe()
+            .execute_scalar(1, &mut ctx)?,
+        Scalar::from(false)
+    );
+
     Ok(())
 }

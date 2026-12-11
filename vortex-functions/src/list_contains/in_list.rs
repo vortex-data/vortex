@@ -7,9 +7,12 @@ use std::fmt::Formatter;
 
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
+use vortex_array::ProbeState;
+use vortex_array::arrays::ScalarFn;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::dtype::DType;
 use vortex_array::kernel::SupportsFn;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::ExecutionArgs;
@@ -31,6 +34,7 @@ use super::fmt_membership;
 use super::membership_dtype;
 use super::membership_supports;
 use super::membership_validity;
+use super::probe_membership;
 use super::reduce_membership;
 use super::serialize_compare_mode;
 
@@ -136,6 +140,23 @@ impl ScalarFnVTable for InList {
             list,
             needle,
             args.row_count(),
+            ctx,
+        )
+    }
+
+    fn probe_scalar(
+        &self,
+        compare_mode: &CompareMode,
+        state: &mut ProbeState<'_, ScalarFn>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>> {
+        probe_membership(
+            &MembershipOptions::in_list(*compare_mode),
+            state,
+            1,
+            0,
+            index,
             ctx,
         )
     }

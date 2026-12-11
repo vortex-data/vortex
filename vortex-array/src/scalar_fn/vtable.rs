@@ -19,6 +19,7 @@ use vortex_utils::iter::ReduceBalancedIterExt;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::ProbeState;
 use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
@@ -237,6 +238,24 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     ) -> VortexResult<ScalarFnExecutionResult> {
         self.execute(options, args, ctx)
             .map(ScalarFnExecutionResult::done)
+    }
+
+    /// Probe the scalar at `index` of a [`ScalarFnArray`].
+    ///
+    /// Return `Ok(None)` to use the default path, which probes every child at `index` and runs
+    /// [`execute`](Self::execute) over 1-element constant arrays. Override this when the function
+    /// can skip evaluating a child (such as `case_when`, `zip`, `fill_null`, `mask`, or
+    /// `list_contains`) or inspects only a child's validity (`is_not_null`, `is_null`), so probing
+    /// does not evaluate fallible children that batch execution skips.
+    fn probe_scalar(
+        &self,
+        options: &Self::Options,
+        state: &mut ProbeState<'_, ScalarFn>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>> {
+        _ = (options, state, index, ctx);
+        Ok(None)
     }
 
     /// Implement an abstract reduction rule over a tree of scalar functions.
