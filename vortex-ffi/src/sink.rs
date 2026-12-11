@@ -53,8 +53,9 @@ pub struct vx_array_sink {
 /// Open a file sink with an explicit layout strategy.
 ///
 /// This is a Rust API for FFI crates layered on top of `vortex-ffi`; the base C API continues to
-/// use the default write strategy. File creation and write errors are reported when the returned
-/// sink is closed.
+/// use the default write strategy. A `dtype` that the enabled editions do not permit is rejected
+/// before the file is created. File creation and write errors are reported when the returned sink
+/// is closed.
 ///
 /// # Safety
 ///
@@ -76,19 +77,18 @@ pub unsafe fn vx_array_sink_open_file_with_strategy(
 
     vortex_ensure!(!dtype.is_null(), "null dtype");
     let file_dtype = vx_dtype::as_ref(dtype);
+    let write_options = session.write_options().with_strategy(strategy);
+    // Creating the file truncates any existing one, so reject the schema first.
+    write_options.validate_dtype(file_dtype)?;
+
     // The channel size 32 was chosen arbitrarily.
     let (sink, rx) = mpsc::channel(32);
     let dtype = file_dtype.clone();
     let array_stream = ArrayStreamAdapter::new(dtype.clone(), rx.into_stream());
 
-    let writer_session = session.clone();
     let writer = session.handle().spawn(async move {
         let mut file = async_fs::File::create(path).await?;
-        writer_session
-            .write_options()
-            .with_strategy(strategy)
-            .write(&mut file, array_stream)
-            .await
+        write_options.write(&mut file, array_stream).await
     });
 
     Ok(Box::into_raw(Box::new(vx_array_sink {
@@ -292,6 +292,57 @@ mod tests {
             file.footer().layout().encoding_id().as_str(),
             "vortex.stats"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_sink_rejects_disallowed_dtype_before_truncating() -> VortexResult<()> {
+        const EXISTING: &[u8] = b"existing contents";
+
+        let temp_file = NamedTempFile::new()?;
+        std::fs::write(temp_file.path(), EXISTING)?;
+        let path = temp_file
+            .path()
+            .to_str()
+            .ok_or_else(|| vortex_err!("temporary file path is not UTF-8"))?;
+        let path = vx_view::from_str(path);
+
+        let element = DType::Primitive(
+            vortex::dtype::PType::I32,
+            vortex::dtype::Nullability::NonNullable,
+        );
+        let dtype = vx_dtype::new(DType::FixedSizeList(
+            element.into(),
+            3,
+            vortex::dtype::Nullability::NonNullable,
+        ));
+        // SAFETY: `vx_session_new` has no preconditions and returns an owned session pointer.
+        let session = unsafe { vx_session_new() };
+        let mut error = std::ptr::null_mut();
+
+        let edition = vx_view::from_str("core2025.05.0");
+        // SAFETY: `session` is a live owned pointer, `edition` is valid UTF-8, and `error` is a
+        // valid writable out-pointer.
+        assert_eq!(
+            unsafe { vx_session_enable_edition(session, edition, &raw mut error) },
+            0
+        );
+        assert!(error.is_null());
+
+        // SAFETY: `session`, `path`, `dtype`, and `error` are valid pointers for this call.
+        let sink = unsafe { vx_array_sink_open_file(session, path, dtype, &raw mut error) };
+        assert!(sink.is_null());
+        assert!(!error.is_null());
+
+        // SAFETY: `error`, `dtype`, and `session` are non-null owned FFI handles allocated above.
+        unsafe {
+            vx_error_free(error);
+            vx_dtype_free(dtype);
+            vx_session_free(session);
+        }
+        assert_eq!(std::fs::read(temp_file.path())?, EXISTING);
+
         Ok(())
     }
 

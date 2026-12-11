@@ -121,7 +121,7 @@ four kinds of component:
 | ------------------- | -------------------------------------------------------------------------------------- |
 | Arrays              | Check the serializer's returned wire ID and every serialized child recursively.        |
 | Layouts             | Check every serialized layout ID. The writing strategy must use permitted layouts.     |
-| Dtypes              | Check extension dtypes and FixedSizeBinary in the schema, including nested dtypes, before writing bytes. |
+| Dtypes              | Check extension dtypes and edition-gated built-in dtypes in the schema, including nested dtypes, before writing bytes. |
 | Aggregate functions | Check every function stored in a zone map against the edition and its format contract. |
 
 A forbidden zone-map aggregate causes the write to fail. Silently omitting it would change which
