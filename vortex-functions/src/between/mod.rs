@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Range comparisons with independently inclusive or exclusive bounds.
+//!
+//! [`Between`] requires the same ordered dtype for the input and both bounds. A null input gives
+//! a null result. If one bound is null, the other comparison can still make the result false
+//! under Kleene `AND`.
+
 mod constant;
 mod decimal;
 mod find;
@@ -27,6 +33,7 @@ use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::Widen;
 use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DType::Bool;
 use vortex_array::dtype::NativePType;
@@ -42,14 +49,13 @@ use vortex_array::scalar_fn::ScalarFnExecutionResult;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
-use vortex_array::scalar_fn::builtin::compare::comparable;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::scalar_fn::display::ExprDisplay;
 use vortex_array::session::SessionRegisterExt;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -73,9 +79,12 @@ pub(crate) fn initialize(session: &VortexSession) {
     kernels.register_reduce_parent_rule(Between, Widen, const { &BetweenReduceAdaptor(Widen) });
 }
 
+/// Determines whether each endpoint belongs to the range.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BetweenOptions {
+    /// How to compare the lower bound with the input.
     pub lower_strict: StrictComparison,
+    /// How to compare the input with the upper bound.
     pub upper_strict: StrictComparison,
 }
 
@@ -98,13 +107,14 @@ impl Display for BetweenOptions {
 /// Strictness of the comparison.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum StrictComparison {
-    /// Strict bound (`<`)
+    /// Excludes the endpoint (`<`).
     Strict,
-    /// Non-strict bound (`<=`)
+    /// Includes the endpoint (`<=`).
     NonStrict,
 }
 
 impl StrictComparison {
+    /// Returns the operator for a lower bound on the left or an upper bound on the right.
     pub const fn to_operator(&self) -> CompareOperator {
         match self {
             StrictComparison::Strict => CompareOperator::Lt,
@@ -112,6 +122,7 @@ impl StrictComparison {
         }
     }
 
+    /// Returns whether the bound excludes the endpoint.
     pub const fn is_strict(&self) -> bool {
         matches!(self, StrictComparison::Strict)
     }
@@ -252,7 +263,8 @@ impl Between {
     ///
     /// # Errors
     ///
-    /// Returns an error if the children have different lengths or incompatible dtypes.
+    /// The input and both bounds must have equal lengths and the same logical dtype, ignoring
+    /// nullability. The dtype must hold [`Claim::Ord`] even when the input is empty.
     pub fn try_new(
         array: ArrayRef,
         lower: ArrayRef,
@@ -346,20 +358,7 @@ impl ScalarFnVTable for Between {
         let lower_dt = &arg_dtypes[1];
         let upper_dt = &arg_dtypes[2];
 
-        if !arr_dt.eq_ignore_nullability(lower_dt) {
-            vortex_bail!(
-                "Array dtype {} does not match lower dtype {}",
-                arr_dt,
-                lower_dt
-            );
-        }
-        if !arr_dt.eq_ignore_nullability(upper_dt) {
-            vortex_bail!(
-                "Array dtype {} does not match upper dtype {}",
-                arr_dt,
-                upper_dt
-            );
-        }
+        validate_operand_dtypes(arr_dt, lower_dt, upper_dt)?;
 
         Ok(Bool(
             arr_dt.nullability() | lower_dt.nullability() | upper_dt.nullability(),
@@ -377,7 +376,7 @@ impl ScalarFnVTable for Between {
             [arr, lower, upper] => {
                 arr.eq_ignore_nullability(lower)
                     && arr.eq_ignore_nullability(upper)
-                    && comparable(arr)
+                    && arr.holds(Claim::Ord)
             }
             _ => false,
         }
@@ -393,7 +392,9 @@ impl ScalarFnVTable for Between {
         let lower = args.get(1)?;
         let upper = args.get(2)?;
 
-        // canonicalize the arr and we might be able to run a between kernels over that.
+        validate_operand_dtypes(arr.dtype(), lower.dtype(), upper.dtype())?;
+
+        // Canonicalization can expose an encoding with a specialized kernel.
         if !arr.is_canonical() {
             return arr.execute::<Canonical>(ctx)?.into_array().between(
                 lower,
@@ -439,6 +440,23 @@ impl ScalarFnVTable for Between {
     }
 }
 
+fn validate_operand_dtypes(
+    array_dtype: &DType,
+    lower_dtype: &DType,
+    upper_dtype: &DType,
+) -> VortexResult<()> {
+    vortex_ensure!(
+        array_dtype.eq_ignore_nullability(lower_dtype),
+        "Array dtype {array_dtype} does not match lower dtype {lower_dtype}"
+    );
+    vortex_ensure!(
+        array_dtype.eq_ignore_nullability(upper_dtype),
+        "Array dtype {array_dtype} does not match upper dtype {upper_dtype}"
+    );
+
+    array_dtype.require_claim(Claim::Ord, "between")
+}
+
 #[cfg(test)]
 mod trace_tests;
 
@@ -451,6 +469,7 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::WidenArray;
@@ -461,9 +480,11 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::scalar::DecimalValue;
     use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::VecExecutionArgs;
     use vortex_array::test_harness::to_int_indices;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
+    use vortex_error::vortex_bail;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::Expression;
     use vortex_expr::cast;
@@ -472,10 +493,13 @@ mod tests {
     use vortex_expr::lit;
     use vortex_expr::proto::ExprSerializeProtoExt;
     use vortex_expr::root;
+    use vortex_temporal::arrays::TemporalArray;
+    use vortex_temporal::datetime::TimeUnit;
 
     use super::*;
     use crate::expr::between;
     use crate::expr::case_when_no_else;
+    use crate::tests::opaque_scalar;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -487,6 +511,71 @@ mod tests {
         session
     });
 
+    #[test]
+    fn test_between_rejects_empty_opaque_input() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let value = opaque_scalar(1i64)?;
+        let empty = ExtensionArray::new(
+            value.dtype().as_extension().clone(),
+            PrimitiveArray::from_iter([] as [i64; 0]).into_array(),
+        )
+        .into_array();
+        let bound = ConstantArray::new(value, 0).into_array();
+        let expected = format!(
+            "between requires the Ord claim, but {} does not hold it",
+            empty.dtype()
+        );
+
+        let args = VecExecutionArgs::new(vec![empty, bound.clone(), bound], 0);
+        let error = Between
+            .execute(&NON_STRICT, &args, &mut ctx)
+            .expect_err("between requires Ord even for an empty batch");
+
+        assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::lower([TimeUnit::Microseconds, TimeUnit::Milliseconds], "lower")]
+    #[case::upper([TimeUnit::Milliseconds, TimeUnit::Microseconds], "upper")]
+    fn test_between_rejects_mismatched_bound_on_empty_input(
+        #[case] bound_units: [TimeUnit; 2],
+        #[case] mismatched_bound: &str,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let storage = PrimitiveArray::from_iter([] as [i64; 0]).into_array();
+        let timestamp =
+            |unit| TemporalArray::new_timestamp(storage.clone(), unit, None).into_array();
+        let input = timestamp(TimeUnit::Milliseconds);
+        let [lower, upper] = bound_units.map(timestamp);
+        let expected = format!(
+            "Array dtype {} does not match {mismatched_bound} dtype ",
+            input.dtype()
+        );
+        let args = VecExecutionArgs::new(vec![input, lower, upper], 0);
+
+        let error = Between
+            .execute(&NON_STRICT, &args, &mut ctx)
+            .expect_err("the bounds must match the input dtype even for an empty batch");
+
+        assert!(error.to_string().starts_with(&expected), "{error}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_constant_between_reducer_declines_opaque() -> VortexResult<()> {
+        let constant = ConstantArray::new(opaque_scalar(1i64)?, 1);
+        let bound = constant.clone().into_array();
+
+        let result =
+            <Constant as BetweenReduce>::between(constant.as_view(), &bound, &bound, &NON_STRICT)?;
+        assert!(result.is_none());
+
+        Ok(())
+    }
+
     const NON_STRICT: BetweenOptions = BetweenOptions {
         lower_strict: StrictComparison::NonStrict,
         upper_strict: StrictComparison::NonStrict,
@@ -496,6 +585,29 @@ mod tests {
     fn null_i32s(len: usize) -> ArrayRef {
         let null = Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable));
         ConstantArray::new(null, len).into_array()
+    }
+
+    #[test]
+    fn test_between_accepts_timestamp() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let input = TemporalArray::new_timestamp(
+            buffer![0i64, 1000, 2000, 3000].into_array(),
+            TimeUnit::Milliseconds,
+            None,
+        )
+        .into_array();
+        let bound = |value: i64| Scalar::try_new(input.dtype().clone(), Some(value.into()));
+        let lower = lit(bound(1000)?);
+        let upper = lit(bound(2000)?);
+
+        let result = input.apply(&between(root(), lower, upper, NON_STRICT))?;
+        assert_arrays_eq!(
+            result,
+            BoolArray::from_iter([false, true, true, false]),
+            &mut ctx
+        );
+
+        Ok(())
     }
 
     #[test]
