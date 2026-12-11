@@ -42,6 +42,8 @@ use crate::row_index::RowIndex;
 pub mod convertible;
 mod struct_pruning;
 
+pub(crate) use struct_pruning::ReadColumns;
+
 /// Result of splitting a projection into Vortex expressions and leftover DataFusion projections.
 pub struct ProcessedProjection {
     /// Projection evaluated by the Vortex scan.

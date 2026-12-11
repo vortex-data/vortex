@@ -250,8 +250,9 @@ pub(crate) struct StoreCaches {
     pub(crate) scan_caches: Arc<FileCache<WeakScanCache>>,
     /// Shared full-file natural splits keyed by path with their object generation.
     pub(crate) natural_splits: Arc<FileCache<Arc<NaturalSplits>>>,
-    /// Shared physical Arrow schemas of each file, keyed by path with their object generation.
-    pub(crate) file_schemas: Arc<FileCache<SchemaRef>>,
+    /// Shared physical Arrow schemas of each file, keyed by path with their object generation,
+    /// with the read schema they were computed for.
+    pub(crate) file_schemas: Arc<FileCache<(SchemaRef, SchemaRef)>>,
 }
 
 impl StoreCaches {
@@ -551,6 +552,7 @@ impl VortexSource {
             scan_caches: caches.scan_caches,
             natural_splits: caches.natural_splits,
             file_schemas: caches.file_schemas,
+            read_columns: Default::default(),
             dynamic_filters: Arc::clone(&self.dynamic_filters),
             has_output_ordering: !base_config.output_ordering.is_empty() || self.ordered,
             expression_converter: Arc::clone(&self.expression_converter),
