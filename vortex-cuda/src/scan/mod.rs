@@ -27,6 +27,7 @@ const SWEEP_THREADS: u32 = 2 * WARP;
 const SWEEP_STRIPES: usize = 24;
 const SWEEP_TILE: usize = SWEEP_THREADS as usize * SWEEP_STRIPES * WORDS_PER_THREAD;
 
+/// Returns whether the active device has compute capability 9.0.
 fn is_sm90(ctx: &CudaExecutionCtx) -> VortexResult<bool> {
     let attribute = |attr| {
         ctx.stream()
@@ -40,7 +41,9 @@ fn is_sm90(ctx: &CudaExecutionCtx) -> VortexResult<bool> {
     )
 }
 
-/// Returns the exclusive prefix sums of `input` modulo 2^32, without a trailing total.
+/// Returns one exclusive prefix sum per input element.
+///
+/// Sums wrap modulo 2³². To obtain the total as the last output, append a zero to the input.
 pub fn exclusive_sum_i32(
     input: &CudaSlice<i32>,
     ctx: &mut CudaExecutionCtx,
@@ -48,6 +51,7 @@ pub fn exclusive_sum_i32(
     scan_view(input.as_view(), ctx)
 }
 
+/// Selects an exclusive scan for the input length and the active device.
 fn scan_view(input: CudaView<'_, i32>, ctx: &mut CudaExecutionCtx) -> VortexResult<CudaSlice<i32>> {
     if input.len() > TILE && is_sm90(ctx)? {
         if input.len() <= MEDIUM_LIMIT {
@@ -70,6 +74,7 @@ fn scan_view(input: CudaView<'_, i32>, ctx: &mut CudaExecutionCtx) -> VortexResu
     hierarchy(input, ctx)
 }
 
+/// Scans tiles using per-call scratch space to share prefixes between blocks.
 fn sweep(
     input: CudaView<'_, i32>,
     ctx: &mut CudaExecutionCtx,
@@ -107,6 +112,9 @@ fn sweep(
     Ok(output)
 }
 
+/// Scans each tile using the sum of all preceding tiles as its starting offset.
+///
+/// For a multi-tile input, recursively scanning the tile totals supplies those offsets.
 fn hierarchy(input: CudaView<'_, i32>, ctx: &mut CudaExecutionCtx) -> VortexResult<CudaSlice<i32>> {
     let len = input.len();
     let tiles = len.div_ceil(TILE);

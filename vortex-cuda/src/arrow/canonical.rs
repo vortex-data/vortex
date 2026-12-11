@@ -3240,6 +3240,7 @@ mod tests {
         Ok(())
     }
 
+    /// Checks that rebuilding list offsets preserves the distinction between null and empty rows.
     #[crate::test]
     async fn test_export_device_list_view_rebuild_preserves_parent_nulls() -> VortexResult<()> {
         let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;

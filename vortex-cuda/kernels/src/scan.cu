@@ -12,10 +12,14 @@ constexpr uint32_t WARP = 32;
 constexpr uint32_t WARPS = 8;
 constexpr uint32_t FULL_MASK = 0xffffffffu;
 
+/// Returns whether all `words` fit in the remaining input or output and `tile` is aligned for `uint4`.
 __device__ bool vector_tile(const uint32_t *tile, uint64_t remaining, uint32_t words) {
     return remaining >= words && reinterpret_cast<uintptr_t>(tile) % alignof(uint4) == 0;
 }
 
+/// Loads four words starting at word `4 * vec`, padding missing words with zero.
+///
+/// If `vectorized` is true, `tile` must be aligned for `uint4` and all four words must be in bounds.
 __device__ uint4 load_four(const uint32_t *tile, uint64_t remaining, uint32_t vec, bool vectorized) {
     if (vectorized) {
         return reinterpret_cast<const uint4 *>(tile)[vec];
@@ -27,6 +31,9 @@ __device__ uint4 load_four(const uint32_t *tile, uint64_t remaining, uint32_t ve
                       i + 3 < remaining ? tile[i + 3] : 0);
 }
 
+/// Stores four words starting at word `4 * vec`, skipping words beyond the end.
+///
+/// If `vectorized` is true, `tile` must be aligned for `uint4` and all four words must be in bounds.
 __device__ void store_four(uint32_t *tile, uint64_t remaining, uint32_t vec, bool vectorized, uint4 values) {
     if (vectorized) {
         reinterpret_cast<uint4 *>(tile)[vec] = values;
@@ -47,6 +54,9 @@ __device__ void store_four(uint32_t *tile, uint64_t remaining, uint32_t vec, boo
     }
 }
 
+/// Returns each lane's inclusive sum within its group of `Width` consecutive lanes.
+///
+/// The whole warp must participate. `Width` must be a power of two no larger than `WARP`.
 template <uint32_t Width>
 __device__ uint32_t warp_inclusive(uint32_t value) {
     const uint32_t lane = threadIdx.x % Width;
@@ -60,6 +70,9 @@ __device__ uint32_t warp_inclusive(uint32_t value) {
     return value;
 }
 
+/// Sums one value per lane of a full warp.
+///
+/// Only lane zero is guaranteed to receive the warp total.
 __device__ uint32_t warp_sum(uint32_t value) {
 #if __CUDA_ARCH__ >= 800
     return __reduce_add_sync(FULL_MASK, value);
@@ -68,10 +81,15 @@ __device__ uint32_t warp_sum(uint32_t value) {
     for (uint32_t step = WARP / 2; step > 0; step /= 2) {
         value += __shfl_down_sync(FULL_MASK, value, step);
     }
-    return value; // Only lane zero consumes the result.
+    return value;
 #endif
 }
 
+/// Writes a seeded exclusive scan of one tile, with up to four words per thread.
+///
+/// All threads participate in a block of `Warps` full warps, or one warp when `ReducePrior` is false.
+/// Normally `carry` is the same seed in every thread. With `ReducePrior`, the seed is the sum of
+/// all threads' carries. Only the first `min(remaining, 4 * blockDim.x)` words are written.
 template <uint32_t Warps = WARPS, bool ReducePrior = false>
 __device__ void scan_tile(const uint32_t *input, uint32_t *output, uint64_t remaining, uint32_t carry) {
     static_assert(!ReducePrior || Warps == WARP, "one prior per lane of warp zero");
@@ -129,12 +147,17 @@ constexpr uint32_t EMPTY = 0, AGGREGATE = 1, INCLUSIVE = 2;
 using Descriptor = cuda::atomic_ref<uint64_t, cuda::thread_scope_device>;
 static_assert(alignof(uint64_t) >= Descriptor::required_alignment);
 
+/// Publishes a tile descriptor's tag and payload together with device-scope release ordering.
+///
+/// An `AGGREGATE` payload sums just this tile; an `INCLUSIVE` payload sums through this tile.
 __device__ void publish(uint64_t *slot, uint32_t tag, uint32_t payload) {
     Descriptor(*slot).store((uint64_t {tag} << 32) | payload, cuda::memory_order_release);
 }
 
-// A predecessor is necessarily a full tile. Fold the lanes' partials into the final look-back
-// warp reduction rather than reducing and broadcasting every helped aggregate separately.
+/// Sums one lane's share of a full predecessor tile.
+///
+/// The tile must contain `SWEEP_WORDS` immutable words. The caller combines all lanes' partials
+/// in the final look-back reduction rather than reducing each missing aggregate separately.
 __device__ uint32_t help_partial(const uint32_t *tile, uint32_t lane) {
     uint32_t sum = 0;
     if (reinterpret_cast<uintptr_t>(tile) % alignof(uint4) == 0) {
@@ -150,9 +173,11 @@ __device__ uint32_t help_partial(const uint32_t *tile, uint32_t lane) {
     return sum;
 }
 
-// Lane 0 looks at the immediate predecessor, lane 1 at the one before it, etc. Consume
-// AGGREGATEs up to the nearest INCLUSIVE anchor or EMPTY hole. If a hole stays EMPTY, sum
-// its immutable input and move on; static tile assignment needs no block scheduling guarantee.
+/// Returns the sum of all tiles before `end` to every lane in the warp.
+///
+/// A full warp walks backward, with lane zero reading the nearest predecessor. An `INCLUSIVE`
+/// descriptor supplies the remaining prefix. If a slot stays `EMPTY` after bounded retries,
+/// the warp sums that tile's immutable input instead of waiting for its block to run.
 __device__ uint32_t look_back(const uint32_t *input, uint64_t *slots, uint32_t end, uint32_t lane) {
     uint32_t partial = 0;
     while (end != 0) {
@@ -170,7 +195,6 @@ __device__ uint32_t look_back(const uint32_t *input, uint64_t *slots, uint32_t e
 
         const uint32_t stop = __ffs(stops) - 1;
         if (lane == stop) {
-            // Fixed probe budget, including when a predecessor has not started yet.
 #pragma unroll
             for (int retry = 0; retry < 2 && word == 0; ++retry) {
                 word = Descriptor(slots[end - 1 - lane]).load(cuda::memory_order_acquire);
@@ -191,6 +215,11 @@ __device__ uint32_t look_back(const uint32_t *input, uint64_t *slots, uint32_t e
     return __shfl_sync(FULL_MASK, warp_sum(partial), 0);
 }
 
+/// Writes one tile's exclusive scan using a carry from predecessor descriptors or input.
+///
+/// Launch one `SWEEP_THREADS` block per `SWEEP_WORDS` tile with an initially empty slot per tile.
+/// Input must remain unchanged because successors may reread it. `ForceHelp` leaves the first
+/// slot of each 64-tile group empty and publishes an inclusive prefix only for the 64th tile.
 template <bool ForceHelp>
 __device__ void sweep_tiles(const uint32_t *input, uint32_t *output, uint64_t len, uint64_t *slots) {
     __shared__ uint32_t second_warp_total;
@@ -222,7 +251,6 @@ __device__ void sweep_tiles(const uint32_t *input, uint32_t *output, uint64_t le
     if (threadIdx.x == 0) {
         aggregate = warp_total + second_warp_total;
         // Publish before the stripe scans so successors can use the aggregate during that work.
-        // Forced help leaves the first tile of each group EMPTY and only the last INCLUSIVE.
         if (tile != 0 && (!ForceHelp || tile % 64 != 0)) {
             publish(slots + tile, AGGREGATE, aggregate);
         }
@@ -264,15 +292,20 @@ __device__ void sweep_tiles(const uint32_t *input, uint32_t *output, uint64_t le
 
 } // namespace
 
-// Input, intermediate totals and output carry i32 bit patterns. All sums wrap modulo 2^32.
+/// Writes the exclusive prefix sums of a single tile.
+///
+/// Launch one block of one or `WARPS` warps with `len <= 4 * blockDim.x`. As in the multi-tile
+/// scans, words represent i32 bit patterns and addition wraps modulo 2^32.
 extern "C" __global__ void scan_single(const uint32_t *input, uint32_t *output, uint64_t len) {
     scan_tile(input, output, len, 0);
 }
 
-// Each CTA owns 4,096 outputs. For a bounded input, rereading earlier tiles from cache
-// costs less than initializing and communicating tile descriptors in a second launch.
-extern "C" __global__ __launch_bounds__(WARP * WARP) void
-scan_medium(const uint32_t *input, uint32_t *output, uint64_t len) {
+/// Writes exclusive prefix sums for a bounded input without tile descriptors.
+///
+/// Launch one 1,024-thread block per 4,096 words, rounding up. Each block rereads all earlier
+/// tiles to compute its seed, so input and output must not overlap.
+extern "C" __global__
+__launch_bounds__(WARP *WARP) void scan_medium(const uint32_t *input, uint32_t *output, uint64_t len) {
     constexpr uint32_t threads = WARP * WARP;
     const uint32_t start = blockIdx.x * (threads * 4);
     uint32_t prior = 0;
@@ -291,6 +324,9 @@ scan_medium(const uint32_t *input, uint32_t *output, uint64_t len) {
     scan_tile<WARP, true>(input + start, output + start, len - start, prior);
 }
 
+/// Writes one sum per input tile for the next level of the scan hierarchy.
+///
+/// Launch one `WARPS * WARP`-thread block per tile of `4 * WARPS * WARP` words, rounding up.
 extern "C" __global__ void scan_reduce(const uint32_t *input, uint32_t *totals, uint64_t len) {
     __shared__ uint32_t warp_totals[WARPS];
     const uint64_t start = uint64_t {blockIdx.x} * (WARPS * WARP * 4);
@@ -313,12 +349,17 @@ extern "C" __global__ void scan_reduce(const uint32_t *input, uint32_t *totals, 
     }
 }
 
+/// Writes each tile's exclusive scan starting from its prefix.
+///
+/// Use the same grid and block size as `scan_reduce`. `prefixes[b]` must sum the totals of
+/// tiles before block `b`, excluding its own total.
 extern "C" __global__ void
 scan_seeded(const uint32_t *input, uint32_t *output, uint64_t len, const uint32_t *prefixes) {
     const uint64_t start = uint64_t {blockIdx.x} * (WARPS * WARP * 4);
     scan_tile(input + start, output + start, len - start, prefixes[blockIdx.x]);
 }
 
+/// Clears `count` tile descriptors to `EMPTY` before a sweep reads or publishes any slot.
 extern "C" __global__ void scan_init(uint64_t *slots, uint32_t count) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
@@ -326,6 +367,10 @@ extern "C" __global__ void scan_init(uint64_t *slots, uint32_t count) {
     }
 }
 
+/// Writes exclusive prefix sums in one sweep over the tiles.
+///
+/// Launch one `SWEEP_THREADS` block per `SWEEP_WORDS` words, rounding up, after `scan_init`
+/// clears one slot per block. Input and output must not overlap.
 extern "C" __global__ __launch_bounds__(SWEEP_THREADS) void scan_sweep(const uint32_t *input,
                                                                        uint32_t *output,
                                                                        uint64_t len,
@@ -333,6 +378,9 @@ extern "C" __global__ __launch_bounds__(SWEEP_THREADS) void scan_sweep(const uin
     sweep_tiles<false>(input, output, len, slots);
 }
 
+/// Exercises the sweep's fallback by deliberately leaving predecessor slots empty.
+///
+/// The launch, buffer requirements, and output are the same as for `scan_sweep`.
 extern "C" __global__ __launch_bounds__(SWEEP_THREADS) void scan_sweep_help(const uint32_t *input,
                                                                             uint32_t *output,
                                                                             uint64_t len,
