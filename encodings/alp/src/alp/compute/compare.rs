@@ -16,6 +16,7 @@ use vortex_error::VortexResult;
 use crate::ALP;
 use crate::ALPArrayExt;
 use crate::ALPFloat;
+use crate::ALPScale;
 use crate::alp::compute::predicate::apply_patch_predicate;
 use crate::alp::compute::predicate::encoded_bound;
 use crate::alp::compute::predicate::encoded_range;
@@ -35,6 +36,9 @@ impl CompareKernel for ALP {
             return Ok(None);
         };
         if pscalar.ptype() != lhs.dtype().as_ptype() {
+            return Ok(None);
+        }
+        if !matches!(lhs.scale(), ALPScale::Exponents(_)) {
             return Ok(None);
         }
 
