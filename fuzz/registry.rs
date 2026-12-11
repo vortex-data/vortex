@@ -26,7 +26,7 @@ use vortex_array::dtype::StructFields;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar::arbitrary::random_scalar as random_scalar_base;
+use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
@@ -170,10 +170,6 @@ fn register(registry: &mut Registry) {
     builtin::register(registry);
     temporal::register(registry);
     enum_::register(registry);
-}
-
-fn random_scalar(u: &mut Unstructured<'_>, dtype: &DType) -> AResult<Scalar> {
-    enum_::random_scalar(u, dtype).or_else(|_| random_scalar_base(u, dtype))
 }
 
 pub(crate) fn hole() -> Expression {
@@ -566,7 +562,7 @@ mod enum_ {
     pub(super) fn register(r: &mut Registry) {
         r.add_type_value(10, new_enum, enum_value);
         r.add_rule(10, enum_to_utf8);
-        // r.add_rule(10, utf8_to_enum);
+        //r.add_rule(10, utf8_to_enum);
     }
 
     fn new_enum(u: &mut Unstructured<'_>, _: usize) -> AResult<DType> {
@@ -582,15 +578,6 @@ mod enum_ {
         let dtype =
             ExtDType::<Enum>::try_from_storage(metadata, dtype).vortex_expect("enum extension");
         Ok(DType::Extension(dtype.erased()))
-    }
-
-    pub(super) fn random_scalar(u: &mut Unstructured<'_>, dtype: &DType) -> AResult<Scalar> {
-        let ext_dtype = dtype.as_extension_opt();
-        if ext_dtype.is_some_and(|e| e.is::<Enum>()) {
-            Ok(enum_value(u, dtype)?.vortex_expect("enum"))
-        } else {
-            AResult::Err(arbitrary::Error::EmptyChoose)
-        }
     }
 
     fn enum_value(u: &mut Unstructured<'_>, dtype: &DType) -> AResult<Option<Scalar>> {
@@ -614,17 +601,17 @@ mod enum_ {
     }
 
     fn enum_to_utf8(pool: &[DType]) -> Vec<Call> {
-        let keep = |dtype: &DType| {
+        let is_enum = |dtype: &DType| {
             let ext_dtype = dtype.as_extension_opt();
             ext_dtype.is_some_and(|e| e.is::<Enum>())
         };
         let expr = vortex_enum::enum_to_utf8(hole());
-        over(pool, keep, expr, 1)
+        over(pool, is_enum, expr, 1)
     }
 
-    // fn utf8_to_enum(pool: &[DType]) -> Vec<Call> {
-    //    let keep = DType::is_extension;
+    //fn utf8_to_enum(pool: &[DType]) -> Vec<Call> {
+    //    let is_utf8 = DType::is_utf8;
     //    let expr = vortex_enum::utf8_to_enum(hole(), metadata);
-    //    over(pool, keep, expr, 1)
+    //    over(pool, is_utf8, expr, 1)
     //}
 }

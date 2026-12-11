@@ -26,12 +26,16 @@ use crate::scalar::PValue;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
 
-/// Generates an arbitrary [`Scalar`] of the given [`DType`].
-///
-/// # Errors
-///
-/// Returns an error if the underlying arbitrary generation fails.
-pub fn random_scalar(u: &mut Unstructured, dtype: &DType) -> Result<Scalar> {
+/// Function that can generate an extension scalar for a given dtype
+pub type ExtensionScalarGen = (DType, fn(&mut Unstructured, &DType) -> Result<Scalar>);
+
+/// Generates a random scalar for a dtype.
+/// To generate scalars for extensions, pass extension generator functions
+pub fn random_scalar(
+    u: &mut Unstructured,
+    dtype: &DType,
+    extension_generators: &[ExtensionScalarGen],
+) -> Result<Scalar> {
     // For nullable types, return null ~25% of the time. This is just to make sure we don't generate
     // too few nulls.
     if dtype.is_nullable() && u.ratio(1, 4)? {
@@ -77,9 +81,9 @@ pub fn random_scalar(u: &mut Unstructured, dtype: &DType) -> Result<Scalar> {
             Some(ScalarValue::Tuple(
                 iter::from_fn(|| {
                     // Generate elements with 1/4 probability.
-                    u.arbitrary()
-                        .unwrap_or(false)
-                        .then(|| random_scalar(u, edt).map(|s| s.into_value()))
+                    u.arbitrary().unwrap_or(false).then(|| {
+                        random_scalar(u, edt, extension_generators).map(|s| s.into_value())
+                    })
                 })
                 .collect::<Result<Vec<_>>>()?,
             )),
@@ -89,7 +93,7 @@ pub fn random_scalar(u: &mut Unstructured, dtype: &DType) -> Result<Scalar> {
             dtype.clone(),
             Some(ScalarValue::Tuple(
                 (0..*size)
-                    .map(|_| random_scalar(u, edt).map(|s| s.into_value()))
+                    .map(|_| random_scalar(u, edt, extension_generators).map(|s| s.into_value()))
                     .collect::<Result<Vec<_>>>()?,
             )),
         )
@@ -99,8 +103,8 @@ pub fn random_scalar(u: &mut Unstructured, dtype: &DType) -> Result<Scalar> {
             Some(ScalarValue::Tuple(
                 iter::from_fn(|| {
                     u.arbitrary().unwrap_or(false).then(|| {
-                        let key = random_scalar(u, &map.key_dtype())?;
-                        let value = random_scalar(u, &map.value_dtype())?;
+                        let key = random_scalar(u, &map.key_dtype(), extension_generators)?;
+                        let value = random_scalar(u, &map.value_dtype(), extension_generators)?;
                         Ok(Some(ScalarValue::Tuple(vec![
                             key.into_value(),
                             value.into_value(),
@@ -115,7 +119,7 @@ pub fn random_scalar(u: &mut Unstructured, dtype: &DType) -> Result<Scalar> {
             dtype.clone(),
             Some(ScalarValue::Tuple(
                 sdt.fields()
-                    .map(|d| random_scalar(u, &d).map(|s| s.into_value()))
+                    .map(|d| random_scalar(u, &d, extension_generators).map(|s| s.into_value()))
                     .collect::<Result<Vec<_>>>()?,
             )),
         )
@@ -126,7 +130,7 @@ pub fn random_scalar(u: &mut Unstructured, dtype: &DType) -> Result<Scalar> {
             let child_dtype = variants
                 .variant_by_index(child_index)
                 .vortex_expect("chosen union child index must be valid");
-            let child = random_scalar(u, &child_dtype)?;
+            let child = random_scalar(u, &child_dtype, extension_generators)?;
 
             Scalar::union(
                 variants.clone(),
@@ -137,8 +141,12 @@ pub fn random_scalar(u: &mut Unstructured, dtype: &DType) -> Result<Scalar> {
             .vortex_expect("generated union scalar must be valid")
         }
         DType::Variant(_) => return Err(IncorrectFormat),
-        DType::Extension(ext_dtype) => {
-            let storage = random_scalar(u, ext_dtype.storage_dtype())?;
+        dtype @ DType::Extension(ext_dtype) => {
+            let Some(pair) = extension_generators.iter().find(|(d, _)| d == dtype) else {
+                return Err(IncorrectFormat);
+            };
+            let generator = pair.1;
+            let storage = generator(u, ext_dtype.storage_dtype())?;
             Scalar::try_extension_ref(ext_dtype.clone(), storage).map_err(|_| IncorrectFormat)?
         }
     })
