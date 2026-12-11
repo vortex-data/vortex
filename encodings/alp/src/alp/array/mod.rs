@@ -7,6 +7,7 @@ use std::fmt::Formatter;
 use std::hash::Hash;
 use std::hash::Hasher;
 
+pub use plugin::float_mult_id;
 use vortex_array::Array;
 use vortex_array::ArrayEq;
 use vortex_array::ArrayHash;
@@ -42,6 +43,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_session::registry::CachedId;
 
@@ -52,19 +54,68 @@ use crate::alp::decompress::execute_decompress;
 
 mod plugin;
 
+/// Scale factor for an [`ALP`] array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ALPScale {
+    /// Classic power-of-10 ALP exponents (`vortex.alp`).
+    Exponents(Exponents),
+    /// Arbitrary finite, nonzero IEEE-754 float multiplier (`vortex.float_mult`).
+    ///
+    /// Stored as `f32::to_bits() as u64` for `F32` arrays, or `f64::to_bits()` for `F64` arrays.
+    Multiplier(u64),
+}
+
+impl ALPScale {
+    /// Returns the classic ALP [`Exponents`] if this scale uses power-of-10 exponents.
+    #[inline]
+    pub fn exponents(self) -> Option<Exponents> {
+        match self {
+            Self::Exponents(exponents) => Some(exponents),
+            Self::Multiplier(_) => None,
+        }
+    }
+
+    /// Returns the raw IEEE-754 multiplier bits if this scale uses an arbitrary multiplier.
+    #[inline]
+    pub fn multiplier_bits(self) -> Option<u64> {
+        match self {
+            Self::Exponents(_) => None,
+            Self::Multiplier(bits) => Some(bits),
+        }
+    }
+
+    /// Constructs a validated `F32` multiplier scale.
+    pub fn from_f32_multiplier(multiplier: f32) -> VortexResult<Self> {
+        vortex_ensure!(
+            multiplier.is_finite() && multiplier != 0.0,
+            "vortex.float_mult f32 multiplier must be finite and nonzero, got {multiplier}"
+        );
+        Ok(Self::Multiplier(u64::from(multiplier.to_bits())))
+    }
+
+    /// Constructs a validated `F64` multiplier scale.
+    pub fn from_f64_multiplier(multiplier: f64) -> VortexResult<Self> {
+        vortex_ensure!(
+            multiplier.is_finite() && multiplier != 0.0,
+            "vortex.float_mult f64 multiplier must be finite and nonzero, got {multiplier}"
+        );
+        Ok(Self::Multiplier(multiplier.to_bits()))
+    }
+}
+
 /// A [`ALP`]-encoded Vortex array.
 pub type ALPArray = Array<ALP>;
 
 impl ArrayHash for ALPData {
     fn array_hash<H: Hasher>(&self, state: &mut H, _accuracy: EqMode) {
-        self.exponents.hash(state);
+        self.scale.hash(state);
         self.patches_data.hash(state);
     }
 }
 
 impl ArrayEq for ALPData {
     fn array_eq(&self, other: &Self, _accuracy: EqMode) -> bool {
-        self.exponents == other.exponents && self.patches_data == other.patches_data
+        self.scale == other.scale && self.patches_data == other.patches_data
     }
 }
 
@@ -89,7 +140,7 @@ impl VTable for ALP {
         let alp_slots = ALPSlotsView::from_slots(slots);
         let patches =
             PatchesData::patches_from_slots(data.patches_data.as_ref(), len, slots, PATCH_SLOTS);
-        validate_parts(dtype, len, data.exponents, alp_slots.encoded, patches)
+        validate_parts(dtype, len, data.scale, alp_slots.encoded, patches)
     }
 
     fn nbuffers(_array: ArrayView<'_, Self>) -> usize {
@@ -169,12 +220,15 @@ pub(crate) const PATCH_SLOTS: PatchSlotIndices = PatchSlotIndices {
 #[derive(Clone, Debug)]
 pub struct ALPData {
     patches_data: Option<PatchesData>,
-    exponents: Exponents,
+    scale: ALPScale,
 }
 
 impl Display for ALPData {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "exponents: {}", self.exponents)?;
+        match self.scale {
+            ALPScale::Exponents(exponents) => write!(f, "exponents: {exponents}")?,
+            ALPScale::Multiplier(bits) => write!(f, "multiplier_bits: 0x{bits:x}")?,
+        }
         if let Some(pd) = &self.patches_data {
             write!(f, ", patch_offset: {}", pd.offset())?;
         }
@@ -195,10 +249,26 @@ pub struct ALPMetadata {
     pub(crate) patches: Option<PatchesMetadata>,
 }
 
+/// Serialized metadata for `vortex.float_mult`.
+///
+/// The children are the encoded integers, followed by patch indices and values when `patches` is
+/// set, and then patch chunk offsets when `patches` records their type.
+///
+/// Readers require at least that many children and ignore any that follow.
+#[derive(Clone, prost::Message)]
+pub struct FloatMultMetadata {
+    /// IEEE-754 bits of the finite, nonzero multiplier (`f32::to_bits() as u64` for f32,
+    /// `f64::to_bits()` for f64).
+    #[prost(fixed64, tag = "1")]
+    pub multiplier_bits: u64,
+    #[prost(message, optional, tag = "2")]
+    pub patches: Option<PatchesMetadata>,
+}
+
 impl ALPData {
     fn validate_components(
         encoded: &ArrayRef,
-        exponents: Exponents,
+        scale: ALPScale,
         patches: Option<&Patches>,
     ) -> VortexResult<()> {
         vortex_ensure!(
@@ -210,21 +280,43 @@ impl ALPData {
             encoded.dtype(),
         );
 
-        // Validate exponents are in-bounds for the float, and that patches have the proper
+        // Validate scale parameters are in-bounds for the float, and that patches have the proper
         // length and type.
-        let Exponents { e, f } = exponents;
-        match encoded.dtype().as_ptype() {
-            PType::I32 => {
-                vortex_ensure!(exponents.e <= f32::MAX_EXPONENT, "e out of bounds: {e}");
-                vortex_ensure!(exponents.f <= f32::MAX_EXPONENT, "f out of bounds: {f}");
+        match (encoded.dtype().as_ptype(), scale) {
+            (PType::I32, ALPScale::Exponents(Exponents { e, f })) => {
+                vortex_ensure!(e <= f32::MAX_EXPONENT, "e out of bounds: {e}");
+                vortex_ensure!(f <= f32::MAX_EXPONENT, "f out of bounds: {f}");
                 if let Some(patches) = patches {
                     Self::validate_patches::<f32>(patches, encoded)?;
                 }
             }
-            PType::I64 => {
+            (PType::I64, ALPScale::Exponents(Exponents { e, f })) => {
                 vortex_ensure!(e <= f64::MAX_EXPONENT, "e out of bounds: {e}");
                 vortex_ensure!(f <= f64::MAX_EXPONENT, "f out of bounds: {f}");
 
+                if let Some(patches) = patches {
+                    Self::validate_patches::<f64>(patches, encoded)?;
+                }
+            }
+            (PType::I32, ALPScale::Multiplier(bits)) => {
+                let bits32 = u32::try_from(bits).map_err(|_| {
+                    vortex_err!("vortex.float_mult f32 multiplier bits out of u32 range: {bits}")
+                })?;
+                let multiplier = f32::from_bits(bits32);
+                vortex_ensure!(
+                    multiplier.is_finite() && multiplier != 0.0,
+                    "vortex.float_mult f32 multiplier must be finite and nonzero, got {multiplier}"
+                );
+                if let Some(patches) = patches {
+                    Self::validate_patches::<f32>(patches, encoded)?;
+                }
+            }
+            (PType::I64, ALPScale::Multiplier(bits)) => {
+                let multiplier = f64::from_bits(bits);
+                vortex_ensure!(
+                    multiplier.is_finite() && multiplier != 0.0,
+                    "vortex.float_mult f64 multiplier must be finite and nonzero, got {multiplier}"
+                );
                 if let Some(patches) = patches {
                     Self::validate_patches::<f64>(patches, encoded)?;
                 }
@@ -276,30 +368,29 @@ impl ALPData {
     /// See [`ALP::try_new`] for reference on preconditions that must pass before
     /// calling this method.
     pub fn new(exponents: Exponents, patches: Option<Patches>) -> Self {
-        Self {
-            patches_data: patches.as_ref().map(PatchesData::from_patches),
-            exponents,
-        }
+        Self::new_with_scale(ALPScale::Exponents(exponents), patches)
     }
 
-    /// Build a new `ALPArray` from components:
-    ///
-    /// * `encoded` contains the ALP-encoded ints. Any null values are replaced with placeholders
-    /// * `exponents` are the ALP exponents, valid range depends on the data type
-    /// * `patches` are any patch values that don't cleanly encode using the ALP conversion function
-    ///
-    /// Build a new `ALPArray` from components without validation.
-    ///
-    /// See [`ALP::try_new`] for information about the preconditions that should be checked
-    /// **before** calling this method.
-    pub(crate) unsafe fn new_unchecked(exponents: Exponents, patches: Option<Patches>) -> Self {
-        Self::new(exponents, patches)
+    /// Build a new `ALPData` with an arbitrary [`ALPScale`].
+    pub fn new_with_scale(scale: ALPScale, patches: Option<Patches>) -> Self {
+        Self {
+            patches_data: patches.as_ref().map(PatchesData::from_patches),
+            scale,
+        }
     }
 }
 
 /// Constructors for [`ALPArray`].
 impl ALP {
     pub fn new(encoded: ArrayRef, exponents: Exponents, patches: Option<Patches>) -> ALPArray {
+        Self::new_with_scale(encoded, ALPScale::Exponents(exponents), patches)
+    }
+
+    pub fn new_with_scale(
+        encoded: ArrayRef,
+        scale: ALPScale,
+        patches: Option<Patches>,
+    ) -> ALPArray {
         let dtype = ALPData::logical_dtype(&encoded).vortex_expect("ALP encoded dtype");
         let len = encoded.len();
         let slots = ALPData::make_slots(&encoded, patches.as_ref());
@@ -308,7 +399,7 @@ impl ALP {
                 ALP,
                 dtype,
                 len,
-                ALPData::new(exponents, patches),
+                ALPData::new_with_scale(scale, patches),
                 slots,
             ))
         }
@@ -319,10 +410,18 @@ impl ALP {
         exponents: Exponents,
         patches: Option<Patches>,
     ) -> VortexResult<ALPArray> {
+        Self::try_new_with_scale(encoded, ALPScale::Exponents(exponents), patches)
+    }
+
+    pub fn try_new_with_scale(
+        encoded: ArrayRef,
+        scale: ALPScale,
+        patches: Option<Patches>,
+    ) -> VortexResult<ALPArray> {
         let dtype = ALPData::logical_dtype(&encoded)?;
         let len = encoded.len();
         let slots = ALPData::make_slots(&encoded, patches.as_ref());
-        let data = ALPData::new(exponents, patches);
+        let data = ALPData::new_with_scale(scale, patches);
         Array::try_from_parts(ArrayParts::new(ALP, dtype, len, data, slots))
     }
 
@@ -333,10 +432,20 @@ impl ALP {
         exponents: Exponents,
         patches: Option<Patches>,
     ) -> ALPArray {
+        unsafe { Self::new_with_scale_unchecked(encoded, ALPScale::Exponents(exponents), patches) }
+    }
+
+    /// # Safety
+    /// See [`ALP::try_new_with_scale`] for preconditions.
+    pub unsafe fn new_with_scale_unchecked(
+        encoded: ArrayRef,
+        scale: ALPScale,
+        patches: Option<Patches>,
+    ) -> ALPArray {
         let dtype = ALPData::logical_dtype(&encoded).vortex_expect("ALP encoded dtype");
         let len = encoded.len();
         let slots = ALPData::make_slots(&encoded, patches.as_ref());
-        let data = unsafe { ALPData::new_unchecked(exponents, patches) };
+        let data = ALPData::new_with_scale(scale, patches);
         unsafe { Array::from_parts_unchecked(ArrayParts::new(ALP, dtype, len, data, slots)) }
     }
 }
@@ -349,14 +458,35 @@ impl ALPData {
     }
 
     #[inline]
+    pub fn scale(&self) -> ALPScale {
+        self.scale
+    }
+
+    /// Returns the classic ALP exponents.
+    ///
+    /// # Panics
+    /// Panics if this array uses [`ALPScale::Multiplier`]. Use [`ALPData::scale`] to handle both.
+    #[inline]
     pub fn exponents(&self) -> Exponents {
-        self.exponents
+        self.scale
+            .exponents()
+            .vortex_expect("ALP array uses multiplier scale, not exponents")
     }
 }
 
 pub trait ALPArrayExt: TypedArrayRef<ALP> {
+    fn scale(&self) -> ALPScale {
+        self.scale
+    }
+
+    /// Returns the classic ALP exponents.
+    ///
+    /// # Panics
+    /// Panics if this array uses [`ALPScale::Multiplier`]. Use [`ALPArrayExt::scale`] to handle both.
     fn exponents(&self) -> Exponents {
-        self.exponents
+        self.scale
+            .exponents()
+            .vortex_expect("ALP array uses multiplier scale, not exponents")
     }
 
     fn patches(&self) -> Option<Patches> {
@@ -372,12 +502,12 @@ pub trait ALPArrayExt: TypedArrayRef<ALP> {
 fn validate_parts(
     dtype: &DType,
     len: usize,
-    exponents: Exponents,
+    scale: ALPScale,
     encoded: &ArrayRef,
     patches: Option<Patches>,
 ) -> VortexResult<()> {
     let logical_dtype = ALPData::logical_dtype(encoded)?;
-    ALPData::validate_components(encoded, exponents, patches.as_ref())?;
+    ALPData::validate_components(encoded, scale, patches.as_ref())?;
     vortex_ensure_eq!(encoded.len(), len, "ALP encoded len must match outer len");
     vortex_ensure_eq!(
         &logical_dtype,
@@ -391,6 +521,7 @@ impl<T: TypedArrayRef<ALP>> ALPArrayExt for T {}
 
 pub trait ALPArrayOwnedExt {
     fn into_parts(self) -> (ArrayRef, Exponents, Option<Patches>);
+    fn into_scale_parts(self) -> (ArrayRef, ALPScale, Option<Patches>);
 }
 
 impl ALPArrayOwnedExt for Array<ALP> {
@@ -400,6 +531,14 @@ impl ALPArrayOwnedExt for Array<ALP> {
         let exponents = self.exponents();
         let encoded = self.encoded().clone();
         (encoded, exponents, patches)
+    }
+
+    #[inline]
+    fn into_scale_parts(self) -> (ArrayRef, ALPScale, Option<Patches>) {
+        let patches = self.patches();
+        let scale = self.scale();
+        let encoded = self.encoded().clone();
+        (encoded, scale, patches)
     }
 }
 
