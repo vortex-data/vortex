@@ -63,6 +63,7 @@ impl CompressionMode {
                 #[cfg(feature = "zstd")]
                 excluded.extend([
                     string::ZstdScheme.id(),
+                    string::ZstdVarBinScheme.id(),
                     binary::ZstdScheme.id(),
                     binary::ZstdBuffersScheme.id(),
                 ]);
@@ -94,6 +95,8 @@ impl CompressionMode {
                     integer::PivcoScheme.id(),
                     string::PivcoStringScheme.id(),
                 ]);
+                #[cfg(feature = "zstd")]
+                excluded.push(string::ZstdVarBinScheme.id());
                 // Both binary Zstd schemes are kept. Buffer-level compression preserves binary
                 // arrays' buffer layout for zero-conversion GPU decompression, but belongs to the
                 // opt-in `zstd` edition, so the session's enabled editions decide which of the

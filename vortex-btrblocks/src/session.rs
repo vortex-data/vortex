@@ -98,6 +98,9 @@ impl Default for CompressionSession {
             &string::NullDominatedSparseScheme,
             #[cfg(feature = "zstd")]
             &string::ZstdScheme,
+            // Only where the `unstable` edition permits `vortex.varbin_adaptor`.
+            #[cfg(feature = "zstd")]
+            &string::ZstdVarBinScheme,
             ////////////////////////////////////////////////////////////////////////////////////
             // Binary schemes.
             ////////////////////////////////////////////////////////////////////////////////////
