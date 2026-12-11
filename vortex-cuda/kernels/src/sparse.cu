@@ -3,7 +3,6 @@
 
 #include "config.cuh"
 
-/// Neighbouring threads write neighbouring rows, so the stores coalesce.
 template <typename ValueT>
 __device__ void sparse_fill(ValueT *const output, ValueT fill, uint64_t len) {
     const uint64_t block_start = static_cast<uint64_t>(blockIdx.x) * blockDim.x * ELEMENTS_PER_THREAD;
@@ -14,10 +13,9 @@ __device__ void sparse_fill(ValueT *const output, ValueT fill, uint64_t len) {
     }
 }
 
-/// Writes each patch value to its row, skipping patches outside `[offset, offset + len)`. With a
-/// `validity` bitmap, a patch whose validity differs from the fill's flips its row's bit; patches
-/// can share a word, so the flip is atomic. Without `values_validity`, all patches share one
-/// validity, which differs from the fill's whenever a bitmap is written.
+/// Writes each patch inside `[offset, offset + len)` to its row. With a `validity` bitmap, flips
+/// the row's bit when the patch's validity differs from the fill's; a null `values_validity` means
+/// every patch differs.
 template <typename ValueT, typename IndexT>
 __device__ void sparse_scatter(ValueT *const output,
                                const ValueT *const values,

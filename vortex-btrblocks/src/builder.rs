@@ -75,10 +75,10 @@ impl CompressionMode {
             }
             Self::Cuda => {
                 // Keep ALP-RD, which has a CUDA decoder; FSST, which has a CUDA decoder and direct
-                // Arrow offset-based export; string dictionaries, which the CUDA dictionary gather
-                // decodes into views over the decoded values; and integer and float sparse arrays,
-                // which have a CUDA decoder. Other string fragmentation schemes, binary
-                // dictionaries, and standalone VarBin still require unsupported decode paths.
+                // Arrow offset-based export; and string dictionaries, which the CUDA dictionary
+                // gather decodes into views over the decoded values. Other string fragmentation
+                // schemes, binary dictionaries, and standalone VarBin still require unsupported
+                // decode paths.
                 excluded.extend([
                     boolean::BoolRunEndScheme.id(),
                     boolean::BoolSparseScheme.id(),
@@ -104,8 +104,7 @@ impl CompressionMode {
         excluded
     }
 
-    /// Returns the variant of `scheme` that [`build`](BtrBlocksCompressorBuilder::build) uses in
-    /// this mode.
+    /// Returns the variant of `scheme` this mode compresses with.
     fn variant(self, scheme: &'static dyn Scheme) -> &'static dyn Scheme {
         if self == Self::Cuda && scheme.id() == integer::SparseScheme.id() {
             return &integer::CudaSparseScheme;
@@ -789,7 +788,7 @@ mod tests {
                 .any(|node| node.is::<Sparse>())
         };
 
-        // Positive control: with the plain sparse scheme in the CUDA preset, the codes are sparse.
+        // Positive control: the plain sparse scheme does pick these codes.
         let control_schemes = cuda
             .allowed_schemes()
             .into_iter()

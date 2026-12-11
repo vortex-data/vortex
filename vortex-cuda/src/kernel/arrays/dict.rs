@@ -84,7 +84,7 @@ async fn execute_dict_prim(dict: DictArray, ctx: &mut CudaExecutionCtx) -> Vorte
     let values_ptype = values_prim.ptype();
     let codes_ptype = codes_prim.ptype();
 
-    // The gather only moves bits, so f16, which has no SIMD type, gathers as u16.
+    // f16 has no SIMD type, so its bits gather as u16.
     let gather_ptype = if values_ptype == PType::F16 {
         PType::U16
     } else {

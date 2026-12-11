@@ -40,7 +40,7 @@ use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
 use crate::executor::execute_validity_cuda;
 
-/// CUDA decoder for primitive sparse arrays: fills every row, then scatters the patches.
+/// CUDA decoder for primitive sparse arrays.
 #[derive(Debug)]
 pub(crate) struct SparseExecutor;
 
@@ -62,7 +62,7 @@ impl CudaExecute for SparseExecutor {
             );
         };
         let ptype = *ptype;
-        // The kernels move bits, so floats decode as unsigned integers of the same width.
+        // Floats decode as unsigned integers of the same width.
         let bits_ptype = match ptype.byte_width() {
             1 => PType::U8,
             2 => PType::U16,
@@ -133,8 +133,7 @@ where
         .into_data_parts();
     let values_validity = execute_validity_cuda(values_validity, num_patches, ctx).await?;
 
-    // A bitmap is needed when some rows are null and others aren't. It starts at the fill's
-    // validity, and the scatter flips the bits of patches whose validity differs.
+    // A validity bitmap is only needed when some rows are null and others aren't.
     let fill_valid = fill.is_some();
     let needs_bitmap = nullable
         && num_patches > 0
@@ -164,7 +163,6 @@ where
         }
     };
 
-    // `execute_validity_cuda` already left the patch validity bits on the device.
     let values_validity_bits = match values_validity {
         Validity::Array(validity) => {
             let BoolDataParts { bits, meta } = validity

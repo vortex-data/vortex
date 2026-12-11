@@ -28,7 +28,6 @@ use crate::session::CudaSession;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
-/// A session with the default encodings and editions, which the compressor needs to pick schemes.
 static DEFAULT_SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::default);
 
 async fn decode_on_gpu(array: ArrayRef) -> VortexResult<ArrayRef> {
@@ -41,8 +40,6 @@ async fn decode_on_gpu(array: ArrayRef) -> VortexResult<ArrayRef> {
         .into_array())
 }
 
-/// 5000 rows with a patch on every third row, so neighbouring patches share validity words, and
-/// a null patch on every seventh patch.
 fn patches(with_nulls: bool) -> (ArrayRef, ArrayRef) {
     let indices: Buffer<u16> = (0..5000u16).step_by(3).collect();
     let values = PrimitiveArray::from_option_iter(
@@ -53,7 +50,6 @@ fn patches(with_nulls: bool) -> (ArrayRef, ArrayRef) {
     (indices.into_array(), values.into_array())
 }
 
-/// Every combination of fill and patch validity, which decides how the output validity is built.
 #[rstest]
 #[case::valid_fill_valid_patches(Some(5), false)]
 #[case::valid_fill_null_patches(Some(5), true)]
@@ -82,7 +78,7 @@ async fn test_cuda_sparse_matches_cpu(
     Ok(())
 }
 
-/// All-null patches over a valid fill carry no patch bitmap, but must still clear their rows.
+/// All-null patches over a valid fill must still clear their rows.
 #[crate::test]
 async fn test_cuda_sparse_all_null_patches() -> VortexResult<()> {
     let indices = Buffer::from(vec![1u8]).into_array();
@@ -144,7 +140,6 @@ async fn test_cuda_sparse_dict_f16_patches() -> VortexResult<()> {
     Ok(())
 }
 
-/// Slices keep the original patch indices with an offset, which the kernel subtracts.
 #[rstest]
 #[case::head(0..100)]
 #[case::middle(1234..3456)]
@@ -167,7 +162,7 @@ async fn test_cuda_sparse_sliced(#[case] range: Range<usize>) -> VortexResult<()
         .into_array()
         .slice(range.clone())?;
 
-    // The lazy slice of a scan must reach this kernel and still decode on the GPU.
+    // A lazy slice must still decode on the GPU.
     let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
     let decoded = sparse.slice(range)?.execute_cuda(&mut cuda_ctx).await?;
     assert!(
@@ -186,8 +181,7 @@ async fn test_cuda_sparse_sliced(#[case] range: Range<usize>) -> VortexResult<()
     Ok(())
 }
 
-/// Columns the default compressor stores as sparse: mostly null floats, and integers that are
-/// mostly one value. The CUDA preset must now pick sparse too, and the GPU must decode it.
+/// Mostly-null floats and mostly-one integers compress as sparse and decode on the GPU.
 #[rstest]
 #[case::mostly_null_floats(PrimitiveArray::from_option_iter(
     (0..16_384u32).map(|row| (row % 20 == 0).then(|| f64::from(row).sqrt())),
