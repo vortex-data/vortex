@@ -16,45 +16,35 @@ mod common;
 
 use std::sync::LazyLock;
 
+use common::COMPRESSED;
 use common::NUM_VALUES;
+use common::SESSION;
 use common::SHAPES;
 use common::Shape;
-use common::VALUES_PER_FRAME;
-use common::values;
+#[cfg(not(codspeed))]
+use common::UNCOMPRESSED;
 use divan::Bencher;
 use divan::counter::ItemsCount;
+use mimalloc::MiMalloc;
 use vortex_array::ArrayRef;
-use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_mask::Mask;
-use vortex_session::VortexSession;
-use vortex_zstd::Zstd;
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() {
     LazyLock::force(&SESSION);
+    LazyLock::force(&COMPRESSED);
     divan::main();
 }
-
-static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let session = VortexSession::empty();
-    vortex_zstd::initialize(&session);
-    session
-});
 
 fn mask(shape: Shape) -> Mask {
     Mask::from_iter((0..NUM_VALUES).map(|row| common::selected(shape, row)))
 }
 
-fn compressed() -> ArrayRef {
-    let mut ctx = SESSION.create_execution_ctx();
-    let vbv = VarBinViewArray::from_iter_str(values());
-    Zstd::from_var_bin_view_without_dict(&vbv, 3, VALUES_PER_FRAME, &mut ctx)
-        .unwrap()
-        .into_array()
-}
-
-fn bench_filter(bencher: Bencher, array: ArrayRef, shape: Shape) {
+fn bench_filter(bencher: Bencher, array: &ArrayRef, shape: Shape) {
     let mask = mask(shape);
     bencher
         .counter(ItemsCount::new(mask.true_count()))
@@ -69,18 +59,13 @@ fn bench_filter(bencher: Bencher, array: ArrayRef, shape: Shape) {
         });
 }
 
-#[divan::bench(args = &SHAPES[..5])]
+#[divan::bench(args = SHAPES)]
 fn zstd(bencher: Bencher, shape: Shape) {
-    bench_filter(bencher, compressed(), shape);
+    bench_filter(bencher, &COMPRESSED, shape);
 }
 
-/// The same rows uncompressed, so the decompression a shape drives can be told apart from the cost
-/// of applying the mask.
-#[divan::bench(args = &SHAPES[..5])]
+#[cfg(not(codspeed))]
+#[divan::bench(args = SHAPES)]
 fn varbinview(bencher: Bencher, shape: Shape) {
-    bench_filter(
-        bencher,
-        VarBinViewArray::from_iter_str(values()).into_array(),
-        shape,
-    );
+    bench_filter(bencher, &UNCOMPRESSED, shape);
 }
