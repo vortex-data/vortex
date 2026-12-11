@@ -10,6 +10,7 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
+use vortex_array::validity::Validity;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::DeferredEstimate;
 use vortex_compressor::scheme::EstimateScore;
@@ -72,7 +73,8 @@ impl Scheme for BinnedFloatScheme {
                 }
                 let prim = data.array_as_primitive();
                 let full_width = prim.ptype().bit_width() as f64;
-                let mask = prim.validity()?.execute_mask(prim.len(), exec_ctx)?;
+                let validity = prim.validity()?;
+                let mask = validity.execute_mask(prim.len(), exec_ctx)?;
                 let est_bpv = match prim.ptype() {
                     PType::F64 => estimate_learned_f64_bpv(prim.as_slice::<f64>(), &mask),
                     PType::F32 => estimate_learned_f32_bpv(prim.as_slice::<f32>(), &mask),
@@ -84,12 +86,19 @@ impl Scheme for BinnedFloatScheme {
                 if bpv >= full_width * 0.85 {
                     return Ok(EstimateVerdict::Skip);
                 }
-                let ratio = full_width / bpv.max(MIN_RATIO_DENOMINATOR_BPV);
+                let validity_bpv = if matches!(validity, Validity::Array(_)) {
+                    1.0
+                } else {
+                    0.0
+                };
+                let ratio = (full_width + validity_bpv)
+                    / (bpv + validity_bpv).max(MIN_RATIO_DENOMINATOR_BPV);
                 if best_so_far
                     .and_then(EstimateScore::finite_ratio)
                     .is_some_and(|best| {
-                        let best_bpv = full_width / best;
-                        best_bpv - bpv < 1.0 || bpv > best_bpv * 0.85
+                        let best_bpv = (full_width + validity_bpv) / best;
+                        let total_bpv = bpv + validity_bpv;
+                        best_bpv - total_bpv < 1.0 || total_bpv > best_bpv * 0.85
                     })
                 {
                     return Ok(EstimateVerdict::Skip);

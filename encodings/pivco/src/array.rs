@@ -652,15 +652,12 @@ impl PivcoData {
             let mut decoder = ByteDecoder::for_tree(self.tree.as_ref(), self.block_size);
             let num_blocks = view.num_blocks();
             for block in 0..num_blocks {
+                let blen = view.block_len(block);
                 let slice = if view.block_is_raw(block) {
-                    view.block_payload(block)
+                    &view.block_payload(block)[..blen]
                 } else {
                     decoder
-                        .decode_block_slice(
-                            view.block_tree(block),
-                            view.block_payload(block),
-                            view.block_len(block),
-                        )
+                        .decode_block_slice(view.block_tree(block), view.block_payload(block), blen)
                         .map_err(map_pivco_err)?
                 };
                 f(block, slice);
@@ -692,7 +689,7 @@ impl PivcoData {
                 let blen = view.block_len(block);
                 if should_decode(block, elem_start, blen) {
                     let slice = if view.block_is_raw(block) {
-                        view.block_payload(block)
+                        &view.block_payload(block)[..blen]
                     } else {
                         let dec = decoder.get_or_insert_with(|| {
                             ByteDecoder::for_tree(self.tree.as_ref(), self.block_size)

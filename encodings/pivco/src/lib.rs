@@ -62,6 +62,7 @@ pub use binned::BinnedIntStrategy;
 pub use binned::BinnedMetadata;
 pub use binned::BinnedSlots;
 pub use binned::DEFAULT_BINNED_BLOCK_SIZE;
+pub use binned::IntBinnedEstimate;
 pub use binned::binned_id;
 pub use binned::estimate_int_binned_bpv;
 pub use binned::estimate_learned_f32_bpv;

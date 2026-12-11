@@ -13,6 +13,7 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
+use vortex_array::validity::Validity;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::DeferredEstimate;
 use vortex_compressor::scheme::EstimateScore;
@@ -72,19 +73,34 @@ impl Scheme for BinnedIntScheme {
                 }
                 let prim = data.array_as_primitive();
                 let full_width = prim.ptype().bit_width() as f64;
-                let mask = prim.validity()?.execute_mask(prim.len(), exec_ctx)?;
-                let Some((_strategy, bpv)) = estimate_int_binned_bpv(prim, &mask) else {
+                let validity = prim.validity()?;
+                let mask = validity.execute_mask(prim.len(), exec_ctx)?;
+                let Some(est) = estimate_int_binned_bpv(prim, &mask) else {
                     return Ok(EstimateVerdict::Skip);
                 };
+                let bpv = est.bpv;
                 if bpv >= full_width * 0.85 {
                     return Ok(EstimateVerdict::Skip);
                 }
-                let ratio = full_width / bpv.max(MIN_RATIO_DENOMINATOR_BPV);
+                if est
+                    .dict_bpv
+                    .is_some_and(|dict_bpv| dict_bpv - bpv < 1.0 || bpv > dict_bpv * 0.80)
+                {
+                    return Ok(EstimateVerdict::Skip);
+                }
+                let validity_bpv = if matches!(validity, Validity::Array(_)) {
+                    1.0
+                } else {
+                    0.0
+                };
+                let ratio = (full_width + validity_bpv)
+                    / (bpv + validity_bpv).max(MIN_RATIO_DENOMINATOR_BPV);
                 if best_so_far
                     .and_then(EstimateScore::finite_ratio)
                     .is_some_and(|best| {
-                        let best_bpv = full_width / best;
-                        best_bpv - bpv < 1.0 || bpv > best_bpv * 0.80
+                        let best_bpv = (full_width + validity_bpv) / best;
+                        let total_bpv = bpv + validity_bpv;
+                        best_bpv - total_bpv < 1.0 || total_bpv > best_bpv * 0.80
                     })
                 {
                     return Ok(EstimateVerdict::Skip);
@@ -102,8 +118,8 @@ impl Scheme for BinnedIntScheme {
     ) -> VortexResult<Encoded> {
         let prim = data.array_as_primitive();
         let mask = prim.validity()?.execute_mask(prim.len(), exec_ctx)?;
-        let strategy =
-            estimate_int_binned_bpv(prim, &mask).map_or(BinnedIntStrategy::Explicit, |(s, _)| s);
+        let strategy = estimate_int_binned_bpv(prim, &mask)
+            .map_or(BinnedIntStrategy::Explicit, |est| est.strategy);
         let chosen = Cell::new(strategy);
         Encoded::of_leaf(data.array().clone(), move |input, exec_ctx| {
             let prim = input

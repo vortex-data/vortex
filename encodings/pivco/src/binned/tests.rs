@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use rand::RngExt;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
@@ -403,12 +406,12 @@ fn unified_pow2_and_explicit_all_int_widths_and_wire_roundtrip() -> VortexResult
         .collect();
     let prim_geom = PrimitiveArray::new(Buffer::from(geom_u32), Validity::NonNullable);
     let mask_all = vortex_mask::Mask::new_true(n);
-    let (u32_strat, _) = estimate_int_binned_bpv(prim_geom.as_view(), &mask_all)
+    let u32_est = estimate_int_binned_bpv(prim_geom.as_view(), &mask_all)
         .expect("u32 estimate should succeed");
-    assert_eq!(u32_strat, BinnedIntStrategy::Pow2);
-    let (i16_strat, _) = estimate_int_binned_bpv(prim_i16.as_view(), &mask_all)
+    assert_eq!(u32_est.strategy, BinnedIntStrategy::Pow2);
+    let i16_est = estimate_int_binned_bpv(prim_i16.as_view(), &mask_all)
         .expect("i16 estimate should succeed");
-    assert_eq!(i16_strat, BinnedIntStrategy::Explicit);
+    assert_eq!(i16_est.strategy, BinnedIntStrategy::Explicit);
 
     // Pow2 max_ebits == 0 ({0, 1}) fast path with empty raw_bits.
     let binary_u16: Vec<u16> = (0..2_048).map(|i| (i % 2) as u16).collect();
@@ -417,5 +420,24 @@ fn unified_pow2_and_explicit_all_int_widths_and_wire_roundtrip() -> VortexResult
     assert_eq!(enc_bin.data().max_ebits(), 0);
     assert!(enc_bin.data().raw_bits().is_empty());
     assert_arrays_eq!(enc_bin.into_array(), prim_bin.into_array(), &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn raw_pivco_tail_block_non_multiple_of_four_roundtrips() -> VortexResult<()> {
+    let session = test_session();
+    let mut ctx = session.create_execution_ctx();
+    // High-entropy values force the last `Pivco` bin_ids block to be stored raw.
+    // Lengths not divisible by 4 test that `for_each_block` truncates 4-byte raw block padding
+    // to `view.block_len(block)` before 4-way unpacking.
+    for len in [1_001usize, 1_002, 1_003, 8_192 + 1_002] {
+        let mut rng = StdRng::seed_from_u64(len as u64);
+        let vals: Vec<u16> = (0..len).map(|_| rng.random::<u16>()).collect();
+        let prim = PrimitiveArray::new(Buffer::from(vals), Validity::NonNullable);
+        let enc_exp = Binned::encode(prim.as_view(), &mut ctx)?;
+        assert_arrays_eq!(enc_exp.into_array(), prim.clone().into_array(), &mut ctx);
+        let enc_pow2 = Binned::encode_pow2(prim.as_view(), &mut ctx)?;
+        assert_arrays_eq!(enc_pow2.into_array(), prim.into_array(), &mut ctx);
+    }
     Ok(())
 }

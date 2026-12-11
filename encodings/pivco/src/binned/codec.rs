@@ -2006,12 +2006,23 @@ pub(crate) fn encode_ordered_learned(
     }
 }
 
+/// Sampled compression estimate for an integer column under `vortex.binned`.
+#[derive(Debug, Clone, Copy)]
+pub struct IntBinnedEstimate {
+    /// Winning bin-table strategy (`Pow2` or `Explicit`).
+    pub strategy: BinnedIntStrategy,
+    /// Estimated compressed bits per value.
+    pub bpv: f64,
+    /// Analytical dictionary bits-per-value baseline when the sample is low-cardinality.
+    pub dict_bpv: Option<f64>,
+}
+
 /// Evaluates both `Pow2` (when `min >= 0`) and DP-learned `Explicit` bin tables on a sampled
 /// integer array, returning the winning [`BinnedIntStrategy`] and its estimated bits per value.
 pub fn estimate_int_binned_bpv(
     prim: vortex_array::ArrayView<'_, vortex_array::arrays::Primitive>,
     mask: &Mask,
-) -> Option<(BinnedIntStrategy, f64)> {
+) -> Option<IntBinnedEstimate> {
     let n = prim.len();
     if n == 0 || matches!(mask, Mask::AllFalse(_)) {
         return None;
@@ -2217,9 +2228,21 @@ pub fn estimate_int_binned_bpv(
     let explicit_bpv =
         (sym_bits as f64 + raw_bits_total as f64) / m + block_overhead_bpv + table_bpv;
 
-    match pow2_bpv {
+    let distinct = dp_sample.chunk_by(|a, b| a == b).count();
+    let dict_bpv = (distinct * 4 <= sn).then(|| {
+        let full_width = ptype.bit_width() as f64;
+        f64::from(usize::BITS - distinct.saturating_sub(1).leading_zeros())
+            + (distinct as f64 * full_width) / (n as f64)
+    });
+
+    let (strategy, bpv) = match pow2_bpv {
         // Prefer Pow2 on ties or within 0.05 bpv (faster encode + 0 table metadata).
-        Some(p) if p <= explicit_bpv + 0.05 => Some((BinnedIntStrategy::Pow2, p)),
-        _ => Some((BinnedIntStrategy::Explicit, explicit_bpv)),
-    }
+        Some(p) if p <= explicit_bpv + 0.05 => (BinnedIntStrategy::Pow2, p),
+        _ => (BinnedIntStrategy::Explicit, explicit_bpv),
+    };
+    Some(IntBinnedEstimate {
+        strategy,
+        bpv,
+        dict_bpv,
+    })
 }

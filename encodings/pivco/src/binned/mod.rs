@@ -67,6 +67,7 @@ mod tests;
 
 pub use codec::BinnedIntStrategy;
 pub use codec::DEFAULT_BINNED_BLOCK_SIZE;
+pub use codec::IntBinnedEstimate;
 pub use codec::estimate_int_binned_bpv;
 pub use codec::estimate_learned_f32_bpv;
 pub use codec::estimate_learned_f64_bpv;
