@@ -63,6 +63,7 @@ mod test {
 
     use rstest::rstest;
     use vortex_aggregates::is_sorted::IsSortedOptions;
+    use vortex_aggregates::is_sorted::NullOrder;
     use vortex_aggregates::is_sorted::SortDirection;
     use vortex_aggregates::is_sorted::is_sorted_with_options;
     use vortex_array::IntoArray;
@@ -102,6 +103,36 @@ mod test {
         let mut ctx = SESSION.create_execution_ctx();
         let array = FoRData::encode(PrimitiveArray::new(values, Validity::NonNullable), &mut ctx)?;
         let options = IsSortedOptions::default().with_direction(direction);
+
+        assert_eq!(
+            is_sorted_with_options(&array.clone().into_array(), options, &mut ctx)?,
+            expected,
+            "{}",
+            array.encoded().display_values(&ctx)
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::desc_leading_null([None, Some(5i8), Some(1)], SortDirection::Desc, NullOrder::First, true)]
+    #[case::desc_interior_null([Some(5i8), None, Some(1)], SortDirection::Desc, NullOrder::First, false)]
+    #[case::desc_trailing_null_first([Some(5i8), Some(1), None], SortDirection::Desc, NullOrder::First, false)]
+    #[case::desc_trailing_null_last([Some(5i8), Some(1), None], SortDirection::Desc, NullOrder::Last, true)]
+    #[case::asc_trailing_null_last([Some(-5i8), Some(1), None], SortDirection::Asc, NullOrder::Last, true)]
+    fn test_nullable_sorted(
+        #[case] values: [Option<i8>; 3],
+        #[case] direction: SortDirection,
+        #[case] null_order: NullOrder,
+        #[case] expected: bool,
+        #[values(false, true)] strict: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let array = FoRData::encode(PrimitiveArray::from_option_iter(values), &mut ctx)?;
+        let options = IsSortedOptions {
+            strict,
+            direction,
+            null_order,
+        };
 
         assert_eq!(
             is_sorted_with_options(&array.clone().into_array(), options, &mut ctx)?,
