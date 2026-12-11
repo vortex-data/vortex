@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Decode throughput of `vortex.pivco` on a skewed `u8` column.
+//! Decode and compare-against-constant throughput of `vortex.pivco` on a skewed `u8`
+//! column.
 
 #![expect(clippy::unwrap_used)]
 
@@ -14,7 +15,13 @@ use rand::rngs::StdRng;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::session::ArraySession;
 use vortex_array::test_harness::mark_optimized;
 use vortex_pivco::ByteOptions;
@@ -65,4 +72,19 @@ fn decode(bencher: Bencher, (_, opts): (&str, ByteOptions)) {
     bencher
         .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
         .bench_values(|(array, mut ctx)| array.execute::<PrimitiveArray>(&mut ctx).unwrap());
+}
+
+#[divan::bench(args = [CompareOperator::Eq, CompareOperator::Lt])]
+fn compare_constant(bencher: Bencher, op: CompareOperator) {
+    let array = skewed(ByteOptions::op_pha());
+    let rhs = ConstantArray::new(Scalar::from(b'b'), ROWS).into_array();
+    bencher
+        .with_inputs(|| (array.clone(), rhs.clone(), SESSION.create_execution_ctx()))
+        .bench_values(|(array, rhs, mut ctx)| {
+            array
+                .compare(rhs, op, CompareMode::TOTAL_ORDER)
+                .unwrap()
+                .execute::<BoolArray>(&mut ctx)
+                .unwrap()
+        });
 }
