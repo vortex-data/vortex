@@ -66,8 +66,10 @@ pub struct TestLayoutReader {
     fail_first_filter: bool,
     fail_first_projection: bool,
     fail_projection: bool,
+    fail_prepare_at_row: Option<u64>,
     pruning_rejection: Option<(bool, bool)>,
     projection_masks: Option<Arc<Mutex<Vec<usize>>>>,
+    prepared_projections: Option<Arc<AtomicUsize>>,
     filter_exprs: Option<Arc<Mutex<Vec<BoundExpression>>>>,
     in_flight: Option<Arc<InFlight>>,
 }
@@ -97,8 +99,10 @@ impl TestLayoutReader {
             fail_first_filter: false,
             fail_first_projection: false,
             fail_projection: false,
+            fail_prepare_at_row: None,
             pruning_rejection: None,
             projection_masks: None,
+            prepared_projections: None,
             filter_exprs: None,
             in_flight: None,
         }
@@ -127,6 +131,18 @@ impl TestLayoutReader {
 
     pub fn with_projection_masks(mut self, projection_masks: Arc<Mutex<Vec<usize>>>) -> Self {
         self.projection_masks = Some(projection_masks);
+        self
+    }
+
+    /// Counts into `prepared` the projections that the scan has prepared, started or not.
+    pub fn with_prepared_projections(mut self, prepared: Arc<AtomicUsize>) -> Self {
+        self.prepared_projections = Some(prepared);
+        self
+    }
+
+    /// Fails projection preparation synchronously for the split starting at `row`.
+    pub fn with_fail_prepare_at_row(mut self, row: u64) -> Self {
+        self.fail_prepare_at_row = Some(row);
         self
     }
 
@@ -256,6 +272,13 @@ impl LayoutReader for TestLayoutReader {
         _expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<ArrayFuture> {
+        if let Some(prepared) = &self.prepared_projections {
+            prepared.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.fail_prepare_at_row == Some(row_range.start) {
+            return Err(vortex_err!("projection preparation failed"));
+        }
+
         let row_range = row_range.clone();
         let base = self.base;
         let projection_masks = self.projection_masks.clone();

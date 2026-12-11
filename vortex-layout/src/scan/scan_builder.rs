@@ -47,7 +47,9 @@ use crate::scan::repeated_scan::RepeatedScan;
 use crate::scan::repeated_scan::ScanTasks;
 use crate::scan::repeated_scan::SplitConcurrency;
 use crate::scan::split_by::SplitBy;
+use crate::scan::splits::NaturalSplits;
 use crate::scan::splits::Splits;
+use crate::scan::splits::Subdivision;
 use crate::scan::splits::attempt_split_ranges;
 
 /// Builder for scanning a [`LayoutReader`] into arrays, streams, iterators, or mapped outputs.
@@ -209,12 +211,9 @@ impl<A: 'static + Send> ScanBuilder<A> {
     /// can compute the boundaries once per file and share them across partitions.
     ///
     /// Takes precedence over [`with_split_by`](Self::with_split_by); boundaries outside the
-    /// scan's row range are clamped during execution. Boundaries must be strictly increasing.
+    /// scan's row range are clamped during execution. Boundaries must be strictly increasing;
+    /// [`prepare`](Self::prepare) rejects invalid boundaries.
     pub fn with_natural_splits(mut self, boundaries: Arc<[u64]>) -> Self {
-        debug_assert!(
-            boundaries.windows(2).all(|w| w[0] < w[1]),
-            "natural split boundaries must be strictly increasing"
-        );
         self.natural_splits = Some(boundaries);
         self
     }
@@ -225,6 +224,9 @@ impl<A: 'static + Send> ScanBuilder<A> {
     /// These are the boundaries [`prepare`](Self::prepare) derives for a whole-file scan; hand
     /// them back via [`with_natural_splits`](Self::with_natural_splits) to skip the layout walk
     /// in `prepare`.
+    ///
+    /// The result holds one boundary for each split, so its size follows the row count of the
+    /// file.
     pub fn full_file_splits(&self) -> VortexResult<Vec<u64>> {
         let field_mask = referenced_field_masks(&self.projection, self.filter.as_ref())?;
         self.split_by.splits(
@@ -399,18 +401,18 @@ impl<A: 'static + Send> ScanBuilder<A> {
                 Splits::Ranges(ranges)
             } else if let Some(boundaries) = self.natural_splits {
                 // Caller-supplied full-file boundaries; execution clamps them to the row range.
-                Splits::Natural(boundaries)
+                Splits::Natural(NaturalSplits::try_new(boundaries, Subdivision::Whole)?)
             } else {
                 let field_mask = referenced_field_masks(&bound_projection, bound_filter.as_ref())?;
                 let split_range = self
                     .row_range
                     .clone()
                     .unwrap_or_else(|| 0..layout_reader.row_count());
-                Splits::Natural(
-                    self.split_by
-                        .splits(layout_reader.as_ref(), &split_range, &field_mask)?
-                        .into(),
-                )
+                Splits::Natural(self.split_by.natural_splits(
+                    layout_reader.as_ref(),
+                    &split_range,
+                    &field_mask,
+                )?)
             };
 
         Ok(RepeatedScan::new(
@@ -490,7 +492,7 @@ impl<A: 'static + Send> Stream for LazyScanStream<A> {
                     let builder = builder.take().vortex_expect("polled after completion");
                     let handle = builder.session.handle();
                     // IMPORTANT: Building the stream can synchronously walk the layout and
-                    // register I/O for every split. Keep it with preparation in this CPU
+                    // register I/O for the first splits. Keep it with preparation in this CPU
                     // task: poll_next must only wait for and poll an already-constructed stream.
                     // This also keeps construction errors on the Preparing -> Error path rather
                     // than running construction on the caller's executor.
@@ -533,6 +535,7 @@ pub fn referenced_field_masks(
 
 #[cfg(test)]
 mod test {
+    use std::num::NonZeroUsize;
     use std::ops::Range;
     use std::pin::Pin;
     use std::sync::Arc;
@@ -592,6 +595,7 @@ mod test {
     use crate::RowSplits;
     use crate::SplitRange;
     use crate::scan::limit::RowLimit;
+    use crate::scan::repeated_scan::SPLIT_PREPARE_BATCH;
     use crate::scan::split_by::SplitBy;
     use crate::scan::test::SCAN_SESSION;
     use crate::scan::test::TestLayoutReader;
@@ -996,6 +1000,73 @@ mod test {
         projection_started
             .map_err(|_| vortex_err!("stream construction did not begin in the background"))?;
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        Ok(())
+    }
+
+    /// The work of a scan before its first batch does not follow its number of splits.
+    #[test]
+    fn scan_prepares_a_bounded_window_of_splits() -> VortexResult<()> {
+        const ROWS: i32 = 100_000;
+
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let prepared = Arc::new(AtomicUsize::new(0));
+        let reader = Arc::new(
+            TestLayoutReader::new(ROWS as u64).with_prepared_projections(Arc::clone(&prepared)),
+        );
+
+        // One split in flight keeps buffering from draining past the initial prepared window
+        // before the first batch returns.
+        let stream = ScanBuilder::new(session, reader)
+            .with_split_by(SplitBy::RowCount(10))
+            .with_some_max_splits_in_flight(NonZeroUsize::new(1))
+            .into_stream()?;
+        let mut batches = runtime.block_on_stream(stream);
+
+        let first = collect_scan_values(batches.next())?;
+        assert_eq!(first, (0..10).collect::<Vec<_>>());
+        assert!(prepared.load(Ordering::Relaxed) <= 2 * SPLIT_PREPARE_BATCH);
+
+        let rest = collect_scan_values(batches)?;
+        assert_eq!(rest, (10..ROWS).collect::<Vec<_>>());
+        assert_eq!(prepared.load(Ordering::Relaxed), 10_000);
+
+        Ok(())
+    }
+
+    #[test]
+    fn scan_yields_prepare_error_and_stops_preparing() -> VortexResult<()> {
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let prepared = Arc::new(AtomicUsize::new(0));
+        let reader = Arc::new(
+            TestLayoutReader::new(100)
+                .with_prepared_projections(Arc::clone(&prepared))
+                .with_fail_prepare_at_row(20),
+        );
+
+        let scan = ScanBuilder::new(session, reader)
+            .with_split_by(SplitBy::RowCount(10))
+            .prepare()?;
+        let stream = scan.execute_stream(None)?;
+        let mut batches = runtime.block_on_stream(stream);
+
+        assert_eq!(
+            collect_scan_values(batches.next())?,
+            (0..10).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            collect_scan_values(batches.next())?,
+            (10..20).collect::<Vec<_>>()
+        );
+        let err = batches
+            .next()
+            .expect("failing split must yield an error")
+            .expect_err("split starting at row 20 must fail");
+        assert!(err.to_string().contains("projection preparation failed"));
+        assert!(batches.next().is_none());
+        assert_eq!(prepared.load(Ordering::Relaxed), 3);
 
         Ok(())
     }
