@@ -15,16 +15,17 @@ use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
-use vortex_array::arrays::RunEnd;
+use vortex_array::arrays::DictArray;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
 use vortex_array::scalar::Scalar;
-use vortex_buffer::buffer;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
@@ -49,9 +50,9 @@ use crate::sequence::SequentialStreamExt;
 ///
 /// This strategy reads chunks while they all hold the same value. If the stream ends in this
 /// state, it writes one chunk with the `constant` strategy: a [`ConstantArray`] for non-nested or
-/// null values, or a single-run [`RunEnd`] array wrapping one (optionally compressed) row for
-/// valid nested values. If a chunk holds a different value, it gives the stream to the `child`
-/// strategy, with the constant prefix first.
+/// null values, or a [`DictArray`] with constant `0u8` codes wrapping one (optionally compressed)
+/// row for valid nested values. If a chunk holds a different value, it gives the stream to the
+/// `child` strategy, with the constant prefix first.
 ///
 /// While it reads, the strategy keeps only the sequence ID of the most recent chunk. It drops the
 /// earlier IDs, so that other columns can continue to write their segments.
@@ -106,14 +107,9 @@ impl ConstantValue {
             return Ok(Self::NullNested(chunk.dtype().clone()));
         }
 
-        // Trim unreferenced list and map elements before recursively canonicalizing row 0 so the
-        // first input chunk's buffers are not pinned while streaming.
-        let trimmed = chunk.slice(0..1)?.execute::<Canonical>(ctx)?.compact(ctx)?;
-        let row = trimmed
-            .into_array()
-            .execute::<RecursiveCanonical>(ctx)?
-            .0
-            .into_array();
+        // Compact and detach row 0's buffers so the first input chunk's backing allocations are
+        // not pinned while streaming.
+        let row = compact_and_detach(chunk.slice(0..1)?, ctx)?;
 
         Ok(Self::NestedRow(row))
     }
@@ -168,8 +164,42 @@ impl ConstantValue {
             return Ok(ConstantArray::new(constant.clone(), len).into_array());
         }
 
-        Ok(RunEnd::try_new(buffer![len as u64].into_array(), row, ctx)?.into_array())
+        let codes =
+            ConstantArray::new(Scalar::primitive(0u8, Nullability::NonNullable), len).into_array();
+        Ok(DictArray::try_new(codes, row)?.into_array())
     }
+}
+
+/// Recursively canonicalizes, compacts, and copies host buffers into fresh allocations so a
+/// retained representative does not pin the first input chunk's backing buffers.
+fn compact_and_detach(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    let canonical = array.execute::<Canonical>(ctx)?.compact(ctx)?.into_array();
+    let slots = canonical
+        .slots()
+        .iter()
+        .map(|slot| {
+            slot.as_ref()
+                .map(|child| compact_and_detach(child.clone(), ctx))
+                .transpose()
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+
+    let buffers = canonical
+        .buffer_handles()
+        .into_iter()
+        .map(|handle| {
+            let alignment = handle.alignment();
+            let host = handle.try_into_host_sync()?;
+            Ok(BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+                host.as_slice(),
+                alignment,
+            )))
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+
+    // SAFETY: Each child slot is logically equivalent after compaction and detachment, and each
+    // replacement buffer holds identical bytes and alignment to the original.
+    unsafe { canonical.with_slots(slots.into())?.with_buffers(buffers) }
 }
 
 /// Compresses a single nested row with `compressor` and checks that dtype and length are
@@ -228,17 +258,24 @@ impl ConstantRun {
     }
 }
 
-/// Returns the buffer bytes of `chunk` without triggering Protobuf serialization on nested
+/// Returns the payload bytes of `chunk` without triggering Protobuf serialization on nested
 /// [`Constant`] scalars.
 fn input_buffer_bytes(chunk: &ArrayRef) -> u64 {
     chunk
         .depth_first_traversal()
-        .filter(|node| !node.is::<Constant>())
         .map(|node| {
-            node.buffer_handles()
-                .iter()
-                .map(|buf| buf.len() as u64)
-                .sum::<u64>()
+            if node.is::<Constant>() {
+                if node.dtype().is_nested() {
+                    0
+                } else {
+                    node.nbytes()
+                }
+            } else {
+                node.buffer_handles()
+                    .iter()
+                    .map(|buf| buf.len() as u64)
+                    .sum::<u64>()
+            }
         })
         .sum()
 }
@@ -349,10 +386,13 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::Dict;
     use vortex_array::arrays::FixedSizeBinaryArray;
+    use vortex_array::arrays::FixedSizeList;
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::NonNullable;
@@ -623,16 +663,25 @@ mod tests {
 
         let value = ConstantValue::from_chunk(&chunk, &mut ctx)?;
         assert!(matches!(value, ConstantValue::NestedRow(_)));
+        if let ConstantValue::NestedRow(ref row) = value {
+            let chunk_ptr = chunk.as_::<FixedSizeList>().elements().buffer_handles()[0]
+                .as_host()
+                .as_ptr();
+            let row_ptr = row.as_::<FixedSizeList>().elements().buffer_handles()[0]
+                .as_host()
+                .as_ptr();
+            assert_ne!(row_ptr, chunk_ptr);
+        }
         assert!(value.matches(&same, &mut ctx)?);
         assert!(!value.matches(&different, &mut ctx)?);
         assert!(!value.matches(&null_chunk, &mut ctx)?);
 
         let repeated = value.repeat(5, None, &mut ctx)?;
-        assert!(repeated.is::<RunEnd>());
+        assert!(repeated.is::<Dict>());
         assert_eq!(repeated.len(), 5);
 
         let single = ConstantValue::from_chunk(&chunk, &mut ctx)?.repeat(1, None, &mut ctx)?;
-        assert!(!single.is::<RunEnd>());
+        assert!(!single.is::<Dict>());
         assert_eq!(single.len(), 1);
 
         let null_value = ConstantValue::from_chunk(&null_chunk, &mut ctx)?;
@@ -643,6 +692,11 @@ mod tests {
         let repeated_null = null_value.repeat(4, None, &mut ctx)?;
         assert!(repeated_null.is::<Constant>());
         assert_eq!(repeated_null.len(), 4);
+
+        let constant_bytes =
+            ConstantArray::new(Scalar::binary(vec![7u8; 256], NonNullable), 10).into_array();
+        assert_eq!(input_buffer_bytes(&constant_bytes), constant_bytes.nbytes());
+        assert_eq!(input_buffer_bytes(&repeated_null), 0);
 
         Ok(())
     }

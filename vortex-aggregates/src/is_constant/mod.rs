@@ -34,7 +34,9 @@ use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::Chunked;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::Dict;
+use vortex_array::arrays::List;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::listview::list_view_from_list;
 use vortex_array::arrays::runend::RunEnd;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
@@ -183,6 +185,11 @@ fn try_nested_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexRes
         return chunked_is_constant(chunked, ctx).map(Some);
     }
 
+    if let Some(list) = array.as_opt::<List>() {
+        let list_view = list_view_from_list(list.into_owned(), ctx)?;
+        return check_listview_constant(&list_view, ctx).map(Some);
+    }
+
     if let Some(canonical) = array.as_opt::<AnyCanonical>()
         && ctx
             .session()
@@ -247,6 +254,16 @@ fn canonical_is_constant(canonical: &Canonical, ctx: &mut ExecutionCtx) -> Vorte
     })
 }
 
+/// Returns whether `dtype` (unwrapping extension storage types) is a floating-point type that
+/// can hold `NaN` values skipped by `Min`/`Max` statistics.
+fn is_float_or_float_extension(dtype: &DType) -> bool {
+    match dtype {
+        DType::Primitive(ptype, _) => ptype.is_float(),
+        DType::Extension(ext) => is_float_or_float_extension(ext.storage_dtype()),
+        _ => false,
+    }
+}
+
 /// Decides whether a non-empty `batch` is constant from its statistics and validity alone, without
 /// decoding its values. Returns `None` when the values must be inspected.
 fn batch_is_constant(batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<bool>> {
@@ -262,11 +279,12 @@ fn batch_is_constant(batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<O
     }
 
     let stats = batch.statistics();
+    let nan_free = !is_float_or_float_extension(batch.dtype())
+        || stats.get_as::<u64>(Stat::NaNCount) == Precision::exact(0u64);
     if let Precision::Exact(min) = stats.get(Stat::Min)
         && let Precision::Exact(max) = stats.get(Stat::Max)
         && min == max
-        && (Stat::NaNCount.dtype(batch.dtype()).is_none()
-            || stats.get_as::<u64>(Stat::NaNCount) == Precision::exact(0u64))
+        && nan_free
     {
         return Ok(Some(true));
     }
@@ -600,6 +618,7 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::ListViewArray;
     use vortex_array::arrays::PrimitiveArray;
@@ -613,6 +632,8 @@ mod tests {
     use vortex_array::dtype::MapDType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::dtype::extension::ExtId;
+    use vortex_array::dtype::extension::ForeignExtDType;
     use vortex_array::scalar::Scalar;
     use vortex_array::stats::Precision;
     use vortex_array::stats::Stat;
@@ -1110,6 +1131,37 @@ mod tests {
             array.statistics().get_as::<bool>(Stat::IsConstant),
             Precision::Absent
         );
+        Ok(())
+    }
+
+    #[test]
+    fn float_extension_with_cached_extrema_and_nan_is_not_constant() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        #[expect(clippy::disallowed_methods, reason = "test-only ID")]
+        let ext_dtype = ForeignExtDType::from_parts(
+            ExtId::new("test.f64_ext"),
+            vec![],
+            DType::Primitive(PType::F64, Nullability::NonNullable),
+        )?;
+        let chunk_one =
+            ExtensionArray::new(ext_dtype.clone(), buffer![1.0f64].into_array()).into_array();
+        let chunk_nan =
+            ExtensionArray::new(ext_dtype.clone(), buffer![f64::NAN].into_array()).into_array();
+        let chunked = ChunkedArray::try_new(
+            vec![chunk_one, chunk_nan],
+            DType::Extension(ext_dtype.clone()),
+        )?
+        .into_array();
+
+        let one_scalar = Scalar::extension_ref(ext_dtype, Scalar::from(1.0f64));
+        chunked
+            .statistics()
+            .set(Stat::Min, Precision::Exact(one_scalar.clone().into_value()));
+        chunked
+            .statistics()
+            .set(Stat::Max, Precision::Exact(one_scalar.into_value()));
+
+        assert!(!is_constant(&chunked, &mut ctx)?);
         Ok(())
     }
 }
