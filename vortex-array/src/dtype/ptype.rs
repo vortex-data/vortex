@@ -971,6 +971,30 @@ impl PType {
             other
         }
     }
+
+    /// Widens an integer [`PType`] as needed to represent a non-negative `value`, preserving
+    /// signedness when possible and falling back to [`PType::U64`] when `value > i64::MAX as u64`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is not an integer type.
+    #[inline]
+    pub const fn widen_for_non_negative(self, value: u64) -> Self {
+        assert!(
+            self.is_int(),
+            "widen_for_non_negative requires an integer type"
+        );
+
+        if self.is_signed_int() {
+            if value <= i64::MAX as u64 {
+                self.max_signed_ptype(Self::min_signed_ptype_for_value(value as i64))
+            } else {
+                Self::U64
+            }
+        } else {
+            self.max_unsigned_ptype(Self::min_unsigned_ptype_for_value(value))
+        }
+    }
 }
 
 impl Display for PType {
@@ -1125,6 +1149,22 @@ mod tests {
                 Some("max_signed_ptype requires two signed integer types")
             );
         }
+    }
+
+    #[test]
+    fn widen_for_non_negative_cases() {
+        assert_eq!(PType::U8.widen_for_non_negative(255), PType::U8);
+        assert_eq!(PType::U8.widen_for_non_negative(256), PType::U16);
+        assert_eq!(
+            PType::U32.widen_for_non_negative(u32::MAX as u64 + 1),
+            PType::U64
+        );
+        assert_eq!(PType::I8.widen_for_non_negative(127), PType::I8);
+        assert_eq!(PType::I8.widen_for_non_negative(128), PType::I16);
+        assert_eq!(
+            PType::I64.widen_for_non_negative(i64::MAX as u64 + 1),
+            PType::U64
+        );
     }
 
     #[test]
