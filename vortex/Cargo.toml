@@ -29,6 +29,7 @@ vortex-bytebool = { workspace = true }
 vortex-cloud = { workspace = true, optional = true }
 vortex-datetime-parts = { workspace = true }
 vortex-decimal-byte-parts = { workspace = true }
+vortex-delta = { workspace = true }
 vortex-edition = { workspace = true }
 vortex-elias-fano = { workspace = true }
 vortex-enum = { workspace = true }
