@@ -546,8 +546,8 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
     use vortex_array::dtype::UnionVariants;
+    use vortex_array::dtype::extension::ExtDType;
     use vortex_array::dtype::extension::ExtDTypeRef;
-    use vortex_array::dtype::extension::ForeignExtDType;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::EmptyOptions;
     use vortex_array::scalar_fn::ScalarFnId;
@@ -558,10 +558,10 @@ mod tests {
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_array::scalar_fn::builtin::operators::FloatOrder;
     use vortex_array::stats::Stat;
+    use vortex_array::test_harness::OrderedExtension;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
-    use vortex_session::registry::CachedId;
 
     use super::Max;
     use super::Min;
@@ -592,23 +592,23 @@ mod tests {
     use crate::stats::session::StatsSessionExt;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
-    static F64_EXT_ID: CachedId = CachedId::new("test.f64_ext");
-    static NESTED_EXT_ID: CachedId = CachedId::new("test.nested_f64_ext");
-    static I32_EXT_ID: CachedId = CachedId::new("test.i32_ext");
 
     fn f64_ext(n: Nullability) -> ExtDTypeRef {
-        ForeignExtDType::from_parts(*F64_EXT_ID, vec![], DType::Primitive(PType::F64, n))
+        ExtDType::<OrderedExtension>::try_new(DType::Primitive(PType::F64, n), n)
             .vortex_expect("valid f64 ext dtype")
+            .erased()
     }
 
     fn nested_ext(n: Nullability) -> ExtDTypeRef {
-        ForeignExtDType::from_parts(*NESTED_EXT_ID, vec![], DType::Extension(f64_ext(n)))
+        ExtDType::<OrderedExtension>::try_new(DType::Extension(f64_ext(n)), n)
             .vortex_expect("valid nested f64 ext dtype")
+            .erased()
     }
 
     fn i32_ext(n: Nullability) -> ExtDTypeRef {
-        ForeignExtDType::from_parts(*I32_EXT_ID, vec![], DType::Primitive(PType::I32, n))
+        ExtDType::<OrderedExtension>::try_new(DType::Primitive(PType::I32, n), n)
             .vortex_expect("valid i32 ext dtype")
+            .erased()
     }
 
     fn ext_f64(v: f64, n: Nullability) -> Scalar {
@@ -1027,6 +1027,15 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn pruning_skips_unclaimed_literal_bounds() {
+        let literal = crate::bound::lit(Scalar::null(DType::Variant(Nullability::Nullable)));
+
+        assert!(super::min(&literal, &SESSION).is_none());
+        assert!(super::max(&literal, &SESSION).is_none());
+        assert!(super::null_count(&literal, &SESSION).is_some());
     }
 
     #[rstest]

@@ -356,10 +356,16 @@ fn table_of_ints() -> LayoutRef {
 /// does not prune with it. The dtype of the zone map's table is not checked, a zone map after it
 /// keeps its own table, and the layout is written back with the metadata it was read from.
 #[rstest]
-#[case::v1(false)]
-#[case::v2(true)]
-fn an_unknown_aggregate_is_written_back(#[case] several: bool) -> VortexResult<()> {
-    let unknown = unknown_aggregate_spec("vortex.test.unknown");
+#[case::v1(false, "vortex.test.unknown", true)]
+#[case::v2(true, "vortex.test.unknown", true)]
+#[case::retired_v1(false, "vortex.is_sorted[vortex.timestamp]", false)]
+#[case::retired_v2(true, "vortex.min_max[acme.money]", false)]
+fn an_unknown_aggregate_is_written_back(
+    #[case] several: bool,
+    #[case] id: &str,
+    #[case] allow_unknown: bool,
+) -> VortexResult<()> {
+    let unknown = unknown_aggregate_spec(id);
     let (known_table, ..) = zone_map(Stat::Max, 3, 2);
     let mut children = vec![data(), table_of_ints()];
     let serialized = if several {
@@ -383,7 +389,9 @@ fn an_unknown_aggregate_is_written_back(#[case] several: bool) -> VortexResult<(
         }
     };
     let session = VortexSession::empty();
-    session.allow_unknown();
+    if allow_unknown {
+        session.allow_unknown();
+    }
 
     let layout = read(&serialized, children, &session)?;
 
