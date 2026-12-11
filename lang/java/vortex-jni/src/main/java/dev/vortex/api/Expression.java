@@ -275,35 +275,22 @@ public final class Expression {
      * column on the right this is a set-membership test that a constant-set kernel answers in one pass over the column,
      * however large the set.
      *
-     * @see #listContains(Expression, Expression, boolean)
+     * @see #listContains(Expression, Expression, FloatOrder)
      * @see #in(Expression, Expression)
      */
     public static Expression listContains(Expression list, Expression needle) {
-        return listContains(list, needle, /* sqlNullSemantics= */ false);
+        return listContains(list, needle, FloatOrder.TOTAL_ORDER);
     }
 
     /**
-     * {@link #listContains(Expression, Expression)} with a choice of null rules.
-     *
-     * @param sqlNullSemantics {@code false} for Vortex's rules, where a null element never matches; {@code true} for
-     *     SQL's three-valued {@code IN}, where a null element is an unknown value, so a needle that matches no element
-     *     is {@code null} rather than {@code false} whenever the list holds a null. A null needle is null, except
-     *     against an empty list with Vortex's default rules, where the result is {@code false}.
+     * {@link #listContains(Expression, Expression)} where the needle and the elements compare floats in {@code order}.
+     * The lookup stays one pass over the needles, however large the list.
      */
-    public static Expression listContains(Expression list, Expression needle, boolean sqlNullSemantics) {
-        return listContains(list, needle, sqlNullSemantics, FloatOrder.TOTAL_ORDER);
-    }
-
-    /**
-     * {@link #listContains(Expression, Expression, boolean)} where the needle and the elements compare floats in
-     * {@code order}. The lookup stays one pass over the needles, however large the list.
-     */
-    public static Expression listContains(
-            Expression list, Expression needle, boolean sqlNullSemantics, FloatOrder order) {
+    public static Expression listContains(Expression list, Expression needle, FloatOrder order) {
         Objects.requireNonNull(order, "order");
         try {
-            return new Expression(NativeExpression.listContains(
-                    list.nativePointer(), needle.nativePointer(), sqlNullSemantics, order.code()));
+            return new Expression(
+                    NativeExpression.listContains(list.nativePointer(), needle.nativePointer(), order.code()));
         } finally {
             Reference.reachabilityFence(list);
             Reference.reachabilityFence(needle);
@@ -311,9 +298,8 @@ public final class Expression {
     }
 
     /**
-     * SQL {@code value IN (list)}: {@link #listContains(Expression, Expression, boolean)} with SQL null semantics and
-     * the operands in SQL order. A null {@code value} is null, and so is a non-match against a list that holds a null;
-     * both filter the row out of a scan.
+     * SQL {@code value IN (list)} with SQL three-valued null semantics and the operands in SQL order. A null
+     * {@code value} is null, and so is a non-match against a list that holds a null; both filter the row out of a scan.
      */
     public static Expression in(Expression value, Expression list) {
         return in(value, list, FloatOrder.TOTAL_ORDER);
@@ -324,7 +310,13 @@ public final class Expression {
      * example {@link FloatOrder#CANONICAL}.
      */
     public static Expression in(Expression value, Expression list, FloatOrder order) {
-        return listContains(list, value, /* sqlNullSemantics= */ true, order);
+        Objects.requireNonNull(order, "order");
+        try {
+            return new Expression(NativeExpression.inList(value.nativePointer(), list.nativePointer(), order.code()));
+        } finally {
+            Reference.reachabilityFence(value);
+            Reference.reachabilityFence(list);
+        }
     }
 
     /**
@@ -487,19 +479,27 @@ public final class Expression {
         return new Expression(NativeExpression.literalTime(0L, unit.tag(), true));
     }
 
-    /**
-     * Create a geometry literal from its OGC Well-Known Binary (WKB) encoding, for use with Vortex's spatial functions
-     * and predicate pushdown over geometry columns.
-     *
-     * <p>The value is decoded into the native Vortex geometry type matching its kind: Point, LineString, Polygon,
-     * MultiPoint, MultiLineString or MultiPolygon, in XY with no coordinate reference system. Geometry collections and
-     * malformed WKB are rejected.
-     */
+    /** Create an unreferenced geometry literal. See {@link #literalGeometry(byte[], String)}. */
     public static Expression literalGeometry(byte[] wkb) {
+        return literalGeometry(wkb, null);
+    }
+
+    /**
+     * Create a native XY geometry literal from its OGC Well-Known Binary (WKB) encoding. Geometry collections and
+     * malformed WKB are rejected.
+     *
+     * @param wkb the geometry's WKB encoding
+     * @param crs the coordinate reference system, or {@code null} for unreferenced geometry. Use the exact CRS of the
+     *     other operand when comparing geometries. This does not transform the coordinates.
+     */
+    public static Expression literalGeometry(byte[] wkb, String crs) {
         if (wkb == null) {
             throw new IllegalArgumentException("geometry literal WKB must not be null");
         }
-        return new Expression(NativeExpression.literalGeometry(wkb));
+        return new Expression(
+                crs == null
+                        ? NativeExpression.literalGeometry(wkb)
+                        : NativeExpression.literalGeometryWithCrs(wkb, crs));
     }
 
     /**

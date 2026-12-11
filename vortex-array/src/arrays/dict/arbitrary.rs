@@ -20,6 +20,7 @@ use crate::dtype::DType;
 use crate::dtype::NativePType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
+use crate::scalar::arbitrary::ExtScalarGen;
 
 /// A wrapper type to implement `Arbitrary` for `DictArray`.
 #[derive(Clone, Debug)]
@@ -28,20 +29,26 @@ pub struct ArbitraryDictArray(pub DictArray);
 impl<'a> Arbitrary<'a> for ArbitraryDictArray {
     fn arbitrary(u: &mut Unstructured<'a>) -> Result<Self> {
         let dtype: DType = u.arbitrary()?;
-        Self::with_dtype(u, &dtype, None)
+        Self::with_dtype(u, &dtype, None, &[])
     }
 }
 
 impl ArbitraryDictArray {
     /// Generate an arbitrary DictArray with the given dtype for values.
-    pub fn with_dtype(u: &mut Unstructured, dtype: &DType, len: Option<usize>) -> Result<Self> {
+    pub fn with_dtype(
+        u: &mut Unstructured,
+        dtype: &DType,
+        len: Option<usize>,
+        ext_generators: &[ExtScalarGen],
+    ) -> Result<Self> {
         // Generate the number of unique values (dictionary size)
         let values_len = u.int_in_range(1..=20)?;
         let values = ArbitraryArray::arbitrary_with_config(
             u,
             &ArbitraryArrayConfig {
-                dtype: Some(dtype.clone()),
+                dtype: dtype.clone(),
                 len: values_len..=values_len,
+                ext_generators,
             },
         )?
         .0;

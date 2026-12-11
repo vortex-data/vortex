@@ -16,12 +16,15 @@ use crate::ArrayRef;
 use crate::Canonical;
 use crate::Columnar;
 use crate::ExecutionCtx;
+use crate::IntoArray;
 use crate::aggregate_fn::Accumulator;
 use crate::aggregate_fn::AggregateArgs;
 use crate::aggregate_fn::AggregateDTypes;
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnVTable;
 use crate::aggregate_fn::DynAccumulator;
+use crate::aggregate_fn::definedness::DefinedBatch;
+use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::Extension;
 use crate::arrays::extension::ExtensionArrayExt;
@@ -46,68 +49,20 @@ use crate::scalar::Scalar;
 ///   of the logical aggregate result. This requires storage to preserve whichever properties `A`
 ///   relies on, such as ordering, equality, arithmetic, or NaN classification.
 ///
-/// For example, minimum is defined for timestamps, and their integer storage preserves their
-/// ordering, so both conditions hold. Summing timestamps fails the first condition even though
-/// their storage supports addition.
+/// For example, an extension type whose logical values preserve the order of their integer
+/// storage can register minimum and maximum. Other operations may not be defined for that type,
+/// even when their storage supports the operation.
 ///
 /// These conditions are not checked. An invalid registration can silently return incorrect results.
 ///
 /// # Results and partials
 ///
 /// Results and partial states are those of `A` over the storage dtype. Results are not converted
-/// back to `E`. For example, the minimum and maximum of a timestamp column are raw `i64` values
-/// in the column's time unit.
+/// back to `E`; for primitive storage, they are values of the storage type.
 ///
 /// Partial states can only be combined when the aggregate, options, and full input dtype match.
-/// This includes extension metadata, so timestamp partials with different time units must not be
-/// combined even if their storage dtypes match.
-///
-/// # Example
-///
-/// Timestamps compare like their `i64` storage, so `is_sorted` can be pushed down. Register the
-/// pair once on the session, then bind it like any other aggregate:
-///
-/// ```
-/// # use vortex_array::IntoArray;
-/// # use vortex_session::VortexSession;
-/// # use vortex_array::VortexSessionExecute;
-/// # use vortex_array::aggregate_fn::Accumulator;
-/// # use vortex_array::aggregate_fn::DynAccumulator;
-/// # use vortex_array::aggregate_fn::ExtensionStoragePushdown;
-/// # use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
-/// # use vortex_array::aggregate_fn::fns::is_sorted::IsSortedOptions;
-/// # use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
-/// # use vortex_array::arrays::ExtensionArray;
-/// # use vortex_array::arrays::PrimitiveArray;
-/// # use vortex_array::dtype::DType;
-/// # use vortex_array::dtype::Nullability;
-/// # use vortex_array::extension::datetime::TimeUnit;
-/// # use vortex_array::extension::datetime::Timestamp;
-/// # fn main() -> vortex_error::VortexResult<()> {
-/// let session = VortexSession::empty();
-///
-/// // Register `vortex.is_sorted[vortex.timestamp]`.
-/// let is_sorted = ExtensionStoragePushdown::new(IsSorted, Timestamp);
-/// session.aggregate_fns().register(is_sorted.clone());
-///
-/// // Aggregate a timestamp column through its storage.
-/// let ext_dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased();
-/// let column = ExtensionArray::new(
-///     ext_dtype.clone(),
-///     PrimitiveArray::from_iter([1_000i64, 2_000, 3_000]).into_array(),
-/// )
-/// .into_array();
-///
-/// let mut acc = Accumulator::try_new(
-///     is_sorted,
-///     IsSortedOptions { strict: true },
-///     DType::Extension(ext_dtype),
-/// )?;
-/// acc.accumulate(&column, &mut session.create_execution_ctx())?;
-/// assert!(bool::try_from(&acc.finish()?)?);
-/// # Ok(())
-/// # }
-/// ```
+/// This includes extension metadata, so partials with different metadata must not be combined even
+/// if their storage dtypes match.
 #[derive(Clone, Debug)]
 pub struct ExtensionStoragePushdown<A: AggregateFnVTable, E: ExtVTable> {
     aggregate: A,
@@ -153,6 +108,32 @@ impl<A: AggregateFnVTable, E: ExtVTable> ExtensionStoragePushdown<A, E> {
         Ok(AggregateArgs { dtype, ..args })
     }
 
+    fn storage_accumulator(&self, args: AggregateArgs<'_, A::Options>) -> Accumulator<A> {
+        Accumulator::from_dtypes(
+            self.aggregate.clone(),
+            args.options.clone(),
+            AggregateDTypes::new(
+                args.dtype.clone(),
+                args.return_dtype.clone(),
+                args.partial_dtype.clone(),
+            ),
+        )
+    }
+
+    fn merge_storage_accumulator(
+        &self,
+        args: AggregateArgs<'_, A::Options>,
+        state: &mut A::Partial,
+        mut accumulator: Accumulator<A>,
+    ) -> VortexResult<()> {
+        let Some(batch) = accumulator.take_partial() else {
+            return Ok(());
+        };
+        let running = mem::replace(state, self.aggregate.empty_partial(args)?);
+        *state = self.aggregate.merge_partials(args, running, batch)?;
+        Ok(())
+    }
+
     /// Accumulate a storage batch into `state` through an [`Accumulator`] of `A`, so that the
     /// kernels and cached statistics of `A` on the storage encoding still apply.
     fn accumulate_storage(
@@ -162,22 +143,9 @@ impl<A: AggregateFnVTable, E: ExtVTable> ExtensionStoragePushdown<A, E> {
         storage: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        let mut accumulator = Accumulator::from_dtypes(
-            self.aggregate.clone(),
-            args.options.clone(),
-            AggregateDTypes::new(
-                args.dtype.clone(),
-                args.return_dtype.clone(),
-                args.partial_dtype.clone(),
-            ),
-        );
+        let mut accumulator = self.storage_accumulator(args);
         accumulator.accumulate(storage, ctx)?;
-        let Some(batch) = accumulator.take_partial() else {
-            return Ok(());
-        };
-        let running = mem::replace(state, self.aggregate.empty_partial(args)?);
-        *state = self.aggregate.merge_partials(args, running, batch)?;
-        Ok(())
+        self.merge_storage_accumulator(args, state, accumulator)
     }
 }
 
@@ -263,6 +231,30 @@ impl<A: AggregateFnVTable, E: ExtVTable> AggregateFnVTable for ExtensionStorageP
         Ok(true)
     }
 
+    /// Forward definedness to the storage aggregate before decoding.
+    fn try_accumulate_defined(
+        &self,
+        args: AggregateArgs<'_, Self::Options>,
+        state: &mut Self::Partial,
+        batch: &DefinedBatch<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let storage = if let Some(array) = batch.stored().as_opt::<Extension>() {
+            array.storage_array().clone()
+        } else if let Some(constant) = batch.stored().as_opt::<Constant>() {
+            let storage = constant.scalar().as_extension().to_storage_scalar();
+            ConstantArray::new(storage, constant.len()).into_array()
+        } else {
+            return Ok(false);
+        };
+        let args = self.storage_args(args)?;
+        let storage_batch = DefinedBatch::try_new(&storage, batch.definedness())?;
+        let mut accumulator = self.storage_accumulator(args);
+        accumulator.accumulate_defined(&storage_batch, ctx)?;
+        self.merge_storage_accumulator(args, state, accumulator)?;
+        Ok(true)
+    }
+
     fn accumulate(
         &self,
         args: AggregateArgs<'_, Self::Options>,
@@ -311,231 +303,5 @@ impl<A: AggregateFnVTable, E: ExtVTable> AggregateFnVTable for ExtensionStorageP
     ) -> VortexResult<Scalar> {
         self.aggregate
             .finalize_scalar(self.storage_args(args)?, partial)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::LazyLock;
-
-    use rstest::rstest;
-    use vortex_error::VortexResult;
-    use vortex_session::VortexSession;
-
-    use super::ExtensionStoragePushdown;
-    use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::aggregate_fn::Accumulator;
-    use crate::aggregate_fn::AggregateFnVTable;
-    use crate::aggregate_fn::DynAccumulator;
-    use crate::aggregate_fn::NumericalAggregateOpts;
-    use crate::aggregate_fn::fns::is_sorted::IsSorted;
-    use crate::aggregate_fn::fns::is_sorted::IsSortedOptions;
-    use crate::aggregate_fn::fns::min_max::MinMax;
-    use crate::aggregate_fn::session::AggregateFnSessionExt;
-    use crate::arrays::ConstantArray;
-    use crate::arrays::ExtensionArray;
-    use crate::arrays::PrimitiveArray;
-    use crate::dtype::DType;
-    use crate::dtype::Nullability;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::Duration;
-    use crate::extension::datetime::Time;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
-    use crate::scalar::Scalar;
-
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
-
-    #[test]
-    fn pushes_down_into_storage() -> VortexResult<()> {
-        let session = VortexSession::empty();
-        let aggregate = ExtensionStoragePushdown::new(MinMax, Timestamp);
-        session.aggregate_fns().register(aggregate.clone());
-        assert!(
-            session
-                .aggregate_fns()
-                .find_plugin(&aggregate.id())
-                .is_some()
-        );
-
-        let ext_dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
-        let storage =
-            PrimitiveArray::from_option_iter([Some(3_000i64), None, Some(1_000)]).into_array();
-        let array = ExtensionArray::new(ext_dtype.clone(), storage.clone()).into_array();
-
-        let mut ctx = session.create_execution_ctx();
-        let mut acc = Accumulator::try_new(
-            aggregate,
-            NumericalAggregateOpts::default(),
-            DType::Extension(ext_dtype),
-        )?;
-        acc.accumulate(&array, &mut ctx)?;
-
-        let mut expected = Accumulator::try_new(
-            MinMax,
-            NumericalAggregateOpts::default(),
-            storage.dtype().clone(),
-        )?;
-        expected.accumulate(&storage, &mut ctx)?;
-
-        assert_eq!(acc.finish()?, expected.finish()?);
-        Ok(())
-    }
-
-    #[test]
-    fn combines_flushed_partials() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let ext_dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
-        let batch = |values: [Option<i64>; 2]| {
-            ExtensionArray::new(
-                ext_dtype.clone(),
-                PrimitiveArray::from_option_iter(values).into_array(),
-            )
-            .into_array()
-        };
-        let accumulator = || {
-            Accumulator::try_new(
-                ExtensionStoragePushdown::new(MinMax, Timestamp),
-                NumericalAggregateOpts::default(),
-                DType::Extension(ext_dtype.clone()),
-            )
-        };
-
-        let mut first = accumulator()?;
-        first.accumulate(&batch([Some(3_000), None]), &mut ctx)?;
-        let mut second = accumulator()?;
-        second.accumulate(&batch([Some(1_000), Some(500)]), &mut ctx)?;
-        first.combine_partials(&second.flush()?)?;
-
-        let mut expected = accumulator()?;
-        expected.accumulate(&batch([Some(3_000), None]), &mut ctx)?;
-        expected.accumulate(&batch([Some(1_000), Some(500)]), &mut ctx)?;
-
-        assert_eq!(first.finish()?, expected.finish()?);
-        Ok(())
-    }
-
-    #[test]
-    fn accumulates_constant_batches() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let ext_dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
-        let constant = |value: i64| {
-            ConstantArray::new(
-                Scalar::extension_ref(
-                    ext_dtype.clone(),
-                    Scalar::primitive(value, Nullability::Nullable),
-                ),
-                3,
-            )
-            .into_array()
-        };
-
-        let mut acc = Accumulator::try_new(
-            ExtensionStoragePushdown::new(MinMax, Timestamp),
-            NumericalAggregateOpts::default(),
-            DType::Extension(ext_dtype.clone()),
-        )?;
-        acc.accumulate(&constant(2_000), &mut ctx)?;
-        acc.accumulate(&constant(1_000), &mut ctx)?;
-
-        let mut expected = Accumulator::try_new(
-            MinMax,
-            NumericalAggregateOpts::default(),
-            ext_dtype.storage_dtype().clone(),
-        )?;
-        expected.accumulate(
-            &PrimitiveArray::from_option_iter([Some(2_000i64), Some(1_000)]).into_array(),
-            &mut ctx,
-        )?;
-
-        assert_eq!(acc.finish()?, expected.finish()?);
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_other_extension_types() {
-        let date = DType::Extension(Date::new(TimeUnit::Days, Nullability::Nullable).erased());
-        assert!(
-            ExtensionStoragePushdown::new(MinMax, Timestamp)
-                .return_dtype(&NumericalAggregateOpts::default(), &date)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn default_session_registers_temporal_order_aggregates() {
-        let session = VortexSession::empty();
-        let aggregate_fns = session.aggregate_fns();
-        for id in [
-            ExtensionStoragePushdown::new(IsSorted, Date).id(),
-            ExtensionStoragePushdown::new(IsSorted, Duration).id(),
-            ExtensionStoragePushdown::new(IsSorted, Time).id(),
-            ExtensionStoragePushdown::new(IsSorted, Timestamp).id(),
-            ExtensionStoragePushdown::new(MinMax, Date).id(),
-            ExtensionStoragePushdown::new(MinMax, Duration).id(),
-            ExtensionStoragePushdown::new(MinMax, Time).id(),
-            ExtensionStoragePushdown::new(MinMax, Timestamp).id(),
-        ] {
-            assert!(
-                aggregate_fns.find_plugin(&id).is_some(),
-                "{id} is not registered"
-            );
-        }
-    }
-
-    #[rstest]
-    // Nulls sort first.
-    #[case::sorted([None, Some(1_000), Some(2_000), Some(2_000)], false, true)]
-    #[case::unsorted([Some(2_000), Some(1_000), None, Some(3_000)], false, false)]
-    #[case::strict_with_duplicates([None, Some(1_000), Some(2_000), Some(2_000)], true, false)]
-    fn is_sorted_over_timestamps(
-        #[case] values: [Option<i64>; 4],
-        #[case] strict: bool,
-        #[case] expected: bool,
-    ) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let ext_dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
-        let array = ExtensionArray::new(
-            ext_dtype.clone(),
-            PrimitiveArray::from_option_iter(values).into_array(),
-        )
-        .into_array();
-
-        let mut acc = Accumulator::try_new(
-            ExtensionStoragePushdown::new(IsSorted, Timestamp),
-            IsSortedOptions { strict },
-            DType::Extension(ext_dtype),
-        )?;
-        acc.accumulate(&array, &mut ctx)?;
-
-        assert_eq!(bool::try_from(&acc.finish()?)?, expected);
-        Ok(())
-    }
-
-    #[test]
-    fn min_max_over_dates_matches_storage() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let ext_dtype = Date::new(TimeUnit::Days, Nullability::Nullable).erased();
-        let storage =
-            PrimitiveArray::from_option_iter([Some(20i32), None, Some(-3), Some(7)]).into_array();
-        let array = ExtensionArray::new(ext_dtype.clone(), storage.clone()).into_array();
-
-        let mut acc = Accumulator::try_new(
-            ExtensionStoragePushdown::new(MinMax, Date),
-            NumericalAggregateOpts::default(),
-            DType::Extension(ext_dtype),
-        )?;
-        acc.accumulate(&array, &mut ctx)?;
-
-        let mut expected = Accumulator::try_new(
-            MinMax,
-            NumericalAggregateOpts::default(),
-            storage.dtype().clone(),
-        )?;
-        expected.accumulate(&storage, &mut ctx)?;
-
-        assert_eq!(acc.finish()?, expected.finish()?);
-        Ok(())
     }
 }

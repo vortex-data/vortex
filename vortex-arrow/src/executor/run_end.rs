@@ -31,9 +31,10 @@ use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::RunEndArray;
 use vortex_array::arrays::runend::RunEndArrayExt;
 use vortex_array::arrays::runend::RunEndArraySlotsExt;
+use vortex_array::arrays::runend::execute_runs;
 use vortex_array::dtype::UnsignedPType;
 use vortex_array::match_each_unsigned_integer_ptype;
-use vortex_array::matcher::Matcher;
+use vortex_buffer::Buffer;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -42,17 +43,6 @@ use vortex_error::vortex_err;
 use crate::ArrowExportOptions;
 use crate::ExecuteArrowExt;
 use crate::executor::execute_arrow_naive;
-
-/// Matches the encodings [`to_arrow_run_end`] requires for export.
-struct ArrowRunEndExportable;
-
-impl Matcher for ArrowRunEndExportable {
-    type Match<'a> = &'a ArrayRef;
-
-    fn try_match(array: &ArrayRef) -> Option<Self::Match<'_>> {
-        (array.is::<RunEnd>() || array.is::<Constant>()).then_some(array)
-    }
-}
 
 pub(super) fn to_arrow_run_end(
     array: ArrayRef,
@@ -89,7 +79,7 @@ fn build_run_end_array(
     options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrowArrayRef> {
-    let array = array.execute_until::<ArrowRunEndExportable>(ctx)?;
+    let array = execute_runs(array, ctx)?;
 
     let array = match array.try_downcast::<Constant>() {
         Ok(constant) => {
@@ -130,24 +120,49 @@ fn run_end_to_arrow(
 
     // Narrow only the relative ends: absolute indices can exceed the target's range even when
     // this slice fits. Unadjusted ends and values keep the existing buffer-sharing export path.
-    let arrow_ends = execute_arrow_naive(ends, Some(ends_type), options, ctx)?;
-    let arrow_values = values.execute_arrow_with_options(Some(values_field), options, ctx)?;
-
     match ends_type {
-        DataType::Int16 => Ok(Arc::new(RunArray::<Int16Type>::try_new(
-            arrow_ends.as_primitive::<Int16Type>(),
-            &arrow_values,
-        )?)),
-        DataType::Int32 => Ok(Arc::new(RunArray::<Int32Type>::try_new(
-            arrow_ends.as_primitive::<Int32Type>(),
-            &arrow_values,
-        )?)),
-        DataType::Int64 => Ok(Arc::new(RunArray::<Int64Type>::try_new(
-            arrow_ends.as_primitive::<Int64Type>(),
-            &arrow_values,
-        )?)),
+        DataType::Int16 => {
+            build_arrow_run_end::<Int16Type>(ends, values, array.len(), values_field, options, ctx)
+        }
+        DataType::Int32 => {
+            build_arrow_run_end::<Int32Type>(ends, values, array.len(), values_field, options, ctx)
+        }
+        DataType::Int64 => {
+            build_arrow_run_end::<Int64Type>(ends, values, array.len(), values_field, options, ctx)
+        }
         _ => vortex_bail!("Unsupported run-end index type: {:?}", ends_type),
     }
+}
+
+/// Reinterprets same-width unsigned ends as `R::Native` once `len` fits, avoiding a checked cast.
+fn build_arrow_run_end<R: RunEndIndexType>(
+    ends: PrimitiveArray,
+    values: ArrayRef,
+    len: usize,
+    values_field: &Field,
+    options: &ArrowExportOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrowArrayRef> {
+    if R::Native::from_usize(len).is_none() {
+        vortex_bail!("Array length {len} exceeds run-end index capacity");
+    }
+    let arrow_values = values.execute_arrow_with_options(Some(values_field), options, ctx)?;
+    if ends.ptype().byte_width() == size_of::<R::Native>() {
+        let bytes = ends.buffer_handle().to_host_sync();
+        let arrow_ends = arrow_array::PrimitiveArray::<R>::new(
+            Buffer::<R::Native>::from_byte_buffer(bytes).into_arrow_scalar_buffer(),
+            None,
+        );
+        return Ok(Arc::new(RunArray::<R>::try_new(
+            &arrow_ends,
+            &arrow_values,
+        )?));
+    }
+    let arrow_ends = execute_arrow_naive(ends.into_array(), Some(&R::DATA_TYPE), options, ctx)?;
+    Ok(Arc::new(RunArray::<R>::try_new(
+        arrow_ends.as_primitive::<R>(),
+        &arrow_values,
+    )?))
 }
 
 /// Returns the range of runs covering `offset..offset + len` and their ends relative to `offset`.
@@ -155,7 +170,7 @@ fn relative_run_ends<E>(
     ends: &PrimitiveArray,
     offset: usize,
     len: usize,
-) -> VortexResult<(Range<usize>, ArrayRef)>
+) -> VortexResult<(Range<usize>, PrimitiveArray)>
 where
     E: UnsignedPType + TryFrom<usize, Error = TryFromIntError>,
 {
@@ -166,7 +181,7 @@ where
         && run_ends.first().is_some_and(|&end| end > E::zero())
         && run_ends.last() == Some(&length)
     {
-        return Ok((0..run_ends.len(), ends.clone().into_array()));
+        return Ok((0..run_ends.len(), ends.clone()));
     }
 
     let offset = E::try_from(offset)?;
@@ -180,8 +195,7 @@ where
         run_ends[start..end]
             .iter()
             .map(|&end| (end - offset).min(length)),
-    )
-    .into_array();
+    );
 
     Ok((start..end, adjusted))
 }
@@ -238,6 +252,7 @@ mod tests {
     use arrow_array::Int32Array;
     use arrow_array::Int64Array;
     use arrow_array::RunArray;
+    use arrow_array::StringArray;
     use arrow_array::types::Int16Type;
     use arrow_array::types::Int32Type;
     use arrow_array::types::Int64Type;
@@ -247,21 +262,24 @@ mod tests {
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ExtensionArray;
+    use vortex_array::arrays::MaskedArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::SliceArray;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::Nullability::Nullable;
     use vortex_array::dtype::PType;
-    use vortex_array::extension::datetime::Date;
-    use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
     use vortex_session::VortexSession;
+    use vortex_temporal::datetime::Date;
+    use vortex_temporal::datetime::TimeUnit;
 
     use crate::ArrowSessionExt;
     use crate::ExecuteArrowExt;
@@ -271,6 +289,7 @@ mod tests {
     #[track_caller]
     fn check_temporal_run_end_round_trip(len: usize, sliced: bool) -> VortexResult<()> {
         let session = VortexSession::empty();
+        vortex_temporal::initialize(&session);
         let arrow = session.arrow();
         let mut ctx = session.create_execution_ctx();
         let dtype = Date::new(TimeUnit::Days, Nullability::NonNullable).erased();
@@ -476,5 +495,121 @@ mod tests {
     #[case::sliced(3, true)]
     fn temporal_run_end_round_trip(#[case] len: usize, #[case] sliced: bool) -> VortexResult<()> {
         check_temporal_run_end_round_trip(len, sliced)
+    }
+
+    #[test]
+    fn run_ends_export_zero_copy_cast_and_overflow() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = PrimitiveArray::new(buffer![10i64, 20], Validity::NonNullable).into_array();
+
+        let ends_u32 = PrimitiveArray::new(buffer![2u32, 5], Validity::NonNullable);
+        let ends_ptr = ends_u32.as_slice::<u32>().as_ptr();
+        let ree = RunEnd::try_new(ends_u32.into_array(), values.clone(), &mut ctx)?;
+        let exported = execute(
+            ree.into_array(),
+            &ree_type(DataType::Int32, DataType::Int64),
+        )?;
+        let ree_arrow = exported
+            .as_any()
+            .downcast_ref::<RunArray<Int32Type>>()
+            .ok_or_else(|| vortex_err!("expected Int32 run-end array"))?;
+        assert_eq!(
+            ree_arrow.run_ends().values().as_ptr().cast::<u32>(),
+            ends_ptr
+        );
+        assert_eq!(ree_arrow.run_ends().values(), &[2, 5]);
+
+        let narrow = RunEnd::try_new(
+            PrimitiveArray::new(buffer![2u8, 5], Validity::NonNullable).into_array(),
+            values.clone(),
+            &mut ctx,
+        )?;
+        let exported_i16 = execute(
+            narrow.into_array(),
+            &ree_type(DataType::Int16, DataType::Int64),
+        )?;
+        assert_eq!(
+            exported_i16
+                .as_any()
+                .downcast_ref::<RunArray<Int16Type>>()
+                .ok_or_else(|| vortex_err!("expected Int16 run-end array"))?
+                .run_ends()
+                .values(),
+            &[2, 5]
+        );
+
+        let overflow = RunEnd::try_new(
+            PrimitiveArray::new(
+                buffer![1u32, u32::try_from(i16::MAX as usize + 1)?],
+                Validity::NonNullable,
+            )
+            .into_array(),
+            values,
+            &mut ctx,
+        )?;
+        assert!(
+            execute(
+                overflow.into_array(),
+                &ree_type(DataType::Int16, DataType::Int64),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn masked_and_chunked_export_preserves_runs() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let validity = RunEnd::try_new(
+            buffer![3u32, 6].into_array(),
+            BoolArray::from_iter([true, false]).into_array(),
+            &mut ctx,
+        )?;
+        let masked = MaskedArray::try_new(
+            ConstantArray::new("west", 6).into_array(),
+            Validity::Array(validity.into_array()),
+            &mut ctx,
+        )?
+        .into_array();
+        let target = ree_type(DataType::Int32, DataType::Utf8);
+
+        let single = execute(masked.slice(0..3)?, &target)?;
+        assert_eq!(
+            single
+                .as_any()
+                .downcast_ref::<RunArray<Int32Type>>()
+                .ok_or_else(|| vortex_err!("expected Int32 run-end array"))?
+                .run_ends()
+                .values(),
+            &[3]
+        );
+
+        let chunked =
+            ChunkedArray::try_new([masked.clone(), masked.slice(3..6)?], DType::Utf8(Nullable))?
+                .into_array();
+        let chunked_arrow = execute(chunked, &target)?;
+        assert_eq!(
+            chunked_arrow
+                .as_any()
+                .downcast_ref::<RunArray<Int32Type>>()
+                .ok_or_else(|| vortex_err!("expected Int32 run-end array"))?
+                .run_ends()
+                .values(),
+            &[3, 6, 9]
+        );
+        let flat = arrow_cast::cast(&chunked_arrow, &DataType::Utf8)?;
+        let expected = StringArray::from(vec![
+            Some("west"),
+            Some("west"),
+            Some("west"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]);
+        assert_eq!(flat.as_ref(), &expected);
+        Ok(())
     }
 }

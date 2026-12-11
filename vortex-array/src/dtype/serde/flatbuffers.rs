@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::hash::BuildHasher;
-use std::hash::Hasher;
 use std::sync::Arc;
 
 use flatbuffers::FlatBufferBuilder;
 use flatbuffers::Follow;
 use flatbuffers::UOffsetT;
-use flatbuffers::UnionWIPOffset;
 use flatbuffers::WIPOffset;
 use flatbuffers::root_unchecked;
 use itertools::Itertools;
@@ -17,9 +14,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
-use vortex_utils::aliases::DefaultHashBuilder;
 use vortex_utils::aliases::hash_map::HashMap;
-use vortex_utils::aliases::hash_map::HashTable;
 
 use crate::dtype::DType;
 use crate::dtype::DecimalDType;
@@ -35,6 +30,7 @@ use crate::dtype::extension::ForeignExtDType;
 use crate::dtype::flatbuffers as fb;
 use crate::dtype::session::DTypeSessionExt;
 use crate::flatbuffers::FlatBuffer;
+use crate::flatbuffers::FlatBufferInterner;
 use crate::flatbuffers::FlatBufferRoot;
 use crate::flatbuffers::WriteFlatBuffer;
 use crate::flatbuffers::dtype as fbd;
@@ -380,22 +376,15 @@ enum DTypeKey {
     Extension(UOffsetT, UOffsetT, UOffsetT),
 }
 
-/// Writes every distinct `DType` table, string and vector once per builder.
+/// Writes every distinct `DType` table once per builder, sharing strings and vectors through a
+/// [`FlatBufferInterner`].
 ///
 /// Children are interned before their parent, so equal subtrees have equal offsets and each key
 /// hashes in time proportional to its own fan-out.
-///
-/// Strings and offset vectors are keyed only by their offset and compared against the bytes
-/// already in the builder, so the tables hold 4 bytes per entry instead of an owned copy.
-/// A hash collision costs one extra comparison: entries are reused only on byte equality, so the
-/// output never depends on hash values or the random seed.
 #[derive(Default)]
 struct Interner {
     dtypes: HashMap<DTypeKey, UOffsetT>,
-    hasher: DefaultHashBuilder,
-    strings: HashTable<UOffsetT>,
-    offset_vectors: HashTable<UOffsetT>,
-    byte_vectors: HashMap<Vec<u8>, UOffsetT>,
+    shared: FlatBufferInterner,
 }
 
 impl Interner {
@@ -434,14 +423,14 @@ impl Interner {
                 DTypeKey::Union(
                     self.write_names(fbb, uv.names()),
                     self.write_dtypes(fbb, uv.variants())?,
-                    self.write_bytes(fbb, uv.type_ids()),
+                    self.shared.write_bytes(fbb, uv.type_ids()),
                     *n,
                 )
             }
             DType::Extension(ext) => DTypeKey::Extension(
-                self.write_string(fbb, ext.id().as_ref()),
+                self.shared.write_string(fbb, ext.id().as_ref()),
                 self.write_dtype(fbb, ext.storage_dtype())?.value(),
-                self.write_bytes(fbb, &ext.serialize_metadata()?),
+                self.shared.write_bytes(fbb, &ext.serialize_metadata()?),
             ),
         };
 
@@ -461,110 +450,16 @@ impl Interner {
         let offsets = dtypes
             .map(|dtype| Ok(self.write_dtype(fbb, &dtype)?.value()))
             .collect::<VortexResult<Vec<_>>>()?;
-        Ok(self.write_offsets(fbb, offsets))
+        Ok(self.shared.write_offsets(fbb, &offsets))
     }
 
     fn write_names(&mut self, fbb: &mut FlatBufferBuilder<'_>, names: &FieldNames) -> UOffsetT {
         let offsets = names
             .iter()
-            .map(|name| self.write_string(fbb, name.as_ref()))
+            .map(|name| self.shared.write_string(fbb, name.as_ref()))
             .collect_vec();
-        self.write_offsets(fbb, offsets)
+        self.shared.write_offsets(fbb, &offsets)
     }
-
-    fn write_string(&mut self, fbb: &mut FlatBufferBuilder<'_>, s: &str) -> UOffsetT {
-        let hash = self.hasher.hash_one(s.as_bytes());
-        let written = fbb.unfinished_data();
-        if let Some(&offset) = self
-            .strings
-            .find(hash, |&o| written_string(written, o) == s.as_bytes())
-        {
-            return offset;
-        }
-        let offset = fbb.create_string(s).value();
-        let written = fbb.unfinished_data();
-        let hasher = &self.hasher;
-        self.strings.insert_unique(hash, offset, |&o| {
-            hasher.hash_one(written_string(written, o))
-        });
-        offset
-    }
-
-    fn write_offsets(
-        &mut self,
-        fbb: &mut FlatBufferBuilder<'_>,
-        offsets: Vec<UOffsetT>,
-    ) -> UOffsetT {
-        let hash = hash_offsets(&self.hasher, offsets.iter().copied());
-        let written = fbb.unfinished_data();
-        if let Some(&offset) = self.offset_vectors.find(hash, |&o| {
-            written_offsets(written, o).eq(offsets.iter().copied())
-        }) {
-            return offset;
-        }
-        // The wire format of an offset vector does not depend on the type it points to.
-        let typed = offsets
-            .iter()
-            .map(|&o| WIPOffset::<UnionWIPOffset>::new(o))
-            .collect_vec();
-        let offset = fbb.create_vector(&typed).value();
-        let written = fbb.unfinished_data();
-        let hasher = &self.hasher;
-        self.offset_vectors.insert_unique(hash, offset, |&o| {
-            hash_offsets(hasher, written_offsets(written, o))
-        });
-        offset
-    }
-
-    fn write_bytes(&mut self, fbb: &mut FlatBufferBuilder<'_>, bytes: &[u8]) -> UOffsetT {
-        if let Some(&offset) = self.byte_vectors.get(bytes) {
-            return offset;
-        }
-        let offset = fbb.create_vector(bytes).value();
-        self.byte_vectors.insert(bytes.to_vec(), offset);
-        offset
-    }
-}
-
-fn hash_offsets(hasher: &DefaultHashBuilder, offsets: impl Iterator<Item = UOffsetT>) -> u64 {
-    let mut state = hasher.build_hasher();
-    let mut len = 0usize;
-    for offset in offsets {
-        state.write_u32(offset);
-        len += 1;
-    }
-    state.write_usize(len);
-    state.finish()
-}
-
-// The helpers below read what the builder already wrote. They rely on:
-// - the FlatBuffers wire format: strings and vectors are a little-endian u32 length followed by
-//   the data, and vector elements are u32 offsets relative to their own position;
-// - `WIPOffset::value` counting back from the end of the in-progress buffer, as documented;
-// - `unfinished_data` ending at the end of that buffer (public API, but an implementation detail).
-fn read_uoffset(written: &[u8], at: usize) -> UOffsetT {
-    UOffsetT::from_le_bytes([
-        written[at],
-        written[at + 1],
-        written[at + 2],
-        written[at + 3],
-    ])
-}
-
-/// `offset` counts back from the end of the builder, as `WIPOffset::value` does.
-fn written_string(written: &[u8], offset: UOffsetT) -> &[u8] {
-    let at = written.len() - offset as usize;
-    let len = read_uoffset(written, at) as usize;
-    &written[at + 4..at + 4 + len]
-}
-
-/// Yields the targets of a written offset vector as `WIPOffset::value`s.
-fn written_offsets(written: &[u8], offset: UOffsetT) -> impl Iterator<Item = UOffsetT> + '_ {
-    let at = written.len() - offset as usize;
-    (0..read_uoffset(written, at)).map(move |i| {
-        let element = 4 + 4 * i;
-        offset - element - read_uoffset(written, at + element as usize)
-    })
 }
 
 fn write_dtype_table<'fb>(
@@ -1321,7 +1216,7 @@ mod test {
 
     /// A corrupt dtype nested in random valid containers must fail `from_flatbuffer`, including
     /// below lazily parsed fields.
-    #[hegel::test(test_cases = 500)]
+    #[vortex_hegel::test(test_cases = 500)]
     fn nested_corruption_fails_up_front(tc: TestCase) {
         let (corrupt, message) =
             CORRUPTIONS[tc.draw(gs::integers::<usize>().max_value(CORRUPTIONS.len() - 1))];
@@ -1351,7 +1246,7 @@ mod test {
 
     /// Every bit flip of a serialized struct dtype that `from_flatbuffer` accepts must parse
     /// completely, including its lazily parsed fields.
-    #[hegel::test(test_cases = 1000)]
+    #[vortex_hegel::test(test_cases = 1000)]
     fn accepted_corruptions_parse_completely(tc: TestCase) {
         let nfields = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
         let dtype = DType::struct_(

@@ -5,11 +5,13 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 
 use smallvec::smallvec;
-use vortex_buffer::BitBufferMut;
+use vortex_buffer::Alignment;
+use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
@@ -22,6 +24,7 @@ use crate::array_slots;
 use crate::arrays::FixedSizeBinary;
 use crate::arrays::fixed_width;
 use crate::buffer::BufferHandle;
+use crate::builders::FixedSizeBinaryBuilder;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::patches::Patches;
@@ -41,8 +44,10 @@ pub struct FixedSizeBinarySlots {
 /// occupy `byte_width` bytes, whose contents are unspecified. This mirrors the Apache Arrow
 /// `FixedSizeBinary` layout.
 ///
-/// Any `byte_width` is valid, including zero and widths that are not a power of two. The buffer
-/// needs only byte alignment, because kernels copy each record as a `[u8; N]` or a byte slice.
+/// Any `byte_width` is valid, including zero and widths that are not a power of two. Power-of-two
+/// byte widths require buffer alignment of `byte_width` capped at [`Alignment::DEFAULT_ALIGNMENT`];
+/// zero and non-power-of-two byte widths require only byte alignment ([`Alignment::none`]),
+/// because slicing on row boundaries cannot preserve a larger alignment.
 ///
 /// # Examples
 ///
@@ -142,6 +147,53 @@ pub trait FixedSizeBinaryArrayExt: TypedArrayRef<FixedSizeBinary> {
 impl<T: TypedArrayRef<FixedSizeBinary>> FixedSizeBinaryArrayExt for T {}
 
 impl Array<FixedSizeBinary> {
+    /// Returns the byte count for `len` rows, including the payload of null rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the byte count does not fit in `usize`.
+    pub(crate) fn checked_values_len(len: usize, byte_width: u32) -> VortexResult<usize> {
+        len.checked_mul(byte_width as usize).ok_or_else(|| {
+            vortex_err!(
+                "fixed-size binary byte count must fit in usize, got {len} rows of {byte_width} bytes"
+            )
+        })
+    }
+
+    /// Returns the required buffer alignment for values of `byte_width` bytes.
+    ///
+    /// Power-of-two widths require `byte_width`-byte alignment, capped at
+    /// [`Alignment::DEFAULT_ALIGNMENT`]. Zero and non-power-of-two widths require only 1-byte
+    /// alignment ([`Alignment::none`]).
+    #[inline]
+    pub const fn required_alignment(byte_width: u32) -> Alignment {
+        if byte_width.is_power_of_two() {
+            let width = byte_width as usize;
+            let cap = Alignment::DEFAULT_ALIGNMENT.as_usize();
+            if width < cap {
+                Alignment::new(width)
+            } else {
+                Alignment::DEFAULT_ALIGNMENT
+            }
+        } else {
+            Alignment::none()
+        }
+    }
+
+    /// Allocates a growable values buffer with [`Self::required_alignment`] declared so
+    /// reallocation and `take` preserve power-of-two alignment.
+    pub(crate) fn allocate_values(
+        byte_capacity: usize,
+        byte_width: u32,
+        allocator: BufferAllocatorRef,
+    ) -> ByteBufferMut {
+        ByteBufferMut::with_capacity_aligned_in(
+            byte_capacity,
+            Self::required_alignment(byte_width),
+            allocator,
+        )
+    }
+
     /// Creates a fixed-size binary array of `len` rows from `values`, which hold `byte_width`
     /// bytes per row.
     ///
@@ -156,6 +208,10 @@ impl Array<FixedSizeBinary> {
     /// Creates a fixed-size binary array of `len` rows from `values`, which hold `byte_width`
     /// bytes per row.
     ///
+    /// If `values` is not already aligned to [`Self::required_alignment`], it is copied into an
+    /// aligned buffer; when its pointer already satisfies the alignment, no copy is made. Use
+    /// [`Self::try_new_handle`] to reject misaligned buffers without copying.
+    ///
     /// The length is explicit because a zero `byte_width` has no bytes to count rows by, as with
     /// a [`FixedSizeListArray`](crate::arrays::FixedSizeListArray) whose list size is zero.
     ///
@@ -169,6 +225,12 @@ impl Array<FixedSizeBinary> {
         validity: Validity,
         len: usize,
     ) -> VortexResult<Self> {
+        let required = Self::required_alignment(byte_width);
+        let values = if values.alignment() >= required {
+            values
+        } else {
+            values.aligned(required)
+        };
         Self::try_new_handle(BufferHandle::new_host(values), byte_width, validity, len)
     }
 
@@ -176,14 +238,23 @@ impl Array<FixedSizeBinary> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the buffer does not hold `len * byte_width` bytes, or the validity has
-    /// the wrong length or dtype.
+    /// Returns an error if the buffer does not hold `len * byte_width` bytes, is not aligned to
+    /// [`Self::required_alignment`], or the validity has the wrong length or dtype.
     pub fn try_new_handle(
         values: BufferHandle,
         byte_width: u32,
         validity: Validity,
         len: usize,
     ) -> VortexResult<Self> {
+        // Record `required` zero-copy on already-aligned buffers so serialization matches
+        // `ArrayPlugin::deserialize` without forcing callers to specify alignment.
+        let required = Self::required_alignment(byte_width);
+        let values = if values.is_ptr_aligned(required) && !values.is_aligned_to(required) {
+            values.ensure_aligned(required)?
+        } else {
+            values
+        };
+
         Array::try_from_parts(Self::parts(values, byte_width, validity, len))
     }
 
@@ -191,8 +262,9 @@ impl Array<FixedSizeBinary> {
     ///
     /// # Safety
     ///
-    /// The buffer must hold exactly `len * byte_width` bytes, and an array-backed validity must
-    /// contain one non-nullable boolean per row.
+    /// The buffer must hold exactly `len * byte_width` bytes, its declared alignment must satisfy
+    /// [`Self::required_alignment`], and an array-backed validity must contain one non-nullable
+    /// boolean per row.
     pub unsafe fn new_unchecked_handle(
         values: BufferHandle,
         byte_width: u32,
@@ -200,7 +272,7 @@ impl Array<FixedSizeBinary> {
         len: usize,
     ) -> Self {
         let parts = Self::parts(values, byte_width, validity, len);
-        // SAFETY: The caller guarantees the buffer length and validity.
+        // SAFETY: The caller guarantees the buffer length, alignment, and validity.
         unsafe { Array::from_parts_unchecked(parts) }
     }
 
@@ -208,66 +280,52 @@ impl Array<FixedSizeBinary> {
     ///
     /// # Panics
     ///
-    /// Panics if any value does not have exactly `byte_width` bytes or the iterator's minimum
-    /// byte count overflows.
+    /// Panics if any value does not have exactly `byte_width` bytes, or the row count or byte
+    /// count cannot fit in a buffer.
     #[expect(
         clippy::same_name_method,
         reason = "intentionally named from_iter like Iterator::from_iter"
     )]
     pub fn from_iter<V: AsRef<[u8]>, I: IntoIterator<Item = V>>(iter: I, byte_width: u32) -> Self {
-        let nullable = Self::from_option_iter(iter.into_iter().map(Some), byte_width);
-        let len = nullable.len();
-        let FixedSizeBinaryDataParts { values, .. } = nullable.into_data_parts();
+        let iter = iter.into_iter();
+        let mut builder = FixedSizeBinaryBuilder::with_capacity_in(
+            iter.size_hint().0,
+            byte_width,
+            Nullability::NonNullable,
+            BufferAllocatorRef::static_ref(),
+        );
 
-        Self::try_new_handle(values, byte_width, Validity::NonNullable, len)
-            .vortex_expect("from_option_iter returns `byte_width` bytes per row")
+        for value in iter {
+            builder.append_value(value);
+        }
+
+        builder.finish_into_fixed_size_binary()
     }
 
     /// Collects optional values of `byte_width` bytes each into a nullable array. Null rows
-    /// contain zero bytes.
+    /// have a zero-filled payload.
     ///
     /// # Panics
     ///
-    /// Panics if any present value does not have exactly `byte_width` bytes or the iterator's
-    /// minimum byte count overflows.
+    /// Panics if any present value does not have exactly `byte_width` bytes, or the row count
+    /// or byte count cannot fit in a buffer.
     pub fn from_option_iter<V: AsRef<[u8]>, I: IntoIterator<Item = Option<V>>>(
         iter: I,
         byte_width: u32,
     ) -> Self {
-        let width = byte_width as usize;
         let iter = iter.into_iter();
-        let (min_rows, _) = iter.size_hint();
-        let min_bytes = min_rows
-            .checked_mul(width)
-            .vortex_expect("fixed-size binary iterator byte count overflows usize");
-        let mut values = ByteBufferMut::with_capacity(min_bytes);
-        let mut validity = BitBufferMut::with_capacity(min_rows);
+        let mut builder = FixedSizeBinaryBuilder::with_capacity_in(
+            iter.size_hint().0,
+            byte_width,
+            Nullability::Nullable,
+            BufferAllocatorRef::static_ref(),
+        );
 
         for value in iter {
-            validity.append(value.is_some());
-            match value {
-                Some(value) => {
-                    let value = value.as_ref();
-                    assert_eq!(
-                        value.len(),
-                        width,
-                        "fixed-size binary values must have {width} bytes, got {}",
-                        value.len()
-                    );
-                    values.extend_from_slice(value);
-                }
-                None => values.push_n(0, width),
-            }
+            builder.append_option(value);
         }
 
-        let len = validity.len();
-        Self::try_new(
-            values.freeze(),
-            byte_width,
-            Validity::from(validity.freeze()),
-            len,
-        )
-        .vortex_expect("each row appends `byte_width` bytes and one validity bit")
+        builder.finish_into_fixed_size_binary()
     }
 
     /// Replaces the values and validity at the patch indices.

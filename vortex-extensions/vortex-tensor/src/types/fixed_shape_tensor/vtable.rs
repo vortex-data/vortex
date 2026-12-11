@@ -123,7 +123,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::extension::ExtDType;
-    use vortex_array::dtype::extension::ExtDTypePlugin;
+    use vortex_array::dtype::extension::ExtPlugin;
     use vortex_array::dtype::extension::ExtVTable;
     use vortex_error::VortexResult;
 

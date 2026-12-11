@@ -36,6 +36,7 @@ use vortex::error::VortexExpect;
 use vortex::layout::layouts::flat::Flat;
 use vortex::layout::layouts::zoned::LegacyStats;
 use vortex::layout::layouts::zoned::Zoned;
+use vortex::layout::session::LayoutSessionExt;
 
 use crate::browse::app::AppState;
 
@@ -62,7 +63,11 @@ pub fn render_layouts(app_state: &mut AppState, area: Rect, buf: &mut Buffer) {
 
 fn render_layout_header(app: &AppState, area: Rect, buf: &mut Buffer) {
     let cursor = &app.cursor;
-    let layout_id = cursor.layout().encoding_id();
+    // The ID the file stores for the layout, which is not always its in-memory ID.
+    let layout_id = app
+        .session
+        .layout_serialize(cursor.layout().as_ref())
+        .map_or_else(|_| cursor.layout().encoding_id(), |s| s.serialized_id);
     let row_count = cursor.layout().row_count();
     let size_formatter = make_format(DECIMAL);
     let size = size_formatter(cursor.total_size());

@@ -22,6 +22,23 @@ def test_array_with_nulls() -> None:
     assert arr.to_arrow_array() == a
 
 
+@pytest.mark.parametrize("chunked", [False, True], ids=["array", "chunked"])
+def test_ordered_dictionary_array_round_trip(chunked: bool) -> None:
+    indices = pa.array([0, None, 2], type=pa.int8())
+    column = pa.DictionaryArray.from_arrays(indices, pa.array(["b", "c", "a"]), ordered=True)
+
+    arrow = pa.chunked_array([column[:1], column[1:]]) if chunked else column
+    arr = vortex.array(arrow)
+
+    assert isinstance(arr.dtype, vortex.ExtensionDType)
+    assert arr.dtype.is_nullable()
+    exported = arr.to_arrow_array(combine_chunks=True)
+    assert isinstance(exported, pa.DictionaryArray)
+    assert exported.type.ordered
+    assert exported.dictionary.to_pylist() == ["b", "c", "a"]
+    assert exported.to_pylist() == ["b", None, "a"]
+
+
 def test_chunked_array_with_nulls_round_trip() -> None:
     a = pa.chunked_array([[1, None, 2], [3, None]])
     arr = vortex.array(a)
@@ -154,17 +171,10 @@ def test_scalar_at_out_of_bounds() -> None:
         a.scalar_at(10)
 
 
-@pytest.mark.parametrize(
-    "arrow_type",
-    [
-        pa.month_day_nano_interval(),
-        pa.binary(3),
-    ],
-)
-def test_unsupported_arrow_type_raises_value_error(arrow_type: pa.DataType) -> None:
+def test_unsupported_arrow_type_raises_value_error() -> None:
     # Regression test for https://github.com/vortex-data/vortex/issues/8346:
     # unsupported Arrow types must surface as a clean ValueError, not a PanicException.
-    table = pa.table({"c0": pa.array([], type=arrow_type)})
+    table = pa.table({"c0": pa.array([], type=pa.month_day_nano_interval())})
     with pytest.raises(ValueError):
         _ = vortex.array(table)
 

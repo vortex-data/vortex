@@ -5,18 +5,19 @@
 //! implementations: stat references over bound expressions and the NaN guards that keep
 //! min/max comparisons sound for floating-point values.
 
+use vortex_aggregates::all_nan::AllNan;
+use vortex_aggregates::all_non_nan::AllNonNan;
+use vortex_aggregates::all_non_null::AllNonNull;
+use vortex_aggregates::all_null::AllNull;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
+use vortex_aggregates::nan_count::NanCount;
+use vortex_aggregates::null_count::NullCount;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions as AggregateEmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::all_nan::AllNan;
-use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
-use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
-use vortex_array::aggregate_fn::fns::all_null::AllNull;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::nan_count::NanCount;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::DType;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::literal::Literal;
@@ -118,18 +119,44 @@ impl NonNanProof for AllNonNanProof {
     }
 }
 
+/// Whether `dtype` can hold NaN values: floats, and extension types stored as floats.
+pub(crate) fn has_nan_values(dtype: &DType) -> bool {
+    match dtype {
+        DType::Extension(ext_dtype) => has_nan_values(ext_dtype.storage_dtype()),
+        _ => dtype.is_float(),
+    }
+}
+
+/// Whether a scalar holds a float NaN value, directly or as the storage of an extension scalar.
+pub(crate) fn scalar_is_nan(scalar: &Scalar) -> bool {
+    if let Some(ext) = scalar.as_extension_opt() {
+        return scalar_is_nan(&ext.to_storage_scalar());
+    }
+    if !scalar.dtype().is_float() {
+        return false;
+    }
+
+    scalar.as_primitive_opt().is_some_and(|p| p.is_nan())
+}
+
 // Min/max do not order NaN values, so comparison rewrites are only sound when every
 // candidate value is known to be non-NaN. Cast result dtypes are not enough: a cast
-// from float to non-float still needs a proof about the float source values.
+// from float (or a float-backed extension type) to non-float still needs a proof about
+// the source values.
+//
+// Trade-off: `NanCount`, `AllNan`, and `AllNonNan` currently only accept primitive
+// float dtypes, so float-backed `DType::Extension` columns yield `NanCheck::Unavailable`
+// and decline min/max pruning rather than pruning unsoundly. Supporting NaN stats on
+// extension storage in the future will re-enable guarded pruning for those columns.
 pub fn non_nan_check(
     expr: &BoundExpression,
     proof: impl FnOnce(&BoundExpression) -> NanCheck,
 ) -> VortexResult<NanCheck> {
     if let Some(scalar) = expr.as_opt::<Literal>() {
-        if !scalar.dtype().is_float() {
+        if !has_nan_values(scalar.dtype()) {
             return Ok(NanCheck::NotNeeded);
         }
-        return Ok(if scalar.as_primitive().is_nan() {
+        return Ok(if scalar_is_nan(scalar) {
             NanCheck::Check(lit(false))
         } else {
             NanCheck::NotNeeded
@@ -137,22 +164,14 @@ pub fn non_nan_check(
     }
 
     if expr.is::<Cast>() {
-        if !has_nans(expr.child(0).dtype()) {
-            return Ok(NanCheck::NotNeeded);
-        }
-
         return non_nan_check(expr.child(0), proof);
     }
 
-    if !has_nans(expr.dtype()) {
+    if !has_nan_values(expr.dtype()) {
         return Ok(NanCheck::NotNeeded);
     }
 
     Ok(proof(expr))
-}
-
-fn has_nans(dtype: &DType) -> bool {
-    dtype.is_float()
 }
 
 pub fn with_non_nan_guards<'a, P: NonNanProof>(

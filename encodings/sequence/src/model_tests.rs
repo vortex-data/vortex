@@ -9,13 +9,13 @@ use hegel::TestCase;
 use hegel::generators as gs;
 use num_traits::Bounded;
 use num_traits::ToPrimitive;
+use vortex_aggregates::min_max::MinMaxResult;
+use vortex_aggregates::min_max::min_max;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::min_max::MinMaxResult;
-use vortex_array::aggregate_fn::fns::min_max::min_max;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -335,7 +335,7 @@ where
 
 /// Generated sequences match an exact `i128` oracle across bulk decode, `scalar_at`, serde,
 /// scalar `compare`, and chained `slice`/`take`/`filter`/`mask` operations.
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
 fn test_sequence_matches_exact_model_and_ops(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let (sequence, canonical) = draw_sequence(&tc).vortex_expect("draw valid sequence");

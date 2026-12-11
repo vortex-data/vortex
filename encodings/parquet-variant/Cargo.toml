@@ -32,6 +32,7 @@ vortex-functions = { workspace = true }
 vortex-json = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
+vortex-temporal = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }
@@ -44,8 +45,9 @@ vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-arrow = { workspace = true, features = ["_test-harness-hegel"] }
 vortex-expr = { workspace = true }
 vortex-file = { workspace = true, features = ["tokio"] }
+vortex-hegel = { workspace = true }
 vortex-io = { workspace = true, features = ["tokio"] }
-vortex-layout = { workspace = true }
+vortex-layout = { workspace = true, features = ["_test-harness"] }
 vortex-uuid = { workspace = true }
 
 [[bench]]

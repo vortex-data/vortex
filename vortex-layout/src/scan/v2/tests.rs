@@ -15,10 +15,12 @@ use futures::Stream;
 use futures::TryStreamExt;
 use futures::stream;
 use rstest::rstest;
+use vortex_aggregates::stat_aggregate_fn;
 use vortex_array::ArrayContext;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -28,6 +30,9 @@ use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
+use vortex_array::dtype::StructFields;
+use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::Alignment;
@@ -41,6 +46,7 @@ use vortex_expr::and;
 use vortex_expr::eq;
 use vortex_expr::get_item;
 use vortex_expr::gt;
+use vortex_expr::gt_eq;
 use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::lt;
@@ -72,7 +78,9 @@ use crate::LayoutStrategy;
 use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
 use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::layouts::row_idx::row_idx;
+use crate::layouts::struct_::StructLayout;
 use crate::layouts::table::TableStrategy;
+use crate::layouts::zoned::ZonedLayout;
 use crate::layouts::zoned::writer::ZonedLayoutOptions;
 use crate::layouts::zoned::writer::ZonedStrategy;
 use crate::scan::arrow::to_record_batch;
@@ -82,6 +90,7 @@ use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
 use crate::segments::TestSegments;
 use crate::sequence::SequenceId;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt as _;
 use crate::test::new_session;
@@ -142,20 +151,31 @@ async fn write_chunks(
         .dtype()
         .clone();
     let segments = Arc::new(TestSegments::default());
+    let layout = write_chunks_to(session, strategy, dtype, chunks, &segments).await?;
+    Ok((segments, layout))
+}
+
+/// Writes `chunks` of `dtype` to `segments` with `strategy`.
+async fn write_chunks_to(
+    session: &VortexSession,
+    strategy: &dyn LayoutStrategy,
+    dtype: DType,
+    chunks: Vec<ArrayRef>,
+    segments: &Arc<TestSegments>,
+) -> VortexResult<LayoutRef> {
     let (mut sequence_id, eof) = SequenceId::root().split();
     let chunks = chunks
         .into_iter()
-        .map(move |chunk| Ok((sequence_id.advance(), chunk)));
-    let layout = strategy
+        .map(move |chunk| Ok(SequentialChunk::fully_defined(sequence_id.advance(), chunk)));
+    strategy
         .write_stream(
             ArrayContext::empty().into(),
-            Arc::<TestSegments>::clone(&segments),
+            Arc::<TestSegments>::clone(segments),
             SequentialStreamAdapter::new(dtype, stream::iter(chunks)).sendable(),
             eof,
             session,
         )
-        .await?;
-    Ok((segments, layout))
+        .await
 }
 
 fn chunked_flat() -> Arc<dyn LayoutStrategy> {
@@ -342,7 +362,10 @@ async fn large_filtered_chunks_match_v1(#[case] cutoff: i32) -> VortexResult<()>
             Arc::<TestSegments>::clone(&segments),
             SequentialStreamAdapter::new(
                 dtype.clone(),
-                stream::iter([Ok((sequence.advance(), values))]),
+                stream::iter([Ok(SequentialChunk::fully_defined(
+                    sequence.advance(),
+                    values,
+                ))]),
             )
             .sendable(),
             eof,
@@ -514,6 +537,187 @@ async fn predicate_only_reads_selected_chunks(
         &mut session.create_execution_ctx()
     );
     assert_eq!(source.requests(), expected_reads);
+    Ok(())
+}
+
+/// The integers `0..CHUNKS * CHUNK_ROWS` in `CHUNKS` chunks, with the max of 300-row zones and
+/// the min of 700-row zones: two zone maps whose zones line up neither with each other nor with
+/// the chunks.
+async fn two_zone_maps(
+    session: &VortexSession,
+) -> VortexResult<(Arc<dyn SegmentSource>, LayoutRef)> {
+    let segments = Arc::new(TestSegments::default());
+    let layout = two_zone_maps_in(session, &segments).await?;
+    Ok((segments, layout))
+}
+
+/// Writes the column of [`two_zone_maps`] to `segments`.
+async fn two_zone_maps_in(
+    session: &VortexSession,
+    segments: &Arc<TestSegments>,
+) -> VortexResult<LayoutRef> {
+    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    // Writes the column with one zone map, and returns the layout with the parts of the zone map.
+    let write_zoned = async |zone_len: usize, stat: Stat| -> VortexResult<_> {
+        let aggregate_fn =
+            stat_aggregate_fn(stat).ok_or_else(|| vortex_err!("{stat} has no aggregate"))?;
+        let strategy = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions {
+                block_size: NonZeroUsize::new(zone_len).unwrap_or(NonZeroUsize::MIN),
+                aggregate_fns: Some(Arc::from([aggregate_fn.clone()])),
+                ..Default::default()
+            },
+        );
+        let chunks = (0..CHUNKS)
+            .map(|chunk| {
+                let rows = chunk * CHUNK_ROWS..(chunk + 1) * CHUNK_ROWS;
+                Buffer::from_iter(rows.map(|row| i32::try_from(row).unwrap_or(i32::MAX)))
+                    .into_array()
+            })
+            .collect();
+        let layout = write_chunks_to(session, &strategy, dtype.clone(), chunks, segments).await?;
+        let zones = layout
+            .slot(1)?
+            .ok_or_else(|| vortex_err!("zoned layout has no zones child"))?;
+        let zone_map = (
+            zones,
+            NonZeroUsize::new(zone_len).unwrap_or(NonZeroUsize::MIN),
+            Arc::from([aggregate_fn]),
+        );
+        Ok((layout, zone_map))
+    };
+    let (by_max, max_zone_map) = write_zoned(300, Stat::Max).await?;
+    let (_, min_zone_map) = write_zoned(700, Stat::Min).await?;
+    let data = by_max
+        .slot(0)?
+        .ok_or_else(|| vortex_err!("zoned layout has no data child"))?;
+    let layout = ZonedLayout::try_new_with_zone_maps(data, [max_zone_map, min_zone_map])?;
+    Ok(layout.into_layout())
+}
+
+/// A scan over a column with several zone maps returns the rows the default scan returns,
+/// whichever of the zone maps the filter can be proven over.
+#[rstest]
+#[case::both_zone_maps(and(gt_eq(root(), lit(2400i32)), lt(root(), lit(2500i32))))]
+#[case::only_the_max(gt(root(), lit(3100i32)))]
+#[case::only_the_min(lt(root(), lit(650i32)))]
+#[case::no_rows(gt(root(), lit(5000i32)))]
+#[tokio::test]
+async fn zone_maps_filter_matches_v1(#[case] filter: Expression) -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = two_zone_maps(&session).await?;
+
+    assert_same_as_v1(&session, || {
+        Ok(builder(&session, &segments, &layout)?
+            .with_some_filter(Some(filter.clone().bind(layout.dtype())?)))
+    })
+    .await
+}
+
+/// The column of [`two_zone_maps`] as the field `x` of a nullable struct `s`, the only field of
+/// the root. The struct is null in a run of rows and in every seventh row.
+async fn two_zone_maps_beneath_a_nullable_struct(
+    session: &VortexSession,
+) -> VortexResult<(Arc<TestSegments>, LayoutRef)> {
+    let segments = Arc::new(TestSegments::default());
+    let x = two_zone_maps_in(session, &segments).await?;
+    let rows = CHUNKS * CHUNK_ROWS;
+    let row_count = u64::try_from(rows)?;
+    let validity =
+        BoolArray::from_iter((0..rows).map(|row| row % 7 != 0 && !(2400..2450).contains(&row)));
+    let validity = write_chunks_to(
+        session,
+        &FlatLayoutStrategy::default(),
+        validity.dtype().clone(),
+        vec![validity.into_array()],
+        &segments,
+    )
+    .await?;
+    let s_dtype = DType::Struct(
+        StructFields::from_iter([("x", x.dtype().clone())]),
+        Nullability::Nullable,
+    );
+    let dtype = DType::Struct(
+        StructFields::from_iter([("s", s_dtype.clone())]),
+        Nullability::NonNullable,
+    );
+    let s = StructLayout::new(row_count, s_dtype, vec![validity, x]).into_layout();
+    let layout = StructLayout::new(row_count, dtype, vec![s]).into_layout();
+    Ok((segments, layout))
+}
+
+/// A field with several zone maps beneath a nullable struct returns the rows the default scan
+/// returns. The zone maps describe the stored values of the field, also in rows where the struct
+/// is null.
+#[rstest]
+#[case::both_zone_maps(and(gt_eq(x_of_s(), lit(2400i32)), lt(x_of_s(), lit(2500i32))))]
+#[case::only_the_max(gt(x_of_s(), lit(3100i32)))]
+#[case::only_the_min(lt(x_of_s(), lit(650i32)))]
+#[case::nulls(is_null(x_of_s()))]
+#[tokio::test]
+async fn zone_maps_beneath_a_nullable_struct_match_v1(
+    #[case] filter: Expression,
+) -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = two_zone_maps_beneath_a_nullable_struct(&session).await?;
+    let segments: Arc<dyn SegmentSource> = segments;
+
+    assert_same_as_v1(&session, || {
+        Ok(builder(&session, &segments, &layout)?
+            .with_some_filter(Some(filter.clone().bind(layout.dtype())?)))
+    })
+    .await
+}
+
+/// Beneath a nullable struct both zone maps still prune: the scan reads the two zone tables, the
+/// validity of the struct and the one chunk the zone maps keep.
+#[tokio::test]
+async fn zone_maps_beneath_a_nullable_struct_read_only_the_kept_chunk() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = two_zone_maps_beneath_a_nullable_struct(&session).await?;
+    let source = Arc::new(CountingSegmentSource::new(segments));
+    let scan_source: Arc<dyn SegmentSource> = Arc::<CountingSegmentSource>::clone(&source);
+    let scan = builder(&session, &scan_source, &layout)?.with_some_filter(Some(
+        and(gt_eq(x_of_s(), lit(2400i32)), lt(x_of_s(), lit(2500i32))).bind(layout.dtype())?,
+    ));
+
+    let actual = collect_scan(scan.dtype().clone(), scan).await?;
+
+    // The filter selects `2400..2500`, of which the struct is null in `2400..2450` and in every
+    // seventh row.
+    let selected = (2450..2500).filter(|row| row % 7 != 0).count();
+    assert_eq!(actual.len(), selected);
+    assert_eq!(source.requests(), 4);
+    Ok(())
+}
+
+/// The field `x` of the nullable struct `s`.
+fn x_of_s() -> Expression {
+    get_item("x", s())
+}
+
+/// The zone maps of a column with several prune the chunks that the filter cannot match: the scan
+/// reads the two zone tables and the one chunk they keep.
+#[tokio::test]
+async fn zone_maps_filter_reads_only_the_kept_chunk() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = two_zone_maps(&session).await?;
+    let source = Arc::new(CountingSegmentSource::new(segments));
+    let scan_source: Arc<dyn SegmentSource> = Arc::<CountingSegmentSource>::clone(&source);
+    let scan = builder(&session, &scan_source, &layout)?.with_some_filter(Some(
+        and(gt_eq(root(), lit(2400i32)), lt(root(), lit(2500i32))).bind(layout.dtype())?,
+    ));
+
+    let actual = collect_scan(scan.dtype().clone(), scan).await?;
+
+    assert_arrays_eq!(
+        actual,
+        Buffer::from_iter(2400i32..2500).into_array(),
+        &mut session.create_execution_ctx()
+    );
+    assert_eq!(source.requests(), 3);
     Ok(())
 }
 

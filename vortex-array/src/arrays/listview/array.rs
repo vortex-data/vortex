@@ -6,6 +6,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use num_traits::AsPrimitive;
+use num_traits::ToPrimitive;
 use vortex_buffer::BitBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -17,24 +18,24 @@ use vortex_mask::Mask;
 use crate::ArrayRef;
 use crate::ArraySlots;
 use crate::ExecutionCtx;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::min_max::min_max;
 use crate::array::Array;
 use crate::array::ArrayParts;
 use crate::array::TypedArrayRef;
 use crate::array::child_to_validity;
 use crate::array::validity_to_child;
 use crate::array_slots;
+use crate::arrays::Constant;
 use crate::arrays::ListView;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::bool;
 use crate::arrays::primitive::PrimitiveArrayExt;
+use crate::arrays::primitive::integer_bounds;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::IntegerPType;
-use crate::dtype::PType;
 use crate::match_each_integer_ptype;
+use crate::match_each_signed_integer_ptype;
 use crate::match_each_unsigned_integer_ptype;
 use crate::optimizer::ArrayOptimizer;
 use crate::scalar::NumericOperator;
@@ -267,8 +268,11 @@ impl ListViewData {
         if offsets.is_host() && sizes.is_host() {
             let offsets_primitive = offsets.clone().execute::<PrimitiveArray>(ctx)?;
             let sizes_primitive = sizes.clone().execute::<PrimitiveArray>(ctx)?;
-            // Offsets and sizes are non-negative; reinterpret to unsigned to dispatch over 4 widths
-            // each (4x4 instead of 8x8). This is a read-only validation, so result types are moot.
+
+            // Reject negative signed values before reinterpreting to unsigned (4x4 dispatch).
+            ensure_non_negative_integers(&offsets_primitive)?;
+            ensure_non_negative_integers(&sizes_primitive)?;
+
             let offsets_primitive =
                 offsets_primitive.reinterpret_cast(offsets_primitive.ptype().to_unsigned());
             let sizes_primitive =
@@ -487,14 +491,24 @@ pub trait ListViewArrayExt: TypedArrayRef<ListView> {
             return Ok(0.0);
         }
 
-        // compute_stat short-circuits on a cached exact Sum and otherwise computes
-        let sizes_sum = sizes
+        let sizes_sum = match sizes
             .statistics()
             .compute_stat(Stat::Sum, ctx)?
-            .vortex_expect("sizes array has integer ptype elements")
-            .as_primitive()
-            .as_::<u64>()
-            .vortex_expect("integer ptypes can be upcast to u64");
+            .and_then(|sum| sum.as_primitive().as_::<u64>())
+        {
+            Some(sum) => sum,
+            // The session registers no `Sum` aggregate, so sum the sizes directly.
+            None => {
+                let sizes = sizes.clone().execute::<PrimitiveArray>(ctx)?;
+                match_each_integer_ptype!(sizes.ptype(), |P| {
+                    sizes
+                        .as_slice::<P>()
+                        .iter()
+                        .map(|size| size.to_u64().vortex_expect("sizes are non-negative"))
+                        .sum::<u64>()
+                })
+            }
+        };
 
         // if the same elements are referenced more than once the estimate may be
         // greater than 1.0, so clamp
@@ -530,30 +544,54 @@ pub trait ListViewArrayExt: TypedArrayRef<ListView> {
             return Ok((start, end));
         }
 
-        let start = self
-            .offsets()
-            .statistics()
-            .compute_min::<usize>(ctx)
-            .vortex_expect("offsets must report a usize min statistic");
+        let offsets_bounds =
+            integer_bounds(self.offsets(), ctx)?.vortex_expect("non-empty offsets have bounds");
+        let start = usize::try_from(offsets_bounds.min).vortex_expect("offsets are non-negative");
+        let max_offset =
+            usize::try_from(offsets_bounds.max).vortex_expect("offsets are non-negative");
 
-        // Cast offsets and sizes to the widest integer type so that `offset + size` cannot overflow
-        // the narrower input width.
-        let wide_dtype = DType::from(if self.offsets().dtype().as_ptype().is_unsigned_int() {
-            PType::U64
+        let elements_len = self.elements().len();
+        if max_offset == elements_len {
+            return Ok((start, elements_len));
+        }
+        if start == max_offset {
+            let max_size = usize::try_from(
+                integer_bounds(self.sizes(), ctx)?
+                    .vortex_expect("non-empty sizes have a maximum")
+                    .max,
+            )
+            .vortex_expect("sizes are non-negative");
+            return Ok((start, start + max_size));
+        }
+        if let Some(constant) = self.sizes().as_opt::<Constant>() {
+            let size = constant
+                .scalar()
+                .as_primitive()
+                .as_::<usize>()
+                .vortex_expect("sizes are non-negative");
+            return Ok((start, max_offset + size));
+        }
+
+        // Only widen `offsets` / `sizes` when `elements_len` cannot fit in their existing integer
+        // type; every valid `offset + size` is bounded by `elements_len`.
+        let offsets_ptype = self.offsets().dtype().as_ptype();
+        let sizes_ptype = self.sizes().dtype().as_ptype();
+        let elements_len_u64 = elements_len as u64;
+        let add_ptype = if elements_len_u64 <= offsets_ptype.max_value_as_u64() {
+            offsets_ptype
+        } else if elements_len_u64 <= sizes_ptype.max_value_as_u64() {
+            sizes_ptype
         } else {
-            PType::I64
-        });
-        let offsets = self.offsets().cast(wide_dtype.clone())?;
-        let sizes = self.sizes().cast(wide_dtype)?;
-        let end = min_max(
-            &offsets.numeric(sizes, NumericOperator::Add)?,
-            ctx,
-            NumericalAggregateOpts::default(),
-        )?
-        .vortex_expect("non-empty array must report a min/max")
-        .max
-        .as_primitive()
-        .as_::<usize>()
+            offsets_ptype.widen_for_non_negative(elements_len_u64)
+        };
+        let add_dtype = DType::from(add_ptype);
+        let offsets = self.offsets().cast(add_dtype.clone())?;
+        let sizes = self.sizes().cast(add_dtype)?;
+        let end = usize::try_from(
+            integer_bounds(&offsets.numeric(sizes, NumericOperator::Add)?, ctx)?
+                .vortex_expect("non-empty array has a maximum")
+                .max,
+        )
         .vortex_expect("max `offset + size` must fit in a usize");
 
         Ok((start, end))
@@ -659,6 +697,21 @@ impl Array<ListView> {
     }
 }
 
+fn ensure_non_negative_integers(array: &PrimitiveArray) -> VortexResult<()> {
+    if !array.ptype().is_signed_int() {
+        return Ok(());
+    }
+
+    match_each_signed_integer_ptype!(array.ptype(), |P| {
+        vortex_ensure!(
+            array.as_slice::<P>().iter().all(|&v| v >= 0),
+            "cannot have negative values"
+        );
+    });
+
+    Ok(())
+}
+
 /// Helper function to validate `offsets` and `sizes` with specific types.
 fn validate_offsets_and_sizes<O, S>(
     offsets_slice: &[O],
@@ -671,13 +724,9 @@ where
 {
     debug_assert_eq!(offsets_slice.len(), sizes_slice.len());
 
-    #[allow(clippy::absurd_extreme_comparisons, unused_comparisons)]
     for i in 0..offsets_slice.len() {
         let offset = offsets_slice[i];
         let size = sizes_slice[i];
-
-        vortex_ensure!(offset >= O::zero(), "cannot have negative offsets");
-        vortex_ensure!(size >= S::zero(), "cannot have negative size");
 
         let offset_u64 = offset
             .to_u64()
@@ -762,10 +811,13 @@ fn validate_zctl(
         Ok(())
     }
 
+    ensure_non_negative_integers(&offsets_primitive)?;
+    ensure_non_negative_integers(&sizes_primitive)?;
+
     let offsets_dtype = offsets_primitive.dtype();
     let sizes_dtype = sizes_primitive.dtype();
 
-    // Offsets/sizes are non-negative; reinterpret to unsigned (4x4 instead of 8x8).
+    // Offsets/sizes are verified non-negative; reinterpret to unsigned (4x4 instead of 8x8).
     let offsets_unsigned =
         offsets_primitive.reinterpret_cast(offsets_dtype.as_ptype().to_unsigned());
     let sizes_unsigned = sizes_primitive.reinterpret_cast(sizes_dtype.as_ptype().to_unsigned());

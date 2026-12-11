@@ -261,6 +261,7 @@ impl<'a> BuiltInConverter<'a> for ConvertBinary {
 
         let left_lit = recognize_literal(expr.left(), expr.right(), ctx.schema)?;
         let right_lit = recognize_literal(expr.right(), expr.left(), ctx.schema)?;
+
         let (children, left, right) = match (left_lit, right_lit) {
             (Some(_), Some(_)) => {
                 vortex_panic!("Both binary operands cannot inherit extension metadata")
@@ -916,11 +917,15 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertGetField<'a> {
             source = get_item(name, source);
         }
 
-        // Plugin exporters can encode equal values differently, so an extension-storage read
-        // stays in DataFusion when the selected field needs a plugin exporter.
-        if reads_extension_storage && !ctx.session.arrow().exports_without_plugins(&field) {
+        // The input dtype check does not inspect extension storage. Reject a field from storage
+        // if its dtype is unsupported or a plugin could encode equal values differently.
+        if reads_extension_storage
+            && (ctx.arrow_dtype(&field)?.is_none()
+                || !ctx.session.arrow().exports_without_plugins(&field))
+        {
             return Ok(None);
         }
+
         Ok(Some(source))
     }
 }
@@ -1017,9 +1022,18 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertOctetLength {
             DataType::Dictionary(_, value) => value.as_ref(),
             data_type => data_type,
         };
-        if !data_type.is_binary() && !data_type.is_string() {
+        if !matches!(
+            data_type,
+            DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+        ) {
             return Ok(None);
         }
+
         let field = Field::new("", expr.return_type().clone(), expr.nullable());
         let Some(dtype) = ctx.arrow_dtype(&field)? else {
             return Ok(None);

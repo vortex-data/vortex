@@ -58,6 +58,7 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use crate::EmptyMetadata;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::ExtensionArray;
@@ -65,38 +66,31 @@ mod tests {
     use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::dtype::Nullability;
-    use crate::dtype::extension::ExtDTypeRef;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::dtype::extension::ExtDType;
+    use crate::extension::tests::Opaque;
     use crate::scalar::Scalar;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
-    fn timestamp(nullability: Nullability) -> ExtDTypeRef {
-        Timestamp::new(TimeUnit::Milliseconds, nullability).erased()
-    }
-
-    /// Null timestamps take the fill timestamp, and the result has the fill's nullability.
+    /// Null extension values take the fill values, and the result has the fill's nullability.
     #[rstest]
     #[case::non_nullable_fill(Nullability::NonNullable)]
     #[case::nullable_fill(Nullability::Nullable)]
-    fn fill_null_timestamps(#[case] nullability: Nullability) -> VortexResult<()> {
+    fn fill_null_extension_values(#[case] nullability: Nullability) -> VortexResult<()> {
         let input = ExtensionArray::new(
-            timestamp(Nullability::Nullable),
+            ExtDType::<Opaque>::try_new(EmptyMetadata, Nullability::Nullable)?.erased(),
             PrimitiveArray::from_option_iter([Some(10i64), None, Some(30), None]).into_array(),
         )
         .into_array();
-        let fill = Scalar::extension_ref(
-            timestamp(nullability),
-            Scalar::primitive(99i64, nullability),
-        );
+        let dtype = ExtDType::<Opaque>::try_new(EmptyMetadata, nullability)?.erased();
+        let fill = Scalar::extension_ref(dtype.clone(), Scalar::primitive(99i64, nullability));
 
         let mut ctx = SESSION.create_execution_ctx();
         let result = input.fill_null(fill)?;
 
         let expected = ExtensionArray::new(
-            timestamp(nullability),
+            dtype,
             PrimitiveArray::new(buffer![10i64, 99, 30, 99], Validity::from(nullability))
                 .into_array(),
         );

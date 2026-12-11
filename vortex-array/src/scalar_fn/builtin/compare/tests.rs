@@ -16,8 +16,6 @@ use vortex_session::VortexSession;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
-use crate::aggregate_fn::fns::is_constant::is_constant;
-use crate::aggregate_fn::fns::is_constant::supports_is_constant;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
@@ -43,10 +41,7 @@ use crate::dtype::FieldName;
 use crate::dtype::FieldNames;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
-use crate::extension::datetime::Time;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
-use crate::extension::datetime::TimestampOptions;
+use crate::extension::tests::extension_dtype;
 use crate::memory::MemorySessionExt;
 use crate::memory::test_allocator::counting_allocator;
 use crate::proto::expr as pb;
@@ -58,11 +53,10 @@ use crate::scalar_fn::builtin::compare::Compare;
 use crate::scalar_fn::builtin::compare::CompareOptions;
 use crate::scalar_fn::builtin::compare::comparable;
 use crate::scalar_fn::builtin::compare::scalar_cmp;
+use crate::scalar_fn::builtin::fill_null::FillNull;
 use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 use crate::scalar_fn::builtin::operators::FloatOrder;
-use crate::test_harness::ExpectedOutcome;
-use crate::test_harness::assert_execution_paths;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -409,35 +403,6 @@ fn struct_compare_mixed_binary_encodings() {
     assert_arrays_eq!(result, expected, &mut ctx);
 }
 
-/// Regression test: `scalar_cmp` must error when comparing scalars with incompatible
-/// extension types (e.g., timestamps with different time units) rather than silently
-/// returning a wrong result.
-#[test]
-fn scalar_cmp_incompatible_extension_types_errors() {
-    let ms_scalar = Scalar::extension::<Timestamp>(
-        TimestampOptions {
-            unit: TimeUnit::Milliseconds,
-            tz: None,
-        },
-        Scalar::from(1704067200000i64),
-    );
-    let s_scalar = Scalar::extension::<Timestamp>(
-        TimestampOptions {
-            unit: TimeUnit::Seconds,
-            tz: None,
-        },
-        Scalar::from(1704067200i64),
-    );
-
-    // Ordering comparisons must error on incompatible types.
-    assert!(scalar_cmp(&ms_scalar, &s_scalar, CompareOperator::Gt).is_err());
-    assert!(scalar_cmp(&ms_scalar, &s_scalar, CompareOperator::Lt).is_err());
-    assert!(scalar_cmp(&ms_scalar, &s_scalar, CompareOperator::Gte).is_err());
-    assert!(scalar_cmp(&ms_scalar, &s_scalar, CompareOperator::Lte).is_err());
-    assert!(scalar_cmp(&ms_scalar, &s_scalar, CompareOperator::Eq).is_err());
-    assert!(scalar_cmp(&ms_scalar, &s_scalar, CompareOperator::NotEq).is_err());
-}
-
 #[test]
 fn test_empty_list() {
     let ctx = &mut SESSION.create_execution_ctx();
@@ -744,109 +709,6 @@ fn decimal_compare_wide_scalar() -> VortexResult<()> {
     Ok(())
 }
 
-/// Extension arrays compare through their storage values.
-#[test]
-fn extension_timestamp_compare() {
-    let mut ctx = SESSION.create_execution_ctx();
-    let ext_dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased();
-    let lhs = ExtensionArray::new(ext_dtype.clone(), buffer![1000i64, 2000, 3000].into_array())
-        .into_array();
-    let rhs =
-        ExtensionArray::new(ext_dtype, buffer![1500i64, 2000, 2500].into_array()).into_array();
-
-    let result = execute_compare_test(lhs.clone(), rhs.clone(), CompareOperator::Lt);
-    assert_arrays_eq!(result, BoolArray::from_iter([true, false, false]), &mut ctx);
-
-    let result = execute_compare_test(lhs, rhs, CompareOperator::Eq);
-    assert_arrays_eq!(result, BoolArray::from_iter([false, true, false]), &mut ctx);
-}
-
-#[rstest]
-#[case::storage(DType::Primitive(PType::I64, Nullability::Nullable))]
-#[case::different_unit(DType::Extension(
-    Timestamp::new(TimeUnit::Nanoseconds, Nullability::Nullable).erased()
-))]
-#[case::different_extension(DType::Extension(
-    Time::new(TimeUnit::Microseconds, Nullability::Nullable).erased()
-))]
-#[case::different_time_zone(DType::Extension(
-    Timestamp::new_with_tz(TimeUnit::Milliseconds, Some("UTC".into()), Nullability::Nullable).erased()
-))]
-fn test_extension_comparison_rejects_mismatched_dtypes_at_binding(
-    #[case] rhs_dtype: DType,
-    #[values(false, true)] swapped: bool,
-) -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let lhs = ExtensionArray::new(
-        Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
-        buffer![1600i64, 1400].into_array(),
-    )
-    .into_array();
-    let scalar = Scalar::try_new(rhs_dtype, Some(1500i64.into()))?;
-    let rhs = ConstantArray::new(scalar, lhs.len()).into_array();
-    let inputs = if swapped { [rhs, lhs] } else { [lhs, rhs] };
-
-    assert_execution_paths(
-        &inputs,
-        |inputs| {
-            let error = inputs[0]
-                .compare(
-                    inputs[1].clone(),
-                    CompareOperator::Lt,
-                    CompareMode::TOTAL_ORDER,
-                )
-                .expect_err("mismatched comparison dtypes must be rejected while binding");
-
-            Err(error)
-        },
-        ExpectedOutcome::Error,
-        &mut ctx,
-    );
-
-    Ok(())
-}
-
-#[rstest]
-#[case::equal(CompareOperator::Eq, [Some(false), Some(true), Some(false), None])]
-#[case::not_equal(CompareOperator::NotEq, [Some(true), Some(false), Some(true), None])]
-#[case::less(CompareOperator::Lt, [Some(false), Some(false), Some(true), None])]
-#[case::less_equal(CompareOperator::Lte, [Some(false), Some(true), Some(true), None])]
-#[case::greater(CompareOperator::Gt, [Some(true), Some(false), Some(false), None])]
-#[case::greater_equal(CompareOperator::Gte, [Some(true), Some(true), Some(false), None])]
-fn test_extension_comparison_preserves_paths_and_nulls(
-    #[case] operator: CompareOperator,
-    #[case] expected: [Option<bool>; 4],
-) -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
-    let lhs = ExtensionArray::new(
-        dtype,
-        PrimitiveArray::from_option_iter([Some(1600i64), Some(1500), Some(1400), None])
-            .into_array(),
-    )
-    .into_array();
-    let rhs = ConstantArray::new(
-        Scalar::extension::<Timestamp>(
-            TimestampOptions {
-                unit: TimeUnit::Milliseconds,
-                tz: None,
-            },
-            Scalar::from(1500i64),
-        ),
-        lhs.len(),
-    )
-    .into_array();
-
-    assert_execution_paths(
-        &[lhs, rhs],
-        |inputs| inputs[0].compare(inputs[1].clone(), operator, CompareMode::TOTAL_ORDER),
-        ExpectedOutcome::Array(BoolArray::from_iter(expected).into_array()),
-        &mut ctx,
-    );
-
-    Ok(())
-}
-
 #[rstest]
 #[case::empty(0)]
 #[case::null(2)]
@@ -854,7 +716,7 @@ fn test_extension_comparison_checks_dtypes_before_fast_paths(
     #[case] len: usize,
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
+    let dtype = extension_dtype(vec![], DType::Primitive(PType::I64, Nullability::Nullable))?;
     let lhs = ExtensionArray::new(
         dtype,
         ConstantArray::new(Scalar::primitive(1000i64, Nullability::Nullable), len).into_array(),
@@ -880,9 +742,36 @@ fn test_extension_comparison_checks_dtypes_before_fast_paths(
     Ok(())
 }
 
+/// An operand that is null once executed decides the comparison, so the other operand, which
+/// fails here, is not executed. The expression optimizer folds the same comparison to null.
 #[test]
-fn test_null_scalar_comparison_requires_matching_dtypes() {
-    let dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
+fn compare_with_lazy_null_operand_is_null() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = BoolArray::from_iter([None::<bool>]).into_array();
+    // A fill that is not a constant fails when it executes.
+    let failing = FillNull::try_new(values.clone(), values)?.into_array();
+    let null = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 1);
+    let lazy_null = Compare::try_new(
+        ConstantArray::new(false, 1).into_array(),
+        null.into_array(),
+        CompareOperator::Lt,
+        CompareMode::TOTAL_ORDER,
+    )?;
+
+    let result = Compare::try_new(
+        failing,
+        lazy_null.into_array(),
+        CompareOperator::Gte,
+        CompareMode::TOTAL_ORDER,
+    )?;
+
+    assert_arrays_eq!(result, BoolArray::from_iter([None::<bool>]), &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_null_scalar_comparison_requires_matching_dtypes() -> VortexResult<()> {
+    let dtype = extension_dtype(vec![], DType::Primitive(PType::I64, Nullability::Nullable))?;
 
     assert!(
         scalar_cmp(
@@ -892,6 +781,7 @@ fn test_null_scalar_comparison_requires_matching_dtypes() {
         )
         .is_err()
     );
+    Ok(())
 }
 
 /// Struct fields containing nulls order null-first, matching `Scalar` comparison semantics;
@@ -1869,11 +1759,6 @@ fn fixed_size_binary_compare_nested() -> VortexResult<()> {
         &mut ctx
     );
 
-    // Fixed-size list of fixed-size binary values exercises nested compare and `is_constant`.
-    let elements = FixedSizeBinaryArray::from_iter([b"aa", b"bb", b"aa", b"bb"], 2).into_array();
-    let fsl = FixedSizeListArray::try_new(elements, 2, Validity::NonNullable, 2)?.into_array();
-    assert!(is_constant(&fsl, &mut ctx)?);
-
     Ok(())
 }
 
@@ -1897,9 +1782,6 @@ fn comparable_fixed_size_binary() -> VortexResult<()> {
     assert!(comparable(&fsl_fsb));
     assert!(comparable(&struct_fsb));
     assert!(comparable(&map_fsb));
-    assert!(supports_is_constant(&fsl_fsb));
-    assert!(supports_is_constant(&list_fsb));
-    assert!(supports_is_constant(&map_fsb));
 
     let opts = CompareOptions::from(CompareOperator::Lt);
     assert!(Compare.supports(&|_, _| false, &opts, &[fsb.clone(), fsb.as_nullable()]));

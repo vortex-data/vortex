@@ -5,7 +5,6 @@ use std::fmt::Debug;
 use std::hash::Hash;
 use std::ops::Range;
 
-use fearless_simd::Level;
 use fearless_simd::Simd;
 use fearless_simd::dispatch;
 use fearless_simd_macros::simd;
@@ -15,6 +14,7 @@ use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
+use vortex_buffer::simd_level;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect as _;
 use vortex_error::VortexResult;
@@ -42,6 +42,8 @@ use crate::arrays::piecewise_sequence::constant_unsigned_usize;
 use crate::arrays::piecewise_sequence::contiguous_runs;
 use crate::arrays::piecewise_sequence::maybe_contiguous_slices;
 use crate::arrays::primitive::PrimitiveArrayExt;
+#[cfg(debug_assertions)]
+use crate::arrays::primitive::integer_is_strict_sorted;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::IntegerPType;
@@ -340,9 +342,8 @@ impl Patches {
 
             #[cfg(debug_assertions)]
             {
-                use crate::aggregate_fn::fns::is_sorted::is_strict_sorted;
                 assert!(
-                    is_strict_sorted(&indices, ctx).unwrap_or(false),
+                    integer_is_strict_sorted(&indices, ctx).unwrap_or(false),
                     "Patch indices must be strictly increasing"
                 );
             }
@@ -1640,7 +1641,7 @@ fn rank_patches_in_mask_bitmap<T: IntegerPType>(
     kept_patches: &mut BitBufferMut,
 ) -> VortexResult<()> {
     // Compile scalar population counts with the CPU's features, including POPCNT on x86.
-    dispatch!(Level::new(), simd => {
+    dispatch!(simd_level(), simd => {
         rank_patches_in_mask_bitmap_simd(
             simd, patch_indices, offset, mask, new_patch_indices, kept_patches,
         )

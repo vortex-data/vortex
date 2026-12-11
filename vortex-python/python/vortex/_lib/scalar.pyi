@@ -52,7 +52,7 @@ class Utf8Scalar:
     def as_py(self) -> str | None: ...
 
 @final
-class BinaryScalar:
+class BinaryScalar(Scalar):
     def as_py(self) -> bytes | None: ...
 
 @final

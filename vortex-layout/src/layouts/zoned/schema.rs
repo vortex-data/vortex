@@ -7,25 +7,16 @@ use std::sync::Arc;
 
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::dtype::DType;
-use vortex_array::dtype::Nullability;
-use vortex_array::dtype::StructFields;
 use vortex_array::proto::expr as pb;
-use vortex_array::stats::Stat;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
-use vortex_expr::Expression;
-use vortex_expr::cast;
-use vortex_expr::get_item;
-use vortex_expr::pack;
-use vortex_expr::root;
+pub(crate) use vortex_scan::execution::zone_map::aggregate_state_dtype;
 use vortex_session::VortexSession;
-
-pub const MAX_IS_TRUNCATED: &str = "max_is_truncated";
-pub const MIN_IS_TRUNCATED: &str = "min_is_truncated";
 
 /// Resolve a stored aggregate spec, returning `Ok(None)` for an unknown aggregate ID when the
 /// session allows unknown plugins.
+///
+/// The built-in aggregates resolve even when the session does not register them.
 ///
 /// A `None` result means the zone map cannot be reconstructed for this aggregate, so callers
 /// should disable zoned pruning rather than fail the read.
@@ -35,7 +26,7 @@ fn aggregate_fn_from_spec(
 ) -> VortexResult<Option<AggregateFnRef>> {
     #[expect(clippy::disallowed_methods, reason = "interning a dynamic id")]
     let id = AggregateFnId::new(spec.id.as_str());
-    let aggregate_fn = AggregateFnRef::from_parts(id, spec.metadata(), session)?;
+    let aggregate_fn = vortex_aggregates::resolve_aggregate_fn(id, spec.metadata(), session)?;
     if aggregate_fn.is_none() && !session.allows_unknown() {
         vortex_bail!("unknown aggregate function id: {}", spec.id);
     }
@@ -50,55 +41,6 @@ pub(crate) fn unknown_aggregate_spec(id: &str) -> pb::AggregateFn {
         id: id.to_string(),
         metadata: None,
     }
-}
-
-/// Return the auxiliary stats-table schema for a zoned layout.
-pub(crate) fn aggregate_stats_table_dtype(
-    column_dtype: &DType,
-    aggregate_fns: &[AggregateFnRef],
-) -> DType {
-    DType::Struct(
-        StructFields::from_iter(aggregate_fns.iter().filter_map(|aggregate_fn| {
-            aggregate_state_dtype(column_dtype, aggregate_fn)
-                .map(|dtype| (aggregate_fn.to_string(), dtype.as_nullable()))
-        })),
-        Nullability::NonNullable,
-    )
-}
-
-pub(crate) fn legacy_stats_table_dtype(column_dtype: &DType, present_stats: &[Stat]) -> DType {
-    assert!(present_stats.is_sorted(), "Stats must be sorted");
-    DType::Struct(
-        StructFields::from_iter(
-            present_stats
-                .iter()
-                .filter_map(|stat| {
-                    stat.dtype(column_dtype)
-                        .or_else(|| {
-                            // Backward compat: older files may have stored stats (e.g. Sum)
-                            // for extension types by resolving through the storage dtype.
-                            if let DType::Extension(ext) = column_dtype {
-                                stat.dtype(ext.storage_dtype())
-                            } else {
-                                None
-                            }
-                        })
-                        .map(|dtype| (stat, dtype.as_nullable()))
-                })
-                .flat_map(|(stat, dtype)| match stat {
-                    Stat::Max => vec![
-                        (stat.name(), dtype),
-                        (MAX_IS_TRUNCATED, DType::Bool(Nullability::NonNullable)),
-                    ],
-                    Stat::Min => vec![
-                        (stat.name(), dtype),
-                        (MIN_IS_TRUNCATED, DType::Bool(Nullability::NonNullable)),
-                    ],
-                    _ => vec![(stat.name(), dtype)],
-                }),
-        ),
-        Nullability::NonNullable,
-    )
 }
 
 /// Serializes each live [`AggregateFnRef`] into a [`pb::AggregateFn`] for storage in zoned
@@ -138,64 +80,6 @@ pub(crate) fn try_aggregate_fns_from_specs(
         .map(|aggregate_fns| aggregate_fns.map(Arc::from))
 }
 
-pub(crate) fn aggregate_state_dtype(
-    column_dtype: &DType,
-    aggregate_fn: &AggregateFnRef,
-) -> Option<DType> {
-    aggregate_fn.state_dtype(column_dtype).or_else(|| {
-        if let DType::Extension(ext) = column_dtype {
-            aggregate_fn.state_dtype(ext.storage_dtype())
-        } else {
-            None
-        }
-    })
-}
-
-/// Converts a legacy stats table of `table_dtype`, holding `stats` of a `column_dtype` column, to
-/// the aggregate stats-table schema.
-///
-/// Returns the aggregate functions the converted table holds, in field order, and the expression
-/// over the legacy table producing it. A stat with no aggregate function, absent from the table,
-/// or stored with a dtype other than its aggregate's state, is left out: pruning only loses it.
-/// Truncation flags are dropped, as the legacy reader ignores them: a truncated max or min still
-/// bounds its zone.
-pub(crate) fn legacy_stats_to_aggregates(
-    column_dtype: &DType,
-    table_dtype: &DType,
-    stats: &[Stat],
-) -> (Arc<[AggregateFnRef]>, Expression) {
-    let fields = table_dtype.as_struct_fields_opt();
-    let mut aggregate_fns = Vec::with_capacity(stats.len());
-    let mut elements = Vec::with_capacity(stats.len());
-    for stat in stats {
-        let Some(aggregate_fn) = stat.aggregate_fn() else {
-            continue;
-        };
-        let Some(stored) = fields.and_then(|fields| fields.field(stat.name())) else {
-            continue;
-        };
-        let Some(state) = aggregate_state_dtype(column_dtype, &aggregate_fn) else {
-            continue;
-        };
-        let state = state.as_nullable();
-        if !stored.eq_ignore_nullability(&state) {
-            continue;
-        }
-        let value = get_item(stat.name(), root());
-        let value = if stored == state {
-            value
-        } else {
-            cast(value, state)
-        };
-        elements.push((aggregate_fn.to_string(), value));
-        aggregate_fns.push(aggregate_fn);
-    }
-    (
-        aggregate_fns.into(),
-        pack(elements, Nullability::NonNullable),
-    )
-}
-
 pub(crate) fn default_bounded_stat_max_bytes() -> std::num::NonZeroUsize {
     // SAFETY: 64 is non-zero.
     unsafe { std::num::NonZeroUsize::new_unchecked(64) }
@@ -205,20 +89,19 @@ pub(crate) fn default_bounded_stat_max_bytes() -> std::num::NonZeroUsize {
 mod tests {
     use std::sync::LazyLock;
 
+    use vortex_aggregates::max::Max;
+    use vortex_aggregates::min::Min;
+    use vortex_aggregates::sum::Sum;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
-    use vortex_array::aggregate_fn::fns::max::Max;
-    use vortex_array::aggregate_fn::fns::min::Min;
-    use vortex_array::aggregate_fn::fns::sum::Sum;
-    use vortex_array::dtype::DType;
-    use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
-    use vortex_array::extension::datetime::Date;
-    use vortex_array::extension::datetime::TimeUnit;
 
     use super::*;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex_temporal::initialize(&session);
+        session
+    });
 
     #[test]
     fn unknown_aggregate_errors_without_allow_unknown() {
@@ -227,67 +110,27 @@ mod tests {
     }
 
     #[test]
-    fn unknown_aggregate_is_none_with_allow_unknown() -> VortexResult<()> {
-        let session = VortexSession::empty();
-        session.allow_unknown();
-        let specs = [unknown_aggregate_spec("vortex.test.unknown")];
-        assert!(try_aggregate_fns_from_specs(&specs, &session)?.is_none());
+    fn builtin_aggregates_resolve_without_registration() -> VortexResult<()> {
+        // The empty session registers no built-in aggregates, as for a hand-built session.
+        let aggregate_fns = [
+            Min.bind(NumericalAggregateOpts::skip_nans()),
+            Max.bind(NumericalAggregateOpts::skip_nans()),
+            Sum.bind(NumericalAggregateOpts::skip_nans()),
+        ];
+        let specs = aggregate_specs_from_fns(&aggregate_fns)?;
+
+        let resolved = try_aggregate_fns_from_specs(&specs, &SESSION)?;
+        assert_eq!(resolved.as_deref(), Some(aggregate_fns.as_slice()));
         Ok(())
     }
 
     #[test]
-    fn stats_table_dtype_adds_truncation_flags() {
-        let dtype = legacy_stats_table_dtype(
-            &DType::Primitive(PType::I32, Nullability::NonNullable),
-            &[Stat::Max, Stat::Min, Stat::Sum],
-        );
-
-        assert_eq!(
-            dtype.as_struct_fields().names().as_ref(),
-            &[
-                Stat::Max.name(),
-                MAX_IS_TRUNCATED,
-                Stat::Min.name(),
-                MIN_IS_TRUNCATED,
-                Stat::Sum.name(),
-            ]
-        );
-    }
-
-    #[test]
-    fn stats_table_dtype_uses_storage_dtype_for_extensions() {
-        let dtype = DType::Extension(Date::new(TimeUnit::Days, Nullability::NonNullable).erased());
-        let stats_dtype = legacy_stats_table_dtype(&dtype, &[Stat::Max, Stat::Min]);
-
-        assert_eq!(
-            stats_dtype.as_struct_fields().names().as_ref(),
-            &[
-                Stat::Max.name(),
-                MAX_IS_TRUNCATED,
-                Stat::Min.name(),
-                MIN_IS_TRUNCATED,
-            ]
-        );
-    }
-
-    #[test]
-    fn aggregate_stats_table_dtype_uses_display_names() {
-        let dtype = aggregate_stats_table_dtype(
-            &DType::Primitive(PType::I32, Nullability::NonNullable),
-            &[
-                Max.bind(NumericalAggregateOpts::skip_nans()),
-                Min.bind(NumericalAggregateOpts::skip_nans()),
-                Sum.bind(NumericalAggregateOpts::skip_nans()),
-            ],
-        );
-
-        assert_eq!(
-            dtype.as_struct_fields().names().as_ref(),
-            &[
-                Max.bind(NumericalAggregateOpts::skip_nans()).to_string(),
-                Min.bind(NumericalAggregateOpts::skip_nans()).to_string(),
-                Sum.bind(NumericalAggregateOpts::skip_nans()).to_string(),
-            ]
-        );
+    fn unknown_aggregate_is_none_with_allow_unknown() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        vortex_temporal::initialize(&session);
+        session.allow_unknown();
+        let specs = [unknown_aggregate_spec("vortex.test.unknown")];
+        assert!(try_aggregate_fns_from_specs(&specs, &session)?.is_none());
+        Ok(())
     }
 }

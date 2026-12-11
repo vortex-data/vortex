@@ -17,6 +17,7 @@ use vortex_session::ArcSwapMap;
 use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
+use vortex_session::VortexSession;
 use vortex_session::registry::Id;
 
 use crate::ArrayRef;
@@ -85,6 +86,20 @@ impl ArraySession {
         }
     }
 
+    /// Probe `array`'s wire ID if a serializer is registered, returning `Ok(None)` when no
+    /// serializer is registered or when the plugin cannot serialize `array`.
+    pub(crate) fn serialized_id_if_registered(
+        &self,
+        array: &ArrayRef,
+        session: &VortexSession,
+    ) -> VortexResult<Option<ArrayId>> {
+        let Some(plugin) = self.serializer(&array.encoding_id()) else {
+            return Ok(None);
+        };
+
+        probe_plugin_serialized_id(&plugin, array, session)
+    }
+
     fn serializer(&self, id: &ArrayId) -> Option<ArrayPluginRef> {
         self.serializers.get(id)
     }
@@ -143,6 +158,21 @@ pub trait ArraySessionExt: SessionExt {
         self.get::<ArraySession>()
     }
 
+    /// Resolve the wire ID that [`Self::array_serialize`] would choose for `array`.
+    ///
+    /// Returns `Ok(None)` when the registered plugin cannot serialize `array`, and returns an
+    /// error when no serializer is registered for `array.encoding_id()`.
+    fn array_serialized_id(&self, array: &ArrayRef) -> VortexResult<Option<ArrayId>> {
+        let Some(plugin) = self.arrays().serializer(&array.encoding_id()) else {
+            vortex_bail!(
+                "Array {} is not registered for serialization",
+                array.encoding_id()
+            );
+        };
+
+        probe_plugin_serialized_id(&plugin, array, &self.session())
+    }
+
     /// Serialize an array using a plugin from the registry.
     fn array_serialize(&self, array: &ArrayRef) -> VortexResult<Option<ArraySerialization>> {
         let Some(plugin) = self.arrays().serializer(&array.encoding_id()) else {
@@ -166,6 +196,25 @@ pub trait ArraySessionExt: SessionExt {
 }
 
 impl<S: SessionExt> ArraySessionExt for S {}
+
+fn probe_plugin_serialized_id(
+    plugin: &ArrayPluginRef,
+    array: &ArrayRef,
+    session: &VortexSession,
+) -> VortexResult<Option<ArrayId>> {
+    let Some(serialized_id) = plugin.serialized_id(array, session)? else {
+        return Ok(None);
+    };
+
+    vortex_ensure!(
+        plugin.write_ids().contains(&serialized_id),
+        "array serializer {} produced undeclared serialized ID {}",
+        array.encoding_id(),
+        serialized_id,
+    );
+
+    Ok(Some(serialized_id))
+}
 
 /// Registers an array encoding or scalar function with every session registry it needs, so a
 /// session can both deserialize it and execute it.

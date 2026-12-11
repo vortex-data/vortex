@@ -163,7 +163,7 @@ fn generate_gpu_array_with_len(
     match kind {
         GpuEncodingKind::Dict => {
             let dtype = arbitrary_gpu_primitive_dtype(u)?;
-            Ok(ArbitraryDictArray::with_dtype(u, &dtype, Some(len))?
+            Ok(ArbitraryDictArray::with_dtype(u, &dtype, Some(len), &[])?
                 .0
                 .into_array())
         }
@@ -424,8 +424,9 @@ fn arbitrary_gpu_source_array(u: &mut Unstructured<'_>, len: usize) -> Result<Ar
     Ok(ArbitraryArray::arbitrary_with_config(
         u,
         &ArbitraryArrayConfig {
-            dtype: Some(dtype),
+            dtype,
             len: len..=len,
+            ext_generators: &[],
         },
     )?
     .0)
@@ -456,8 +457,9 @@ fn arbitrary_dict_with_garbage_null_codes(
     let values = ArbitraryArray::arbitrary_with_config(
         u,
         &ArbitraryArrayConfig {
-            dtype: Some(dtype),
+            dtype,
             len: values_len..=values_len,
+            ext_generators: &[],
         },
     )?
     .0;

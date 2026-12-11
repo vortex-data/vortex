@@ -113,6 +113,7 @@ mod canonical;
 mod columnar;
 pub mod compute;
 pub mod display;
+mod drop_guard;
 pub mod dtype;
 mod executor;
 pub mod expr;
@@ -128,7 +129,8 @@ pub mod memory;
 mod metadata;
 pub mod normalize;
 pub mod optimizer;
-mod partial_ord;
+#[doc(hidden)]
+pub mod partial_ord;
 pub mod patches;
 pub mod proto;
 pub mod scalar;

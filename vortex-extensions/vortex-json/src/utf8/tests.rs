@@ -6,6 +6,7 @@ use std::error::Error;
 use hegel::TestCase;
 use hegel::generators as gs;
 use hegel::generators::Generator;
+use hegel::generators::PrintableGenerator;
 use prost::encoding::uint64;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -73,7 +74,7 @@ fn check_preserves_text(utf8: ArrayRef) -> VortexResult<()> {
 ///
 /// The nested documents go deeper than the default recursion limit of `serde_json`, which is 128,
 /// and their number is outside the `f64` range. Validation must accept both.
-fn json_documents() -> impl Generator<String> {
+fn json_documents() -> impl PrintableGenerator<String> {
     hegel::one_of!(
         gs::sampled_from(&["null", "true", "false", "[]", "{}"]).map(str::to_owned),
         gs::integers::<i64>().map(|value| value.to_string()),
@@ -88,7 +89,7 @@ fn json_documents() -> impl Generator<String> {
     )
 }
 
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
 fn test_json_text_preserves_text(tc: TestCase) {
     let nullable = tc.draw(gs::booleans());
     let text = if nullable {
@@ -102,7 +103,7 @@ fn test_json_text_preserves_text(tc: TestCase) {
     check_preserves_text(text.into_array()).vortex_expect("JSON conversions preserve text");
 }
 
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
 // The three-byte character starts at byte 63 and straddles the 64-byte quote limit.
 #[hegel::explicit_test_case(malformed = format!("\"{}雪\" false", "a".repeat(62)))]
 fn test_json_text_rejects_invalid_json(tc: TestCase) {
@@ -169,7 +170,7 @@ fn check_rejects_invalid_json(malformed: &str) -> VortexResult<()> {
     Ok(())
 }
 
-#[hegel::test(test_cases = 50, print_blob = true)]
+#[vortex_hegel::test(test_cases = 50, print_blob = true)]
 fn test_json_text_rejects_wrong_input_dtype(tc: TestCase) {
     let nullability = Nullability::from(tc.draw(gs::booleans()));
     let json = ExtDType::<Json>::try_new(EmptyMetadata, nullability)
@@ -199,7 +200,7 @@ fn test_json_text_rejects_wrong_input_dtype(tc: TestCase) {
     );
 }
 
-#[hegel::test(test_cases = 50, print_blob = true)]
+#[vortex_hegel::test(test_cases = 50, print_blob = true)]
 fn test_json_text_proto_round_trip(tc: TestCase) {
     let unknown_value = tc.draw(gs::integers::<u64>());
 
@@ -261,7 +262,7 @@ fn check_proto_round_trip(unknown_value: u64) -> VortexResult<()> {
     Ok(())
 }
 
-#[hegel::test(test_cases = 50, print_blob = true)]
+#[vortex_hegel::test(test_cases = 50, print_blob = true)]
 #[hegel::explicit_test_case(
     document = "true".to_owned(),
     nullable = false,
@@ -377,7 +378,7 @@ fn check_round_trip_result(
     Ok(())
 }
 
-#[hegel::test(test_cases = 50, print_blob = true)]
+#[vortex_hegel::test(test_cases = 50, print_blob = true)]
 fn test_json_text_dictionary(tc: TestCase) {
     let documents = [tc.draw(json_documents()), tc.draw(json_documents())];
     let extra_codes =

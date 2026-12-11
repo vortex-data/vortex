@@ -13,6 +13,7 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::mem::MaybeUninit;
 use std::ops::Deref;
 use std::ops::DerefMut;
@@ -28,6 +29,7 @@ use crate::array::ArrayDataRef;
 use crate::array::ArrayId;
 use crate::array::ArrayView;
 use crate::array::VTable;
+use crate::drop_guard::DropDepthGuard;
 use crate::dtype::DType;
 use crate::optimizer::OptimizedState;
 use crate::scalar::Scalar;
@@ -48,10 +50,95 @@ pub(crate) struct ArrayInner<D: ?Sized> {
     pub(crate) len: usize,
     pub(crate) encoding_id: ArrayId,
     pub(crate) dtype: DType,
-    pub(crate) slots: ArraySlots,
+    pub(crate) slots: Slots,
     pub(crate) stats: ArrayStats,
     pub(crate) optimized: OptimizedState,
     pub(crate) data: D, // must be last for unsized coercion
+}
+
+/// The children of an array node, in slot order.
+///
+/// Drops iteratively, so a lazy tree deeper than the thread's stack allows, such as a chain of
+/// thousands of nested scalar functions, still drops. A child that another owner holds is left to
+/// that owner, so only uniquely held subtrees are walked here.
+#[derive(Clone, Default)]
+pub(crate) struct Slots(ManuallyDrop<ArraySlots>);
+
+impl Slots {
+    pub(crate) fn into_inner(self) -> ArraySlots {
+        let mut this = ManuallyDrop::new(self);
+
+        // SAFETY: `this` is never used again and its drop does not run, so the slots are taken
+        // once and never dropped twice.
+        unsafe { ManuallyDrop::take(&mut this.0) }
+    }
+}
+
+impl From<ArraySlots> for Slots {
+    fn from(slots: ArraySlots) -> Self {
+        Self(ManuallyDrop::new(slots))
+    }
+}
+
+impl Deref for Slots {
+    type Target = ArraySlots;
+
+    fn deref(&self) -> &ArraySlots {
+        &self.0
+    }
+}
+
+impl DerefMut for Slots {
+    fn deref_mut(&mut self) -> &mut ArraySlots {
+        &mut self.0
+    }
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        // When no child has children of its own, the drop recurses at most one level. Then the
+        // depth guard is not necessary, and the common shapes, such as a struct of leaf columns,
+        // do not pay for it.
+        let has_grandchildren = self
+            .0
+            .iter()
+            .flatten()
+            .any(|child| child.slots().iter().any(Option::is_some));
+        if !has_grandchildren {
+            // SAFETY: the slots are dropped only here, and `self` is not used after its drop.
+            unsafe { ManuallyDrop::drop(&mut self.0) };
+            return;
+        }
+
+        match DropDepthGuard::enter() {
+            Some(_guard) => {
+                // SAFETY: the slots are dropped only here, and `self` is not used after its drop.
+                // The guard is held while the children drop.
+                unsafe { ManuallyDrop::drop(&mut self.0) };
+            }
+            None => {
+                // SAFETY: the slots are taken only here, and `self` is not used after its drop.
+                drop_iteratively(unsafe { ManuallyDrop::take(&mut self.0) });
+            }
+        }
+    }
+}
+
+/// Drops a subtree too deep to drop recursively, one node at a time.
+///
+/// Kept out of [`Slots::drop`], so the recursive drop of shallow trees does not pay for its
+/// stack frame.
+#[cold]
+#[inline(never)]
+fn drop_iteratively(mut to_drop: ArraySlots) {
+    while let Some(slot) = to_drop.pop() {
+        let Some(mut child) = slot else {
+            continue;
+        };
+        if let Some(mut grandchildren) = child.take_slots_if_unique() {
+            to_drop.append(&mut grandchildren);
+        }
+    }
 }
 
 /// Construction parameters for typed arrays.
@@ -226,7 +313,7 @@ impl<V: VTable> ArrayInner<ArrayData<V>> {
                     len,
                     encoding_id,
                     dtype,
-                    slots,
+                    slots: slots.into(),
                     stats,
                     optimized: OptimizedState::default(),
                     data: ArrayData { vtable, data },
@@ -432,13 +519,19 @@ impl<V: VTable> Array<V> {
                 dtype: store.dtype,
                 len: store.len,
                 data: store.data.data,
-                slots: store.slots,
+                slots: store.slots.into_inner(),
             }),
             Err(typed_arc) => Err(Self {
                 inner: ArrayRef::from_inner(typed_arc),
                 _phantom: PhantomData,
             }),
         }
+    }
+
+    pub(crate) unsafe fn try_data_mut(&mut self) -> Option<&mut V::TypedArrayData> {
+        let inner = unsafe { self.inner.inner_mut_unchecked::<V>() }?;
+        inner.stats = ArrayStats::default();
+        Some(&mut inner.data.data)
     }
 
     /// Replace the array's statistics set and return the same typed handle.
@@ -535,7 +628,9 @@ impl<V: VTable> Array<V> {
         self.inner.all_invalid(ctx)
     }
 
-    /// Returns the estimated physical bytes owned or referenced by this array tree.
+    /// Returns the total buffer payload length in this array tree, including all children.
+    ///
+    /// Metadata, type information and in-memory struct sizes are not included.
     pub fn nbytes(&self) -> u64 {
         self.inner.nbytes()
     }
@@ -630,6 +725,8 @@ impl<V: VTable> From<Array<V>> for ArrayRef {
 mod tests {
     use std::sync::LazyLock;
 
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use vortex_buffer::buffer;
     use vortex_session::VortexSession;
 
@@ -637,7 +734,12 @@ mod tests {
     use crate::VortexSessionExecute;
     use crate::arrays::Primitive;
     use crate::arrays::PrimitiveArray;
+    use crate::arrays::primitive::PrimitiveArrayExt;
+    use crate::arrays::primitive::integer_bounds;
     use crate::assert_arrays_eq;
+    use crate::stats::Precision;
+    use crate::stats::Stat;
+    use crate::stats::StatsProvider;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -652,6 +754,48 @@ mod tests {
         let rebuilt = Array::<Primitive>::try_from_parts(parts).unwrap();
 
         assert_arrays_eq!(rebuilt, expected, &mut ctx);
+    }
+
+    #[hegel::test]
+    fn buffer_mut_write(tc: TestCase) {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = gs::vecs(gs::optional(gs::integers::<i32>()));
+        let mut model: Vec<Option<i32>> = tc.draw(values.min_size(1).max_size(64));
+        let index = tc.draw(gs::integers::<usize>().max_value(model.len() - 1));
+        let value = tc.draw(gs::integers::<i32>());
+
+        let mut array = PrimitiveArray::from_option_iter(model.iter().copied());
+        let array_addr = array.as_array().addr();
+        let buffer_addr = array.buffer_handle().as_host().as_ptr();
+        let _ = integer_bounds(array.as_array(), &mut ctx).unwrap();
+
+        array.try_buffer_mut::<i32>().unwrap()[index] = value;
+        model[index] = model[index].map(|_| value);
+
+        assert_eq!(array.as_array().addr(), array_addr);
+        assert_eq!(array.buffer_handle().as_host().as_ptr(), buffer_addr);
+        assert_eq!(array.statistics().get(Stat::Min), Precision::Absent);
+        assert_eq!(
+            integer_bounds(array.as_array(), &mut ctx)
+                .unwrap()
+                .map(|bounds| i32::try_from(bounds.min).unwrap()),
+            model.iter().flatten().copied().min()
+        );
+        assert_arrays_eq!(array, PrimitiveArray::from_option_iter(model), &mut ctx);
+    }
+
+    #[test]
+    fn buffer_mut_requires_unique_array() {
+        let values = buffer![1i32, 2, 3];
+        let mut array = PrimitiveArray::new(values.clone(), Validity::NonNullable);
+        assert!(array.try_buffer_mut::<i32>().is_none());
+        drop(values);
+
+        let alias = array.clone();
+        assert!(array.try_buffer_mut::<i32>().is_none());
+        drop(alias);
+
+        assert!(array.try_buffer_mut::<i32>().is_some());
     }
 
     #[test]

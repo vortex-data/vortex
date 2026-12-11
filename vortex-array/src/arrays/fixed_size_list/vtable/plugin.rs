@@ -79,18 +79,13 @@ impl ArrayPlugin for FixedSizeList {
             vortex_bail!("Expected `DType::FixedSizeList`, got {:?}", dtype);
         };
 
-        let validity = {
-            if children.len() > 2 {
-                vortex_bail!("`FixedSizeList::build` method expected 1 or 2 children")
-            }
-
-            if children.len() == 2 {
-                let validity = children.get(1, &Validity::DTYPE, len)?;
-                Validity::Array(validity)
-            } else {
-                debug_assert_eq!(children.len(), 1);
-                Validity::from(dtype.nullability())
-            }
+        let validity = if children.len() == 1 {
+            Validity::from(dtype.nullability())
+        } else if children.len() == 2 {
+            let validity = children.get(1, &Validity::DTYPE, len)?;
+            Validity::Array(validity)
+        } else {
+            vortex_bail!("expected 1 or 2 children, got {}", children.len());
         };
 
         let num_elements = len.checked_mul(*list_size as usize).ok_or_else(|| {

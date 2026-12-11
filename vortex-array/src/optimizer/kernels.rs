@@ -461,6 +461,9 @@ impl ArrayKernels {
     ///
     /// If functions have already been registered for the same pair, these functions are appended
     /// after them.
+    ///
+    /// Registers execution functions only; use [`Self::register_execute_parent_kernel`] to also
+    /// declare dtype support.
     pub fn register_execute_parent(&self, parent: Id, child: Id, fns: &[ExecuteParentFn]) {
         let kernels: Vec<ExecuteParentKernelRef> = fns
             .iter()
@@ -575,11 +578,9 @@ impl ArrayKernels {
 
     /// Returns whether `parent` can execute children of these dtypes, one per slot.
     ///
-    /// Every support declaration lives in one map on the session, keyed by parent id, and is
-    /// registered with the execution it describes: an execute-parent kernel's with
-    /// [`Self::register_execute_parent_kernel`], and a scalar function's own with
-    /// [`Self::register_scalar_fn`]. The children are supported if any declaration for the
-    /// parent says so.
+    /// Returns `true` if any declaration for the parent accepts these dtypes. Register declarations
+    /// through [`Self::register_execute_parent_kernel`] or [`Self::register_scalar_fn`]. Execution
+    /// can still fail on specific values, for example when a cast overflows.
     ///
     /// `parent` is anything that converts into its vtable and data, without children: a bound
     /// scalar function, which is the `ScalarFn` encoding bound to it, or an existing array. So
@@ -768,8 +769,7 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability::NonNullable;
     use crate::dtype::PType;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::extension::tests::extension_dtype_with_id;
     use crate::kernel::SupportsFn;
     use crate::scalar_fn::Arity;
     use crate::scalar_fn::ChildName;
@@ -804,11 +804,16 @@ mod tests {
         assert!(kernels.supports(&existing, slice::from_ref(&i32)));
         // Nothing declares a cast from i32 to Utf8.
         assert!(!kernels.supports(&Cast.bind(utf8), slice::from_ref(&i32)));
-        // Core casts do not reinterpret values between temporal units.
-        let timestamp = |unit| DType::Extension(Timestamp::new(unit, NonNullable).erased());
+        // Core casts do not reinterpret values between extension types.
+        let generic_extension = |id| {
+            DType::Extension(
+                extension_dtype_with_id(id, vec![], DType::Primitive(PType::I64, NonNullable))
+                    .expect("build generic extension dtype"),
+            )
+        };
         assert!(!kernels.supports(
-            &Cast.bind(timestamp(TimeUnit::Nanoseconds)),
-            &[timestamp(TimeUnit::Milliseconds)]
+            &Cast.bind(generic_extension("test.target")),
+            &[generic_extension("test.source")]
         ));
         // FixedSizeBinary only casts to the same width, not to i32.
         assert!(!kernels.supports(&Cast.bind(i32), &[DType::FixedSizeBinary(16, NonNullable)]));

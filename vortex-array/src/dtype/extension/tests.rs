@@ -13,28 +13,32 @@ use rstest::rstest;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use super::ExtDType;
-use super::ExtDTypePlugin;
-use super::ExtDTypeRef;
 use super::ExtId;
+use super::ExtPlugin;
 use super::ExtVTable;
 use super::ForeignExtDType;
+use crate::ArrayDeserialization;
+use crate::ArrayPlugin;
+use crate::ArrayRef;
 use crate::IntoArray;
+use crate::VortexSessionExecute;
 use crate::arrays::ConstantArray;
 use crate::arrays::ExtensionArray;
+use crate::arrays::Masked;
+use crate::arrays::MaskedArray;
+use crate::arrays::PrimitiveArray;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::Nullability::NonNullable;
 use crate::dtype::Nullability::Nullable;
 use crate::dtype::PType;
-use crate::extension::datetime::Date;
-use crate::extension::datetime::Time;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
+use crate::validity::Validity;
 
 /// The number of times [`CountingValidator::validate_metadata`] ran.
 static VALIDATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -118,7 +122,7 @@ fn test_nullability_changes_do_not_validate_again() -> VortexResult<()> {
         }
 
         assert_eq!(VALIDATIONS.load(Ordering::Relaxed), 1);
-        assert_eq!(DECLARATIONS.load(Ordering::Relaxed), 3);
+        assert_eq!(DECLARATIONS.load(Ordering::Relaxed), 1);
 
         VALIDATIONS.store(0, Ordering::Relaxed);
         DECLARATIONS.store(0, Ordering::Relaxed);
@@ -139,6 +143,9 @@ fn test_nullability_changes_do_not_validate_again() -> VortexResult<()> {
 
 /// An extension type that declares the storage dtype that its vtable holds. A read keeps that
 /// declaration whatever the stored storage dtype is.
+///
+/// Nullable `i32` metadata makes the extension nullable-only even though its storage can be
+/// non-nullable.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct DeclaredStorage(DType);
 
@@ -170,6 +177,10 @@ impl ExtVTable for DeclaredStorage {
 
     fn storage_dtype(metadata: &Self::Metadata) -> DType {
         metadata.clone()
+    }
+
+    fn allows_non_nullable(metadata: &Self::Metadata) -> bool {
+        !matches!(metadata, DType::Primitive(PType::I32, Nullable))
     }
 
     fn unpack_native<'a>(
@@ -207,33 +218,6 @@ fn test_read_of_storage_without_non_nullable_form(#[case] declared: DType, #[cas
     assert!(result.is_err_and(|error| error.to_string().contains(expected)));
 }
 
-/// [`ExtDType::try_with_vtable`] validates the metadata before it asks for the storage
-/// declaration, so a time unit that [`Date`] or [`Time`] does not support returns an error
-/// instead of a panic.
-#[rstest]
-#[case::date_seconds(
-    Date::try_new(TimeUnit::Seconds, NonNullable).map(ExtDType::erased),
-    "Date time unit must be days or milliseconds, got s"
-)]
-#[case::date_microseconds(
-    Date::try_new(TimeUnit::Microseconds, NonNullable).map(ExtDType::erased),
-    "Date time unit must be days or milliseconds, got µs"
-)]
-#[case::date_nanoseconds(
-    Date::try_new(TimeUnit::Nanoseconds, NonNullable).map(ExtDType::erased),
-    "Date time unit must be days or milliseconds, got ns"
-)]
-#[case::time_days(
-    Time::try_new(TimeUnit::Days, NonNullable).map(ExtDType::erased),
-    "Time time unit must be finer than days, got days"
-)]
-fn test_unsupported_time_unit_returns_error(
-    #[case] result: VortexResult<ExtDTypeRef>,
-    #[case] expected: &str,
-) {
-    assert!(result.is_err_and(|error| error.to_string().contains(expected)));
-}
-
 /// Foreign metadata normalizes outer nullability and preserves nested nullability, so equality
 /// and hashing that ignore nullability still distinguish different nested storage declarations.
 #[rstest]
@@ -263,43 +247,6 @@ fn test_foreign_dtype_ignores_only_top_level_nullability(
     }
 
     Ok(())
-}
-
-#[rstest]
-#[case::compact(false)]
-#[case::pretty(true)]
-fn test_debug_preserves_metadata(#[case] pretty: bool) -> VortexResult<()> {
-    let dtype =
-        Timestamp::try_new_with_tz(TimeUnit::Milliseconds, Some("UTC".into()), Nullable)?.erased();
-    let output = if pretty {
-        format!("{dtype:#?}")
-    } else {
-        format!("{dtype:?}")
-    };
-
-    assert!(output.starts_with("ExtDType {"), "{output}");
-    assert!(output.contains("metadata: TimestampOptions {"), "{output}");
-    assert!(output.contains("unit: Milliseconds"), "{output}");
-    assert_eq!(
-        output.contains("metadata: TimestampOptions {\n"),
-        pretty,
-        "{output}"
-    );
-    assert_eq!(output.matches("UTC").count(), 1, "{output}");
-
-    Ok(())
-}
-
-#[test]
-fn storage_construction_validates_before_declaration() {
-    let storage = DType::Primitive(PType::I32, NonNullable);
-    let error = ExtDType::<Date>::try_from_storage(TimeUnit::Seconds, storage)
-        .expect_err("Date rejects seconds before requesting its storage declaration");
-    assert!(
-        error
-            .to_string()
-            .contains("Date time unit must be days or milliseconds")
-    );
 }
 
 /// Null storage supports nullable construction and rejects non-nullable requests without panicking.
@@ -339,5 +286,77 @@ fn null_elements_allow_non_nullable_list_storage() -> VortexResult<()> {
         &DType::list(DType::Null, NonNullable)
     );
 
+    Ok(())
+}
+
+#[test]
+fn test_nullable_only_metadata_construction_and_reconstruction() -> VortexResult<()> {
+    let metadata = DType::Primitive(PType::I32, Nullable);
+    let vtable = DeclaredStorage(metadata.clone());
+    let dtype = ExtDType::try_with_vtable(vtable.clone(), metadata.clone(), Nullable)?.erased();
+    assert_eq!(dtype, vtable.deserialize(&[], metadata.clone())?);
+    assert!(DType::Extension(dtype).try_as_nonnullable().is_none());
+
+    let constructed = ExtDType::try_with_vtable(vtable.clone(), metadata.clone(), NonNullable);
+    assert!(constructed.is_err_and(|err| err.to_string().contains("must be nullable")));
+
+    let reconstructed = vtable.deserialize(&[], metadata.as_nonnullable());
+    assert!(reconstructed.is_err_and(|err| err.to_string().contains("must be nullable")));
+    Ok(())
+}
+
+#[test]
+#[should_panic(expected = "must be nullable")]
+fn test_nullable_only_metadata_rejects_nullability_change() {
+    let metadata = DType::Primitive(PType::I32, Nullable);
+    let dtype = ExtDType::try_with_vtable(DeclaredStorage(metadata.clone()), metadata, Nullable)
+        .vortex_expect("nullable i32 metadata permits nullable storage");
+    DType::Extension(dtype.erased()).as_nonnullable();
+}
+
+#[test]
+fn test_foreign_dtype_cannot_narrow() -> VortexResult<()> {
+    static ID: CachedId = CachedId::new("test.foreign");
+    let storage = DType::Primitive(PType::I32, NonNullable);
+    let dtype = DType::Extension(ForeignExtDType::from_parts(*ID, vec![1], storage)?);
+
+    assert_eq!(dtype.try_as_nonnullable().as_ref(), Some(&dtype));
+    assert!(dtype.as_nullable().try_as_nonnullable().is_none());
+    Ok(())
+}
+
+#[test]
+#[should_panic(expected = "must be nullable")]
+fn test_foreign_dtype_rejects_unchecked_narrowing() {
+    static ID: CachedId = CachedId::new("test.foreign");
+    let storage = DType::Primitive(PType::I32, Nullable);
+    let dtype = ForeignExtDType::from_parts(*ID, vec![], storage)
+        .vortex_expect("foreign dtype preserves stored nullability");
+    dtype.with_nullability(NonNullable);
+}
+
+#[test]
+fn test_masked_wire_rejects_nullable_only_child() -> VortexResult<()> {
+    let metadata = DType::Primitive(PType::I32, Nullable);
+    let dtype =
+        ExtDType::try_with_vtable(DeclaredStorage(metadata.clone()), metadata, Nullable)?.erased();
+    let storage = PrimitiveArray::from_option_iter(Vec::<Option<i32>>::new()).into_array();
+    let child = ExtensionArray::try_new(dtype, storage)?.into_array();
+    let session = VortexSession::empty();
+    let masked = MaskedArray::try_new(
+        child.clone(),
+        Validity::AllValid,
+        &mut session.create_execution_ctx(),
+    )?
+    .into_array();
+
+    let expected = "Masked wire format requires a non-nullable child dtype";
+    let written = Masked.serialize(&masked, &session);
+    assert!(written.is_err_and(|err| err.to_string().contains(expected)));
+
+    let children: [ArrayRef; 1] = [child];
+    let parts = ArrayDeserialization::new(Masked.id(), masked.dtype(), 0, &[], &[], &children);
+    let read = Masked.deserialize(parts, &session);
+    assert!(read.is_err_and(|err| err.to_string().contains(expected)));
     Ok(())
 }

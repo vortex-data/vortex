@@ -9,15 +9,18 @@ use enum_iterator::Sequence;
 use enum_iterator::all;
 use num_enum::IntoPrimitive;
 use num_enum::TryFromPrimitive;
+use vortex_session::registry::CachedId;
 
-use crate::aggregate_fn;
+use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnRef;
-use crate::aggregate_fn::AggregateFnVTable;
-use crate::aggregate_fn::AggregateFnVTableExt;
 use crate::aggregate_fn::EmptyOptions;
 use crate::aggregate_fn::NumericalAggregateOpts;
 use crate::dtype::DType;
+use crate::dtype::DecimalDType;
+use crate::dtype::MAX_PRECISION;
 use crate::dtype::Nullability::NonNullable;
+use crate::dtype::Nullability::Nullable;
+use crate::dtype::PType;
 use crate::stats::LowerBound;
 use crate::stats::Precision;
 use crate::stats::StatType;
@@ -167,69 +170,72 @@ impl Stat {
             Self::Max => data_type.clone(),
             Self::Min if matches!(data_type, DType::Null) => return None,
             Self::Min => data_type.clone(),
-            Self::NullCount => {
-                return aggregate_fn::fns::null_count::NullCount
-                    .return_dtype(&EmptyOptions, data_type);
-            }
+            Self::NullCount => DType::Primitive(PType::U64, NonNullable),
             Self::UncompressedSizeInBytes => {
-                return aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes
-                    .return_dtype(&EmptyOptions, data_type);
+                return supports_uncompressed_size_in_bytes(data_type)
+                    .then_some(DType::Primitive(PType::U64, NonNullable));
             }
             Self::NaNCount => {
-                return aggregate_fn::fns::nan_count::NanCount
-                    .return_dtype(&EmptyOptions, data_type);
+                return matches!(data_type, DType::Primitive(ptype, _) if ptype.is_float())
+                    .then_some(DType::Primitive(PType::U64, NonNullable));
             }
-            Self::Sum => {
-                // Statistics follow NaN-skipping semantics; request it explicitly.
-                return aggregate_fn::fns::sum::Sum
-                    .return_dtype(&NumericalAggregateOpts::skip_nans(), data_type);
-            }
+            Self::Sum => return sum_return_dtype(data_type),
         })
     }
 
-    /// Return the built-in aggregate function corresponding to this statistic, if one exists.
-    pub fn aggregate_fn(&self) -> Option<AggregateFnRef> {
-        // Statistics follow NaN-skipping semantics; request it explicitly rather than the default.
-        Some(match self {
-            Self::Max => aggregate_fn::fns::max::Max.bind(NumericalAggregateOpts::skip_nans()),
-            Self::Min => aggregate_fn::fns::min::Min.bind(NumericalAggregateOpts::skip_nans()),
-            Self::Sum => aggregate_fn::fns::sum::Sum.bind(NumericalAggregateOpts::skip_nans()),
-            Self::NullCount => aggregate_fn::fns::null_count::NullCount.bind(EmptyOptions),
-            Self::NaNCount => aggregate_fn::fns::nan_count::NanCount.bind(EmptyOptions),
-            Self::UncompressedSizeInBytes => {
-                aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes
-                    .bind(EmptyOptions)
-            }
-            Self::IsConstant | Self::IsSorted | Self::IsStrictSorted => return None,
-        })
+    /// The ID of the aggregate function that computes this statistic.
+    pub fn aggregate_fn_id(&self) -> AggregateFnId {
+        static IS_CONSTANT_ID: CachedId = CachedId::new("vortex.is_constant");
+        static IS_SORTED_ID: CachedId = CachedId::new("vortex.is_sorted");
+        static MAX_ID: CachedId = CachedId::new("vortex.max");
+        static MIN_ID: CachedId = CachedId::new("vortex.min");
+        static NULL_COUNT_ID: CachedId = CachedId::new("vortex.null_count");
+        static UNCOMPRESSED_SIZE_IN_BYTES_ID: CachedId =
+            CachedId::new("vortex.uncompressed_size_in_bytes");
+        static SUM_ID: CachedId = CachedId::new("vortex.sum");
+        static NAN_COUNT_ID: CachedId = CachedId::new("vortex.nan_count");
+
+        **match self {
+            Self::IsConstant => &IS_CONSTANT_ID,
+            Self::IsSorted | Self::IsStrictSorted => &IS_SORTED_ID,
+            Self::Max => &MAX_ID,
+            Self::Min => &MIN_ID,
+            Self::NullCount => &NULL_COUNT_ID,
+            Self::UncompressedSizeInBytes => &UNCOMPRESSED_SIZE_IN_BYTES_ID,
+            Self::Sum => &SUM_ID,
+            Self::NaNCount => &NAN_COUNT_ID,
+        }
     }
 
     /// Return the statistic represented by `aggregate_fn`, if it has a legacy stat slot.
     ///
-    /// Min/max/sum statistics skip NaN values, so NaN-including configurations of those
-    /// aggregates have no stat slot.
+    /// The aggregate must have this statistic's ID and options. Min/max/sum statistics skip NaN
+    /// values, so NaN-including configurations of those aggregates have no stat slot. Sortedness
+    /// and constancy have no stat slot.
     pub fn from_aggregate_fn(aggregate_fn: &AggregateFnRef) -> Option<Self> {
-        if let Some(options) = aggregate_fn.as_opt::<aggregate_fn::fns::sum::Sum>() {
-            return options.skip_nans.then_some(Self::Sum);
-        }
-        if aggregate_fn.is::<aggregate_fn::fns::nan_count::NanCount>() {
-            return Some(Self::NaNCount);
-        }
-        if aggregate_fn.is::<aggregate_fn::fns::null_count::NullCount>() {
-            return Some(Self::NullCount);
-        }
-        if let Some(options) = aggregate_fn.as_opt::<aggregate_fn::fns::min::Min>() {
-            return options.skip_nans.then_some(Self::Min);
-        }
-        if let Some(options) = aggregate_fn.as_opt::<aggregate_fn::fns::max::Max>() {
-            return options.skip_nans.then_some(Self::Max);
-        }
-        if aggregate_fn
-            .is::<aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes>()
-        {
-            return Some(Self::UncompressedSizeInBytes);
-        }
-        None
+        let id = aggregate_fn.id();
+        let stat = [
+            Self::Min,
+            Self::Max,
+            Self::Sum,
+            Self::NullCount,
+            Self::NaNCount,
+            Self::UncompressedSizeInBytes,
+        ]
+        .into_iter()
+        .find(|stat| stat.aggregate_fn_id() == id)?;
+
+        let options = aggregate_fn.options().as_any();
+        let matches_options = match stat {
+            Self::Min | Self::Max | Self::Sum => options
+                .downcast_ref::<NumericalAggregateOpts>()
+                .is_some_and(|opts| opts.skip_nans),
+            Self::NullCount | Self::NaNCount | Self::UncompressedSizeInBytes => {
+                options.is::<EmptyOptions>()
+            }
+            Self::IsConstant | Self::IsSorted | Self::IsStrictSorted => unreachable!(),
+        };
+        matches_options.then_some(stat)
     }
 
     pub fn name(&self) -> &str {
@@ -257,27 +263,71 @@ impl Display for Stat {
     }
 }
 
+// Both Spark and DataFusion use this heuristic.
+// - https://github.com/apache/spark/blob/fcf636d9eb8d645c24be3db2d599aba2d7e2955a/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/Sum.scala#L66
+// - https://github.com/apache/datafusion/blob/4153adf2c0f6e317ef476febfdc834208bd46622/datafusion/functions-aggregate/src/sum.rs#L188
+/// Returns the decimal dtype a sum over `input` widens to.
+pub fn sum_decimal_dtype(input: &DecimalDType) -> DecimalDType {
+    DecimalDType::new(
+        u8::min(MAX_PRECISION, input.precision() + 10),
+        input.scale(),
+    )
+}
+
+fn sum_return_dtype(input_dtype: &DType) -> Option<DType> {
+    Some(match input_dtype {
+        DType::Bool(_) => DType::Primitive(PType::U64, Nullable),
+        DType::Primitive(ptype, _) => match ptype {
+            PType::U8 | PType::U16 | PType::U32 | PType::U64 => {
+                DType::Primitive(PType::U64, Nullable)
+            }
+            PType::I8 | PType::I16 | PType::I32 | PType::I64 => {
+                DType::Primitive(PType::I64, Nullable)
+            }
+            // Float sums cannot overflow, but all-null floats still sum to null.
+            PType::F16 | PType::F32 | PType::F64 => DType::Primitive(PType::F64, Nullable),
+        },
+        DType::Decimal(decimal_dtype, _) => {
+            DType::Decimal(sum_decimal_dtype(decimal_dtype), Nullable)
+        }
+        _ => return None,
+    })
+}
+
+fn supports_uncompressed_size_in_bytes(dtype: &DType) -> bool {
+    match dtype {
+        DType::Null
+        | DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::Utf8(_)
+        | DType::Binary(_)
+        | DType::FixedSizeBinary(..) => true,
+        DType::List(element_dtype, _) | DType::FixedSizeList(element_dtype, ..) => {
+            supports_uncompressed_size_in_bytes(element_dtype)
+        }
+        DType::Map(map_dtype, _) => {
+            supports_uncompressed_size_in_bytes(&map_dtype.key_dtype())
+                && supports_uncompressed_size_in_bytes(&map_dtype.value_dtype())
+        }
+        DType::Struct(fields, _) => fields
+            .fields()
+            .all(|field| supports_uncompressed_size_in_bytes(&field)),
+        DType::Union(variants, _) => variants
+            .variants()
+            .all(|variant| supports_uncompressed_size_in_bytes(&variant)),
+        DType::Variant(_) => false,
+        DType::Extension(ext_dtype) => {
+            supports_uncompressed_size_in_bytes(ext_dtype.storage_dtype())
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
-    use std::sync::LazyLock;
-
     use enum_iterator::all;
-    use vortex_session::VortexSession;
 
-    use crate::VortexSessionExecute;
-    use crate::arrays::PrimitiveArray;
     use crate::stats::Stat;
-
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
-
-    #[test]
-    fn min_of_nulls_is_not_panic() {
-        let min = PrimitiveArray::from_option_iter::<i32, _>([None, None, None, None])
-            .statistics()
-            .compute_as::<i64>(Stat::Min, &mut SESSION.create_execution_ctx());
-
-        assert_eq!(min, None);
-    }
 
     #[test]
     fn has_same_dtype_as_array() {

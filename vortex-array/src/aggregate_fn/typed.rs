@@ -21,6 +21,8 @@ use std::sync::OnceLock;
 
 use vortex_error::VortexResult;
 
+use crate::ArrayRef;
+use crate::ExecutionCtx;
 use crate::aggregate_fn::Accumulator;
 use crate::aggregate_fn::AccumulatorRef;
 use crate::aggregate_fn::AggregateDTypes;
@@ -28,9 +30,11 @@ use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnRef;
 use crate::aggregate_fn::AggregateFnSatisfaction;
 use crate::aggregate_fn::AggregateFnVTable;
+use crate::aggregate_fn::DynAccumulator;
 use crate::aggregate_fn::GroupedAccumulator;
 use crate::aggregate_fn::GroupedAccumulatorRef;
 use crate::dtype::DType;
+use crate::scalar::Scalar;
 
 /// An object-safe, sealed trait for bound aggregate function dispatch.
 ///
@@ -44,7 +48,17 @@ pub(super) trait DynAggregateFn: 'static + Send + Sync + super::sealed::Sealed {
     fn can_satisfy(&self, requested: &AggregateFnRef) -> AggregateFnSatisfaction;
     fn return_dtype(&self, input_dtype: &DType) -> Option<DType>;
     fn state_dtype(&self, input_dtype: &DType) -> Option<DType>;
-    fn accumulator(&self, input_dtype: &DType) -> VortexResult<AccumulatorRef>;
+    fn accumulator(
+        &self,
+        self_ref: &AggregateFnRef,
+        input_dtype: &DType,
+    ) -> VortexResult<AccumulatorRef>;
+    fn aggregate(
+        &self,
+        self_ref: &AggregateFnRef,
+        array: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Scalar>;
     fn accumulator_grouped(&self, input_dtype: &DType) -> VortexResult<GroupedAccumulatorRef>;
 
     fn options_serialize(&self) -> VortexResult<Option<Vec<u8>>>;
@@ -123,12 +137,33 @@ impl<V: AggregateFnVTable> DynAggregateFn for AggregateFnInner<V> {
         V::partial_dtype(&self.vtable, &self.options, input_dtype)
     }
 
-    fn accumulator(&self, input_dtype: &DType) -> VortexResult<AccumulatorRef> {
-        Ok(Box::new(Accumulator::from_dtypes(
+    fn accumulator(
+        &self,
+        self_ref: &AggregateFnRef,
+        input_dtype: &DType,
+    ) -> VortexResult<AccumulatorRef> {
+        Ok(Box::new(Accumulator::from_bound(
             self.vtable.clone(),
             self.options.clone(),
+            self_ref.clone(),
             self.resolve_dtypes(input_dtype)?,
         )))
+    }
+
+    fn aggregate(
+        &self,
+        self_ref: &AggregateFnRef,
+        array: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Scalar> {
+        let mut accumulator = Accumulator::from_bound(
+            self.vtable.clone(),
+            self.options.clone(),
+            self_ref.clone(),
+            self.resolve_dtypes(array.dtype())?,
+        );
+        accumulator.accumulate(array, ctx)?;
+        accumulator.finish()
     }
 
     fn accumulator_grouped(&self, input_dtype: &DType) -> VortexResult<GroupedAccumulatorRef> {

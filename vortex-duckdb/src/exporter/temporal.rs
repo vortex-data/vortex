@@ -3,8 +3,8 @@
 
 use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;
-use vortex::array::arrays::TemporalArray;
 use vortex::error::VortexResult;
+use vortex::temporal::arrays::TemporalArray;
 
 use crate::duckdb::VectorRef;
 use crate::exporter::ColumnExporter;
@@ -26,6 +26,8 @@ impl ColumnExporter for TemporalExporter {
     }
 }
 
+/// Exports the underlying UTC epoch counts for zoned timestamps directly into DuckDB's zone-less
+/// `TIMESTAMP_TZ` or `TIMESTAMP_TZ_NS` vector, dropping the column's time zone metadata.
 // TODO(joe): into_parts
 pub(crate) fn new_exporter(
     array: TemporalArray,
@@ -47,9 +49,9 @@ pub(crate) fn new_exporter(
 mod tests {
     use vortex::array::IntoArray as _;
     use vortex::array::VortexSessionExecute;
-    use vortex::array::arrays::TemporalArray;
     use vortex::buffer::buffer;
     use vortex::extension::datetime::TimeUnit;
+    use vortex::temporal::arrays::TemporalArray;
 
     use crate::SESSION;
     use crate::cpp;

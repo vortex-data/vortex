@@ -429,6 +429,7 @@ pub unsafe extern "C-unwind" fn duckdb_copy_function_copy_to_bind(
     column_name_count: usize,
     column_types: *const cpp::duckdb_logical_type,
     column_type_count: usize,
+    edition: *const c_char,
     error_out: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
     let column_names: Vec<String> =
@@ -448,7 +449,19 @@ pub unsafe extern "C-unwind" fn duckdb_copy_function_copy_to_bind(
             .collect();
 
     try_or_null(error_out, || {
-        let bind_data = copy_to_bind(&column_names, &column_types)?;
+        let edition = if edition.is_null() {
+            None
+        } else {
+            // SAFETY: `edition` was checked non-null above, and the C++ `copy_to_bind` caller
+            // passes a valid NUL-terminated string that outlives this call.
+            let edition = unsafe { CStr::from_ptr(edition) };
+            Some(
+                edition
+                    .to_str()
+                    .map_err(|error| vortex_err!("Expected a UTF-8 edition name, got {error}"))?,
+            )
+        };
+        let bind_data = copy_to_bind(&column_names, &column_types, edition)?;
         Ok(Data::from(Box::new(bind_data)).as_ptr())
     })
 }

@@ -33,7 +33,7 @@ use vortex_scan::plan::optimizer::PlanRuleSet;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-use crate::layouts::zoned::legacy_stats_to_aggregates;
+use crate::layouts::zoned::legacy_stats::legacy_stats_to_aggregates;
 
 const DATA: usize = 0;
 const ZONES: usize = 1;
@@ -182,7 +182,8 @@ impl PlanReduceRule<LegacyStats> for LegacyStatsRule {
             return Ok(Some(data));
         }
         let zones = EvalPlan::try_new(conversion.bind(zones.dtype())?, zones)?.into_plan();
-        let zoned = ZonedPlan::new(data, zones, plan.data().zone_len, aggregate_fns);
+        let zone_len = usize::try_from(plan.data().zone_len)?;
+        let zoned = ZonedPlan::new(data, zones, zone_len, aggregate_fns);
         Ok(Some(zoned.into_plan()))
     }
 }

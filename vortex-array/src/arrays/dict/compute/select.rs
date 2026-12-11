@@ -96,7 +96,7 @@ pub(crate) fn select_codes(
 }
 
 /// Returns whether the scalar function tree of `array` contains a fallible function.
-pub(crate) fn has_fallible_scalar_fn(array: &ArrayRef) -> bool {
+pub fn has_fallible_scalar_fn(array: &ArrayRef) -> bool {
     // TODO(connor): Revisit once #10748 introduces a general mechanism for row-independent
     // wrappers sitting below `Dict`. Special-casing `Extension` here does not scale as more
     // encodings (`Widen`, etc.) pull `Dict` above themselves; `select_codes` should use a
@@ -104,7 +104,6 @@ pub(crate) fn has_fallible_scalar_fn(array: &ArrayRef) -> bool {
     if let Some(ext) = array.as_opt::<Extension>() {
         return has_fallible_scalar_fn(ext.storage_array());
     }
-
     let Some(scalar_fn) = array.as_opt::<ScalarFn>() else {
         return false;
     };

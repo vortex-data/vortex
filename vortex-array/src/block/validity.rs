@@ -163,7 +163,7 @@ mod tests {
 
     /// Writing a run of bits anywhere matches writing them one at a time, and leaves the other
     /// bits alone.
-    #[hegel::test]
+    #[vortex_hegel::test]
     fn write_bits_matches_bitwise(tc: TestCase) {
         let dst: Vec<u64> = tc.draw(gs::vecs(gs::integers::<u64>()).min_size(1).max_size(20));
         let src: Vec<u64> = tc.draw(gs::vecs(gs::integers::<u64>()).min_size(1).max_size(16));

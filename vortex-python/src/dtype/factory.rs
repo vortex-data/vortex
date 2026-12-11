@@ -323,6 +323,39 @@ pub(super) fn dtype_binary(py: Python<'_>, nullable: bool) -> PyResult<Bound<'_,
     PyDType::init(py, DType::Binary(nullable.into()))
 }
 
+/// Construct a data type for byte strings of a fixed length.
+///
+/// Parameters
+/// ----------
+/// byte_width : :class:`int`
+///     The number of bytes in each non-null value, from 0 to ``2**32 - 1``. A non-null value of
+///     width 0 is an empty byte string. Arrow conversion requires a width of at most ``2**31 - 1``.
+///
+/// nullable : :class:`bool`
+///     When :obj:`True`, :obj:`None` is a permissible value.
+///
+/// Returns
+/// -------
+/// :class:`vortex.FixedSizeBinaryDType`
+///
+/// Examples
+/// --------
+///
+/// ```python
+/// >>> import vortex as vx
+/// >>> vx.fixed_size_binary(16, nullable=True)
+/// fixed_size_binary(16, nullable=True)
+/// ```
+#[pyfunction(name = "fixed_size_binary")]
+#[pyo3(signature = (byte_width, *, nullable = false))]
+pub(super) fn dtype_fixed_size_binary(
+    py: Python<'_>,
+    byte_width: u32,
+    nullable: bool,
+) -> PyResult<Bound<'_, PyDType>> {
+    PyDType::init(py, DType::FixedSizeBinary(byte_width, nullable.into()))
+}
+
 /// Construct a struct data type.
 ///
 /// Parameters

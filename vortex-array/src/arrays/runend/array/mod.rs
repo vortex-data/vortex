@@ -45,6 +45,8 @@ use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::VarBinView;
 use crate::arrays::listview::ListViewArraySlotsExt;
+#[cfg(debug_assertions)]
+use crate::arrays::primitive::integer_is_strict_sorted;
 use crate::arrays::runend::compress::runend_decode_decimal;
 use crate::arrays::runend::compress::runend_decode_primitive;
 use crate::arrays::runend::compress::runend_decode_varbinview;
@@ -343,12 +345,9 @@ impl RunEndData {
             // Run ends must be strictly sorted for binary search to work correctly.
             let pre_validation = ends.statistics().to_owned();
 
-            let is_sorted = ends
-                .statistics()
-                .compute_is_strict_sorted(ctx)
-                .unwrap_or(false);
+            let is_sorted = integer_is_strict_sorted(ends, ctx)?;
 
-            // Preserve the original statistics since compute_is_strict_sorted may have mutated them.
+            // Preserve the original statistics since computing sortedness may have cached new ones.
             // We don't want to run with different stats in debug mode and outside.
             ends.statistics().inherit(pre_validation.iter());
             debug_assert!(is_sorted);
@@ -406,7 +405,9 @@ impl RunEndData {
             vortex_bail!("First run end {first_run_end} must be >= offset {offset}");
         }
 
-        let min_required_end = offset + length;
+        let min_required_end = offset
+            .checked_add(length)
+            .ok_or_else(|| vortex_err!("offset {offset} + length {length} overflowed usize"))?;
         if last_run_end < min_required_end {
             vortex_bail!("Last run end {last_run_end} must be >= offset+length {min_required_end}");
         }
@@ -1070,6 +1071,20 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("non-zero length provided for empty RunEndArray"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_try_new_rejects_offset_length_overflow() {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ends = buffer![u64::MAX].into_array();
+        let values = buffer![1i32].into_array();
+
+        let err =
+            RunEnd::try_new_offset_length(ends, values, usize::MAX - 5, 10, &mut ctx).unwrap_err();
+        assert!(
+            err.to_string().contains("overflowed usize"),
             "unexpected error: {err}"
         );
     }

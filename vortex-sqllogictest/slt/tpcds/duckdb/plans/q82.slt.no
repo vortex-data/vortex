@@ -318,7 +318,7 @@ logical_opt [
                                                 "children": [],
                                                 "extra_info": {
                                                     "Filters": [
-                                                        "vortex.list.contains([129i32, 270i32, 423i32, 821i32], $.i_manufact_id, opts=sql_null_semantics)",
+                                                        "vortex.in_list($.i_manufact_id, [129i32, 270i32, 423i32, 821i32])",
                                                         "(decimal128(6200, precision=7, scale=2) <= $.i_current_price <= decimal128(9200, precision=7, scale=2))"
                                                     ],
                                                     "Function": "Vortex Scan",
@@ -434,7 +434,7 @@ physical_plan [
                                                 "extra_info": {
                                                     "Function": "Vortex Scan",
                                                     "Filters": [
-                                                        "vortex.list.contains([129i32, 270i32, 423i32, 821i32], $.i_manufact_id, opts=sql_null_semantics)",
+                                                        "vortex.in_list($.i_manufact_id, [129i32, 270i32, 423i32, 821i32])",
                                                         "(decimal128(6200, precision=7, scale=2) <= $.i_current_price <= decimal128(9200, precision=7, scale=2))"
                                                     ],
                                                     "Projections": [

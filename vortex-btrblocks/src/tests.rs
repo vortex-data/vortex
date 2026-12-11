@@ -17,6 +17,7 @@ use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rstest::rstest;
+use vortex_aggregates::sum::sum;
 use vortex_alp::ALP;
 use vortex_alp::ALPArrayExt;
 use vortex_alp::ALPArraySlotsExt;
@@ -28,8 +29,8 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::fns::sum::sum;
 use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::FixedSizeList;
@@ -41,17 +42,16 @@ use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::TemporalArray;
 use vortex_array::arrays::VarBin;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::patched::PatchedArraySlotsExt;
-use vortex_array::arrays::patched::use_experimental_patches;
+use vortex_array::arrays::patched::float_patches_id;
+use vortex_array::arrays::patched::integer_patches_id;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
@@ -80,6 +80,8 @@ use vortex_onpair::OnPair;
 #[cfg(feature = "zstd")]
 use vortex_session::VortexSession;
 use vortex_sparse::Sparse;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::TimeUnit;
 
 use crate::BtrBlocksCompressor;
 use crate::BtrBlocksCompressorBuilder;
@@ -101,6 +103,7 @@ use crate::schemes::integer::BitPackingScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::integer::PcoScheme as IntPcoScheme;
 use crate::schemes::integer::RunEndScheme;
+use crate::schemes::integer::SparseScheme as IntSparseScheme;
 #[cfg(feature = "zstd")]
 use crate::schemes::string;
 use crate::schemes::string::FSSTScheme;
@@ -542,6 +545,71 @@ fn test_nested_nullable_fsl_bounds_recursive_trials() -> VortexResult<()> {
     Ok(())
 }
 
+/// Nullable fixed-size lists nested `depth` deep over `rows` rows whose leaf values are distinct.
+///
+/// Each level is valid on one row in `2^valid_bits`, chosen by different bits of the row index at
+/// each level.
+fn nested_nullable_fsl(depth: usize, rows: usize, valid_bits: usize) -> ArrayRef {
+    let mask = (1usize << valid_bits) - 1;
+    let mut current = PrimitiveArray::from_iter((0..rows as u64).map(|i| i * i)).into_array();
+    for level in 0..depth {
+        let validity = Validity::Array(
+            BoolArray::from_iter((0..rows).map(|i| ((i >> (level * valid_bits)) & mask) == 0))
+                .into_array(),
+        );
+        current = FixedSizeListArray::new(current, 1, validity, rows).into_array();
+    }
+    current
+}
+
+/// An array small enough to be compressed whole during estimation must not try the sparse scheme
+/// at every nesting level of every trial, which multiplies the work per level.
+#[test]
+fn test_small_nested_nullable_fsl_bounds_recursive_trials() -> VortexResult<()> {
+    static LEAF: PrimitiveProbe = PrimitiveProbe::new("test.small_nested_leaf", PType::U64, false);
+    let comp = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(&FixedSizeListSparseScheme)
+        .with_new_scheme(&LEAF)
+        .build();
+
+    for depth in [2usize, 8] {
+        LEAF.reset();
+        assert_roundtrip(&comp, &nested_nullable_fsl(depth, 1_000, 1))?;
+        let calls = LEAF.calls.load(Ordering::Relaxed);
+        assert!(
+            calls <= 2 * depth + 1,
+            "expected <= {} leaf calls at depth {depth}, saw {calls}",
+            2 * depth + 1
+        );
+    }
+    Ok(())
+}
+
+/// The dense and sparse schemes must be scored with the same nested work. If only the dense trial
+/// may use sparse at the inner levels, sparse looks worse than it is and loses.
+#[test]
+fn test_small_nested_sparse_fsl_uses_sparse() -> VortexResult<()> {
+    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .unrestricted()
+        .build();
+    let result = assert_roundtrip(&compressor, &nested_nullable_fsl(4, 1_000, 2))?;
+    assert!(result.is::<Sparse>(), "{}", result.encoding_id());
+    Ok(())
+}
+
+/// A whole-input trial that compresses to zero bytes is a real result, not a sampling artifact.
+#[test]
+fn test_small_runs_of_a_sequence_use_run_end() -> VortexResult<()> {
+    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .unrestricted()
+        .build();
+    let input = PrimitiveArray::from_iter((0..1_000u32).map(|i| i / 50)).into_array();
+    let result = assert_roundtrip(&compressor, &input)?;
+    assert!(result.is::<RunEnd>(), "{}", result.encoding_id());
+    assert_eq!(result.nbytes(), 0);
+    Ok(())
+}
+
 #[test]
 fn test_temporal_avoids_full_storage_compression() -> VortexResult<()> {
     static PROBE: PrimitiveProbe = PrimitiveProbe::new("test.temporal_probe", PType::I64, false);
@@ -586,6 +654,8 @@ fn test_cuda_binary_zstd_follows_editions(
 
     // The CUDA preset enables both Zstd schemes; the edition filter must choose between them.
     let session = VortexSession::empty();
+    vortex_aggregates::initialize(&session);
+    vortex_temporal::initialize(&session);
     vortex_zstd::initialize(&session);
     for family in EDITION_FAMILIES {
         session.editions().declare_family(family)?;
@@ -680,9 +750,25 @@ fn test_float_scheme_compresses_its_validity(
     Ok(())
 }
 
-/// ALP stores the values it cannot encode as patches, which it keeps as they are.
-#[test]
-fn test_alp_keeps_its_patches() -> VortexResult<()> {
+/// Builds a compressor with `schemes` that produces `Patched` arrays only when `patched` is set.
+fn compressor_with_patched(schemes: &[&'static dyn Scheme], patched: bool) -> BtrBlocksCompressor {
+    let mut builder = BtrBlocksCompressorBuilder::empty();
+    for scheme in schemes {
+        builder = builder.with_new_scheme(*scheme);
+    }
+    if !patched {
+        builder
+            .allowed
+            .excluded
+            .extend([float_patches_id(), integer_patches_id()]);
+    }
+    builder.build()
+}
+
+/// ALP stores the values it cannot encode as patches, which it keeps as they are, inside ALP or in
+/// a `Patched` array around it when the Patched IDs are allowed.
+#[rstest]
+fn test_alp_keeps_its_patches(#[values(false, true)] patched: bool) -> VortexResult<()> {
     let input = PrimitiveArray::from_iter((0..100_000).map(|i| {
         if i % 1000 == 0 {
             PI
@@ -691,13 +777,10 @@ fn test_alp_keeps_its_patches() -> VortexResult<()> {
         }
     }))
     .into_array();
-    let compressor = BtrBlocksCompressorBuilder::empty()
-        .with_new_scheme(&ALPScheme)
-        .with_new_scheme(&BITPACKING_V1)
-        .build();
+    let compressor = compressor_with_patched(&[&ALPScheme, &BITPACKING_V1], patched);
     let compressed = assert_roundtrip(&compressor, &input)?;
 
-    let alp = if use_experimental_patches() {
+    let alp = if patched {
         compressed
             .as_opt::<Patched>()
             .ok_or_else(|| vortex_err!("expected Patched, got {}", compressed.encoding_id()))?
@@ -716,9 +799,34 @@ fn test_alp_keeps_its_patches() -> VortexResult<()> {
     );
     assert_eq!(
         alp.patches().is_some(),
-        !use_experimental_patches(),
+        !patched,
         "the patches are inside ALP unless a Patched array wraps it"
     );
+    Ok(())
+}
+
+/// Integer Sparse stores exceptions inline or in a Patched array around a constant.
+#[rstest]
+fn test_sparse_patches_a_constant(#[values(false, true)] patched: bool) -> VortexResult<()> {
+    let input = PrimitiveArray::from_option_iter(
+        (0..10_000i32).map(|i| (i % 257 != 0).then_some(if i % 97 == 0 { i } else { 7 })),
+    )
+    .into_array();
+    let compressor = compressor_with_patched(&[&IntSparseScheme], patched);
+    let compressed = assert_roundtrip(&compressor, &input)?;
+
+    if patched {
+        let patched = compressed
+            .as_opt::<Patched>()
+            .ok_or_else(|| vortex_err!("expected Patched, got {}", compressed.encoding_id()))?;
+        assert!(
+            patched.inner().is::<Constant>(),
+            "{}",
+            patched.inner().encoding_id()
+        );
+    } else {
+        assert!(compressed.is::<Sparse>(), "{}", compressed.encoding_id());
+    }
     Ok(())
 }
 

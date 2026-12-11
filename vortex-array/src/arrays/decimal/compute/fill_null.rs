@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::ops::Not;
-
-use vortex_buffer::BitBuffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
@@ -11,14 +8,11 @@ use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayView;
-use crate::arrays::BoolArray;
 use crate::arrays::Decimal;
-use crate::arrays::DecimalArray;
+use crate::arrays::fixed_width;
 use crate::dtype::DType;
-use crate::dtype::NativeDecimalType;
 use crate::kernel::SupportsFn;
 use crate::match_each_decimal_value_type;
-use crate::scalar::DecimalValue;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::fill_null::FillNullKernel;
 use crate::validity::Validity;
@@ -29,44 +23,28 @@ impl FillNullKernel for Decimal {
         fill_value: &Scalar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let Validity::Array(is_valid) = array.validity()? else {
-            unreachable!("checked in entry point");
-        };
-        let is_invalid = is_valid.execute::<BoolArray>(ctx)?.into_bit_buffer().not();
+        let result_validity = Validity::from(fill_value.dtype().nullability());
         let fill = fill_value
             .as_decimal()
             .decimal_value()
-            .vortex_expect("fill_null requires a non-null fill value");
-        let validity = Validity::from(fill_value.dtype().nullability());
+            .vortex_expect("fill_null dispatch validates that the fill value is non-null");
 
-        let result = match_each_decimal_value_type!(array.values_type(), |T| {
-            fill_buffer::<T>(array, &is_invalid, &fill, validity)
+        let mut fill_bytes = [0u8; 32];
+        let width = array.values_type().byte_width();
+        match_each_decimal_value_type!(array.values_type(), |T| {
+            let cast = fill
+                .cast::<T>()
+                .vortex_expect("fill_null dispatch validates that the fill scalar fits the array's decimal precision");
+            fill_bytes[..width].copy_from_slice(&cast.to_le_bytes());
         });
-        Ok(Some(result.into_array()))
+
+        fixed_width::fill_null(array, &fill_bytes[..width], result_validity, ctx)
+            .map(|filled| Some(filled.into_array()))
     }
 
     fn supports(_supports: SupportsFn<'_>, input: &DType, _fill: &DType) -> bool {
         input.is_decimal()
     }
-}
-
-/// Replaces the value of each row set in `is_invalid` with `fill`, cast to the canonical type `T`
-/// of the array.
-fn fill_buffer<T: NativeDecimalType>(
-    array: ArrayView<'_, Decimal>,
-    is_invalid: &BitBuffer,
-    fill: &DecimalValue,
-    validity: Validity,
-) -> DecimalArray {
-    let fill = fill
-        .cast::<T>()
-        .vortex_expect("fill scalar fits the array's decimal precision");
-    let mut buffer = array.buffer::<T>().into_mut();
-    buffer.fill_where::<false>(is_invalid, fill);
-
-    // SAFETY: Newly valid slots contain the fill scalar. Other values keep their original
-    // precision, and the fill preserves the length.
-    unsafe { DecimalArray::new_unchecked(buffer.freeze(), array.decimal_dtype(), validity) }
 }
 
 #[cfg(test)]

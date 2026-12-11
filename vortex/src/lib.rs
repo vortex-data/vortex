@@ -101,6 +101,7 @@
 //! ```
 
 // vortex::compute is deprecated and will be ported over to expressions.
+pub use vortex_aggregates as aggregates;
 pub use vortex_array::aggregate_fn;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 pub use vortex_array::compute;
@@ -111,6 +112,8 @@ pub mod expr {
     pub use vortex_expr::*;
     #[doc(no_inline)]
     pub use vortex_functions::expr::*;
+    #[doc(no_inline)]
+    pub use vortex_temporal::expr::*;
 
     /// Statistics, stat expressions, and statistics-based pruning rewrites.
     pub mod stats {
@@ -142,6 +145,8 @@ pub mod expr {
         pub use vortex_expr::bound::*;
         #[doc(no_inline)]
         pub use vortex_functions::expr::bound::*;
+        #[doc(no_inline)]
+        pub use vortex_temporal::expr::bound_replace_time_zone as replace_time_zone;
     }
 }
 use vortex_array::memory::MemorySession;
@@ -210,8 +215,17 @@ pub mod error {
 
 /// Built-in temporal extension dtypes.
 pub mod extension {
+    /// Temporal extension dtypes and metadata.
+    pub mod datetime {
+        #[doc(no_inline)]
+        pub use vortex_temporal::datetime::*;
+    }
+}
+
+/// Temporal extension arrays, types, operations, and expression constructors.
+pub mod temporal {
     #[doc(no_inline)]
-    pub use vortex_array::extension::*;
+    pub use vortex_temporal::*;
 }
 
 #[cfg(feature = "files")]
@@ -330,6 +344,12 @@ pub mod encodings {
         pub use vortex_elias_fano::*;
     }
 
+    /// Enum extension dtype: an ordered, fixed variant list over `u32` codes.
+    pub mod enums {
+        #[doc(no_inline)]
+        pub use vortex_enum::*;
+    }
+
     /// FastLanes integer encodings: bit-packing, delta, frame-of-reference, and RLE.
     pub mod fastlanes {
         #[doc(no_inline)]
@@ -353,6 +373,12 @@ pub mod encodings {
     pub mod pco {
         #[doc(no_inline)]
         pub use vortex_pco::*;
+    }
+
+    /// PIVCO-Huffman wavelet-tree byte encoding for `u8` columns (`unstable` edition).
+    pub mod pivco {
+        #[doc(no_inline)]
+        pub use vortex_pivco::*;
     }
 
     /// Arrow-compatible run-end encoding.
@@ -415,10 +441,15 @@ impl VortexSessionDefault for VortexSession {
             .with::<CompressionSession>()
             .with::<RuntimeSession>();
         vortex_expr::initialize(&session);
+        vortex_aggregates::initialize(&session);
         vortex_functions::initialize(&session);
+        vortex_layout::initialize(&session);
+        vortex_scan::initialize(&session);
+        vortex_temporal::initialize(&session);
         #[cfg(feature = "parquet-variant")]
         vortex_parquet_variant::initialize(&session);
         vortex_uuid::initialize(&session);
+        vortex_enum::initialize(&session);
         vortex_elias_fano::initialize(&session);
         editions::register_default_editions(&session);
         editions::enable_default_editions(&session);

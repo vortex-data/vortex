@@ -33,7 +33,6 @@
 
 use std::cmp::min;
 
-use fearless_simd::Level;
 use fearless_simd::Simd;
 use fearless_simd::dispatch;
 use fearless_simd_macros::simd;
@@ -41,6 +40,7 @@ use num_traits::AsPrimitive;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::BitChunkIterator;
 use vortex_buffer::BufferMut;
+use vortex_buffer::simd_level;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
@@ -102,13 +102,17 @@ impl FilterKernel for RunEnd {
         let primitive_run_ends = array.ends().clone().execute::<PrimitiveArray>(ctx)?;
         let (filtered_run_ends, values_mask) =
             match_each_unsigned_integer_ptype!(primitive_run_ends.ptype(), |P| {
-                filter_run_end_primitive(
-                    primitive_run_ends.as_slice::<P>(),
-                    array.offset() as u64,
-                    array.len() as u64,
-                    mask_values.bit_buffer(),
-                    ctx.allocator(),
-                )?
+                // SAFETY: `RunEnd` invariants guarantee `primitive_run_ends` is strictly
+                // increasing, every end exceeds `array.offset()`, and `array.len()` fits in `P`.
+                unsafe {
+                    filter_run_end_primitive(
+                        primitive_run_ends.as_slice::<P>(),
+                        array.offset() as u64,
+                        array.len() as u64,
+                        mask_values.bit_buffer(),
+                        ctx.allocator(),
+                    )?
+                }
             });
         let filtered_values = array.values().filter(values_mask)?;
 
@@ -135,7 +139,13 @@ impl FilterKernel for RunEnd {
 ///
 /// A filtered run end is the rank of the mask at the source run end, i.e. the number of selected
 /// rows before it, and a run is retained when its rank exceeds the previous run's rank.
-pub fn filter_run_end_primitive<R: NativePType + AsPrimitive<u64>>(
+///
+/// # Safety
+///
+/// - `run_ends` must be sorted in non-decreasing order.
+/// - Every element of `run_ends` must be `>= offset`.
+/// - `length` must fit in `R` (so every computed rank fits in `R`).
+pub unsafe fn filter_run_end_primitive<R: NativePType + AsPrimitive<u64>>(
     run_ends: &[R],
     offset: u64,
     length: u64,
@@ -171,7 +181,7 @@ where
 {
     // The x86-64 baseline has no POPCNT, so a plain build lowers every per-run popcount to a
     // bit-twiddling sequence that dominates the loop. Levels from SSE4.2 up enable POPCNT.
-    dispatch!(Level::new(), simd => {
+    dispatch!(simd_level(), simd => {
         run_end_ranks_simd(simd, run_ends, offset, length, mask, allocator)
     })
 }
@@ -402,13 +412,16 @@ mod tests {
             *last += 5;
         }
 
-        let (filtered_ends, values_mask) = filter_run_end_primitive(
-            &run_ends,
-            offset,
-            len as u64,
-            &mask,
-            SESSION.create_execution_ctx().allocator(),
-        )?;
+        // SAFETY: `run_ends` is strictly increasing, every end is `> offset`, and `len` fits in u32.
+        let (filtered_ends, values_mask) = unsafe {
+            filter_run_end_primitive(
+                &run_ends,
+                offset,
+                len as u64,
+                &mask,
+                SESSION.create_execution_ctx().allocator(),
+            )?
+        };
 
         let mut expected_ends = Vec::new();
         let mut expected_values = Vec::new();

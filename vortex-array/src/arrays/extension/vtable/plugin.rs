@@ -21,6 +21,7 @@ use crate::array::EmptyArrayData;
 use crate::arrays::Extension;
 use crate::arrays::extension::array::ExtensionSlots;
 use crate::dtype::DType;
+use crate::dtype::session::DTypeSessionExt;
 
 impl ArrayPlugin for Extension {
     fn id(&self) -> ArrayId {
@@ -47,7 +48,7 @@ impl ArrayPlugin for Extension {
     fn deserialize(
         &self,
         parts: ArrayDeserialization<'_>,
-        _session: &VortexSession,
+        session: &VortexSession,
     ) -> VortexResult<ArrayRef> {
         vortex_ensure_eq!(
             parts.serialized_id,
@@ -73,7 +74,10 @@ impl ArrayPlugin for Extension {
         if children.len() != 1 {
             vortex_bail!("Expected 1 child, got {}", children.len());
         }
-        let storage = children.get(0, ext_dtype.storage_dtype(), len)?;
+        let storage = match session.dtypes().registry().get(&ext_dtype.id()) {
+            Some(plugin) => plugin.deserialize_storage(ext_dtype, children, len, session)?,
+            None => children.get(0, ext_dtype.storage_dtype(), len)?,
+        };
         Ok(Array::try_from_parts(ArrayParts::new(
             self.clone(),
             dtype.clone(),

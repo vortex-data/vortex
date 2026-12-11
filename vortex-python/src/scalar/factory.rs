@@ -27,6 +27,7 @@ use pyo3::types::PyTzInfoAccess;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::ConstantArray;
+use vortex::buffer::ByteBuffer;
 use vortex::dtype::BigCast;
 use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
@@ -184,7 +185,11 @@ fn convert_temporal_scalar(scalar: &Scalar, dtype: &DType) -> PyVortexResult<Opt
             TemporalRounding::Exact,
         )),
         (TemporalMetadata::Date(_), TemporalMetadata::Timestamp(_, None)) => {
-            Some(expr::date_to_timestamp(root(), target_unit))
+            let midnight = Scalar::extension::<Time>(
+                TimeUnit::Seconds,
+                Scalar::primitive(0i32, Nullability::NonNullable),
+            );
+            Some(expr::date_at_time(root(), expr::lit(midnight), target_unit))
         }
         _ => None,
     };
@@ -218,9 +223,10 @@ fn scalar_helper_inner(value: &Bound<'_, PyAny>, dtype: Option<&DType>) -> PyRes
 
     // Otherwise, we start checking the known Python types.
 
-    // None
     if value.is_none() {
-        return Ok(Scalar::null(dtype.cloned().unwrap_or(DType::Null)));
+        let dtype = dtype.cloned().unwrap_or(DType::Null);
+        return Scalar::try_new(dtype, None)
+            .map_err(|error| PyValueError::new_err(error.to_string()));
     }
 
     // bool
@@ -280,8 +286,13 @@ fn scalar_helper_inner(value: &Bound<'_, PyAny>, dtype: Option<&DType>) -> PyRes
         ));
     }
 
-    // bytes
     if let Ok(bytes) = value.cast::<PyBytes>() {
+        if let Some(dtype @ DType::FixedSizeBinary(..)) = dtype {
+            let value = ScalarValue::Binary(ByteBuffer::copy_from(bytes.as_bytes()));
+            return Scalar::try_new(dtype.clone(), Some(value))
+                .map_err(|error| PyValueError::new_err(error.to_string()));
+        }
+
         return Ok(Scalar::binary(
             bytes.extract::<Vec<u8>>()?,
             Nullability::NonNullable,

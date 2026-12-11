@@ -7,6 +7,7 @@ mod bitpacking;
 mod delta;
 mod elias_fano;
 mod for_;
+mod pivco;
 mod rle;
 mod runend;
 mod sequence;
@@ -24,6 +25,7 @@ pub(crate) use for_::FOR_V1;
 pub use for_::FoRScheme;
 #[cfg(feature = "pco")]
 pub use pco::PcoScheme;
+pub use pivco::PivcoScheme;
 pub use rle::IntRLEScheme;
 pub(crate) use rle::rle_encode;
 pub use runend::RunEndScheme;
@@ -47,8 +49,10 @@ mod tests {
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::Dict;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::RunEnd;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::dict::DictArraySlotsExt;
+    use vortex_array::arrays::runend::RunEndArraySlotsExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::DecimalDType;
@@ -57,19 +61,28 @@ mod tests {
     use vortex_buffer::Buffer;
     use vortex_compressor::CascadingCompressor;
     use vortex_compressor::scheme::Scheme;
+    use vortex_compressor::scheme::SchemeExt;
     use vortex_error::VortexResult;
     use vortex_fastlanes::BitPacked;
     use vortex_fastlanes::BitPackedArrayExt;
     use vortex_fastlanes::BitWidthsView;
+    use vortex_fastlanes::Delta;
+    use vortex_fastlanes::RLE;
+    use vortex_fastlanes::RLEArraySlotsExt;
     use vortex_session::VortexSession;
 
     use crate::schemes::binary::BinaryDictScheme;
     use crate::schemes::decimal::DecimalDictScheme;
+    use crate::schemes::float::FloatDictScheme;
     use crate::schemes::integer::BitPackingScheme;
+    use crate::schemes::integer::DeltaScheme;
     use crate::schemes::integer::IntDictScheme;
+    use crate::schemes::integer::IntRLEScheme;
+    use crate::schemes::integer::RunEndScheme;
     use crate::schemes::string::StringDictScheme;
 
     static BITPACKING: BitPackingScheme = BitPackingScheme::v1();
+    static DELTA: DeltaScheme = DeltaScheme::new(1.25);
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -156,5 +169,87 @@ mod tests {
         )
         .into_array();
         assert_1bit_patched_dict(&DecimalDictScheme, array)
+    }
+
+    #[test]
+    fn delta_dict_codes_exclusion_is_direct_parent_only() {
+        let rules = DELTA.ancestor_exclusions();
+        let matches = |history: &[_]| rules.iter().any(|r| r.matches(history));
+        let dict_schemes: [&'static dyn Scheme; 5] = [
+            &IntDictScheme,
+            &FloatDictScheme,
+            &StringDictScheme,
+            &BinaryDictScheme,
+            &DecimalDictScheme,
+        ];
+
+        for dict_scheme in dict_schemes {
+            let dict_id = dict_scheme.id();
+
+            // Direct codes child of Dict is excluded.
+            assert!(matches(&[(dict_id, 1)]));
+
+            // Values child of Dict is not excluded.
+            assert!(!matches(&[(dict_id, 0)]));
+
+            // Deeper monotone children under Dict codes (RunEnd ends, RLE indices) remain eligible.
+            assert!(!matches(&[(dict_id, 1), (RunEndScheme.id(), 1)]));
+            assert!(!matches(&[(dict_id, 1), (IntRLEScheme.id(), 1)]));
+        }
+    }
+
+    #[test]
+    fn dict_cascades_delta_under_runend_and_rle() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // Low-cardinality strings in runs of varying lengths (5..11) so StringDict wins at the
+        // root, RunEnd/RLE compresses its codes, and the >= 1024 monotone ends/indices compress
+        // with Delta.
+        let palette: Vec<String> = (0..16).map(|k| format!("category_value_{k:02}")).collect();
+        let mut data: Vec<&str> = Vec::with_capacity(20_000);
+        let mut run_idx = 0usize;
+        while data.len() < 20_000 {
+            let val = palette[run_idx % palette.len()].as_str();
+            let run_len = 5 + (run_idx % 7);
+            for _ in 0..run_len {
+                if data.len() == 20_000 {
+                    break;
+                }
+                data.push(val);
+            }
+            run_idx += 1;
+        }
+        let array = VarBinViewArray::from_iter_str(data).into_array();
+
+        let runend_compressor =
+            CascadingCompressor::new(vec![&StringDictScheme, &RunEndScheme, &DELTA, &BITPACKING]);
+        let compressed = runend_compressor.compress(&array, &mut ctx)?;
+        let dict = compressed.as_opt::<Dict>().expect("expected Dict at root");
+        let runend = dict
+            .codes()
+            .as_opt::<RunEnd>()
+            .expect("expected RunEnd on Dict codes");
+        assert!(
+            runend.ends().is::<Delta>(),
+            "expected Delta on Dict -> RunEnd ends, got {}",
+            runend.ends().encoding_id()
+        );
+        assert_arrays_eq!(compressed, array, &mut ctx);
+
+        let rle_compressor =
+            CascadingCompressor::new(vec![&StringDictScheme, &IntRLEScheme, &DELTA, &BITPACKING]);
+        let compressed = rle_compressor.compress(&array, &mut ctx)?;
+        let dict = compressed.as_opt::<Dict>().expect("expected Dict at root");
+        let rle = dict
+            .codes()
+            .as_opt::<RLE>()
+            .expect("expected RLE on Dict codes");
+        assert!(
+            rle.indices().is::<Delta>(),
+            "expected Delta on Dict -> RLE indices, got {}",
+            rle.indices().encoding_id()
+        );
+        assert_arrays_eq!(compressed, array, &mut ctx);
+
+        Ok(())
     }
 }
