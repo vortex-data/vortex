@@ -4,28 +4,68 @@
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
+use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::ProbeState;
+use crate::RepeatedArrayProbe;
 use crate::array::ArrayView;
 use crate::array::OperationsVTable;
 use crate::arrays::ConstantArray;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::vtable::ScalarFn;
 use crate::columnar::Columnar;
+use crate::optimizer::ArrayOptimizer;
 use crate::scalar::Scalar;
 use crate::scalar_fn::VecExecutionArgs;
 
+/// The array that a repeated probe reads instead of a scalar function array that optimizes into
+/// another array, resolved on the first read.
+#[derive(Default)]
+pub struct ScalarFnProbeState {
+    /// `None` until the first read, then the probe over the optimized array, if it differs.
+    optimized: Option<Option<RepeatedArrayProbe>>,
+}
+
+/// The optimized form of `array`, or `None` if no rule rewrites it.
+fn optimized(array: &ArrayRef, ctx: &ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
+    let optimized = array.optimize_ctx(ctx)?;
+    Ok((!ArrayRef::ptr_eq(&optimized, array)).then_some(optimized))
+}
+
 impl OperationsVTable<ScalarFn> for ScalarFn {
-    type ProbeState = ();
+    type ProbeState = ScalarFnProbeState;
 
     /// The evaluated scalar carries the row's nullness, so no separate validity check is needed.
+    ///
+    /// Execution optimizes an array before it evaluates the array's children, and a rewrite may
+    /// drop a child, such as the input of `is_not_null` over a non-nullable value. A row is read
+    /// from the optimized array, so it evaluates the children that execution does.
     fn probe_scalar(
         state: &mut ProbeState<'_, ScalarFn>,
         index: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         let array = state.array();
+        match state.retained() {
+            None => {
+                if let Some(optimized) = optimized(array.array(), ctx)? {
+                    return optimized.execute_scalar(index, ctx);
+                }
+            }
+            Some(retained) => {
+                let probe = match &mut retained.optimized {
+                    Some(probe) => probe,
+                    None => retained
+                        .optimized
+                        .insert(optimized(array.array(), ctx)?.map(RepeatedArrayProbe::new)),
+                };
+                if let Some(probe) = probe {
+                    return probe.execute_scalar(index, ctx);
+                }
+            }
+        }
+
         let mut inputs = Vec::with_capacity(array.child_count());
         for slot in 0..array.child_count() {
             let mut child = state
@@ -79,22 +119,29 @@ mod tests {
 
     use crate::ArrayRef;
     use crate::ArraySlots;
+    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::array::Array;
     use crate::array::ArrayParts;
     use crate::arrays::BoolArray;
+    use crate::arrays::DecimalArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::ScalarFnArray;
     use crate::arrays::scalar_fn::array::ScalarFnData;
     use crate::arrays::scalar_fn::vtable::ScalarFn;
     use crate::assert_arrays_eq;
     use crate::compute::conformance::consistency::test_scalar_probe_consistency;
+    use crate::dtype::DType;
+    use crate::dtype::DecimalDType;
+    use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::scalar::NumericOperator;
     use crate::scalar::Scalar;
     use crate::scalar_fn::TypedScalarFnInstance;
+    use crate::scalar_fn::builtin::cast::Cast;
     use crate::scalar_fn::builtin::compare::Compare;
+    use crate::scalar_fn::builtin::is_not_null::IsNotNull;
     use crate::scalar_fn::builtin::literal::Literal;
     use crate::scalar_fn::builtin::numeric::Numeric;
     use crate::scalar_fn::builtin::operators::CompareOperator;
@@ -305,6 +352,37 @@ mod tests {
     fn scalar_fn_probe_preserves_nested_nulls_and_slices() -> VortexResult<()> {
         let array = scalar_nested_add()?;
         test_scalar_probe_consistency(&array, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    /// A null check over a non-nullable child reduces to a constant, so execution never evaluates
+    /// the child. A probe must agree with execution even when evaluating the child would fail.
+    #[test]
+    fn scalar_fn_probe_applies_reductions() -> VortexResult<()> {
+        let ctx = &mut SESSION.create_execution_ctx();
+        let values = DecimalArray::new(
+            buffer![1i32, 2, 3],
+            DecimalDType::new(5, 0),
+            Validity::NonNullable,
+            ctx,
+        )
+        .into_array();
+        // Rescaling to a coarser scale loses precision for every value, so the cast fails.
+        let lossy = Cast::try_new(
+            values,
+            DType::Decimal(DecimalDType::new(5, -1), Nullability::NonNullable),
+        )?
+        .into_array();
+        assert!(lossy.clone().execute::<Canonical>(ctx).is_err());
+
+        let array = IsNotNull::new(lossy).into_array();
+        assert_arrays_eq!(array, BoolArray::from_iter([true, true, true]), ctx);
+        assert_eq!(array.execute_scalar(1, ctx)?, Scalar::from(true));
+
+        let mut probe = array.repeated_probe();
+        for index in [2, 0, 2] {
+            assert_eq!(probe.execute_scalar(index, ctx)?, Scalar::from(true));
+        }
         Ok(())
     }
 
