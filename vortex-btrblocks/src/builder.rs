@@ -10,8 +10,6 @@ use vortex_array::VTable;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::patched::bool_patches_id;
-use vortex_array::arrays::patched::float_patches_id;
-use vortex_array::arrays::patched::integer_patches_id;
 use vortex_decimal_byte_parts::decimal_byte_parts_v2_id;
 use vortex_fastlanes::bitpacked_v2_id;
 use vortex_fastlanes::for_v2_id;
@@ -124,15 +122,13 @@ impl CompressionMode {
         match self {
             Self::All | Self::Default | Self::Compact => Vec::new(),
             // Multi-part DecimalByteParts arrays, FoR arrays with per-chunk references,
-            // BitPacked arrays with per-block bit widths and Patched arrays have no CUDA decode
-            // kernel. Without Patched, patches stay inside the encodings, which CUDA decodes.
+            // BitPacked arrays with per-block bit widths and boolean Patched arrays have no CUDA
+            // decode kernel.
             Self::Cuda => vec![
                 decimal_byte_parts_v2_id(),
                 for_v2_id(),
                 bitpacked_v2_id(),
                 bool_patches_id(),
-                integer_patches_id(),
-                float_patches_id(),
             ],
         }
     }
@@ -714,6 +710,16 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// CUDA decodes integer and float Patched arrays, so the CUDA preset writes them.
+    #[test]
+    fn cuda_writes_integer_and_float_patched_arrays() {
+        let builder = BtrBlocksCompressorBuilder::empty().only_cuda_compatible();
+        let allowed = builder.encoding_allowed();
+        assert!(allowed(&integer_patches_id()));
+        assert!(allowed(&float_patches_id()));
+        assert!(!allowed(&bool_patches_id()));
     }
 
     #[test]
