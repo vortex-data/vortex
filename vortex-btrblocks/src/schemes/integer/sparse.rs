@@ -14,7 +14,10 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::patched::integer_patches_id;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::scalar::Scalar;
+use vortex_compressor::builtins::DecimalDictScheme;
 use vortex_compressor::builtins::IntDictScheme;
+use vortex_compressor::builtins::StringDictScheme;
+use vortex_compressor::scheme::AncestorExclusion;
 use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::DescendantExclusion;
@@ -288,6 +291,64 @@ impl Scheme for PatchedSparseScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         SparseScheme.encode_patches(data, exec_ctx, true)
+    }
+}
+
+/// [`SparseScheme`] for the CUDA preset, which also stays off string and decimal dictionary
+/// codes. Null-filled sparse codes turn those dictionaries into sparse strings or decimals, which
+/// the GPU cannot decode.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct CudaSparseScheme;
+
+impl Scheme for CudaSparseScheme {
+    fn scheme_name(&self) -> &'static str {
+        SparseScheme.scheme_name()
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        SparseScheme.matches(canonical)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        SparseScheme.produced_encodings()
+    }
+
+    fn stats_options(&self) -> GenerateStatsOptions {
+        SparseScheme.stats_options()
+    }
+
+    fn num_children(&self) -> usize {
+        SparseScheme.num_children()
+    }
+
+    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
+        SparseScheme.descendant_exclusions()
+    }
+
+    /// Dictionary children: values=0, codes=1.
+    fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
+        vec![
+            AncestorExclusion::direct_parent(StringDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::direct_parent(DecimalDictScheme.id(), ChildSelection::One(1)),
+        ]
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        SparseScheme.expected_compression_ratio(data, compress_ctx, exec_ctx)
+    }
+
+    fn encode(
+        &self,
+        data: &ArrayAndStats,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        SparseScheme.encode(data, compress_ctx, exec_ctx)
     }
 }
 
