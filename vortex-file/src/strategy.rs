@@ -8,6 +8,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use vortex_array::dtype::FieldPath;
+use vortex_array::dtype::extension::ExtId;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::SchemeExt;
 use vortex_btrblocks::schemes::integer::IntDictScheme;
@@ -34,6 +35,7 @@ use vortex_layout::layouts::repartition::RepartitionWriterOptions;
 use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_layout::layouts::zoned::writer::ZonedStrategy;
+use vortex_layout::session::LayoutSessionExt;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -141,11 +143,18 @@ pub struct WriteStrategyBuilder {
     ///
     /// [`ListLayoutStrategy`]: vortex_layout::layouts::list::writer::ListLayoutStrategy
     use_list_layout: bool,
+    /// Extension types opted into struct storage decomposition by the session.
+    extension_layouts: Vec<ExtId>,
 }
 
 impl WriteStrategyBuilder {
     /// Create a new builder that compresses with the schemes registered on `session`. It can be
     /// further configured, and then finally built yielding the [`LayoutStrategy`].
+    ///
+    /// The builder snapshots the session's [extension layout policy] when it is created; writing
+    /// still gates the layout on the enabled editions.
+    ///
+    /// [extension layout policy]: vortex_layout::session::LayoutSession::decompose_extension
     pub fn from_session(session: &VortexSession) -> Self {
         Self {
             variant_shredding: None,
@@ -162,6 +171,7 @@ impl WriteStrategyBuilder {
             use_list_layout: session
                 .enabled_component_ids(ComponentKind::Layout)
                 .contains(&List.id()),
+            extension_layouts: session.layouts().decomposed_extensions(),
         }
     }
 
@@ -398,7 +408,8 @@ impl WriteStrategyBuilder {
         let validity_strategy = CollectStrategy::new(compress_then_flat.clone());
 
         let mut table_strategy =
-            TableStrategy::new(Arc::new(validity_strategy), Arc::new(constant));
+            TableStrategy::new(Arc::new(validity_strategy), Arc::new(constant))
+                .with_extension_layout(self.extension_layouts);
 
         if let Some(policy) = self.variant_shredding {
             table_strategy = table_strategy.with_variant_shredding(policy);

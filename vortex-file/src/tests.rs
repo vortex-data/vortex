@@ -4,6 +4,7 @@
 #![expect(clippy::cast_possible_truncation)]
 
 mod backpressure;
+mod extension_layout;
 mod scan_metrics;
 
 use std::fs;

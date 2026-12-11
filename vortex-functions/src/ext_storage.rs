@@ -19,6 +19,8 @@ use vortex_array::scalar_fn::ReduceNode;
 use vortex_array::scalar_fn::ScalarFnExecutionResult;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::builtin::mask::Mask;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
@@ -119,11 +121,20 @@ impl ScalarFnVTable for ExtStorage {
             return Ok(Some(node.new_constant(storage)));
         }
 
-        if child
-            .scalar_fn()
-            .is_some_and(|scalar_fn| scalar_fn.is::<ExtPack>())
-        {
+        let Some(scalar_fn) = child.scalar_fn() else {
+            return Ok(None);
+        };
+        if scalar_fn.is::<ExtPack>() {
             return Ok(Some(child.child(0)));
+        }
+
+        // An extension and its storage share validity. Moving the extraction below a nullable
+        // parent's mask lets GetItem push the field read below the same mask.
+        if scalar_fn.is::<Mask>() {
+            let storage = node.new_node(self.bind(EmptyOptions), &[child.child(0)])?;
+            return node
+                .new_node(scalar_fn.clone(), &[storage, child.child(1)])
+                .map(Some);
         }
 
         Ok(None)

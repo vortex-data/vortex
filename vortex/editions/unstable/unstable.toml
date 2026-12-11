@@ -18,6 +18,7 @@ arrays = [
     "vortex.pivco",
 ]
 layouts = [
+    "vortex.extension",
     "vortex.variant",
     "vortex.zoned.v2",
 ]
@@ -38,6 +39,7 @@ arrays = [
     "vortex.pivco",
 ]
 layouts = [
+    "vortex.extension",
     "vortex.variant",
     "vortex.zoned.v2",
 ]
