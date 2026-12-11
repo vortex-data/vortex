@@ -82,10 +82,8 @@ impl CompressionMode {
                 excluded.extend([
                     boolean::BoolRunEndScheme.id(),
                     boolean::BoolSparseScheme.id(),
-                    integer::SparseScheme.id(),
                     integer::IntRLEScheme.id(),
                     float::FloatRLEScheme.id(),
-                    float::NullDominatedSparseScheme.id(),
                     string::NullDominatedSparseScheme.id(),
                     fixed_size_list::FixedSizeListSparseScheme.id(),
                     binary::BinaryDictScheme.id(),
@@ -104,6 +102,14 @@ impl CompressionMode {
             }
         }
         excluded
+    }
+
+    /// Returns the variant of `scheme` this mode compresses with.
+    fn variant(self, scheme: &'static dyn Scheme) -> &'static dyn Scheme {
+        if self == Self::Cuda && scheme.id() == integer::SparseScheme.id() {
+            return &integer::CudaSparseScheme;
+        }
+        scheme
     }
 
     /// Returns the schemes of [`excluded_schemes`](Self::excluded_schemes) that
@@ -339,6 +345,7 @@ impl BtrBlocksCompressorBuilder {
             .iter()
             .copied()
             .filter(|s| !excluded.contains(&s.id()))
+            .map(|s| self.mode.variant(s))
             .map(|s| s.refine(allowed))
             .filter(|s| s.produced_encodings().iter().all(allowed))
             .collect()
@@ -354,11 +361,13 @@ mod tests {
     use rand::rngs::StdRng;
     use rstest::rstest;
     use vortex_array::ArrayId;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VTable;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Constant;
+    use vortex_array::arrays::Dict;
     use vortex_array::arrays::Masked;
     use vortex_array::arrays::Patched;
     use vortex_array::arrays::PrimitiveArray;
@@ -387,6 +396,7 @@ mod tests {
     use vortex_fastlanes::bitpacked_v2_id;
     use vortex_fastlanes::for_v1_id;
     use vortex_fsst::FSST;
+    use vortex_sparse::Sparse;
 
     use super::*;
     use crate::CompressionSession;
@@ -715,7 +725,7 @@ mod tests {
         let session = VortexSession::empty();
         vortex_fastlanes::initialize(&session);
         vortex_alp::initialize(&session);
-        session.arrays().register(vortex_sparse::Sparse);
+        session.arrays().register(Sparse);
         session.arrays().register(Patched);
         for family in EDITION_FAMILIES {
             session.editions().declare_family(family)?;
@@ -759,6 +769,44 @@ mod tests {
         let has = |id: SchemeId| cuda.allowed_schemes().iter().any(|s| s.id() == id);
         assert!(has(string::StringDictScheme.id()));
         assert!(!has(binary::BinaryDictScheme.id()));
+    }
+
+    #[test]
+    fn test_cuda_keeps_sparse_off_string_dictionary_codes() -> VortexResult<()> {
+        let words: Vec<String> = (0..200).map(|word| format!("word-{word}")).collect();
+        let input = VarBinViewArray::from_iter_nullable_str(
+            (0..65_536usize).map(|row| (row % 20 == 0).then(|| words[row / 20 % 200].as_str())),
+        )
+        .into_array();
+        let mut ctx = SESSION.create_execution_ctx();
+        let cuda = BtrBlocksCompressorBuilder::from_session(&SESSION)
+            .unrestricted()
+            .only_cuda_compatible();
+        let has_sparse = |compressed: &ArrayRef| {
+            compressed
+                .depth_first_traversal()
+                .any(|node| node.is::<Sparse>())
+        };
+
+        // Positive control: the plain sparse scheme does pick these codes.
+        let control_schemes = cuda
+            .allowed_schemes()
+            .into_iter()
+            .map(|scheme| {
+                if scheme.id() == integer::SparseScheme.id() {
+                    &integer::SparseScheme
+                } else {
+                    scheme
+                }
+            })
+            .collect();
+        let control = BtrBlocksCompressor(CascadingCompressor::new(control_schemes))
+            .compress(&input, &mut ctx)?;
+        assert!(control.is::<Dict>() && has_sparse(&control));
+
+        let compressed = cuda.build().compress(&input, &mut ctx)?;
+        assert!(compressed.is::<Dict>() && !has_sparse(&compressed));
+        Ok(())
     }
 
     #[test]
@@ -850,7 +898,7 @@ mod tests {
         .into_array()
     )]
     fn test_empty_session_never_emits_constant_or_masked(
-        #[case] array: vortex_array::ArrayRef,
+        #[case] array: ArrayRef,
     ) -> VortexResult<()> {
         let session = VortexSession::empty();
         let compressor = BtrBlocksCompressor::from_session(&session);

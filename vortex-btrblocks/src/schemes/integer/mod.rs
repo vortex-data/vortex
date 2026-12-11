@@ -30,6 +30,7 @@ pub use rle::IntRLEScheme;
 pub(crate) use rle::rle_encode;
 pub use runend::RunEndScheme;
 pub use sequence::SequenceScheme;
+pub(crate) use sparse::CudaSparseScheme;
 pub use sparse::SparseScheme;
 // Re-export builtin schemes from vortex-compressor.
 pub use vortex_compressor::builtins::IntDictScheme;

@@ -95,6 +95,7 @@ use vortex::encodings::fastlanes::FoR;
 use vortex::encodings::fsst::FSST;
 use vortex::encodings::runend::RunEnd;
 use vortex::encodings::sequence::Sequence;
+use vortex::encodings::sparse::Sparse;
 use vortex::encodings::zigzag::ZigZag;
 use vortex::encodings::zstd::Zstd;
 use vortex::encodings::zstd::ZstdBuffers;
@@ -106,6 +107,7 @@ use vortex_onpair::OnPair;
 
 use crate::kernel::SequenceExecutor;
 use crate::kernel::SliceExecutor;
+use crate::kernel::SparseExecutor;
 
 /// Checks if a CUDA driver and at least one CUDA device are available.
 pub fn cuda_available() -> bool {
@@ -131,6 +133,7 @@ pub fn initialize_cuda(session: &CudaSession) {
     session.register_kernel(OnPair.id(), &OnPairExecutor);
     session.register_kernel(RunEnd.id(), &RunEndExecutor);
     session.register_kernel(Sequence.id(), &SequenceExecutor);
+    session.register_kernel(Sparse.id(), &SparseExecutor);
     session.register_kernel(Widen.id(), &WidenExecutor);
     session.register_kernel(ZigZag.id(), &ZigZagExecutor);
     session.register_kernel(Zstd.id(), &ZstdExecutor);

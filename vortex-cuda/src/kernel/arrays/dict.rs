@@ -26,6 +26,7 @@ use vortex::array::match_each_native_simd_ptype;
 use vortex::dtype::DType;
 use vortex::dtype::NativeDecimalType;
 use vortex::dtype::NativePType;
+use vortex::dtype::PType;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
@@ -83,8 +84,13 @@ async fn execute_dict_prim(dict: DictArray, ctx: &mut CudaExecutionCtx) -> Vorte
     let values_ptype = values_prim.ptype();
     let codes_ptype = codes_prim.ptype();
 
-    // Dispatch based on both value type and code type
-    match_each_native_simd_ptype!(values_ptype, |V| {
+    // f16 has no SIMD type, so its bits gather as u16.
+    let gather_ptype = if values_ptype == PType::F16 {
+        PType::U16
+    } else {
+        values_ptype
+    };
+    match_each_native_simd_ptype!(gather_ptype, |V| {
         match_each_integer_ptype!(codes_ptype, |I| {
             execute_dict_prim_typed::<V, I>(values_prim, codes_prim, ctx).await
         })
@@ -200,7 +206,7 @@ async fn execute_dict_prim_typed<V: DeviceRepr + NativePType, I: DeviceRepr + Na
 
     let codes_len_u64 = codes_len as u64;
 
-    let kernel_function = ctx.load_function("dict", &[value_ptype, I::PTYPE])?;
+    let kernel_function = ctx.load_function("dict", &[V::PTYPE, I::PTYPE])?;
     ctx.launch_kernel(&kernel_function, codes_len, |args| {
         args.arg(&codes_view)
             .arg(&codes_len_u64)
