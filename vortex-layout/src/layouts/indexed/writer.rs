@@ -571,14 +571,13 @@ impl LayoutStrategy for IndexedStrategy {
 
             // Each index child gets its own (stream pointer, eof) pair, all ordered after the data
             // segments. A chunking index strategy keeps each partition in its own segments, which
-            // is what lets a probe of one partition skip the others' bytes. An index is not the
-            // column, so no field path addresses it.
+            // is what lets a probe of one partition skip the others' bytes.
             let content_ptr = eof.split_off();
             let child_eof = eof.split_off();
             let layout = self
                 .index
                 .write_stream(
-                    ctx.clone().without_field_path(),
+                    ctx.clone(),
                     Arc::clone(&segment_sink),
                     content.sequenced(content_ptr),
                     child_eof,
