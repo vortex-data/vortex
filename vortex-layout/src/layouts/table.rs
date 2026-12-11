@@ -3,10 +3,11 @@
 
 //! A configurable writer strategy for tabular data.
 //!
-//! [`TableStrategy`] is a *dispatcher*: it inspects the dtype of the stream it is handed and
-//! routes struct columns to [`StructStrategy`], list columns to [`ListLayoutStrategy`], and
-//! Variant columns to [`VariantStrategy`]. Other columns use the configured leaf strategy.
-//! The structural writers dispatch their children through the same strategy.
+//! [`TableStrategy`] is a *dispatcher*: it evaluates an ordered list of [`TableDispatch`] rules
+//! against the dtype of each stream — defaulting to [`StructStrategy`] for structs and
+//! [`VariantStrategy`] for Variants, with optional [`ListLayoutStrategy`] for lists — and falls
+//! back to the configured leaf strategy when no rule matches. Structural writers dispatch their
+//! children through the same strategy.
 //!
 //! The dispatcher also owns field-path overrides, letting callers force a specific leaf field —
 //! at any depth — onto a custom strategy.
@@ -14,6 +15,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldPath;
@@ -34,43 +36,112 @@ use crate::sequence::SequencePointer;
 
 type ListLayoutFactory = Arc<dyn Fn(ListLayoutStrategy) -> Arc<dyn LayoutStrategy> + Send + Sync>;
 
-/// A configurable strategy for writing nested tabular data, dispatching each (sub)stream to the
-/// structural writer for its dtype.
+/// A dtype-based dispatch rule evaluated by [`TableStrategy`].
 ///
-/// Dispatch rules, applied to the dtype of the stream handed to [`write_stream`]:
+/// Rules are checked in order; the first rule returning `Some(strategy)` handles the stream,
+/// and streams matched by no rule fall back to [`TableStrategy::leaf_strategy`].
+pub trait TableDispatch: Send + Sync {
+    /// Returns the [`LayoutStrategy`] for a stream of `dtype`, or `None` to try the next rule.
+    fn dispatch(&self, dtype: &DType, table: &TableStrategy) -> Option<Arc<dyn LayoutStrategy>>;
+}
+
+impl<F> TableDispatch for F
+where
+    F: Fn(&DType, &TableStrategy) -> Option<Arc<dyn LayoutStrategy>> + Send + Sync,
+{
+    fn dispatch(&self, dtype: &DType, table: &TableStrategy) -> Option<Arc<dyn LayoutStrategy>> {
+        self(dtype, table)
+    }
+}
+
+struct StructDispatch;
+
+impl TableDispatch for StructDispatch {
+    fn dispatch(&self, dtype: &DType, table: &TableStrategy) -> Option<Arc<dyn LayoutStrategy>> {
+        dtype
+            .is_struct()
+            .then(|| Arc::new(table.struct_strategy()) as Arc<dyn LayoutStrategy>)
+    }
+}
+
+struct VariantDispatch;
+
+impl TableDispatch for VariantDispatch {
+    fn dispatch(&self, dtype: &DType, table: &TableStrategy) -> Option<Arc<dyn LayoutStrategy>> {
+        if !dtype.is_variant() {
+            return None;
+        }
+        // The stored struct goes back through a clean dispatcher, so that its shredded child is
+        // split into columns, and a Variant in it is split in turn.
+        let storage = table.descend_clean();
+        Some(Arc::new(VariantStrategy::new(
+            Arc::new(storage),
+            Arc::clone(&table.leaf),
+        )))
+    }
+}
+
+struct ListDispatch(ListLayoutFactory);
+
+impl TableDispatch for ListDispatch {
+    fn dispatch(&self, dtype: &DType, table: &TableStrategy) -> Option<Arc<dyn LayoutStrategy>> {
+        if !dtype.is_list() {
+            return None;
+        }
+        // The `elements` sub-column routes back through a clean descended dispatcher so nested
+        // structs/lists recurse, while `offsets` and `validity` go straight to the leaf.
+        //
+        // List validity is not written with the struct validity strategy, which may collect the
+        // whole column into one array: nested list validity has one row per parent element and
+        // can grow to tens of megabytes. The leaf strategy chunks it like offsets.
+        let list_layout = ListLayoutStrategy::default()
+            .with_elements(Arc::new(table.descend_clean()))
+            .with_offsets(Arc::clone(&table.leaf))
+            .with_validity(Arc::clone(&table.leaf))
+            .with_fallback(Arc::clone(&table.leaf));
+        Some((self.0)(list_layout))
+    }
+}
+
+/// A configurable strategy for writing nested tabular data, dispatching each (sub)stream through
+/// an ordered list of [`TableDispatch`] rules before falling back to the leaf strategy.
+///
+/// Default dispatch rules (from [`Self::default_dispatchers`]):
 /// - **struct** → [`StructStrategy`], with each field written by its override (if any) or by a
 ///   descended copy of this dispatcher.
-/// - **list** → [`ListLayoutStrategy`], with `elements` written by a descended copy of this
-///   dispatcher (so nested structs/lists recurse) and `offsets`/`validity` by the leaf
-///   strategy. Gated: only when list decomposition is enabled via
-///   [`with_list_layout`][Self::with_list_layout] (off by default); otherwise a list falls through
-///   to the leaf strategy.
 /// - **Variant** → [`VariantStrategy`], which splits shredded chunks when the write permits
 ///   the Variant layout and otherwise uses the leaf strategy.
+/// - **list** (opt-in via [`with_list_layout`][Self::with_list_layout] /
+///   [`with_list_layout_factory`][Self::with_list_layout_factory]) → [`ListLayoutStrategy`].
 /// - **anything else** → the leaf strategy.
 ///
-/// [`write_stream`]: LayoutStrategy::write_stream
+/// Custom rules can be prepended with [`with_dispatcher`][Self::with_dispatcher] or replaced
+/// wholesale with [`with_dispatchers`][Self::with_dispatchers].
 pub struct TableStrategy {
     /// A set of field-path overrides, e.g. to force one column to be compact-compressed. Keys are
     /// paths relative to the level this dispatcher sits at.
     leaf_writers: HashMap<FieldPath, Arc<dyn LayoutStrategy>>,
     /// The writer for struct validity arrays, at any level of the tree.
     validity: Arc<dyn LayoutStrategy>,
-    /// The writer for leaf fields, i.e. anything that is not a struct.
+    /// The fallback writer for streams matched by no [`TableDispatch`] rule.
     leaf: Arc<dyn LayoutStrategy>,
-    /// Optional factory applied to each dynamically constructed [`ListLayoutStrategy`].
-    /// Its presence also enables list decomposition.
-    ///
-    /// [`ListLayoutStrategy`]: ListLayoutStrategy
-    list_layout_factory: Option<ListLayoutFactory>,
+    /// Ordered dtype-dispatch rules tried before falling back to `leaf`.
+    dispatchers: Vec<Arc<dyn TableDispatch>>,
 }
 
 impl TableStrategy {
+    /// Returns the default dispatch rules: [`StructStrategy`] for structs and [`VariantStrategy`]
+    /// for Variants.
+    pub fn default_dispatchers() -> Vec<Arc<dyn TableDispatch>> {
+        vec![Arc::new(StructDispatch), Arc::new(VariantDispatch)]
+    }
+
     /// Create a new dispatcher with the given `validity` strategy and `fallback` leaf strategy and
     /// no overrides.
     ///
     /// Additional per-field overrides can be configured with
-    /// [`with_field_writer`][Self::with_field_writer].
+    /// [`with_field_writer`][Self::with_field_writer], and custom dtype rules with
+    /// [`with_dispatcher`][Self::with_dispatcher].
     ///
     /// ## Example
     ///
@@ -89,7 +160,7 @@ impl TableStrategy {
             leaf_writers: Default::default(),
             validity,
             leaf: fallback,
-            list_layout_factory: None,
+            dispatchers: Self::default_dispatchers(),
         }
     }
 
@@ -157,6 +228,37 @@ impl TableStrategy {
         self
     }
 
+    /// Add a dtype-dispatch rule checked ahead of previously registered rules and the defaults.
+    pub fn with_dispatcher(mut self, dispatcher: impl TableDispatch + 'static) -> Self {
+        self.dispatchers.insert(0, Arc::new(dispatcher));
+        self
+    }
+
+    /// Replace the ordered dtype-dispatch rules. Streams matched by no rule still fall back to
+    /// the leaf strategy.
+    pub fn with_dispatchers(
+        mut self,
+        dispatchers: impl IntoIterator<Item = Arc<dyn TableDispatch>>,
+    ) -> Self {
+        self.dispatchers = dispatchers.into_iter().collect();
+        self
+    }
+
+    /// Returns the fallback leaf strategy.
+    pub fn leaf_strategy(&self) -> &Arc<dyn LayoutStrategy> {
+        &self.leaf
+    }
+
+    /// Returns the struct validity strategy.
+    pub fn validity_strategy(&self) -> &Arc<dyn LayoutStrategy> {
+        &self.validity
+    }
+
+    /// Returns a clean child dispatcher (without field-path overrides) for nested columns.
+    pub fn child_dispatcher(&self) -> Self {
+        self.descend_clean()
+    }
+
     /// Enable writing list fields with [`ListLayoutStrategy`].
     ///
     /// **Note**: this is an unstable and experimental layout that is expected to change.
@@ -171,11 +273,10 @@ impl TableStrategy {
     /// **Note**: this is an unstable and experimental layout that is expected to change.
     /// Using it may lead to unreadable files in the future.
     pub fn with_list_layout_factory(
-        mut self,
+        self,
         factory: impl Fn(ListLayoutStrategy) -> Arc<dyn LayoutStrategy> + Send + Sync + 'static,
     ) -> Self {
-        self.list_layout_factory = Some(Arc::new(factory));
-        self
+        self.with_dispatcher(ListDispatch(Arc::new(factory)))
     }
 }
 
@@ -212,25 +313,6 @@ impl TableStrategy {
             .with_field_writers(field_writers)
     }
 
-    /// Build the [`ListLayoutStrategy`] used to write a list field stream at this level.
-    ///
-    /// The `elements` sub-column is routed back through a clean descended dispatcher so nested
-    /// structs/lists recurse, and `offsets` and `validity` go straight to the leaf.
-    ///
-    /// List validity is not written with the struct validity strategy, which may collect the whole
-    /// column into one array: the validity of a nested list has a row per element of its parent,
-    /// so a single array of it can be tens of megabytes that every read of the column fetches.
-    /// The leaf strategy chunks it like the offsets.
-    fn list_strategy(&self) -> Option<Arc<dyn LayoutStrategy>> {
-        let factory = self.list_layout_factory.as_ref()?;
-        let list_layout = ListLayoutStrategy::default()
-            .with_elements(Arc::new(self.descend_clean()))
-            .with_offsets(Arc::clone(&self.leaf))
-            .with_validity(Arc::clone(&self.leaf))
-            .with_fallback(Arc::clone(&self.leaf));
-        Some(factory(list_layout))
-    }
-
     /// Descend into a subfield, retaining only the overrides that apply beneath it (rebased to be
     /// relative to the child).
     fn descend(&self, field: &Field) -> Self {
@@ -249,7 +331,7 @@ impl TableStrategy {
             leaf_writers: new_writers,
             validity: Arc::clone(&self.validity),
             leaf: Arc::clone(&self.leaf),
-            list_layout_factory: self.list_layout_factory.clone(),
+            dispatchers: self.dispatchers.clone(),
         }
     }
 
@@ -260,7 +342,7 @@ impl TableStrategy {
             leaf_writers: HashMap::default(),
             validity: Arc::clone(&self.validity),
             leaf: Arc::clone(&self.leaf),
-            list_layout_factory: self.list_layout_factory.clone(),
+            dispatchers: self.dispatchers.clone(),
         }
     }
 
@@ -283,7 +365,7 @@ impl TableStrategy {
     }
 }
 
-/// Dispatches each stream to the structural writer for its dtype.
+/// Dispatches each stream to the first matching [`TableDispatch`] rule, or to the leaf strategy.
 #[async_trait]
 impl LayoutStrategy for TableStrategy {
     async fn write_stream(
@@ -294,34 +376,13 @@ impl LayoutStrategy for TableStrategy {
         eof: SequencePointer,
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
-        let dtype = stream.dtype().clone();
-
-        if dtype.is_struct() {
-            return self
-                .struct_strategy()
-                .write_stream(ctx, segment_sink, stream, eof, session)
-                .await;
-        }
-
-        if dtype.is_list()
-            && let Some(list_strategy) = self.list_strategy()
-        {
-            return list_strategy
-                .write_stream(ctx, segment_sink, stream, eof, session)
-                .await;
-        }
-
-        if dtype.is_variant() {
-            // The stored struct goes back through a clean dispatcher, so that its shredded
-            // child is split into columns, and a Variant in it is split in turn.
-            let storage = self.descend_clean();
-            return VariantStrategy::new(Arc::new(storage), Arc::clone(&self.leaf))
-                .write_stream(ctx, segment_sink, stream, eof, session)
-                .await;
-        }
-
-        // Leaf: hand off to the leaf strategy.
-        self.leaf
+        let dtype = stream.dtype();
+        let strategy = self
+            .dispatchers
+            .iter()
+            .find_map(|rule| rule.dispatch(dtype, self))
+            .unwrap_or_else(|| Arc::clone(&self.leaf));
+        strategy
             .write_stream(ctx, segment_sink, stream, eof, session)
             .await
     }
@@ -832,5 +893,41 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn custom_dispatcher_runs_ahead_of_defaults_and_falls_back() -> VortexResult<()> {
+        let struct_array = StructArray::from_fields(
+            [
+                ("a", buffer![1i32, 2, 3].into_array()),
+                ("b", buffer![10i64, 20, 30].into_array()),
+            ]
+            .as_slice(),
+        )?
+        .into_array();
+
+        let chunked_i32 = Arc::new(RepartitionStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            RepartitionWriterOptions {
+                block_size_minimum: 0,
+                block_len_multiple: 2,
+                block_size_target: None,
+                canonicalize: false,
+            },
+        ));
+        let strategy =
+            flat_table().with_dispatcher(move |dtype: &DType, _table: &TableStrategy| {
+                matches!(dtype, DType::Primitive(PType::I32, _))
+                    .then(|| Arc::clone(&chunked_i32) as Arc<dyn LayoutStrategy>)
+            });
+        let layout = write(&strategy, struct_array.clone()).await?;
+        assert!(layout.slot(1)?.vortex_expect("field a").is::<Chunked>());
+        assert!(layout.slot(2)?.vortex_expect("field b").is::<Flat>());
+
+        // Clearing dispatchers sends even structs straight to the leaf strategy.
+        let leaf_only = flat_table().with_dispatchers([]);
+        let flat_struct = write(&leaf_only, struct_array).await?;
+        assert!(flat_struct.is::<Flat>());
+        Ok(())
     }
 }

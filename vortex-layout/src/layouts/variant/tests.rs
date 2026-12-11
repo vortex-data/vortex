@@ -293,13 +293,8 @@ fn variant_rejects_invalid_metadata_children_and_segments() -> VortexResult<()> 
     let meta = SESSION.layout_serialize(layout.as_ref())?.metadata;
     let children = layout.children()?;
     let dtype = layout.dtype();
-    let incomplete_masked = VariantLayoutMetadata {
-        complete: false,
-        shredded_is_masked: true,
-    }
-    .encode_to_vec();
 
-    // Deserialization rejects mismatched encodings, dtypes, metadata, segment counts, and flags.
+    // Deserialization rejects mismatched encodings, dtypes, metadata, and segment counts.
     let invalid_cases = [
         (Struct.id(), dtype.clone(), vec![], vec![], children.clone()),
         (
@@ -337,20 +332,6 @@ fn variant_rejects_invalid_metadata_children_and_segments() -> VortexResult<()> 
             vec![seg],
             children.clone(),
         ),
-        (
-            Variant.id(),
-            dtype.clone(),
-            incomplete_masked,
-            vec![seg],
-            children.clone(),
-        ),
-        (
-            Variant.id(),
-            DType::Variant(Nullability::NonNullable),
-            meta.clone(),
-            vec![seg],
-            children.clone(),
-        ),
     ];
     for (id, d, m, s, c) in invalid_cases {
         assert!(read(id, &d, &m, s, c).is_err());
@@ -376,34 +357,12 @@ fn variant_rejects_invalid_metadata_children_and_segments() -> VortexResult<()> 
             .contains("Column 1 row count does not match parent")
     );
 
-    // Load-time segment validation: non-nullable shredded dtype for masked layout, and bad bytes.
+    // Load-time segment validation rejects corrupt FlatBuffer bytes.
     let segments = TestSegments::default();
-    let non_nullable = write_dtype_segment(
-        &segments,
-        &DType::Primitive(PType::I64, Nullability::NonNullable),
-    )?;
-    let masked = read(
-        Variant.id(),
-        dtype,
-        &meta,
-        vec![non_nullable],
-        children.clone(),
-    )?;
-    assert!(
-        block_on(|_| masked
-            .as_::<Variant>()
-            .load_shredded_dtype(&segments, &SESSION))
-        .is_err()
-    );
-
     let (mut ptr, _eof) = SequenceId::root().split();
     let bad_seg = block_on(|_| segments.write(ptr.advance(), vec![ByteBuffer::copy_from([0xff])]))?;
-    let unmasked = VariantLayoutMetadata {
-        complete: false,
-        shredded_is_masked: false,
-    }
-    .encode_to_vec();
-    let bad = read(Variant.id(), dtype, &unmasked, vec![bad_seg], children)?;
+    let partial = VariantLayoutMetadata { complete: false }.encode_to_vec();
+    let bad = read(Variant.id(), dtype, &partial, vec![bad_seg], children)?;
     let err = block_on(|_| {
         bad.as_::<Variant>()
             .load_shredded_dtype(&segments, &SESSION)
