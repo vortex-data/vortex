@@ -2,12 +2,17 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Comparison claims for extension types defined outside `vortex-array`.
+//!
+//! JSON has no equality claim. Vectors support equality and membership, but neither range
+//! comparisons nor pruning that depends on ordering.
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Display;
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_array::ArrayRef;
     use vortex_array::EmptyMetadata;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
@@ -15,9 +20,11 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::FixedSizeListArray;
+    use vortex_array::arrays::ListArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builtins::ArrayBuiltins;
+    use vortex_array::dtype::Claim;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::NonNullable;
     use vortex_array::dtype::PType;
@@ -41,6 +48,7 @@ mod tests {
     use vortex_functions::between::BetweenOptions;
     use vortex_functions::between::StrictComparison;
     use vortex_functions::expr::between;
+    use vortex_functions::list_contains::ListContains;
     use vortex_json::Json;
     use vortex_session::VortexSession;
     use vortex_temporal::arrays::TemporalArray;
@@ -71,8 +79,20 @@ mod tests {
         ))
     }
 
+    fn timestamp_struct(values: [i64; 2]) -> VortexResult<ArrayRef> {
+        let storage = Buffer::from_iter(values).into_array();
+        let timestamps = TemporalArray::new_timestamp(storage, TimeUnit::Milliseconds, None);
+        Ok(StructArray::from_fields(&[("ts", timestamps.into_array())])?.into_array())
+    }
+
+    fn vectors(rows: &[[f32; 2]]) -> VortexResult<ArrayRef> {
+        let elements = Buffer::from_iter(rows.iter().flatten().copied()).into_array();
+        let storage = FixedSizeListArray::try_new(elements, 2, Validity::NonNullable, rows.len())?;
+        Vector::try_new_vector_array(storage.into_array())
+    }
+
     #[track_caller]
-    fn assert_missing_claim(expr: Expression, dtype: &DType, function: &str, claim: &str) {
+    fn assert_missing_claim(expr: Expression, dtype: &DType, function: impl Display, claim: Claim) {
         let error = expr.bind(dtype).expect_err("binding requires a claim");
         let expected =
             format!("{function} requires the {claim} claim, but {dtype} does not hold it");
@@ -80,21 +100,21 @@ mod tests {
     }
 
     #[rstest]
-    #[case::json(json_dtype, CompareOperator::Eq, "Eq")]
-    #[case::vector(vector_dtype, CompareOperator::Lt, "Ord")]
-    fn compare_rejects_types_without_claim(
-        #[case] dtype: fn() -> VortexResult<DType>,
+    #[case::json(json_dtype()?, CompareOperator::Eq, Claim::Eq)]
+    #[case::vector(vector_dtype()?, CompareOperator::Lt, Claim::Ord)]
+    fn test_comparison_requires_operator_claim(
+        #[case] dtype: DType,
         #[case] operator: CompareOperator,
-        #[case] claim: &str,
+        #[case] claim: Claim,
     ) -> VortexResult<()> {
         let expr = compare(operator, root(), root());
-        assert_missing_claim(expr, &dtype()?, &operator.to_string(), claim);
+        assert_missing_claim(expr, &dtype, operator, claim);
 
         Ok(())
     }
 
     #[test]
-    fn vector_equality_binds_without_ordered_pruning() -> VortexResult<()> {
+    fn test_vector_equality_binds_without_ordered_pruning() -> VortexResult<()> {
         let result = eq(root(), root()).bind(&vector_dtype()?)?;
         assert_eq!(result.dtype(), &DType::Bool(NonNullable));
         assert!(result.falsify(&SESSION)?.is_none());
@@ -103,30 +123,19 @@ mod tests {
     }
 
     #[test]
-    fn compare_nested_extension_needs_claim() -> VortexResult<()> {
+    fn test_struct_equality_requires_equality_on_json_field() -> VortexResult<()> {
         let document = DType::struct_([("doc", json_dtype()?)], NonNullable);
-        assert_missing_claim(eq(root(), root()), &document, "=", "Eq");
+        assert_missing_claim(eq(root(), root()), &document, "=", Claim::Eq);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_struct_ordering_uses_timestamp_field() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let lhs = TemporalArray::new_timestamp(
-            buffer![1000i64, 2000].into_array(),
-            TimeUnit::Milliseconds,
-            None,
-        );
-        let rhs = TemporalArray::new_timestamp(
-            buffer![2000i64, 1000].into_array(),
-            TimeUnit::Milliseconds,
-            None,
-        );
         let input = StructArray::from_fields(&[
-            (
-                "lhs",
-                StructArray::from_fields(&[("ts", lhs.into_array())])?.into_array(),
-            ),
-            (
-                "rhs",
-                StructArray::from_fields(&[("ts", rhs.into_array())])?.into_array(),
-            ),
+            ("lhs", timestamp_struct([1000, 2000])?),
+            ("rhs", timestamp_struct([2000, 1000])?),
         ])?
         .into_array();
 
@@ -137,7 +146,7 @@ mod tests {
     }
 
     #[test]
-    fn compare_accepts_claimed_types_on_every_path() -> VortexResult<()> {
+    fn test_uuid_equality_on_every_execution_path() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let dtype = ExtDType::<Uuid>::try_new(UuidMetadata::default(), NonNullable)?.erased();
         let bytes = Buffer::from_iter([0u8; 16].into_iter().chain([1u8; 16])).into_array();
@@ -162,13 +171,46 @@ mod tests {
     }
 
     #[test]
-    fn between_requires_ord() -> VortexResult<()> {
+    fn test_between_requires_ordering_on_vectors() -> VortexResult<()> {
         let options = BetweenOptions {
             lower_strict: StrictComparison::NonStrict,
             upper_strict: StrictComparison::NonStrict,
         };
         let expr = between(root(), root(), root(), options);
-        assert_missing_claim(expr, &vector_dtype()?, "between", "Ord");
+        assert_missing_claim(expr, &vector_dtype()?, "between", Claim::Ord);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_vector_membership_needs_only_equality() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements = vectors(&[
+            [1.0, 2.0], // First list.
+            [1.0, 3.0], // Matches the first needle.
+            [4.0, 5.0], // Second list.
+        ])?;
+        let list = ListArray::try_new(
+            elements,
+            buffer![0u32, 2, 3].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?
+        .into_array();
+        let needle = vectors(&[
+            [1.0, 3.0], // Matches both coordinates.
+            [4.0, 6.0], // Matches only the first coordinate.
+        ])?;
+
+        assert_execution_paths(
+            &[list, needle],
+            |inputs| {
+                ListContains::try_new(inputs[0].clone(), inputs[1].clone())
+                    .map(IntoArray::into_array)
+            },
+            ExpectedOutcome::Array(BoolArray::from_iter([true, false]).into_array()),
+            &mut ctx,
+        );
 
         Ok(())
     }
