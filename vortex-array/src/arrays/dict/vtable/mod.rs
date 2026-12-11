@@ -19,6 +19,7 @@ use super::DictOwnedExt;
 use super::DictParts;
 use super::array::DictSlots;
 use super::array::DictSlotsView;
+use super::block::can_source;
 use crate::AnyCanonical;
 use crate::ArrayEq;
 use crate::ArrayHash;
@@ -152,16 +153,13 @@ impl VTable for Dict {
 
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         if array.is_empty() {
-            let result_dtype = array
-                .dtype()
-                .union_nullability(array.codes().dtype().nullability());
-            return Ok(ExecutionResult::done(Canonical::empty(&result_dtype)));
+            return Ok(ExecutionResult::done(Canonical::empty(array.dtype())));
         }
 
         // The take kernel of primitive values declines these lookups, so a waiting spine parent
         // can fuse them. At the root, gather directly: the codes are non-nullable, so none of the
         // validity handling below applies.
-        if super::block::can_source(array.codes(), array.values()) {
+        if !array.values().is_empty() && can_source(array.codes(), array.values()) {
             let result = if array.codes().is::<Primitive>() {
                 <Primitive as TakeExecute>::take(
                     array.values().as_::<Primitive>(),
@@ -183,8 +181,12 @@ impl VTable for Dict {
         let array = require_child!(array, array.codes(), DictSlots::CODES => Primitive);
 
         if array.codes().validity()?.definitely_all_null() {
+            vortex_ensure!(
+                array.dtype().is_nullable(),
+                "Non-nullable DictArray cannot have all-null codes"
+            );
             return Ok(ExecutionResult::done(ConstantArray::new(
-                Scalar::null(array.dtype().as_nullable()),
+                Scalar::null(array.dtype().clone()),
                 array.codes().len(),
             )));
         }
@@ -195,11 +197,11 @@ impl VTable for Dict {
                 .validity()?
                 .execute_mask(array.codes().len(), ctx)?;
             vortex_ensure!(
-                mask.all_false(),
+                mask.all_false() && array.dtype().is_nullable(),
                 "Cannot take non-null indices from an empty array"
             );
             return Ok(ExecutionResult::done(ConstantArray::new(
-                Scalar::null(array.dtype().as_nullable()),
+                Scalar::null(array.dtype().clone()),
                 array.codes().len(),
             )));
         }
@@ -209,8 +211,12 @@ impl VTable for Dict {
         {
             let mask = Validity::Array(validity).execute_mask(array.codes().len(), ctx)?;
             if mask.all_false() {
+                vortex_ensure!(
+                    array.dtype().is_nullable(),
+                    "Non-nullable DictArray cannot have all-null codes"
+                );
                 return Ok(ExecutionResult::done(ConstantArray::new(
-                    Scalar::null(array.dtype().as_nullable()),
+                    Scalar::null(array.dtype().clone()),
                     array.codes().len(),
                 )));
             }
@@ -460,13 +466,17 @@ mod tests {
     use crate::arrays::ChunkedArray;
     use crate::arrays::NullArray;
     use crate::arrays::PrimitiveArray;
+    use crate::arrays::StructArray;
     use crate::arrays::VarBinViewArray;
     use crate::arrays::dict::DictArray;
     use crate::assert_arrays_eq;
     use crate::builders::builder_with_capacity_in;
+    use crate::builtins::ArrayBuiltins;
+    use crate::dtype::FieldNames;
     use crate::dtype::Nullability::NonNullable;
     use crate::dtype::Nullability::Nullable;
     use crate::dtype::PType;
+    use crate::scalar::NumericOperator;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -657,6 +667,63 @@ mod tests {
             .take(PrimitiveArray::from_option_iter([None::<u32>, None]).into_array())?;
         all_null_taken.append_to_builder(builder.as_mut(), &mut ctx)?;
         assert_eq!(builder.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_non_nullable_dict_preserves_dtype_on_execute() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let empty_dict = DictArray::try_new(
+            PrimitiveArray::empty::<u8>(NonNullable).into_array(),
+            PrimitiveArray::empty::<i32>(NonNullable).into_array(),
+        )?
+        .into_array();
+        assert_eq!(
+            empty_dict.dtype(),
+            &DType::Primitive(PType::I32, NonNullable)
+        );
+
+        let canonical = empty_dict
+            .clone()
+            .execute::<Canonical>(&mut ctx)?
+            .into_array();
+        assert_eq!(
+            canonical.dtype(),
+            &DType::Primitive(PType::I32, NonNullable)
+        );
+        assert_arrays_eq!(
+            canonical,
+            PrimitiveArray::empty::<i32>(NonNullable),
+            &mut ctx
+        );
+
+        // Execute inside a NonNullable parent slot (ScalarFn Add) and inside a NonNullable StructArray.
+        let sum = empty_dict
+            .numeric(
+                PrimitiveArray::empty::<i32>(NonNullable).into_array(),
+                NumericOperator::Add,
+            )?
+            .execute::<Canonical>(&mut ctx)?
+            .into_array();
+        assert_eq!(sum.dtype(), &DType::Primitive(PType::I32, NonNullable));
+
+        let parent_struct = StructArray::try_new(
+            FieldNames::from(["x"]),
+            vec![empty_dict],
+            0,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        assert_arrays_eq!(
+            parent_struct,
+            StructArray::try_new(
+                FieldNames::from(["x"]),
+                vec![PrimitiveArray::empty::<i32>(NonNullable).into_array()],
+                0,
+                Validity::NonNullable,
+            )?,
+            &mut ctx
+        );
         Ok(())
     }
 }
