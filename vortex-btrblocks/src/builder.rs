@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use vortex_alp::float_mult_id;
 use vortex_array::ArrayId;
 use vortex_array::VTable;
 use vortex_array::arrays::Constant;
@@ -130,6 +131,7 @@ impl CompressionMode {
                 decimal_byte_parts_v2_id(),
                 for_v2_id(),
                 bitpacked_v2_id(),
+                float_mult_id(),
                 bool_patches_id(),
                 integer_patches_id(),
                 float_patches_id(),
