@@ -40,6 +40,7 @@ use vortex_expr::stats::session::StatsSessionExt;
 use vortex_session::VortexSession;
 
 use self::dynamic_expression::DynamicExpressionStatsRewrite;
+pub(crate) use self::dynamic_expression::StatsProof;
 use self::is_null::IsNullAllNonNullStatsRewrite;
 use self::is_null::IsNullAllNullStatsRewrite;
 use self::is_null::IsNullNullCountStatsRewrite;
