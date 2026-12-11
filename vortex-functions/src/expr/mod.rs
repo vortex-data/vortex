@@ -11,6 +11,7 @@ use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::extension::ExtDTypeRef;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
@@ -40,6 +41,7 @@ use crate::dynamic::Rhs;
 use crate::dynamic_expression::DynamicExpression;
 use crate::dynamic_expression::DynamicExpressionOptions;
 use crate::dynamic_expression::DynamicExpressionSource;
+use crate::ext_pack::ExtPack;
 use crate::ext_storage::ExtStorage;
 use crate::is_nan::IsNan;
 use crate::is_null::IsNull;
@@ -303,6 +305,19 @@ pub fn bound_ext_storage(input: BoundExpression) -> BoundExpression {
     ExtStorage
         .try_new_bound_expr(EmptyOptions, [input])
         .vortex_expect("extension-storage expressions require an extension child")
+}
+
+/// Creates an expression that wraps a storage expression into an extension dtype.
+pub fn ext_pack(ext_dtype: ExtDTypeRef, storage: Expression) -> Expression {
+    ExtPack.new_expr(ext_dtype, [storage])
+}
+
+/// Creates a bound expression that wraps the matching storage root into `ext_dtype`.
+pub fn bound_ext_pack_root(ext_dtype: ExtDTypeRef) -> BoundExpression {
+    let storage_root = BoundExpression::new_root(ext_dtype.storage_dtype().clone());
+    ExtPack
+        .try_new_bound_expr(ext_dtype, [storage_root])
+        .vortex_expect("storage root always matches its extension dtype")
 }
 
 /// Creates an expression that computes the number of elements in each list

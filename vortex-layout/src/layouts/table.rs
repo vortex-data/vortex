@@ -19,6 +19,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldPath;
+use vortex_array::dtype::extension::ExtId;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
@@ -27,6 +28,7 @@ use vortex_utils::aliases::hash_set::HashSet;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
+use crate::layouts::extension::ExtensionStrategy;
 use crate::layouts::list::writer::ListLayoutStrategy;
 use crate::layouts::struct_::StructStrategy;
 use crate::layouts::variant::VariantStrategy;
@@ -81,6 +83,22 @@ impl TableDispatch for VariantDispatch {
     }
 }
 
+struct ExtensionDispatch(HashSet<ExtId>);
+
+impl TableDispatch for ExtensionDispatch {
+    fn dispatch(&self, dtype: &DType, table: &TableStrategy) -> Option<Arc<dyn LayoutStrategy>> {
+        let ext_dtype = dtype.as_extension_opt()?;
+        if !self.0.contains(&ext_dtype.id()) || !ext_dtype.storage_dtype().is_struct() {
+            return None;
+        }
+
+        Some(Arc::new(ExtensionStrategy::new(
+            Arc::new(table.struct_strategy()),
+            Arc::clone(&table.leaf),
+        )))
+    }
+}
+
 struct ListDispatch(ListLayoutFactory);
 
 impl TableDispatch for ListDispatch {
@@ -113,6 +131,9 @@ impl TableDispatch for ListDispatch {
 ///   the Variant layout and otherwise uses the leaf strategy.
 /// - **list** (opt-in via [`with_list_layout`][Self::with_list_layout] /
 ///   [`with_list_layout_factory`][Self::with_list_layout_factory]) → [`ListLayoutStrategy`].
+/// - **struct-backed extension** (opt-in via [`with_extension_layout`][Self::with_extension_layout])
+///   → [`ExtensionStrategy`], using [`StructStrategy`] for storage when the write permits the
+///   extension layout and otherwise falling back to the leaf strategy.
 /// - **anything else** → the leaf strategy.
 ///
 /// Custom rules can be prepended with [`with_dispatcher`][Self::with_dispatcher] or replaced
@@ -277,6 +298,20 @@ impl TableStrategy {
         factory: impl Fn(ListLayoutStrategy) -> Arc<dyn LayoutStrategy> + Send + Sync + 'static,
     ) -> Self {
         self.with_dispatcher(ListDispatch(Arc::new(factory)))
+    }
+
+    /// Enable writing the given extension types with the experimental extension layout.
+    ///
+    /// Opted-in types with struct storage use the struct writer when the write context allows the
+    /// layout, and a field override below such an extension applies to its storage field. Any
+    /// other extension column goes to the leaf writer, so overrides below it have no effect.
+    pub fn with_extension_layout(self, ids: impl IntoIterator<Item = ExtId>) -> Self {
+        let ids: HashSet<ExtId> = ids.into_iter().collect();
+        if ids.is_empty() {
+            return self;
+        }
+
+        self.with_dispatcher(ExtensionDispatch(ids))
     }
 }
 

@@ -32,6 +32,7 @@ pub mod case_when;
 pub mod dynamic;
 pub mod dynamic_expression;
 pub mod expr;
+pub mod ext_pack;
 pub mod ext_storage;
 mod field;
 mod fill_null;
@@ -81,6 +82,7 @@ pub fn initialize(session: &VortexSession) {
         .kernels()
         .register_scalar_fn(lower_bound::LowerBound);
     // Built at runtime rather than deserialized, so registered only to execute.
+    session.kernels().register_scalar_fn(ext_pack::ExtPack);
     session
         .kernels()
         .register_scalar_fn(list_transform::ListTransform);

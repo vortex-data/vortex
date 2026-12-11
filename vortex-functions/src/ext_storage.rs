@@ -24,6 +24,8 @@ use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
+use crate::ext_pack::ExtPack;
+
 /// Extract the storage values from an extension array.
 #[derive(Clone)]
 pub struct ExtStorage;
@@ -110,10 +112,22 @@ impl ScalarFnVTable for ExtStorage {
     }
 
     fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
-        Ok(node
-            .child(0)
-            .as_constant()
-            .map(|scalar| node.new_constant(scalar.as_extension().to_storage_scalar())))
+        let child = node.child(0);
+
+        if let Some(scalar) = child.as_constant() {
+            return Ok(Some(
+                node.new_constant(scalar.as_extension().to_storage_scalar()),
+            ));
+        }
+
+        if child
+            .scalar_fn()
+            .is_some_and(|scalar_fn| scalar_fn.is::<ExtPack>())
+        {
+            return Ok(Some(child.child(0)));
+        }
+
+        Ok(None)
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {
