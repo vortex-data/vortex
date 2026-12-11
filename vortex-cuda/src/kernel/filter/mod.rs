@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Stable GPU filter over a packed selection mask.
+//! Filters canonical arrays on the GPU without changing the order of the selected rows.
+//!
+//! The array adapters apply the same mask to values and validity. For variable-width
+//! strings and binary values, only the fixed-size view descriptors need to move.
 
 mod decimal;
 mod primitive;
@@ -19,6 +22,7 @@ use vortex::array::arrays::filter::FilterArraySlotsExt;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::match_each_decimal_value_type;
 use vortex::array::match_each_native_simd_ptype;
+use vortex::buffer::Alignment;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
@@ -55,51 +59,42 @@ impl CudaExecute for FilterExecutor {
         let child = filter_array.child().clone();
         let mask = filter_array.data().filter_mask().clone();
 
-        // Early return for trivial cases.
         match mask {
-            Mask::AllTrue(_) => {
-                // No data filtered => execute child without any post-processing
-                child.execute_cuda(ctx).await
+            Mask::AllTrue(_) => return child.execute_cuda(ctx).await,
+            Mask::AllFalse(_) => return Ok(Canonical::empty(child.dtype())),
+            Mask::Values(_) => {}
+        }
+
+        match child.execute_cuda(ctx).await? {
+            Canonical::Primitive(prim) => match_each_native_simd_ptype!(prim.ptype(), |T| {
+                filter_primitive::<T>(prim, mask, ctx)
+            }),
+            Canonical::Decimal(decimal) => {
+                match_each_decimal_value_type!(decimal.values_type(), |D| {
+                    filter_decimal::<D>(decimal, mask, ctx)
+                })
             }
-            Mask::AllFalse(_) => {
-                // All data filtered => empty canonical
-                Ok(Canonical::empty(child.dtype()))
-            }
-            m @ Mask::Values(_) => {
-                let canonical = child.execute_cuda(ctx).await?;
-                match canonical {
-                    Canonical::Primitive(prim) => {
-                        match_each_native_simd_ptype!(prim.ptype(), |T| {
-                            filter_primitive::<T>(prim, m, ctx).await
-                        })
-                    }
-                    Canonical::Decimal(decimal) => {
-                        match_each_decimal_value_type!(decimal.values_type(), |D| {
-                            filter_decimal::<D>(decimal, m, ctx).await
-                        })
-                    }
-                    Canonical::VarBinView(varbinview) => {
-                        filter_varbinview(varbinview, m, ctx).await
-                    }
-                    c => {
-                        vortex_bail!("CUDA filter kernel is not implemented for {}", c.dtype())
-                    }
-                }
-            }
+            Canonical::VarBinView(views) => filter_varbinview(views, mask, ctx),
+            other => vortex_bail!(
+                "CUDA filter kernel is not implemented for {}",
+                other.dtype()
+            ),
         }
     }
 }
 
-async fn filter_sized<T: FilterElement + Debug + Send + Sync>(
+/// Copies the selected fixed-width records into an exactly sized device buffer.
+///
+/// The mask already carries its selected-row count, so sizing the output needs no device
+/// readback. Pass the original bit offset so sliced masks need not be realigned or unpacked.
+fn filter_fixed_width<T: FilterElement + Debug + Send + Sync>(
     input: BufferHandle,
     mask: Mask,
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<BufferHandle> {
     let d_input = ctx.ensure_on_device(input)?;
     vortex_ensure!(
-        d_input
-            .cuda_device_address()?
-            .is_multiple_of(align_of::<T>() as u64),
+        d_input.is_ptr_aligned(Alignment::of::<T>()),
         "Filter input is not aligned for its payload type"
     );
 

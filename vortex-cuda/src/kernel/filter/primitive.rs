@@ -10,10 +10,12 @@ use vortex::mask::Mask;
 
 use crate::CudaExecutionCtx;
 use crate::filter::FilterElement;
-use crate::kernel::filter::filter_sized;
+use crate::kernel::filter::filter_fixed_width;
 
-/// Execute a filter operation over the primitive array on a GPU.
-pub(super) async fn filter_primitive<T: NativePType + FilterElement>(
+/// Filters primitive values at their native width.
+///
+/// Applying the same mask to validity keeps nulls at their selected positions.
+pub(super) fn filter_primitive<T: NativePType + FilterElement>(
     array: PrimitiveArray,
     mask: Mask,
     ctx: &mut CudaExecutionCtx,
@@ -23,7 +25,7 @@ pub(super) async fn filter_primitive<T: NativePType + FilterElement>(
     } = array.into_data_parts();
 
     let filtered_validity = validity.filter(&mask)?;
-    let filtered_values = filter_sized::<T>(buffer, mask, ctx).await?;
+    let filtered_values = filter_fixed_width::<T>(buffer, mask, ctx)?;
 
     Ok(Canonical::Primitive(PrimitiveArray::from_buffer_handle(
         filtered_values,
