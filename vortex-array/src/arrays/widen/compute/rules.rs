@@ -77,7 +77,8 @@ impl ArrayParentReduceRule<Dict> for WidenDictionaryValues {
         )?
         .into_array();
 
-        let dict = DictArray::try_new(child.codes().clone(), widened_values)?;
+        // SAFETY: the codes of a valid dictionary, over values of the same length.
+        let dict = unsafe { DictArray::new_unchecked(child.codes().clone(), widened_values) };
 
         // SAFETY: `widened_values` has the same length as `child.values()` and `child.codes()` is
         // unchanged, so the set of referenced dictionary indices is preserved.

@@ -1354,6 +1354,7 @@ mod tests {
 
     #[vortex_hegel::test]
     fn nested_decodes_outlive_serialized_owners(tc: TestCase) {
+        let mut ctx = SESSION.create_execution_ctx();
         let values = tc.draw(
             gs::vecs(gs::optional(gs::integers::<i32>()))
                 .min_size(1)
@@ -1369,6 +1370,7 @@ mod tests {
         let mut array = DictArray::try_new(
             PrimitiveArray::from_option_iter(codes.iter().copied()).into_array(),
             PrimitiveArray::from_option_iter(values.iter().copied()).into_array(),
+            &mut ctx,
         )
         .unwrap()
         .into_array();

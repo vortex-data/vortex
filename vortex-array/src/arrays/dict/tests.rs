@@ -3,11 +3,13 @@
 
 use std::sync::LazyLock;
 
+use rstest::rstest;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use super::DictArray;
+use crate::ArrayRef;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
@@ -27,8 +29,49 @@ use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
+#[rstest]
+#[case::primitive(buffer![0i32, -1].into_array())]
+#[case::encoded(ConstantArray::new(-1i8, 3).into_array())]
+fn negative_code_fails_at_construction(#[case] codes: ArrayRef) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let err = DictArray::try_new(codes, buffer![7u32].into_array(), &mut ctx).unwrap_err();
+    assert!(err.to_string().contains("negative"), "{err}");
+}
+
+#[test]
+#[should_panic(expected = "DictArray new")]
+fn new_panics_on_negative_code() {
+    let mut ctx = SESSION.create_execution_ctx();
+    DictArray::new(
+        buffer![-2i64].into_array(),
+        buffer![7u32].into_array(),
+        &mut ctx,
+    );
+}
+
+#[test]
+fn negative_code_in_null_row_is_allowed() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let codes = PrimitiveArray::new(
+        buffer![0i16, -5, 1],
+        Validity::from_iter([true, false, true]),
+    );
+    let dict = DictArray::try_new(
+        codes.into_array(),
+        buffer![10u32, 20].into_array(),
+        &mut ctx,
+    )?;
+    assert_arrays_eq!(
+        dict.into_array(),
+        PrimitiveArray::from_option_iter([Some(10u32), None, Some(20)]),
+        &mut ctx
+    );
+    Ok(())
+}
+
 #[test]
 fn repeated_dictionary_codes_cross_blocks_and_skip_empty_runs() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let codes = PiecewiseSequenceArray::try_new(
         buffer![u64::MAX, 0, 1, u64::MAX].into_array(),
         buffer![0u64, 1025, 1047, 0].into_array(),
@@ -36,8 +79,7 @@ fn repeated_dictionary_codes_cross_blocks_and_skip_empty_runs() -> VortexResult<
         2072,
     )?;
     let table = buffer![5u32, 9].into_array();
-    let dict = DictArray::try_new(codes.into_array(), table)?.into_array();
-    let mut ctx = SESSION.create_execution_ctx();
+    let dict = DictArray::try_new(codes.into_array(), table, &mut ctx)?.into_array();
     let actual = dict.execute::<PrimitiveArray>(&mut ctx)?;
     let expected = PrimitiveArray::from_iter(
         std::iter::repeat_n(5u32, 1025).chain(std::iter::repeat_n(9u32, 1047)),
@@ -48,6 +90,7 @@ fn repeated_dictionary_codes_cross_blocks_and_skip_empty_runs() -> VortexResult<
 
 #[test]
 fn repeated_dictionary_codes_check_declared_length() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     for (declared_len, expected_msg) in [
         (2, "exceed its declared length"),
         (4, "end before its declared length"),
@@ -58,8 +101,7 @@ fn repeated_dictionary_codes_check_declared_length() -> VortexResult<()> {
             ConstantArray::new(0u64, 1).into_array(),
             declared_len,
         )?;
-        let dict = DictArray::try_new(codes.into_array(), buffer![99u32].into_array())?;
-        let mut ctx = SESSION.create_execution_ctx();
+        let dict = DictArray::try_new(codes.into_array(), buffer![99u32].into_array(), &mut ctx)?;
         let err = dict
             .into_array()
             .execute::<PrimitiveArray>(&mut ctx)
@@ -75,6 +117,7 @@ fn test_scalar_at_null_code() {
     let dict = DictArray::try_new(
         PrimitiveArray::from_option_iter(vec![None, Some(0u32), None]).into_array(),
         buffer![1i32].into_array(),
+        &mut ctx,
     )
     .unwrap();
 
@@ -94,6 +137,7 @@ fn test_canonicalize_dict_with_all_null_array_validity_codes() -> VortexResult<(
     let primitive = DictArray::try_new(
         codes.clone(),
         PrimitiveArray::from_option_iter([Some(10i32), Some(20)]).into_array(),
+        &mut ctx,
     )?
     .into_array();
     let mut primitive_builder = builder_with_capacity_in(primitive.dtype(), 2, ctx.allocator());
@@ -109,7 +153,7 @@ fn test_canonicalize_dict_with_all_null_array_validity_codes() -> VortexResult<(
         2,
     )
     .into_array();
-    let dict_lists = DictArray::try_new(codes, lists)?.into_array();
+    let dict_lists = DictArray::try_new(codes, lists, &mut ctx)?.into_array();
     let mut list_builder = builder_with_capacity_in(dict_lists.dtype(), 2, ctx.allocator());
     dict_lists.append_to_builder(list_builder.as_mut(), &mut ctx)?;
     let decoded_lists = list_builder.finish();
@@ -125,10 +169,11 @@ fn test_canonicalize_dict_with_all_null_array_validity_codes() -> VortexResult<(
 
 #[test]
 fn test_dict_display() {
-    let ctx = SESSION.create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let x = DictArray::try_new(
         buffer![0u8, 0, 0, 1, 0, 3].into_array(),
         VarBinArray::from(vec!["Hello", "你好", "Bonjour", "Hola"]).into_array(),
+        &mut ctx,
     )
     .unwrap()
     .into_array();
@@ -152,6 +197,7 @@ fn test_dict_list_dict_display() {
             Some("Hola"),
         ])
         .into_array(),
+        &mut ctx,
     )
     .unwrap()
     .into_array();
@@ -177,7 +223,7 @@ fn test_dict_list_dict_display() {
         "[[\"Hello\"], [], null, [\"Hello\", \"Hello\"], null, [\"你好\", \"Hello\"], [\"Bonjour\", \"Bonjour\", null]]"
     );
 
-    let x = DictArray::try_new(buffer![6u8, 5, 2, 3, 2, 1].into_array(), lists)
+    let x = DictArray::try_new(buffer![6u8, 5, 2, 3, 2, 1].into_array(), lists, &mut ctx)
         .unwrap()
         .into_array();
 
@@ -198,6 +244,7 @@ fn canonicalize_constant_nullable_code_over_non_nullable_values() -> VortexResul
             DType::Utf8(Nullability::NonNullable),
         )
         .into_array(),
+        &mut ctx,
     )?;
     let expected = VarBinArray::from_iter(
         [Some("long enough to live out of line"); 3],
@@ -217,6 +264,7 @@ fn canonicalize_constant_null_code() -> VortexResult<()> {
         )
         .into_array(),
         buffer![10i32, 20, 30].into_array(),
+        &mut ctx,
     )?;
     assert_arrays_eq!(
         dict,

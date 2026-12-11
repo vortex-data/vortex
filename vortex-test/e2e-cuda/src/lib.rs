@@ -221,6 +221,7 @@ fn dictionary_array() -> VortexArrayRef {
     VortexDictArray::try_new(
         PrimitiveArray::from_option_iter([Some(0u8), Some(1), None, Some(2), Some(1)]).into_array(),
         VarBinViewArray::from_iter_str(["apple", "banana", "cherry"]).into_array(),
+        &mut VortexSession::empty().create_execution_ctx(),
     )
     .expect("dictionary array")
     .into_array()

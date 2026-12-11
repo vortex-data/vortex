@@ -1316,6 +1316,7 @@ fn compare_mode_declines_encoding_kernel_for_zero() -> VortexResult<()> {
     let values = DictArray::try_new(
         buffer![0u8, 1, 0, 1].into_array(),
         PrimitiveArray::from_iter([-0.0f64, 0.0]).into_array(),
+        ctx,
     )?
     .into_array();
     let zero = ConstantArray::new(0.0f64, 4).into_array();

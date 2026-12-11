@@ -1734,9 +1734,10 @@ fn constant_output_retains_execution_allocator_payload() -> VortexResult<()> {
 
 #[test]
 fn fallible_decode_skips_unreferenced_dictionary_values() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let codes = PrimitiveArray::from_iter([0u8, 2, 0, 2]);
     let values = PrimitiveArray::from_iter([7i64, i64::MIN, -1]);
-    let lhs = DictArray::try_new(codes.into_array(), values.into_array())?;
+    let lhs = DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx)?;
     let rhs = ConstantArray::new(0_i64, lhs.len());
     let expr = ScalarFnArray::try_new(
         FilteredBoolean.bind(EmptyOptions),
@@ -1745,7 +1746,6 @@ fn fallible_decode_skips_unreferenced_dictionary_values() -> VortexResult<()> {
 
     let result = expr.into_array().optimize_ctx(&SESSION)?;
     let expected = BoolArray::from_iter([true, false, true, false]);
-    let mut ctx = SESSION.create_execution_ctx();
     assert_arrays_eq!(result, expected, &mut ctx);
     Ok(())
 }

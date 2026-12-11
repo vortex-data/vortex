@@ -233,7 +233,7 @@ fn test_reduce_flattens_nested_widen() -> VortexResult<()> {
 fn test_execute_encoded_values() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let codes = buffer![2u8, 0, 1, 2].into_array();
-    let values = DictArray::try_new(codes.clone(), buffer![-1i8, 0, 1].into_array())?;
+    let values = DictArray::try_new(codes.clone(), buffer![-1i8, 0, 1].into_array(), &mut ctx)?;
     let array = WidenArray::try_new(values.into_array(), PType::I64.into())?;
     assert!(array.values().is::<Dict>());
 

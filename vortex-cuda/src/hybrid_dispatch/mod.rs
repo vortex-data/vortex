@@ -347,7 +347,8 @@ mod tests {
         )
         .vortex_expect("for");
 
-        let dict = DictArray::try_new(codes.into_array(), vals.into_array()).vortex_expect("dict");
+        let dict = DictArray::try_new(codes.into_array(), vals.into_array(), ctx.execution_ctx())
+            .vortex_expect("dict");
 
         let cpu = PrimitiveArray::new(
             Buffer::from((0..len).map(|i| i % num_values).collect::<Vec<_>>()),

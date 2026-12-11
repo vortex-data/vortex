@@ -287,7 +287,7 @@ pub fn dict_encode_by_frequency_with_constraints(
     let new_codes = remap_and_narrow_codes(codes, &order, target_ptype, ctx);
 
     let take_indices = Buffer::<u64>::from_iter(order.into_iter().map(|i| i as u64)).into_array();
-    let new_values = DictArray::try_new(take_indices, values)?
+    let new_values = DictArray::try_new(take_indices, values, ctx)?
         .into_array()
         .execute::<Canonical>(ctx)?
         .into_array();

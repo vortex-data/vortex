@@ -101,25 +101,31 @@ mod tests {
     }
 
     fn dict_covering() -> DictArray {
+        let mut ctx = SESSION.create_execution_ctx();
         DictArray::try_new(
             buffer![0u32, 1, 2, 3, 0, 1].into_array(),
             buffer![10i32, 20, 30, 40].into_array(),
+            &mut ctx,
         )
         .expect("valid test dictionary")
     }
 
     fn dict_non_covering_duplicates() -> DictArray {
+        let mut ctx = SESSION.create_execution_ctx();
         DictArray::try_new(
             buffer![1u32, 1, 1, 3, 3].into_array(),
             buffer![1i32, 2, 3, 4, 5].into_array(),
+            &mut ctx,
         )
         .expect("valid test dictionary")
     }
 
     fn dict_non_covering_gaps() -> DictArray {
+        let mut ctx = SESSION.create_execution_ctx();
         DictArray::try_new(
             buffer![0u32, 2, 4].into_array(),
             buffer![1i32, 2, 3, 4, 5].into_array(),
+            &mut ctx,
         )
         .expect("valid test dictionary")
     }
@@ -133,9 +139,11 @@ mod tests {
     }
 
     fn dict_nullable_codes() -> DictArray {
+        let mut ctx = SESSION.create_execution_ctx();
         DictArray::try_new(
             PrimitiveArray::from_option_iter([Some(0u32), None, Some(1), Some(2)]).into_array(),
             buffer![10i32, 20, 30].into_array(),
+            &mut ctx,
         )
         .expect("valid nullable-code dictionary")
     }
@@ -150,17 +158,21 @@ mod tests {
     }
 
     fn dict_empty() -> DictArray {
+        let mut ctx = SESSION.create_execution_ctx();
         DictArray::try_new(
             PrimitiveArray::from_iter(Vec::<u32>::new()).into_array(),
             buffer![10i32, 20, 30].into_array(),
+            &mut ctx,
         )
         .expect("valid empty dictionary")
     }
 
     fn dict_all_null_codes() -> DictArray {
+        let mut ctx = SESSION.create_execution_ctx();
         DictArray::try_new(
             PrimitiveArray::from_option_iter([Option::<u32>::None, None, None]).into_array(),
             buffer![10i32, 20, 30].into_array(),
+            &mut ctx,
         )
         .expect("valid all-null-code dictionary")
     }

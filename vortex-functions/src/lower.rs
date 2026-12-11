@@ -229,6 +229,7 @@ mod tests {
         let values = DictArray::try_new(
             PrimitiveArray::from_iter([0u8, 1, 2, 0]).into_array(),
             strings(&[Some("ΟΣ"), None, Some("İȾ")]),
+            &mut ctx,
         )?
         .into_array();
         let input = RunEnd::try_new_offset_length(

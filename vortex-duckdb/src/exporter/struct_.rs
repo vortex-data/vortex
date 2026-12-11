@@ -195,10 +195,12 @@ mod tests {
 
     #[test]
     fn struct_export_non_flat_vectors() {
+        let mut ctx = SESSION.create_execution_ctx();
         let prim = ConstantArray::new(42, 10).into_array();
         let strings = DictArray::try_new(
             buffer![0u8, 1, 1, 2, 2, 2, 2, 3, 3, 4].into_array(),
             VarBinViewArray::from_iter_str(vec!["b", "c", "d", "g", "h"]).into_array(),
+            &mut ctx,
         )
         .vortex_expect("DictArray creation should succeed for test data")
         .into_array();
@@ -220,7 +222,6 @@ mod tests {
         )
         .vortex_expect("LogicalTypeRef creation should succeed for test data")]);
 
-        let mut ctx = SESSION.create_execution_ctx();
         new_exporter(arr, &ConversionCache::default(), &mut ctx)
             .unwrap()
             .export(0, 10, chunk.get_vector_mut(0), &mut ctx)

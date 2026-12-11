@@ -530,6 +530,7 @@ mod tests {
                 .into_array(),
             VarBinViewArray::from_iter([Some(LONG), None, Some("short")], DType::Utf8(Nullable))
                 .into_array(),
+            &mut ctx,
         )?;
 
         let mut builder = VarBinBuilder::<i32>::new_in(DType::Utf8(Nullable), ctx.allocator());
@@ -558,6 +559,7 @@ mod tests {
         let dict = DictArray::try_new(
             PrimitiveArray::from_option_iter([Some(40u32), None, Some(3)]).into_array(),
             values.into_array(),
+            &mut ctx,
         )?;
         assert!(dict.len() <= dict.values().len() / sparse_take_ratio(dict.dtype()));
 
@@ -581,6 +583,7 @@ mod tests {
                 .into_array(),
             VarBinViewArray::from_iter([Some(LONG), None, Some("short")], DType::Utf8(Nullable))
                 .into_array(),
+            &mut ctx,
         )?;
 
         let mut builder = VarBinViewBuilder::with_capacity_in(
@@ -617,10 +620,12 @@ mod tests {
         let first = DictArray::try_new(
             PrimitiveArray::from_option_iter([Some(0u32), Some(1)]).into_array(),
             values.clone().into_array(),
+            &mut ctx,
         )?;
         let second = DictArray::try_new(
             PrimitiveArray::from_option_iter([Some(1u32), Some(0)]).into_array(),
             values.into_array(),
+            &mut ctx,
         )?;
 
         let mut builder = VarBinViewBuilder::with_buffer_deduplication_in(

@@ -144,7 +144,7 @@ fn maybe_encode_array(
                 Validity::NonNullable
             };
             let codes_array = PrimitiveArray::new(Buffer::from(codes), codes_validity).into_array();
-            Ok(DictArray::try_new(codes_array, values)?.into_array())
+            Ok(DictArray::try_new(codes_array, values, ctx)?.into_array())
         }
         _ => slice_with_padding(tc, &canonical, ctx),
     }
@@ -785,6 +785,7 @@ fn fallible_branch_over_dictionary_runs_only_on_selected_rows(
         DictArray::try_new(
             buffer![0u8, 0, 1, 2, 0, 1].into_array(),
             buffer![0i32, 1, 2].into_array(),
+            &mut ctx,
         )?
         .set_all_values_referenced(true)
     }

@@ -1704,29 +1704,31 @@ mod tests {
     fn test_take_chunked_struct_of_dict_fsl() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
 
-        let struct_of_dict_fsl = |values: Vec<u64>, codes: Vec<u32>| -> VortexResult<ArrayRef> {
-            let values_len = values.len() / 2;
-            let values = FixedSizeListArray::try_new(
-                PrimitiveArray::from_iter(values).into_array(),
-                2,
-                Validity::NonNullable,
-                values_len,
-            )?;
+        let mut struct_of_dict_fsl =
+            |values: Vec<u64>, codes: Vec<u32>| -> VortexResult<ArrayRef> {
+                let values_len = values.len() / 2;
+                let values = FixedSizeListArray::try_new(
+                    PrimitiveArray::from_iter(values).into_array(),
+                    2,
+                    Validity::NonNullable,
+                    values_len,
+                )?;
 
-            let length = codes.len();
-            let tokens = DictArray::try_new(
-                PrimitiveArray::from_iter(codes).into_array(),
-                values.into_array(),
-            )?;
+                let length = codes.len();
+                let tokens = DictArray::try_new(
+                    PrimitiveArray::from_iter(codes).into_array(),
+                    values.into_array(),
+                    &mut ctx,
+                )?;
 
-            Ok(StructArray::try_new(
-                ["tokens"].into(),
-                vec![tokens.into_array()],
-                length,
-                Validity::NonNullable,
-            )?
-            .into_array())
-        };
+                Ok(StructArray::try_new(
+                    ["tokens"].into(),
+                    vec![tokens.into_array()],
+                    length,
+                    Validity::NonNullable,
+                )?
+                .into_array())
+            };
 
         let s0 = struct_of_dict_fsl(vec![0, 1, 2, 3], vec![1, 0, 1, 1])?;
         let s1 = struct_of_dict_fsl(vec![10, 11, 12, 13, 14, 15], vec![2, 0, 1])?;

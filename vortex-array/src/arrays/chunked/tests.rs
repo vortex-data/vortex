@@ -121,6 +121,7 @@ fn chunked_array() -> ChunkedArray {
 }
 
 fn dictionary_chunks(chunk_count: usize) -> (ArrayRef, PrimitiveArray) {
+    let mut ctx = SESSION.create_execution_ctx();
     let mut expected = Vec::new();
     let chunks = (0..chunk_count)
         .map(|_| {
@@ -133,6 +134,7 @@ fn dictionary_chunks(chunk_count: usize) -> (ArrayRef, PrimitiveArray) {
             DictArray::try_new(
                 PrimitiveArray::from_iter(codes).into_array(),
                 PrimitiveArray::from_iter(values).into_array(),
+                &mut ctx,
             )
             .unwrap()
             .into_array()

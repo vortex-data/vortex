@@ -26,6 +26,8 @@ use crate::arrays::PrimitiveArray;
 use crate::dtype::DType;
 use crate::dtype::PType;
 use crate::match_each_integer_ptype;
+use crate::match_each_signed_integer_ptype;
+use crate::stats::Stat;
 
 #[derive(Clone, prost::Message)]
 pub struct DictMetadata {
@@ -307,14 +309,56 @@ impl DictOwnedExt for Array<Dict> {
     }
 }
 
+/// Returns an error if a valid code is negative. Unsigned codes and codes on a device are not
+/// read.
+fn check_codes_non_negative(codes: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    if !codes.dtype().is_signed_int() || !codes.is_host() {
+        return Ok(());
+    }
+    let min = match codes.statistics().compute_stat(Stat::Min, ctx)? {
+        Some(min) => min.as_primitive().as_::<i64>(),
+        None => {
+            let codes = codes.clone().execute::<PrimitiveArray>(ctx)?;
+            let mask = codes.validity()?.execute_mask(codes.len(), ctx)?;
+            match_each_signed_integer_ptype!(codes.ptype(), |T| {
+                codes
+                    .as_slice::<T>()
+                    .iter()
+                    .zip(mask.to_bit_buffer().iter())
+                    .filter_map(|(&code, valid)| valid.then_some(AsPrimitive::<i64>::as_(code)))
+                    .min()
+            })
+        }
+    };
+    if let Some(min) = min
+        && min < 0
+    {
+        vortex_bail!("dictionary code {min} is negative");
+    }
+    Ok(())
+}
+
 impl Array<Dict> {
     /// Build a new `DictArray` from its components, `codes` and `values`.
-    pub fn new(codes: ArrayRef, values: ArrayRef) -> Self {
-        Self::try_new(codes, values).vortex_expect("DictArray new")
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`try_new`](Self::try_new) would fail, for example on a negative code.
+    pub fn new(codes: ArrayRef, values: ArrayRef, ctx: &mut ExecutionCtx) -> Self {
+        Self::try_new(codes, values, ctx).vortex_expect("DictArray new")
     }
 
     /// Build a new `DictArray` from its components, `codes` and `values`.
-    pub fn try_new(codes: ArrayRef, values: ArrayRef) -> VortexResult<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the codes are not integers, or if a valid host code is negative.
+    pub fn try_new(
+        codes: ArrayRef,
+        values: ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
+        check_codes_non_negative(&codes, ctx)?;
         let dtype = values
             .dtype()
             .union_nullability(codes.dtype().nullability());
@@ -413,6 +457,7 @@ mod test {
 
     #[test]
     fn nullable_codes_validity() {
+        let mut ctx = SESSION.create_execution_ctx();
         let dict = DictArray::try_new(
             PrimitiveArray::new(
                 buffer![0u32, 1, 2, 2, 1],
@@ -420,6 +465,7 @@ mod test {
             )
             .into_array(),
             PrimitiveArray::new(buffer![3, 6, 9], Validity::AllValid).into_array(),
+            &mut ctx,
         )
         .unwrap();
         let mask = dict
@@ -436,6 +482,7 @@ mod test {
 
     #[test]
     fn nullable_values_validity() {
+        let mut ctx = SESSION.create_execution_ctx();
         let dict = DictArray::try_new(
             buffer![0u32, 1, 2, 2, 1].into_array(),
             PrimitiveArray::new(
@@ -443,6 +490,7 @@ mod test {
                 Validity::from(BitBuffer::from(vec![true, false, false])),
             )
             .into_array(),
+            &mut ctx,
         )
         .unwrap();
         let mask = dict
@@ -459,6 +507,7 @@ mod test {
 
     #[test]
     fn nullable_codes_and_values() {
+        let mut ctx = SESSION.create_execution_ctx();
         let dict = DictArray::try_new(
             PrimitiveArray::new(
                 buffer![0u32, 1, 2, 2, 1],
@@ -470,6 +519,7 @@ mod test {
                 Validity::from(BitBuffer::from(vec![false, true, true])),
             )
             .into_array(),
+            &mut ctx,
         )
         .unwrap();
         let mask = dict
@@ -486,6 +536,7 @@ mod test {
 
     #[test]
     fn nullable_codes_and_non_null_values() {
+        let mut ctx = SESSION.create_execution_ctx();
         let dict = DictArray::try_new(
             PrimitiveArray::new(
                 buffer![0u32, 1, 2, 2, 1],
@@ -493,6 +544,7 @@ mod test {
             )
             .into_array(),
             PrimitiveArray::new(buffer![3, 6, 9], Validity::NonNullable).into_array(),
+            &mut ctx,
         )
         .unwrap();
         let mask = dict
@@ -515,6 +567,7 @@ mod test {
     where
         StandardUniform: Distribution<T>,
     {
+        let mut ctx = SESSION.create_execution_ctx();
         let mut rng = StdRng::seed_from_u64(0);
 
         let mut expected = Vec::with_capacity(len * chunk_count);
@@ -532,7 +585,7 @@ mod test {
                 expected.extend(codes.as_slice::<Code>().iter().map(|code| {
                     values.as_slice::<T>()[<Code as num_traits::AsPrimitive<usize>>::as_(*code)]
                 }));
-                DictArray::try_new(codes.into_array(), values.into_array())
+                DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx)
                     .vortex_expect("DictArray creation should succeed in arbitrary impl")
                     .into_array()
             })
@@ -543,10 +596,14 @@ mod test {
 
     #[test]
     fn test_dict_utf8_append_to_varbin_builder() -> VortexResult<()> {
-        let values = VarBinViewArray::from_iter_str(["zero", "one", "two"]);
-        let dict = DictArray::try_new(buffer![2u8, 0, 2, 1].into_array(), values.into_array())?;
-        let expected = VarBinViewArray::from_iter_str(["two", "zero", "two", "one"]);
         let mut ctx = SESSION.create_execution_ctx();
+        let values = VarBinViewArray::from_iter_str(["zero", "one", "two"]);
+        let dict = DictArray::try_new(
+            buffer![2u8, 0, 2, 1].into_array(),
+            values.into_array(),
+            &mut ctx,
+        )?;
+        let expected = VarBinViewArray::from_iter_str(["two", "zero", "two", "one"]);
         let mut builder = VarBinBuilder::<i32>::with_capacity_in(
             dict.dtype().clone(),
             dict.len(),
@@ -654,6 +711,7 @@ mod test {
         #[case] valid_fraction: Option<f64>,
         #[values(true, false)] referenced: bool,
     ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let mut rng = StdRng::seed_from_u64(0);
         let codes: Vec<Option<u32>> = (0..num_codes)
             .map(|_| {
@@ -672,9 +730,11 @@ mod test {
             Some(_) => PrimitiveArray::from_option_iter(codes).into_array(),
             None => PrimitiveArray::from_iter(codes.into_iter().flatten()).into_array(),
         };
-        let dict =
-            DictArray::try_new(codes, PrimitiveArray::from_iter(0..num_values).into_array())?;
-        let mut ctx = SESSION.create_execution_ctx();
+        let dict = DictArray::try_new(
+            codes,
+            PrimitiveArray::from_iter(0..num_values).into_array(),
+            &mut ctx,
+        )?;
         let mask = dict.compute_referenced_values_mask(referenced, &mut ctx)?;
 
         assert_eq!(mask, BitBuffer::from(expected));

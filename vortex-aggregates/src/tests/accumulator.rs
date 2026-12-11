@@ -60,9 +60,14 @@ fn fresh_session() -> VortexSession {
 }
 
 fn dict_of_seven() -> ArrayRef {
-    DictArray::try_new(buffer![0u32].into_array(), buffer![7.0f64].into_array())
-        .expect("valid dictionary")
-        .into_array()
+    let mut ctx = SESSION.create_execution_ctx();
+    DictArray::try_new(
+        buffer![0u32].into_array(),
+        buffer![7.0f64].into_array(),
+        &mut ctx,
+    )
+    .expect("valid dictionary")
+    .into_array()
 }
 
 #[test]
@@ -92,8 +97,8 @@ fn cached_sum_precedes_encoding_kernel() -> VortexResult<()> {
 #[test]
 fn caches_result_on_requested_batch() -> VortexResult<()> {
     let mut ctx = fresh_session().create_execution_ctx();
-    let dict = |codes: ArrayRef| -> VortexResult<ArrayRef> {
-        Ok(DictArray::try_new(codes, buffer![5i32, 1, 9].into_array())?.into_array())
+    let mut dict = |codes: ArrayRef| -> VortexResult<ArrayRef> {
+        Ok(DictArray::try_new(codes, buffer![5i32, 1, 9].into_array(), &mut ctx)?.into_array())
     };
     let batch1 = dict(buffer![0u32, 1, 2].into_array())?;
     let batch2 = dict(buffer![2u32, 0].into_array())?;

@@ -443,6 +443,7 @@ mod tests {
 
     #[test]
     fn test_convert_time_zone_pushes_into_dictionary_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         // The null code needs a strict function, and the unused value `1` needs an infallible one.
         let input = DictArray::try_new(
             PrimitiveArray::from_option_iter([Some(0u8), None, Some(0)]).into_array(),
@@ -451,8 +452,8 @@ mod tests {
                 buffer![0i64, 1].into_array(),
             )?
             .into_array(),
+            &mut ctx,
         )?;
-        let mut ctx = SESSION.create_execution_ctx();
 
         let result = input
             .into_array()

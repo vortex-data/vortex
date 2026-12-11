@@ -34,6 +34,7 @@ fn main() {
 
 #[divan::bench]
 fn nested_dictionary(bencher: Bencher) {
+    let mut ctx = SESSION.create_execution_ctx();
     let codes =
         PrimitiveArray::from_option_iter((0_u32..64).map(|i| (i % 7 != 0).then_some(i % 8)));
     let values = PrimitiveArray::from_option_iter([
@@ -46,7 +47,7 @@ fn nested_dictionary(bencher: Bencher) {
         None,
         Some(12),
     ]);
-    let mut array = DictArray::try_new(codes.into_array(), values.into_array())
+    let mut array = DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx)
         .unwrap()
         .into_array();
     let sibling = PrimitiveArray::from_iter(100_i64..164).into_array();

@@ -498,7 +498,8 @@ block_op 0 copy {days_ptype}->i64 scratch0 -> output"
             .clone()
             .execute::<PrimitiveArray>(&mut ctx)?;
         let codes = PrimitiveArray::from_iter((0u32..).take(LEN));
-        let seconds = DictArray::try_new(codes.into_array(), seconds.into_array())?.into_array();
+        let seconds =
+            DictArray::try_new(codes.into_array(), seconds.into_array(), &mut ctx)?.into_array();
         let array = DateTimeParts::try_new(
             parts.dtype().clone(),
             parts.days().clone(),

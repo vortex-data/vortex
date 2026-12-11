@@ -331,6 +331,7 @@ fn check_nested_arrow(
         )
         .into_array(),
         array.clone(),
+        ctx,
     )?
     .into_array();
     let expected_dict = arrow_array::DictionaryArray::<arrow_array::types::Int32Type>::try_new(
@@ -558,6 +559,7 @@ pub(super) fn check_nested_round_trips(
     let dictionary = DictArray::try_new(
         PrimitiveArray::from_iter((0..u32::try_from(len)?).rev().flat_map(|i| [i, i])).into_array(),
         array.clone(),
+        ctx,
     )?
     .into_array();
     let field = values_field.clone().with_data_type(DataType::Dictionary(

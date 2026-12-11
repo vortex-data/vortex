@@ -211,7 +211,7 @@ mod setup {
         // Create values array
         let values_array = VarBinViewArray::from_iter_str(unique_strings).into_array();
 
-        DictArray::try_new(codes_bp, values_array)
+        DictArray::try_new(codes_bp, values_array, &mut ctx)
             .unwrap()
             .into_array()
     }
@@ -293,7 +293,7 @@ mod setup {
             .collect();
         let codes_array = PrimitiveArray::from_iter(codes).into_array();
 
-        DictArray::try_new(codes_array, fsst_values.into_array())
+        DictArray::try_new(codes_array, fsst_values.into_array(), &mut ctx)
             .unwrap()
             .into_array()
     }
@@ -364,7 +364,7 @@ mod setup {
             .collect();
         let codes_array = PrimitiveArray::from_iter(dict_codes).into_array();
 
-        DictArray::try_new(codes_array, compressed_fsst.into_array())
+        DictArray::try_new(codes_array, compressed_fsst.into_array(), &mut ctx)
             .unwrap()
             .into_array()
     }

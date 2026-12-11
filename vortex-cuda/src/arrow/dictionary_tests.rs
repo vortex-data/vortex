@@ -132,13 +132,14 @@ fn values_and_expected(strings: bool) -> (ArrayRef, ArrayRef) {
 }
 
 fn dictionary(values: ArrayRef, width: PType) -> VortexResult<ArrayRef> {
+    let mut ctx = SESSION.create_execution_ctx();
     let codes = match width {
         PType::U8 => PrimitiveArray::from_iter([2u8, 1, 0, 2]).into_array(),
         PType::U16 => PrimitiveArray::from_iter([2u16, 1, 0, 2]).into_array(),
         PType::U32 => PrimitiveArray::from_iter([2u32, 1, 0, 2]).into_array(),
         _ => vortex_bail!("unsupported test index width {width}"),
     };
-    Ok(DictArray::try_new(codes, values)?.into_array())
+    Ok(DictArray::try_new(codes, values, &mut ctx)?.into_array())
 }
 
 fn get_schema(stream: &mut ArrowDeviceArrayStream) -> VortexResult<Field> {
@@ -191,6 +192,7 @@ fn test_decode_mixed_dictionary_device_stream(
     let nested_values = DictArray::try_new(
         PrimitiveArray::from_iter([0u8, 1, 2]).into_array(),
         values.clone(),
+        ctx.execution_ctx(),
     )?
     .into_array();
     let mut chunks = vec![

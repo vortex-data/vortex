@@ -450,6 +450,7 @@ mod tests {
         let dict = DictArray::try_new(
             BitPacked::encode(&codes, 7, &mut ctx)?.into_array(),
             delta_bitpacked(&dict_vals, 8, &mut ctx)?,
+            &mut ctx,
         )?
         .into_array();
         let dict_expected = dict
@@ -468,6 +469,7 @@ mod tests {
         let dict_deltas = DictArray::try_new(
             BitPacked::encode(delta.deltas(), 8, &mut ctx)?.into_array(),
             PrimitiveArray::from_iter(0..256u32).into_array(),
+            &mut ctx,
         )?
         .into_array();
         assert_fused_matches(with_deltas(&delta, dict_deltas)?, expected.into_array()).await

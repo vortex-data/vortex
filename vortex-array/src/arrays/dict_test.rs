@@ -52,7 +52,8 @@ where
         .map(|_| C::from(rng.random_range(0..unique_count)).unwrap())
         .collect::<PrimitiveArray>();
 
-    DictArray::try_new(codes.into_array(), values.into_array())
+    // SAFETY: every code is drawn from `0..unique_count`.
+    Ok(unsafe { DictArray::new_unchecked(codes.into_array(), values.into_array()) })
 }
 
 pub fn gen_varbin_words(len: usize, unique_count: usize) -> Vec<String> {

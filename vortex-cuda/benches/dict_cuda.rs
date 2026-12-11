@@ -21,6 +21,7 @@ use criterion::Throughput;
 use futures::executor::block_on;
 use mimalloc::MiMalloc;
 use vortex::array::IntoArray;
+use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::DictArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::validity::Validity::NonNullable;
@@ -67,8 +68,12 @@ where
         .collect();
     let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-    DictArray::try_new(codes_array.into_array(), values_array.into_array())
-        .vortex_expect("failed to create Dict array")
+    DictArray::try_new(
+        codes_array.into_array(),
+        values_array.into_array(),
+        &mut VortexSessionExecute::create_execution_ctx(&vortex_cuda::cuda_session()),
+    )
+    .vortex_expect("failed to create Dict array")
 }
 
 /// Benchmark Dict decompression for specific value and code types.

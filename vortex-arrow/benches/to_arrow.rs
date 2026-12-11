@@ -368,7 +368,7 @@ fn dictionary_strings(
     ctx: &mut ExecutionCtx,
 ) -> ArrayRef {
     let values = encode_strings(structured_strings(DICTIONARY_SIZE, validity), encoding, ctx);
-    DictArray::try_new(dictionary_codes(), values)
+    DictArray::try_new(dictionary_codes(), values, ctx)
         .unwrap()
         .into_array()
 }
@@ -384,7 +384,7 @@ fn sparse_dictionary_strings(
         (0..SPARSE_DICTIONARY_ROWS).map(|index| u32::try_from(index * stride).unwrap()),
     )
     .into_array();
-    DictArray::try_new(codes, values).unwrap().into_array()
+    DictArray::try_new(codes, values, ctx).unwrap().into_array()
 }
 
 fn chunked_strings(
@@ -569,6 +569,7 @@ const DICT_CHUNKS: usize = 4;
 const DICT_VALUES: usize = 64;
 
 fn dict_chunk(len: usize, validity: StringValidity) -> ArrayRef {
+    let mut ctx = SESSION.create_execution_ctx();
     let code = |index: usize| u8::try_from(index % DICT_VALUES).unwrap();
     let codes = match validity {
         StringValidity::NonNullable => PrimitiveArray::from_iter((0..len).map(code)).into_array(),
@@ -578,7 +579,7 @@ fn dict_chunk(len: usize, validity: StringValidity) -> ArrayRef {
         .into_array(),
     };
     let values = structured_strings(DICT_VALUES, StringValidity::NonNullable);
-    DictArray::try_new(codes, values.into_array())
+    DictArray::try_new(codes, values.into_array(), &mut ctx)
         .unwrap()
         .into_array()
 }

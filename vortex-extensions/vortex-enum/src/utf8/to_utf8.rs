@@ -127,7 +127,7 @@ impl ScalarFnVTable for EnumToUtf8 {
 
         let variants = VarBinViewArray::from_iter_str(metadata.variants()).into_array();
 
-        Ok(DictArray::try_new(codes.into_array(), variants)?.into_array())
+        Ok(DictArray::try_new(codes.into_array(), variants, ctx)?.into_array())
     }
 
     fn is_strict(&self, _: &Self::Options) -> bool {

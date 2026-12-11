@@ -113,7 +113,7 @@ pub(crate) fn new_exporter_with_flatten(
             }
         };
         return new_array_exporter(
-            DictArray::new(array.codes().clone(), canonical.into_array())
+            DictArray::new(array.codes().clone(), canonical.into_array(), ctx)
                 .into_array()
                 .execute::<Canonical>(ctx)?
                 .into_array(),
@@ -246,9 +246,11 @@ mod tests {
 
     #[test]
     fn test_constant_dict() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let arr = DictArray::new(
             PrimitiveArray::from_option_iter([None, Some(0u32)]).into_array(),
             ConstantArray::new(10, 1).into_array(),
+            &mut ctx,
         );
 
         let mut chunk = DataChunk::new([LogicalType::new(cpp::duckdb_type::DUCKDB_TYPE_INTEGER)]);
@@ -273,14 +275,15 @@ mod tests {
 
     #[test]
     fn test_constant_dict_null() -> VortexResult<()> {
+        let mut ctx = VortexSession::default().create_execution_ctx();
         let arr = DictArray::new(
             PrimitiveArray::from_option_iter([None::<u32>, None]).into_array(),
             ConstantArray::new(10, 1).into_array(),
+            &mut ctx,
         );
 
         let mut chunk = DataChunk::new([LogicalType::new(cpp::duckdb_type::DUCKDB_TYPE_INTEGER)]);
 
-        let mut ctx = VortexSession::default().create_execution_ctx();
         new_exporter_with_flatten(&arr, &ConversionCache::default(), &mut ctx, false)?.export(
             0,
             2,
@@ -301,14 +304,15 @@ mod tests {
 
     #[test]
     fn test_nullable_dict() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let arr = DictArray::new(
             PrimitiveArray::from_option_iter([None, Some(0u32), Some(1)]).into_array(),
             PrimitiveArray::from_option_iter([Some(10), None]).into_array(),
+            &mut ctx,
         );
 
         let mut flat_chunk =
             DataChunk::new([LogicalType::new(cpp::duckdb_type::DUCKDB_TYPE_INTEGER)]);
-        let mut ctx = SESSION.create_execution_ctx();
 
         new_array_exporter(arr.into_array(), &ConversionCache::default(), &mut ctx)?.export(
             0,
@@ -330,8 +334,9 @@ mod tests {
 
     #[test]
     fn sparse_dict_exports_only_used_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let values = VarBinViewArray::from_iter_str(["a", "b", "c", "d"]).into_array();
-        let arr = DictArray::try_new(buffer![3u8, 1].into_array(), values)?;
+        let arr = DictArray::try_new(buffer![3u8, 1].into_array(), values, &mut ctx)?;
 
         let mut chunk = DataChunk::new([LogicalType::varchar()]);
         let cache = ConversionCache::default();
@@ -356,9 +361,11 @@ mod tests {
 
     #[test]
     fn test_export_empty_dict() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let arr = DictArray::new(
             Buffer::<u32>::empty().into_array(),
             Buffer::<u32>::empty().into_array(),
+            &mut ctx,
         );
 
         let mut chunk = DataChunk::new([LogicalType::new(cpp::duckdb_type::DUCKDB_TYPE_INTEGER)]);
@@ -383,6 +390,7 @@ mod tests {
 
     #[test]
     fn test_export_dict_of_struct() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let values = StructArray::try_new(
             ["a", "b"].into(),
             vec![
@@ -393,7 +401,7 @@ mod tests {
             Validity::NonNullable,
         )?
         .into_array();
-        let arr = DictArray::try_new(buffer![0u32, 1, 0, 1].into_array(), values)?;
+        let arr = DictArray::try_new(buffer![0u32, 1, 0, 1].into_array(), values, &mut ctx)?;
         let table = StructArray::from_fields(&[("s", arr.into_array())])?;
 
         let struct_type = LogicalType::struct_type(
