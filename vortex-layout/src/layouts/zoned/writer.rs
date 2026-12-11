@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::fmt;
-use std::fmt::Debug;
-use std::fmt::Formatter;
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -188,34 +185,6 @@ impl Default for ZonedLayoutOptions {
     /// The default pruning aggregates in 8,192-row zones for every column.
     fn default() -> Self {
         Self::with_zone_len(DEFAULT_ZONE_LEN)
-    }
-}
-
-/// Shows the zone maps of an override by dtype. Its matcher is a closure, which has nothing to
-/// show.
-struct TypeOverrideDebug<'a>(&'a [ZoneMapOptions]);
-
-impl Debug for TypeOverrideDebug<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("")
-            .field(&format_args!("<matcher>"))
-            .field(&self.0)
-            .finish()
-    }
-}
-
-impl Debug for ZonedLayoutOptions {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let type_overrides = self
-            .type_overrides
-            .iter()
-            .map(|(_, zone_maps)| TypeOverrideDebug(zone_maps))
-            .collect::<Vec<_>>();
-        f.debug_struct("ZonedLayoutOptions")
-            .field("default", &self.default)
-            .field("type_overrides", &type_overrides)
-            .field("concurrency", &self.concurrency)
-            .finish()
     }
 }
 
