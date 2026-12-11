@@ -28,6 +28,7 @@ use vortex_expr::root;
 use vortex_functions::expr::variant_get;
 use vortex_functions::variant_get::VariantPath;
 use vortex_functions::variant_shred::VariantShred;
+use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_session::VortexSession;
 
 use crate::InferredShredding;
@@ -65,7 +66,8 @@ fn object(fields: &[(&str, DType)]) -> DType {
 fn shred_into(array: ArrayRef, dtype: DType) -> VortexResult<ArrayRef> {
     VariantShred::try_new(array, dtype)?
         .into_array()
-        .execute::<ArrayRef>(&mut SESSION.create_execution_ctx())
+        .execute::<VariantArray>(&mut SESSION.create_execution_ctx())
+        .map(IntoArray::into_array)
 }
 
 fn inferred(policy: &InferredShredding) -> VortexResult<Option<DType>> {
@@ -230,5 +232,29 @@ fn shredding_keeps_the_integers(#[case] path: &[&str]) -> VortexResult<()> {
         expected,
         &mut SESSION.create_execution_ctx()
     );
+    Ok(())
+}
+
+#[test]
+fn resample_interval_configuration() -> VortexResult<()> {
+    let chunk = variants()?.execute::<VariantArray>(&mut SESSION.create_execution_ctx())?;
+    let default = InferredShredding::default();
+    assert_eq!(default.sample_rows(0, None), Some(1024));
+    assert_eq!(default.sample_rows(999_999, Some(&chunk)), None);
+    assert_eq!(default.sample_rows(1_000_000, Some(&chunk)), Some(1024));
+
+    let clamped = InferredShredding::default().with_resample_interval(0);
+    assert_eq!(clamped.sample_rows(0, Some(&chunk)), None);
+    assert_eq!(clamped.sample_rows(1, Some(&chunk)), Some(1024));
+
+    let custom = InferredShredding::default()
+        .with_max_sampled_rows(64)
+        .with_resample_interval(4096);
+    assert_eq!(custom.sample_rows(4095, Some(&chunk)), None);
+    assert_eq!(custom.sample_rows(4096, Some(&chunk)), Some(64));
+
+    let disabled = InferredShredding::default().without_resampling();
+    assert_eq!(disabled.sample_rows(0, None), Some(1024));
+    assert_eq!(disabled.sample_rows(u64::MAX, Some(&chunk)), None);
     Ok(())
 }
