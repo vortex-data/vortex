@@ -273,7 +273,7 @@ impl LayoutStrategy for StructStrategy {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::num::NonZeroU32;
 
     use vortex_aggregates::max::Max;
     use vortex_aggregates::min::Min;
@@ -308,10 +308,7 @@ mod tests {
         Arc::new(ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
-                ..Default::default()
-            },
+            ZonedLayoutOptions::with_one_default_zone(NonZeroU32::new(3).vortex_expect("non zero")),
         ))
     }
 

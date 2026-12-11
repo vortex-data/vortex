@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
@@ -48,6 +49,7 @@ use crate::layouts::zoned::plugin::ZoneMapMetadata;
 use crate::layouts::zoned::plugin::ZonedMetadata;
 use crate::layouts::zoned::plugin::ZonedV2Metadata;
 use crate::layouts::zoned::schema::unknown_aggregate_spec;
+use crate::layouts::zoned::writer::ZoneMapOptions;
 use crate::layouts::zoned::writer::ZonedLayoutOptions;
 use crate::layouts::zoned::writer::ZonedStrategy;
 use crate::layouts::zoned::zoned_v1_id;
@@ -433,21 +435,15 @@ fn session_with_handle(handle: Handle) -> VortexSession {
 
 /// Writes the rows `0..WRITTEN_ROWS` to `segments` with one zone map that stores `stat` for
 /// zones of `zone_len` rows.
-fn write_zoned(
-    segments: &Arc<TestSegments>,
-    zone_len: usize,
-    stat: Stat,
-) -> VortexResult<LayoutRef> {
+fn write_zoned(segments: &Arc<TestSegments>, zone_len: u32, stat: Stat) -> VortexResult<LayoutRef> {
+    let zone_map = ZoneMapOptions::new(
+        NonZeroU32::new(zone_len).vortex_expect("non zero"),
+        [vortex_aggregates::stat_aggregate_fn(stat).vortex_expect("stat with an aggregate")],
+    );
     let strategy = ZonedStrategy::new(
         ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
         FlatLayoutStrategy::default(),
-        ZonedLayoutOptions {
-            block_size: NonZeroUsize::new(zone_len).vortex_expect("non zero"),
-            aggregate_fns: Some(Arc::from([
-                vortex_aggregates::stat_aggregate_fn(stat).vortex_expect("stat with an aggregate")
-            ])),
-            ..Default::default()
-        },
+        ZonedLayoutOptions::default().with_default_zone_maps([zone_map]),
     );
     let (ptr, eof) = SequenceId::root().split();
     let stream = PrimitiveArray::from_iter(0..i32::try_from(WRITTEN_ROWS)?)

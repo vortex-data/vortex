@@ -7,8 +7,8 @@
 //! `examples/reverse_index/`), so these exercise the machinery through a test-only
 //! [`exact_value::ExactValueIndex`] instead.
 
+use std::num::NonZeroU32;
 use std::num::NonZeroU64;
-use std::num::NonZeroUsize;
 use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
@@ -957,10 +957,9 @@ async fn probing_loads_only_the_index_chunks_its_filter_cannot_prune() -> Vortex
         ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(2).ok_or_else(|| vortex_err!("non-zero"))?,
-                ..Default::default()
-            },
+            ZonedLayoutOptions::with_one_default_zone(
+                NonZeroU32::new(2).ok_or_else(|| vortex_err!("non-zero"))?,
+            ),
         ),
         RepartitionWriterOptions {
             block_size_minimum: 0,
