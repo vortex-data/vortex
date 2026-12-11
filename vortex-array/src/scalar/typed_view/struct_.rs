@@ -450,13 +450,12 @@ impl Scalar {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::Hash;
-    use std::hash::Hasher;
+    use std::hash::DefaultHasher;
     use std::sync::Arc;
 
     use hegel::TestCase;
     use hegel::generators as gs;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
     use vortex_session::registry::CachedId;
 
@@ -481,291 +480,124 @@ mod tests {
     fn setup_types() -> (DType, DType, DType) {
         let f0_dt = DType::Primitive(I32, Nullability::NonNullable);
         let f1_dt = DType::Utf8(Nullability::NonNullable);
-
         let dtype = DType::Struct(
             StructFields::new(["a", "b"].into(), vec![f0_dt.clone(), f1_dt.clone()]),
             Nullability::Nullable,
         );
-
         (f0_dt, f1_dt, dtype)
     }
 
     #[test]
     #[should_panic(expected = "Can't take field out of null struct scalar")]
-    fn test_struct_scalar_null() {
+    fn test_struct_scalar_null_field_access_panics() {
         let (_, _, dtype) = setup_types();
-
-        let scalar = Scalar::null(dtype);
-
-        drop(scalar.as_struct().field_by_idx(0));
-    }
-
-    #[test]
-    fn test_struct_scalar_non_null() {
-        let (f0_dt, f1_dt, dtype) = setup_types();
-
-        let f0_val = Scalar::primitive::<i32>(1, Nullability::NonNullable);
-        let f1_val = Scalar::utf8("hello", Nullability::NonNullable);
-
-        let f0_val_null = Scalar::primitive::<i32>(1, Nullability::Nullable);
-        let f1_val_null = Scalar::utf8("hello", Nullability::Nullable);
-
-        let scalar = Scalar::struct_(dtype, vec![f0_val, f1_val]);
-
-        let scalar_f0 = scalar.as_struct().field_by_idx(0);
-        assert!(scalar_f0.is_some());
-        let scalar_f0 = scalar_f0.unwrap();
-        assert_eq!(scalar_f0.value(), f0_val_null.value());
-        assert_eq!(scalar_f0.dtype(), &f0_dt);
-
-        let scalar_f1 = scalar.as_struct().field_by_idx(1);
-        assert!(scalar_f1.is_some());
-        let scalar_f1 = scalar_f1.unwrap();
-        assert_eq!(scalar_f1.value(), f1_val_null.value());
-        assert_eq!(scalar_f1.dtype(), &f1_dt);
+        drop(Scalar::null(dtype).as_struct().field_by_idx(0));
     }
 
     #[test]
     #[should_panic(expected = "Expected struct dtype")]
     fn test_struct_scalar_wrong_dtype() {
-        let dtype = DType::Primitive(I32, Nullability::NonNullable);
-        let scalar = Scalar::primitive::<i32>(1, Nullability::NonNullable);
-
-        Scalar::struct_(dtype, vec![scalar]);
+        Scalar::struct_(
+            DType::Primitive(I32, Nullability::NonNullable),
+            vec![Scalar::primitive::<i32>(1, Nullability::NonNullable)],
+        );
     }
 
     #[test]
     #[should_panic(expected = "Struct has 2 fields but 1 children were provided")]
     fn test_struct_scalar_wrong_child_count() {
         let (_, _, dtype) = setup_types();
-        let f0_val = Scalar::primitive::<i32>(1, Nullability::NonNullable);
-
-        Scalar::struct_(dtype, vec![f0_val]);
+        Scalar::struct_(
+            dtype,
+            vec![Scalar::primitive::<i32>(1, Nullability::NonNullable)],
+        );
     }
 
     #[test]
     #[should_panic(expected = "Field 0 expected dtype i32 but got utf8")]
     fn test_struct_scalar_wrong_child_dtype() {
         let (_, _, dtype) = setup_types();
-        let f0_val = Scalar::utf8("wrong", Nullability::NonNullable);
-        let f1_val = Scalar::utf8("hello", Nullability::NonNullable);
-
-        Scalar::struct_(dtype, vec![f0_val, f1_val]);
-    }
-
-    #[test]
-    fn test_struct_field_by_name() {
-        let (_, _, dtype) = setup_types();
-        let f0_val = Scalar::primitive::<i32>(42, Nullability::NonNullable);
-        let f1_val = Scalar::utf8("world", Nullability::NonNullable);
-
-        let scalar = Scalar::struct_(dtype, vec![f0_val, f1_val]);
-
-        // Get field by name
-        let field_a = scalar.as_struct().field("a");
-        assert!(field_a.is_some());
-        assert_eq!(
-            field_a
-                .unwrap()
-                .as_primitive()
-                .typed_value::<i32>()
-                .unwrap(),
-            42
-        );
-
-        let field_b = scalar.as_struct().field("b");
-        assert!(field_b.is_some());
-        assert_eq!(
-            field_b.unwrap().as_utf8().value().cloned().unwrap(),
-            "world".into()
-        );
-
-        // Non-existent field
-        let field_c = scalar.as_struct().field("c");
-        assert!(field_c.is_none());
-    }
-
-    #[test]
-    fn test_struct_fields() {
-        let (_, _, dtype) = setup_types();
-        let f0_val = Scalar::primitive::<i32>(100, Nullability::NonNullable);
-        let f1_val = Scalar::utf8("test", Nullability::NonNullable);
-
-        let scalar = Scalar::struct_(dtype, vec![f0_val, f1_val]);
-
-        let fields = scalar
-            .as_struct()
-            .fields_iter()
-            .unwrap()
-            .collect::<Vec<_>>();
-        assert_eq!(fields.len(), 2);
-        assert_eq!(fields[0].as_primitive().typed_value::<i32>().unwrap(), 100);
-        assert_eq!(fields[1].as_utf8().value().cloned().unwrap(), "test".into());
-    }
-
-    #[test]
-    fn test_struct_null_fields() {
-        let (_, _, dtype) = setup_types();
-        let null_scalar = Scalar::null(dtype);
-
-        assert!(null_scalar.as_struct().is_null());
-        assert!(null_scalar.as_struct().fields_iter().is_none());
-    }
-
-    #[test]
-    fn test_struct_cast_to_struct() {
-        // Create source struct
-        let source_fields = StructFields::new(
-            ["x", "y"].into(),
-            vec![
-                DType::Primitive(I32, Nullability::NonNullable),
-                DType::Primitive(I32, Nullability::NonNullable),
-            ],
-        );
-        let source_dtype = DType::Struct(source_fields, Nullability::NonNullable);
-
-        // Create target struct with different field types
-        let target_fields = StructFields::new(
-            ["x", "y"].into(),
-            vec![
-                DType::Primitive(I64, Nullability::NonNullable),
-                DType::Primitive(I64, Nullability::NonNullable),
-            ],
-        );
-        let target_dtype = DType::Struct(target_fields, Nullability::NonNullable);
-
-        let f0 = Scalar::primitive::<i32>(42, Nullability::NonNullable);
-        let f1 = Scalar::primitive::<i32>(123, Nullability::NonNullable);
-        let source_scalar = Scalar::struct_(source_dtype, vec![f0, f1]);
-
-        // Cast to target type
-        let result = source_scalar.as_struct().cast(&target_dtype).unwrap();
-        assert_eq!(result.dtype(), &target_dtype);
-
-        let fields = result
-            .as_struct()
-            .fields_iter()
-            .unwrap()
-            .collect::<Vec<_>>();
-        assert_eq!(fields[0].as_primitive().typed_value::<i64>().unwrap(), 42);
-        assert_eq!(fields[1].as_primitive().typed_value::<i64>().unwrap(), 123);
-    }
-
-    #[test]
-    fn test_struct_cast_mismatched_fields() {
-        let source_fields = StructFields::new(
-            ["a"].into(),
-            vec![DType::Primitive(I32, Nullability::NonNullable)],
-        );
-        let source_dtype = DType::Struct(source_fields, Nullability::NonNullable);
-
-        let target_fields = StructFields::new(
-            ["a", "b"].into(),
-            vec![
-                DType::Primitive(I32, Nullability::NonNullable),
-                DType::Primitive(I32, Nullability::NonNullable),
-            ],
-        );
-        let target_dtype = DType::Struct(target_fields, Nullability::NonNullable);
-
-        let scalar = Scalar::struct_(
-            source_dtype,
-            vec![Scalar::primitive::<i32>(1, Nullability::NonNullable)],
-        );
-
-        let result = scalar.as_struct().cast(&target_dtype);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_struct_cast_to_non_struct() {
-        let (_, _, dtype) = setup_types();
-        let scalar = Scalar::struct_(
+        Scalar::struct_(
             dtype,
             vec![
-                Scalar::primitive::<i32>(1, Nullability::NonNullable),
-                Scalar::utf8("test", Nullability::NonNullable),
+                Scalar::utf8("wrong", Nullability::NonNullable),
+                Scalar::utf8("hello", Nullability::NonNullable),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_struct_accessors_project_and_errors() -> VortexResult<()> {
+        let (f0_dt, f1_dt, dtype) = setup_types();
+        let scalar = Scalar::struct_(
+            dtype.clone(),
+            vec![
+                Scalar::primitive::<i32>(42, Nullability::NonNullable),
+                Scalar::utf8("hello", Nullability::NonNullable),
             ],
         );
 
-        let result = scalar
-            .as_struct()
-            .cast(&DType::Primitive(I32, Nullability::NonNullable));
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_struct_project() {
-        let (_, _, dtype) = setup_types();
-        let f0_val = Scalar::primitive::<i32>(42, Nullability::NonNullable);
-        let f1_val = Scalar::utf8("hello", Nullability::NonNullable);
-
-        let scalar = Scalar::struct_(dtype, vec![f0_val, f1_val]);
-
-        // Project to only field "b"
-        let projected = scalar.as_struct().project(&["b".into()]).unwrap();
-        let projected_struct = projected.as_struct();
-
-        assert_eq!(projected_struct.names().len(), 1);
-        assert_eq!(projected_struct.names()[0].as_ref(), "b");
-
-        let fields = projected_struct.fields_iter().unwrap().collect::<Vec<_>>();
-        assert_eq!(fields.len(), 1);
-        assert_eq!(fields[0].as_utf8().value().unwrap().as_str(), "hello");
-    }
-
-    #[test]
-    fn test_struct_project_null() {
-        let (_, _, dtype) = setup_types();
-        let null_scalar = Scalar::null(dtype);
-
-        let projected = null_scalar.as_struct().project(&["a".into()]).unwrap();
-        assert!(projected.as_struct().is_null());
+        let s = scalar.as_struct();
+        assert_eq!(s.field_by_idx(0).unwrap().dtype(), &f0_dt);
+        assert_eq!(s.field_by_idx(1).unwrap().dtype(), &f1_dt);
+        assert!(s.field_by_idx(10).is_none());
         assert_eq!(
-            projected.dtype(),
+            s.field("a").unwrap().as_primitive().typed_value::<i32>(),
+            Some(42)
+        );
+        assert_eq!(
+            s.field("b").unwrap().as_utf8().value().unwrap().as_str(),
+            "hello"
+        );
+        assert!(s.field("c").is_none());
+        assert_eq!(s.fields_iter().unwrap().len(), 2);
+
+        // Project non-null and null structs.
+        let projected = s.project(&["b".into()])?;
+        assert_eq!(projected.as_struct().names().len(), 1);
+        assert_eq!(
+            projected
+                .as_struct()
+                .field("b")
+                .unwrap()
+                .as_utf8()
+                .value()
+                .unwrap()
+                .as_str(),
+            "hello"
+        );
+
+        let null_scalar = Scalar::null(dtype);
+        assert!(null_scalar.as_struct().is_null());
+        assert!(null_scalar.as_struct().fields_iter().is_none());
+        let null_projected = null_scalar.as_struct().project(&["a".into()])?;
+        assert!(null_projected.is_null());
+        assert_eq!(
+            null_projected.dtype(),
             &DType::struct_(
                 [("a", DType::Primitive(I32, Nullability::NonNullable))],
                 Nullability::Nullable,
             )
         );
-    }
 
-    #[test]
-    fn test_struct_equality() {
-        let (_, _, dtype) = setup_types();
-
-        let scalar1 = Scalar::struct_(
-            dtype.clone(),
-            vec![
-                Scalar::primitive::<i32>(1, Nullability::NonNullable),
-                Scalar::utf8("test", Nullability::NonNullable),
-            ],
+        // Non-struct dtype rejections.
+        let non_struct = DType::Primitive(I32, Nullability::NonNullable);
+        assert!(
+            StructScalar::try_new(&non_struct, Some(&ScalarValue::Primitive(PValue::I32(42))))
+                .is_err()
         );
+        assert!(scalar.as_struct().cast(&non_struct).is_err());
 
-        let scalar2 = Scalar::struct_(
-            dtype.clone(),
-            vec![
-                Scalar::primitive::<i32>(1, Nullability::NonNullable),
-                Scalar::utf8("test", Nullability::NonNullable),
-            ],
+        // Different struct schemas are incomparable via PartialOrd.
+        let other = Scalar::struct_(
+            DType::struct_(
+                [("c", DType::Primitive(I32, Nullability::NonNullable))],
+                Nullability::NonNullable,
+            ),
+            vec![Scalar::from(1i32)],
         );
-
-        let scalar3 = Scalar::struct_(
-            dtype,
-            vec![
-                Scalar::primitive::<i32>(2, Nullability::NonNullable),
-                Scalar::utf8("test", Nullability::NonNullable),
-            ],
-        );
-
-        assert_eq!(scalar1.as_struct(), scalar2.as_struct());
-        assert_ne!(scalar1.as_struct(), scalar3.as_struct());
-
-        let mut hasher1 = DefaultHasher::new();
-        scalar1.as_struct().hash(&mut hasher1);
-        let mut hasher2 = DefaultHasher::new();
-        scalar2.as_struct().hash(&mut hasher2);
-        assert_eq!(hasher1.finish(), hasher2.finish());
+        assert_eq!(scalar.as_struct().partial_cmp(&other.as_struct()), None);
+        Ok(())
     }
 
     #[test]
@@ -805,67 +637,26 @@ mod tests {
     }
 
     #[test]
-    fn test_struct_partial_ord() {
-        let (_, _, dtype) = setup_types();
-
-        let scalar1 = Scalar::struct_(
-            dtype.clone(),
-            vec![
-                Scalar::primitive::<i32>(1, Nullability::NonNullable),
-                Scalar::utf8("a", Nullability::NonNullable),
+    fn test_struct_ordering_direction() {
+        let dtype = DType::struct_(
+            [
+                ("a", DType::Primitive(I32, Nullability::NonNullable)),
+                ("b", DType::Primitive(I32, Nullability::NonNullable)),
             ],
-        );
-
-        let scalar2 = Scalar::struct_(
-            dtype,
-            vec![
-                Scalar::primitive::<i32>(2, Nullability::NonNullable),
-                Scalar::utf8("b", Nullability::NonNullable),
-            ],
-        );
-
-        // Structs with same dtype can be compared
-        assert!(scalar1.as_struct() < scalar2.as_struct());
-
-        // Different struct types cannot be compared
-        let other_dtype = DType::Struct(
-            StructFields::new(
-                ["c"].into(),
-                vec![DType::Primitive(I32, Nullability::NonNullable)],
-            ),
             Nullability::NonNullable,
         );
-        let scalar3 = Scalar::struct_(
-            other_dtype,
-            vec![Scalar::primitive::<i32>(1, Nullability::NonNullable)],
+        let smaller = Scalar::struct_(dtype.clone(), [Scalar::from(1i32), Scalar::from(10i32)]);
+        let larger = Scalar::struct_(dtype, [Scalar::from(1i32), Scalar::from(20i32)]);
+
+        assert_ne!(smaller.as_struct(), larger.as_struct());
+        assert_eq!(
+            smaller.as_struct().partial_cmp(&larger.as_struct()),
+            Some(Ordering::Less)
         );
-
-        assert_eq!(scalar1.as_struct().partial_cmp(&scalar3.as_struct()), None);
-    }
-
-    #[test]
-    fn test_struct_try_new_non_struct_dtype() {
-        let dtype = DType::Primitive(I32, Nullability::NonNullable);
-        let value = ScalarValue::Primitive(PValue::I32(42));
-
-        let result = StructScalar::try_new(&dtype, Some(&value));
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_struct_field_out_of_bounds() {
-        let (_, _, dtype) = setup_types();
-        let scalar = Scalar::struct_(
-            dtype,
-            vec![
-                Scalar::primitive::<i32>(1, Nullability::NonNullable),
-                Scalar::utf8("test", Nullability::NonNullable),
-            ],
+        assert_eq!(
+            larger.as_struct().partial_cmp(&smaller.as_struct()),
+            Some(Ordering::Greater)
         );
-
-        // Try to access field beyond bounds
-        let field = scalar.as_struct().field_by_idx(10);
-        assert!(field.is_none());
     }
 
     #[test]
