@@ -18,6 +18,10 @@
 //! | Decode | Whole blocks straight into the output buffer |
 //! | Slice | Metadata only: slices the block offsets |
 //! | Scalar access | `O(depth)` walk of one block |
+//! | Filter, take | Grouped by block at up to 1/8 selectivity, else decode and gather |
+//! | `==`, `!=` against a constant | Spine walk, without decoding |
+//! | `<`, `<=`, `>`, `>=`, `between` against constants | Spine walk on order-preserving trees |
+//! | Widening `cast` | Decodes directly into the target primitive type |
 //!
 //! The encoding is a member of the `unstable` edition: its wire format may change. Register it
 //! with [`initialize`]:

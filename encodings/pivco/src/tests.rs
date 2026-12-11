@@ -24,11 +24,15 @@ use vortex_array::arrays::slice::SliceReduce;
 use vortex_array::assert_arrays_eq;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::compute::conformance::cast::test_cast_conformance;
 use vortex_array::compute::conformance::consistency::test_array_consistency;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::cast::CastKernel;
+use vortex_array::scalar_fn::builtin::cast::CastReduce;
 use vortex_array::scalar_fn::builtin::compare::CompareKernel;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
@@ -42,6 +46,10 @@ use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_functions::between::Between;
+use vortex_functions::between::BetweenKernel;
+use vortex_functions::between::BetweenOptions;
+use vortex_functions::between::StrictComparison;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
@@ -364,6 +372,216 @@ fn dense_filter_and_take_fall_back() -> VortexResult<()> {
     assert!(<Pivco as FilterKernel>::filter(encoded.as_view(), &mask, &mut ctx)?.is_none());
     let indices = PrimitiveArray::from_iter(0..1_000u32).into_array();
     assert!(<Pivco as TakeExecute>::take(encoded.as_view(), &indices, &mut ctx)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn between_pushdown_and_edge_cases() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let len = 6_000;
+    let values = skewed_bytes(len, 11);
+
+    for nulls_every in [None, Some(13)] {
+        let prim = primitive(&values, nulls_every);
+        let canonical = prim.clone().into_array();
+        let encoded = encode(&prim, ByteOptions::op_pha().with_block_size(1_000));
+
+        for slice in [0..len, 750..4_800] {
+            let sliced = <Pivco as SliceReduce>::slice(encoded.as_view(), slice.clone())?
+                .vortex_expect("slice");
+            let lhs = sliced.as_::<Pivco>();
+            let expected_base = canonical.slice(slice)?;
+            let n = lhs.len();
+
+            // Non-u8 primitive bounds must fall back cleanly instead of panicking.
+            let u16_lo = ConstantArray::new(Scalar::from(10u16), n).into_array();
+            let u16_hi = ConstantArray::new(Scalar::from(100u16), n).into_array();
+            let non_strict = BetweenOptions {
+                lower_strict: StrictComparison::NonStrict,
+                upper_strict: StrictComparison::NonStrict,
+            };
+            assert!(
+                <Pivco as BetweenKernel>::between(lhs, &u16_lo, &u16_hi, &non_strict, &mut ctx)?
+                    .is_none()
+            );
+
+            let cases = [
+                (
+                    b'0',
+                    b'a',
+                    StrictComparison::NonStrict,
+                    StrictComparison::NonStrict,
+                ),
+                (
+                    b'0',
+                    b'a',
+                    StrictComparison::Strict,
+                    StrictComparison::NonStrict,
+                ),
+                (
+                    b'0',
+                    b'a',
+                    StrictComparison::NonStrict,
+                    StrictComparison::Strict,
+                ),
+                (
+                    b'0',
+                    b'a',
+                    StrictComparison::Strict,
+                    StrictComparison::Strict,
+                ),
+                (
+                    b'a',
+                    b'a',
+                    StrictComparison::NonStrict,
+                    StrictComparison::NonStrict,
+                ),
+                (
+                    b'b',
+                    b'a',
+                    StrictComparison::NonStrict,
+                    StrictComparison::NonStrict,
+                ),
+                (
+                    0u8,
+                    u8::MAX,
+                    StrictComparison::NonStrict,
+                    StrictComparison::NonStrict,
+                ),
+                (
+                    u8::MAX,
+                    u8::MAX,
+                    StrictComparison::Strict,
+                    StrictComparison::NonStrict,
+                ),
+                (
+                    0u8,
+                    0u8,
+                    StrictComparison::NonStrict,
+                    StrictComparison::Strict,
+                ),
+            ];
+            for (lo, hi, lower_strict, upper_strict) in cases {
+                let lo_arr = ConstantArray::new(Scalar::from(lo), n).into_array();
+                let hi_arr = ConstantArray::new(Scalar::from(hi), n).into_array();
+                let options = BetweenOptions {
+                    lower_strict,
+                    upper_strict,
+                };
+                let pushed =
+                    <Pivco as BetweenKernel>::between(lhs, &lo_arr, &hi_arr, &options, &mut ctx)?
+                        .vortex_expect("between pushes down on OP-PHA");
+                let expected = Between::try_new(
+                    expected_base.clone(),
+                    lo_arr.clone(),
+                    hi_arr.clone(),
+                    options.clone(),
+                )?;
+                assert_arrays_eq!(pushed, &expected, &mut ctx);
+
+                let via_expr = Between::try_new(sliced.clone(), lo_arr, hi_arr, options)?;
+                assert_arrays_eq!(via_expr, expected, &mut ctx);
+            }
+        }
+    }
+
+    // Non-order-preserving PHA falls back on general range bounds but still handles equality.
+    let prim = primitive(&values, None);
+    let pha = encode(&prim, ByteOptions::pha().with_block_size(1_000));
+    let n = pha.len();
+    let opts = BetweenOptions {
+        lower_strict: StrictComparison::NonStrict,
+        upper_strict: StrictComparison::NonStrict,
+    };
+    let lo = ConstantArray::new(Scalar::from(b'0'), n).into_array();
+    let hi = ConstantArray::new(Scalar::from(b'a'), n).into_array();
+    assert!(<Pivco as BetweenKernel>::between(pha.as_view(), &lo, &hi, &opts, &mut ctx)?.is_none());
+    let eq_hi = ConstantArray::new(Scalar::from(b'0'), n).into_array();
+    let pushed_eq = <Pivco as BetweenKernel>::between(pha.as_view(), &lo, &eq_hi, &opts, &mut ctx)?
+        .vortex_expect("point between pushes down on PHA");
+    let expected_eq = Between::try_new(prim.into_array(), lo, eq_hi, opts)?;
+    assert_arrays_eq!(pushed_eq, expected_eq, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn cast_pushdown_and_conformance() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // Mix a raw incompressible block with compressed skewed blocks.
+    let mut rng = StdRng::seed_from_u64(19);
+    let mut values = Vec::with_capacity(4_000);
+    values.extend((0..1_000).map(|_| rng.random::<u8>()));
+    values.extend(skewed_bytes(3_000, 21));
+
+    let target_ptypes = [
+        PType::U16,
+        PType::U32,
+        PType::U64,
+        PType::I16,
+        PType::I32,
+        PType::I64,
+        PType::F32,
+        PType::F64,
+    ];
+
+    for nulls_every in [None, Some(17)] {
+        let prim = primitive(&values, nulls_every);
+        let canonical = prim.clone().into_array();
+        let encoded = encode(&prim, ByteOptions::pha().with_block_size(1_000));
+        test_cast_conformance(&encoded.clone().into_array(), &mut ctx);
+
+        for slice in [0..values.len(), 350..3_200] {
+            let sliced = <Pivco as SliceReduce>::slice(encoded.as_view(), slice.clone())?
+                .vortex_expect("slice");
+            let view = sliced.as_::<Pivco>();
+            let expected_base = canonical.slice(slice)?;
+
+            for ptype in target_ptypes {
+                let target = DType::Primitive(ptype, expected_base.dtype().nullability());
+                let pushed = <Pivco as CastKernel>::cast(view, &target, &mut ctx)?
+                    .vortex_expect("widening cast pushes down");
+                let expected = expected_base.clone().cast(target)?;
+                assert_arrays_eq!(pushed, expected, &mut ctx);
+            }
+        }
+    }
+
+    // Nullable -> non-nullable cast when all values are valid succeeds via CastReduce and CastKernel.
+    let nullable_all_valid =
+        PrimitiveArray::new(Buffer::copy_from(values.as_slice()), Validity::AllValid);
+    let encoded_all_valid = encode(
+        &nullable_all_valid,
+        ByteOptions::pha().with_block_size(1_000),
+    );
+    let non_null_u8 = DType::Primitive(PType::U8, Nullability::NonNullable);
+    let reduced = <Pivco as CastReduce>::cast(encoded_all_valid.as_view(), &non_null_u8)?
+        .vortex_expect("AllValid nullable -> non-nullable u8 reduces");
+    assert_arrays_eq!(
+        reduced,
+        nullable_all_valid
+            .clone()
+            .into_array()
+            .cast(non_null_u8.clone())?,
+        &mut ctx
+    );
+    let non_null_u32 = DType::Primitive(PType::U32, Nullability::NonNullable);
+    let widened =
+        <Pivco as CastKernel>::cast(encoded_all_valid.as_view(), &non_null_u32, &mut ctx)?
+            .vortex_expect("AllValid nullable -> non-nullable u32 widens");
+    assert_arrays_eq!(
+        widened,
+        nullable_all_valid.into_array().cast(non_null_u32.clone())?,
+        &mut ctx
+    );
+
+    // Nullable -> non-nullable cast with actual nulls returns an error.
+    let with_nulls = encode(
+        &primitive(&values, Some(10)),
+        ByteOptions::pha().with_block_size(1_000),
+    );
+    assert!(<Pivco as CastReduce>::cast(with_nulls.as_view(), &non_null_u8)?.is_none());
+    assert!(<Pivco as CastKernel>::cast(with_nulls.as_view(), &non_null_u8, &mut ctx).is_err());
+    assert!(<Pivco as CastKernel>::cast(with_nulls.as_view(), &non_null_u32, &mut ctx).is_err());
     Ok(())
 }
 

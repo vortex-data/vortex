@@ -338,6 +338,9 @@ impl BetweenKernel for Pivco {
         else {
             return Ok(None);
         };
+        if lo_prim.ptype() != PType::U8 || hi_prim.ptype() != PType::U8 {
+            return Ok(None);
+        }
         let (Some(lo_raw), Some(hi_raw)) =
             (lo_prim.typed_value::<u8>(), hi_prim.typed_value::<u8>())
         else {
