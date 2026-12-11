@@ -8,6 +8,7 @@
 mod kernel;
 
 pub use kernel::*;
+use vortex_error::VortexExpect as _;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -22,12 +23,14 @@ use crate::CanonicalView;
 use crate::ColumnarView;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::ProbeState;
 use crate::arrays::Bool;
 use crate::arrays::Constant;
 use crate::arrays::Decimal;
 use crate::arrays::Extension;
 use crate::arrays::FixedSizeBinary;
 use crate::arrays::Primitive;
+use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::VarBinView;
 use crate::dtype::DType;
@@ -216,6 +219,23 @@ impl ScalarFnVTable for FillNull {
         }
         self.execute(options, args, ctx)
             .map(ScalarFnExecutionResult::done)
+    }
+
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        state: &mut ProbeState<'_, ScalarFn>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>> {
+        let mut input = state
+            .slot(0)?
+            .vortex_expect("FillNull input slot is present");
+        if !input.array().dtype().is_nullable() {
+            return Ok(Some(input.execute_scalar(index, ctx)?));
+        }
+
+        Ok(None)
     }
 
     fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {

@@ -32,6 +32,7 @@ use vortex_array::ArrayRef;
 use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::ProbeState;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Chunked;
 use vortex_array::arrays::Constant;
@@ -40,6 +41,7 @@ use vortex_array::arrays::Dict;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
+use vortex_array::arrays::ScalarFn;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
@@ -74,6 +76,7 @@ use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
+use vortex_error::VortexExpect as _;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
@@ -349,6 +352,23 @@ impl ScalarFnVTable for ListContains {
         )
     }
 
+    fn probe_scalar(
+        &self,
+        compare_mode: &CompareMode,
+        state: &mut ProbeState<'_, ScalarFn>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>> {
+        probe_membership(
+            &MembershipOptions::list_contains(*compare_mode),
+            state,
+            0,
+            1,
+            index,
+            ctx,
+        )
+    }
+
     fn reduce<T: ReduceNode>(
         &self,
         compare_mode: &CompareMode,
@@ -524,6 +544,40 @@ fn membership_validity<T: ReduceNode>(
     }
 
     Ok(ReduceNodeValidity::Reduced(is_not_null_node(needle)?))
+}
+
+fn probe_membership(
+    options: &MembershipOptions,
+    state: &mut ProbeState<'_, ScalarFn>,
+    list_slot: usize,
+    needle_slot: usize,
+    index: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<Scalar>> {
+    let list_scalar = state
+        .slot(list_slot)?
+        .vortex_expect("membership list slot is present")
+        .execute_scalar(index, ctx)?;
+    let nullability = state.array().dtype().nullability();
+
+    if list_scalar.is_null() {
+        return Ok(Some(Scalar::null(DType::Bool(nullability))));
+    }
+
+    if !options.sql_null_semantics && list_scalar.as_list().is_empty() {
+        return Ok(Some(Scalar::bool(false, nullability)));
+    }
+
+    let needle_scalar = state
+        .slot(needle_slot)?
+        .vortex_expect("membership needle slot is present")
+        .execute_scalar(index, ctx)?;
+
+    Ok(Some(compute_contains_scalar(
+        &list_scalar,
+        &needle_scalar,
+        options,
+    )?))
 }
 
 fn compute_contains_scalar(

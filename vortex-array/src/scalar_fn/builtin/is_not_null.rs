@@ -12,10 +12,13 @@ use vortex_session::registry::CachedId;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::ProbeState;
+use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::kernel::SupportsFn;
+use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
 use crate::scalar_fn::EmptyOptions;
@@ -188,6 +191,21 @@ impl ScalarFnVTable for IsNotNull {
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         Ok(args.get(0)?.validity()?.to_array(args.row_count()))
+    }
+
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        state: &mut ProbeState<'_, ScalarFn>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>> {
+        let valid = state
+            .slot(0)?
+            .vortex_expect("IsNotNull child slot is present")
+            .execute_is_valid(index, ctx)?;
+
+        Ok(Some(Scalar::bool(valid, Nullability::NonNullable)))
     }
 
     fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {

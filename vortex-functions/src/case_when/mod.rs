@@ -24,8 +24,10 @@ use vortex_array::ArrayDataRef;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::ProbeState;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::ScalarFn;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
@@ -48,6 +50,7 @@ use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::display::ExprDisplay;
 use vortex_buffer::BufferMut;
+use vortex_error::VortexExpect as _;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -293,6 +296,44 @@ impl ScalarFnVTable for CaseWhen {
 
         // `remaining` now selects the rows that no branch matched.
         merge_case_branches(&branches, &remaining, &else_value, &output_dtype, ctx)
+    }
+
+    fn probe_scalar(
+        &self,
+        options: &Self::Options,
+        state: &mut ProbeState<'_, ScalarFn>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>> {
+        let output_dtype = state.array().dtype().clone();
+        let num_pairs = options.num_when_then_pairs as usize;
+
+        for i in 0..num_pairs {
+            let matched = state
+                .slot(i * 2)?
+                .vortex_expect("CaseWhen condition slot is present")
+                .execute_scalar(index, ctx)?
+                .as_bool()
+                .value()
+                .unwrap_or(false);
+            if matched {
+                let value = state
+                    .slot(i * 2 + 1)?
+                    .vortex_expect("CaseWhen then slot is present")
+                    .execute_scalar(index, ctx)?;
+                return Ok(Some(value.cast(&output_dtype)?));
+            }
+        }
+
+        if options.has_else {
+            let value = state
+                .slot(num_pairs * 2)?
+                .vortex_expect("CaseWhen else slot is present")
+                .execute_scalar(index, ctx)?;
+            return Ok(Some(value.cast(&output_dtype)?));
+        }
+
+        Ok(Some(Scalar::null(output_dtype)))
     }
 
     fn simplify<T: ReduceNode>(

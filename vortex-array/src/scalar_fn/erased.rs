@@ -18,7 +18,10 @@ use vortex_utils::debug_with::DebugWith;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::ProbeState;
+use crate::arrays::ScalarFn;
 use crate::dtype::DType;
+use crate::scalar::Scalar;
 use crate::scalar_fn::ArrayReduceNode;
 use crate::scalar_fn::ExecutionArgs;
 use crate::scalar_fn::ExpressionReduceNode;
@@ -167,6 +170,18 @@ impl ScalarFnRef {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ScalarFnExecutionResult> {
         self.0.execute_step(args, ctx)
+    }
+
+    /// Probe the scalar at `index`, returning `Ok(None)` to use the default eager-child path.
+    ///
+    /// See [`ScalarFnVTable::probe_scalar`].
+    pub fn probe_scalar(
+        &self,
+        state: &mut ProbeState<'_, ScalarFn>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>> {
+        self.0.probe_scalar(state, index, ctx)
     }
 
     /// Perform abstract reduction on this scalar function node in an expression tree.

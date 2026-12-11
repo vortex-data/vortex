@@ -14,8 +14,10 @@ use crate::ArrayRef;
 use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::ProbeState;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
+use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::masked::mask_validity_canonical;
 use crate::builtins::ArrayBuiltins;
@@ -121,6 +123,33 @@ impl ScalarFnVTable for Mask {
         }
 
         execute_canonical(input, mask_array, ctx)
+    }
+
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        state: &mut ProbeState<'_, ScalarFn>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>> {
+        let mask_value = state
+            .slot(1)?
+            .vortex_expect("Mask mask slot is present")
+            .execute_scalar(index, ctx)?
+            .as_bool()
+            .value()
+            .unwrap_or(false);
+        if !mask_value {
+            let dtype = state.array().dtype().clone();
+            return Ok(Some(Scalar::null(dtype)));
+        }
+
+        let value = state
+            .slot(0)?
+            .vortex_expect("Mask input slot is present")
+            .execute_scalar(index, ctx)?;
+
+        Ok(Some(value.cast(state.array().dtype())?))
     }
 
     fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
