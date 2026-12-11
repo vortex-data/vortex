@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! Reduce a canonical chunk to one digest per row.
+//!
+//! [`row_digests`] walks a canonical array and returns a [`RowDigest`] for every row: a 64-bit
+//! digest of the row's logical content, and the number of bytes that content would occupy
+//! serialized. A rolling cutter rolls the digests through its GEAR hash to place chunk boundaries,
+//! and spends the widths as its chunk size budget.
+//!
+//! Rows are reduced to digests rather than hashed from their encoded bytes because a digest must
+//! depend only on the row's own logical values: identical rows then digest identically wherever
+//! they appear, in this file or in a later version of it, which is what lets boundaries
+//! re-synchronize after an edit shifts rows.
+//!
+//! Every digest is whitened through [`mix64`]. Typical columns (sequential ids, near-constant
+//! timestamps, low-cardinality categories) carry very little per-byte entropy, and hashing their
+//! bytes directly starves the rolling hash of boundary candidates, degrading cuts into fixed
+//! strides that never re-align after a shift. Whitening restores a uniform candidate
+//! distribution for any content while staying a pure function of the row.
+//!
+//! Null rows fold only their validity marker. The value behind a null is undefined padding that
+//! need not be a function of the logical content, so letting it reach the digest would make
+//! boundaries depend on how nulls happened to be encoded.
+
+use std::hash::Hash;
+use std::hash::Hasher;
+use std::ops::Range;
+
+use vortex_array::ArrayRef;
+use vortex_array::Canonical;
+use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::decimal::DecimalArrayExt;
+use vortex_array::arrays::extension::ExtensionArraySlotsExt;
+use vortex_array::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
+use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
+use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
+use vortex_array::arrays::listview::ListViewArrayExt;
+use vortex_array::arrays::listview::ListViewArraySlotsExt;
+use vortex_array::arrays::listview::ListViewRebuildMode;
+use vortex_array::arrays::map::MapArraySlotsExt;
+use vortex_array::arrays::primitive::PrimitiveArrayExt;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::union::UnionArrayExt;
+use vortex_array::arrays::union::UnionArraySlotsExt;
+use vortex_array::arrays::varbinview::VarBinViewArrayExt;
+use vortex_array::dtype::Nullability;
+use vortex_array::match_each_integer_ptype;
+use vortex_array::validity::Validity;
+use vortex_error::VortexResult;
+use vortex_error::vortex_err;
+use vortex_mask::Mask;
+
+/// One row's digest and the serialized width of its content in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RowDigest {
+    pub(super) hash: u64,
+    pub(super) width: u64,
+}
+
+impl RowDigest {
+    /// Fold a nested or sibling value into this row's digest.
+    #[inline]
+    fn fold(&mut self, other: Self) {
+        self.hash = mix64(self.hash ^ other.hash);
+        self.width += other.width;
+    }
+}
+
+/// A SplitMix64-style finalizer that whitens content before it reaches the rolling hash.
+#[inline]
+pub(super) fn mix64(value: u64) -> u64 {
+    let mut z = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Fold a byte string into a digest, eight little-endian bytes at a time.
+#[inline]
+fn fold_bytes(mut digest: u64, bytes: &[u8]) -> u64 {
+    let (words, tail) = bytes.as_chunks::<8>();
+    for word in words {
+        digest = mix64(digest ^ u64::from_le_bytes(*word));
+    }
+    if !tail.is_empty() {
+        let mut word = [0u8; 8];
+        word[..tail.len()].copy_from_slice(tail);
+        digest = mix64(digest ^ u64::from_le_bytes(word));
+    }
+    digest
+}
+
+/// Digest every row of `canonical`.
+pub(super) fn row_digests(
+    canonical: &Canonical,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Vec<RowDigest>> {
+    let len = canonical.len();
+    match canonical {
+        // A null column has no content to distinguish its rows, so every row digests alike and
+        // boundaries within it fall back to `max_chunk_bytes` strides. Rows are still charged a
+        // byte apiece: a zero width would never advance the chunk budget, and the column would
+        // never be cut at all.
+        Canonical::Null(array) => Ok(vec![
+            RowDigest {
+                hash: mix64(0),
+                width: 1
+            };
+            array.len()
+        ]),
+
+        Canonical::Bool(array) => {
+            let bits = array.to_bit_buffer();
+            leaf_digests(len, &BoolArrayExt::validity(array), ctx, |row, seed| {
+                (mix64(seed ^ u64::from(bits.value(row))), 1)
+            })
+        }
+
+        Canonical::Primitive(array) => fixed_width_digests(
+            len,
+            &PrimitiveArrayExt::validity(array),
+            ctx,
+            &array.buffer_handle().to_host_sync(),
+            array.ptype().byte_width(),
+        ),
+
+        Canonical::Decimal(array) => fixed_width_digests(
+            len,
+            &DecimalArrayExt::validity(array),
+            ctx,
+            &array.buffer_handle().to_host_sync(),
+            array.values_type().byte_width(),
+        ),
+
+        Canonical::FixedSizeBinary(array) => fixed_width_digests(
+            len,
+            &FixedSizeBinaryArrayExt::validity(array),
+            ctx,
+            &array.values(),
+            array.byte_width() as usize,
+        ),
+
+        Canonical::VarBinView(array) => {
+            let views = array.resolved_views();
+            leaf_digests(len, &array.varbinview_validity(), ctx, |row, seed| {
+                let bytes = views.bytes(row);
+                let width = bytes.len() as u64;
+                (fold_bytes(mix64(seed ^ width), bytes), 4 + width)
+            })
+        }
+
+        Canonical::Struct(array) => {
+            let fields = array
+                .iter_unmasked_fields()
+                .map(|field| child_digests(field, ctx))
+                .collect::<VortexResult<Vec<_>>>()?;
+            leaf_digests(len, &array.struct_validity(), ctx, |row, seed| {
+                let mut digest = RowDigest {
+                    hash: seed,
+                    width: 0,
+                };
+                for field in &fields {
+                    digest.fold(field[row]);
+                }
+                (digest.hash, digest.width)
+            })
+        }
+
+        Canonical::FixedSizeList(array) => {
+            let list_size = usize::try_from(array.list_size())
+                .map_err(|_| vortex_err!("fixed size list size overflows usize"))?;
+            let elements = child_digests(array.elements(), ctx)?;
+            nested_digests(
+                len,
+                &array.fixed_size_list_validity(),
+                ctx,
+                &elements,
+                |row| row * list_size..(row + 1) * list_size,
+            )
+        }
+
+        Canonical::List(array) => {
+            // Sliced list views retain the original elements. Restrict this pass to the
+            // referenced window so successive row blocks do not rescan the whole column.
+            let array = array.rebuild(ListViewRebuildMode::TrimElements, ctx)?;
+            let elements = child_digests(array.elements(), ctx)?;
+            // List views may overlap and need not ascend, so each row's range comes from its own
+            // offset and size rather than from a cumulative scan of the offsets.
+            let offsets = to_indices(array.offsets(), ctx)?;
+            let sizes = to_indices(array.sizes(), ctx)?;
+            nested_digests(len, &array.listview_validity(), ctx, &elements, |row| {
+                offsets[row]..offsets[row] + sizes[row]
+            })
+        }
+
+        // A map is stored as a list of non-nullable {key, value} structs, and that list also
+        // carries the map's validity, so its rows already digest exactly as the map's rows do.
+        Canonical::Map(array) => child_digests(array.entries(), ctx),
+
+        Canonical::Union(array) => {
+            let type_ids = array.type_ids().clone().execute::<PrimitiveArray>(ctx)?;
+            let tags = type_ids.as_slice::<u8>();
+            // Unions are sparse: every child is row-aligned with the union, so each child is
+            // digested once and the tag selects which digest a row takes.
+            let children = array
+                .iter_children()
+                .map(|child| child_digests(child, ctx))
+                .collect::<VortexResult<Vec<_>>>()?;
+            let variants = array.variants();
+            // A union's nulls live in its type ids rather than in a validity slot.
+            leaf_digests(
+                len,
+                &PrimitiveArrayExt::validity(&type_ids),
+                ctx,
+                |row, seed| {
+                    let tag = tags[row];
+                    let seed = mix64(seed ^ u64::from(tag));
+                    match variants
+                        .tag_to_child_index(tag)
+                        .and_then(|child| children.get(child))
+                    {
+                        Some(child) => (mix64(seed ^ child[row].hash), 1 + child[row].width),
+                        None => (seed, 1),
+                    }
+                },
+            )
+        }
+
+        Canonical::Extension(array) => child_digests(array.storage(), ctx),
+
+        // A variant row's value spans an arbitrary encoding plus an optional shredded tree that
+        // `execute_scalar` merges, so there is no flat buffer to walk: digest the scalars
+        // themselves, at the cost of materializing one per row.
+        Canonical::Variant(array) => {
+            let mut probe = array.clone().into_array().repeated_probe();
+            let marker_width = u64::from(array.dtype().is_nullable());
+            (0..len)
+                .map(|row| {
+                    let scalar = probe.execute_scalar(row, ctx)?;
+                    if scalar.is_null() {
+                        return Ok(RowDigest {
+                            hash: mix64(0),
+                            width: 1,
+                        });
+                    }
+                    let mut hasher = DigestHasher::default();
+                    scalar.hash(&mut hasher);
+                    Ok(RowDigest {
+                        hash: mix64(mix64(1) ^ hasher.digest),
+                        width: hasher.width + marker_width,
+                    })
+                })
+                .collect()
+        }
+    }
+}
+
+/// Digest a child array, canonicalizing it first.
+fn child_digests(child: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<RowDigest>> {
+    let child = child.clone().execute::<Canonical>(ctx)?;
+    row_digests(&child, ctx)
+}
+
+/// Digest the rows of an array.
+///
+/// Each row is seeded with its validity marker; `value` folds a valid row's content into that
+/// seed and reports the content's serialized width. Null rows keep the bare seed.
+fn leaf_digests(
+    len: usize,
+    validity: &Validity,
+    ctx: &mut ExecutionCtx,
+    mut value: impl FnMut(usize, u64) -> (u64, u64),
+) -> VortexResult<Vec<RowDigest>> {
+    // A non-nullable dtype serializes no validity marker at all.
+    let marker_width = u64::from(validity.nullability() == Nullability::Nullable);
+    let valid_seed = mix64(1);
+    let null_digest = RowDigest {
+        hash: mix64(0),
+        width: marker_width,
+    };
+    Ok(match validity.execute_mask(len, ctx)? {
+        Mask::AllTrue(_) => (0..len)
+            .map(|row| {
+                let (hash, width) = value(row, valid_seed);
+                RowDigest {
+                    hash,
+                    width: width + marker_width,
+                }
+            })
+            .collect(),
+        Mask::AllFalse(_) => vec![null_digest; len],
+        Mask::Values(mask) => mask
+            .bit_buffer()
+            .iter()
+            .enumerate()
+            .map(|(row, valid)| {
+                if valid {
+                    let (hash, width) = value(row, valid_seed);
+                    RowDigest {
+                        hash,
+                        width: width + marker_width,
+                    }
+                } else {
+                    null_digest
+                }
+            })
+            .collect(),
+    })
+}
+
+/// Digest fixed-width values stored back to back in `bytes`.
+fn fixed_width_digests(
+    len: usize,
+    validity: &Validity,
+    ctx: &mut ExecutionCtx,
+    bytes: &[u8],
+    width: usize,
+) -> VortexResult<Vec<RowDigest>> {
+    leaf_digests(len, validity, ctx, |row, seed| {
+        (
+            fold_bytes(seed, &bytes[row * width..(row + 1) * width]),
+            width as u64,
+        )
+    })
+}
+
+/// Digest rows whose content is a range of a child array's already-digested elements.
+fn nested_digests(
+    len: usize,
+    validity: &Validity,
+    ctx: &mut ExecutionCtx,
+    elements: &[RowDigest],
+    mut range: impl FnMut(usize) -> Range<usize>,
+) -> VortexResult<Vec<RowDigest>> {
+    leaf_digests(len, validity, ctx, |row, seed| {
+        let range = range(row);
+        // The element count joins the digest so that `[1, 2]` and `[1, 2, 2]` cannot collide.
+        let mut digest = RowDigest {
+            hash: mix64(seed ^ range.len() as u64),
+            width: 4,
+        };
+        for element in &elements[range] {
+            digest.fold(*element);
+        }
+        (digest.hash, digest.width)
+    })
+}
+
+/// Read an offsets or sizes array into element indices.
+fn to_indices(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<usize>> {
+    let array = array.clone().execute::<PrimitiveArray>(ctx)?;
+    match_each_integer_ptype!(array.ptype(), |P| {
+        collect_indices(array.as_slice::<P>())
+    })
+}
+
+fn collect_indices<P: Copy + TryInto<usize>>(values: &[P]) -> VortexResult<Vec<usize>> {
+    values
+        .iter()
+        .map(|&index| {
+            index
+                .try_into()
+                .map_err(|_| vortex_err!("list index does not fit usize"))
+        })
+        .collect()
+}
+
+/// A [`Hasher`] that folds written bytes into a whitened digest, so values with no flat buffer
+/// to walk can be digested through their [`Hash`] implementation.
+#[derive(Default)]
+struct DigestHasher {
+    digest: u64,
+    width: u64,
+}
+
+impl Hasher for DigestHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.digest = fold_bytes(self.digest, bytes);
+        self.width += bytes.len() as u64;
+    }
+
+    fn finish(&self) -> u64 {
+        self.digest
+    }
+}
