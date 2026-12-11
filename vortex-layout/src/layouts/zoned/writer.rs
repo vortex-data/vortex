@@ -158,7 +158,7 @@ impl ZoneMapOptions {
 /// let max_only = ZoneMapOptions::new(zone_len, [Max.bind(NumericalAggregateOpts::skip_nans())]);
 /// let options = ZonedLayoutOptions::default()
 ///     // No zone maps for binary columns.
-///     .without_type_zone_maps(DType::is_binary)
+///     .with_type_zone_maps(DType::is_binary, [])
 ///     // The default aggregates in coarse zones for string columns.
 ///     .with_type_zone_maps(DType::is_utf8, [ZoneMapOptions::default_with_zone_len(zone_len)])
 ///     // One coarse zone map holding only the max for floating point columns.
@@ -193,12 +193,6 @@ impl ZonedLayoutOptions {
         }
     }
 
-    /// No zone maps for any column, for [`Self::with_type_zone_maps`] to add them to the columns
-    /// that need them.
-    pub fn empty() -> Self {
-        Self::default().with_default_zone_maps([])
-    }
-
     /// Write `zone_maps` for the columns that no override by dtype covers. An empty list writes
     /// no zone map. The overrides stay as they are, whether they are set before or after.
     pub fn with_default_zone_maps(
@@ -224,14 +218,6 @@ impl ZonedLayoutOptions {
         let zone_maps = zone_maps.into_iter().collect();
         self.type_overrides.push((Arc::new(matches), zone_maps));
         self
-    }
-
-    /// Write no zone map for the columns whose dtype satisfies `matches`.
-    pub fn without_type_zone_maps(
-        self,
-        matches: impl Fn(&DType) -> bool + Send + Sync + 'static,
-    ) -> Self {
-        self.with_type_zone_maps(matches, [])
     }
 
     /// Set the number of chunks whose aggregate partials are computed in parallel.
@@ -1082,9 +1068,9 @@ mod tests {
         let nan_count = NanCount.bind(EmptyOptions);
         let nan_count_only = ZoneMapOptions::new(zone_len(2), [nan_count.clone()]);
         let options = zoned(3)
-            .without_type_zone_maps(DType::is_primitive)
+            .with_type_zone_maps(DType::is_primitive, [])
             .with_type_zone_maps(DType::is_float, [nan_count_only])
-            .without_type_zone_maps(DType::is_utf8);
+            .with_type_zone_maps(DType::is_utf8, []);
         let zoned = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
@@ -1115,7 +1101,7 @@ mod tests {
         ])?
         .into_array();
         let options = zoned(3)
-            .without_type_zone_maps(DType::is_utf8)
+            .with_type_zone_maps(DType::is_utf8, [])
             .with_default_zone_maps([ZoneMapOptions::default_with_zone_len(zone_len(2))]);
         let zoned = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
@@ -1134,16 +1120,18 @@ mod tests {
         Ok(())
     }
 
-    /// Empty options write a zone map only for the columns that an override names.
+    /// With no default zone maps, only the columns that an override matches get a zone map.
     #[test]
-    fn empty_options_write_only_the_zone_maps_of_overrides() -> VortexResult<()> {
+    fn no_default_zone_maps_write_only_the_zone_maps_of_overrides() -> VortexResult<()> {
         let array = StructArray::from_fields(&[
             ("ints", buffer![1i32, 2, 3, 4, 5, 6].into_array()),
             ("floats", buffer![1f64, 2., 3., 4., 5., 6.].into_array()),
         ])?
         .into_array();
         let by_twos = [ZoneMapOptions::default_with_zone_len(zone_len(2))];
-        let options = ZonedLayoutOptions::empty().with_type_zone_maps(DType::is_float, by_twos);
+        let options = ZonedLayoutOptions::default()
+            .with_default_zone_maps([])
+            .with_type_zone_maps(DType::is_float, by_twos);
         let zoned = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
