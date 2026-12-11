@@ -63,6 +63,7 @@ use vortex_session::VortexSession;
 use super::*;
 use crate::expr::case_when;
 use crate::expr::case_when_no_else;
+use crate::expr::coalesce;
 use crate::expr::is_null;
 use crate::expr::nested_case_when;
 use crate::tests::draw_len;
@@ -1041,4 +1042,103 @@ fn test_child_names_and_arity(
         .map(|i| CaseWhen.child_name(&options, i).to_string())
         .collect();
     assert_eq!(names, expected_names);
+}
+
+/// Three nullable i64 columns, each non-null on its own rows, plus a row null everywhere.
+fn coalesce_sources() -> VortexResult<ArrayRef> {
+    Ok(StructArray::try_from_iter([
+        (
+            "a",
+            PrimitiveArray::from_option_iter([Some(1i64), None, None, None]).into_array(),
+        ),
+        (
+            "b",
+            PrimitiveArray::from_option_iter([Some(10i64), Some(20), None, None]).into_array(),
+        ),
+        (
+            "c",
+            PrimitiveArray::from_option_iter([None, None, Some(300i64), None]).into_array(),
+        ),
+    ])?
+    .into_array())
+}
+
+/// The levels of `expr`. Recursive, which is enough for the shallow expressions of these tests.
+fn depth(expr: &Expression) -> usize {
+    expr.children().iter().map(depth).max().unwrap_or(0) + 1
+}
+
+#[test]
+fn coalesce_is_one_flat_case_when() {
+    let expr = coalesce([col("a"), col("b"), col("c")]);
+    let options = expr.as_::<CaseWhen>();
+    assert_eq!(options.num_when_then_pairs, 2);
+    assert!(options.has_else);
+    assert_eq!(expr.children().len(), 5);
+
+    // The depth does not grow with the number of values.
+    let wide = coalesce((0..1000).map(|i| col(format!("c{i}"))));
+    assert_eq!(wide.as_::<CaseWhen>().num_when_then_pairs, 999);
+    assert_eq!(depth(&wide), depth(&expr));
+}
+
+#[test]
+fn coalesce_single_value_is_the_value() {
+    assert_eq!(coalesce([col("a")]), col("a"));
+}
+
+#[test]
+fn coalesce_dtype_follows_case_when() -> VortexResult<()> {
+    let scope = DType::Struct(
+        StructFields::from_iter([("a", DType::Primitive(PType::I64, Nullability::Nullable))]),
+        Nullability::NonNullable,
+    );
+
+    // A nullable value makes the result nullable, even as a THEN branch guarded by
+    // `is_not_null`: the CASE WHEN dtype rule unions the branch dtypes.
+    let nullable = coalesce([col("a"), lit(0i64)]).bind(&scope)?;
+    assert_eq!(
+        nullable.dtype(),
+        &DType::Primitive(PType::I64, Nullability::Nullable)
+    );
+
+    let non_nullable = coalesce([lit(1i64), lit(0i64)]).bind(&scope)?;
+    assert_eq!(
+        non_nullable.dtype(),
+        &DType::Primitive(PType::I64, Nullability::NonNullable)
+    );
+    Ok(())
+}
+
+#[test]
+fn coalesce_matches_the_nested_fold() -> VortexResult<()> {
+    let sources = coalesce_sources()?;
+    let flat = coalesce([col("a"), col("b"), col("c")]);
+    // The left-nested fold `coalesce` replaces: earlier sources win.
+    let nested = [col("a"), col("b"), col("c")]
+        .into_iter()
+        .reduce(|acc, value| case_when(is_null(acc.clone()), value, acc))
+        .vortex_expect("three sources");
+
+    let mut ctx = SESSION.create_execution_ctx();
+    let flat_result = sources
+        .clone()
+        .apply(&flat)?
+        .execute::<Canonical>(&mut ctx)?;
+    let nested_result = sources.apply(&nested)?.execute::<Canonical>(&mut ctx)?;
+    assert_arrays_eq!(
+        flat_result,
+        PrimitiveArray::from_option_iter([Some(1i64), Some(20), Some(300), None]),
+        &mut ctx
+    );
+    assert_arrays_eq!(flat_result, nested_result, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn coalesce_round_trips_through_proto() -> VortexResult<()> {
+    let expr = coalesce([col("a"), col("b"), col("c"), lit(0i64)]);
+    let decoded = pb::Expr::decode(expr.serialize_proto()?.encode_to_vec().as_slice())?;
+    assert_eq!(Expression::from_proto(&decoded, &SESSION)?, expr);
+    Ok(())
 }
