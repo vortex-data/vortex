@@ -3,8 +3,9 @@
 
 // CUDA kernels for computing exclusive prefix sums of 32-bit words.
 //
-// Small scans fit in one block. Larger scans combine tile sums, either in separate kernel
-// launches or by looking back at earlier tiles. The Rust prefix_scan module selects the algorithm.
+// The Rust launcher selects by input length: one block for a small scan, independent blocks
+// that reread a bounded prefix for medium inputs, and descriptor lookback for larger inputs.
+// The tile-totals and seeded kernels also support a recursive scan of multi-tile inputs.
 
 #include "uint4_tile.cuh"
 
@@ -52,9 +53,12 @@ __device__ uint32_t sum_warp_lanes(uint32_t value) {
 
 /// Writes a seeded exclusive scan of one tile, with up to four words per thread.
 ///
-/// All threads participate in a block of `Warps` full warps, or one warp when `ReducePrior` is false.
-/// Normally `carry` is the same seed in every thread. With `ReducePrior`, the seed is the sum of
-/// all threads' carries. Only the first `min(remaining, 4 * blockDim.x)` words are written.
+/// A single full warp scans the thread sums with shuffles alone. In a block of `Warps` full warps,
+/// warp zero scans the shared warp totals to give each warp the sum of the words before it.
+///
+/// Normally every thread supplies the same `carry`. The multi-warp reread kernel uses `ReducePrior`
+/// to sum the threads' partial carries into one seed. Only the first `min(remaining, 4 * blockDim.x)`
+/// words are written.
 template <uint32_t Warps = WARPS, bool ReducePrior = false>
 __device__ void scan_tile(const uint32_t *input, uint32_t *output, uint64_t remaining, uint32_t carry) {
     static_assert(!ReducePrior || Warps == WARP, "one prior per lane of warp zero");
@@ -263,16 +267,17 @@ scan_tile_with_lookback(const uint32_t *input, uint32_t *output, uint64_t len, u
 
 /// Writes the exclusive prefix sums of a single tile.
 ///
-/// Launch one block of one or `WARPS` warps with `len <= 4 * blockDim.x`. As in the multi-tile
-/// scans, words represent i32 bit patterns and addition wraps modulo 2^32.
+/// The launcher uses one warp for 1 to 128 words and eight warps for 129 to 1,024 words.
+/// As in the multi-tile scans, words represent i32 bit patterns and addition wraps modulo 2^32.
 extern "C" __global__ void prefix_scan_single_tile(const uint32_t *input, uint32_t *output, uint64_t len) {
     scan_tile(input, output, len, 0);
 }
 
 /// Scans each tile independently by summing earlier input lengths to find its starting offset.
 ///
-/// Launch one 1,024-thread block per 4,096 words, rounding up. Input and output must not overlap
-/// because other blocks may still need to read earlier tiles.
+/// Launch one 1,024-thread block per 4,096 words, rounding up. Rereading avoids sharing prefixes
+/// between blocks; the launcher caps this path at 32 tiles to bound the repeated work. Input and
+/// output must not overlap because other blocks may still need to read earlier tiles.
 extern "C" __global__ __launch_bounds__(WARP *WARP) void prefix_scan_reread_prefix(const uint32_t *input,
                                                                                    uint32_t *output,
                                                                                    uint64_t len) {
@@ -330,7 +335,10 @@ prefix_scan_seeded_tiles(const uint32_t *input, uint32_t *output, uint64_t len, 
     scan_tile(input + start, output + start, len - start, prefixes[blockIdx.x]);
 }
 
-/// Clears `count` tile descriptors to `EMPTY` before the lookback scan reads or publishes any slot.
+/// Initializes the lookback descriptors to `EMPTY`.
+///
+/// Launch with one thread per slot, rounding up, on the same stream before the scan. Until a tile
+/// publishes a descriptor, its successors must see an empty slot rather than a stale prefix.
 extern "C" __global__ void prefix_scan_clear_descriptors(uint64_t *slots, uint32_t count) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {

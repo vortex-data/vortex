@@ -3243,6 +3243,9 @@ mod tests {
     }
 
     /// Checks that rebuilding list offsets preserves the distinction between null and empty rows.
+    ///
+    /// Both rows contribute zero children and therefore have identical start and end offsets.
+    /// Only the exported parent's validity bitmap distinguishes them.
     #[crate::test]
     async fn test_export_device_list_view_rebuild_preserves_parent_nulls() -> VortexResult<()> {
         let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;

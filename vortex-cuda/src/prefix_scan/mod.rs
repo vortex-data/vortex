@@ -33,7 +33,8 @@ const LOOKBACK_TILE: usize = LOOKBACK_THREADS as usize * LOOKBACK_STRIPES * WORD
 
 /// Returns one exclusive prefix sum per input element.
 ///
-/// Sums wrap modulo 2³². To obtain the total as the last output, append a zero to the input.
+/// Output `i` sums the inputs before `i`, wrapping modulo 2³². The result has the same length
+/// as the input; append a zero to the input when the last output must hold the total.
 pub fn exclusive_sum_i32(
     input: &CudaSlice<i32>,
     ctx: &mut CudaExecutionCtx,
@@ -42,6 +43,10 @@ pub fn exclusive_sum_i32(
 }
 
 /// Selects an exclusive scan by input length.
+///
+/// A single tile needs no prefix from another block. For larger inputs the choice is how to
+/// obtain that prefix: reread earlier tiles while their number is bounded, then switch to
+/// lookback so blocks can reuse sums their predecessors have already computed.
 fn exclusive_sum_i32_view(
     input: CudaView<'_, i32>,
     ctx: &mut CudaExecutionCtx,
@@ -54,6 +59,10 @@ fn exclusive_sum_i32_view(
 }
 
 /// Scans each tile in one launch by rereading the input preceding it.
+///
+/// Each block computes its own starting offset, so this path needs neither scratch space for
+/// tile sums nor a second launch. `REREAD_LIMIT` bounds the repeated work to at most 31 earlier
+/// tiles per block.
 fn scan_by_rereading_prefix(
     input: CudaView<'_, i32>,
     ctx: &mut CudaExecutionCtx,
@@ -73,7 +82,11 @@ fn scan_by_rereading_prefix(
     Ok(output)
 }
 
-/// Scans tiles using per-call scratch space to share prefixes between blocks.
+/// Scans tiles using sums published by preceding blocks.
+///
+/// A block can use a published prefix instead of rereading all earlier input. If a predecessor
+/// hasn't run yet, the kernel can sum that tile's input itself rather than wait for the GPU
+/// to schedule blocks in tile order.
 fn scan_with_lookback(
     input: CudaView<'_, i32>,
     ctx: &mut CudaExecutionCtx,
@@ -82,7 +95,10 @@ fn scan_with_lookback(
     launch_lookback(input, ctx, &kernel)
 }
 
-/// Clears the tile descriptors and launches the supplied lookback kernel on the same stream.
+/// Initializes the tile descriptors and launches a lookback scan on the same stream.
+///
+/// Each scan owns its descriptors so simultaneous scans cannot see one another's prefixes.
+/// Stream ordering makes the cleared descriptors visible to the scan without a host-side wait.
 fn launch_lookback(
     input: CudaView<'_, i32>,
     ctx: &mut CudaExecutionCtx,
@@ -121,7 +137,9 @@ fn launch_lookback(
 
 /// Scans each tile using the sum of all preceding tiles as its starting offset.
 ///
-/// For a multi-tile input, recursively scanning the tile totals supplies those offsets.
+/// A single tile starts at zero and needs no scratch space. For multiple tiles, an exclusive
+/// scan of their totals gives each tile its starting offset. With the size-based dispatch above,
+/// only the single-tile case is used in production; the multilevel test exercises the recursion.
 fn scan_with_tile_totals(
     input: CudaView<'_, i32>,
     ctx: &mut CudaExecutionCtx,
@@ -134,6 +152,8 @@ fn scan_with_tile_totals(
         return Ok(output);
     }
 
+    // Each lane handles four words, so one 32-lane warp covers up to 128 inputs using shuffles
+    // alone. Larger tiles use the full 256-thread block and combine warp totals in shared memory.
     let threads = if len <= WARP as usize * WORDS_PER_THREAD {
         WARP
     } else {
@@ -179,6 +199,9 @@ mod tests {
     use crate::CudaSession;
 
     /// Builds signed inputs whose prefix sums wrap at different positions in successive tiles.
+    ///
+    /// The seven-value pattern does not divide the tile width, so tile boundaries are not always
+    /// tested with the same carry.
     fn signed_values(len: usize) -> Vec<i32> {
         [i32::MIN, -1, i32::MAX, i32::MAX, 7, -3, 42]
             .into_iter()
@@ -188,6 +211,9 @@ mod tests {
     }
 
     /// Copies a scan fixture to device memory on the test stream.
+    ///
+    /// The host slice remains available as the reference input, including when a test scans a
+    /// shifted view of the device allocation.
     fn upload(input: &[i32], ctx: &CudaExecutionCtx) -> VortexResult<CudaSlice<i32>> {
         ctx.stream()
             .clone_htod(input)
@@ -195,6 +221,9 @@ mod tests {
     }
 
     /// Compares the GPU result with a sequential, wrapping exclusive sum.
+    ///
+    /// Check the running sum before adding the current value: an inclusive scan would otherwise
+    /// appear correct. Comparing every prefix also catches errors that cancel out in the total.
     fn check_exclusive_sum(
         input: &[i32],
         output: &CudaSlice<i32>,
@@ -218,6 +247,9 @@ mod tests {
     }
 
     /// Checks empty inputs, scan size boundaries, and a slice not aligned for vector loads.
+    ///
+    /// Sizes on either side of a launch cutoff must give the same result as the CPU reference.
+    /// Shifting the input by one word also tests the scalar loads on the prefix-reread path.
     #[crate::test]
     fn test_scan_boundaries() -> VortexResult<()> {
         let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
@@ -256,10 +288,13 @@ mod tests {
     }
 
     /// Checks that a prefix carries across more than one level of tile totals.
+    ///
+    /// Call the tile-totals implementation directly: the normal dispatcher would select lookback
+    /// for an input large enough to need a second level of reduction.
     #[crate::test]
     fn test_scan_multilevel_tile_totals() -> VortexResult<()> {
         let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
-        // More than TILE totals, so the carry into the final tile crosses a second reduction.
+
         let values = signed_values(TILE * TILE + 3);
         let input = upload(&values, &ctx)?;
         let output = scan_with_tile_totals(input.as_view(), &mut ctx)?;
@@ -267,6 +302,9 @@ mod tests {
     }
 
     /// Checks lookback prefixes when a predecessor has not published its tile sum.
+    ///
+    /// GPU scheduling alone cannot reliably create a missing descriptor. The test kernel leaves
+    /// selected descriptors empty so the path that rereads a predecessor is exercised on every run.
     #[crate::test]
     fn test_lookback_forced_fallback() -> VortexResult<()> {
         let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
@@ -292,6 +330,9 @@ mod tests {
     }
 
     /// Checks that each scan result can be read on the other stream without an explicit wait.
+    ///
+    /// Both scans share one input allocation, but each must retain its own tile prefixes. Reading
+    /// the outputs on opposite streams also exercises the driver's buffer dependency tracking.
     #[crate::test]
     fn test_scan_independent_streams() -> VortexResult<()> {
         let mut first = CudaSession::create_execution_ctx(&crate::cuda_session())?;

@@ -129,7 +129,10 @@ fn main() {
         .expect("Failed to generate embedded kernels");
 }
 
-/// Embeds only this build's fatbins, excluding stale outputs from previous configurations.
+/// Generates the lookup table for the CUDA kernel images produced by this build.
+///
+/// Several kernel families can share one fatbin. Return the same image name for their aliases
+/// so the runtime loader caches the image once, whichever family is requested first.
 fn generate_embedded_kernels(
     out_dir: &Path,
     kernel_files: &[(PathBuf, &[&str])],
