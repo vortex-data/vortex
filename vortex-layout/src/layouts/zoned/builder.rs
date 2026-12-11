@@ -137,6 +137,11 @@ impl AggregateStatsAccumulator {
         })
     }
 
+    /// The number of rows in each zone of the table.
+    pub(crate) fn zone_len(&self) -> NonZeroUsize {
+        self.zone_len
+    }
+
     /// Returns the retained aggregates in accumulator order.
     pub(crate) fn aggregate_fns(&self) -> Arc<[AggregateFnRef]> {
         Arc::clone(&self.aggregate_fns)
