@@ -36,6 +36,10 @@ rand = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-hegel = { workspace = true }
+vortex-json = { workspace = true }
+vortex-temporal = { workspace = true }
+vortex-tensor = { workspace = true }
+vortex-uuid = { workspace = true }
 
 [[bench]]
 name = "aggregate_definedness"

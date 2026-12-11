@@ -8,7 +8,6 @@
 mod bool;
 mod decimal;
 pub use vortex_array::arrays::decimal::valid_range;
-mod extension;
 mod fixed_size_binary;
 mod fixed_size_list;
 mod primitive;
@@ -28,6 +27,10 @@ use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::definedness::DefinedBatch;
+use vortex_array::arrays::Extension;
+use vortex_array::arrays::extension::ExtensionArrayExt;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
@@ -50,11 +53,13 @@ use vortex_session::registry::CachedId;
 
 use self::bool::accumulate_bool;
 use self::decimal::accumulate_decimal;
-use self::extension::accumulate_extension;
 use self::fixed_size_binary::accumulate_fixed_size_binary;
 use self::fixed_size_list::accumulate_fixed_size_list;
 use self::primitive::accumulate_primitive;
 use self::varbinview::accumulate_varbinview;
+use crate::extension::claimed_storage_dtype;
+use crate::extension::into_storage_scalar;
+use crate::extension::wrap_storage_scalar;
 use crate::fixed_size_bytes::is_fixed_size_bytes;
 
 static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "max"]));
@@ -76,6 +81,12 @@ pub fn min_max(
     ctx: &mut ExecutionCtx,
     options: NumericalAggregateOpts,
 ) -> VortexResult<Option<MinMaxResult>> {
+    if !array.dtype().holds(Claim::Ord)
+        || (array.dtype().is_extension() && !minmax_compute_supported_dtype(array.dtype()))
+    {
+        return Ok(None);
+    }
+
     if !options.skip_nans && has_nan_values(array.dtype()) {
         match array.statistics().get_as::<u64>(Stat::NaNCount) {
             // NaN-free: identical to the NaN-skipping path below, including its stat caching.
@@ -293,7 +304,7 @@ impl MinMaxPartial {
 
     /// Poison the partial state to `{min: NaN, max: NaN}`.
     fn poison(&mut self, args: AggregateArgs<'_, NumericalAggregateOpts>) -> VortexResult<()> {
-        let nan = nan_scalar(args.dtype)?;
+        let nan = into_storage_scalar(nan_scalar(args.dtype)?);
         self.min = Some(nan.clone());
         self.max = Some(nan);
 
@@ -327,8 +338,8 @@ fn minmax_supported_dtype(input_dtype: &DType) -> bool {
         | DType::Decimal(..)
         | DType::Utf8(..)
         | DType::Binary(..)
-        | DType::FixedSizeBinary(..)
-        | DType::Extension(..) => true,
+        | DType::FixedSizeBinary(..) => true,
+        DType::Extension(..) => minmax_compute_supported_dtype(input_dtype),
         DType::List(element_dtype, _) => minmax_supported_dtype(element_dtype),
         DType::FixedSizeList(element_dtype, ..) => minmax_supported_dtype(element_dtype),
         _ => false,
@@ -342,6 +353,11 @@ fn minmax_supported_dtype(input_dtype: &DType) -> bool {
 /// not yet implement lexicographic list comparison. Fixed-size lists of non-nullable `u8` are the
 /// exception: they compare by byte.
 pub(crate) fn minmax_compute_supported_dtype(input_dtype: &DType) -> bool {
+    if input_dtype.is_extension() {
+        return claimed_storage_dtype(input_dtype, Claim::Ord)
+            .is_some_and(minmax_compute_supported_dtype);
+    }
+
     matches!(
         input_dtype,
         DType::Bool(_)
@@ -350,7 +366,6 @@ pub(crate) fn minmax_compute_supported_dtype(input_dtype: &DType) -> bool {
             | DType::Utf8(..)
             | DType::Binary(..)
             | DType::FixedSizeBinary(..)
-            | DType::Extension(..)
     ) || is_fixed_size_bytes(input_dtype)
 }
 
@@ -390,12 +405,19 @@ impl AggregateFnVTable for MinMax {
         args: AggregateArgs<'_, Self::Options>,
         scalar: &Scalar,
     ) -> VortexResult<Self::Partial> {
+        args.dtype.require_claim(Claim::Ord, "min_max")?;
+
         let mut partial = MinMaxPartial {
             min: None,
             max: None,
         };
         // `merge` normalizes the parsed extrema: nulls stay empty and NaNs poison or drop.
-        partial.merge(args, MinMaxResult::from_scalar(scalar)?)?;
+        let result =
+            MinMaxResult::from_scalar(scalar)?.map(|MinMaxResult { min, max }| MinMaxResult {
+                min: into_storage_scalar(min),
+                max: into_storage_scalar(max),
+            });
+        partial.merge(args, result)?;
         Ok(partial)
     }
 
@@ -418,7 +440,16 @@ impl AggregateFnVTable for MinMax {
     ) -> VortexResult<Scalar> {
         let dtype = args.partial_dtype.clone();
         Ok(match (&partial.min, &partial.max) {
-            (Some(min), Some(max)) => Scalar::struct_(dtype, vec![min.clone(), max.clone()]),
+            (Some(min), Some(max)) => {
+                let element = minmax_value_dtype(args.dtype);
+                Scalar::struct_(
+                    dtype,
+                    vec![
+                        wrap_storage_scalar(min, &element)?,
+                        wrap_storage_scalar(max, &element)?,
+                    ],
+                )
+            }
             _ => Scalar::null(dtype),
         })
     }
@@ -438,8 +469,17 @@ impl AggregateFnVTable for MinMax {
         args: AggregateArgs<'_, Self::Options>,
         partial: &mut Self::Partial,
         batch: &ArrayRef,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
+        if !batch.dtype().holds(Claim::Ord) {
+            return Ok(false);
+        }
+
+        if let Some(array) = batch.as_opt::<Extension>() {
+            accumulate_extension(args, partial, &array, ctx)?;
+            return Ok(true);
+        }
+
         // NaN-aware shortcircuits only apply to NaN-including float min/max; everything else
         // takes the default dispatch path.
         if args.options.skip_nans || !args.dtype.is_float() {
@@ -474,6 +514,16 @@ impl AggregateFnVTable for MinMax {
         }
     }
 
+    fn try_accumulate_defined(
+        &self,
+        args: AggregateArgs<'_, Self::Options>,
+        state: &mut Self::Partial,
+        batch: &DefinedBatch<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        crate::extension::try_accumulate_defined(self, args, state, batch, Claim::Ord, ctx)
+    }
+
     fn accumulate(
         &self,
         args: AggregateArgs<'_, Self::Options>,
@@ -481,6 +531,8 @@ impl AggregateFnVTable for MinMax {
         batch: &Columnar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        batch.dtype().require_claim(Claim::Ord, "min_max")?;
+
         match batch {
             Columnar::Constant(c) => {
                 if c.is_empty() {
@@ -498,6 +550,7 @@ impl AggregateFnVTable for MinMax {
                     }
                     return Ok(());
                 }
+                let scalar = into_storage_scalar(scalar.clone());
                 let cast = scalar.cast(&minmax_value_dtype(scalar.dtype()))?;
                 partial.merge(
                     args,
@@ -583,8 +636,32 @@ fn scan_byte_extrema<'a>(mut rows: impl Iterator<Item = &'a [u8]>) -> Option<(&'
     Some((min, max))
 }
 
+fn accumulate_extension(
+    args: AggregateArgs<'_, NumericalAggregateOpts>,
+    partial: &mut MinMaxPartial,
+    array: &impl ExtensionArrayExt,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    // The storage encoding still gets to dispatch its own kernels and use its cached extrema.
+    let Some(MinMaxResult { min, max }) = min_max(array.storage_array(), ctx, *args.options)?
+    else {
+        return Ok(());
+    };
+    let min = into_storage_scalar(min);
+    let max = into_storage_scalar(max);
+
+    // The array constructor checks the storage dtype. Validate the selected values here so
+    // accumulation reports malformed extension values before merging them.
+    let dtype = minmax_value_dtype(args.dtype);
+    wrap_storage_scalar(&min, &dtype)?;
+    wrap_storage_scalar(&max, &dtype)?;
+
+    partial.merge(args, Some(MinMaxResult { min, max }))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::sync::LazyLock;
 
@@ -596,8 +673,11 @@ mod tests {
     use vortex_array::aggregate_fn::Accumulator;
     use vortex_array::aggregate_fn::AggregateDTypes;
     use vortex_array::aggregate_fn::AggregateFnVTable;
+    use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::DynAccumulator;
+    use vortex_array::aggregate_fn::EmptyOptions;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::aggregate_fn::fns::all_non_distinct::AllNonDistinct;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
@@ -609,6 +689,8 @@ mod tests {
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinArray;
     use vortex_array::dtype::BigCast;
+    use vortex_array::dtype::Claim;
+    use vortex_array::dtype::Claims;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::Nullability;
@@ -629,8 +711,21 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
+    use vortex_json::Json;
     use vortex_session::VortexSession;
+    use vortex_temporal::arrays::TemporalArray;
+    use vortex_temporal::datetime::TimeUnit;
 
+    use crate::bounded_max::BoundedMax;
+    use crate::bounded_max::BoundedMaxOptions;
+    use crate::bounded_min::BoundedMin;
+    use crate::bounded_min::BoundedMinOptions;
+    use crate::is_constant::IsConstant;
+    use crate::is_sorted::IsSorted;
+    use crate::is_sorted::IsSortedOptions;
+    use crate::is_sorted::is_sorted;
+    use crate::max::Max;
+    use crate::min::Min;
     use crate::min_max::MinMax;
     use crate::min_max::MinMaxPartial;
     use crate::min_max::MinMaxResult;
@@ -649,6 +744,152 @@ mod tests {
                 min: 1.into(),
                 max: 3.into()
             })
+        );
+        Ok(())
+    }
+
+    enum TimestampEncoding {
+        Canonical,
+        Chunked,
+        Constant,
+    }
+
+    #[rstest]
+    #[case::canonical(TimestampEncoding::Canonical, 1, 3)]
+    #[case::chunked(TimestampEncoding::Chunked, 1, 3)]
+    #[case::constant(TimestampEncoding::Constant, 2, 2)]
+    fn min_max_returns_input_dtype(
+        #[case] encoding: TimestampEncoding,
+        #[case] expected_min: i64,
+        #[case] expected_max: i64,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let timestamps = |values: &[i64]| {
+            TemporalArray::new_timestamp(
+                PrimitiveArray::from_iter(values.iter().copied()).into_array(),
+                TimeUnit::Milliseconds,
+                Some("UTC".into()),
+            )
+            .into_array()
+        };
+        let input = match encoding {
+            TimestampEncoding::Canonical => timestamps(&[2, 1, 3]),
+            TimestampEncoding::Chunked => {
+                ChunkedArray::from_iter([timestamps(&[2, 1]), timestamps(&[3])]).into_array()
+            }
+            TimestampEncoding::Constant => {
+                ConstantArray::new(timestamps(&[2]).execute_scalar(0, &mut ctx)?, 3).into_array()
+            }
+        };
+
+        let dtype = input.dtype();
+        let expected =
+            |value| Scalar::extension_ref(dtype.as_extension().clone(), Scalar::from(value));
+        let options = NumericalAggregateOpts::default();
+        let max_bytes = NonZeroUsize::MIN;
+        for (aggregate, value) in [
+            (Min.bind(options), expected_min),
+            (Max.bind(options), expected_max),
+            (
+                BoundedMin.bind(BoundedMinOptions { max_bytes }),
+                expected_min,
+            ),
+            (
+                BoundedMax.bind(BoundedMaxOptions { max_bytes }),
+                expected_max,
+            ),
+        ] {
+            let mut acc = aggregate.accumulator(dtype)?;
+            acc.accumulate(&input, &mut ctx)?;
+            let result = acc.finish()?;
+            assert_eq!(result.dtype(), &dtype.as_nullable());
+            assert_eq!(result, expected(value));
+        }
+
+        let mut acc = Accumulator::try_new(MinMax, options, dtype.clone())?;
+        acc.accumulate(&input, &mut ctx)?;
+        let MinMaxResult { min, max } =
+            MinMaxResult::from_scalar(&acc.finish()?)?.vortex_expect("timestamp input has extrema");
+        assert_eq!(min.dtype(), dtype);
+        assert_eq!(max.dtype(), dtype);
+        assert_eq!(min, expected(expected_min));
+        assert_eq!(max, expected(expected_max));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_state_has_input_dtype() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let array = TemporalArray::new_timestamp(
+            PrimitiveArray::from_iter([3i64, 1, 2]).into_array(),
+            TimeUnit::Milliseconds,
+            None,
+        )
+        .into_array();
+        let options = NumericalAggregateOpts::default();
+        let mut producer = Accumulator::try_new(Min, options, array.dtype().clone())?;
+        let mut consumer = Accumulator::try_new(Min, options, array.dtype().clone())?;
+        producer.accumulate(&array.slice(1..3)?, &mut ctx)?;
+        consumer.accumulate(&array.slice(0..1)?, &mut ctx)?;
+
+        let partial = producer.flush()?;
+        assert_eq!(partial.dtype(), &array.dtype().as_nullable());
+        consumer.combine_partials(&partial)?;
+        assert_eq!(
+            consumer.finish()?,
+            array.execute_scalar(1, &mut ctx)?.into_nullable()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn aggregates_reject_opaque_values() -> VortexResult<()> {
+        let dtype = DType::Extension(
+            ExtDType::<Json>::try_new(EmptyMetadata, Nullability::NonNullable)?.erased(),
+        );
+        let numerical = NumericalAggregateOpts::default();
+        let max_bytes = NonZeroUsize::MIN;
+        let pair = DType::struct_(
+            [("lhs", dtype.clone()), ("rhs", dtype.clone())],
+            Nullability::NonNullable,
+        );
+        fn rejects<A: AggregateFnVTable>(aggregate: A, options: A::Options, dtype: &DType) {
+            assert!(
+                aggregate.return_dtype(&options, dtype).is_none(),
+                "{}",
+                aggregate.id()
+            );
+            assert!(Accumulator::try_new(aggregate, options, dtype.clone()).is_err());
+        }
+        rejects(MinMax, numerical, &dtype);
+        rejects(Min, numerical, &dtype);
+        rejects(Max, numerical, &dtype);
+        rejects(BoundedMin, BoundedMinOptions { max_bytes }, &dtype);
+        rejects(BoundedMax, BoundedMaxOptions { max_bytes }, &dtype);
+        rejects(IsSorted, IsSortedOptions { strict: false }, &dtype);
+        rejects(IsConstant, EmptyOptions, &dtype);
+        rejects(AllNonDistinct, EmptyOptions, &pair);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::sorted([1i64, 2, 3], true)]
+    #[case::unsorted([1i64, 3, 2], false)]
+    fn is_sorted_works_for_ordered_extension_types(
+        #[case] values: [i64; 3],
+        #[case] expected: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let array = TemporalArray::new_timestamp(
+            PrimitiveArray::from_iter(values).into_array(),
+            TimeUnit::Milliseconds,
+            None,
+        )
+        .into_array();
+        assert_eq!(is_sorted(&array, &mut ctx)?, expected);
+        assert_eq!(
+            array.statistics().get_as::<bool>(Stat::IsSorted),
+            Precision::Exact(expected)
         );
         Ok(())
     }
@@ -1514,6 +1755,10 @@ mod tests {
 
         fn storage_dtype(_metadata: &Self::Metadata) -> DType {
             DType::Primitive(PType::F64, Nullability::NonNullable)
+        }
+
+        fn claims(_metadata: &Self::Metadata) -> Claims {
+            Claims::none().with(Claim::Ord)
         }
 
         fn unpack_native<'a>(
