@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 
 use rstest::rstest;
+use vortex_buffer::Alignment;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
@@ -173,6 +174,29 @@ fn validate_utf8_views(
 /// Makes a view of `buffer[start..end]` at buffer index 0.
 fn view_of(buffer: &[u8], start: usize, end: usize) -> BinaryView {
     BinaryView::make_view(&buffer[start..end], 0, u32::try_from(start).unwrap())
+}
+
+#[test]
+fn execute_scalar_from_overaligned_data_buffer() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let first = "https://vortex.dev/items/000000";
+    let second = "https://vortex.dev/items/000001";
+    let data = [first, second].concat();
+    let bytes = ByteBuffer::copy_from_aligned(data.as_bytes(), Alignment::HOST_COPY);
+    let views = Buffer::copy_from([
+        view_of(&bytes, 0, first.len()),
+        view_of(&bytes, first.len(), bytes.len()),
+    ]);
+    let array = VarBinViewArray::try_new(
+        views,
+        Arc::new([bytes]),
+        DType::Utf8(Nullability::NonNullable),
+        Validity::NonNullable,
+        &mut ctx,
+    )?;
+
+    assert_eq!(array.execute_scalar(1, &mut ctx)?, Scalar::from(second));
+    Ok(())
 }
 
 #[test]
