@@ -66,11 +66,13 @@ impl<V: FixedWidthArray> TakeExecute for V {
 /// representation through a same-width integer lane before writing those bytes back unchanged.
 pub(crate) unsafe trait FixedWidthTakeValue: Copy {
     /// Takes values using the kernel appropriate for this value type.
+    ///
+    /// Returns `None` if any index is out of bounds for `values`.
     fn take<I: UnsignedPType>(
         values: &[Self],
         indices: &[I],
         allocator: &BufferAllocatorRef,
-    ) -> Buffer<Self> {
+    ) -> Option<Buffer<Self>> {
         take_values_fallback(values, indices, allocator)
     }
 }
@@ -90,7 +92,7 @@ pub(crate) fn take_values<T: FixedWidthTakeValue, I: UnsignedPType>(
     values: &[T],
     indices: &[I],
     allocator: &BufferAllocatorRef,
-) -> Buffer<T> {
+) -> Option<Buffer<T>> {
     T::take(values, indices, allocator)
 }
 
@@ -98,7 +100,7 @@ fn take_values_fallback<T: FixedWidthTakeValue, I: UnsignedPType>(
     values: &[T],
     indices: &[I],
     allocator: &BufferAllocatorRef,
-) -> Buffer<T> {
+) -> Option<Buffer<T>> {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     if *HAS_AVX2 {
         // SAFETY: AVX2 was detected above and `FixedWidthTakeValue` guarantees an initialized byte
@@ -156,11 +158,6 @@ pub(crate) fn take<V: FixedWidthArray>(
             .cast(DType::Primitive(ptype.to_unsigned(), *nullability))?
             .execute::<PrimitiveArray>(ctx)?
     };
-    let validity = array
-        .validity()?
-        .take(&indices.clone().into_array())?
-        .and(indices_validity)?;
-
     let source = V::values(array);
     let values = match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
         take_byte_records(
@@ -171,6 +168,11 @@ pub(crate) fn take<V: FixedWidthArray>(
             ctx.allocator(),
         )
     })?;
+    let validity = array
+        .validity()?
+        .take(&indices.clone().into_array())?
+        .and(indices_validity)?;
+
     Ok(Some(
         with_values(array, values, indices.len(), validity)?.into_array(),
     ))

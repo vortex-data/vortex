@@ -22,7 +22,7 @@ unsafe impl FixedWidthTakeValue for u8 {
         values: &[Self],
         indices: &[I],
         allocator: &BufferAllocatorRef,
-    ) -> Buffer<Self> {
+    ) -> Option<Buffer<Self>> {
         take(values, indices, allocator)
     }
 }
@@ -33,7 +33,7 @@ unsafe impl FixedWidthTakeValue for i8 {
         values: &[Self],
         indices: &[I],
         allocator: &BufferAllocatorRef,
-    ) -> Buffer<Self> {
+    ) -> Option<Buffer<Self>> {
         take(values, indices, allocator)
     }
 }
@@ -44,7 +44,7 @@ unsafe impl<const N: usize> FixedWidthTakeValue for [u8; N] {
         values: &[Self],
         indices: &[I],
         allocator: &BufferAllocatorRef,
-    ) -> Buffer<Self> {
+    ) -> Option<Buffer<Self>> {
         take(values, indices, allocator)
     }
 }
@@ -53,7 +53,7 @@ fn take<T: FixedWidthTakeValue, I: UnsignedPType>(
     values: &[T],
     indices: &[I],
     allocator: &BufferAllocatorRef,
-) -> Buffer<T> {
+) -> Option<Buffer<T>> {
     if I::PTYPE != PType::U8
         || values.is_empty()
         || values.len() > 32
@@ -82,9 +82,9 @@ fn take<T: FixedWidthTakeValue, I: UnsignedPType>(
             indices.len(),
         )
     };
-    take_bytes(table, indices, spare);
+    take_bytes(table, indices, spare).ok()?;
 
-    // SAFETY: take_bytes initialized a byte, which is a valid T, for every index.
+    // SAFETY: take_bytes returned `Ok(())`, so it initialized a byte (a valid `T`) for every index.
     unsafe { output.set_len(indices.len()) };
-    output.freeze()
+    Some(output.freeze())
 }

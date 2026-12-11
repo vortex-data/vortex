@@ -52,11 +52,17 @@ pub(crate) use dispatch_byte_lookup;
 /// Tables of at most 32 bytes use SIMD byte lookups on x86 CPUs with AVX2 and on aarch64. Other
 /// tables and CPUs use a scalar loop.
 ///
+/// On `Ok(())`, every element of `output` has been initialized.
+///
+/// # Errors
+///
+/// Returns `Err(index)` if an out-of-bounds index is encountered. When an error is returned,
+/// `output` may be partially initialized.
+///
 /// # Panics
 ///
-/// Panics if `output` and `indices` have different lengths, or if an index is out of bounds of
-/// `table`.
-pub fn take_bytes(table: &[u8], indices: &[u8], output: &mut [MaybeUninit<u8>]) {
+/// Panics if `output` and `indices` have different lengths.
+pub fn take_bytes(table: &[u8], indices: &[u8], output: &mut [MaybeUninit<u8>]) -> Result<(), u8> {
     assert_eq!(
         indices.len(),
         output.len(),
@@ -76,16 +82,19 @@ pub fn take_bytes(table: &[u8], indices: &[u8], output: &mut [MaybeUninit<u8>]) 
 
     let Some(max_index) = max_index else {
         for (out, &index) in output.iter_mut().zip(indices) {
-            out.write(table[usize::from(index)]);
+            let Some(&byte) = table.get(usize::from(index)) else {
+                return Err(index);
+            };
+            out.write(byte);
         }
-        return;
+        return Ok(());
     };
 
-    assert!(
-        usize::from(max_index) < table.len(),
-        "take index {max_index} out of bounds for length {}",
-        table.len()
-    );
+    if usize::from(max_index) >= table.len() {
+        return Err(max_index);
+    }
+
+    Ok(())
 }
 
 /// Looks up the bytes of `indices` and returns the largest index, which the caller must check.
@@ -204,14 +213,14 @@ mod tests {
 
     use super::take_bytes;
 
-    fn take(table: &[u8], indices: &[u8]) -> Vec<u8> {
+    fn take(table: &[u8], indices: &[u8]) -> Result<Vec<u8>, u8> {
         let mut output = vec![MaybeUninit::uninit(); indices.len()];
-        take_bytes(table, indices, &mut output);
-        output
+        take_bytes(table, indices, &mut output)?;
+        Ok(output
             .into_iter()
-            // SAFETY: take_bytes wrote every byte.
+            // SAFETY: take_bytes returned `Ok(())`, so it wrote every byte.
             .map(|byte| unsafe { byte.assume_init() })
-            .collect()
+            .collect())
     }
 
     #[vortex_hegel::test]
@@ -224,6 +233,18 @@ mod tests {
             tc.draw(gs::vecs(gs::integers::<u8>().max_value(max_index)).max_size(200));
 
         let expected: Vec<u8> = indices.iter().map(|&i| table[usize::from(i)]).collect();
-        assert_eq!(take(&table, &indices), expected);
+        assert_eq!(take(&table, &indices).unwrap(), expected);
+    }
+
+    #[test]
+    fn take_bytes_rejects_out_of_bounds_index() {
+        assert_eq!(take(&[], &[0]), Err(0));
+
+        let mut indices = vec![0u8; 65];
+        indices[64] = 4;
+        assert_eq!(take(&[10, 20, 30, 40], &indices), Err(4));
+
+        let wide_table: Vec<u8> = (0u8..40).collect();
+        assert_eq!(take(&wide_table, &[0, 40]), Err(40));
     }
 }
