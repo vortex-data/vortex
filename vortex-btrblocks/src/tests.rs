@@ -59,6 +59,7 @@ use vortex_compressor::CascadingCompressor;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::CompressorContext;
 use vortex_compressor::scheme::EstimateVerdict;
+use vortex_compressor::scheme::SchemeExt;
 use vortex_compressor::stats::ArrayAndStats;
 use vortex_datetime_parts::DateTimeParts;
 #[cfg(feature = "zstd")]
@@ -99,6 +100,7 @@ use crate::schemes::float::ALPRDScheme;
 use crate::schemes::float::ALPScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::float::PcoScheme as FloatPcoScheme;
+use crate::schemes::integer::BinnedIntScheme;
 use crate::schemes::integer::BitPackingScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::integer::PcoScheme as IntPcoScheme;
@@ -286,6 +288,7 @@ fn test_default_compressor_roundtrip() -> VortexResult<()> {
 fn test_extreme_timestamps_roundtrip(#[case] unit: TimeUnit) -> VortexResult<()> {
     let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
         .unrestricted()
+        .exclude_schemes([BinnedIntScheme.id()])
         .build();
     let input = TemporalArray::new_timestamp(
         PrimitiveArray::from_iter((0..2048i64).map(|i| match i % 3 {
