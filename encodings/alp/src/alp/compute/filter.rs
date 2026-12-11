@@ -28,9 +28,9 @@ impl FilterKernel for ALP {
         // SAFETY: filtering the values does not change correctness
         unsafe {
             Ok(Some(
-                ALP::new_unchecked(
+                ALP::new_with_scale_unchecked(
                     array.encoded().filter(mask.clone())?,
-                    array.exponents(),
+                    array.scale(),
                     patches,
                 )
                 .into_array(),

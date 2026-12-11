@@ -640,6 +640,89 @@ impl PivcoData {
         )
     }
 
+    /// Decodes each block into a reusable L1-resident scratch slice and invokes `f(block_idx, bytes)`.
+    pub fn for_each_block<F>(&self, len: usize, mut f: F) -> VortexResult<()>
+    where
+        F: FnMut(usize, &[u8]),
+    {
+        if len == 0 {
+            return Ok(());
+        }
+        self.with_view(|view| {
+            let mut decoder = ByteDecoder::for_tree(self.tree.as_ref(), self.block_size);
+            let num_blocks = view.num_blocks();
+            for block in 0..num_blocks {
+                let blen = view.block_len(block);
+                let slice = if view.block_is_raw(block) {
+                    &view.block_payload(block)[..blen]
+                } else {
+                    decoder
+                        .decode_block_slice(view.block_tree(block), view.block_payload(block), blen)
+                        .map_err(map_pivco_err)?
+                };
+                f(block, slice);
+            }
+            Ok(())
+        })
+    }
+
+    /// Decodes only blocks for which `should_decode(block_idx, elem_start, block_len)` returns
+    /// `true`, passing the reusable L1-resident scratch slice to `f(block_idx, elem_start, bytes)`.
+    pub fn for_each_selected_block<P, F>(
+        &self,
+        len: usize,
+        mut should_decode: P,
+        mut f: F,
+    ) -> VortexResult<()>
+    where
+        P: FnMut(usize, usize, usize) -> bool,
+        F: FnMut(usize, usize, &[u8]),
+    {
+        if len == 0 {
+            return Ok(());
+        }
+        self.with_view(|view| {
+            let mut decoder: Option<ByteDecoder> = None;
+            let num_blocks = view.num_blocks();
+            let mut elem_start = 0usize;
+            for block in 0..num_blocks {
+                let blen = view.block_len(block);
+                if should_decode(block, elem_start, blen) {
+                    let slice = if view.block_is_raw(block) {
+                        &view.block_payload(block)[..blen]
+                    } else {
+                        let dec = decoder.get_or_insert_with(|| {
+                            ByteDecoder::for_tree(self.tree.as_ref(), self.block_size)
+                        });
+                        dec.decode_block_slice(
+                            view.block_tree(block),
+                            view.block_payload(block),
+                            blen,
+                        )
+                        .map_err(map_pivco_err)?
+                    };
+                    f(block, elem_start, slice);
+                }
+                elem_start += blen;
+            }
+            Ok(())
+        })
+    }
+
+    /// Evaluates `(Lt(target), Eq(target))` via spine-walking on an order-preserving tree.
+    pub fn eval_lt_eq(
+        &self,
+        len: usize,
+        target: u8,
+    ) -> VortexResult<Option<(BitBuffer, BitBuffer)>> {
+        if !self.tree.is_order_preserving() {
+            return Ok(None);
+        }
+        let lt = self.evaluate_predicate(len, BytePredicate::Lt(target))?;
+        let eq = self.evaluate_predicate(len, BytePredicate::Eq(target))?;
+        Ok(lt.zip(eq))
+    }
+
     /// Evaluates `pred` over the array's `len` bytes by walking only each block's tree spine,
     /// returning `None` when the tree cannot answer it (an ordering predicate on a Huffman tree).
     pub(crate) fn evaluate_predicate(

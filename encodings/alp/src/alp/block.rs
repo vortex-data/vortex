@@ -23,7 +23,9 @@ use vortex_error::VortexResult;
 use crate::ALP;
 use crate::ALPArrayExt;
 use crate::ALPFloat;
+use crate::ALPScale;
 use crate::Exponents;
+use crate::alp::multiplier::ALPMultiplier;
 use crate::match_each_alp_float_ptype;
 
 /// ALP's op over its encoded child: decode each block, then apply the patches that fall in it.
@@ -31,35 +33,47 @@ pub(crate) fn alp_block_op(
     array: ArrayView<'_, ALP>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Box<dyn BlockOp>> {
-    let (exponents, patches) = (array.exponents(), array.patches());
+    let (scale, patches) = (array.scale(), array.patches());
     match_each_alp_float_ptype!(array.dtype().as_ptype(), |F| {
-        decode_op::<F>(exponents, patches.as_ref(), ctx)
+        decode_op::<F>(scale, patches.as_ref(), ctx)
     })
 }
 
+enum DecodeScale<F> {
+    Exponents(Exponents),
+    Multiplier(F),
+}
+
 fn decode_op<F>(
-    exponents: Exponents,
+    scale: ALPScale,
     patches: Option<&Patches>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Box<dyn BlockOp>>
 where
-    F: ALPFloat + NativePType,
+    F: ALPMultiplier,
     F::ALPInt: NativePType,
 {
+    let decode_scale = match scale {
+        ALPScale::Exponents(exponents) => DecodeScale::Exponents(exponents),
+        ALPScale::Multiplier(bits) => DecodeScale::Multiplier(F::from_scale_bits(bits)?),
+    };
     let patches = patches
         .map(|patches| BlockPatches::try_new(patches, ctx, |_, value: F| value))
         .transpose()?;
-    Ok(Box::new(Decode::<F> { exponents, patches }))
+    Ok(Box::new(Decode::<F> {
+        scale: decode_scale,
+        patches,
+    }))
 }
 
 struct Decode<F> {
-    exponents: Exponents,
+    scale: DecodeScale<F>,
     patches: Option<BlockPatches<F>>,
 }
 
 impl<F> BlockOp for Decode<F>
 where
-    F: ALPFloat + NativePType,
+    F: ALPMultiplier,
     F::ALPInt: NativePType,
 {
     fn process<'a>(&mut self, block: Block<'a>) -> VortexResult<Written<'a>> {
@@ -69,7 +83,12 @@ where
             mut validity,
             ..
         } = block;
-        let mut written = decode::<F>(simd_level(), values, self.exponents);
+        let mut written = match self.scale {
+            DecodeScale::Exponents(exponents) => decode::<F>(simd_level(), values, exponents),
+            DecodeScale::Multiplier(multiplier) => {
+                decode_multiplier::<F>(simd_level(), values, multiplier)
+            }
+        };
         if let Some(patches) = &mut self.patches {
             patches.apply(start, written.as_mut_slice::<F>(), &mut validity);
         }
@@ -96,6 +115,24 @@ where
     F::ALPInt: NativePType,
 {
     values.map(|encoded: F::ALPInt| F::decode_single(encoded, exponents))
+}
+
+#[inline]
+fn decode_multiplier<'a, F>(level: Level, values: Values<'a>, multiplier: F) -> Written<'a>
+where
+    F: ALPMultiplier,
+    F::ALPInt: NativePType,
+{
+    dispatch!(level, simd => decode_multiplier_simd::<_, F>(simd, values, multiplier))
+}
+
+#[simd]
+fn decode_multiplier_simd<'a, S: Simd, F>(_: S, values: Values<'a>, multiplier: F) -> Written<'a>
+where
+    F: ALPMultiplier,
+    F::ALPInt: NativePType,
+{
+    values.map(|encoded: F::ALPInt| F::decode_multiplier(encoded, multiplier))
 }
 
 #[cfg(test)]
@@ -251,6 +288,47 @@ block_op 0 copy {}->{} scratch0 -> output",
         let values = PrimitiveArray::from_iter((0..LEN).map(|i| 1.5 + i as f64 * 0.125));
         let alp = alp_encode(values.as_view(), None, &mut ctx)?.into_array();
         assert_eq!(fusion_trace(alp, &SESSION)?, "");
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::f64_patched(false, true)]
+    #[case::f32_patched(true, true)]
+    #[case::f64_clean(false, false)]
+    fn alp_multiplier_over_for_bp_fuses(
+        #[case] single: bool,
+        #[case] patched: bool,
+    ) -> VortexResult<()> {
+        use crate::alp_encode_multiplier;
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let mult = 1.0_f64 / 53.0;
+        let values = if single {
+            let mult_f32 = mult as f32;
+            PrimitiveArray::from_iter((0..LEN).map(|i| {
+                if patched && i.is_multiple_of(97) {
+                    (PI * i as f64) as f32
+                } else {
+                    ((i % 1000) as f32) * mult_f32
+                }
+            }))
+        } else {
+            PrimitiveArray::from_iter((0..LEN).map(|i| {
+                if patched && i.is_multiple_of(97) {
+                    PI * i as f64
+                } else {
+                    ((i % 1000) as f64) * mult
+                }
+            }))
+        };
+        let alp = alp_encode_multiplier(values.as_view(), mult, &mut ctx)?;
+        assert_eq!(alp.patches().is_some(), patched);
+        let encoded = alp.encoded().clone().execute::<PrimitiveArray>(&mut ctx)?;
+        let for_bp =
+            match_each_integer_ptype!(encoded.ptype(), |T| { for_over_bitpacked::<T>(&encoded)? });
+        let fused = ALP::try_new_with_scale(for_bp, alp.scale(), alp.patches())?.into_array();
+        let trace = fusion_trace(fused, &SESSION)?;
+        assert!(trace.contains("fuse extend parent=vortex.alp"), "{trace}");
         Ok(())
     }
 }

@@ -1451,6 +1451,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "binned"
+version = "0.1.0-unstable.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c580bab7ea199c5322e17268efb280a80804f86063cced8b062d6bb328f1f5e"
+
+[[package]]
 name = "bit-vec"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12281,6 +12287,7 @@ dependencies = [
 name = "vortex-pivco"
 version = "0.1.0"
 dependencies = [
+ "binned",
  "codspeed-divan-compat",
  "pivco",
  "prost 0.14.6",
