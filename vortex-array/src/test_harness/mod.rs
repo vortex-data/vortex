@@ -23,6 +23,9 @@ use crate::optimizer::mark_decoded_optimized;
 mod device_bytes;
 pub use device_bytes::DeviceBytes;
 
+mod ordered_extension;
+pub use ordered_extension::OrderedExtension;
+
 mod execution_paths;
 pub use execution_paths::ExpectedOutcome;
 pub use execution_paths::assert_execution_paths;
