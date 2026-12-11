@@ -361,10 +361,9 @@ mod tests {
             let zone_len = NonZeroU32::new(2).vortex_expect("non-zero zone size");
             let zoned = if record_bounds {
                 let bounds = ZoneMapOptions::new(zone_len, [GeometryAabb.bind(AggregateOptions)]);
-                ZonedLayoutOptions::default()
-                    .override_default_zone_maps_with(move |_| vec![bounds.clone()])
+                ZonedLayoutOptions::default().with_default_zone_maps([bounds])
             } else {
-                ZonedLayoutOptions::default().with_default_zone_len(zone_len)
+                ZonedLayoutOptions::with_zone_len(zone_len)
             };
             let strategy = RepartitionStrategy::new(
                 ZonedStrategy::new(

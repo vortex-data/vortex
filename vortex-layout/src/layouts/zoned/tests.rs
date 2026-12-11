@@ -444,7 +444,7 @@ fn write_zoned(segments: &Arc<TestSegments>, zone_len: u32, stat: Stat) -> Vorte
     let strategy = ZonedStrategy::new(
         ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
         FlatLayoutStrategy::default(),
-        ZonedLayoutOptions::default().override_zone_maps_for_field(FieldPath::root(), [zone_map]),
+        ZonedLayoutOptions::default().with_field(FieldPath::root(), [zone_map]),
     );
     let (ptr, eof) = SequenceId::root().split();
     let stream = PrimitiveArray::from_iter(0..i32::try_from(WRITTEN_ROWS)?)

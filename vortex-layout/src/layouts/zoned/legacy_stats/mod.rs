@@ -306,8 +306,7 @@ mod tests {
             let strategy = ZonedStrategy::new(
                 ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                 FlatLayoutStrategy::default(),
-                ZonedLayoutOptions::default()
-                    .with_default_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
+                ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
             );
             let ctx = LayoutWriterContext::from(ArrayContext::empty())
                 .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]));

@@ -195,7 +195,7 @@ fn zoned_table() -> Arc<dyn LayoutStrategy> {
     let zoned = ZonedStrategy::new(
         ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
         FlatLayoutStrategy::default(),
-        ZonedLayoutOptions::default().with_default_zone_len(
+        ZonedLayoutOptions::with_zone_len(
             u32::try_from(CHUNK_ROWS)
                 .ok()
                 .and_then(NonZeroU32::new)
@@ -571,8 +571,7 @@ async fn two_zone_maps_in(
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::default()
-                .override_zone_maps_for_field(FieldPath::root(), [zone_map]),
+            ZonedLayoutOptions::default().with_field(FieldPath::root(), [zone_map]),
         );
         let chunks = (0..CHUNKS)
             .map(|chunk| {

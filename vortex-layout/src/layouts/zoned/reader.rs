@@ -343,8 +343,7 @@ mod test {
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::default()
-                .with_default_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
+            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
         );
         let array_stream = ChunkedArray::from_iter([
             buffer![1, 2, 3].into_array(),
@@ -430,8 +429,7 @@ mod test {
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::default()
-                .with_default_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
+            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
         );
         let array_stream = ChunkedArray::from_iter([
             PrimitiveArray::new(

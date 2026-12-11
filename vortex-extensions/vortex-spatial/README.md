@@ -94,7 +94,7 @@ use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_spatial::aggregate_fn::GeometryAabb;
 
 let zone_len = NonZeroU32::new(8192).unwrap();
-let options = ZonedLayoutOptions::default().override_zone_maps_for_field(
+let options = ZonedLayoutOptions::default().with_field(
     FieldPath::from_name("geometry"),
     [ZoneMapOptions::new(
         zone_len,
@@ -103,7 +103,7 @@ let options = ZonedLayoutOptions::default().override_zone_maps_for_field(
 );
 ```
 
-Pass these options to `ZonedStrategy::new`. Its input chunks need not line up with the zones. For a geometry field in a table, attach that strategy with `WriteStrategyBuilder::with_field_writer` and pass the built strategy to `with_strategy`. This aggregate list replaces the zone defaults for the column, and a write fails if an aggregate has no state for the column's dtype. To set the zone maps of every geometry column by dtype, without naming field paths, use `override_zone_maps_for_type` or `override_default_zone_maps_with`. The [containment tests](src/prune/contains.rs) show how to write a file with zone bounds and use them to prune zones.
+Pass these options to `ZonedStrategy::new`. Its input chunks need not line up with the zones. For a geometry field in a table, attach that strategy with `WriteStrategyBuilder::with_field_writer` and pass the built strategy to `with_strategy`. This aggregate list replaces the zone defaults for the column, and a write fails if an aggregate has no state for the column's dtype. To set the zone maps of every geometry column by dtype, without naming field paths, use `with_type`. The [containment tests](src/prune/contains.rs) show how to write a file with zone bounds and use them to prune zones.
 
 On reads, initialize the spatial extension on the reader's session as well. Filters passed to `VortexFile::scan` automatically use the registered pruning rules and available file or zone statistics. Registering a compute function does not give it a pruning rule. The current spatial rules support:
 
