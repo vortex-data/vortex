@@ -116,6 +116,7 @@ pub(super) async fn read_offset_summary(
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::error::VortexExpect;
     use vortex::error::VortexResult;
@@ -124,26 +125,24 @@ mod tests {
     use crate::CudaSession;
 
     /// Checks that negative lengths and overflowing intermediate offsets are rejected.
+    #[rstest]
+    #[case::negative_length([1, -1, 2], "cannot build Arrow offsets from a negative length")]
+    // The final offset wraps to 7; only the intermediate -2 reveals the overflow.
+    #[case::intermediate_overflow(
+        [i32::MAX, i32::MAX, 9],
+        "length sum exceeds Arrow i32 offset range"
+    )]
     #[crate::test]
-    async fn test_i32_offsets_from_lengths_rejects_invalid_lengths() -> VortexResult<()> {
+    async fn test_i32_offsets_from_lengths_rejects_invalid_lengths(
+        #[case] lengths: [i32; 3],
+        #[case] expected_error: &str,
+    ) -> VortexResult<()> {
         let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
-        for (lengths, message) in [
-            // The final offset wraps to 7; only the intermediate -2 reveals the overflow.
-            (
-                [i32::MAX, i32::MAX, 9],
-                "length sum exceeds Arrow i32 offset range",
-            ),
-            (
-                [1, -1, 2],
-                "cannot build Arrow offsets from a negative length",
-            ),
-        ] {
-            let err = i32_offsets_from_lengths(PrimitiveArray::from_iter(lengths), &mut ctx)
-                .await
-                .err()
-                .vortex_expect("invalid lengths must not produce an allocation size");
-            assert!(err.to_string().contains(message), "{err}");
-        }
+        let err = i32_offsets_from_lengths(PrimitiveArray::from_iter(lengths), &mut ctx)
+            .await
+            .err()
+            .vortex_expect("invalid lengths must not produce an allocation size");
+        assert!(err.to_string().contains(expected_error), "{err}");
         Ok(())
     }
 }
