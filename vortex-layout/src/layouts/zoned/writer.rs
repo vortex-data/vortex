@@ -40,8 +40,8 @@ use crate::layouts::zoned::AggregateStatsAccumulator;
 use crate::layouts::zoned::LegacyStats;
 use crate::layouts::zoned::ZonedLayout;
 use crate::layouts::zoned::legacy_stats::LegacyStatsStrategy;
+use crate::layouts::zoned::schema::aggregate_state_dtype;
 use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
-use crate::layouts::zoned::schema::zone_map_state_dtype;
 use crate::layouts::zoned::zoned_v1_id;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
@@ -260,7 +260,7 @@ fn default_aggregates_with_state(dtype: &DType) -> Arc<[AggregateFnRef]> {
     let column_dtype = dtype.as_nullable();
     default_zoned_aggregate_fns(dtype)
         .iter()
-        .filter(|aggregate_fn| zone_map_state_dtype(&column_dtype, aggregate_fn).is_some())
+        .filter(|aggregate_fn| aggregate_state_dtype(&column_dtype, aggregate_fn).is_some())
         .cloned()
         .collect()
 }
@@ -351,7 +351,7 @@ impl LayoutStrategy for ZonedStrategy {
         let column_dtype = dtype.as_nullable();
         for aggregate_fn in aggregates.iter() {
             vortex_ensure!(
-                zone_map_state_dtype(&column_dtype, aggregate_fn).is_some(),
+                aggregate_state_dtype(&column_dtype, aggregate_fn).is_some(),
                 "Aggregate {} has no zone map state for a column of dtype {}",
                 aggregate_fn.id(),
                 dtype
@@ -482,6 +482,8 @@ mod tests {
     use rstest::rstest;
     use vortex_aggregates::bounded_max::BoundedMax;
     use vortex_aggregates::bounded_min::BoundedMin;
+    use vortex_aggregates::first::First;
+    use vortex_aggregates::last::Last;
     use vortex_aggregates::max::Max;
     use vortex_aggregates::min::Min;
     use vortex_aggregates::sum::Sum;
@@ -492,6 +494,7 @@ mod tests {
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::aggregate_fn::definedness::Definedness;
     use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinViewArray;
@@ -501,6 +504,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::scalar::Scalar;
     use vortex_array::stats::Stat;
     use vortex_array::validity::Validity;
     use vortex_buffer::BufferAllocatorRef;
@@ -518,13 +522,11 @@ mod tests {
 
     use super::*;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
-    use crate::layouts::file_stats::contains_variant;
     use crate::layouts::flat::Flat;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::table::TableStrategy;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::ZonedMetadata;
-    use crate::layouts::zoned::schema::aggregate_state_dtype;
     use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
@@ -541,16 +543,18 @@ mod tests {
         StructFields::new(["v"].into(), vec![DType::Variant(Nullability::Nullable)]),
         Nullability::NonNullable,
     ))]
-    fn zone_maps_hold_no_variant_state(#[case] dtype: DType) -> VortexResult<()> {
+    fn variant_columns_default_to_null_count(#[case] dtype: DType) -> VortexResult<()> {
         let accumulator = AggregateStatsAccumulator::try_new(
             &dtype,
             NonZeroUsize::MIN,
             &default_zoned_aggregate_fns(&dtype),
         )?;
-        for aggregate_fn in accumulator.aggregate_fns().iter() {
-            let state = aggregate_state_dtype(&dtype, aggregate_fn).vortex_expect("kept state");
-            assert!(!contains_variant(&state), "{aggregate_fn} keeps a variant");
-        }
+
+        assert_eq!(
+            accumulator.aggregate_fns().as_ref(),
+            &[NullCount.bind(EmptyOptions)]
+        );
+
         Ok(())
     }
 
@@ -973,6 +977,45 @@ mod tests {
             expected_zone_table(&layout, column)?,
             &mut SESSION.create_execution_ctx()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn first_and_last_round_trip_variant_states() -> VortexResult<()> {
+        let first = First.bind(EmptyOptions);
+        let last = Last.bind(EmptyOptions);
+        let zone_map = ZoneMapOptions::new(zone_len(2), [first.clone(), last.clone()]);
+        let strategy = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions::default().with_default_zone_maps([zone_map]),
+        );
+
+        let variant =
+            |value| ConstantArray::new(Scalar::variant(value).into_nullable(), 1).into_array();
+        let number = variant(Scalar::from(42i32));
+        let flag = variant(Scalar::from(true));
+        let input = ChunkedArray::from_iter([
+            number.clone(), // Zone 0, first
+            flag.clone(),   // Zone 0, last
+            flag.clone(),   // Zone 1, first
+            number.clone(), // Zone 1, last
+        ]);
+        let (segments, layout) = write(strategy, input.into_array())?;
+
+        assert!(layout.is::<Zoned>());
+        let first_values = ChunkedArray::from_iter([number.clone(), flag.clone()]);
+        let last_values = ChunkedArray::from_iter([flag, number]);
+        let expected = StructArray::try_from_iter([
+            (first.to_string(), first_values),
+            (last.to_string(), last_values),
+        ])?;
+        assert_arrays_eq!(
+            zone_table(&layout, &segments)?,
+            expected,
+            &mut SESSION.create_execution_ctx()
+        );
+
         Ok(())
     }
 

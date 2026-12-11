@@ -456,8 +456,7 @@ impl StatsAccumulator {
     }
 }
 
-/// Whether `dtype` is, or holds anywhere within it, a variant, which no builder can hold.
-pub(crate) fn contains_variant(dtype: &DType) -> bool {
+fn contains_variant(dtype: &DType) -> bool {
     match dtype {
         DType::Variant(_) => true,
         DType::Struct(fields, _) => fields.fields().any(|field| contains_variant(&field)),
@@ -471,7 +470,8 @@ pub(crate) fn contains_variant(dtype: &DType) -> bool {
 }
 
 fn supports_file_stats(dtype: &DType) -> bool {
-    // A variant, also one nested in a struct or list, has no builder to hold its statistics.
+    // Readers infer footer entry positions from the schema. Keep skipping leaves that contain
+    // a Variant so the entries that follow them stay at the same positions in older files.
     !contains_variant(dtype)
 }
 
