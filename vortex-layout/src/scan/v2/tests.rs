@@ -30,7 +30,6 @@ use vortex_array::arrays::VarBinArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
-use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
@@ -571,7 +570,7 @@ async fn two_zone_maps_in(
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::default().with_field(FieldPath::root(), [zone_map]),
+            ZonedLayoutOptions::default().with_default_zone_maps([zone_map]),
         );
         let chunks = (0..CHUNKS)
             .map(|chunk| {

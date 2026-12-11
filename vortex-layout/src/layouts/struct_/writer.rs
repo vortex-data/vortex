@@ -236,12 +236,7 @@ impl LayoutStrategy for StructStrategy {
                 let child_eof = eof.split_off();
                 let session = session.clone();
                 let is_validity = index == 0 && is_nullable;
-                // The validity is no column of the struct, so no field path addresses it.
-                let ctx = if is_validity {
-                    ctx.clone().without_field_path()
-                } else {
-                    ctx.clone().with_field(name.clone())
-                };
+                let ctx = ctx.clone();
                 let segment_sink = Arc::clone(&segment_sink);
                 handle.spawn_nested(move |_| {
                     // Validity is written through the validity strategy; every other field
@@ -287,7 +282,6 @@ mod tests {
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
-    use vortex_array::dtype::FieldPath;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
@@ -479,33 +473,6 @@ mod tests {
         let chunks = layout.children()?[1].children()?;
         assert_eq!(zone_bounds(&chunks[0], &segments)?, (2, 3));
         assert_eq!(zone_bounds(&chunks[1], &segments)?, (10, 30));
-        Ok(())
-    }
-
-    /// No field path addresses the validity of a struct, so zone maps set for the path of a
-    /// struct leave its validity with the zone maps chosen from its dtype.
-    #[test]
-    fn a_struct_path_does_not_address_its_validity() -> VortexResult<()> {
-        let nested = StructArray::try_from_iter_with_validity(
-            [("d", buffer![1i32, 2, 3, 4, 5, 6].into_array())],
-            Validity::from_iter([true, false, true, true, false, true]),
-        )?;
-        let array = StructArray::try_from_iter([("c", nested.into_array())])?;
-        let zone_len = NonZeroU32::new(3).vortex_expect("non zero");
-        let options = ZonedLayoutOptions::with_zone_len(zone_len)
-            .without_field(FieldPath::from_name("c"));
-        let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
-            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
-            FlatLayoutStrategy::default(),
-            options,
-        ));
-        let strategy = TableStrategy::new(Arc::clone(&zoned), zoned);
-        let (layout, _) = write(strategy, array.into_array())?;
-
-        // The nullable struct `c` holds its validity, then its field `d`.
-        let nested = layout.children()?[0].children()?;
-        assert!(nested[0].is::<Zoned>(), "{} has no zone map", nested[0]);
-        assert!(nested[1].is::<Zoned>(), "{} has no zone map", nested[1]);
         Ok(())
     }
 

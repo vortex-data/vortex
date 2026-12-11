@@ -134,16 +134,9 @@ impl LayoutStrategy for LegacyStatsStrategy {
             .into_array()
             .to_array_stream()
             .sequenced(eof.split_off());
-        // The zone table is not the column, so no field path addresses it.
         let zones_layout = self
             .stats
-            .write_stream(
-                ctx.without_field_path(),
-                Arc::clone(&segment_sink),
-                stats_stream,
-                eof,
-                session,
-            )
+            .write_stream(ctx, Arc::clone(&segment_sink), stats_stream, eof, session)
             .await?;
 
         Ok(LegacyStatsLayout::try_new(data_layout, zones_layout, block_size, stats)?.into_layout())
