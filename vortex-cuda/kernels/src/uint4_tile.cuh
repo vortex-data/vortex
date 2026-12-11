@@ -19,7 +19,10 @@ __device__ inline bool is_vectorizable(const uint32_t *tile, uint64_t remaining,
     return remaining >= tile_words && reinterpret_cast<uintptr_t>(tile) % alignof(uint4) == 0;
 }
 
-/// Loads vector `vector_index`, padding missing words with zero. `use_uint4` comes from `is_vectorizable`.
+/// Loads four consecutive words starting at word `4 * vector_index`.
+///
+/// Use `is_vectorizable` on the input tile to select an unchecked `uint4` load. Otherwise load
+/// individual words, substituting zero past `remaining` so missing words do not affect a sum.
 __device__ inline uint4
 load_vector(const uint32_t *tile, uint64_t remaining, uint32_t vector_index, bool use_uint4) {
     if (use_uint4) {
@@ -32,7 +35,10 @@ load_vector(const uint32_t *tile, uint64_t remaining, uint32_t vector_index, boo
                       word_index + 3 < remaining ? tile[word_index + 3] : 0);
 }
 
-/// Stores vector `vector_index`, skipping missing words. `use_uint4` comes from `is_vectorizable`.
+/// Stores four consecutive words starting at word `4 * vector_index`.
+///
+/// Use `is_vectorizable` on the output tile: its alignment may differ from the input's.
+/// The scalar path writes only the words within `remaining`, so a partial tile needs no padding.
 __device__ inline void
 store_vector(uint32_t *tile, uint64_t remaining, uint32_t vector_index, bool use_uint4, uint4 values) {
     if (use_uint4) {

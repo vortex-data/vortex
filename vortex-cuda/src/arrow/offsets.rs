@@ -125,9 +125,11 @@ mod tests {
     use crate::CudaSession;
 
     /// Checks that negative lengths and overflowing intermediate offsets are rejected.
+    ///
+    /// Checking only the final offset would miss the overflow case: the last sum wraps back
+    /// to 7, even though an earlier offset wrapped to -2.
     #[rstest]
     #[case::negative_length([1, -1, 2], "cannot build Arrow offsets from a negative length")]
-    // The final offset wraps to 7; only the intermediate -2 reveals the overflow.
     #[case::intermediate_overflow(
         [i32::MAX, i32::MAX, 9],
         "length sum exceeds Arrow i32 offset range"
