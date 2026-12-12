@@ -392,6 +392,9 @@ pub(crate) fn check_struct_cast_dtypes(
             check_struct_cast_dtypes(&src_map.key_dtype(), &dst_map.key_dtype(), mode)?;
             check_struct_cast_dtypes(&src_map.value_dtype(), &dst_map.value_dtype(), mode)?;
         }
+        (DType::Extension(src_ext), DType::Extension(dst_ext)) => {
+            check_struct_cast_dtypes(src_ext.storage_dtype(), dst_ext.storage_dtype(), mode)?;
+        }
         _ => {}
     }
     Ok(())

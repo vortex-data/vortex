@@ -30,6 +30,7 @@ use jni::sys::jint;
 use jni::sys::jlong;
 use jni::sys::jshort;
 use vortex::VortexSessionDefault;
+use vortex::buffer::ByteBuffer;
 use vortex::dtype::BigCast;
 use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
@@ -625,7 +626,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_literalBinary(
 ) -> jlong {
     try_or_throw(&mut env, |env| {
         if value.is_null() {
-            let scalar = Scalar::null_native::<vortex::buffer::ByteBuffer>();
+            let scalar = Scalar::null_native::<ByteBuffer>();
             return Ok(into_raw(lit(scalar)));
         }
         let bytes: Vec<u8> = env.convert_byte_array(&value)?;
@@ -874,15 +875,7 @@ fn uuid_scalar(bytes: &[u8]) -> Result<Scalar, JNIError> {
             bytes.len()
         );
     }
-    let children: Vec<Scalar> = bytes
-        .iter()
-        .map(|&b| Scalar::primitive(b, Nullability::NonNullable))
-        .collect();
-    let storage = Scalar::fixed_size_list(
-        DType::Primitive(PType::U8, Nullability::NonNullable),
-        children,
-        Nullability::NonNullable,
-    );
+    let storage = Scalar::fixed_size_binary(ByteBuffer::copy_from(bytes), Nullability::NonNullable);
     Ok(Scalar::try_new(
         uuid_dtype(Nullability::NonNullable)?,
         storage.into_value(),

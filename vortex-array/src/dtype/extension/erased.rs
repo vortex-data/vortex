@@ -76,10 +76,15 @@ impl ExtDTypeRef {
         }
     }
 
+    /// Returns whether `self` and `other` have the same extension ID and equal metadata,
+    /// ignoring storage dtype and nullability.
+    pub(crate) fn same_ext_type(&self, other: &Self) -> bool {
+        self.id() == other.id() && self.0.metadata_eq(other.0.metadata_any())
+    }
+
     /// Compute equality ignoring nullability.
     pub fn eq_ignore_nullability(&self, other: &Self) -> bool {
-        self.id() == other.id()
-            && self.0.metadata_eq(other.0.metadata_any())
+        self.same_ext_type(other)
             && self
                 .storage_dtype()
                 .eq_ignore_nullability(other.storage_dtype())

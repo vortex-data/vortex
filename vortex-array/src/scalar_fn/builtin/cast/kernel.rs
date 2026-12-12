@@ -221,6 +221,26 @@ mod tests {
         DType::FixedSizeBinary(8, NonNullable),
         false
     )]
+    #[case::fixed_size_binary_to_u8_fsl(
+        DType::FixedSizeBinary(16, NonNullable),
+        fixed_size_list(int(PType::U8), 16),
+        true
+    )]
+    #[case::u8_fsl_to_fixed_size_binary(
+        fixed_size_list(int(PType::U8), 16),
+        DType::FixedSizeBinary(16, NonNullable),
+        true
+    )]
+    #[case::fixed_size_binary_to_wrong_width_fsl(
+        DType::FixedSizeBinary(16, NonNullable),
+        fixed_size_list(int(PType::U8), 8),
+        false
+    )]
+    #[case::fixed_size_binary_to_i32_fsl(
+        DType::FixedSizeBinary(16, NonNullable),
+        fixed_size_list(int(PType::I32), 16),
+        false
+    )]
     #[case::bool_to_int(DType::Bool(NonNullable), int(PType::U8), true)]
     #[case::null_to_nullable(DType::Null, DType::Primitive(PType::I32, Nullable), true)]
     #[case::null_to_non_nullable(DType::Null, int(PType::I32), false)]

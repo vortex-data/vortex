@@ -1,23 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayView;
+use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::FixedSizeList;
 use crate::arrays::FixedSizeListArray;
+use crate::arrays::PrimitiveArray;
 use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
 use crate::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
+use crate::dtype::Nullability;
+use crate::dtype::PType;
 use crate::kernel::SupportsFn;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
 use crate::scalar_fn::builtin::cast::cast_supported;
 use crate::validity::Validity;
+
+fn is_non_null_u8(dtype: &DType) -> bool {
+    matches!(dtype, DType::Primitive(PType::U8, Nullability::NonNullable))
+}
 
 fn build_with_validity(
     array: ArrayView<'_, FixedSizeList>,
@@ -59,6 +68,10 @@ impl CastKernel for FixedSizeList {
                 DType::FixedSizeList(source, source_size, _),
                 DType::FixedSizeList(target, target_size, _),
             ) => source_size == target_size && cast_supported(supports, source, target),
+            (
+                DType::FixedSizeList(source_elem, source_size, _),
+                DType::FixedSizeBinary(target_width, _),
+            ) => source_size == target_width && is_non_null_u8(source_elem),
             _ => false,
         }
     }
@@ -68,6 +81,28 @@ impl CastKernel for FixedSizeList {
         dtype: &DType,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        if let DType::FixedSizeBinary(byte_width, nullability) = dtype {
+            if *byte_width != array.list_size() || !is_non_null_u8(array.elements().dtype()) {
+                return Ok(None);
+            }
+            let validity = array
+                .validity()?
+                .cast_nullability(*nullability, array.len(), ctx)?;
+            let bytes = if *byte_width == 0 {
+                ByteBuffer::empty()
+            } else {
+                array
+                    .elements()
+                    .clone()
+                    .execute::<PrimitiveArray>(ctx)?
+                    .into_buffer::<u8>()
+            };
+            return Ok(Some(
+                FixedSizeBinaryArray::try_new(bytes, *byte_width, validity, array.len())?
+                    .into_array(),
+            ));
+        }
+
         let Some(target_element_type) = dtype.as_fixed_size_list_element_opt() else {
             return Ok(None);
         };
