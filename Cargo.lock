@@ -11443,6 +11443,7 @@ dependencies = [
  "tokio",
  "tpchgen",
  "tpchgen-arrow",
+ "uuid",
  "vortex",
  "vortex-array",
  "vortex-arrow",
