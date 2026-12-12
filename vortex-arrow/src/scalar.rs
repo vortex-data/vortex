@@ -159,21 +159,34 @@ fn decimal_to_arrow(scalar: DecimalScalar<'_>) -> Result<Arc<dyn Datum>, VortexE
     };
     let precision = decimal_dtype.precision();
     let scale = decimal_dtype.scale();
-    // TODO(joe): Replace with decimal32, etc. once Arrow supports them.
     match scalar.decimal_value() {
-        Some(value) => {
-            let value = value.as_i256();
-            if precision <= 38 {
-                let value = value.maybe_i128().ok_or_else(|| {
+        Some(value) => match precision {
+            0..=9 => {
+                let value = value.cast::<i32>().ok_or_else(|| {
+                    vortex_err!(
+                        "Decimal value {value} cannot fit in Arrow Decimal32 for precision {precision}"
+                    )
+                })?;
+                decimal32_scalar(value, precision, scale)
+            }
+            10..=18 => {
+                let value = value.cast::<i64>().ok_or_else(|| {
+                    vortex_err!(
+                        "Decimal value {value} cannot fit in Arrow Decimal64 for precision {precision}"
+                    )
+                })?;
+                decimal64_scalar(value, precision, scale)
+            }
+            19..=38 => {
+                let value = value.cast::<i128>().ok_or_else(|| {
                     vortex_err!(
                         "Decimal value {value} cannot fit in Arrow Decimal128 for precision {precision}"
                     )
                 })?;
                 decimal128_scalar(value, precision, scale)
-            } else {
-                decimal256_scalar(value, precision, scale)
             }
-        }
+            39.. => decimal256_scalar(value.as_i256(), precision, scale),
+        },
         None => {
             let data_type = to_data_type_naive(scalar.dtype())?;
             Ok(Arc::new(ArrowScalar::new(new_null_array(
@@ -182,6 +195,20 @@ fn decimal_to_arrow(scalar: DecimalScalar<'_>) -> Result<Arc<dyn Datum>, VortexE
             ))))
         }
     }
+}
+
+fn decimal32_scalar(value: i32, precision: u8, scale: i8) -> Result<Arc<dyn Datum>, VortexError> {
+    let array = Decimal32Array::new_scalar(value)
+        .into_inner()
+        .with_precision_and_scale(precision, scale)?;
+    Ok(Arc::new(ArrowScalar::new(array)))
+}
+
+fn decimal64_scalar(value: i64, precision: u8, scale: i8) -> Result<Arc<dyn Datum>, VortexError> {
+    let array = Decimal64Array::new_scalar(value)
+        .into_inner()
+        .with_precision_and_scale(precision, scale)?;
+    Ok(Arc::new(ArrowScalar::new(array)))
 }
 
 fn decimal128_scalar(value: i128, precision: u8, scale: i8) -> Result<Arc<dyn Datum>, VortexError> {
@@ -396,6 +423,8 @@ mod tests {
     use arrow_array::BooleanArray;
     use arrow_array::Date32Array;
     use arrow_array::Date64Array;
+    use arrow_array::Decimal32Array;
+    use arrow_array::Decimal64Array;
     use arrow_array::Decimal128Array;
     use arrow_array::Decimal256Array;
     use arrow_array::Float16Array;
@@ -596,6 +625,14 @@ mod tests {
         assert!(is_scalar);
         assert_eq!(array.data_type(), &expected);
         let expected: Arc<dyn Array> = match expected {
+            DataType::Decimal32(precision, scale) => Arc::new(
+                Decimal32Array::from(vec![value.map(|v| i32::try_from(v).unwrap())])
+                    .with_precision_and_scale(precision, scale)?,
+            ),
+            DataType::Decimal64(precision, scale) => Arc::new(
+                Decimal64Array::from(vec![value.map(|v| i64::try_from(v).unwrap())])
+                    .with_precision_and_scale(precision, scale)?,
+            ),
             DataType::Decimal128(precision, scale) => Arc::new(
                 Decimal128Array::from(vec![value]).with_precision_and_scale(precision, scale)?,
             ),
@@ -619,35 +656,35 @@ mod tests {
             decimal_dtype,
             Nullability::NonNullable,
         );
-        assert_arrow_scalar_data_type(&scalar_i8, DataType::Decimal128(5, 2), Some(100))?;
+        assert_arrow_scalar_data_type(&scalar_i8, DataType::Decimal32(5, 2), Some(100))?;
 
         let scalar_i16 = Scalar::decimal(
             DecimalValue::I16(10000),
             decimal_dtype,
             Nullability::NonNullable,
         );
-        assert_arrow_scalar_data_type(&scalar_i16, DataType::Decimal128(5, 2), Some(10000))?;
+        assert_arrow_scalar_data_type(&scalar_i16, DataType::Decimal32(5, 2), Some(10000))?;
 
         let scalar_i32 = Scalar::decimal(
             DecimalValue::I32(99999),
             decimal_dtype,
             Nullability::NonNullable,
         );
-        assert_arrow_scalar_data_type(&scalar_i32, DataType::Decimal128(5, 2), Some(99999))?;
+        assert_arrow_scalar_data_type(&scalar_i32, DataType::Decimal32(5, 2), Some(99999))?;
 
         let scalar_i64 = Scalar::decimal(
             DecimalValue::I64(99999),
             decimal_dtype,
             Nullability::NonNullable,
         );
-        assert_arrow_scalar_data_type(&scalar_i64, DataType::Decimal128(5, 2), Some(99999))?;
+        assert_arrow_scalar_data_type(&scalar_i64, DataType::Decimal32(5, 2), Some(99999))?;
 
         let scalar_i128 = Scalar::decimal(
             DecimalValue::I128(99999),
             decimal_dtype,
             Nullability::NonNullable,
         );
-        assert_arrow_scalar_data_type(&scalar_i128, DataType::Decimal128(5, 2), Some(99999))?;
+        assert_arrow_scalar_data_type(&scalar_i128, DataType::Decimal32(5, 2), Some(99999))?;
 
         let value_i256 = i256::from_i128(99999);
         let scalar_i256 = Scalar::decimal(
@@ -655,7 +692,7 @@ mod tests {
             decimal_dtype,
             Nullability::NonNullable,
         );
-        assert_arrow_scalar_data_type(&scalar_i256, DataType::Decimal128(5, 2), Some(99999))?;
+        assert_arrow_scalar_data_type(&scalar_i256, DataType::Decimal32(5, 2), Some(99999))?;
 
         Ok(())
     }
@@ -672,21 +709,29 @@ mod tests {
     }
 
     #[test]
-    fn decimal_i256_with_narrow_precision_exports_decimal128() -> VortexResult<()> {
+    fn decimal_i256_with_narrow_precision_exports_decimal32() -> VortexResult<()> {
         let scalar = Scalar::decimal(
             DecimalValue::I256(i256::from_i128(1234)),
             DecimalDType::new(4, 2),
             Nullability::NonNullable,
         );
 
-        assert_arrow_scalar_data_type(&scalar, DataType::Decimal128(4, 2), Some(1234))
+        assert_arrow_scalar_data_type(&scalar, DataType::Decimal32(4, 2), Some(1234))
     }
 
     #[test]
     fn test_null_decimal_to_arrow() -> VortexResult<()> {
+        let decimal_dtype = DecimalDType::new(5, 2);
+        let scalar = Scalar::null(DType::Decimal(decimal_dtype, Nullability::Nullable));
+        assert_arrow_scalar_data_type(&scalar, DataType::Decimal32(5, 2), None)?;
+
         let decimal_dtype = DecimalDType::new(10, 2);
         let scalar = Scalar::null(DType::Decimal(decimal_dtype, Nullability::Nullable));
-        assert_arrow_scalar_data_type(&scalar, DataType::Decimal128(10, 2), None)?;
+        assert_arrow_scalar_data_type(&scalar, DataType::Decimal64(10, 2), None)?;
+
+        let decimal_dtype = DecimalDType::new(20, 2);
+        let scalar = Scalar::null(DType::Decimal(decimal_dtype, Nullability::Nullable));
+        assert_arrow_scalar_data_type(&scalar, DataType::Decimal128(20, 2), None)?;
 
         let decimal_dtype = DecimalDType::new(39, 2);
         let scalar = Scalar::null(DType::Decimal(decimal_dtype, Nullability::Nullable));
@@ -707,8 +752,8 @@ mod tests {
         assert!(is_scalar);
         let decimal = array
             .as_any()
-            .downcast_ref::<Decimal128Array>()
-            .expect("decimal scalar should convert to Decimal128");
+            .downcast_ref::<Decimal64Array>()
+            .expect("decimal scalar should convert to Decimal64");
         assert_eq!(decimal.precision(), 12);
         assert_eq!(decimal.scale(), 3);
 
@@ -804,14 +849,14 @@ mod tests {
             .as_any()
             .downcast_ref::<MapArray>()
             .expect("map scalar should convert to MapArray");
-        assert_eq!(map.values().data_type(), &DataType::Decimal128(9, 2));
+        assert_eq!(map.values().data_type(), &DataType::Decimal32(9, 2));
         assert_eq!(map.len(), 1);
         assert!(map.is_valid(0));
         assert_eq!(map.value_offsets(), &[0, 1]);
         assert_eq!(map.keys().to_data(), Int32Array::from(vec![1]).to_data());
         assert_eq!(
             map.values().to_data(),
-            Decimal128Array::from(vec![Some(12345)])
+            Decimal32Array::from(vec![Some(12345)])
                 .with_precision_and_scale(9, 2)?
                 .to_data()
         );
