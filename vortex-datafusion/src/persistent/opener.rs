@@ -71,6 +71,7 @@ use vortex::scalar_fn::builtin::literal::Literal;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
 use vortex::scan::execution::driver::ChunkBudget;
 use vortex::scan::execution::driver::ScanDriver;
+use vortex::scan::prepare::ScanBuilder as EngineScanBuilder;
 use vortex::scan::prepare::ScanCache;
 use vortex::scan::prepare::WeakScanCache;
 use vortex::session::VortexSession;
@@ -618,6 +619,13 @@ impl FileOpener for VortexOpener {
                 {
                     builder = builder.with_selection(selection.clone());
                 }
+                // A shredded Variant stores its schema in a segment. Resolve deferred metadata
+                // before the synchronous planner asks for the dtypes of the layout's children.
+                let mut builder = EngineScanBuilder::from(builder);
+                builder
+                    .resolve_io()
+                    .await
+                    .map_err(|e| exec_datafusion_err!("Failed to load Vortex scan metadata: {e}"))?;
                 let handle = vxf.session().handle();
                 // Lowering and planning a wide file is real CPU: it runs where compute runs.
                 let scan = handle
@@ -1018,11 +1026,19 @@ mod tests {
     use object_store::prefix::PrefixStore;
     use rstest::rstest;
     use vortex::VortexSessionDefault;
+    use vortex::array::IntoArray;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::StructArray as VxStruct;
+    use vortex::array::arrays::VarBinViewArray;
     use vortex::array::optimizer::kernels::ArrayKernelsExt;
+    use vortex::array::validity::Validity;
     use vortex::buffer::Buffer;
     use vortex::dtype::Nullability;
     use vortex::dtype::PType;
     use vortex::dtype::StructFields;
+    use vortex::editions::EditionSessionExt;
+    use vortex::editions::UNSTABLE;
+    use vortex::encodings::parquet_variant::ParquetVariant;
     use vortex::expr::byte_length;
     use vortex::expr::eq;
     use vortex::expr::get_item;
@@ -1370,6 +1386,39 @@ mod tests {
                 _ => panic!("expected a scan counter"),
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v2_opens_shredded_variant_with_deferred_schema() -> anyhow::Result<()> {
+        let session = VortexSession::default();
+        session.enable_edition(UNSTABLE)?;
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "shredded.vortex";
+        // An empty Variant dictionary still has a single zero offset.
+        let metadata = VarBinViewArray::from_iter_bin([b"\x01\x00\x00"; 3]).into_array();
+        let values = PrimitiveArray::from_iter([10i32, 20, 30]).into_array();
+        let variant = ParquetVariant::try_new(Validity::NonNullable, metadata, None, Some(values))?;
+        let table = VxStruct::from_fields(&[("data", variant.into_array())])?.into_array();
+        let schema = Arc::new(session.arrow().to_arrow_schema(table.dtype())?);
+        let mut write = ObjectStoreWrite::new(Arc::clone(&store), &Path::from(path)).await?;
+        let summary = session
+            .write_options()
+            .write(&mut write, table.to_array_stream())
+            .await?;
+        write.shutdown().await?;
+
+        // Reopen from the object store so the shredded dtype is only available in a segment.
+        let mut opener = make_opener(store, TableSchema::from(Arc::clone(&schema)), None);
+        opener.scan_v2 = true;
+        let batches = opener
+            .open(PartitionedFile::new(path, summary.size()))?
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let batch = concat_batches(&schema, &batches)?;
+        let actual = session.arrow().from_arrow_record_batch(batch, &schema)?;
+        assert_arrays_eq!(actual, table, &mut session.create_execution_ctx());
         Ok(())
     }
 
