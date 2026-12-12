@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! The `vortex.variant_shred` scalar function.
+
+mod policy;
+
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
+
+pub use policy::FixedShredding;
+pub use policy::VariantShreddingPolicy;
+use prost::Message;
+use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
+use vortex_array::arrays::Masked;
+use vortex_array::arrays::ScalarFnArray;
+use vortex_array::arrays::Variant;
+use vortex_array::arrays::masked::MaskedArrayExt;
+use vortex_array::arrays::masked::MaskedArraySlotsExt;
+use vortex_array::arrays::variant::VariantArraySlotsExt;
+use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::DType;
+use vortex_array::kernel::SupportsFn;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
+use vortex_array::proto::dtype as pb;
+use vortex_array::scalar_fn::Arity;
+use vortex_array::scalar_fn::ChildName;
+use vortex_array::scalar_fn::ExecutionArgs;
+use vortex_array::scalar_fn::ScalarFnExecutionResult;
+use vortex_array::scalar_fn::ScalarFnId;
+use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_panic;
+use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
+
+/// Shreds an unshredded Variant by a schema.
+///
+/// The schema is a tree of the typed columns to shred into: a struct for an object, a list for
+/// an array, and any other dtype for a typed leaf. The result holds the same values as the input.
+/// Each value that fits the schema moves into the shredded child, and the core storage keeps the
+/// rest. So the schema only says where the values are stored, not what they are.
+///
+/// The shredded child follows the shape of the schema, but its dtype is not the schema: a leaf
+/// can be a Variant, which also holds the values of other types.
+///
+/// The encoding of the Variant storage does the work, through a kernel that it registers for this
+/// function. An encoding without such a kernel cannot be shredded, and execution fails.
+#[derive(Clone)]
+pub struct VariantShred;
+
+impl VariantShred {
+    /// Creates a lazy shredding of the Variant `input` by `schema`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `input` is not a Variant.
+    pub fn try_new(input: ArrayRef, schema: DType) -> VortexResult<ScalarFnArray> {
+        ScalarFnArray::try_new(VariantShred.bind(VariantShredOptions::new(schema)), [input])
+    }
+
+    /// Returns whether `core` can be shredded by a kernel registered in `session`.
+    pub fn can_shred(core: &ArrayRef, session: &VortexSession) -> bool {
+        let mut current = core;
+        while let Some(masked) = current.as_opt::<Masked>() {
+            current = masked.child();
+        }
+        session
+            .kernels()
+            .has_execute_parent(VariantShred.id(), current.encoding_id())
+    }
+}
+
+/// Options for [`VariantShred`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VariantShredOptions {
+    schema: DType,
+}
+
+impl VariantShredOptions {
+    /// Creates options that shred by `schema`.
+    pub fn new(schema: DType) -> Self {
+        Self { schema }
+    }
+
+    /// The tree of the typed columns to shred into.
+    pub fn schema(&self) -> &DType {
+        &self.schema
+    }
+}
+
+impl Display for VariantShredOptions {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.schema)
+    }
+}
+
+impl ScalarFnVTable for VariantShred {
+    type Options = VariantShredOptions;
+
+    fn id(&self) -> ScalarFnId {
+        static ID: CachedId = CachedId::new("vortex.variant_shred");
+        *ID
+    }
+
+    fn serialize(&self, options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
+        Ok(Some(pb::DType::try_from(&options.schema)?.encode_to_vec()))
+    }
+
+    fn deserialize(&self, metadata: &[u8], session: &VortexSession) -> VortexResult<Self::Options> {
+        let dtype = pb::DType::decode(metadata)?;
+        Ok(VariantShredOptions::new(DType::from_proto(
+            &dtype, session,
+        )?))
+    }
+
+    fn arity(&self, _options: &Self::Options) -> Arity {
+        Arity::Exact(1)
+    }
+
+    fn child_name(&self, _options: &Self::Options, child_idx: usize) -> ChildName {
+        match child_idx {
+            0 => ChildName::from("input"),
+            _ => unreachable!("Invalid child index {child_idx} for VariantShred expression"),
+        }
+    }
+
+    fn return_dtype(&self, _options: &Self::Options, arg_dtypes: &[DType]) -> VortexResult<DType> {
+        vortex_ensure!(
+            arg_dtypes[0].is_variant(),
+            "VariantShred input must be a Variant, found {}",
+            arg_dtypes[0]
+        );
+        Ok(arg_dtypes[0].clone())
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
+        args.len() == 1 && self.return_dtype(options, args).is_ok()
+    }
+
+    fn execute(
+        &self,
+        _options: &Self::Options,
+        _args: &dyn ExecutionArgs,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        vortex_panic!("VariantShred executes via execute_step")
+    }
+
+    /// Hands the core storage of the input to the kernel of its encoding without nested execution.
+    ///
+    /// Kernels are keyed on the storage encodings and run via `execute_parent` before this step.
+    /// This step peels `Masked` wrappers, asks the scheduler to canonicalize other lazy inputs to
+    /// [`Variant`], and unwraps an unshredded [`Variant`] onto its core storage.
+    fn execute_step(
+        &self,
+        options: &Self::Options,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ScalarFnExecutionResult> {
+        let input = args.get(0)?;
+        if let Some(masked) = input.as_opt::<Masked>() {
+            let validity = masked.masked_validity().to_array(masked.len());
+            return Ok(ScalarFnExecutionResult::done(
+                VariantShred::try_new(masked.child().clone(), options.schema.clone())?
+                    .into_array()
+                    .mask(validity)?,
+            ));
+        }
+        let Some(variant) = input.as_opt::<Variant>() else {
+            return Ok(ScalarFnExecutionResult::execute_input::<Variant>(0));
+        };
+        vortex_ensure!(
+            variant.shredded().is_none(),
+            "VariantShred takes a Variant that is not shredded"
+        );
+        let core = variant.core_storage();
+        vortex_ensure!(
+            Self::can_shred(core, ctx.session()),
+            "Variant storage {} has no kernel to shred it",
+            core.encoding_id()
+        );
+        if let Some(masked) = core.as_opt::<Masked>() {
+            let validity = masked.masked_validity().to_array(masked.len());
+            return Ok(ScalarFnExecutionResult::done(
+                VariantShred::try_new(masked.child().clone(), options.schema.clone())?
+                    .into_array()
+                    .mask(validity)?,
+            ));
+        }
+        Ok(ScalarFnExecutionResult::done(
+            VariantShred::try_new(core.clone(), options.schema.clone())?.into_array(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::ArrayRef;
+    use vortex_array::ArrayView;
+    use vortex_array::ExecutionCtx;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::Constant;
+    use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::MaskedArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::Variant;
+    use vortex_array::arrays::VariantArray;
+    use vortex_array::arrays::scalar_fn::ExactScalarFn;
+    use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
+    use vortex_array::arrays::variant::VariantArraySlotsExt;
+    use vortex_array::assert_arrays_eq;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::FieldName;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::dtype::StructFields;
+    use vortex_array::kernel::ExecuteParentKernel;
+    use vortex_array::optimizer::kernels::ArrayKernelsExt;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::ScalarFnVTable;
+    use vortex_array::validity::Validity;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+
+    use super::VariantShred;
+    use super::VariantShredOptions;
+
+    #[derive(Debug)]
+    struct ConstantVariantShredKernel;
+
+    impl ExecuteParentKernel<Constant> for ConstantVariantShredKernel {
+        type Parent = ExactScalarFn<VariantShred>;
+
+        fn execute_parent(
+            &self,
+            array: ArrayView<'_, Constant>,
+            parent: ScalarFnArrayView<'_, VariantShred>,
+            child_idx: usize,
+            _ctx: &mut ExecutionCtx,
+        ) -> VortexResult<Option<ArrayRef>> {
+            if child_idx != 0 {
+                return Ok(None);
+            }
+            let target = parent.options.schema().as_nullable();
+            let value = array
+                .scalar()
+                .as_variant()
+                .value()
+                .and_then(|inner| inner.cast(&target).ok())
+                .unwrap_or_else(|| Scalar::null(target));
+            let shredded = ConstantArray::new(value, array.len()).into_array();
+            Ok(Some(
+                VariantArray::try_new(array.into_owned().into_array(), Some(shredded))?
+                    .into_array(),
+            ))
+        }
+    }
+
+    fn base_session() -> VortexSession {
+        let session = VortexSession::empty();
+        vortex_array::initialize(&session);
+        crate::initialize(&session);
+        session
+    }
+
+    fn shredding_session() -> VortexSession {
+        let session = base_session();
+        session.kernels().register_execute_parent_kernel(
+            VariantShred.id(),
+            Constant,
+            ConstantVariantShredKernel,
+        );
+        session
+    }
+
+    #[test]
+    fn options_roundtrip() -> VortexResult<()> {
+        let dtype = DType::Struct(
+            StructFields::from_iter([
+                (
+                    FieldName::from("a"),
+                    DType::Primitive(PType::I64, Nullability::Nullable),
+                ),
+                (FieldName::from("b"), DType::Utf8(Nullability::Nullable)),
+            ]),
+            Nullability::Nullable,
+        );
+        let options = VariantShredOptions::new(dtype);
+
+        let metadata = VariantShred.serialize(&options)?.unwrap_or_default();
+        let decoded = VariantShred.deserialize(&metadata, &VortexSession::empty())?;
+
+        assert_eq!(decoded, options);
+        Ok(())
+    }
+
+    #[test]
+    fn return_dtype_is_the_input_dtype() -> VortexResult<()> {
+        let options = VariantShredOptions::new(DType::Utf8(Nullability::Nullable));
+        let variant = DType::Variant(Nullability::NonNullable);
+
+        assert_eq!(
+            VariantShred.return_dtype(&options, std::slice::from_ref(&variant))?,
+            variant
+        );
+        assert!(
+            VariantShred
+                .return_dtype(&options, &[DType::Utf8(Nullability::Nullable)])
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn delegates_to_registered_storage_kernel() -> VortexResult<()> {
+        let session = shredding_session();
+        let mut ctx = session.create_execution_ctx();
+        let schema = DType::Primitive(PType::I32, Nullability::Nullable);
+
+        let core = ConstantArray::new(Scalar::variant(Scalar::from(7i32)), 3).into_array();
+        assert!(VariantShred::can_shred(&core, &session));
+
+        // Direct unshredded Variant input delegates to the registered Constant kernel.
+        let unshredded = VariantArray::try_new(core, None)?.into_array();
+        let shredded = VariantShred::try_new(unshredded.clone(), schema.clone())?
+            .into_array()
+            .execute::<VariantArray>(&mut ctx)?;
+
+        assert_arrays_eq!(
+            shredded
+                .shredded()
+                .expect("registered kernel must populate shredded child")
+                .clone(),
+            PrimitiveArray::from_option_iter([Some(7i32), Some(7), Some(7)]).into_array(),
+            &mut ctx
+        );
+        assert_arrays_eq!(shredded.into_array(), unshredded, &mut ctx);
+
+        // Lazy non-Variant input (SliceArray) asks the scheduler to execute the input to Variant
+        // before delegating to the storage kernel.
+        let sliced = unshredded.slice(0..2)?;
+        assert!(!sliced.is::<Variant>());
+        let sliced_shredded = VariantShred::try_new(sliced.clone(), schema)?
+            .into_array()
+            .execute::<VariantArray>(&mut ctx)?;
+        assert_arrays_eq!(
+            sliced_shredded
+                .shredded()
+                .expect("sliced input must be shredded after scheduler executes it")
+                .clone(),
+            PrimitiveArray::from_option_iter([Some(7i32), Some(7)]).into_array(),
+            &mut ctx
+        );
+        assert_arrays_eq!(sliced_shredded.into_array(), sliced, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_values_and_nulls_through_masked_wrappers() -> VortexResult<()> {
+        let session = shredding_session();
+        let mut ctx = session.create_execution_ctx();
+        let schema = DType::Primitive(PType::I32, Nullability::Nullable);
+        let core = ConstantArray::new(Scalar::variant(Scalar::from(11i32)), 3).into_array();
+
+        // Outer Masked wrapper around an unshredded VariantArray.
+        let outer_masked = MaskedArray::try_new(
+            VariantArray::try_new(core.clone(), None)?.into_array(),
+            Validity::from_iter([true, false, true]),
+            &mut ctx,
+        )?
+        .into_array();
+        let outer_result = VariantShred::try_new(outer_masked.clone(), schema.clone())?
+            .into_array()
+            .execute::<VariantArray>(&mut ctx)?;
+        assert_arrays_eq!(
+            outer_result
+                .shredded()
+                .expect("outer masked input must be shredded")
+                .clone(),
+            PrimitiveArray::from_option_iter([Some(11i32), None, Some(11)]).into_array(),
+            &mut ctx
+        );
+        assert_arrays_eq!(outer_result.into_array(), outer_masked, &mut ctx);
+
+        // Inner Masked wrapper around the Variant's core storage.
+        let inner_core =
+            MaskedArray::try_new(core, Validity::from_iter([false, true, true]), &mut ctx)?
+                .into_array();
+        assert!(VariantShred::can_shred(&inner_core, &session));
+        let inner_masked = VariantArray::try_new(inner_core, None)?.into_array();
+        let inner_result = VariantShred::try_new(inner_masked.clone(), schema)?
+            .into_array()
+            .execute::<VariantArray>(&mut ctx)?;
+        assert_arrays_eq!(
+            inner_result
+                .shredded()
+                .expect("inner masked core must be shredded")
+                .clone(),
+            PrimitiveArray::from_option_iter([None, Some(11i32), Some(11)]).into_array(),
+            &mut ctx
+        );
+        assert_arrays_eq!(inner_result.into_array(), inner_masked, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unsupported_storage_and_already_shredded_input() -> VortexResult<()> {
+        let schema = DType::Primitive(PType::I32, Nullability::Nullable);
+        let core = ConstantArray::new(Scalar::variant(Scalar::from(5i32)), 2).into_array();
+
+        // Without a kernel registered for Constant, can_shred is false and execution fails.
+        let unshredded_session = base_session();
+        assert!(!VariantShred::can_shred(&core, &unshredded_session));
+        let mut ctx = unshredded_session.create_execution_ctx();
+        let unshredded = VariantArray::try_new(core.clone(), None)?.into_array();
+        let err = VariantShred::try_new(unshredded, schema.clone())?
+            .into_array()
+            .execute::<VariantArray>(&mut ctx)
+            .expect_err("unsupported storage must fail");
+        assert!(
+            err.to_string().contains("has no kernel to shred it"),
+            "unexpected error: {err}"
+        );
+
+        // Already-shredded Variant input must also be rejected.
+        let session = shredding_session();
+        let mut ctx = session.create_execution_ctx();
+        let already_shredded = VariantArray::try_new(
+            core,
+            Some(ConstantArray::new(Scalar::from(Some(5i32)), 2).into_array()),
+        )?
+        .into_array();
+        let err = VariantShred::try_new(already_shredded, schema)?
+            .into_array()
+            .execute::<VariantArray>(&mut ctx)
+            .expect_err("already-shredded Variant must fail");
+        assert!(
+            err.to_string().contains("not shredded"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+}
