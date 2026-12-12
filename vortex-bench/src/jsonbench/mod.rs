@@ -1,36 +1,49 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! [JSONBench](https://github.com/ClickHouse/JSONBench): analytics over semi-structured Bluesky
+//! [JSONBench](https://github.com/ClickHouse/ClickBench/tree/main/json): analytics over semi-structured Bluesky
 //! events, stored in a single Variant column.
 
 mod data;
-pub(crate) mod inferred;
 
 use std::fmt::Display;
 use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use arrow_schema::DataType;
 use futures::StreamExt;
 use futures::TryStreamExt;
-use parquet_variant_compute::ShreddedSchemaBuilder;
 use serde::Deserialize;
 use serde::Serialize;
 use tracing::info;
 use url::Url;
+use vortex::dtype::DType;
+use vortex::dtype::FieldPath;
+use vortex::dtype::Nullability::Nullable;
+use vortex::dtype::PType;
+use vortex::encodings::parquet_variant::InferredShredding;
+use vortex::functions::variant_get::VariantPath;
+use vortex::layout::LayoutStrategy;
 use vortex::utils::parallelism::get_available_parallelism;
+use vortex_arrow::ArrowSessionExt;
 
 use crate::Benchmark;
 use crate::BenchmarkDataset;
+use crate::CompactionStrategy;
 use crate::Engine;
+use crate::SESSION;
 use crate::TableSpec;
 use crate::data_dir;
 use crate::datasets::data_downloads::download_many;
 use crate::idempotent;
 use crate::utils::file::resolve_data_url;
+use crate::utils::parquet::LAYOUT_VERSION;
 use crate::workspace_root;
+
+/// The table's only column.
+const COLUMN: &str = "data";
 
 /// Each source file holds this many Bluesky events.
 const ROWS_PER_FILE: usize = 1_000_000;
@@ -59,6 +72,8 @@ pub enum Shredding {
     /// finds the documents to have in common.
     #[default]
     Inferred,
+    /// Pin a timestamp and a nested key, then infer their siblings.
+    Hybrid,
 }
 
 impl Shredding {
@@ -68,24 +83,68 @@ impl Shredding {
             Shredding::Partial => "partial",
             Shredding::QueryFields => "query-fields",
             Shredding::Inferred => "inferred",
+            Shredding::Hybrid => "hybrid",
         }
     }
 
     /// The shredding schema of the Parquet file, or `None` when nothing is shredded in it.
     fn schema(&self) -> anyhow::Result<Option<DataType>> {
-        if matches!(self, Shredding::None | Shredding::Inferred) {
+        if !matches!(self, Self::Partial | Self::QueryFields) {
             return Ok(None);
         }
-        let mut builder = ShreddedSchemaBuilder::new()
-            .with_path("kind", &DataType::Utf8)?
-            .with_path("did", &DataType::Utf8)?
-            .with_path("time_us", &DataType::Int64)?;
-        if *self == Shredding::QueryFields {
-            builder = builder
-                .with_path("commit.collection", &DataType::Utf8)?
-                .with_path("commit.operation", &DataType::Utf8)?;
+        let mut fields = vec![
+            ("kind", DType::Utf8(Nullable)),
+            ("did", DType::Utf8(Nullable)),
+            ("time_us", DType::Primitive(PType::I64, Nullable)),
+        ];
+        if *self == Self::QueryFields {
+            fields.push((
+                "commit",
+                DType::struct_(
+                    [
+                        ("collection", DType::Utf8(Nullable)),
+                        ("operation", DType::Utf8(Nullable)),
+                    ],
+                    Nullable,
+                ),
+            ));
         }
-        Ok(Some(builder.build()))
+        let schema = DType::struct_(fields, Nullable);
+        let field = SESSION.arrow().to_arrow_field(COLUMN, &schema)?;
+        Ok(Some(field.data_type().clone()))
+    }
+
+    /// The matched layouts already have their typed columns in the Parquet input.
+    pub(crate) fn write_strategy(
+        self,
+        compaction: CompactionStrategy,
+    ) -> Option<Arc<dyn LayoutStrategy>> {
+        let policy = match self {
+            Self::None | Self::Partial | Self::QueryFields => return None,
+            Self::Inferred => InferredShredding::default(),
+            Self::Hybrid => {
+                let overrides = DType::struct_(
+                    [
+                        ("time_us", DType::Primitive(PType::I64, Nullable)),
+                        (
+                            "commit",
+                            DType::struct_([("collection", DType::Utf8(Nullable))], Nullable),
+                        ),
+                    ],
+                    Nullable,
+                );
+                let record = VariantPath::new(["commit".into(), "record".into()]);
+                InferredShredding::default()
+                    .with_overrides(overrides)
+                    .with_excluded_paths([record])
+            }
+        };
+        Some(
+            compaction
+                .strategy_builder()
+                .with_variant_shredding_for(FieldPath::from_name(COLUMN), policy)
+                .build(),
+        )
     }
 }
 
@@ -98,9 +157,10 @@ impl FromStr for Shredding {
             "partial" => Ok(Shredding::Partial),
             "query-fields" => Ok(Shredding::QueryFields),
             "inferred" => Ok(Shredding::Inferred),
+            "hybrid" => Ok(Shredding::Hybrid),
             _ => anyhow::bail!(
                 "Failed to parse {s}, valid shredding values are `none`, `partial`, \
-                 `query-fields`, and `inferred`"
+                 `query-fields`, `inferred`, and `hybrid`"
             ),
         }
     }
@@ -117,6 +177,7 @@ pub struct JsonBenchBenchmark {
     data_url: Url,
     /// How many million-row source files the dataset holds.
     files: usize,
+    row_group_rows: usize,
     shredding: Shredding,
 }
 
@@ -124,6 +185,7 @@ impl JsonBenchBenchmark {
     /// Creates the benchmark over `files` million-row source files.
     pub fn new(
         files: usize,
+        row_group_rows: usize,
         shredding: Shredding,
         remote_data_dir: Option<String>,
     ) -> anyhow::Result<Self> {
@@ -132,13 +194,15 @@ impl JsonBenchBenchmark {
             "jsonbench scale factor must be between 1 and {MAX_FILES} (millions of rows), got \
              {files}"
         );
+        anyhow::ensure!(row_group_rows > 0, "row-group-rows must be positive");
         let data_url = resolve_data_url(
             remote_data_dir.as_deref(),
-            &format!("jsonbench/{files}m-{shredding}"),
+            &format!("jsonbench/v{LAYOUT_VERSION}/{files}m-{shredding}-rg{row_group_rows}"),
         )?;
         Ok(Self {
             data_url,
             files,
+            row_group_rows,
             shredding,
         })
     }
@@ -220,6 +284,7 @@ impl Benchmark for JsonBenchBenchmark {
         )
         .await?;
 
+        let row_group_rows = self.row_group_rows;
         let shredding = self.shredding.schema()?;
         // Parsing JSON is CPU bound, so convert one source file per core.
         let concurrency = get_available_parallelism().unwrap_or(1);
@@ -233,6 +298,7 @@ impl Benchmark for JsonBenchBenchmark {
                             &Self::source_path(number),
                             tmp_path,
                             shredding.as_ref(),
+                            row_group_rows,
                         )
                     })
                 })

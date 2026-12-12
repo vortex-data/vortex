@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow_array::RecordBatch;
 use arrow_select::concat::concat_batches;
@@ -52,7 +53,6 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
-use vortex::file::WriteStrategyBuilder;
 use vortex::layout::LayoutStrategy;
 use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex::layout::layouts::compressed::CompressingStrategy;
@@ -72,8 +72,6 @@ use crate::BenchmarkDataset;
 use crate::CompactionStrategy;
 use crate::Format;
 use crate::SESSION;
-use crate::jsonbench::Shredding;
-use crate::jsonbench::inferred::InferredWriter;
 use crate::utils::file::idempotent_async;
 use crate::utils::parquet::LOCAL_ROW_GROUP_ROWS;
 use crate::utils::parquet::has_current_layout;
@@ -257,15 +255,16 @@ pub async fn convert_parquet_file_to_vortex(
     output_path: &Path,
     compaction: CompactionStrategy,
 ) -> anyhow::Result<()> {
-    convert_file(parquet_path, output_path, compaction, false).await
+    convert_file(parquet_path, output_path, compaction, None).await
 }
 
 async fn convert_file(
     parquet_path: &Path,
     output_path: &Path,
     compaction: CompactionStrategy,
-    infer_variants: bool,
+    strategy: Option<Arc<dyn LayoutStrategy>>,
 ) -> anyhow::Result<()> {
+    let started = Instant::now();
     let mut file = File::open(parquet_path).await?;
     let metadata = ArrowReaderMetadata::load_async(&mut file, ArrowReaderOptions::new()).await?;
 
@@ -297,17 +296,23 @@ async fn convert_file(
         .open(output_path)
         .await?;
 
-    write_options_for(
-        compaction,
-        &dtype,
-        is_spatialbench(parquet_path),
-        infer_variants,
-    )
-    .write(
-        &mut output_file,
-        ArrayStreamExt::boxed(ArrayStreamAdapter::new(dtype, stream)),
-    )
-    .await?;
+    let options = match strategy {
+        Some(strategy) => SESSION.write_options().with_strategy(strategy),
+        None => write_options_for(compaction, &dtype, is_spatialbench(parquet_path)),
+    };
+    let summary = options
+        .write(
+            &mut output_file,
+            ArrayStreamExt::boxed(ArrayStreamAdapter::new(dtype, stream)),
+        )
+        .await?;
+    debug!(
+        file = %output_path.display(),
+        rows = summary.row_count(),
+        bytes = summary.size(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "Converted Parquet to Vortex"
+    );
 
     Ok(())
 }
@@ -326,7 +331,6 @@ fn write_options_for(
     compaction: CompactionStrategy,
     dtype: &DType,
     skip_binary_dict: bool,
-    infer_variants: bool,
 ) -> VortexWriteOptions {
     let binary_fields: Vec<_> = match dtype {
         DType::Struct(fields, _) if skip_binary_dict => fields
@@ -338,25 +342,15 @@ fn write_options_for(
             .collect(),
         _ => Vec::new(),
     };
-    if binary_fields.is_empty() && !infer_variants {
+    if binary_fields.is_empty() {
         return compaction.apply_options(SESSION.write_options());
     }
 
-    let mut builder = WriteStrategyBuilder::from_session(&SESSION);
-    if matches!(compaction, CompactionStrategy::Compact) {
-        builder = builder.with_btrblocks_builder(
-            BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact(),
-        );
-    }
+    let mut builder = compaction.strategy_builder();
     for name in binary_fields {
         builder = builder.with_field_writer(FieldPath::from_name(name), no_dict_layout());
     }
-    let strategy = builder.build();
-    SESSION.write_options().with_strategy(if infer_variants {
-        Arc::new(InferredWriter(strategy))
-    } else {
-        strategy
-    })
+    SESSION.write_options().with_strategy(builder.build())
 }
 
 /// A chunked + compressed layout that skips dictionary encoding for opaque `Binary` blobs.
@@ -378,7 +372,7 @@ pub async fn convert_parquet_directory_to_vortex(
     input_path: &Path,
     compaction: CompactionStrategy,
 ) -> anyhow::Result<()> {
-    convert_directory(input_path, compaction, false).await
+    convert_directory(input_path, compaction, None).await
 }
 
 /// Converts a benchmark's Parquet files using its dataset-specific Vortex settings.
@@ -387,20 +381,17 @@ pub async fn convert_benchmark_to_vortex(
     compaction: CompactionStrategy,
     dataset: &BenchmarkDataset,
 ) -> anyhow::Result<()> {
-    let infer_variants = matches!(
-        dataset,
-        BenchmarkDataset::JsonBench {
-            shredding: Shredding::Inferred,
-            ..
-        }
-    );
-    convert_directory(input_path, compaction, infer_variants).await
+    let strategy = match dataset {
+        BenchmarkDataset::JsonBench { shredding, .. } => shredding.write_strategy(compaction),
+        _ => None,
+    };
+    convert_directory(input_path, compaction, strategy).await
 }
 
 async fn convert_directory(
     input_path: &Path,
     compaction: CompactionStrategy,
-    infer_variants: bool,
+    strategy: Option<Arc<dyn LayoutStrategy>>,
 ) -> anyhow::Result<()> {
     let (format, dir_name) = match compaction {
         CompactionStrategy::Compact => (Format::VortexCompact, Format::VortexCompact.name()),
@@ -425,6 +416,7 @@ async fn convert_directory(
     let concurrency = calculate_concurrency();
     futures::stream::iter(iter)
         .map(|dir_entry| {
+            let strategy = strategy.clone();
             let filename = {
                 let mut temp = dir_entry.path();
                 temp.set_extension("");
@@ -440,7 +432,7 @@ async fn convert_directory(
                             "Processing file '{filename}' with {:?} strategy",
                             compaction
                         );
-                        convert_file(&parquet_file_path, &vtx_file, compaction, infer_variants)
+                        convert_file(&parquet_file_path, &vtx_file, compaction, strategy)
                             .await
                     })
                     .await
