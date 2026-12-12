@@ -15,14 +15,15 @@ use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
-use vortex_array::dtype::StructFields;
-use vortex_arrow::ArrowExportOptions;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
+use vortex_functions::variant_get::VariantPath;
+use vortex_functions::variant_get::VariantPathElement;
 use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 
+use super::visit_rows;
 use crate::ParquetVariant;
-use crate::ParquetVariantArrayExt;
 use crate::arrow::PrepareMode;
 use crate::arrow::prepare_variant_for_export_with_mode;
 
@@ -34,15 +35,15 @@ const DEFAULT_RESAMPLE_INTERVAL: u64 = 1_000_000;
 
 /// Shreds the object fields that a sample of the values has in common.
 ///
-/// The schema is inferred from a bounded prefix of unshredded rows. It shreds each object field that
-/// holds a string in every sampled row that has it, and that enough sampled rows have. A field
-/// that also holds values of other types is not shredded, and stays in the residual binary
-/// value.
+/// A bounded prefix selects fields with string values among non-null observations.
+/// Explicit overrides take priority over inference, including on later samples.
 ///
 /// Every [`with_resample_interval`](Self::with_resample_interval) unshredded rows, the writer
 /// re-samples to adapt to schema drift while keeping per-chunk overhead at zero.
 #[derive(Clone, Debug)]
 pub struct InferredShredding {
+    overrides: Option<DType>,
+    excluded: Vec<VariantPath>,
     max_sampled_rows: usize,
     max_depth: usize,
     max_fields: usize,
@@ -53,6 +54,8 @@ pub struct InferredShredding {
 impl Default for InferredShredding {
     fn default() -> Self {
         Self {
+            overrides: None,
+            excluded: Vec::new(),
             max_sampled_rows: 1024,
             max_depth: 4,
             max_fields: 64,
@@ -63,6 +66,35 @@ impl Default for InferredShredding {
 }
 
 impl InferredShredding {
+    /// Pins leaves of a shredding schema and infers their siblings, recursively.
+    /// Explicit leaves count towards the field budget and are always kept, even when
+    /// absent from the sample or excluded from inference.
+    ///
+    /// Pass the same [`DType`] as for [`vortex_functions::variant_shred::FixedShredding`].
+    /// For example, pin the event kind and leave the record payload in residual storage.
+    ///
+    /// ```
+    /// use vortex_array::dtype::{DType, Nullability::Nullable};
+    /// use vortex_functions::variant_get::VariantPath;
+    /// use vortex_parquet_variant::InferredShredding;
+    ///
+    /// let schema = DType::struct_([("kind", DType::Utf8(Nullable))], Nullable);
+    /// let policy = InferredShredding::default()
+    ///     .with_overrides(schema)
+    ///     .with_excluded_paths([VariantPath::new(["commit".into(), "record".into()])]);
+    /// ```
+    pub fn with_overrides(mut self, schema: DType) -> Self {
+        self.overrides = Some(schema);
+        self
+    }
+
+    /// Skips the named paths and their descendants during inference. Paths are relative
+    /// to the Variant value and must consist of object field names.
+    pub fn with_excluded_paths(mut self, paths: impl IntoIterator<Item = VariantPath>) -> Self {
+        self.excluded = paths.into_iter().collect();
+        self
+    }
+
     /// Requests up to `rows` unshredded rows from the writer. The default is 1024.
     pub fn with_max_sampled_rows(mut self, rows: usize) -> Self {
         self.max_sampled_rows = rows.max(1);
@@ -75,7 +107,7 @@ impl InferredShredding {
         self
     }
 
-    /// Shreds at most `fields` fields, those in the most sampled rows. The default is 64.
+    /// Targets `fields` leaves, preferring frequent fields. The default is 64.
     pub fn with_max_fields(mut self, fields: usize) -> Self {
         self.max_fields = fields;
         self
@@ -126,11 +158,23 @@ impl InferredShredding {
         let sample = array.slice(0..array.len().min(self.max_sampled_rows))?;
         let mut chunks = Vec::new();
         collect_shreddable_chunks(sample, &mut chunks, ctx)?;
-        if chunks.is_empty() {
-            return Ok(None);
+        if let Some(schema) = &self.overrides {
+            super::shredding_type(schema)?;
         }
 
         let mut root = Node::default();
+        // Seed exclusions before visiting the sample so dynamic keys in skipped objects
+        // cannot use up the node budget for other fields.
+        for path in &self.excluded {
+            let mut node = &mut root;
+            for part in path.elements() {
+                let VariantPathElement::Field(name) = part else {
+                    vortex_bail!("expected object field names in excluded Variant path {path}");
+                };
+                node = node.fields.entry(name.as_ref().to_owned()).or_default();
+            }
+            node.excluded = true;
+        }
         let mut sampled = 0usize;
         let mut remaining_nodes = MAX_TRACKED_NODES;
         for chunk in chunks {
@@ -140,20 +184,10 @@ impl InferredShredding {
                 PrepareMode::ExportShredded,
                 ctx,
             )?;
-            let variants = storage
-                .as_::<ParquetVariant>()
-                .to_arrow(&ArrowExportOptions::default(), ctx)?;
-            for idx in 0..variants.len() {
-                if variants.is_valid(idx) {
-                    sampled += 1;
-                    root.observe(
-                        &variants.try_value(idx)?,
-                        0,
-                        self.max_depth,
-                        &mut remaining_nodes,
-                    )?;
-                }
-            }
+            visit_rows(&storage.as_::<ParquetVariant>(), ctx, |_, value| {
+                sampled += 1;
+                root.observe(&value, 0, self.max_depth, &mut remaining_nodes)
+            })?;
         }
 
         let percent = self.min_presence_percent;
@@ -161,51 +195,84 @@ impl InferredShredding {
         let mut fields = Vec::new();
         root.collect(&mut Vec::new(), min_rows.max(1), &mut fields);
 
-        // The fields in the most rows, and of those the ones that sort first.
-        fields.sort_by(|(left_path, left), (right_path, right)| {
-            right.cmp(left).then_with(|| left_path.cmp(right_path))
+        // Prefer shorter values when coverage ties, then break ties deterministically.
+        fields.sort_by(|a, b| {
+            b.1.rows
+                .cmp(&a.1.rows)
+                .then_with(|| a.1.bytes.cmp(&b.1.bytes))
+                .then_with(|| a.0.cmp(&b.0))
         });
-        fields.truncate(self.max_fields);
-        if fields.is_empty() {
-            return Ok(None);
+        let mut selected = Selected::default();
+        let pinned = self
+            .overrides
+            .as_ref()
+            .map_or(0, |dtype| selected.pin(dtype));
+        let mut remaining = self.max_fields.saturating_sub(pinned);
+        for (path, candidate) in fields {
+            if remaining == 0 {
+                break;
+            }
+            if selected.insert(&path, candidate.dtype.clone()) {
+                remaining -= 1;
+            }
         }
-
-        let mut shredded = Shredded::default();
-        for (path, _) in fields {
-            shredded.insert(&path);
-        }
-        Ok(Some(shredded.dtype()))
+        Ok(selected.dtype())
     }
 }
 
-/// The tree of the fields to shred, which becomes the schema.
 #[derive(Default)]
-struct Shredded {
-    /// The fields of the object at this path. A path without fields is a string.
-    fields: BTreeMap<String, Shredded>,
+struct Selected {
+    leaf: Option<DType>,
+    fields: BTreeMap<String, Selected>,
 }
 
-impl Shredded {
-    fn insert(&mut self, path: &[String]) {
-        if let Some((name, rest)) = path.split_first() {
-            self.fields.entry(name.clone()).or_default().insert(rest);
+impl Selected {
+    fn pin(&mut self, dtype: &DType) -> usize {
+        if let DType::Struct(fields, _) = dtype {
+            return fields
+                .names()
+                .iter()
+                .zip(fields.field_dtypes())
+                .map(|(name, dtype)| {
+                    self.fields
+                        .entry(name.as_ref().to_owned())
+                        .or_default()
+                        .pin(dtype)
+                })
+                .sum();
         }
+        self.leaf = Some(dtype.clone());
+        1
     }
 
-    /// A field is only shredded if no sampled row holds an object at it, so a path with fields
-    /// is never a string as well.
-    fn dtype(&self) -> DType {
-        if self.fields.is_empty() {
-            return DType::Utf8(Nullability::Nullable);
+    fn insert(&mut self, path: &[String], dtype: DType) -> bool {
+        if self.leaf.is_some() {
+            return false;
         }
-        DType::Struct(
-            StructFields::from_iter(
-                self.fields
-                    .iter()
-                    .map(|(name, field)| (name.as_str(), field.dtype())),
-            ),
+        if let Some((name, rest)) = path.split_first() {
+            return self
+                .fields
+                .entry(name.clone())
+                .or_default()
+                .insert(rest, dtype);
+        }
+        if !self.fields.is_empty() {
+            return false;
+        }
+        self.leaf = Some(dtype);
+        true
+    }
+
+    fn dtype(self) -> Option<DType> {
+        if self.fields.is_empty() {
+            return self.leaf;
+        }
+        Some(DType::struct_(
+            self.fields
+                .into_iter()
+                .filter_map(|(name, child)| child.dtype().map(|dtype| (name, dtype))),
             Nullability::Nullable,
-        )
+        ))
     }
 }
 
@@ -224,6 +291,7 @@ fn collect_shreddable_chunks(
         return Ok(());
     }
     let variant = array.execute::<VariantArray>(ctx)?;
+    let variant = VariantShred::resolve_storage(variant, ctx)?;
     if variant.shredded().is_none()
         && VariantShred::can_shred(variant.core_storage(), ctx.session())
     {
@@ -232,11 +300,17 @@ fn collect_shreddable_chunks(
     Ok(())
 }
 
+struct Candidate {
+    dtype: DType,
+    rows: usize,
+    bytes: usize,
+}
+
 /// What the sampled rows hold at one path.
 #[derive(Default)]
 struct Node {
-    /// How many rows hold a string.
-    strings: usize,
+    excluded: bool,
+    scalar: Option<Candidate>,
     /// How many rows hold an object.
     objects: usize,
     /// How many rows hold a value of any other non-null type.
@@ -253,10 +327,12 @@ impl Node {
         max_depth: usize,
         remaining_nodes: &mut usize,
     ) -> VortexResult<()> {
+        if self.excluded {
+            return Ok(());
+        }
         match variant {
             // A Variant null is in no typed column, and fits beside any.
             PqVariant::Null => {}
-            PqVariant::String(_) | PqVariant::ShortString(_) => self.strings += 1,
             PqVariant::Object(object) => {
                 self.objects += 1;
                 if depth < max_depth {
@@ -276,28 +352,48 @@ impl Node {
                     }
                 }
             }
-            _ => self.others += 1,
+            other => {
+                let nullable = Nullability::Nullable;
+                let (dtype, bytes) = match other {
+                    PqVariant::String(s) => (DType::Utf8(nullable), s.len()),
+                    PqVariant::ShortString(s) => (DType::Utf8(nullable), s.as_str().len()),
+                    _ => {
+                        self.others += 1;
+                        return Ok(());
+                    }
+                };
+                let scalar = self.scalar.get_or_insert_with(|| Candidate {
+                    dtype: dtype.clone(),
+                    rows: 0,
+                    bytes: 0,
+                });
+                if scalar.dtype == dtype {
+                    scalar.rows += 1;
+                    scalar.bytes = scalar.bytes.saturating_add(bytes);
+                } else {
+                    self.others += 1;
+                }
+            }
         }
         Ok(())
     }
 
-    /// Appends the fields to shred under this path, each with the number of rows that have it.
-    fn collect(
-        &self,
+    fn collect<'a>(
+        &'a self,
         path: &mut Vec<String>,
         min_rows: usize,
-        fields: &mut Vec<(Vec<String>, usize)>,
+        fields: &mut Vec<(Vec<String>, &'a Candidate)>,
     ) {
-        // A path that holds a string in every row that has it. The root is not a field.
-        if !path.is_empty() && self.objects == 0 && self.others == 0 && self.strings >= min_rows {
-            fields.push((path.clone(), self.strings));
+        if self.others != 0 {
             return;
         }
-
-        // Only descend into objects when no sampled row at this path holds a scalar or list;
-        // otherwise shredding this path as a struct would force those non-object rows into the
-        // residual and mark the chunk incomplete.
-        if self.strings == 0 && self.others == 0 && self.objects >= min_rows {
+        if let Some(scalar) = &self.scalar {
+            if !path.is_empty() && self.objects == 0 && scalar.rows >= min_rows {
+                fields.push((path.clone(), scalar));
+            }
+            return;
+        }
+        if self.objects >= min_rows {
             for (name, field) in &self.fields {
                 path.push(name.clone());
                 field.collect(path, min_rows, fields);
