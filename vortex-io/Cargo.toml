@@ -41,6 +41,9 @@ vortex-metrics = { workspace = true }
 vortex-session = { workspace = true }
 vortex-utils = { workspace = true, features = ["dashmap"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 custom-labels = { workspace = true }
 

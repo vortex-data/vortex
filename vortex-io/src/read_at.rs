@@ -53,8 +53,47 @@ impl ReadAtRequest {
     }
 }
 
+/// A coalesced physical read request together with its target sub-ranges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoalescedReadAtRequest {
+    /// Physical read request covering all `sub_ranges`.
+    pub request: ReadAtRequest,
+    /// Target sub-ranges within `request`, ordered by `offset`.
+    pub sub_ranges: Arc<[ReadAtRequest]>,
+}
+
+impl CoalescedReadAtRequest {
+    /// Creates an uncoalesced request for a single range.
+    pub fn single(request: ReadAtRequest) -> Self {
+        Self {
+            request,
+            sub_ranges: Arc::from([]),
+        }
+    }
+
+    /// Creates a coalesced request spanning `request` with the given target `sub_ranges`.
+    pub fn coalesced(request: ReadAtRequest, sub_ranges: Arc<[ReadAtRequest]>) -> Self {
+        Self {
+            request,
+            sub_ranges,
+        }
+    }
+}
+
+/// Result of a single physical request in [`VortexReadAt::read_coalesced`].
+pub enum CoalescedReadResult {
+    /// A single contiguous buffer covering the full physical `request`, to be sliced by the caller.
+    Single(BufferHandle),
+    /// Per-sub-range results in the same order as `sub_ranges`.
+    Scattered(Vec<VortexResult<BufferHandle>>),
+}
+
 /// A stream of positional read results, yielded as each request completes.
 pub type ReadAtStream = BoxStream<'static, (ReadAtRequest, VortexResult<BufferHandle>)>;
+
+/// A stream of coalesced read results, yielded as each physical request completes.
+pub type CoalescedReadAtStream =
+    BoxStream<'static, (ReadAtRequest, VortexResult<CoalescedReadResult>)>;
 
 impl CoalesceConfig {
     /// Creates a new coalesce configuration.
@@ -137,6 +176,16 @@ pub trait VortexReadAt: Send + Sync + 'static {
             .buffer_unordered(self.concurrency().max(1))
             .boxed()
     }
+
+    /// Request multiple physical reads that may each scatter into target sub-ranges.
+    ///
+    /// Defaults to [`VortexReadAt::read_ranges`], returning [`CoalescedReadResult::Single`].
+    fn read_coalesced(&self, requests: Arc<[CoalescedReadAtRequest]>) -> CoalescedReadAtStream {
+        let flat: Arc<[ReadAtRequest]> = requests.iter().map(|r| r.request).collect();
+        self.read_ranges(flat)
+            .map(|(req, result)| (req, result.map(CoalescedReadResult::Single)))
+            .boxed()
+    }
 }
 
 impl VortexReadAt for Arc<dyn VortexReadAt> {
@@ -168,6 +217,10 @@ impl VortexReadAt for Arc<dyn VortexReadAt> {
     fn read_ranges(&self, requests: Arc<[ReadAtRequest]>) -> ReadAtStream {
         self.as_ref().read_ranges(requests)
     }
+
+    fn read_coalesced(&self, requests: Arc<[CoalescedReadAtRequest]>) -> CoalescedReadAtStream {
+        self.as_ref().read_coalesced(requests)
+    }
 }
 
 impl<R: VortexReadAt> VortexReadAt for Arc<R> {
@@ -198,6 +251,10 @@ impl<R: VortexReadAt> VortexReadAt for Arc<R> {
 
     fn read_ranges(&self, requests: Arc<[ReadAtRequest]>) -> ReadAtStream {
         self.as_ref().read_ranges(requests)
+    }
+
+    fn read_coalesced(&self, requests: Arc<[CoalescedReadAtRequest]>) -> CoalescedReadAtStream {
+        self.as_ref().read_coalesced(requests)
     }
 }
 
@@ -380,6 +437,22 @@ impl<T: VortexReadAt + Clone> VortexReadAt for InstrumentedReadAt<T> {
         let start = Instant::now();
         self.read
             .read_ranges(requests)
+            .map(move |(request, result)| {
+                durations.update(start.elapsed());
+                sizes.update(request.length as f64);
+                total_size.add(request.length as u64);
+                (request, result)
+            })
+            .boxed()
+    }
+
+    fn read_coalesced(&self, requests: Arc<[CoalescedReadAtRequest]>) -> CoalescedReadAtStream {
+        let durations = self.metrics.durations.clone();
+        let sizes = self.metrics.sizes.clone();
+        let total_size = self.metrics.total_size.clone();
+        let start = Instant::now();
+        self.read
+            .read_coalesced(requests)
             .map(move |(request, result)| {
                 durations.update(start.elapsed());
                 sizes.update(request.length as f64);
