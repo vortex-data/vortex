@@ -244,8 +244,10 @@ impl StatsSetRef<'_> {
     /// For arrays with device-resident buffers, returns `None` unless the requested statistic
     /// is already cached as exact.
     pub fn compute_stat(&self, stat: Stat, ctx: &mut ExecutionCtx) -> VortexResult<Option<Scalar>> {
-        // If it's already computed and exact, we can return it.
-        if let Precision::Exact(s) = self.get(stat) {
+        // If it's already computed and exact, we can return it unless ignoring cached stats.
+        if !ctx.ignore_stats()
+            && let Precision::Exact(s) = self.get(stat)
+        {
             return Ok(Some(s));
         }
 
@@ -344,10 +346,12 @@ impl StatsSetRef<'_> {
 
     /// Like [`Self::compute_as`], but reads a cached exact value without building a [`Scalar`].
     fn compute_bool(&self, stat: Stat, ctx: &mut ExecutionCtx) -> Option<bool> {
-        // Bind the cached value first, so the read lock is released before any computation.
-        let cached = self.array_stats.read(|stats| stats.get_bool(stat));
-        if let Precision::Exact(value) = cached {
-            return Some(value);
+        if !ctx.ignore_stats() {
+            // Bind the cached value first, so the read lock is released before any computation.
+            let cached = self.array_stats.read(|stats| stats.get_bool(stat));
+            if let Precision::Exact(value) = cached {
+                return Some(value);
+            }
         }
 
         self.compute_as(stat, ctx)
@@ -355,10 +359,12 @@ impl StatsSetRef<'_> {
 
     /// Like [`Self::compute_as`], but reads a cached exact value without building a [`Scalar`].
     fn compute_usize(&self, stat: Stat, ctx: &mut ExecutionCtx) -> Option<usize> {
-        // Bind the cached value first, so the read lock is released before any computation.
-        let cached = self.array_stats.read(|stats| stats.get_usize(stat));
-        if let Precision::Exact(value) = cached {
-            return Some(value);
+        if !ctx.ignore_stats() {
+            // Bind the cached value first, so the read lock is released before any computation.
+            let cached = self.array_stats.read(|stats| stats.get_usize(stat));
+            if let Precision::Exact(value) = cached {
+                return Some(value);
+            }
         }
 
         self.compute_as(stat, ctx)

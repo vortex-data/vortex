@@ -84,14 +84,18 @@ fn is_sorted_impl(array: &ArrayRef, strict: bool, ctx: &mut ExecutionCtx) -> Vor
     }
 
     // Short-circuit using cached array statistics.
-    if let Precision::Exact(value) = array.statistics().get_as::<bool>(stat) {
+    if !ctx.ignore_stats()
+        && let Precision::Exact(value) = array.statistics().get_as::<bool>(stat)
+    {
         return Ok(value);
     }
 
     // Arrays of the null dtype hold only nulls, so they are sorted, but not strict sorted.
     if matches!(array.dtype(), DType::Null) {
         let result = !strict;
-        cache_is_sorted(array, strict, result);
+        if !ctx.ignore_stats() {
+            cache_is_sorted(array, strict, result);
+        }
         return Ok(result);
     }
 
@@ -120,7 +124,9 @@ fn is_sorted_impl(array: &ArrayRef, strict: bool, ctx: &mut ExecutionCtx) -> Vor
     let result = result_scalar.as_bool().value().unwrap_or(false);
 
     // Cache the computed result as statistics.
-    cache_is_sorted(array, strict, result);
+    if !ctx.ignore_stats() {
+        cache_is_sorted(array, strict, result);
+    }
 
     Ok(result)
 }
@@ -132,6 +138,10 @@ fn batch_is_sorted(
     strict: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<bool>> {
+    if ctx.ignore_stats() {
+        return Ok(None);
+    }
+
     let stat = if strict {
         Stat::IsStrictSorted
     } else {
@@ -1160,6 +1170,41 @@ mod tests {
                 .compute_as::<bool>(Stat::IsStrictSorted, &mut ctx),
             Some(expected_strict_sorted)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn without_stats_ignores_forged_sortedness_stats() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let unsorted = buffer![3u32, 1, 2].into_array();
+        unsorted
+            .statistics()
+            .set(Stat::IsSorted, Precision::exact(true));
+        unsorted
+            .statistics()
+            .set(Stat::IsStrictSorted, Precision::exact(true));
+
+        assert!(is_strict_sorted(&unsorted, &mut ctx)?);
+        assert!(!ctx.without_stats(|ctx| is_sorted(&unsorted, ctx))?);
+        assert!(!ctx.without_stats(|ctx| is_strict_sorted(&unsorted, ctx))?);
+
+        // Forged stats on nested chunks must also be ignored.
+        let chunked = ChunkedArray::try_new(
+            vec![unsorted, buffer![4u32, 5].into_array()],
+            DType::Primitive(PType::U32, Nullability::NonNullable),
+        )?
+        .into_array();
+        chunked
+            .statistics()
+            .set(Stat::IsStrictSorted, Precision::exact(true));
+        assert!(!ctx.without_stats(|ctx| is_strict_sorted(&chunked, ctx))?);
+
+        // Checking without stats must not populate statistics on a clean array.
+        let clean = buffer![1u32, 2, 3].into_array();
+        assert!(ctx.without_stats(|ctx| is_strict_sorted(&clean, ctx))?);
+        assert!(clean.statistics().to_owned().is_empty());
+
         Ok(())
     }
 }
