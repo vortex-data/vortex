@@ -109,6 +109,12 @@ fn coalesce_then_compress(
     )
 }
 
+/// A field can replace its entire writer or just customize the table's Variant policy.
+enum FieldWriter {
+    Layout(Arc<dyn LayoutStrategy>),
+    Variant(Arc<dyn VariantShreddingPolicy>),
+}
+
 /// Build a new [writer strategy](LayoutStrategy) to compress and reorganize chunks of a Vortex
 /// file.
 ///
@@ -127,7 +133,7 @@ pub struct WriteStrategyBuilder {
     data_block_target_bytes: Option<u64>,
     dict_max_bytes: usize,
     column_buffer_bytes: u64,
-    field_writers: HashMap<FieldPath, Arc<dyn LayoutStrategy>>,
+    field_writers: HashMap<FieldPath, FieldWriter>,
     flat_strategy: Option<Arc<dyn LayoutStrategy>>,
     probe_compressor: Option<Arc<dyn CompressorPlugin>>,
     /// Whether to write list fields using [`ListLayoutStrategy`].
@@ -182,6 +188,40 @@ impl WriteStrategyBuilder {
         self
     }
 
+    /// Overrides the default shredding policy beneath a named field in the table.
+    /// The table dispatcher resolves the column before sampling. A policy sees only that
+    /// column's values, so its schema is relative to each document. Other columns keep the
+    /// default policy. Compression and layout settings are inherited from this builder.
+    ///
+    /// ```
+    /// use vortex_array::dtype::{DType, Nullability::Nullable};
+    /// use vortex_array::field_path;
+    /// use vortex_file::WriteStrategyBuilder;
+    /// use vortex_functions::variant_shred::FixedShredding;
+    /// # use vortex_session::VortexSession;
+    /// # fn example(session: &VortexSession) {
+    /// let schema = DType::struct_([("kind", DType::Utf8(Nullable))], Nullable);
+    /// let strategy = WriteStrategyBuilder::from_session(session)
+    ///     .with_variant_shredding_for(field_path!(event.payload), FixedShredding::new(schema))
+    ///     .build();
+    /// # }
+    /// ```
+    ///
+    /// Like [`Self::with_field_writer`], this replaces a previous override at the same path.
+    ///
+    /// # Panics
+    ///
+    /// Building panics on empty paths or when one override is an ancestor of another.
+    pub fn with_variant_shredding_for(
+        mut self,
+        field: impl Into<FieldPath>,
+        policy: impl VariantShreddingPolicy,
+    ) -> Self {
+        self.field_writers
+            .insert(field.into(), FieldWriter::Variant(Arc::new(policy)));
+        self
+    }
+
     /// Override the row block size used for row repartitioning and zoned statistics.
     ///
     /// Larger blocks reduce footer/statistics overhead. Smaller blocks can improve pruning and
@@ -230,7 +270,8 @@ impl WriteStrategyBuilder {
         field: impl Into<FieldPath>,
         writer: Arc<dyn LayoutStrategy>,
     ) -> Self {
-        self.field_writers.insert(field.into(), writer);
+        self.field_writers
+            .insert(field.into(), FieldWriter::Layout(writer));
         self
     }
 
@@ -355,10 +396,7 @@ impl WriteStrategyBuilder {
         // 0. start with splitting columns
         let validity_strategy = CollectStrategy::new(compress_then_flat.clone());
 
-        // Take any field overrides from the builder and apply them to the final strategy.
-        let mut table_strategy =
-            TableStrategy::new(Arc::new(validity_strategy), Arc::new(constant))
-                .with_field_writers(self.field_writers);
+        let mut table_strategy = TableStrategy::new(Arc::new(validity_strategy), Arc::new(constant));
 
         if let Some(policy) = self.variant_shredding {
             table_strategy = table_strategy.with_variant_shredding(policy);
@@ -389,6 +427,17 @@ impl WriteStrategyBuilder {
             );
         }
 
+        for (path, field) in self.field_writers {
+            let writer: Arc<dyn LayoutStrategy> = match field {
+                FieldWriter::Layout(writer) => writer,
+                FieldWriter::Variant(policy) => Arc::new(
+                    table_strategy
+                        .child_dispatcher()
+                        .with_variant_shredding(policy),
+                ),
+            };
+            table_strategy = table_strategy.with_field_writer(path, writer);
+        }
         Arc::new(table_strategy)
     }
 }
