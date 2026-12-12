@@ -69,6 +69,7 @@ members = [
     "encodings/elias-fano",
     # Extensions
     "vortex-extensions/vortex-enum",
+    "vortex-extensions/vortex-file-ref",
     "vortex-extensions/vortex-json",
     "vortex-extensions/vortex-spatial",
     "vortex-extensions/vortex-tensor",
