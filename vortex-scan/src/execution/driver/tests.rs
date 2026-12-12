@@ -302,6 +302,7 @@ fn gated_chunked_builder(
 #[rstest]
 fn concurrency_bounds_chunks_in_flight_in_total(
     #[values(1, 2)] concurrency: usize,
+    #[values(false, true)] ordered: bool,
 ) -> VortexResult<()> {
     let runtime = Arc::new(ControlledRuntime::default());
     let mut pool = LocalPool::new();
@@ -313,15 +314,16 @@ fn concurrency_bounds_chunks_in_flight_in_total(
         Arc::clone(&segments),
         &vec![MAX_ROWS_PER_CHUNK; chunks],
     )?;
-    let driver = ScanDriver::new(runtime.handle(), concurrency, true);
+    let driver = ScanDriver::new(runtime.handle(), concurrency, ordered);
     let prepared = builder.prepare()?;
     let scan = pool
         .spawner()
         .spawn_local_with_handle(driver.run_prepared(prepared, Ok).try_collect::<Vec<_>>())
         .map_err(|err| vortex_err!("spawn scan: {err}"))?;
 
-    // Release one read at a time (alternating newest and oldest) so each freed slot must be
-    // refilled immediately, even when a later read finishes before an earlier in-flight read.
+    // Unordered scans refill a freed slot immediately even when a later read finishes before an
+    // earlier in-flight read; ordered scans hold completed later chunks in their `concurrency`
+    // buffer to bound memory until the oldest chunk finishes.
     for completed in 0..chunks {
         runtime.run_until_stalled(&mut pool);
         let expected_started = (completed + concurrency).min(chunks);
@@ -329,7 +331,7 @@ fn concurrency_bounds_chunks_in_flight_in_total(
         assert_eq!(segments.started(), expected_started);
         assert_eq!(segments.pending_count(), expected_pending);
         assert_eq!(segments.peak(), concurrency);
-        if completed % 2 == 0 {
+        if !ordered && completed % 2 == 0 {
             segments.complete_newest();
         } else {
             segments.complete(1);
@@ -571,14 +573,86 @@ async fn run_reports_preparation_error_as_first_stream_item() -> VortexResult<()
 
 #[tokio::test]
 async fn huge_row_count_plans_chunks_lazily() -> VortexResult<()> {
-    let builder = rows_builder(u64::MAX);
-    let handle = builder.session().handle();
-    let batch = ScanDriver::new(handle, 1, false)
-        .run(builder)
-        .next()
-        .await
-        .transpose()?
-        .ok_or_else(|| vortex_err!("expected first chunk"))?;
-    assert_eq!(batch.len(), MAX_ROWS_PER_CHUNK);
+    for ordered in [false, true] {
+        let builder = rows_builder(u64::MAX);
+        let handle = builder.session().handle();
+        let batch = ScanDriver::new(handle, 1, ordered)
+            .run(builder)
+            .next()
+            .await
+            .transpose()?
+            .ok_or_else(|| vortex_err!("expected first chunk for ordered={ordered}"))?;
+        assert_eq!(batch.len(), MAX_ROWS_PER_CHUNK);
+    }
+    Ok(())
+}
+
+/// Ordered scans stream completed prefix chunks before later chunks finish I/O and bound
+/// buffered chunks behind a stalled prefix to `concurrency`.
+#[test]
+fn ordered_scan_streams_and_bounds_buffer_to_concurrency() -> VortexResult<()> {
+    let mut pool = LocalPool::new();
+    let runtime = Arc::new(ControlledRuntime::default());
+    let segments = Arc::new(GatedSegments::default());
+    let builder = gated_chunked_builder(
+        runtime.handle(),
+        Arc::clone(&segments),
+        &[
+            MAX_ROWS_PER_CHUNK,
+            MAX_ROWS_PER_CHUNK,
+            MAX_ROWS_PER_CHUNK / 2,
+        ],
+    )?;
+    let mut stream =
+        ScanDriver::new(runtime.handle(), 2, true).run_prepared(builder.prepare()?, Ok);
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let consumer = {
+        let delivered = Arc::clone(&delivered);
+        pool.spawner()
+            .spawn_local_with_handle(async move {
+                while let Some(batch) = stream.try_next().await? {
+                    delivered.lock().push(batch.len());
+                }
+                VortexResult::Ok(())
+            })
+            .map_err(|err| vortex_err!("spawn consumer: {err}"))?
+    };
+
+    runtime.run_until_stalled(&mut pool);
+    assert_eq!(segments.started(), 2);
+    assert_eq!(segments.pending_count(), 2);
+    assert!(delivered.lock().is_empty());
+
+    // Completing chunk 1 while chunk 0 is still blocked must NOT start chunk 2 (bounded to 2).
+    segments.complete_segment(SegmentId::from(1));
+    runtime.run_until_stalled(&mut pool);
+    assert_eq!(segments.started(), 2);
+    assert_eq!(segments.pending_count(), 1);
+    assert!(delivered.lock().is_empty());
+
+    // Completing chunk 0 delivers chunks 0 and 1 immediately while chunk 2 starts and is still
+    // blocked on I/O.
+    segments.complete_segment(SegmentId::from(0));
+    runtime.run_until_stalled(&mut pool);
+    assert_eq!(
+        *delivered.lock(),
+        vec![MAX_ROWS_PER_CHUNK, MAX_ROWS_PER_CHUNK]
+    );
+    assert_eq!(segments.started(), 3);
+    assert_eq!(segments.pending_count(), 1);
+
+    segments.complete_segment(SegmentId::from(2));
+    runtime.run_until_stalled(&mut pool);
+    consumer
+        .now_or_never()
+        .ok_or_else(|| vortex_err!("consumer did not finish after all reads completed"))??;
+    assert_eq!(
+        *delivered.lock(),
+        vec![
+            MAX_ROWS_PER_CHUNK,
+            MAX_ROWS_PER_CHUNK,
+            MAX_ROWS_PER_CHUNK / 2,
+        ]
+    );
     Ok(())
 }

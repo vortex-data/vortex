@@ -17,6 +17,7 @@ use std::task::Poll;
 
 use async_lock::Semaphore;
 use async_lock::SemaphoreGuardArc;
+use futures::FutureExt;
 use futures::SinkExt;
 use futures::StreamExt;
 use futures::TryStreamExt;
@@ -69,8 +70,9 @@ impl ChunkBudget {
 impl ScanDriver {
     /// A driver spawning on `handle`, with at most `concurrency` chunks in flight at once, whatever
     /// the machine's core count. If `concurrency` is zero, chunks run inline on the root run,
-    /// which interleaves every chunk's reads. When `ordered`, the driver holds batches until the
-    /// scan is done and yields them in row order.
+    /// which interleaves every chunk's reads. When `ordered`, the driver yields batches in row
+    /// order, streaming completed chunks as earlier ones finish (with `concurrency == 0`, inline
+    /// batches are collected and sorted once the run finishes).
     pub fn new(handle: Handle, concurrency: usize, ordered: bool) -> Self {
         Self {
             handle,
@@ -148,49 +150,75 @@ impl ScanDriver {
         let slots = self
             .budget
             .map(|budget| (Arc::new(Semaphore::new(1)), budget.slots));
-        let batches = run_stream(self.handle, root, scope, io, map_fn, inline)
-            .map_ok(move |yielded| match yielded {
-                Yielded::Batch(start, batch) => {
-                    stream::once(future::ready(Ok((start, batch)))).boxed()
-                }
-                Yielded::Spawn(scope, chunk) => {
-                    let (handle, io, map_fn) = (
-                        chunk_handle.clone(),
-                        Arc::clone(&chunk_io),
-                        Arc::clone(&chunk_map),
-                    );
-                    let Some((own, shared)) = slots.clone() else {
-                        return chunk_stream(&handle, chunk, scope, io, map_fn);
-                    };
-                    stream::once(async move {
-                        let slot = acquire_slot(own, shared).await;
-                        chunk_stream(&handle, chunk, scope, io, map_fn).map(move |batch| {
-                            let _ = &slot;
-                            batch
+        let yielded_streams =
+            run_stream(self.handle, root, scope, io, map_fn, inline).map_ok(move |yielded| {
+                match yielded {
+                    Yielded::Batch(start, batch) => {
+                        stream::once(future::ready(Ok((start, batch)))).boxed()
+                    }
+                    Yielded::Spawn(scope, chunk) => {
+                        let (handle, io, map_fn) = (
+                            chunk_handle.clone(),
+                            Arc::clone(&chunk_io),
+                            Arc::clone(&chunk_map),
+                        );
+                        let Some((own, shared)) = slots.clone() else {
+                            return chunk_stream(&handle, chunk, scope, io, map_fn);
+                        };
+                        stream::once(async move {
+                            let slot = acquire_slot(own, shared).await;
+                            chunk_stream(&handle, chunk, scope, io, map_fn).map(move |batch| {
+                                let _ = &slot;
+                                batch
+                            })
                         })
-                    })
-                    .flatten()
-                    .boxed()
+                        .flatten()
+                        .boxed()
+                    }
                 }
-            })
-            .try_flatten_unordered(in_flight);
+            });
+        let batches: BoxStream<'static, VortexResult<A>> = if self.ordered && !inline {
+            // ChunkPlanner emits chunks in strictly ascending row order. Collecting each chunk's
+            // sub-batches and buffering up to `in_flight` chunks with `try_buffered` streams
+            // results in row order with O(concurrency) memory.
+            yielded_streams
+                .map_ok(|chunk| {
+                    async move {
+                        let mut chunk_batches: Vec<(u64, A)> = chunk.try_collect().await?;
+                        // Sub-batches within a single chunk can finish out of order.
+                        chunk_batches.sort_by_key(|(start, _)| *start);
+                        VortexResult::Ok(stream::iter(
+                            chunk_batches.into_iter().map(|(_, batch)| Ok(batch)),
+                        ))
+                    }
+                    .boxed()
+                })
+                .try_buffered(in_flight)
+                .try_flatten()
+                .boxed()
+        } else {
+            let batches = yielded_streams.try_flatten_unordered(in_flight);
+            if !self.ordered {
+                batches.map_ok(|(_, batch)| batch).boxed()
+            } else {
+                stream::once(async move {
+                    let mut held: Vec<(u64, A)> = batches.try_collect().await?;
+                    // Inline chunks interleave reads on one run and can finish out of order.
+                    held.sort_by_key(|(start, _)| *start);
+                    VortexResult::Ok(stream::iter(held.into_iter().map(|(_, batch)| Ok(batch))))
+                })
+                .try_flatten()
+                .boxed()
+            }
+        };
         // The prepared scan holds the file's shared cache: keep it until the stream ends, so
         // scans of the file that start meanwhile find it.
-        let batches = batches.chain(stream::poll_fn(move |_| {
-            let _ = &scan;
-            Poll::Ready(None)
-        }));
-        if !self.ordered {
-            return batches.map_ok(|(_, batch)| batch).boxed();
-        }
-        stream::once(async move {
-            let mut held: Vec<(u64, A)> = batches.try_collect().await?;
-            // Morsels finish in whatever order their reads arrive.
-            held.sort_by_key(|(start, _)| *start);
-            VortexResult::Ok(stream::iter(held.into_iter().map(|(_, batch)| Ok(batch))))
-        })
-        .try_flatten()
-        .boxed()
+        batches
+            .chain(stream::poll_fn(move |_| {
+                let _ = &scan;
+                Poll::Ready(None)
+            }))
+            .boxed()
     }
 }
 
