@@ -38,9 +38,10 @@ pub fn referenced_field_paths(expr: &BoundExpression) -> VortexResult<FieldPathS
 /// from its last element.
 ///
 /// Narrowing is only sound through `GetItem` (a genuine field access) and `Select` (a genuine
-/// column projection). Any other function is opaque—we cannot assume it preserves a field's
-/// provenance—so its children conservatively re-request the whole scope, which is what keeps an
-/// expression like `f($).x` reading every field of `$` rather than just `x`.
+/// column projection, whose output keeps its child's validity). Any other function is opaque—we
+/// cannot assume it preserves a field's provenance—so its children conservatively re-request the
+/// whole scope, which is what keeps an expression like `f($).x` reading every field of `$` rather
+/// than just `x`.
 struct ReferencedFieldPaths {
     field_paths: FieldPathSet,
 }
@@ -81,8 +82,8 @@ impl NodeFolderContext for ReferencedFieldPaths {
             .as_scalar()
             .and_then(|scalar_fn| scalar_fn.as_opt::<Select>())
         {
-            let child_fields = node.children()[0]
-                .dtype()
+            let child_dtype = node.children()[0].dtype();
+            let child_fields = child_dtype
                 .as_struct_fields_opt()
                 .ok_or_else(|| vortex_err!("Select child is not a struct"))?;
             let included_fields = selection.normalize_to_included_fields(child_fields.names())?;
@@ -100,9 +101,14 @@ impl NodeFolderContext for ReferencedFieldPaths {
                 }
             }
 
-            // Nothing is requested below this `Select`, so prune the subtree rather than letting an
-            // opaque child re-request the whole scope.
+            // No field is requested below this `Select`. The empty struct it then produces still
+            // takes its validity from a nullable child, which no field path can express apart from
+            // the child's whole output. A non-nullable child contributes nothing, so prune the
+            // subtree rather than letting an opaque child re-request the whole scope.
             if narrowed.is_empty() {
+                if child_dtype.is_nullable() {
+                    return Ok(FoldDownContext::Continue(vec![FieldPath::root()]));
+                }
                 return Ok(FoldDownContext::Skip(()));
             }
             return Ok(FoldDownContext::Continue(narrowed));
@@ -126,6 +132,7 @@ impl NodeFolderContext for ReferencedFieldPaths {
 mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::NonNullable;
+    use vortex_array::dtype::Nullability::Nullable;
     use vortex_array::dtype::PType::I32;
     use vortex_array::dtype::StructFields;
     use vortex_expr::Expression;
@@ -187,6 +194,35 @@ mod tests {
         assert_eq!(
             referenced(&expr)?,
             HashSet::from_iter([FieldPath::from_name("a").push("x")])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_select_references_nullable_child_validity() -> VortexResult<()> {
+        let fields = StructFields::from_iter([("x", I32), ("y", I32)]);
+        let scope = DType::Struct(
+            StructFields::from_iter([
+                ("a", DType::Struct(fields.clone(), Nullable)),
+                ("b", DType::Struct(fields, NonNullable)),
+            ]),
+            NonNullable,
+        );
+        let referenced = |expr: Expression| -> VortexResult<HashSet<FieldPath>> {
+            Ok(referenced_field_paths(&expr.bind(&scope)?)?
+                .into_iter()
+                .collect())
+        };
+
+        // The empty struct takes its validity from the nullable `a`.
+        assert_eq!(
+            referenced(select_exclude(["x", "y"], get_item("a", root())))?,
+            HashSet::from_iter([FieldPath::from_name("a")])
+        );
+        // A non-nullable `b` contributes nothing to the empty struct.
+        assert_eq!(
+            referenced(select_exclude(["x", "y"], get_item("b", root())))?,
+            HashSet::default()
         );
         Ok(())
     }
