@@ -31,6 +31,16 @@ vortex-session = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
+divan = { workspace = true }
+mimalloc = { workspace = true }
 rstest = { workspace = true }
 vortex-aggregates = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
+
+[[bench]]
+name = "filter_zstd"
+harness = false
+
+[[bench]]
+name = "take_zstd"
+harness = false
