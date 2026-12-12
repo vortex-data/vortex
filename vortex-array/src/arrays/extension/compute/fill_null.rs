@@ -25,8 +25,6 @@ impl FillNullKernel for Extension {
         fill_value: &Scalar,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let nullability = fill_value.dtype().nullability();
-        let fill_value = fill_value.cast(&array.dtype().with_nullability(nullability))?;
         let storage_fill = fill_value.as_extension().to_storage_scalar();
 
         let storage = array.storage_array().fill_null(storage_fill)?;
