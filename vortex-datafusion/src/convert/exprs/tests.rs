@@ -84,6 +84,7 @@ use vortex::array::arrays::ConstantArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::StructArray as VortexStructArray;
 use vortex::array::builtins::ArrayBuiltins;
+use vortex::buffer::ByteBuffer;
 use vortex::dtype::DecimalDType;
 use vortex::dtype::PType;
 use vortex::dtype::extension::ExtDTypeRef;
@@ -940,13 +941,8 @@ fn test_struct_literal_preserves_extension_child(
             .ok_or_else(|| anyhow::anyhow!("Expected id value"))?;
         assert_eq!(
             id.as_extension().to_storage_scalar(),
-            Scalar::fixed_size_list(
-                DType::Primitive(PType::U8, Nullability::NonNullable),
-                b"0123456789abcdef"
-                    .iter()
-                    .copied()
-                    .map(Scalar::from)
-                    .collect(),
+            Scalar::fixed_size_binary(
+                ByteBuffer::copy_from(b"0123456789abcdef"),
                 Nullability::NonNullable,
             )
         );
@@ -971,13 +967,8 @@ fn test_literal_preserves_extension_metadata(
     if !null {
         assert_eq!(
             converted.as_extension().to_storage_scalar(),
-            Scalar::fixed_size_list(
-                DType::Primitive(PType::U8, Nullability::NonNullable),
-                b"0123456789abcdef"
-                    .iter()
-                    .copied()
-                    .map(Scalar::from)
-                    .collect(),
+            Scalar::fixed_size_binary(
+                ByteBuffer::copy_from(b"0123456789abcdef"),
                 Nullability::NonNullable,
             )
         );

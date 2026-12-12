@@ -9,6 +9,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use itertools::Itertools;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -16,6 +17,9 @@ use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 
 use crate::dtype::DType;
+use crate::dtype::Nullability;
+use crate::dtype::PType;
+use crate::scalar::PValue;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
 use crate::scalar::StructCastMode;
@@ -199,6 +203,32 @@ impl<'a> ListScalar<'a> {
         dtype: &DType,
         mode: StructCastMode,
     ) -> VortexResult<Scalar> {
+        if let (DType::FixedSizeList(elem, size, _), DType::FixedSizeBinary(width, _)) =
+            (self.dtype(), dtype)
+            && size == width
+            && matches!(
+                elem.as_ref(),
+                DType::Primitive(PType::U8, Nullability::NonNullable)
+            )
+        {
+            let elements = self
+                .elements
+                .ok_or_else(|| vortex_err!("nullness should be handled in Scalar::cast"))?;
+            let mut bytes = Vec::with_capacity(elements.len());
+            for element in elements {
+                let Some(ScalarValue::Primitive(PValue::U8(byte))) = element else {
+                    vortex_bail!(
+                        "Expected non-null U8 element when casting FixedSizeList to FixedSizeBinary"
+                    );
+                };
+                bytes.push(*byte);
+            }
+            return Scalar::try_new(
+                dtype.clone(),
+                Some(ScalarValue::Binary(ByteBuffer::from(bytes))),
+            );
+        }
+
         let target_element_dtype = dtype
             .as_any_size_list_element_opt()
             .ok_or_else(|| {

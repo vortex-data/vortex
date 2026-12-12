@@ -37,6 +37,7 @@ use crate::arrays::VarBinView;
 use crate::arrays::struct_::compute::cast::struct_cast;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
+use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::StructFields;
 use crate::kernel::SupportsFn;
@@ -80,12 +81,27 @@ pub fn cast_is_infallible_for_values(from: &DType, to: &DType) -> bool {
         }
         // Every native decimal converts to f64 across the full i8 scale range.
         (DType::Decimal(..), DType::Primitive(PType::F64, _)) => true,
+        // FixedSizeBinary[w] <-> FixedSizeList<u8; w> is a lossless byte reinterpretation.
+        (DType::FixedSizeBinary(w, _), DType::FixedSizeList(elem, size, _))
+        | (DType::FixedSizeList(elem, size, _), DType::FixedSizeBinary(w, _)) => {
+            w == size
+                && matches!(
+                    elem.as_ref(),
+                    DType::Primitive(PType::U8, Nullability::NonNullable)
+                )
+        }
+        (DType::Extension(from_ext), DType::Extension(to_ext))
+            if from_ext.same_ext_type(to_ext) =>
+        {
+            cast_is_infallible_for_values(from_ext.storage_dtype(), to_ext.storage_dtype())
+        }
         _ => false,
     }
 }
 
-/// Checks that a cast involving an extension dtype changes only its top-level nullability or
-/// creates typed nulls of a nullable dtype from an untyped [`DType::Null`].
+/// Checks that a cast involving an extension dtype either keeps the same extension type and
+/// metadata (recursing into its storage dtype), or creates typed nulls of a nullable dtype from
+/// an untyped [`DType::Null`].
 ///
 /// The rule also holds for every extension dtype nested in a struct, list, fixed-size list, or
 /// map, which the cast pairs up the same way as its kernels do. Otherwise a cast could
@@ -101,19 +117,23 @@ pub(crate) fn check_extension_cast_with_mode(
     target: &DType,
     mode: StructCastMode,
 ) -> VortexResult<()> {
-    if source.is_extension() || target.is_extension() {
-        if !source.eq_ignore_nullability(target)
-            && !(*source == DType::Null && target.is_nullable())
+    match (source, target) {
+        (DType::Extension(source_ext), DType::Extension(target_ext))
+            if source_ext.same_ext_type(target_ext) =>
         {
+            check_extension_cast_with_mode(
+                source_ext.storage_dtype(),
+                target_ext.storage_dtype(),
+                mode,
+            )
+        }
+        (DType::Null, DType::Extension(_)) if target.is_nullable() => Ok(()),
+        (DType::Extension(_), _) | (_, DType::Extension(_)) => {
             match extension_cast_hint(source, target) {
                 Some(hint) => vortex_bail!("Cannot cast {source} to {target}. {hint}"),
                 None => vortex_bail!("Cannot cast {source} to {target}."),
             }
         }
-        return Ok(());
-    }
-
-    match (source, target) {
         (
             DType::List(source, _) | DType::FixedSizeList(source, ..),
             DType::List(target, _) | DType::FixedSizeList(target, ..),

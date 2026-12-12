@@ -16,6 +16,7 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::match_each_native_ptype;
 use crate::scalar::Scalar;
+use crate::scalar::ScalarValue;
 use crate::scalar::check_struct_cast_dtypes;
 use crate::scalar_fn::builtin::cast::check_extension_cast_with_mode;
 
@@ -131,7 +132,16 @@ impl Scalar {
             DType::Variant(_) => {
                 vortex_bail!("Variant scalars can't be cast to {target_dtype}")
             }
-            DType::Extension(..) => unreachable!("Extension casts were checked above"),
+            DType::Extension(_) => {
+                let DType::Extension(target_ext) = target_dtype else {
+                    unreachable!("Extension casts were checked above");
+                };
+                let storage = self
+                    .as_extension()
+                    .to_storage_scalar()
+                    .cast_with_mode(target_ext.storage_dtype(), mode)?;
+                Scalar::try_new(target_dtype.clone(), storage.into_value())
+            }
         }
     }
 
@@ -143,11 +153,32 @@ impl Scalar {
     }
 }
 
-/// Casts a non-null binary or fixed-size binary scalar to another binary dtype.
+/// Casts a non-null binary or fixed-size binary scalar to another binary dtype, or reinterprets a
+/// fixed-size binary scalar as a same-width `FixedSizeList<u8; N>` (non-nullable byte elements).
 ///
 /// Any fixed-size binary value is also a binary value. A binary value becomes a fixed-size binary
 /// value only if its length equals the target byte width.
 fn cast_binary(scalar: &Scalar, target_dtype: &DType) -> VortexResult<Scalar> {
+    if let (DType::FixedSizeBinary(width, _), DType::FixedSizeList(elem, size, _)) =
+        (scalar.dtype(), target_dtype)
+        && width == size
+        && matches!(
+            elem.as_ref(),
+            DType::Primitive(PType::U8, Nullability::NonNullable)
+        )
+    {
+        let bytes = scalar
+            .as_binary()
+            .value()
+            .vortex_expect("null scalars are handled in Scalar::cast");
+        let elements = bytes
+            .as_slice()
+            .iter()
+            .map(|&b| Some(ScalarValue::from(b)))
+            .collect();
+        return Scalar::try_new(target_dtype.clone(), Some(ScalarValue::Tuple(elements)));
+    }
+
     vortex_ensure!(
         matches!(target_dtype, DType::Binary(_) | DType::FixedSizeBinary(..)),
         "Cannot cast {} to {target_dtype}: binary scalars can only be cast to binary or fixed-size binary types",

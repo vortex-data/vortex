@@ -9,25 +9,28 @@
 
 //! UUID extension type for Vortex.
 //!
-//! Provides a UUID extension type backed by `FixedSizeList(Primitive(U8), 16)` storage. Each UUID
+//! Provides a UUID extension type backed by `FixedSizeBinary[16]` storage. Each UUID
 //! is stored as 16 bytes in big-endian (network) byte order, matching [RFC 4122] and Arrow's
-//! [canonical UUID extension].
+//! [canonical UUID extension]. Legacy files stored with `FixedSizeList(Primitive(U8), 16)`
+//! storage are upgraded to `FixedSizeBinary[16]` on read via [`UuidPlugin`].
 //!
-//! [`initialize`] registers the extension dtype, the [`parse_uuid`] (`vortex.parse_uuid`) and
-//! [`format_uuid`] (`vortex.format_uuid`) scalar functions, the Arrow import/export plugins that
-//! map it to Arrow's `arrow.uuid` extension type over `FixedSizeBinary[16]` storage, and
-//! `is_sorted` and `min_max` over its storage, since big-endian bytes order like the UUIDs they
-//! encode.
+//! [`initialize`] registers the [`UuidPlugin`] extension dtype plugin, the [`parse_uuid`]
+//! (`vortex.parse_uuid`) and [`format_uuid`] (`vortex.format_uuid`) scalar functions, the Arrow
+//! import/export plugins that map it to Arrow's `arrow.uuid` extension type over
+//! `FixedSizeBinary[16]` storage, and `is_sorted` and `min_max` over its storage, since
+//! big-endian bytes order like the UUIDs they encode.
 //!
 //! [RFC 4122]: https://www.rfc-editor.org/rfc/rfc4122
 //! [canonical UUID extension]: https://arrow.apache.org/docs/format/CanonicalExtensions.html#uuid
 
 mod arrow;
 mod metadata;
+mod plugin;
 mod text;
 mod vtable;
 
 pub use metadata::UuidMetadata;
+pub use plugin::UuidPlugin;
 pub use text::format_uuid;
 pub use text::parse_uuid;
 use vortex_array::dtype::session::DTypeSessionExt;
@@ -47,7 +50,7 @@ pub struct Uuid;
 /// stored big-endian, so they compare like their storage bytes, and `is_sorted` and `min_max` are
 /// pushed down into the storage.
 pub fn initialize(session: &VortexSession) {
-    session.dtypes().register(Uuid);
+    session.dtypes().register(UuidPlugin);
     session.register_scalar_fn(text::ParseUuid);
     session.register_scalar_fn(text::FormatUuid);
     vortex_aggregates::register_storage_ordered(session, Uuid);
@@ -74,18 +77,14 @@ mod tests {
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
     use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
     use vortex_array::arrays::ExtensionArray;
-    use vortex_array::arrays::FixedSizeListArray;
-    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::builtins::ArrayBuiltins;
-    use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
     use vortex_array::dtype::extension::ExtDType;
     use vortex_array::scalar::Scalar;
     use vortex_array::test_harness::ExpectedOutcome;
     use vortex_array::test_harness::assert_execution_paths;
-    use vortex_array::validity::Validity;
-    use vortex_buffer::Buffer;
+    use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
@@ -120,13 +119,13 @@ mod tests {
                 uuid[0] = byte.unwrap_or_default();
                 uuid
             })
-            .collect::<Buffer<u8>>();
-        let storage = FixedSizeListArray::new(
-            PrimitiveArray::new(bytes, Validity::NonNullable).into_array(),
+            .collect::<ByteBuffer>();
+        let storage = FixedSizeBinaryArray::try_new(
+            bytes,
             16,
             leading_bytes.iter().map(Option::is_some).collect(),
             leading_bytes.len(),
-        )
+        )?
         .into_array();
         let ext_dtype = ExtDType::try_with_vtable(
             Uuid,
@@ -187,14 +186,7 @@ mod tests {
         let uuid = |leading_byte: u8| {
             let mut bytes = [0u8; 16];
             bytes[0] = leading_byte;
-            Scalar::fixed_size_list(
-                DType::Primitive(PType::U8, Nullability::NonNullable),
-                bytes
-                    .into_iter()
-                    .map(|byte| Scalar::primitive(byte, Nullability::NonNullable))
-                    .collect(),
-                Nullability::NonNullable,
-            )
+            Scalar::fixed_size_binary(ByteBuffer::copy_from(bytes), Nullability::NonNullable)
         };
         assert_eq!(
             MinMaxResult::from_scalar(&acc.finish()?)?,

@@ -1,10 +1,11 @@
 {
   "expected_skips": {
-    "core2025.05.0": ["fixed_size_list.vortex", "listview.vortex", "map.vortex", "pco.vortex", "rle.vortex", "sequence.vortex", "zstd.vortex"],
-    "core2025.06.0": ["fixed_size_list.vortex", "listview.vortex", "map.vortex", "rle.vortex"],
-    "core2025.10.0": ["map.vortex"],
-    "core2026.08.0": ["map.vortex"],
-    "core2026.08.1": ["map.vortex"]
+    "core2025.05.0": ["fixed_size_list.vortex", "listview.vortex", "map.vortex", "pco.vortex", "rle.vortex", "sequence.vortex", "uuid.vortex", "zstd.vortex"],
+    "core2025.06.0": ["fixed_size_list.vortex", "listview.vortex", "map.vortex", "rle.vortex", "uuid.vortex"],
+    "core2025.10.0": ["map.vortex", "uuid.vortex"],
+    "core2026.08.0": ["map.vortex", "uuid.vortex"],
+    "core2026.08.1": ["map.vortex", "uuid.vortex"],
+    "core2026.08.2": ["uuid.vortex"]
   },
   "failures": [
     {"edition": "core2025.05.0", "reader_version": "0.36.0", "fixture": "struct_nested.vortex", "expected_causes": ["column inner: Array dtype mismatch after building", "column nullable_inner: Array dtype mismatch after building", "column value: Array dtype mismatch after building"], "reason": "vortex.struct writes nullable validity child at index 0; 0.36.0 reads index 0 as first field and panics on dtype mismatch"},

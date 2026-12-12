@@ -10,11 +10,10 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ExtensionArray;
-use vortex_array::arrays::FixedSizeListArray;
-use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
-use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
+use vortex_array::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::dtype::DType;
@@ -27,8 +26,7 @@ use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
-use vortex_array::validity::Validity;
-use vortex_buffer::BufferMut;
+use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -42,6 +40,7 @@ use vortex_session::registry::CachedId;
 use crate::Uuid;
 use crate::UuidMetadata;
 use crate::vtable::UUID_BYTE_LEN;
+use crate::vtable::UUID_BYTE_LEN_U32;
 use crate::vtable::check_version;
 
 /// Parse UTF-8 text as a [`Uuid`] extension array and enforce the optional version in `metadata`.
@@ -123,9 +122,10 @@ impl ScalarFnVTable for ParseUuid {
         let input = input.execute::<VarBinViewArray>(ctx)?;
         let validity = input.validity()?;
         let mask = validity.execute_mask(len, ctx)?;
-        let mut bytes = BufferMut::<u8>::with_capacity(
+        let mut bytes = ByteBufferMut::with_capacity_aligned(
             len.checked_mul(UUID_BYTE_LEN)
                 .ok_or_else(|| vortex_err!("UUID storage length overflows for {len} rows"))?,
+            FixedSizeBinaryArray::required_alignment(UUID_BYTE_LEN_U32),
         );
 
         for (index, valid) in mask.iter().enumerate() {
@@ -140,17 +140,8 @@ impl ScalarFnVTable for ParseUuid {
             bytes.extend_from_slice(&value);
         }
 
-        let elements = PrimitiveArray::new(bytes.freeze(), Validity::NonNullable);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "UUID_BYTE_LEN always fits u32"
-        )]
-        let storage = FixedSizeListArray::try_new(
-            elements.into_array(),
-            UUID_BYTE_LEN as u32,
-            validity,
-            len,
-        )?;
+        let storage =
+            FixedSizeBinaryArray::try_new(bytes.freeze(), UUID_BYTE_LEN_U32, validity, len)?;
         let target = dtype
             .as_extension_opt()
             .vortex_expect("`return_dtype` above returns a `Uuid` extension dtype");
@@ -233,12 +224,8 @@ impl ScalarFnVTable for FormatUuid {
         let storage = input
             .storage_array()
             .clone()
-            .execute::<FixedSizeListArray>(ctx)?;
-        let values = storage
-            .elements()
-            .clone()
-            .execute::<PrimitiveArray>(ctx)?
-            .into_buffer::<u8>();
+            .execute::<FixedSizeBinaryArray>(ctx)?;
+        let values = storage.values();
         let mask = storage.validity()?.execute_mask(len, ctx)?;
         let mut builder = VarBinViewBuilder::with_capacity_in(dtype, len, ctx.allocator().clone());
         let mut text = [0; uuid::fmt::Hyphenated::LENGTH];
@@ -278,7 +265,8 @@ mod tests {
     use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::test_harness::ExpectedOutcome;
     use vortex_array::test_harness::assert_execution_paths;
-    use vortex_buffer::Buffer;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::ByteBuffer;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::proto::ExprSerializeProtoExt;
     use vortex_expr::root;
@@ -303,10 +291,6 @@ mod tests {
         session
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "UUID_BYTE_LEN always fits u32"
-    )]
     fn uuid_array(
         rows: &[Option<[u8; UUID_BYTE_LEN]>],
         metadata: UuidMetadata,
@@ -315,17 +299,13 @@ mod tests {
         let flat_bytes = rows
             .iter()
             .flat_map(|row| row.unwrap_or([0; UUID_BYTE_LEN]))
-            .collect::<Buffer<u8>>();
+            .collect::<ByteBuffer>();
         let validity = match nullability {
             Nullability::NonNullable => Validity::NonNullable,
             Nullability::Nullable => rows.iter().map(Option::is_some).collect(),
         };
-        let storage = FixedSizeListArray::try_new(
-            PrimitiveArray::new(flat_bytes, Validity::NonNullable).into_array(),
-            UUID_BYTE_LEN as u32,
-            validity,
-            rows.len(),
-        )?;
+        let storage =
+            FixedSizeBinaryArray::try_new(flat_bytes, UUID_BYTE_LEN_U32, validity, rows.len())?;
         let ext_dtype = ExtDType::try_with_vtable(Uuid, metadata, nullability)?;
 
         Ok(ExtensionArray::try_new(ext_dtype.erased(), storage.into_array())?.into_array())

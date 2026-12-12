@@ -32,13 +32,13 @@ mod tests {
     use vortex_array::aggregate_fn::ExtensionStoragePushdown;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
     use vortex_array::arrays::ExtensionArray;
-    use vortex_array::arrays::FixedSizeListArray;
-    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::dtype::extension::ExtDType;
     use vortex_array::dtype::extension::ExtPlugin;
     use vortex_array::dtype::extension::ExtVTable;
     use vortex_array::validity::Validity;
     use vortex_arrow::test_harness::check_generated;
+    use vortex_buffer::ByteBuffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
@@ -113,13 +113,8 @@ mod tests {
                 .metadata_mut()
                 .insert("vortex:extension:metadata:encoding", "base64");
         }
-        let storage = FixedSizeListArray::try_new(
-            PrimitiveArray::from_iter(bytes).into_array(),
-            16,
-            validity,
-            len,
-        )?
-        .into_array();
+        let storage =
+            FixedSizeBinaryArray::try_new(ByteBuffer::from(bytes), 16, validity, len)?.into_array();
 
         let array = ExtensionArray::try_new_from_vtable(Uuid, UuidMetadata { version }, storage)?
             .into_array();

@@ -36,7 +36,6 @@ use vortex::dtype::FieldName;
 use vortex::dtype::FieldNames;
 use vortex::dtype::MAX_PRECISION;
 use vortex::dtype::Nullability;
-use vortex::dtype::PType;
 use vortex::dtype::StructFields;
 use vortex::dtype::extension::ExtDType;
 use vortex::dtype::i256;
@@ -745,15 +744,7 @@ fn uuid_scalar(bytes: &[u8]) -> PyVortexResult<Scalar> {
         ))
         .into());
     }
-    let element_dtype = DType::Primitive(PType::U8, Nullability::NonNullable);
-    let storage = Scalar::fixed_size_list(
-        element_dtype,
-        bytes
-            .iter()
-            .map(|&b| Scalar::primitive(b, Nullability::NonNullable))
-            .collect(),
-        Nullability::NonNullable,
-    );
+    let storage = Scalar::fixed_size_binary(ByteBuffer::copy_from(bytes), Nullability::NonNullable);
     let ext = ExtDType::<Uuid>::try_new(UuidMetadata::default(), Nullability::NonNullable)?;
     Ok(Scalar::try_new(
         DType::Extension(ext.erased()),

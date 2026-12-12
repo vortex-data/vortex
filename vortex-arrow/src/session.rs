@@ -719,9 +719,18 @@ impl ArrowSession {
             return Ok(None);
         }
 
-        ext_dtype_plugin
-            .deserialize(&metadata, storage_dtype.clone())
-            .map(Some)
+        let ext_dtype = ext_dtype_plugin.deserialize(&metadata, storage_dtype.clone())?;
+        // A plugin that upgrades legacy file storage on read can return a different storage dtype
+        // than `storage_dtype`. Arrow's Vortex-ID path wraps the imported storage array directly,
+        // so both schema and array import must require the Arrow storage to match it.
+        vortex_ensure_eq!(
+            ext_dtype.storage_dtype(),
+            storage_dtype,
+            "Arrow field {:?} storage dtype does not match {} storage",
+            field.name(),
+            ext_dtype.id(),
+        );
+        Ok(Some(ext_dtype))
     }
 
     /// Build the Vortex [`DType`] for an Arrow [`Field`].
