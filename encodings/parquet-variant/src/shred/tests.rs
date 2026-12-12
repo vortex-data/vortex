@@ -6,6 +6,9 @@ use std::sync::LazyLock;
 
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::StringArray;
+use parquet_variant::Variant as PqVariant;
+use parquet_variant::VariantDecimal4;
+use parquet_variant_compute::VariantArrayBuilder;
 use parquet_variant_compute::json_to_variant;
 use rstest::rstest;
 use vortex_array::ArrayRef;
@@ -126,6 +129,7 @@ fn infers_from_a_bounded_sample() -> VortexResult<()> {
         Some(object(&[
             ("commit", object(&[("collection", utf8()), ("rev", utf8())])),
             ("kind", utf8()),
+            ("time_us", DType::Primitive(PType::I8, Nullability::Nullable)),
         ]))
     );
     Ok(())
@@ -145,6 +149,88 @@ fn overrides_merge_with_inferred_siblings_within_budget() -> VortexResult<()> {
     let commit = object(&[("collection", utf8()), ("operation", utf8())]);
     assert_eq!(inferred(&policy)?, Some(object(&[("commit", commit)])));
     assert_eq!(inferred(&policy.with_max_fields(1))?, Some(overrides));
+    Ok(())
+}
+
+#[test]
+fn explicit_leaves_win_over_inference_and_exclusions() -> VortexResult<()> {
+    let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+    let overrides = DType::struct_([("kind", dtype.clone())], Nullability::Nullable);
+    let policy = InferredShredding::default()
+        .with_overrides(overrides)
+        .with_excluded_paths([VariantPath::field("commit"), VariantPath::field("kind")]);
+    assert_eq!(inferred(&policy)?, Some(object(&[("kind", dtype)])));
+    Ok(())
+}
+
+#[test]
+fn infers_and_shreds_boolean_integer_and_float_scalars() -> VortexResult<()> {
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"ok":true,"count":10,"score":1.5,"mixed_num":1}"#,
+        r#"{"ok":false,"count":20,"score":2.25,"mixed_num":2.5}"#,
+        r#"{"ok":null,"count":30,"score":3.0,"mixed_num":3}"#,
+    ]));
+    let array = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let mut ctx = SESSION.create_execution_ctx();
+    let nullable = Nullability::Nullable;
+    let expected = object(&[
+        ("count", DType::Primitive(PType::I8, nullable)),
+        ("ok", DType::Bool(nullable)),
+        ("score", DType::Primitive(PType::F64, nullable)),
+    ]);
+    let schema = InferredShredding::default().infer_schema(&array, &mut ctx)?;
+    assert_eq!(schema, Some(expected.clone()));
+    let shredded = shred_into(array.clone(), expected)?;
+    for (name, dtype) in [
+        ("ok", DType::Bool(nullable)),
+        ("count", DType::Primitive(PType::I64, nullable)),
+        ("score", DType::Primitive(PType::F64, nullable)),
+    ] {
+        assert_arrays_eq!(
+            get(shredded.clone(), &[name], dtype.clone())?,
+            get(array.clone(), &[name], dtype)?,
+            &mut ctx
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_widths_stay_in_residual_beside_typed_fields() -> VortexResult<()> {
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"ok":true,"count":1,"time_us":1700000000000000}"#,
+        r#"{"ok":false,"count":1000,"time_us":1700000000000001}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let mut ctx = SESSION.create_execution_ctx();
+    let expected = object(&[
+        ("ok", DType::Bool(Nullability::Nullable)),
+        ("time_us", DType::Primitive(PType::I64, Nullability::Nullable)),
+    ]);
+    let schema = InferredShredding::default().infer_schema(&raw, &mut ctx)?;
+    assert_eq!(schema, Some(expected.clone()));
+    assert_arrays_eq!(shred_into(raw.clone(), expected)?, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn integer_shredding_preserves_widths_and_scale_zero_decimals() -> VortexResult<()> {
+    let mut builder = VariantArrayBuilder::new(3);
+    builder.append_variant(PqVariant::Int64(1_i64 << 40));
+    builder.append_variant(PqVariant::Int8(2));
+    builder.append_variant(PqVariant::Decimal4(VariantDecimal4::try_new(3, 0)?));
+    let raw = ParquetVariant::from_arrow_variant(&builder.build(), &SESSION.arrow())?;
+    let schema = DType::Primitive(PType::I64, Nullability::Nullable);
+    let result = shred_into(raw.clone(), schema)?;
+    let mut ctx = SESSION.create_execution_ctx();
+    let variant = result.clone().execute::<VariantArray>(&mut ctx)?;
+    let typed = variant
+        .shredded()
+        .ok_or_else(|| vortex_err!("missing typed integers"))?;
+    assert!(typed.is_valid(0, &mut ctx)?);
+    assert!(typed.is_invalid(1, &mut ctx)?);
+    assert!(typed.is_invalid(2, &mut ctx)?);
+    assert_arrays_eq!(result, raw, &mut ctx);
     Ok(())
 }
 
@@ -208,10 +294,10 @@ fn shreds_by_the_inferred_schema() -> VortexResult<()> {
 }
 
 #[rstest]
-#[case::integer(DType::Primitive(PType::I64, Nullability::Nullable))]
-#[case::boolean(DType::Bool(Nullability::Nullable))]
+#[case::unsigned(DType::Primitive(PType::U64, Nullability::Nullable))]
+#[case::binary(DType::Binary(Nullability::Nullable))]
 #[case::variant(DType::Variant(Nullability::Nullable))]
-fn shreds_strings_alone(#[case] leaf: DType) -> VortexResult<()> {
+fn rejects_unsupported_leaf_types(#[case] leaf: DType) -> VortexResult<()> {
     // Unsupported schemas must fail even if no input row matches the requested field.
     assert!(shred_into(variants()?, object(&[("time_us", leaf)])).is_err());
     Ok(())
