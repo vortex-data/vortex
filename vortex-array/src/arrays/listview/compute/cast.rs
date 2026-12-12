@@ -10,11 +10,13 @@ use crate::array::ArrayView;
 use crate::arrays::ListView;
 use crate::arrays::ListViewArray;
 use crate::arrays::listview::ListViewArraySlotsExt;
+use crate::arrays::listview::ListViewRebuildMode;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::kernel::SupportsFn;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
+use crate::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 use crate::scalar_fn::builtin::cast::cast_supported;
 use crate::validity::Validity;
 
@@ -48,6 +50,13 @@ impl CastReduce for ListView {
         else {
             return Ok(None);
         };
+        // A fallible cast must not be pushed onto unreferenced or null-list elements.
+        if !cast_is_infallible_for_values(array.elements().dtype(), target_element_type)
+            || (!target_element_type.is_nullable()
+                && !array.elements().validity()?.definitely_no_nulls())
+        {
+            return Ok(None);
+        }
 
         // Cast the elements to the target element type.
         let new_elements = array.elements().cast((**target_element_type).clone())?;
@@ -77,8 +86,24 @@ impl CastKernel for ListView {
         let validity = array
             .validity()?
             .cast_nullability(dtype.nullability(), array.len(), ctx)?;
+        let array = if cast_is_infallible_for_values(array.elements().dtype(), target_element_type)
+            && (target_element_type.is_nullable()
+                || array.elements().validity()?.definitely_no_nulls())
+        {
+            array.into_owned()
+        } else {
+            // Drop unreferenced and null-list elements so a fallible cast does not fail on
+            // values no valid list references.
+            array
+                .into_owned()
+                .rebuild(ListViewRebuildMode::MakeExactWithEmptyNulls, ctx)?
+        };
         let new_elements = array.elements().cast((**target_element_type).clone())?;
 
-        Ok(Some(build_with_validity(array, new_elements, validity)))
+        Ok(Some(build_with_validity(
+            array.as_view(),
+            new_elements,
+            validity,
+        )))
     }
 }
