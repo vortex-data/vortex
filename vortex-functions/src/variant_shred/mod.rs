@@ -15,9 +15,13 @@ use prost::Message;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::Dict;
+use vortex_array::arrays::Filter;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::ScalarFnArray;
+use vortex_array::arrays::Slice;
 use vortex_array::arrays::Variant;
+use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::masked::MaskedArrayExt;
 use vortex_array::arrays::masked::MaskedArraySlotsExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
@@ -64,6 +68,25 @@ impl VariantShred {
         ScalarFnArray::try_new(VariantShred.bind(VariantShredOptions::new(schema)), [input])
     }
 
+    /// Resolves row selections pushed into canonical Variant storage before kernel dispatch.
+    pub fn resolve_storage(
+        mut variant: VariantArray,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<VariantArray> {
+        while variant.shredded().is_none() {
+            let core = variant.core_storage();
+            if !is_selection(core) || Self::can_shred(core, ctx.session()) {
+                break;
+            }
+            let next = core.clone().execute::<VariantArray>(ctx)?;
+            if next.core_storage().encoding_id() == core.encoding_id() {
+                break;
+            }
+            variant = next;
+        }
+        Ok(variant)
+    }
+
     /// Returns whether `core` can be shredded by a kernel registered in `session`.
     pub fn can_shred(core: &ArrayRef, session: &VortexSession) -> bool {
         let mut current = core;
@@ -74,6 +97,10 @@ impl VariantShred {
             .kernels()
             .has_execute_parent(VariantShred.id(), current.encoding_id())
     }
+}
+
+fn is_selection(core: &ArrayRef) -> bool {
+    core.is::<Slice>() || core.is::<Filter>() || core.is::<Dict>()
 }
 
 /// Options for [`VariantShred`].
@@ -139,8 +166,9 @@ impl ScalarFnVTable for VariantShred {
         Ok(arg_dtypes[0].clone())
     }
 
-    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
-        args.len() == 1 && self.return_dtype(options, args).is_ok()
+    fn supports(&self, _supports: SupportsFn<'_>, _options: &Self::Options, _args: &[DType]) -> bool {
+        // The storage encoding declares which schemas it can shred.
+        false
     }
 
     fn execute(
@@ -181,7 +209,7 @@ impl ScalarFnVTable for VariantShred {
         );
         let core = variant.core_storage();
         vortex_ensure!(
-            Self::can_shred(core, ctx.session()),
+            Self::can_shred(core, ctx.session()) || is_selection(core),
             "Variant storage {} has no kernel to shred it",
             core.encoding_id()
         );

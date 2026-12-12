@@ -58,7 +58,7 @@ impl VariantShreddingPolicy for Arc<dyn VariantShreddingPolicy> {
     }
 }
 
-/// Applies a single shredding schema to every Variant column.
+/// Applies the same shredding schema to every batch of the selected column or columns.
 #[derive(Clone, Debug)]
 pub struct FixedShredding(DType);
 
