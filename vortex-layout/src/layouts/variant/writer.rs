@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use async_channel::bounded;
 use async_trait::async_trait;
-use futures::TryStreamExt;
 use futures::future::try_join_all;
 use futures::stream;
+use tracing::debug;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -39,6 +39,7 @@ use super::SHREDDED;
 use super::Variant;
 use super::VariantLayout;
 use super::sample::MAX_BUFFERED_BYTES;
+use super::sample::SamplingStream;
 use super::sample::sample_prefix;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
@@ -92,7 +93,7 @@ impl LayoutStrategy for VariantStrategy {
         &self,
         ctx: LayoutWriterContext,
         segment_sink: SegmentSinkRef,
-        mut stream: SendableSequentialStream,
+        stream: SendableSequentialStream,
         mut eof: SequencePointer,
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
@@ -109,6 +110,7 @@ impl LayoutStrategy for VariantStrategy {
                 .await;
         }
         let dtype = stream.dtype().clone();
+        let mut stream = SamplingStream::new(stream);
         let policy = self.shredding.as_deref();
         let mut pending_sample = policy.and_then(|policy| policy.sample_rows(0, None));
         let mut schema: Option<DType> = None;
@@ -124,6 +126,9 @@ impl LayoutStrategy for VariantStrategy {
             let chunk_rows = chunk.len();
             let mut exec = session.create_execution_ctx();
             let mut variant = chunk.clone().execute::<VariantArray>(&mut exec)?;
+            if policy.is_some() {
+                variant = VariantShred::resolve_storage(variant, &mut exec)?;
+            }
             let policy_handled = policy.is_some()
                 && variant.shredded().is_none()
                 && VariantShred::can_shred(variant.core_storage(), session);
@@ -139,22 +144,21 @@ impl LayoutStrategy for VariantStrategy {
                         drop(id);
                         drop(variant);
                         let sample_eof = eof.split_off();
-                        let (sample, replay) = sample_prefix(
+                        let sample = sample_prefix(
                             chunk,
                             defined,
                             rows,
-                            stream,
+                            &mut stream,
                             sample_eof,
                             ctx.backpressure(),
                             &mut exec,
                         )
                         .await?;
-                        schema = policy.schema(&sample, &mut exec)?;
-                        stream = replay;
+                        schema = select_schema(policy, &sample, &mut exec)?;
                         continue;
                     }
                     let sample = chunk.slice(0..rows.min(chunk_rows))?;
-                    schema = policy.schema(&sample, &mut exec)?;
+                    schema = select_schema(policy, &sample, &mut exec)?;
                 }
                 if let Some(active_schema) = &schema {
                     variant = VariantShred::try_new(
@@ -252,6 +256,16 @@ impl LayoutStrategy for VariantStrategy {
         );
         Ok(ChunkedLayout::from_chunks(dtype, layouts))
     }
+}
+
+fn select_schema(
+    policy: &dyn VariantShreddingPolicy,
+    sample: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<DType>> {
+    let schema = policy.schema(sample, ctx)?;
+    debug!(rows = sample.len(), ?schema, "Selected Variant shredding schema");
+    Ok(schema)
 }
 
 #[derive(Clone, PartialEq, Eq)]

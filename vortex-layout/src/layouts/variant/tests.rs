@@ -7,7 +7,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::StreamExt;
-use futures::TryStreamExt;
 use futures::stream;
 use parking_lot::Mutex;
 use prost::Message;
@@ -61,6 +60,7 @@ use vortex_session::registry::ReadContext;
 use super::Variant;
 use super::VariantLayout;
 use super::VariantLayoutMetadata;
+use super::sample::SamplingStream;
 use super::sample::sample_prefix;
 use super::storage_dtype;
 use super::writer::VariantStrategy;
@@ -411,14 +411,21 @@ async fn sample_releases_input_sequence_ids_before_polling_and_replay() -> Vorte
     });
     let input = SequentialStreamAdapter::new(chunk.dtype().clone(), tail).sendable();
     let first_defined = Definedness::new_true(chunk.len());
-    let (sample, mut replay) = sample_prefix(
+    let session = new_session();
+    session.kernels().register_execute_parent_kernel(
+        VariantShred.id(),
+        Constant,
+        ConstantVariantShredKernel,
+    );
+    let mut replay = SamplingStream::new(input);
+    let sample = sample_prefix(
         chunk,
         first_defined,
         10,
-        input,
+        &mut replay,
         eof,
         &Backpressure::new(),
-        &mut SESSION.create_execution_ctx(),
+        &mut session.create_execution_ctx(),
     )
     .await?;
     assert_eq!(sample.len(), 3);
