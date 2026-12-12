@@ -224,6 +224,19 @@ pub trait DynAccumulator: 'static + Send {
     /// Whether the accumulator's result is fully determined.
     fn is_saturated(&self) -> bool;
 
+    /// Estimate bytes in the active partial, including inline state and owned heap capacity.
+    ///
+    /// `None` means unknown. An accumulator with no active partial can report `Some(0)`.
+    /// Use this for feedback between batches. It excludes accumulator overhead and can
+    /// charge just the visible span of a shared buffer. Inline state already occupies
+    /// space in the accumulator, so adding the two sizes can double count it.
+    ///
+    /// The estimate neither bounds retained memory nor measures the exported scalar.
+    /// Implementations should make this cheap to query after each batch.
+    fn estimated_state_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// Reset the accumulator's state to the empty group.
     fn reset(&mut self);
 
@@ -407,6 +420,13 @@ impl<V: AggregateFnVTable> DynAccumulator for Accumulator<V> {
             self.vtable
                 .is_saturated(self.dtypes.args(&self.options), partial)
         })
+    }
+
+    fn estimated_state_bytes(&self) -> Option<usize> {
+        match &self.partial {
+            Some(partial) => self.vtable.estimated_partial_bytes(partial),
+            None => Some(0),
+        }
     }
 
     fn reset(&mut self) {

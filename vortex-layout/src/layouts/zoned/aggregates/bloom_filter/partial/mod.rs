@@ -150,6 +150,16 @@ impl BloomPartial {
         self.blocks().len()
     }
 
+    /// Charge the visible span for a shared frozen filter. A writable filter
+    /// owns its buffer, including any spare blocks.
+    pub(super) fn estimated_bytes(&self) -> usize {
+        let blocks = match &self.blocks {
+            Blocks::Frozen(buffer) => buffer.len(),
+            Blocks::Thawed(buffer) => buffer.capacity(),
+        };
+        size_of::<Self>().saturating_add(blocks.saturating_mul(BLOCK_SIZE))
+    }
+
     /// Every block of the filter.
     #[inline]
     fn blocks(&self) -> &[Block] {

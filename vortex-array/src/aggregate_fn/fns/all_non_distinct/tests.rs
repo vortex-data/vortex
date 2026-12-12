@@ -10,6 +10,7 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use super::AllNonDistinct;
+use super::AllNonDistinctPartial;
 use super::all_non_distinct;
 use super::variant_scalars_equal;
 use crate::ArrayRef;
@@ -18,6 +19,7 @@ use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::aggregate_fn::Accumulator;
+use crate::aggregate_fn::AggregateFnVTableExt;
 use crate::aggregate_fn::DynAccumulator;
 use crate::aggregate_fn::EmptyOptions;
 use crate::arrays::BoolArray;
@@ -851,6 +853,38 @@ fn struct_with_nullable_string_field_different() -> VortexResult<()> {
 }
 
 // ─── Constant struct batches via Accumulator ─────────────────────────────────
+
+#[test]
+fn test_erased_accumulator_active_state_bytes() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let batch = StructArray::try_new(
+        FieldNames::from(["lhs", "rhs"]),
+        vec![
+            PrimitiveArray::from_iter([1i32, 2]).into_array(),
+            PrimitiveArray::from_iter([1i32, 3]).into_array(),
+        ],
+        2,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let mut acc = AllNonDistinct
+        .bind(EmptyOptions)
+        .accumulator(batch.dtype())?;
+    assert_eq!(acc.estimated_state_bytes(), Some(0));
+
+    acc.accumulate(&batch, &mut ctx)?;
+    let active = Some(size_of::<AllNonDistinctPartial>());
+    assert_eq!(acc.estimated_state_bytes(), active);
+    let partial = acc.flush()?;
+    assert_eq!(partial.as_bool().value(), Some(false));
+    assert_eq!(acc.estimated_state_bytes(), Some(0));
+
+    acc.combine_partials(&partial)?;
+    assert_eq!(acc.estimated_state_bytes(), active);
+    acc.reset();
+    assert_eq!(acc.estimated_state_bytes(), Some(0));
+    Ok(())
+}
 
 fn accumulate_all_non_distinct(batches: &[ArrayRef]) -> VortexResult<bool> {
     let mut ctx = SESSION.create_execution_ctx();

@@ -153,6 +153,10 @@ impl<A: AggregateFnVTable, E: ExtVTable> AggregateFnVTable for ExtensionStorageP
     type Options = A::Options;
     type Partial = A::Partial;
 
+    fn estimated_partial_bytes(&self, partial: &Self::Partial) -> Option<usize> {
+        self.aggregate.estimated_partial_bytes(partial)
+    }
+
     fn id(&self) -> AggregateFnId {
         self.id
     }
