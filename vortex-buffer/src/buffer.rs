@@ -9,6 +9,7 @@ use std::fmt::Formatter;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::ops::RangeBounds;
 use std::ptr::NonNull;
@@ -26,6 +27,7 @@ use crate::BufferBacking;
 use crate::BufferMut;
 use crate::ByteBuffer;
 use crate::ByteRepr;
+use crate::DroppedAllocation;
 use crate::debug::TruncatedDebug;
 use crate::trusted_len::TrustedLen;
 
@@ -53,7 +55,26 @@ use crate::trusted_len::TrustedLen;
 /// use vortex_buffer::{Alignment, Buffer};
 /// let _ = Buffer::<()>::from_bytes_aligned(Bytes::new(), Alignment::none());
 /// ```
-#[derive(Clone)]
+///
+/// Elements that borrow data and implement `Drop` cannot outlive the borrowed data:
+///
+/// ```compile_fail,E0597
+/// use vortex_buffer::{Buffer, BufferMut};
+///
+/// struct ReadOnDrop<'a>(&'a str);
+/// impl Drop for ReadOnDrop<'_> {
+///     fn drop(&mut self) {
+///         let _ = self.0.len();
+///     }
+/// }
+///
+/// let mut buf = Buffer::empty();
+/// let s = String::from("hello");
+/// let mut mut_buf = BufferMut::with_capacity(1);
+/// mut_buf.push(ReadOnDrop(&s));
+/// buf = mut_buf.freeze();
+/// let _ = &buf;
+/// ```
 pub struct Buffer<T> {
     /// The first element in this view; may dangle for an empty buffer.
     pub(crate) ptr: NonNull<T>,
@@ -63,6 +84,22 @@ pub struct Buffer<T> {
     pub(crate) alignment: Alignment,
     /// Shared ownership of the storage containing `ptr`, if any; `Buffer::empty` has no backing.
     pub(crate) backing: Option<Arc<BufferBacking>>,
+    /// Marks the buffer as logically owning values of `T` for drop checking, since `backing`
+    /// erases `T` behind a drop function pointer.
+    pub(crate) _marker: PhantomData<T>,
+}
+
+impl<T> Clone for Buffer<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            ptr: self.ptr,
+            length: self.length,
+            alignment: self.alignment,
+            backing: self.backing.clone(),
+            _marker: PhantomData,
+        }
+    }
 }
 
 // SAFETY: Buffer is an immutable view over backing memory. Its pointer remains valid while the
@@ -78,6 +115,7 @@ impl<T> Default for Buffer<T> {
             length: 0,
             alignment: Alignment::of::<T>(),
             backing: None,
+            _marker: PhantomData,
         }
     }
 }
@@ -126,6 +164,35 @@ impl<T> Buffer<T> {
             length,
             alignment,
             backing: Some(Arc::new(BufferBacking::Owned(allocation))),
+            _marker: PhantomData,
+        }
+    }
+
+    pub(crate) fn from_dropped_allocation(
+        allocation: Allocation,
+        offset: usize,
+        length: usize,
+        alignment: Alignment,
+    ) -> Self {
+        if allocation.size() == 0 {
+            debug_assert_eq!(length, 0);
+            return Self::empty_aligned(alignment);
+        }
+        // SAFETY: BufferMut and Vec keep offset within allocation.
+        let ptr: NonNull<T> = unsafe { allocation.ptr().add(offset).cast() };
+        let dropped = DroppedAllocation {
+            allocation,
+            data_ptr: ptr.cast(),
+            len: length,
+            elem_size: size_of::<T>(),
+            drop_fn: drop_slice::<T>,
+        };
+        Self {
+            ptr,
+            length,
+            alignment,
+            backing: Some(Arc::new(BufferBacking::Dropped(Box::new(dropped)))),
+            _marker: PhantomData,
         }
     }
 
@@ -144,6 +211,7 @@ impl<T> Buffer<T> {
             length,
             alignment,
             backing: Some(Arc::new(BufferBacking::Bytes(bytes))),
+            _marker: PhantomData,
         }
     }
 
@@ -163,6 +231,7 @@ impl<T> Buffer<T> {
             length,
             alignment,
             backing: Some(Arc::new(BufferBacking::Arrow(arrow))),
+            _marker: PhantomData,
         }
     }
 
@@ -287,6 +356,7 @@ impl<T> Buffer<T> {
             length: 0,
             alignment,
             backing: None,
+            _marker: PhantomData,
         }
     }
 
@@ -360,6 +430,7 @@ impl<T> Buffer<T> {
             length: buffer.length / size_of::<T>(),
             alignment,
             backing: buffer.backing,
+            _marker: PhantomData,
         }
     }
 
@@ -604,6 +675,7 @@ impl<T> Buffer<T> {
             length: end - begin,
             alignment,
             backing: self.backing.clone(),
+            _marker: PhantomData,
         }
     }
 
@@ -669,6 +741,7 @@ impl<T> Buffer<T> {
             length: subset.len(),
             alignment,
             backing: self.backing.clone(),
+            _marker: PhantomData,
         }
     }
 
@@ -714,6 +787,7 @@ impl<T> Buffer<T> {
             length: self.length * size_of::<T>(),
             alignment: self.alignment,
             backing: self.backing,
+            _marker: PhantomData,
         }
     }
 
@@ -724,16 +798,21 @@ impl<T> Buffer<T> {
             length,
             alignment,
             backing,
+            _marker: _,
         } = self;
         let Some(backing) = backing else {
             return Ok(BufferMut::empty_aligned(alignment));
         };
+        if const { std::mem::needs_drop::<T>() } {
+            return Self::try_into_mut_dropped(ptr, length, alignment, backing);
+        }
         if !matches!(backing.as_ref(), BufferBacking::Owned(_)) {
             return Err(Self {
                 ptr,
                 length,
                 alignment,
                 backing: Some(backing),
+                _marker: PhantomData,
             });
         }
         match Arc::try_unwrap(backing) {
@@ -759,8 +838,93 @@ impl<T> Buffer<T> {
                 length,
                 alignment,
                 backing: Some(backing),
+                _marker: PhantomData,
             }),
         }
+    }
+
+    fn try_into_mut_dropped(
+        ptr: NonNull<T>,
+        length: usize,
+        alignment: Alignment,
+        backing: Arc<BufferBacking>,
+    ) -> Result<BufferMut<T>, Self> {
+        let can_unwrap = matches!(
+            backing.as_ref(),
+            BufferBacking::Dropped(dropped)
+                if dropped.elem_size == size_of::<T>()
+                    && ptr
+                        .addr()
+                        .get()
+                        .checked_sub(dropped.data_ptr.addr().get())
+                        .is_some_and(|off| {
+                            off.is_multiple_of(size_of::<T>())
+                                && off / size_of::<T>() + length <= dropped.len
+                        })
+        );
+        if !can_unwrap {
+            return Err(Self {
+                ptr,
+                length,
+                alignment,
+                backing: Some(backing),
+                _marker: PhantomData,
+            });
+        }
+        let dropped = match Arc::try_unwrap(backing) {
+            Ok(BufferBacking::Dropped(dropped)) => dropped,
+            Ok(_) => unreachable!(),
+            Err(backing) => {
+                return Err(Self {
+                    ptr,
+                    length,
+                    alignment,
+                    backing: Some(backing),
+                    _marker: PhantomData,
+                });
+            }
+        };
+
+        let dropped = ManuallyDrop::new(*dropped);
+        let orig_ptr: NonNull<T> = dropped.data_ptr.cast();
+        let orig_len = dropped.len;
+        // SAFETY: `dropped` is wrapped in `ManuallyDrop`, moving `allocation` out once.
+        let allocation = unsafe { std::ptr::read(&raw const dropped.allocation) };
+
+        let offset = ptr.addr().get() - allocation.ptr().addr().get();
+        let capacity = if allocation.size() == 0 {
+            0
+        } else {
+            (allocation.size() - offset) / size_of::<T>()
+        };
+        let prefix_len = (ptr.addr().get() - orig_ptr.addr().get()) / size_of::<T>();
+        let suffix_len = orig_len - prefix_len - length;
+
+        let buf_mut = BufferMut {
+            allocation,
+            ptr,
+            length,
+            capacity,
+            alignment,
+            _marker: PhantomData,
+        };
+        let suffix_guard = (suffix_len > 0).then(|| {
+            // SAFETY: `ptr + length .. ptr + length + suffix_len` is within the original slice.
+            let suffix_ptr = unsafe { ptr.as_ptr().add(length) };
+            SliceDropGuard(std::ptr::slice_from_raw_parts_mut(suffix_ptr, suffix_len))
+        });
+        if prefix_len > 0 {
+            // SAFETY: `orig_ptr .. orig_ptr + prefix_len` is within the original slice and
+            // disjoint from `ptr .. ptr + length` and `suffix_guard`.
+            unsafe {
+                std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(
+                    orig_ptr.as_ptr(),
+                    prefix_len,
+                ));
+            }
+        }
+        drop(suffix_guard);
+        Ok(buf_mut)
     }
 
     /// Convert self into `BufferMut<T>`, cloning the data if there are multiple strong references.
@@ -851,6 +1015,7 @@ impl<T> Buffer<T> {
             length: self.length,
             alignment: self.alignment,
             backing: self.backing,
+            _marker: PhantomData,
         }
     }
 }
@@ -939,20 +1104,14 @@ where
         const { assert!(size_of::<T>() != 0, "ZSTs are not supported") };
         let length = value.len();
         let alignment = Alignment::of::<T>();
-        if std::mem::needs_drop::<T>() {
+        if const { std::mem::needs_drop::<T>() } {
             if length == 0 {
                 return Self::empty_aligned(alignment);
             }
-            // Keep the typed owner so its elements are dropped.
-            Self {
-                ptr: NonNull::new(value.as_ptr().cast_mut())
-                    .vortex_expect("a Vec always has a non-null pointer"),
-                length,
-                alignment,
-                backing: Some(Arc::new(BufferBacking::External {
-                    _owner: Box::new(value),
-                })),
-            }
+            // SAFETY: `from_dropped_allocation` wraps the allocation in `DroppedAllocation`, which
+            // drops all `length` initialized elements before `Allocation` deallocates the memory.
+            let allocation = unsafe { Allocation::from_vec_unchecked(value) };
+            Self::from_dropped_allocation(allocation, 0, length, alignment)
         } else {
             Self::from_allocation(Allocation::from_vec(value), 0, length, alignment)
         }
@@ -1017,6 +1176,20 @@ impl<T: ByteRepr> AsRef<[u8]> for BufferBytesOwner<T> {
         let _ = &self.backing;
         // SAFETY: `ptr` and `length` came from a live `Buffer<T>` where `T: ByteRepr`.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.length) }
+    }
+}
+
+unsafe fn drop_slice<T>(ptr: *mut u8, len: usize) {
+    // SAFETY: caller guarantees `ptr` points to `len` initialized `T` values.
+    unsafe { std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(ptr.cast::<T>(), len)) };
+}
+
+struct SliceDropGuard<T>(*mut [T]);
+
+impl<T> Drop for SliceDropGuard<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` points to initialized, disjoint `T` values inside a live `Allocation`.
+        unsafe { std::ptr::drop_in_place(self.0) };
     }
 }
 
@@ -2019,5 +2192,96 @@ mod test {
         let empty_detached = big.slice(0..0).detach();
         assert!(empty_detached.is_empty());
         assert_eq!(empty_detached.backing_capacity(), 0);
+    }
+
+    #[derive(Debug)]
+    struct DropCounter {
+        id: u32,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn drop_counter_tracks_from_iter_slice_clone_and_try_into_mut() {
+        assert_eq!(size_of::<Buffer<u64>>(), size_of::<Buffer<DropCounter>>());
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let make = |id| DropCounter {
+            id,
+            drops: Arc::clone(&drops),
+        };
+
+        // `Buffer::from_iter` + `slice` + `Clone`: all `orig_len` elements stay alive while any
+        // slice/clone lives, and all `orig_len` elements drop once when the last handle drops.
+        let buf = Buffer::from_iter((0..4).map(&make));
+        let slice = buf.slice(1..3);
+        let clone = slice.clone();
+        drop(buf);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        let Err(clone) = clone.try_into_mut() else {
+            panic!("shared DropCounter buffer must not convert to BufferMut");
+        };
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        drop(slice);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert_eq!(clone.iter().map(|v| v.id).collect::<Vec<_>>(), vec![1, 2]);
+
+        drop(clone);
+        assert_eq!(drops.load(Ordering::Relaxed), 4);
+
+        // Unsliced `try_into_mut` round-trip transfers ownership zero-copy with zero drops.
+        drops.store(0, Ordering::Relaxed);
+        let buf = Buffer::from_iter((10..13).map(&make));
+        let ptr = buf.as_ptr();
+        let mut buf_mut = buf.try_into_mut().expect("unique DropCounter buffer");
+        assert_eq!(buf_mut.as_ptr(), ptr);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        buf_mut.push(make(13));
+        let buf = buf_mut.freeze();
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            buf.iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![10, 11, 12, 13]
+        );
+        drop(buf);
+        assert_eq!(drops.load(Ordering::Relaxed), 4);
+
+        // Sliced `try_into_mut` drops prefix and suffix immediately and keeps slice elements live.
+        drops.store(0, Ordering::Relaxed);
+        let buf = Buffer::from_iter((20..24).map(&make));
+        let sliced = buf.slice(1..3);
+        drop(buf);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        let mut buf_mut = sliced
+            .try_into_mut()
+            .expect("unique sliced DropCounter buffer");
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            buf_mut.iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![21, 22]
+        );
+        buf_mut.push(make(25));
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        drop(buf_mut);
+        assert_eq!(drops.load(Ordering::Relaxed), 5);
+
+        // `From<Vec<DropCounter>>` + `Buffer::clear` + `try_into_mut` drops cleared suffix cleanly.
+        drops.store(0, Ordering::Relaxed);
+        let mut buf = Buffer::from(vec![make(30), make(31)]);
+        buf.clear();
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        let buf_mut = buf
+            .try_into_mut()
+            .expect("unique cleared Vec-backed buffer");
+        assert!(buf_mut.is_empty());
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
     }
 }
