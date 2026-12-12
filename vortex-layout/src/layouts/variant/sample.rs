@@ -3,7 +3,8 @@
 
 //! Bounded lookahead for a Variant column's schema policy.
 
-use futures::StreamExt;
+use std::collections::VecDeque;
+
 use futures::TryStreamExt;
 use futures::stream;
 use vortex_array::ArrayRef;
@@ -14,7 +15,9 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_error::VortexResult;
+use vortex_functions::variant_shred::VariantShred;
 use vortex_io::Backpressure;
+use vortex_io::BackpressureReservation;
 
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -26,17 +29,40 @@ use crate::sequence::SequentialStreamExt;
 /// The current input chunk can itself exceed the budget.
 pub(super) const MAX_BUFFERED_BYTES: u64 = 1 << 20;
 
+/// Keep a single replay queue across samples. Chaining another stream at every refresh
+/// would make polling (and dropping) the input recurse once per refresh.
+pub(super) struct SamplingStream {
+    input: SendableSequentialStream,
+    replay: VecDeque<(SequentialChunk, BackpressureReservation)>,
+}
+
+impl SamplingStream {
+    pub(super) fn new(input: SendableSequentialStream) -> Self {
+        Self {
+            input,
+            replay: VecDeque::new(),
+        }
+    }
+
+    pub(super) async fn try_next(&mut self) -> VortexResult<Option<SequentialChunk>> {
+        if let Some((chunk, _reservation)) = self.replay.pop_front() {
+            return Ok(Some(chunk));
+        }
+        self.input.try_next().await
+    }
+}
+
 /// Called only when the first unshredded chunk fits in the buffer and has fewer than `rows` rows.
 pub(super) async fn sample_prefix(
     first: ArrayRef,
     first_defined: Definedness,
     rows: usize,
-    mut input: SendableSequentialStream,
+    input: &mut SamplingStream,
     eof: SequencePointer,
     backpressure: &Backpressure,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<(ArrayRef, SendableSequentialStream)> {
-    let dtype = input.dtype().clone();
+) -> VortexResult<ArrayRef> {
+    let dtype = input.input.dtype().clone();
     let mut remaining = rows - first.len();
     let mut sample = vec![first.clone()];
     let mut bytes = first.nbytes();
@@ -45,13 +71,16 @@ pub(super) async fn sample_prefix(
     let mut ids = loop {
         let Some(item) = input.try_next().await? else {
             // The exhausted producer may still own a sequence pointer preceding `eof`.
-            input = SequentialStreamAdapter::new(dtype.clone(), stream::empty()).sendable();
+            input.input = SequentialStreamAdapter::new(dtype.clone(), stream::empty()).sendable();
             break eof;
         };
         let (id, chunk, defined) = item.into_parts();
         if !chunk.is_empty() {
             let variant = chunk.clone().execute::<VariantArray>(ctx)?;
-            if variant.shredded().is_none() {
+            let variant = VariantShred::resolve_storage(variant, ctx)?;
+            if variant.shredded().is_none()
+                && VariantShred::can_shred(variant.core_storage(), ctx.session())
+            {
                 let take = remaining.min(chunk.len());
                 sample.push(chunk.slice(0..take)?);
                 remaining -= take;
@@ -69,14 +98,13 @@ pub(super) async fn sample_prefix(
         // Dropping this ID lets sibling writers make progress while we poll the next batch.
     };
 
-    let sample = ChunkedArray::try_new(sample, dtype.clone())?.into_array();
-    let replay = stream::iter(
-        buffered
-            .into_iter()
-            .map(move |(chunk, defined, _reservation)| {
-                SequentialChunk::try_new(ids.advance(), chunk, defined)
-            }),
-    );
-    let input = SequentialStreamAdapter::new(dtype, replay.chain(input)).sendable();
-    Ok((sample, input))
+    // A refresh can begin partway through replay. Keep the untouched tail after this prefix.
+    let mut prefix = VecDeque::with_capacity(buffered.len());
+    for (chunk, defined, reservation) in buffered {
+        let chunk = SequentialChunk::try_new(ids.advance(), chunk, defined)?;
+        prefix.push_back((chunk, reservation));
+    }
+    prefix.append(&mut input.replay);
+    input.replay = prefix;
+    Ok(ChunkedArray::try_new(sample, dtype)?.into_array())
 }
