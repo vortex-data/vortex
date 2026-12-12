@@ -19,6 +19,7 @@ use num_traits::PrimInt;
 use num_traits::ToPrimitive;
 use num_traits::Unsigned;
 use num_traits::bounds::UpperBounded;
+use vortex_buffer::ByteRepr;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -122,7 +123,8 @@ impl_offset_builder_ptype!(u32, i32, u64, i64);
 /// You can use the `match_each_native_ptype` macro to help with writing "generic" code over
 /// dynamically typed code.
 pub trait NativePType:
-    Send
+    ByteRepr
+    + Send
     + Sync
     + Clone
     + Copy

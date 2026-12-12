@@ -6,6 +6,7 @@ use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
+use vortex_buffer::ByteRepr;
 use vortex_buffer::buffer;
 use vortex_compute::lane_kernels::for_each_mask_word;
 use vortex_compute::lane_kernels::low_bits_mask;
@@ -302,7 +303,7 @@ pub fn runend_decode_primitive(
 /// Decode a run-end encoded slice of values into a flat `Buffer<T>` and `Validity`.
 ///
 /// This is the core decode loop shared by primitive and varbinview run-end decoding.
-fn runend_decode_slice<T: Copy + Default>(
+fn runend_decode_slice<T: ByteRepr + Default>(
     run_ends: impl ExactSizeIterator<Item = usize>,
     values: &[T],
     values_validity: Mask,

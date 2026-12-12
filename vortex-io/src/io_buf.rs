@@ -7,10 +7,21 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use vortex_buffer::Buffer;
+use vortex_buffer::ByteRepr;
 use vortex_buffer::ConstByteBuffer;
 use vortex_error::VortexExpect;
 
 /// Trait for types that can provide a readonly byte buffer interface to I/O frameworks.
+///
+/// [`Buffer<T>`] implements `IoBuf` only when `T` implements [`ByteRepr`]:
+///
+/// ```compile_fail,E0277
+/// use vortex_buffer::Buffer;
+/// use vortex_io::IoBuf;
+///
+/// fn requires_io_buf<B: IoBuf>(_: B) {}
+/// requires_io_buf(Buffer::from(vec![(1u8, 2u32)]));
+/// ```
 ///
 /// # Safety
 /// The type must support contiguous raw memory access via pointer, such as `Vec` or `[u8]`.
@@ -190,7 +201,9 @@ unsafe impl<const A: usize> IoBuf for ConstByteBuffer<A> {
     }
 }
 
-unsafe impl<T: Unpin + Send + 'static> IoBuf for Buffer<T> {
+// SAFETY: `T: ByteRepr` guarantees contiguous initialized bytes with no padding or `UnsafeCell`,
+// and `Buffer<T>` keeps the backing storage live for `&self`.
+unsafe impl<T: ByteRepr> IoBuf for Buffer<T> {
     fn read_ptr(&self) -> *const u8 {
         self.as_ptr().cast()
     }
@@ -202,7 +215,7 @@ unsafe impl<T: Unpin + Send + 'static> IoBuf for Buffer<T> {
     }
 
     fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.read_ptr(), self.bytes_init()) }
+        self.as_bytes()
     }
 }
 
@@ -424,10 +437,15 @@ mod tests {
         use vortex_buffer::BufferMut;
 
         // Test with a struct containing a large array
+        #[derive(Clone, Copy)]
         #[repr(C)]
         struct LargeType {
             _data: [u8; 1024],
         }
+
+        // SAFETY: `LargeType` is `#[repr(C)]` over `[u8; 1024]` with all bit patterns valid, no
+        // padding bytes, and no `UnsafeCell`.
+        unsafe impl ByteRepr for LargeType {}
 
         let mut buf = BufferMut::<LargeType>::with_capacity(10);
         // Extend with 10 elements

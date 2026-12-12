@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_buffer::Buffer;
+use vortex_buffer::BufferMut;
+
 use super::*;
 
 #[rstest::rstest]
@@ -133,4 +136,21 @@ fn head_rules_out_inequality() {
             }
         }
     }
+}
+
+#[test]
+fn test_binary_view_byte_repr_buffer_round_trip() {
+    let zeroed = Buffer::<BinaryView>::zeroed(2);
+    assert_eq!(zeroed.as_slice(), &[BinaryView::empty_view(); 2]);
+    assert_eq!(zeroed.as_bytes(), &[0u8; 32]);
+
+    let mut views = BufferMut::<BinaryView>::zeroed(2);
+    views[0] = BinaryView::new_inlined(b"inlined");
+    views[1] = BinaryView::make_view(b"longer-than-twelve-bytes", 3, 64);
+    let expected = views.as_slice().to_vec();
+
+    let byte_buf = views.into_byte_buffer().freeze();
+    assert_eq!(byte_buf.len(), 32);
+    let round_trip = Buffer::<BinaryView>::from_byte_buffer(byte_buf);
+    assert_eq!(round_trip.as_slice(), expected.as_slice());
 }
