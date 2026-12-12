@@ -9,7 +9,6 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::NullArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
-use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::VortexResult;
@@ -90,7 +89,7 @@ impl StatBinder for FileStatsBinder<'_> {
         let Some(field_path) = direct_field_path(input) else {
             return Ok(None);
         };
-        Ok(self.aggregate_ref(&field_path, aggregate_fn, stat_dtype))
+        Ok(self.aggregate_ref(&field_path, input.dtype(), aggregate_fn, stat_dtype))
     }
 }
 
@@ -100,15 +99,21 @@ impl FileStatsBinder<'_> {
     fn aggregate_ref(
         &self,
         field_path: &FieldPath,
+        input_dtype: &DType,
         aggregate_fn: &AggregateFnRef,
         stat_dtype: &DType,
     ) -> Option<BoundExpression> {
-        let (aggregates, _) = self.file_stats.get_by_path(field_path)?;
+        let (aggregates, field_dtype) = self.file_stats.get_by_path(field_path)?;
+        if field_dtype.as_nullable() != input_dtype.as_nullable() {
+            return None;
+        }
         let value = aggregates.get(aggregate_fn).into_inner()?;
         let value = if value.dtype() == stat_dtype {
             value
+        } else if value.dtype().as_nullable() == *stat_dtype {
+            value.into_nullable()
         } else {
-            value.cast(stat_dtype).ok()?
+            return None;
         };
         Some(lit(value))
     }
@@ -119,10 +124,109 @@ fn direct_field_path(expr: &BoundExpression) -> Option<FieldPath> {
         return Some(FieldPath::root());
     }
 
-    if expr.is::<Cast>() {
-        return direct_field_path(expr.child(0));
-    }
-
     let field_name = expr.as_opt::<GetItem>()?;
     direct_field_path(expr.child(0)).map(|path| path.push(field_name.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use vortex_aggregates::max::Max;
+    use vortex_aggregates::min::Min;
+    use vortex_array::aggregate_fn::AggregateFnVTableExt;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::FieldPath;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::dtype::StructFields;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::stats::Precision;
+    use vortex_error::VortexResult;
+    use vortex_expr::cast;
+    use vortex_expr::get_item;
+    use vortex_expr::lit;
+    use vortex_expr::lt;
+    use vortex_expr::root;
+    use vortex_layout::layouts::file_stats::AggregateStat;
+    use vortex_layout::layouts::file_stats::AggregateStats;
+    use vortex_layout::session::LayoutSession;
+    use vortex_session::VortexSession;
+
+    use super::is_falsified_by_file_stats;
+    use crate::FileStatistics;
+
+    fn test_session() -> VortexSession {
+        let session = VortexSession::empty().with::<LayoutSession>();
+        vortex_functions::initialize(&session);
+        session
+    }
+
+    #[test]
+    fn does_not_prune_through_fallible_cast_under_get_item() -> VortexResult<()> {
+        let session = test_session();
+        let i64_dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let scope = DType::Struct(
+            StructFields::from_iter([("a", i64_dtype.clone())]),
+            Nullability::NonNullable,
+        );
+        let narrowed_scope = DType::Struct(
+            StructFields::from_iter([("a", DType::Primitive(PType::I8, Nullability::NonNullable))]),
+            Nullability::NonNullable,
+        );
+
+        let stats = AggregateStats::new(vec![
+            AggregateStat::from_value(
+                Min.bind(NumericalAggregateOpts::skip_nans()),
+                Precision::exact(Scalar::from(1i64)),
+            ),
+            AggregateStat::from_value(
+                Max.bind(NumericalAggregateOpts::skip_nans()),
+                Precision::exact(Scalar::from(1000i64)),
+            ),
+        ]);
+        let file_stats = FileStatistics::new(
+            Arc::from([stats]),
+            Arc::from([i64_dtype]),
+            Arc::from([FieldPath::from_name("a")]),
+        );
+
+        // Casting root's i64 field a = [1, 1000] to i8 overflows on 1000; pruning must not
+        // strip the cast under get_item and falsify the file using the narrowed min 1.
+        let narrowed = lt(get_item("a", cast(root(), narrowed_scope)), lit(0i8)).bind(&scope)?;
+        assert!(!is_falsified_by_file_stats(
+            &narrowed,
+            2,
+            &file_stats,
+            &session
+        )?);
+
+        // Control: direct field predicate is still falsified.
+        let direct = lt(get_item("a", root()), lit(0i64)).bind(&scope)?;
+        assert!(is_falsified_by_file_stats(
+            &direct,
+            2,
+            &file_stats,
+            &session
+        )?);
+
+        // Control: infallible top-level cast still prunes via CastStatDerivation.
+        let widened = lt(
+            cast(
+                get_item("a", root()),
+                DType::Primitive(PType::F64, Nullability::NonNullable),
+            ),
+            lit(0.0f64),
+        )
+        .bind(&scope)?;
+        assert!(is_falsified_by_file_stats(
+            &widened,
+            2,
+            &file_stats,
+            &session
+        )?);
+
+        Ok(())
+    }
 }
