@@ -13,7 +13,6 @@ use std::sync::Arc;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_panic;
@@ -50,7 +49,6 @@ use crate::block::BlockOp;
 use crate::block::BlockSource;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
-use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::matcher::Matcher;
 use crate::optimizer::ArrayOptimizer;
@@ -300,16 +298,15 @@ impl ArrayRef {
 
     /// Wraps the array in a [`DictArray`] such that it is logically taken by the given indices.
     ///
-    /// Signed indices are cast to unsigned, so a negative index fails when the result executes.
+    /// The indices are not read here: a negative or out-of-bounds index fails when the result
+    /// executes.
     pub fn take(&self, indices: ArrayRef) -> VortexResult<ArrayRef> {
-        let indices = match indices.dtype() {
-            DType::Primitive(ptype, nullability) if ptype.is_signed_int() => {
-                indices.cast(DType::Primitive(ptype.to_unsigned(), *nullability))?
-            }
-            DType::Primitive(ptype, _) if ptype.is_unsigned_int() => indices,
-            dtype => vortex_bail!("expected type: int but instead got {dtype}"),
-        };
-        // SAFETY: the indices are unsigned.
+        vortex_ensure!(
+            indices.dtype().is_int(),
+            "expected type: int but instead got {}",
+            indices.dtype()
+        );
+        // SAFETY: take kernels bounds-check every valid index when the result executes.
         Ok(unsafe { DictArray::new_unchecked(indices, self.clone()) }.into_array())
     }
 

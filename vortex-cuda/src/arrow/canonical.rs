@@ -148,7 +148,8 @@ fn rebuild_array_for_export_schema(
         Ok(dict) => {
             let parts = dict.into_parts();
             let values = rebuild_array_for_export_schema(parts.values, ctx)?;
-            return Ok(DictArray::try_new(parts.codes, values, ctx)?.into_array());
+            // SAFETY: the codes of a valid dictionary, over values of the same length.
+            return Ok(unsafe { DictArray::new_unchecked(parts.codes, values) }.into_array());
         }
         Err(array) => array,
     };

@@ -382,12 +382,9 @@ async fn export_rebuilt_dict_list_view(
         ctx,
     )
     .await?;
-    let rebuilt_dict = DictArray::try_new(
-        rebuilt_codes.into_array(),
-        parts.values,
-        ctx.execution_ctx(),
-    )?
-    .into_array();
+    // SAFETY: the rebuilt codes are the codes of a valid dictionary over `parts.values`.
+    let rebuilt_dict =
+        unsafe { DictArray::new_unchecked(rebuilt_codes.into_array(), parts.values) }.into_array();
 
     export_list_layout(
         rebuilt_dict,

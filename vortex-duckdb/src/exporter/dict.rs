@@ -113,7 +113,8 @@ pub(crate) fn new_exporter_with_flatten(
             }
         };
         return new_array_exporter(
-            DictArray::new(array.codes().clone(), canonical.into_array(), ctx)
+            // SAFETY: the codes of a valid dictionary, over its values in canonical form.
+            unsafe { DictArray::new_unchecked(array.codes().clone(), canonical.into_array()) }
                 .into_array()
                 .execute::<Canonical>(ctx)?
                 .into_array(),

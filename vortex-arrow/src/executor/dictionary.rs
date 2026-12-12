@@ -268,7 +268,8 @@ fn check_dictionary(leaf: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Arra
     if ArrayRef::ptr_eq(codes.as_ref(), dict.codes()) {
         return Ok(dict.into_array());
     }
-    Ok(DictArray::try_new(codes.into_array(), dict.values().clone(), ctx)?.into_array())
+    // SAFETY: the codes were bounds-checked against the values above.
+    Ok(unsafe { DictArray::new_unchecked(codes.into_array(), dict.values().clone()) }.into_array())
 }
 
 fn codes_in_bounds<P: IntegerPType>(codes: &[P], validity: &Mask, num_values: usize) -> bool {

@@ -312,7 +312,7 @@ impl DictOwnedExt for Array<Dict> {
 /// Returns an error if a valid code is negative. Unsigned codes and codes on a device are not
 /// read.
 fn check_codes_non_negative(codes: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-    if !codes.dtype().is_signed_int() || !codes.is_host() {
+    if codes.is_empty() || !codes.dtype().is_signed_int() || !codes.is_host() {
         return Ok(());
     }
     let min = match codes.statistics().compute_stat(Stat::Min, ctx)? {
@@ -321,20 +321,25 @@ fn check_codes_non_negative(codes: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexR
             let codes = codes.clone().execute::<PrimitiveArray>(ctx)?;
             let mask = codes.validity()?.execute_mask(codes.len(), ctx)?;
             match_each_signed_integer_ptype!(codes.ptype(), |T| {
-                codes
-                    .as_slice::<T>()
-                    .iter()
-                    .zip(mask.to_bit_buffer().iter())
-                    .filter_map(|(&code, valid)| valid.then_some(AsPrimitive::<i64>::as_(code)))
-                    .min()
+                let codes = codes.as_slice::<T>();
+                match mask.bit_buffer() {
+                    AllOr::All => codes
+                        .iter()
+                        .min()
+                        .map(|&code| AsPrimitive::<i64>::as_(code)),
+                    AllOr::None => None,
+                    AllOr::Some(valid) => valid
+                        .set_indices()
+                        .map(|index| AsPrimitive::<i64>::as_(codes[index]))
+                        .min(),
+                }
             })
         }
     };
-    if let Some(min) = min
-        && min < 0
-    {
-        vortex_bail!("dictionary code {min} is negative");
-    }
+    vortex_ensure!(
+        !min.is_some_and(i64::is_negative),
+        "dictionary codes must not be negative"
+    );
     Ok(())
 }
 
