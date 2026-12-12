@@ -34,6 +34,7 @@ pub mod all_nan;
 pub mod all_non_nan;
 pub mod all_non_null;
 pub mod all_null;
+pub mod approx_distinct;
 pub mod bounded_max;
 pub mod bounded_min;
 pub mod combined;
@@ -74,6 +75,7 @@ pub fn initialize(session: &VortexSession) {
     aggregate_fns.register(all_non_null::AllNonNull);
     aggregate_fns.register(all_nan::AllNan);
     aggregate_fns.register(all_null::AllNull);
+    aggregate_fns.register(approx_distinct::ApproxDistinct);
     aggregate_fns.register(bounded_max::BoundedMax);
     aggregate_fns.register(bounded_min::BoundedMin);
     aggregate_fns.register(count::Count);
