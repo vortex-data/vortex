@@ -2,36 +2,57 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use async_trait::async_trait;
+use futures::FutureExt;
+use futures::StreamExt;
+use futures::TryStreamExt;
 use futures::stream;
+use parking_lot::Mutex;
 use prost::Message;
 use vortex_array::ArrayContext;
 use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::definedness::Definedness;
+use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VariantArray;
+use vortex_array::arrays::scalar_fn::ExactScalarFn;
+use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::flatbuffers::WriteFlatBufferExt;
+use vortex_array::kernel::ExecuteParentKernel;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 use vortex_expr::get_item;
 use vortex_expr::lit;
 use vortex_expr::mask;
 use vortex_expr::root;
+use vortex_functions::variant_shred::VariantShred;
+use vortex_functions::variant_shred::VariantShreddingPolicy;
+use vortex_io::Backpressure;
 use vortex_io::runtime::single::block_on;
+use vortex_io::runtime::tokio::TokioRuntime;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
 use vortex_scan::plan::optimize::optimize as optimize_plan;
@@ -40,6 +61,7 @@ use vortex_session::registry::ReadContext;
 use super::Variant;
 use super::VariantLayout;
 use super::VariantLayoutMetadata;
+use super::sample::sample_prefix;
 use super::storage_dtype;
 use super::writer::VariantStrategy;
 use crate::LayoutBuildContext;
@@ -72,6 +94,7 @@ use crate::segments::TestSegments;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequenceId;
 use crate::sequence::SequencePointer;
+use crate::sequence::SequentialArrayStreamExt;
 use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
@@ -375,6 +398,41 @@ fn variant_rejects_invalid_metadata_children_and_segments() -> VortexResult<()> 
     Ok(())
 }
 
+#[tokio::test]
+async fn sample_releases_input_sequence_ids_before_polling_and_replay() -> VortexResult<()> {
+    let core = ConstantArray::new(Scalar::variant(1i32.into()), 1).into_array();
+    let chunk = VariantArray::try_new(core, None)?.into_array();
+    let (mut producer, eof) = SequenceId::root().split();
+    let tail = stream::iter([chunk.clone(), chunk.clone()]).map(move |chunk| {
+        let mut id = producer.advance();
+        // A sibling can finish its preceding writes before delivering this batch.
+        assert!(id.collapse().now_or_never().is_some());
+        Ok(SequentialChunk::fully_defined(id, chunk))
+    });
+    let input = SequentialStreamAdapter::new(chunk.dtype().clone(), tail).sendable();
+    let first_defined = Definedness::new_true(chunk.len());
+    let (sample, mut replay) = sample_prefix(
+        chunk,
+        first_defined,
+        10,
+        input,
+        eof,
+        &Backpressure::new(),
+        &mut SESSION.create_execution_ctx(),
+    )
+    .await?;
+    assert_eq!(sample.len(), 3);
+    let mut count = 0;
+    while let Some(item) = replay.try_next().await? {
+        let (mut id, ..) = item.into_parts();
+        // Even an exhausted producer can hold an earlier sequence pointer until dropped.
+        assert!(id.collapse().now_or_never().is_some());
+        count += 1;
+    }
+    assert_eq!(count, 3);
+    Ok(())
+}
+
 #[test]
 fn lazy_variant_reader_defers_and_caches_dtype_segment() -> VortexResult<()> {
     let core = ConstantArray::new(Scalar::variant(Scalar::from(9i32)), 2).into_array();
@@ -608,5 +666,320 @@ fn alternating_completeness_writes_separate_runs() -> VortexResult<()> {
             .to_string()
             .contains("complete=false")
     );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ConstantVariantShredKernel;
+
+impl ExecuteParentKernel<Constant> for ConstantVariantShredKernel {
+    type Parent = ExactScalarFn<VariantShred>;
+
+    fn execute_parent(
+        &self,
+        array: ArrayView<'_, Constant>,
+        parent: ScalarFnArrayView<'_, VariantShred>,
+        child_idx: usize,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if child_idx != 0 {
+            return Ok(None);
+        }
+        let target = parent.options.schema().as_nullable();
+        let value = array
+            .scalar()
+            .as_variant()
+            .value()
+            .and_then(|inner| inner.cast(&target).ok())
+            .unwrap_or_else(|| Scalar::null(target));
+        let shredded = ConstantArray::new(value, array.len()).into_array();
+        Ok(Some(
+            VariantArray::try_new(array.into_owned().into_array(), Some(shredded))?.into_array(),
+        ))
+    }
+}
+
+struct RecordingShreddingPolicy {
+    sample_rows: usize,
+    schema: DType,
+    calls: Mutex<Vec<usize>>,
+}
+
+impl VariantShreddingPolicy for RecordingShreddingPolicy {
+    fn sample_rows(&self, _run_rows: u64, last_chunk: Option<&VariantArray>) -> Option<usize> {
+        last_chunk.is_none().then_some(self.sample_rows)
+    }
+
+    fn schema(&self, sample: &ArrayRef, _ctx: &mut ExecutionCtx) -> VortexResult<Option<DType>> {
+        self.calls.lock().push(sample.len());
+        Ok(Some(self.schema.clone()))
+    }
+}
+
+/// A policy-driven write samples across multiple unshredded chunks, stores the typed shredded
+/// child, and preserves logical values when read back.
+#[test]
+fn shredding_policy_selects_schema_for_multi_chunk_column() -> VortexResult<()> {
+    let chunk0 = StructArray::from_fields(&[(
+        "payload",
+        ConstantArray::new(Scalar::variant(Scalar::from(7i32)), 2).into_array(),
+    )])?
+    .into_array();
+    let chunk1 = StructArray::from_fields(&[(
+        "payload",
+        ConstantArray::new(Scalar::variant(Scalar::from(9i32)), 2).into_array(),
+    )])?
+    .into_array();
+    let input = ChunkedArray::from_iter([chunk0, chunk1]).into_array();
+    let target_dtype = DType::Primitive(PType::I32, Nullability::Nullable);
+
+    let policy = Arc::new(RecordingShreddingPolicy {
+        sample_rows: 3,
+        schema: target_dtype.clone(),
+        calls: Mutex::new(Vec::new()),
+    });
+    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+    let strategy = TableStrategy::new(
+        Arc::clone(&flat),
+        Arc::new(ChunkedLayoutStrategy::new(flat)),
+    )
+    .with_variant_shredding(Arc::clone(&policy) as Arc<dyn VariantShreddingPolicy>);
+
+    let segments = Arc::new(TestSegments::default());
+    let (ptr, eof) = SequenceId::root().split();
+    let stream = input.to_array_stream().sequenced(ptr);
+
+    let (layout, actual) = block_on(|handle| {
+        let segments = Arc::clone(&segments);
+        async move {
+            let session = new_session().with_handle(handle);
+            session.kernels().register_execute_parent_kernel(
+                VariantShred.id(),
+                Constant,
+                ConstantVariantShredKernel,
+            );
+            let layout = strategy
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    Arc::<TestSegments>::clone(&segments),
+                    stream,
+                    eof,
+                    &session,
+                )
+                .await?;
+            let reader = layout.new_reader(
+                "".into(),
+                segments as Arc<dyn SegmentSource>,
+                &session,
+                &Default::default(),
+            )?;
+            let expr = get_item("payload", root()).bind(reader.dtype())?;
+            let actual = reader
+                .projection_evaluation(&(0..4), &expr, MaskFuture::new_true(4))?
+                .await?;
+            VortexResult::Ok((layout, actual))
+        }
+    })?;
+
+    // Policy was invoked once with a 3-row sample spanning both chunks.
+    assert_eq!(policy.calls.lock().as_slice(), &[3]);
+
+    // The written payload child uses the Variant layout with the policy's typed shredded column.
+    let payload_layout = &layout.children()?[0];
+    assert!(payload_layout.is::<Variant>());
+    assert_eq!(payload_layout.children()?[1].dtype(), &target_dtype);
+
+    // Reading back preserves the logical Variant values across both chunks.
+    let expected = ChunkedArray::from_iter([
+        ConstantArray::new(Scalar::variant(Scalar::from(7i32)), 2).into_array(),
+        ConstantArray::new(Scalar::variant(Scalar::from(9i32)), 2).into_array(),
+    ])
+    .into_array();
+    let mut ctx = new_session().create_execution_ctx();
+    assert_arrays_eq!(actual, expected, &mut ctx);
+    Ok(())
+}
+
+struct CollapsingSegments(TestSegments);
+
+#[async_trait]
+impl SegmentSink for CollapsingSegments {
+    async fn write(
+        &self,
+        mut sequence_id: SequenceId,
+        buffers: Vec<ByteBuffer>,
+    ) -> VortexResult<SegmentId> {
+        sequence_id.collapse().await;
+        self.0.write(sequence_id, buffers).await
+    }
+}
+
+/// Sampling to EOF after a prior run with a matching shredding schema must not send replayed
+/// chunks (whose sequence IDs follow `sample_eof`) to the earlier run's writer.
+#[tokio::test]
+async fn sampling_to_eof_after_matching_run_does_not_deadlock() -> VortexResult<()> {
+    let target_dtype = DType::Primitive(PType::I32, Nullability::Nullable);
+    let preshredded = VariantArray::try_new(
+        ConstantArray::new(Scalar::variant(Scalar::from(7i32)), 2).into_array(),
+        Some(ConstantArray::new(Scalar::from(Some(7i32)), 2).into_array()),
+    )?
+    .into_array();
+    let unshredded = ConstantArray::new(Scalar::variant(Scalar::from(9i32)), 1).into_array();
+    let input = ChunkedArray::try_new(
+        vec![preshredded, unshredded],
+        DType::Variant(Nullability::NonNullable),
+    )?
+    .into_array();
+
+    let policy = Arc::new(RecordingShreddingPolicy {
+        sample_rows: 10,
+        schema: target_dtype,
+        calls: Mutex::new(Vec::new()),
+    });
+    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+    let strategy = TableStrategy::new(
+        Arc::clone(&flat),
+        Arc::new(ChunkedLayoutStrategy::new(flat)),
+    )
+    .with_variant_shredding(policy);
+
+    let segments = Arc::new(CollapsingSegments(TestSegments::default()));
+    let (ptr, eof) = SequenceId::root().split();
+    let stream = input.to_array_stream().sequenced(ptr);
+
+    let session = new_session().with_handle(TokioRuntime::current());
+    session.kernels().register_execute_parent_kernel(
+        VariantShred.id(),
+        Constant,
+        ConstantVariantShredKernel,
+    );
+
+    let layout = tokio::time::timeout(
+        Duration::from_secs(5),
+        strategy.write_stream(
+            ArrayContext::empty().into(),
+            Arc::<CollapsingSegments>::clone(&segments),
+            stream,
+            eof,
+            &session,
+        ),
+    )
+    .await
+    .map_err(|_| vortex_err!("deadlocked while writing sampled Variant stream"))??;
+
+    let reader = layout.new_reader(
+        "".into(),
+        Arc::new(segments.0.clone()) as Arc<dyn SegmentSource>,
+        &session,
+        &Default::default(),
+    )?;
+    let expr = root().bind(reader.dtype())?;
+    let actual = reader
+        .projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?
+        .await?;
+    let mut ctx = session.create_execution_ctx();
+    assert_arrays_eq!(actual, input, &mut ctx);
+    Ok(())
+}
+
+struct AdaptiveScalarPolicy {
+    sample_rows: usize,
+    resample_interval: u64,
+    calls: Mutex<Vec<usize>>,
+}
+
+impl VariantShreddingPolicy for AdaptiveScalarPolicy {
+    fn sample_rows(&self, run_rows: u64, last_chunk: Option<&VariantArray>) -> Option<usize> {
+        let due = last_chunk.is_none() || run_rows >= self.resample_interval;
+        due.then_some(self.sample_rows)
+    }
+
+    fn schema(&self, sample: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<DType>> {
+        self.calls.lock().push(sample.len());
+        let first = sample.execute_scalar(0, ctx)?;
+        Ok(first
+            .as_variant()
+            .value()
+            .map(|inner| inner.dtype().as_nullable()))
+    }
+}
+
+/// Periodic resampling (including cross-chunk lookahead with `CollapsingSegments`) switches to
+/// the new shredded schema on drift and round-trips every row without deadlocking.
+#[tokio::test]
+async fn schema_drift_triggers_resample_and_splits_runs() -> VortexResult<()> {
+    let dtype = DType::Variant(Nullability::NonNullable);
+    let input = ChunkedArray::try_new(
+        vec![
+            ConstantArray::new(Scalar::variant(Scalar::from(7i32)), 2).into_array(),
+            ConstantArray::new(Scalar::variant(Scalar::from("a")), 1).into_array(),
+            ConstantArray::new(Scalar::variant(Scalar::from("b")), 1).into_array(),
+        ],
+        dtype,
+    )?
+    .into_array();
+
+    let policy = Arc::new(AdaptiveScalarPolicy {
+        sample_rows: 3,
+        resample_interval: 2,
+        calls: Mutex::new(Vec::new()),
+    });
+    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+    let strategy = TableStrategy::new(
+        Arc::clone(&flat),
+        Arc::new(ChunkedLayoutStrategy::new(flat)),
+    )
+    .with_variant_shredding(Arc::clone(&policy) as Arc<dyn VariantShreddingPolicy>);
+
+    let segments = Arc::new(CollapsingSegments(TestSegments::default()));
+    let (ptr, eof) = SequenceId::root().split();
+    let stream = input.to_array_stream().sequenced(ptr);
+
+    let session = new_session().with_handle(TokioRuntime::current());
+    session.kernels().register_execute_parent_kernel(
+        VariantShred.id(),
+        Constant,
+        ConstantVariantShredKernel,
+    );
+
+    let layout = tokio::time::timeout(
+        Duration::from_secs(5),
+        strategy.write_stream(
+            ArrayContext::empty().into(),
+            Arc::<CollapsingSegments>::clone(&segments),
+            stream,
+            eof,
+            &session,
+        ),
+    )
+    .await
+    .map_err(|_| vortex_err!("deadlocked while resampling drifted Variant stream"))??;
+
+    // Initial sample saw 3 rows (chunks 0 and 1); after 2 committed rows, chunk 1 triggered
+    // cross-chunk resampling (chunks 1 and 2 to EOF) and switched from i32? to Utf8?.
+    assert_eq!(policy.calls.lock().as_slice(), &[3, 2]);
+    let runs = layout.children()?;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        runs[0].as_::<Variant>().shredded_dtype(),
+        Some(DType::Primitive(PType::I32, Nullability::Nullable))
+    );
+    assert_eq!(
+        runs[1].as_::<Variant>().shredded_dtype(),
+        Some(DType::Utf8(Nullability::Nullable))
+    );
+
+    let reader = layout.new_reader(
+        "".into(),
+        Arc::new(segments.0.clone()) as Arc<dyn SegmentSource>,
+        &session,
+        &Default::default(),
+    )?;
+    let expr = root().bind(reader.dtype())?;
+    let actual = reader
+        .projection_evaluation(&(0..4), &expr, MaskFuture::new_true(4))?
+        .await?;
+    let mut ctx = session.create_execution_ctx();
+    assert_arrays_eq!(actual, input, &mut ctx);
     Ok(())
 }
