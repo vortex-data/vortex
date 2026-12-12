@@ -63,6 +63,8 @@ use crate::all_nan::AllNan;
 use crate::all_non_nan::AllNonNan;
 use crate::all_non_null::AllNonNull;
 use crate::all_null::AllNull;
+use crate::approx_distinct::ApproxDistinct;
+use crate::approx_distinct::ApproxDistinctOptions;
 use crate::bounded_max::BoundedMax;
 use crate::bounded_max::BoundedMaxOptions;
 use crate::bounded_min::BoundedMin;
@@ -160,6 +162,7 @@ fn all_aggregates() -> Vec<AggregateFnRef> {
         AllNonNan.bind(EmptyOptions),
         AllNonNull.bind(EmptyOptions),
         AllNull.bind(EmptyOptions),
+        ApproxDistinct.bind(ApproxDistinctOptions::default()),
         BoundedMax.bind(BoundedMaxOptions { max_bytes }),
         BoundedMin.bind(BoundedMinOptions { max_bytes }),
         Count.bind(opts),
