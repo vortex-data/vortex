@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::fmt::Debug;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use vortex_error::VortexResult;
@@ -29,6 +30,14 @@ pub type ExtPluginRef = Arc<dyn ExtPlugin>;
 pub trait ExtPlugin: 'static + Send + Sync + Debug {
     /// Returns the ID for this extension type.
     fn id(&self) -> ExtId;
+
+    /// Returns the inline size of the concrete extension dtype payload, if known.
+    ///
+    /// This excludes heap allocations owned by metadata. `None` omits the payload from lazy
+    /// projections. The blanket [`ExtVTable`] implementation always reports its wrapper size.
+    fn projected_payload_size(&self) -> Option<usize> {
+        None
+    }
 
     /// Reconstructs an extension dtype from serialized metadata and its stored storage dtype.
     ///
@@ -83,6 +92,10 @@ pub trait ExtPlugin: 'static + Send + Sync + Debug {
 impl<V: ExtVTable> ExtPlugin for V {
     fn id(&self) -> ExtId {
         ExtVTable::id(self)
+    }
+
+    fn projected_payload_size(&self) -> Option<usize> {
+        Some(size_of::<ExtDType<V>>())
     }
 
     fn deserialize(&self, data: &[u8], storage_dtype: DType) -> VortexResult<ExtDTypeRef> {
