@@ -23,18 +23,23 @@ use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Fields;
 pub use infer::InferredShredding;
+use parquet_variant::Variant as PqVariant;
 use parquet_variant_compute::shred_variant;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::dtype::DType;
 use vortex_arrow::ArrowExportOptions;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
 
 use crate::ParquetVariant;
 use crate::ParquetVariantArrayExt;
+use crate::ParquetVariantArraySlotsExt;
 
 /// Shreds the unshredded storage `array` by `schema`.
 ///
@@ -47,16 +52,49 @@ pub(crate) fn shred(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let shredding = shredding_type(schema)?;
+    visit_rows(array, ctx, |_, _| Ok(()))?;
     let variants = array.to_arrow(&ArrowExportOptions::default(), ctx)?;
     let shredded = shred_variant(&variants, &shredding)?;
 
     ParquetVariant::from_arrow_variant_with_nullability(&shredded, nullable, &ctx.session().arrow())
 }
 
-/// The Arrow type that Parquet Variant shredding takes for the schema `dtype`.
-///
-/// The leaves must be strings; see the module documentation.
-fn shredding_type(dtype: &DType) -> VortexResult<DataType> {
+/// Arrow's VariantArray::value and even try_value use the panicking Variant::new for
+/// binary storage. Validate the bytes before handing them to the Arrow shredder.
+fn visit_rows(
+    array: &ArrayView<'_, ParquetVariant>,
+    ctx: &mut ExecutionCtx,
+    mut visit: impl FnMut(usize, PqVariant<'_, '_>) -> VortexResult<()>,
+) -> VortexResult<()> {
+    let value = array
+        .value()
+        .ok_or_else(|| vortex_err!("missing Variant value"))?;
+    let valid = array
+        .parquet_variant_validity()
+        .execute_mask(array.len(), ctx)?;
+    let present = value.validity()?.execute_mask(array.len(), ctx)?;
+    let metadata = array.metadata().clone().execute::<VarBinViewArray>(ctx)?;
+    let values = value.clone().execute::<VarBinViewArray>(ctx)?;
+    let metadata = metadata.resolved_views();
+    let values = values.resolved_views();
+    for (row, (valid, present)) in valid.iter().zip(present.iter()).enumerate() {
+        if valid {
+            let value = if present {
+                PqVariant::try_new(metadata.bytes(row), values.bytes(row))?
+            } else {
+                PqVariant::Null
+            };
+            visit(row, value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Converts a Vortex schema into the Arrow type accepted by the Parquet shredder.
+pub(crate) fn shredding_type(dtype: &DType) -> VortexResult<DataType> {
+    if let DType::Struct(fields, _) = dtype {
+        vortex_ensure!(fields.nfields() > 0, "empty Variant shredding schema");
+    }
     Ok(match dtype {
         DType::Utf8(_) => DataType::Utf8,
         DType::Struct(fields, _) => DataType::Struct(
