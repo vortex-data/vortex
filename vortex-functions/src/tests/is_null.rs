@@ -3,6 +3,7 @@
 
 use std::sync::LazyLock;
 
+use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
@@ -30,6 +31,7 @@ use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
 use vortex_expr::and;
+use vortex_expr::cast;
 use vortex_expr::col;
 use vortex_expr::get_item;
 use vortex_expr::lit;
@@ -258,6 +260,27 @@ fn empty_constant_chunk_is_null() -> VortexResult<()> {
         result,
         BoolArray::from_iter([false]),
         &mut SESSION.create_execution_ctx()
+    );
+    Ok(())
+}
+
+#[test]
+fn preserves_fallible_cast_under_is_null() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let i32_nullable = DType::Primitive(PType::I32, Nullability::Nullable);
+    let i32_non_null = DType::Primitive(PType::I32, Nullability::NonNullable);
+
+    let expr = is_null(cast(root(), i32_non_null));
+    assert_eq!(
+        optimized(expr.clone(), &i32_nullable)?,
+        expr.bind(&i32_nullable)?
+    );
+    assert!(
+        PrimitiveArray::from_option_iter([Some(1i32), None])
+            .into_array()
+            .apply(&expr)?
+            .execute::<Canonical>(&mut ctx)
+            .is_err()
     );
     Ok(())
 }

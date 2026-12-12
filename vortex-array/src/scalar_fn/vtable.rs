@@ -261,7 +261,7 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
         options: &Self::Options,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
-        if !self.is_strict(options) {
+        if !self.is_strict(options) || !self.is_infallible(options) {
             return Ok(ReduceNodeValidity::Irreducible);
         }
 

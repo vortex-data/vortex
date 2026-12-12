@@ -46,6 +46,7 @@ use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::boolean::Boolean;
+use crate::scalar_fn::builtin::is_not_null::is_infallible_node;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
 use crate::scalar_fn::is_not_null_node;
 
@@ -240,18 +241,14 @@ impl ScalarFnVTable for FillNull {
         _options: &Self::Options,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
-        // A non-nullable input stays non-nullable, whatever the fill.
-        if !node.child(0).node_dtype()?.is_nullable() {
-            return Ok(ReduceNodeValidity::Reduced(
-                node.new_constant(Scalar::from(true)),
-            ));
-        }
-        // A non-nullable fill makes every row valid.
+        // A non-nullable input or fill makes every row valid, unless a child can fail.
         let fill = node.child(1);
-        if !fill.node_dtype()?.is_nullable() {
-            return Ok(ReduceNodeValidity::Reduced(
-                node.new_constant(Scalar::from(true)),
-            ));
+        if !node.child(0).node_dtype()?.is_nullable() || !fill.node_dtype()?.is_nullable() {
+            return Ok(if is_infallible_node(node)? {
+                ReduceNodeValidity::Reduced(node.new_constant(Scalar::from(true)))
+            } else {
+                ReduceNodeValidity::Irreducible
+            });
         }
         let fill_valid = is_not_null_node(&fill)?;
         // A null fill leaves the input's nulls in place, so a row is valid when either is.

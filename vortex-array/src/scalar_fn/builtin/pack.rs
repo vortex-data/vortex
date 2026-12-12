@@ -30,6 +30,7 @@ use crate::scalar_fn::ReduceNode;
 use crate::scalar_fn::ReduceNodeValidity;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
+use crate::scalar_fn::builtin::is_not_null::is_infallible_node;
 use crate::scalar_fn::display::ExprDisplay;
 use crate::validity::Validity;
 
@@ -142,6 +143,9 @@ impl ScalarFnVTable for Pack {
         _options: &Self::Options,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
+        if !is_infallible_node(node)? {
+            return Ok(ReduceNodeValidity::Irreducible);
+        }
         Ok(ReduceNodeValidity::Reduced(node.new_constant(true.into())))
     }
 

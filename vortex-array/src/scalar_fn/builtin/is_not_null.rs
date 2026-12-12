@@ -11,12 +11,15 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::ArrayRef;
+use crate::Canonical;
 use crate::ExecutionCtx;
+use crate::IntoArray;
 use crate::arrays::ScalarFnArray;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::kernel::SupportsFn;
 use crate::scalar_fn::Arity;
+use crate::scalar_fn::ArrayReduceNode;
 use crate::scalar_fn::ChildName;
 use crate::scalar_fn::EmptyOptions;
 use crate::scalar_fn::ExecutionArgs;
@@ -26,6 +29,8 @@ use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::boolean::Boolean;
+use crate::scalar_fn::builtin::cast::Cast;
+use crate::scalar_fn::builtin::cast::cast_is_infallible;
 use crate::scalar_fn::builtin::not::Not;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
 use crate::scalar_fn::display::ExprDisplay;
@@ -53,13 +58,36 @@ use crate::scalar_fn::is_not_null_node;
 /// four are cheaper.
 ///
 /// `check` builds the same null check over a nullable node.
+/// Returns whether evaluating `node` and its descendants cannot fail at runtime.
+pub fn is_infallible_node<T: ReduceNode>(node: &T) -> VortexResult<bool> {
+    if let Some(scalar_fn) = node.scalar_fn() {
+        let self_infallible = if scalar_fn.signature().is_infallible() {
+            true
+        } else if let Some(target) = scalar_fn.as_opt::<Cast>() {
+            let source = node.child(0).node_dtype()?;
+            cast_is_infallible(&source, target)
+        } else {
+            false
+        };
+        if !self_infallible {
+            return Ok(false);
+        }
+    }
+    for i in 0..node.child_count() {
+        if !is_infallible_node(&node.child(i))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub fn reduce_null_check<T: ReduceNode>(
     node: &T,
     is_null: bool,
     check: impl Fn(&T) -> VortexResult<T>,
 ) -> VortexResult<Option<T>> {
     let child = node.child(0);
-    if !child.node_dtype()?.is_nullable() {
+    if !child.node_dtype()?.is_nullable() && is_infallible_node(&child)? {
         return Ok(Some(node.new_constant((!is_null).into())));
     }
 
@@ -185,9 +213,17 @@ impl ScalarFnVTable for IsNotNull {
         &self,
         _data: &Self::Options,
         args: &dyn ExecutionArgs,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        Ok(args.get(0)?.validity()?.to_array(args.row_count()))
+        let child = args.get(0)?;
+        let child = if !child.dtype().is_nullable()
+            && !is_infallible_node(&ArrayReduceNode::new(&child))?
+        {
+            child.execute::<Canonical>(ctx)?.into_array()
+        } else {
+            child
+        };
+        Ok(child.validity()?.to_array(args.row_count()))
     }
 
     fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
