@@ -365,16 +365,20 @@ pub enum CompactionStrategy {
 }
 
 impl CompactionStrategy {
+    fn strategy_builder(self) -> WriteStrategyBuilder {
+        let builder = WriteStrategyBuilder::from_session(&SESSION);
+        match self {
+            Self::Compact => builder.with_btrblocks_builder(
+                BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact(),
+            ),
+            Self::Default => builder,
+        }
+    }
+
     pub fn apply_options(&self, options: VortexWriteOptions) -> VortexWriteOptions {
         match self {
-            CompactionStrategy::Compact => options.with_strategy(
-                WriteStrategyBuilder::from_session(&SESSION)
-                    .with_btrblocks_builder(
-                        BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact(),
-                    )
-                    .build(),
-            ),
-            CompactionStrategy::Default => options,
+            Self::Compact => options.with_strategy(self.strategy_builder().build()),
+            Self::Default => options,
         }
     }
 }
@@ -563,7 +567,8 @@ pub fn create_benchmark(b: BenchmarkArg, opts: &Opts) -> anyhow::Result<Box<dyn 
             let files = opts.get_as::<usize>(SCALE_FACTOR_KEY).unwrap_or(1);
             let shredding = opts.get_as::<Shredding>("shredding").unwrap_or_default();
             let remote_data_dir = opts.get_as::<String>(REMOTE_DATA_KEY);
-            let benchmark = JsonBenchBenchmark::new(files, shredding, remote_data_dir)?;
+            let benchmark =
+                JsonBenchBenchmark::new(files, row_group_rows(opts), shredding, remote_data_dir)?;
             Ok(Box::new(benchmark) as _)
         }
         BenchmarkArg::PolarSignals => {

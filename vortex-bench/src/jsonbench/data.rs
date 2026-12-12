@@ -21,13 +21,11 @@ use parquet_variant_compute::shred_variant;
 use serde::de::IgnoredAny;
 use tracing::warn;
 
+use super::COLUMN;
 use crate::utils::parquet::parquet_writer_properties;
 
-/// Documents parsed and shredded together. Each batch becomes one Parquet row group.
+/// Documents parsed together, independently of the Parquet row group size.
 const ROWS_PER_BATCH: usize = 65_536;
-
-/// Name of the table's only column.
-const COLUMN: &str = "data";
 
 /// Converts the gzipped NDJSON file `json_gz` into a Parquet file at `parquet_path` with one
 /// Variant column, shredded as `shredding` when given.
@@ -37,6 +35,7 @@ pub(super) fn convert_json_to_parquet(
     json_gz: &Path,
     parquet_path: &Path,
     shredding: Option<&DataType>,
+    row_group_rows: usize,
 ) -> anyhow::Result<()> {
     let reader = BufReader::new(MultiGzDecoder::new(File::open(json_gz)?));
     let mut writer: Option<ArrowWriter<File>> = None;
@@ -50,7 +49,7 @@ pub(super) fn convert_json_to_parquet(
             Some(writer) => writer,
             None => {
                 let properties = parquet_writer_properties()
-                    .set_max_row_group_row_count(Some(ROWS_PER_BATCH))
+                    .set_max_row_group_row_count(Some(row_group_rows))
                     .build();
                 writer.insert(ArrowWriter::try_new(
                     File::create(parquet_path)?,
@@ -138,13 +137,17 @@ mod tests {
     use rstest::rstest;
     use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::StructArray;
+    use vortex::array::arrays::VariantArray;
     use vortex::array::arrays::struct_::StructArrayExt;
+    use vortex::array::arrays::variant::VariantArraySlotsExt;
     use vortex::array::stream::ArrayStreamAdapter;
     use vortex::array::stream::ArrayStreamExt;
     use vortex::buffer::ByteBufferMut;
+    use vortex::encodings::parquet_variant::InferredShredding;
     use vortex::file::OpenOptionsSessionExt;
     use vortex::file::WriteOptionsSessionExt;
     use vortex::file::WriteStrategyBuilder;
+    use vortex::layout::layouts::variant::Variant as VariantLayout;
     use vortex_arrow::ArrowSessionExt;
     use vortex_arrow::ExecuteArrowExt;
 
@@ -154,7 +157,7 @@ mod tests {
     use crate::Format;
     use crate::conversions::convert_benchmark_to_vortex;
     use crate::jsonbench::Shredding;
-    use crate::jsonbench::inferred::InferredWriter;
+    use crate::utils::parquet::LOCAL_ROW_GROUP_ROWS;
 
     #[tokio::test]
     async fn inferred_vortex_preserves_later_mismatched_values() -> anyhow::Result<()> {
@@ -176,10 +179,12 @@ mod tests {
             futures::stream::iter(chunks.into_iter().map(Ok)),
         );
         let mut bytes = ByteBufferMut::empty();
-        let strategy = InferredWriter(WriteStrategyBuilder::from_session(session).build());
+        let strategy = WriteStrategyBuilder::from_session(session)
+            .with_variant_shredding(InferredShredding::default().with_max_sampled_rows(1))
+            .build();
         let summary = session
             .write_options()
-            .with_strategy(Arc::new(strategy))
+            .with_strategy(strategy)
             .write(&mut bytes, stream)
             .await?;
         assert_eq!(summary.row_count(), 2);
@@ -195,7 +200,7 @@ mod tests {
         let mut ctx = session.create_execution_ctx();
         let table = actual.execute::<StructArray>(&mut ctx)?;
         let arrow = table
-            .unmasked_field_by_name("data")?
+            .unmasked_field_by_name(COLUMN)?
             .clone()
             .execute_arrow(None, &mut ctx)?;
         let actual = variant_to_json(&arrow)?;
@@ -209,17 +214,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_inferred_conversion_shreds_untyped_parquet() -> anyhow::Result<()> {
+    async fn conversion_shreds_untyped_parquet_with_the_writer_policy() -> anyhow::Result<()> {
         crate::enable_unstable_bench_variant_edition();
-        for shredding in [Shredding::Inferred, Shredding::None] {
+        for shredding in [Shredding::Inferred, Shredding::Hybrid, Shredding::None] {
             let dir = tempfile::tempdir()?;
             let input = dir.path().join("events.json.gz");
             let parquet_dir = dir.path().join(Format::Parquet.name());
             std::fs::create_dir(&parquet_dir)?;
             let mut gz = GzEncoder::new(File::create(&input)?, Compression::default());
-            gz.write_all(b"{\"k\":1}\n{\"k\":2}\n")?;
+            gz.write_all(
+                concat!(
+                    r#"{"kind":"commit","did":"a","time_us":1700000000000000,"commit":{"#,
+                    r#""collection":"post","operation":"create","record":{"text":"x"}}}"#,
+                    "\n",
+                    r#"{"kind":"identity","did":"b","time_us":1700000000000001}"#,
+                    "\n",
+                )
+                .as_bytes(),
+            )?;
             gz.finish()?;
-            convert_json_to_parquet(&input, &parquet_dir.join("events.parquet"), None)?;
+            convert_json_to_parquet(
+                &input,
+                &parquet_dir.join("events.parquet"),
+                None,
+                LOCAL_ROW_GROUP_ROWS,
+            )?;
             let dataset = BenchmarkDataset::JsonBench {
                 n_rows: 2,
                 shredding,
@@ -232,11 +251,50 @@ mod tests {
             let file = crate::SESSION
                 .open_options()
                 .open_buffer(std::fs::read(output)?)?;
-            let tree = file.footer().layout().display_tree().to_string();
+            let layout = &file.footer().layout().children()?[0];
+            if shredding == Shredding::None {
+                assert!(!layout.is::<VariantLayout>());
+                continue;
+            }
+            let schema = layout
+                .as_::<VariantLayout>()
+                .load_shredded_dtype(file.segment_source().as_ref(), &crate::SESSION)
+                .await?;
+            for name in ["kind", "did", "time_us", "commit"] {
+                assert!(schema.as_struct_fields().field(name).is_some(), "{schema}");
+            }
+
+            // Nested fields live in the commit Variant's own shredded child.
+            let mut ctx = crate::SESSION.create_execution_ctx();
+            let table = file
+                .scan()?
+                .into_array_stream()?
+                .read_all()
+                .await?
+                .execute::<StructArray>(&mut ctx)?;
+            let data = table
+                .unmasked_field_by_name(COLUMN)?
+                .clone()
+                .execute::<VariantArray>(&mut ctx)?;
+            let fields = data
+                .shredded()
+                .ok_or_else(|| anyhow::anyhow!("missing shredded data"))?
+                .clone()
+                .execute::<StructArray>(&mut ctx)?;
+            let commit = fields
+                .unmasked_field_by_name("commit")?
+                .clone()
+                .execute::<VariantArray>(&mut ctx)?;
+            let nested = commit
+                .shredded()
+                .ok_or_else(|| anyhow::anyhow!("missing shredded commit"))?
+                .dtype()
+                .as_struct_fields();
+            assert!(nested.field("collection").is_some());
+            assert!(nested.field("operation").is_some());
             assert_eq!(
-                tree.contains("vortex.variant"),
-                shredding == Shredding::Inferred,
-                "{tree}"
+                nested.field("record").is_some(),
+                shredding == Shredding::Inferred
             );
         }
         Ok(())
@@ -247,6 +305,7 @@ mod tests {
     #[case::partial(Shredding::Partial)]
     #[case::query_fields(Shredding::QueryFields)]
     #[case::inferred(Shredding::Inferred)]
+    #[case::hybrid(Shredding::Hybrid)]
     fn converts_ndjson_to_variant_parquet(#[case] shredding: Shredding) -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let json_gz = dir.path().join("events.json.gz");
@@ -266,7 +325,12 @@ mod tests {
         )?;
         encoder.finish()?;
 
-        convert_json_to_parquet(&json_gz, &parquet_path, shredding.schema()?.as_ref())?;
+        convert_json_to_parquet(
+            &json_gz,
+            &parquet_path,
+            shredding.schema()?.as_ref(),
+            LOCAL_ROW_GROUP_ROWS,
+        )?;
 
         let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&parquet_path)?)?;
         assert_eq!(

@@ -1,6 +1,6 @@
 # JSONBench benchmark
 
-[JSONBench](https://github.com/ClickHouse/JSONBench) is ClickHouse's benchmark for analytics
+[JSONBench](https://github.com/ClickHouse/ClickBench/tree/main/json) is ClickHouse's benchmark for analytics
 over semi-structured data: Bluesky firehose events, one JSON document per row. This suite
 stores each document in a single Variant column, `data`, of the table `bluesky`, and runs
 JSONBench's five queries. It is the main workload for the Vortex Variant type.
@@ -14,23 +14,26 @@ The harness lives in [`src/jsonbench`](../src/jsonbench).
 column. The Vortex files are converted from that Parquet, like every other suite, and hold the
 column as a Vortex `Variant` in the Parquet Variant encoding.
 
-Two options select the dataset:
+Set `--opt scale-factor=N` to read N million-row files. The default is 1.
+The source files are shared in `data/jsonbench/json`. Each layout version, scale,
+shredding mode and row group size has a separate directory for generated files.
+Parquet uses the suite's standard zstd level 3 settings and defaults to 122,880 rows
+per row group. Use `--opt row-group-rows=1048576` for the S3 layout.
 
-- `--opt scale-factor=N`: the number of source files, each one million events. The default
-  is 1, and JSONBench's own sizes are 1, 10, 100, and 1000.
-- `--opt shredding=none|partial|query-fields|inferred`: which fields are
-  [shredded](https://github.com/apache/parquet-format/blob/master/VariantShredding.md) into
-  typed columns. Fields that are not shredded stay in the binary Variant value.
+Choose a layout with `--opt shredding=<mode>`.
 
-| Shredding | Typed fields |
-| --- | --- |
-| `none` | None |
-| `partial` | `kind`, `did`, `time_us` |
-| `query-fields` | The above plus `commit.collection`, `commit.operation` |
-| `inferred` (default) | None in the Parquet file. JSONBench infers a schema for the Vortex file from its first nonempty batch |
+| Mode | Parquet typed fields | Vortex typed fields |
+| --- | --- | --- |
+| `none` | None | None |
+| `partial` | `kind`, `did`, `time_us` | Same as Parquet |
+| `query-fields` | All five query fields, adding `commit.collection` and `commit.operation` | Same as Parquet |
+| `inferred` (default) | None | Writer infers fields from a bounded sample |
+| `hybrid` | None | Writer pins `time_us` and `commit.collection`, skips `commit.record` and infers the rest |
 
-Every option value has its own data directory, `data/jsonbench/<N>m-<shredding>`. The source
-files are shared, in `data/jsonbench/json`.
+Use the first three modes for comparisons between formats with the same typed fields.
+Compare Vortex across modes to measure how much the writer gains from automatic
+selection and how close it gets to a schema chosen with knowledge of the queries.
+A Vortex-to-Parquet ratio in `inferred` or `hybrid` also includes the benefit of shredding.
 
 ## Queries
 
@@ -63,69 +66,32 @@ JSONBench enables the unstable `vortex.variant` layout. A complete shredded path
 from its typed column. If any row in a layout run has a residual value for that path, the
 reader also consults the core Variant storage.
 
-With `inferred`, JSONBench writes unshredded Parquet and samples up to 1,024 rows from the
-first nonempty Vortex input batch per file. It selects at most 64 consistently typed fields
-present in at least 1% of valid sampled rows, up to four levels deep. It applies that schema
-to subsequent batches using Arrow's Variant shredder. Integers share an Int64 typed column.
-Incompatible values and unsampled fields remain available in the residual Variant.
+Both automatic modes use the production writer. It samples up to 1,024 rows across
+input chunks, subject to the writer's buffer limit. Inference selects up to 64 leaves
+within four object levels. Candidates must have a single type across non-null values
+and occur in at least 1% of valid sampled rows. Coverage ranks first, then shorter values.
+Pinned fields count toward the budget. Lists and mixed types stay in residual storage
+unless explicitly selected.
 
-The timings, file sizes and profiling observations below were collected on the earlier
-Variant implementation. They have not been rerun on the current layout.
+The writer preserves numeric widths. If Arrow would change an integer's width or
+convert a scale-zero decimal to an integer, the row stays in residual storage.
+A run with such rows can require extra reads. Record file size and conversion time
+alongside query times. With debug logging enabled, data generation reports the sample
+size and selected schema, plus the output bytes, row count and conversion time per file.
+Compare Q0 and Q1 (string fields) separately from Q2 to Q4
+(which also read the timestamp).
 
-Query time of Vortex relative to Parquet, on one million rows with DataFusion on four cores
-and the V2 scan (lower is better):
-
-| Shredding | Q0 | Q1 | Q2 | Q3 | Q4 | Vortex file | Parquet file |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `none` | 0.51 | 0.42 | 0.29 | 0.30 | 0.30 | 126.5 MB | 128.6 MB |
-| `query-fields` | 0.08 | 0.25 | 0.13 | 0.10 | 0.10 | 126.6 MB | 118.6 MB |
-| `inferred` | 0.05 | 0.10 | 0.04 | 0.03 | 0.02 | 164.6 MB | 128.6 MB |
-
-In absolute terms, the `inferred` Vortex file answers the five queries in 13, 68, 30, 21 and
-21 ms, where the `none` Vortex file takes 173, 304, 255, 223 and 230 ms.
-
-The ratio holds as the dataset grows. With `inferred`, Vortex time relative to Parquet:
-
-| Rows | Q0 | Q1 | Q2 | Q3 | Q4 | Vortex file | Parquet file |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 million | 0.05 | 0.10 | 0.04 | 0.03 | 0.02 | 165 MB | 129 MB |
-| 5 million | 0.03 | 0.08 | 0.03 | 0.01 | 0.02 | 782 MB | 614 MB |
-| 20 million | 0.03 | 0.10 | 0.03 | 0.02 | 0.02 | 3.1 GB | 2.4 GB |
-
-The `inferred` file is larger because the default preset has no zstd for the shredded string
-columns, which hold content hashes and record keys that the lightweight encodings barely
-compress. Vortex Compact writes the same shredding in 134.4 MB, and answers the queries in 14,
-70, 37, 33 and 30 ms.
-
-The suite runs on the V2 scan, which `vx-bench` selects for it. `datafusion-bench` defaults
-to the V1 scan, so pass `--scan-v1 false` when running it directly.
-
-On `none`, a split decodes the storage of a Variant once, however many filters and
-projections extract from it, and a string or an integer under object fields is read from the
-encoded bytes in place: the names of the path are resolved against each distinct metadata
-once, and every object is then scanned for a field id. Parquet goes through the `variant_get`
-kernel of `parquet-variant-compute`, which builds a `Variant` over every row and every object
-on the way down. About four fifths of the CPU time Vortex still spends on `none` is zstd
-decompression of the values, which is what an unshredded Variant costs to read. Shredding is
-the way past it, which is what `inferred` does.
-
-What is left:
-
-1. JSONBench chooses its inferred schema once per file, so fields first seen in later chunks
-   remain in the residual storage.
-2. **Extractions the in-place reader does not cover.** A path through a list, a value that
-   needs a cast, and a target other than a string or a 64-bit integer go through the general
-   kernel, at Parquet's speed.
-3. **Shredded paths the scan cannot prove complete.** The scan reads a shredded column alone
-   only when the writer recorded that no row left a value for it in the core storage. Where
-   some row did, as for a field that holds strings in some rows and numbers in others, the
-   scan reads the core storage as well.
+Use the V2 scan, which `vx-bench` selects for JSONBench. Pass `--scan-v1 false` when
+invoking `datafusion-bench` directly. Timings from the earlier benchmark-specific
+writer do not describe this implementation.
 
 ## Running locally
 
 ```bash
 vx-bench run jsonbench --engine datafusion --format parquet,vortex,vortex-compact
+vx-bench run jsonbench --engine datafusion --format vortex,vortex-compact --opt shredding=hybrid
 vx-bench run jsonbench --engine datafusion --format parquet,vortex --opt shredding=query-fields
+vx-bench run jsonbench --engine datafusion --format parquet,vortex --opt shredding=partial
 vx-bench run jsonbench --engine datafusion --format parquet,vortex --opt shredding=none
 vx-bench run jsonbench --engine duckdb --format parquet,duckdb
 ```
