@@ -18,6 +18,7 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::assert_arrays_eq;
 use vortex_array::assert_nth_scalar;
 use vortex_array::builders::VarBinBuilder;
@@ -340,6 +341,48 @@ fn test_zstd_append_to_view_builder_keeps_only_the_sliced_bytes() -> VortexResul
         .map(|buffer| buffer.as_host().len())
         .sum();
     assert_eq!(buffered, values[0].len() + 2 * sliced_bytes);
+    Ok(())
+}
+
+/// A slice decompresses the whole frame holding it, but the canonical array it executes to must
+/// only describe the requested values: views for the rest of the frame would cost 16 bytes per
+/// value and outlive the slice.
+#[rstest]
+#[case::all_valid(None)]
+#[case::with_nulls(Some(501))]
+fn test_zstd_sliced_var_bin_view_holds_only_the_sliced_values(
+    #[case] null_row: Option<usize>,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // Long enough that the values live in the data buffers rather than inline in the views.
+    let values = (0..1024)
+        .map(|i| (Some(i) != null_row).then(|| format!("value number {i} past the inline limit")))
+        .collect::<Vec<_>>();
+    let array = VarBinViewArray::from_iter_nullable_str(values.iter().map(|v| v.as_deref()));
+    let compressed = Zstd::from_var_bin_view(&array, 0, values.len(), &mut ctx)?;
+    assert_eq!(compressed.metadata.frames.len(), 1);
+
+    let rows = 500..503;
+    let sliced = compressed
+        .into_array()
+        .slice(rows.clone())?
+        .execute::<VarBinViewArray>(&mut ctx)?;
+    assert_arrays_eq!(sliced, array.into_array().slice(rows.clone())?, &mut ctx);
+
+    // Each stored value costs its bytes plus the u32 length prefix zstd interleaves.
+    let sliced_bytes: usize = values[rows]
+        .iter()
+        .flatten()
+        .map(|value| value.len() + size_of::<u32>())
+        .sum();
+    let buffered: usize = sliced
+        .data_buffers()
+        .iter()
+        .map(|buffer| buffer.as_host().len())
+        .sum();
+    assert_eq!(buffered, sliced_bytes);
+    let views_capacity = sliced.views_handle().as_host().backing_capacity();
+    assert!(views_capacity < values.len() * size_of::<BinaryView>());
     Ok(())
 }
 
