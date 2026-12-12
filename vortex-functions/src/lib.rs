@@ -65,6 +65,11 @@ pub fn initialize(session: &VortexSession) {
     zip::initialize(session);
     pruning::initialize(session);
     session.register_scalar_fn(byte_length::ByteLength);
+    session.kernels().register_execute_parent_kernel(
+        ScalarFnVTable::id(&byte_length::ByteLength),
+        vortex_array::arrays::VarBinAdaptor,
+        byte_length::ByteLengthExecuteAdaptor(vortex_array::arrays::VarBinAdaptor),
+    );
     session.register_scalar_fn(case_when::CaseWhen);
     session.register_scalar_fn(ext_storage::ExtStorage);
     session.register_scalar_fn(is_nan::IsNan);

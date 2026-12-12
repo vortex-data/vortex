@@ -50,6 +50,7 @@ use vortex_btrblocks::schemes::integer::DeltaScheme;
 use vortex_btrblocks::schemes::string::FSSTScheme;
 use vortex_btrblocks::schemes::string::NullDominatedSparseScheme;
 use vortex_btrblocks::schemes::string::OnPairScheme;
+use vortex_btrblocks::schemes::string::PivcoStringScheme;
 use vortex_btrblocks::schemes::string::StringDictScheme;
 
 use crate::Candidate;
@@ -69,6 +70,7 @@ fn default_string_scheme_ids() -> Vec<SchemeId> {
         StringDictScheme.id(),
         FSSTScheme.id(),
         OnPairScheme::default().id(),
+        PivcoStringScheme.id(),
         NullDominatedSparseScheme.id(),
     ]
 }

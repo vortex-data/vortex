@@ -12282,6 +12282,7 @@ name = "vortex-pivco"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "num-traits",
  "pivco",
  "prost 0.14.6",
  "rand 0.10.4",
