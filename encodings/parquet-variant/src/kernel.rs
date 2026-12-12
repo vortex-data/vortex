@@ -34,6 +34,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::Extension;
 use vortex_array::arrays::Filter;
+use vortex_array::arrays::ScalarFn;
 use vortex_array::arrays::Slice;
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::VarBinViewArray;
@@ -133,6 +134,19 @@ struct VariantShredKernel;
 
 impl ExecuteParentKernel<ParquetVariant> for VariantShredKernel {
     type Parent = ExactScalarFn<VariantShred>;
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
+        matches!(children, [input] if input.is_variant())
+            && parent
+                .as_opt::<ScalarFn>()
+                .and_then(|array| array.scalar_fn().as_opt::<VariantShred>())
+                .is_some_and(|options| crate::shred::shredding_type(options.schema()).is_ok())
+    }
 
     fn execute_parent(
         &self,
