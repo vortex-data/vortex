@@ -148,7 +148,8 @@ fn rebuild_array_for_export_schema(
         Ok(dict) => {
             let parts = dict.into_parts();
             let values = rebuild_array_for_export_schema(parts.values, ctx)?;
-            return Ok(DictArray::try_new(parts.codes, values)?.into_array());
+            // SAFETY: the codes of a valid dictionary, over values of the same length.
+            return Ok(unsafe { DictArray::new_unchecked(parts.codes, values) }.into_array());
         }
         Err(array) => array,
     };
@@ -1946,6 +1947,7 @@ mod tests {
         let array = DictArray::try_new(
             PrimitiveArray::from_option_iter([Some(0u8), None, Some(1), Some(0)]).into_array(),
             VarBinViewArray::from_iter_str(["alpha", out_of_line]).into_array(),
+            ctx.execution_ctx(),
         )?
         .into_array();
         let mut exported = array.export_device_array_with_schema(&mut ctx).await?;
@@ -2008,6 +2010,7 @@ mod tests {
                 Some("a dictionary value stored out-of-line"),
             ])
             .into_array(),
+            ctx.execution_ctx(),
         )?
         .into_array();
         let mut exported = array.export_device_array_with_schema(&mut ctx).await?;
@@ -2032,6 +2035,7 @@ mod tests {
         let dictionary = DictArray::try_new(
             PrimitiveArray::from_option_iter([Some(0u8), None, Some(1)]).into_array(),
             VarBinViewArray::from_iter_str(["alpha", "beta"]).into_array(),
+            ctx.execution_ctx(),
         )?
         .into_array();
         let array = StructArray::new(
@@ -2074,6 +2078,7 @@ mod tests {
         let array = DictArray::try_new(
             PrimitiveArray::from_iter([0u8, 1, 0]).into_array(),
             PrimitiveArray::from_option_iter([Some(10i32), None]).into_array(),
+            ctx.execution_ctx(),
         )?
         .into_array();
         let mut exported = array.export_device_array_with_schema(&mut ctx).await?;
@@ -2834,8 +2839,12 @@ mod tests {
             Some(&b"this dictionary value is stored out of line"[..]),
         ];
         let fsst = fsst_array_from(values, DType::Utf8(Nullability::NonNullable), &mut ctx)?;
-        let array = DictArray::try_new(PrimitiveArray::from_iter([0u8, 1, 0]).into_array(), fsst)?
-            .into_array();
+        let array = DictArray::try_new(
+            PrimitiveArray::from_iter([0u8, 1, 0]).into_array(),
+            fsst,
+            ctx.execution_ctx(),
+        )?
+        .into_array();
 
         let mut exported = array.export_device_array_with_schema(&mut ctx).await?;
         assert_eq!(
@@ -2940,6 +2949,7 @@ mod tests {
         let elements = DictArray::try_new(
             PrimitiveArray::from_option_iter([Some(0u8), None, Some(1), Some(2)]).into_array(),
             PrimitiveArray::from_iter([10i32, 20, 30]).into_array(),
+            ctx.execution_ctx(),
         )?
         .into_array();
         let array = ListViewArray::new(
@@ -3001,6 +3011,7 @@ mod tests {
             )
             .into_array(),
             PrimitiveArray::from_iter([10i32, 20, 30]).into_array(),
+            ctx.execution_ctx(),
         )?
         .into_array();
         let array = ListViewArray::new(
@@ -3238,7 +3249,7 @@ mod tests {
 
         let codes = primitive_on_device([0u8, 1, 2, 0, 1], &mut ctx).await?;
         let values = PrimitiveArray::from_iter([10i32, 20, 30]).into_array();
-        let elements = DictArray::try_new(codes, values)?.into_array();
+        let elements = DictArray::try_new(codes, values, ctx.execution_ctx())?.into_array();
         let offsets = primitive_i32_on_device([3, 0, 2], &mut ctx).await?;
         let sizes = primitive_i32_on_device([2, 2, 1], &mut ctx).await?;
         let array = ListViewArray::new(
@@ -3292,7 +3303,7 @@ mod tests {
 
         let codes = primitive_on_device([0u8, 1, 2, 0, 1], &mut ctx).await?;
         let values = PrimitiveArray::from_option_iter([Some(10i32), None, Some(30)]).into_array();
-        let elements = DictArray::try_new(codes, values)?.into_array();
+        let elements = DictArray::try_new(codes, values, ctx.execution_ctx())?.into_array();
         let offsets = primitive_i32_on_device([3, 0, 2], &mut ctx).await?;
         let sizes = primitive_i32_on_device([2, 2, 1], &mut ctx).await?;
         let array = ListViewArray::new(
@@ -3335,7 +3346,7 @@ mod tests {
             .into_array();
         let values =
             PrimitiveArray::from_option_iter([Some(10i32), Some(20), Some(30)]).into_array();
-        let elements = DictArray::try_new(codes, values)?.into_array();
+        let elements = DictArray::try_new(codes, values, ctx.execution_ctx())?.into_array();
         let offsets = primitive_i32_on_device([3, 0, 2], &mut ctx).await?;
         let sizes = primitive_i32_on_device([2, 2, 1], &mut ctx).await?;
         let array = ListViewArray::new(
@@ -4150,6 +4161,7 @@ mod tests {
         let validity = DictArray::try_new(
             PrimitiveArray::from_iter([0u32, 1, 0]).into_array(),
             BoolArray::from_iter([true, false]).into_array(),
+            ctx.execution_ctx(),
         )?
         .into_array();
         assert!(!validity.is_canonical());

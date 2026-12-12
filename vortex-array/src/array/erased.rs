@@ -297,8 +297,17 @@ impl ArrayRef {
     }
 
     /// Wraps the array in a [`DictArray`] such that it is logically taken by the given indices.
+    ///
+    /// The indices are not read here: a negative or out-of-bounds index fails when the result
+    /// executes.
     pub fn take(&self, indices: ArrayRef) -> VortexResult<ArrayRef> {
-        Ok(DictArray::try_new(indices, self.clone())?.into_array())
+        vortex_ensure!(
+            indices.dtype().is_int(),
+            "expected type: int but instead got {}",
+            indices.dtype()
+        );
+        // SAFETY: take kernels bounds-check every valid index when the result executes.
+        Ok(unsafe { DictArray::new_unchecked(indices, self.clone()) }.into_array())
     }
 
     /// Execute the array to extract a scalar at the given index.

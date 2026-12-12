@@ -744,7 +744,7 @@ fn test_dict_over_onpair_null_indices_out_of_bounds(
         .collect::<BufferMut<u32>>();
     let indices = PrimitiveArray::new(values.freeze(), Validity::from_iter(valid.iter().copied()))
         .into_array();
-    let dict = DictArray::try_new(indices, arr.into_array())?.into_array();
+    let dict = DictArray::try_new(indices, arr.into_array(), &mut ctx)?.into_array();
 
     let in_bounds = selected
         .zip(&valid)
@@ -777,7 +777,7 @@ fn test_dict_over_onpair_with_periodic_indices() -> vortex_error::VortexResult<(
             }
         }))
         .into_array();
-        let dict = DictArray::try_new(codes.clone(), encoded.clone())?.into_array();
+        let dict = DictArray::try_new(codes.clone(), encoded.clone(), &mut ctx)?.into_array();
         assert_arrays_eq!(dict, input.take(codes)?, &mut ctx);
     }
     Ok(())
@@ -791,7 +791,7 @@ fn test_dict_over_onpair_uses_take_kernel() -> vortex_error::VortexResult<()> {
     let values = take_input();
     let onpair = compress_onpair(&values.clone().into_array(), &mut ctx)?;
     let codes = PrimitiveArray::from_iter([3u16, 1500, 3, 42]).into_array();
-    let dict = DictArray::try_new(codes.clone(), onpair.into_array())?.into_array();
+    let dict = DictArray::try_new(codes.clone(), onpair.into_array(), &mut ctx)?.into_array();
 
     let expected = values.into_array().take(codes)?;
     assert_arrays_eq!(dict, expected, &mut ctx);
@@ -808,7 +808,7 @@ fn test_sparse_dict_over_onpair_appends_to_builder() -> vortex_error::VortexResu
     let codes =
         PrimitiveArray::from_option_iter([Some(1999u32), None, Some(0), Some(7), Some(1999)])
             .into_array();
-    let dict = DictArray::try_new(codes.clone(), onpair.into_array())?.into_array();
+    let dict = DictArray::try_new(codes.clone(), onpair.into_array(), &mut ctx)?.into_array();
 
     let mut builder =
         VarBinBuilder::<i32>::new_in(DType::Utf8(Nullability::Nullable), ctx.allocator());

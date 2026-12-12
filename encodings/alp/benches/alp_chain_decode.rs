@@ -98,11 +98,12 @@ const DICT_LEN: usize = LEN / 4;
 /// Repeated invoice amounts share a dictionary of integer cents under the ALP decoder.
 #[divan::bench]
 fn alp_dictionary_prices(bencher: Bencher) {
+    let mut ctx = SESSION.create_execution_ctx();
     let amount = |index: u16| 100_i64 + i64::from(index) * 73;
     let code = |row: u32| (row.wrapping_mul(2_654_435_761) >> 23) as u16;
     let codes = PrimitiveArray::from_iter((0..DICT_LEN as u32).map(code));
     let table = PrimitiveArray::from_iter((0..512u16).map(amount));
-    let dict = DictArray::try_new(codes.into_array(), table.into_array()).unwrap();
+    let dict = DictArray::try_new(codes.into_array(), table.into_array(), &mut ctx).unwrap();
     let array = ALP::try_new(dict.into_array(), Exponents { e: 2, f: 0 }, None)
         .unwrap()
         .into_array();
@@ -112,6 +113,7 @@ fn alp_dictionary_prices(bencher: Bencher) {
 /// Dictionary prices sorted into runs of variable length, using the codes from RunEnd::to_dict.
 #[divan::bench]
 fn alp_dictionary_runs(bencher: Bencher) {
+    let mut ctx = SESSION.create_execution_ctx();
     // Runs average 16 rows, so about half of DICT_LEN rows in all.
     let runs = 512u64;
     let lengths = (0..runs).map(|run| 1 + (run * 7) % 31);
@@ -124,7 +126,7 @@ fn alp_dictionary_runs(bencher: Bencher) {
     )
     .unwrap();
     let table = PrimitiveArray::from_iter((0..runs).map(|run| (100 + run * 73) as i64));
-    let dict = DictArray::try_new(codes.into_array(), table.into_array()).unwrap();
+    let dict = DictArray::try_new(codes.into_array(), table.into_array(), &mut ctx).unwrap();
     let array = ALP::try_new(dict.into_array(), Exponents { e: 2, f: 0 }, None)
         .unwrap()
         .into_array();

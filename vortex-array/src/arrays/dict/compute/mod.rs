@@ -333,7 +333,7 @@ mod tests {
     #[case::dict_i32(dict_encode(&buffer![1i32, 2, 3, 2, 1].into_array(), &mut SESSION.create_execution_ctx()).unwrap())]
     #[case::dict_nullable_codes(DictArray::try_new(
         buffer![0u32, 1, 2, 2, 0].into_array(),
-        PrimitiveArray::from_option_iter([Some(10), Some(20), None]).into_array(),
+        PrimitiveArray::from_option_iter([Some(10), Some(20), None]).into_array(), &mut SESSION.create_execution_ctx()
     ).unwrap())]
     #[case::dict_nullable_values(dict_encode(
         &PrimitiveArray::from_option_iter([Some(1i32), None, Some(2), Some(1), None]).into_array()

@@ -38,10 +38,11 @@ fn main() {
 const ARRAY_LENGTHS: &[usize] = &[10_000];
 
 fn build_dict(len: usize) -> DictArray {
+    let mut ctx = SESSION.create_execution_ctx();
     let num_unique = 256;
     let codes = PrimitiveArray::from_iter((0..len).map(|i| (i % num_unique) as u32));
     let values = PrimitiveArray::from_iter(0..num_unique as u32);
-    DictArray::try_new(codes.into_array(), values.into_array()).unwrap()
+    DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx).unwrap()
 }
 
 fn build_primitive(len: usize) -> PrimitiveArray {

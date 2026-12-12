@@ -144,7 +144,12 @@ fn strings(values: &[Option<&str>]) -> ArrayRef {
 }
 
 fn dictionary(codes: ArrayRef, values: &[Option<&str>]) -> VortexResult<ArrayRef> {
-    Ok(DictArray::try_new(codes, strings(values))?.into_array())
+    Ok(DictArray::try_new(
+        codes,
+        strings(values),
+        &mut VortexSession::empty().create_execution_ctx(),
+    )?
+    .into_array())
 }
 
 fn table(column: ArrayRef) -> ArrayRef {
@@ -360,7 +365,8 @@ fn test_numeric_dictionary_preserved_alongside_strings() -> VortexResult<()> {
     let session = session()?;
     let mut ctx = CudaSession::create_execution_ctx(&session)?;
     let codes = primitive([1u8, 0, 1]);
-    let numbers = DictArray::try_new(codes.clone(), primitive([10i32, 30]))?.into_array();
+    let numbers = DictArray::try_new(codes.clone(), primitive([10i32, 30]), ctx.execution_ctx())?
+        .into_array();
     let text = dictionary(codes, &[Some("red"), Some("blue")])?;
     let input = StructArray::new(
         ["number", "text"].into(),

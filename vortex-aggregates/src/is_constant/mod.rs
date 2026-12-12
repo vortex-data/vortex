@@ -957,6 +957,7 @@ mod tests {
             "dict" => DictArray::try_new(
                 Buffer::<u32>::empty().into_array(),
                 buffer![1i32].into_array(),
+                &mut ctx,
             )?
             .into_array(),
             "runend" => RunEnd::encode(Buffer::<i32>::empty().into_array(), &mut ctx)?.into_array(),

@@ -386,9 +386,9 @@ mod tests {
     ) -> VortexResult<()> {
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
         let mut ctx = SESSION.create_execution_ctx();
-        let expected = DictArray::try_new(codes.clone().into_array(), values.clone())?;
+        let expected = DictArray::try_new(codes.clone().into_array(), values.clone(), &mut ctx)?;
         let device_codes = encoded_on_device(codes.into_array(), &cuda_ctx)?;
-        let dict = DictArray::try_new(device_codes, values)?;
+        let dict = DictArray::try_new(device_codes, values, &mut ctx)?;
         let host = DictExecutor
             .execute(dict.into_array(), &mut cuda_ctx)
             .await?

@@ -288,7 +288,8 @@ mod test {
         let values = BoolArray::from_iter([value]);
         let codes = PrimitiveArray::new(buffer![0i64, 0, 0], Validity::AllValid);
 
-        let actual = DictArray::try_new(codes.into_array(), values.into_array())?.into_array();
+        let actual =
+            DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx)?.into_array();
 
         assert_arrays_eq!(
             actual,

@@ -125,7 +125,8 @@ impl ArrayParentReduceRule<Dict> for DictionaryChunkedValuesPullUpRule {
             .iter_chunks()
             .map(|chunk| chunk.as_::<Dict>().codes().clone());
         let codes = ChunkedArray::try_new(code_chunks, codes_dtype)?.into_array();
-        let dict = DictArray::try_new(codes, values.clone())?;
+        // SAFETY: every chunk of `codes` is the codes of a valid dictionary over `values`.
+        let dict = unsafe { DictArray::new_unchecked(codes, values.clone()) };
         let dict = if all_values_referenced {
             unsafe { dict.set_all_values_referenced(true) }
         } else {
@@ -368,10 +369,12 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn chunked_dict_with_shared_values_pulls_values_up() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let values = buffer![10u32, 20, 30].into_array();
-        let chunk0 = DictArray::try_new(buffer![0u8, 1].into_array(), values.clone())?.into_array();
-        let chunk1 =
-            DictArray::try_new(buffer![2u8, 0, 1].into_array(), values.clone())?.into_array();
+        let chunk0 = DictArray::try_new(buffer![0u8, 1].into_array(), values.clone(), &mut ctx)?
+            .into_array();
+        let chunk1 = DictArray::try_new(buffer![2u8, 0, 1].into_array(), values.clone(), &mut ctx)?
+            .into_array();
         let array =
             ChunkedArray::try_new(vec![chunk0, chunk1], values.dtype().clone())?.into_array();
 
@@ -381,7 +384,6 @@ mod tests {
 
         assert!(ArrayRef::ptr_eq(dict.values(), &values));
         assert_eq!(codes.nchunks(), 2);
-        let mut ctx = SESSION.create_execution_ctx();
         assert_arrays_eq!(
             optimized,
             PrimitiveArray::from_iter([10u32, 20, 30, 10, 20]),
@@ -394,18 +396,19 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn chunked_dict_with_distinct_values_stays_chunked() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let values0 = buffer![10u32, 20, 30].into_array();
         let values1 = buffer![10u32, 20, 30].into_array();
-        let chunk0 =
-            DictArray::try_new(buffer![0u8, 1].into_array(), values0.clone())?.into_array();
-        let chunk1 = DictArray::try_new(buffer![2u8, 0, 1].into_array(), values1)?.into_array();
+        let chunk0 = DictArray::try_new(buffer![0u8, 1].into_array(), values0.clone(), &mut ctx)?
+            .into_array();
+        let chunk1 =
+            DictArray::try_new(buffer![2u8, 0, 1].into_array(), values1, &mut ctx)?.into_array();
         let array =
             ChunkedArray::try_new(vec![chunk0, chunk1], values0.dtype().clone())?.into_array();
 
         let optimized = array.optimize_ctx(&SESSION)?;
 
         assert!(optimized.is::<Chunked>());
-        let mut ctx = SESSION.create_execution_ctx();
         assert_arrays_eq!(
             optimized,
             PrimitiveArray::from_iter([10u32, 20, 30, 10, 20]),
@@ -417,10 +420,12 @@ mod tests {
 
     #[test]
     fn scalar_fn_values_pushdown_preserves_all_values_referenced() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let dict = unsafe {
             DictArray::try_new(
                 buffer![0u8, 1, 0, 1].into_array(),
                 BoolArray::from_iter([true, false]).into_array(),
+                &mut ctx,
             )?
             .set_all_values_referenced(true)
         }
@@ -441,14 +446,14 @@ mod tests {
 
     #[test]
     fn kleene_and_dict_values_pushdown_counterexample() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let codes = PrimitiveArray::from_option_iter([Some(0u8), Some(1), None]).into_array();
         let values = BoolArray::from_iter([true, false]).into_array();
-        let dict = DictArray::try_new(codes, values)?.into_array();
+        let dict = DictArray::try_new(codes, values, &mut ctx)?.into_array();
         let const_false =
             ConstantArray::new(Scalar::bool(false, Nullability::NonNullable), 3).into_array();
         let expr = Boolean::try_new(dict, const_false, BooleanOperator::And)?.into_array();
 
-        let mut ctx = SESSION.create_execution_ctx();
         // Kleene AND: null AND false == false
         let expected = BoolArray::from_iter([Some(false), Some(false), Some(false)]).into_array();
         let optimized = expr.optimize_ctx(&SESSION)?;
@@ -458,14 +463,14 @@ mod tests {
 
     #[test]
     fn kleene_or_dict_values_pushdown_counterexample() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let codes = PrimitiveArray::from_option_iter([Some(0u8), Some(1), None]).into_array();
         let values = BoolArray::from_iter([true, false]).into_array();
-        let dict = DictArray::try_new(codes, values)?.into_array();
+        let dict = DictArray::try_new(codes, values, &mut ctx)?.into_array();
         let const_true =
             ConstantArray::new(Scalar::bool(true, Nullability::NonNullable), 3).into_array();
         let expr = Boolean::try_new(dict, const_true, BooleanOperator::Or)?.into_array();
 
-        let mut ctx = SESSION.create_execution_ctx();
         // Kleene OR: null OR true == true
         let expected = BoolArray::from_iter([Some(true), Some(true), Some(true)]).into_array();
         let optimized = expr.optimize_ctx(&SESSION)?;
@@ -482,6 +487,7 @@ mod tests {
         let dividend = DictArray::try_new(
             buffer![0u8, 1, 1, 1].into_array(),
             buffer![7i32, 8].into_array(),
+            &mut ctx,
         )?
         .into_array()
         .slice(1..4)?
@@ -489,6 +495,7 @@ mod tests {
         let divisor = DictArray::try_new(
             buffer![0u8, 1, 1, 1].into_array(),
             buffer![0i32, 2].into_array(),
+            &mut ctx,
         )?
         .into_array()
         .slice(1..4)?
@@ -519,21 +526,21 @@ mod tests {
         #[case] binary: fn(ArrayRef, ArrayRef) -> VortexResult<ScalarFnArray>,
         #[case] expected: ArrayRef,
     ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let codes = buffer![0u8, 1, 0, 1].into_array();
         // SAFETY: Both dictionary entries are referenced by valid codes.
         let lhs = unsafe {
-            DictArray::try_new(codes.clone(), buffer![8i32, 9].into_array())?
+            DictArray::try_new(codes.clone(), buffer![8i32, 9].into_array(), &mut ctx)?
                 .set_all_values_referenced(all_values_referenced)
         }
         .into_array();
-        let rhs = DictArray::try_new(codes, buffer![2i32, 9].into_array())?.into_array();
+        let rhs = DictArray::try_new(codes, buffer![2i32, 9].into_array(), &mut ctx)?.into_array();
 
         let optimized = binary(lhs, rhs)?.into_array().optimize_ctx(&SESSION)?;
         assert_eq!(
             optimized.as_::<Dict>().has_all_values_referenced(),
             all_values_referenced
         );
-        let mut ctx = SESSION.create_execution_ctx();
         let result = optimized.execute::<Canonical>(&mut ctx)?;
         assert_arrays_eq!(result, expected, &mut ctx);
         Ok(())
@@ -541,10 +548,12 @@ mod tests {
 
     #[test]
     fn codes_pull_up_rejects_referenced_zero_divisor() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let codes = buffer![0u8, 1, 0, 1].into_array();
-        let dividend =
-            DictArray::try_new(codes.clone(), buffer![7i32, 8].into_array())?.into_array();
-        let divisor = DictArray::try_new(codes, buffer![0i32, 2].into_array())?.into_array();
+        let dividend = DictArray::try_new(codes.clone(), buffer![7i32, 8].into_array(), &mut ctx)?
+            .into_array();
+        let divisor =
+            DictArray::try_new(codes, buffer![0i32, 2].into_array(), &mut ctx)?.into_array();
         let expr = Numeric::try_new(dividend, divisor, NumericOperator::Div)?.into_array();
 
         let error = expr

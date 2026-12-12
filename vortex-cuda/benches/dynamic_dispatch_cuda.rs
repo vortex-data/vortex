@@ -275,7 +275,7 @@ fn bench_dict_bp_codes_with<T: DeviceRepr + NativePType + From<u32>>(
         let codes_bp = BitPackedData::encode(&codes_prim.into_array(), dict_bit_width, &mut ctx)
             .vortex_expect("bitpack codes");
         let values_prim = PrimitiveArray::new(Buffer::from(dict_values.clone()), NonNullable);
-        let dict = DictArray::new(codes_bp.into_array(), values_prim.into_array());
+        let dict = DictArray::new(codes_bp.into_array(), values_prim.into_array(), &mut ctx);
         let array = dict.into_array();
 
         group.bench_with_input(BenchmarkId::new(name, len_str), len, |b, &n| {
@@ -391,7 +391,7 @@ fn bench_dict_bp_codes_alp_for_bp_values_dynanmic_dispatch(c: &mut Criterion) {
         let codes_bp = BitPackedData::encode(&codes_prim.into_array(), codes_bit_width, &mut ctx)
             .vortex_expect("bitpack codes");
 
-        let dict = DictArray::new(codes_bp.into_array(), values_tree.into_array());
+        let dict = DictArray::new(codes_bp.into_array(), values_tree.into_array(), &mut ctx);
         let array = dict.into_array();
 
         group.bench_with_input(
@@ -841,7 +841,11 @@ fn bench_dict_bp_codes_bp_for_values(c: &mut Criterion) {
         let codes_bp = BitPackedData::encode(&codes_prim.into_array(), codes_bit_width, &mut ctx)
             .vortex_expect("bitpack codes");
 
-        let dict = DictArray::new(codes_bp.into_array(), dict_for.clone().into_array());
+        let dict = DictArray::new(
+            codes_bp.into_array(),
+            dict_for.clone().into_array(),
+            &mut ctx,
+        );
         let array = dict.into_array();
 
         group.bench_with_input(
@@ -957,7 +961,7 @@ fn bench_dict_bp_u8_codes_u32_values(c: &mut Criterion) {
         let codes_bp = BitPackedData::encode(&codes_prim.into_array(), bit_width, &mut ctx)
             .vortex_expect("bitpack u8 codes");
         let values_prim = PrimitiveArray::new(Buffer::from(dict_values.clone()), NonNullable);
-        let dict = DictArray::new(codes_bp.into_array(), values_prim.into_array());
+        let dict = DictArray::new(codes_bp.into_array(), values_prim.into_array(), &mut ctx);
         let array = dict.into_array();
 
         group.bench_with_input(
@@ -1000,7 +1004,7 @@ fn bench_dict_bp_u16_codes_u32_values(c: &mut Criterion) {
         let codes_bp = BitPackedData::encode(&codes_prim.into_array(), bit_width, &mut ctx)
             .vortex_expect("bitpack u16 codes");
         let values_prim = PrimitiveArray::new(Buffer::from(dict_values.clone()), NonNullable);
-        let dict = DictArray::new(codes_bp.into_array(), values_prim.into_array());
+        let dict = DictArray::new(codes_bp.into_array(), values_prim.into_array(), &mut ctx);
         let array = dict.into_array();
 
         group.bench_with_input(
@@ -1043,7 +1047,7 @@ fn bench_dict_bp_u32_codes_u32_values(c: &mut Criterion) {
         let codes_bp = BitPackedData::encode(&codes_prim.into_array(), bit_width, &mut ctx)
             .vortex_expect("bitpack u32 codes");
         let values_prim = PrimitiveArray::new(Buffer::from(dict_values.clone()), NonNullable);
-        let dict = DictArray::new(codes_bp.into_array(), values_prim.into_array());
+        let dict = DictArray::new(codes_bp.into_array(), values_prim.into_array(), &mut ctx);
         let array = dict.into_array();
 
         group.bench_with_input(

@@ -521,7 +521,7 @@ mod tests {
         let canonical =
             PrimitiveArray::new(Buffer::from(expected_values), expected_validity).into_array();
 
-        let dict = DictArray::try_new(codes_array, values_array)
+        let dict = DictArray::try_new(codes_array, values_array, &mut ctx)
             .vortex_expect("valid dict")
             .into_array();
 

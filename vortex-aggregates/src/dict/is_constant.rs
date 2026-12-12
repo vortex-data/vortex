@@ -121,6 +121,7 @@ mod tests {
         let dict = DictArray::try_new(
             PrimitiveArray::from_option_iter(codes).into_array(),
             PrimitiveArray::from_option_iter(values).into_array(),
+            &mut ctx,
         )?;
         let dict = if all_values_referenced {
             // SAFETY: test cases with `all_values_referenced = true` reference every value index.
@@ -145,6 +146,7 @@ mod tests {
         let dict = DictArray::try_new(
             PrimitiveArray::from_option_iter([Some(0u32), None]).into_array(),
             buffer![42i32].into_array(),
+            &mut ctx,
         )?
         .into_array();
 

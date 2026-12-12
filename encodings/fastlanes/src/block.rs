@@ -807,7 +807,7 @@ block_op 0 in_place u32->u32 output -> output"
         let codes = bitpack_encode(&codes, 3, None, &mut ctx)?.into_array();
         let values =
             PrimitiveArray::from_option_iter((0..7u32).map(|i| (i != 3).then_some(i * 100)));
-        let dict = DictArray::try_new(codes, values.into_array())?.into_array();
+        let dict = DictArray::try_new(codes, values.into_array(), &mut ctx)?.into_array();
         let array = FoR::try_new(dict, Scalar::from(5u32))?.into_array();
         let mut ctx = SESSION.create_execution_ctx();
         let traced = trace_op(|| array.clone().execute::<PrimitiveArray>(&mut ctx))?;

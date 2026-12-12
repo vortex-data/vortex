@@ -348,7 +348,8 @@ mod tests {
             PrimitiveArray::from_option_iter([Some(10i32), None, Some(30)]).into_array()
         };
         let second = if dictionary {
-            DictArray::try_new(buffer![0u32, 1, 1, 2].into_array(), next_values)?.into_array()
+            DictArray::try_new(buffer![0u32, 1, 1, 2].into_array(), next_values, &mut ctx)?
+                .into_array()
         } else {
             RunEnd::try_new(buffer![1u32, 3, 4].into_array(), next_values, &mut ctx)?.into_array()
         };

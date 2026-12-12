@@ -268,7 +268,8 @@ fn check_dictionary(leaf: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Arra
     if ArrayRef::ptr_eq(codes.as_ref(), dict.codes()) {
         return Ok(dict.into_array());
     }
-    Ok(DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array())
+    // SAFETY: the codes were bounds-checked against the values above.
+    Ok(unsafe { DictArray::new_unchecked(codes.into_array(), dict.values().clone()) }.into_array())
 }
 
 fn codes_in_bounds<P: IntegerPType>(codes: &[P], validity: &Mask, num_values: usize) -> bool {
@@ -492,6 +493,7 @@ mod tests {
         let source = DictArray::try_new(
             PrimitiveArray::from_iter(0..u32::try_from(len)?).into_array(),
             values,
+            &mut ctx,
         )?
         .into_array();
         let arrow = SESSION.arrow();
@@ -529,19 +531,23 @@ mod tests {
     }
 
     fn dict_basic_input() -> vortex_array::ArrayRef {
+        let mut ctx = SESSION.create_execution_ctx();
         DictArray::try_new(
             buffer![0u8, 1, 0].into_array(),
             VarBinViewArray::from_iter_str(["a", "b"]).into_array(),
+            &mut ctx,
         )
         .expect("valid dictionary input")
         .into_array()
     }
 
     fn dict_with_null_codes_input() -> vortex_array::ArrayRef {
+        let mut ctx = SESSION.create_execution_ctx();
         let validity = Validity::from_iter([true, false, true]);
         DictArray::try_new(
             PrimitiveArray::new(buffer![0u8, u8::MAX, 1], validity).into_array(),
             VarBinViewArray::from_iter_str(["a", "b"]).into_array(),
+            &mut ctx,
         )
         .expect("valid dictionary input with null codes")
         .into_array()
@@ -589,9 +595,11 @@ mod tests {
     }
 
     fn utf8_dict(codes: &[u8], values: &[&str]) -> VortexResult<vortex_array::ArrayRef> {
+        let mut ctx = SESSION.create_execution_ctx();
         Ok(DictArray::try_new(
             PrimitiveArray::from_iter(codes.iter().copied()).into_array(),
             VarBinViewArray::from_iter_str(values).into_array(),
+            &mut ctx,
         )?
         .into_array())
     }
@@ -607,9 +615,11 @@ mod tests {
     #[case::points_into_next_chunk(1)]
     #[case::wraps_to_zero(256)]
     fn joined_code_must_index_its_own_values(#[case] code: u16) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let first = DictArray::try_new(
             buffer![code].into_array(),
             VarBinViewArray::from_iter_str(["a"]).into_array(),
+            &mut ctx,
         )?
         .into_array();
         let dtype = first.dtype().clone();
@@ -631,6 +641,7 @@ mod tests {
 
     #[test]
     fn chunked_dicts_join_without_hashing() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         // The first dictionary's values are nullable, and the second's are not, so its values are
         // cast to the chunked dtype before they are joined.
         let nullable_values = ["a", "b"]
@@ -641,12 +652,14 @@ mod tests {
             DictArray::try_new(
                 PrimitiveArray::from_iter([0u8, 1, 0]).into_array(),
                 nullable_values.into_array(),
+                &mut ctx,
             )?
             .into_array(),
             ConstantArray::new(Scalar::null(DType::Utf8(Nullable)), 2).into_array(),
             DictArray::try_new(
                 PrimitiveArray::from_option_iter([Some(1u8), None]).into_array(),
                 VarBinViewArray::from_iter_str(["c", "a"]).into_array(),
+                &mut ctx,
             )?
             .into_array(),
         ];
@@ -778,7 +791,7 @@ mod tests {
             129,
         )?
         .into_array();
-        let source = DictArray::try_new(codes, values)?.into_array();
+        let source = DictArray::try_new(codes, values, &mut ctx)?.into_array();
         let arrow = SESSION.arrow();
         let values_field = arrow.to_arrow_field("item", source.dtype())?;
         let field = Field::new(
@@ -817,10 +830,12 @@ mod tests {
     /// then decoded instead, which only convert the values in use.
     #[test]
     fn unused_value_outside_target_type_decodes_rows() -> VortexResult<()> {
-        let chunk = |codes: &[u8], values: &[i8]| -> VortexResult<vortex_array::ArrayRef> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut chunk = |codes: &[u8], values: &[i8]| -> VortexResult<vortex_array::ArrayRef> {
             Ok(DictArray::try_new(
                 PrimitiveArray::from_iter(codes.iter().copied()).into_array(),
                 PrimitiveArray::from_iter(values.iter().copied()).into_array(),
+                &mut ctx,
             )?
             .into_array())
         };
@@ -874,9 +889,11 @@ mod tests {
     /// values than rows, so their rows are decoded and hashed instead.
     #[test]
     fn sparse_dict_slices_hash_rows() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let dict = DictArray::try_new(
             PrimitiveArray::from_iter(0..70_000u32).into_array(),
             PrimitiveArray::from_iter((0..70_000i32).map(|i| i % 3)).into_array(),
+            &mut ctx,
         )?
         .into_array();
         let chunked = ChunkedArray::try_new(
@@ -907,9 +924,12 @@ mod tests {
             70_000,
         )?
         .into_array();
-        let dict =
-            DictArray::try_new(PrimitiveArray::from_iter(0..70_000u32).into_array(), values)?
-                .into_array();
+        let dict = DictArray::try_new(
+            PrimitiveArray::from_iter(0..70_000u32).into_array(),
+            values,
+            &mut ctx,
+        )?
+        .into_array();
         let source = ChunkedArray::try_new(
             vec![dict.slice(0..2)?, dict.slice(69_998..70_000)?],
             dict.dtype().clone(),
@@ -935,10 +955,12 @@ mod tests {
     /// even when they have few rows. Their rows are decoded and hashed.
     #[test]
     fn value_count_overflow_hashes_rows() -> VortexResult<()> {
-        let dict = || -> VortexResult<vortex_array::ArrayRef> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut dict = || -> VortexResult<vortex_array::ArrayRef> {
             Ok(DictArray::try_new(
                 PrimitiveArray::from_iter([0u64, 1]).into_array(),
                 ConstantArray::new(7i32, usize::MAX / 2 + 1).into_array(),
+                &mut ctx,
             )?
             .into_array())
         };
@@ -961,11 +983,13 @@ mod tests {
 
     #[test]
     fn mask_wrapped_dict_exports() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         // Dictionary behind a lazy `mask` scalar-fn — the shape a scan produces when a row
         // mask is applied to a dict-encoded column.
         let dict = DictArray::try_new(
             buffer![0u8, 1, 0].into_array(),
             VarBinViewArray::from_iter_str(["a", "b"]).into_array(),
+            &mut ctx,
         )?;
         let mask = BoolArray::from_iter([true, false, true]);
         let masked = Mask::try_new(dict.into_array(), mask.into_array())?.into_array();
@@ -1003,6 +1027,7 @@ mod tests {
         let dict = DictArray::try_new(
             PrimitiveArray::from_iter(0..70_000u32).into_array(),
             duration_values,
+            &mut ctx,
         )?
         .into_array();
         let source = ChunkedArray::try_new(

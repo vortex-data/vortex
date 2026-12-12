@@ -177,6 +177,7 @@ fn dictionary(bencher: Bencher, case: (usize, usize, bool)) {
         DictArray::new(
             codes.into_array(),
             PrimitiveArray::from_iter(0..16u32).into_array(),
+            &mut SESSION.create_execution_ctx(),
         )
         .into_array()
     });

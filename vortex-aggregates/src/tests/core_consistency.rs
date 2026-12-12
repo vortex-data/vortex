@@ -109,6 +109,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     DictArray::new(
         buffer![0u8, 2, 1, 2, 0, 1, 2].into_array(),
         buffer![10i32, -3, 42].into_array(),
+        &mut SESSION.create_execution_ctx(),
     )
     .into_array()
 )]

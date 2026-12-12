@@ -73,7 +73,7 @@ fn make_dict_of_sparse_codes(patch_stride: usize, values: &ArrayRef) -> ArrayRef
     .vortex_expect("sparse codes should be valid")
     .into_array();
 
-    DictArray::try_new(sparse_codes, values.clone())
+    DictArray::try_new(sparse_codes, values.clone(), &mut ctx)
         .vortex_expect("dictionary over sparse codes should be valid")
         .into_array()
 }

@@ -35,6 +35,7 @@ impl RunEndArray {
             return DictArray::try_new(
                 PrimitiveArray::empty::<u64>(Nullability::NonNullable).into_array(),
                 Canonical::empty(self.dtype()).into_array(),
+                ctx,
             );
         }
 
@@ -43,7 +44,7 @@ impl RunEndArray {
             run_indices(ends.as_slice::<E>(), self.offset(), self.len())?
         });
 
-        DictArray::try_new(codes.into_array(), self.values().clone())
+        DictArray::try_new(codes.into_array(), self.values().clone(), ctx)
     }
 }
 

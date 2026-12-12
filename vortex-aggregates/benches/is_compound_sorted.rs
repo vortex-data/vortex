@@ -274,6 +274,7 @@ fn order_lines_with_dictionary_item_ids(bencher: Bencher) {
                 DictArray::try_new(
                     line_item_codes.clone().into_array(),
                     line_item_dictionary.clone().into_array(),
+                    &mut SESSION.create_execution_ctx(),
                 )
                 .unwrap()
                 .into_array(),

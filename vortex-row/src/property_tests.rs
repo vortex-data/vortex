@@ -223,7 +223,7 @@ fn make_alternate_encoding(tc: &TestCase, canonical: &ArrayRef) -> VortexResult<
                 .execute::<Canonical>(&mut ctx)?
                 .into_array();
             let codes = PrimitiveArray::from_iter(reversed).into_array();
-            Ok(DictArray::try_new(codes, values)?.into_array())
+            Ok(DictArray::try_new(codes, values, &mut ctx)?.into_array())
         }
     }
 }

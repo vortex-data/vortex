@@ -146,6 +146,7 @@ mod tests {
         let dict = DictArray::try_new(
             codes.into_array(),
             PrimitiveArray::from_iter(0..=fill_value).into_array(),
+            &mut ctx,
         )?;
 
         let filled = dict.into_array().fill_null(fill_value)?;
@@ -169,6 +170,7 @@ mod tests {
         let dict = DictArray::try_new(
             codes.into_array(),
             PrimitiveArray::from_iter(0..=fill_value).into_array(),
+            &mut ctx,
         )?;
 
         let filled = <Dict as FillNullKernel>::fill_null(
@@ -190,7 +192,7 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let values =
             PrimitiveArray::from_option_iter((0..=300).map(|value| (value != 1).then_some(value)));
-        let dict = DictArray::try_new(buffer![0u8, 1].into_array(), values.into_array())?;
+        let dict = DictArray::try_new(buffer![0u8, 1].into_array(), values.into_array(), &mut ctx)?;
 
         let filled = dict.into_array().fill_null(300)?;
         assert_arrays_eq!(filled, PrimitiveArray::from_iter([0, 300]), &mut ctx);
@@ -208,6 +210,7 @@ mod tests {
             )
             .into_array(),
             PrimitiveArray::new(buffer![10, 20, 20], Validity::AllValid).into_array(),
+            &mut ctx,
         )
         .vortex_expect("operation should succeed in test");
 
@@ -225,6 +228,7 @@ mod tests {
         let dict = DictArray::try_new(
             PrimitiveArray::from_option_iter([Some(0u8), None, Some(1)]).into_array(),
             buffer![10i32, 20].into_array(),
+            &mut ctx,
         )?;
 
         let fill = Scalar::primitive(20i32, Nullability::Nullable);

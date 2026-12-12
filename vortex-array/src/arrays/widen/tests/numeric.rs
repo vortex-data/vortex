@@ -168,7 +168,7 @@ fn execute_like_canonical(
 #[case::constant_lhs_and_encoded_child(
     ConstantArray::new(1_000i64, 3).into_array(),
     widen(
-        DictArray::try_new(buffer![0u8, 1, 0].into_array(), buffer![-128i8, 127].into_array())
+        DictArray::try_new(buffer![0u8, 1, 0].into_array(), buffer![-128i8, 127].into_array(), &mut SESSION.create_execution_ctx())
             .vortex_expect("the codes index the values"),
         PType::I64,
     )

@@ -156,10 +156,11 @@ mod tests {
 
     #[test]
     fn test_empty_enum_with_dict_storage() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let dtype = enum_dtype(&[])?.as_extension().clone();
         let codes = PrimitiveArray::from_option_iter([None::<u32>; 2]).into_array();
         let values = PrimitiveArray::from_iter([] as [u32; 0]).into_array();
-        let dict = DictArray::try_new(codes.clone(), values)?.into_array();
+        let dict = DictArray::try_new(codes.clone(), values, &mut ctx)?.into_array();
         let encoded = ExtensionArray::try_new(dtype.clone(), dict)?.into_array();
         let expected = ExtensionArray::try_new(dtype, codes)?;
 

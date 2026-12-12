@@ -179,6 +179,7 @@ fn test_encoded_validity_falls_back_to_kernel(#[case] second_valid: bool) -> Vor
     let validity = DictArray::try_new(
         buffer![0u8, 1].into_array(),
         BoolArray::from_iter([true, second_valid]).into_array(),
+        &mut ctx,
     )?;
     let array = DecimalArray::new(
         buffer![12i8, -12],
@@ -218,6 +219,7 @@ fn test_decimal_widen_retargets_child(#[case] precision: u8) -> VortexResult<()>
     let values = DictArray::try_new(
         buffer![0u8, 1, 0].into_array(),
         DecimalArray::from_option_iter([Some(125i16), None], DecimalDType::new(4, 2)).into_array(),
+        &mut ctx,
     )?
     .into_array();
     let array = WidenArray::try_new(

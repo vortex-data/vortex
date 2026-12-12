@@ -931,7 +931,11 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let codes = PrimitiveArray::from_iter((0..3073).map(|row| (row % 3) as u16));
         let codes = BitPackedData::encode(&codes.into_array(), 2, &mut ctx)?;
-        let dict = DictArray::try_new(codes.into_array(), buffer![10u64, 20].into_array())?;
+        let dict = DictArray::try_new(
+            codes.into_array(),
+            buffer![10u64, 20].into_array(),
+            &mut ctx,
+        )?;
         let error = dict
             .into_array()
             .execute::<PrimitiveArray>(&mut ctx)
@@ -1352,7 +1356,7 @@ mod tests {
             3072,
         )?
         .into_array();
-        let lazy = DictArray::try_new(indices.clone(), packed)?.into_array();
+        let lazy = DictArray::try_new(indices.clone(), packed, &mut ctx)?.into_array();
 
         let mut builder = builder_with_capacity_in(lazy.dtype(), lazy.len(), ctx.allocator());
         lazy.append_to_builder(builder.as_mut(), &mut ctx)?;

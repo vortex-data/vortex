@@ -30,6 +30,7 @@ use crate::ExecutionCtx;
 use crate::ExecutionResult;
 use crate::IntoArray;
 use crate::VTable;
+use crate::VortexSessionExecute;
 use crate::array::Array;
 use crate::array::ArrayId;
 use crate::array::ArrayParts;
@@ -578,6 +579,7 @@ fn execution_ctx() -> ExecutionCtx {
 
 #[test]
 fn trace_take_on_chunked() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let chunked = ChunkedArray::try_new(
         vec![
             PrimitiveArray::from_iter([10i32, 11]).into_array(),
@@ -589,7 +591,7 @@ fn trace_take_on_chunked() -> VortexResult<()> {
 
     // A take is expressed as a `DictArray` whose codes are the take indices.
     let indices = PrimitiveArray::from_iter([4u64, 0, 2, 2]).into_array();
-    let take = DictArray::try_new(indices, chunked)?.into_array();
+    let take = DictArray::try_new(indices, chunked, &mut ctx)?.into_array();
 
     // No reduce rule rewrites a take over a chunked array: the work all happens at execution
     // time, so the optimizer trace is empty.
@@ -623,9 +625,11 @@ fn trace_take_on_chunked() -> VortexResult<()> {
 
 #[test]
 fn trace_filter_on_struct_with_complex_children() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let names = DictArray::try_new(
         PrimitiveArray::from_iter([0u32, 1, 2, 1, 0]).into_array(),
         VarBinViewArray::from_iter_str(["alpha", "beta", "gamma"]).into_array(),
+        &mut ctx,
     )?
     .into_array();
     let scores = ChunkedArray::try_new(
@@ -682,9 +686,11 @@ fn trace_filter_on_struct_with_complex_children() -> VortexResult<()> {
 
 #[test]
 fn trace_compare_on_dict() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let dict = DictArray::try_new(
         PrimitiveArray::from_iter([0u32, 1, 2, 1, 0]).into_array(),
         PrimitiveArray::from_iter([10i32, 20, 30]).into_array(),
+        &mut ctx,
     )?
     .into_array();
     let rhs = ConstantArray::new(Scalar::from(20i32), dict.len()).into_array();

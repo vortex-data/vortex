@@ -134,6 +134,7 @@ fn scan_vortex_file<D, T: FromDuckDBValue<D>>(
 }
 
 async fn write_vortex_file_with_encodings() -> NamedTempFile {
+    let mut ctx = SESSION.create_execution_ctx();
     let temp_file_path = create_temp_file();
 
     // 0. Primitive
@@ -152,7 +153,7 @@ async fn write_vortex_file_with_encodings() -> NamedTempFile {
     // 3. Dictionary
     let keys = buffer![0u32, 1, 0, 2, 1];
     let values = VarBinArray::from(vec!["apple", "banana", "cherry"]);
-    let dict_array = DictArray::try_new(keys.into_array(), values.into_array()).unwrap();
+    let dict_array = DictArray::try_new(keys.into_array(), values.into_array(), &mut ctx).unwrap();
 
     // 4. Run-End
     let run_ends = buffer![3u32, 5];

@@ -349,9 +349,10 @@ mod tests {
 
     #[test]
     fn test_extension_dict_normalizes_to_dict_extension() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let codes = PrimitiveArray::from_option_iter([Some(0u8), None, Some(1)]).into_array();
         let values = buffer![10i64, 20].into_array();
-        let dict = DictArray::try_new(codes, values)?;
+        let dict = DictArray::try_new(codes, values, &mut ctx)?;
         // SAFETY: Both dictionary entries are referenced by `codes`.
         let dict = unsafe { dict.set_all_values_referenced(true) }.into_array();
 
@@ -388,9 +389,10 @@ mod tests {
 
     #[test]
     fn test_extension_dict_enables_scalar_fn_pushdown() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let codes = buffer![0u8, 1, 0, 1].into_array();
         let values = buffer![10i64, 30].into_array();
-        let dict = DictArray::try_new(codes, values)?;
+        let dict = DictArray::try_new(codes, values, &mut ctx)?;
         // SAFETY: Both dictionary entries are referenced by `codes`.
         let dict = unsafe { dict.set_all_values_referenced(true) }.into_array();
 

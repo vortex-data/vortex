@@ -67,7 +67,7 @@ pub fn gen_dict_fsst_test_data<T: NativePType>(
     let codes = (0..len)
         .map(|_| T::from(rng.random_range(0..unique_values)).unwrap())
         .collect::<PrimitiveArray>();
-    DictArray::try_new(codes.into_array(), values)
+    DictArray::try_new(codes.into_array(), values, ctx)
         .vortex_expect("DictArray::try_new should succeed for test data")
 }
 

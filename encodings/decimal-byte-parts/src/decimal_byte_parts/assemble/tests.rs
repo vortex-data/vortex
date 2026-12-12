@@ -292,6 +292,7 @@ fn test_decode_uses_widen_msp_child(
     let child = DictArray::try_new(
         PrimitiveArray::from_option_iter([Some(0u8), None, Some(2)]).into_array(),
         buffer![-1i8, 0, 1].into_array(),
+        &mut ctx,
     )?
     .into_array();
     let array = DecimalByteParts::try_new_with_lower_parts(
