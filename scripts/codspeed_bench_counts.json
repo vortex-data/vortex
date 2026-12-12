@@ -108,7 +108,7 @@
     "lane_kernels": 7
   },
   "vortex-datafusion": {
-    "nested_schema": 2
+    "nested_schema": 5
   },
   "vortex-datetime-parts": {
     "date_time_parts_decode": 3,
