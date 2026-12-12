@@ -113,6 +113,7 @@ use vortex_expr::gt_eq;
 use vortex_expr::lit;
 use vortex_expr::lt;
 use vortex_expr::lt_eq;
+use vortex_expr::not;
 use vortex_expr::or;
 use vortex_expr::root;
 use vortex_functions::expr::is_nan;
@@ -4579,5 +4580,26 @@ async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexRes
         err.to_string().contains("Cannot cast f64 to i32"),
         "unexpected error: {err}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_negated_true_conjunct_skips_fallible_cast() -> VortexResult<()> {
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, buffer![256i64].into_array().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    let u8_dtype = DType::Primitive(PType::U8, Nullability::NonNullable);
+    let filter = and(eq(cast(root(), u8_dtype), lit(0u8)), not(lit(true)));
+    let selected = file
+        .scan()?
+        .with_filter(bind_scan_expr(&file, filter))
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert!(selected.is_empty());
     Ok(())
 }
