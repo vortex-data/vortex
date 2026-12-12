@@ -91,6 +91,9 @@ pub(super) fn lower_bound(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<usize> {
     let indices = array.patch_indices();
+    if index == 0 {
+        return Ok(0);
+    }
     if index == array.len() {
         return Ok(indices.len());
     }
@@ -98,8 +101,11 @@ pub(super) fn lower_bound(
     let chunk = row / PATCH_CHUNK_SIZE - array.offset / PATCH_CHUNK_SIZE;
     let offsets = array.patch_chunk_offsets();
     let mut lo = chunk_start(offsets, chunk, indices.len(), ctx)?;
-    let mut hi = chunk_start(offsets, chunk + 1, indices.len(), ctx)?;
     let needle = local_position(row as u64);
+    if needle == 0 {
+        return Ok(lo);
+    }
+    let mut hi = chunk_start(offsets, chunk + 1, indices.len(), ctx)?;
     if let Some(p) = indices.as_opt::<Primitive>()
         && p.buffer_handle().is_on_host()
     {
@@ -142,7 +148,14 @@ pub(super) fn visit_positions(
             .ok_or_else(|| vortex_err!("Invalid patch chunk range"))?;
         let base = (first_chunk + chunk) * PATCH_CHUNK_SIZE;
         if validate {
-            vortex_ensure!(entries.is_sorted_by(|a, b| a < b));
+            // Check a whole chunk in parallel lanes on the common valid-input path.
+            let ordered = entries
+                .array_windows::<2>()
+                .fold(true, |ok, &[a, b]| ok & (a < b));
+            vortex_ensure!(
+                ordered,
+                "Patch positions must be strictly increasing within a chunk"
+            );
             if let (Some(&first), Some(&last)) = (entries.first(), entries.last()) {
                 vortex_ensure!(usize::from(last) < PATCH_CHUNK_SIZE);
                 vortex_ensure!(
