@@ -11,9 +11,8 @@
 //! it in the residual binary value. So the schema only has to fit most rows to be worth it, and
 //! [`InferredShredding`] infers it from a sample.
 //!
-//! Vortex currently accepts UTF-8 shredding leaves at the root or nested in structs and lists.
-//! Numeric schemas need a separate type-preservation decision. For example, parquet-rs permits a
-//! scale-zero decimal to occupy an integer column, which would change its type on an untyped read.
+//! Integer leaves keep their original widths. Rows that parquet-rs would coerce into a
+//! different integer type stay entirely in the residual, including scale-zero decimals.
 
 mod infer;
 #[cfg(test)]
@@ -30,14 +29,19 @@ use parquet_variant_compute::shred_variant;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::PType;
 use vortex_arrow::ArrowExportOptions;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
+use vortex_functions::builtins::ArrayFunctions;
+use vortex_mask::Mask;
 
 use crate::ParquetVariant;
 use crate::ParquetVariantArrayExt;
@@ -54,11 +58,56 @@ pub(crate) fn shred(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let shredding = shredding_type(schema)?;
-    visit_rows(array, ctx, |_, _| Ok(()))?;
+    // Check only paths that Arrow can coerce, even for a wide inferred schema.
+    let integers = Fields::from(vec![Field::new("root", shredding.clone(), true)])
+        .filter_leaves(|_, field| field.data_type().is_integer());
+    let mut conflicts = Vec::new();
+    visit_rows(array, ctx, |row, value| {
+        if let Some(field) = integers.first()
+            && coerces_integer(field.data_type(), &value)
+        {
+            conflicts.push(row);
+        }
+        Ok(())
+    })?;
+
     let variants = array.to_arrow(&ArrowExportOptions::default(), ctx)?;
     let shredded = shred_variant(&variants, &shredding)?;
+    let result = ParquetVariant::from_arrow_variant_with_nullability(
+        &shredded,
+        nullable,
+        &ctx.session().arrow(),
+    )?;
+    if conflicts.is_empty() {
+        return Ok(result);
+    }
 
-    ParquetVariant::from_arrow_variant_with_nullability(&shredded, nullable, &ctx.session().arrow())
+    // The original value still references the same metadata dictionary. Replacing the
+    // whole row also handles conflicting integers inside arbitrarily nested lists.
+    let storage = result.as_::<ParquetVariant>();
+    let conflict = Mask::from_indices(array.len(), conflicts);
+    let original = array
+        .value()
+        .ok_or_else(|| vortex_err!("missing Variant value"))?;
+    let residual = storage
+        .value()
+        .ok_or_else(|| vortex_err!("missing residual"))?;
+    let typed = storage
+        .typed_value()
+        .ok_or_else(|| vortex_err!("missing typed value"))?;
+    let typed = typed.clone().mask((!&conflict).into_array())?;
+    let value = conflict
+        .into_array()
+        .zip(original.clone(), residual.clone())?
+        .execute::<VarBinViewArray>(ctx)?
+        .into_array();
+    ParquetVariant::try_new(
+        storage.parquet_variant_validity(),
+        storage.metadata().clone(),
+        Some(value),
+        Some(typed),
+    )
+    .map(IntoArray::into_array)
 }
 
 /// Arrow's VariantArray::value and even try_value use the panicking Variant::new for
@@ -92,6 +141,23 @@ fn visit_rows(
     Ok(())
 }
 
+fn coerces_integer(dtype: &DataType, value: &PqVariant<'_, '_>) -> bool {
+    match (dtype, value) {
+        (DataType::Int8, v) => !matches!(v, PqVariant::Int8(_)) && v.as_int8().is_some(),
+        (DataType::Int16, v) => !matches!(v, PqVariant::Int16(_)) && v.as_int16().is_some(),
+        (DataType::Int32, v) => !matches!(v, PqVariant::Int32(_)) && v.as_int32().is_some(),
+        (DataType::Int64, v) => !matches!(v, PqVariant::Int64(_)) && v.as_int64().is_some(),
+        (DataType::Struct(fields), PqVariant::Object(obj)) => fields.iter().any(|field| {
+            obj.get(field.name())
+                .is_some_and(|child| coerces_integer(field.data_type(), &child))
+        }),
+        (DataType::List(field), PqVariant::List(list)) => {
+            list.iter().any(|child| coerces_integer(field.data_type(), &child))
+        }
+        _ => false,
+    }
+}
+
 /// Converts a Vortex schema into the Arrow type accepted by the Parquet shredder.
 pub(crate) fn shredding_type(dtype: &DType) -> VortexResult<DataType> {
     if let DType::Struct(fields, _) = dtype {
@@ -99,6 +165,13 @@ pub(crate) fn shredding_type(dtype: &DType) -> VortexResult<DataType> {
     }
     Ok(match dtype {
         DType::Utf8(_) => DataType::Utf8,
+        DType::Bool(_) => DataType::Boolean,
+        DType::Primitive(PType::I8, _) => DataType::Int8,
+        DType::Primitive(PType::I16, _) => DataType::Int16,
+        DType::Primitive(PType::I32, _) => DataType::Int32,
+        DType::Primitive(PType::I64, _) => DataType::Int64,
+        DType::Primitive(PType::F32, _) => DataType::Float32,
+        DType::Primitive(PType::F64, _) => DataType::Float64,
         DType::Struct(fields, _) => DataType::Struct(
             fields
                 .names()
@@ -112,7 +185,7 @@ pub(crate) fn shredding_type(dtype: &DType) -> VortexResult<DataType> {
             true,
         ))),
         _ => vortex_bail!(
-            "unsupported dtype {dtype} in Vortex's Parquet Variant shredding schema (expected UTF-8, struct, or list)"
+            "unsupported dtype {dtype} in Vortex's Parquet Variant shredding schema (expected UTF-8, bool, signed integer, float, struct or list)"
         ),
     })
 }
