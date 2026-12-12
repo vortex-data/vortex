@@ -3,6 +3,7 @@
 
 use std::sync::LazyLock;
 
+use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
@@ -12,6 +13,7 @@ use vortex_array::arrays::StructArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
@@ -21,6 +23,8 @@ use crate::ArrayExprExt;
 use crate::BoundExpression;
 use crate::Expression;
 use crate::and;
+use crate::cast;
+use crate::checked_add;
 use crate::col;
 use crate::get_item;
 use crate::is_not_null;
@@ -182,6 +186,91 @@ fn test_display() {
 
     let expr2 = is_not_null(root());
     assert_eq!(expr2.to_string(), "is_not_null($)");
+}
+
+#[test]
+fn preserves_fallible_cast_and_numeric_under_null_check() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+
+    // Nullable-to-non-nullable cast must not fold away the null assertion.
+    let i32_nullable = DType::Primitive(PType::I32, Nullability::Nullable);
+    let i32_non_null = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let null_assert = is_not_null(cast(root(), i32_non_null));
+    assert_eq!(
+        optimized(null_assert.clone(), &i32_nullable)?,
+        null_assert.bind(&i32_nullable)?
+    );
+    let null_input = PrimitiveArray::from_option_iter([Some(1i32), None]).into_array();
+    assert!(
+        null_input
+            .apply(&null_assert)?
+            .execute::<Canonical>(&mut ctx)
+            .is_err()
+    );
+
+    // Narrowing cast to nullable or non-nullable target must not drop overflow errors.
+    let i64_nullable = DType::Primitive(PType::I64, Nullability::Nullable);
+    let i64_non_null = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let i8_nullable = DType::Primitive(PType::I8, Nullability::Nullable);
+    let i8_non_null = DType::Primitive(PType::I8, Nullability::NonNullable);
+
+    let narrow_nullable = is_not_null(cast(root(), i8_nullable));
+    assert_eq!(
+        optimized(narrow_nullable.clone(), &i64_nullable)?,
+        narrow_nullable.bind(&i64_nullable)?
+    );
+    assert!(
+        PrimitiveArray::from_option_iter([Some(1000i64), None])
+            .into_array()
+            .apply(&narrow_nullable)?
+            .execute::<Canonical>(&mut ctx)
+            .is_err()
+    );
+
+    let narrow_non_null = is_not_null(cast(root(), i8_non_null));
+    assert_eq!(
+        optimized(narrow_non_null.clone(), &i64_non_null)?,
+        narrow_non_null.bind(&i64_non_null)?
+    );
+    assert!(
+        buffer![1000i64]
+            .into_array()
+            .apply(&narrow_non_null)?
+            .execute::<Canonical>(&mut ctx)
+            .is_err()
+    );
+
+    // Fallible strict scalar functions (checked arithmetic) must not be eliminated either.
+    let i8_add = is_not_null(checked_add(root(), lit(1i8)));
+    assert_eq!(
+        optimized(
+            i8_add.clone(),
+            &DType::Primitive(PType::I8, Nullability::Nullable)
+        )?,
+        i8_add.bind(&DType::Primitive(PType::I8, Nullability::Nullable))?
+    );
+    assert!(
+        PrimitiveArray::from_option_iter([Some(i8::MAX)])
+            .into_array()
+            .apply(&i8_add)?
+            .execute::<Canonical>(&mut ctx)
+            .is_err()
+    );
+
+    // Controls: infallible widening casts still reduce.
+    assert_eq!(
+        optimized(is_not_null(cast(root(), i64_nullable)), &i32_nullable)?,
+        is_not_null(root()).bind(&i32_nullable)?
+    );
+    assert_eq!(
+        optimized(
+            is_not_null(cast(root(), i64_non_null)),
+            &DType::Primitive(PType::I32, Nullability::NonNullable)
+        )?,
+        lit(true).bind(&DType::Primitive(PType::I32, Nullability::NonNullable))?
+    );
+
+    Ok(())
 }
 
 #[test]

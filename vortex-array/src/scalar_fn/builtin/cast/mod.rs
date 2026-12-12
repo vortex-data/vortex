@@ -51,6 +51,7 @@ use crate::scalar_fn::ReduceNodeValidity;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
+use crate::scalar_fn::builtin::is_not_null::is_infallible_node;
 use crate::scalar_fn::display::ExprDisplay;
 use crate::scalar_fn::is_not_null_node;
 
@@ -60,6 +61,22 @@ use crate::scalar_fn::is_not_null_node;
 /// This checks value conversion only; callers must ensure the cast is supported (for example via
 /// [`ArrayKernels::supports`](crate::optimizer::kernels::ArrayKernels::supports)) and, when
 /// casting from a nullable source to a non-nullable target, that no nulls are present.
+pub(crate) fn cast_is_infallible(from: &DType, to: &DType) -> bool {
+    if from == to {
+        return true;
+    }
+    if from.is_nullable() && !to.is_nullable() {
+        return false;
+    }
+    // Union and Variant have no canonical cast kernel even for outer nullability changes.
+    if matches!(from, DType::Union(..) | DType::Variant(..))
+        || matches!(to, DType::Union(..) | DType::Variant(..))
+    {
+        return false;
+    }
+    cast_is_infallible_for_values(from, to)
+}
+
 pub fn cast_is_infallible_for_values(from: &DType, to: &DType) -> bool {
     if from == to || from.as_nullable() == to.as_nullable() {
         return true;
@@ -302,11 +319,17 @@ impl ScalarFnVTable for Cast {
         dtype: &DType,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
-        Ok(ReduceNodeValidity::Reduced(if dtype.is_nullable() {
-            is_not_null_node(&node.child(0))?
+        let child = node.child(0);
+        if !cast_is_infallible(&child.node_dtype()?, dtype) {
+            return Ok(ReduceNodeValidity::Irreducible);
+        }
+        if dtype.is_nullable() {
+            Ok(ReduceNodeValidity::Reduced(is_not_null_node(&child)?))
+        } else if is_infallible_node(&child)? {
+            Ok(ReduceNodeValidity::Reduced(node.new_constant(true.into())))
         } else {
-            node.new_constant(true.into())
-        }))
+            Ok(ReduceNodeValidity::Irreducible)
+        }
     }
 
     fn is_strict(&self, dtype: &DType) -> bool {

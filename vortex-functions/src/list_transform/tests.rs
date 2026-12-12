@@ -515,7 +515,12 @@ fn the_bound_node_is_an_ordinary_call() -> VortexResult<()> {
         &DType::List(Arc::new(nullable_i32.clone()), Nullability::Nullable)
     );
     assert_eq!(&expr.return_dtype(&dtype)?, bound.dtype());
-    assert_eq!(bound.validity()?, is_not_null(col("l")).bind(&dtype)?);
+    // Checked addition can overflow, so validity stays irreducible to preserve failures.
+    assert_eq!(bound.validity()?, is_not_null(expr).bind(&dtype)?);
+    // An infallible lambda still reduces to the input list's validity.
+    let infallible =
+        list_transform(col("l"), Lambda::new(["x"], eq(var("x"), lit(1_i32)))?).bind(&dtype)?;
+    assert_eq!(infallible.validity()?, is_not_null(col("l")).bind(&dtype)?);
     // Binding the node bound its lambda to the element's dtype.
     assert!(matches!(
         bound.as_::<ListTransform>(),
