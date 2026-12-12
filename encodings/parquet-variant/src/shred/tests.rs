@@ -36,6 +36,7 @@ use crate::ParquetVariant;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
+    vortex_functions::initialize(&session);
     crate::initialize(&session);
     session
 });
@@ -118,13 +119,32 @@ fn infers_the_fields_of_one_type() -> VortexResult<()> {
 fn infers_from_a_bounded_sample() -> VortexResult<()> {
     // Sampling only row 0 sees `commit.rev` as a string before row 1 introduces an integer.
     let policy = InferredShredding::default().with_max_sampled_rows(1);
+    let mut ctx = SESSION.create_execution_ctx();
+    let canonical = variants()?.execute::<VariantArray>(&mut ctx)?.into_array();
     assert_eq!(
-        inferred(&policy)?,
+        policy.infer_schema(&canonical, &mut ctx)?,
         Some(object(&[
             ("commit", object(&[("collection", utf8()), ("rev", utf8())])),
             ("kind", utf8()),
         ]))
     );
+    Ok(())
+}
+
+#[test]
+fn overrides_merge_with_inferred_siblings_within_budget() -> VortexResult<()> {
+    let nullable = Nullability::Nullable;
+    let overrides = DType::struct_(
+        [("commit", DType::struct_([("operation", utf8())], nullable))],
+        nullable,
+    );
+    let policy = InferredShredding::default()
+        .with_overrides(overrides.clone())
+        .with_excluded_paths([VariantPath::field("kind")])
+        .with_max_fields(2);
+    let commit = object(&[("collection", utf8()), ("operation", utf8())]);
+    assert_eq!(inferred(&policy)?, Some(object(&[("commit", commit)])));
+    assert_eq!(inferred(&policy.with_max_fields(1))?, Some(overrides));
     Ok(())
 }
 

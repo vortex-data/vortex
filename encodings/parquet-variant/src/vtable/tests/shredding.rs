@@ -23,6 +23,7 @@ use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::field_path;
 use vortex_array::scalar::Scalar;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_arrow::ArrowSessionExt;
@@ -266,12 +267,17 @@ async fn shredding_replays_the_probe_in_order(
     Ok(())
 }
 
-/// A single policy independently infers schemas for each Variant column in a struct table
-/// without re-entering a shredded Variant's internal core storage.
+/// A column policy applies only to the selected Variant. Siblings retain the default,
+/// including when the default is to leave raw input unshredded.
 #[rstest]
+#[case::default_policy(true, false)]
+#[case::nested_override(true, true)]
+#[case::only_nested_column(false, true)]
 #[tokio::test]
 async fn test_file_variant_shredding_infers_independent_column_schemas(
     parquet_variant_file_session: VortexResult<VortexSession>,
+    #[case] infer_by_default: bool,
+    #[case] fixed_payload: bool,
 ) -> VortexResult<()> {
     let session = parquet_variant_file_session?;
     crate::initialize(&session);
@@ -288,9 +294,21 @@ async fn test_file_variant_shredding_infers_independent_column_schemas(
     let input = ChunkedArray::try_new(vec![table.clone(), table.clone()], table.dtype().clone())?
         .into_array();
 
-    let strategy = WriteStrategyBuilder::from_session(&session)
-        .with_variant_shredding(InferredShredding::default())
-        .build();
+    let mut builder = WriteStrategyBuilder::from_session(&session);
+    if infer_by_default {
+        builder = builder.with_variant_shredding(InferredShredding::default());
+    }
+    if fixed_payload {
+        let schema = DType::struct_(
+            [("kind", DType::Utf8(Nullability::Nullable))],
+            Nullability::Nullable,
+        );
+        builder = builder.with_variant_shredding_for(
+            field_path!(event.payload),
+            FixedShredding::new(schema),
+        );
+    }
+    let strategy = builder.build();
     let mut bytes = ByteBufferMut::empty();
     session
         .write_options()
@@ -302,20 +320,26 @@ async fn test_file_variant_shredding_infers_independent_column_schemas(
     let payload_layout = &fields[0].children()?[0];
     let other_layout = &fields[1];
     assert!(payload_layout.is::<VariantLayoutEncoding>());
-    assert!(other_layout.is::<VariantLayoutEncoding>());
+    assert_eq!(other_layout.is::<VariantLayoutEncoding>(), infer_by_default);
 
     let payload_shredded = payload_layout
         .as_::<VariantLayoutEncoding>()
         .load_shredded_dtype(file.segment_source().as_ref(), &session)
         .await?;
-    let other_shredded = other_layout
-        .as_::<VariantLayoutEncoding>()
-        .load_shredded_dtype(file.segment_source().as_ref(), &session)
-        .await?;
     assert!(payload_shredded.as_struct_fields().field("kind").is_some());
     assert!(payload_shredded.as_struct_fields().field("tag").is_none());
-    assert!(other_shredded.as_struct_fields().field("tag").is_some());
-    assert!(other_shredded.as_struct_fields().field("kind").is_none());
+    assert_eq!(
+        payload_shredded.as_struct_fields().field("commit").is_some(),
+        !fixed_payload
+    );
+    if infer_by_default {
+        let other_shredded = other_layout
+            .as_::<VariantLayoutEncoding>()
+            .load_shredded_dtype(file.segment_source().as_ref(), &session)
+            .await?;
+        assert!(other_shredded.as_struct_fields().field("tag").is_some());
+        assert!(other_shredded.as_struct_fields().field("kind").is_none());
+    }
     Ok(())
 }
 
@@ -367,7 +391,7 @@ async fn policy_respects_write_edition(
 )]
 #[case::type_drift(
     &[r#"{"a":"x","b":"y"}"#, r#"{"a":"w","b":"v"}"#],
-    &[r#"{"a":42,"b":"z"}"#, r#"{"a":99,"b":"u"}"#],
+    &[r#"{"a":42,"b":"z"}"#, r#"{"a":"again","b":"u"}"#, r#"{"a":99,"b":"u"}"#],
     Some(&["a", "b"][..]),
     &["b"][..],
 )]
