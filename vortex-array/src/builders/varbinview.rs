@@ -860,24 +860,46 @@ impl VarBinViewBuilder {
         }
     }
 
+    pub(crate) fn all_buffers_kept(utilizations: &[BufferUtilization], threshold: f64) -> bool {
+        threshold == 0.0
+            || utilizations
+                .iter()
+                .all(|u| compaction_strategy(u, threshold) == CompactionStrategy::KeepFull)
+    }
+
     pub(crate) fn append_varbinview_array(
         &mut self,
         array: ArrayView<'_, VarBinView>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        let mask = array.varbinview_validity().execute_mask(array.len(), ctx)?;
+        let buffers = BuffersWithOffsets::from_array(array, self.compaction_threshold, ctx);
+        self.append_varbinview_array_with_buffers(array, &mask, buffers);
+        Ok(())
+    }
+
+    pub(crate) fn append_varbinview_array_with_utilizations(
+        &mut self,
+        array: ArrayView<'_, VarBinView>,
+        mask: &Mask,
+        utilizations: &[BufferUtilization],
+    ) {
+        let buffers =
+            BuffersWithOffsets::from_utilizations(array, utilizations, self.compaction_threshold);
+        self.append_varbinview_array_with_buffers(array, mask, buffers);
+    }
+
+    fn append_varbinview_array_with_buffers(
+        &mut self,
+        array: ArrayView<'_, VarBinView>,
+        mask: &Mask,
+        buffers: BuffersWithOffsets,
+    ) {
         self.flush_in_progress();
 
-        let mask = array.varbinview_validity().execute_mask(array.len(), ctx)?;
+        self.nulls.append_validity_mask(mask);
 
-        self.nulls.append_validity_mask(&mask);
-
-        let view_adjustment =
-            self.completed
-                .extend_from_compaction(BuffersWithOffsets::from_array(
-                    array,
-                    self.compaction_threshold,
-                    ctx,
-                ));
+        let view_adjustment = self.completed.extend_from_compaction(buffers);
 
         match view_adjustment {
             ViewAdjustment::Precomputed(adjustment) => self.views_builder.extend_trusted(
@@ -909,8 +931,6 @@ impl VarBinViewBuilder {
                 }
             },
         }
-
-        Ok(())
     }
 }
 
@@ -1281,22 +1301,24 @@ impl BuffersWithOffsets {
         ctx: &mut ExecutionCtx,
     ) -> Self {
         if compaction_threshold == 0.0 {
-            return Self::AllKept {
-                buffers: Arc::from(
-                    array
-                        .data_buffers()
-                        .iter()
-                        .cloned()
-                        .map(|b| b.unwrap_host())
-                        .collect_vec(),
-                ),
-                offsets: None,
-            };
+            return Self::all_kept_unmodified(array);
         }
 
         let buffer_utilizations = array
             .buffer_utilizations(ctx)
             .vortex_expect("buffer_utilizations in BuffersWithOffsets::from_array");
+        Self::from_utilizations(array, &buffer_utilizations, compaction_threshold)
+    }
+
+    pub fn from_utilizations(
+        array: ArrayView<'_, VarBinView>,
+        buffer_utilizations: &[BufferUtilization],
+        compaction_threshold: f64,
+    ) -> Self {
+        if compaction_threshold == 0.0 {
+            return Self::all_kept_unmodified(array);
+        }
+
         let mut has_rewrite = false;
         let mut has_nonzero_offset = false;
         for utilization in buffer_utilizations.iter() {
@@ -1360,6 +1382,20 @@ impl BuffersWithOffsets {
                     offsets: Some(offsets),
                 }
             }
+        }
+    }
+
+    fn all_kept_unmodified(array: ArrayView<'_, VarBinView>) -> Self {
+        Self::AllKept {
+            buffers: Arc::from(
+                array
+                    .data_buffers()
+                    .iter()
+                    .cloned()
+                    .map(|b| b.unwrap_host())
+                    .collect_vec(),
+            ),
+            offsets: None,
         }
     }
 }
