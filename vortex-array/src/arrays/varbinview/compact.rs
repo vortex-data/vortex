@@ -6,6 +6,7 @@
 
 use std::ops::Range;
 
+use vortex_buffer::BufferAllocatorRef;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
@@ -14,8 +15,10 @@ use crate::ExecutionCtx;
 use crate::array::TypedArrayRef;
 use crate::arrays::VarBinView;
 use crate::arrays::VarBinViewArray;
+use crate::arrays::varbinview::BinaryView;
 use crate::arrays::varbinview::Ref;
 use crate::builders::VarBinViewBuilder;
+use crate::buffer::BufferHandle;
 
 const DEFAULT_COMPACTION_THRESHOLD: f64 = 0.5;
 const MIN_RETAINED_BYTES_PER_ROW_TO_CHECK_COMPACTION: u64 = 128;
@@ -97,14 +100,81 @@ impl VarBinViewArray {
         buffer_utilization_threshold: f64, // [0, 1]
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<VarBinViewArray> {
+        if self.data_buffers().is_empty() {
+            return Ok(self.clone());
+        }
+        let mask = self.as_ref().validity()?.execute_mask(self.len(), ctx)?;
+        Ok(self.compact_with_mask(buffer_utilization_threshold, &mask, ctx.allocator().clone()))
+    }
+
+    /// Returns a compacted copy of the array using a precomputed validity [`Mask`].
+    ///
+    /// Returns `self.clone()` unchanged when `self` has no data buffers or every buffer already
+    /// meets `buffer_utilization_threshold`.
+    pub fn compact_with_mask(
+        &self,
+        buffer_utilization_threshold: f64,
+        mask: &Mask,
+        allocator: BufferAllocatorRef,
+    ) -> VarBinViewArray {
+        if self.data_buffers().is_empty() {
+            return self.clone();
+        }
+        let utilizations = buffer_utilizations_for_mask(self.views(), self.data_buffers(), mask);
+        if VarBinViewBuilder::all_buffers_kept(&utilizations, buffer_utilization_threshold) {
+            return self.clone();
+        }
         let mut builder = VarBinViewBuilder::with_compaction_in(
             self.dtype().clone(),
             self.len(),
             buffer_utilization_threshold,
-            ctx.allocator().clone(),
+            allocator,
         );
-        builder.append_varbinview_array(self.as_view(), ctx)?;
-        Ok(builder.finish_into_varbinview())
+        builder.append_varbinview_array_with_utilizations(self.as_view(), mask, &utilizations);
+        builder.finish_into_varbinview()
+    }
+}
+
+pub(crate) fn buffer_utilizations_for_mask(
+    views: &[BinaryView],
+    data_buffers: &[BufferHandle],
+    mask: &Mask,
+) -> Vec<BufferUtilization> {
+    let mut utilizations: Vec<BufferUtilization> = data_buffers
+        .iter()
+        .map(|buf| {
+            let len = u32::try_from(buf.len()).vortex_expect("buffer sizes must fit in u32");
+            BufferUtilization::zero(len)
+        })
+        .collect();
+
+    iter_valid_views_for_mask(views, mask, |view| {
+        utilizations[view.buffer_index as usize].add(view.offset, view.size);
+    });
+
+    utilizations
+}
+
+fn iter_valid_views_for_mask<F>(views: &[BinaryView], mask: &Mask, mut f: F)
+where
+    F: FnMut(&Ref),
+{
+    match mask {
+        Mask::AllTrue(_) => {
+            for &view in views.iter() {
+                if !view.is_inlined() {
+                    f(view.as_view());
+                }
+            }
+        }
+        Mask::AllFalse(_) => {}
+        Mask::Values(v) => {
+            for (&view, is_valid) in views.iter().zip(v.bit_buffer().iter()) {
+                if is_valid && !view.is_inlined() {
+                    f(view.as_view());
+                }
+            }
+        }
     }
 }
 
@@ -117,27 +187,12 @@ pub(crate) trait VarBinViewCompactExt: TypedArrayRef<VarBinView> {
     /// closure for each one.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn iter_valid_views<F>(&self, ctx: &mut ExecutionCtx, mut f: F) -> VortexResult<()>
+    fn iter_valid_views<F>(&self, ctx: &mut ExecutionCtx, f: F) -> VortexResult<()>
     where
         F: FnMut(&Ref),
     {
-        match self.as_ref().validity()?.execute_mask(self.len(), ctx)? {
-            Mask::AllTrue(_) => {
-                for &view in self.views().iter() {
-                    if !view.is_inlined() {
-                        f(view.as_view());
-                    }
-                }
-            }
-            Mask::AllFalse(_) => {}
-            Mask::Values(v) => {
-                for (&view, is_valid) in self.views().iter().zip(v.bit_buffer().iter()) {
-                    if is_valid && !view.is_inlined() {
-                        f(view.as_view());
-                    }
-                }
-            }
-        }
+        let mask = self.as_ref().validity()?.execute_mask(self.len(), ctx)?;
+        iter_valid_views_for_mask(self.views(), &mask, f);
         Ok(())
     }
 
@@ -150,20 +205,12 @@ pub(crate) trait VarBinViewCompactExt: TypedArrayRef<VarBinView> {
     }
 
     fn buffer_utilizations(&self, ctx: &mut ExecutionCtx) -> VortexResult<Vec<BufferUtilization>> {
-        let mut utilizations: Vec<BufferUtilization> = self
-            .data_buffers()
-            .iter()
-            .map(|buf| {
-                let len = u32::try_from(buf.len()).vortex_expect("buffer sizes must fit in u32");
-                BufferUtilization::zero(len)
-            })
-            .collect();
-
-        self.iter_valid_views(ctx, |view| {
-            utilizations[view.buffer_index as usize].add(view.offset, view.size);
-        })?;
-
-        Ok(utilizations)
+        let mask = self.as_ref().validity()?.execute_mask(self.len(), ctx)?;
+        Ok(buffer_utilizations_for_mask(
+            self.views(),
+            self.data_buffers(),
+            &mask,
+        ))
     }
 }
 
@@ -187,7 +234,7 @@ impl BufferUtilization {
     }
 
     pub(crate) fn add(&mut self, offset: u32, size: u32) {
-        self.used += size;
+        self.used = self.used.saturating_add(size);
         self.min_offset = self.min_offset.min(offset);
         self.max_offset_end = self.max_offset_end.max(offset + size);
     }

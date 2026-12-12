@@ -106,6 +106,7 @@ use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
+use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -401,7 +402,12 @@ where
     })
 }
 
-/// Zero-copy conversion of an Arrow string/binary view array into a Vortex `VarBinView` array.
+const ARROW_BYTE_VIEW_COMPACTION_THRESHOLD: f64 = 0.5;
+
+/// Convert an Arrow string/binary view array into a Vortex `VarBinView` array.
+///
+/// Shares well-utilized data buffers zero-copy and trims or compacts unreferenced, sliced, or
+/// sparse buffers.
 pub fn from_arrow_byte_view<T: ByteViewType>(
     value: &GenericByteViewArray<T>,
     nullable: bool,
@@ -423,10 +429,37 @@ pub fn from_arrow_byte_view<T: ByteViewType>(
             .collect::<Vec<_>>()
             .into();
 
-        // SAFETY: Arrow's 16-byte views use the same format, with checked bounds, prefixes, and
-        // UTF-8 for string values. The validity comes from the same array, and its nullability
-        // determines the dtype.
-        unsafe { VarBinViewArray::new_unchecked(views_buffer, data_buffers, dtype, validity) }
+        if value.data_buffers().is_empty() {
+            // SAFETY: Arrow's 16-byte views use the same format, with checked bounds, prefixes,
+            // and UTF-8 for string values. The validity comes from the same array, and its
+            // nullability determines the dtype.
+            return unsafe {
+                VarBinViewArray::new_unchecked(views_buffer, data_buffers, dtype, validity)
+            }
+            .into_array();
+        }
+
+        let mask = match &validity {
+            Validity::NonNullable | Validity::AllValid => Mask::AllTrue(value.len()),
+            Validity::AllInvalid => Mask::AllFalse(value.len()),
+            Validity::Array(_) => {
+                let nulls = value
+                    .nulls()
+                    .vortex_expect("Validity::Array requires an Arrow null buffer");
+                Mask::from_buffer(BitBuffer::from(nulls.inner().clone()))
+            }
+        };
+
+        // SAFETY: Same as above.
+        let array = unsafe {
+            VarBinViewArray::new_unchecked(views_buffer, data_buffers, dtype, validity)
+        };
+        array
+            .compact_with_mask(
+                ARROW_BYTE_VIEW_COMPACTION_THRESHOLD,
+                &mask,
+                BufferAllocatorRef::static_ref().clone(),
+            )
             .into_array()
     })
 }
@@ -1961,6 +1994,103 @@ mod tests {
         );
         assert_arrays_eq!(sliced, expected, &mut ctx);
         assert_arrays_eq!(fresh, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_sliced_byte_view_arrays_trim_buffers() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let strings = |rows: Range<usize>| {
+            StringViewArray::from_iter_values(rows.map(|row| format!("value-{row:034}")))
+        };
+        let sliced = from_arrow_dyn(&strings(0..1000).slice(500, 2), false)?;
+        let fresh = from_arrow_dyn(&strings(500..502), false)?;
+        assert_eq!(sliced.nbytes(), fresh.nbytes());
+        assert_arrays_eq!(sliced, fresh, &mut ctx);
+
+        let binaries = |rows: Range<usize>| {
+            let values: Vec<Vec<u8>> = rows
+                .map(|row| format!("bytes-{row:034}").into_bytes())
+                .collect();
+            arrow_array::BinaryViewArray::from_iter_values(values.iter().map(Vec::as_slice))
+        };
+        let sliced = from_arrow_dyn(&binaries(0..1000).slice(500, 2), false)?;
+        let fresh = from_arrow_dyn(&binaries(500..502), false)?;
+        assert_eq!(sliced.nbytes(), fresh.nbytes());
+        assert_arrays_eq!(sliced, fresh, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_shared_page_byte_view_imports_trim_buffers() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let big = StringViewArray::from_iter_values(
+            (0..16 * 8192).map(|row| format!("row-{row:028}")),
+        );
+        let imported = from_arrow_dyn(&big.slice(0, 8192), false)?;
+        let fresh = from_arrow_dyn(
+            &StringViewArray::from_iter_values((0..8192).map(|row| format!("row-{row:028}"))),
+            false,
+        )?;
+        assert_eq!(imported.nbytes(), fresh.nbytes());
+        assert_arrays_eq!(imported, fresh, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_sparse_and_unused_byte_view_buffers_are_compacted() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+
+        // Sparse non-contiguous rows drop unreferenced gaps via Rewrite.
+        let mut builder = StringViewBuilder::new();
+        for row in 0..200 {
+            builder.append_value(format!("sparse-value-{row:030}"));
+        }
+        let full = builder.finish();
+        let full_buf_len = full.data_buffers()[0].len() as u64;
+        let sparse_views: ScalarBuffer<u128> =
+            full.views().iter().step_by(20).copied().collect::<Vec<_>>().into();
+        let sparse_arrow =
+            StringViewArray::try_new(sparse_views, full.data_buffers().to_vec(), None)
+                .map_err(|e| vortex_error::vortex_err!(External: e))?;
+        let sparse_vortex = from_arrow_dyn(&sparse_arrow, false)?;
+        assert!(sparse_vortex.nbytes() < full_buf_len / 4);
+
+        let expected = VarBinViewArray::from_iter_str(
+            (0..200)
+                .step_by(20)
+                .map(|row| format!("sparse-value-{row:030}")),
+        );
+        assert_arrays_eq!(sparse_vortex, expected, &mut ctx);
+
+        // Null rows referencing an external buffer must not keep it pinned when dropped/filled.
+        let all_null_from_slice = StringViewArray::from_iter([
+            Some("long-string-for-external-buffer-one"),
+            None,
+            None,
+        ])
+        .slice(1, 2);
+        let nullable = from_arrow_dyn(&all_null_from_slice, true)?;
+        assert!(nullable.as_::<VarBinView>().data_buffers().is_empty());
+        let non_nullable = from_arrow_dyn(&all_null_from_slice, false)?;
+        let non_nullable_vbv = non_nullable.clone().execute::<VarBinViewArray>(&mut ctx)?;
+        assert!(non_nullable_vbv.data_buffers().is_empty());
+        assert_arrays_eq!(
+            non_nullable,
+            VarBinViewArray::from_iter_str(["", ""]),
+            &mut ctx
+        );
+
+        // Well-utilized un-sliced buffers stay zero-copy (both data buffers and views).
+        let dense = StringViewArray::from_iter_values(
+            (0..64).map(|row| format!("dense-value-{row:030}")),
+        );
+        let dense_views_ptr = dense.views().as_ptr().cast::<u8>();
+        let dense_buf_ptr = dense.data_buffers()[0].as_ptr();
+        let dense_vortex = from_arrow_dyn(&dense, false)?;
+        let vbv = dense_vortex.as_::<VarBinView>();
+        assert_eq!(vbv.views_handle().as_host().as_ptr().cast::<u8>(), dense_views_ptr);
+        assert_eq!(vbv.data_buffers()[0].as_host().as_ptr(), dense_buf_ptr);
         Ok(())
     }
 

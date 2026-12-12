@@ -185,10 +185,26 @@ fn constant_column_batch(index: usize) -> VortexResult<ArrayRef> {
     .into_array())
 }
 
+/// Shared-page Arrow `StringViewArray` batches imported into Vortex.
+fn shared_arrow_string_view_batch(index: usize) -> VortexResult<ArrayRef> {
+    static SHARED_VIEWS: std::sync::LazyLock<arrow_array::StringViewArray> =
+        std::sync::LazyLock::new(|| {
+            arrow_array::StringViewArray::from_iter_values(
+                (0..16 * BATCH_ROWS).map(|row| format!("row-{row:028}")),
+            )
+        });
+
+    let slice = SHARED_VIEWS.slice((index % 16) * BATCH_ROWS, BATCH_ROWS);
+    let col = vortex_arrow::ArrowSessionExt::arrow(&*SESSION)
+        .from_arrow_array(Arc::new(slice), false)?;
+    Ok(StructArray::from_fields(&[("s", col)])?.into_array())
+}
+
 #[rstest]
 #[case::dictionary_codes(dictionary_batch, 64)]
 #[case::constant_before_first_block(constant_column_batch, 8)]
 #[case::constant_after_first_block(constant_column_batch, 24)]
+#[case::shared_arrow_string_view(shared_arrow_string_view_batch, 16)]
 #[tokio::test]
 async fn estimated_size_tracks_compressed_output(
     #[case] batch: fn(usize) -> VortexResult<ArrayRef>,
