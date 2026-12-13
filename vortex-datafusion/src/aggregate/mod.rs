@@ -22,6 +22,7 @@
 
 mod fused_distinct;
 mod fused_single;
+mod optimizer;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -70,6 +71,7 @@ pub use fused_single::VortexFusedSingleAggExec;
 use futures::TryStreamExt;
 use futures::stream;
 use futures::stream::BoxStream;
+pub use optimizer::VortexAggregatePushdown;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
@@ -3334,23 +3336,15 @@ mod tests {
     use arrow_schema::Field;
     use arrow_schema::Schema;
     use datafusion::arrow::util::pretty::pretty_format_batches;
-    use datafusion::common::tree_node::Transformed;
-    use datafusion::common::tree_node::TreeNode;
-    use datafusion::config::ConfigOptions;
     use datafusion::datasource::file_format::FileFormat;
     use datafusion::datasource::listing::ListingOptions;
     use datafusion::datasource::listing::ListingTable;
     use datafusion::datasource::listing::ListingTableConfig;
     use datafusion::datasource::listing::ListingTableUrl;
     use datafusion::execution::SessionStateBuilder;
-    use datafusion::physical_optimizer::PhysicalOptimizerRule;
     use datafusion::prelude::SessionConfig;
     use datafusion::prelude::SessionContext;
-    use datafusion_common::Result as DFResult;
-    use datafusion_physical_plan::ExecutionPlan;
-    use datafusion_physical_plan::aggregates::AggregateExec;
     use datafusion_physical_plan::displayable;
-    use datafusion_physical_plan::sorts::sort::SortExec;
     use tempfile::TempDir;
     use vortex::VortexSessionDefault;
     use vortex::array::ArrayRef;
@@ -3368,56 +3362,9 @@ mod tests {
     use vortex::file::WriteOptionsSessionExt;
     use vortex::session::VortexSession;
 
-    use crate::VortexDistinctCountExec;
+    use crate::VortexAggregatePushdown;
     use crate::VortexFormat;
-    use crate::VortexFusedDistinctExec;
-    use crate::VortexFusedSingleAggExec;
-    use crate::VortexPartialAggregateExec;
     use crate::VortexTableOptions;
-
-    #[derive(Debug)]
-    struct TestAggPushdownRule;
-
-    impl PhysicalOptimizerRule for TestAggPushdownRule {
-        fn optimize(
-            &self,
-            plan: Arc<dyn ExecutionPlan>,
-            _config: &ConfigOptions,
-        ) -> DFResult<Arc<dyn ExecutionPlan>> {
-            Ok(plan
-                .transform_up(|node| {
-                    if let Some(agg) = node.downcast_ref::<AggregateExec>() {
-                        if let Some(fused) = VortexPartialAggregateExec::try_from_aggregate(agg)? {
-                            return Ok(Transformed::yes(fused));
-                        }
-                        if let Some(fused) = VortexFusedDistinctExec::try_from_aggregate(agg)? {
-                            return Ok(Transformed::yes(fused));
-                        }
-                        if let Some(fused) = VortexFusedSingleAggExec::try_from_aggregate(agg)? {
-                            return Ok(Transformed::yes(fused));
-                        }
-                        if let Some(fused) = VortexDistinctCountExec::try_from_aggregate(agg)? {
-                            return Ok(Transformed::yes(fused));
-                        }
-                    }
-                    if let Some(sort) = node.downcast_ref::<SortExec>()
-                        && let Some(updated) = VortexFusedSingleAggExec::try_push_top_k(sort)?
-                    {
-                        return Ok(Transformed::yes(updated));
-                    }
-                    Ok(Transformed::no(node))
-                })?
-                .data)
-        }
-
-        fn name(&self) -> &str {
-            "test_vortex_agg_pushdown"
-        }
-
-        fn schema_check(&self) -> bool {
-            true
-        }
-    }
 
     async fn write_test_vortex_table(dir: &TempDir) -> String {
         let session = VortexSession::default();
@@ -3553,7 +3500,7 @@ mod tests {
             .with_config(SessionConfig::new().with_target_partitions(2))
             .with_default_features();
         if with_pushdown {
-            builder = builder.with_physical_optimizer_rule(Arc::new(TestAggPushdownRule));
+            builder = builder.with_physical_optimizer_rule(Arc::new(VortexAggregatePushdown));
         }
         let ctx = SessionContext::new_with_state(builder.build());
 
