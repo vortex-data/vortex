@@ -1,6 +1,6 @@
 # JSONBench benchmark
 
-[JSONBench](https://github.com/ClickHouse/ClickBench/tree/main/json) is ClickHouse's benchmark for analytics
+[JSONBench](https://github.com/ClickHouse/JSONBench) is ClickHouse's benchmark for analytics
 over semi-structured data: Bluesky firehose events, one JSON document per row. This suite
 stores each document in a single Variant column, `data`, of the table `bluesky`, and runs
 JSONBench's five queries. It is the main workload for the Vortex Variant type.
@@ -15,6 +15,10 @@ column. The Vortex files are converted from that Parquet, like every other suite
 column as a Vortex `Variant` in the Parquet Variant encoding.
 
 Set `--opt scale-factor=N` to read N million-row files. The default is 1.
+Some files contain malformed JSON, invalid UTF-8 or documents that exceed the
+Variant parser's nesting limit. The loader skips those documents and logs the
+number skipped per file. Use the same rows when comparing query results across engines.
+
 The source files are shared in `data/jsonbench/json`. Each layout version, scale,
 shredding mode and row group size has a separate directory for generated files.
 Parquet uses the suite's standard zstd level 3 settings and defaults to 122,880 rows
