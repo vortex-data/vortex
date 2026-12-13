@@ -486,7 +486,9 @@ impl VortexFusedSingleAggExec {
     /// LIMIT K`).
     fn dynamic_cutoff_config(&self) -> Option<(usize, bool)> {
         let spec = self.top_k.as_ref()?;
-        if spec.primary_nulls_first {
+        // A row that cannot improve the ordering aggregate can still change a second
+        // aggregate for a winning group. Keep shard-local Top-K, but read every row then.
+        if spec.primary_nulls_first || self.aggs.len() != 1 {
             return None;
         }
         let TopKExpr::Agg { agg_idx } = spec.primary else {

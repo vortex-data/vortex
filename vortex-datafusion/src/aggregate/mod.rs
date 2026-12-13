@@ -3763,6 +3763,14 @@ mod tests {
             "SELECT did, MAX(time_us) / 1000 - MIN(time_us) / 1000 AS span \
              FROM events WHERE collection = 'post' \
              GROUP BY did ORDER BY span DESC NULLS LAST, did ASC NULLS FIRST LIMIT 3",
+            // u1 first appears in file 0 and last appears in file 4. Ranking by either
+            // extreme must preserve the value of the other extreme.
+            "SELECT did, MIN(time_us) AS first_ts, MAX(time_us) AS last_ts \
+             FROM events WHERE collection = 'post' \
+             GROUP BY did ORDER BY first_ts ASC NULLS LAST, did ASC NULLS FIRST LIMIT 1",
+            "SELECT did, MIN(time_us) AS first_ts, MAX(time_us) AS last_ts \
+             FROM events WHERE collection = 'post' \
+             GROUP BY did ORDER BY last_ts DESC NULLS LAST, did ASC NULLS FIRST LIMIT 1",
             // Unscaled span with LIMIT 2
             "SELECT did, MAX(time_us) - MIN(time_us) AS span \
              FROM events WHERE collection = 'post' \
