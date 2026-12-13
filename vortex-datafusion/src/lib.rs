@@ -112,6 +112,7 @@ use datafusion_common::stats::Precision as DFPrecision;
 use vortex::expr::stats::Precision;
 
 pub mod convert;
+mod date_trunc_agg;
 mod persistent;
 mod row_index;
 pub mod v2;
@@ -119,6 +120,7 @@ pub mod v2;
 #[cfg(test)]
 mod tests;
 
+pub use date_trunc_agg::VortexDateTruncAggExec;
 pub use persistent::*;
 pub use row_index::row_index;
 
