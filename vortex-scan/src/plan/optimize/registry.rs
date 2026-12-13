@@ -27,6 +27,8 @@ use crate::plan::builtins::ZonedDataRule;
 pub(super) enum OptimizeMode {
     /// Preserves the exact value of every row.
     Exact,
+    /// Keep zoned leaves for metadata lookups.
+    FileStats,
     /// May weaken a pruning proof from `true` to `false` or `null`, but never turn `false` or
     /// `null` into `true`.
     Pruning,
@@ -91,7 +93,7 @@ pub(crate) fn reduce_parent(
     mode: OptimizeMode,
 ) -> VortexResult<Option<PlanRef>> {
     let rules = match mode {
-        OptimizeMode::Exact => &PARENT_RULES,
+        OptimizeMode::Exact | OptimizeMode::FileStats => &PARENT_RULES,
         OptimizeMode::Pruning => &PRUNING_PARENT_RULES,
     };
 

@@ -20,6 +20,10 @@ use vortex_error::vortex_ensure;
 use vortex_expr::BoundExpression;
 use vortex_expr::Expression;
 use vortex_layout::LayoutReader;
+use vortex_layout::layouts::file_stats::AggregateStats;
+use vortex_layout::lowering::eval_plan_expression_stats;
+use vortex_layout::lowering::eval_plan_file_pruning;
+use vortex_layout::lowering::extract_direct_field_path;
 use vortex_layout::scan::layout::LayoutReaderDataSource;
 use vortex_layout::scan::metrics::ScanUsage;
 use vortex_layout::scan::scan_builder::ScanBuilder;
@@ -291,6 +295,59 @@ impl VortexFile {
         }
     }
 
+    /// Resolves available file-level aggregate statistics for `expr` (bound to this file's logical
+    /// [`DType`]).
+    ///
+    /// Uses footer [`FileStatistics`] with zero extra I/O when `expr` is a direct field path
+    /// present in the footer, and otherwise evaluates `expr` through the scan plan optimizer over
+    /// `vortex.zoned` / `vortex.zoned.v2` zone maps (preferring single-zone whole-column maps).
+    ///
+    /// Returns `Ok(None)` when `expr` cannot be answered from file-level statistics alone.
+    pub async fn expression_stats(
+        &self,
+        expr: &BoundExpression,
+    ) -> VortexResult<Option<AggregateStats>> {
+        self.expression_stats_for_range(expr, 0..self.row_count()).await
+    }
+
+    /// For a partial range, return only conservative bounds from the zones that overlap it.
+    /// Zones may extend beyond the requested rows, so the bounds are always inexact.
+    pub async fn expression_stats_for_range(
+        &self,
+        expr: &BoundExpression,
+        rows: Range<u64>,
+    ) -> VortexResult<Option<AggregateStats>> {
+        vortex_ensure!(
+            rows.start <= rows.end && rows.end <= self.row_count(),
+            "Invalid row range {rows:?} for {} rows",
+            self.row_count()
+        );
+        vortex_ensure!(
+            expr.is_root_bound_to(self.dtype()),
+            "Expression for file statistics is bound to a different dtype"
+        );
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        if rows == (0..self.row_count())
+            && let Some(stats) = self.footer.statistics()
+            && let Some(path) = extract_direct_field_path(expr)
+            && let Some((aggs, stats_dtype)) = stats.get_by_path(&path)
+            && !aggs.is_empty()
+            && stats_dtype.as_nullable() == expr.dtype().as_nullable()
+        {
+            return Ok(Some(aggs.clone()));
+        }
+        eval_plan_expression_stats(
+            self.footer.layout(),
+            expr,
+            rows,
+            &self.segment_source,
+            &self.session,
+        )
+        .await
+    }
+
     /// Returns `true` if file-level statistics prove the expression cannot
     /// match any rows in this file.
     ///
@@ -320,6 +377,29 @@ impl VortexFile {
             return Ok(false);
         };
         is_falsified_by_file_stats(filter, self.row_count(), stats, &self.session)
+    }
+
+    /// Like [`Self::can_prune_bound`], also checking whole-column (single-zone) zone maps in
+    /// `vortex.zoned` / `vortex.zoned.v2` via the scan plan optimizer without reading fine-grained
+    /// zone tables or data segments.
+    pub async fn can_prune_bound_async(&self, filter: &BoundExpression) -> VortexResult<bool> {
+        vortex_ensure!(
+            filter.is_root_bound_to(self.dtype()),
+            "File pruning predicate is bound to a different dtype"
+        );
+        if self.row_count() == 0 {
+            return Ok(true);
+        }
+        if self.can_prune_bound(filter)? {
+            return Ok(true);
+        }
+        eval_plan_file_pruning(
+            self.footer.layout(),
+            filter,
+            &self.segment_source,
+            &self.session,
+        )
+        .await
     }
 
     /// Return the file's natural row splits as root-coordinate ranges.

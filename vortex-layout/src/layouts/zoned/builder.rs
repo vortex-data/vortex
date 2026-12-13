@@ -113,7 +113,7 @@ impl AggregateStatsAccumulator {
                 Some(AggregateStatsArrayBuilder::new(
                     aggregate_fn.clone(),
                     &partial_dtype.as_nullable(),
-                    1024,
+                    if zone_len == NonZeroUsize::MAX { 1 } else { 1024 },
                 ))
             })
             .collect::<Vec<_>>();
@@ -163,6 +163,44 @@ impl AggregateStatsAccumulator {
         }
 
         Ok(ChunkAggregates { start, pieces })
+    }
+
+    /// Reuse partials from the chunk's fine zones. Only aggregates absent from every
+    /// zone map need to look at the original rows.
+    pub(crate) fn aggregate_file_chunk(
+        &self,
+        chunk: &ArrayRef,
+        defined: &Definedness,
+        start: usize,
+        zones: &[Self],
+        partials: &[ChunkAggregates],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ChunkAggregates> {
+        if chunk.is_empty() {
+            return Ok(ChunkAggregates { start, pieces: Vec::new() });
+        }
+        let batch = DefinedBatch::try_new(chunk, defined)?;
+        let mut accumulators = empty_accumulators(&self.aggregate_fns, &self.dtype)?;
+        for (agg, acc) in self.aggregate_fns.iter().zip_eq(&mut accumulators) {
+            let source = zones.iter().zip_eq(partials).find_map(|(zone, states)| {
+                let idx = zone.aggregate_fns.iter().position(|f| f == agg)?;
+                Some((states, idx))
+            });
+            if let Some((states, idx)) = source {
+                for piece in &states.pieces {
+                    acc.combine_partials(&piece.accumulators[idx].partial_scalar()?)?;
+                }
+            } else {
+                acc.accumulate_defined(&batch, ctx)?;
+            }
+        }
+        Ok(ChunkAggregates {
+            start,
+            pieces: vec![ZonePiece {
+                row_count: chunk.len(),
+                accumulators,
+            }],
+        })
     }
 
     /// `range` **must** be nonempty, within `chunk`, and contained in one logical zone.
@@ -307,7 +345,7 @@ fn piece_ranges(zone_len: usize, chunk_start: usize, chunk_len: usize) -> Vec<Ra
     let mut offset = 0;
     while offset < chunk_len {
         let zone_rows_left = zone_len - (chunk_start + offset) % zone_len;
-        let end = (offset + zone_rows_left).min(chunk_len);
+        let end = offset.saturating_add(zone_rows_left).min(chunk_len);
         pieces.push(offset..end);
         offset = end;
     }

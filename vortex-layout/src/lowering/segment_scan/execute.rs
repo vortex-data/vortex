@@ -31,7 +31,7 @@ use crate::arrays::shared::Shared;
 use crate::segments::SegmentId;
 
 /// Decodes the whole of a scan's segment.
-fn decode(
+pub(crate) fn decode(
     plan: &SegmentScanPlan,
     segment: BufferHandle,
     session: &VortexSession,
