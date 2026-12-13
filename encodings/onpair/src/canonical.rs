@@ -188,7 +188,9 @@ fn sum_lengths<P: ToPrimitive + Copy>(lengths: &[P]) -> Option<usize> {
         .try_fold(0usize, |acc, &l| acc.checked_add(l.to_usize()?))
 }
 
-pub(crate) fn onpair_decode_bytes(
+/// Decompresses an [`OnPair`] array directly into a contiguous byte buffer and per-element
+/// lengths without constructing intermediate `VarBinView` views.
+pub fn onpair_decode_bytes(
     array: ArrayView<'_, OnPair>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(ByteBufferMut, PrimitiveArray)> {
