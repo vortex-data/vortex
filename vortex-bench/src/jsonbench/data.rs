@@ -18,7 +18,6 @@ use flate2::read::MultiGzDecoder;
 use parquet::arrow::ArrowWriter;
 use parquet_variant_compute::json_to_variant;
 use parquet_variant_compute::shred_variant;
-use serde::de::IgnoredAny;
 use tracing::warn;
 
 use super::COLUMN;
@@ -30,7 +29,7 @@ const ROWS_PER_BATCH: usize = 65_536;
 /// Converts the gzipped NDJSON file `json_gz` into a Parquet file at `parquet_path` with one
 /// Variant column, shredded as `shredding` when given.
 ///
-/// Lines that are not valid JSON are skipped with a warning, as JSONBench's own loaders do.
+/// Skip malformed documents and documents beyond the Variant parser's nesting limit.
 pub(super) fn convert_json_to_parquet(
     json_gz: &Path,
     parquet_path: &Path,
@@ -42,8 +41,8 @@ pub(super) fn convert_json_to_parquet(
     let mut skipped = 0usize;
 
     let mut lines = Vec::with_capacity(ROWS_PER_BATCH);
-    let mut flush = |lines: &mut Vec<String>| -> anyhow::Result<()> {
-        let batch = variant_batch(lines, shredding, &mut skipped)?;
+    let mut flush = |lines: &mut Vec<String>, skipped: &mut usize| -> anyhow::Result<()> {
+        let batch = variant_batch(lines, shredding, skipped)?;
         lines.clear();
         let writer = match writer.as_mut() {
             Some(writer) => writer,
@@ -62,23 +61,27 @@ pub(super) fn convert_json_to_parquet(
         Ok(())
     };
 
-    for line in reader.lines() {
-        let line = line?;
+    for line in reader.split(b'\n') {
+        // An invalid byte in one document must not discard the rest of a source file.
+        let Ok(line) = String::from_utf8(line?) else {
+            skipped += 1;
+            continue;
+        };
         if line.trim().is_empty() {
             continue;
         }
         lines.push(line);
         if lines.len() == ROWS_PER_BATCH {
-            flush(&mut lines)?;
+            flush(&mut lines, &mut skipped)?;
         }
     }
     if !lines.is_empty() {
-        flush(&mut lines)?;
+        flush(&mut lines, &mut skipped)?;
     }
 
     if skipped > 0 {
         warn!(
-            "Skipped {skipped} invalid JSON documents in {}",
+            "Skipped {skipped} unsupported or invalid JSON documents in {}",
             json_gz.display()
         );
     }
@@ -101,9 +104,10 @@ fn variant_batch(
     let strings = to_strings(&mut lines.iter().map(String::as_str));
     let variant = match json_to_variant(&strings) {
         Ok(variant) => variant,
-        // One invalid document fails the whole batch, so drop the invalid ones and retry.
+        // Match the parser used by json_to_variant. IgnoredAny accepts deeply nested
+        // documents that the Variant builder rejects, so retrying those fails the batch again.
         Err(_) => {
-            let is_json = |line: &&str| serde_json::from_str::<IgnoredAny>(line).is_ok();
+            let is_json = |line: &&str| serde_json::from_str::<serde_json::Value>(line).is_ok();
             let valid = to_strings(&mut lines.iter().map(String::as_str).filter(is_json));
             *skipped += lines.len() - valid.len();
             json_to_variant(&valid)?
@@ -323,6 +327,9 @@ mod tests {
             )
             .as_bytes(),
         )?;
+        encoder.write_all(b"{\"did\":\"\xff\"}\n")?;
+        let nested = format!("{}0{}", "[".repeat(140), "]".repeat(140));
+        writeln!(encoder, "{{\"nested\":{nested}}}")?;
         encoder.finish()?;
 
         convert_json_to_parquet(
