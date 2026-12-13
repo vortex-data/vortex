@@ -65,6 +65,7 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::TryStreamExt;
 use futures::stream;
 use vortex::array::ArrayRef;
+use vortex::array::ArrayView;
 use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
@@ -1729,6 +1730,46 @@ fn ingest_single_column(
     Ok(())
 }
 
+fn constant_utf8(c: ArrayView<'_, Constant>) -> Option<String> {
+    if c.scalar().is_null() {
+        None
+    } else {
+        c.scalar().as_utf8().value().map(|s| s.as_str().to_owned())
+    }
+}
+
+/// Count each dictionary code once per chunk and materialize only the group keys.
+fn count_dict_with_const(
+    dict: &DictView,
+    constant: Option<String>,
+    constant_first: bool,
+    fallback: &mut HashMap<(Option<String>, Option<String>), i64>,
+    ctx: &mut ExecutionCtx,
+) -> DFResult<()> {
+    // The final bucket holds null codes. A null dictionary entry joins it below.
+    let mut counts = vec![0; dict.values.len() + 1];
+    accumulate_counts_direct(dict.codes.clone(), dict.extra_mask.clone(), &mut counts, ctx)
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+    let values = execute_arrow_dt(dict.values.clone(), &DataType::Utf8View, ctx)?;
+    for (idx, count) in counts.into_iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let value = if idx == values.len() {
+            None
+        } else {
+            arrow_str_at(&values, idx).map(str::to_owned)
+        };
+        let pair = if constant_first {
+            (constant.clone(), value)
+        } else {
+            (value, constant.clone())
+        };
+        *fallback.entry(pair).or_default() += count;
+    }
+    Ok(())
+}
+
 #[expect(clippy::too_many_arguments)]
 fn ingest_pair_columns(
     arr0: ArrayRef,
@@ -1745,6 +1786,12 @@ fn ingest_pair_columns(
     out: &mut VecDeque<RecordBatch>,
 ) -> DFResult<()> {
     if arr0.is_empty() {
+        return Ok(());
+    }
+    if let (Some(c0), Some(c1)) = (arr0.as_opt::<Constant>(), arr1.as_opt::<Constant>()) {
+        *fallback
+            .entry((constant_utf8(c0), constant_utf8(c1)))
+            .or_insert(0) += arr0.len() as i64;
         return Ok(());
     }
     if let Some(c0) = arr0.as_opt::<Chunked>() {
@@ -1780,6 +1827,12 @@ fn ingest_pair_columns(
 
     let d0 = try_unwrap_dict(arr0.clone(), ctx).map_err(|e| exec_datafusion_err!("{e}"))?;
     let d1 = try_unwrap_dict(arr1.clone(), ctx).map_err(|e| exec_datafusion_err!("{e}"))?;
+    if let (Some(c), Some(dict)) = (arr0.as_opt::<Constant>(), d1.as_ref()) {
+        return count_dict_with_const(dict, constant_utf8(c), true, fallback, ctx);
+    }
+    if let (Some(c), Some(dict)) = (arr1.as_opt::<Constant>(), d0.as_ref()) {
+        return count_dict_with_const(dict, constant_utf8(c), false, fallback, ctx);
+    }
     if let (Some(d0), Some(d1)) = (d0, d1) {
         let same = active.as_ref().is_some_and(|a| {
             ArrayRef::ptr_eq(&a.values0, &d0.values) && ArrayRef::ptr_eq(&a.values1, &d1.values)
@@ -3323,6 +3376,7 @@ impl DistinctByteSet {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::Arc;
 
     use arrow_array::RecordBatch;
@@ -3350,19 +3404,25 @@ mod tests {
     use vortex::VortexSessionDefault;
     use vortex::array::ArrayRef;
     use vortex::array::IntoArray;
+    use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::ChunkedArray;
+    use vortex::array::arrays::ConstantArray;
     use vortex::array::arrays::DictArray;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::StructArray;
     use vortex::array::arrays::VarBinViewArray;
+    use vortex::array::scalar::Scalar;
     use vortex::array::validity::Validity;
     use vortex::buffer::Buffer;
+    use vortex::buffer::buffer;
     use vortex::dtype::DType;
     use vortex::dtype::FieldNames;
     use vortex::dtype::Nullability;
     use vortex::file::WriteOptionsSessionExt;
     use vortex::session::VortexSession;
+    use vortex_utils::aliases::hash_map::HashMap;
 
+    use super::ingest_pair_columns;
     use crate::VortexDistinctCountExec;
     use crate::VortexFormat;
     use crate::VortexPartialAggregateExec;
@@ -3624,5 +3684,114 @@ mod tests {
                 "Mismatch on query {idx}: {sql}"
             );
         }
+    }
+
+    #[test]
+    fn test_ingest_pair_columns_constant_and_dict_combinations() {
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Utf8View, true),
+            Field::new("b", DataType::Utf8View, true),
+            Field::new("cnt", DataType::Int64, false),
+        ]));
+
+        let const_a =
+            ConstantArray::new(Scalar::utf8("alpha", Nullability::Nullable), 4).into_array();
+        let const_null =
+            ConstantArray::new(Scalar::null(DType::Utf8(Nullability::Nullable)), 4).into_array();
+        let dict_vals =
+            VarBinViewArray::from_iter_nullable_str([Some("x"), Some("y"), None]).into_array();
+        let dict_codes =
+            PrimitiveArray::from_option_iter([Some(0u32), Some(1), Some(2), None]).into_array();
+        let dict_arr = DictArray::try_new(dict_codes, dict_vals)
+            .unwrap()
+            .into_array();
+
+        let mut active = None;
+        let mut fallback = HashMap::default();
+        let mut code_buf0 = Vec::new();
+        let mut code_buf1 = Vec::new();
+        let mut out = VecDeque::new();
+
+        // (Constant, Constant)
+        ingest_pair_columns(
+            const_a.clone(),
+            const_null,
+            &DataType::Utf8View,
+            &DataType::Utf8View,
+            1,
+            &mut active,
+            &mut fallback,
+            &mut code_buf0,
+            &mut code_buf1,
+            &schema,
+            &mut ctx,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(fallback.get(&(Some("alpha".to_owned()), None)), Some(&4));
+
+        // (Constant, Dict) with both null value and null code
+        fallback.clear();
+        ingest_pair_columns(
+            const_a.clone(),
+            dict_arr,
+            &DataType::Utf8View,
+            &DataType::Utf8View,
+            1,
+            &mut active,
+            &mut fallback,
+            &mut code_buf0,
+            &mut code_buf1,
+            &schema,
+            &mut ctx,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback.get(&(Some("alpha".to_owned()), Some("x".to_owned()))),
+            Some(&1)
+        );
+        assert_eq!(
+            fallback.get(&(Some("alpha".to_owned()), Some("y".to_owned()))),
+            Some(&1)
+        );
+        assert_eq!(fallback.get(&(Some("alpha".to_owned()), None)), Some(&2));
+
+        // (Dict, Constant) with non-null codes
+        fallback.clear();
+        let non_null_codes =
+            PrimitiveArray::new(buffer![0u32, 0, 1, 2], Validity::NonNullable).into_array();
+        let dict_non_null_codes = DictArray::try_new(
+            non_null_codes,
+            VarBinViewArray::from_iter_nullable_str([Some("x"), Some("y"), None]).into_array(),
+        )
+        .unwrap()
+        .into_array();
+        ingest_pair_columns(
+            dict_non_null_codes,
+            const_a,
+            &DataType::Utf8View,
+            &DataType::Utf8View,
+            1,
+            &mut active,
+            &mut fallback,
+            &mut code_buf0,
+            &mut code_buf1,
+            &schema,
+            &mut ctx,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback.get(&(Some("x".to_owned()), Some("alpha".to_owned()))),
+            Some(&2)
+        );
+        assert_eq!(
+            fallback.get(&(Some("y".to_owned()), Some("alpha".to_owned()))),
+            Some(&1)
+        );
+        assert_eq!(fallback.get(&(None, Some("alpha".to_owned()))), Some(&1));
     }
 }
