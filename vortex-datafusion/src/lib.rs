@@ -120,8 +120,10 @@ pub mod v2;
 #[cfg(test)]
 mod tests;
 
+pub use aggregate::VortexAggregatePushdown;
 pub use aggregate::VortexDistinctCountExec;
 pub use aggregate::VortexFusedDistinctExec;
+pub use aggregate::VortexFusedSingleAggExec;
 pub use aggregate::VortexPartialAggregateExec;
 pub use persistent::*;
 pub use row_index::row_index;
