@@ -1,22 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
-
 set -euo pipefail
-
-if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-  echo "Usage: $0 <corpus-directory> <object-key> <etag-state-file> [explore|minimize]" >&2
-  exit 2
-fi
 
 corpus_dir=$1
 object_key=$2
 etag_file=$3
-mode=${4:-explore}
-case "$mode" in
-  explore|minimize) ;;
-  *) echo "Unknown checkpoint mode: $mode" >&2; exit 2 ;;
-esac
 checkpoint_dir=$(mktemp -d "${TMPDIR:-/tmp}/fuzz-corpus.XXXXXX")
 archive="$checkpoint_dir/corpus.tar.zst"
 file_list="$checkpoint_dir/files"
@@ -65,22 +54,11 @@ for attempt in 1 2 3; do
   status=$?
   set -e
 
-  if [ "$status" -eq 0 ]; then
-    exit 0
-  fi
-  if [ "$status" -ne 3 ]; then
-    exit "$status"
-  fi
-  if [ "$mode" = minimize ]; then
-    # Unioning the remote corpus back in would silently undo minimization.
-    echo "::error::Corpus changed during minimization; rerun against the latest corpus"
-    exit 1
-  fi
-  if [ "$attempt" -eq 3 ]; then
-    break
-  fi
+  if [ "$status" -eq 0 ]; then exit 0 fi
+  if [ "$status" -ne 3 ]; then exit "$status" fi
+  if [ "$attempt" -eq 3 ]; then break fi
 
-  echo "Corpus changed remotely; merging before CAS retry $attempt/3"
+  echo "Corpus changed remotely"
   python3 scripts/s3-download.py \
     "s3://vortex-fuzz-corpus/$object_key" "$latest_archive" \
     --etag-output "$latest_etag"
@@ -89,5 +67,5 @@ for attempt in 1 2 3; do
   cp "$latest_etag" "$etag_file"
 done
 
-echo "Unable to checkpoint corpus after three concurrent updates" >&2
+echo "Unable to checkpoint corpus" >&2
 exit 1

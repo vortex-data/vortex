@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_aggregates::all_nan::AllNan;
+use vortex_aggregates::all_non_nan::AllNonNan;
+use vortex_aggregates::all_non_null::AllNonNull;
+use vortex_aggregates::all_null::AllNull;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
+use vortex_aggregates::nan_count::NanCount;
+use vortex_aggregates::null_count::NullCount;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns::all_nan::AllNan;
-use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
-use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
-use vortex_array::aggregate_fn::fns::all_null::AllNull;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::nan_count::NanCount;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
@@ -534,10 +534,11 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use rstest::rstest;
+    use vortex_aggregates as fns;
+    use vortex_aggregates::stat_aggregate_fn;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::EmptyOptions as AggEmpty;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
-    use vortex_array::aggregate_fn::fns;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::Nullability;
@@ -562,6 +563,8 @@ mod tests {
     use vortex_session::VortexSession;
     use vortex_session::registry::CachedId;
 
+    use super::Max;
+    use super::Min;
     use crate::BoundExpression;
     use crate::Expression;
     use crate::ScalarFnExprExt;
@@ -627,7 +630,7 @@ mod tests {
 
     fn stat(expr: Expression, s: Stat) -> Expression {
         StatFn.new_expr(
-            StatOptions::new(s.aggregate_fn().expect("stat agg")),
+            StatOptions::new(stat_aggregate_fn(s).expect("stat agg")),
             [expr],
         )
     }
@@ -1054,7 +1057,7 @@ mod tests {
         assert_eq!(
             stat_expr(
                 &bound,
-                &fns::min::Min.bind(NumericalAggregateOpts::skip_nans()),
+                &Min.bind(NumericalAggregateOpts::skip_nans()),
                 &SESSION
             ),
             expected_mm
@@ -1062,7 +1065,7 @@ mod tests {
         assert_eq!(
             stat_expr(
                 &bound,
-                &fns::max::Max.bind(NumericalAggregateOpts::skip_nans()),
+                &Max.bind(NumericalAggregateOpts::skip_nans()),
                 &SESSION
             ),
             expected_mm

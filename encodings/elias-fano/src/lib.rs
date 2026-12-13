@@ -44,6 +44,7 @@ pub fn initialize(session: &VortexSession) {
 static SESSION: std::sync::LazyLock<VortexSession> = std::sync::LazyLock::new(|| {
     let session = VortexSession::empty();
     initialize(&session);
+    vortex_aggregates::initialize(&session);
     session
 });
 

@@ -27,6 +27,11 @@ PANIC = re.compile(
     re.S,
 )
 SANITIZER = re.compile(r"ERROR: ()(\w+: [^\n]+)")
+STACKS = [
+    re.compile(r"^stack backtrace:\n((?:[ \t]+[^\n]+\n?)+)", re.M),
+    re.compile(r"^Backtrace:\n((?:[ \t]+[^\n]+\n?)+)", re.M),
+    re.compile(r"((?:^[ \t]*#\d+ 0x[^\n]+\n?)+)", re.M),
+]
 HARNESS = re.compile(r"^Running: [^\n]*\n(.*?)^(?:thread |=+$|==\d+==)", re.M | re.S)
 META = re.compile(r"<!-- fuzz (\{.*\}) -->")
 SEEN = "<!-- fuzzer-recurrence-tracker -->"
@@ -57,6 +62,12 @@ def first_frame(log: str) -> tuple[str, str, str] | None:
     return None
 
 
+def stack_trace(log: str) -> str:
+    stacks = (pattern.search(log) for pattern in STACKS)
+    found = next((stack for stack in stacks if stack), None)
+    return found[1].rstrip()[:MESSAGE_LIMIT] if found else ""
+
+
 def read_crash(log: str, file: str) -> dict[str, str] | None:
     message = PANIC.search(log) or SANITIZER.search(log)
     frame = first_frame(log)
@@ -80,6 +91,7 @@ def read_crash(log: str, file: str) -> dict[str, str] | None:
         "location": location,
         "title": frame[1] if frame else kind,
         "message": message[2].strip()[:MESSAGE_LIMIT] if message else kind,
+        "stack": stack_trace(log),
         "harness": harness[1].strip()[:MESSAGE_LIMIT] if harness else "",
     }
 

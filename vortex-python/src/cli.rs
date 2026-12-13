@@ -36,7 +36,7 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// Launch the `vx` CLI with the given arguments.
+/// Launch the Vortex CLI with the given arguments.
 ///
 /// Parameters
 /// ----------
@@ -44,6 +44,18 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
 ///     Command-line arguments, typically ``sys.argv``.
 #[pyfunction]
 fn launch(py: Python, args: Vec<String>) -> PyResult<()> {
-    py.detach(|| TOKIO_RUNTIME.block_on(vortex_tui::launch_from(&TUI_SESSION, args)))
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    let result = py.detach(|| TOKIO_RUNTIME.block_on(vortex_tui::launch_from(&TUI_SESSION, args)));
+    let Err(error) = result else {
+        return Ok(());
+    };
+
+    // Clap signals help and version with a successful exit code.
+    if let Some(output) = error
+        .downcast_ref::<clap::Error>()
+        .filter(|error| error.exit_code() == 0)
+    {
+        return output.print().map_err(Into::into);
+    }
+
+    Err(PyRuntimeError::new_err(error.to_string()))
 }

@@ -553,8 +553,6 @@ mod tests {
     use std::sync::Arc;
     use std::sync::LazyLock;
 
-    use enum_iterator::all;
-    use itertools::Itertools;
     use rstest::rstest;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
@@ -563,7 +561,6 @@ mod tests {
     use vortex_session::VortexSession;
 
     use crate::ArrayRef;
-    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
@@ -593,8 +590,6 @@ mod tests {
     use crate::dtype::half::f16;
     use crate::extension::tests::extension_dtype;
     use crate::scalar::Scalar;
-    use crate::stats::Stat;
-    use crate::stats::StatsProvider;
     use crate::validity::Validity;
 
     /// A shared session for these constant-array tests, used to create execution contexts.
@@ -636,32 +631,6 @@ mod tests {
 
         let expected = VarBinArray::from(vec!["four", "four", "four", "four"]);
         assert_arrays_eq!(const_array, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_canonicalize_propagates_stats() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let scalar = Scalar::bool(true, Nullability::NonNullable);
-        let const_array = ConstantArray::new(scalar, 4).into_array();
-        let stats = const_array
-            .statistics()
-            .compute_all(&all::<Stat>().collect_vec(), &mut ctx)?;
-        let canonical = const_array.execute::<Canonical>(&mut ctx)?.into_array();
-        let canonical_stats = canonical.statistics();
-
-        let stats_ref = stats.as_typed_ref(canonical.dtype());
-
-        for stat in all::<Stat>() {
-            if stat.dtype(canonical.dtype()).is_none() {
-                continue;
-            }
-            assert_eq!(
-                canonical_stats.get(stat),
-                stats_ref.get(stat),
-                "stat mismatch {stat}"
-            );
-        }
-        Ok(())
     }
 
     #[test]

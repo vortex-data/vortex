@@ -242,6 +242,7 @@ own storage clients are not used by the Spark connector.
 | `vortex.session.provider`       | —          | Fully-qualified name of a `VortexSessionProvider` supplying a custom session on the driver and on every executor. |
 | `vortex.aggregatePushdown`      | `true`     | Answer `COUNT(*)` from file footers. |
 | `vortex.splitFiles`             | `true`     | Let Spark split a large file across tasks, as it does Parquet files. |
+| `vortex.read.ordered`           | `false`    | Preserve the file's stored row order within each Spark file split. Use `ORDER BY` to order query results across splits and files. |
 | `vortex.mergeSchema`            | `true`     | Merge every file's footer schema, rather than reading one footer. |
 | `vortex.stats.rowCount`         | `true`     | Read footer row counts for Spark statistics. |
 | `vortex.footerParallelism`      | `8`        | Maximum concurrent footer reads, for schema merging and statistics. |

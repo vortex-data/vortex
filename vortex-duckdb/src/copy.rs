@@ -22,10 +22,10 @@ use vortex::aggregate_fn::AggregateFnRef;
 use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::EmptyOptions;
 use vortex::aggregate_fn::NumericalAggregateOpts;
-use vortex::aggregate_fn::fns::max::Max;
-use vortex::aggregate_fn::fns::min::Min;
-use vortex::aggregate_fn::fns::nan_count::NanCount;
-use vortex::aggregate_fn::fns::null_count::NullCount;
+use vortex::aggregates::max::Max;
+use vortex::aggregates::min::Min;
+use vortex::aggregates::nan_count::NanCount;
+use vortex::aggregates::null_count::NullCount;
 use vortex::array::ArrayRef;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::dtype::DType;
@@ -34,6 +34,7 @@ use vortex::dtype::FieldPath;
 use vortex::dtype::Nullability::NonNullable;
 use vortex::dtype::Nullability::Nullable;
 use vortex::dtype::StructFields;
+use vortex::editions::EditionSessionExt;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
@@ -52,6 +53,7 @@ use vortex::io::runtime::Task;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::scalar::Scalar;
 use vortex::scalar::ScalarValue;
+use vortex::session::VortexSession;
 
 use crate::REGISTRY;
 use crate::RUNTIME;
@@ -62,6 +64,7 @@ use crate::convert::data_chunk_to_vortex;
 use crate::duckdb::DataChunkRef;
 use crate::duckdb::LogicalTypeRef;
 use crate::duckdb::Value;
+use crate::new_session;
 
 const QUEUED_ARRAYS: usize = 32;
 
@@ -69,6 +72,7 @@ const QUEUED_ARRAYS: usize = 32;
 pub struct CopyFunctionBind {
     dtype: DType,
     fields: StructFields,
+    session: VortexSession,
 }
 assert_impl_all!(CopyFunctionBind: Send, Clone);
 
@@ -99,6 +103,7 @@ assert_impl_all!(CopyFunctionGlobal: Send, Sync);
 pub fn copy_to_bind(
     column_names: &[String],
     column_types: &[&LogicalTypeRef],
+    edition: Option<&str>,
 ) -> VortexResult<CopyFunctionBind> {
     let fields: StructFields = column_names
         .iter()
@@ -111,10 +116,30 @@ pub fn copy_to_bind(
         })
         .collect::<VortexResult<StructFields>>()?;
 
+    let session = copy_write_session(edition)?;
+    let dtype = DType::Struct(fields.clone(), NonNullable);
+    session.write_options().validate_dtype(&dtype)?;
+
     Ok(CopyFunctionBind {
-        dtype: DType::Struct(fields.clone(), NonNullable),
+        dtype,
         fields,
+        session,
     })
+}
+
+fn copy_write_session(edition: Option<&str>) -> VortexResult<VortexSession> {
+    let Some(edition) = edition else {
+        return Ok(SESSION.clone());
+    };
+
+    let session = new_session();
+    let declared = session
+        .editions()
+        .find_by_name(edition)
+        .ok_or_else(|| vortex_err!("Expected a registered Vortex edition, got {edition:?}"))?;
+    session.enable_edition(declared.id)?;
+
+    Ok(session)
 }
 
 fn push_to_writer(global: &CopyFunctionGlobal, array: ArrayRef) -> VortexResult<()> {
@@ -425,7 +450,8 @@ pub fn copy_to_initialize_global(
         rx.map(|(array, _permit)| Ok(array)),
     );
 
-    let handle = SESSION.handle();
+    let session = bind_data.session.clone();
+    let handle = session.handle();
 
     let url = parse_uri_or_path(&file_path)?;
     // Both writers include nested file statistics: DuckLake reads statistics back for every leaf
@@ -438,7 +464,7 @@ pub fn copy_to_initialize_global(
                 .create(true)
                 .open(file_path)
                 .await?;
-            let summary = SESSION
+            let summary = session
                 .write_options()
                 .include_nested_statistics()
                 .write(&mut writer, array_stream)
@@ -451,7 +477,7 @@ pub fn copy_to_initialize_global(
         let object_store = Arc::new(Compat::new(object_store)) as Arc<dyn ObjectStore>;
         handle.spawn(async move {
             let mut writer = ObjectStoreWrite::new(object_store, &path).await?;
-            let summary = SESSION
+            let summary = session
                 .write_options()
                 .include_nested_statistics()
                 .write(&mut writer, array_stream)
@@ -485,7 +511,7 @@ mod tests {
     fn pruning_aggregate_fns() -> Vec<AggregateFnRef> {
         [Stat::Min, Stat::Max, Stat::NullCount, Stat::NaNCount]
             .into_iter()
-            .filter_map(|stat| stat.aggregate_fn())
+            .filter_map(vortex::aggregates::stat_aggregate_fn)
             .collect()
     }
 
@@ -561,8 +587,10 @@ mod tests {
         assert_eq!(leaf_stats_columns(file_stats).len(), 2);
         let nested = column_stats(&summary, 0)?;
         assert_eq!(nested.column_key, "\"s\".\"b\"");
-        assert!(nested.min.is_none());
-        assert!(nested.null_count.is_none());
+        // `s` is nullable, and its field's statistics describe `s.b` as null wherever `s` is.
+        assert!(nested.min.is_some());
+        assert!(nested.max.is_some());
+        assert_eq!(nested.null_count, Some(0));
         assert!(nested.column_size_bytes.is_some_and(|size| size > 0));
 
         let top_level = column_stats(&summary, 1)?;

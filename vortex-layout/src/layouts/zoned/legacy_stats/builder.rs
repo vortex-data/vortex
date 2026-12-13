@@ -135,7 +135,8 @@ impl LegacyStatsAccumulator {
     }
 }
 
-/// Computes the stats of `stats` for one zone.
+/// Computes the stats of `stats` for one zone with the built-in aggregates, so a session without
+/// them registered still writes them.
 pub(crate) fn legacy_stat_values(
     array: &ArrayRef,
     stats: &[Stat],
@@ -143,7 +144,7 @@ pub(crate) fn legacy_stat_values(
 ) -> VortexResult<Vec<Option<Scalar>>> {
     stats
         .iter()
-        .map(|&stat| array.statistics().compute_stat(stat, ctx))
+        .map(|&stat| vortex_aggregates::compute_stat(array, stat, ctx))
         .collect()
 }
 

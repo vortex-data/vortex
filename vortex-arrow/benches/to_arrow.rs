@@ -56,6 +56,9 @@ use vortex_onpair::onpair_compress;
 use vortex_session::VortexSession;
 use vortex_zstd::Zstd;
 
+#[path = "to_arrow/run_end.rs"]
+mod run_end;
+
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
@@ -70,6 +73,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .with::<KernelSession>()
         .with::<AggregateFnSession>()
         .with::<MemorySession>();
+    vortex_aggregates::initialize(&session);
     vortex_decimal_byte_parts::initialize(&session);
     vortex_fsst::initialize(&session);
     vortex_onpair::initialize(&session);

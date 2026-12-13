@@ -37,13 +37,16 @@ fn main() {
     // reads the CPU quota from the file system. Without this call, those system calls land in the
     // single measured iteration of the first benchmark under the CodSpeed simulation.
     let length = 4_096;
-    filter_run_end_primitive::<u32>(
-        &build_run_ends(length, 16),
-        0,
-        length as u64,
-        &build_mask(length, 0.5),
-        SESSION.create_execution_ctx().allocator(),
-    )
+    // SAFETY: `build_run_ends` returns strictly increasing u32 run ends starting above offset 0.
+    unsafe {
+        filter_run_end_primitive::<u32>(
+            &build_run_ends(length, 16),
+            0,
+            length as u64,
+            &build_mask(length, 0.5),
+            SESSION.create_execution_ctx().allocator(),
+        )
+    }
     .expect("filter");
 
     divan::main();
@@ -155,7 +158,8 @@ fn filter_run_end(bencher: Bencher, args: FilterBenchArgs) {
             )
         })
         .bench_refs(|(run_ends, mask, ctx)| {
-            filter_run_end_primitive::<u32>(run_ends, 0, length, mask, ctx.allocator())
+            // SAFETY: `build_run_ends` returns strictly increasing u32 run ends above offset 0.
+            unsafe { filter_run_end_primitive::<u32>(run_ends, 0, length, mask, ctx.allocator()) }
                 .expect("filter")
         });
 }

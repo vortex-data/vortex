@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::iter;
 use std::sync::Arc;
 
 use futures::StreamExt;
 use itertools::Itertools;
 use parking_lot::Mutex;
+use vortex_aggregates::bounded_max::BoundedMax;
+use vortex_aggregates::bounded_max::BoundedMaxOptions;
+use vortex_aggregates::bounded_min::BoundedMin;
+use vortex_aggregates::bounded_min::BoundedMinOptions;
+use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
+use vortex_aggregates::nan_count::NanCount;
+use vortex_aggregates::null_count::NullCount;
+use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
@@ -16,16 +25,8 @@ use vortex_array::aggregate_fn::AggregateFnSatisfaction;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
-use vortex_array::aggregate_fn::fns::bounded_max::BoundedMaxOptions;
-use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
-use vortex_array::aggregate_fn::fns::bounded_min::BoundedMinOptions;
-use vortex_array::aggregate_fn::fns::is_compound_sorted::IsCompoundSorted;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::nan_count::NanCount;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
+use vortex_array::aggregate_fn::definedness::DefinedBatch;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
@@ -49,6 +50,7 @@ use vortex_utils::parallelism::get_available_parallelism;
 use crate::LayoutWriterContext;
 use crate::layouts::zoned::default_bounded_stat_max_bytes;
 use crate::sequence::SendableSequentialStream;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
@@ -59,8 +61,9 @@ use crate::sequence::SequentialStreamExt;
 /// deeper override takes over. Without any explicit default, each field records its own
 /// dtype-dependent pruning aggregates (see `default_pruning_aggregate_fns`).
 ///
-/// Entries beneath a nullable struct record nothing regardless of the selection (see
-/// [`postorder_stats_layout`]).
+/// Entries beneath a nullable struct record their aggregates over the logical column, which is null
+/// wherever an ancestor struct is null (aggregates that measure physical storage, such as
+/// `UncompressedSizeInBytes`, still cover the stored batch; see [`postorder_stats_layout`]).
 #[derive(Clone, Debug, Default)]
 pub struct FileStatsSelection {
     default: Option<Arc<[AggregateFnRef]>>,
@@ -194,9 +197,9 @@ pub fn accumulate_stats(
             let accumulator = chunk_accumulator.clone();
             let mut exec_ctx = exec_ctx.clone();
             handle.spawn_cpu(move || {
-                let (sequence_id, chunk) = item?;
-                let stats = accumulator.chunk_stats(&chunk, &mut exec_ctx)?;
-                Ok::<_, VortexError>((sequence_id, chunk, stats))
+                let (sequence_id, chunk, defined) = item?.into_parts();
+                let stats = accumulator.chunk_stats(&chunk, &defined, &mut exec_ctx)?;
+                Ok::<_, VortexError>((sequence_id, chunk, defined, stats))
             })
         })
         .buffered(concurrency);
@@ -206,9 +209,9 @@ pub fn accumulate_stats(
     let stream = SequentialStreamAdapter::new(
         dtype,
         stream.map(move |item| {
-            let (sequence_id, chunk, stats) = item?;
+            let (sequence_id, chunk, defined, stats) = item?;
             merge_accumulator.merge(stats)?;
-            Ok((sequence_id, chunk))
+            SequentialChunk::try_new(sequence_id, chunk, defined)
         }),
     )
     .sendable();
@@ -322,7 +325,7 @@ impl AggregateStats {
     pub fn to_stats_set(&self) -> StatsSet {
         let mut stats_set = StatsSet::default();
         for stat in Stat::all() {
-            let Some(requested) = stat.aggregate_fn() else {
+            let Some(requested) = vortex_aggregates::stat_aggregate_fn(stat) else {
                 continue;
             };
             let value = self.get(&requested).and_then(Scalar::into_value);
@@ -343,7 +346,7 @@ fn non_null(value: Precision<Scalar>) -> Precision<Scalar> {
 /// a string column fills the min slot.
 fn fills_legacy_stat_slot(aggregate_fn: &AggregateFnRef) -> bool {
     Stat::all()
-        .filter_map(|stat| stat.aggregate_fn())
+        .filter_map(vortex_aggregates::stat_aggregate_fn)
         .any(|requested| {
             !matches!(
                 aggregate_fn.can_satisfy(&requested),
@@ -388,19 +391,22 @@ impl StatsAccumulator {
             }
         };
 
+        // Columns beneath a nullable ancestor may receive undefined rows (which become null), so
+        // construct nullable accumulators; nullable accumulators also accept non-nullable batches.
+        let acc_dtype = dtype.as_nullable();
         let mut aggregates = Vec::new();
         for aggregate_fn in stats.iter().filter(|aggregate_fn| allowed(aggregate_fn)) {
             // A dtype that doesn't support a given aggregate is silently skipped, matching this
             // stat's absence from the result. Check the dtypes first: a failed `accumulator` call
             // builds an error, and an error captures a backtrace, which is expensive for wide
             // schemas.
-            if aggregate_fn.return_dtype(dtype).is_none()
-                || aggregate_fn.state_dtype(dtype).is_none()
+            if aggregate_fn.return_dtype(&acc_dtype).is_none()
+                || aggregate_fn.state_dtype(&acc_dtype).is_none()
             {
                 continue;
             }
 
-            if let Ok(accumulator) = aggregate_fn.accumulator(dtype) {
+            if let Ok(accumulator) = aggregate_fn.accumulator(&acc_dtype) {
                 aggregates.push((aggregate_fn.clone(), accumulator));
             }
         }
@@ -408,9 +414,16 @@ impl StatsAccumulator {
         Self { aggregates }
     }
 
-    fn push_chunk(&mut self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    /// Accumulate the logical column of `array` under `defined`.
+    fn push_chunk(
+        &mut self,
+        array: &ArrayRef,
+        defined: &Definedness,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
+        let batch = DefinedBatch::try_new(array, defined)?;
         for (_, accumulator) in &mut self.aggregates {
-            accumulator.accumulate(array, ctx)?;
+            accumulator.accumulate_defined(&batch, ctx)?;
         }
         Ok(())
     }
@@ -506,9 +519,8 @@ fn default_aggregate_fns(dtype: &DType) -> Vec<AggregateFnRef> {
 /// [`DType::Variant`], are skipped entirely: no entry is emitted for them or anything beneath
 /// them.
 ///
-/// Entries beneath a nullable struct are still emitted, but the writer records no aggregates for
-/// them until struct nulls are propagated into children
-/// (<https://github.com/vortex-data/vortex/issues/9205>).
+/// Entries beneath a nullable struct describe the logical column, which is null wherever any
+/// ancestor struct is null, whatever the unmasked child holds there.
 ///
 /// This function is the single source of truth for the number and order of stats entries, used
 /// both when accumulating stats at write time and when reconstructing them from the footer at
@@ -559,18 +571,6 @@ enum StatsNode {
     /// Used for the own stats of a non-nullable top-level struct field, which the nested layout
     /// doesn't record but the legacy layout does.
     LegacyOnly(StatsAccumulator),
-    /// A subtree beneath a nullable struct, which contributes `entries` entries that record no
-    /// aggregates.
-    ///
-    /// Struct fields are stored unmasked, so a row where the struct is null holds an unspecified
-    /// value in each child that the child's own validity may report as valid. Stats over those
-    /// children would count that value, e.g. undercount nulls, which can prune a file that
-    /// `is_null(s.a)` matches. Until nulls are propagated from structs into their children, these
-    /// entries are left empty. See <https://github.com/vortex-data/vortex/issues/9205>.
-    ///
-    /// The entries are kept rather than dropped so the footer layout from
-    /// [`postorder_stats_layout`] doesn't depend on whether they're recorded.
-    Unrecorded { entries: usize },
     /// A dtype with addressable children. Currently only built for `DType::Struct`.
     Container {
         /// One child per addressable sub-dtype, in declaration order (one per struct field,
@@ -643,9 +643,8 @@ impl StatsNode {
                 allowed,
             ));
         };
-        // Like `build`, the fields of a nullable root aren't recorded, since they're stored
-        // unmasked.
-        let nullable = dtype.nullability() == Nullability::Nullable;
+        // The fields of a nullable root are pushed with the root's validity as their definedness, so
+        // they are recorded as their logical columns, as in `build`.
         let children = struct_fields
             .names()
             .iter()
@@ -655,12 +654,10 @@ impl StatsNode {
                     .child(name)
                     .and_then(|field| field.stats.as_deref())
                     .or(selection.stats.as_deref());
-                let child = if nullable {
-                    Self::Skipped
-                } else {
-                    Self::LegacyOnly(StatsAccumulator::new(&field_dtype, stats, allowed))
-                };
-                (Field::Name(name.clone()), child)
+                (
+                    Field::Name(name.clone()),
+                    Self::LegacyOnly(StatsAccumulator::new(&field_dtype, stats, allowed)),
+                )
             })
             .collect();
         Self::Container {
@@ -687,23 +684,17 @@ impl StatsNode {
                     .iter()
                     .zip(struct_fields.fields())
                     .map(|(name, field_dtype)| {
-                        let child = if nullable {
-                            Self::Unrecorded {
-                                entries: postorder_stats_layout(&field_dtype).len(),
-                            }
-                        } else {
+                        (
+                            Field::Name(name.clone()),
                             Self::build(
                                 &field_dtype,
                                 stats,
                                 selection.and_then(|selection| selection.child(name)),
                                 allowed,
-                            )
-                        };
-                        (Field::Name(name.clone()), child)
+                            ),
+                        )
                     })
                     .collect();
-                // Only reached through non-nullable ancestors, so the struct's own validity is
-                // its full logical validity.
                 let own = if nullable {
                     Self::Leaf(StatsAccumulator::new(dtype, stats, allowed))
                 } else {
@@ -725,21 +716,32 @@ impl StatsNode {
     /// [`Field::Name`] and extracted via [`StructArrayExt::iter_unmasked_fields`]. A future `List`/
     /// `Map` container would need a different extraction here (e.g. flattened elements, or
     /// derived per-row shape arrays), dispatched per child's [`Field`] kind.
-    fn push_chunk(&mut self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    ///
+    /// `defined` tells which rows of the chunk its logical column holds, e.g. null wherever an
+    /// ancestor struct is null.
+    fn push_chunk(
+        &mut self,
+        array: &ArrayRef,
+        defined: &Definedness,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
         match self {
-            Self::Skipped | Self::Unrecorded { .. } => Ok(()),
-            Self::Leaf(acc) | Self::LegacyOnly(acc) => acc.push_chunk(array, ctx),
+            Self::Skipped => Ok(()),
+            Self::Leaf(acc) | Self::LegacyOnly(acc) => acc.push_chunk(array, defined, ctx),
             Self::Container { children, own } => {
                 // The container's own `ArrayRef` already carries the validity needed to compute
                 // its own stats (e.g. null count), so we push it directly rather than building a
                 // synthetic array.
-                own.push_chunk(array, ctx)?;
+                own.push_chunk(array, defined, ctx)?;
                 let struct_array = array.clone().execute::<StructArray>(ctx)?;
+                // Fields are stored unmasked, so they are pushed with the struct's validity merged
+                // into the definedness: each field is null wherever the struct or an ancestor is null.
+                let field_definedness = defined.struct_fields(&struct_array, ctx)?;
                 for ((_, child), field) in children
                     .iter_mut()
                     .zip_eq(struct_array.iter_unmasked_fields())
                 {
-                    child.push_chunk(field, ctx)?;
+                    child.push_chunk(field, &field_definedness, ctx)?;
                 }
                 Ok(())
             }
@@ -749,9 +751,7 @@ impl StatsNode {
     /// Drains the state of `other`, a node built for the same dtype and aggregates, into `self`.
     fn merge_from(&mut self, other: &mut Self) -> VortexResult<()> {
         match (self, other) {
-            (Self::Skipped, Self::Skipped) | (Self::Unrecorded { .. }, Self::Unrecorded { .. }) => {
-                Ok(())
-            }
+            (Self::Skipped, Self::Skipped) => Ok(()),
             (Self::Leaf(acc), Self::Leaf(other))
             | (Self::LegacyOnly(acc), Self::LegacyOnly(other)) => acc.merge_from(other),
             (
@@ -782,10 +782,6 @@ impl StatsNode {
     ) -> VortexResult<()> {
         match self {
             Self::Skipped | Self::LegacyOnly(_) => Ok(()),
-            Self::Unrecorded { entries } => {
-                out.extend(iter::repeat_n(AggregateStats::default(), *entries));
-                Ok(())
-            }
             Self::Leaf(acc) => {
                 out.push(acc.aggregate_stats(allowed)?);
                 Ok(())
@@ -806,7 +802,7 @@ impl StatsNode {
         allowed: impl Fn(&AggregateFnRef) -> bool,
     ) -> VortexResult<AggregateStats> {
         match self {
-            Self::Skipped | Self::Unrecorded { .. } => Ok(AggregateStats::default()),
+            Self::Skipped => Ok(AggregateStats::default()),
             Self::Leaf(acc) | Self::LegacyOnly(acc) => acc.aggregate_stats(allowed),
             Self::Container { own, .. } => own.legacy_aggregate_stats(allowed),
         }
@@ -895,7 +891,12 @@ impl FileStatsAccumulator {
 
     /// Computes the stats of one chunk into a new tree of accumulators, to [merge](Self::merge)
     /// later.
-    fn chunk_stats(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<StatsNode> {
+    fn chunk_stats(
+        &self,
+        chunk: &ArrayRef,
+        defined: &Definedness,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<StatsNode> {
         let mut node = StatsNode::build_root(
             &self.dtype,
             &self.selection,
@@ -910,7 +911,7 @@ impl FileStatsAccumulator {
             self.write_nested_stats,
             self.write_legacy_stats,
         );
-        node.push_chunk(chunk, ctx)?;
+        node.push_chunk(chunk, defined, ctx)?;
         Ok(node)
     }
 
@@ -973,8 +974,7 @@ impl FileStatsAccumulator {
         };
         let root = self.root.lock();
         // Readers that predate nested stats reject a file whose legacy layout doesn't have one
-        // entry per top-level field, so entries that aren't recorded are still written, empty. The
-        // fields of a nullable root are `StatsNode::Unrecorded`, so they come out empty too.
+        // entry per top-level field, so entries that aren't recorded are still written, empty.
         let fields = match &*root {
             StatsNode::Container { children, .. } => {
                 children.iter().map(|(_, child)| child).collect()
@@ -997,15 +997,14 @@ impl FileStatsAccumulator {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
-    use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
+    use vortex_aggregates::is_compound_sorted::IsCompoundSortedOptions;
+    use vortex_aggregates::is_compound_sorted::SortDirection;
     use vortex_array::ArrayContext;
     use vortex_array::IntoArray;
     use vortex_array::aggregate_fn::AggregateFnVTable;
-    use vortex_array::aggregate_fn::fns::is_compound_sorted::IsCompoundSorted;
-    use vortex_array::aggregate_fn::fns::is_compound_sorted::IsCompoundSortedOptions;
-    use vortex_array::aggregate_fn::fns::is_compound_sorted::SortDirection;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::builders::ArrayBuilder;
@@ -1022,8 +1021,24 @@ mod tests {
     use vortex_utils::aliases::hash_set::HashSet;
 
     use super::*;
+    use crate::test::SESSION;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    /// A stats node or accumulator a chunk can be pushed into with every row defined.
+    trait PushAll {
+        fn push_all(&mut self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()>;
+    }
+
+    impl PushAll for StatsAccumulator {
+        fn push_all(&mut self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+            self.push_chunk(array, &Definedness::new_true(array.len()), ctx)
+        }
+    }
+
+    impl PushAll for StatsNode {
+        fn push_all(&mut self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+            self.push_chunk(array, &Definedness::new_true(array.len()), ctx)
+        }
+    }
 
     /// Pushes `chunk` through `acc` the way the write stream does.
     fn push(
@@ -1031,7 +1046,7 @@ mod tests {
         chunk: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        acc.merge(acc.chunk_stats(chunk, ctx)?)
+        acc.merge(acc.chunk_stats(chunk, &Definedness::new_true(chunk.len()), ctx)?)
     }
 
     fn stats_set(acc: &StatsAccumulator) -> VortexResult<StatsSet> {
@@ -1048,7 +1063,7 @@ mod tests {
     }
 
     fn agg(stat: Stat) -> AggregateFnRef {
-        stat.aggregate_fn()
+        vortex_aggregates::stat_aggregate_fn(stat)
             .vortex_expect("test only uses stats with an aggregate fn")
     }
 
@@ -1080,7 +1095,7 @@ mod tests {
                 vortex_buffer::BufferAllocatorRef::statically_allocated(),
             );
             builder.append_value(value);
-            acc.push_chunk(&builder.finish(), &mut ctx)?;
+            acc.push_all(&builder.finish(), &mut ctx)?;
         }
 
         let stats = stats_set(&acc)?;
@@ -1136,7 +1151,7 @@ mod tests {
 
         let mut acc =
             StatsAccumulator::new(&dtype, Some(&[agg(Stat::Max), agg(Stat::Min)]), &|_| true);
-        acc.push_chunk(&builder.finish(), &mut ctx)?;
+        acc.push_all(&builder.finish(), &mut ctx)?;
 
         let stats = stats_set(&acc)?;
         assert!(matches!(stats.get(Stat::Max), Precision::Exact(_)));
@@ -1159,9 +1174,9 @@ mod tests {
             &|_| true,
         );
 
-        acc.push_chunk(&buffer![0, 5, 2].into_array(), &mut ctx)?;
-        acc.push_chunk(&buffer![7, 1, 3].into_array(), &mut ctx)?;
-        acc.push_chunk(&buffer![-4, 9].into_array(), &mut ctx)?;
+        acc.push_all(&buffer![0, 5, 2].into_array(), &mut ctx)?;
+        acc.push_all(&buffer![7, 1, 3].into_array(), &mut ctx)?;
+        acc.push_all(&buffer![-4, 9].into_array(), &mut ctx)?;
 
         let stats = stats_set(&acc)?;
         assert_eq!(
@@ -1309,11 +1324,10 @@ mod tests {
     }
 
     #[test]
-    fn three_level_nested_struct_records_only_entries_without_nullable_ancestors()
-    -> VortexResult<()> {
+    fn three_level_nested_struct_records_entries_beneath_nullable_ancestors() -> VortexResult<()> {
         // Same shape as `postorder_layout_three_level_nesting_with_mixed_nullability`, but
-        // exercises actual accumulation. The root is nullable, so every entry beneath it is left
-        // empty; only the root's own null-count entry is recorded.
+        // exercises actual accumulation. Every entry describes its logical column, which is null
+        // wherever any ancestor struct is null.
         let mut ctx = SESSION.create_execution_ctx();
 
         let leaf_c = buffer![10i32, 20, 30].into_array();
@@ -1333,14 +1347,30 @@ mod tests {
 
         let requested = [agg(Stat::NullCount), agg(Stat::Min), agg(Stat::Max)];
         let mut node = StatsNode::build(root.dtype(), Some(&requested), None, &|_| true);
-        node.push_chunk(&root, &mut ctx)?;
+        node.push_all(&root, &mut ctx)?;
 
         let stats_sets = node_stats_sets(&node)?;
 
         // Post-order: `a.b.c`, then `a.b`'s null-count entry, then the root's.
         assert_eq!(stats_sets.len(), 3);
-        assert!(stats_sets[0].is_empty());
-        assert!(stats_sets[1].is_empty());
+        // `a.b.c` is valid only where both the root and `a.b` are, so 20 and 30 are left out.
+        assert_eq!(
+            stats_sets[0].get(Stat::NullCount).as_exact(),
+            Some(ScalarValue::from(2u64))
+        );
+        assert_eq!(
+            stats_sets[0].get(Stat::Min).as_exact(),
+            Some(ScalarValue::from(10i32))
+        );
+        assert_eq!(
+            stats_sets[0].get(Stat::Max).as_exact(),
+            Some(ScalarValue::from(10i32))
+        );
+        // `a.b` is null in its own null row and in the root's.
+        assert_eq!(
+            stats_sets[1].get(Stat::NullCount).as_exact(),
+            Some(ScalarValue::from(2u64))
+        );
         assert_eq!(
             stats_sets[2].get(Stat::NullCount).as_exact(),
             Some(ScalarValue::from(1u64))
@@ -1349,8 +1379,9 @@ mod tests {
     }
 
     #[test]
-    fn children_of_nullable_struct_are_unrecorded() -> VortexResult<()> {
-        // https://github.com/vortex-data/vortex/issues/9205
+    fn children_of_nullable_struct_are_null_under_its_null_rows() -> VortexResult<()> {
+        // https://github.com/vortex-data/vortex/issues/9205: `s.a` holds 999 in the row where `s`
+        // is null, which its stats leave out and count as null.
         let mut ctx = SESSION.create_execution_ctx();
 
         let a = buffer![1i32, 999, 3].into_array();
@@ -1361,14 +1392,25 @@ mod tests {
 
         let requested = [agg(Stat::NullCount), agg(Stat::Min), agg(Stat::Max)];
         let mut node = StatsNode::build(root.dtype(), Some(&requested), None, &|_| true);
-        node.push_chunk(&root, &mut ctx)?;
+        node.push_all(&root, &mut ctx)?;
 
         let mut aggregates = Vec::new();
         node.collect_aggregate_stats(&|_| true, &mut aggregates)?;
 
         // `s.a`, then `s`'s own null-count entry.
         assert_eq!(aggregates.len(), 2);
-        assert!(aggregates[0].is_empty());
+        assert_eq!(
+            aggregates[0].get(&agg(Stat::NullCount)),
+            Precision::exact(Scalar::from(1u64))
+        );
+        assert_eq!(
+            aggregates[0].get(&agg(Stat::Min)),
+            Precision::exact(Scalar::from(1i32))
+        );
+        assert_eq!(
+            aggregates[0].get(&agg(Stat::Max)),
+            Precision::exact(Scalar::from(3i32))
+        );
         assert_eq!(
             aggregates[1].get(&agg(Stat::NullCount)),
             Precision::exact(Scalar::from(1u64))
@@ -1389,7 +1431,7 @@ mod tests {
 
         let requested = [agg(Stat::NullCount), agg(Stat::Max)];
         let mut node = StatsNode::build(root.dtype(), Some(&requested), None, &|_| true);
-        node.push_chunk(&root, &mut ctx)?;
+        node.push_all(&root, &mut ctx)?;
 
         let stats_sets = node_stats_sets(&node)?;
         assert_eq!(stats_sets.len(), 1);
@@ -1417,7 +1459,7 @@ mod tests {
 
         let requested = [agg(Stat::NullCount), agg(Stat::Min), agg(Stat::Max)];
         let mut node = StatsNode::build(outer.dtype(), Some(&requested), None, &|_| true);
-        node.push_chunk(&outer, &mut ctx)?;
+        node.push_all(&outer, &mut ctx)?;
 
         let stats_sets = node_stats_sets(&node)?;
 
@@ -1506,7 +1548,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_aggregate_stats_of_nullable_root_are_unrecorded() -> VortexResult<()> {
+    fn legacy_aggregate_stats_of_nullable_root_are_null_under_its_null_rows() -> VortexResult<()> {
         let mut exec_ctx = SESSION.create_execution_ctx();
         let dtype = DType::struct_([("a", i32_dtype())], Nullability::Nullable);
 
@@ -1526,7 +1568,15 @@ mod tests {
 
         let legacy = acc.legacy_aggregate_stats()?;
         assert_eq!(legacy.len(), 1);
-        assert!(legacy[0].is_empty());
+        // `a` holds 999 in the row the root nulls out, which counts as null and is left out.
+        assert_eq!(
+            legacy[0].get(&agg(Stat::NullCount)),
+            Precision::exact(Scalar::from(1u64))
+        );
+        assert_eq!(
+            legacy[0].get(&agg(Stat::Max)),
+            Precision::exact(Scalar::from(3i32))
+        );
         Ok(())
     }
 
@@ -1621,7 +1671,7 @@ mod tests {
             max_bytes: NonZeroUsize::new(8).vortex_expect("non-zero"),
         });
         let mut acc = StatsAccumulator::new(&dtype, Some(std::slice::from_ref(&max)), &|_| true);
-        acc.push_chunk(
+        acc.push_all(
             &utf8_chunk(&["short", "a value longer than the bound"]),
             &mut ctx,
         )?;
@@ -1850,7 +1900,7 @@ mod tests {
         let sum = agg(Stat::Sum);
         let mut acc = StatsAccumulator::new(&dtype, Some(std::slice::from_ref(&sum)), &|_| true);
         for chunk in chunks {
-            acc.push_chunk(
+            acc.push_all(
                 &PrimitiveArray::from_option_iter(chunk).into_array(),
                 &mut ctx,
             )?;

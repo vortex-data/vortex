@@ -255,10 +255,10 @@ impl ArrowExport {
                 let default_field = session()
                     .arrow()
                     .default_arrow_export_field(array.dtype())?;
-                default_field
-                    .extension_type_name()
-                    .is_some()
-                    .then_some(default_field)
+                // Keep the root field for ordered dictionaries, which have no extension name.
+                (default_field.extension_type_name().is_some()
+                    || default_field.dict_is_ordered() == Some(true))
+                .then_some(default_field)
             }
             None => None,
         };
@@ -316,6 +316,7 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<builtins::PyDecimalArray>()?;
     m.add_class::<builtins::PyVarBinArray>()?;
     m.add_class::<builtins::PyVarBinViewArray>()?;
+    m.add_class::<builtins::PyFixedSizeBinaryArray>()?;
     m.add_class::<builtins::PyStructArray>()?;
     m.add_class::<builtins::PyListArray>()?;
     m.add_class::<builtins::PyFixedSizeListArray>()?;

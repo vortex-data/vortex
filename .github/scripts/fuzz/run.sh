@@ -47,6 +47,7 @@ if [ "${CYCLE_HOURS:-0}" -gt 0 ]; then
     if [ "$REMAINING" -lt "$MIN_FUZZ_TIME" ]; then
       echo "::warning::Skipping $FUZZ_NAME: ${REMAINING}s left before the next scheduled run"
       : > fuzz_output.log
+      echo "skipped=true" >> "$GITHUB_OUTPUT"
       exit 0
     fi
     MAX_TIME=$REMAINING
@@ -65,28 +66,16 @@ start_fuzzer() {
     timeout --signal=INT --kill-after=60 "$((budget + 480))" \
     "$GITHUB_WORKSPACE/fuzz-binaries/$FUZZ_TARGET" "$CORPUS_DIR" \
     "${FORK_FLAGS[@]}" "-max_total_time=$budget" "-rss_limit_mb=${RSS_LIMIT_MB:-2048}" \
-    -print_final_stats=1 "${FUZZ_FLAGS[@]}" \
+    -print_final_stats=1 -print_funcs=0 "${FUZZ_FLAGS[@]}" \
     -artifact_prefix="$ARTIFACTS/" \
     "$@" > >(tee -a fuzz_output.log) 2>&1 &
   FUZZ_PID=$!
 }
 
-# Fuzzer occasionally generates slow inputs (>10s execution for each).
-# Retain them in corpus but don't count in MAX_ERRORS.
 failing_inputs() {
   find "$ARTIFACTS" -type f \( -name "crash-*" -o -name "leak-*" -o -name "timeout-*" -o -name "oom-*" \)
 }
 
-signatures() {
-  {
-    grep -A1 "panicked at" fuzz_output.log | grep -v -e "panicked at" -e "^--$" | sed -E "s/[0-9]+/N/g"
-    failing_inputs | sed -E "s|.*/([a-z]+)-[^/]*$|\1|" | grep -v crash
-  } | sort -u | wc -l
-}
-
-MAX_ERRORS=20
-MAX_ARTIFACTS=400
-STOPPED=0
 : > fuzz_output.log
 start_fuzzer "$MAX_TIME"
 if [ "${SEED_MERGE_TIMEOUT:-0}" -gt 0 ]; then
@@ -99,19 +88,8 @@ if [ "${SEED_MERGE_TIMEOUT:-0}" -gt 0 ]; then
   fi
 fi
 
-while kill -0 "$FUZZ_PID" 2>/dev/null; do
-  if [ "$(signatures)" -gt "$MAX_ERRORS" ] || [ "$(failing_inputs | wc -l)" -gt "$MAX_ARTIFACTS" ]; then
-    echo "Found $(signatures) distinct errors in $(failing_inputs | wc -l) artifacts, stopping"
-    STOPPED=1
-    kill -INT -- "-$FUZZ_PID" || true
-    break
-  fi
-  sleep 5
-done
-
 FUZZ_STATUS=0
 wait "$FUZZ_PID" || FUZZ_STATUS=$?
-[ "$STOPPED" -eq 0 ] || FUZZ_STATUS=0
 
 find "$ARTIFACTS" -name "slow-unit-*" -printf "::error::Slow input %f\n"
 failing_inputs | sed "s|.*-|$CORPUS_DIR/|" | xargs -r rm -f
