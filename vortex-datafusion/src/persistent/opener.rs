@@ -53,24 +53,32 @@ use vortex::dtype::DType;
 use vortex::error::VortexError;
 use vortex::error::VortexExpect;
 use vortex::expr::Expression;
+use vortex::expr::ScalarFnExprExt;
 use vortex::expr::and_collect;
 use vortex::expr::lit;
+use vortex::expr::not;
 use vortex::expr::transform::replace;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
 use vortex::io::InstrumentedReadAt;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::LayoutReader;
+use vortex::layout::LayoutRef;
+use vortex::layout::layouts::indexed::Indexed;
 use vortex::layout::scan::metrics::ScanMetrics;
 use vortex::layout::scan::scan_builder::ScanBuilder;
+use vortex::layout::scan::split_by::SplitBy;
 use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
 use vortex::layout::scan::v2::partition_row_range;
 use vortex::layout::segments::SegmentSource;
 use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
+use vortex::scalar_fn::builtin::boolean::Boolean;
 use vortex::scalar_fn::builtin::compare::Compare;
+use vortex::scalar_fn::builtin::compare::CompareOptions;
 use vortex::scalar_fn::builtin::get_item::GetItem;
 use vortex::scalar_fn::builtin::literal::Literal;
+use vortex::scalar_fn::builtin::operators::BooleanOperator;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
 use vortex::scan::execution::driver::ChunkBudget;
 use vortex::scan::execution::driver::ScanDriver;
@@ -424,6 +432,7 @@ impl FileOpener for VortexOpener {
                     .iter()
                     .filter_map(|parts| parts.residual.clone()),
             );
+            let native_filters = simplify_tautological_conjuncts(&vxf, native_filters).await;
             let residual_filter = conjunction_opt(residual_filters);
             let native_filter = and_collect(native_filters)
                 .map(|filter| filter.bind(vxf.dtype())?.optimize_recursive())
@@ -489,8 +498,10 @@ impl FileOpener for VortexOpener {
 
             let stream_target_field = Field::new_struct("", stream_schema.fields().clone(), false);
             let residual_path = file.path().clone();
+            let has_indexed = layout_contains_indexed(vxf.footer().layout());
+            let use_v2 = scan_v2 && !has_indexed;
             let native_limit = limit
-                .filter(|_| scan_v2 && residual_filter.is_none())
+                .filter(|_| use_v2 && residual_filter.is_none())
                 .map(|limit| (limit, Arc::clone(&output_schema)));
             let map_batch = move |chunk| to_record_batch(chunk, &stream_target_field, &session);
             if let Some(filter) = &native_filter
@@ -499,7 +510,28 @@ impl FileOpener for VortexOpener {
                 return Ok(stream::empty().boxed());
             }
 
-            let stream = if scan_v2 {
+            // 0-column exact count fast path (e.g. `SELECT count(*) FROM t` or a query whose
+            // filters simplified away as file-level tautologies): answer directly from
+            // `vxf.row_count()` without creating splits or reading data segments.
+            if stream_schema.fields().is_empty()
+                && output_schema.fields().is_empty()
+                && native_filter.is_none()
+                && residual_filter.is_none()
+                && byte_range.is_none()
+                && limit.is_none()
+                && file.extensions.get::<VortexAccessPlan>().is_none()
+            {
+                if let Ok(row_count) = usize::try_from(vxf.row_count()) {
+                    let batch = RecordBatch::try_new_with_options(
+                        Arc::clone(&output_schema),
+                        vec![],
+                        &RecordBatchOptions::new().with_row_count(Some(row_count)),
+                    )?;
+                    return Ok(stream::once(ready(Ok(batch))).boxed());
+                }
+            }
+
+            let stream = if use_v2 {
                 let mut scan_file = vxf.scan_file();
                 scan_file.cache = Some(shared_scan_cache(&scan_caches, &file.object_meta));
                 let mut builder = V2ScanBuilder::new(vxf.session().clone(), scan_file)
@@ -537,7 +569,8 @@ impl FileOpener for VortexOpener {
                 Ok(driver.run_prepared(scan, map_batch))
             } else {
                 // Share V1 layout readers across partitions of the same file generation.
-                let layout_reader = shared_layout_reader(&layout_readers, &file.object_meta, &vxf)?;
+                let layout_reader =
+                    shared_layout_reader(&layout_readers, &file.object_meta, &vxf)?;
 
                 let mut scan_builder = ScanBuilder::new(vxf.session().clone(), layout_reader)
                     .with_projection(scan_projection)
@@ -550,6 +583,12 @@ impl FileOpener for VortexOpener {
                     && residual_filter.is_none()
                 {
                     scan_builder = scan_builder.with_limit(limit);
+                } else if has_indexed && byte_range.is_none() {
+                    // When scanning a full indexed file without a row limit, avoid fragmenting
+                    // splits on the unprojected indexed column's data chunks so companion columns
+                    // coalesce cleanly into single object-store reads.
+                    scan_builder = scan_builder
+                        .with_split_by(SplitBy::RowCount(2_097_152));
                 }
                 // In V1, 0 means use the default concurrency rather than clamping to 1; V2 also accepts zero.
                 if let Some(concurrency) = scan_concurrency.filter(|&concurrency| concurrency > 0) {
@@ -849,6 +888,74 @@ impl VortexOpener {
     }
 }
 
+/// Returns `true` if any layout node in `layout` is a `vortex.indexed` layout.
+pub(crate) fn layout_contains_indexed(layout: &LayoutRef) -> bool {
+    if layout.is::<Indexed>() {
+        return true;
+    }
+    layout
+        .children()
+        .is_ok_and(|children| children.iter().any(layout_contains_indexed))
+}
+
+/// Flattens any nested `Boolean(And)` expressions into atomic conjuncts.
+fn flatten_and_conjuncts(expr: Expression, out: &mut Vec<Expression>) {
+    if expr.as_opt::<Boolean>() == Some(&BooleanOperator::And) {
+        for child in expr.children().iter() {
+            flatten_and_conjuncts(child.clone(), out);
+        }
+    } else {
+        out.push(expr);
+    }
+}
+
+/// Negates an expression in a form that Vortex's file-level pruning predicate can evaluate directly.
+fn negate_for_pruning(expr: &Expression) -> Expression {
+    if let Some(opts) = expr.as_opt::<Compare>()
+        && expr.children().len() == 2
+    {
+        let inv_op = opts.operator().inverse();
+        let inv_opts = CompareOptions::new(inv_op, opts.compare_mode());
+        return ScalarFnExprExt::new_expr(
+            &Compare,
+            inv_opts,
+            [expr.child(0).clone(), expr.child(1).clone()],
+        );
+    }
+    not(expr.clone())
+}
+
+/// Drops non-nullable conjuncts that are provably tautologically `true` across the entire file
+/// (i.e. `NOT(conjunct)` is pruned by the file's whole-column statistics).
+pub(crate) async fn simplify_tautological_conjuncts(
+    vxf: &VortexFile,
+    filters: Vec<Expression>,
+) -> Vec<Expression> {
+    let mut flat = Vec::with_capacity(filters.len());
+    for f in filters {
+        flatten_and_conjuncts(f, &mut flat);
+    }
+    let mut kept = Vec::with_capacity(flat.len());
+    for expr in flat {
+        let is_tautology = match expr.clone().bind(vxf.dtype()) {
+            Ok(bound) if !bound.dtype().is_nullable() => {
+                match negate_for_pruning(&expr)
+                    .bind(vxf.dtype())
+                    .and_then(|e| e.optimize_recursive())
+                {
+                    Ok(negated) => vxf.can_prune_bound_async(&negated).await.unwrap_or(false),
+                    Err(_) => false,
+                }
+            }
+            _ => false,
+        };
+        if !is_tautology {
+            kept.push(expr);
+        }
+    }
+    kept
+}
+
 /// A file's natural split boundaries plus the precomputed byte each split is assigned to,
 /// enabling [`split_aligned_row_range`] to translate a DataFusion byte range into row
 /// boundaries with a binary search instead of re-projecting every split per partition.
@@ -1136,22 +1243,31 @@ mod tests {
     use object_store::prefix::PrefixStore;
     use rstest::rstest;
     use vortex::VortexSessionDefault;
+    use vortex::array::IntoArray;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::StructArray as VortexStructArray;
     use vortex::array::optimizer::kernels::ArrayKernelsExt;
     use vortex::buffer::Buffer;
     use vortex::dtype::Nullability;
     use vortex::dtype::PType;
     use vortex::dtype::StructFields;
+    use vortex::editions::EditionSessionExt;
+    use vortex::editions::UNSTABLE;
+    use vortex::expr::and;
     use vortex::expr::byte_length;
     use vortex::expr::eq;
     use vortex::expr::fill_null;
     use vortex::expr::get_item;
     use vortex::expr::gt;
+    use vortex::expr::gt_eq;
     use vortex::expr::lit as vx_lit;
     use vortex::expr::lower;
+    use vortex::expr::lt_eq;
     use vortex::expr::pack;
     use vortex::expr::root;
     use vortex::file::Footer;
     use vortex::file::WriteOptionsSessionExt;
+    use vortex::file::WriteStrategyBuilder;
     use vortex::io::VortexReadAt;
     use vortex::io::VortexWrite;
     use vortex::io::object_store::ObjectStoreWrite;
@@ -3684,7 +3800,12 @@ mod tests {
         let session_ctx = TestSessionContext::default().session;
         let format = crate::VortexFormat::new(session.clone());
         let table_stats = format
-            .infer_stats(&session_ctx.state(), &store, Arc::clone(&file_schema), &meta)
+            .infer_stats(
+                &session_ctx.state(),
+                &store,
+                Arc::clone(&file_schema),
+                &meta,
+            )
             .await?;
         assert_eq!(table_stats.num_rows, Precision::Exact(4));
         assert_eq!(
@@ -3840,6 +3961,117 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .expect("Int64Array");
         assert_eq!(ts_col.value(0), 250);
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_tautology_elimination_zero_col_count_and_v1_stats(
+        #[values(false, true)] scan_v2: bool,
+    ) -> anyhow::Result<()> {
+        let session = VortexSession::default().with_tokio();
+        session.enable_edition(UNSTABLE)?;
+        let ts = PrimitiveArray::from_iter([100i64, 200, 300, 400]).into_array();
+        let opt_val =
+            PrimitiveArray::from_option_iter([Some(10i64), None, Some(20), Some(30)]).into_array();
+        let array =
+            VortexStructArray::from_fields(&[("ts", ts), ("opt_val", opt_val)])?.into_array();
+
+        let strategy = WriteStrategyBuilder::from_session(&session)
+            .with_row_block_size(2)
+            .with_file_stats_zone_maps()
+            .build();
+        let mut buf = Vec::new();
+        session
+            .write_options()
+            .with_strategy(strategy)
+            .exclude_legacy_statistics()
+            .write(&mut buf, array.to_array_stream())
+            .await?;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let file_path = Path::from("tautology_stats.vortex");
+        store.put(&file_path, buf.into()).await?;
+        let meta = store.head(&file_path).await?;
+        let file = PartitionedFile::from(meta);
+
+        let file_schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("opt_val", DataType::Int64, true),
+        ]));
+        let table_schema = TableSchema::from(Arc::clone(&file_schema));
+
+        let mut opener = make_opener(Arc::clone(&store), table_schema, None);
+        opener.session = session;
+        opener.scan_v2 = scan_v2;
+        opener.projection_pushdown = false;
+        opener.projection = ProjectionExprs::new(vec![ProjectionExpr::new(
+            logical2physical(&col("ts"), &file_schema),
+            "ts",
+        )]);
+
+        // `projected_column_stats` works for plain `Column` projections even when `scan_v2 = false`
+        // and `projection_pushdown = false`.
+        let (rows, stats) = opener
+            .projected_column_stats(&file, 0)
+            .await?
+            .expect("plain column stats should resolve on V1 and with projection_pushdown=false");
+        assert_eq!(rows, 4);
+        assert_eq!(
+            stats.min_value,
+            Precision::Exact(ScalarValue::Int64(Some(100)))
+        );
+        assert_eq!(
+            stats.max_value,
+            Precision::Exact(ScalarValue::Int64(Some(400)))
+        );
+
+        // `simplify_tautological_conjuncts` drops non-nullable range predicates satisfied by the
+        // entire file, while keeping selective predicates and nullable column predicates.
+        let vxf = opener.open_vortex_file(&file).await?;
+        let tautology_and_selective = vec![
+            and(
+                gt_eq(get_item("ts", root()), vx_lit(50i64)),
+                lt_eq(get_item("ts", root()), vx_lit(500i64)),
+            ),
+            gt_eq(get_item("ts", root()), vx_lit(250i64)),
+            gt_eq(get_item("opt_val", root()), vx_lit(0i64)),
+        ];
+        let simplified = simplify_tautological_conjuncts(&vxf, tautology_and_selective).await;
+        assert_eq!(
+            simplified.len(),
+            2,
+            "both non-nullable tautological bounds should be dropped, keeping selective + nullable"
+        );
+
+        // 0-column exact count fast path with all-tautological filter returns 4 rows directly.
+        opener.projection = ProjectionExprs::new(vec![]);
+        opener.filter = Some(logical2physical(
+            &col("ts")
+                .gt_eq(lit(100i64))
+                .and(col("ts").lt_eq(lit(400i64))),
+            &file_schema,
+        ));
+        let batches = opener
+            .open(file.clone())?
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_columns(), 0);
+        assert_eq!(batches[0].num_rows(), 4);
+
+        // Whole-file pruning works on both V1 and V2 scans.
+        opener.filter = Some(logical2physical(&col("ts").gt(lit(999i64)), &file_schema));
+        let pruned_batches = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
+        assert_eq!(
+            pruned_batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            0
+        );
 
         Ok(())
     }
