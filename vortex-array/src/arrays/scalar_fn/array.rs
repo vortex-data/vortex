@@ -16,6 +16,7 @@ use crate::array::Array;
 use crate::array::ArrayData;
 use crate::array::ArrayDataRef;
 use crate::array::ArrayParts;
+use crate::array::ArrayView;
 use crate::array::TypedArrayRef;
 use crate::arrays::ScalarFn;
 use crate::dtype::DType;
@@ -91,6 +92,22 @@ pub trait ScalarFnArrayExt: TypedArrayRef<ScalarFn> {
     }
 }
 impl<T: TypedArrayRef<ScalarFn>> ScalarFnArrayExt for T {}
+
+impl ArrayRef {
+    /// Checks scalar functions anywhere in the array, including inside chunks and validity.
+    pub(crate) fn all_scalar_fns(
+        &self,
+        predicate: impl Fn(&ArrayView<'_, ScalarFn>) -> bool + Copy,
+    ) -> bool {
+        if let Some(node) = self.as_opt::<ScalarFn>()
+            && !predicate(&node)
+        {
+            return false;
+        }
+        self.children_iter()
+            .all(|child| child.all_scalar_fns(predicate))
+    }
+}
 
 impl Array<ScalarFn> {
     /// Create a new ScalarFnArray from a scalar function and its children.

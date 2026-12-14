@@ -128,6 +128,8 @@ mod tests {
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::dtype::DType;
@@ -202,6 +204,23 @@ mod tests {
             ExpectedOutcome::Error,
             &mut SESSION.create_execution_ctx(),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn is_not_null_preserves_date_overflow_after_chunk_pushdown() -> VortexResult<()> {
+        let dtype = Timestamp::new(TimeUnit::Seconds, Nullability::NonNullable).erased();
+        let first = ExtensionArray::try_new(dtype.clone(), buffer![0i64].into_array())?;
+        let second = ExtensionArray::try_new(dtype.clone(), buffer![i64::MAX].into_array())?;
+        let input = ChunkedArray::try_new(
+            [first.into_array(), second.into_array()],
+            DType::Extension(dtype),
+        )?
+        .into_array();
+        let check = is_not_null(timestamp_to_date(root())).bind(input.dtype())?;
+        let result = input.apply_bound(&check)?;
+        let ctx = &mut SESSION.create_execution_ctx();
+        assert!(result.execute::<BoolArray>(ctx).is_err());
         Ok(())
     }
 

@@ -87,6 +87,13 @@ impl Expression {
         }
     }
 
+    /// Whether every scalar function in this expression is infallible.
+    pub fn is_infallible(&self) -> bool {
+        self.as_scalar()
+            .is_none_or(|scalar_fn| scalar_fn.signature().is_infallible())
+            && self.children().iter().all(Self::is_infallible)
+    }
+
     /// Whether this expression's scalar fn is of the given vtable type.
     pub fn is<V: ScalarFnVTable>(&self) -> bool {
         self.as_scalar().is_some_and(|sf| sf.is::<V>())

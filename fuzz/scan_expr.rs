@@ -111,7 +111,8 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
             let result = assert_array_eq(expected, actual, 0, &mut ctx);
             result.err().map(|error| format!("{name}: {error}"))
         };
-        let infallible = is_infallible(&projection) && filter.as_ref().is_none_or(is_infallible);
+        let infallible = projection.is_infallible()
+            && filter.as_ref().is_none_or(BoundExpression::is_infallible);
 
         let against = match (&expected, &plain) {
             (Ok(expected), Ok(plain)) => differs("array against scan", expected, plain),
@@ -176,17 +177,6 @@ fn filter(expressions: &[BoundExpression]) -> Option<BoundExpression> {
             !optimized.is_ok_and(|optimized| optimized.is::<Literal>())
         });
     filter.cloned()
-}
-
-fn is_infallible(expr: &BoundExpression) -> bool {
-    match expr {
-        BoundExpression::Root { .. } => true,
-        BoundExpression::Scalar {
-            scalar_fn,
-            children,
-            ..
-        } => scalar_fn.signature().is_infallible() && children.iter().all(is_infallible),
-    }
 }
 
 const SCANS: usize = 16;

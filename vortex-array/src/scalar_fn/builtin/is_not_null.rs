@@ -11,9 +11,9 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::ArrayRef;
-use crate::Columnar;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::RecursiveCanonical;
 use crate::arrays::ScalarFnArray;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
@@ -35,21 +35,15 @@ use crate::scalar_fn::display::ExprDisplay;
 use crate::scalar_fn::is_not_null_node;
 use crate::validity::Validity;
 
-fn has_fallible_scalar_fn<T: ReduceNode>(node: &T) -> bool {
-    let Some(scalar_fn) = node.scalar_fn() else {
-        return false;
-    };
-    !scalar_fn.signature().is_infallible()
-        || (0..node.child_count()).any(|i| has_fallible_scalar_fn(&node.child(i)))
-}
-
 /// Returns the input validity for `is_null` and `is_not_null`, evaluating fallible inputs
 /// first so that reading validity alone cannot hide an error.
 pub fn null_check_validity(input: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Validity> {
-    if has_fallible_scalar_fn(&ArrayReduceNode::new(&input)) {
-        return input.execute::<Columnar>(ctx)?.into_array().validity();
+    if ArrayReduceNode::new(&input).is_infallible() {
+        return input.validity();
     }
-    input.validity()
+    // Even canonical arrays can have lazy children, e.g. a cast in a struct field.
+    let executed = input.execute::<RecursiveCanonical>(ctx)?;
+    executed.0.into_array().validity()
 }
 
 /// Reduces a null check over `node`'s only child: `is_null` when `is_null` is set, and
@@ -81,7 +75,7 @@ pub fn reduce_null_check<T: ReduceNode>(
 ) -> VortexResult<Option<T>> {
     let child = node.child(0);
     // The dtype and symbolic validity describe the result only when evaluation succeeds.
-    if has_fallible_scalar_fn(&child) {
+    if !child.is_infallible() {
         return Ok(None);
     }
     if !child.node_dtype()?.is_nullable() {

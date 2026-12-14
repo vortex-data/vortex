@@ -22,6 +22,7 @@ use crate::IntoArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
+use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::dtype::DType;
 use crate::dtype::FieldName;
 use crate::executor::DonePredicate;
@@ -371,6 +372,11 @@ pub trait ReduceNode: Clone {
     /// Return this node's scalar function if it is indeed a scalar fn.
     fn scalar_fn(&self) -> Option<&ScalarFnRef>;
 
+    /// Whether all scalar functions in this subtree are known to be infallible.
+    fn is_infallible(&self) -> bool {
+        false
+    }
+
     /// Descend to the child of this node.
     fn child(&self, idx: usize) -> Self;
 
@@ -433,6 +439,10 @@ impl ReduceNode for ExpressionReduceNode<'_> {
 
     fn scalar_fn(&self) -> Option<&ScalarFnRef> {
         self.expression.as_scalar()
+    }
+
+    fn is_infallible(&self) -> bool {
+        self.expression.is_infallible()
     }
 
     fn child(&self, idx: usize) -> Self {
@@ -513,6 +523,11 @@ impl ReduceNode for ArrayReduceNode<'_> {
         self.array
             .as_opt::<ScalarFn>()
             .map(|a| a.data().scalar_fn())
+    }
+
+    fn is_infallible(&self) -> bool {
+        self.array
+            .all_scalar_fns(|node| node.scalar_fn().signature().is_infallible())
     }
 
     fn child(&self, idx: usize) -> Self {

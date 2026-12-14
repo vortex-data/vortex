@@ -375,6 +375,14 @@ impl BoundExpression {
         self.as_scalar().is_some_and(ScalarFnRef::is::<V>)
     }
 
+    /// Whether every scalar function in this expression is infallible.
+    pub fn is_infallible(&self) -> bool {
+        !self.any_node(|node| {
+            node.as_scalar()
+                .is_some_and(|scalar_fn| !scalar_fn.signature().is_infallible())
+        })
+    }
+
     /// Return whether this expression tree contains a node using the given scalar-function vtable.
     pub fn contains<V: ScalarFnVTable>(&self) -> VortexResult<bool> {
         Ok(self.any_node(|node| node.is::<V>()))
