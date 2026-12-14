@@ -251,3 +251,40 @@ DuckDB native 21.5x. PolarSignals SQL uses `arrow_cast`, so it does not run on D
 `lance-bench` lacks `list_sum` and lambdas. Needs `PROTOC=/data/tools/protoc/bin/protoc`,
 `BINDGEN_EXTRA_CLANG_ARGS=-I/usr/lib/gcc/aarch64-linux-gnu/15/include` to build and
 `/data/tools/duckdb` on `PATH` to generate DuckDB data.
+
+## E2: offsets-first `ListPack` on the pipeline engine
+
+First V2 scan of the list layout on current `develop`. `ListPack::compile` joins the offsets
+(rows `r..r+n+1`, trimmed to the selected span) and the validity behind a `ListSource`
+(`vortex-scan/src/plan/builtins/list_pack/execute.rs`). Once the offsets close, the source builds
+a nested `pipeline::Scan` of the elements plan over exactly the element rows the selected lists
+hold, with the exact element mask, and forwards that scan's reads as its own
+(`Turn::Read` -> `cx.request_read`, `cx.take_segment` -> `scan.deliver`). No engine change, no
+format change, and nesting recurses for free: an inner `ListPack` runs the same way inside the
+nested scan. Cost: one dependent read round per nesting level, and no element segment is known
+at compile time (so nothing is announced or prefetched for elements).
+
+All three suites run. NVMe, ratio to V1 list (geomean): PolarSignals 1.02x (V2 flat 1.01x),
+StatPopGen 1.92x (V2 flat 1.87x), listbench SF 10 1.20x (V2 flat 1.19x). So V2 list is about
+V2 flat: the list code is not what separates V2 from V1 here.
+
+## E3: chunk size (StatPopGen, NVMe, V2 list)
+
+A non-identity projection runs in `MAX_ROWS_PER_CHUNK` = 65,536-row chunks whatever the rows
+weigh. StatPopGen has 100,000 rows of about 3,000-element lists: two chunks on 32 cores.
+`VORTEX_SCAN_CHUNK_ROWS` (experiment knob in `prepare.rs`) overrides it:
+
+| chunk rows | 65,536 (default) | 8,192 | 2,048 | 512   | 128   |
+| ---------- | ---------------- | ----- | ----- | ----- | ----- |
+| geomean    | 1.92x            | 1.94x | 1.34x | 1.20x | 1.21x |
+
+At 512 rows q02-q08 are within 5% of V1 list either way. What is left: q01
+(`array_length ... LIMIT 1`, 2.7x: needs lengths from offsets alone, and limit), q09 (1.5x) and
+q10 (1.8x). 8,192 behaving like 65,536 is unexplained.
+
+Conclusion: chunks must be sized by what the projection reads, and a list's elements per row
+(`elements.row_count / row_count`, free from the layout) is the missing input.
+
+Next: (a) `list_length` / `is_null` pushdown through `ListPack`; (b) chunk sizing from the plan;
+(c) request rounds on simulated S3 and the element index; (d) PolarSignals q00 (3.3x on V2,
+flat and list alike) and StatPopGen q09/q10; (e) `LIMIT`.

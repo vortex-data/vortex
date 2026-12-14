@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+pub(crate) mod execute;
+
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::EmptyMetadata;
@@ -10,7 +13,14 @@ use vortex_array::dtype::Nullability;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+use vortex_mask::Mask;
 use vortex_session::registry::CachedId;
+
+use self::execute::ListSource;
+use crate::execution::operators::UNBOUNDED;
+use crate::plan::pipeline::Chain;
+use crate::plan::pipeline::Compiler;
+use crate::plan::selection::selected_slice;
 
 use crate::plan::Plan;
 use crate::plan::PlanId;
@@ -121,6 +131,43 @@ impl PlanVTable for ListPack {
             VALIDITY => Cow::Borrowed("validity"),
             _ => Cow::Owned(format!("slot[{slot}]")),
         }
+    }
+
+    fn compile(
+        plan: &Plan<Self>,
+        rows: Range<u64>,
+        mask: &Mask,
+        compiler: &mut Compiler<'_>,
+    ) -> VortexResult<Option<Chain>> {
+        // Only the offsets from the first selected list to the last are needed.
+        let Some((span, mask)) = selected_slice(mask, 0..mask.len()) else {
+            return Ok(None);
+        };
+        let rows = rows.start + span.start as u64..rows.start + span.end as u64;
+        let offsets = plan.offsets()?;
+        let offset_rows = rows.start..rows.end + 1;
+        let Some(offsets_chain) =
+            compiler.compile(&offsets, offset_rows, &Mask::new_true(mask.len() + 1))?
+        else {
+            vortex_bail!("ListPack offsets compiled to nothing");
+        };
+        let mut chains = vec![offsets_chain];
+        let validity = plan.validity()?;
+        if let Some(validity) = &validity {
+            let Some(chain) = compiler.compile(validity, rows, &mask)? else {
+                vortex_bail!("ListPack validity compiled to nothing");
+            };
+            chains.push(chain);
+        }
+        let source = ListSource::new(
+            plan.elements()?,
+            offsets.dtype().clone(),
+            validity.is_some(),
+            mask,
+            compiler.values().clone(),
+            compiler.row_offset(),
+        );
+        Ok(Some(compiler.join_with(chains, |_| UNBOUNDED, source)))
     }
 }
 

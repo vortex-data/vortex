@@ -184,6 +184,11 @@ impl ScanBuilder {
         } else {
             MAX_ROWS_PER_CHUNK
         };
+        // Experiment knob (experiments/list-v2): override the chunk size.
+        let chunk_rows = std::env::var("VORTEX_SCAN_CHUNK_ROWS")
+            .ok()
+            .and_then(|rows| rows.parse().ok())
+            .unwrap_or(chunk_rows);
         let values = cache.values();
         Ok(PreparedScan {
             session: self.session,
