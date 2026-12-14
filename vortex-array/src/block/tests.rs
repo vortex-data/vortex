@@ -560,9 +560,9 @@ block_op 0 in_place i32->i32 output -> output
 block_op 1 in_place i32->i32 output -> output
 block_op 2 in_place i32->f32 output -> output"
     );
-    let expected = PrimitiveArray::from_option_iter((0..len).map(|r| {
-        (!r.is_multiple_of(13) && !r.is_multiple_of(7)).then_some((r + 1) as f32)
-    }));
+    let expected = PrimitiveArray::from_option_iter(
+        (0..len).map(|r| (!r.is_multiple_of(13) && !r.is_multiple_of(7)).then_some((r + 1) as f32)),
+    );
     assert_arrays_eq!(output, expected, &mut ctx());
     Ok(())
 }
