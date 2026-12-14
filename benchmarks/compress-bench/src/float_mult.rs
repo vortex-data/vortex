@@ -129,7 +129,7 @@ pub fn run(path: &Path, name: &str) -> anyhow::Result<()> {
     let builder = || BtrBlocksCompressorBuilder::from_session(&SESSION).unrestricted();
     let compressors = [builder().without_float_mult().build(), builder().build()];
     let mut ctx = SESSION.create_execution_ctx();
-    if name == "airquality" {
+    if name == "taxi" {
         let mut control = Totals::default();
         let scale = 1.0_f64 / 53.0;
         for n in 0..16 {
