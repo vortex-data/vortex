@@ -203,7 +203,12 @@ fn try_nested_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexRes
         return canonical_is_constant(&canonical.into(), ctx).map(Some);
     }
 
-    Ok(None)
+    // No `IsConstant` kernel is registered for this encoding (for example, `Slice` or `Filter`);
+    // resolve to `Columnar` so we still avoid materializing row 0 as a `Scalar`.
+    match array.clone().execute::<Columnar>(ctx)? {
+        Columnar::Constant(_) => Ok(Some(true)),
+        Columnar::Canonical(canonical) => canonical_is_constant(&canonical, ctx).map(Some),
+    }
 }
 
 /// Checks whether a non-empty chunked array has equal values across every non-empty chunk without
@@ -622,6 +627,7 @@ mod tests {
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::ExtensionArray;
+    use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::ListViewArray;
     use vortex_array::arrays::PrimitiveArray;
@@ -646,11 +652,13 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
+    use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
     use crate::is_constant::IsConstant;
     use crate::is_constant::IsConstantPartial;
     use crate::is_constant::is_constant;
+    use crate::is_constant::try_nested_is_constant;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -1168,6 +1176,98 @@ mod tests {
             .set(Stat::Max, Precision::Exact(one_value));
 
         assert!(!is_constant(&chunked, &mut ctx)?);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_is_constant_handles_chunked_dict_runend_and_wrappers() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let equal_fsl = FixedSizeListArray::try_new(
+            buffer![1i32, 2, 1, 2].into_array(),
+            2,
+            Validity::NonNullable,
+            2,
+        )?
+        .into_array();
+        let diff_fsl = FixedSizeListArray::try_new(
+            buffer![1i32, 2, 3, 4].into_array(),
+            2,
+            Validity::NonNullable,
+            2,
+        )?
+        .into_array();
+
+        // Chunked nested arrays.
+        let chunked_same = ChunkedArray::try_new(
+            vec![equal_fsl.clone(), equal_fsl.clone()],
+            equal_fsl.dtype().clone(),
+        )?
+        .into_array();
+        let chunked_diff = ChunkedArray::try_new(
+            vec![equal_fsl.clone(), diff_fsl.slice(1..2)?],
+            equal_fsl.dtype().clone(),
+        )?
+        .into_array();
+        assert_eq!(try_nested_is_constant(&chunked_same, &mut ctx)?, Some(true));
+        assert_eq!(
+            try_nested_is_constant(&chunked_diff, &mut ctx)?,
+            Some(false)
+        );
+
+        // Dict with unreferenced values exercises the recursive `Filter` path in `dict_is_constant`.
+        let dict_values = FixedSizeListArray::try_new(
+            buffer![1i32, 2, 1, 2, 9, 9].into_array(),
+            2,
+            Validity::NonNullable,
+            3,
+        )?
+        .into_array();
+        let dict_const =
+            DictArray::try_new(buffer![0u32, 1, 0].into_array(), dict_values.clone())?.into_array();
+        let dict_non_const =
+            DictArray::try_new(buffer![0u32, 2].into_array(), dict_values)?.into_array();
+        assert_eq!(try_nested_is_constant(&dict_const, &mut ctx)?, Some(true));
+        assert_eq!(
+            try_nested_is_constant(&dict_non_const, &mut ctx)?,
+            Some(false)
+        );
+
+        // Sliced multi-run RunEnd exercises the recursive `Slice` path in `run_end_is_constant`.
+        let runend_values = FixedSizeListArray::try_new(
+            buffer![9i32, 9, 1, 2, 1, 2].into_array(),
+            2,
+            Validity::NonNullable,
+            3,
+        )?
+        .into_array();
+        let runend = RunEnd::try_new(buffer![2u32, 4, 6].into_array(), runend_values, &mut ctx)?
+            .into_array();
+        let sliced_const_runend = runend.slice(2..6)?;
+        assert_eq!(
+            try_nested_is_constant(&sliced_const_runend, &mut ctx)?,
+            Some(true)
+        );
+        assert_eq!(try_nested_is_constant(&runend, &mut ctx)?, Some(false));
+
+        // Direct `Slice` and `Filter` wrappers stay on the scalar-free nested path.
+        let filtered_const = FixedSizeListArray::try_new(
+            buffer![1i32, 2, 9, 9, 1, 2].into_array(),
+            2,
+            Validity::NonNullable,
+            3,
+        )?
+        .into_array()
+        .filter(Mask::from_iter([true, false, true]))?;
+        assert_eq!(
+            try_nested_is_constant(&filtered_const, &mut ctx)?,
+            Some(true)
+        );
+        let sliced_non_const = diff_fsl.slice(0..2)?;
+        assert_eq!(
+            try_nested_is_constant(&sliced_non_const, &mut ctx)?,
+            Some(false)
+        );
+
         Ok(())
     }
 }

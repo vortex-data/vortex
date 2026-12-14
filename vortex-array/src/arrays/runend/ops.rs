@@ -107,16 +107,22 @@ mod tests {
     use std::sync::LazyLock;
 
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use crate::ArrayRef;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::Constant;
+    use crate::arrays::FixedSizeList;
+    use crate::arrays::FixedSizeListArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::runend::RunEnd;
     use crate::assert_arrays_eq;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
+    use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -284,5 +290,48 @@ mod tests {
         assert_eq!(slice7.len(), 4);
         let expected = PrimitiveArray::from_iter(vec![4i32, 4, 4, 2]).into_array();
         assert_arrays_eq!(slice7, expected, &mut ctx);
+    }
+
+    #[test]
+    fn slice_single_run_nested_avoids_constant_array() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = FixedSizeListArray::try_new(
+            buffer![1i32, 2, 3, 4].into_array(),
+            2,
+            Validity::NonNullable,
+            2,
+        )?
+        .into_array();
+        let arr = RunEnd::try_new(buffer![3u32, 6].into_array(), values, &mut ctx)?.into_array();
+
+        let multi = arr.slice(0..2)?.execute::<ArrayRef>(&mut ctx)?;
+        assert!(!multi.is::<Constant>());
+        assert_arrays_eq!(
+            multi,
+            FixedSizeListArray::try_new(
+                buffer![1i32, 2, 1, 2].into_array(),
+                2,
+                Validity::NonNullable,
+                2,
+            )?
+            .into_array(),
+            &mut ctx
+        );
+
+        let single = arr.slice(3..4)?.execute::<ArrayRef>(&mut ctx)?;
+        assert!(single.is::<FixedSizeList>());
+        assert_arrays_eq!(
+            single,
+            FixedSizeListArray::try_new(
+                buffer![3i32, 4].into_array(),
+                2,
+                Validity::NonNullable,
+                1
+            )?
+            .into_array(),
+            &mut ctx
+        );
+
+        Ok(())
     }
 }

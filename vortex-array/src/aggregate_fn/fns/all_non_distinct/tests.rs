@@ -1451,3 +1451,36 @@ fn test_variant_repeated_field_names_and_extension_storage() -> VortexResult<()>
     assert!(!accumulate_all_non_distinct(&[canon_distinct])?);
     Ok(())
 }
+
+#[test]
+fn single_row_list_view_compares_only_referenced_slice() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let lhs = ListViewArray::try_new(
+        buffer![99i32, 1, 2, 88].into_array(),
+        buffer![1u32].into_array(),
+        buffer![2u32].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    let rhs_equal = ListViewArray::try_new(
+        buffer![77i32, 66, 1, 2].into_array(),
+        buffer![2u32].into_array(),
+        buffer![2u32].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    let rhs_diff = ListViewArray::try_new(
+        buffer![1i32, 3].into_array(),
+        buffer![0u32].into_array(),
+        buffer![2u32].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+
+    assert!(all_non_distinct(&lhs, &rhs_equal, &mut ctx)?);
+    assert!(!all_non_distinct(&lhs, &rhs_diff, &mut ctx)?);
+    Ok(())
+}
