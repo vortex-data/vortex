@@ -143,8 +143,13 @@ impl OutputBlockSource for Counter {
         &mut self,
         rows: Range<usize>,
         mut output: BlockOut<'a>,
-        _validity: &mut BlockValidity<'_>,
+        validity: &mut BlockValidity<'_>,
     ) -> VortexResult<Written<'a>> {
+        // A direct fill can read the last row even when it spans several blocks.
+        assert_eq!(
+            validity.is_valid(rows.len() - 1),
+            self.validity.value(rows.end - 1)
+        );
         self.fills.lock().push(rows.clone());
         self.outputs.lock().push(rows.clone());
         let values = rows.map(i32::try_from).collect::<Result<Vec<_>, _>>()?;
@@ -525,16 +530,14 @@ fn patches_set_values_and_validity() -> VortexResult<()> {
     Ok(())
 }
 
-/// A source whose `output_block_len` is a multiple of `BLOCK_LEN` writes full native chunks
-/// directly into the contiguous output buffer while downstream in-place ops run in `BLOCK_LEN`
-/// sub-blocks, preserving both value transforms and validity edits.
+/// A sliced source fills native chunks while ops edit validity one block at a time.
 #[test]
-fn large_output_block_len_subblocks_in_place_ops() -> VortexResult<()> {
+fn direct_output_preserves_validity_across_blocks() -> VortexResult<()> {
     let len = 9_000;
     let offset = 17;
     let chunk_len = 4 * BLOCK_LEN;
-    let (source, fills, outputs) =
-        counter_with_output_len(Mask::new_true(len), offset, chunk_len, true);
+    let mask = Mask::from_buffer(BitBuffer::collect_bool(len, |i| !i.is_multiple_of(13)));
+    let (source, fills, outputs) = counter_with_output_len(mask, offset, chunk_len, true);
     let ops: Vec<(Box<dyn BlockOp>, PType)> = vec![
         (add::<i32>(true), PType::I32),
         (Box::new(NullEvery(7)), PType::I32),
@@ -557,9 +560,19 @@ block_op 0 in_place i32->i32 output -> output
 block_op 1 in_place i32->i32 output -> output
 block_op 2 in_place i32->f32 output -> output"
     );
-    let expected = PrimitiveArray::from_option_iter(
-        (0..len).map(|r| (!r.is_multiple_of(7)).then_some((r + 1) as f32)),
-    );
+    let expected = PrimitiveArray::from_option_iter((0..len).map(|r| {
+        (!r.is_multiple_of(13) && !r.is_multiple_of(7)).then_some((r + 1) as f32)
+    }));
     assert_arrays_eq!(output, expected, &mut ctx());
     Ok(())
+}
+
+#[test]
+fn direct_output_rejects_invalid_chunk_lengths() {
+    for chunk_len in [0, BLOCK_LEN + 1] {
+        let (source, fills, _) = counter_with_output_len(Mask::new_true(1), 0, chunk_len, true);
+        let result = run(program(source, 1, vec![]), Nullability::NonNullable);
+        assert!(result.is_err_and(|err| err.to_string().contains("BlockSource::output_block_len")));
+        assert!(fills.lock().is_empty());
+    }
 }

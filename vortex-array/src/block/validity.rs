@@ -55,6 +55,10 @@ impl<'a> BlockValidity<'a> {
 
     /// The block's validity as words to edit, bit `i` of the result being row `i`. Bits past the
     /// block's rows are ignored.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a source tries to edit validity for more than one block at once.
     #[inline]
     pub fn words_mut(&mut self) -> &mut [u64] {
         let (source, start, len) = (self.source, self.start, self.len);
@@ -67,6 +71,7 @@ impl<'a> BlockValidity<'a> {
 
 /// The validity of rows `start..start + len` of `mask` as block words.
 fn source_words(mask: &Mask, start: usize, len: usize) -> [u64; WORDS] {
+    assert!(len <= BLOCK_LEN, "multi-block source validity is read-only");
     let mut words = [0; WORDS];
     match mask {
         Mask::AllTrue(_) => words.fill(u64::MAX),
