@@ -107,16 +107,6 @@ pub fn initialize(session: &VortexSession) {
         Some(is_sorted::IsSorted.id()),
         &dict::is_sorted::DictIsSortedKernel,
     );
-    aggregate_fns.register_aggregate_kernel(
-        Dict.id(),
-        Some(sum::Sum.id()),
-        &dict::sum::DictSumKernel,
-    );
-    aggregate_fns.register_aggregate_kernel(
-        Dict.id(),
-        Some(sum_v2::SumV2.id()),
-        &dict::sum::DictSumKernel,
-    );
 
     aggregate_fns.register_aggregate_kernel(
         RunEnd.id(),

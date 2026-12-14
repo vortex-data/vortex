@@ -379,6 +379,10 @@ def _try_elementwise(ufunc: numpy.ufunc, inputs: tuple[Any, ...]) -> ndarray | N
         return ndarray(_compute.numeric(_operand(lhs, result_dtype), _operand(rhs, result_dtype), op))
 
     if ufunc in _COMPARE_UFUNCS:
+        if any(x.vortex.dtype.is_nullable() for x in arrays):
+            # Nulls decompress to NaN, which NumPy compares as unequal to everything rather than
+            # propagating like a Vortex null.
+            return None
         op = _COMPARE_UFUNCS[ufunc]
         # Compare against a scalar in the array's own dtype when that is exact, so that the
         # comparison reaches the encoding's kernel without a cast.

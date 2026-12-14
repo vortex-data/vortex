@@ -26,7 +26,7 @@ use vortex_mask::Mask;
 use vortex_mask::MaskValues;
 
 /// Return `None` if the run's product or the accumulated sum exceeds `u64`.
-pub(crate) fn add_unsigned_run<T: AsPrimitive<u64>>(sum: u64, value: T, len: usize) -> Option<u64> {
+pub(super) fn add_unsigned_run<T: AsPrimitive<u64>>(sum: u64, value: T, len: usize) -> Option<u64> {
     value
         .as_()
         .checked_mul(len as u64)
@@ -34,7 +34,7 @@ pub(crate) fn add_unsigned_run<T: AsPrimitive<u64>>(sum: u64, value: T, len: usi
 }
 
 /// Widen the product and addition to `i128` before checking whether the result fits in `i64`.
-pub(crate) fn add_signed_run<T: AsPrimitive<i64>>(sum: i64, value: T, len: usize) -> Option<i64> {
+pub(super) fn add_signed_run<T: AsPrimitive<i64>>(sum: i64, value: T, len: usize) -> Option<i64> {
     let product = i128::from(value.as_()) * len as i128;
 
     i64::try_from(i128::from(sum) + product).ok()
@@ -43,7 +43,7 @@ pub(crate) fn add_signed_run<T: AsPrimitive<i64>>(sum: i64, value: T, len: usize
 /// Add a run with fused multiplication, leaving the sum unchanged for skipped NaNs.
 ///
 /// Always returns `Some`, including for infinite or NaN results, to share the integer callback type.
-pub(crate) fn add_float_run<T: NativePType>(
+pub(super) fn add_float_run<T: NativePType>(
     sum: f64,
     value: T,
     len: usize,
