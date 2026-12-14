@@ -163,6 +163,13 @@ class CachedDataset:
 def cached_dataset(benchmark: Benchmark, options: dict[str, str], workspace_root: Path) -> CachedDataset | None:
     """Return the cacheable base data ``data-gen`` writes for ``benchmark``, if any."""
     data_dir = workspace_root / "vortex-bench" / "data"
+    if benchmark is Benchmark.TSM_BENCH and "remote-data-dir" not in options:
+        return _dataset(
+            "tsm-bench",
+            data_dir / "tsm-bench" / "parquet",
+            workspace_root,
+            ["vortex-bench/src/tsmbench.rs", "vortex-bench/src/utils/parquet.rs"],
+        )
     if benchmark is Benchmark.STATPOPGEN:
         # data-gen downloads `scale-factor` thousand variants (default 1).
         n_rows = int(options.get("scale-factor", "1")) * 1000

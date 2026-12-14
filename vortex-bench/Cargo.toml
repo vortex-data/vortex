@@ -33,6 +33,7 @@ anyhow = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-cast = { workspace = true }
+arrow-csv = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
@@ -40,6 +41,7 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 bzip2 = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
+flate2 = { workspace = true }
 futures = { workspace = true }
 geo = { workspace = true }
 geo-traits = { workspace = true }
@@ -66,6 +68,7 @@ serde_json = { workspace = true }
 spatialbench = { workspace = true }
 sysinfo = { workspace = true }
 tabled = { workspace = true, features = ["std"] }
+tar = { workspace = true }
 target-lexicon = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

@@ -47,10 +47,10 @@ REGULAR_IDS = (
 COMPACT_IDS = tuple(
     benchmark_id for benchmark_id in REGULAR_IDS if benchmark_id not in {"polarsignals", "vortex-queries"}
 )
-DEVELOP_IDS = (*REGULAR_IDS[:-1], "job-nvme", "tpch-nested-nvme", "vortex-queries")
+DEVELOP_IDS = (*REGULAR_IDS[:-1], "tsm-bench-nvme", "job-nvme", "tpch-nested-nvme", "vortex-queries")
 # TPC-DS SF=10 on NVMe runs in the PR presets and nightly, not on every develop commit.
 PR_IDS = (*REGULAR_IDS[:7], "tpcds-nvme-10", *REGULAR_IDS[7:])
-PR_FULL_IDS = (*PR_IDS[:-1], "job-nvme", "tpch-nested-nvme", "vortex-queries")
+PR_FULL_IDS = (*PR_IDS[:-1], "tsm-bench-nvme", "job-nvme", "tpch-nested-nvme", "vortex-queries")
 # The benchmark cases each preset runs; a case covering every scan runs as several matrix entries.
 EXPECTED_GROUPS = {
     "develop": DEVELOP_IDS,

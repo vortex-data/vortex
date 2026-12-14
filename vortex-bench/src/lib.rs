@@ -66,6 +66,7 @@ pub mod statpopgen;
 pub mod tpcds;
 pub mod tpch;
 pub mod tpch_nested;
+pub mod tsmbench;
 pub mod utils;
 pub mod v3;
 pub mod vector_dataset;
@@ -417,6 +418,8 @@ pub enum BenchmarkArg {
     TpcDS,
     #[clap(name = "tpch-nested")]
     TpcHNested,
+    #[clap(name = "tsm-bench")]
+    TsmBench,
     #[clap(name = "statpopgen")]
     StatPopGen,
     #[clap(name = "fineweb")]
@@ -514,6 +517,9 @@ pub fn create_benchmark(b: BenchmarkArg, opts: &Opts) -> anyhow::Result<Box<dyn 
             let benchmark = GithubArchiveBenchmark::with_remote_data_dir(remote_data_dir)?;
             Ok(Box::new(benchmark) as _)
         }
+        BenchmarkArg::TsmBench => Ok(Box::new(tsmbench::TsmBench::new(
+            opts.get(REMOTE_DATA_KEY),
+        )?)),
         BenchmarkArg::Job => {
             let remote_data_dir = opts.get_as::<String>(REMOTE_DATA_KEY);
             let benchmark = JobBenchmark::with_remote_data_dir(remote_data_dir)?;
