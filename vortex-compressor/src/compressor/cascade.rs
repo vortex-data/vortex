@@ -702,14 +702,26 @@ impl CascadingCompressor {
 /// Recursively copies every host buffer in `array` and its child slots into fresh allocations so
 /// a folded 1-row dictionary value does not pin the multi-row input's backing buffers.
 fn detach_buffers(array: ArrayRef) -> VortexResult<ArrayRef> {
-    let slots = array
-        .slots()
-        .iter()
-        .map(|slot| slot.as_ref().cloned().map(detach_buffers).transpose())
-        .collect::<VortexResult<Vec<_>>>()?;
+    let raw_slots = array.slots();
+    let with_slots = if raw_slots.iter().any(Option::is_some) {
+        let slots = raw_slots
+            .iter()
+            .map(|slot| slot.as_ref().cloned().map(detach_buffers).transpose())
+            .collect::<VortexResult<Vec<_>>>()?;
 
-    let buffers = array
-        .buffer_handles()
+        // SAFETY: `slots` preserves each slot's presence, dtype, and length because
+        // `detach_buffers` only replaces backing buffers with identical bytes.
+        unsafe { array.with_slots(slots.into())? }
+    } else {
+        array
+    };
+
+    let raw_buffers = with_slots.buffer_handles();
+    if raw_buffers.is_empty() {
+        return Ok(with_slots);
+    }
+
+    let buffers = raw_buffers
         .into_iter()
         .map(|handle| {
             let alignment = handle.alignment();
@@ -720,10 +732,6 @@ fn detach_buffers(array: ArrayRef) -> VortexResult<ArrayRef> {
             )))
         })
         .collect::<VortexResult<Vec<_>>>()?;
-
-    // SAFETY: `slots` preserves each slot's presence, dtype, and length because `detach_buffers`
-    // only replaces backing buffers with identical bytes.
-    let with_slots = unsafe { array.with_slots(slots.into())? };
 
     // SAFETY: `buffers` preserves each buffer's exact byte contents and alignment via
     // `ByteBuffer::copy_from_aligned`.
