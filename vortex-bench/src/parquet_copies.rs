@@ -144,9 +144,15 @@ fn write_snappy_parquet(input: &Path, output: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::Array;
+    use arrow_array::ArrayRef;
+    use arrow_array::DictionaryArray;
     use arrow_array::Int64Array;
     use arrow_array::RecordBatch;
     use arrow_array::StringArray;
+    use arrow_array::StructArray;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::UInt32Type;
     use arrow_ipc::reader::FileReader;
     use arrow_schema::DataType;
     use arrow_schema::Field;
@@ -216,6 +222,38 @@ mod tests {
         let batches = output.build()?.collect::<Result<Vec<_>, _>>()?;
         let actual = arrow_select::concat::concat_batches(&expected.schema(), &batches)?;
         assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn ipc_export_keeps_labels_when_row_group_dictionaries_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let parquet = dir.path().join("parquet");
+        fs::create_dir(&parquet)?;
+        let metrics = ["load_1m", "sys_mem_total"];
+        let names = DictionaryArray::<UInt32Type>::from_iter(metrics);
+        let labels = StructArray::from(vec![(
+            Arc::new(Field::new("__name__", names.data_type().clone(), false)),
+            Arc::new(names) as ArrayRef,
+        )]);
+        let batch = RecordBatch::try_from_iter([("labels", Arc::new(labels) as ArrayRef)])?;
+        let props = parquet_writer_properties()
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let file = File::create(parquet.join("samples.parquet"))?;
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        write_size_format(dir.path(), SizeFormat::ArrowIpc)?;
+        let file = File::open(dir.path().join("arrow-ipc/samples.arrow"))?;
+        let mut actual = Vec::new();
+        for batch in FileReader::try_new(file, None)? {
+            let batch = batch?;
+            let names = batch.column(0).as_struct().column(0).as_string::<i32>();
+            actual.extend(names.iter().flatten().map(str::to_owned));
+        }
+        assert_eq!(actual, metrics);
         Ok(())
     }
 

@@ -3,16 +3,18 @@
 
 # Prometheus time-series queries (Westermo)
 
-A benchmark over real Prometheus metrics: the
-[Westermo test system performance data set](https://github.com/westermo/test-system-performance-dataset)
-by P E Strandberg and Y Marklund, licensed CC BY 4.0. Nineteen servers that drive nightly
-testing at Westermo were scraped with node_exporter every 30 seconds for a month. The data set
-has 19 CSV files with 22 or 23 metrics each: load averages, memory, CPU, disk, fork, interrupt
-and context-switch rates, temperature, and a heartbeat. Three servers have no `sys-thermal`
-metric.
+The [Westermo test system performance data set](https://github.com/westermo/test-system-performance-dataset)
+by P E Strandberg and Y Marklund (2023) is licensed under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Westermo collected node_exporter metrics every 30 seconds for a month from 19 servers
+that run nightly tests. Each server recorded 22 or 23 metrics covering load averages,
+memory, CPU, disk, fork, interrupt and context-switch rates, temperature, and a heartbeat.
+Three servers have no `sys-thermal` metric.
 
-The harness downloads the CSVs pinned to upstream commit `47e0ccdc`, then converts them to
-Prometheus layout:
+The [Parquet snapshot](https://pub-3ba949c0f0354ac18db1f0f14f0a2c52.r2.dev/westermo/v1/samples.parquet)
+uses the [upstream CSVs](https://github.com/westermo/test-system-performance-dataset/tree/47e0ccdc10c30e86327d6eb828ed48d164469fd4/data).
+The [converter](https://github.com/vortex-data/vortex/tree/4a2c7bc20e13efa57f513f7952643f2501232a34/vortex-bench/src/westermo)
+reshaped them into the Prometheus layout.
 
 - One row per sample, with columns `labels`, `ts` and `value`.
 - `labels` is a struct of dictionary-encoded strings: `__name__`, `instance` and `job`.
@@ -23,7 +25,9 @@ Prometheus layout:
 - Rows are sorted by label set and then by time, the order of a compacted Prometheus block.
   Missed scrapes stay missing, so the timestamp column has real gaps.
 
-That gives 434 series and about 37.5 million samples.
+The file contains 37,480,534 samples across 434 series. It uses Zstd level 3 and
+up to 122,880 rows per row group. Its [SHA-256](https://pub-3ba949c0f0354ac18db1f0f14f0a2c52.r2.dev/westermo/v1/README.txt) is
+`9f6f63828ae277be794657dccfbefa113cb962b17d6f3140c60f4fc03f031072`.
 
 The queries in [`westermo.sql`](./westermo.sql), numbered from Q0 in file order, model
 PromQL workloads and Prometheus metadata APIs. They cover single-series range reads, label
@@ -46,19 +50,16 @@ For a targeted run, select the `pr-full` preset and `westermo` in PR SQL Benchma
 
 ## Running locally
 
-The standard `data-gen` binary downloads the CSVs and turns each metric on each system
-into one Arrow batch. It writes Parquet with the same writer as TPC-H, then converts
-Parquet to Vortex when requested. Run `data-gen` to prepare files or `vx-bench` to run
-the suite.
+The SQL and CPU compression benchmarks share the same input. The first run downloads
+the Parquet file from the public R2 bucket used by TSM-Bench. Subsequent runs reuse
+`vortex-bench/data/westermo/v1/parquet/samples.parquet`. Each fresh CI runner converts
+that file to Vortex with the writer under test.
 
 ```bash
 cargo run --release -p vortex-bench --bin data-gen -- westermo --formats parquet,vortex
 uv run --project benchmarks/bench-orchestrator vx-bench run westermo -e datafusion,duckdb -f parquet,vortex
+cargo run --release -p compress-bench -- --datasets '^westermo$'
 ```
 
-Only the base Parquet file is shared through the CI data cache. Each fresh runner
-converts it to Vortex using the code under test.
-
-The default cache under `vortex-bench/data/westermo` regenerates files when the Parquet
-layout changes. If you supply a custom `file://` directory with `--opt remote-data-dir=...`,
-use a fresh directory when changing layouts. Existing files there are reused.
+For SQL, `--opt remote-data-dir=...` selects an existing dataset and skips the download.
+Publish future snapshots under a new version directory so cached files stay reproducible.

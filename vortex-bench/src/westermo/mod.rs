@@ -9,39 +9,28 @@
 //! and Y Marklund). The CSVs are converted to Prometheus layout: one row per sample, labels in a
 //! struct, rows sorted by label set and then by timestamp.
 
+use std::path::PathBuf;
+
 use anyhow::Result;
 use url::Url;
+use vortex::array::ArrayRef;
+use vortex::array::ExecutionCtx;
+use vortex::array::IntoArray;
 
-use self::samples::SAMPLES_SCHEMA;
-use self::samples::sample_batches;
 use crate::Benchmark;
 use crate::BenchmarkDataset;
 use crate::Format;
 use crate::TableSpec;
-use crate::datasets::data_downloads::download_many;
-use crate::idempotent;
+use crate::conversions::parquet_to_vortex_chunks;
+use crate::datasets::Dataset;
+use crate::datasets::data_downloads::download_data;
 use crate::utils::file::resolve_data_url;
-use crate::utils::parquet::LOCAL_ROW_GROUP_ROWS;
-use crate::utils::parquet::prepare_parquet_dir;
-use crate::utils::parquet::remove_stale_parquet;
-use crate::utils::parquet::write_parquet_batches;
 
-mod samples;
 #[cfg(test)]
 mod tests;
 
-/// Commit of the upstream repository the CSVs are pinned to.
-const DATASET_COMMIT: &str = "47e0ccdc10c30e86327d6eb828ed48d164469fd4";
-
-/// The data set has one CSV per test system, `system-1.csv` to `system-19.csv`.
-const NUM_SYSTEMS: usize = 19;
-
-fn csv_url(system: usize) -> String {
-    format!(
-        "https://raw.githubusercontent.com/westermo/test-system-performance-dataset/{DATASET_COMMIT}/data/system-{system}.csv"
-    )
-}
-
+const DATA_DIR: &str = "westermo/v1";
+const SOURCE: &str = "https://pub-3ba949c0f0354ac18db1f0f14f0a2c52.r2.dev";
 const DATASET_NAME: &str = "westermo";
 const TABLE_NAME: &str = "samples";
 
@@ -49,15 +38,15 @@ const TABLE_NAME: &str = "samples";
 /// matchers, label metadata queries and time-bucketed aggregation.
 pub struct WestermoBenchmark {
     data_url: Url,
-    manage_layout: bool,
+    local: bool,
 }
 
 impl WestermoBenchmark {
-    /// Use the pinned local inputs or a pre-generated dataset at a remote URL.
+    /// Use the local Parquet cache or an existing dataset at a supplied URL.
     pub fn new(remote_data_dir: Option<&str>) -> Result<Self> {
         Ok(Self {
-            data_url: resolve_data_url(remote_data_dir, DATASET_NAME)?,
-            manage_layout: remote_data_dir.is_none(),
+            data_url: resolve_data_url(remote_data_dir, DATA_DIR)?,
+            local: remote_data_dir.is_none(),
         })
     }
 }
@@ -80,43 +69,9 @@ impl Benchmark for WestermoBenchmark {
     }
 
     async fn generate_base_data(&self) -> Result<()> {
-        if self.data_url.scheme() != "file" {
-            return Ok(());
+        if self.local {
+            self.to_parquet_path().await?;
         }
-        let base = self
-            .data_url
-            .to_file_path()
-            .map_err(|_| anyhow::anyhow!("Invalid Westermo URL"))?;
-        let parquet_dir = base.join(Format::Parquet.name());
-        let parquet_path = parquet_dir.join(format!("{TABLE_NAME}.parquet"));
-        // The CI cache restores the Parquet file without the sibling layout marker.
-        // Check the embedded layout version before preparing a fresh directory.
-        if self.manage_layout {
-            remove_stale_parquet(&parquet_path)?;
-        }
-        if parquet_path.exists() {
-            return Ok(());
-        }
-
-        // Layout changes clear sibling directories. Only the default cache belongs to us.
-        if self.manage_layout {
-            prepare_parquet_dir(&parquet_dir, LOCAL_ROW_GROUP_ROWS)?;
-        }
-        let raw = base.join("raw");
-        let downloads = (1..=NUM_SYSTEMS)
-            .map(|system| (raw.join(format!("system-{system}.csv")), csv_url(system)));
-        let inputs = download_many(downloads).await?;
-        tokio::task::spawn_blocking(move || {
-            idempotent(&parquet_path, |tmp_path| {
-                tracing::info!(
-                    path = %parquet_path.display(),
-                    "converting Westermo CSVs to Prometheus layout"
-                );
-                let batches = sample_batches(&inputs)?;
-                write_parquet_batches(tmp_path, batches, LOCAL_ROW_GROUP_ROWS)
-            })
-        })
-        .await??;
         Ok(())
     }
 
@@ -137,7 +92,7 @@ impl Benchmark for WestermoBenchmark {
     }
 
     fn table_specs(&self) -> Vec<TableSpec> {
-        vec![TableSpec::new(TABLE_NAME, Some(SAMPLES_SCHEMA.clone()))]
+        vec![TableSpec::new(TABLE_NAME, None)]
     }
 
     #[expect(clippy::expect_used)]
@@ -147,5 +102,32 @@ impl Benchmark for WestermoBenchmark {
                 .parse()
                 .expect("valid glob pattern"),
         )
+    }
+}
+
+#[async_trait::async_trait]
+impl Dataset for WestermoBenchmark {
+    fn name(&self) -> &str {
+        DATASET_NAME
+    }
+
+    async fn to_vortex_array(&self, _ctx: &mut ExecutionCtx) -> Result<ArrayRef> {
+        Ok(parquet_to_vortex_chunks(self.to_parquet_path().await?)
+            .await?
+            .into_array())
+    }
+
+    async fn to_parquet_path(&self) -> Result<PathBuf> {
+        let base = self
+            .data_url
+            .to_file_path()
+            .map_err(|_| anyhow::anyhow!("Westermo compression needs a local directory"))?;
+        let file = format!("{TABLE_NAME}.parquet");
+        let path = base.join(Format::Parquet.name()).join(&file);
+        if self.local {
+            return download_data(path, format!("{SOURCE}/{DATA_DIR}/{file}")).await;
+        }
+        anyhow::ensure!(path.is_file(), "Missing Westermo input at {}", path.display());
+        Ok(path)
     }
 }

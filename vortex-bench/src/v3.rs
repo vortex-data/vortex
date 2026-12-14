@@ -779,6 +779,7 @@ mod tests {
             (BenchmarkDataset::GhArchive, "gharchive"),
             (BenchmarkDataset::Appian, "appian"),
             (BenchmarkDataset::TsmBench, "tsm-bench"),
+            (BenchmarkDataset::Westermo, "westermo"),
             (BenchmarkDataset::Job, "job"),
             (BenchmarkDataset::Tsbs, "tsbs"),
         ] {

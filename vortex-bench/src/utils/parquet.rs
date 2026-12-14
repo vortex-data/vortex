@@ -8,12 +8,10 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow_array::RecordBatchReader;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::FieldRef;
 use arrow_schema::Schema;
-use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -84,23 +82,6 @@ pub fn parquet_writer_properties() -> WriterPropertiesBuilder {
             LAYOUT_KEY.to_string(),
             LAYOUT_VERSION.to_string(),
         )]))
-}
-
-/// Write a table or a single part of one using the shared benchmark Parquet layout.
-pub(crate) fn write_parquet_batches(
-    output: &Path,
-    batches: impl RecordBatchReader,
-    row_group_rows: usize,
-) -> anyhow::Result<()> {
-    let props = parquet_writer_properties()
-        .set_max_row_group_row_count(Some(row_group_rows))
-        .build();
-    let mut writer = ArrowWriter::try_new(File::create(output)?, batches.schema(), Some(props))?;
-    for batch in batches {
-        writer.write(&batch?)?;
-    }
-    writer.close()?;
-    Ok(())
 }
 
 /// Return whether `metadata` records the current [`LAYOUT_VERSION`].
@@ -221,7 +202,7 @@ pub fn plain_arrow_reader(path: &Path) -> anyhow::Result<ParquetRecordBatchReade
 
 /// Parquet row groups may have different dictionaries. An IPC file cannot replace a dictionary
 /// between batches, so materialize its values when writing an uncompressed size comparison.
-pub(crate) fn ipc_reader(path: &Path) -> anyhow::Result<ParquetRecordBatchReaderBuilder<File>> {
+pub fn ipc_reader(path: &Path) -> anyhow::Result<ParquetRecordBatchReaderBuilder<File>> {
     read_plain(path, true)
 }
 
@@ -277,6 +258,7 @@ mod tests {
     use arrow_array::RecordBatch;
     use arrow_array::StringViewArray;
     use arrow_array::cast::AsArray;
+    use parquet::arrow::ArrowWriter;
 
     use super::*;
 

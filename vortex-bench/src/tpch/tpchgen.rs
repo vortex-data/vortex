@@ -14,6 +14,7 @@ use arrow_schema::SchemaRef;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::BoxFuture;
+use parquet::arrow::ArrowWriter;
 use parquet::column::writer::ColumnCloseResult;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::metadata::ParquetMetaDataReader;
@@ -47,8 +48,8 @@ use crate::SESSION;
 use crate::tpch::nest::NestedBatchReader;
 use crate::utils::file::idempotent_async;
 use crate::utils::parquet::LOCAL_ROW_GROUP_ROWS;
+use crate::utils::parquet::parquet_writer_properties;
 use crate::utils::parquet::prepare_parquet_dir;
-use crate::utils::parquet::write_parquet_batches;
 use crate::utils::split;
 
 // Compressed size of each TPC-H table at scale factor 1, used to split tables into files of about
@@ -394,8 +395,18 @@ fn write_parquet_file(
     num_parts: usize,
     output: &Path,
 ) -> Result<()> {
-    let batches = create_batch_iterator(generator, options, part, num_parts)?;
-    write_parquet_batches(output, batches, options.row_group_rows)
+    let iter = create_batch_iterator(generator, options, part, num_parts)?;
+    let schema = iter.schema();
+    let props = parquet_writer_properties()
+        .set_max_row_group_row_count(Some(options.row_group_rows))
+        .build();
+    let mut writer = ArrowWriter::try_new(fs::File::create(output)?, schema, Some(props))?;
+    for batch in iter {
+        writer.write(&batch?)?;
+    }
+    writer.close()?;
+
+    Ok(())
 }
 
 fn concat_parquet_parts(parts: &[PathBuf], output: &Path) -> Result<()> {
@@ -591,7 +602,6 @@ impl FileWriter for VortexWriter {
 #[cfg(test)]
 mod tests {
     use arrow_array::Int64Array;
-    use arrow_array::RecordBatchIterator;
     use parquet::arrow::ARROW_SCHEMA_META_KEY;
 
     use super::*;
@@ -607,9 +617,11 @@ mod tests {
                     "x",
                     Arc::new(Int64Array::from_iter_values(0..1000)) as _,
                 )])?;
-                let schema = batch.schema();
-                let batches = RecordBatchIterator::new([Ok(batch)], schema);
-                write_parquet_batches(&path, batches, LOCAL_ROW_GROUP_ROWS)?;
+                let props = parquet_writer_properties().build();
+                let mut writer =
+                    ArrowWriter::try_new(fs::File::create(&path)?, batch.schema(), Some(props))?;
+                writer.write(&batch)?;
+                writer.close()?;
                 Ok(path)
             })
             .collect::<Result<Vec<_>>>()?;
