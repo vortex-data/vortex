@@ -21,7 +21,8 @@ use crate::ALPFloat;
 use crate::sample_valid_values;
 
 const ESTIMATE_SAMPLE_SIZE: usize = 256;
-const ESTIMATE_SAMPLE_BLOCK: usize = 16;
+// Use short runs like classic ALP so the sample covers more of a heterogeneous column.
+const ESTIMATE_SAMPLE_BLOCK: usize = 8;
 const MIN_ESTIMATE_VALUES: usize = 4;
 
 /// Floating-point operations for arbitrary-multiplier ALP (`vortex.float_mult`).
