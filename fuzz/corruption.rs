@@ -236,12 +236,7 @@ pub fn run_prepared_corruption(data: &[u8], read: ReadCorrupted) -> Corpus {
     read_corruption_sets(file, targets, seed, read)
 }
 
-fn read_corruption_sets(
-    file: &[u8],
-    targets: &Targets,
-    seed: u64,
-    read: ReadCorrupted,
-) -> Corpus {
+fn read_corruption_sets(file: &[u8], targets: &Targets, seed: u64, read: ReadCorrupted) -> Corpus {
     ignore_panics();
     let mut verdict = Corpus::Keep;
     // Technically this approach makes fuzzer mutator useless as any seed

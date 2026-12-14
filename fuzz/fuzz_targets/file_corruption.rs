@@ -25,6 +25,4 @@ fn read_corrupted(ctx: &mut ExecutionCtx, file: Vec<u8>) -> VortexResult<()> {
     Ok(())
 }
 
-fuzz_target!(|data: &[u8]| -> Corpus {
-    run_prepared_corruption(data, read_corrupted)
-});
+fuzz_target!(|data: &[u8]| -> Corpus { run_prepared_corruption(data, read_corrupted) });
