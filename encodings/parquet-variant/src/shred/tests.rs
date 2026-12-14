@@ -9,17 +9,16 @@ use arrow_array::StringArray;
 use parquet_variant_compute::json_to_variant;
 use rstest::rstest;
 use vortex_array::ArrayRef;
+use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::arrays::PrimitiveArray;
-use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::dtype::StructFields;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -58,10 +57,7 @@ fn utf8() -> DType {
 }
 
 fn object(fields: &[(&str, DType)]) -> DType {
-    DType::Struct(
-        StructFields::from_iter(fields.iter().map(|(name, dtype)| (*name, dtype.clone()))),
-        Nullability::Nullable,
-    )
+    DType::struct_(fields.iter().cloned(), Nullability::Nullable)
 }
 
 fn shred_into(array: ArrayRef, dtype: DType) -> VortexResult<ArrayRef> {
@@ -81,18 +77,12 @@ fn shredded() -> VortexResult<ArrayRef> {
     shred_into(variants()?, dtype)
 }
 
-/// The names of the fields of the shredded child of `array`.
-fn shredded_names(array: ArrayRef) -> VortexResult<Vec<String>> {
-    let shredded = array
-        .execute::<VariantArray>(&mut SESSION.create_execution_ctx())?
+fn shredded_names(array: ArrayRef) -> VortexResult<FieldNames> {
+    let variant = array.execute::<VariantArray>(&mut SESSION.create_execution_ctx())?;
+    let shredded = variant
         .shredded()
-        .ok_or_else(|| vortex_err!("not shredded"))?
-        .dtype()
-        .clone();
-    let DType::Struct(fields, _) = shredded else {
-        return Err(vortex_err!("shredded as {shredded}"));
-    };
-    Ok(fields.names().iter().map(|name| name.to_string()).collect())
+        .ok_or_else(|| vortex_err!("not shredded"))?;
+    Ok(shredded.dtype().as_struct_fields().names().clone())
 }
 
 fn get(array: ArrayRef, path: &[&str], dtype: DType) -> VortexResult<ArrayRef> {
@@ -133,11 +123,7 @@ fn infers_from_a_bounded_sample() -> VortexResult<()> {
 
 #[test]
 fn overrides_merge_with_inferred_siblings_within_budget() -> VortexResult<()> {
-    let nullable = Nullability::Nullable;
-    let overrides = DType::struct_(
-        [("commit", DType::struct_([("operation", utf8())], nullable))],
-        nullable,
-    );
+    let overrides = object(&[("commit", object(&[("operation", utf8())]))]);
     let policy = InferredShredding::default()
         .with_overrides(overrides.clone())
         .with_excluded_paths([VariantPath::field("kind")])
@@ -148,24 +134,12 @@ fn overrides_merge_with_inferred_siblings_within_budget() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn infers_the_fields_in_the_most_rows() -> VortexResult<()> {
-    let policy = InferredShredding::default().with_max_fields(1);
-    assert_eq!(inferred(&policy)?, Some(object(&[("kind", utf8())])));
-    Ok(())
-}
-
-#[test]
-fn infers_fields_that_enough_rows_have() -> VortexResult<()> {
-    // `commit.collection` is in two rows of four.
-    let policy = InferredShredding::default().with_min_presence_percent(75);
-    assert_eq!(inferred(&policy)?, Some(object(&[("kind", utf8())])));
-    Ok(())
-}
-
-#[test]
-fn infers_fields_no_deeper_than_the_depth() -> VortexResult<()> {
-    let policy = InferredShredding::default().with_max_depth(1);
+// Of the inferred fields, only `kind` occurs in all four rows. `commit.collection` occurs twice.
+#[rstest]
+#[case::field_budget(InferredShredding::default().with_max_fields(1))]
+#[case::presence(InferredShredding::default().with_min_presence_percent(75))]
+#[case::depth(InferredShredding::default().with_max_depth(1))]
+fn inference_limits_select_only_kind(#[case] policy: InferredShredding) -> VortexResult<()> {
     assert_eq!(inferred(&policy)?, Some(object(&[("kind", utf8())])));
     Ok(())
 }
@@ -224,34 +198,17 @@ fn does_not_shred_a_shredded_variant() -> VortexResult<()> {
 }
 
 #[rstest]
-#[case::shredded(&["kind"])]
-#[case::nested(&["commit", "collection"])]
-#[case::residual(&["mixed"])]
-#[case::residual_nested(&["commit", "rev"])]
-#[case::missing(&["nope"])]
-fn shredding_keeps_the_strings(#[case] path: &[&str]) -> VortexResult<()> {
-    let expected = get(variants()?, path, utf8())?
-        .execute::<VarBinViewArray>(&mut SESSION.create_execution_ctx())?;
-    assert_arrays_eq!(
-        get(shredded()?, path, utf8())?,
-        expected,
-        &mut SESSION.create_execution_ctx()
-    );
-    Ok(())
-}
-
-#[rstest]
-#[case::residual(&["time_us"])]
-#[case::residual_nested(&["commit", "rev"])]
-fn shredding_keeps_the_integers(#[case] path: &[&str]) -> VortexResult<()> {
-    let int64 = DType::Primitive(PType::I64, Nullability::Nullable);
-    let expected = get(variants()?, path, int64.clone())?
-        .execute::<PrimitiveArray>(&mut SESSION.create_execution_ctx())?;
-    assert_arrays_eq!(
-        get(shredded()?, path, int64)?,
-        expected,
-        &mut SESSION.create_execution_ctx()
-    );
+#[case::shredded(&["kind"], utf8())]
+#[case::nested(&["commit", "collection"], utf8())]
+#[case::residual_string(&["mixed"], utf8())]
+#[case::nested_string(&["commit", "rev"], utf8())]
+#[case::missing(&["nope"], utf8())]
+#[case::residual_integer(&["time_us"], DType::Primitive(PType::I64, Nullability::Nullable))]
+#[case::nested_integer(&["commit", "rev"], DType::Primitive(PType::I64, Nullability::Nullable))]
+fn shredding_preserves_extraction(#[case] path: &[&str], #[case] dtype: DType) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let expected = get(variants()?, path, dtype.clone())?.execute::<Canonical>(&mut ctx)?;
+    assert_arrays_eq!(get(shredded()?, path, dtype)?, expected, &mut ctx);
     Ok(())
 }
 
