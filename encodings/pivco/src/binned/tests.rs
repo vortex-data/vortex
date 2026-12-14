@@ -19,6 +19,9 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use super::Binned;
+use super::BinnedData;
+use super::empty_aligned_u32;
+use crate::Pivco;
 
 fn test_session() -> VortexSession {
     let session = VortexSession::empty();
@@ -438,6 +441,64 @@ fn raw_pivco_tail_block_non_multiple_of_four_roundtrips() -> VortexResult<()> {
         assert_arrays_eq!(enc_exp.into_array(), prim.clone().into_array(), &mut ctx);
         let enc_pow2 = Binned::encode_pow2(prim.as_view(), &mut ctx)?;
         assert_arrays_eq!(enc_pow2.into_array(), prim.into_array(), &mut ctx);
+    }
+    Ok(())
+}
+
+#[test]
+fn undefined_ids_fail_scalar_and_batch_reads() -> VortexResult<()> {
+    let session = test_session();
+    let mut ctx = session.create_execution_ctx();
+    for pow2 in [false, true] {
+        let data = if pow2 {
+            BinnedData::try_new_pow2(0, 8192, 0, empty_aligned_u32(), empty_aligned_u32())?
+        } else {
+            BinnedData::try_new(
+                0,
+                8192,
+                0,
+                vec![42].into(),
+                vec![0].into(),
+                empty_aligned_u32(),
+                empty_aligned_u32(),
+            )?
+        };
+        let ids = PrimitiveArray::from_iter([0u8, if pow2 { 2 } else { 1 }]);
+        let packed = Pivco::encode_with_options(
+            ids.as_view(),
+            crate::ByteOptions::ph().with_block_size(8192),
+            &mut ctx,
+        )?;
+        for child in [ids.clone().into_array(), packed.into_array()] {
+            let array = Binned::try_new(
+                ids.dtype().clone(),
+                2,
+                data.clone(),
+                child,
+                Validity::NonNullable,
+            )?
+            .into_array();
+            assert!(array.execute_scalar(0, &mut ctx).is_ok());
+            assert!(array.execute_scalar(1, &mut ctx).is_err());
+            assert!(array.execute::<PrimitiveArray>(&mut ctx).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scalar_residuals_in_partial_quads() -> VortexResult<()> {
+    let session = test_session();
+    let mut ctx = session.create_execution_ctx();
+    for len in 9..=11 {
+        let input = PrimitiveArray::from_iter((0..len).map(|i| 1000u64 + i as u64 * 321));
+        let array = Binned::encode_pow2(input.as_view(), &mut ctx)?;
+        for i in 0..len {
+            assert_eq!(
+                array.as_array().execute_scalar(i, &mut ctx)?,
+                input.as_array().execute_scalar(i, &mut ctx)?
+            );
+        }
     }
     Ok(())
 }

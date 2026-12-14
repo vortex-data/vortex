@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! [`Binned`]: DP-learned binned wavelet-tree float encoding (`vortex.binned`).
-//!
-//! Stores each float (`f16`, `f32`, `f64`) as a `u8` bin symbol in a [`Pivco`] child
-//! (`bin_ids`, carrying the array's validity) plus 4-way interleaved per-block `raw_bits`
-//! remainder streams. Uses an order-preserving float-to-uint bijection with optional
-//! `FloatQuant` trailing-zero shift (`tz`), supporting zero-patch lossless compression,
-//! fast branchless 4-way decode, block-skipping `Take`/`Filter`, and `OP-PHA` range `Compare`.
+//! Numeric encoding with a non-nullable byte child for bin IDs and four interleaved
+//! streams of residual bits. Integers can use implicit power-of-two bins or learned
+//! bins. Floats use learned bins over an order-preserving integer representation.
 
 #![expect(clippy::cast_possible_truncation)]
 
@@ -56,10 +52,12 @@ use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_session::registry::CachedId;
 
+use self::decode::Decoder;
 use crate::ByteOptions;
 use crate::Pivco;
 
 pub mod codec;
+mod decode;
 mod plugin;
 #[cfg(test)]
 mod tests;
@@ -352,22 +350,12 @@ impl BinnedData {
         self.raw_lane_offsets.is_on_host() && self.raw_bits.is_on_host()
     }
 
-    pub(crate) fn build_luts(&self) -> ([u64; 256], [u8; 256], [u64; 256]) {
-        let lowers = self.lowers();
-        let ebits = self.ebits();
-        let mut lo_lut = [0u64; 256];
-        let mut eb_lut = [0u8; 256];
-        let mut mask_lut = [0u64; 256];
-        for i in 0..lowers.len() {
-            lo_lut[i] = lowers[i];
-            eb_lut[i] = ebits[i];
-            mask_lut[i] = if ebits[i] == 64 {
-                u64::MAX
-            } else {
-                (1u64 << ebits[i]) - 1
-            };
+    fn bin_count(&self) -> usize {
+        match &self.bin_table {
+            // Symbols 0 and 1 have no residual bits. Each subsequent symbol adds one.
+            BinTable::Pow2 { max_ebits } => usize::from(*max_ebits) + 2,
+            BinTable::Explicit { lowers, .. } => lowers.len(),
         }
-        (lo_lut, eb_lut, mask_lut)
     }
 
     pub(crate) fn to_metadata(&self, has_validity: bool) -> BinnedMetadata {
@@ -493,10 +481,13 @@ impl VTable for Binned {
                 .checked_add(len)
                 .ok_or_else(|| vortex_err!("BinnedArray offset + len overflows usize"))?;
             let expected_blocks = end.div_ceil(data.block_size);
-            let expected_entries = expected_blocks * 4 + 1;
+            let expected_bytes = expected_blocks
+                .checked_mul(16)
+                .and_then(|bytes| bytes.checked_add(4))
+                .ok_or_else(|| vortex_err!("Binned lane offset length overflow"))?;
             vortex_ensure_eq!(
                 data.raw_lane_offsets.len(),
-                expected_entries * 4,
+                expected_bytes,
                 "BinnedArray raw_lane_offsets byte len mismatch"
             );
             vortex_ensure!(
@@ -507,7 +498,7 @@ impl VTable for Binned {
                 let offs_bytes = data.raw_lane_offsets.as_host().as_ref();
                 let max_valid_end = data.raw_bits.len() - 16;
                 let mut prev = 0usize;
-                for idx in 0..expected_entries {
+                for idx in 0..expected_bytes / 4 {
                     let o = u32::from_le_bytes([
                         offs_bytes[idx * 4],
                         offs_bytes[idx * 4 + 1],
@@ -601,7 +592,9 @@ impl OperationsVTable<Binned> for Binned {
                 .as_primitive()
                 .typed_value::<u8>()
                 .ok_or_else(|| vortex_err!("Binned bin_ids scalar unexpectedly null"))?;
-            let q = data.lowers()[usize::from(sym)];
+            let q = *data.lowers()[..data.bin_count()]
+                .get(usize::from(sym))
+                .ok_or_else(|| vortex_err!("Undefined bin ID {sym}"))?;
             return Ok(ordered_to_scalar(
                 q,
                 ptype,
@@ -616,35 +609,22 @@ impl OperationsVTable<Binned> for Binned {
         let target_block = abs_pos / data.block_size;
         let in_block_pos = abs_pos % data.block_size;
 
-        let (lo_lut, eb_lut, mask_lut) = data.build_luts();
-        let lane_offs_host = data.raw_lane_offsets.try_to_host_sync()?;
-        let raw_bits_host = data.raw_bits.try_to_host_sync()?;
-
-        let mut found_q: Option<u64> = None;
-        if let Some(pb) = array.bin_ids().as_opt::<Pivco>() {
-            pb.data().for_each_selected_block(
-                len,
-                |b, _, _| b == target_block,
-                |b, _, syms| {
-                    let offs = codec::read_lane_offsets(lane_offs_host.as_slice(), b);
-                    let mut scratch = vec![0u64; syms.len()];
-                    codec::unpack_block_4way_u64(
-                        syms,
-                        offs,
-                        raw_bits_host.as_slice(),
-                        &lo_lut,
-                        &eb_lut,
-                        &mask_lut,
-                        data.max_ebits(),
-                        &mut scratch,
-                    );
-                    found_q = Some(scratch[in_block_pos]);
-                },
-            )?;
-        } else {
-            let prim = decode_binned(array, ctx)?;
-            return prim.as_array().execute_scalar(index, ctx);
-        }
+        let Some(pb) = array.bin_ids().as_opt::<Pivco>() else {
+            return decode_binned(array, ctx)?
+                .as_array()
+                .execute_scalar(index, ctx);
+        };
+        let decoder = Decoder::new(data)?;
+        let mut found_q = None;
+        pb.data().try_for_each_selected_block(
+            len,
+            |b, _, _| b == target_block,
+            |b, _, syms| {
+                let block = decoder.block(b, syms)?;
+                found_q = Some(block.value(in_block_pos)?);
+                Ok(())
+            },
+        )?;
         let q = found_q.ok_or_else(|| vortex_err!("Binned block {target_block} not found"))?;
         Ok(ordered_to_scalar(
             q,
@@ -742,7 +722,6 @@ fn empty_primitive(ptype: PType, validity: Validity) -> PrimitiveArray {
 }
 
 /// Decodes a [`BinnedArray`] into a canonical [`PrimitiveArray`].
-#[expect(clippy::cognitive_complexity)]
 pub(crate) fn decode_binned(
     array: ArrayView<'_, Binned>,
     ctx: &mut ExecutionCtx,
@@ -755,114 +734,66 @@ pub(crate) fn decode_binned(
     }
 
     let data = array.data();
-    let (lo_lut, eb_lut, mask_lut) = data.build_luts();
-    let lane_offs_host = data.raw_lane_offsets.try_to_host_sync()?;
-    let raw_bits_host = data.raw_bits.try_to_host_sync()?;
-    let lane_offs = lane_offs_host.as_slice();
-    let raw_bits = raw_bits_host.as_slice();
+    let decoder = Decoder::new(data)?;
     let offset = data.offset;
-    let max_ebits = data.max_ebits();
     let tz = data.tz;
     let pow2_table = data.is_pow2_table();
 
-    // Fast path: `bin_ids` is a `PivcoArray` -> L1-resident block-by-block fused decode!
     if let Some(pb) = array.bin_ids().as_opt::<Pivco>() {
-        macro_rules! decode_pivco_mapped {
-            ($ty:ty, $convert:expr) => {{
-                let mut out = BufferMut::<$ty>::with_capacity_in(len, ctx.allocator().clone());
-                // SAFETY: Every element in `0..len` is written below before `freeze()`.
-                unsafe { out.set_len(len) };
-                let out_slice = out.as_mut_slice();
-                let mut written = 0usize;
-                let mut scratch_u64 = Vec::new();
-                pb.data().for_each_block(len, |b, syms| {
-                    let blen = syms.len();
-                    let in_start = if b == 0 { offset } else { 0 };
-                    let remaining = len - written;
-                    let in_end = (in_start + remaining).min(blen);
-                    let copy_len = in_end - in_start;
-                    let offs = if max_ebits == 0 {
-                        [0; 4]
-                    } else {
-                        codec::read_lane_offsets(lane_offs, b)
-                    };
-                    scratch_u64.resize(blen, 0);
-                    codec::unpack_block_4way_u64(
-                        syms,
-                        offs,
-                        raw_bits,
-                        &lo_lut,
-                        &eb_lut,
-                        &mask_lut,
-                        max_ebits,
-                        &mut scratch_u64[..blen],
-                    );
-                    let conv = $convert;
-                    for (dst, &q) in out_slice[written..written + copy_len]
-                        .iter_mut()
-                        .zip(&scratch_u64[in_start..in_end])
-                    {
-                        *dst = conv(q);
-                    }
-                    written += copy_len;
-                })?;
+        // Decode complete blocks directly into the output for native 64-bit types.
+        // Sliced edges and narrower types share one reusable scratch buffer.
+        macro_rules! decode_blocks {
+            ($ty:ty, $unpack:expr) => {{
+                let mut out = BufferMut::<$ty>::zeroed_in(len, ctx.allocator().clone());
+                let mut unpack = $unpack;
+                pb.data().try_for_each_selected_block(
+                    len,
+                    |_, _, _| true,
+                    |b, start, syms| {
+                        let block = decoder.block(b, syms)?;
+                        let skip = offset.saturating_sub(start);
+                        let first = start.saturating_sub(offset);
+                        let count = (syms.len() - skip).min(len - first);
+                        unpack(&block, skip, &mut out.as_mut_slice()[first..first + count]);
+                        Ok(())
+                    },
+                )?;
                 return Ok(PrimitiveArray::new(out.freeze(), validity));
             }};
         }
-
-        match ptype {
-            PType::F64 => {
-                let mut out = BufferMut::<f64>::with_capacity_in(len, ctx.allocator().clone());
-                // SAFETY: Every element in `0..len` is written below before `freeze()`.
-                unsafe { out.set_len(len) };
-                let out_slice = out.as_mut_slice();
-                let mut written = 0usize;
-                let mut block_scratch = Vec::new();
-
-                pb.data().for_each_block(len, |b, syms| {
-                    let blen = syms.len();
-                    let in_start = if b == 0 { offset } else { 0 };
-                    let remaining = len - written;
-                    let in_end = (in_start + remaining).min(blen);
-                    let copy_len = in_end - in_start;
-                    let offs = if max_ebits == 0 {
-                        [0; 4]
+        macro_rules! decode_direct {
+            ($ty:ty, $method:ident) => {{
+                let mut scratch = Vec::new();
+                decode_blocks!($ty, |block: &decode::Block<'_>,
+                                     skip: usize,
+                                     dst: &mut [$ty]| {
+                    if dst.len() == block.len() {
+                        block.$method(dst);
                     } else {
-                        codec::read_lane_offsets(lane_offs, b)
-                    };
-
-                    if in_start == 0 && copy_len == blen {
-                        codec::unpack_block_4way_f64(
-                            syms,
-                            offs,
-                            raw_bits,
-                            &lo_lut,
-                            &eb_lut,
-                            &mask_lut,
-                            max_ebits,
-                            tz,
-                            &mut out_slice[written..written + blen],
-                        );
-                    } else {
-                        block_scratch.resize(blen, 0.0f64);
-                        codec::unpack_block_4way_f64(
-                            syms,
-                            offs,
-                            raw_bits,
-                            &lo_lut,
-                            &eb_lut,
-                            &mask_lut,
-                            max_ebits,
-                            tz,
-                            &mut block_scratch[..blen],
-                        );
-                        out_slice[written..written + copy_len]
-                            .copy_from_slice(&block_scratch[in_start..in_end]);
+                        scratch.resize(block.len(), <$ty>::default());
+                        block.$method(&mut scratch);
+                        dst.copy_from_slice(&scratch[skip..skip + dst.len()]);
                     }
-                    written += copy_len;
-                })?;
-                return Ok(PrimitiveArray::new(out.freeze(), validity));
-            }
+                });
+            }};
+        }
+        macro_rules! decode_pivco_mapped {
+            ($ty:ty, $convert:expr) => {{
+                let mut scratch = Vec::new();
+                decode_blocks!($ty, |block: &decode::Block<'_>,
+                                     skip: usize,
+                                     dst: &mut [$ty]| {
+                    scratch.resize(block.len(), 0);
+                    block.unpack(&mut scratch);
+                    let convert = $convert;
+                    for (value, &q) in dst.iter_mut().zip(&scratch[skip..]) {
+                        *value = convert(q);
+                    }
+                });
+            }};
+        }
+        match ptype {
+            PType::F64 => decode_direct!(f64, unpack_f64),
             PType::F32 => {
                 let width_mask = u32::MAX >> tz;
                 let top_bit = 1u32 << (31 - tz);
@@ -892,107 +823,29 @@ pub(crate) fn decode_binned(
                 let flip = if pow2_table { 0u32 } else { 0x8000_0000u32 };
                 decode_pivco_mapped!(i32, |q: u64| ((q as u32) ^ flip) as i32);
             }
-            PType::I64 if !pow2_table => {
-                let mut out = BufferMut::<i64>::with_capacity_in(len, ctx.allocator().clone());
-                unsafe { out.set_len(len) };
-                let out_slice = out.as_mut_slice();
-                let mut written = 0usize;
-                let mut block_scratch = Vec::new();
-                pb.data().for_each_block(len, |b, syms| {
-                    let blen = syms.len();
-                    let in_start = if b == 0 { offset } else { 0 };
-                    let remaining = len - written;
-                    let in_end = (in_start + remaining).min(blen);
-                    let copy_len = in_end - in_start;
-                    let offs = if max_ebits == 0 {
-                        [0; 4]
-                    } else {
-                        codec::read_lane_offsets(lane_offs, b)
-                    };
-                    if in_start == 0 && copy_len == blen {
-                        codec::unpack_block_4way_i64(
-                            syms,
-                            offs,
-                            raw_bits,
-                            &lo_lut,
-                            &eb_lut,
-                            &mask_lut,
-                            max_ebits,
-                            &mut out_slice[written..written + blen],
-                        );
-                    } else {
-                        block_scratch.resize(blen, 0i64);
-                        codec::unpack_block_4way_i64(
-                            syms,
-                            offs,
-                            raw_bits,
-                            &lo_lut,
-                            &eb_lut,
-                            &mask_lut,
-                            max_ebits,
-                            &mut block_scratch[..blen],
-                        );
-                        out_slice[written..written + copy_len]
-                            .copy_from_slice(&block_scratch[in_start..in_end]);
-                    }
-                    written += copy_len;
-                })?;
-                return Ok(PrimitiveArray::new(out.freeze(), validity));
-            }
+            PType::I64 if !pow2_table => decode_direct!(i64, unpack_i64),
             PType::I64 => decode_pivco_mapped!(i64, |q: u64| q as i64),
-            PType::U64 => {
-                let mut out = BufferMut::<u64>::with_capacity_in(len, ctx.allocator().clone());
-                unsafe { out.set_len(len) };
-                let out_slice = out.as_mut_slice();
-                let mut written = 0usize;
-                let mut block_scratch = Vec::new();
-                pb.data().for_each_block(len, |b, syms| {
-                    let blen = syms.len();
-                    let in_start = if b == 0 { offset } else { 0 };
-                    let remaining = len - written;
-                    let in_end = (in_start + remaining).min(blen);
-                    let copy_len = in_end - in_start;
-                    let offs = if max_ebits == 0 {
-                        [0; 4]
-                    } else {
-                        codec::read_lane_offsets(lane_offs, b)
-                    };
-                    if in_start == 0 && copy_len == blen {
-                        codec::unpack_block_4way_u64(
-                            syms,
-                            offs,
-                            raw_bits,
-                            &lo_lut,
-                            &eb_lut,
-                            &mask_lut,
-                            max_ebits,
-                            &mut out_slice[written..written + blen],
-                        );
-                    } else {
-                        block_scratch.resize(blen, 0u64);
-                        codec::unpack_block_4way_u64(
-                            syms,
-                            offs,
-                            raw_bits,
-                            &lo_lut,
-                            &eb_lut,
-                            &mask_lut,
-                            max_ebits,
-                            &mut block_scratch[..blen],
-                        );
-                        out_slice[written..written + copy_len]
-                            .copy_from_slice(&block_scratch[in_start..in_end]);
-                    }
-                    written += copy_len;
-                })?;
-                return Ok(PrimitiveArray::new(out.freeze(), validity));
-            }
+            PType::U64 => decode_direct!(u64, unpack),
         }
     }
 
+    decode_generic(array, &decoder, validity, ctx)
+}
+
+fn decode_generic(
+    array: ArrayView<'_, Binned>,
+    decoder: &Decoder,
+    validity: Validity,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<PrimitiveArray> {
+    let data = array.data();
+    let len = array.len();
+    let ptype = array.dtype().as_ptype();
+    let tz = data.tz;
+    let pow2_table = data.is_pow2_table();
     // Generic fallback when `bin_ids` is any other `u8` Vortex array (requires offset == 0).
     vortex_ensure!(
-        offset == 0 || max_ebits == 0,
+        data.offset == 0 || data.max_ebits() == 0,
         "Binned with non-Pivco bin_ids and non-zero offset is unsupported"
     );
     let sym_prim = array.bin_ids().clone().execute::<PrimitiveArray>(ctx)?;
@@ -1005,14 +858,7 @@ pub(crate) fn decode_binned(
         .zip(ordered.chunks_mut(block_size))
         .enumerate()
     {
-        let offs = if max_ebits == 0 {
-            [0; 4]
-        } else {
-            codec::read_lane_offsets(lane_offs, b)
-        };
-        codec::unpack_block_4way_u64(
-            syms, offs, raw_bits, &lo_lut, &eb_lut, &mask_lut, max_ebits, dst,
-        );
+        decoder.block(b, syms)?.unpack(dst);
     }
     Ok(
         ordered_to_typed_primitive(ordered, ptype, tz, pow2_table, validity)?
