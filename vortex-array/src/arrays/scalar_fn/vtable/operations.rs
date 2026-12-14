@@ -111,6 +111,8 @@ mod tests {
     use crate::scalar_fn::builtin::is_not_null::IsNotNull;
     use crate::scalar_fn::builtin::literal::Literal;
     use crate::scalar_fn::builtin::numeric::Numeric;
+    use crate::scalar_fn::builtin::operators::BooleanOperator;
+    use crate::scalar_fn::builtin::operators::CompareMode;
     use crate::scalar_fn::builtin::operators::CompareOperator;
     use crate::validity::Validity;
 
@@ -338,13 +340,47 @@ mod tests {
         assert_arrays_eq!(fill_null, PrimitiveArray::from_iter([1i32, 2]), ctx);
         test_scalar_probe_consistency(&fill_null, ctx);
 
-        let masked = failing_cast.mask(ConstantArray::new(false, 2).into_array())?;
+        let masked = failing_cast
+            .clone()
+            .mask(ConstantArray::new(false, 2).into_array())?;
         assert_arrays_eq!(
             masked,
             PrimitiveArray::from_option_iter([None::<i32>, None]),
             ctx
         );
         test_scalar_probe_consistency(&masked, ctx);
+
+        let failing_bool = failing_cast.compare(
+            ConstantArray::new(0i32, 2).into_array(),
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )?;
+        let false_const = ConstantArray::new(false, 2).into_array();
+        let true_const = ConstantArray::new(true, 2).into_array();
+
+        let and_lhs_false = false_const.boolean(failing_bool.clone(), BooleanOperator::And)?;
+        assert_arrays_eq!(
+            and_lhs_false,
+            BoolArray::from_iter([Some(false), Some(false)]),
+            ctx
+        );
+        test_scalar_probe_consistency(&and_lhs_false, ctx);
+
+        let and_rhs_false = failing_bool.boolean(false_const, BooleanOperator::And)?;
+        assert_arrays_eq!(
+            and_rhs_false,
+            BoolArray::from_iter([Some(false), Some(false)]),
+            ctx
+        );
+        test_scalar_probe_consistency(&and_rhs_false, ctx);
+
+        let or_rhs_true = failing_bool.boolean(true_const, BooleanOperator::Or)?;
+        assert_arrays_eq!(
+            or_rhs_true,
+            BoolArray::from_iter([Some(true), Some(true)]),
+            ctx
+        );
+        test_scalar_probe_consistency(&or_rhs_true, ctx);
 
         Ok(())
     }

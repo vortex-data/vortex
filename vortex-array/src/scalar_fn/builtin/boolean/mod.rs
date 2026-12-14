@@ -9,6 +9,7 @@
 use std::fmt::Formatter;
 
 use prost::Message;
+use vortex_error::VortexExpect as _;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
@@ -17,7 +18,9 @@ use vortex_session::registry::CachedId;
 use crate::AnyColumnar;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::ProbeState;
 use crate::arrays::Constant;
+use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
@@ -280,6 +283,63 @@ impl ScalarFnVTable for Boolean {
 
         self.execute(operator, args, ctx)
             .map(ScalarFnExecutionResult::done)
+    }
+
+    fn probe_scalar(
+        &self,
+        operator: &BooleanOperator,
+        state: &mut ProbeState<'_, ScalarFn>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>> {
+        let annihilator = match operator {
+            BooleanOperator::And => false,
+            BooleanOperator::Or => true,
+        };
+        let nullability = state.array().dtype().nullability();
+
+        for slot in [0, 1] {
+            if let Some(constant) = state.array().slots()[slot]
+                .as_ref()
+                .and_then(|child| child.as_constant())
+                && constant.as_bool_opt().and_then(|b| b.value()) == Some(annihilator)
+            {
+                return Ok(Some(Scalar::bool(annihilator, nullability)));
+            }
+        }
+
+        let lhs = state
+            .slot(0)?
+            .vortex_expect("Boolean lhs slot is present")
+            .execute_scalar(index, ctx)?
+            .as_bool()
+            .value();
+        if lhs == Some(annihilator) {
+            return Ok(Some(Scalar::bool(annihilator, nullability)));
+        }
+
+        let rhs = state
+            .slot(1)?
+            .vortex_expect("Boolean rhs slot is present")
+            .execute_scalar(index, ctx)?
+            .as_bool()
+            .value();
+
+        let result = match (operator, lhs, rhs) {
+            (BooleanOperator::And, Some(false), _) | (BooleanOperator::And, _, Some(false)) => {
+                Some(false)
+            }
+            (BooleanOperator::And, Some(true), Some(true)) => Some(true),
+            (BooleanOperator::Or, Some(true), _) | (BooleanOperator::Or, _, Some(true)) => {
+                Some(true)
+            }
+            (BooleanOperator::Or, Some(false), Some(false)) => Some(false),
+            _ => None,
+        };
+        Ok(Some(match result {
+            Some(value) => Scalar::bool(value, nullability),
+            None => Scalar::null(DType::Bool(nullability)),
+        }))
     }
 
     fn is_strict(&self, _operator: &BooleanOperator) -> bool {
