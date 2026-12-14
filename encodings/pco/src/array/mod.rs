@@ -239,7 +239,8 @@ fn try_number_type_from_ptype(ptype: PType) -> VortexResult<NumberType> {
         PType::U16 => NumberType::U16,
         PType::U32 => NumberType::U32,
         PType::U64 => NumberType::U64,
-        PType::U8 | PType::I8 => vortex_bail!("PType not supported by Pco: {ptype}"),
+        PType::U8 => NumberType::U8,
+        PType::I8 => NumberType::I8,
     })
 }
 
@@ -473,7 +474,8 @@ impl PcoData {
         // perhaps one day we can make this more configurable
         let chunk_config = ChunkConfig::default()
             .with_compression_level(level)
-            .with_paging_spec(PagingSpec::EqualPagesUpTo(values_per_page));
+            .with_paging_spec(PagingSpec::EqualPagesUpTo(values_per_page))
+            .with_enable_8_bit(true);
 
         let values = collect_valid(parray, ctx)?;
         let n_values = values.len();
