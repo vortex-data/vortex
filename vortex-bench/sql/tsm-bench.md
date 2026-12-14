@@ -17,8 +17,11 @@ uses the midpoint between adjacent readings to produce a five-second grid on bot
 cargo run --release -p vortex-bench --bin data-gen -- tsm-bench --formats parquet,vortex
 ```
 
-The [loader](../src/tsmbench.rs) downloads the [pinned archive parts](https://github.com/eXascaleInfolab/TSM-Bench/tree/58f7f6a5319aa746bf4d45586d22d19156e9f00e/datasets/d1_splits)
-and streams the CSV into `vortex-bench/data/tsm-bench/parquet/d1.parquet`. Subsequent
-runs can convert the cached Parquet to other formats without the archive. CI runs the
-queries on Parquet and Vortex in DataFusion and DuckDB on `develop` and in the `pr-full`
-and `pr-all` presets.
+The first run downloads 15 Parquet shards from the same public R2 bucket as ClickBench.
+They contain the [upstream d1 readings](https://github.com/eXascaleInfolab/TSM-Bench/tree/58f7f6a5319aa746bf4d45586d22d19156e9f00e/datasets/d1_splits)
+in station and time order, with microsecond timestamps and 100 double-precision sensor columns.
+The shards use Zstd level 3 and preserve the 43 row groups of the original Parquet conversion.
+
+`data-gen` reuses files in `vortex-bench/data/tsm-bench/d1/v1/parquet/` and converts them
+to Vortex with the current writer. CI runs both formats in DataFusion and DuckDB on
+`develop` and in the `pr-full` and `pr-all` presets.
