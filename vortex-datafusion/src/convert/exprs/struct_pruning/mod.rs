@@ -40,7 +40,6 @@ use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_plan::expressions as df_expr;
-use itertools::Itertools;
 use vortex::dtype::DType;
 use vortex::dtype::FieldNames;
 use vortex::dtype::Nullability;
@@ -49,6 +48,7 @@ use vortex::expr::Expression;
 use vortex::expr::get_item;
 use vortex::expr::pack;
 use vortex::expr::select;
+use vortex_utils::aliases::hash_set::HashSet;
 
 use super::column_field;
 
@@ -86,7 +86,7 @@ impl FieldUse {
     /// A field that either side reads whole is read whole.
     fn merge(self, other: Self, field: &Field) -> Self {
         let (Self::Children(mut child_uses), Self::Children(other_child_uses), Some(children)) =
-            (self, other, struct_children(field))
+            (self, other, read_children(field))
         else {
             return Self::Whole;
         };
@@ -180,8 +180,7 @@ pub(super) fn prune_read(
     field: &FieldRef,
     field_use: &FieldUse,
 ) -> (Expression, FieldRef) {
-    let (FieldUse::Children(child_uses), Some(children)) = (field_use, struct_children(field))
-    else {
+    let (FieldUse::Children(child_uses), Some(children)) = (field_use, read_children(field)) else {
         return (read, Arc::clone(field));
     };
 
@@ -276,8 +275,7 @@ impl ReadColumns {
 
 /// `field` narrowed to the children that `field_use` reads.
 fn prune_field(field: &FieldRef, field_use: &FieldUse) -> FieldRef {
-    let (FieldUse::Children(child_uses), Some(children)) = (field_use, struct_children(field))
-    else {
+    let (FieldUse::Children(child_uses), Some(children)) = (field_use, read_children(field)) else {
         return Arc::clone(field);
     };
     let children = child_uses
@@ -301,7 +299,7 @@ fn prune_stored<'a>(
     StructFields::from_iter(read.filter_map(|(field, field_use)| {
         let stored_idx = stored.find(field.name())?;
         let stored_dtype = stored.field_by_index(stored_idx)?;
-        let dtype = match (field_use, struct_children(field), &stored_dtype) {
+        let dtype = match (field_use, read_children(field), &stored_dtype) {
             (
                 FieldUse::Children(child_uses),
                 Some(children),
@@ -355,11 +353,20 @@ fn struct_children(field: &Field) -> Option<&Fields> {
         return None;
     };
 
+    let mut names = HashSet::with_capacity(children.len());
     children
         .iter()
-        .map(|child| child.name())
-        .all_unique()
+        .all(|child| names.insert(child.name().as_str()))
         .then_some(children)
+}
+
+/// The children of `field`, which has child uses, so [`struct_children`] already accepted it when
+/// [`FieldUse::of_path`] found the path. Checking again would hash every child name once more.
+fn read_children(field: &Field) -> Option<&Fields> {
+    match field.data_type() {
+        DataType::Struct(children) => Some(children),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
