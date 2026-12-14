@@ -146,11 +146,13 @@ impl VTable for Dict {
 }
 
 impl Layout<Dict> {
-    pub(crate) fn new(values: LayoutRef, codes: LayoutRef) -> Self {
+    /// Construct a dictionary layout from a values child and a codes child.
+    pub fn new(values: LayoutRef, codes: LayoutRef) -> Self {
         Self::new_with_all_values_referenced(values, codes, false)
     }
 
-    fn new_with_all_values_referenced(
+    /// Construct a dictionary layout with an explicit `all_values_referenced` hint.
+    pub fn new_with_all_values_referenced(
         values: LayoutRef,
         codes: LayoutRef,
         all_values_referenced: bool,
