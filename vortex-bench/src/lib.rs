@@ -70,6 +70,7 @@ pub mod utils;
 pub mod v3;
 pub mod vector_dataset;
 pub mod vortex_queries;
+pub mod westermo;
 
 pub use benchmark::Benchmark;
 pub use benchmark::TableSpec;

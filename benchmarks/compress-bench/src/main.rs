@@ -317,6 +317,7 @@ async fn run_compress(
     // Keep the full cohort and nested genotype fields, sampling only the variant rows.
     let statpopgen = StatPopGenBenchmark::new(10, None)?;
     let all_datasets: Vec<&dyn Dataset> = [
+        &vortex_bench::westermo::Westermo as &dyn Dataset,
         &statpopgen as &dyn Dataset,
         &TaxiData as &dyn Dataset,
         PBI_DATASETS.get(Arade),
@@ -354,9 +355,8 @@ async fn run_compress(
             // The GPU suite is an explicit list, so every entry on it runs.
             true
         } else {
-            // These download data from pcodec's public bucket, presumably creating egress charges
-            // for pcodec. As such, we do not run in CI.
-            d.name() != "airquality" && d.name() != "rplace"
+            // Keep the comparison on this branch scoped to the public fixture from #13248.
+            d.name() == "westermo"
         }
     })
     .collect();

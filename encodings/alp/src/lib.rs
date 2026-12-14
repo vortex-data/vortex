@@ -31,6 +31,10 @@ pub use self::alp_rd::*;
 mod alp;
 mod alp_rd;
 
+/// Diagnostic control. Run the adaptive sampler but only allow decimal scales.
+pub static DECIMAL_SAMPLE_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Benchmark-only counter for actual FloatMult serializer calls.
 pub static FLOAT_MULT_SERIALIZATIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);

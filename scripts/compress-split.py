@@ -115,7 +115,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--formats",
-        default="arrow-ipc,parquet,vortex",
+        default="vortex",
         help="comma-separated formats to forward to compress-bench",
     )
     parser.add_argument(
@@ -150,9 +150,9 @@ def main() -> None:
     report.write_text(
         "\n## Paired whole-file sizes in bytes\n\n"
         "Off is the standard session. Listed adds the wire ID but forbids selection. "
-        "On enables selection. Column deltas exclude metadata and padding.\n\n"
-        "| Dataset | Writer | Off | Listed | On | Change | FloatMult serializer calls | Changed columns |\n"
-        "|---|---|---:|---:|---:|---:|---:|---|\n"
+        "Sample is adaptive sampling with only decimal ALP. On allows FloatMult. Column sizes exclude metadata and padding. Median of five alternating timed writes and full reads after a warmup.\n\n"
+        "| Dataset | Writer | Off | Listed | On | Change | FloatMult serializer calls | Sample | Value off | Value sample | Value on | Encode off ms | Encode on ms | Decode off ms | Decode on ms |\n"
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n"
     )
     os.environ["FLOAT_MULT_FILE_REPORT"] = str(report.resolve())
     failures = run_datasets(args.formats, args.emit_ingest_records, args.gpu_decompress, cpus)

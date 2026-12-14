@@ -169,6 +169,9 @@ fn choose_scale<T: ALPMultiplier>(sample: &[T]) -> ALPScale {
     }
 
     let exp = find_best_exponents(sample);
+    if crate::DECIMAL_SAMPLE_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        return ALPScale::Exponents(exp);
+    }
     // Keep decimal ALP unless the integer span and patch cost improve by more than 5%.
     let classic_bytes = T::estimate_encoded_size_for_exponents(sample, exp);
     let budget = 0.95 * (classic_bytes * 8) as f64 / sample.len() as f64;
