@@ -372,6 +372,12 @@ BENCHMARKS = (
         runs={"pr-full": DEFAULT, "develop": DEFAULT},
     ),
     BenchmarkCase(
+        id="tsm-bench-nvme",
+        benchmark=Benchmark.TSM_BENCH,
+        name="TSM-Bench sensor queries (d1)",
+        runs={"pr-full": DEFAULT, "develop": DEFAULT},
+    ),
+    BenchmarkCase(
         id="job-nvme",
         benchmark=Benchmark.JOB,
         name="JOB on NVME",
