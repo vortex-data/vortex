@@ -11827,6 +11827,7 @@ dependencies = [
  "object_store 0.14.2",
  "paste",
  "rand 0.10.4",
+ "roaring",
  "rstest",
  "tempfile",
  "tracing",
