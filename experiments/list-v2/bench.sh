@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+#
+# Runs one DataFusion suite for the list layout experiments and writes gh-json results.
+#
+#   bench.sh <label> <suite> <nvme|s3> <v1|v2> [datafusion-bench arguments...]
+#
+# Results go to $OUT (default /data/results) as <label>-<suite>-<storage>-<scan>.jsonl. On s3 the
+# data is served by the latency simulator from RAM with the profile learned from CI's S3 traces,
+# and a manifest with the GET count and bytes read is written beside the results.
+set -euo pipefail
+label=$1 suite=$2 storage=$3 scan=$4
+shift 4
+root=$(cd "$(dirname "$0")/../.." && pwd)
+bin=${CARGO_TARGET_DIR:-$root/target}/release_debug
+out=${OUT:-/data/results}
+name=$label-$suite-$storage-$scan
+mkdir -p "$out"
+rm -f "$out/$name.jsonl" "$out/$name.manifest.json" "$out/$name.manifest.md"
+case $scan in v1) v1=true ;; v2) v1=false ;; *) echo "scan must be v1 or v2" >&2; exit 2 ;; esac
+cmd=("$bin/datafusion-bench" "$suite" --formats "${FORMATS:-vortex}" --scan-v1 "$v1"
+  -i "${ITERATIONS:-5}" --hide-progress-bar -d gh-json -o "$out/$name.jsonl" "$@")
+cd "$root"
+case $storage in
+  nvme) "${cmd[@]}" ;;
+  s3)
+    python3 benchmarks/s3/run.py --profile "${PROFILE:-benchmarks/s3/profiles/ci-us-east-1-c8gd16.json}" \
+      --server "$bin/s3-simulate" --kind sql --data-root "vortex-bench/data/$suite" \
+      --output "$out/$name.manifest.json" -- "${cmd[@]}"
+    ;;
+  *) echo "storage must be nvme or s3" >&2; exit 2 ;;
+esac

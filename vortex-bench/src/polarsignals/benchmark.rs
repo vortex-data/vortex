@@ -13,9 +13,9 @@ use super::schema::STACKTRACES_SCHEMA;
 use crate::Benchmark;
 use crate::BenchmarkDataset;
 use crate::Format;
-use crate::IdempotentPath;
 use crate::TableSpec;
 use crate::idempotent;
+use crate::utils::file::resolve_data_url;
 use crate::utils::parquet::LOCAL_ROW_GROUP_ROWS;
 use crate::utils::parquet::prepare_parquet_dir;
 use crate::workspace_root;
@@ -37,11 +37,10 @@ impl PolarSignalsBenchmark {
     /// Creates a new PolarSignalsBenchmark.
     ///
     /// `scale_factor` of 1 produces 1M rows.
-    pub fn new(scale_factor: usize) -> Result<Self> {
+    pub fn new(scale_factor: usize, remote_data_dir: Option<String>) -> Result<Self> {
         let n_rows = scale_factor * 1_000_000;
-        let data_path = "polarsignals".to_data_path().join(format!("{n_rows}/"));
-        let data_url =
-            Url::from_directory_path(data_path).map_err(|_| anyhow::anyhow!("bad data path"))?;
+        let data_url = resolve_data_url(remote_data_dir.as_deref(), "polarsignals")?
+            .join(&format!("{n_rows}/"))?;
 
         Ok(Self {
             data_url,

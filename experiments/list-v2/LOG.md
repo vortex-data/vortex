@@ -177,3 +177,26 @@ an index and as the exact refinement, and B as a no-format-change comparison poi
 
 V2 on the same files fails: "Plan vortex.plan.list_pack has no pipeline implementation".
 Compare runs with `experiments/list-v2/cmp.py base.jsonl cand.jsonl`.
+
+## Benchmark setup (owner: "benchmarks should guide design, so come up with those first")
+
+Three layers, all run by `experiments/list-v2/bench.sh <label> <suite> <nvme|s3> <v1|v2>` and
+compared with `experiments/list-v2/cmp.py base.jsonl cand.jsonl`.
+
+1. **Acceptance**: `statpopgen` (SF 100) and `polarsignals` (SF 1), DataFusion, V2 against V1.
+2. **Synthetic**: the new `listbench` suite (`vortex-bench/src/listbench`,
+   `vortex-bench/sql/listbench.md`). Eight tables, each one shape of list data (short, fixed
+   long, vectors, heavy-tailed, nested structs, strings, mostly null, three levels deep), and
+   one set of query shapes over all of them (full, 1% range, point, scattered 0.1%/1%/10%,
+   lengths only, validity only, limit, length filter, element aggregates, unnest). Row counts
+   scale with `--opt scale-factor`; `--opt tables=a,b` restricts it.
+3. **Real data**: `tpch-nested` and `gharchive` already in the repo; Overture and an embeddings
+   set are still to add.
+
+**S3** is the latency simulator from `origin/ji/s3-simulated-benchmarks` (files copied onto this
+branch unchanged: `vortex-bench/src/s3`, `s3-simulate`, `benchmarks/s3/run.py`). It serves the
+data from RAM over loopback HTTP and delays each request by a draw from
+`benchmarks/s3/profiles/ci-us-east-1-c8gd16.json`, learned from CI's real S3 traces (hot GET p50
+about 27 ms up to 256 KiB, 32 ms at 1 MiB, 91 ms at 8 MiB; p99 62 to 357 ms). The manifest it
+writes has the GET count, bytes read and peak in-flight requests for the whole command.
+PolarSignals gained `remote-data-dir` support so it can run against it.

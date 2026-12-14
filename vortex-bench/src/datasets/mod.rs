@@ -88,6 +88,8 @@ pub enum BenchmarkDataset {
     StatPopGen { n_rows: u64 },
     #[serde(rename = "polarsignals")]
     PolarSignals { n_rows: usize },
+    #[serde(rename = "listbench")]
+    ListBench { scale_factor: String },
     #[serde(rename = "fineweb")]
     Fineweb,
     #[serde(rename = "gharchive")]
@@ -117,6 +119,7 @@ impl BenchmarkDataset {
             BenchmarkDataset::SpatialBench { .. } => "spatialbench",
             BenchmarkDataset::StatPopGen { .. } => "statpopgen",
             BenchmarkDataset::PolarSignals { .. } => "polarsignals",
+            BenchmarkDataset::ListBench { .. } => "listbench",
             BenchmarkDataset::Fineweb => "fineweb",
             BenchmarkDataset::GhArchive => "gharchive",
             BenchmarkDataset::TsmBench => "tsm-bench",
@@ -151,6 +154,9 @@ impl Display for BenchmarkDataset {
                 write!(f, "spatialbench(sf={scale_factor})")
             }
             BenchmarkDataset::StatPopGen { n_rows } => write!(f, "statpopgen(n_rows={n_rows})"),
+            BenchmarkDataset::ListBench { scale_factor } => {
+                write!(f, "listbench(sf={scale_factor})")
+            }
             BenchmarkDataset::PolarSignals { n_rows } => {
                 write!(f, "polarsignals(n_rows={n_rows})")
             }
@@ -218,6 +224,16 @@ impl BenchmarkDataset {
             BenchmarkDataset::SpatialBench { .. } => &["trip", "building", "customer", "zone"],
             BenchmarkDataset::StatPopGen { .. } => &["statpopgen"],
             BenchmarkDataset::PolarSignals { .. } => &["stacktraces"],
+            BenchmarkDataset::ListBench { .. } => &[
+                "short",
+                "fixed_long",
+                "vectors",
+                "heavy_tail",
+                "structs",
+                "strings",
+                "sparse",
+                "deep",
+            ],
             BenchmarkDataset::Fineweb => &["fineweb"],
             BenchmarkDataset::GhArchive => &["events"],
             BenchmarkDataset::TsmBench => &["d1"],
