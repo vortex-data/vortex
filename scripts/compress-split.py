@@ -146,19 +146,7 @@ def main() -> None:
         return
 
     cpus = None if args.gpu_decompress or args.cpus <= 0 else args.cpus
-    report = Path("float-mult-files.md")
-    report.write_text(
-        "\n## Paired whole-file sizes in bytes\n\n"
-        "Off is the standard session. Listed adds the wire ID but forbids selection. "
-        "On enables selection. Column deltas exclude metadata and padding.\n\n"
-        "| Dataset | Writer | Off | Listed | On | Change | FloatMult serializer calls | Changed columns |\n"
-        "|---|---|---:|---:|---:|---:|---:|---|\n"
-    )
-    os.environ["FLOAT_MULT_FILE_REPORT"] = str(report.resolve())
     failures = run_datasets(args.formats, args.emit_ingest_records, args.gpu_decompress, cpus)
-    if summary := os.getenv("GITHUB_STEP_SUMMARY"):
-        with Path(summary).open("a") as out:
-            out.write(report.read_text())
     merge(f"{PARTS_DIR}/*.gh.json", "results.json")
     if args.emit_ingest_records:
         merge(f"{PARTS_DIR}/*.ingest.jsonl", "results.ingest.jsonl")

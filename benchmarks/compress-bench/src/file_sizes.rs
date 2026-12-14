@@ -80,6 +80,13 @@ pub async fn run(input: &Uncompressed, name: &str) -> anyhow::Result<()> {
     enabled.register_edition(&DECLARATION)?;
     enabled.enable_edition(ID)?;
 
+    if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        writeln!(file, "\n## Whole-file sizes in bytes\n")?;
+        writeln!(file, "Off uses the standard session. Listed registers the ID with selection disabled. On enables selection.\n")?;
+        writeln!(file, "| Dataset | Writer | Off | Listed | On | Change | FloatMult serializer calls | Changed columns |")?;
+        writeln!(file, "|---|---|---:|---:|---:|---:|---:|---|")?;
+    }
     for compact in [false, true] {
         let mode = if compact { "compact" } else { "standard" };
         let off = write(&baseline, input, compact, false).await?;
@@ -104,7 +111,7 @@ pub async fn run(input: &Uncompressed, name: &str) -> anyhow::Result<()> {
             on.serializations, changes.join(", ")
         );
         eprintln!("FloatMultFile {line}");
-        if let Some(path) = std::env::var_os("FLOAT_MULT_FILE_REPORT") {
+        if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
             let mut file = OpenOptions::new().create(true).append(true).open(path)?;
             writeln!(file, "{line}")?;
         }

@@ -114,7 +114,7 @@ impl Totals {
         if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
             let mut summary = OpenOptions::new().create(true).append(true).open(path)?;
             if summary.metadata()?.len() == 0 {
-                writeln!(summary, "## FloatMult on public compression fixtures")?;
+                writeln!(summary, "## FloatMult on TSBS CPU")?;
                 writeln!(summary, "Top-level f32/f64 columns. Unrestricted BtrBlocks, toggling only FloatMult. Alternating order, sum of three-run medians per 65,536-row chunk. First decode checked bitwise for both variants. Sizes exclude serialization. Hit bytes cover chunks where FloatMult won. The synthetic control is separate.\n")?;
                 writeln!(summary, "| Dataset | Values | Chunks | Hits | Bytes off | Bytes on | Hit bytes off | Hit bytes on | Encode off ms | Encode on ms | Decode off ms | Decode on ms |")?;
                 writeln!(summary, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")?;
@@ -129,7 +129,7 @@ pub fn run(path: &Path, name: &str) -> anyhow::Result<()> {
     let builder = || BtrBlocksCompressorBuilder::from_session(&SESSION).unrestricted();
     let compressors = [builder().without_float_mult().build(), builder().build()];
     let mut ctx = SESSION.create_execution_ctx();
-    if name == "taxi" {
+    if name == "TSBS CPU" {
         let mut control = Totals::default();
         let scale = 1.0_f64 / 53.0;
         for n in 0..16 {
@@ -177,6 +177,7 @@ pub fn run(path: &Path, name: &str) -> anyhow::Result<()> {
             }
         }
     }
+    anyhow::ensure!(totals.values == 103_680_000 * 10, "incomplete TSBS input");
     totals.report(name)
 }
 

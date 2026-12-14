@@ -26,6 +26,7 @@ use itertools::Itertools;
 use mimalloc::MiMalloc;
 use regex::Regex;
 use vortex::utils::aliases::hash_map::HashMap;
+use vortex_bench::Benchmark;
 use vortex_bench::Engine;
 use vortex_bench::Format;
 use vortex_bench::LogFormat;
@@ -59,6 +60,7 @@ use vortex_bench::public_bi::PBIDataset::Food;
 use vortex_bench::public_bi::PBIDataset::HashTags;
 use vortex_bench::setup_logging_and_tracing_with_format;
 use vortex_bench::statpopgen::StatPopGenBenchmark;
+use vortex_bench::tsbs::TsbsBenchmark;
 use vortex_bench::v3;
 
 mod file_sizes;
@@ -170,6 +172,20 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {
+    if args.datasets.as_deref() == Some("tsbs") {
+        let suite = TsbsBenchmark::new(None)?;
+        suite.generate_base_data().await?;
+        let path = suite.data_url().to_file_path()
+            .map_err(|_| anyhow::anyhow!("expected local TSBS data"))?
+            .join(Format::Parquet.name()).join("cpu.parquet");
+        if args.prepare_data {
+            println!("{}", path.display());
+            return Ok(());
+        }
+        float_mult::run(&path, "TSBS CPU")?;
+        let input = VortexCompressor.load(&path).await?;
+        return file_sizes::run(&input, "TSBS CPU").await;
+    }
     if args.gpu_decompress && !cfg!(feature = "cuda") {
         anyhow::bail!("--gpu-decompress requires building compress-bench with --features cuda");
     }
@@ -499,7 +515,6 @@ async fn size_only_records(
         let compact_size = vortex_compact_size(&input)
             .await
             .with_context(|| format!("compressing {bench_name} as compact Vortex"))?;
-        file_sizes::run(&input, bench_name).await?;
         records.push(v3::compression_size_record(
             v3_dataset,
             v3_variant,
@@ -647,10 +662,6 @@ async fn run_benchmark_for_dataset(
             )
             .await?,
         );
-    }
-
-    if !mode.is_gpu() {
-        float_mult::run(&parquet_path, bench_name)?;
     }
 
     // Calculate cross-format ratios after all measurements.
