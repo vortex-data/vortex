@@ -288,6 +288,7 @@ fn canonical_tpc_scale_factor(scale_factor: &str) -> String {
 /// | `PublicBi { name }`         | `public-bi`    | dataset name (e.g. `cms-provider`) | `None`               | Sub-dataset name lives in `dataset_variant`. |
 /// | `SpatialBench { scale_factor }` | `spatialbench` | `None`         | SF as string | Same canonicalization as TPC-H; no historical v2 records to merge with. |
 /// | `VortexQueries` | `vortex` | `None` | `None` | Own microbenchmarks |
+/// | `Westermo` | `westermo` | `None` | `None` | Fixed node_exporter dataset |
 pub fn benchmark_dataset_dims(d: &BenchmarkDataset) -> (String, Option<String>, Option<String>) {
     match d {
         BenchmarkDataset::TpcH { scale_factor } => (
@@ -337,6 +338,7 @@ pub fn benchmark_dataset_dims(d: &BenchmarkDataset) -> (String, Option<String>, 
         BenchmarkDataset::Appian => ("appian".to_string(), None, None),
         BenchmarkDataset::Job => ("job".to_string(), None, None),
         BenchmarkDataset::VortexQueries => ("vortex".to_string(), None, None),
+        BenchmarkDataset::Westermo => ("westermo".to_string(), None, None),
     }
 }
 

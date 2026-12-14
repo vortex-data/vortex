@@ -50,7 +50,7 @@ COMPACT_IDS = tuple(
 DEVELOP_IDS = (*REGULAR_IDS[:-1], "job-nvme", "tpch-nested-nvme", "vortex-queries")
 # TPC-DS SF=10 on NVMe runs in the PR presets and nightly, not on every develop commit.
 PR_IDS = (*REGULAR_IDS[:7], "tpcds-nvme-10", *REGULAR_IDS[7:])
-PR_FULL_IDS = (*PR_IDS[:-1], "job-nvme", "tpch-nested-nvme", "vortex-queries")
+PR_FULL_IDS = (*PR_IDS[:-1], "job-nvme", "tpch-nested-nvme", "vortex-queries", "westermo")
 # The benchmark cases each preset runs; a case covering every scan runs as several matrix entries.
 EXPECTED_GROUPS = {
     "develop": DEVELOP_IDS,
@@ -309,6 +309,10 @@ def test_pr_all_is_union_of_pr_compact_and_full() -> None:
         for preset in sources:
             if source := preset.get(benchmark_id):
                 assert cast("set[str]", source["data_formats"]) <= cast("set[str]", group["data_formats"])
+
+
+def test_westermo_runs_on_both_engines_and_formats() -> None:
+    assert _group_targets("pr-full")["westermo"] == DEFAULT_SCANS
 
 
 def test_pr_full_covers_pr() -> None:

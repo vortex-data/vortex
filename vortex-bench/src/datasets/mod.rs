@@ -96,6 +96,8 @@ pub enum BenchmarkDataset {
     Job,
     #[serde(rename = "vortex")]
     VortexQueries,
+    #[serde(rename = "westermo")]
+    Westermo,
 }
 
 impl BenchmarkDataset {
@@ -115,6 +117,7 @@ impl BenchmarkDataset {
             BenchmarkDataset::GhArchive => "gharchive",
             BenchmarkDataset::Job => "job",
             BenchmarkDataset::VortexQueries => "vortex",
+            BenchmarkDataset::Westermo => "westermo",
         }
     }
 }
@@ -149,6 +152,7 @@ impl Display for BenchmarkDataset {
             BenchmarkDataset::GhArchive => write!(f, "gharchive"),
             BenchmarkDataset::Job => write!(f, "job"),
             BenchmarkDataset::VortexQueries => write!(f, "vortex"),
+            BenchmarkDataset::Westermo => write!(f, "westermo"),
         }
     }
 }
@@ -211,6 +215,7 @@ impl BenchmarkDataset {
             BenchmarkDataset::Job => crate::job::TABLES,
             // See VortexBenchmark::table_specs
             BenchmarkDataset::VortexQueries => &[],
+            BenchmarkDataset::Westermo => &["samples"],
         }
     }
 }

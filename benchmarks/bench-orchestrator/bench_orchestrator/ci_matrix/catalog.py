@@ -412,6 +412,12 @@ BENCHMARKS = (
             "develop": DEFAULT,
         },
     ),
+    BenchmarkCase(
+        id="westermo",
+        benchmark=Benchmark.WESTERMO,
+        name="Westermo node_exporter metrics",
+        runs={"pr-full": DEFAULT},
+    ),
 )
 
 # Presets whose every benchmark runs every valid integration and scan engine combination, except
