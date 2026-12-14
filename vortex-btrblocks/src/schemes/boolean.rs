@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Compression of non-nullable booleans, including validity arrays.
+//! Compression of booleans without nulls, including validity arrays.
+//!
+//! Nullable booleans are compressed when they have no nulls, such as columns imported from Arrow,
+//! whose fields are nullable by default.
 
 use vortex_array::ArrayId;
 use vortex_array::Canonical;
@@ -55,6 +58,16 @@ fn sparse_index_width(last_index: usize) -> usize {
     PType::min_unsigned_ptype_for_value(last_index as u64).byte_width()
 }
 
+/// Whether `canonical` is a boolean array, of either nullability.
+fn is_bool(canonical: &Canonical) -> bool {
+    matches!(canonical.dtype(), DType::Bool(_))
+}
+
+/// Whether the boolean array has nulls, which neither boolean scheme can store.
+fn has_nulls(data: &ArrayAndStats, exec_ctx: &mut ExecutionCtx) -> bool {
+    data.bool_stats(exec_ctx).null_count() > 0
+}
+
 /// Descendant exclusions for strictly increasing, unique position children at child index 0.
 fn monotonic_index_exclusions() -> Vec<DescendantExclusion> {
     vec![
@@ -87,7 +100,7 @@ impl Scheme for BoolRunEndScheme {
     }
 
     fn matches(&self, canonical: &Canonical) -> bool {
-        canonical.dtype() == &DType::Bool(Nullability::NonNullable)
+        is_bool(canonical)
     }
 
     fn produced_encodings(&self) -> Vec<ArrayId> {
@@ -108,8 +121,12 @@ impl Scheme for BoolRunEndScheme {
         &self,
         data: &ArrayAndStats,
         _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
+        exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
+        // `runend_encode_bool` rejects nulls.
+        if has_nulls(data, exec_ctx) {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
         let bits = data
             .array()
             .as_opt::<Bool>()
@@ -155,7 +172,7 @@ impl Scheme for BoolSparseScheme {
     }
 
     fn matches(&self, canonical: &Canonical) -> bool {
-        canonical.dtype() == &DType::Bool(Nullability::NonNullable)
+        is_bool(canonical)
     }
 
     fn produced_encodings(&self) -> Vec<ArrayId> {
@@ -181,6 +198,10 @@ impl Scheme for BoolSparseScheme {
         // Fill scalar (2 B) + constant patch-value scalar (2 B).
         const SPARSE_SCALAR_OVERHEAD_BYTES: u64 = 4;
 
+        // The patch values are a non-null constant, so nulls cannot be stored.
+        if has_nulls(data, exec_ctx) {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
         let stats = data.bool_stats(exec_ctx);
         let fill = stats.true_count() > stats.value_count() / 2;
         let exceptions = if fill {
@@ -239,6 +260,8 @@ impl Scheme for BoolSparseScheme {
         let num_patches = sparse.patches().values().len();
         let len = sparse.len();
         let fill_scalar = sparse.fill_scalar().clone();
+        // The patch values must match the dtype of the fill, which has the input's nullability.
+        let patch_scalar = Scalar::bool(!fill, data.array().dtype().nullability());
         Ok(Encoded::new(
             vec![Child::new(self, 0, indices.into_array())],
             Vec::new(),
@@ -246,7 +269,7 @@ impl Scheme for BoolSparseScheme {
                 let [indices] = children.compressed()?;
                 Sparse::try_new(
                     indices,
-                    ConstantArray::new(!fill, num_patches).into_array(),
+                    ConstantArray::new(patch_scalar.clone(), num_patches).into_array(),
                     len,
                     fill_scalar,
                     exec_ctx,
@@ -464,6 +487,65 @@ mod tests {
             compressed.nbytes(),
             compressed.encoding_id()
         );
+        assert_arrays_eq!(compressed, input, &mut ctx);
+        Ok(())
+    }
+
+    /// Arrow fields are nullable by default, so a bool column read from Arrow is nullable even
+    /// without nulls. Two long runs used to stay a raw bitmap (#13223).
+    #[test]
+    fn test_bool_runend_compresses_nullable_without_nulls() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let input = BoolArray::from_iter((0..65_536).map(|i| Some(i < 21_845))).into_array();
+        let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+            .unrestricted()
+            .build();
+
+        let compressed = compressor.compress(&input, &mut ctx)?;
+        assert!(
+            compressed.is::<RunEnd>(),
+            "expected RunEnd, got {}",
+            compressed.encoding_id()
+        );
+        assert!(compressed.nbytes() < 64);
+        assert_eq!(compressed.dtype(), input.dtype());
+        assert_arrays_eq!(compressed, input, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_bool_sparse_compresses_nullable_without_nulls() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let input = BoolArray::from_iter((0..65_536).map(|i| Some(i % 22 == 0))).into_array();
+        let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+            .unrestricted()
+            .build();
+
+        let compressed = compressor.compress(&input, &mut ctx)?;
+        assert!(
+            compressed.is::<Sparse>(),
+            "expected Sparse, got {}",
+            compressed.encoding_id()
+        );
+        assert!(compressed.nbytes() < input.nbytes());
+        assert_eq!(compressed.dtype(), input.dtype());
+        assert_arrays_eq!(compressed, input, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_bool_schemes_skip_nullable_with_nulls() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // Long runs, but neither scheme can store the null.
+        let input = BoolArray::from_iter((0..65_536).map(|i| (i != 100).then_some(i < 21_845)))
+            .into_array();
+        let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+            .unrestricted()
+            .build();
+
+        let compressed = compressor.compress(&input, &mut ctx)?;
+        assert!(!compressed.is::<RunEnd>(), "{}", compressed.encoding_id());
+        assert!(!compressed.is::<Sparse>(), "{}", compressed.encoding_id());
         assert_arrays_eq!(compressed, input, &mut ctx);
         Ok(())
     }
