@@ -480,7 +480,7 @@ fn read_plan_array<'a>(
                 chunks.push(read_plan_array(child, cache, segment_source, session).await?);
             }
             if chunks.len() == 1 {
-                return Ok(chunks.pop().ok_or_else(|| vortex_err!("empty chunks"))?);
+                return chunks.pop().ok_or_else(|| vortex_err!("empty chunks"));
             }
             return Ok(ChunkedArray::try_new(chunks, plan.dtype().clone())?.into_array());
         }

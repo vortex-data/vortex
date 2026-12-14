@@ -1044,6 +1044,8 @@ impl<'a> FileStatistics<'a> {
   pub const VT_AGGREGATE_SETS: ::flatbuffers::VOffsetT = 8;
   pub const VT_ENTRY_SETS: ::flatbuffers::VOffsetT = 10;
   pub const VT_PARTIALS: ::flatbuffers::VOffsetT = 12;
+  pub const VT_VARIANT_ENTRY_SETS: ::flatbuffers::VOffsetT = 14;
+  pub const VT_VARIANT_PARTIALS: ::flatbuffers::VOffsetT = 16;
 
   #[inline]
   pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -1055,6 +1057,8 @@ impl<'a> FileStatistics<'a> {
     args: &'args FileStatisticsArgs<'args>
   ) -> ::flatbuffers::WIPOffset<FileStatistics<'bldr>> {
     let mut builder = FileStatisticsBuilder::new(_fbb);
+    if let Some(x) = args.variant_partials { builder.add_variant_partials(x); }
+    if let Some(x) = args.variant_entry_sets { builder.add_variant_entry_sets(x); }
     if let Some(x) = args.partials { builder.add_partials(x); }
     if let Some(x) = args.entry_sets { builder.add_entry_sets(x); }
     if let Some(x) = args.aggregate_sets { builder.add_aggregate_sets(x); }
@@ -1094,8 +1098,8 @@ impl<'a> FileStatistics<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<AggregateSet>>>>(FileStatistics::VT_AGGREGATE_SETS, None)}
   }
-  /// One element per file statistics entry, in post-order of the root `DType`: each leaf field
-  /// gets an entry, and each nullable struct additionally gets a trailing entry for its own null
+  /// Entries in post-order of the root `DType`. Leaves containing Variant are stored separately
+  /// in `variant_entry_sets`. Each nullable struct gets a trailing entry for its own null
   /// count, after its children's entries. Each element is an index into `aggregate_sets`.
   ///
   /// The entry paths and dtypes are not stored; readers derive them from the root `DType` with
@@ -1127,6 +1131,24 @@ impl<'a> FileStatistics<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(FileStatistics::VT_PARTIALS, None)}
   }
+  /// Optional entries for leaves containing Variant, including opaque lists and maps, in
+  /// post-order. They use the same aggregate dictionaries. Older readers omit these leaves
+  /// from their traversal and require the original entry count and partial stream length.
+  #[inline]
+  pub fn variant_entry_sets(&self) -> Option<::flatbuffers::Vector<'a, u16>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u16>>>(FileStatistics::VT_VARIANT_ENTRY_SETS, None)}
+  }
+  /// Partial states for `variant_entry_sets`, encoded the same way as `partials`.
+  #[inline]
+  pub fn variant_partials(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(FileStatistics::VT_VARIANT_PARTIALS, None)}
+  }
 }
 
 impl ::flatbuffers::Verifiable for FileStatistics<'_> {
@@ -1140,6 +1162,8 @@ impl ::flatbuffers::Verifiable for FileStatistics<'_> {
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<AggregateSet>>>>("aggregate_sets", Self::VT_AGGREGATE_SETS, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u16>>>("entry_sets", Self::VT_ENTRY_SETS, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("partials", Self::VT_PARTIALS, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u16>>>("variant_entry_sets", Self::VT_VARIANT_ENTRY_SETS, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("variant_partials", Self::VT_VARIANT_PARTIALS, false)?
      .finish();
     Ok(())
   }
@@ -1150,6 +1174,8 @@ pub struct FileStatisticsArgs<'a> {
     pub aggregate_sets: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<AggregateSet<'a>>>>>,
     pub entry_sets: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u16>>>,
     pub partials: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
+    pub variant_entry_sets: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u16>>>,
+    pub variant_partials: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
 }
 impl<'a> Default for FileStatisticsArgs<'a> {
   #[inline]
@@ -1160,6 +1186,8 @@ impl<'a> Default for FileStatisticsArgs<'a> {
       aggregate_sets: None,
       entry_sets: None,
       partials: None,
+      variant_entry_sets: None,
+      variant_partials: None,
     }
   }
 }
@@ -1190,6 +1218,14 @@ impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> FileStatisticsBuilder<'a, 'b,
     self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(FileStatistics::VT_PARTIALS, partials);
   }
   #[inline]
+  pub fn add_variant_entry_sets(&mut self, variant_entry_sets: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , u16>>) {
+    self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(FileStatistics::VT_VARIANT_ENTRY_SETS, variant_entry_sets);
+  }
+  #[inline]
+  pub fn add_variant_partials(&mut self, variant_partials: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , u8>>) {
+    self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(FileStatistics::VT_VARIANT_PARTIALS, variant_partials);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> FileStatisticsBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     FileStatisticsBuilder {
@@ -1212,6 +1248,8 @@ impl ::core::fmt::Debug for FileStatistics<'_> {
       ds.field("aggregate_sets", &self.aggregate_sets());
       ds.field("entry_sets", &self.entry_sets());
       ds.field("partials", &self.partials());
+      ds.field("variant_entry_sets", &self.variant_entry_sets());
+      ds.field("variant_partials", &self.variant_partials());
       ds.finish()
   }
 }

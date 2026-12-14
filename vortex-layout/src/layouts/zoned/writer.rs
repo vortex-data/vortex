@@ -18,17 +18,12 @@ use vortex_aggregates::max::Max;
 use vortex_aggregates::min::Min;
 use vortex_aggregates::nan_count::NanCount;
 use vortex_aggregates::null_count::NullCount;
-use vortex_array::ArrayRef;
-use vortex_array::ExecutionCtx;
-use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
-use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
@@ -61,9 +56,6 @@ use crate::sequence::SequentialStreamExt;
 
 /// The number of rows in each zone of a default zone map.
 const DEFAULT_ZONE_LEN: NonZeroU32 = NonZeroU32::new(8192).unwrap();
-
-/// Array serialization uses `u16` buffer indices across the entire array tree.
-const MAX_SEGMENT_BUFFERS: usize = u16::MAX as usize;
 
 /// Says whether an override by dtype applies to a column of a dtype.
 type DTypeMatcher = Arc<dyn Fn(&DType) -> bool + Send + Sync>;
@@ -395,18 +387,23 @@ impl LayoutStrategy for ZonedStrategy {
         }
 
         let dtype = stream.dtype().clone();
+        let allow_chunked = ctx.allows_layout(&Chunked.id());
         // Keep the whole-column accumulator last so it can reuse fine-zone partials.
         let has_file_stats = file_stats.is_some();
-        let zone_maps =
-            chosen
-                .into_iter()
-                .map(|(len, aggs)| {
-                    AggregateStatsAccumulator::try_new(&dtype, NonZeroUsize::try_from(len)?, aggs)
-                })
-                .chain(file_stats.map(|aggs| {
-                    AggregateStatsAccumulator::try_new(&dtype, NonZeroUsize::MAX, aggs)
-                }))
-                .collect::<VortexResult<Arc<[_]>>>()?;
+        let zone_maps = chosen
+            .into_iter()
+            .map(|(len, aggs)| {
+                AggregateStatsAccumulator::try_new(
+                    &dtype,
+                    NonZeroUsize::try_from(len)?,
+                    aggs,
+                    allow_chunked,
+                )
+            })
+            .chain(file_stats.map(|aggs| {
+                AggregateStatsAccumulator::try_new(&dtype, NonZeroUsize::MAX, aggs, allow_chunked)
+            }))
+            .collect::<VortexResult<Arc<[_]>>>()?;
 
         // An aggregate the context forbids fails the write too, like a forbidden array or
         // layout.
@@ -497,10 +494,9 @@ impl LayoutStrategy for ZonedStrategy {
         // We must defer creating the stats table LayoutWriters until now, because the DType of
         // a table depends on which stats were successfully computed. A zone map with no stats,
         // such as any zone map of an empty stream, is left out.
-        let mut exec_ctx = session.create_execution_ctx();
         let mut zone_tables = zone_maps
             .iter()
-            .map(|zone_map| Ok((zone_map.zone_len(), zone_map.finish(&mut exec_ctx)?)))
+            .map(|zone_map| Ok((zone_map.zone_len(), zone_map.finish()?)))
             .collect::<VortexResult<Vec<_>>>()?;
 
         if has_file_stats && data_layout.row_count() > 0 {
@@ -510,29 +506,21 @@ impl LayoutStrategy for ZonedStrategy {
 
         let mut written = Vec::new();
         for (zone_len, zone_table) in zone_tables {
-            let Some((zone_table, aggregate_fns)) = zone_table else {
+            let Some(table) = zone_table else {
                 continue;
             };
-
-            let table = zone_table.into_array();
+            let batches = table.batches;
             let mut stats = Arc::clone(&self.stats);
-            let pointer = eof.split_off();
-
-            let stats_stream = if ctx.allows_layout(&Chunked.id()) && needs_split(&table) {
-                let mut chunks = Vec::new();
-                split_zone_table(&table, &mut chunks, &mut exec_ctx)?;
-
-                // A flat writer accepts one chunk, so each part needs its own child layout.
+            if batches.len() > 1 {
                 stats = Arc::new(ChunkedLayoutStrategy {
                     chunk_strategy: stats,
                 });
-
-                let stream = futures::stream::iter(chunks.into_iter().map(Ok));
-                ArrayStreamAdapter::new(table.dtype().clone(), stream).sequenced(pointer)
-            } else {
-                table.to_array_stream().sequenced(pointer)
-            };
-
+            }
+            let stats_stream = ArrayStreamAdapter::new(
+                batches[0].dtype().clone(),
+                futures::stream::iter(batches.into_iter().map(Ok)),
+            )
+            .sequenced(eof.split_off());
             let zones_layout = stats
                 .write_stream(
                     ctx.clone(),
@@ -542,7 +530,7 @@ impl LayoutStrategy for ZonedStrategy {
                     session,
                 )
                 .await?;
-            written.push((zones_layout, zone_len, aggregate_fns));
+            written.push((zones_layout, zone_len, table.aggregate_fns));
         }
 
         if written.is_empty() {
@@ -550,46 +538,6 @@ impl LayoutStrategy for ZonedStrategy {
         }
         Ok(ZonedLayout::try_new_with_zone_maps(data_layout, written)?.into_layout())
     }
-}
-
-/// A single zone cannot be split. Let the configured writer compress it or report the limit.
-fn needs_split(table: &ArrayRef) -> bool {
-    table.len() > 1 && table.nbuffers_recursive() > MAX_SEGMENT_BUFFERS
-}
-
-/// The final set of columns is only known once all-null aggregates have been removed.
-/// Split oversized tables at zone boundaries and keep slices that fit in a segment.
-fn split_zone_table(
-    table: &ArrayRef,
-    chunks: &mut Vec<ArrayRef>,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<()> {
-    let mut probe = table.repeated_probe();
-    let mid = table.len() / 2;
-
-    for rows in [0..mid, mid..table.len()] {
-        let slice = table.slice(rows.clone())?.optimize_ctx(ctx)?;
-        if slice.nbuffers_recursive() <= MAX_SEGMENT_BUFFERS {
-            chunks.push(slice);
-            continue;
-        }
-        // Lazy slices can retain the entire input, even for one zone. Materialize only
-        // the selected rows so that each recursive split makes progress.
-        let mut builder = builder_with_capacity_in(table.dtype(), rows.len(), ctx.allocator());
-        for row in rows {
-            builder.append_scalar(&probe.execute_scalar(row, ctx)?)?;
-        }
-
-        let chunk = builder.finish();
-
-        if needs_split(&chunk) {
-            split_zone_table(&chunk, chunks, ctx)?;
-        } else {
-            chunks.push(chunk);
-        }
-    }
-
-    Ok(())
 }
 
 pub(crate) fn default_pruning_aggregate_fns(dtype: &DType) -> [AggregateFnRef; 4] {
@@ -632,6 +580,7 @@ mod tests {
     use vortex_aggregates::sum::Sum;
     use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
     use vortex_array::ArrayContext;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::aggregate_fn::AggregateFnVTable;
@@ -644,6 +593,7 @@ mod tests {
     use vortex_array::arrays::VariantArray;
     use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::builders::builder_with_capacity_in;
     use vortex_array::dtype::FieldName;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
@@ -1228,6 +1178,36 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn nested_variant_partials_split_between_zones() -> VortexResult<()> {
+        // Just two non-null zones, but each list expands into thousands of Variant runs.
+        let list = Scalar::list(
+            DType::Variant(Nullability::NonNullable),
+            (0..16_384i32).map(|v| Scalar::variant(v.into())).collect(),
+            Nullability::Nullable,
+        );
+        let nulls = ConstantArray::new(Scalar::null(list.dtype().clone()), 2);
+        let values = ConstantArray::new(list.clone(), 3);
+        let input = ChunkedArray::from_iter([nulls.into_array(), values.into_array()]);
+        let table = first_and_last_zones(input.into_array())?;
+        assert_eq!(table.len(), 3);
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut probe = table.repeated_probe();
+        // An all-null first batch must retain the same fields as the final partial zone.
+        for zone in 0..3 {
+            let value = if zone == 0 {
+                Scalar::null(list.dtype().clone())
+            } else {
+                list.clone()
+            };
+            assert_eq!(
+                probe.execute_scalar(zone, &mut ctx)?,
+                Scalar::struct_(table.dtype().clone(), [value.clone(), value])
+            );
+        }
         Ok(())
     }
 

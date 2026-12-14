@@ -21,6 +21,7 @@ use vortex_expr::BoundExpression;
 use vortex_expr::Expression;
 use vortex_layout::LayoutReader;
 use vortex_layout::layouts::file_stats::AggregateStats;
+use vortex_layout::layouts::file_stats::is_variant_stats_leaf;
 use vortex_layout::lowering::eval_plan_expression_stats;
 use vortex_layout::lowering::eval_plan_file_pruning;
 use vortex_layout::lowering::extract_direct_field_path;
@@ -339,11 +340,11 @@ impl VortexFile {
             && !aggs.is_empty()
             && stats_dtype.as_nullable() == expr.dtype().as_nullable()
         {
-            if !stats_dtype.is_variant() {
+            if !is_variant_stats_leaf(stats_dtype) {
                 return Ok(Some(aggs.clone()));
             }
-            // A legacy Variant slot can contain NullCount while First and Last live
-            // only in zone maps. Preserve both sources when they coexist.
+            // A Variant or list of Variants can have NullCount in the footer
+            // and First or Last in zone maps. Preserve both sources.
             footer = aggs.clone();
         }
         let zones = eval_plan_expression_stats(

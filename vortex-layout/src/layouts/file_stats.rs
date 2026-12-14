@@ -479,10 +479,10 @@ impl StatsAccumulator {
     }
 }
 
-fn has_nested_entry(dtype: &DType) -> bool {
-    // Readers infer the number and order of footer entries from the schema. Counting a leaf
-    // that contains a Variant would make them expect an extra entry in existing files.
-    !contains_variant(dtype)
+/// Released readers omit opaque leaves containing Variant from the nested footer.
+/// A nullable struct has its own entry even when one of its children is a Variant.
+pub fn is_variant_stats_leaf(dtype: &DType) -> bool {
+    !dtype.is_struct() && contains_variant(dtype)
 }
 
 /// Use the same pruning aggregates as zone maps, plus the file's uncompressed size.
@@ -503,8 +503,8 @@ fn default_aggregate_fns(dtype: &DType) -> Vec<AggregateFnRef> {
 /// Each leaf field (including opaque `List`/`FixedSizeList` columns, which are not recursed into)
 /// gets one entry. Each **nullable** struct additionally gets a trailing entry, keyed by its own
 /// path and dtype, inserted immediately after its children's entries — this carries the struct's
-/// own null count. Opaque leaves containing a Variant have no slot in the nested footer format.
-/// Their top-level legacy slots are independent of this layout.
+/// own null count. The footer stores [`is_variant_stats_leaf`] entries separately to preserve the
+/// positions of the other fields for older readers.
 ///
 /// Entries beneath a nullable struct describe the logical column, which is null wherever any
 /// ancestor struct is null, whatever the unmasked child holds there.
@@ -541,7 +541,6 @@ fn postorder_stats_layout_into(
                 out.push((path, dtype.clone()));
             }
         }
-        None if !has_nested_entry(dtype) => {}
         None => out.push((path, dtype.clone())),
     }
     Ok(())
@@ -551,11 +550,12 @@ fn postorder_stats_layout_into(
 enum StatsNode {
     /// An opaque leaf: a dtype with no addressable children. Currently includes List/FixedSizeList and Map.
     Leaf(StatsAccumulator),
-    /// No entry in the nested footer, e.g. for a Variant leaf or a non-nullable struct.
+    /// A non-nullable struct has no entry of its own in the nested layout.
     Skipped,
     /// Stats accumulated only for the legacy top-level-only layout; contributes no nested entries.
     ///
-    /// Used for top-level fields with no nested entry of their own.
+    /// Used for the own stats of a non-nullable top-level struct field, which the nested layout
+    /// doesn't record but the legacy layout does.
     LegacyOnly(StatsAccumulator),
     /// A dtype with addressable children. Currently only built for `DType::Struct`.
     Container {
@@ -586,10 +586,9 @@ impl StatsNode {
 
         let mut root = Self::build(dtype, None, Some(selection), allowed);
 
-        // Only the legacy layout has slots for Variant leaves and non-nullable structs.
-        if write_legacy_stats && matches!(root, Self::Skipped) {
-            return Self::build_legacy_root(dtype, selection, allowed);
-        }
+        // The legacy layout records each top-level field's stats over its own dtype. The nested
+        // layout already accumulates those for every top-level field except a non-nullable struct,
+        // whose own stats are only accumulated for the legacy layout.
         if write_legacy_stats
             && let (Self::Container { children, .. }, Some(struct_fields)) =
                 (&mut root, dtype.as_struct_fields_opt())
@@ -600,16 +599,14 @@ impl StatsNode {
                 .zip(struct_fields.fields())
                 .zip_eq(children.iter_mut())
             {
-                let slot = match child {
-                    Self::Container { own, .. } => own.as_mut(),
-                    leaf => leaf,
-                };
-                if matches!(slot, Self::Skipped) {
+                if let Self::Container { own, .. } = child
+                    && matches!(**own, Self::Skipped)
+                {
                     let stats = selection
                         .child(name)
                         .and_then(|field| field.stats.as_deref())
                         .or(selection.stats.as_deref());
-                    *slot = Self::LegacyOnly(StatsAccumulator::new(&field_dtype, stats, allowed));
+                    **own = Self::LegacyOnly(StatsAccumulator::new(&field_dtype, stats, allowed));
                 }
             }
         }
@@ -694,7 +691,6 @@ impl StatsNode {
                     own: Box::new(own),
                 }
             }
-            None if !has_nested_entry(dtype) => Self::Skipped,
             None => Self::Leaf(StatsAccumulator::new(dtype, stats, allowed)),
         }
     }
@@ -1297,7 +1293,7 @@ mod tests {
     }
 
     #[test]
-    fn postorder_layout_variant_field_is_skipped() {
+    fn postorder_layout_includes_variant_leaves() {
         let dtype = DType::struct_(
             [
                 ("a", i32_dtype()),
@@ -1307,7 +1303,16 @@ mod tests {
         );
 
         let layout = postorder_stats_layout(&dtype);
-        assert_eq!(layout, vec![(FieldPath::from_name("a"), i32_dtype())]);
+        assert_eq!(
+            layout,
+            vec![
+                (FieldPath::from_name("a"), i32_dtype()),
+                (
+                    FieldPath::from_name("v"),
+                    DType::Variant(Nullability::NonNullable)
+                ),
+            ]
+        );
     }
 
     #[test]

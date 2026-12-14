@@ -2916,20 +2916,59 @@ async fn variant_file_stats_preserve_footer_positions(#[case] nested: bool) -> V
         .await?;
     let file = SESSION.open_options().open_buffer(buf)?;
     let stats = file.file_stats().expect("file statistics");
-    if nested {
-        // Released readers expect exactly one nested entry here, for ids.
-        assert!(stats.get_by_path(&field_path!(v)).is_none());
-        assert_eq!(stats.into_iter().count(), 1);
-    } else {
-        let (v, _) = stats
-            .get_by_path(&field_path!(v))
-            .expect("legacy Variant slot");
-        assert_eq!(
-            stat_value(v, Stat::NullCount),
-            Precision::exact(ScalarValue::from(2u64))
-        );
-    }
+    let (v, _) = stats.get_by_path(&field_path!(v)).expect("Variant slot");
+    assert_eq!(
+        stat_value(v, Stat::NullCount),
+        Precision::exact(ScalarValue::from(2u64))
+    );
     let (ids, _) = stats.get_by_path(&field_path!(ids)).expect("ids entry");
+    assert_eq!(
+        stat_value(ids, Stat::Min),
+        Precision::exact(ScalarValue::from(3i32))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_variant_file_stats_keep_first_last_and_sibling_min() -> VortexResult<()> {
+    let first = First.bind(EmptyOptions);
+    let last = Last.bind(EmptyOptions);
+    let first_value = Scalar::variant(Scalar::from(true)).into_nullable();
+    let last_value = Scalar::variant(Scalar::from(42i32)).into_nullable();
+    let values = ChunkedArray::from_iter([
+        ConstantArray::new(first_value.clone(), 1).into_array(),
+        ConstantArray::new(last_value.clone(), 1).into_array(),
+    ]);
+    let payload = StructArray::from_fields(&[("v", values.into_array())])?;
+    let input = StructArray::from_fields(&[
+        ("payload", payload.into_array()),
+        ("ids", buffer![7i32, 3].into_array()),
+    ])?;
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .disable_editions()
+        .include_nested_statistics()
+        .exclude_legacy_statistics()
+        .with_field_file_statistics(field_path!(payload.v), vec![first.clone(), last.clone()])
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()))
+        .write(&mut buf, input.into_array().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let stats = file.file_stats().expect("nested statistics");
+    let (variant_stats, _) = stats
+        .get_by_path(&field_path!(payload.v))
+        .expect("payload.v");
+    let expr = get_item("v", col("payload")).bind(file.dtype())?;
+    let projected = file
+        .expression_stats(&expr)
+        .await?
+        .expect("payload.v statistics");
+    assert_eq!(projected.get(&first), variant_stats.get(&first));
+    assert_eq!(projected.get(&last), variant_stats.get(&last));
+    assert_eq!(variant_stats.get(&first), Precision::exact(first_value));
+    assert_eq!(variant_stats.get(&last), Precision::exact(last_value));
+    let (ids, _) = stats.get_by_path(&field_path!(ids)).expect("ids");
     assert_eq!(
         stat_value(ids, Stat::Min),
         Precision::exact(ScalarValue::from(3i32))
@@ -4050,13 +4089,15 @@ async fn several_zone_maps_need_the_unstable_edition(#[case] unstable: bool) -> 
 }
 
 #[rstest]
-#[case::fine_zones(false, false)]
-#[case::whole_column(true, false)]
-#[case::whole_column_with_footer(true, true)]
+#[case::fine_zones(false, false, false)]
+#[case::whole_column(true, false, false)]
+#[case::whole_column_with_footer(true, true, false)]
+#[case::list_with_footer(true, true, true)]
 #[tokio::test]
 async fn variant_file_stats_use_zone_partials(
     #[case] whole_column: bool,
     #[case] legacy: bool,
+    #[case] nested: bool,
 ) -> VortexResult<()> {
     let first = First.bind(EmptyOptions);
     let last = Last.bind(EmptyOptions);
@@ -4071,8 +4112,20 @@ async fn variant_file_stats_use_zone_partials(
         FlatLayoutStrategy::default(),
         options,
     );
-    let a = Scalar::variant(Scalar::from(true)).into_nullable();
-    let b = Scalar::variant(Scalar::from(42i32)).into_nullable();
+    let value = |scalar| {
+        let variant = Scalar::variant(scalar);
+        if nested {
+            Scalar::list(
+                variant.dtype().clone(),
+                vec![variant],
+                Nullability::Nullable,
+            )
+        } else {
+            variant.into_nullable()
+        }
+    };
+    let a = value(Scalar::from(true));
+    let b = value(Scalar::from(42i32));
     let input = ChunkedArray::try_new(
         vec![
             ConstantArray::new(a.clone(), 2).into_array(),
