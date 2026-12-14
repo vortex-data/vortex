@@ -20,6 +20,8 @@ use vortex_error::vortex_ensure;
 use vortex_expr::BoundExpression;
 use vortex_expr::Expression;
 use vortex_layout::LayoutReader;
+use vortex_layout::LayoutReaderContext;
+use vortex_layout::PassRelease;
 use vortex_layout::scan::layout::LayoutReaderDataSource;
 use vortex_layout::scan::metrics::ScanUsage;
 use vortex_layout::scan::scan_builder::ScanBuilder;
@@ -74,11 +76,12 @@ fn layout_reader(
     segment_source: Arc<dyn SegmentSource>,
     footer: &Footer,
     session: &VortexSession,
+    ctx: &LayoutReaderContext,
 ) -> VortexResult<Arc<dyn LayoutReader>> {
     let root_reader = footer
         .layout()
         // TODO(ngates): we may want to allow the user pass in a name here?
-        .new_reader("".into(), segment_source, session, &Default::default())?;
+        .new_reader("".into(), segment_source, session, ctx)?;
 
     Ok(if let Some(stats) = footer.statistics().cloned() {
         Arc::new(FileStatsLayoutReader::new(
@@ -229,6 +232,7 @@ impl VortexFile {
                 Arc::clone(&self.segment_source),
                 &self.footer,
                 &self.session,
+                &LayoutReaderContext::new(),
             ),
             Some(reader) => {
                 // get_or_try_init is unstable
@@ -239,6 +243,7 @@ impl VortexFile {
                         Arc::clone(&self.segment_source),
                         &self.footer,
                         &self.session,
+                        &LayoutReaderContext::new(),
                     )?;
                     Ok(if let Err(val) = reader.set(Arc::clone(&inner)) {
                         val
@@ -266,11 +271,25 @@ impl VortexFile {
 
     /// Initiate a scan of the file, returning a builder for projection, filtering, selection, and
     /// execution options.
+    ///
+    /// Without a cached layout reader ([`with_caching`](Self::with_caching) or
+    /// [`with_layout_reader_cache`](crate::VortexOpenOptions::with_layout_reader_cache)), the scan
+    /// gets a reader tree of its own, which may free the values of a dictionary once a pass over
+    /// its rows is done (see [`ScanBuilder::with_pass_release`]).
     pub fn scan(&self) -> VortexResult<ScanBuilder<ArrayRef>> {
-        Ok(
+        let builder = if self.layout_reader_cache.is_some() {
             ScanBuilder::new(self.session.clone(), self.layout_reader()?)
-                .with_some_usage(self.usage.clone()),
-        )
+        } else {
+            let release = PassRelease::default();
+            let reader = layout_reader(
+                Arc::clone(&self.segment_source),
+                &self.footer,
+                &self.session,
+                &LayoutReaderContext::new().with_pass_release(release.clone()),
+            )?;
+            ScanBuilder::new(self.session.clone(), reader).with_pass_release(release)
+        };
+        Ok(builder.with_some_usage(self.usage.clone()))
     }
 
     /// The parts of this file the planner-driven scan executor reads through: its root layout,

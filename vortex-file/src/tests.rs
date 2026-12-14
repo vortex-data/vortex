@@ -140,6 +140,7 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_layout::layouts::zoned::writer::ZonedStrategy;
+use vortex_layout::scan::metrics::ScanUsage;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::DEFAULT_MAX_SPLIT_ROWS;
 use vortex_layout::scan::split_by::SplitBy;
@@ -295,6 +296,149 @@ async fn test_read_simple() {
 
     let result = ChunkedArray::try_new(chunks, st.dtype().clone()).unwrap();
     assert_arrays_eq!(result, st, &mut SESSION.create_execution_ctx());
+}
+
+/// A scan that frees the values of each dictionary once it is done with them reads them once, also
+/// for evaluations that a split builds while it runs: those of list elements, and those of a
+/// filter over two columns.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_dict_values_are_read_once_by_evaluations_built_while_splits_run() -> VortexResult<()>
+{
+    const ROWS: u32 = 65_536;
+    let strings = |len: u32, offset: u32| {
+        VarBinArray::from_iter(
+            (0..len).map(|i| Some(format!("value-{:04}", (i + offset) % 1024))),
+            DType::Utf8(Nullability::NonNullable),
+        )
+        .into_array()
+    };
+    let lists = ListArray::try_new(
+        strings(2 * ROWS, 0),
+        PrimitiveArray::from_iter((0..=ROWS).map(|i| 2 * i)).into_array(),
+        Validity::NonNullable,
+        &mut SESSION.create_execution_ctx(),
+    )?
+    .into_array();
+    let array = StructArray::from_fields(&[
+        ("s", strings(ROWS, 0)),
+        ("t", strings(ROWS, 7)),
+        ("l", lists),
+    ])?
+    .into_array();
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+    let usage = Arc::new(ScanUsage::default());
+    let segments = || usage.snapshot().segments_requested;
+    let file = SESSION
+        .open_options()
+        .open_buffer(buf.freeze())?
+        .with_usage(Arc::clone(&usage));
+
+    for (projection, filter) in [
+        (select(["l"], root()), None),
+        (
+            select(["s"], root()),
+            Some(eq(get_item("s", root()), get_item("t", root()))),
+        ),
+    ] {
+        let mut reads = Vec::new();
+        for once in [false, true] {
+            let builder = file
+                .scan()?
+                .with_projection(bind_scan_expr(&file, projection.clone()))
+                .with_some_filter(filter.clone().map(|filter| bind_scan_expr(&file, filter)))
+                .with_split_by(SplitBy::RowCount(4_096));
+            let before = segments();
+            // Only a scan that runs once frees the values.
+            let tasks = if once {
+                builder.build()?
+            } else {
+                builder.prepare()?.execute(None)?
+            };
+            for task in tasks {
+                task.await?;
+            }
+            reads.push(segments() - before);
+        }
+        assert_eq!(reads[1], reads[0], "{projection}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_dict_values_are_kept_between_executions_unless_released() -> VortexResult<()> {
+    let strings = VarBinArray::from_iter(
+        (0..65_536u32).map(|i| Some(format!("value-{:04}", i % 1024))),
+        DType::Utf8(Nullability::NonNullable),
+    )
+    .into_array();
+    let array = StructArray::from_fields(&[("s", strings)])?.into_array();
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+    let buf = buf.freeze();
+    let usage = Arc::new(ScanUsage::default());
+    let segments = || usage.snapshot().segments_requested;
+
+    let file = SESSION
+        .open_options()
+        .open_buffer(buf.clone())?
+        .with_usage(Arc::clone(&usage));
+    for release in [false, true] {
+        let mut scan = file.scan()?.prepare()?;
+        if release {
+            scan = scan.with_release_after_pass();
+        }
+        let mut reads = Vec::new();
+        for _ in 0..2 {
+            let before = segments();
+            scan.execute_array_stream(None)?.read_all().await?;
+            reads.push(segments() - before);
+        }
+        // Executions that stop in the middle of the dictionary, as a run of buckets may.
+        let mut partial_reads = Vec::new();
+        for stream in [false, false, true, true] {
+            let before = segments();
+            if stream {
+                scan.execute_array_stream(Some(0..32_768))?
+                    .read_all()
+                    .await?;
+            } else {
+                for task in scan.execute(Some(0..32_768))? {
+                    task.await?;
+                }
+            }
+            partial_reads.push(segments() - before);
+        }
+        if release {
+            assert_eq!(reads[1], reads[0]);
+            assert_eq!(partial_reads, [partial_reads[0]; 4]);
+        } else {
+            // The later execution reads the codes again, but not the dictionary values.
+            assert!(reads[1] < reads[0], "{reads:?}");
+        }
+    }
+
+    let file = SESSION
+        .open_options()
+        .with_layout_reader_cache()
+        .open_buffer(buf)?
+        .with_usage(Arc::clone(&usage));
+    let mut reads = Vec::new();
+    for _ in 0..2 {
+        let before = segments();
+        file.scan()?.into_array_stream()?.read_all().await?;
+        reads.push(segments() - before);
+    }
+    assert!(reads[1] < reads[0], "{reads:?}");
+    Ok(())
 }
 
 #[tokio::test]
