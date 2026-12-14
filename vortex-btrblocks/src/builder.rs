@@ -60,6 +60,9 @@ impl CompressionMode {
         match self {
             Self::All => {}
             Self::Default => {
+                // `BoolPivcoScheme` trades CPU decode time on validity bitmaps for space; keep it
+                // in `CompressionMode::Compact` alongside `Zstd` and `Pco`.
+                excluded.push(boolean::BoolPivcoScheme.id());
                 #[cfg(feature = "zstd")]
                 excluded.extend([
                     string::ZstdScheme.id(),
@@ -82,6 +85,7 @@ impl CompressionMode {
                 excluded.extend([
                     boolean::BoolRunEndScheme.id(),
                     boolean::BoolSparseScheme.id(),
+                    boolean::BoolPivcoScheme.id(),
                     integer::SparseScheme.id(),
                     integer::IntRLEScheme.id(),
                     float::FloatRLEScheme.id(),
@@ -90,6 +94,8 @@ impl CompressionMode {
                     fixed_size_list::FixedSizeListSparseScheme.id(),
                     binary::BinaryDictScheme.id(),
                     binary::VarBinScheme.id(),
+                    // No CUDA decoder for PIVCO wavelet trees yet.
+                    integer::PivcoScheme.id(),
                 ]);
                 // Both binary Zstd schemes are kept. Buffer-level compression preserves binary
                 // arrays' buffer layout for zero-conversion GPU decompression, but belongs to the
@@ -668,6 +674,39 @@ mod tests {
                 preview
             );
         }
+        Ok(())
+    }
+
+    /// `vortex.pivco` is a member of the `unstable` edition only, so its scheme is used only
+    /// when that edition is enabled, and never by the CUDA preset,
+    /// which cannot decode them.
+    #[rstest]
+    #[case::stable(false)]
+    #[case::unstable(true)]
+    fn pivco_follows_the_unstable_edition(#[case] unstable: bool) -> VortexResult<()> {
+        let session = VortexSession::empty();
+        vortex_fastlanes::initialize(&session);
+        vortex_pivco::initialize(&session);
+        for family in EDITION_FAMILIES {
+            session.editions().declare_family(family)?;
+        }
+        for declaration in EDITION_DECLARATIONS {
+            session.register_edition(declaration)?;
+        }
+        session.enable_edition(CORE_2026_08_3)?;
+        session.enable_edition(PREVIEW_2026_11_0)?;
+        if unstable {
+            session.enable_edition(UNSTABLE)?;
+        }
+
+        let builder = BtrBlocksCompressorBuilder::from_session(&session);
+        let pivco = integer::PivcoScheme.id();
+        let has = |preset: &BtrBlocksCompressorBuilder| {
+            preset.allowed_schemes().iter().any(|s| s.id() == pivco)
+        };
+        assert_eq!(has(&builder), unstable);
+        assert_eq!(has(&builder.clone().with_compact()), unstable);
+        assert!(!has(&builder.only_cuda_compatible()));
         Ok(())
     }
 

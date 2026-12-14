@@ -78,8 +78,9 @@ independent plugin projects state their own policy.
 changing, so its members and their wire contracts can change under the same IDs. Plugins can add
 members through ordinary edition inclusions.
 
-- `array`: `vortex.fixed_size_binary`
-- `dtype`: `vortex.duration`
+- `array`: `vortex.fixed_size_binary`, `vortex.pivco`
+- `layout`: `vortex.zoned.v2`
+- `dtype`: `vortex.duration`, `vortex.enum`
 
 ### `preview2026.08.0`
 
@@ -120,7 +121,7 @@ four kinds of component:
 | ------------------- | -------------------------------------------------------------------------------------- |
 | Arrays              | Check the serializer's returned wire ID and every serialized child recursively.        |
 | Layouts             | Check every serialized layout ID. The writing strategy must use permitted layouts.     |
-| Extension dtypes    | Check all extension dtypes in the schema, including nested ones, before writing bytes. |
+| Dtypes              | Check extension dtypes and edition-gated built-in dtypes in the schema, including nested dtypes, before writing bytes. |
 | Aggregate functions | Check every function stored in a zone map against the edition and its format contract. |
 
 A forbidden zone-map aggregate causes the write to fail. Silently omitting it would change which

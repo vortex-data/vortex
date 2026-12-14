@@ -9,6 +9,7 @@ mod scan_metrics;
 use std::fs;
 use std::io;
 use std::iter;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -29,6 +30,12 @@ use rand::rngs::StdRng;
 use rstest::rstest;
 use tempfile::tempdir;
 use tokio::sync::watch;
+use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
+use vortex_aggregates::is_compound_sorted::IsCompoundSortedOptions;
+use vortex_aggregates::is_compound_sorted::SortDirection;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
+use vortex_aggregates::sum_v2::SumV2;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -36,10 +43,6 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::is_compound_sorted::IsCompoundSorted;
-use vortex_array::aggregate_fn::fns::is_compound_sorted::IsCompoundSortedOptions;
-use vortex_array::aggregate_fn::fns::is_compound_sorted::SortDirection;
-use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
@@ -97,6 +100,7 @@ use vortex_edition::EditionSession;
 use vortex_edition::EditionSessionExt;
 use vortex_edition::declarations::core::CORE_2026_08_3;
 use vortex_edition::declarations::preview::PREVIEW_2026_08_0;
+use vortex_edition::declarations::unstable::UNSTABLE;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -116,6 +120,7 @@ use vortex_expr::lt_eq;
 use vortex_expr::or;
 use vortex_expr::root;
 use vortex_functions::expr::is_nan;
+use vortex_functions::expr::is_null;
 use vortex_functions::expr::lower;
 use vortex_functions::expr::select;
 use vortex_io::IoBuf;
@@ -132,6 +137,9 @@ use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::zoned::LegacyStats;
 use vortex_layout::layouts::zoned::Zoned;
+use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
+use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
+use vortex_layout::layouts::zoned::writer::ZonedStrategy;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::DEFAULT_MAX_SPLIT_ROWS;
 use vortex_layout::scan::split_by::SplitBy;
@@ -169,14 +177,13 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 fn pruning_aggregate_fns() -> Vec<AggregateFnRef> {
     [Stat::Min, Stat::Max, Stat::NullCount, Stat::NaNCount]
         .into_iter()
-        .filter_map(|stat| stat.aggregate_fn())
+        .filter_map(vortex_aggregates::stat_aggregate_fn)
         .collect()
 }
 
 /// The value the file statistics entry `aggregates` resolves for `stat`.
 fn stat_value(aggregates: &AggregateStats, stat: Stat) -> Precision<ScalarValue> {
-    let aggregate_fn = stat
-        .aggregate_fn()
+    let aggregate_fn = vortex_aggregates::stat_aggregate_fn(stat)
         .vortex_expect("test only uses stats with an aggregate fn");
     aggregates.get(&aggregate_fn).and_then(Scalar::into_value)
 }
@@ -204,13 +211,13 @@ async fn test_eof_values() {
 #[rstest]
 #[case::default(
     BtrBlocksCompressorBuilder::from_session(&SESSION),
-    if cfg!(feature = "zstd") { 70_108 } else { 70_044 }
+    if cfg!(feature = "zstd") { 70_148 } else { 70_084 }
 )]
 #[cfg_attr(
     feature = "zstd",
     case::compact(
         BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact(),
-        55_204
+        55_244
     )
 )]
 #[tokio::test]
@@ -379,6 +386,75 @@ async fn test_fixed_size_binary_file_round_trip(
     let actual = write_read_roundtrip(expected.clone().into_array()).await?;
 
     assert_arrays_eq!(actual, expected, &mut ctx);
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_fixed_size_binary_filtered_file_round_trip() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let make_chunk = |rows: &[Option<[u8; 3]>]| -> VortexResult<ArrayRef> {
+        let bytes = FixedSizeBinaryArray::from_option_iter(rows.iter().copied(), 3).into_array();
+        let nested = StructArray::from_fields(&[("key", bytes)])?;
+        Ok(StructArray::from_fields(&[("nested", nested.into_array())])?.into_array())
+    };
+    let below_filter = [
+        None,                     // A leading null.
+        Some([0x7f, 0xff, 0xff]), // The greatest value with the first byte below 0x80.
+        None,                     // A null between valid values.
+        Some([0x7f, 0xff, 0xfe]), // An out-of-order value.
+    ];
+    let just_above_boundary = Some([0x80, 0x00, 0x01]);
+    let higher_first_byte = Some([0xff, 0x00, 0x00]);
+    let above_filter = [
+        just_above_boundary, // The last byte decides the comparison.
+        None,                // A null between matches.
+        higher_first_byte,   // The first byte decides the comparison.
+        None,                // A trailing null.
+    ];
+    let first_chunk = make_chunk(&below_filter)?;
+    let dtype = first_chunk.dtype().clone();
+    let table =
+        ChunkedArray::try_new([first_chunk, make_chunk(&above_filter)?], dtype)?.into_array();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .include_nested_statistics()
+        .with_strategy(
+            // Keep each chunk in a separate block so the scan can prune the first one.
+            crate::WriteStrategyBuilder::from_session(&SESSION)
+                .with_row_block_size(below_filter.len())
+                .with_data_block_target_bytes(None)
+                .build(),
+        )
+        .write(&mut buf, table.clone().to_array_stream())
+        .await?;
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let full = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(full, table, &mut ctx);
+
+    let key = get_item("key", col("nested"));
+    let literal = |bytes: [u8; 3]| {
+        lit(Scalar::fixed_size_binary(
+            ByteBuffer::copy_from(bytes),
+            Nullability::NonNullable,
+        ))
+    };
+    let filter = gt(key.clone(), literal([0x80, 0, 0]));
+    assert!(!file.can_prune(&filter)?);
+    assert!(file.can_prune(&gt(key, literal([0xff, 0xff, 0xff])))?);
+
+    let selected = file
+        .scan()?
+        .with_filter(bind_scan_expr(&file, filter))
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    let expected = make_chunk(&[just_above_boundary, higher_first_byte])?;
+    assert_arrays_eq!(selected, expected, &mut ctx);
+
     Ok(())
 }
 
@@ -1789,9 +1865,41 @@ async fn file_take() -> VortexResult<()> {
     Ok(())
 }
 
+/// A filtered scan over a field of a nullable struct returns the rows of the logical column. The
+/// field stores values under the struct's null rows that would match each predicate, and its zone
+/// maps leave them out, so no zone is kept or pruned because of a hidden value.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn scan_filters_nullable_struct_field_by_logical_values() -> VortexResult<()> {
+    const ROWS: i32 = 20_000;
+    // `s` is null in the last 5,000 rows except the very last, so `s.a > 15_000` matches one row
+    // and `is_null(s.a)` matches 4,999.
+    let values = PrimitiveArray::from_iter(0..ROWS).into_array();
+    let s_validity = Validity::from_iter((0..ROWS).map(|i| i < 15_000 || i == ROWS - 1));
+    let s = StructArray::try_new(["a"].into(), vec![values], ROWS as usize, s_validity)?;
+    let array = StructArray::from_fields(&[("s", s.into_array())])?.into_array();
+
+    let s_a = get_item("a", get_item("s", root()));
+    let count = |filter: Expression| {
+        let array = array.clone();
+        async move {
+            let result = round_trip(&array, |scan| {
+                Ok(scan.with_filter(filter.bind(array.dtype())?.optimize_recursive()?))
+            })
+            .await?;
+            VortexResult::Ok(result.len())
+        }
+    };
+    assert_eq!(count(gt(s_a.clone(), lit(15_000i32))).await?, 1);
+    assert_eq!(count(is_null(s_a)).await?, 4_999);
+    Ok(())
+}
+
+/// The fields of a nullable top-level struct are null wherever the struct is null, so `age`'s 99
+/// under the struct's last null row is left out of its statistics and counted as null.
 #[tokio::test]
 async fn write_nullable_top_level_struct() -> VortexResult<()> {
-    let ages = PrimitiveArray::from_option_iter([Some(25), Some(31), None, Some(57), None]);
+    let ages = PrimitiveArray::from_option_iter([Some(25), Some(31), None, Some(57), Some(99)]);
     let row_validity = BoolArray::from_iter([true, true, false, true, false]).into_array();
 
     let array = StructArray::try_new(
@@ -1822,16 +1930,32 @@ async fn write_nullable_top_level_struct() -> VortexResult<()> {
         Precision::exact(ScalarValue::from(2u64))
     );
     let (age, _) = stats.get_by_path(&field_path!(age)).expect("age entry");
-    assert!(age.is_empty());
+    assert_logical_age_stats(age);
 
     let file = SESSION.open_options().open_buffer(ByteBuffer::from(buf))?;
     let stats = file
         .file_stats()
         .expect("file statistics should be present");
     let (age, _) = stats.get_by_path(&field_path!(age)).expect("age entry");
-    assert!(age.is_empty());
+    assert_logical_age_stats(age);
 
     Ok(())
+}
+
+/// `age` is `[25, 31, null, 57, null]` once the struct's null rows are null.
+fn assert_logical_age_stats(age: &AggregateStats) {
+    assert_eq!(
+        stat_value(age, Stat::NullCount),
+        Precision::exact(ScalarValue::from(2u64))
+    );
+    assert_eq!(
+        stat_value(age, Stat::Min),
+        Precision::exact(ScalarValue::from(25i32))
+    );
+    assert_eq!(
+        stat_value(age, Stat::Max),
+        Precision::exact(ScalarValue::from(57i32))
+    );
 }
 
 #[tokio::test]
@@ -2601,6 +2725,47 @@ async fn nested_empty_list_roundtrip(#[case] validity: Validity) -> VortexResult
     Ok(())
 }
 
+/// The list writer drops the elements of null lists, of lists under null struct rows, and
+/// elements no list references, and writes those lists as empty. The column reads back
+/// unchanged.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn lists_with_absent_elements_roundtrip() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // Lists [1, 2], [null, 3] (null), [4], [5, 6] over elements that start and end with an
+    // unreferenced element.
+    let elements = PrimitiveArray::from_option_iter([
+        Some(0i32),
+        Some(1),
+        Some(2),
+        None,
+        Some(3),
+        Some(4),
+        Some(5),
+        Some(6),
+        Some(7),
+    ])
+    .into_array();
+    let lists = ListArray::try_new(
+        elements,
+        buffer![1u32, 3, 5, 6, 8].into_array(),
+        Validity::from_iter([true, false, true, true]),
+        &mut ctx,
+    )?
+    .into_array();
+    let array = StructArray::try_new(
+        ["lists"].into(),
+        vec![lists],
+        4,
+        Validity::from_iter([true, true, false, true]),
+    )?
+    .into_array();
+
+    let result = write_read_roundtrip(array.clone()).await?;
+    assert_arrays_eq!(result, array, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
 type MapEntryFixture<'a> = (i32, Option<&'a str>);
 type MapRowFixture<'a> = Option<Vec<MapEntryFixture<'a>>>;
 
@@ -2862,8 +3027,7 @@ async fn field_file_statistics_record_only_the_selected_fields(
         .with_field_file_statistics(
             FieldPath::from_name("a"),
             vec![
-                Stat::Max
-                    .aggregate_fn()
+                vortex_aggregates::stat_aggregate_fn(Stat::Max)
                     .vortex_expect("max has an aggregate fn"),
             ],
         );
@@ -2981,8 +3145,7 @@ async fn file_sum_is_absent_when_a_chunk_overflows() -> VortexResult<()> {
         .write_options()
         .disable_editions()
         .with_file_statistics(vec![
-            Stat::Sum
-                .aggregate_fn()
+            vortex_aggregates::stat_aggregate_fn(Stat::Sum)
                 .vortex_expect("sum has an aggregate fn"),
         ])
         .writer(&mut buf, dtype);
@@ -3745,6 +3908,98 @@ async fn probe_compressor_override_is_independent() -> VortexResult<()> {
     Ok(())
 }
 
+/// The zone lengths of the zone maps that `layout` or a layout beneath it holds, if any.
+fn zone_lens(layout: &dyn DynLayout) -> VortexResult<Vec<usize>> {
+    if let Some(zoned) = layout.as_opt::<Zoned>() {
+        let zone_maps = zoned.zone_maps().iter();
+        return Ok(zone_maps.map(|zone_map| zone_map.zone_len()).collect());
+    }
+    for child in layout.children()? {
+        let zone_lens = zone_lens(child.as_ref())?;
+        if !zone_lens.is_empty() {
+            return Ok(zone_lens);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// A column with several zone maps is written as `vortex.zoned.v2`, which only the unstable
+/// edition permits. The file then reads back with every zone map, and a filter returns the
+/// matching rows.
+#[rstest]
+#[case::core(false)]
+#[case::unstable(true)]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn several_zone_maps_need_the_unstable_edition(#[case] unstable: bool) -> VortexResult<()> {
+    let session = VortexSession::empty()
+        .with::<EditionSession>()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>();
+    crate::register_default_encodings(&session);
+    for declaration in EDITION_DECLARATIONS {
+        session.register_edition(declaration)?;
+    }
+    session.enable_edition(CORE_2026_08_3)?;
+    if unstable {
+        session.enable_edition(UNSTABLE)?;
+    }
+
+    let column = PrimitiveArray::from_iter(0..64i32).into_array();
+    let array = StructArray::from_fields(&[("a", column)])?.into_array();
+    let rows = |rows: u32| NonZeroU32::new(rows).vortex_expect("non zero");
+    let options = NumericalAggregateOpts::skip_nans();
+    let zone_maps = [
+        ZoneMapOptions::new(rows(8), [Max.bind(options)]),
+        ZoneMapOptions::new(rows(24), [Min.bind(options)]),
+    ];
+    let zoned = ZonedStrategy::new(
+        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+        FlatLayoutStrategy::default(),
+        ZonedLayoutOptions::default().with_default_zone_maps(zone_maps),
+    );
+    let strategy = crate::strategy::WriteStrategyBuilder::from_session(&session)
+        .with_field_writer(FieldPath::from_name("a"), Arc::new(zoned))
+        .build();
+
+    let mut buffer = ByteBufferMut::empty();
+    let written = session
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut buffer, array.to_array_stream())
+        .await;
+
+    if !unstable {
+        let error = written.err().vortex_expect("the write is not permitted");
+        assert!(
+            error.to_string().contains("need layout vortex.zoned.v2"),
+            "{error}"
+        );
+        return Ok(());
+    }
+    written?;
+    let file = session.open_options().open_buffer(buffer)?;
+    assert_eq!(zone_lens(file.footer().layout().as_ref())?, [8, 24]);
+    let filter = and(
+        gt_eq(get_item("a", root()), lit(20i32)),
+        lt(get_item("a", root()), lit(28i32)),
+    );
+    let actual = file
+        .scan()?
+        .with_filter(bind_scan_expr(&file, filter))
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    let expected =
+        StructArray::from_fields(&[("a", PrimitiveArray::from_iter(20..28i32).into_array())])?;
+    assert_arrays_eq!(
+        actual,
+        expected.into_array(),
+        &mut session.create_execution_ctx()
+    );
+    Ok(())
+}
+
 #[rstest]
 #[case::embedded_dtype(false)]
 #[case::external_dtype(true)]
@@ -3944,6 +4199,36 @@ async fn test_can_prune_nested_struct_field() -> VortexResult<()> {
     let age = get_item("age", col("person"));
     assert!(file.can_prune(&gt(age.clone(), lit(30)))?);
     assert!(!file.can_prune(&gt(age, lit(20)))?);
+
+    Ok(())
+}
+
+/// Whole-file pruning over a field of a nullable struct uses logical statistics: values under null
+/// struct rows do not prevent pruning, and null struct rows prevent `is_null` from pruning even
+/// when the stored child field has no nulls.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_can_prune_nullable_struct_field() -> VortexResult<()> {
+    let s = StructArray::try_new(
+        ["a"].into(),
+        vec![buffer![10i32, 100, 20, 200].into_array()],
+        4,
+        Validity::from_iter([true, false, true, false]),
+    )?;
+    let st = StructArray::try_new(["s"].into(), vec![s.into_array()], 4, Validity::NonNullable)?;
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .include_nested_statistics()
+        .write(&mut buf, st.into_array().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    let s_a = get_item("a", col("s"));
+    assert!(file.can_prune(&gt(s_a.clone(), lit(50)))?);
+    assert!(!file.can_prune(&gt(s_a.clone(), lit(15)))?);
+    assert!(!file.can_prune(&is_null(s_a))?);
 
     Ok(())
 }

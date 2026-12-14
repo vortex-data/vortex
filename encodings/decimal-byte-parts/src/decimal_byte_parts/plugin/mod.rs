@@ -71,6 +71,27 @@ impl ArrayPlugin for DecimalBytePartsPlugin {
         vec![decimal_byte_parts_v1_id(), decimal_byte_parts_v2_id()]
     }
 
+    fn serialized_id(
+        &self,
+        array: &ArrayRef,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<ArrayId>> {
+        let view = array.as_opt::<DecimalByteParts>().ok_or_else(|| {
+            vortex_err!(
+                "DecimalByteParts plugin requires a DecimalByteParts array, got {}",
+                array.encoding_id()
+            )
+        })?;
+
+        let id = if view.lower_parts().is_empty() {
+            decimal_byte_parts_v1_id()
+        } else {
+            decimal_byte_parts_v2_id()
+        };
+
+        Ok(Some(id))
+    }
+
     fn serialize(
         &self,
         array: &ArrayRef,

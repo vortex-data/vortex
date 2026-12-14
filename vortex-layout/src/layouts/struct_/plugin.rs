@@ -22,6 +22,7 @@ use crate::LayoutPlugin;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::VTable;
+use crate::layouts::columnar::validate_child_rows;
 
 impl LayoutPlugin for Struct {
     fn as_any(&self) -> &dyn Any {
@@ -67,15 +68,7 @@ impl LayoutPlugin for Struct {
             parts.metadata.len()
         );
         Layout::<Struct>::validate_children(parts.dtype, parts.children.nchildren())?;
-
-        for idx in 0..parts.children.nchildren() {
-            let child_row_count = parts.children.child_row_count(idx);
-            vortex_ensure_eq!(
-                child_row_count,
-                parts.row_count,
-                "Struct child {idx} row count does not match parent"
-            );
-        }
+        validate_child_rows(&parts, parts.children.nchildren())?;
         Ok(parts.into_layout(self, EmptyLayoutData))
     }
 

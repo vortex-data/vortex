@@ -6,6 +6,11 @@
 //! These checks verify `IsSorted` and `MinMax` pushdown registration for temporal dtypes.
 
 use rstest::rstest;
+use vortex_aggregates::is_sorted::IsSorted;
+use vortex_aggregates::is_sorted::IsSortedOptions;
+use vortex_aggregates::is_sorted::is_sorted;
+use vortex_aggregates::min_max::MinMax;
+use vortex_aggregates::min_max::min_max;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::Accumulator;
@@ -13,10 +18,6 @@ use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::ExtensionStoragePushdown;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
-use vortex_array::aggregate_fn::fns::is_sorted::IsSortedOptions;
-use vortex_array::aggregate_fn::fns::min_max::MinMax;
-use vortex_array::aggregate_fn::fns::min_max::min_max;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ExtensionArray;
@@ -198,6 +199,32 @@ fn is_sorted_over_timestamps(
     acc.accumulate(&array, &mut ctx)?;
 
     assert_eq!(bool::try_from(&acc.finish()?)?, expected);
+    Ok(())
+}
+
+/// A constant-encoded timestamp array must report the same sortedness as its canonical form.
+#[test]
+fn constant_timestamps_sortedness_matches_canonical() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let ext_dtype = Timestamp::new(TimeUnit::Microseconds, Nullability::Nullable).erased();
+    let constant = ConstantArray::new(
+        Scalar::extension_ref(
+            ext_dtype.clone(),
+            Scalar::primitive(0i64, Nullability::Nullable),
+        ),
+        5,
+    )
+    .into_array();
+    let canonical = ExtensionArray::new(
+        ext_dtype,
+        PrimitiveArray::from_option_iter([Some(0i64); 5]).into_array(),
+    )
+    .into_array();
+
+    assert_eq!(
+        is_sorted(&constant, &mut ctx)?,
+        is_sorted(&canonical, &mut ctx)?
+    );
     Ok(())
 }
 

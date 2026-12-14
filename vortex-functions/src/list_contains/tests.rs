@@ -10,6 +10,7 @@ use num_traits::PrimInt;
 use prost::Message;
 use rstest::rstest;
 use vortex_array::ArrayRef;
+use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -53,6 +54,7 @@ use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
 use vortex_expr::bound;
+use vortex_expr::checked_add;
 use vortex_expr::col;
 use vortex_expr::get_item;
 use vortex_expr::lit;
@@ -885,14 +887,22 @@ fn check_prepared_set_oracle(tc: &TestCase) -> VortexResult<()> {
     assert_result_and_probes(tc, &needles.clone().apply(&expr)?, &expected, &mut ctx)?;
 
     let bound = expr.bind(needles.dtype())?.optimize()?;
-    let list_idx = usize::from(options.sql_null_semantics);
-    assert_eq!(
-        bound
-            .child(list_idx)
-            .as_opt::<PreparedSet>()
-            .map(PreparedSetData::list),
-        Some(&list_scalar)
-    );
+    if set_vals.is_empty() && !options.sql_null_semantics {
+        // An empty list answers `false` without a set, so the needle is never evaluated.
+        assert_eq!(
+            bound.as_opt::<Literal>(),
+            Some(&Scalar::bool(false, result_nullability))
+        );
+    } else {
+        let list_idx = usize::from(options.sql_null_semantics);
+        assert_eq!(
+            bound
+                .child(list_idx)
+                .as_opt::<PreparedSet>()
+                .map(PreparedSetData::list),
+            Some(&list_scalar)
+        );
+    }
     assert_eq!(bound.optimize()?, bound);
     assert_result_and_probes(
         tc,
@@ -1293,6 +1303,26 @@ fn test_validity_reduction_and_null_list_optimization() -> VortexResult<()> {
     assert_eq!(
         null_expr.optimize()?.child(0).as_opt::<Literal>(),
         Some(&null_list)
+    );
+    Ok(())
+}
+
+/// Regression test for <https://github.com/vortex-data/vortex/issues/12851>.
+#[test]
+fn test_constant_empty_list_does_not_evaluate_needle() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let needles = buffer![i32::MAX, 1].into_array();
+    let overflowing = checked_add(root(), root());
+
+    let non_empty = list_contains(lit(i32_set(vec![Some(2)])), overflowing.clone());
+    let result = needles.clone().apply(&non_empty)?;
+    assert!(result.execute::<Canonical>(&mut ctx).is_err());
+
+    let empty = list_contains(lit(i32_set(vec![])), overflowing);
+    assert_arrays_eq!(
+        needles.apply(&empty)?,
+        BoolArray::from_iter([false, false]),
+        &mut ctx
     );
     Ok(())
 }

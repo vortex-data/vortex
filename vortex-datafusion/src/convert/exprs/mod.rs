@@ -353,6 +353,7 @@ impl DefaultExpressionConverter {
         else {
             return Ok(None);
         };
+
         let Some(converted) = self.convert_tree(expr, &ctx, None)? else {
             return Ok(None);
         };

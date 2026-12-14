@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::pin_mut;
 use vortex_array::IntoArray;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ChunkedArray;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
@@ -18,6 +19,7 @@ use crate::LayoutWriterContext;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStream;
 use crate::sequence::SequentialStreamAdapter;
 
@@ -53,11 +55,13 @@ impl LayoutStrategy for CollectStrategy {
             pin_mut!(stream);
 
             let mut chunks = Vec::new();
+            let mut defined_masks = Vec::new();
             let mut latest_sequence_id = None;
             while let Some(chunk) = stream.next().await {
-                let (sequence_id, chunk) = chunk?;
+                let (sequence_id, chunk, defined) = chunk?.into_parts();
                 latest_sequence_id = Some(sequence_id);
                 chunks.push(chunk);
+                defined_masks.push(defined);
             }
 
             // an empty input yields no chunk; the child layout handles it.
@@ -66,7 +70,11 @@ impl LayoutStrategy for CollectStrategy {
             };
 
             let collected = ChunkedArray::try_new(chunks, _dtype)?.into_array();
-            yield (sequence_id, collected);
+            yield SequentialChunk::try_new(
+                sequence_id,
+                collected,
+                Definedness::concat(defined_masks.iter())?,
+            )?;
         };
 
         let adapted = Box::pin(SequentialStreamAdapter::new(dtype, collected_stream));

@@ -3,10 +3,9 @@
 
 //! Block-at-a-time execution of primitive encodings.
 //!
-//! A [`BlockProgram`] reads an array's values from a [`BlockSource`] a block at a time, at most
-//! [`BLOCK_LEN`] rows, and passes each block through a list of [`BlockOp`]s while it is in L1.
-//! Only the last op writes full-length memory: a new buffer, or the source's own buffer when it
-//! owns it outright.
+//! A [`BlockProgram`] passes blocks of at most [`BLOCK_LEN`] rows through its [`BlockOp`]s.
+//! When all ops run in place, a [`BlockSource`] can decode several blocks at once into the
+//! final buffer. The program then applies the ops one block at a time.
 //!
 //! A [`Block`] holds its rows' values and their validity. Values move between two scratch blocks
 //! when an op changes their width. Validity starts as the source's, and an op that changes it
@@ -360,8 +359,7 @@ pub trait BlockSource: Send {
         false
     }
 
-    /// Offer to decode directly into the final buffer, for a program with no op or one op that
-    /// overwrites the source's values in place.
+    /// Offer to decode directly into the final buffer when every op can run in place.
     fn output_source(&mut self) -> Option<&mut dyn OutputBlockSource> {
         None
     }
@@ -383,11 +381,16 @@ pub trait BlockSource: Send {
         validity: &mut BlockValidity<'_>,
     ) -> VortexResult<SourceBlock<'s>>;
 
-    /// The row at which this source would start its second block if it chose its own blocks,
-    /// modulo [`BLOCK_LEN`]: a sliced BitPacked array's offset into its first chunk, so its blocks
-    /// line up with its chunks. The program cuts blocks at these boundaries.
+    /// Offset of the first row into the source's native chunk. The program aligns fills
+    /// to [`BLOCK_LEN`] rows, or [`Self::output_block_len`] rows for direct output.
     fn block_offset(&self) -> usize {
         0
+    }
+
+    /// Rows per [`OutputBlockSource::fill_output`] call, a positive multiple of [`BLOCK_LEN`].
+    /// The first and last calls may be shorter. Sources that edit validity must keep the default.
+    fn output_block_len(&self) -> usize {
+        BLOCK_LEN
     }
 
     /// The source's values as a buffer the program may overwrite in place, if the source holds
@@ -401,7 +404,8 @@ pub trait BlockSource: Send {
 
 /// A source that can write its rows into a block of the result buffer.
 pub trait OutputBlockSource {
-    /// Fill all the requested rows, applying any changes to source validity.
+    /// Fill all requested rows. The source may read validity for the entire range, but
+    /// only sources using the default [`BlockSource::output_block_len`] may edit it.
     fn fill_output<'a>(
         &mut self,
         rows: Range<usize>,

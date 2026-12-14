@@ -8107,6 +8107,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pivco"
+version = "0.1.0-unstable.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4f5d74c86bd9ed0dcf17cb182e57c64c25c0f33400d398168c6cdee5f684792"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10245,7 +10254,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -11037,6 +11046,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vortex",
+ "vortex-aggregates",
  "vortex-alp",
  "vortex-array",
  "vortex-arrow",
@@ -11062,6 +11072,7 @@ dependencies = [
  "vortex-metrics",
  "vortex-parquet-variant",
  "vortex-pco",
+ "vortex-pivco",
  "vortex-scan",
  "vortex-sequence",
  "vortex-session",
@@ -11071,6 +11082,29 @@ dependencies = [
  "vortex-uuid",
  "vortex-zigzag",
  "vortex-zstd",
+]
+
+[[package]]
+name = "vortex-aggregates"
+version = "0.1.0"
+dependencies = [
+ "codspeed-divan-compat",
+ "enum-iterator",
+ "hegeltest",
+ "itertools 0.14.0",
+ "mimalloc",
+ "num-traits",
+ "prost 0.14.6",
+ "rand 0.10.4",
+ "rstest",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-compute",
+ "vortex-error",
+ "vortex-hegel",
+ "vortex-mask",
+ "vortex-session",
+ "vortex-utils",
 ]
 
 [[package]]
@@ -11088,6 +11122,7 @@ dependencies = [
  "prost 0.14.6",
  "rand 0.10.4",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
@@ -11145,6 +11180,7 @@ dependencies = [
  "tabled",
  "test-with",
  "tracing",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-array-macros",
  "vortex-bench-support",
@@ -11189,9 +11225,11 @@ dependencies = [
  "rstest",
  "simdutf8",
  "tracing",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-decimal-byte-parts",
+ "vortex-enum",
  "vortex-error",
  "vortex-expr",
  "vortex-fsst",
@@ -11292,6 +11330,7 @@ dependencies = [
  "pco",
  "rand 0.10.4",
  "rstest",
+ "vortex-aggregates",
  "vortex-alp",
  "vortex-array",
  "vortex-buffer",
@@ -11307,6 +11346,7 @@ dependencies = [
  "vortex-onpair",
  "vortex-parquet-variant",
  "vortex-pco",
+ "vortex-pivco",
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
@@ -11349,6 +11389,7 @@ dependencies = [
  "mimalloc",
  "num-traits",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
@@ -11423,6 +11464,7 @@ dependencies = [
  "rstest",
  "rustc-hash",
  "tracing",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
@@ -11444,17 +11486,6 @@ dependencies = [
  "rstest",
  "vortex-bench-support",
  "vortex-buffer",
-]
-
-[[package]]
-name = "vortex-cub"
-version = "0.1.0"
-dependencies = [
- "bindgen",
- "libloading",
- "paste",
- "vortex-array",
- "vortex-cuda-macros",
 ]
 
 [[package]]
@@ -11484,7 +11515,6 @@ dependencies = [
  "vortex",
  "vortex-array",
  "vortex-arrow",
- "vortex-cub",
  "vortex-cuda",
  "vortex-cuda-driver",
  "vortex-cuda-macros",
@@ -11584,6 +11614,7 @@ dependencies = [
  "prost 0.14.6",
  "rand 0.10.4",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
@@ -11608,6 +11639,7 @@ dependencies = [
  "rand 0.10.4",
  "rstest",
  "smallvec",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-bench-support",
  "vortex-buffer",
@@ -11677,6 +11709,7 @@ dependencies = [
  "prost 0.14.6",
  "rand 0.10.4",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -11691,6 +11724,7 @@ dependencies = [
  "hegeltest",
  "prost 0.14.6",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -11728,6 +11762,7 @@ dependencies = [
  "rstest",
  "smallvec",
  "tracing",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -11750,6 +11785,7 @@ dependencies = [
  "prost 0.14.6",
  "rand 0.10.4",
  "rstest",
+ "vortex-aggregates",
  "vortex-alp",
  "vortex-array",
  "vortex-bench-support",
@@ -11779,6 +11815,7 @@ dependencies = [
  "object_store 0.14.2",
  "paste",
  "rand 0.10.4",
+ "roaring",
  "rstest",
  "tempfile",
  "tracing",
@@ -11816,6 +11853,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "vortex-aggregates",
  "vortex-alp",
  "vortex-array",
  "vortex-arrow",
@@ -11836,6 +11874,7 @@ dependencies = [
  "vortex-metrics",
  "vortex-onpair",
  "vortex-pco",
+ "vortex-pivco",
  "vortex-scan",
  "vortex-sequence",
  "vortex-session",
@@ -11860,6 +11899,7 @@ dependencies = [
  "rand 0.10.4",
  "rstest",
  "simdutf8",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -11890,6 +11930,7 @@ dependencies = [
  "rstest",
  "rustc-hash",
  "tracing",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
@@ -11912,21 +11953,21 @@ dependencies = [
  "flatbuffers",
  "itertools 0.14.0",
  "libfuzzer-sys",
- "num-traits",
  "parquet-variant",
  "parquet-variant-compute",
  "prost 0.14.6",
  "rand 0.10.4",
- "strum",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "vortex",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-arrow",
  "vortex-btrblocks",
  "vortex-buffer",
  "vortex-cuda",
+ "vortex-enum",
  "vortex-error",
  "vortex-expr",
  "vortex-file",
@@ -12092,6 +12133,7 @@ dependencies = [
  "tracing",
  "twox-hash",
  "uuid",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-arrow",
  "vortex-btrblocks",
@@ -12160,6 +12202,7 @@ dependencies = [
  "onpair",
  "prost 0.14.6",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -12213,6 +12256,7 @@ dependencies = [
  "prost 0.14.6",
  "rand 0.10.4",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -12220,6 +12264,23 @@ dependencies = [
  "vortex-mask",
  "vortex-session",
  "vortex-zigzag",
+]
+
+[[package]]
+name = "vortex-pivco"
+version = "0.1.0"
+dependencies = [
+ "codspeed-divan-compat",
+ "pivco",
+ "prost 0.14.6",
+ "rand 0.10.4",
+ "rstest",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
 ]
 
 [[package]]
@@ -12231,6 +12292,7 @@ dependencies = [
  "arrow-schema 60.2.0",
  "async-lock",
  "bytes",
+ "clap",
  "futures",
  "glob",
  "itertools 0.14.0",
@@ -12312,6 +12374,7 @@ dependencies = [
  "smallvec",
  "tokio",
  "tracing",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -12334,6 +12397,7 @@ dependencies = [
  "prost 0.14.6",
  "rstest",
  "smallvec",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
@@ -12366,6 +12430,7 @@ dependencies = [
  "num-traits",
  "prost 0.14.6",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -12394,6 +12459,7 @@ dependencies = [
  "mimalloc",
  "prost 0.14.6",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -12467,6 +12533,7 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -12568,6 +12635,7 @@ dependencies = [
  "hegeltest",
  "rstest",
  "uuid",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -12606,6 +12674,7 @@ dependencies = [
  "mimalloc",
  "num-traits",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
@@ -12620,10 +12689,13 @@ dependencies = [
 name = "vortex-zstd"
 version = "0.1.0"
 dependencies = [
+ "codspeed-divan-compat",
  "itertools 0.14.0",
+ "mimalloc",
  "num-traits",
  "prost 0.14.6",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-edition",

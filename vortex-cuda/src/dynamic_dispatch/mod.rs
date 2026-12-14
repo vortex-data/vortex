@@ -2831,8 +2831,7 @@ mod tests {
         Ok(())
     }
 
-    /// Nullable FoR(BitPacked) through CUB filter — the original bug scenario.
-    /// Validity must survive through fused dispatch and into the filter.
+    /// Filtering after fused decode must preserve nulls at the selected positions.
     #[rstest]
     #[case::primitive(false)]
     #[case::for_bitpacked(true)]

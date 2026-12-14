@@ -44,10 +44,11 @@ use futures::TryStreamExt as _;
 use futures::stream;
 use object_store::ObjectMeta;
 use object_store::ObjectStore;
+use object_store::path::Path;
 use vortex::VortexSessionDefault;
 use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::EmptyOptions;
-use vortex::aggregate_fn::fns::is_constant::IsConstant;
+use vortex::aggregates::is_constant::IsConstant;
 use vortex::array::memory::MemorySessionExt;
 use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
@@ -70,7 +71,9 @@ use vortex_arrow::ArrowSessionExt;
 
 use super::cache::CacheScope;
 use super::cache::CachedVortexMetadata;
+use super::cache::FooterPrefix;
 use super::cache::is_cached_metadata_valid;
+use super::cache::join_prefix;
 use super::sink::VortexSink;
 use super::source::VortexSource;
 use crate::PrecisionExt as _;
@@ -132,6 +135,7 @@ pub struct VortexFormat {
     session: VortexSession,
     opts: VortexTableOptions,
     expression_converter: Option<Arc<dyn ExpressionConverter>>,
+    footer_prefix: Option<FooterPrefix>,
 }
 
 impl Debug for VortexFormat {
@@ -142,6 +146,7 @@ impl Debug for VortexFormat {
                 "has_expression_converter",
                 &self.expression_converter.is_some(),
             )
+            .field("has_footer_prefix", &self.footer_prefix.is_some())
             .finish()
     }
 }
@@ -465,6 +470,31 @@ impl VortexFormat {
             session,
             opts,
             expression_converter: None,
+            footer_prefix: None,
+        }
+    }
+
+    /// Share cached footers for `view` with readers reporting `store` and `prefix` (as well as
+    /// direct reads of the joined path in `store`).
+    ///
+    /// `view` must expose exactly `prefix` in `store` with the same metadata access. Other stores
+    /// passed to inference or scans retain their own identity. This mapping also propagates into
+    /// [`VortexSource`] instances created by [`FileFormat::file_source`]. Reads always go through
+    /// `view` when it is the supplied store.
+    pub fn with_footer_prefix(
+        mut self,
+        view: &Arc<dyn ObjectStore>,
+        store: &Arc<dyn ObjectStore>,
+        prefix: Arc<Path>,
+    ) -> Self {
+        self.footer_prefix = Some(FooterPrefix::new(view, store, prefix));
+        self
+    }
+
+    fn footer_target(&self, store: &Arc<dyn ObjectStore>) -> (CacheScope, Option<Arc<Path>>) {
+        match &self.footer_prefix {
+            Some(footer_prefix) => footer_prefix.resolve(store),
+            None => (CacheScope::object_store(store), None),
         }
     }
 
@@ -514,17 +544,20 @@ impl FileFormat for VortexFormat {
     ) -> DFResult<SchemaRef> {
         let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
 
+        let (store_scope, footer_prefix) = self.footer_target(store);
         let mut file_schemas = stream::iter(objects.iter().cloned())
             .map(|object| {
+                let store_scope = store_scope.clone();
+                let footer_prefix = footer_prefix.clone();
                 let store = Arc::clone(store);
                 let session = self.session.clone();
                 let opts = self.opts.clone();
                 let cache = Arc::clone(&file_metadata_cache);
 
                 SpawnedTask::spawn(async move {
-                    let store_scope = CacheScope::object_store(&store);
+                    let cache_key = join_prefix(footer_prefix.as_deref(), &object.location);
                     // Check if we have entry metadata for this file
-                    if let Some(entry) = cache.get(&object.location)
+                    if let Some(entry) = cache.get(cache_key.as_ref())
                         && is_cached_metadata_valid(&entry, &object)
                         && let Some(cached_vortex) = entry
                             .file_metadata
@@ -556,7 +589,7 @@ impl FileFormat for VortexFormat {
                     // Cache the metadata
                     let cached_metadata = Arc::new(CachedVortexMetadata::new(&vxf, store_scope));
                     let entry = CachedFileMetadataEntry::new(object.clone(), cached_metadata);
-                    cache.put(&object.location, entry);
+                    cache.put(cache_key.as_ref(), entry);
 
                     let inferred_schema = session.arrow().to_arrow_schema(vxf.dtype())?;
                     VortexResult::Ok((object.location, inferred_schema))
@@ -590,16 +623,17 @@ impl FileFormat for VortexFormat {
         object: &ObjectMeta,
     ) -> DFResult<Statistics> {
         let object = object.clone();
+        let (store_scope, footer_prefix) = self.footer_target(store);
         let store = Arc::clone(store);
         let session = self.session.clone();
         let opts = self.opts.clone();
         let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
 
         SpawnedTask::spawn(async move {
-            let store_scope = CacheScope::object_store(&store);
+            let cache_key = join_prefix(footer_prefix.as_deref(), &object.location);
             // Try to get entry metadata first
             let cached_metadata = file_metadata_cache
-                .get(&object.location)
+                .get(cache_key.as_ref())
                 .filter(|entry| is_cached_metadata_valid(entry, &object))
                 .and_then(|entry| {
                     entry
@@ -643,7 +677,7 @@ impl FileFormat for VortexFormat {
                     // Cache the metadata
                     let file_metadata = Arc::new(CachedVortexMetadata::new(&vxf, store_scope));
                     let entry = CachedFileMetadataEntry::new(object.clone(), file_metadata);
-                    file_metadata_cache.put(&object.location, entry);
+                    file_metadata_cache.put(cache_key.as_ref(), entry);
 
                     (
                         vxf.dtype().clone(),
@@ -748,6 +782,9 @@ impl FileFormat for VortexFormat {
 
         source = source
             .with_file_metadata_cache(state.runtime_env().cache_manager.get_file_metadata_cache());
+        if let Some(footer_prefix) = &self.footer_prefix {
+            source = source.with_footer_prefix(footer_prefix.clone());
+        }
 
         let conf = FileScanConfigBuilder::from(file_scan_config)
             .with_source(Arc::new(source))
@@ -778,6 +815,9 @@ impl FileFormat for VortexFormat {
             VortexSource::new(table_schema, self.session.clone()).with_options(self.opts.clone());
         if let Some(expression_converter) = &self.expression_converter {
             source = source.with_expression_converter(Arc::clone(expression_converter));
+        }
+        if let Some(footer_prefix) = &self.footer_prefix {
+            source = source.with_footer_prefix(footer_prefix.clone());
         }
         Arc::new(source) as _
     }
@@ -810,29 +850,149 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use arrow_array::Int32Array;
+    use arrow_array::record_batch;
     use arrow_schema::DataType;
     use arrow_schema::Field;
     use arrow_schema::TimeUnit;
     use datafusion::datasource::listing::ListingTable;
     use datafusion_common::ScalarValue;
-    use datafusion_common::config::ConfigOptions;
-    use datafusion_expr::Operator;
+    use datafusion_datasource::PartitionedFile;
+    use datafusion_execution::object_store::ObjectStoreUrl;
     use datafusion_physical_expr::PhysicalExpr;
-    use datafusion_physical_expr::expressions as df_expr;
     use datafusion_physical_expr::projection::ProjectionExprs;
-    use datafusion_physical_plan::filter_pushdown::PushedDown;
+    use object_store::ObjectStoreExt;
+    use object_store::memory::InMemory;
+    use object_store::prefix::PrefixStore;
     use rstest::rstest;
     use vortex::array::stats::StatsSet;
     use vortex::dtype::Nullability;
     use vortex::expr::Expression;
     use vortex::extension::datetime::TimeUnit as VortexTimeUnit;
     use vortex::extension::datetime::Timestamp;
+    use vortex::metrics::MetricValue;
 
     use super::*;
     use crate::common_tests::TestSessionContext;
     use crate::convert::DefaultExpressionConverter;
     use crate::convert::ProcessedProjection;
     use crate::convert::scalar_from_df;
+
+    #[tokio::test]
+    async fn schema_cache_matches_rebuilt_prefix_views() -> anyhow::Result<()> {
+        let ctx = TestSessionContext::default();
+        let state = ctx.session.state();
+        let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let view = |root: &Arc<dyn ObjectStore>, prefix: &str| -> Arc<dyn ObjectStore> {
+            Arc::new(PrefixStore::new(Arc::clone(root), Path::from(prefix)))
+        };
+        let format = |view: &Arc<dyn ObjectStore>, root: &Arc<dyn ObjectStore>, prefix: &str| {
+            VortexFormat::new(VortexSession::default()).with_footer_prefix(
+                view,
+                root,
+                Arc::new(Path::from(prefix)),
+            )
+        };
+        let batch_a = record_batch!(("a", Int32, vec![1]))?;
+        ctx.write_arrow_batch("tenant/a.vortex", &batch_a).await?;
+        ctx.write_arrow_batch(
+            "other_tenant/a.vortex",
+            &record_batch!(("b", Int32, vec![2]))?,
+        )
+        .await?;
+
+        let path = Path::from("a.vortex");
+        let root_meta = ctx.store.head(&Path::from("tenant/a.vortex")).await?;
+        let first = view(&ctx.store, "tenant");
+        let objects = [first.head(&path).await?];
+        let first_format = format(&first, &ctx.store, "tenant");
+        first_format.infer_schema(&state, &first, &objects).await?;
+
+        let other_tenant = view(&ctx.store, "other_tenant");
+        format(&other_tenant, &ctx.store, "other_tenant")
+            .infer_schema(&state, &other_tenant, &[other_tenant.head(&path).await?])
+            .await?;
+        let cached = cache
+            .get(&Path::from("tenant/a.vortex"))
+            .ok_or_else(|| anyhow::anyhow!("tenant footer evicted by other_tenant"))?;
+
+        // `file_source` propagates the prefix so scans reuse the inferred footer.
+        let source = first_format
+            .file_source(TableSchema::from(batch_a.schema()))
+            .downcast_ref::<VortexSource>()
+            .ok_or_else(|| anyhow::anyhow!("expected VortexSource"))?
+            .clone()
+            .with_file_metadata_cache(Arc::clone(&cache));
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source.clone()),
+        )
+        .build();
+        source
+            .create_file_opener(Arc::clone(&first), &config, 0)?
+            .open(PartitionedFile::from(objects[0].clone()))?
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert!(Arc::ptr_eq(
+            &cached.file_metadata,
+            &cache
+                .get(&Path::from("tenant/a.vortex"))
+                .ok_or_else(|| anyhow::anyhow!("tenant footer missing after scan"))?
+                .file_metadata
+        ));
+        let scan_bytes: u64 = source
+            .metrics_registry()
+            .snapshot()
+            .into_iter()
+            .filter(|m| m.name() == "vortex.io.read.total_size")
+            .map(|m| match m.value() {
+                MetricValue::Counter(counter) => counter.value(),
+                _ => 0,
+            })
+            .sum();
+        assert!(scan_bytes < objects[0].size);
+
+        first.delete(&path).await?;
+        drop(first);
+
+        let rebuilt = view(&ctx.store, "tenant");
+        let matching = format(&rebuilt, &ctx.store, "tenant");
+        let schema = matching.infer_schema(&state, &rebuilt, &objects).await?;
+        assert_eq!(schema.field(0).name(), "a");
+        assert_eq!(
+            matching
+                .infer_stats(&state, &rebuilt, Arc::clone(&schema), &objects[0])
+                .await?
+                .num_rows,
+            DFPrecision::Exact(1)
+        );
+        assert_eq!(
+            VortexFormat::new(VortexSession::default())
+                .infer_schema(&state, &ctx.store, &[root_meta])
+                .await?
+                .field(0)
+                .name(),
+            "a"
+        );
+
+        let other_root: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for (root, prefix) in [(&ctx.store, "another"), (&other_root, "tenant")] {
+            let other = view(root, prefix);
+            assert!(
+                format(&other, root, prefix)
+                    .infer_schema(&state, &other, &objects)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                matching
+                    .infer_schema(&state, &other, &objects)
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn lossy_bound_cast_does_not_prove_constant() -> VortexResult<()> {
@@ -946,12 +1106,6 @@ mod tests {
         Ok(())
     }
 
-    #[derive(Clone, Copy)]
-    enum PushdownMode {
-        Reject,
-        Delegate,
-    }
-
     #[derive(Default)]
     struct ExpressionConverterCalls {
         try_convert: AtomicBool,
@@ -965,19 +1119,13 @@ mod tests {
 
     struct TestExpressionConverter {
         inner: DefaultExpressionConverter,
-        pushdown_mode: PushdownMode,
         calls: Arc<ExpressionConverterCalls>,
     }
 
     impl TestExpressionConverter {
-        fn new(
-            session: VortexSession,
-            pushdown_mode: PushdownMode,
-            calls: Arc<ExpressionConverterCalls>,
-        ) -> Self {
+        fn new(session: VortexSession, calls: Arc<ExpressionConverterCalls>) -> Self {
             Self {
                 inner: DefaultExpressionConverter::new(session),
-                pushdown_mode,
                 calls,
             }
         }
@@ -990,10 +1138,7 @@ mod tests {
             schema: &Schema,
         ) -> DFResult<Option<Expression>> {
             self.calls.try_convert.store(true, Ordering::Relaxed);
-            match self.pushdown_mode {
-                PushdownMode::Reject => Ok(None),
-                PushdownMode::Delegate => self.inner.try_convert(expr, schema),
-            }
+            self.inner.try_convert(expr, schema)
         }
 
         fn split_projection(
@@ -1011,25 +1156,15 @@ mod tests {
         Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]))
     }
 
-    fn expression_converter_test_filter() -> Arc<dyn PhysicalExpr> {
-        let column = Arc::new(df_expr::Column::new("a", 0)) as Arc<dyn PhysicalExpr>;
-        let literal =
-            Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(1)))) as Arc<dyn PhysicalExpr>;
-        Arc::new(df_expr::BinaryExpr::new(column, Operator::Gt, literal))
-    }
-
-    fn assert_rejects_pushdown_with_expression_converter(
+    fn assert_plumbs_expression_converter(
         format: &dyn FileFormat,
-        calls: &ExpressionConverterCalls,
+        converter: &Arc<dyn ExpressionConverter>,
     ) -> anyhow::Result<()> {
         let source = format.file_source(TableSchema::from(expression_converter_test_schema()));
-        let result = source.try_pushdown_filters(
-            vec![expression_converter_test_filter()],
-            &ConfigOptions::new(),
-        )?;
-
-        assert!(calls.try_convert.load(Ordering::Relaxed));
-        assert!(matches!(result.filters.as_slice(), [PushedDown::No]));
+        let source = source
+            .downcast_ref::<VortexSource>()
+            .ok_or_else(|| anyhow::anyhow!("expected VortexSource"))?;
+        assert!(Arc::ptr_eq(&source.expression_converter, converter));
         Ok(())
     }
 
@@ -1151,34 +1286,29 @@ mod tests {
     #[test]
     fn format_plumbs_expression_converter() -> anyhow::Result<()> {
         let session = VortexSession::default();
-        let calls = Arc::new(ExpressionConverterCalls::default());
-        let converter = Arc::new(TestExpressionConverter::new(
+        let converter: Arc<dyn ExpressionConverter> = Arc::new(TestExpressionConverter::new(
             session.clone(),
-            PushdownMode::Reject,
-            Arc::clone(&calls),
+            Arc::default(),
         ));
-        let format = VortexFormat::new(session).with_expression_converter(converter);
+        let format = VortexFormat::new(session).with_expression_converter(Arc::clone(&converter));
 
-        assert_rejects_pushdown_with_expression_converter(&format, &calls)
+        assert_plumbs_expression_converter(&format, &converter)
     }
 
     #[test]
     fn factory_plumbs_expression_converter() -> anyhow::Result<()> {
-        let calls = Arc::new(ExpressionConverterCalls::default());
-        let converter = Arc::new(TestExpressionConverter::new(
+        let converter: Arc<dyn ExpressionConverter> = Arc::new(TestExpressionConverter::new(
             VortexSession::default(),
-            PushdownMode::Reject,
-            Arc::clone(&calls),
+            Arc::default(),
         ));
-        let factory = VortexFormatFactory::new().with_expression_converter(converter);
+        let factory = VortexFormatFactory::new().with_expression_converter(Arc::clone(&converter));
         let ctx = TestSessionContext::default();
 
         let format = factory.create(&ctx.session.state(), &Default::default())?;
-        assert_rejects_pushdown_with_expression_converter(format.as_ref(), &calls)?;
+        assert_plumbs_expression_converter(format.as_ref(), &converter)?;
 
-        calls.reset();
         let format = FileFormatFactory::default(&factory);
-        assert_rejects_pushdown_with_expression_converter(format.as_ref(), &calls)
+        assert_plumbs_expression_converter(format.as_ref(), &converter)
     }
 
     #[tokio::test]
@@ -1186,7 +1316,6 @@ mod tests {
         let calls = Arc::new(ExpressionConverterCalls::default());
         let converter = Arc::new(TestExpressionConverter::new(
             VortexSession::default(),
-            PushdownMode::Delegate,
             Arc::clone(&calls),
         ));
         let factory = Arc::new(VortexFormatFactory::new().with_expression_converter(converter));

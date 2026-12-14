@@ -396,6 +396,8 @@ mod tests {
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::aggregate_fn::DynAccumulator;
     use vortex_array::aggregate_fn::EmptyOptions;
+    use vortex_array::aggregate_fn::definedness::DefinedBatch;
+    use vortex_array::aggregate_fn::definedness::Definedness;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::ListViewArray;
@@ -406,10 +408,12 @@ mod tests {
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_error::VortexResult;
+    use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
     use super::AabbPartial;
     use super::GeometryAabb;
+    use super::aabb_dtype;
     use super::rect_from_storage;
     use crate::extension::LineString;
     use crate::extension::Polygon;
@@ -470,6 +474,22 @@ mod tests {
         acc.accumulate(&point_column(vec![-1.0], vec![5.0])?, &mut ctx)?;
 
         assert_eq!(aabb(&acc.finish()?)?, (-1.0, 2.0, 3.0, 5.0));
+        Ok(())
+    }
+
+    #[test]
+    fn definedness_preserves_aabb_dtype() -> VortexResult<()> {
+        let points = point_column(vec![1.0, 3.0], vec![2.0, 4.0])?;
+        let mut acc =
+            Accumulator::try_new(GeometryAabb, EmptyOptions, points.dtype().as_nullable())?;
+        let expected = aabb_dtype();
+        let mut ctx = SESSION.create_execution_ctx();
+        for defined in [Mask::from_iter([true, false]), Mask::new_false(2)] {
+            let defined = Definedness::try_new(Mask::new_true(defined.len()), defined)?;
+            acc.accumulate_defined(&DefinedBatch::try_new(&points, &defined)?, &mut ctx)?;
+            assert_eq!(acc.partial_scalar()?.dtype(), &expected);
+            assert_eq!(acc.finish()?.dtype(), &expected);
+        }
         Ok(())
     }
 

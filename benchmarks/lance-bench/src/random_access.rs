@@ -31,11 +31,11 @@ async fn parquet_to_lance_file(parquet_path: PathBuf, lance_path: &str) -> anyho
         let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
         let reader = builder.build()?;
 
-        // Write Lance's current stable format into a single fragment, so a take reads one file
+        // Write Lance v2.3 format into a single fragment, so a take reads one file
         // like the Vortex and Parquet accessors do instead of opening a reader per fragment.
         let write_params = WriteParams {
             max_rows_per_file: usize::MAX,
-            ..WriteParams::with_storage_version(LanceFileVersion::Stable)
+            ..WriteParams::with_storage_version(LanceFileVersion::V2_3)
         };
         Dataset::write(
             reader,

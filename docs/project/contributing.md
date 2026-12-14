@@ -57,6 +57,16 @@ IDE autocomplete (e.g., Copilot tab-completion) does not require disclosure.
 
 AI-translated content should note that it was translated with AI assistance.
 
+### Tracking Issues and Epics
+
+Tracking issues and epics are for the people who will read and discuss the work. Write the issue
+in your own words. You should be able to explain why it exists, what should change, and what
+counts as done.
+
+AI can help you gather context, organize notes, or improve a draft. Use it to clarify your
+explanation, not to write the issue for you. If you cannot write it in your own words, then you
+should consider if you fully understand the issue in the first place.
+
 ### Human vs. Agent PRs
 
 We distinguish between two kinds of AI-assisted PRs:

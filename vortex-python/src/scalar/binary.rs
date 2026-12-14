@@ -7,7 +7,7 @@ use vortex::scalar::BinaryScalar;
 use crate::scalar::PyScalar;
 use crate::scalar::ScalarSubclass;
 
-/// Concrete class for binary scalars.
+/// A scalar that stores variable-length or fixed-length bytes.
 #[pyclass(name = "BinaryScalar", module = "vortex", extends=PyScalar, frozen)]
 pub(crate) struct PyBinaryScalar;
 

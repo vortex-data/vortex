@@ -46,7 +46,9 @@ use vortex_file::OpenOptionsSessionExt;
 use vortex_file::WriteOptionsSessionExt;
 use vortex_file::WriteStrategyBuilder;
 use vortex_io::session::RuntimeSession;
+use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::session::LayoutSession;
+use vortex_layout::session::LayoutSessionExt;
 use vortex_sequence::Sequence;
 use vortex_session::VortexSession;
 use vortex_session::registry::Id;
@@ -334,7 +336,7 @@ async fn default_session_writes_every_default_zone_aggregate() -> VortexResult<(
     let mut stack = vec![file.footer().layout().to_layout()];
     while let Some(layout) = stack.pop() {
         let children = layout.children()?;
-        if layout.encoding_id().as_str() == "vortex.zoned"
+        if layout.is::<Zoned>()
             && let Some(DType::Struct(fields, _)) = children.get(1).map(|zones| zones.dtype())
         {
             zone_stat_names.extend(fields.names().iter().map(|name| name.to_string()));
@@ -465,13 +467,14 @@ async fn assert_written_values(
     Ok(())
 }
 
-/// The layout encodings a written file actually contains, depth first.
+/// The layout IDs a written file actually contains, depth first. These are the IDs the file
+/// stores, which an edition declares, not the in-memory IDs of the layouts read from it.
 fn written_layout_ids(session: &VortexSession, buffer: ByteBufferMut) -> VortexResult<Vec<Id>> {
     let file = session.open_options().open_buffer(buffer)?;
     let mut ids = Vec::new();
     let mut stack = vec![file.footer().layout().to_layout()];
     while let Some(layout) = stack.pop() {
-        ids.push(layout.encoding_id());
+        ids.push(session.layout_serialize(layout.as_ref())?.serialized_id);
         stack.extend(layout.children()?);
     }
     ids.sort_unstable();
@@ -547,13 +550,14 @@ async fn writer_restricts_layouts_to_the_enabled_editions() -> VortexResult<()> 
     let written = written_layout_ids(&baseline, write_with(&baseline, array.clone()).await?)?;
     assert!(written.len() > 1, "expected a layout tree, got {written:?}");
 
-    // Declaring every layout the write emits permits the file.
+    // Declaring every layout the write emits permits the file, with the same layouts.
     let members: Vec<_> = written
         .iter()
         .map(|id| (ComponentKind::Layout, *id))
         .collect();
     let session = session_declaring(&members)?;
     let buffer = write_with(&session, array.clone()).await?;
+    assert_eq!(written_layout_ids(&session, buffer.clone())?, written);
     assert_written_values(&session, buffer, array.clone()).await?;
 
     // Dropping one of them fails the write at the layout it may not emit.
@@ -635,64 +639,46 @@ async fn btrblocks_respects_enabled_array_encodings() -> VortexResult<()> {
     Ok(())
 }
 
-/// An explicitly supplied strategy is not reconfigured by the writer. Its unsupported output is
-/// still caught by the serialization context.
+/// An explicitly supplied strategy is not reconfigured by the writer, but flat layout fallback
+/// executes disallowed encodings so the written file still satisfies the enabled edition.
 #[tokio::test]
 async fn explicit_btrblocks_strategy_is_not_reconfigured() -> VortexResult<()> {
     let session = writer_test_session()?;
     let strategy = WriteStrategyBuilder::from_session(&session)
         .with_btrblocks_builder(BtrBlocksCompressorBuilder::from_session(&session).unrestricted())
         .build();
+    let array = sequential_integers().into_array();
     let mut buffer = ByteBufferMut::empty();
 
-    let error = session
+    session
         .write_options()
         .with_strategy(strategy)
-        .write(
-            &mut buffer,
-            sequential_integers().into_array().to_array_stream(),
-        )
-        .await
-        .err()
-        .ok_or_else(|| vortex_err!("explicit BtrBlocks strategy was unexpectedly reconfigured"))?;
-    assert!(
-        error
-            .to_string()
-            .contains("Serialized array ID vortex.sequence not permitted by ctx"),
-        "unexpected error: {error}"
-    );
+        .write(&mut buffer, array.clone().to_array_stream())
+        .await?;
 
+    assert_written_values(&session, buffer, array).await?;
     Ok(())
 }
 
 /// Compressors operate on the current in-memory array model and do not interpret edition wire
-/// IDs. The serialization context is the final compatibility boundary and rejects a compressor
-/// result whose serialized ID is not enabled.
+/// IDs. When a compressor emits a disallowed non-canonical encoding, flat layout serialization
+/// falls back to executing it.
 #[tokio::test]
-async fn serialization_context_rejects_unsupported_compressor_output() -> VortexResult<()> {
+async fn flat_layout_fallback_executes_unsupported_compressor_output() -> VortexResult<()> {
     let session = writer_test_session()?;
     let strategy = WriteStrategyBuilder::from_session(&session)
         .with_compressor(forbidden_sequence_compressor)
         .build();
+    let array = sequential_integers().into_array();
     let mut buffer = ByteBufferMut::empty();
 
-    let error = session
+    session
         .write_options()
         .with_strategy(strategy)
-        .write(
-            &mut buffer,
-            sequential_integers().into_array().to_array_stream(),
-        )
-        .await
-        .err()
-        .ok_or_else(|| vortex_err!("Sequence unexpectedly had a permitted wire variant"))?;
-    assert!(
-        error
-            .to_string()
-            .contains("Serialized array ID vortex.sequence not permitted by ctx"),
-        "unexpected error: {error}"
-    );
+        .write(&mut buffer, array.clone().to_array_stream())
+        .await?;
 
+    assert_written_values(&session, buffer, array).await?;
     Ok(())
 }
 

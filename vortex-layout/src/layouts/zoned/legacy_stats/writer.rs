@@ -11,6 +11,7 @@ use futures::StreamExt as _;
 use parking_lot::Mutex;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -27,6 +28,7 @@ use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
 use crate::sequence::SequentialArrayStreamExt;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
@@ -82,10 +84,17 @@ impl LayoutStrategy for LegacyStatsStrategy {
                 let stats = Arc::clone(&stats);
                 let session = compute_session.clone();
                 session.handle().spawn_cpu(move || {
-                    let (sequence_id, chunk) = item?;
-                    let values =
-                        legacy_stat_values(&chunk, &stats, &mut session.create_execution_ctx())?;
-                    Ok::<_, VortexError>((sequence_id, chunk, values))
+                    let (sequence_id, chunk, defined) = item?.into_parts();
+                    // The legacy stats all describe the logical values: the present rows, null where
+                    // they are undefined. The logical chunk is temporary, so the stats it caches
+                    // are not cached on the stored chunk.
+                    let batch = DefinedBatch::try_new(&chunk, &defined)?;
+                    let values = legacy_stat_values(
+                        batch.logical()?,
+                        &stats,
+                        &mut session.create_execution_ctx(),
+                    )?;
+                    Ok::<_, VortexError>((sequence_id, chunk, defined, values))
                 })
             })
             .buffered(self.concurrency.get());
@@ -96,9 +105,9 @@ impl LayoutStrategy for LegacyStatsStrategy {
         let stream = SequentialStreamAdapter::new(
             stream_dtype,
             stream.map(move |item| {
-                let (sequence_id, chunk, values) = item?;
+                let (sequence_id, chunk, defined, values) = item?;
                 stats_accumulator2.lock().push_values(values)?;
-                Ok((sequence_id, chunk))
+                SequentialChunk::try_new(sequence_id, chunk, defined)
             }),
         )
         .sendable();
@@ -197,9 +206,9 @@ fn validate_zone_chunks(
     SequentialStreamAdapter::new(
         dtype,
         stream.map(move |item| {
-            let (sequence_id, chunk) = item?;
-            validator.validate_chunk(chunk.len())?;
-            Ok((sequence_id, chunk))
+            let chunk = item?;
+            validator.validate_chunk(chunk.array().len())?;
+            Ok(chunk)
         }),
     )
     .sendable()
@@ -241,7 +250,7 @@ mod tests {
                 let start = next_val;
                 next_val += i32::try_from(len).vortex_expect("chunk len fits i32");
                 let array = PrimitiveArray::from_iter(start..next_val).into_array();
-                Ok((ptr.advance(), array))
+                Ok(SequentialChunk::fully_defined(ptr.advance(), array))
             })
             .collect::<Vec<_>>();
         let stream = SequentialStreamAdapter::new(

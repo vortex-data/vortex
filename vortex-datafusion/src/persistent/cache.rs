@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::borrow::Cow;
+use std::fmt::Debug;
+use std::fmt::Formatter;
 use std::sync::Arc;
 use std::sync::Weak;
 
@@ -14,6 +17,7 @@ use vortex::file::Footer;
 use vortex::file::VortexFile;
 use vortex_utils::aliases::dash_map::DashMap;
 
+use super::reader::FooterSource;
 use super::reader::VortexReaderFactory;
 
 /// Identifies the backing reader source for cached per-file metadata and source caches.
@@ -36,10 +40,10 @@ impl CacheScope {
 
     pub(crate) fn matches(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::ObjectStore(a), Self::ObjectStore(b)) => a
+            (Self::ObjectStore(store), Self::ObjectStore(other_store)) => store
                 .upgrade()
-                .zip(b.upgrade())
-                .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b)),
+                .zip(other_store.upgrade())
+                .is_some_and(|(store, other_store)| Arc::ptr_eq(&store, &other_store)),
             (Self::ReaderFactory(a), Self::ReaderFactory(b)) => a
                 .upgrade()
                 .zip(b.upgrade())
@@ -51,6 +55,88 @@ impl CacheScope {
 
 /// Per-file cache bounded to one entry per path, invalidated when [`ObjectGeneration`] changes.
 pub(crate) type FileCache<V> = DashMap<Path, (ObjectGeneration, V)>;
+
+/// Joins an optional store prefix with a logical object path using the same segment joining as
+/// `object_store::prefix::PrefixStore`.
+pub(crate) fn join_prefix<'a>(prefix: Option<&Path>, path: &'a Path) -> Cow<'a, Path> {
+    match prefix {
+        Some(prefix) if !prefix.is_root() => {
+            Cow::Owned(prefix.parts().chain(path.parts()).collect())
+        }
+        _ => Cow::Borrowed(path),
+    }
+}
+
+/// Maps a prefix-wrapper [`ObjectStore`] view to its backing store and prefix for footer caching.
+#[derive(Clone)]
+pub(crate) struct FooterPrefix {
+    view: Weak<dyn ObjectStore>,
+    store: Weak<dyn ObjectStore>,
+    prefix: Option<Arc<Path>>,
+}
+
+impl Debug for FooterPrefix {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FooterPrefix")
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FooterPrefix {
+    pub(crate) fn new(
+        view: &Arc<dyn ObjectStore>,
+        store: &Arc<dyn ObjectStore>,
+        prefix: Arc<Path>,
+    ) -> Self {
+        Self {
+            view: Arc::downgrade(view),
+            store: Arc::downgrade(store),
+            prefix: (!prefix.is_root()).then_some(prefix),
+        }
+    }
+
+    pub(crate) fn matches_view(&self, store: &Arc<dyn ObjectStore>) -> bool {
+        self.view
+            .upgrade()
+            .is_some_and(|view| Arc::ptr_eq(&view, store))
+    }
+
+    pub(crate) fn resolve(&self, store: &Arc<dyn ObjectStore>) -> (CacheScope, Option<Arc<Path>>) {
+        if self.matches_view(store)
+            && let Some(backing) = self.store.upgrade()
+        {
+            return (CacheScope::object_store(&backing), self.prefix.clone());
+        }
+        (CacheScope::object_store(store), None)
+    }
+
+    pub(crate) fn footer_source(&self) -> Option<FooterSource> {
+        let store = self.store.upgrade()?;
+        Some(match &self.prefix {
+            Some(prefix) => FooterSource::PrefixedObject {
+                store,
+                prefix: Arc::clone(prefix),
+            },
+            None => FooterSource::WholeObject(store),
+        })
+    }
+}
+
+impl FooterSource {
+    pub(crate) fn into_scope_and_key(self, logical_path: &Path) -> (CacheScope, Cow<'_, Path>) {
+        match self {
+            Self::WholeObject(store) => (
+                CacheScope::object_store(&store),
+                Cow::Borrowed(logical_path),
+            ),
+            Self::PrefixedObject { store, prefix } => (
+                CacheScope::object_store(&store),
+                join_prefix(Some(prefix.as_ref()), logical_path),
+            ),
+        }
+    }
+}
 
 /// Identifies a specific object generation for per-file caches on [`super::source::VortexSource`].
 ///
@@ -154,6 +240,7 @@ mod tests {
     use datafusion_execution::cache::cache_manager::CachedFileMetadataEntry;
     use datafusion_execution::cache::cache_manager::FileMetadata;
     use object_store::ObjectMeta;
+    use object_store::memory::InMemory;
     use object_store::path::Path;
 
     use super::*;
@@ -188,6 +275,28 @@ mod tests {
             e_tag: e_tag.map(str::to_owned),
             version: version.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn test_footer_prefix_root_and_dropped_store() {
+        let root: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let view: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let logical = Path::from("dir/events.vortex");
+
+        let (scope, key) = FooterSource::PrefixedObject {
+            store: Arc::clone(&root),
+            prefix: Arc::new(Path::from("")),
+        }
+        .into_scope_and_key(&logical);
+        assert!(scope.matches(&CacheScope::object_store(&root)));
+        assert!(matches!(key, Cow::Borrowed(_)));
+
+        let mapping = FooterPrefix::new(&view, &root, Arc::new(Path::from("tenant")));
+        drop(root);
+        let (fallback, prefix) = mapping.resolve(&view);
+        assert!(fallback.matches(&CacheScope::object_store(&view)));
+        assert!(prefix.is_none());
+        assert!(mapping.footer_source().is_none());
     }
 
     #[test]

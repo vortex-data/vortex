@@ -16,12 +16,13 @@ use hegel::PrintableGenerator;
 use hegel::TestCase;
 use hegel::generators as gs;
 use rstest::rstest;
+use vortex_aggregates as fns;
+use vortex_aggregates::stat_aggregate_fn;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns;
 use vortex_array::arrays;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::builders::builder_with_capacity_in;
@@ -76,10 +77,13 @@ use crate::list_contains::InList;
 use crate::list_contains::ListContains;
 use crate::list_contains::PreparedSet;
 use crate::list_contains::PreparedSetData;
+use crate::pruning::set_disjoint::SetDisjoint;
+use crate::pruning::set_disjoint::SortedValues;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     crate::initialize(&session);
+    vortex_aggregates::initialize(&session);
     vortex_temporal::initialize(&session);
     session
 });
@@ -865,7 +869,7 @@ fn structural_scope() -> DType {
 }
 
 fn stat_expr_for(e: Expression, s: Stat) -> Expression {
-    vortex_expr::stats::stat(e, s.aggregate_fn().expect("stat agg"))
+    vortex_expr::stats::stat(e, stat_aggregate_fn(s).expect("stat agg"))
 }
 
 /// Chained f32 -> f64 -> f64? cast guards NaN on [1.0, NaN] and prunes [1.0, 2.0].
@@ -1000,17 +1004,18 @@ fn test_rewrites_list_contains_and_between_shapes() -> VortexResult<()> {
             .bind(&scope)?
             .falsify(&SESSION)?,
         Some(
-            vortex_expr::or(
-                vortex_expr::lt(
-                    stat_expr_for(col("a"), Stat::Max),
-                    lit(Scalar::from(Some(0i32))),
-                ),
-                vortex_expr::gt(
-                    stat_expr_for(col("a"), Stat::Min),
-                    lit(Scalar::from(Some(19i32))),
-                ),
-            )
-            .bind(&scope)?
+            SetDisjoint
+                .new_expr(
+                    SortedValues::new(
+                        prim(PType::I32, Nullable),
+                        (0..20).map(|v| Scalar::from(Some(v))).collect(),
+                    ),
+                    [
+                        stat_expr_for(col("a"), Stat::Min),
+                        stat_expr_for(col("a"), Stat::Max),
+                    ],
+                )
+                .bind(&scope)?
         )
     );
     let small_list = Scalar::list(

@@ -101,6 +101,7 @@
 //! ```
 
 // vortex::compute is deprecated and will be ported over to expressions.
+pub use vortex_aggregates as aggregates;
 pub use vortex_array::aggregate_fn;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 pub use vortex_array::compute;
@@ -374,6 +375,12 @@ pub mod encodings {
         pub use vortex_pco::*;
     }
 
+    /// PIVCO-Huffman wavelet-tree byte encoding for `u8` columns (`unstable` edition).
+    pub mod pivco {
+        #[doc(no_inline)]
+        pub use vortex_pivco::*;
+    }
+
     /// Arrow-compatible run-end encoding.
     pub mod runend {
         #[doc(no_inline)]
@@ -434,6 +441,7 @@ impl VortexSessionDefault for VortexSession {
             .with::<CompressionSession>()
             .with::<RuntimeSession>();
         vortex_expr::initialize(&session);
+        vortex_aggregates::initialize(&session);
         vortex_functions::initialize(&session);
         vortex_layout::initialize(&session);
         vortex_scan::initialize(&session);
