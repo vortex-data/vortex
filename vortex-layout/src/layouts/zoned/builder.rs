@@ -46,6 +46,7 @@ use vortex_array::aggregate_fn::AccumulatorRef;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::aggregate_fn::definedness::Definedness;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::builder_with_capacity_in;
@@ -300,8 +301,12 @@ impl ZoneTable {
 
     /// Appends the open zone to the builders, which leaves the open accumulators empty.
     fn close_zone(&mut self) -> VortexResult<()> {
-        for open in &mut self.open {
-            self.row.push(open.flush()?);
+        const BATCH_LIMIT: usize = u16::MAX as usize / 2;
+
+        for (open, seen) in self.open.iter_mut().zip_eq(&mut self.has_value) {
+            let partial = open.flush()?;
+            *seen |= !partial.is_null();
+            self.row.push(partial);
         }
         if let Some(used) = self.variant_slots {
             // Each Variant run can require a separate buffer. Leave half the u16 index
@@ -311,20 +316,29 @@ impl ZoneTable {
                 .iter()
                 .map(|v| scalar_slots(v.value()))
                 .sum::<usize>();
-            if used + slots > usize::from(u16::MAX) / 2 {
+            if used + slots > BATCH_LIMIT {
                 self.finish_batch();
+                if slots > BATCH_LIMIT {
+                    // Keep each scalar intact. Expanding a list into Variant runs can
+                    // exhaust the buffer indices even in a single-row batch.
+                    let fields = self
+                        .builders
+                        .iter()
+                        .zip_eq(self.row.drain(..))
+                        .map(|(builder, value)| {
+                            Ok(ConstantArray::new(value.cast(builder.dtype())?, 1).into_array())
+                        })
+                        .collect::<VortexResult<Vec<_>>>()?;
+                    self.batches.push(fields);
+                    self.variant_slots = Some(0);
+                    return Ok(());
+                }
                 self.variant_slots = Some(slots);
             } else {
                 self.variant_slots = Some(used + slots);
             }
         }
-        for ((builder, seen), value) in self
-            .builders
-            .iter_mut()
-            .zip_eq(&mut self.has_value)
-            .zip_eq(self.row.drain(..))
-        {
-            *seen |= !value.is_null();
+        for (builder, value) in self.builders.iter_mut().zip_eq(self.row.drain(..)) {
             builder.append_scalar(&value.cast(builder.dtype())?)?;
         }
         Ok(())
