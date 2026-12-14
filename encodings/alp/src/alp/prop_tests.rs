@@ -39,7 +39,9 @@ fn check_roundtrip<T: ALPMultiplier>(tc: &TestCase, draw: impl Fn() -> T) -> Vor
     let mut ctx = session.create_execution_ctx();
 
     // Exercise partial validity words, chunk boundaries and nonzero patch offsets.
-    let len = tc.draw(gs::sampled_from(&[1_usize, 63, 64, 65, 1023, 1024, 1025, 2051]));
+    let len = tc.draw(gs::sampled_from(&[
+        1_usize, 63, 64, 65, 1023, 1024, 1025, 2051,
+    ]));
     let start = tc.draw(gs::integers::<usize>().max_value(len - 1));
     let candidate = draw();
     let scale = if candidate.is_finite() && candidate != T::zero() && tc.draw(gs::booleans()) {
