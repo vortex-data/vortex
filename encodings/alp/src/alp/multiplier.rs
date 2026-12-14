@@ -7,37 +7,17 @@
 //! `spiraldb/alp` once the `vortex.float_mult` heuristic and wire contract stabilize out of
 //! `Edition::Unstable`.
 
-use ::alp::ENCODE_CHUNK_SIZE;
-use fearless_simd::Simd;
-use fearless_simd::dispatch;
-use fearless_simd_macros::simd;
-use num_traits::Zero;
-use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
-use vortex_array::IntoArray;
 use vortex_array::arrays::Primitive;
-use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::PType;
-use vortex_array::patches::Patches;
-use vortex_array::validity::Validity;
-use vortex_buffer::BitBufferView;
-use vortex_buffer::Buffer;
-use vortex_buffer::BufferMut;
-use vortex_buffer::simd_level;
-use vortex_compute::lane_kernels::for_each_mask_word;
-use vortex_compute::lane_kernels::low_bits_mask;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_mask::Mask;
 
-use crate::ALP;
-use crate::ALPArray;
 use crate::ALPFloat;
-use crate::ALPScale;
 use crate::sample_valid_values;
 
 const ESTIMATE_SAMPLE_SIZE: usize = 256;
@@ -226,291 +206,6 @@ impl ALPMultiplier for f64 {
     }
 }
 
-/// Encodes a primitive `f32` or `f64` array as an [`ALPArray`] with an arbitrary finite, nonzero
-/// float `multiplier` (`vortex.float_mult`).
-///
-/// Any valid element that does not round-trip bit-identically through `(q as T) * multiplier`
-/// (including `-0.0`, `NaN`, `±Inf`, subnormals, and non-exact outliers) is stored as a patch.
-pub fn alp_encode_multiplier(
-    parray: ArrayView<'_, Primitive>,
-    multiplier: f64,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ALPArray> {
-    let (scale, encoded, patches) = match parray.ptype() {
-        PType::F32 => encode_multiplier_components::<f32>(parray, multiplier, ctx)?,
-        PType::F64 => encode_multiplier_components::<f64>(parray, multiplier, ctx)?,
-        _ => vortex_bail!("ALP can only encode f32 and f64"),
-    };
-
-    // SAFETY: `encode_multiplier_components` produces validated scale, encoded ints, and patches.
-    unsafe { Ok(ALP::new_with_scale_unchecked(encoded, scale, patches)) }
-}
-
-fn encode_multiplier_components<T>(
-    values: ArrayView<'_, Primitive>,
-    multiplier: f64,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<(ALPScale, ArrayRef, Option<Patches>)>
-where
-    T: ALPMultiplier,
-    T::ALPInt: NativePType,
-{
-    let multiplier = T::from_f64_multiplier(multiplier)?;
-    let scale = ALPScale::Multiplier(multiplier.to_scale_bits());
-    let values_slice = values.as_slice::<T>();
-    let len = values_slice.len();
-    let validity = values.validity()?;
-    let validity_mask = validity.execute_mask(len, ctx)?;
-
-    if matches!(validity_mask, Mask::AllFalse(_)) {
-        let encoded_array =
-            PrimitiveArray::new(Buffer::<T::ALPInt>::zeroed(len), validity).into_array();
-        return Ok((scale, encoded_array, None));
-    }
-
-    let mut encoded = BufferMut::<T::ALPInt>::with_capacity(len);
-    let mut exceptional_positions = Vec::with_capacity(len / 32);
-    let mut exceptional_values = Vec::with_capacity(len / 32);
-    let mut chunk_offsets = Vec::with_capacity(len.div_ceil(ENCODE_CHUNK_SIZE));
-
-    let out_slice = &mut encoded.spare_capacity_mut()[..len];
-
-    match validity_mask {
-        Mask::AllFalse(_) => unreachable!("handled above"),
-        Mask::AllTrue(_) => {
-            encode_all_valid::<T>(
-                values_slice,
-                multiplier,
-                out_slice,
-                &mut exceptional_positions,
-                &mut exceptional_values,
-                &mut chunk_offsets,
-            );
-        }
-        Mask::Values(mask_values) => {
-            encode_masked::<T>(
-                values_slice,
-                mask_values.bit_buffer().into(),
-                multiplier,
-                out_slice,
-                &mut exceptional_positions,
-                &mut exceptional_values,
-                &mut chunk_offsets,
-            );
-        }
-    }
-
-    // SAFETY: Every element of `out_slice` was initialized above.
-    unsafe { encoded.set_len(len) };
-
-    let encoded_array = PrimitiveArray::new(encoded.freeze(), validity).into_array();
-
-    let patches = if exceptional_positions.is_empty() {
-        None
-    } else {
-        let patches_validity = if values.dtype().is_nullable() {
-            Validity::AllValid
-        } else {
-            Validity::NonNullable
-        };
-        let patch_values =
-            PrimitiveArray::new(Buffer::from(exceptional_values), patches_validity).into_array();
-
-        Some(Patches::new(
-            len,
-            0,
-            Buffer::from(exceptional_positions).into_array(),
-            patch_values,
-            Some(Buffer::from(chunk_offsets).into_array()),
-            ctx,
-        )?)
-    };
-
-    Ok((scale, encoded_array, patches))
-}
-
-#[simd]
-fn encode_chunk_simd<S: Simd, T: ALPMultiplier>(
-    _: S,
-    values: &[T],
-    multiplier: T,
-    inv_multiplier: T,
-    out: &mut [std::mem::MaybeUninit<T::ALPInt>],
-    is_exc: &mut [u8],
-) -> usize {
-    let mut exc_count = 0usize;
-    for ((&v, dst), flag) in values.iter().zip(out.iter_mut()).zip(is_exc.iter_mut()) {
-        let (q, ok) = T::encode_multiplier_fast(v, multiplier, inv_multiplier);
-        dst.write(q);
-        let exc = u8::from(!ok);
-        *flag = exc;
-        exc_count += usize::from(exc);
-    }
-    exc_count
-}
-
-fn encode_all_valid<T: ALPMultiplier>(
-    values: &[T],
-    multiplier: T,
-    encoded: &mut [std::mem::MaybeUninit<T::ALPInt>],
-    patch_indices: &mut Vec<u64>,
-    patch_values: &mut Vec<T>,
-    chunk_offsets: &mut Vec<u64>,
-) {
-    let inv_multiplier = T::inv_multiplier(multiplier);
-    let level = simd_level();
-    let mut fill_value: Option<T::ALPInt> = None;
-    let mut pending_patch_fills = 0usize;
-    let mut is_exc = [0u8; ENCODE_CHUNK_SIZE];
-
-    for (chunk_idx, (chunk_values, chunk_out)) in values
-        .chunks(ENCODE_CHUNK_SIZE)
-        .zip(encoded.chunks_mut(ENCODE_CHUNK_SIZE))
-        .enumerate()
-    {
-        let chunk_base = chunk_idx * ENCODE_CHUNK_SIZE;
-        let chunk_len = chunk_values.len();
-        chunk_offsets.push(patch_indices.len() as u64);
-
-        let exc_flags = &mut is_exc[..chunk_len];
-        let exc_count = dispatch!(level, simd => encode_chunk_simd::<_, T>(
-            simd,
-            chunk_values,
-            multiplier,
-            inv_multiplier,
-            chunk_out,
-            exc_flags,
-        ));
-
-        if exc_count == 0 {
-            if fill_value.is_none() && chunk_len > 0 {
-                // SAFETY: `encode_chunk_simd` initialized every element of `chunk_out`.
-                fill_value = Some(unsafe { chunk_out[0].assume_init() });
-            }
-            continue;
-        }
-
-        if fill_value.is_none() {
-            for (local_idx, &flag) in exc_flags.iter().enumerate() {
-                if flag == 0 {
-                    // SAFETY: `encode_chunk_simd` initialized every element of `chunk_out`.
-                    fill_value = Some(unsafe { chunk_out[local_idx].assume_init() });
-                    break;
-                }
-            }
-        }
-
-        for (local_idx, &flag) in exc_flags.iter().enumerate() {
-            if flag == 0 {
-                continue;
-            }
-            let v = chunk_values[local_idx];
-            // Re-check with exact division in case `v * inv_multiplier` differed by 1 ULP.
-            if let Some(q) = T::encode_multiplier(v, multiplier) {
-                if fill_value.is_none() {
-                    fill_value = Some(q);
-                }
-                chunk_out[local_idx].write(q);
-            } else {
-                let idx = chunk_base + local_idx;
-                patch_indices.push(idx as u64);
-                patch_values.push(v);
-                if let Some(fill) = fill_value {
-                    chunk_out[local_idx].write(fill);
-                } else {
-                    pending_patch_fills = patch_indices.len();
-                    chunk_out[local_idx].write(T::ALPInt::zero());
-                }
-            }
-        }
-    }
-
-    if pending_patch_fills > 0 {
-        let fill = fill_value.unwrap_or_else(T::ALPInt::zero);
-        for &idx in &patch_indices[..pending_patch_fills] {
-            #[expect(clippy::cast_possible_truncation)]
-            encoded[idx as usize].write(fill);
-        }
-    }
-}
-
-fn encode_masked<T: ALPMultiplier>(
-    values: &[T],
-    mask: BitBufferView<'_>,
-    multiplier: T,
-    encoded: &mut [std::mem::MaybeUninit<T::ALPInt>],
-    patch_indices: &mut Vec<u64>,
-    patch_values: &mut Vec<T>,
-    chunk_offsets: &mut Vec<u64>,
-) {
-    let mut fill_value: Option<T::ALPInt> = None;
-    let mut had_deferred_fills = false;
-
-    for (chunk_idx, chunk_values) in values.chunks(ENCODE_CHUNK_SIZE).enumerate() {
-        let chunk_base = chunk_idx * ENCODE_CHUNK_SIZE;
-        let chunk_len = chunk_values.len();
-        chunk_offsets.push(patch_indices.len() as u64);
-
-        let chunk_mask = mask.slice(chunk_base..chunk_base + chunk_len);
-        for_each_mask_word(chunk_mask, |valid_word, word_start, word_len| {
-            let mut valid = valid_word;
-            while valid != 0 {
-                let bit = valid.trailing_zeros() as usize;
-                let local_idx = word_start + bit;
-                let idx = chunk_base + local_idx;
-                let v = chunk_values[local_idx];
-                if let Some(q) = T::encode_multiplier(v, multiplier) {
-                    if fill_value.is_none() {
-                        fill_value = Some(q);
-                    }
-                    encoded[idx].write(q);
-                } else {
-                    patch_indices.push(idx as u64);
-                    patch_values.push(v);
-                    if let Some(fill) = fill_value {
-                        encoded[idx].write(fill);
-                    } else {
-                        had_deferred_fills = true;
-                        encoded[idx].write(T::ALPInt::zero());
-                    }
-                }
-                valid &= valid - 1;
-            }
-
-            let mut nulls = !valid_word & low_bits_mask(word_len);
-            if nulls != 0 {
-                let fill = match fill_value {
-                    Some(fill) => fill,
-                    None => {
-                        had_deferred_fills = true;
-                        T::ALPInt::zero()
-                    }
-                };
-                while nulls != 0 {
-                    let bit = nulls.trailing_zeros() as usize;
-                    encoded[chunk_base + word_start + bit].write(fill);
-                    nulls &= nulls - 1;
-                }
-            }
-        });
-    }
-
-    if had_deferred_fills && let Some(fill) = fill_value {
-        for &idx in patch_indices.iter() {
-            #[expect(clippy::cast_possible_truncation)]
-            encoded[idx as usize].write(fill);
-        }
-        for_each_mask_word(mask, |valid_word, word_start, word_len| {
-            let mut nulls = !valid_word & low_bits_mask(word_len);
-            while nulls != 0 {
-                let bit = nulls.trailing_zeros() as usize;
-                encoded[word_start + bit].write(fill);
-                nulls &= nulls - 1;
-            }
-        });
-    }
-}
-
 /// Estimates a common finite, nonzero float multiplier base from a bounded sample of valid values.
 ///
 /// Returns `None` when no candidate multiplier achieves meaningful compression on the sample.
@@ -529,40 +224,49 @@ fn estimate_multiplier_typed<T: ALPMultiplier>(
     parray: ArrayView<'_, Primitive>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<f64>> {
-    let values = parray.as_slice::<T>();
-    let len = values.len();
-    if len < MIN_ESTIMATE_VALUES {
-        return Ok(None);
-    }
+    let mask = parray.validity()?.execute_mask(parray.len(), ctx)?;
+    let sample = sample_values(parray.as_slice::<T>(), &mask);
+    Ok(best_multiplier(&sample, f64::INFINITY).map(T::into_f64))
+}
 
-    let validity_mask = parray.validity()?.execute_mask(len, ctx)?;
-    let sample: Vec<T> = match validity_mask {
-        Mask::AllFalse(_) => return Ok(None),
+/// Use the same valid rows for both scale families, including non-finite values in patch costs.
+pub(super) fn sample_values<T: Copy>(values: &[T], mask: &Mask) -> Vec<T> {
+    match mask {
+        Mask::AllFalse(_) => Vec::new(),
         Mask::AllTrue(_) => sample_all_valid(values, ESTIMATE_SAMPLE_SIZE, ESTIMATE_SAMPLE_BLOCK),
         Mask::Values(mask_values) => sample_valid_values(
             values,
-            &mask_values,
+            mask_values,
             ESTIMATE_SAMPLE_SIZE,
             ESTIMATE_SAMPLE_BLOCK,
         ),
-    };
+    }
+}
 
-    let finite: Vec<T> = sample.into_iter().filter(|v| v.is_finite()).collect();
-    if finite.len() < MIN_ESTIMATE_VALUES {
-        return Ok(None);
+/// Reject multipliers that cannot beat the incumbent's budget in bits per value.
+pub(super) fn best_multiplier<T: ALPMultiplier>(sample: &[T], budget: f64) -> Option<T> {
+    let max_bits = budget.min(f64::from(T::SOURCE_BITS) - 2.0);
+    if max_bits <= 0.0 || sample.len() < MIN_ESTIMATE_VALUES {
+        return None;
+    }
+    let finite_f64: Vec<f64> = sample
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(T::into_f64)
+        .collect();
+    if finite_f64.len() < MIN_ESTIMATE_VALUES {
+        return None;
     }
 
-    let finite_f64: Vec<f64> = finite.iter().copied().map(T::into_f64).collect();
     let candidates = candidate_bases(&finite_f64, T::ESTIMATE_EPSILON);
-
-    let max_bits = f64::from(T::SOURCE_BITS) - 2.0;
     let mut best: Option<(MultiplierScore, T)> = None;
     for base in candidates {
         let Ok(m) = T::from_f64_multiplier(base) else {
             continue;
         };
         let cutoff = best.as_ref().map_or(max_bits, |(s, _)| s.estimated_bits);
-        let Some(score) = score_multiplier(&finite, m, cutoff) else {
+        let Some(score) = score_multiplier(sample, m, cutoff) else {
             continue;
         };
         if score.estimated_bits >= max_bits {
@@ -582,7 +286,7 @@ fn estimate_multiplier_typed<T: ALPMultiplier>(
         }
     }
 
-    Ok(best.map(|(_, m)| m.into_f64()))
+    best.map(|(_, m)| m)
 }
 
 fn sample_all_valid<T: Copy>(values: &[T], max_sample: usize, block: usize) -> Vec<T> {
