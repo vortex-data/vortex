@@ -52,7 +52,7 @@ fn exclusive_sum_i32_view(
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<CudaSlice<i32>> {
     match input.len() {
-        ..=TILE => scan_with_tile_totals(input, ctx),
+        ..=TILE => scan_single_tile(input, ctx),
         len if len <= REREAD_LIMIT => scan_by_rereading_prefix(input, ctx),
         _ => scan_with_lookback(input, ctx),
     }
@@ -135,18 +135,12 @@ fn launch_lookback(
     Ok(output)
 }
 
-/// Scans each tile using the sum of all preceding tiles as its starting offset.
-///
-/// A single tile starts at zero and needs no scratch space. For multiple tiles, an exclusive
-/// scan of their totals gives each tile its starting offset. With the size-based dispatch above,
-/// only the single-tile case is used in production; the multilevel test exercises the recursion.
-fn scan_with_tile_totals(
+/// Scans at most `TILE` words in a single block without scratch space.
+fn scan_single_tile(
     input: CudaView<'_, i32>,
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<CudaSlice<i32>> {
     let len = input.len();
-    let tiles = len.div_ceil(TILE);
-    let blocks = checked_grid_dim_x(tiles)?;
     let mut output = ctx.device_alloc::<i32>(len)?;
     if input.is_empty() {
         return Ok(output);
@@ -160,34 +154,15 @@ fn scan_with_tile_totals(
         THREADS
     };
     let config = LaunchConfig {
-        grid_dim: (blocks, 1, 1),
+        grid_dim: (1, 1, 1),
         block_dim: (threads, 1, 1),
         shared_mem_bytes: 0,
     };
     let len_u64 = u64::try_from(len)?;
-    if tiles == 1 {
-        let single = ctx.load_function_with_suffixes("prefix_scan", &["single_tile"])?;
-        ctx.launch_kernel_config(&single, config, len, |args| {
-            args.arg(&input).arg(&mut output).arg(&len_u64);
-        })?;
-    } else {
-        // Reduce first: the second pass rereads input, but writes final output only once.
-        let prefixes = {
-            let mut totals = ctx.device_alloc::<i32>(tiles)?;
-            let reduce = ctx.load_function_with_suffixes("prefix_scan", &["tile_totals"])?;
-            ctx.launch_kernel_config(&reduce, config, len, |args| {
-                args.arg(&input).arg(&mut totals).arg(&len_u64);
-            })?;
-            scan_with_tile_totals(totals.as_view(), ctx)?
-        };
-        let seeded = ctx.load_function_with_suffixes("prefix_scan", &["seeded_tiles"])?;
-        ctx.launch_kernel_config(&seeded, config, len, |args| {
-            args.arg(&input)
-                .arg(&mut output)
-                .arg(&len_u64)
-                .arg(&prefixes);
-        })?;
-    }
+    let kernel = ctx.load_function_with_suffixes("prefix_scan", &["single_tile"])?;
+    ctx.launch_kernel_config(&kernel, config, len, |args| {
+        args.arg(&input).arg(&mut output).arg(&len_u64);
+    })?;
     Ok(output)
 }
 
@@ -285,20 +260,6 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    /// Checks that a prefix carries across more than one level of tile totals.
-    ///
-    /// Call the tile-totals implementation directly: the normal dispatcher would select lookback
-    /// for an input large enough to need a second level of reduction.
-    #[crate::test]
-    fn test_scan_multilevel_tile_totals() -> VortexResult<()> {
-        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
-
-        let values = signed_values(TILE * TILE + 3);
-        let input = upload(&values, &ctx)?;
-        let output = scan_with_tile_totals(input.as_view(), &mut ctx)?;
-        check_exclusive_sum(&values, &output, &ctx)
     }
 
     /// Checks lookback prefixes when a predecessor has not published its tile sum.

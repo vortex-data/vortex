@@ -5,7 +5,7 @@
 //
 // The Rust launcher selects by input length: one block for a small scan, independent blocks
 // that reread a bounded prefix for medium inputs, and descriptor lookback for larger inputs.
-// The tile-totals and seeded kernels also support a recursive scan of multi-tile inputs.
+
 
 #include "uint4_tile.cuh"
 
@@ -15,7 +15,7 @@
 
 namespace {
 
-// The hierarchy uses eight warps, or one warp for a small single tile.
+
 constexpr uint32_t WARP = 32;
 constexpr uint32_t WARPS = 8;
 constexpr uint32_t FULL_MASK = 0xffffffffu;
@@ -299,41 +299,6 @@ extern "C" __global__ __launch_bounds__(WARP *WARP) void prefix_scan_reread_pref
     scan_tile<WARP, true>(input + start, output + start, len - start, prior);
 }
 
-/// Writes one sum per input tile for the next level of the scan hierarchy.
-///
-/// Launch one `WARPS * WARP`-thread block per tile of `4 * WARPS * WARP` words, rounding up.
-extern "C" __global__ void prefix_scan_tile_totals(const uint32_t *input, uint32_t *totals, uint64_t len) {
-    __shared__ uint32_t warp_totals[WARPS];
-    const uint64_t start = uint64_t {blockIdx.x} * (WARPS * WARP * 4);
-    const uint4 v =
-        uint4_tile::load_vector(input + start,
-                                len - start,
-                                threadIdx.x,
-                                uint4_tile::is_vectorizable(input + start, len - start, 4 * blockDim.x));
-    const uint32_t sum = sum_warp_lanes(v.x + v.y + v.z + v.w);
-    const uint32_t lane = threadIdx.x % WARP;
-    const uint32_t warp = threadIdx.x / WARP;
-    if (lane == 0) {
-        warp_totals[warp] = sum;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        const uint32_t total = sum_warp_lanes(lane < WARPS ? warp_totals[lane] : 0);
-        if (lane == 0) {
-            totals[blockIdx.x] = total;
-        }
-    }
-}
-
-/// Writes each tile's exclusive scan starting from its prefix.
-///
-/// Use the same grid and block size as `prefix_scan_tile_totals`. `prefixes[b]` must sum the totals of
-/// tiles before block `b`, excluding its own total.
-extern "C" __global__ void
-prefix_scan_seeded_tiles(const uint32_t *input, uint32_t *output, uint64_t len, const uint32_t *prefixes) {
-    const uint64_t start = uint64_t {blockIdx.x} * (WARPS * WARP * 4);
-    scan_tile(input + start, output + start, len - start, prefixes[blockIdx.x]);
-}
 
 /// Initializes the lookback descriptors to `EMPTY`.
 ///
