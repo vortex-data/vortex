@@ -503,17 +503,32 @@ mod tests {
 
     #[test]
     fn adaptive_keeps_decimal_scale_for_a_wider_multiplier() -> VortexResult<()> {
-        // Every value is an exact multiple of 2^-20, but classic ALP needs only one patch.
-        let input = PrimitiveArray::from_iter((0..256).map(|i| {
-            if i == 17 {
-                2.0_f64.powi(-20)
+        // The divisor 2^-10 encodes every value but costs ten more bits per integer.
+        // Patching one value in sixteen costs five bits per row instead.
+        let input = PrimitiveArray::from_iter((1..=256).map(|i| {
+            if i % 16 == 2 {
+                2.0_f64.powi(-10)
             } else {
                 f64::from(i)
             }
         }));
         let mut ctx = SESSION.create_execution_ctx();
+        let multiplier = crate::estimate_multiplier(input.as_view(), &mut ctx)?;
+        assert_eq!(multiplier, Some(2.0_f64.powi(-10)));
         let encoded = alp_encode_adaptive(input.as_view(), &mut ctx)?;
         assert!(matches!(encoded.scale(), ALPScale::Exponents(_)));
+        assert_arrays_eq!(encoded, input, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_finds_a_multiplier_between_zeros() -> VortexResult<()> {
+        let scale = 1.0_f64 / 53.0;
+        let input = PrimitiveArray::from_iter((1..=128).flat_map(|i| [0.0, f64::from(i) * scale]));
+        let mut ctx = SESSION.create_execution_ctx();
+        let encoded = alp_encode_adaptive(input.as_view(), &mut ctx)?;
+        assert_eq!(encoded.scale(), ALPScale::Multiplier(scale.to_bits()));
+        assert!(encoded.patches().is_none());
         assert_arrays_eq!(encoded, input, &mut ctx);
         Ok(())
     }

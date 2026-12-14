@@ -244,25 +244,31 @@ pub(super) fn sample_values<T: Copy>(values: &[T], mask: &Mask) -> Vec<T> {
     }
 }
 
-/// Reject multipliers that cannot beat the incumbent's budget in bits per value.
+/// Score the sample's common divisor and its snapped form against the bit budget.
+/// Bounding the search to these two candidates keeps it cheap when classic ALP wins.
 pub(super) fn best_multiplier<T: ALPMultiplier>(sample: &[T], budget: f64) -> Option<T> {
     let max_bits = budget.min(f64::from(T::SOURCE_BITS) - 2.0);
     if max_bits <= 0.0 || sample.len() < MIN_ESTIMATE_VALUES {
         return None;
     }
-    let finite_f64: Vec<f64> = sample
+    // Zero and repeated magnitudes give no useful divisor when paired. Keep them in the
+    // original sample for scoring, along with non-finite values that require patches.
+    let mut magnitudes: Vec<f64> = sample
         .iter()
         .copied()
-        .filter(|v| v.is_finite())
         .map(T::into_f64)
+        .map(f64::abs)
+        .filter(|v| v.is_finite() && *v > 0.0)
         .collect();
-    if finite_f64.len() < MIN_ESTIMATE_VALUES {
-        return None;
-    }
-
-    let candidates = candidate_bases(&finite_f64, T::ESTIMATE_EPSILON);
+    magnitudes.dedup();
+    let base = match magnitudes.as_slice() {
+        [only] => *only,
+        values => approximate_common_divisor(values, T::ESTIMATE_EPSILON)?,
+    };
+    let snapped = snap_base(base);
+    let raw = (snapped.to_bits() != base.to_bits()).then_some(base);
     let mut best: Option<(MultiplierScore, T)> = None;
-    for base in candidates {
+    for base in std::iter::once(snapped).chain(raw) {
         let Ok(m) = T::from_f64_multiplier(base) else {
             continue;
         };
@@ -379,45 +385,13 @@ fn score_multiplier<T: ALPMultiplier>(
     })
 }
 
-fn candidate_bases(values: &[f64], epsilon: f64) -> Vec<f64> {
-    let mut candidates = Vec::with_capacity(112);
-    // Test GCD-derived bases first so `score_multiplier` establishes a tight cutoff before
-    // sweeping the power-of-2 / power-of-10 grids.
-    if let Some(base) = approximate_common_divisor(values, epsilon) {
-        push_candidate(&mut candidates, snap_base(base));
-        push_candidate(&mut candidates, base);
-    }
-    for exponent in -12..=12 {
-        push_candidate(&mut candidates, 10.0_f64.powi(exponent));
-    }
-    for exponent in -40..=40 {
-        push_candidate(&mut candidates, 2.0_f64.powi(exponent));
-    }
-    candidates
-}
-
-fn push_candidate(candidates: &mut Vec<f64>, base: f64) {
-    if !base.is_finite() || base <= 0.0 {
-        return;
-    }
-    if candidates
-        .iter()
-        .any(|candidate| candidate.to_bits() == base.to_bits())
-    {
-        return;
-    }
-    candidates.push(base);
-}
-
 fn approximate_common_divisor(values: &[f64], epsilon: f64) -> Option<f64> {
     let mut divisors = values
         .as_chunks::<2>()
         .0
         .iter()
         .filter_map(|&[first, second]| {
-            let a = first.abs();
-            let b = second.abs();
-            approximate_pair_divisor(a.max(b), a.min(b), epsilon)
+            approximate_pair_divisor(first.max(second), first.min(second), epsilon)
         })
         .collect::<Vec<_>>();
     if divisors.len() < 2 {
