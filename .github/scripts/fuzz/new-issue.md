@@ -1,5 +1,6 @@
 {% set corruption = target.startswith("file_corruption") %}
 {% set wasm = target.endswith("_wasm") %}
+{% set sanitizer = "address" if corruption else "none" %}
 {% if hegel %}
 Property test failed
 {%- else %}
@@ -51,7 +52,7 @@ gh run download {{ run }} --repo {{ slug }} \
 {% if corruption %}
 curl -fsSL https://ci.vortex.dev/file_corruption_files.tar.zst | tar --zstd -x
 {% endif %}
-RUST_BACKTRACE=1 cargo +nightly fuzz run -D --sanitizer=none \
+RUST_BACKTRACE=1 cargo +nightly fuzz run -D --sanitizer={{ sanitizer }} \
 {% if target == "compress_gpu" %}
   --features cuda \
 {% endif %}

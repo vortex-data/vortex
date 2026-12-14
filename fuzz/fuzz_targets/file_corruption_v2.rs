@@ -10,7 +10,6 @@ use vortex::scan::execution::driver::ScanDriver;
 use vortex_array::ExecutionCtx;
 use vortex_array::RecursiveCanonical;
 use vortex_error::VortexResult;
-use vortex_error::vortex_panic;
 use vortex_file::OpenOptionsSessionExt;
 use vortex_fuzz::RUNTIME;
 use vortex_fuzz::SESSION;
@@ -29,9 +28,5 @@ fn read_corrupted(ctx: &mut ExecutionCtx, file: Vec<u8>) -> VortexResult<()> {
 }
 
 fuzz_target!(|input: FuzzFileCorruption| -> Corpus {
-    match run_file_corruption(input, read_corrupted) {
-        Ok(true) => Corpus::Keep,
-        Ok(false) => Corpus::Reject,
-        Err(e) => vortex_panic!("{e}"),
-    }
+    run_file_corruption(input, read_corrupted)
 });
