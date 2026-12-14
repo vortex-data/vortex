@@ -11,12 +11,15 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::ArrayRef;
+use crate::Columnar;
 use crate::ExecutionCtx;
+use crate::IntoArray;
 use crate::arrays::ScalarFnArray;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::kernel::SupportsFn;
 use crate::scalar_fn::Arity;
+use crate::scalar_fn::ArrayReduceNode;
 use crate::scalar_fn::ChildName;
 use crate::scalar_fn::EmptyOptions;
 use crate::scalar_fn::ExecutionArgs;
@@ -30,11 +33,29 @@ use crate::scalar_fn::builtin::not::Not;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
 use crate::scalar_fn::display::ExprDisplay;
 use crate::scalar_fn::is_not_null_node;
+use crate::validity::Validity;
+
+fn has_fallible_scalar_fn<T: ReduceNode>(node: &T) -> bool {
+    let Some(scalar_fn) = node.scalar_fn() else {
+        return false;
+    };
+    !scalar_fn.signature().is_infallible()
+        || (0..node.child_count()).any(|i| has_fallible_scalar_fn(&node.child(i)))
+}
+
+/// Returns the input validity for `is_null` and `is_not_null`, evaluating fallible inputs
+/// first so that reading validity alone cannot hide an error.
+pub fn null_check_validity(input: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Validity> {
+    if has_fallible_scalar_fn(&ArrayReduceNode::new(&input)) {
+        return input.execute::<Columnar>(ctx)?.into_array().validity();
+    }
+    input.validity()
+}
 
 /// Reduces a null check over `node`'s only child: `is_null` when `is_null` is set, and
 /// `is_not_null` otherwise.
 ///
-/// In array context, reduce
+/// For infallible inputs, reduce
 ///
 /// IsNull(x) -> if !x.nullable lit(false) else not(x.validity())
 /// IsNotNull(x) -> if !x.nullable lit(true) or x.validity()
@@ -59,6 +80,10 @@ pub fn reduce_null_check<T: ReduceNode>(
     check: impl Fn(&T) -> VortexResult<T>,
 ) -> VortexResult<Option<T>> {
     let child = node.child(0);
+    // The dtype and symbolic validity describe the result only when evaluation succeeds.
+    if has_fallible_scalar_fn(&child) {
+        return Ok(None);
+    }
     if !child.node_dtype()?.is_nullable() {
         return Ok(Some(node.new_constant((!is_null).into())));
     }
@@ -185,9 +210,10 @@ impl ScalarFnVTable for IsNotNull {
         &self,
         _data: &Self::Options,
         args: &dyn ExecutionArgs,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        Ok(args.get(0)?.validity()?.to_array(args.row_count()))
+        let validity = null_check_validity(args.get(0)?, ctx)?;
+        Ok(validity.to_array(args.row_count()))
     }
 
     fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {

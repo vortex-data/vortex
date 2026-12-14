@@ -24,14 +24,18 @@ use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
+use vortex_array::test_harness::ExpectedOutcome;
+use vortex_array::test_harness::assert_execution_paths;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
 use vortex_expr::and;
+use vortex_expr::cast;
 use vortex_expr::col;
 use vortex_expr::get_item;
+use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::not;
 use vortex_expr::or;
@@ -173,6 +177,22 @@ fn bool_dtype() -> DType {
 
 fn optimized(expr: Expression, scope: &DType) -> VortexResult<BoundExpression> {
     expr.bind(scope)?.optimize()
+}
+
+#[test]
+fn is_null_preserves_nested_cast_overflow() -> VortexResult<()> {
+    let input = buffer![i64::MAX].into_array();
+    let narrowed = cast(root(), DType::Primitive(PType::I32, Nullability::Nullable));
+    let check = is_null(is_not_null(narrowed)).bind(input.dtype())?;
+    assert_eq!(check.optimize()?, check);
+
+    assert_execution_paths(
+        &[input],
+        |inputs| inputs[0].clone().apply_bound(&check),
+        ExpectedOutcome::Error,
+        &mut SESSION.create_execution_ctx(),
+    );
+    Ok(())
 }
 
 #[test]

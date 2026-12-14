@@ -129,6 +129,7 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ExtensionArray;
+    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
@@ -141,6 +142,7 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::Expression;
+    use vortex_expr::is_not_null;
     use vortex_expr::proto::ExprSerializeProtoExt;
     use vortex_expr::root;
 
@@ -180,6 +182,27 @@ mod tests {
                 .supports(&TimestampToDate.bind(EmptyOptions), &args),
             supported
         );
+    }
+
+    #[rstest]
+    #[case(Nullability::NonNullable)]
+    #[case(Nullability::Nullable)]
+    fn is_not_null_preserves_date_overflow(#[case] nullability: Nullability) -> VortexResult<()> {
+        let input = ExtensionArray::try_new(
+            Timestamp::new(TimeUnit::Seconds, nullability).erased(),
+            PrimitiveArray::new(buffer![i64::MAX], nullability.into()).into_array(),
+        )?
+        .into_array();
+        let check = is_not_null(timestamp_to_date(root())).bind(input.dtype())?;
+        assert_eq!(check.optimize()?, check);
+
+        assert_execution_paths(
+            &[input],
+            |inputs| inputs[0].clone().apply_bound(&check),
+            ExpectedOutcome::Error,
+            &mut SESSION.create_execution_ctx(),
+        );
+        Ok(())
     }
 
     #[test]
