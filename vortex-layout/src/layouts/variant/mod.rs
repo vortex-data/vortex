@@ -279,9 +279,9 @@ impl VariantLayout {
             .get()
             .vortex_expect("VariantData::try_new initializes storage_dtype");
         let mut parts = storage.map(|layout| {
-            let part = layout
-                .as_opt::<Struct>()
-                .ok_or_else(|| vortex_err!("Variant storage writer must produce a struct layout"))?;
+            let part = layout.as_opt::<Struct>().ok_or_else(|| {
+                vortex_err!("Variant storage writer must produce a struct layout")
+            })?;
             vortex_ensure_eq!(
                 part.dtype(),
                 expected_storage,
