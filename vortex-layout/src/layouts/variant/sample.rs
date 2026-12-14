@@ -52,10 +52,24 @@ impl SamplingStream {
     }
 }
 
-/// Called only when the first unshredded chunk fits in the buffer and has fewer than `rows` rows.
+/// Only visible rows count toward the sample. Filtering keeps the column dtype even
+/// when a nullable parent hides values of a non-nullable Variant field.
+pub(super) fn sample_rows(
+    chunk: &ArrayRef,
+    defined: &Definedness,
+    rows: usize,
+) -> VortexResult<ArrayRef> {
+    if rows == 0 || defined.all_true() {
+        return chunk.slice(0..rows.min(chunk.len()));
+    }
+    let visible = defined.present() & defined.defined();
+    chunk.filter(visible.limit(rows))
+}
+
+/// Extend a short sample while retaining the original chunks and masks for replay.
 pub(super) async fn sample_prefix(
-    first: ArrayRef,
-    first_defined: Definedness,
+    first: (ArrayRef, Definedness),
+    first_sample: ArrayRef,
     rows: usize,
     input: &mut SamplingStream,
     eof: SequencePointer,
@@ -63,8 +77,9 @@ pub(super) async fn sample_prefix(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let dtype = input.input.dtype().clone();
-    let mut remaining = rows - first.len();
-    let mut sample = vec![first.clone()];
+    let (first, first_defined) = first;
+    let mut remaining = rows - first_sample.len();
+    let mut sample = vec![first_sample];
     let mut bytes = first.nbytes();
     let mut buffered = vec![(first, first_defined, backpressure.reserve_pending(bytes))];
 
@@ -81,9 +96,11 @@ pub(super) async fn sample_prefix(
             if variant.shredded().is_none()
                 && VariantShred::can_shred(variant.core_storage(), ctx.session())
             {
-                let take = remaining.min(chunk.len());
-                sample.push(chunk.slice(0..take)?);
-                remaining -= take;
+                let visible = sample_rows(&chunk, &defined, remaining)?;
+                remaining -= visible.len();
+                if !visible.is_empty() {
+                    sample.push(visible);
+                }
             }
         }
         let size = chunk.nbytes();

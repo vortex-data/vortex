@@ -126,7 +126,13 @@ fn layouts() -> VortexResult<(TestSegments, LayoutRef, VariantLayout)> {
         ],
     )
     .into_layout();
-    let variant = VariantLayout::from_storage(dtype, shredded, dtype_segment, &storage, true)?;
+    let variant = VariantLayout::from_storage(
+        dtype,
+        shredded,
+        dtype_segment,
+        std::iter::once(&storage),
+        true,
+    )?;
     Ok((segments, storage, variant))
 }
 
@@ -419,8 +425,8 @@ async fn sample_releases_input_sequence_ids_before_polling_and_replay() -> Vorte
     );
     let mut replay = SamplingStream::new(input);
     let sample = sample_prefix(
+        (chunk.clone(), first_defined),
         chunk,
-        first_defined,
         10,
         &mut replay,
         eof,
@@ -874,6 +880,7 @@ async fn sampling_to_eof_after_matching_run_does_not_deadlock() -> VortexResult<
     .await
     .map_err(|_| vortex_err!("deadlocked while writing sampled Variant stream"))??;
 
+    assert!(layout.is::<Variant>());
     let reader = layout.new_reader(
         "".into(),
         Arc::new(segments.0.clone()) as Arc<dyn SegmentSource>,
