@@ -1,4 +1,4 @@
-{% set corruption = target == "file_corruption" %}
+{% set corruption = target.startswith("file_corruption") %}
 {% if hegel %}
 Property test failed
 {%- else %}
@@ -41,7 +41,7 @@ HEGEL_DATABASE=$PWD/hegel-db cargo nextest run --all-features \
   -p {{ target.split("::")[0] }} '{{ crash.file }}'
 {% else %}
 gh run download {{ run }} --repo {{ slug }} \
-  --name {{ name }}-crash-artifacts --dir fuzz-artifacts
+  --name {{ target }}-crash-artifacts --dir fuzz-artifacts
 {% if corruption %}
 curl -fsSL https://ci.vortex.dev/file_corruption_files.tar.zst | tar --zstd -x
 {% endif %}
@@ -49,7 +49,7 @@ RUST_BACKTRACE=1 cargo +nightly fuzz run -D --sanitizer=none \
 {% if target == "compress_gpu" %}
   --features cuda \
 {% endif %}
-  {{ target }} fuzz-artifacts/{{ name }}/{{ crash.file }} -- \
+  {{ target }} fuzz-artifacts/{{ target }}/{{ crash.file }} -- \
 {% if corruption %}
   --corruption-files=fuzz/corruption_files \
 {% endif %}

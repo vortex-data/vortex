@@ -3,9 +3,9 @@
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 set -euo pipefail
 
-corpus_dir=$1
-object_key=$2
-etag_file=$3
+corpus_dir="fuzz/corpus/$FUZZ_TARGET"
+object_key="${FUZZ_TARGET}_corpus.tar.zst"
+etag_file="$RUNNER_TEMP/$FUZZ_TARGET.etag"
 checkpoint_dir=$(mktemp -d "${TMPDIR:-/tmp}/fuzz-corpus.XXXXXX")
 archive="$checkpoint_dir/corpus.tar.zst"
 file_list="$checkpoint_dir/files"
@@ -28,10 +28,12 @@ if [ ! -f "$etag_file" ]; then
 fi
 
 for attempt in 1 2 3; do
-  # Corpus entries are immutable. Snapshotting the file list first makes an archive that is
-  # consistent even while libFuzzer is adding new entries to the directory.
+  # Corpus entries are immutable. Snapshotting the file list first makes an
+  # archive that is consistent even while libFuzzer is adding new entries to
+  # the directory.
   find "$corpus_dir" -type f -print0 > "$file_list"
-  tar --create --auto-compress --file "$archive" --null --files-from "$file_list"
+  tar --create --auto-compress --file "$archive" --null \
+    --files-from "$file_list"
 
   etag=$(tr -d '\r\n' < "$etag_file")
   if [ -z "$etag" ]; then
