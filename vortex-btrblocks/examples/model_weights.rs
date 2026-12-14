@@ -114,7 +114,10 @@ fn joint_split(
     let mut keys: Vec<u16> = bits.iter().map(|b| key(*b)).collect();
     keys.sort_unstable();
     keys.dedup();
-    assert!(keys.len() <= 256, "{} distinct hi symbols", keys.len());
+    if keys.len() > 256 {
+        // Too many symbols for a u8 alphabet: take one fewer mantissa bit into the symbol.
+        return joint_split(bits, k - 1, opts, compressor, ctx);
+    }
     let mut rank = vec![0u8; 1 << (15 - lo_bits)];
     for (i, k) in keys.iter().enumerate() {
         rank[*k as usize] = i as u8;
@@ -195,13 +198,17 @@ fn main() {
     let n: usize = tensors.iter().map(|t| t.bits.len()).sum();
     println!("tensors={} params={n} raw_bytes={}", tensors.len(), 2 * n);
 
-    let default: BtrBlocksCompressor = BtrBlocksCompressorBuilder::from_session(&session)
-        .unrestricted()
-        .build();
-    let compact: BtrBlocksCompressor = BtrBlocksCompressorBuilder::from_session(&session)
-        .unrestricted()
-        .with_compact()
-        .build();
+    let default: &'static BtrBlocksCompressor = Box::leak(Box::new(
+        BtrBlocksCompressorBuilder::from_session(&session)
+            .unrestricted()
+            .build(),
+    ));
+    let compact: &'static BtrBlocksCompressor = Box::leak(Box::new(
+        BtrBlocksCompressorBuilder::from_session(&session)
+            .unrestricted()
+            .with_compact()
+            .build(),
+    ));
 
     let mut rows: Vec<Row> = Vec::new();
 
@@ -217,7 +224,7 @@ fn main() {
         ),
         (
             "btrblocks(u16 bits)",
-            Box::new(|t, ctx| {
+            Box::new(move |t, ctx| {
                 vec![default
                     .compress(&prim(t.bits.clone()).into_array(), ctx)
                     .unwrap()]
@@ -225,21 +232,21 @@ fn main() {
         ),
         (
             "btrblocks(f32 upcast)",
-            Box::new(|t, ctx| {
+            Box::new(move |t, ctx| {
                 let f: Vec<f32> = t.bits.iter().map(|b| f32::from_bits((*b as u32) << 16)).collect();
                 vec![default.compress(&prim(f).into_array(), ctx).unwrap()]
             }),
         ),
         (
             "btrblocks compact(f32 upcast)",
-            Box::new(|t, ctx| {
+            Box::new(move |t, ctx| {
                 let f: Vec<f32> = t.bits.iter().map(|b| f32::from_bits((*b as u32) << 16)).collect();
                 vec![compact.compress(&prim(f).into_array(), ctx).unwrap()]
             }),
         ),
         (
             "zstd-3(u16)",
-            Box::new(|t, ctx| {
+            Box::new(move |t, ctx| {
                 vec![Zstd::from_primitive(&prim(t.bits.clone()), 3, 1 << 16, ctx)
                     .unwrap()
                     .into_array()]
@@ -247,7 +254,7 @@ fn main() {
         ),
         (
             "zstd-22(u16)",
-            Box::new(|t, ctx| {
+            Box::new(move |t, ctx| {
                 vec![Zstd::from_primitive(&prim(t.bits.clone()), 22, 1 << 16, ctx)
                     .unwrap()
                     .into_array()]
@@ -255,14 +262,14 @@ fn main() {
         ),
         (
             "pco-8(u16)",
-            Box::new(|t, ctx| {
+            Box::new(move |t, ctx| {
                 let p = prim(t.bits.clone());
                 vec![Pco::from_primitive(p.as_view(), 8, 0, ctx).unwrap().into_array()]
             }),
         ),
         (
             "pco-8(f32 upcast)",
-            Box::new(|t, ctx| {
+            Box::new(move |t, ctx| {
                 let f: Vec<f32> = t.bits.iter().map(|b| f32::from_bits((*b as u32) << 16)).collect();
                 let p = prim(f);
                 vec![Pco::from_primitive(p.as_view(), 8, 0, ctx).unwrap().into_array()]
@@ -314,7 +321,7 @@ fn main() {
         ),
         (
             "split: btrblocks(exp) + btrblocks(sign|mant)",
-            Box::new(|t, ctx| {
+            Box::new(move |t, ctx| {
                 let e = prim(t.bits.iter().map(|b| exp_of(*b)).collect());
                 let sm = prim(t.bits.iter().map(|b| sm_of(*b)).collect());
                 vec![
@@ -325,7 +332,7 @@ fn main() {
         ),
         (
             "split: zstd-3(exp) + raw(sign|mant)",
-            Box::new(|t, ctx| {
+            Box::new(move |t, ctx| {
                 let e = prim(t.bits.iter().map(|b| exp_of(*b)).collect());
                 let sm = prim(t.bits.iter().map(|b| sm_of(*b)).collect());
                 vec![
@@ -336,8 +343,8 @@ fn main() {
         ),
         (
             "split: pco-8(exp) + raw(sign|mant)",
-            Box::new(|t, ctx| {
-                let e = prim(t.bits.iter().map(|b| exp_of(*b)).collect());
+            Box::new(move |t, ctx| {
+                let e = prim(t.bits.iter().map(|b| u16::from(exp_of(*b))).collect());
                 let sm = prim(t.bits.iter().map(|b| sm_of(*b)).collect());
                 vec![
                     Pco::from_primitive(e.as_view(), 8, 0, ctx).unwrap().into_array(),
@@ -347,15 +354,15 @@ fn main() {
         ),
         (
             "joint k=2: dict(exp,mant_hi2)->pivco + btrblocks(sign,mant_lo5)",
-            Box::new(move |t, ctx| joint_split(&t.bits, 2, pha, &default, ctx)),
+            Box::new(move |t, ctx| joint_split(&t.bits, 2, pha, default, ctx)),
         ),
         (
             "joint k=3: dict(exp,mant_hi3)->pivco + btrblocks(sign,mant_lo4)",
-            Box::new(move |t, ctx| joint_split(&t.bits, 3, pha, &default, ctx)),
+            Box::new(move |t, ctx| joint_split(&t.bits, 3, pha, default, ctx)),
         ),
         (
             "joint k=3, column-major",
-            Box::new(move |t, ctx| joint_split(&column_major(t), 3, pha, &default, ctx)),
+            Box::new(move |t, ctx| joint_split(&column_major(t), 3, pha, default, ctx)),
         ),
         (
             "split: pivco(exp) + raw, column-major",
@@ -371,15 +378,15 @@ fn main() {
         ),
         (
             "joint k=3, both streams -> btrblocks (unrestricted)",
-            Box::new(|t, ctx| joint_btr(&t.bits, 3, &default, ctx)),
+            Box::new(move |t, ctx| joint_btr(&t.bits, 3, default, ctx)),
         ),
         (
             "joint k=3, both streams -> btrblocks compact",
-            Box::new(|t, ctx| joint_btr(&t.bits, 3, &compact, ctx)),
+            Box::new(move |t, ctx| joint_btr(&t.bits, 3, compact, ctx)),
         ),
         (
             "split exp/sm, both -> btrblocks compact",
-            Box::new(|t, ctx| {
+            Box::new(move |t, ctx| {
                 let e = prim(t.bits.iter().map(|b| exp_of(*b)).collect());
                 let sm = prim(t.bits.iter().map(|b| sm_of(*b)).collect());
                 vec![
@@ -391,8 +398,8 @@ fn main() {
         (
             "joint k=3, best orientation per tensor",
             Box::new(move |t, ctx| {
-                let a = joint_split(&t.bits, 3, pha, &default, ctx);
-                let b = joint_split(&column_major(t), 3, pha, &default, ctx);
+                let a = joint_split(&t.bits, 3, pha, default, ctx);
+                let b = joint_split(&column_major(t), 3, pha, default, ctx);
                 let size = |v: &Vec<ArrayRef>| v.iter().map(|x| x.nbytes()).sum::<u64>();
                 if size(&b) < size(&a) { b } else { a }
             }),
@@ -400,16 +407,33 @@ fn main() {
         (
             "joint k=3, best orientation, pivco tree per 64K chunk",
             Box::new(move |t, ctx| {
-                let a = joint_split_chunked(&t.bits, 3, 1 << 16, pha, &default, ctx);
-                let b = joint_split_chunked(&column_major(t), 3, 1 << 16, pha, &default, ctx);
+                let a = joint_split_chunked(&t.bits, 3, 1 << 16, pha, default, ctx);
+                let b = joint_split_chunked(&column_major(t), 3, 1 << 16, pha, default, ctx);
                 let size = |v: &Vec<ArrayRef>| v.iter().map(|x| x.nbytes()).sum::<u64>();
                 if size(&b) < size(&a) { b } else { a }
+            }),
+        ),
+        (
+            "split: pco-8(exp as u8) + raw(sign|mant)",
+            Box::new(move |t, ctx| {
+                let e = prim(t.bits.iter().map(|b| exp_of(*b)).collect());
+                let sm = prim(t.bits.iter().map(|b| sm_of(*b)).collect());
+                vec![
+                    Pco::from_primitive(e.as_view(), 8, 0, ctx).unwrap().into_array(),
+                    sm.into_array(),
+                ]
             }),
         ),
     ];
 
     let mut example_trees: Vec<(String, String)> = Vec::new();
+    let filter = std::env::var("STRATS").ok();
     for (name, strat) in &strategies {
+        if let Some(f) = &filter {
+            if !f.split(',').any(|x| name.contains(x)) {
+                continue;
+            }
+        }
         let mut bytes = 0u64;
         let mut enc = Duration::ZERO;
         let mut all = Vec::new();
@@ -435,7 +459,13 @@ fn main() {
             enc,
             dec,
         });
-        println!("done {name}");
+        println!(
+            "ROW | {name} | {bytes} | {:.3} | {:.3}x | {:.0} | {:.0} |",
+            bytes as f64 * 8.0 / n as f64,
+            (2 * n) as f64 / bytes as f64,
+            (2 * n) as f64 / 1e6 / enc.as_secs_f64(),
+            (2 * n) as f64 / 1e6 / dec.as_secs_f64(),
+        );
     }
 
     println!();
