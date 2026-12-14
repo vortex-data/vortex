@@ -12,11 +12,17 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
+use vortex_array::arrays::Dict;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
+use vortex_array::arrays::List;
+use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::Masked;
+use vortex_array::arrays::NullArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::UnionArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::assert_arrays_eq;
@@ -24,6 +30,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::dtype::UnionVariants;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::extension::ExtId;
 use vortex_array::dtype::extension::ExtVTable;
@@ -170,7 +177,7 @@ fn detach_scalar_copies_bytes_nested_in_lists() -> VortexResult<()> {
 }
 
 #[test]
-fn constant_fixed_size_list_of_strings_compresses_to_constant() -> VortexResult<()> {
+fn constant_fixed_size_list_of_strings_folds_to_dict() -> VortexResult<()> {
     let elements = VarBinViewArray::from_iter_str(std::iter::repeat_n(
         "a constant longer than twelve bytes",
         200,
@@ -180,8 +187,71 @@ fn constant_fixed_size_list_of_strings_compresses_to_constant() -> VortexResult<
     let mut ctx = SESSION.create_execution_ctx();
 
     let compressed = empty_compressor().compress(&array, &mut ctx)?;
+    assert!(compressed.is::<Dict>());
+    assert!(compressed.nbytes() < array.nbytes());
+    assert_arrays_eq!(compressed, array, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn single_row_fixed_size_list_does_not_fold_to_constant() -> VortexResult<()> {
+    let elements = PrimitiveArray::from_iter(0u32..16).into_array();
+    let array = FixedSizeListArray::new(elements, 16, Validity::NonNullable, 1).into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let compressed = empty_compressor().compress(&array, &mut ctx)?;
+    assert!(compressed.is::<FixedSizeList>());
+    assert_arrays_eq!(compressed, array, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn single_row_list_view_trims_and_converts_to_list() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let elements = PrimitiveArray::from_iter(0u32..100).into_array();
+    let offsets = PrimitiveArray::from_iter([20u32]).into_array();
+    let sizes = PrimitiveArray::from_iter([16u32]).into_array();
+    let array = ListViewArray::try_new(elements, offsets, sizes, Validity::NonNullable, &mut ctx)?
+        .into_array();
+
+    let compressed = empty_compressor().compress(&array, &mut ctx)?;
+    assert!(compressed.is::<List>());
+    assert_arrays_eq!(compressed, array, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn all_null_fixed_size_list_collapses_to_constant_null() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let elements = PrimitiveArray::from_iter(0u32..64).into_array();
+    let array = FixedSizeListArray::new(elements, 16, Validity::AllInvalid, 4).into_array();
+
+    let compressed = empty_compressor().compress(&array, &mut ctx)?;
     assert!(compressed.is::<Constant>());
     assert_arrays_eq!(compressed, array, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn constant_fixed_size_list_of_nulls_stays_zero_buffer() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let array = FixedSizeListArray::new(
+        NullArray::new(1024).into_array(),
+        512,
+        Validity::NonNullable,
+        2,
+    )
+    .into_array();
+
+    let compressed = empty_compressor().compress(&array, &mut ctx)?;
+    assert!(compressed.is::<FixedSizeList>());
+    assert_eq!(compressed.nbytes(), 0);
+    assert_arrays_eq!(compressed, array, &mut ctx);
+
     Ok(())
 }
 
@@ -588,5 +658,34 @@ fn values_under_nulls_are_ignored(
     assert!(compressed.is::<Masked>());
     assert!(compressed.children()[0].is::<Constant>());
     assert_arrays_eq!(compressed, array, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn fixed_size_list_of_union_falls_back_without_error() -> VortexResult<()> {
+    let variants = UnionVariants::try_new(
+        ["number", "flag"].into(),
+        vec![
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            DType::Bool(Nullability::NonNullable),
+        ],
+        vec![0, 1],
+    )?;
+    let elements = UnionArray::try_new(
+        PrimitiveArray::from_iter([0u8, 0]).into_array(),
+        variants,
+        vec![
+            PrimitiveArray::from_iter([10i32, 10]).into_array(),
+            BoolArray::from_iter([false, false]).into_array(),
+        ],
+    )?
+    .into_array();
+    let array = FixedSizeListArray::try_new(elements, 1, Validity::NonNullable, 2)?.into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let compressed = empty_compressor().compress(&array, &mut ctx)?;
+    assert!(compressed.is::<FixedSizeList>());
+    assert_arrays_eq!(compressed, array, &mut ctx);
+
     Ok(())
 }
