@@ -35,6 +35,7 @@ use super::ALPMetadata;
 use super::ALPScale;
 use super::FloatMultMetadata;
 use crate::alp::Exponents;
+use crate::alp::multiplier::ALPMultiplier;
 
 /// The serialized ID for arbitrary-multiplier ALP arrays (`vortex.float_mult`).
 pub fn float_mult_id() -> ArrayId {
@@ -89,33 +90,30 @@ impl ArrayPlugin for ALP {
             .map(|p| p.to_metadata(array.len(), array.dtype()))
             .transpose()?;
 
-        match array.scale() {
-            ALPScale::Exponents(exponents) => {
-                let metadata = ALPMetadata {
+        let (id, metadata) = match array.scale() {
+            ALPScale::Exponents(exponents) => (
+                VTable::id(self),
+                ALPMetadata {
                     exp_e: exponents.e as u32,
                     exp_f: exponents.f as u32,
                     patches,
                 }
-                .encode_to_vec();
-                Ok(Some(ArraySerialization::from_array(
-                    VTable::id(self),
-                    array.array(),
-                    metadata,
-                )))
-            }
-            ALPScale::Multiplier(multiplier_bits) => {
-                let metadata = FloatMultMetadata {
+                .encode_to_vec(),
+            ),
+            ALPScale::Multiplier(multiplier_bits) => (
+                float_mult_id(),
+                FloatMultMetadata {
                     multiplier_bits,
                     patches,
                 }
-                .encode_to_vec();
-                Ok(Some(ArraySerialization::from_array(
-                    float_mult_id(),
-                    array.array(),
-                    metadata,
-                )))
-            }
-        }
+                .encode_to_vec(),
+            ),
+        };
+        Ok(Some(ArraySerialization::from_array(
+            id,
+            array.array(),
+            metadata,
+        )))
     }
 
     fn deserialize(
@@ -123,125 +121,94 @@ impl ArrayPlugin for ALP {
         parts: ArrayDeserialization<'_>,
         session: &VortexSession,
     ) -> VortexResult<ArrayRef> {
-        if parts.serialized_id == VTable::id(self) {
-            deserialize_v1(self, parts, session)
-        } else if parts.serialized_id == float_mult_id() {
-            deserialize_float_mult(self, parts, session)
-        } else {
-            vortex_bail!(
-                "ALP plugin does not recognize the serialized ID {}",
-                parts.serialized_id
+        let ArrayDeserialization {
+            serialized_id,
+            dtype,
+            len,
+            metadata,
+            buffers,
+            children,
+            ..
+        } = parts;
+        let (scale, patches) = if serialized_id == VTable::id(self) {
+            let metadata = ALPMetadata::decode(metadata)?;
+            let exp = Exponents {
+                e: u8::try_from(metadata.exp_e)?,
+                f: u8::try_from(metadata.exp_f)?,
+            };
+            (ALPScale::Exponents(exp), metadata.patches)
+        } else if serialized_id == float_mult_id() {
+            vortex_ensure!(
+                buffers.is_empty(),
+                "vortex.float_mult expects 0 buffers, got {}",
+                buffers.len()
+            );
+            let metadata = FloatMultMetadata::decode(metadata)?;
+            validate_float_mult(&metadata, dtype, len, children.len())?;
+            (
+                ALPScale::Multiplier(metadata.multiplier_bits),
+                metadata.patches,
             )
-        }
+        } else {
+            vortex_bail!("ALP plugin does not recognize the serialized ID {serialized_id}")
+        };
+
+        let encoded_dtype = match dtype {
+            DType::Primitive(PType::F32, n) => DType::Primitive(PType::I32, *n),
+            DType::Primitive(PType::F64, n) => DType::Primitive(PType::I64, *n),
+            d => vortex_bail!("expected type: f32 or f64 but instead got {}", d),
+        };
+        let encoded = children.get(0, &encoded_dtype, len)?;
+
+        let patches = patches
+            .map(|p| {
+                let indices = children.get(1, &p.indices_dtype()?, p.len()?)?;
+                let values = children.get(2, dtype, p.len()?)?;
+                let chunk_offsets = p
+                    .chunk_offsets_dtype()?
+                    .map(|dtype| children.get(3, &dtype, usize::try_from(p.chunk_offsets_len())?))
+                    .transpose()?;
+
+                Patches::from_metadata(
+                    len,
+                    &p,
+                    indices,
+                    values,
+                    chunk_offsets,
+                    &mut session.create_execution_ctx(),
+                )
+            })
+            .transpose()?;
+
+        let slots = ALPData::make_slots(&encoded, patches.as_ref());
+        let data = ALPData::new_with_scale(scale, patches);
+        Ok(Array::try_from_parts(ArrayParts::new(
+            self.clone(),
+            dtype.clone(),
+            len,
+            data,
+            slots,
+        ))?
+        .into_array())
     }
 }
 
-fn deserialize_v1(
-    plugin: &ALP,
-    parts: ArrayDeserialization<'_>,
-    session: &VortexSession,
-) -> VortexResult<ArrayRef> {
-    let ArrayDeserialization {
-        dtype,
-        len,
-        metadata,
-        children,
-        ..
-    } = parts;
-    let metadata = ALPMetadata::decode(metadata)?;
-    let encoded_ptype = match &dtype {
-        DType::Primitive(PType::F32, n) => DType::Primitive(PType::I32, *n),
-        DType::Primitive(PType::F64, n) => DType::Primitive(PType::I64, *n),
-        d => vortex_bail!("expected type: f32 or f64 but instead got {}", d),
-    };
-    let encoded = children.get(0, &encoded_ptype, len)?;
-
-    let patches = metadata
-        .patches
-        .map(|p| {
-            let indices = children.get(1, &p.indices_dtype()?, p.len()?)?;
-            let values = children.get(2, dtype, p.len()?)?;
-            let chunk_offsets = p
-                .chunk_offsets_dtype()?
-                .map(|dtype| children.get(3, &dtype, usize::try_from(p.chunk_offsets_len())?))
-                .transpose()?;
-
-            Patches::from_metadata(
-                len,
-                &p,
-                indices,
-                values,
-                chunk_offsets,
-                &mut session.create_execution_ctx(),
-            )
-        })
-        .transpose()?;
-
-    let slots = ALPData::make_slots(&encoded, patches.as_ref());
-    let data = ALPData::new(
-        Exponents {
-            e: u8::try_from(metadata.exp_e)?,
-            f: u8::try_from(metadata.exp_f)?,
-        },
-        patches,
-    );
-    Ok(Array::try_from_parts(ArrayParts::new(
-        plugin.clone(),
-        dtype.clone(),
-        len,
-        data,
-        slots,
-    ))?
-    .into_array())
-}
-
-fn deserialize_float_mult(
-    plugin: &ALP,
-    parts: ArrayDeserialization<'_>,
-    session: &VortexSession,
-) -> VortexResult<ArrayRef> {
-    let ArrayDeserialization {
-        dtype,
-        len,
-        metadata,
-        buffers,
-        children,
-        ..
-    } = parts;
-
-    vortex_ensure!(
-        buffers.is_empty(),
-        "vortex.float_mult expects 0 buffers, got {}",
-        buffers.len()
-    );
-
-    let metadata = FloatMultMetadata::decode(metadata)?;
-
-    let encoded_dtype = match &dtype {
-        DType::Primitive(PType::F32, n) => {
-            let bits32 = u32::try_from(metadata.multiplier_bits).map_err(|_| {
-                vortex_err!(
-                    "vortex.float_mult f32 multiplier_bits out of u32 range: {}",
-                    metadata.multiplier_bits
-                )
-            })?;
-            let multiplier = f32::from_bits(bits32);
-            vortex_ensure!(
-                multiplier.is_finite() && multiplier != 0.0,
-                "vortex.float_mult f32 multiplier must be finite and nonzero, got {multiplier}"
-            );
-            DType::Primitive(PType::I32, *n)
+/// Check the FloatMult wire contract before loading any children.
+fn validate_float_mult(
+    metadata: &FloatMultMetadata,
+    dtype: &DType,
+    len: usize,
+    child_count: usize,
+) -> VortexResult<()> {
+    match dtype {
+        DType::Primitive(PType::F32, _) => {
+            f32::from_scale_bits(metadata.multiplier_bits)?;
         }
-        DType::Primitive(PType::F64, n) => {
-            let multiplier = f64::from_bits(metadata.multiplier_bits);
-            vortex_ensure!(
-                multiplier.is_finite() && multiplier != 0.0,
-                "vortex.float_mult f64 multiplier must be finite and nonzero, got {multiplier}"
-            );
-            DType::Primitive(PType::I64, *n)
+        DType::Primitive(PType::F64, _) => {
+            f64::from_scale_bits(metadata.multiplier_bits)?;
         }
         d => vortex_bail!("vortex.float_mult expected type f32 or f64, got {}", d),
-    };
+    }
 
     let patch_children = match &metadata.patches {
         None => 0,
@@ -275,42 +242,9 @@ fn deserialize_float_mult(
 
     let required_children = 1 + patch_children;
     vortex_ensure!(
-        children.len() >= required_children,
+        child_count >= required_children,
         "vortex.float_mult expects at least {required_children} children, got {}",
-        children.len()
+        child_count
     );
-
-    let encoded = children.get(0, &encoded_dtype, len)?;
-
-    let patches = metadata
-        .patches
-        .map(|p| {
-            let indices = children.get(1, &p.indices_dtype()?, p.len()?)?;
-            let values = children.get(2, dtype, p.len()?)?;
-            let chunk_offsets = p
-                .chunk_offsets_dtype()?
-                .map(|dtype| children.get(3, &dtype, usize::try_from(p.chunk_offsets_len())?))
-                .transpose()?;
-
-            Patches::from_metadata(
-                len,
-                &p,
-                indices,
-                values,
-                chunk_offsets,
-                &mut session.create_execution_ctx(),
-            )
-        })
-        .transpose()?;
-
-    let slots = ALPData::make_slots(&encoded, patches.as_ref());
-    let data = ALPData::new_with_scale(ALPScale::Multiplier(metadata.multiplier_bits), patches);
-    Ok(Array::try_from_parts(ArrayParts::new(
-        plugin.clone(),
-        dtype.clone(),
-        len,
-        data,
-        slots,
-    ))?
-    .into_array())
+    Ok(())
 }

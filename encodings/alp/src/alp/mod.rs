@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Vortex array support for classic ALP, on top of the `alp` crate's encoder.
+//! Vortex array support for classic ALP and arbitrary float multipliers.
 
 pub use ::alp::ALPFloat;
 pub use ::alp::Exponents;
@@ -19,6 +19,8 @@ pub(crate) mod compute;
 mod decompress;
 pub(crate) mod multiplier;
 mod ops;
+#[cfg(test)]
+mod prop_tests;
 mod rules;
 
 pub(crate) fn initialize(session: &VortexSession) {
