@@ -151,9 +151,9 @@ fn coerces_integer(dtype: &DataType, value: &PqVariant<'_, '_>) -> bool {
             obj.get(field.name())
                 .is_some_and(|child| coerces_integer(field.data_type(), &child))
         }),
-        (DataType::List(field), PqVariant::List(list)) => {
-            list.iter().any(|child| coerces_integer(field.data_type(), &child))
-        }
+        (DataType::List(field), PqVariant::List(list)) => list
+            .iter()
+            .any(|child| coerces_integer(field.data_type(), &child)),
         _ => false,
     }
 }

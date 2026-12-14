@@ -129,7 +129,10 @@ fn infers_from_a_bounded_sample() -> VortexResult<()> {
         Some(object(&[
             ("commit", object(&[("collection", utf8()), ("rev", utf8())])),
             ("kind", utf8()),
-            ("time_us", DType::Primitive(PType::I8, Nullability::Nullable)),
+            (
+                "time_us",
+                DType::Primitive(PType::I8, Nullability::Nullable)
+            ),
         ]))
     );
     Ok(())
@@ -205,7 +208,10 @@ fn mixed_widths_stay_in_residual_beside_typed_fields() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let expected = object(&[
         ("ok", DType::Bool(Nullability::Nullable)),
-        ("time_us", DType::Primitive(PType::I64, Nullability::Nullable)),
+        (
+            "time_us",
+            DType::Primitive(PType::I64, Nullability::Nullable),
+        ),
     ]);
     let schema = InferredShredding::default().infer_schema(&raw, &mut ctx)?;
     assert_eq!(schema, Some(expected.clone()));
