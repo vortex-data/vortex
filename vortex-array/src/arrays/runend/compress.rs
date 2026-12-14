@@ -267,17 +267,8 @@ fn narrow_sorted_ends(
 
 /// Returns the validity bitmap of `array` if it has at least one null.
 fn null_bitmap(array: ArrayView<Bool>, ctx: &mut ExecutionCtx) -> VortexResult<Option<BitBuffer>> {
-    if array.is_empty() {
-        return Ok(None);
-    }
-    Ok(match array.validity()? {
-        Validity::NonNullable | Validity::AllValid => None,
-        Validity::AllInvalid => Some(BitBuffer::new_unset(array.len())),
-        Validity::Array(validity) => {
-            let validity = validity.execute::<BoolArray>(ctx)?.to_bit_buffer();
-            (validity.true_count() != array.len()).then_some(validity)
-        }
-    })
+    let mask = array.validity()?.execute_mask(array.len(), ctx)?;
+    Ok((!mask.all_true()).then(|| mask.into_bit_buffer()))
 }
 
 /// Returns a bitmap of `values.len() - 1` bits, where bit `i` is set when a run ends after

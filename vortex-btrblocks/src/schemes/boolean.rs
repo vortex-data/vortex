@@ -9,7 +9,6 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::arrays::Bool;
-use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -75,53 +74,16 @@ fn run_count(data: &ArrayAndStats, ctx: &mut ExecutionCtx) -> usize {
     .0
 }
 
-/// How `BoolSparseScheme` encodes an array.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SparsePlan {
-    /// The fill value, or `None` for a null fill.
-    fill: Option<bool>,
-    /// The number of patches: the positions that differ from the fill.
-    patches: u32,
-}
-
-impl SparsePlan {
-    /// Fills with the majority value, whose patches are the minority values and the nulls, unless
-    /// filling with null takes fewer patches, the valid values.
-    fn new(stats: &BoolStats) -> Self {
-        let majority = stats.true_count() > stats.value_count() / 2;
-        let minority = if majority {
-            stats.value_count() - stats.true_count()
-        } else {
-            stats.true_count()
-        };
-        let value_fill_patches = minority + stats.null_count();
-        if stats.null_count() > 0 && stats.value_count() < value_fill_patches {
-            Self {
-                fill: None,
-                patches: stats.value_count(),
-            }
-        } else {
-            Self {
-                fill: Some(majority),
-                patches: value_fill_patches,
-            }
-        }
-    }
-
-    /// Whether every patch value is the same non-null value, stored as a constant.
-    fn constant_patches(&self, stats: &BoolStats) -> bool {
-        self.fill.is_some() && stats.null_count() == 0
-    }
-
-    /// Bytes per patch for the patch values: none when they are a constant, otherwise a value bit,
-    /// and a validity bit when some patches are null.
-    fn value_bytes_per_patch(&self, stats: &BoolStats) -> f64 {
-        match self.fill {
-            _ if self.constant_patches(stats) => 0.0,
-            // A null fill patches only the valid values.
-            None => 0.125,
-            Some(_) => 0.25,
-        }
+/// The most frequent of false, true and null, and the number of rows that differ.
+/// Prefer a non-null fill on ties, then false.
+fn sparse_fill(stats: &BoolStats) -> (Option<bool>, u32) {
+    let trues = stats.true_count();
+    let falses = stats.value_count() - trues;
+    let nulls = stats.null_count();
+    if nulls > trues.max(falses) {
+        (None, stats.value_count())
+    } else {
+        (Some(trues > falses), trues.min(falses) + nulls)
     }
 }
 
@@ -213,7 +175,7 @@ impl Scheme for BoolRunEndScheme {
     }
 }
 
-/// Sparse encoding for boolean arrays dominated by either true or false.
+/// Sparse encoding for boolean arrays dominated by true, false or null.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct BoolSparseScheme;
 
@@ -250,35 +212,34 @@ impl Scheme for BoolSparseScheme {
         const SPARSE_SCALAR_OVERHEAD_BYTES: f64 = 4.0;
 
         let stats = data.bool_stats(exec_ctx);
-        let plan = SparsePlan::new(&stats);
-        let value_bytes = plan.value_bytes_per_patch(&stats);
+        let (fill, patch_count) = sparse_fill(&stats);
+        let patches = f64::from(patch_count);
+        // Constant patches need no bitmap. A null fill only patches valid rows.
+        let value_bytes = match (stats.null_count(), fill) {
+            (0, _) => 0.0,
+            (_, None) => 0.125,
+            (_, Some(_)) => 0.25,
+        };
         let nbytes = data.array().nbytes() as f64;
-        let patches = f64::from(plan.patches);
         // Even with 1-byte indices, sparse cannot shrink the bitmap.
         if patches * (1.0 + value_bytes) + SPARSE_SCALAR_OVERHEAD_BYTES >= nbytes {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         }
-        // `encode` narrows 0-based indices (`0..=last_index`) to the tightest unsigned type.
-        let last_index = match plan.fill {
-            Some(fill) if plan.constant_patches(&stats) => plan
-                .patches
-                .checked_sub(1)
-                .map(|nth| {
-                    let bits = data
-                        .array()
-                        .as_opt::<Bool>()
-                        .vortex_expect("boolean input")
-                        .to_bit_buffer();
-                    if fill {
-                        bits.select_unset(nth as usize)
-                    } else {
-                        bits.last_set_index()
-                    }
-                    .vortex_expect("exception count matches bitmap")
-                })
-                .unwrap_or(0),
-            // With nulls, price the indices from the length rather than finding the last patch.
-            _ => data.array_len().saturating_sub(1),
+        // Without nulls, price clustered patches by the last exception's position.
+        let last_index = if stats.null_count() == 0 && patch_count > 0 {
+            let bits = data
+                .array()
+                .as_opt::<Bool>()
+                .vortex_expect("boolean input")
+                .to_bit_buffer();
+            if fill == Some(true) {
+                bits.select_unset(patch_count as usize - 1)
+            } else {
+                bits.last_set_index()
+            }
+            .vortex_expect("exception count matches bitmap")
+        } else {
+            data.array_len().saturating_sub(1)
         };
         let index_width = sparse_index_width(last_index) as f64;
         CompressionEstimate::Verdict(EstimateVerdict::Ratio(
@@ -286,9 +247,8 @@ impl Scheme for BoolSparseScheme {
         ))
     }
 
-    /// Children: indices=0. Without nulls every patch value is the exception, so the values are a
-    /// constant. Otherwise the patch values are kept at 1: one bit per patch, and one validity bit
-    /// per patch if some are null.
+    /// Compress the indices and keep the patch values. Without nulls every patch is the
+    /// opposite of the fill, so the values are a constant.
     fn encode(
         &self,
         data: &ArrayAndStats,
@@ -296,58 +256,27 @@ impl Scheme for BoolSparseScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let stats = data.bool_stats(exec_ctx);
-        let plan = SparsePlan::new(&stats);
-        let dtype = data.array().dtype();
-        let fill = plan.fill.map_or_else(
-            || Scalar::null(dtype.as_nullable()),
-            |fill| Scalar::bool(fill, dtype.nullability()),
-        );
-        let encoded = Sparse::encode(data.array(), Some(fill), exec_ctx)?;
+        let (fill, _) = sparse_fill(&stats);
+        let encoded = Sparse::encode(data.array(), Some(Scalar::from(fill)), exec_ctx)?;
         let Some(sparse) = encoded.as_opt::<Sparse>() else {
             return Ok(Encoded::leaf(encoded));
         };
-        let indices = sparse
-            .patches()
+        let patches = sparse.patches();
+        let indices = patches
             .indices()
             .clone()
             .execute::<PrimitiveArray>(exec_ctx)?
             .narrow(exec_ctx)?;
         let len = sparse.len();
         let fill_scalar = sparse.fill_scalar().clone();
-        let indices = vec![Child::new(self, 0, indices.into_array())];
-
-        if let Some(fill) = plan.fill
-            && plan.constant_patches(&stats)
-        {
-            let num_patches = sparse.patches().values().len();
-            // The patch values must match the dtype of the fill, which has the input's
-            // nullability.
-            let patch_scalar = Scalar::bool(!fill, dtype.nullability());
-            return Ok(Encoded::new(
-                indices,
-                Vec::new(),
-                move |children, exec_ctx| {
-                    let [indices] = children.compressed()?;
-                    Sparse::try_new(
-                        indices,
-                        ConstantArray::new(patch_scalar, num_patches).into_array(),
-                        len,
-                        fill_scalar,
-                        exec_ctx,
-                    )
-                    .map(IntoArray::into_array)
-                },
-            ));
-        }
-
-        let values = sparse
-            .patches()
-            .values()
-            .clone()
-            .execute::<BoolArray>(exec_ctx)?
-            .into_array();
+        let values = if stats.null_count() == 0 {
+            let exception = fill_scalar.as_bool().invert().into_scalar();
+            ConstantArray::new(exception, patches.values().len()).into_array()
+        } else {
+            patches.values().clone()
+        };
         Ok(Encoded::new(
-            indices,
+            vec![Child::new(self, 0, indices.into_array())],
             vec![Child::new(self, 1, values)],
             move |children, exec_ctx| {
                 let [indices] = children.compressed()?;
@@ -575,54 +504,13 @@ mod tests {
         Ok(())
     }
 
-    /// Arrow fields are nullable by default, so a bool column read from Arrow is nullable even
-    /// without nulls. Two long runs used to stay a raw bitmap (#13223).
-    #[test]
-    fn test_bool_runend_compresses_nullable_without_nulls() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let input = BoolArray::from_iter((0..65_536).map(|i| Some(i < 21_845))).into_array();
-        let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
-            .unrestricted()
-            .build();
-
-        let compressed = compressor.compress(&input, &mut ctx)?;
-        assert!(
-            compressed.is::<RunEnd>(),
-            "expected RunEnd, got {}",
-            compressed.encoding_id()
-        );
-        assert!(compressed.nbytes() < 64);
-        assert_eq!(compressed.dtype(), input.dtype());
-        assert_arrays_eq!(compressed, input, &mut ctx);
-        Ok(())
-    }
-
-    #[test]
-    fn test_bool_sparse_compresses_nullable_without_nulls() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let input = BoolArray::from_iter((0..65_536).map(|i| Some(i % 22 == 0))).into_array();
-        let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
-            .unrestricted()
-            .build();
-
-        let compressed = compressor.compress(&input, &mut ctx)?;
-        assert!(
-            compressed.is::<Sparse>(),
-            "expected Sparse, got {}",
-            compressed.encoding_id()
-        );
-        assert!(compressed.nbytes() < input.nbytes());
-        assert_eq!(compressed.dtype(), input.dtype());
-        assert_arrays_eq!(compressed, input, &mut ctx);
-        Ok(())
-    }
-
-    /// One null used to leave the whole bitmap uncompressed.
+    /// Arrow fields are nullable by default, even without nulls (#13223).
     #[rstest]
+    #[case::all_valid(|i: usize| Some(i < 21_845))]
     #[case::one_null(|i: usize| (i != 100).then_some(i < 21_845))]
     #[case::null_run(|i: usize| (!(30_000..40_000).contains(&i)).then_some(i < 21_845))]
     #[case::leading_nulls(|i: usize| (i >= 10_000).then_some(i < 21_845))]
-    fn test_bool_runend_compresses_long_runs_with_nulls(
+    fn test_bool_runend_compresses_nullable_runs(
         #[case] value: fn(usize) -> Option<bool>,
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
@@ -651,11 +539,12 @@ mod tests {
     }
 
     #[rstest]
+    #[case::all_valid(|i: usize| Some(i.is_multiple_of(22)))]
     // Mostly false with scattered nulls: the nulls are patches of a `false` fill.
     #[case::value_fill(|i: usize| (!i.is_multiple_of(50)).then_some(i.is_multiple_of(97)))]
     // Mostly null with scattered values: the valid values are patches of a null fill.
     #[case::null_fill(|i: usize| i.is_multiple_of(50).then_some(i.is_multiple_of(100)))]
-    fn test_bool_sparse_compresses_scattered_nulls(
+    fn test_bool_sparse_compresses_nullable(
         #[case] value: fn(usize) -> Option<bool>,
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
@@ -670,13 +559,8 @@ mod tests {
             "expected Sparse, got {}",
             compressed.display_tree()
         );
-        // Below the values bitmap alone, which is half of the input.
-        assert!(
-            compressed.nbytes() < input.nbytes() / 2,
-            "{} B of {} B",
-            compressed.nbytes(),
-            input.nbytes()
-        );
+        // Smaller than the values bitmap alone, even when we also store nulls.
+        assert!(compressed.nbytes() < 65_536 / 8, "{} B", compressed.nbytes());
         assert_eq!(compressed.dtype(), input.dtype());
         assert_arrays_eq!(compressed, input, &mut ctx);
         Ok(())
