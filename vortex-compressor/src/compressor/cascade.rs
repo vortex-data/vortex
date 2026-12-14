@@ -494,24 +494,10 @@ impl CascadingCompressor {
                 });
             }
 
-            if array.dtype().is_nested()
-                && array.len() > 1
-                && supports_is_constant(array.dtype())
-                && array.all_valid(exec_ctx)?
-                && is_constant(&array, exec_ctx)?
+            if let Some(dict) =
+                self.try_compress_constant_nested(&array, &compress_ctx, exec_ctx)?
             {
-                let before_nbytes = exact_uncompressed_size(&array, exec_ctx)?;
-                let row =
-                    self.compress_with_ctx(&array.slice(0..1)?, compress_ctx.clone(), exec_ctx)?;
-                let codes = ConstantArray::new(
-                    Scalar::primitive(0u64, Nullability::NonNullable),
-                    array.len(),
-                )
-                .into_array();
-                let dict = DictArray::try_new(codes, row)?.into_array();
-                if dict.nbytes() < before_nbytes {
-                    return Ok(Selection::Compressed(dict));
-                }
+                return Ok(Selection::Compressed(dict));
             }
         }
 
@@ -676,6 +662,35 @@ impl CascadingCompressor {
             return scheme.compress(self, data, compress_ctx.clone(), exec_ctx);
         }
         self.compress_encoded(scheme.id(), encoded, compress_ctx, exec_ctx)
+    }
+
+    /// Folds a multi-row, all-valid constant nested array into a `Dict` over one structurally
+    /// compressed row when that representation is smaller than the uncompressed bytes.
+    fn try_compress_constant_nested(
+        &self,
+        array: &ArrayRef,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if !array.dtype().is_nested()
+            || array.len() <= 1
+            || !supports_is_constant(array.dtype())
+            || !array.all_valid(exec_ctx)?
+            || !is_constant(array, exec_ctx)?
+        {
+            return Ok(None);
+        }
+
+        let before_nbytes = exact_uncompressed_size(array, exec_ctx)?;
+        let row = self.compress_with_ctx(&array.slice(0..1)?, compress_ctx.clone(), exec_ctx)?;
+        let codes = ConstantArray::new(
+            Scalar::primitive(0u64, Nullability::NonNullable),
+            array.len(),
+        )
+        .into_array();
+        let dict = DictArray::try_new(codes, row)?.into_array();
+
+        Ok((dict.nbytes() < before_nbytes).then_some(dict))
     }
 }
 
