@@ -31,6 +31,10 @@ pub use self::alp_rd::*;
 mod alp;
 mod alp_rd;
 
+/// Benchmark-only counter for actual FloatMult serializer calls.
+pub static FLOAT_MULT_SERIALIZATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Collects up to `max_sample` valid elements from `values`, spread across `mask` in contiguous
 /// runs of `block` elements, without inspecting null slots.
 ///
