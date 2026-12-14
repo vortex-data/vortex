@@ -30,6 +30,7 @@
 
 pub use affine::*;
 pub use bitpacking::*;
+pub use chunk_delta::*;
 pub use delta::*;
 pub use for_::*;
 pub use rle::*;
@@ -45,6 +46,7 @@ use vortex_error::VortexResult;
 
 mod affine;
 mod bitpacking;
+mod chunk_delta;
 mod block;
 mod delta;
 mod for_;
@@ -71,6 +73,8 @@ pub fn initialize(session: &VortexSession) {
     session.register_array(FoRPlugin, FoR);
     session.register_array(AffinePlugin, Affine);
     session.register_array(RLE, RLE);
+    session.register_array(ChunkDelta, ChunkDelta);
+    chunk_delta::initialize(session);
     bitpacking::initialize(session);
     delta::initialize(session);
     for_::initialize(session);

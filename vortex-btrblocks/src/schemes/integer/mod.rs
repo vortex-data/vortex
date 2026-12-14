@@ -5,6 +5,7 @@
 
 mod affine;
 mod bitpacking;
+mod chunk_delta;
 mod delta;
 mod elias_fano;
 mod for_;
@@ -20,6 +21,7 @@ mod pco;
 pub use affine::AffineScheme;
 pub(crate) use bitpacking::BITPACKING_V1;
 pub use bitpacking::BitPackingScheme;
+pub use chunk_delta::ChunkDeltaScheme;
 pub use delta::DeltaScheme;
 pub use elias_fano::EliasFanoScheme;
 pub(crate) use for_::FOR_V1;

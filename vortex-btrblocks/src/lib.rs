@@ -113,3 +113,5 @@ static SESSION: std::sync::LazyLock<vortex_session::VortexSession> =
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod affine_vs_chunk_delta;
