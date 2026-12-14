@@ -991,11 +991,11 @@ mod tests {
         .into_array();
 
         let detached = compact_and_detach(fsl.clone(), &mut ctx)?;
-        let detached_items = detached
-            .as_::<FixedSizeList>()
+        let detached_fsl = detached.as_::<FixedSizeList>();
+        let detached_structs = detached_fsl
             .elements()
-            .as_::<vortex_array::arrays::Struct>()
-            .unmasked_field(0);
+            .as_::<vortex_array::arrays::Struct>();
+        let detached_items = detached_structs.unmasked_field(0);
         assert_eq!(
             detached_items.as_::<ListView>().elements().len(),
             list_len as usize
