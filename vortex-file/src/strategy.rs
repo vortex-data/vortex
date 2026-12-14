@@ -280,7 +280,7 @@ impl WriteStrategyBuilder {
         let probe_compressor = if let Some(probe_compressor) = self.probe_compressor {
             probe_compressor
         } else {
-            full_compressor
+            Arc::clone(&full_compressor)
         };
         let dict = DictStrategy::new(
             codes,
@@ -323,7 +323,8 @@ impl WriteStrategyBuilder {
 
         // 0.1. write a column with one value in all rows as one constant chunk, without the
         // repartition steps that follow
-        let constant = ConstantStrategy::new(repartition, Arc::clone(&flat));
+        let constant =
+            ConstantStrategy::new(repartition, Arc::clone(&flat)).with_compressor(full_compressor);
 
         // 0. start with splitting columns
         let validity_strategy = CollectStrategy::new(compress_then_flat.clone());

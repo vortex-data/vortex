@@ -11,17 +11,38 @@ use futures::stream;
 use smallvec::SmallVec;
 use vortex_aggregates::is_constant::is_constant;
 use vortex_aggregates::is_constant::supports_is_constant;
+use vortex_array::ArrayRef;
+use vortex_array::Canonical;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::definedness::Definedness;
+use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
+use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::DictArray;
+use vortex_array::arrays::FixedSizeListArray;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::StructArray;
+use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
+use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
+use vortex_array::arrays::listview::ListViewRebuildMode;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
 use vortex_array::scalar::Scalar;
+use vortex_array::validity::Validity;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure_eq;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
+use crate::layouts::compressed::CompressorPlugin;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequenceId;
@@ -37,9 +58,10 @@ use crate::sequence::SequentialStreamExt;
 /// segments and zone maps that have no use.
 ///
 /// This strategy reads chunks while they all hold the same value. If the stream ends in this
-/// state, it writes one [`ConstantArray`] with the `constant` strategy. If a chunk holds a
-/// different value, it gives the stream to the `child` strategy. The rows read until then go first,
-/// as one [`ConstantArray`].
+/// state, it writes one chunk with the `constant` strategy: a [`ConstantArray`] for non-nested or
+/// null values, or a [`DictArray`] with constant `0u64` codes wrapping one (optionally compressed)
+/// row for valid nested values. If a chunk holds a different value, it gives the stream to the
+/// `child` strategy, with the constant prefix first.
 ///
 /// While it reads, the strategy keeps only the sequence ID of the most recent chunk. It drops the
 /// earlier IDs, so that other columns can continue to write their segments.
@@ -47,6 +69,7 @@ use crate::sequence::SequentialStreamExt;
 pub struct ConstantStrategy {
     child: Arc<dyn LayoutStrategy>,
     constant: Arc<dyn LayoutStrategy>,
+    compressor: Option<Arc<dyn CompressorPlugin>>,
 }
 
 impl ConstantStrategy {
@@ -56,15 +79,274 @@ impl ConstantStrategy {
         Self {
             child: Arc::new(child),
             constant: Arc::new(constant),
+            compressor: None,
         }
     }
+
+    /// Compress a constant nested column's single repeated row with `compressor` before passing it
+    /// to the `constant` strategy.
+    pub fn with_compressor<C: CompressorPlugin>(mut self, compressor: C) -> Self {
+        self.compressor = Some(Arc::new(compressor));
+        self
+    }
+}
+
+/// The repeated value of a constant run.
+enum ConstantValue {
+    /// A non-nested constant scalar value.
+    Scalar(Scalar),
+    /// An all-null nested value of the given data type.
+    NullNested(DType),
+    /// A valid, compacted single-row nested array (`row.len() == 1`, row 0 is valid).
+    NestedRow(ArrayRef),
+}
+
+impl ConstantValue {
+    fn from_chunk(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+        if !chunk.dtype().is_nested() {
+            let scalar = match chunk.as_constant() {
+                Some(scalar) => scalar.clone(),
+                None => chunk.execute_scalar(0, ctx)?,
+            };
+
+            return Ok(Self::Scalar(scalar));
+        }
+
+        if !chunk.is_valid(0, ctx)? {
+            return Ok(Self::NullNested(chunk.dtype().clone()));
+        }
+
+        // Compact and detach row 0's buffers so the first input chunk's backing allocations are
+        // not pinned while streaming.
+        let row = compact_and_detach(chunk.slice(0..1)?, ctx)?;
+
+        Ok(Self::NestedRow(row))
+    }
+
+    fn matches(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        match self {
+            Self::Scalar(scalar) => {
+                let other = match chunk.as_constant() {
+                    Some(other) => other.clone(),
+                    None => chunk.execute_scalar(0, ctx)?,
+                };
+
+                Ok(*scalar == other)
+            }
+            Self::NullNested(_) => Ok(!chunk.is_valid(0, ctx)?),
+            Self::NestedRow(row) => {
+                if !chunk.is_valid(0, ctx)? {
+                    return Ok(false);
+                }
+
+                all_non_distinct(row, &chunk.slice(0..1)?, ctx)
+            }
+        }
+    }
+
+    fn repeat(
+        self,
+        len: usize,
+        compressor: Option<&dyn CompressorPlugin>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        debug_assert!(len > 0);
+
+        let row = match self {
+            Self::Scalar(scalar) => return Ok(ConstantArray::new(scalar, len).into_array()),
+            Self::NullNested(dtype) => {
+                return Ok(ConstantArray::new(Scalar::null(dtype), len).into_array());
+            }
+            Self::NestedRow(row) => row,
+        };
+
+        let row = match compressor {
+            Some(compressor) => compress_single_row(row, compressor, ctx)?,
+            None => row,
+        };
+
+        if len == 1 {
+            return Ok(row);
+        }
+
+        if let Some(constant) = row.as_constant() {
+            return Ok(ConstantArray::new(constant.clone(), len).into_array());
+        }
+
+        let codes =
+            ConstantArray::new(Scalar::primitive(0u64, Nullability::NonNullable), len).into_array();
+        Ok(DictArray::try_new(codes, row)?.into_array())
+    }
+}
+
+/// Recursively canonicalizes, compacts, and copies host buffers into fresh allocations so a
+/// retained representative does not pin the first input chunk's backing buffers.
+///
+/// All-invalid subtrees collapse to a null [`ConstantArray`] before canonicalizing, and partially
+/// valid `Struct` and `FixedSizeList` parents filter out hidden child entries before recursing, so
+/// lazy expressions under null slots are not evaluated.
+fn compact_and_detach(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    compact_and_detach_inner(array, true, ctx)
+}
+
+fn compact_and_detach_inner(
+    array: ArrayRef,
+    mask_hidden_children: bool,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if !array.is_empty() && array.dtype().is_nullable() && array.all_invalid(ctx)? {
+        return Ok(
+            ConstantArray::new(Scalar::null(array.dtype().clone()), array.len()).into_array(),
+        );
+    }
+
+    let canonical = match array.execute::<Canonical>(ctx)? {
+        // `MakeExactWithEmptyNulls` trims leading and trailing excess even on sliced views that
+        // are already zero-copy-to-list, drops interior gaps, and empties elements under nulls.
+        Canonical::List(list_view) => list_view
+            .rebuild(ListViewRebuildMode::MakeExactWithEmptyNulls, ctx)?
+            .into_array(),
+        // `MapArray` stores its entries as a `ListView` slot; recursing below rebuilds it with
+        // `MakeExactWithEmptyNulls`.
+        Canonical::Map(map) => map.into_array(),
+        Canonical::Struct(struct_array) if mask_hidden_children => {
+            let validity = struct_array.struct_validity();
+            let valid = validity.execute_mask(struct_array.len(), ctx)?;
+            if !valid.all_true() {
+                let fields = struct_array
+                    .iter_unmasked_fields()
+                    .map(|field| compact_and_detach_defined(field.clone(), &valid, ctx))
+                    .collect::<VortexResult<Vec<_>>>()?;
+                let validity = detach_validity(&validity, ctx)?;
+                return Ok(StructArray::try_new_with_dtype(
+                    fields,
+                    struct_array.struct_fields().clone(),
+                    struct_array.len(),
+                    validity,
+                )?
+                .into_array());
+            }
+            struct_array.into_array()
+        }
+        Canonical::FixedSizeList(fsl_array) if mask_hidden_children => {
+            let validity = fsl_array.validity()?;
+            let valid = validity.execute_mask(fsl_array.len(), ctx)?;
+            if !valid.all_true() {
+                let list_size = fsl_array.list_size();
+                let elements = if list_size == 0 {
+                    compact_and_detach_inner(fsl_array.elements().clone(), false, ctx)?
+                } else {
+                    let elem_valid = expand_mask(&valid, list_size as usize);
+                    compact_and_detach_defined(fsl_array.elements().clone(), &elem_valid, ctx)?
+                };
+                let validity = detach_validity(&validity, ctx)?;
+                return Ok(FixedSizeListArray::try_new(
+                    elements,
+                    list_size,
+                    validity,
+                    fsl_array.len(),
+                )?
+                .into_array());
+            }
+            fsl_array.into_array()
+        }
+        other => other.compact(ctx)?.into_array(),
+    };
+    let slots = canonical
+        .slots()
+        .iter()
+        .map(|slot| {
+            slot.as_ref()
+                .map(|child| compact_and_detach_inner(child.clone(), mask_hidden_children, ctx))
+                .transpose()
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+
+    let buffers = canonical
+        .buffer_handles()
+        .into_iter()
+        .map(|handle| {
+            let alignment = handle.alignment();
+            let host = handle.try_into_host_sync()?;
+            Ok(BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+                host.as_slice(),
+                alignment,
+            )))
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+
+    // SAFETY: Each child slot is logically equivalent after compaction and detachment, and each
+    // replacement buffer holds identical bytes and alignment to the original.
+    unsafe { canonical.with_slots(slots.into())?.with_buffers(buffers) }
+}
+
+/// Evaluates and detaches only `defined` positions of `child`, then scatters them back to
+/// `defined.len()` by filling undefined positions with the first valid value so the child's
+/// physical dtype (including `NonNullable`) is preserved.
+fn compact_and_detach_defined(
+    child: ArrayRef,
+    defined: &Mask,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let filtered = child.filter(defined.clone())?;
+    let detached = compact_and_detach_inner(filtered, true, ctx)?;
+    let mut next_valid = 0u64;
+    let indices = PrimitiveArray::from_iter((0..defined.len()).map(|i| {
+        if defined.value(i) {
+            let idx = next_valid;
+            next_valid += 1;
+            idx
+        } else {
+            0
+        }
+    }))
+    .into_array();
+    let restored = detached.take(indices)?;
+    compact_and_detach_inner(restored, false, ctx)
+}
+
+fn detach_validity(validity: &Validity, ctx: &mut ExecutionCtx) -> VortexResult<Validity> {
+    match validity {
+        Validity::Array(array) => Ok(Validity::Array(compact_and_detach_inner(
+            array.clone(),
+            false,
+            ctx,
+        )?)),
+        other => Ok(other.clone()),
+    }
+}
+
+fn expand_mask(mask: &Mask, factor: usize) -> Mask {
+    Mask::from_iter((0..mask.len()).flat_map(|i| std::iter::repeat_n(mask.value(i), factor)))
+}
+
+/// Compresses a single nested row with `compressor` and checks that dtype and length are
+/// preserved.
+fn compress_single_row(
+    row: ArrayRef,
+    compressor: &dyn CompressorPlugin,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let compressed = compressor.compress_chunk(&row, ctx)?;
+    vortex_ensure_eq!(
+        compressed.dtype(),
+        row.dtype(),
+        "Compression changed the data type."
+    );
+    vortex_ensure_eq!(
+        compressed.len(),
+        row.len(),
+        "Compression changed the number of values."
+    );
+
+    Ok(compressed)
 }
 
 /// The rows read so far, which all hold the same value.
 struct ConstantRun {
     /// The sequence ID of the most recent chunk in the run.
     sequence_id: SequenceId,
-    scalar: Scalar,
+    value: ConstantValue,
     defined: SmallVec<[Definedness; 1]>,
 }
 
@@ -80,14 +362,40 @@ impl ConstantRun {
         }
     }
 
-    fn into_item(self) -> VortexResult<SequentialChunk> {
+    fn into_item(
+        self,
+        compressor: Option<&dyn CompressorPlugin>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<SequentialChunk> {
         let defined = match self.defined.as_slice() {
             [defined] => defined.clone(),
             _ => Definedness::concat(self.defined.iter())?,
         };
-        let array = ConstantArray::new(self.scalar, defined.len()).into_array();
+        let array = self.value.repeat(defined.len(), compressor, ctx)?;
         SequentialChunk::try_new(self.sequence_id, array, defined)
     }
+}
+
+/// Returns the payload bytes of `chunk` without triggering Protobuf serialization on nested
+/// [`Constant`] scalars.
+fn input_buffer_bytes(chunk: &ArrayRef) -> u64 {
+    chunk
+        .depth_first_traversal()
+        .map(|node| {
+            if node.is::<Constant>() {
+                if node.dtype().is_nested() {
+                    0
+                } else {
+                    node.nbytes()
+                }
+            } else {
+                node.buffer_handles()
+                    .iter()
+                    .map(|buf| buf.len() as u64)
+                    .sum::<u64>()
+            }
+        })
+        .sum()
 }
 
 #[async_trait]
@@ -126,22 +434,20 @@ impl LayoutStrategy for ConstantStrategy {
                 break;
             }
 
-            let scalar = match chunk.as_constant() {
-                Some(scalar) => scalar.clone(),
-                None => chunk.execute_scalar(0, &mut exec_ctx)?,
-            };
-
             match run.as_mut() {
                 None => {
-                    ctx.backpressure().record_constant(chunk.nbytes());
+                    let value = ConstantValue::from_chunk(&chunk, &mut exec_ctx)?;
+                    ctx.backpressure()
+                        .record_constant(input_buffer_bytes(&chunk));
                     run = Some(ConstantRun {
                         sequence_id,
-                        scalar,
+                        value,
                         defined: SmallVec::from_buf([defined]),
                     });
                 }
-                Some(current) if current.scalar == scalar => {
-                    ctx.backpressure().record_constant(chunk.nbytes());
+                Some(current) if current.value.matches(&chunk, &mut exec_ctx)? => {
+                    ctx.backpressure()
+                        .record_constant(input_buffer_bytes(&chunk));
                     // Replacing the sequence ID drops the earlier one.
                     current.extend(sequence_id, defined);
                 }
@@ -161,8 +467,9 @@ impl LayoutStrategy for ConstantStrategy {
                     .await;
             };
 
+            let item = run.into_item(self.compressor.as_deref(), &mut exec_ctx);
             let constant_stream =
-                SequentialStreamAdapter::new(dtype, stream::iter([run.into_item()])).sendable();
+                SequentialStreamAdapter::new(dtype, stream::iter([item])).sendable();
 
             return self
                 .constant
@@ -173,7 +480,7 @@ impl LayoutStrategy for ConstantStrategy {
         // The column is not constant. The child gets the rows read so far, then the rest of the
         // stream.
         let prefix = run
-            .map(ConstantRun::into_item)
+            .map(|run| run.into_item(None, &mut exec_ctx))
             .into_iter()
             .chain([SequentialChunk::try_new(sequence_id, chunk, defined)]);
         let replayed =
@@ -195,13 +502,21 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::Dict;
     use vortex_array::arrays::FixedSizeBinaryArray;
+    use vortex_array::arrays::FixedSizeList;
     use vortex_array::arrays::FixedSizeListArray;
+    use vortex_array::arrays::ListView;
+    use vortex_array::arrays::ListViewArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
+    use vortex_array::arrays::listview::ListViewArraySlotsExt;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::NonNullable;
     use vortex_array::dtype::Nullability::Nullable;
@@ -231,9 +546,10 @@ mod tests {
     #[test]
     fn constant_run_preserves_definedness_across_chunks() -> VortexResult<()> {
         let mut sequence = SequenceId::root();
+        let mut exec_ctx = SESSION.create_execution_ctx();
         let mut run = ConstantRun {
             sequence_id: sequence.advance(),
-            scalar: Scalar::from(42i64),
+            value: ConstantValue::Scalar(Scalar::from(42i64)),
             defined: SmallVec::from_buf([Definedness::new_true(2)]),
         };
         run.extend(sequence.advance(), Definedness::new_true(1));
@@ -250,7 +566,7 @@ mod tests {
             Definedness::try_new(Mask::new_true(2), Mask::from_iter([true, false]))?,
         );
 
-        let (_, array, defined) = run.into_item()?.into_parts();
+        let (_, array, defined) = run.into_item(None, &mut exec_ctx)?.into_parts();
         assert_eq!(array.len(), 8);
         assert_eq!(
             defined,
@@ -452,6 +768,119 @@ mod tests {
         assert!(layout.is::<Chunked>());
         assert_eq!(layout.dtype(), &dtype);
         assert_eq!(layout.row_count(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn constant_value_nested_row_matches_and_repeats() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let make_fsl = |vals: [u32; 2], validity: Validity| -> VortexResult<ArrayRef> {
+            let elements = PrimitiveArray::from_iter([vals[0], vals[1], vals[0], vals[1]]);
+            Ok(FixedSizeListArray::try_new(elements.into_array(), 2, validity, 2)?.into_array())
+        };
+
+        let chunk = make_fsl([1, 2], Validity::AllValid)?;
+        let same = make_fsl([1, 2], Validity::AllValid)?;
+        let different = make_fsl([1, 3], Validity::AllValid)?;
+        let null_chunk = make_fsl([1, 2], Validity::AllInvalid)?;
+
+        let value = ConstantValue::from_chunk(&chunk, &mut ctx)?;
+        assert!(matches!(value, ConstantValue::NestedRow(_)));
+        if let ConstantValue::NestedRow(row) = &value {
+            let chunk_ptr = chunk.as_::<FixedSizeList>().elements().buffer_handles()[0]
+                .as_host()
+                .as_ptr();
+            let row_ptr = row.as_::<FixedSizeList>().elements().buffer_handles()[0]
+                .as_host()
+                .as_ptr();
+            assert_ne!(row_ptr, chunk_ptr);
+        }
+        assert!(value.matches(&same, &mut ctx)?);
+        assert!(!value.matches(&different, &mut ctx)?);
+        assert!(!value.matches(&null_chunk, &mut ctx)?);
+
+        let repeated = value.repeat(5, None, &mut ctx)?;
+        assert!(repeated.is::<Dict>());
+        assert_eq!(repeated.len(), 5);
+
+        let single = ConstantValue::from_chunk(&chunk, &mut ctx)?.repeat(1, None, &mut ctx)?;
+        assert!(!single.is::<Dict>());
+        assert_eq!(single.len(), 1);
+
+        let null_value = ConstantValue::from_chunk(&null_chunk, &mut ctx)?;
+        assert!(matches!(null_value, ConstantValue::NullNested(_)));
+        assert!(null_value.matches(&null_chunk, &mut ctx)?);
+        assert!(!null_value.matches(&chunk, &mut ctx)?);
+
+        let repeated_null = null_value.repeat(4, None, &mut ctx)?;
+        assert!(repeated_null.is::<Constant>());
+        assert_eq!(repeated_null.len(), 4);
+
+        let empty_elements = FixedSizeListArray::try_new(
+            PrimitiveArray::empty::<u32>(NonNullable).into_array(),
+            0,
+            Validity::AllValid,
+            2,
+        )?
+        .into_array();
+        assert!(matches!(
+            ConstantValue::from_chunk(&empty_elements, &mut ctx)?,
+            ConstantValue::NestedRow(_)
+        ));
+
+        let constant_bytes =
+            ConstantArray::new(Scalar::binary(vec![7u8; 256], NonNullable), 10).into_array();
+        assert_eq!(input_buffer_bytes(&constant_bytes), constant_bytes.nbytes());
+        assert_eq!(input_buffer_bytes(&repeated_null), 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn compact_and_detach_trims_sliced_packed_list_view() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let num_lists = 1_000u32;
+        let elements = PrimitiveArray::from_iter(vec![7u32; num_lists as usize]).into_array();
+        let offsets = PrimitiveArray::from_iter(0..num_lists).into_array();
+        let sizes = PrimitiveArray::from_iter(vec![1u32; num_lists as usize]).into_array();
+        let packed =
+            ListViewArray::try_new(elements, offsets, sizes, Validity::NonNullable, &mut ctx)?
+                .rebuild(ListViewRebuildMode::MakeZeroCopyToList, &mut ctx)?;
+        assert!(packed.is_zero_copy_to_list());
+
+        let sliced = packed.into_array().slice(0..1)?;
+        let detached = compact_and_detach(sliced.clone(), &mut ctx)?;
+        assert_eq!(detached.as_::<ListView>().elements().len(), 1);
+        assert_arrays_eq!(detached, sliced, &mut ctx);
+
+        Ok(())
+    }
+
+    #[test]
+    fn compact_and_detach_skips_lazy_cast_under_null_struct_in_fsl() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let lazy_field = PrimitiveArray::from_iter([1i64, 1000i64])
+            .into_array()
+            .cast(DType::Primitive(PType::I8, NonNullable))?;
+        let struct_validity = Validity::Array(BoolArray::from_iter([true, false]).into_array());
+        let structs =
+            StructArray::try_new(["x"].into(), vec![lazy_field], 2, struct_validity)?.into_array();
+        let fsl = FixedSizeListArray::try_new(structs, 2, Validity::NonNullable, 1)?.into_array();
+
+        let detached = compact_and_detach(fsl, &mut ctx)?;
+
+        let expected_structs = StructArray::try_new(
+            ["x"].into(),
+            vec![PrimitiveArray::from_iter([1i8, 0i8]).into_array()],
+            2,
+            Validity::Array(BoolArray::from_iter([true, false]).into_array()),
+        )?
+        .into_array();
+        let expected = FixedSizeListArray::try_new(expected_structs, 2, Validity::NonNullable, 1)?
+            .into_array();
+        assert_eq!(detached.dtype(), expected.dtype());
+        assert_arrays_eq!(detached, expected, &mut ctx);
+
         Ok(())
     }
 }
