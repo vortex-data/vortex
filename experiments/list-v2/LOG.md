@@ -200,3 +200,54 @@ data from RAM over loopback HTTP and delays each request by a draw from
 about 27 ms up to 256 KiB, 32 ms at 1 MiB, 91 ms at 8 MiB; p99 62 to 357 ms). The manifest it
 writes has the GET count, bytes read and peak in-flight requests for the whole command.
 PolarSignals gained `remote-data-dir` support so it can run against it.
+
+## E1: three-way baseline (owner: focus on DataFusion, V1 list vs V2 flat vs V2 list)
+
+`DATA=flat` copies are the same Parquet converted with `VORTEX_BENCH_LIST_LAYOUT=0` into
+`/data/bench-flat` (`VORTEX_BENCH_DATA_DIR`). V2 with the list layout fails today ("no pipeline
+implementation"), so the third column is still missing. Raw results: `results/e1-*`.
+Ratios are to V1 with the list layout; above 1 is slower.
+
+| Suite, storage              | V1 flat | V2 flat | GETs: V1 list / V1 flat / V2 flat |
+| --------------------------- | ------- | ------- | --------------------------------- |
+| PolarSignals SF 1, NVMe     | 0.98x   | 1.01x   |                                   |
+| StatPopGen SF 100, NVMe     | 1.48x   | 1.87x   |                                   |
+| listbench SF 10, NVMe (115) | 1.24x   | 1.19x   |                                   |
+| PolarSignals SF 1, sim S3   | 0.94x   | 0.91x   | 2075 / 420 / 394                  |
+| StatPopGen SF 100, sim S3   | 1.08x   | 1.16x   | 2867 / 426 / 467                  |
+
+(S3 runs are 3 iterations with sampled latency, so single queries are noisy.)
+
+Findings:
+
+- **V1's list layout makes 5 to 7 times as many requests on S3** for the same bytes. It still
+  wins StatPopGen q03-q06, q09, q10 (1.2-1.6x) but loses PolarSignals q02, q10, q11 (0.4-0.6x
+  for V2 flat). Request count is the thing to fix, which is what an element index is for.
+- **StatPopGen on NVMe needs the list layout**: every query that reads elements is 1.4-2.0x
+  slower without it, on V1 and V2 alike.
+- **PolarSignals on NVMe**: V2 flat is 20-25% faster on the nine queries that project no list
+  and 1.5-3.3x slower on the four that do (q00, q01, q03, q08).
+- **listbench, NVMe** (`lb.py` prints the table-by-shape grid):
+  - Scattered rows (shapes 3, 4, 5, 7) of short lists: V2 flat is 0.44-0.68x. V1's list layout
+    reads 0.1% of rows for about 70% of a full scan's cost. So V1 list is not the bar here; the
+    bar is the better of V1 list and V2 flat per shape.
+  - Full scans of wide or long elements favour the list layout: structs 1.38x, events 1.35x,
+    vectors 1.84x for V2 flat.
+  - A contiguous 1% of nested data is V2 flat's worst case: structs 6.2x, events 2.2x, deep 1.8x.
+  - `LIMIT 10`: V2 flat is 2-67x slower (it reads a whole chunk; V1 takes about 1 ms).
+  - `array_length(v) > 50`: 10x (vectors) and 8.7x (structs) slower on V2 flat: lengths need
+    elements there.
+  - `SUM(array_length(v))` costs V1 list the same as a full scan, so lengths-only is not
+    pushed down for that shape even on V1.
+  - StatPopGen q01 (`array_length ... LIMIT 1`) is 7.8x slower on V2 flat on NVMe.
+- PolarSignals q03 against Lance (0.53x of V1 list on NVMe): q03 costs Vortex what q01 does,
+  and Lance what q02 does, so the regex on `labels.comm` is most likely evaluated above the
+  Vortex scan. Not confirmed with a plan yet.
+
+Cross-engine runs (`engines.sh`; DataFusion+Parquet/Lance, DuckDB+Parquet/native) are parked at
+the owner's request; partial results are in `/data/results/e0-*`. NVMe geomeans against V1 list:
+PolarSignals Parquet 5.31x, Lance 3.22x; StatPopGen Parquet 2.04x, DuckDB+Parquet 11.9x,
+DuckDB native 21.5x. PolarSignals SQL uses `arrow_cast`, so it does not run on DuckDB;
+`lance-bench` lacks `list_sum` and lambdas. Needs `PROTOC=/data/tools/protoc/bin/protoc`,
+`BINDGEN_EXTRA_CLANG_ARGS=-I/usr/lib/gcc/aarch64-linux-gnu/15/include` to build and
+`/data/tools/duckdb` on `PATH` to generate DuckDB data.

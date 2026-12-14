@@ -6,6 +6,9 @@
 #
 #   bench.sh <label> <suite> <nvme|s3> <v1|v2> [datafusion-bench arguments...]
 #
+# DATA=flat reads the copies written without the list layout (VORTEX_BENCH_LIST_LAYOUT=0 into
+# /data/bench-flat); the default, DATA=list, reads vortex-bench/data.
+#
 # Results go to $OUT (default /data/results) as <label>-<suite>-<storage>-<scan>.jsonl. On s3 the
 # data is served by the latency simulator from RAM with the profile learned from CI's S3 traces,
 # and a manifest with the GET count and bytes read is written beside the results.
@@ -15,7 +18,9 @@ shift 4
 root=$(cd "$(dirname "$0")/../.." && pwd)
 bin=${CARGO_TARGET_DIR:-$root/target}/release_debug
 out=${OUT:-/data/results}
-name=$label-$suite-$storage-$scan
+data=${DATA:-list}
+name=$label-$suite-$storage-$scan-$data
+if [ "$data" = flat ]; then export VORTEX_BENCH_DATA_DIR=/data/bench-flat; fi
 mkdir -p "$out"
 rm -f "$out/$name.jsonl" "$out/$name.manifest.json" "$out/$name.manifest.md"
 case $scan in v1) v1=true ;; v2) v1=false ;; *) echo "scan must be v1 or v2" >&2; exit 2 ;; esac
@@ -26,7 +31,7 @@ case $storage in
   nvme) "${cmd[@]}" ;;
   s3)
     python3 benchmarks/s3/run.py --profile "${PROFILE:-benchmarks/s3/profiles/ci-us-east-1-c8gd16.json}" \
-      --server "$bin/s3-simulate" --kind sql --data-root "vortex-bench/data/$suite" \
+      --server "$bin/s3-simulate" --kind sql --data-root "${S3_ROOT:-/data/s3root}/$data/$suite" \
       --output "$out/$name.manifest.json" -- "${cmd[@]}"
     ;;
   *) echo "storage must be nvme or s3" >&2; exit 2 ;;

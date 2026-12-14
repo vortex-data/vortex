@@ -118,6 +118,37 @@ impl ListBenchmark {
                 ),
             ));
         }
+        if table == Table::Events {
+            // One leaf under one list, a sibling list, and a leaf under three lists.
+            queries.push((
+                40,
+                format!("SELECT SUM(ts) FROM (SELECT unnest(v)['ts'] AS ts FROM {name})"),
+            ));
+            // Each unnest is its own subquery: DuckDB rejects nested unnest calls.
+            queries.push((
+                41,
+                format!(
+                    "SELECT tag, COUNT(*) FROM (SELECT unnest(tags) AS tag FROM \
+                     (SELECT unnest(v)['tags'] AS tags FROM {name} WHERE k < 100)) GROUP BY tag"
+                ),
+            ));
+            queries.push((
+                42,
+                format!(
+                    "SELECT SUM(score) FROM (SELECT unnest(scores) AS score FROM \
+                     (SELECT unnest(children)['scores'] AS scores FROM \
+                     (SELECT unnest(v)['children'] AS children FROM {name} \
+                     WHERE pos >= 0.50 AND pos < 0.60)))"
+                ),
+            ));
+            queries.push((
+                43,
+                format!(
+                    "SELECT SUM(x) FROM (SELECT unnest(v)['point']['x'] AS x FROM {name} \
+                     WHERE k < 100)"
+                ),
+            ));
+        }
         if matches!(table, Table::Short | Table::Strings) {
             queries.push((
                 32,

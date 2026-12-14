@@ -130,8 +130,12 @@ pub fn bench_dir() -> PathBuf {
     workspace_root().join("vortex-bench")
 }
 
+/// The directory holding benchmark data: `VORTEX_BENCH_DATA_DIR`, or `vortex-bench/data`.
 pub fn data_dir() -> PathBuf {
-    bench_dir().join("data")
+    match std::env::var_os("VORTEX_BENCH_DATA_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => bench_dir().join("data"),
+    }
 }
 
 /// Find the workspace's root by looking for Cargo's lock file

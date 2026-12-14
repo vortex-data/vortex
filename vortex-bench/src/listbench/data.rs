@@ -66,11 +66,14 @@ pub enum Table {
     Sparse,
     /// `list<list<list<i32>>>`.
     Deep,
+    /// `list<struct>` whose struct holds a struct, a `list<utf8>` and a `list<struct>` that
+    /// itself holds a `list<f32>`: sibling lists and lists under structs under lists.
+    Events,
 }
 
 impl Table {
     /// Every table, in the order their queries are numbered.
-    pub const ALL: [Table; 8] = [
+    pub const ALL: [Table; 9] = [
         Table::Short,
         Table::FixedLong,
         Table::Vectors,
@@ -79,6 +82,7 @@ impl Table {
         Table::Strings,
         Table::Sparse,
         Table::Deep,
+        Table::Events,
     ];
 
     /// The table's name in SQL and on disk.
@@ -92,6 +96,7 @@ impl Table {
             Table::Strings => "strings",
             Table::Sparse => "sparse",
             Table::Deep => "deep",
+            Table::Events => "events",
         }
     }
 
@@ -106,6 +111,7 @@ impl Table {
             Table::Strings => 5_000_000,
             Table::Sparse => 10_000_000,
             Table::Deep => 500_000,
+            Table::Events => 300_000,
         }
     }
 
@@ -114,7 +120,7 @@ impl Table {
         match self {
             Table::FixedLong => 512,
             Table::Vectors => 2_048,
-            Table::Structs | Table::Deep => 8_192,
+            Table::Structs | Table::Deep | Table::Events => 8_192,
             Table::Short | Table::HeavyTail | Table::Strings | Table::Sparse => 65_536,
         }
     }
@@ -136,6 +142,7 @@ impl Table {
             Table::Strings => list_of(DataType::Utf8),
             Table::Structs => list_of(DataType::Struct(frame_fields())),
             Table::Deep => list_of(list_of(list_of(DataType::Int32))),
+            Table::Events => list_of(DataType::Struct(event_fields())),
         }
     }
 
@@ -173,6 +180,32 @@ fn frame_fields() -> Fields {
         Field::new("name", DataType::Utf8, true),
         Field::new("weight", DataType::Float64, true),
         Field::new("attrs", list_of(DataType::Struct(attr_fields())), true),
+    ]
+    .into()
+}
+
+fn point_fields() -> Fields {
+    vec![
+        Field::new("x", DataType::Float64, true),
+        Field::new("y", DataType::Float64, true),
+    ]
+    .into()
+}
+
+fn child_fields() -> Fields {
+    vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("scores", list_of(DataType::Float32), true),
+    ]
+    .into()
+}
+
+fn event_fields() -> Fields {
+    vec![
+        Field::new("ts", DataType::Int64, true),
+        Field::new("point", DataType::Struct(point_fields()), true),
+        Field::new("tags", list_of(DataType::Utf8), true),
+        Field::new("children", list_of(DataType::Struct(child_fields())), true),
     ]
     .into()
 }
@@ -316,6 +349,61 @@ fn build_list(table: Table, rng: &mut StdRng, rows: usize) -> Result<ListArray> 
             let inner = list(&inner, Arc::new(values), None)?;
             let mid = list(&mid, Arc::new(inner), None)?;
             list(&outer, Arc::new(mid), None)
+        }
+        Table::Events => {
+            let lengths: Vec<usize> = (0..rows).map(|_| geometric(rng, 10.0, 100)).collect();
+            let events: usize = lengths.iter().sum();
+            let tag_lengths: Vec<usize> = (0..events).map(|_| geometric(rng, 3.0, 16)).collect();
+            let tags: usize = tag_lengths.iter().sum();
+            let child_lengths: Vec<usize> = (0..events).map(|_| geometric(rng, 4.0, 32)).collect();
+            let children: usize = child_lengths.iter().sum();
+            let score_lengths: Vec<usize> =
+                (0..children).map(|_| geometric(rng, 4.0, 32)).collect();
+            let scores: usize = score_lengths.iter().sum();
+
+            let score_values = Float32Array::from_iter_values(
+                (0..scores).map(|_| rng.random_range(0.0f32..1.0)),
+            );
+            let child_values = StructArray::try_new(
+                child_fields(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(
+                        (0..children).map(|_| rng.random_range(0..100_000)),
+                    )),
+                    Arc::new(list(&score_lengths, Arc::new(score_values), None)?),
+                ],
+                None,
+            )?;
+            let tag_values = StringArray::from_iter_values(
+                (0..tags).map(|_| format!("tag_{}", rng.random_range(0..200))),
+            );
+            let points = StructArray::try_new(
+                point_fields(),
+                vec![
+                    Arc::new(Float64Array::from_iter_values(
+                        (0..events).map(|_| rng.random_range(-180.0..180.0)),
+                    )),
+                    Arc::new(Float64Array::from_iter_values(
+                        (0..events).map(|_| rng.random_range(-90.0..90.0)),
+                    )),
+                ],
+                None,
+            )?;
+            let mut ts = 0i64;
+            let values = StructArray::try_new(
+                event_fields(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values((0..events).map(|_| {
+                        ts += rng.random_range(1..1_000);
+                        ts
+                    }))),
+                    Arc::new(points),
+                    Arc::new(list(&tag_lengths, Arc::new(tag_values), None)?),
+                    Arc::new(list(&child_lengths, Arc::new(child_values), None)?),
+                ],
+                None,
+            )?;
+            list(&lengths, Arc::new(values), None)
         }
     }
 }

@@ -20,6 +20,10 @@ linearly: pass `--opt scale-factor=<f>`. `--opt tables=a,b` restricts the suite 
 | `strings`    | 5,000,000  | `list<utf8>`                          | about 5                                  |
 | `sparse`     | 10,000,000 | `list<i64>`, 60% null, 30% empty      | about 20 when not empty                  |
 | `deep`       | 500,000    | `list<list<list<i32>>>`               | about 4, 5 and 6 per level               |
+| `events`     | 300,000    | `list<struct>`, see below             | about 10                                 |
+
+An element of `events.v` is `{ts, point {x, y}, tags list<utf8>, children list<{id, scores
+list<f32>}>}`: two sibling lists under a struct under a list, one of them two more levels deep.
 
 ## Queries
 
@@ -39,6 +43,7 @@ A query's number is `100 * table index + shape`, with tables in the order above.
 | 20-21 | `SUM(LIST_SUM(v))`, over all rows and over 1% of them  | an aggregate over elements   |
 | 30-31 | `unnest(v)['name']`, `unnest(v)['weight']` (`structs`) | one field of the elements    |
 | 32    | `unnest(v)` grouped (`short`, `strings`)               | scattered rows, unnested     |
+| 40-43 | `ts`, `tags`, `children.scores`, `point.x` (`events`)  | one leaf of a nested element |
 
 The generator is deterministic: rows come in fixed batches, each from its own seed. Parquet uses
 Zstd level 3.

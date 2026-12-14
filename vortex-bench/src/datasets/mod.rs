@@ -233,6 +233,7 @@ impl BenchmarkDataset {
                 "strings",
                 "sparse",
                 "deep",
+                "events",
             ],
             BenchmarkDataset::Fineweb => &["fineweb"],
             BenchmarkDataset::GhArchive => &["events"],
