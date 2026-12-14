@@ -12,6 +12,7 @@ use vortex::error::vortex_err;
 /// A non owning view over a byte range.
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Default))]
 pub struct vx_view {
     /// NULL "ptr" requires len == 0
     pub ptr: *const c_char,
