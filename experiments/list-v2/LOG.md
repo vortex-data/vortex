@@ -126,6 +126,54 @@ Takeaways:
 answer. Research and baselines continue first; A stays relevant as the fallback for files without
 an index and as the exact refinement, and B as a no-format-change comparison point.
 
+## Design notes after the research (2026-12-14)
+
+- Recursive shredding already exists in the writer: the elements child goes back through the
+  table dispatcher, so `list<struct>` becomes a struct layout of per-field columns and
+  `list<list>` a nested list layout. Each list level is wrapped in `Zoned` and repartitioned in
+  its own row space.
+- With an index, `ListPack::compile` stays static and fits the pipeline engine as it is: bound
+  the element range of `(rows, mask)` from the index, compile offsets over `rows` (+1), validity
+  over `rows`, elements over the bound, and join them behind a `ListSource` that trims to the
+  exact offsets when they arrive. Nested levels bound through their own index, so depth adds no
+  round.
+- Index precision mostly buys IO, and IO granularity is the element segment. Decode of the
+  over-read can stay lazy if `ListSource` slices before anything canonicalizes. So a coarse index
+  may be enough; that is an experiment, not a given.
+- Stride choice: the old index sampled every 8,192nd *element*, so long lists made it large
+  (StatPopGen: 3.3 MB uncapped, footers +27–39%). A *row* stride (ClickHouse marks: the element
+  offset at every K-th row, i.e. `offsets[::K]`) is 98 entries per column at K=1,024 on StatPopGen
+  and 977 on PolarSignals, and is exact for scans cut on the same row grid. Its weakness is point
+  reads of long lists (one stride is 4.25M elements on StatPopGen `GT`).
+- Placement, given the owner's footer objection: an auxiliary child segment written at the file
+  tail is picked up by the footer's initial read (`collect_initial_segments` in
+  `vortex-file/src/open.rs`) at no extra round, without growing the footer flatbuffer, and falls
+  back to one read per file, kept in the `ValueCache`. That needs a "load once per file before
+  chunking" step, like the zone tables in `PrunePlanner`. Metadata placement is the simpler
+  first prototype; the engine side is the same.
+
 ## Experiments
 
-(none yet)
+### E0. V1 baseline on develop, NVMe (2026-12-14)
+
+`datafusion-bench <suite> --formats vortex --scan-v1 true -i 5`, commit `0220b015a` (develop
+`7ac47fdb3` plus this log), 32 partitions. Medians in ms. Raw: `results/base-v1-*.jsonl`.
+
+| PolarSignals (1M rows, 659 MB) | ms | StatPopGen SF100 (100k rows, 1.63 GB) | ms |
+|---|---|---|---|
+| q00 | 28.7 | q00 | 1.7 |
+| q01 | 68.7 | q01 | 3.8 |
+| q02 | 8.8 | q02 | 40.1 |
+| q03 | 69.0 | q03 | 90.7 |
+| q04 | 6.2 | q04 | 87.4 |
+| q05 | 7.2 | q05 | 40.5 |
+| q06 | 17.9 | q06 | 141.6 |
+| q07 | 5.7 | q07 | 195.7 |
+| q08 | 124.6 | q08 | 202.2 |
+| q09 | 4.7 | q09 | 111.7 |
+| q10 | 10.7 | q10 | 263.8 |
+| q11 | 10.7 | | |
+| q12 | 11.6 | | |
+
+V2 on the same files fails: "Plan vortex.plan.list_pack has no pipeline implementation".
+Compare runs with `experiments/list-v2/cmp.py base.jsonl cand.jsonl`.
