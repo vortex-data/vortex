@@ -42,6 +42,7 @@ use vortex::utils::aliases::hash_map::HashMap;
 
 use crate::spatialbench::SpatialBenchBenchmark;
 use crate::vortex_queries::VortexBenchmark;
+use crate::westermo::WestermoBenchmark;
 
 pub mod appian;
 pub mod benchmark;
@@ -73,6 +74,7 @@ pub mod utils;
 pub mod v3;
 pub mod vector_dataset;
 pub mod vortex_queries;
+pub mod westermo;
 
 pub use benchmark::Benchmark;
 pub use benchmark::TableSpec;
@@ -439,6 +441,7 @@ pub enum BenchmarkArg {
     Tsbs,
     #[clap(name = "vortex")]
     VortexQueries,
+    Westermo,
 }
 
 /// Default scale factor for TPC-related benchmarks
@@ -548,6 +551,7 @@ pub fn create_benchmark(b: BenchmarkArg, opts: &Opts) -> anyhow::Result<Box<dyn 
             Ok(Box::new(benchmark) as _)
         }
         BenchmarkArg::Tsbs => Ok(Box::new(TsbsBenchmark::new(opts.get(REMOTE_DATA_KEY))?)),
+        BenchmarkArg::Westermo => Ok(Box::new(WestermoBenchmark::new(opts.get(REMOTE_DATA_KEY))?)),
         BenchmarkArg::VortexQueries => {
             let mut benchmark = VortexBenchmark::new()?;
             if let Some(query) = opts.get("query") {
