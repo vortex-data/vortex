@@ -513,7 +513,7 @@ mod tests {
         escaped
     }
 
-    #[hegel::test(
+    #[vortex_hegel::test(
         test_cases = 25,
         print_blob = true,
         suppress_health_check = [HealthCheck::TooSlow]

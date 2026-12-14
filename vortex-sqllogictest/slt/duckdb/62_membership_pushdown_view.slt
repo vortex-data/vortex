@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 query I
-COPY (SELECT * FROM (VALUES (1), (2), (3), (4), (NULL)) t(number)) TO '${WORK_DIR}/members.vortex';
+COPY (SELECT * FROM (VALUES (1), (2), (3), (4), (NULL)) t(number))
+TO '${TMP_FILE}';
 ----
 5
 
 statement ok
-CREATE VIEW members AS SELECT * FROM '${WORK_DIR}/members.vortex';
+CREATE VIEW members AS SELECT * FROM '${TMP_FILE}';
 
 query I
 SELECT count(*) FROM members WHERE number IN (1, 3);

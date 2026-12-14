@@ -25,11 +25,23 @@ guarantee.",
 pub const UNSTABLE: EditionId = EditionId::new("unstable", 2026, 10, 0);
 
 /// The edition declaration that lets plugins add experimental formats to [`UNSTABLE`].
+///
+/// It also holds the Vortex-maintained formats whose wire contracts are still being settled.
 pub static DECLARATION: EditionDeclaration = EditionDeclaration {
     edition: Edition {
         id: UNSTABLE,
         immutable: false,
         min_library_version: None,
     },
-    added: &[EditionMember::dtype(&"vortex.duration")],
+    added: &[
+        EditionMember::array(&"vortex.fixed_size_binary"),
+        EditionMember::array(&"vortex.patched.bool"),
+        EditionMember::array(&"vortex.patched.float"),
+        EditionMember::array(&"vortex.patched.integer"),
+        EditionMember::array(&"vortex.pivco"),
+        EditionMember::dtype(&"vortex.duration"),
+        EditionMember::dtype(&"vortex.enum"),
+        EditionMember::layout(&"vortex.variant"),
+        EditionMember::layout(&"vortex.zoned.v2"),
+    ],
 };

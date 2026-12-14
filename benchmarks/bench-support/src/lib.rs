@@ -30,9 +30,8 @@ use syn::parse_macro_input;
 /// Spell it out in full rather than importing it: benchmark files are read a function at a
 /// time, and the path says where the behaviour comes from.
 ///
-/// This is for code that is written once and *compiled* differently per feature set: a
-/// shipped entry point that selects its kernel through `cfg(target_feature)`, or a scalar
-/// loop whose auto-vectorization depends on the build. A hand-written kernel for one
+/// Use this on a shipped entry point that dispatches at runtime or whose auto-vectorization
+/// depends on the build. A hand-written kernel for one
 /// instruction set extension is a different thing: it cannot run on the other legs, so it
 /// does not belong here. Keep those on `#[cfg(not(codspeed))]` for local A/B runs.
 #[proc_macro_attribute]

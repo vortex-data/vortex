@@ -3,8 +3,6 @@
 
 # NULL handling tests - derived from vortex-datafusion and vortex-duckdb tests
 
-include ./setup.slt.no
-
 # Create test data with NULL values
 query I
 COPY (SELECT * FROM (VALUES
@@ -13,36 +11,36 @@ COPY (SELECT * FROM (VALUES
     (NULL, 3),
     ('four', NULL),
     (NULL, NULL)
-) AS t(name, val)) TO '${WORK_DIR}/nulls.vortex';
+) AS t(name, val)) TO '${TMP_FILE}';
 ----
 5
 
 # Test IS NULL filter
 query I
-SELECT COUNT(*) FROM '${WORK_DIR}/nulls.vortex' WHERE name IS NULL;
+SELECT COUNT(*) FROM '${TMP_FILE}' WHERE name IS NULL;
 ----
 2
 
 # Test IS NOT NULL filter
 query I
-SELECT COUNT(*) FROM '${WORK_DIR}/nulls.vortex' WHERE name IS NOT NULL;
+SELECT COUNT(*) FROM '${TMP_FILE}' WHERE name IS NOT NULL;
 ----
 3
 
 # Test SUM with NULL values (should ignore NULLs)
 query I
-SELECT SUM(val) FROM '${WORK_DIR}/nulls.vortex';
+SELECT SUM(val) FROM '${TMP_FILE}';
 ----
 6
 
 # Test COUNT on nullable column (should count non-NULLs)
 query I
-SELECT COUNT(val) FROM '${WORK_DIR}/nulls.vortex';
+SELECT COUNT(val) FROM '${TMP_FILE}';
 ----
 3
 
 # Test COUNT(*) vs COUNT(column) with NULLs
 query II
-SELECT COUNT(*), COUNT(name) FROM '${WORK_DIR}/nulls.vortex';
+SELECT COUNT(*), COUNT(name) FROM '${TMP_FILE}';
 ----
 5 3

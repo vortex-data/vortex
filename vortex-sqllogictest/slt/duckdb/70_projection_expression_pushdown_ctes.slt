@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 # str has storage_index=1. This tests cases where column_index (i.e. 0 in
 # SELECT strlen(str)) is different from storage_index.
 statement ok
@@ -12,11 +10,11 @@ statement ok
 INSERT INTO pep_test VALUES (0, 'Hello', 0), (1, 'Hi', 1), (2, 'Hey', 2);
 
 statement ok
-COPY (SELECT * FROM pep_test) TO '${WORK_DIR}/pe-pushdown.vortex';
+COPY (SELECT * FROM pep_test) TO '${TMP_FILE}';
 
 # fn -> cte
 query I
-SELECT strlen(str) FROM (SELECT str FROM '${WORK_DIR}/pe-pushdown.vortex' ORDER BY str);
+SELECT strlen(str) FROM (SELECT str FROM '${TMP_FILE}' ORDER BY str);
 ----
 5
 3
@@ -24,7 +22,7 @@ SELECT strlen(str) FROM (SELECT str FROM '${WORK_DIR}/pe-pushdown.vortex' ORDER 
 
 # fn -> cte with fn -> cte
 query I
-WITH cte1 AS (SELECT str FROM '${WORK_DIR}/pe-pushdown.vortex' ORDER BY str),
+WITH cte1 AS (SELECT str FROM '${TMP_FILE}' ORDER BY str),
      cte2 AS (SELECT str, strlen(str) as l from cte1)
 SELECT strlen(str) FROM cte2;
 ----

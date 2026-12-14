@@ -10,6 +10,8 @@ use anyhow::Result;
 use geo_types::LineString;
 use geo_types::Polygon;
 use num_traits::AsPrimitive;
+use parking_lot::Mutex;
+use parking_lot::MutexGuard;
 use rstest::rstest;
 use tempfile::NamedTempFile;
 use vortex::array::IntoArray;
@@ -27,11 +29,13 @@ use vortex::buffer::buffer;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
 use vortex::encodings::fastlanes::RLEData;
+use vortex::extension::datetime::TimeUnit;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex::scalar::PValue;
 use vortex::scalar::Scalar;
+use vortex::temporal::arrays::TemporalArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::varbin::builder::VarBinBuilder;
@@ -42,6 +46,7 @@ use vortex_spatial::extension::SpatialMetadata;
 use vortex_spatial::extension::WellKnownBinary;
 use wkb::writer::WriteOptions;
 
+use super::load_spatial;
 use crate::RUNTIME;
 use crate::SESSION;
 use crate::cpp;
@@ -381,7 +386,7 @@ fn test_geometry() {
     });
 
     let conn = database_connection();
-    conn.query("INSTALL spatial; LOAD spatial;").unwrap();
+    load_spatial(&conn).unwrap();
     let file_path = file.path().to_string_lossy();
     let result = conn
         .query(&format!("SELECT SUM(ST_Area(geometry)) FROM '{file_path}'"))
@@ -556,8 +561,32 @@ fn query_i64_column(path: &str, query: &str) -> Result<Vec<i64>> {
     Ok(values)
 }
 
+struct ScanV2Guard {
+    previous: bool,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl ScanV2Guard {
+    fn acquire() -> Self {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let lock = LOCK.lock();
+        Self {
+            previous: crate::scan_v2(),
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for ScanV2Guard {
+    fn drop(&mut self) {
+        crate::set_scan_v2(self.previous);
+    }
+}
+
 #[rstest]
 #[case::filtered_count("SELECT count(*) FROM ? WHERE b < 100")]
+#[case::empty_count("SELECT count(*) FROM ? WHERE b > 5000")]
+#[case::constant_projection("SELECT 1::BIGINT FROM ? WHERE b = 42")]
 #[case::filtered_max("SELECT max(a) FROM ? WHERE b BETWEEN 300 AND 310")]
 #[case::filtered_projection("SELECT a FROM ? WHERE b = 42 ORDER BY a")]
 #[case::expression("SELECT a + b FROM ? WHERE a >= 50000 ORDER BY 1")]
@@ -581,12 +610,38 @@ fn test_vortex_scan_v2_matches_v1(#[case] query: &str) -> Result<()> {
     ));
     let path = file.path().to_string_lossy();
 
+    let _scan_v2 = ScanV2Guard::acquire();
     crate::set_scan_v2(false);
     let v1 = query_i64_column(&path, query)?;
     crate::set_scan_v2(true);
-    let v2 = query_i64_column(&path, query);
-    crate::set_scan_v2(false);
+    let v2 = query_i64_column(&path, query)?;
 
-    assert_eq!(v2?, v1);
+    assert_eq!(v2, v1);
+    Ok(())
+}
+
+#[test]
+fn test_vortex_scan_zoned_timestamp_filters() -> Result<()> {
+    // Rows 0..5000 at i seconds after 2020-01-01 10:00:00 UTC in America/New_York, with every
+    // row where i % 7 == 3 set to null.
+    let timestamps = PrimitiveArray::from_option_iter(
+        (0..5000i64).map(|i| (i % 7 != 3).then_some(1_577_872_800_000_000 + i * 1_000_000)),
+    );
+    let timestamps = TemporalArray::new_timestamp(
+        timestamps.into_array(),
+        TimeUnit::Microseconds,
+        Some("America/New_York".into()),
+    );
+    let file = RUNTIME.block_on(write_vortex_file(
+        [("t", timestamps.into_array())].into_iter(),
+    ));
+    let path = file.path().to_string_lossy();
+
+    let result = query_i64_column(
+        &path,
+        "SELECT count(*) FROM ? WHERE t >= TIMESTAMPTZ '2020-01-01 10:00:01+00'",
+    )?;
+    assert_eq!(result, vec![4285]);
+
     Ok(())
 }

@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 # aggregate over a scalar fn pushed into the scan
 
 statement ok
@@ -12,7 +10,7 @@ statement ok
 INSERT INTO t5 VALUES ('aa'), ('b');
 
 statement ok
-COPY t5 TO '${WORK_DIR}/c5.vortex';
+COPY t5 TO '${TMP_FILE}';
 
 query R
 SELECT avg(strlen(s)) FROM t5;
@@ -20,7 +18,7 @@ SELECT avg(strlen(s)) FROM t5;
 1.5
 
 query R
-SELECT avg(strlen(s)) FROM '${WORK_DIR}/c5.vortex';
+SELECT avg(strlen(s)) FROM '${TMP_FILE}';
 ----
 1.5
 
@@ -30,12 +28,12 @@ SELECT max(strlen(s)), count(strlen(s)) FROM t5;
 2 2
 
 query TT
-EXPLAIN SELECT max(strlen(s)), count(strlen(s)) FROM '${WORK_DIR}/c5.vortex';
+EXPLAIN SELECT max(strlen(s)), count(strlen(s)) FROM '${TMP_FILE}';
 ----
 <!REGEX>:.*Ungrouped Aggregate.*
 
 query II
-SELECT max(strlen(s)), count(strlen(s)) FROM '${WORK_DIR}/c5.vortex';
+SELECT max(strlen(s)), count(strlen(s)) FROM '${TMP_FILE}';
 ----
 2 2
 
@@ -45,6 +43,8 @@ SELECT sum(strlen(s)::INTEGER), min(strlen(s)::INTEGER), avg(strlen(s)::INTEGER)
 3 1 1.5
 
 query IIR
-SELECT sum(strlen(s)::INTEGER), min(strlen(s)::INTEGER), avg(strlen(s)::INTEGER) FROM '${WORK_DIR}/c5.vortex';
+SELECT sum(strlen(s)::INTEGER), min(strlen(s)::INTEGER),
+    avg(strlen(s)::INTEGER)
+FROM '${TMP_FILE}';
 ----
 3 1 1.5

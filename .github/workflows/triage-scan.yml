@@ -1,5 +1,5 @@
-# Lists the open issues and pull requests that involve an external contributor or the fuzzer, in
-# the run summary. It only reads from GitHub: nothing is posted, labelled or assigned.
+# Lists the open issues and pull requests that the triage bot tracks, in the run summary. It only
+# reads from GitHub: nothing is posted, labelled or assigned.
 
 name: Triage scan
 

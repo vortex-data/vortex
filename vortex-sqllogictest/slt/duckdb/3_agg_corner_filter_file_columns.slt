@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 # Filters on file_index and file_row_number
 statement ok
 COPY (SELECT * FROM (VALUES (1, 10), (2, 20)) t(k, v)) TO '${WORK_DIR}/aggregate-with-filter-0.vortex';

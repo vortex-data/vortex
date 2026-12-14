@@ -19,6 +19,7 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::matcher::Matcher;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
@@ -81,6 +82,15 @@ impl ScalarFnVTable for ListLength {
                 vortex_bail!("list_length() requires List or FixedSizeList, got {other}")
             }
         }
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [DType::List(..) | DType::FixedSizeList(..)])
     }
 
     fn execute(

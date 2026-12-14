@@ -13,6 +13,7 @@ use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
@@ -79,6 +80,15 @@ impl ScalarFnVTable for LowerBound {
             vortex_bail!("lower_bound() requires Utf8 arguments, got {min} and {max}");
         }
         Ok(DType::Utf8(Nullability::Nullable))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [DType::Utf8(_), DType::Utf8(_)])
     }
 
     fn execute(

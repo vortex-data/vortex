@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 query I
 SELECT (SELECT count(*) FROM read_vortex('${WORK_DIR}/none_*.vortex', allow_empty=true)) +
        (SELECT count(*) FROM read_vortex('${WORK_DIR}/none_*.vortex', allow_empty=true));
@@ -49,11 +47,10 @@ physical_plan ╭─ CTE ──────────────────�
 │ ~1 row                                │
 ╰───────────────────────────────────────╯
 
-query I
+query I rowsort
 SELECT sum(a)::BIGINT FROM '${WORK_DIR}/cse.vortex' WHERE a > 2 OR b < 5
 UNION ALL
-SELECT sum(a)::BIGINT FROM '${WORK_DIR}/cse.vortex' WHERE a > 2 OR b < 25
-ORDER BY 1;
+SELECT sum(a)::BIGINT FROM '${WORK_DIR}/cse.vortex' WHERE a > 2 OR b < 25;
 ----
 12
 15

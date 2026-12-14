@@ -6,17 +6,20 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Patched;
+use vortex_array::arrays::PatchedArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::patched::PatchedArraySlotsExt;
 use vortex_array::arrays::patched::PatchedSlots;
-use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::patches::Patches;
 use vortex_array::patches::PatchesParts;
+use vortex_array::scalar::Scalar;
+use vortex_array::stats::Stat;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 
 use crate::Child;
+use crate::Encoded;
 use crate::EncodedChildren;
 use crate::Scheme;
 
@@ -32,11 +35,12 @@ pub fn compress_patches(patches: Patches, ctx: &mut ExecutionCtx) -> VortexResul
 
     // Check if the values are constant.
     let values = patches.values();
-    let values = if values
-        .statistics()
-        .compute_is_constant(ctx)
-        .unwrap_or_default()
-    {
+    let is_constant = vortex_aggregates::compute_stat(values, Stat::IsConstant, ctx)
+        .ok()
+        .flatten()
+        .and_then(|value| value.as_bool().value())
+        .unwrap_or_default();
+    let values = if is_constant {
         ConstantArray::new(values.execute_scalar(0, ctx)?, values.len()).into_array()
     } else {
         values.clone()
@@ -81,16 +85,17 @@ pub(crate) enum KeptPatches {
         /// The offset of the patches into their first chunk.
         offset_within_chunk: Option<usize>,
     },
-    /// Patches in a [`Patched`] array that wraps the encoding, which `use_experimental_patches`
-    /// selects. The array holds a placeholder for the encoding until it is built.
+    /// Patches in a [`Patched`] array that wraps the encoding, which schemes select when the
+    /// session's editions allow the Patched IDs. The array holds a placeholder for the encoding
+    /// until it is built.
     Patched(ArrayRef),
 }
 
 impl KeptPatches {
     /// Returns the arrays of `patches` as kept children of `scheme`, numbered from `index`.
     ///
-    /// The patches go in a [`Patched`] array around the encoding when `use_experimental_patches`
-    /// is set, and inside the encoding otherwise. `array` is the input that `patches` patch.
+    /// The patches go in a [`Patched`] array around the encoding when `patched` is set, and inside
+    /// the encoding otherwise. `array` is the input that `patches` patch.
     ///
     /// # Errors
     ///
@@ -100,13 +105,14 @@ impl KeptPatches {
         index: usize,
         array: &ArrayRef,
         patches: Option<Patches>,
+        patched: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<(Self, Vec<Child>)> {
         let Some(patches) = patches else {
             return Ok((Self::None, Vec::new()));
         };
 
-        if use_experimental_patches() {
+        if patched {
             let patched = Patched::from_array_and_patches(array.clone(), &patches, ctx)?;
             let keep = vec![
                 Child::new(scheme, index, patched.lane_offsets().clone()),
@@ -120,7 +126,7 @@ impl KeptPatches {
     }
 
     /// Returns the arrays of `patches` as kept children of `scheme`, numbered from `index`, to be
-    /// stored inside the encoding whether or not `use_experimental_patches` is set.
+    /// stored inside the encoding even when its scheme produces [`Patched`] arrays.
     ///
     /// This is for patches of one of the encoding's children, such as ALP-RD's left parts, which a
     /// [`Patched`] array around the encoding cannot hold.
@@ -218,4 +224,42 @@ impl KeptPatches {
             }
         }
     }
+}
+
+/// Encodes `fill`, `len` times, with `patches` replacing some rows, as a [`Patched`] array around a
+/// constant: the `Patched` form of a Sparse array.
+///
+/// # Errors
+///
+/// Returns an error if `patches` do not patch an array of `len` rows of `fill`'s type.
+pub(crate) fn encode_patched_constant(
+    scheme: &dyn Scheme,
+    fill: Scalar,
+    len: usize,
+    patches: &Patches,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Encoded> {
+    let patched: PatchedArray =
+        Patched::from_array_and_patches(ConstantArray::new(fill, len).into_array(), patches, ctx)?;
+    let values = patched.patch_values().clone();
+    let indices = patched.patch_indices().clone();
+    let compress = vec![
+        Child::new(scheme, 0, values),
+        Child::new(scheme, 1, indices),
+    ];
+    let keep = vec![Child::new(scheme, 2, patched.lane_offsets().clone())];
+    Ok(Encoded::new(compress, keep, move |children, _| {
+        let [patch_values, patch_indices] = children.compressed()?;
+        let [lane_offsets] = children.kept()?;
+        let slots = PatchedSlots {
+            inner: patched.inner().clone(),
+            lane_offsets,
+            patch_indices,
+            patch_values,
+        }
+        .into_slots();
+        // SAFETY: the compressed children hold the same values as the slots they replace, and the
+        // array has no statistics yet.
+        unsafe { patched.into_array().with_slots(slots) }
+    }))
 }

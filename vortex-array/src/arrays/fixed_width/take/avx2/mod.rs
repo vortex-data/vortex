@@ -3,8 +3,7 @@
 
 //! An AVX2 implementation of take operation using gather instructions.
 //!
-//! Only enabled for x86_64 hosts and it is gated at runtime behind feature detection to
-//! ensure AVX2 instructions are available.
+//! The x86 and x86-64 take dispatcher checks for AVX2 before entering this kernel.
 
 #![cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 
@@ -12,16 +11,20 @@ mod gather;
 #[cfg(test)]
 mod tests;
 
-use std::arch::x86_64::__m256i;
-use std::arch::x86_64::_mm256_and_si256;
-use std::arch::x86_64::_mm256_movemask_epi8;
-use std::arch::x86_64::_mm256_set1_epi32;
+#[cfg(target_arch = "x86")]
+use std::arch::x86 as arch;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64 as arch;
 
 use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 
+use self::arch::__m256i;
+use self::arch::_mm256_and_si256;
+use self::arch::_mm256_movemask_epi8;
+use self::arch::_mm256_set1_epi32;
 use self::gather::Avx2Gather;
 use self::gather::GatherFn;
 use super::FixedWidthTakeValue;

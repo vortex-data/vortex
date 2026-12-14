@@ -103,20 +103,27 @@ jobs:
               ref: ${{ needs.prepare.outputs.sha }}
               fetch-depth: 0
 
+      # On Linux, the CI images include Rust, Zig and cargo-zigbuild.
       - parallel:
+          - uses: ./.github/actions/setup-prebuild
+            if: github.repository == 'vortex-data/vortex' && contains(matrix.target, 'linux')
+            with:
+              targets: ${{ matrix.target }}
+              enable-sccache: "true"
           - uses: ./.github/actions/setup-rust
+            if: github.repository != 'vortex-data/vortex' || !contains(matrix.target, 'linux')
             with:
               repo-token: ${{ secrets.GITHUB_TOKEN }}
               targets: ${{ matrix.target }}
-              enable-sccache: ${{ github.repository == 'vortex-data/vortex' && contains(matrix.target, 'linux') && 'true' || 'false' }}
+              enable-sccache: "false"
           - name: Setup Zig
-            if: contains(matrix.target, 'linux')
+            if: github.repository != 'vortex-data/vortex' && contains(matrix.target, 'linux')
             uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2.2.1
             with:
               version: 0.17.0
 
       - name: Install cargo-zigbuild
-        if: contains(matrix.target, 'linux')
+        if: github.repository != 'vortex-data/vortex' && contains(matrix.target, 'linux')
         uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
         with:
           tool: cargo-zigbuild

@@ -204,6 +204,12 @@ These CI checks are the ones most often missed when adding files rather than edi
 - Test observable properties and behavior rather than internal implementation details. Prefer
   property tests with `hegeltest` plus focused corner cases, and `.slt` tests over Rust unit tests
   when testing DuckDB or DataFusion SQL behavior.
+- Write Hegel property tests with `#[vortex_hegel::test(...)]`, never `#[hegel::test]`. It takes
+  the same arguments and multiplies `test_cases` (default 100) by `VORTEX_HEGEL_SCALE`, which
+  pull request CI leaves unset and the nightly run raises. Set `test_cases` to what a pull request
+  can afford; the nightly run supplies the volume. A crate that adds Hegel tests needs
+  `vortex-hegel = { workspace = true }` in its `[dev-dependencies]`, which also puts it in the
+  nightly run.
 - Keep test additions bounded: if a change adds more than 20 test cases or a parameterized test
   monomorphizes to more than 20 cases, justify it or reduce it.
 - Prefer test functions that return `VortexResult<()>` and use `?` instead of `unwrap`.
@@ -262,6 +268,19 @@ When summarizing work in chat, write valid Markdown that can be copied into GitH
 checks you ran and call out any checks you could not run. A chat summary is not a PR description:
 see [Pull Requests](#pull-requests).
 
+## Tracking Issues and Epics
+
+[Epics](.github/ISSUE_TEMPLATE/epic.md) group
+[tracking issues](.github/ISSUE_TEMPLATE/tracking_issue.md) as GitHub sub-issues. Tracking issues
+track changes and link their PRs.
+
+Follow the [human authorship policy](docs/project/contributing.md#tracking-issues-and-epics).
+The author explains the goal and changes in their own words. Help with research, structure, or
+edits, and file human-written issues when asked. Flag missing context, not missing headings.
+
+If asked to write the whole issue, follow
+[Rust's agent instructions](https://github.com/rust-lang/rust/blob/main/AGENTS.md#prohibited-text).
+
 ## Pull Requests
 
 PRs are squash-merged: the title and description become the commit message, so write them as
@@ -309,7 +328,9 @@ CodSpeed measures the change against a baseline:
 
 1. Open a PR into `develop` that adds only the benchmark: the benchmark file, its `[[bench]]`
    entry, and its entry in `scripts/codspeed_bench_counts.json`, which holds the number of
-   benchmarks it runs under `cfg(codspeed)`. It must build and run on `develop` without the change.
+   benchmarks it runs under `cfg(codspeed)`. It must build and run on `develop` without the change,
+   and all CodSpeed benchmarks MUST run in less than 1 ms per iteration (see
+   `docs/developer-guide/benchmarking.md`).
 2. Open the change as a second PR based on the benchmark branch, with `Stacked on #N`. CodSpeed
    compares it against the benchmark branch.
 3. Merge the benchmark PR first. Merge the change only once its base is `develop` again; GitHub

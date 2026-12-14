@@ -546,7 +546,7 @@ logical_opt [
                                                                                 "children": [],
                                                                                 "extra_info": {
                                                                                     "Filters": [
-                                                                                        "vortex.list.contains([\"(voice)\", \"(voice) (uncredited)\", \"(voice: English version)\", \"(voice: Japanese version)\"], $.note, opts=sql_null_semantics)",
+                                                                                        "vortex.in_list($.note, [\"(voice)\", \"(voice) (uncredited)\", \"(voice: English version)\", \"(voice: Japanese version)\"])",
                                                                                         "($.movie_id <= 199991i32)",
                                                                                         "($.person_id <= 45126i32)",
                                                                                         "($.person_id >= 4i32)"
@@ -752,7 +752,7 @@ physical_plan [
                                                                                 "extra_info": {
                                                                                     "Function": "Vortex Scan",
                                                                                     "Filters": [
-                                                                                        "vortex.list.contains([\"(voice)\", \"(voice) (uncredited)\", \"(voice: English version)\", \"(voice: Japanese version)\"], $.note, opts=sql_null_semantics)",
+                                                                                        "vortex.in_list($.note, [\"(voice)\", \"(voice) (uncredited)\", \"(voice: English version)\", \"(voice: Japanese version)\"])",
                                                                                         "($.movie_id <= 199991i32)",
                                                                                         "($.person_id <= 45126i32)",
                                                                                         "($.person_id >= 4i32)"

@@ -325,9 +325,11 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
         let resolved = resolve_store(&file_path, &properties)?;
         let write_options =
             session_write_options(session, compact).with_metadata_segments(metadata);
-        // The same check runs inside `write`, but only once the write task is under way, where
-        // it would surface as an opaque send failure on the first batch.
+        // The same checks run inside `write`, but only once the write task is under way, where
+        // they would surface as an opaque send failure on the first batch. Creating the file
+        // also truncates any existing one, so reject the schema before opening it.
         write_options.validate_metadata()?;
+        write_options.validate_dtype(&write_schema)?;
 
         let writer = match resolved {
             ResolvedStore::Path(path) => {

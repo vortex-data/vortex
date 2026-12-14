@@ -32,7 +32,7 @@ class Status(StrEnum):
     DELETED = "deleted"
     # A teammate answered the external comment on a team item.
     ANSWERED = "answered"
-    # The item is open but no longer qualifies, for example after its `fuzzer` label was removed.
+    # The item is open but no longer qualifies, for example after gaining `fuzzer` or losing `bug`.
     UNTRACKED = "untracked"
 
     @property
@@ -70,6 +70,10 @@ class ItemState:
     # decide.
     priority: Tier | None = None
     priority_by: str = ""
+    # The Slack user IDs that own the item because of a `!reassign`, and who set them. Empty lets
+    # the assignees, the filer of a team bug, or the on-call engineer own it.
+    owners: tuple[str, ...] = ()
+    owners_by: str = ""
 
     def snoozed(self, now: datetime) -> bool:
         return self.snooze_until > now.timestamp()
@@ -95,6 +99,8 @@ class ItemState:
             "pending_claude_note": self.pending_claude_note,
             "priority": self.priority.value if self.priority else "",
             "priority_by": self.priority_by,
+            "owners": ",".join(self.owners),
+            "owners_by": self.owners_by,
         }
         if self.verdict is not None:
             out |= {
@@ -140,6 +146,8 @@ class ItemState:
                 pending_claude_note=str(payload.get("pending_claude_note", "")),
                 priority=Tier(payload["priority"]) if payload.get("priority") else None,
                 priority_by=str(payload.get("priority_by", "")),
+                owners=tuple(filter(None, str(payload.get("owners", "")).split(","))),
+                owners_by=str(payload.get("owners_by", "")),
             )
         except (KeyError, TypeError, ValueError):
             return None

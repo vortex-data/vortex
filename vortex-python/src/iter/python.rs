@@ -7,8 +7,8 @@ use pyo3::types::PyIterator;
 use vortex::array::ArrayRef;
 use vortex::array::iter::ArrayIterator;
 use vortex::dtype::DType;
+use vortex::error::VortexError;
 use vortex::error::VortexResult;
-use vortex::error::vortex_err;
 
 use crate::arrays::PyArrayRef;
 
@@ -52,7 +52,7 @@ impl Iterator for PythonArrayIterator {
                             Ok(array)
                         }
                     })
-                    .map_err(|pyerr| vortex_err!("{}", pyerr))
+                    .map_err(VortexError::external)
             })
         })
     }

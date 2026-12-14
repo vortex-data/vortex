@@ -54,15 +54,14 @@ owe a reply when nothing else is pending.
 - An approved pull request that nobody merged means Vortex owes the next move.
 - A draft pull request that the contributor is still working on means the contributor owes the \
 next move, unless they asked the team something.
-- For a `fuzzer` or `internal_bug` item, the maintainers always owe the next move. Answer "vortex" \
-and judge only its priority.
+- For an `internal_bug` item, the maintainers always owe the next move. Answer "vortex" and judge \
+only its priority.
 
 The priority sets how often the bot reminds the maintainers: "high" every working day, "normal" \
 every 5 working days, and "low" never. `rule_says.priority` is the rules' choice. Ready pull \
-requests, fuzzer issues, and bug reports from outside the team are high. Draft pull requests, \
-bugs that the team filed, recently active issues, and recent comments are normal. Older quiet \
-items are low. Keep the rules' choice unless the item's content clearly calls for another, for \
-example:
+requests and bug reports from outside the team are high. Draft pull requests, bugs that the team \
+or a bot filed, recently active issues, and recent comments are normal. Older quiet items are \
+low. Keep the rules' choice unless the item's content clearly calls for another, for example:
 - Raise an item that reports wrong results, data loss, a crash, or a security problem, or a pull \
 request that fixes one.
 - Lower an item that is a duplicate, already fixed, superseded by another pull request, or a \

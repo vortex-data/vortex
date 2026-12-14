@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 # Keep each of the three inserted files in its own ordered scan partition.
 statement ok
 SET datafusion.execution.target_partitions = 3;

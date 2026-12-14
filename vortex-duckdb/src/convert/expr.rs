@@ -11,13 +11,13 @@ use vortex::aggregate_fn::Accumulator;
 use vortex::aggregate_fn::DynAccumulator;
 use vortex::aggregate_fn::EmptyOptions as AggregateEmptyOptions;
 use vortex::aggregate_fn::NumericalAggregateOpts;
-use vortex::aggregate_fn::combined::PairOptions;
-use vortex::aggregate_fn::fns::count::Count;
-use vortex::aggregate_fn::fns::first::First;
-use vortex::aggregate_fn::fns::max::Max;
-use vortex::aggregate_fn::fns::mean::Mean;
-use vortex::aggregate_fn::fns::min::Min;
-use vortex::aggregate_fn::fns::sum_v2::SumV2;
+use vortex::aggregates::combined::PairOptions;
+use vortex::aggregates::count::Count;
+use vortex::aggregates::first::First;
+use vortex::aggregates::max::Max;
+use vortex::aggregates::mean::Mean;
+use vortex::aggregates::min::Min;
+use vortex::aggregates::sum_v2::SumV2;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
@@ -33,6 +33,7 @@ use vortex::expr::and_collect;
 use vortex::expr::byte_length;
 use vortex::expr::cast;
 use vortex::expr::col;
+use vortex::expr::convert_time_zone;
 use vortex::expr::get_item;
 use vortex::expr::in_list_of_with_mode;
 use vortex::expr::is_not_null;
@@ -43,6 +44,8 @@ use vortex::expr::not;
 use vortex::expr::or;
 use vortex::expr::or_collect;
 use vortex::expr::root;
+use vortex::extension::datetime::AnyTemporal;
+use vortex::extension::datetime::TemporalMetadata;
 use vortex::functions::between::Between;
 use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
@@ -160,6 +163,27 @@ struct ConvertCtx<'a> {
     col_sub: Option<&'a Expression>,
     /// The scan's fields, when known.
     fields: Option<&'a [DuckdbField]>,
+    /// The dtype of the scan scope that converted expressions bind against.
+    scope_dtype: &'a DType,
+}
+
+pub(super) fn normalize_time_zone(expr: Expression, scope_dtype: &DType) -> Expression {
+    let Ok(dtype) = expr.return_dtype(scope_dtype) else {
+        return expr;
+    };
+
+    let Some(TemporalMetadata::Timestamp(_, Some(tz))) = dtype
+        .as_extension_opt()
+        .and_then(|ext| ext.metadata_opt::<AnyTemporal>())
+    else {
+        return expr;
+    };
+
+    if tz.as_ref() == "UTC" {
+        return expr;
+    }
+
+    convert_time_zone(expr, "UTC")
 }
 
 /// Whether `name` is a non-nullable native geometry column of the scan. The pushed spatial kernels
@@ -192,14 +216,14 @@ fn spatial_operand(value: &ExpressionRef, ctx: ConvertCtx<'_>) -> VortexResult<O
             let DType::Extension(ext_dtype) = scalar.dtype() else {
                 return Ok(None);
             };
-            if !ext_dtype.is::<WellKnownBinary>() {
-                return Ok(None);
-            }
-            let storage = scalar.as_extension().to_storage_scalar();
-            let Some(buf) = storage.as_binary_opt().and_then(|b| b.value()) else {
+            let Some(wkb_metadata) = ext_dtype.metadata_opt::<WellKnownBinary>() else {
                 return Ok(None);
             };
-            Ok(native_geometry_scalar_from_wkb(buf.as_slice(), &SESSION)?.map(lit))
+            let Some(value) = scalar.value() else {
+                return Ok(None);
+            };
+            let bytes = value.as_binary().as_slice();
+            Ok(native_geometry_scalar_from_wkb(bytes, wkb_metadata.get_crs(), &SESSION)?.map(lit))
         }
         Some(BoundColumnRef(col_ref))
             if is_native_spatial_column(ctx.fields, col_ref.name.as_ref()) =>
@@ -326,7 +350,7 @@ fn try_from_bound_function(
             let Some(field) = from_bound_str(children[1]) else {
                 return unsupported_struct_access(ctx, "struct_extract with a non-string key");
             };
-            get_item(field, child)
+            normalize_time_zone(get_item(field, child), ctx.scope_dtype)
         }
         "struct_extract_at" => return unsupported_struct_access(ctx, "struct_extract_at"),
         like @ ("~~" | "!~~") => {
@@ -401,12 +425,14 @@ fn try_from_bound_function(
 pub fn try_from_bound_expression(
     value: &ExpressionRef,
     fields: &[DuckdbField],
+    scope_dtype: &DType,
 ) -> VortexResult<Option<Expression>> {
     try_from_expression_inner(
         value,
         ConvertCtx {
             col_sub: None,
             fields: Some(fields),
+            scope_dtype,
         },
     )
 }
@@ -414,6 +440,7 @@ pub fn try_from_bound_expression(
 pub(super) fn try_from_bound_expression_with_col_sub(
     value: &ExpressionRef,
     col_sub: &Expression,
+    scope_dtype: &DType,
 ) -> VortexResult<Option<Expression>> {
     // No fields: scan-time table filters never carry spatial functions, because
     // `can_push_expression` refuses them.
@@ -422,6 +449,7 @@ pub(super) fn try_from_bound_expression_with_col_sub(
         ConvertCtx {
             col_sub: Some(col_sub),
             fields: None,
+            scope_dtype,
         },
     )
 }
@@ -697,7 +725,7 @@ fn try_from_expression_inner(
             {
                 return Ok(None);
             }
-            col(name)
+            normalize_time_zone(col(name), ctx.scope_dtype)
         }
         BoundConstant(const_) => lit(Scalar::try_from(const_.value)?),
         BoundComparison(comparison) => {

@@ -5,8 +5,6 @@
 # same rows as the Parquet table it was converted from. generate_data.sh runs
 # this file right after the conversion, and it also runs as part of the suite.
 
-include ../../setup.slt.no
-
 # aka_name
 query TT rowsort
 SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM read_parquet('slt/job/data/aka_name.parquet'))

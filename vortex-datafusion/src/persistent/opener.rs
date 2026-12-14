@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::borrow::Cow;
+use std::convert::Infallible;
 use std::future::ready;
 use std::ops::Range;
 use std::sync::Arc;
@@ -42,7 +44,7 @@ use futures::FutureExt;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream;
-use object_store::path::Path;
+use object_store::ObjectMeta;
 use tracing::Instrument;
 use vortex::dtype::DType;
 use vortex::error::VortexError;
@@ -52,6 +54,7 @@ use vortex::expr::and_collect;
 use vortex::expr::lit;
 use vortex::expr::transform::replace;
 use vortex::file::OpenOptionsSessionExt;
+use vortex::file::VortexFile;
 use vortex::io::InstrumentedReadAt;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::LayoutReader;
@@ -83,11 +86,17 @@ use crate::convert::schema::calculate_physical_schema;
 use crate::convert::to_record_batch;
 use crate::metrics::PARTITION_LABEL;
 use crate::metrics::PATH_LABEL;
+use crate::persistent::cache::CacheScope;
 use crate::persistent::cache::CachedVortexMetadata;
+use crate::persistent::cache::FileCache;
+use crate::persistent::cache::ObjectGeneration;
+use crate::persistent::cache::is_cached_metadata_valid;
 use crate::persistent::pruning::FilePruner;
 use crate::persistent::pruning::FilePruningCache;
+use crate::persistent::reader::FooterLookup;
 use crate::persistent::reader::VortexReaderFactory;
 use crate::persistent::stream::PrunableStream;
+use crate::v2::dynamic_filters::DynamicFilterParts;
 use crate::v2::dynamic_filters::convert_dynamic_filter;
 
 #[derive(Clone)]
@@ -95,6 +104,7 @@ pub(crate) struct VortexOpener {
     /// The partition this opener is assigned to. Only used for labeling metrics.
     pub partition: usize,
     pub session: VortexSession,
+    pub cache_scope: CacheScope,
     pub vortex_reader_factory: Arc<dyn VortexReaderFactory>,
     /// Optional table schema projection. The indices are w.r.t. the `table_schema`, which is
     /// all fields in the final scan result not including the partition columns.
@@ -118,28 +128,28 @@ pub(crate) struct VortexOpener {
     pub scan_metrics: ScanMetrics,
     /// DataFusion-native metrics exposed through `DataSourceExec`.
     pub df_metrics: ExecutionPlanMetricsSet,
-    /// A shared cache of file readers.
+    /// A shared cache of file readers keyed by path with their object generation.
     ///
     /// To save on the overhead of reparsing FlatBuffers and rebuilding the layout tree, we cache
-    /// a file reader the first time we read a file.
-    pub layout_readers: Arc<DashMap<Path, Weak<dyn LayoutReader>>>,
-    /// Shared V2 segment sources keyed by file path.
+    /// a file reader the first time we read a file generation.
+    pub layout_readers: Arc<FileCache<Weak<dyn LayoutReader>>>,
+    /// Shared V2 segment sources keyed by path with their object generation.
     ///
     /// Partitions of one file read through one source, so a chunk straddling a partition
     /// boundary and the file's metadata segments are read once, as they are for V1 through the
     /// shared layout reader.
-    pub segment_sources: Arc<DashMap<Path, Weak<dyn SegmentSource>>>,
+    pub segment_sources: Arc<FileCache<Weak<dyn SegmentSource>>>,
     /// The V2 scan cache each open file's partitions share: its lowered layout, filter and
-    /// projection plans, pruned zones and dictionary values, built once per file.
-    pub scan_caches: Arc<DashMap<Path, WeakScanCache>>,
-    /// Shared V1 full-file natural splits keyed by file path.
-    pub natural_splits: Arc<DashMap<Path, Arc<NaturalSplits>>>,
-    /// Shared physical Arrow schemas of each file, keyed by file path.
-    pub file_schemas: Arc<DashMap<Path, SchemaRef>>,
+    /// projection plans, pruned zones and dictionary values, built once per file generation.
+    pub scan_caches: Arc<FileCache<WeakScanCache>>,
+    /// Shared V1 full-file natural splits keyed by path with their object generation.
+    pub natural_splits: Arc<FileCache<Arc<NaturalSplits>>>,
+    /// Shared physical Arrow schemas of each file, keyed by path with their object generation.
+    pub file_schemas: Arc<FileCache<SchemaRef>>,
     /// The Vortex expression of each dynamic filter of `filter`, converted once for every file
     /// and partition of the scan. Sharing it lets the scan cache of each file keep the filter's
     /// plans for every partition that scans the file.
-    pub dynamic_filters: Arc<DashMap<DynamicFilterKey, Expression>>,
+    pub dynamic_filters: Arc<DashMap<DynamicFilterKey, DynamicFilterParts>>,
     /// Whether the query has output ordering specified
     pub has_output_ordering: bool,
 
@@ -162,7 +172,12 @@ impl VortexOpener {
     /// The predicate without its dynamic filters, and each dynamic filter's columns and Vortex
     /// expression. A dynamic filter is converted once, against the table schema, for the whole
     /// scan.
-    fn split_dynamic_filters(&self) -> (Option<PhysicalExprRef>, Vec<(Vec<String>, Expression)>) {
+    fn split_dynamic_filters(
+        &self,
+    ) -> (
+        Option<PhysicalExprRef>,
+        Vec<(Vec<String>, DynamicFilterParts)>,
+    ) {
         let Some(filter) = &self.filter else {
             return (None, Vec::new());
         };
@@ -234,7 +249,7 @@ fn fold_filter_equalities(
             return projection;
         };
         let identical_when_equal = match &dtype {
-            DType::Bool(_) | DType::Utf8(_) | DType::Binary(_) => true,
+            DType::Bool(_) | DType::Utf8(_) | DType::Binary(_) | DType::FixedSizeBinary(..) => true,
             DType::Primitive(ptype, _) => ptype.is_int(),
             _ => false,
         };
@@ -274,7 +289,11 @@ impl FileOpener for VortexOpener {
 
         let mut file_pruning_predicate = self.file_pruning_predicate.clone();
         let expr_adapter_factory = Arc::clone(&self.expr_adapter_factory);
-        let file_metadata_cache = self.file_metadata_cache.clone();
+        let reader_factory = Arc::clone(&self.vortex_reader_factory);
+        let file_metadata_cache = self
+            .file_metadata_cache
+            .as_ref()
+            .map(|cache| (Arc::clone(cache), self.cache_scope.clone()));
 
         let unified_file_schema = Arc::clone(self.table_schema.file_schema());
         let limit = self.limit;
@@ -345,18 +364,35 @@ impl FileOpener for VortexOpener {
                 .with_metrics_registry(Arc::clone(&metrics_registry))
                 .with_labels(labels);
 
-            let cached_footer = file_metadata_cache
-                .as_ref()
-                .and_then(|cache| cache.get(file.path()))
-                .filter(|entry| entry.is_valid_for(&file.object_meta))
-                .and_then(|entry| {
-                    entry
-                        .file_metadata
-                        .as_any()
-                        .downcast_ref::<CachedVortexMetadata>()
-                        .map(|vortex_metadata| vortex_metadata.footer().clone())
-                });
-            let footer_cache_hit = cached_footer.is_some();
+            let (cached_footer, metadata_cache_target, cache_in_factory) = match reader_factory
+                .lookup_footer(&file)
+            {
+                FooterLookup::Hit(footer) => (Some(footer), None, false),
+                FooterLookup::Miss => (None, None, true),
+                FooterLookup::UseMetadataCache => {
+                    if let Some((cache, cache_scope)) = &file_metadata_cache {
+                        let (footer_scope, cache_key) = reader_factory
+                            .footer_source(&file)
+                            .map(|source| source.into_scope_and_key(file.path()))
+                            .unwrap_or_else(|| (cache_scope.clone(), Cow::Borrowed(file.path())));
+                        let cached_footer = cache
+                            .get(cache_key.as_ref())
+                            .filter(|entry| is_cached_metadata_valid(entry, &file.object_meta))
+                            .and_then(|entry| {
+                                entry
+                                    .file_metadata
+                                    .as_any()
+                                    .downcast_ref::<CachedVortexMetadata>()
+                                    .filter(|metadata| metadata.matches_scope(&footer_scope))
+                                    .map(|vortex_metadata| vortex_metadata.footer().clone())
+                            });
+                        let target = cached_footer.is_none().then_some((footer_scope, cache_key));
+                        (cached_footer, target, false)
+                    } else {
+                        (None, None, false)
+                    }
+                }
+            };
 
             if let Some(footer) = cached_footer {
                 open_opts = open_opts.with_footer(footer);
@@ -367,15 +403,18 @@ impl FileOpener for VortexOpener {
                 .await
                 .map_err(|e| exec_datafusion_err!("Failed to open Vortex file {e}"))?;
 
-            // On a miss, cache the parsed footer so other partitions and later executions
-            // skip the footer fetch and parse. `infer_schema`/`infer_stats` also populate
-            // this cache, but only when planning goes through `VortexFormat`.
-            if !footer_cache_hit && let Some(cache) = &file_metadata_cache {
+            // On a miss, store the parsed footer in the factory's cache or DataFusion's
+            // `FileMetadataCache` so other partitions and later executions skip footer I/O.
+            if cache_in_factory {
+                reader_factory.cache_footer(&file, vxf.footer());
+            } else if let Some((footer_scope, cache_key)) = metadata_cache_target
+                && let Some((cache, _)) = &file_metadata_cache
+            {
                 cache.put(
-                    file.path(),
+                    cache_key.as_ref(),
                     CachedFileMetadataEntry::new(
                         file.object_meta.clone(),
-                        Arc::new(CachedVortexMetadata::new(&vxf)),
+                        Arc::new(CachedVortexMetadata::new(&vxf, footer_scope)),
                     ),
                 );
             }
@@ -386,27 +425,31 @@ impl FileOpener for VortexOpener {
                 return Ok(stream::empty().boxed());
             }
 
-            // Reconcile against the whole file before adapting expressions. Cache by file because
-            // every partition needs the same schema, including extension identity checks.
-            let this_file_schema = match file_schemas.get(&file.object_meta.location) {
-                Some(schema) => Arc::clone(schema.value()),
-                None => {
-                    let schema = Arc::new(
-                        calculate_physical_schema(
-                            vxf.dtype(),
-                            &unified_file_schema,
-                            &session.arrow(),
-                        )
+            // Reconcile against the whole file before adapting expressions. Cache by path and
+            // object generation because every partition needs the same schema, including
+            // extension identity checks.
+            let this_file_schema = if let Some(entry) = file_schemas.get(&file.object_meta.location)
+                && entry.value().0.matches_meta(&file.object_meta)
+            {
+                Arc::clone(&entry.value().1)
+            } else {
+                let schema = Arc::new(
+                    calculate_physical_schema(vxf.dtype(), &unified_file_schema, &session.arrow())
                         .map_err(|e| {
                             exec_datafusion_err!(
                                 "Failed to compute the physical schema of {}: {e}",
                                 file.path()
                             )
                         })?,
-                    );
-                    file_schemas.insert(file.object_meta.location.clone(), Arc::clone(&schema));
-                    schema
-                }
+                );
+                file_schemas.insert(
+                    file.object_meta.location.clone(),
+                    (
+                        ObjectGeneration::from_meta(&file.object_meta),
+                        Arc::clone(&schema),
+                    ),
+                );
+                schema
             };
 
             let expr_adapter = expr_adapter_factory.create(
@@ -461,16 +504,23 @@ impl FileOpener for VortexOpener {
             let exact_filters = native_filters.clone();
             // The operator that produces a dynamic filter enforces it exactly, so the scan
             // evaluates it only where the file has every column it reads.
+            let dynamic_filters = dynamic_filters
+                .iter()
+                .filter(|(columns, _)| {
+                    columns.iter().all(|column| {
+                        this_file_schema.field_with_name(column).is_ok()
+                            && !literal_value_cols.contains_key(column)
+                    })
+                })
+                .map(|(_, parts)| parts)
+                .collect::<Vec<_>>();
+            native_filters.extend(dynamic_filters.iter().map(|parts| parts.converted.clone()));
+            // The scan evaluates conjuncts in this order until it has measured how selective
+            // they are, and the residuals, which DataFusion evaluates, cost the most per row.
             native_filters.extend(
                 dynamic_filters
                     .iter()
-                    .filter(|(columns, _)| {
-                        columns.iter().all(|column| {
-                            this_file_schema.field_with_name(column).is_ok()
-                                && !literal_value_cols.contains_key(column)
-                        })
-                    })
-                    .map(|(_, expression)| expression.clone()),
+                    .filter_map(|parts| parts.residual.clone()),
             );
             let residual_filter = conjunction_opt(residual_filters);
             let native_filter = and_collect(native_filters)
@@ -486,15 +536,7 @@ impl FileOpener for VortexOpener {
                 scan_reference_schema,
                 leftover_projection,
             } = if let Some(residual) = &residual_filter {
-                let mut indices = projection.column_indices();
-                indices.extend(
-                    collect_columns(residual)
-                        .iter()
-                        .map(|column| column.index()),
-                );
-                indices.sort_unstable();
-                indices.dedup();
-                raw_projection(&indices, &this_file_schema, projection)?
+                raw_projection(&this_file_schema, projection, Some(residual))?
             } else if projection_pushdown {
                 expr_converter.split_projection(
                     projection,
@@ -551,12 +593,9 @@ impl FileOpener for VortexOpener {
             let map_batch = move |chunk| to_record_batch(chunk, &stream_target_field, &session);
             let stream = if scan_v2 {
                 let mut scan_file = vxf.scan_file();
-                scan_file.segments = shared_segment_source(
-                    &segment_sources,
-                    &file.object_meta.location,
-                    scan_file.segments,
-                );
-                scan_file.cache = Some(shared_scan_cache(&scan_caches, &file.object_meta.location));
+                scan_file.segments =
+                    shared_segment_source(&segment_sources, &file.object_meta, scan_file.segments);
+                scan_file.cache = Some(shared_scan_cache(&scan_caches, &file.object_meta));
                 let mut builder = V2ScanBuilder::new(vxf.session().clone(), scan_file)
                     .with_projection(scan_projection)
                     .with_some_filter(native_filter)
@@ -591,35 +630,8 @@ impl FileOpener for VortexOpener {
                 };
                 Ok(driver.run_prepared(scan, map_batch))
             } else {
-                // Share V1 layout readers across partitions of the file.
-                let layout_reader = match layout_readers.entry(file.object_meta.location.clone()) {
-                    Entry::Occupied(mut occupied_entry) => {
-                        if let Some(reader) = occupied_entry.get().upgrade() {
-                            tracing::trace!("reusing layout reader for {}", occupied_entry.key());
-                            reader
-                        } else {
-                            tracing::trace!("creating layout reader for {}", occupied_entry.key());
-                            let reader = vxf.layout_reader().map_err(|e| {
-                                DataFusionError::Execution(format!(
-                                    "Failed to create layout reader: {e}"
-                                ))
-                            })?;
-                            occupied_entry.insert(Arc::downgrade(&reader));
-                            reader
-                        }
-                    }
-                    Entry::Vacant(vacant_entry) => {
-                        tracing::trace!("creating layout reader for {}", vacant_entry.key());
-                        let reader = vxf.layout_reader().map_err(|e| {
-                            DataFusionError::Execution(format!(
-                                "Failed to create layout reader: {e}"
-                            ))
-                        })?;
-                        vacant_entry.insert(Arc::downgrade(&reader));
-
-                        reader
-                    }
-                };
+                // Share V1 layout readers across partitions of the same file generation.
+                let layout_reader = shared_layout_reader(&layout_readers, &file.object_meta, &vxf)?;
 
                 let mut scan_builder = ScanBuilder::new(vxf.session().clone(), layout_reader)
                     .with_projection(scan_projection)
@@ -642,9 +654,8 @@ impl FileOpener for VortexOpener {
                 {
                     let splits = natural_splits_for_file(
                         natural_splits.as_ref(),
-                        &file.object_meta.location,
+                        &file.object_meta,
                         &scan_builder,
-                        file.object_meta.size,
                     )?;
                     let Some(rows) = split_aligned_row_range(bytes, splits.as_ref()) else {
                         return Ok(stream::empty().boxed());
@@ -774,71 +785,114 @@ impl NaturalSplits {
     }
 }
 
-/// Returns the scan cache other partitions of `path` are planning with, or registers a new one.
-/// A scan holds its cache until its stream ends, so the cache lives as long as one scan.
-fn shared_scan_cache(scan_caches: &DashMap<Path, WeakScanCache>, path: &Path) -> ScanCache {
-    match scan_caches.entry(path.clone()) {
+/// Returns the live shared entry for `meta`'s identity (`size`, `last_modified`, `e_tag`,
+/// `version`), or registers a fresh one.
+///
+/// Entries are held weakly so they expire once all streams referencing them are dropped, and are
+/// replaced whenever any non-path `ObjectMeta` field changes (even when `e_tag` and `version` are
+/// absent).
+fn shared_weak_entry<T, W, E>(
+    cache: &FileCache<W>,
+    meta: &ObjectMeta,
+    upgrade: impl Fn(&W) -> Option<T>,
+    downgrade: impl Fn(&T) -> W,
+    create: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    if let Some(entry) = cache.get(&meta.location)
+        && entry.value().0.matches_meta(meta)
+        && let Some(shared) = upgrade(&entry.value().1)
+    {
+        return Ok(shared);
+    }
+
+    let generation = ObjectGeneration::from_meta(meta);
+    match cache.entry(meta.location.clone()) {
         Entry::Occupied(mut entry) => {
-            if let Some(shared) = entry.get().upgrade() {
-                tracing::trace!("reusing scan cache for {path}");
-                shared
-            } else {
-                let fresh = ScanCache::default();
-                entry.insert(fresh.downgrade());
-                fresh
+            if entry.get().0 == generation
+                && let Some(shared) = upgrade(&entry.get().1)
+            {
+                return Ok(shared);
             }
+            let fresh = create()?;
+            entry.insert((generation, downgrade(&fresh)));
+            Ok(fresh)
         }
         Entry::Vacant(entry) => {
-            let fresh = ScanCache::default();
-            entry.insert(fresh.downgrade());
-            fresh
+            let fresh = create()?;
+            entry.insert((generation, downgrade(&fresh)));
+            Ok(fresh)
         }
     }
 }
 
-/// Returns the segment source other partitions of `path` are reading through, or registers
-/// `fresh` as that source. Like the layout readers, a source lives only as long as one scan.
+/// Returns the live layout reader matching `meta`, or registers a new one.
+fn shared_layout_reader(
+    layout_readers: &FileCache<Weak<dyn LayoutReader>>,
+    meta: &ObjectMeta,
+    vxf: &VortexFile,
+) -> DFResult<Arc<dyn LayoutReader>> {
+    shared_weak_entry(layout_readers, meta, Weak::upgrade, Arc::downgrade, || {
+        tracing::trace!("creating layout reader for {}", meta.location);
+        vxf.layout_reader()
+            .map_err(|e| DataFusionError::Execution(format!("Failed to create layout reader: {e}")))
+    })
+}
+
+/// Returns the live scan cache matching `meta`, or registers a new one. Streams hold a strong
+/// reference until they end, so the cache expires once no stream references it.
+fn shared_scan_cache(scan_caches: &FileCache<WeakScanCache>, meta: &ObjectMeta) -> ScanCache {
+    shared_weak_entry(
+        scan_caches,
+        meta,
+        WeakScanCache::upgrade,
+        ScanCache::downgrade,
+        || Ok::<_, Infallible>(ScanCache::default()),
+    )
+    .unwrap_or_else(|e| match e {})
+}
+
+/// Returns the live segment source matching `meta`, or registers `fresh` as that source. Streams
+/// hold a strong reference until they end, so the source expires once no stream references it.
 fn shared_segment_source(
-    segment_sources: &DashMap<Path, Weak<dyn SegmentSource>>,
-    path: &Path,
+    segment_sources: &FileCache<Weak<dyn SegmentSource>>,
+    meta: &ObjectMeta,
     fresh: Arc<dyn SegmentSource>,
 ) -> Arc<dyn SegmentSource> {
-    match segment_sources.entry(path.clone()) {
-        Entry::Occupied(mut entry) => {
-            if let Some(shared) = entry.get().upgrade() {
-                tracing::trace!("reusing segment source for {path}");
-                shared
-            } else {
-                entry.insert(Arc::downgrade(&fresh));
-                fresh
-            }
-        }
-        Entry::Vacant(entry) => {
-            entry.insert(Arc::downgrade(&fresh));
-            fresh
-        }
-    }
+    shared_weak_entry(segment_sources, meta, Weak::upgrade, Arc::downgrade, || {
+        Ok::<_, Infallible>(fresh)
+    })
+    .unwrap_or_else(|e| match e {})
 }
 
-/// Return the cached [`NaturalSplits`] for `path`, computing and caching them on first use.
+/// Return the cached [`NaturalSplits`] for `meta`'s generation, computing and caching them on
+/// first use.
 fn natural_splits_for_file<A: 'static + Send>(
-    natural_splits: &DashMap<Path, Arc<NaturalSplits>>,
-    path: &Path,
+    natural_splits: &FileCache<Arc<NaturalSplits>>,
+    meta: &ObjectMeta,
     scan_builder: &ScanBuilder<A>,
-    total_size: u64,
 ) -> DFResult<Arc<NaturalSplits>> {
-    if let Some(splits) = natural_splits.get(path) {
-        return Ok(Arc::clone(splits.value()));
+    if let Some(entry) = natural_splits.get(&meta.location)
+        && entry.value().0.matches_meta(meta)
+    {
+        return Ok(Arc::clone(&entry.value().1));
     }
 
+    let generation = ObjectGeneration::from_meta(meta);
     // Compute while holding the entry so concurrent partitions opening the same file wait
     // for the winner instead of all walking the layout tree; the redundant walks contend on
     // the lazily-initialized layout children and dominate the cost of the computation itself.
-    match natural_splits.entry(path.clone()) {
-        Entry::Occupied(entry) => Ok(Arc::clone(entry.get())),
+    match natural_splits.entry(meta.location.clone()) {
+        Entry::Occupied(mut entry) => {
+            if entry.get().0 == generation {
+                return Ok(Arc::clone(&entry.get().1));
+            }
+            let splits = compute_natural_splits(scan_builder, meta.size)?;
+            entry.insert((generation, Arc::clone(&splits)));
+            Ok(splits)
+        }
         Entry::Vacant(entry) => {
-            let splits = compute_natural_splits(scan_builder, total_size)?;
-            entry.insert(Arc::clone(&splits));
+            let splits = compute_natural_splits(scan_builder, meta.size)?;
+            entry.insert((generation, Arc::clone(&splits)));
             Ok(splits)
         }
     }
@@ -913,6 +967,8 @@ mod tests {
     use std::fmt;
     use std::sync::Arc;
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use arrow_array::record_batch;
     use arrow_schema::Field;
@@ -924,11 +980,13 @@ mod tests {
     use datafusion::arrow::array::RecordBatch;
     use datafusion::arrow::array::StringArray;
     use datafusion::arrow::array::StructArray;
+    use datafusion::arrow::compute::sort;
     use datafusion::arrow::datatypes::DataType;
     use datafusion::arrow::datatypes::Schema;
     use datafusion::arrow::datatypes::UInt32Type;
     use datafusion::arrow::util::display::FormatOptions;
     use datafusion::arrow::util::pretty::pretty_format_batches_with_options;
+    use datafusion::datasource::file_format::FileFormat;
     use datafusion::logical_expr::col;
     use datafusion::logical_expr::lit;
     use datafusion::physical_expr::planner::logical2physical;
@@ -937,50 +995,68 @@ mod tests {
     use datafusion_common::Statistics;
     use datafusion_common::arrow::compute::concat_batches;
     use datafusion_common::assert_batches_eq;
+    use datafusion_common::config::ConfigOptions;
     use datafusion_common::stats::Precision;
     use datafusion_datasource::file::FileSource;
     use datafusion_datasource::file_groups::FileGroup;
     use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
+    use datafusion_datasource::source::DataSourceExec;
     use datafusion_execution::cache::default_cache::DefaultCache;
     use datafusion_execution::object_store::ObjectStoreUrl;
     use datafusion_expr::Operator;
     use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions as df_expr;
     use datafusion_physical_expr::projection::ProjectionExpr;
+    use datafusion_physical_plan::collect;
     use futures::TryStreamExt;
     use insta::assert_snapshot;
     use itertools::Itertools;
     use object_store::ObjectStore;
+    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use object_store::prefix::PrefixStore;
     use rstest::rstest;
     use vortex::VortexSessionDefault;
+    use vortex::array::optimizer::kernels::ArrayKernelsExt;
     use vortex::buffer::Buffer;
     use vortex::dtype::Nullability;
     use vortex::dtype::PType;
     use vortex::dtype::StructFields;
     use vortex::expr::byte_length;
     use vortex::expr::eq;
+    use vortex::expr::fill_null;
     use vortex::expr::get_item;
     use vortex::expr::gt;
     use vortex::expr::lit as vx_lit;
     use vortex::expr::lower;
     use vortex::expr::pack;
     use vortex::expr::root;
+    use vortex::file::Footer;
     use vortex::file::WriteOptionsSessionExt;
+    use vortex::io::VortexReadAt;
     use vortex::io::VortexWrite;
     use vortex::io::object_store::ObjectStoreWrite;
     use vortex::layout::scan::metrics::ScanMetrics;
     use vortex::metrics::DefaultMetricsRegistry;
     use vortex::metrics::MetricValue;
+    use vortex::scalar::Scalar;
+    use vortex::scalar_fn::ScalarFnVTable;
     use vortex::scan::selection::Selection;
     use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
     use vortex::session::VortexSession;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::assert_arrays_eq;
 
     use super::*;
     use crate::VortexAccessPlan;
     use crate::VortexSource;
+    use crate::VortexTableOptions;
+    use crate::common_tests::TestSessionContext;
     use crate::convert::exprs::DefaultExpressionConverter;
     use crate::persistent::reader::DefaultVortexReaderFactory;
+    use crate::persistent::reader::FooterSource;
+    use crate::v2::residual::ResidualPredicate;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::default);
 
@@ -1231,6 +1307,7 @@ mod tests {
         VortexOpener {
             partition: 1,
             session: SESSION.clone(),
+            cache_scope: CacheScope::object_store(&object_store),
             vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store)),
             projection: ProjectionExprs::from_indices(&[0], table_schema.file_schema()),
             filter,
@@ -1612,32 +1689,136 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Debug)]
+    struct IsolatedFactory(DefaultVortexReaderFactory);
+
+    impl VortexReaderFactory for IsolatedFactory {
+        fn create_reader(
+            &self,
+            file: &PartitionedFile,
+            session: &VortexSession,
+        ) -> DFResult<Arc<dyn VortexReadAt>> {
+            self.0.create_reader(file, session)
+        }
+    }
+
+    #[derive(Debug)]
+    struct PrefixedFactory {
+        root: Arc<dyn ObjectStore>,
+        prefix: Arc<Path>,
+    }
+
+    impl VortexReaderFactory for PrefixedFactory {
+        fn create_reader(
+            &self,
+            file: &PartitionedFile,
+            session: &VortexSession,
+        ) -> DFResult<Arc<dyn VortexReadAt>> {
+            let prefixed: Arc<dyn ObjectStore> = Arc::new(PrefixStore::new(
+                Arc::clone(&self.root),
+                self.prefix.as_ref().clone(),
+            ));
+            DefaultVortexReaderFactory::new(prefixed).create_reader(file, session)
+        }
+
+        fn footer_source(&self, _file: &PartitionedFile) -> Option<FooterSource> {
+            Some(FooterSource::PrefixedObject {
+                store: Arc::clone(&self.root),
+                prefix: Arc::clone(&self.prefix),
+            })
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum FooterCacheMode {
+        DefaultStore,
+        IsolatedFactory,
+        ExplicitDefaultFactory,
+        PrefixedFactory,
+    }
+
+    fn total_bytes_read(source: &VortexSource) -> u64 {
+        source
+            .metrics_registry()
+            .snapshot()
+            .into_iter()
+            .filter(|m| m.name() == "vortex.io.read.total_size")
+            .map(|m| match m.value() {
+                MetricValue::Counter(counter) => counter.value(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    #[rstest]
+    #[case::default_store(FooterCacheMode::DefaultStore)]
+    #[case::isolated_factory(FooterCacheMode::IsolatedFactory)]
+    #[case::explicit_default_factory(FooterCacheMode::ExplicitDefaultFactory)]
+    #[case::prefixed_factory(FooterCacheMode::PrefixedFactory)]
     #[tokio::test]
-    async fn test_open_populates_file_metadata_cache() -> anyhow::Result<()> {
-        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
-        let file_path = "cached/file.vortex";
-        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)])).unwrap();
-        let data_size =
-            write_arrow_to_vortex(Arc::clone(&object_store), file_path, batch.clone()).await?;
+    async fn test_open_populates_file_metadata_cache(
+        #[case] mode: FooterCacheMode,
+    ) -> anyhow::Result<()> {
+        let ctx = TestSessionContext::default();
+        let physical = Path::from("cached/file.vortex");
+        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)]))?;
+        ctx.write_arrow_batch(physical.clone(), &batch).await?;
+        let root_meta = ctx.store.head(&physical).await?;
+        let file = match mode {
+            FooterCacheMode::PrefixedFactory => {
+                let view = PrefixStore::new(Arc::clone(&ctx.store), Path::from("cached"));
+                PartitionedFile::from(view.head(&Path::from("file.vortex")).await?)
+            }
+            _ => PartitionedFile::from(root_meta.clone()),
+        };
+        let state = ctx.session.state();
+        let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let new_source = || {
+            let mut source = VortexSource::new(TableSchema::from(batch.schema()), SESSION.clone())
+                .with_file_metadata_cache(Arc::clone(&cache));
+            let factory: Option<Arc<dyn VortexReaderFactory>> = match mode {
+                FooterCacheMode::DefaultStore => None,
+                FooterCacheMode::IsolatedFactory => Some(Arc::new(IsolatedFactory(
+                    DefaultVortexReaderFactory::new(Arc::clone(&ctx.store)),
+                ))),
+                FooterCacheMode::ExplicitDefaultFactory => Some(Arc::new(
+                    DefaultVortexReaderFactory::new(Arc::clone(&ctx.store)),
+                )),
+                FooterCacheMode::PrefixedFactory => Some(Arc::new(PrefixedFactory {
+                    root: Arc::clone(&ctx.store),
+                    prefix: Arc::new(Path::from("cached")),
+                })),
+            };
+            if let Some(factory) = factory {
+                source = source.with_vortex_reader_factory(factory);
+            }
+            source
+        };
+        let open_with = |source: &VortexSource, file: PartitionedFile| {
+            let config = FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(source.clone()),
+            )
+            .build();
+            source
+                .create_file_opener(Arc::clone(&ctx.store), &config, 0)
+                .map(|opener| (opener, file))
+        };
 
-        let file = PartitionedFile::new(file_path.to_string(), data_size);
-        let table_schema = TableSchema::from(batch.schema());
-
-        let cache: Arc<FileMetadataCache> = Arc::new(
-            DefaultCache::<Path, CachedFileMetadataEntry>::new(64 * 1024 * 1024),
-        );
-        let mut opener = make_opener(Arc::clone(&object_store), table_schema, None);
-        opener.file_metadata_cache = Some(Arc::clone(&cache));
-
-        // The first open misses the cache and must write the parsed footer back.
-        let stream = opener.open(file.clone())?.await?;
-        let first = stream.try_collect::<Vec<_>>().await?;
+        let first_source = new_source();
+        let (opener, first_file) = open_with(&first_source, file.clone())?;
+        let first = opener
+            .open(first_file)?
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
         assert_eq!(concat_batches(&batch.schema(), &first)?, batch);
+        let first_bytes = total_bytes_read(&first_source);
 
         let entry = cache
-            .get(file.path())
+            .get(&physical)
             .ok_or_else(|| anyhow::anyhow!("footer was not cached after open"))?;
-        assert!(entry.is_valid_for(&file.object_meta));
+        assert!(is_cached_metadata_valid(&entry, &file.object_meta));
         assert!(
             entry
                 .file_metadata
@@ -1646,11 +1827,172 @@ mod tests {
                 .is_some()
         );
 
-        // The second open hits the cache and still returns the same data.
-        let stream = opener.open(file.clone())?.await?;
-        let data = stream.try_collect::<Vec<_>>().await?;
-        assert_eq!(data.iter().map(|rb| rb.num_rows()).sum::<usize>(), 3);
-        assert_eq!(concat_batches(&batch.schema(), &data)?, batch);
+        let second_source = new_source();
+        let (opener, second_file) = open_with(&second_source, file)?;
+        let second = opener
+            .open(second_file)?
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(concat_batches(&batch.schema(), &second)?, batch);
+        let second_entry = cache
+            .get(&physical)
+            .ok_or_else(|| anyhow::anyhow!("footer missing from cache after second open"))?;
+        let shares_footer = !matches!(mode, FooterCacheMode::IsolatedFactory);
+        assert_eq!(
+            Arc::ptr_eq(&entry.file_metadata, &second_entry.file_metadata),
+            shares_footer
+        );
+        assert_eq!(
+            total_bytes_read(&second_source) < first_bytes,
+            shares_footer
+        );
+
+        ctx.store.delete(&physical).await?;
+        let schema = crate::VortexFormat::new(SESSION.clone())
+            .infer_schema(&state, &ctx.store, &[root_meta])
+            .await;
+        if shares_footer {
+            assert_eq!(schema?.field(0).name(), "a");
+        } else {
+            assert!(schema.is_err());
+        }
+
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct CustomFooterCacheFactory {
+        store: Arc<dyn ObjectStore>,
+        footers: Arc<DashMap<Path, Footer>>,
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl CustomFooterCacheFactory {
+        fn target_path(file: &PartitionedFile) -> &Path {
+            file.extension::<Path>().expect("target path extension")
+        }
+    }
+
+    impl VortexReaderFactory for CustomFooterCacheFactory {
+        fn create_reader(
+            &self,
+            file: &PartitionedFile,
+            session: &VortexSession,
+        ) -> DFResult<Arc<dyn VortexReadAt>> {
+            let physical =
+                PartitionedFile::new(Self::target_path(file).as_ref(), file.object_meta.size);
+            DefaultVortexReaderFactory::new(Arc::clone(&self.store))
+                .create_reader(&physical, session)
+        }
+
+        fn lookup_footer(&self, file: &PartitionedFile) -> FooterLookup {
+            match self.footers.get(Self::target_path(file)) {
+                Some(footer) => {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    FooterLookup::Hit(footer.clone())
+                }
+                None => FooterLookup::Miss,
+            }
+        }
+
+        fn cache_footer(&self, file: &PartitionedFile, footer: &Footer) {
+            self.footers
+                .insert(Self::target_path(file).clone(), footer.clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reader_factory_footer_hook_bypasses_metadata_cache() -> anyhow::Result<()> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let size_a = write_arrow_to_vortex(
+            Arc::clone(&store),
+            "slice_a.vortex",
+            record_batch!(("a", Int32, vec![Some(1), Some(2)]))?,
+        )
+        .await?;
+        let size_b = write_arrow_to_vortex(
+            Arc::clone(&store),
+            "slice_b.vortex",
+            record_batch!(("b", Int32, vec![Some(8), Some(9)]))?,
+        )
+        .await?;
+        assert_eq!(size_a, size_b);
+
+        let footers = Arc::new(DashMap::default());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let table_schema = TableSchema::from(Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ])));
+        let cache: Arc<FileMetadataCache> = Arc::new(
+            DefaultCache::<Path, CachedFileMetadataEntry>::new(64 * 1024 * 1024),
+        );
+
+        let open = |file: PartitionedFile, with_df_cache: bool| {
+            let store = Arc::clone(&store);
+            let footers = Arc::clone(&footers);
+            let hits = Arc::clone(&hits);
+            let table_schema = table_schema.clone();
+            let cache = with_df_cache.then(|| Arc::clone(&cache));
+            async move {
+                let mut source = VortexSource::new(table_schema.clone(), SESSION.clone())
+                    .with_vortex_reader_factory(Arc::new(CustomFooterCacheFactory {
+                        store: Arc::clone(&store),
+                        footers,
+                        hits,
+                    }));
+                if let Some(cache) = cache {
+                    source = source.with_file_metadata_cache(cache);
+                }
+                let config = FileScanConfigBuilder::new(
+                    ObjectStoreUrl::local_filesystem(),
+                    Arc::new(source.clone()),
+                )
+                .build();
+                let batches = source
+                    .create_file_opener(store, &config, 0)?
+                    .open(file)?
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                Ok::<_, anyhow::Error>((
+                    concat_batches(table_schema.file_schema(), &batches)?,
+                    total_bytes_read(&source),
+                ))
+            }
+        };
+
+        // Two virtual files sharing a logical container path and byte length.
+        let file_a = PartitionedFile::new("segment.bin", size_a)
+            .with_extension(Path::from("slice_a.vortex"));
+        let file_b = PartitionedFile::new("segment.bin", size_b)
+            .with_extension(Path::from("slice_b.vortex"));
+        let expected_a = record_batch!(
+            ("a", Int32, vec![Some(1), Some(2)]),
+            ("b", Int32, vec![None, None])
+        )?;
+        let expected_b = record_batch!(
+            ("a", Int32, vec![None, None]),
+            ("b", Int32, vec![Some(8), Some(9)])
+        )?;
+
+        let (out_a, miss_bytes_a) = open(file_a.clone(), true).await?;
+        let (out_b, miss_bytes_b) = open(file_b.clone(), true).await?;
+        assert_eq!(out_a, expected_a);
+        assert_eq!(out_b, expected_b);
+        assert_eq!(footers.len(), 2);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        assert!(cache.get(&Path::from("segment.bin")).is_none());
+
+        let (out_a2, hit_bytes_a) = open(file_a, false).await?;
+        let (out_b2, hit_bytes_b) = open(file_b, true).await?;
+        assert_eq!(out_a2, expected_a);
+        assert_eq!(out_b2, expected_b);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        assert!(hit_bytes_a < miss_bytes_a);
+        assert!(hit_bytes_b < miss_bytes_b);
+        assert!(cache.get(&Path::from("segment.bin")).is_none());
 
         Ok(())
     }
@@ -1687,6 +2029,7 @@ mod tests {
         let make_opener = |filter| VortexOpener {
             partition: 1,
             session: SESSION.clone(),
+            cache_scope: CacheScope::object_store(&object_store),
             vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(Arc::clone(
                 &object_store,
             ))),
@@ -1785,6 +2128,7 @@ mod tests {
         let opener = VortexOpener {
             partition: 1,
             session: SESSION.clone(),
+            cache_scope: CacheScope::object_store(&object_store),
             vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store)),
             projection: ProjectionExprs::from_indices(&[0, 1, 2], &table_schema),
             filter: None,
@@ -1967,6 +2311,7 @@ mod tests {
         let opener = VortexOpener {
             partition: 1,
             session: SESSION.clone(),
+            cache_scope: CacheScope::object_store(&object_store),
             vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(Arc::clone(
                 &object_store,
             ))),
@@ -2041,6 +2386,7 @@ mod tests {
         VortexOpener {
             partition: 1,
             session: SESSION.clone(),
+            cache_scope: CacheScope::object_store(&object_store),
             vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store)),
             projection,
             filter: None,
@@ -2259,6 +2605,7 @@ mod tests {
         let opener = VortexOpener {
             partition: 1,
             session: SESSION.clone(),
+            cache_scope: CacheScope::object_store(&object_store),
             vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(Arc::clone(
                 &object_store,
             ))),
@@ -2583,7 +2930,26 @@ mod tests {
         let folded = fold_filter_equalities(projection(lowered()), &[filter], &scope());
 
         // The literal takes the nullable dtype of the expression it replaces.
-        let literal = vx_lit(vortex::scalar::Scalar::utf8("a", Nullability::Nullable));
+        let literal = vx_lit(Scalar::utf8("a", Nullability::Nullable));
+        assert_eq!(folded, projection(literal));
+    }
+
+    #[rstest]
+    #[case::nonzero_width(&[0x80, 0xff], &[0, 0])]
+    #[case::zero_width(&[], &[])]
+    fn test_fold_filter_equalities_fixed_size_binary(#[case] bytes: &[u8], #[case] fill: &[u8]) {
+        let value = Scalar::fixed_size_binary(bytes.to_vec(), Nullability::NonNullable);
+        let fill = Scalar::fixed_size_binary(fill.to_vec(), Nullability::NonNullable);
+        let scope = DType::Struct(
+            StructFields::from_iter([("key", value.dtype().as_nullable())]),
+            Nullability::NonNullable,
+        );
+        let expr = fill_null(get_item("key", root()), vx_lit(fill));
+        let literal = vx_lit(value);
+        let filter = eq(expr.clone(), literal.clone());
+
+        let folded = fold_filter_equalities(projection(expr), &[filter], &scope);
+
         assert_eq!(folded, projection(literal));
     }
 
@@ -2598,5 +2964,541 @@ mod tests {
         let folded = fold_filter_equalities(projection(expr.clone()), &[filter], &scope());
 
         assert_eq!(folded, projection(expr));
+    }
+
+    /// A V2 scan evaluates the conjuncts of a dynamic filter that Vortex cannot convert, in the
+    /// session of the source that the filter was pushed to.
+    #[tokio::test]
+    async fn test_v2_scan_evaluates_unconvertible_dynamic_filter() -> anyhow::Result<()> {
+        let ctx = TestSessionContext::default();
+        let path = "residual.vortex";
+        let batch = record_batch!(("a", Int32, (0..100).map(Some).collect::<Vec<_>>()))?;
+        ctx.write_arrow_batch(path, &batch).await?;
+        let file = PartitionedFile::from(ctx.store.head(&Path::from(path)).await?);
+
+        // No other source has registered residual predicates with a new session.
+        let session = VortexSession::default();
+        let source = VortexSource::new(TableSchema::from(batch.schema()), session.clone())
+            .with_options(VortexTableOptions {
+                scan_v2: true,
+                ..Default::default()
+            });
+        assert!(session.kernels().has_execute(ResidualPredicate.id()));
+
+        let column = Arc::new(df_expr::Column::new("a", 0)) as PhysicalExprRef;
+        let dynamic = Arc::new(df_expr::DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&column)],
+            df_expr::lit(true),
+        ));
+        let source = source
+            .try_pushdown_filters(
+                vec![Arc::clone(&dynamic) as PhysicalExprRef],
+                &ConfigOptions::new(),
+            )?
+            .updated_node
+            .ok_or_else(|| anyhow::anyhow!("expected updated VortexSource"))?;
+        // `a % 20 = 10`, which Vortex does not convert.
+        dynamic.update(Arc::new(df_expr::BinaryExpr::new(
+            Arc::new(df_expr::BinaryExpr::new(
+                column,
+                Operator::Modulo,
+                df_expr::lit(20_i32),
+            )),
+            Operator::Eq,
+            df_expr::lit(10_i32),
+        )))?;
+
+        let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+            .with_file_group(FileGroup::new(vec![file]))
+            .build();
+        let batches = collect(
+            DataSourceExec::from_data_source(config),
+            ctx.session.task_ctx(),
+        )
+        .await?;
+        assert_eq!(
+            concat_batches(&batch.schema(), &batches)?,
+            record_batch!(("a", Int32, [10, 30, 50, 70, 90]))?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reused_source_byte_partitions_after_object_replacement() -> anyhow::Result<()> {
+        let ctx = TestSessionContext::default();
+        let path = "replaced_splits.vortex";
+        let initial = record_batch!(("a", Int32, (0..100).map(Some).collect::<Vec<_>>()))?;
+        let new_source = || -> Arc<VortexSource> {
+            Arc::new(
+                VortexSource::new(TableSchema::from(initial.schema()), SESSION.clone())
+                    .with_options(VortexTableOptions {
+                        scan_v2: false,
+                        ..Default::default()
+                    }),
+            )
+        };
+        let shared_source = new_source();
+        let mut prev_file_schemas = None;
+        let mut prev_natural_splits = None;
+
+        for rows in [100_i32, 1_000_i32] {
+            let batch = record_batch!(("a", Int32, (0..rows).map(Some).collect::<Vec<_>>()))?;
+            ctx.write_arrow_batch(path, &batch).await?;
+            let meta = ctx.store.head(&Path::from(path)).await?;
+            let size = i64::try_from(meta.size)?;
+            let file = PartitionedFile::from(meta);
+            let config = |source: Arc<VortexSource>| {
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                    .with_file_group(FileGroup::new(vec![file.clone().with_range(0, size / 2)]))
+                    .with_file_group(FileGroup::new(vec![
+                        file.clone().with_range(size / 2, size),
+                    ]))
+                    .build()
+            };
+
+            let control = collect(
+                DataSourceExec::from_data_source(config(new_source())),
+                ctx.session.task_ctx(),
+            )
+            .await?;
+            assert_eq!(
+                control.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                usize::try_from(rows)?
+            );
+
+            let actual = collect(
+                DataSourceExec::from_data_source(config(Arc::clone(&shared_source))),
+                ctx.session.task_ctx(),
+            )
+            .await?;
+            let actual_batch = concat_batches(&batch.schema(), &actual)?;
+            let sorted_actual = sort(actual_batch.column(0), None)?;
+            let actual_array = SESSION
+                .arrow()
+                .from_arrow_array(sorted_actual, batch.schema().field(0))?;
+            let expected_array = SESSION
+                .arrow()
+                .from_arrow_array(Arc::clone(batch.column(0)), batch.schema().field(0))?;
+            assert_arrays_eq!(
+                actual_array,
+                expected_array,
+                &mut SESSION.create_execution_ctx()
+            );
+            let caches = shared_source
+                .store_caches
+                .get(&ObjectStoreUrl::local_filesystem())
+                .expect("local filesystem store caches");
+            if let Some(prev) = &prev_file_schemas {
+                assert!(Arc::ptr_eq(prev, &caches.file_schemas));
+            }
+            if let Some(prev) = &prev_natural_splits {
+                assert!(Arc::ptr_eq(prev, &caches.natural_splits));
+            }
+            prev_file_schemas = Some(Arc::clone(&caches.file_schemas));
+            prev_natural_splits = Some(Arc::clone(&caches.natural_splits));
+            assert_eq!(caches.file_schemas.len(), 1);
+            assert_eq!(caches.natural_splits.len(), 1);
+            assert_eq!(caches.layout_readers.len(), 1);
+        }
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_reused_source_schema_after_object_replacement(
+        #[values(false, true)] scan_v2: bool,
+    ) -> anyhow::Result<()> {
+        let ctx = TestSessionContext::default();
+        let old = record_batch!(("a", Int32, vec![Some(1), Some(2)]))?;
+        let new = record_batch!(
+            ("a", Int32, vec![Some(1), Some(2)]),
+            ("b", Int32, vec![Some(8), Some(9)])
+        )?;
+        let path = "replaced_schema.vortex";
+
+        let new_source = || -> Arc<VortexSource> {
+            Arc::new(
+                VortexSource::new(TableSchema::from(new.schema()), SESSION.clone()).with_options(
+                    VortexTableOptions {
+                        scan_v2,
+                        ..Default::default()
+                    },
+                ),
+            )
+        };
+        let shared_source = new_source();
+
+        for (batch, expected_b) in [(&old, vec![None, None]), (&new, vec![Some(8), Some(9)])] {
+            ctx.write_arrow_batch(path, batch).await?;
+            let meta = ctx.store.head(&Path::from(path)).await?;
+            let file = PartitionedFile::from(meta);
+            let config = |source: Arc<VortexSource>| {
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                    .with_file_group(FileGroup::new(vec![file.clone()]))
+                    .build()
+            };
+
+            let control = collect(
+                DataSourceExec::from_data_source(config(new_source())),
+                ctx.session.task_ctx(),
+            )
+            .await?;
+            let actual = collect(
+                DataSourceExec::from_data_source(config(Arc::clone(&shared_source))),
+                ctx.session.task_ctx(),
+            )
+            .await?;
+
+            let expected_array = SESSION.arrow().from_arrow_array(
+                Arc::new(Int32Array::from(expected_b)),
+                new.schema().field(1),
+            )?;
+            let control_batch = concat_batches(&new.schema(), &control)?;
+            let actual_batch = concat_batches(&new.schema(), &actual)?;
+            let control_b = SESSION
+                .arrow()
+                .from_arrow_array(Arc::clone(control_batch.column(1)), new.schema().field(1))?;
+            let actual_b = SESSION
+                .arrow()
+                .from_arrow_array(Arc::clone(actual_batch.column(1)), new.schema().field(1))?;
+
+            let mut exec_ctx = SESSION.create_execution_ctx();
+            assert_arrays_eq!(control_b, expected_array, &mut exec_ctx);
+            assert_arrays_eq!(actual_b, expected_array, &mut exec_ctx);
+            let caches = shared_source
+                .store_caches
+                .get(&ObjectStoreUrl::local_filesystem())
+                .expect("local filesystem store caches");
+            assert_eq!(caches.file_schemas.len(), 1);
+            if scan_v2 {
+                assert_eq!(caches.segment_sources.len(), 1);
+                assert_eq!(caches.scan_caches.len(), 1);
+            } else {
+                assert_eq!(caches.layout_readers.len(), 1);
+            }
+        }
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_unchanged_object_hits_per_file_caches(
+        #[values(false, true)] scan_v2: bool,
+    ) -> anyhow::Result<()> {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file_path = "cached_unchanged.vortex";
+        let path = Path::from(file_path);
+        let batch = record_batch!(("a", Int32, (0..100).map(Some).collect::<Vec<_>>()))?;
+        write_arrow_to_vortex(Arc::clone(&object_store), file_path, batch.clone()).await?;
+        let meta = object_store.head(&path).await?;
+        let size = i64::try_from(meta.size)?;
+
+        let mut opener = make_opener(
+            Arc::clone(&object_store),
+            TableSchema::from(batch.schema()),
+            None,
+        );
+        opener.scan_v2 = scan_v2;
+        opener.has_output_ordering = true;
+
+        let file = PartitionedFile::from(meta);
+        let first_half = opener
+            .open(file.clone().with_range(0, size / 2))?
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let cached_schema = Arc::clone(
+            &opener
+                .file_schemas
+                .get(&path)
+                .expect("file schema should be cached")
+                .value()
+                .1,
+        );
+        let cached_splits = (!scan_v2).then(|| {
+            Arc::clone(
+                &opener
+                    .natural_splits
+                    .get(&path)
+                    .expect("natural splits should be cached in V1")
+                    .value()
+                    .1,
+            )
+        });
+
+        let second_half = opener
+            .open(file.with_range(size / 2, size))?
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+
+        assert_eq!(opener.file_schemas.len(), 1);
+        assert!(Arc::ptr_eq(
+            &cached_schema,
+            &opener.file_schemas.get(&path).unwrap().value().1,
+        ));
+        if let Some(cached_splits) = cached_splits {
+            assert_eq!(opener.natural_splits.len(), 1);
+            assert!(Arc::ptr_eq(
+                &cached_splits,
+                &opener.natural_splits.get(&path).unwrap().value().1,
+            ));
+        }
+
+        let mut all_batches = first_half;
+        all_batches.extend(second_half);
+        assert_eq!(concat_batches(&batch.schema(), &all_batches)?, batch);
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_same_size_same_timestamp_etag_replacement_invalidates_caches(
+        #[values(false, true)] scan_v2: bool,
+    ) -> anyhow::Result<()> {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file_path = "same_size_etag.vortex";
+        let first = record_batch!(("a", Int32, vec![Some(1), Some(2)]))?;
+        let second = record_batch!(("b", Int32, vec![Some(8), Some(9)]))?;
+        let table_schema = TableSchema::from(Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ])));
+
+        let cache: Arc<FileMetadataCache> = Arc::new(
+            DefaultCache::<Path, CachedFileMetadataEntry>::new(64 * 1024 * 1024),
+        );
+        let mut opener = make_opener(Arc::clone(&object_store), table_schema.clone(), None);
+        opener.projection = ProjectionExprs::from_indices(&[0, 1], table_schema.file_schema());
+        opener.file_metadata_cache = Some(cache);
+        opener.scan_v2 = scan_v2;
+
+        let path = Path::from(file_path);
+        let first_size = write_arrow_to_vortex(Arc::clone(&object_store), file_path, first).await?;
+        let first_meta = object_store.head(&path).await?;
+        let pinned_timestamp = first_meta.last_modified;
+
+        // Keep `first_stream` open while opening the replacement so the weak cache entries from
+        // the first generation are still live when the new ETag arrives.
+        let first_stream = opener.open(PartitionedFile::from(first_meta))?.await?;
+        let first_reader = (!scan_v2).then(|| {
+            opener
+                .layout_readers
+                .get(&path)
+                .expect("live layout reader for first generation")
+                .value()
+                .1
+                .upgrade()
+                .expect("first layout reader should be alive")
+        });
+        let first_segment_source = scan_v2.then(|| {
+            opener
+                .segment_sources
+                .get(&path)
+                .expect("live segment source for first generation")
+                .value()
+                .1
+                .upgrade()
+                .expect("first segment source should be alive")
+        });
+
+        let second_size =
+            write_arrow_to_vortex(Arc::clone(&object_store), file_path, second).await?;
+        assert_eq!(first_size, second_size);
+        let mut second_meta = object_store.head(&path).await?;
+        // Simulate a coarse-clock store (e.g. 1s S3 mtime) where only `e_tag` changed.
+        second_meta.last_modified = pinned_timestamp;
+
+        let second_stream = opener.open(PartitionedFile::from(second_meta))?.await?;
+        if let Some(first_reader) = first_reader {
+            let second_reader = opener
+                .layout_readers
+                .get(&path)
+                .expect("live layout reader for second generation")
+                .value()
+                .1
+                .upgrade()
+                .expect("second layout reader should be alive");
+            assert!(!Arc::ptr_eq(&first_reader, &second_reader));
+        }
+        if let Some(first_segment_source) = first_segment_source {
+            let second_segment_source = opener
+                .segment_sources
+                .get(&path)
+                .expect("live segment source for second generation")
+                .value()
+                .1
+                .upgrade()
+                .expect("second segment source should be alive");
+            assert!(!Arc::ptr_eq(&first_segment_source, &second_segment_source));
+        }
+
+        drop(first_stream);
+
+        let second_out = second_stream.try_collect::<Vec<_>>().await?;
+        let actual_b = SESSION.arrow().from_arrow_array(
+            Arc::clone(second_out[0].column(1)),
+            table_schema.file_schema().field(1),
+        )?;
+        let expected_b = SESSION.arrow().from_arrow_array(
+            Arc::new(Int32Array::from(vec![Some(8), Some(9)])),
+            table_schema.file_schema().field(1),
+        )?;
+        assert_arrays_eq!(actual_b, expected_b, &mut SESSION.create_execution_ctx());
+        assert_eq!(opener.file_schemas.len(), 1);
+        if scan_v2 {
+            assert_eq!(opener.segment_sources.len(), 1);
+            assert_eq!(opener.scan_caches.len(), 1);
+        } else {
+            assert_eq!(opener.layout_readers.len(), 1);
+        }
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_reused_source_isolates_caches_across_object_stores(
+        #[values(false, true)] scan_v2: bool,
+    ) -> anyhow::Result<()> {
+        let store_a = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let store_b = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file_path = "part.vortex";
+        let batch_a = record_batch!(("a", Int32, vec![Some(1), Some(2)]))?;
+        let batch_b = record_batch!(("b", Int32, vec![Some(8), Some(9)]))?;
+        let size_a = write_arrow_to_vortex(Arc::clone(&store_a), file_path, batch_a).await?;
+        let size_b = write_arrow_to_vortex(Arc::clone(&store_b), file_path, batch_b).await?;
+        assert_eq!(size_a, size_b);
+
+        let table_schema = TableSchema::from(Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ])));
+        let cache: Arc<FileMetadataCache> = Arc::new(
+            DefaultCache::<Path, CachedFileMetadataEntry>::new(64 * 1024 * 1024),
+        );
+        let shared_source = Arc::new(
+            VortexSource::new(table_schema.clone(), SESSION.clone())
+                .with_file_metadata_cache(cache)
+                .with_options(VortexTableOptions {
+                    scan_v2,
+                    ..Default::default()
+                }),
+        );
+        let store_url = ObjectStoreUrl::parse("memory://shared-store/")?;
+        let config = FileScanConfigBuilder::new(
+            store_url,
+            Arc::clone(&shared_source) as Arc<dyn FileSource>,
+        )
+        .build();
+
+        let opener_a = shared_source.create_file_opener(Arc::clone(&store_a), &config, 0)?;
+        let opener_b = shared_source.create_file_opener(Arc::clone(&store_b), &config, 0)?;
+
+        // Keep `stream_a` alive while opening `stream_b` with identical size, epoch timestamp,
+        // and no `e_tag`/`version` to prove both source caches and the shared footer cache stay
+        // isolated across stores.
+        let file = PartitionedFile::new(file_path, size_a);
+        let stream_a = opener_a.open(file.clone())?.await?;
+        let stream_b = opener_b.open(file.clone())?.await?;
+
+        let out_a = concat_batches(
+            table_schema.file_schema(),
+            &stream_a.try_collect::<Vec<_>>().await?,
+        )?;
+        let out_b = concat_batches(
+            table_schema.file_schema(),
+            &stream_b.try_collect::<Vec<_>>().await?,
+        )?;
+        let mut exec_ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(
+            SESSION.arrow().from_arrow_array(
+                Arc::clone(out_a.column(0)),
+                table_schema.file_schema().field(0)
+            )?,
+            SESSION.arrow().from_arrow_array(
+                Arc::new(Int32Array::from(vec![Some(1), Some(2)])),
+                table_schema.file_schema().field(0)
+            )?,
+            &mut exec_ctx
+        );
+        assert_arrays_eq!(
+            SESSION.arrow().from_arrow_array(
+                Arc::clone(out_b.column(1)),
+                table_schema.file_schema().field(1)
+            )?,
+            SESSION.arrow().from_arrow_array(
+                Arc::new(Int32Array::from(vec![Some(8), Some(9)])),
+                table_schema.file_schema().field(1)
+            )?,
+            &mut exec_ctx
+        );
+
+        // Also verify a custom `VortexReaderFactory` on a cloned source does not share source
+        // caches or `FileMetadataCache` entries with the default `ObjectStore` path at the same URL.
+        let custom_source = Arc::new((*shared_source).clone().with_vortex_reader_factory(
+            Arc::new(IsolatedFactory(DefaultVortexReaderFactory::new(
+                Arc::clone(&store_b),
+            ))),
+        ));
+        let custom_config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://shared-store/")?,
+            Arc::clone(&custom_source) as Arc<dyn FileSource>,
+        )
+        .build();
+        let custom_opener =
+            custom_source.create_file_opener(Arc::clone(&store_a), &custom_config, 0)?;
+        let custom_stream = custom_opener.open(file.clone())?.await?;
+        let custom_out = concat_batches(
+            table_schema.file_schema(),
+            &custom_stream.try_collect::<Vec<_>>().await?,
+        )?;
+        assert_arrays_eq!(
+            SESSION.arrow().from_arrow_array(
+                Arc::clone(custom_out.column(1)),
+                table_schema.file_schema().field(1)
+            )?,
+            SESSION.arrow().from_arrow_array(
+                Arc::new(Int32Array::from(vec![Some(8), Some(9)])),
+                table_schema.file_schema().field(1)
+            )?,
+            &mut exec_ctx
+        );
+
+        // Also verify `VortexFormat::infer_schema` and `infer_stats` do not collide in the
+        // runtime's shared `FileMetadataCache` across stores.
+        let session_ctx = TestSessionContext::default().session;
+        let format = crate::VortexFormat::new(SESSION.clone());
+        let meta = file.object_meta;
+        let schema_a = format
+            .infer_schema(&session_ctx.state(), &store_a, std::slice::from_ref(&meta))
+            .await?;
+        let schema_b = format
+            .infer_schema(&session_ctx.state(), &store_b, std::slice::from_ref(&meta))
+            .await?;
+        assert_eq!(schema_a.fields().len(), 1);
+        assert_eq!(schema_a.field(0).name(), "a");
+        assert_eq!(schema_b.fields().len(), 1);
+        assert_eq!(schema_b.field(0).name(), "b");
+
+        let stats_a = format
+            .infer_stats(&session_ctx.state(), &store_a, Arc::clone(&schema_a), &meta)
+            .await?;
+        let stats_b = format
+            .infer_stats(&session_ctx.state(), &store_b, Arc::clone(&schema_b), &meta)
+            .await?;
+        assert_eq!(
+            stats_a.column_statistics[0].min_value.get_value(),
+            Some(&ScalarValue::Int32(Some(1)))
+        );
+        assert_eq!(
+            stats_b.column_statistics[0].min_value.get_value(),
+            Some(&ScalarValue::Int32(Some(8)))
+        );
+
+        Ok(())
     }
 }

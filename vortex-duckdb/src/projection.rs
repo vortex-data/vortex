@@ -25,6 +25,7 @@ use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::convert::try_from_table_filter;
 use crate::convert::try_from_virtual_column_filter;
+use crate::cpp;
 use crate::duckdb::ExpressionClass;
 use crate::duckdb::LogicalType;
 use crate::duckdb::TableFilterClass;
@@ -34,12 +35,17 @@ use crate::table_function::ColumnAggregate;
 
 // See MultiFileReader for constants
 
-/// "file_row_number" virtual column
-pub(crate) static FILE_ROW_NUMBER_COLUMN_IDX: u64 = 9223372036854775809;
+// SAFETY: The C++ bridge statically initializes this symbol as an immutable DuckDB idx_t (u64).
+unsafe extern "C" {
+    /// "file_row_number" virtual column
+    #[link_name = "DUCKDB_VX_FILE_ROW_NUMBER_COLUMN_ID"]
+    pub(crate) safe static FILE_ROW_NUMBER_COLUMN_IDX: u64;
+}
 
 /// See duckdb/src/common/constants.cpp
 pub(crate) fn is_virtual_column(id: u64) -> bool {
-    id >= 9223372036854775808u64
+    // SAFETY: duckdb::IsVirtualColumn is a pure predicate on a column_t value.
+    unsafe { cpp::duckdb_vx_is_virtual_column(id) }
 }
 
 #[derive(Debug, Clone)]

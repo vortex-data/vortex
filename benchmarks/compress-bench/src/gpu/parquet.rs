@@ -9,7 +9,7 @@
 //! to canonical arrays on device.
 //!
 //! cuDF has no Rust binding, so this backend drives it out of process: it spawns `python3`
-//! running [`CUDF_SCRIPT`], which imports cuDF from the prebuilt `cudf-cu12` Python package
+//! running [`CUDF_SCRIPT`], which imports cuDF from the prebuilt cuDF Python wheel
 //! and prints its timings back as JSON on stdout. Nothing here links against libcudf, so cuDF
 //! is a runtime requirement of the benchmark rather than a Rust build dependency — see the
 //! README for the install.
@@ -166,7 +166,7 @@ fn run_cudf_read(path: &Path, verify: bool) -> Result<CudfReadReport> {
     // `import cudf`, so the traceback is on stderr and the install hint belongs with it.
     if !output.status.success() {
         bail!(
-            "{CUDF_SCRIPT} exited with {}; is cudf-cu12 installed on this host?\n{}",
+            "{CUDF_SCRIPT} exited with {}; is cuDF installed for this Python interpreter?\n{}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         );

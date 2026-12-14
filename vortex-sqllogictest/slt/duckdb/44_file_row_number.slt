@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 query I
 COPY (SELECT * FROM (VALUES ('Hello'), ('Hi')) AS t(str)) TO '${WORK_DIR}/file_row_1.vortex';
 ----
@@ -35,9 +33,8 @@ WHERE len(str) = 1;
 1 2
 2 3
 
-query TI
-SELECT *, file_row_number FROM '${WORK_DIR}/*.vortex'
-ORDER BY str;
+query TI rowsort
+SELECT *, file_row_number FROM '${WORK_DIR}/*.vortex';
 ----
 1 0
 2 1
@@ -46,10 +43,9 @@ ORDER BY str;
 Hello 0
 Hi 1
 
-query I
+query I rowsort
 SELECT file_row_number FROM '${WORK_DIR}/*.vortex'
-WHERE len(str) > 1
-ORDER BY file_row_number;
+WHERE len(str) > 1;
 ----
 0
 1

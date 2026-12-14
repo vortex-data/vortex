@@ -34,10 +34,10 @@ def test_new_items_of_every_tier_are_candidates_most_urgent_first():
     high = item(1, created=ago(days=1))
     normal = item(2, created=ago(days=40), events=[event(ago(days=30), TEAMMATE), event(ago(days=20))])
     low = item(3, created=ago(days=60))
-    fuzzer = item(4, author="fuzz-bot", author_bot=True, labels=["fuzzer"])
+    fuzzer = item(4, author="fuzz-bot", author_bot=True, labels=["bug", "fuzzer"])
     bug = item(5, author=TEAMMATE, labels=["bug"])
     untracked = item(6, author=TEAMMATE)
-    assert chosen_numbers([normal, low, fuzzer, high, bug, untracked], EMPTY) == [1, 4, 2, 5, 3]
+    assert chosen_numbers([normal, low, fuzzer, high, bug, untracked], EMPTY) == [1, 2, 5, 3]
 
 
 def test_candidates_are_capped():

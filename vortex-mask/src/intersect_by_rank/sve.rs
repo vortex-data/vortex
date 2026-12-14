@@ -12,6 +12,11 @@ use super::intersect_bit_buffers;
 use super::intersect_mask_driven;
 use crate::Mask;
 
+pub(super) fn is_supported() -> bool {
+    std::arch::is_aarch64_feature_detected!("sve2")
+        && std::arch::is_aarch64_feature_detected!("sve2-bitperm")
+}
+
 pub(super) struct Sve2Bdep;
 
 impl DepositBits for Sve2Bdep {

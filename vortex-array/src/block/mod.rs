@@ -3,10 +3,9 @@
 
 //! Block-at-a-time execution of primitive encodings.
 //!
-//! A [`BlockProgram`] reads an array's values from a [`BlockSource`] a block at a time, at most
-//! [`BLOCK_LEN`] rows, and passes each block through a list of [`BlockOp`]s while it is in L1.
-//! Only the last op writes full-length memory: a new buffer, or the source's own buffer when it
-//! owns it outright.
+//! A [`BlockProgram`] passes blocks of at most [`BLOCK_LEN`] rows through its [`BlockOp`]s.
+//! When all ops run in place, a [`BlockSource`] can decode several blocks at once into the
+//! final buffer. The program then applies the ops one block at a time.
 //!
 //! A [`Block`] holds its rows' values and their validity. Values move between two scratch blocks
 //! when an op changes their width. Validity starts as the source's, and an op that changes it
@@ -16,6 +15,7 @@
 //! Blocks are borrowed bytes and a [`BlockType`]. Viewing them as values is the job of `cast`, which
 //! holds the runtime's reinterpretations of memory.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::mem::MaybeUninit;
 use std::ops::Range;
@@ -50,6 +50,7 @@ mod value;
 pub(crate) use chain::FusedChain;
 pub(crate) use chain::fusable_ptype;
 pub use program::BlockProgram;
+pub(crate) use program::overwrites_in_place;
 pub use validity::BlockValidity;
 pub use value::BlockType;
 pub use value::BlockValue;
@@ -347,6 +348,22 @@ pub enum SourceBlock<'s> {
 
 /// The start of a program: emits an array's own values, block by block, in row order.
 pub trait BlockSource: Send {
+    /// Incorporate a same-type op into this source's fills. Returning false leaves the source
+    /// unchanged. After accepting an op, every path that emits values must include its effect,
+    /// including direct output and any buffer returned by `take_buffer`.
+    ///
+    /// The program offers each op above the source in turn until the source declines one, so a
+    /// source that has absorbed an op is offered the next. It must apply each op it accepts after
+    /// those it accepted before, or decline it.
+    fn try_absorb(&mut self, _op: &dyn BlockOp) -> bool {
+        false
+    }
+
+    /// Offer to decode directly into the final buffer when every op can run in place.
+    fn output_source(&mut self) -> Option<&mut dyn OutputBlockSource> {
+        None
+    }
+
     /// The validity of the source's rows, which each block's starts from.
     fn validity(&self) -> &Mask;
 
@@ -364,11 +381,16 @@ pub trait BlockSource: Send {
         validity: &mut BlockValidity<'_>,
     ) -> VortexResult<SourceBlock<'s>>;
 
-    /// The row at which this source would start its second block if it chose its own blocks,
-    /// modulo [`BLOCK_LEN`]: a sliced BitPacked array's offset into its first chunk, so its blocks
-    /// line up with its chunks. The program cuts blocks at these boundaries.
+    /// Offset of the first row into the source's native chunk. The program aligns fills
+    /// to [`BLOCK_LEN`] rows, or [`Self::output_block_len`] rows for direct output.
     fn block_offset(&self) -> usize {
         0
+    }
+
+    /// Rows per [`OutputBlockSource::fill_output`] call, a positive multiple of [`BLOCK_LEN`].
+    /// The first and last calls may be shorter. Sources that edit validity must keep the default.
+    fn output_block_len(&self) -> usize {
+        BLOCK_LEN
     }
 
     /// The source's values as a buffer the program may overwrite in place, if the source holds
@@ -380,9 +402,27 @@ pub trait BlockSource: Send {
     }
 }
 
+/// A source that can write its rows into a block of the result buffer.
+pub trait OutputBlockSource {
+    /// Fill all requested rows. The source may read validity for the entire range, but
+    /// only sources using the default [`BlockSource::output_block_len`] may edit it.
+    fn fill_output<'a>(
+        &mut self,
+        rows: Range<usize>,
+        output: BlockOut<'a>,
+        validity: &mut BlockValidity<'_>,
+    ) -> VortexResult<Written<'a>>;
+}
+
 /// A transform of one block of values into another: of their rows' values, and of their
 /// validity where it changes it.
-pub trait BlockOp: Send {
+pub trait BlockOp: Send + Any {
+    /// Whether to start a program for this op alone. Ops in a longer chain can also save
+    /// the next consumer from materializing this op's output.
+    fn fuse_standalone(&self, _rows: usize) -> bool {
+        true
+    }
+
     /// Write the op's values for the block's rows, and edit their validity in `block.validity`
     /// if the op changes it.
     ///

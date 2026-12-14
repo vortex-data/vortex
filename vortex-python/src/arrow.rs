@@ -177,42 +177,41 @@ impl ToPyArrow for Schema {
     }
 }
 
-impl<'py> FromPyArrow<'_, 'py> for ArrayData {
-    fn from_pyarrow(value: &Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
-        let py = value.py();
-        if !value.hasattr(intern!(py, "__arrow_c_array__"))? {
-            return Err(PyValueError::new_err(
-                "Expected __arrow_c_array__ attribute to be set.",
-            ));
-        }
-
-        let tuple = value.getattr(intern!(py, "__arrow_c_array__"))?.call0()?;
-
-        if !tuple.is_instance_of::<PyTuple>() {
-            return Err(PyTypeError::new_err(
-                "Expected __arrow_c_array__ to return a tuple.",
-            ));
-        }
-
-        let schema_capsule = tuple.get_item(0)?;
-        let schema_capsule = schema_capsule.cast::<PyCapsule>()?;
-        let array_capsule = tuple.get_item(1)?;
-        let array_capsule = array_capsule.cast::<PyCapsule>()?;
-
-        let schema_ptr = unsafe {
-            schema_capsule
-                .pointer_checked(Some(SCHEMA_NAME))?
-                .cast::<FFI_ArrowSchema>()
-                .as_ref()
-        };
-        let array_ptr = array_capsule
-            .pointer_checked(Some(ARRAY_NAME))?
-            .cast::<FFI_ArrowArray>()
-            .as_ptr();
-
-        let array = unsafe { FFI_ArrowArray::from_raw(array_ptr) };
-        unsafe { ffi::from_ffi(array, schema_ptr) }.map_err(to_py_err)
+/// Imports a PyArrow array with its root field, which retains flags such as dictionary ordering.
+pub(crate) fn array_data_and_field_from_pyarrow(
+    value: &Borrowed<'_, '_, PyAny>,
+) -> PyResult<(ArrayData, Field)> {
+    let py = value.py();
+    let array_class = array_class(py)?;
+    if !value.get_type().is_subclass(array_class)? {
+        return Err(PyTypeError::new_err("Expected a pyarrow.Array"));
     }
+
+    // Call PyArrow's exporter directly so a Python override cannot supply the C pointers.
+    let capsules = array_class.call_method1(intern!(py, "__arrow_c_array__"), (value,))?;
+    let (schema_capsule, array_capsule): (Bound<'_, PyCapsule>, Bound<'_, PyCapsule>) =
+        capsules.extract()?;
+
+    let schema_ptr = schema_capsule
+        .pointer_checked(Some(SCHEMA_NAME))?
+        .cast::<FFI_ArrowSchema>();
+    // SAFETY: PyArrow exported a valid ArrowSchema in this capsule, which remains alive
+    // while Field::try_from reads it.
+    let schema = unsafe { schema_ptr.as_ref() };
+    let field = Field::try_from(schema).map_err(to_py_err)?;
+
+    let array_ptr = array_capsule
+        .pointer_checked(Some(ARRAY_NAME))?
+        .cast::<FFI_ArrowArray>();
+
+    // SAFETY: PyArrow created this live, aligned ArrowArray for this call. No other consumer
+    // has access to the capsule, so from_raw can replace its contents and take ownership.
+    let array = unsafe { FFI_ArrowArray::from_raw(array_ptr.as_ptr()) };
+    let data_type = field.data_type().clone();
+    // SAFETY: The array and its data type come from the same PyArrow export.
+    let data = unsafe { ffi::from_ffi_and_data_type(array, data_type) }.map_err(to_py_err)?;
+
+    Ok((data, field))
 }
 
 impl ToPyArrow for ArrayData {
@@ -229,6 +228,26 @@ impl ToPyArrow for ArrayData {
         )?;
         Ok(array.unbind())
     }
+}
+
+/// Export an Arrow [`ArrayData`] to pyarrow using an explicit [`Field`] schema so field-level
+/// metadata such as `ARROW:extension:name` and `ARROW:extension:metadata` is preserved.
+pub(crate) fn array_data_with_field_to_pyarrow(
+    data: &ArrayData,
+    field: &Field,
+    py: Python,
+) -> PyResult<Py<PyAny>> {
+    let array = FFI_ArrowArray::new(data);
+    let schema = FFI_ArrowSchema::try_from(field).map_err(to_py_err)?;
+
+    let array = array_class(py)?.call_method1(
+        intern!(py, "_import_from_c"),
+        (
+            addr_of!(array) as Py_uintptr_t,
+            addr_of!(schema) as Py_uintptr_t,
+        ),
+    )?;
+    Ok(array.unbind())
 }
 
 impl<'py> FromPyArrow<'_, 'py> for RecordBatch {
@@ -282,11 +301,11 @@ impl<'py> FromPyArrow<'_, 'py> for RecordBatch {
         // the output schema with the schema from the capsule.
         let schema = Arc::new(Schema::try_from(schema_ptr).map_err(to_py_err)?);
         let (_fields, columns, nulls) = array.into_parts();
-        assert_eq!(
-            nulls.map(|n| n.null_count()).unwrap_or_default(),
-            0,
-            "Cannot convert nullable StructArray to RecordBatch, see StructArray documentation"
-        );
+        if nulls.is_some_and(|n| n.null_count() > 0) {
+            return Err(PyValueError::new_err(
+                "Cannot convert nullable StructArray to RecordBatch, see StructArray documentation",
+            ));
+        }
 
         RecordBatch::try_new_with_options(schema, columns, &options).map_err(to_py_err)
     }

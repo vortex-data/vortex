@@ -20,6 +20,7 @@ use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::bool::BoolArrayExt;
 use crate::dtype::DType;
+use crate::kernel::SupportsFn;
 use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
@@ -85,6 +86,15 @@ impl ScalarFnVTable for Not {
             );
         }
         Ok(child_dtype.clone())
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [DType::Bool(_)])
     }
 
     fn execute(

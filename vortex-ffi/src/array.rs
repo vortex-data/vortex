@@ -16,12 +16,15 @@ use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::Bool;
 use vortex::array::arrays::BoolArray;
+use vortex::array::arrays::FixedSizeBinary;
+use vortex::array::arrays::FixedSizeBinaryArray;
 use vortex::array::arrays::NullArray;
 use vortex::array::arrays::Primitive;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::Struct;
 use vortex::array::arrays::VarBinView;
 use vortex::array::arrays::bool::BoolArrayExt;
+use vortex::array::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::validity::Validity;
 use vortex::buffer::BitBuffer;
@@ -44,7 +47,6 @@ use crate::dtype::vx_dtype_variant;
 use crate::error::try_or;
 use crate::error::try_or_default;
 use crate::error::vx_error;
-use crate::error::write_error;
 use crate::expression::vx_expression;
 use crate::ptype::vx_ptype;
 use crate::scalar::vx_scalar;
@@ -127,10 +129,9 @@ pub unsafe fn vx_array_ref<'a>(array: *const vx_array) -> VortexResult<&'a Array
 /// As a particular example, a Null array is nullable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_array_is_nullable(array: *const vx_array) -> bool {
-    if array.is_null() {
-        return false;
-    }
-    vx_array::as_ref(array).dtype().is_nullable()
+    vx_array::try_as_ref(array)
+        .map(|array| array.dtype().is_nullable())
+        .unwrap_or(false)
 }
 
 /// Check array's dtype against a variant.
@@ -142,15 +143,14 @@ pub unsafe extern "C" fn vx_array_is_nullable(array: *const vx_array) -> bool {
 /// assert(vx_array_has_dtype(array, DTYPE_NULL));
 /// vx_array_free(array);
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_has_dtype(
+pub unsafe extern "C" fn vx_array_has_dtype(
     array: *const vx_array,
     variant: vx_dtype_variant,
 ) -> bool {
-    if array.is_null() {
-        return false;
-    }
-    let other: vx_dtype_variant = vx_array::as_ref(array).dtype().into();
-    other == variant
+    vx_array::try_as_ref(array)
+        .ok()
+        .and_then(|array| vx_dtype_variant::try_from_dtype(array.dtype()))
+        .is_some_and(|other| other == variant)
 }
 
 /// Check whether array has a Primitive dtype with a specific ptype.
@@ -159,15 +159,12 @@ pub unsafe extern "C-unwind" fn vx_array_has_dtype(
 /// assert(!vx_array_is_primitive(array, PTYPE_U32));
 /// vx_array_free(array);
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_is_primitive(
-    array: *const vx_array,
-    ptype: vx_ptype,
-) -> bool {
-    if array.is_null() {
+pub unsafe extern "C" fn vx_array_is_primitive(array: *const vx_array, ptype: vx_ptype) -> bool {
+    let Ok(array) = vx_array::try_as_ref(array) else {
         return false;
-    }
+    };
     let ptype = ptype.into();
-    match vx_array::as_ref(array).dtype() {
+    match array.dtype() {
         DType::Primitive(other, _) => other == &ptype,
         _ => false,
     }
@@ -198,15 +195,17 @@ pub struct vx_validity {
     pub array: *const vx_array,
 }
 
-impl From<&vx_validity> for Validity {
-    fn from(validity: &vx_validity) -> Self {
+impl TryFrom<&vx_validity> for Validity {
+    type Error = vortex::error::VortexError;
+
+    fn try_from(validity: &vx_validity) -> VortexResult<Self> {
         match validity.r#type {
-            vx_validity_type::VX_VALIDITY_NON_NULLABLE => Validity::NonNullable,
-            vx_validity_type::VX_VALIDITY_ALL_VALID => Validity::AllValid,
-            vx_validity_type::VX_VALIDITY_ALL_INVALID => Validity::AllInvalid,
-            vx_validity_type::VX_VALIDITY_ARRAY => {
-                Validity::Array(vx_array::as_ref(validity.array).clone())
-            }
+            vx_validity_type::VX_VALIDITY_NON_NULLABLE => Ok(Validity::NonNullable),
+            vx_validity_type::VX_VALIDITY_ALL_VALID => Ok(Validity::AllValid),
+            vx_validity_type::VX_VALIDITY_ALL_INVALID => Ok(Validity::AllInvalid),
+            vx_validity_type::VX_VALIDITY_ARRAY => Ok(Validity::Array(
+                vx_array::try_as_ref(validity.array)?.clone(),
+            )),
         }
     }
 }
@@ -236,15 +235,14 @@ impl From<Validity> for vx_validity {
 
 /// Return array's validity as a type and a boolean array.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_get_validity(
+pub unsafe extern "C" fn vx_array_get_validity(
     array: *const vx_array,
     validity: *mut vx_validity,
     error: *mut *mut vx_error,
 ) {
     try_or_default(error, || {
-        vortex_ensure!(!array.is_null());
-        vortex_ensure!(!validity.is_null());
-        let array = vx_array::as_ref(array);
+        vortex_ensure!(!validity.is_null(), "null validity");
+        let array = vx_array::try_as_ref(array)?;
         *unsafe { &mut *validity } = array.validity()?.into();
         Ok(())
     });
@@ -252,27 +250,32 @@ pub unsafe extern "C-unwind" fn vx_array_get_validity(
 
 /// Get the length of the array.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_len(array: *const vx_array) -> usize {
-    vx_array::as_ref(array).len()
+pub unsafe extern "C" fn vx_array_len(array: *const vx_array) -> usize {
+    vx_array::try_as_ref(array)
+        .map(|array| array.len())
+        .unwrap_or(0)
 }
 
 /// Get array's dtype
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_dtype(array: *const vx_array) -> *const vx_dtype {
-    vx_dtype::new(vx_array::as_ref(array).dtype().clone())
+pub unsafe extern "C" fn vx_array_dtype(array: *const vx_array) -> *const vx_dtype {
+    let Ok(array) = vx_array::try_as_ref(array) else {
+        return ptr::null();
+    };
+    vx_dtype::new(array.dtype().clone())
 }
 
 // Return a field for array at index.
 // Returns NULL and sets error_out if index is out of bounds or array is not a
 // canonical Struct array.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_get_field(
+pub unsafe extern "C" fn vx_array_get_field(
     array: *const vx_array,
     index: usize,
     error_out: *mut *mut vx_error,
 ) -> *const vx_array {
     try_or_default(error_out, || {
-        let array = vx_array::as_ref(array);
+        let array = vx_array::try_as_ref(array)?;
         let struct_array = array.as_opt::<Struct>().ok_or_else(|| {
             vortex_err!(
                 "vx_array_get_field requires a canonical Struct array, got {}",
@@ -290,14 +293,14 @@ pub unsafe extern "C-unwind" fn vx_array_get_field(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_slice(
+pub unsafe extern "C" fn vx_array_slice(
     array: *const vx_array,
     start: usize,
     stop: usize,
     error_out: *mut *mut vx_error,
 ) -> *const vx_array {
     try_or_default(error_out, || {
-        let array = vx_array::as_ref(array);
+        let array = vx_array::try_as_ref(array)?;
         let sliced = array.slice(start..stop)?;
         Ok(vx_array::new(sliced))
     })
@@ -307,7 +310,7 @@ pub unsafe extern "C-unwind" fn vx_array_slice(
 /// validity array. Sets error if index is out of bounds or underlying validity
 /// array is corrupted.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_element_is_invalid(
+pub unsafe extern "C" fn vx_array_element_is_invalid(
     session: *const vx_session,
     array: *const vx_array,
     index: usize,
@@ -315,34 +318,36 @@ pub unsafe extern "C-unwind" fn vx_array_element_is_invalid(
 ) -> bool {
     try_or_default(error, || {
         let session = unsafe { vx_session_ref(session) }?;
-        vx_array::as_ref(array).is_invalid(index, &mut session.create_execution_ctx())
+        vx_array::try_as_ref(array)?.is_invalid(index, &mut session.create_execution_ctx())
     })
 }
 
 /// Check how many items in the array are invalid (null).
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_invalid_count(
+pub unsafe extern "C" fn vx_array_invalid_count(
     session: *const vx_session,
     array: *const vx_array,
     error_out: *mut *mut vx_error,
 ) -> usize {
     try_or_default(error_out, || {
         let session = unsafe { vx_session_ref(session) }?;
-        vortex_ensure!(!array.is_null());
-        let array = vx_array::as_ref(array);
+        let array = vx_array::try_as_ref(array)?;
         array.invalid_count(&mut session.create_execution_ctx())
     })
 }
 
 /// Increase reference count on vx_array
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_clone(ptr: *const vx_array) -> *const vx_array {
-    vx_array::new(vx_array::as_ref(ptr).clone())
+pub unsafe extern "C" fn vx_array_clone(ptr: *const vx_array) -> *const vx_array {
+    let Ok(array) = vx_array::try_as_ref(ptr) else {
+        return ptr::null();
+    };
+    vx_array::new(array.clone())
 }
 
 /// Create a new array with DTYPE_NULL dtype.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_new_null(len: usize) -> *const vx_array {
+pub unsafe extern "C" fn vx_array_new_null(len: usize) -> *const vx_array {
     vx_array::new(NullArray::new(len).into_array())
 }
 
@@ -353,19 +358,16 @@ unsafe fn primitive_from_raw<T: vortex::dtype::NativePType>(
     ptr: *const T,
     len: usize,
     validity: &vx_validity,
-    error: *mut *mut vx_error,
-) -> *const vx_array {
-    try_or_default(error, || {
-        let slice = if len == 0 {
-            &[]
-        } else {
-            vortex_ensure!(!ptr.is_null(), "ptr is NULL with len > 0");
-            unsafe { std::slice::from_raw_parts(ptr, len) }
-        };
-        let buffer = Buffer::copy_from(slice);
-        let array = PrimitiveArray::try_new(buffer, validity.into())?;
-        Ok(vx_array::new(array.into_array()))
-    })
+) -> VortexResult<*const vx_array> {
+    let slice = if len == 0 {
+        &[]
+    } else {
+        vortex_ensure!(!ptr.is_null(), "ptr is NULL with len > 0");
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    let buffer = Buffer::copy_from(slice);
+    let array = PrimitiveArray::try_new(buffer, Validity::try_from(validity)?)?;
+    Ok(vx_array::new(array.into_array()))
 }
 
 /// Create a new primitive array from an existing buffer.
@@ -383,50 +385,31 @@ unsafe fn primitive_from_raw<T: vortex::dtype::NativePType>(
 ///     &validity, &error);
 /// vx_array_free(array);
 #[unsafe(no_mangle)]
-pub extern "C-unwind" fn vx_array_new_primitive(
+pub extern "C" fn vx_array_new_primitive(
     ptype: vx_ptype,
     ptr: *const c_void,
     len: usize,
     validity: *const vx_validity,
     error: *mut *mut vx_error,
 ) -> *const vx_array {
-    if validity.is_null() {
-        write_error(error, "validity is NULL");
-        return ptr::null_mut();
-    }
-    let validity = unsafe { &*validity };
+    try_or_default(error, || {
+        vortex_ensure!(!validity.is_null(), "validity is NULL");
+        let validity = unsafe { &*validity };
 
-    match ptype {
-        vx_ptype::PTYPE_U8 => unsafe { primitive_from_raw(ptr as *const u8, len, validity, error) },
-        vx_ptype::PTYPE_U16 => unsafe {
-            primitive_from_raw(ptr as *const u16, len, validity, error)
-        },
-        vx_ptype::PTYPE_U32 => unsafe {
-            primitive_from_raw(ptr as *const u32, len, validity, error)
-        },
-        vx_ptype::PTYPE_U64 => unsafe {
-            primitive_from_raw(ptr as *const u64, len, validity, error)
-        },
-        vx_ptype::PTYPE_I8 => unsafe { primitive_from_raw(ptr as *const i8, len, validity, error) },
-        vx_ptype::PTYPE_I16 => unsafe {
-            primitive_from_raw(ptr as *const i16, len, validity, error)
-        },
-        vx_ptype::PTYPE_I32 => unsafe {
-            primitive_from_raw(ptr as *const i32, len, validity, error)
-        },
-        vx_ptype::PTYPE_I64 => unsafe {
-            primitive_from_raw(ptr as *const i64, len, validity, error)
-        },
-        vx_ptype::PTYPE_F16 => unsafe {
-            primitive_from_raw(ptr as *const f16, len, validity, error)
-        },
-        vx_ptype::PTYPE_F32 => unsafe {
-            primitive_from_raw(ptr as *const f32, len, validity, error)
-        },
-        vx_ptype::PTYPE_F64 => unsafe {
-            primitive_from_raw(ptr as *const f64, len, validity, error)
-        },
-    }
+        match ptype {
+            vx_ptype::PTYPE_U8 => unsafe { primitive_from_raw(ptr as *const u8, len, validity) },
+            vx_ptype::PTYPE_U16 => unsafe { primitive_from_raw(ptr as *const u16, len, validity) },
+            vx_ptype::PTYPE_U32 => unsafe { primitive_from_raw(ptr as *const u32, len, validity) },
+            vx_ptype::PTYPE_U64 => unsafe { primitive_from_raw(ptr as *const u64, len, validity) },
+            vx_ptype::PTYPE_I8 => unsafe { primitive_from_raw(ptr as *const i8, len, validity) },
+            vx_ptype::PTYPE_I16 => unsafe { primitive_from_raw(ptr as *const i16, len, validity) },
+            vx_ptype::PTYPE_I32 => unsafe { primitive_from_raw(ptr as *const i32, len, validity) },
+            vx_ptype::PTYPE_I64 => unsafe { primitive_from_raw(ptr as *const i64, len, validity) },
+            vx_ptype::PTYPE_F16 => unsafe { primitive_from_raw(ptr as *const f16, len, validity) },
+            vx_ptype::PTYPE_F32 => unsafe { primitive_from_raw(ptr as *const f32, len, validity) },
+            vx_ptype::PTYPE_F64 => unsafe { primitive_from_raw(ptr as *const f64, len, validity) },
+        }
+    })
 }
 
 /// Create a new Bool array from vx_bool_view.
@@ -445,7 +428,7 @@ pub extern "C-unwind" fn vx_array_new_primitive(
 /// const vx_array* array = vx_array_new_bool(&view, &validity, &error);
 /// vx_array_free(array);
 #[unsafe(no_mangle)]
-pub extern "C-unwind" fn vx_array_new_bool(
+pub extern "C" fn vx_array_new_bool(
     view: *const vx_bool_view,
     validity: *const vx_validity,
     error: *mut *mut vx_error,
@@ -466,7 +449,63 @@ pub extern "C-unwind" fn vx_array_new_bool(
         };
         let buffer = Buffer::copy_from(slice);
         let bits = BitBuffer::new_with_offset(buffer, bits.elements, bits.bit_offset);
-        let array = BoolArray::try_new(bits, validity.into())?;
+        let array = BoolArray::try_new(bits, Validity::try_from(validity)?)?;
+        Ok(vx_array::new(array.into_array()))
+    })
+}
+
+/// Copy packed bytes into a fixed-size binary array.
+///
+/// Supply exactly `len * byte_width` bytes, including bytes for null rows. A zero-width array has
+/// `len` rows even though its byte buffer is empty.
+///
+/// Returns NULL on error and writes the error to `error_out` if it is not NULL.
+///
+/// # Safety
+///
+/// A non-NULL `values.ptr` must point to `values.len` readable bytes. A non-NULL `validity`
+/// must point to a live validity descriptor, including its array handle if present. A non-NULL
+/// `error_out` must point to a writable error slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_array_new_fixed_size_binary(
+    values: vx_view,
+    byte_width: u32,
+    len: usize,
+    validity: *const vx_validity,
+    error_out: *mut *mut vx_error,
+) -> *const vx_array {
+    try_or_default(error_out, || {
+        vortex_ensure!(
+            !validity.is_null(),
+            "expected a validity descriptor, got NULL"
+        );
+        vortex_ensure!(
+            values.len <= isize::MAX as usize,
+            "byte buffer length must fit in isize, got {}",
+            values.len
+        );
+
+        let expected_len = len.checked_mul(byte_width as usize).ok_or_else(|| {
+            vortex_err!(
+                "fixed-size binary byte count must fit in usize, got {len} rows of {byte_width} bytes"
+            )
+        })?;
+        vortex_ensure_eq!(
+            values.len,
+            expected_len,
+            "expected {expected_len} bytes for fixed-size binary values, got {}",
+            values.len
+        );
+
+        // SAFETY: The caller supplies a live validity descriptor.
+        let validity = Validity::try_from(unsafe { &*validity })?;
+
+        // SAFETY: The caller supplies a readable byte view whose length fits in isize.
+        let bytes = unsafe { values.as_bytes() }?;
+        let alignment = FixedSizeBinaryArray::required_alignment(byte_width);
+        let values = Buffer::copy_from_aligned(bytes, alignment);
+        let array = FixedSizeBinaryArray::try_new(values, byte_width, validity, len)?;
+
         Ok(vx_array::new(array.into_array()))
     })
 }
@@ -491,7 +530,7 @@ pub extern "C-unwind" fn vx_array_new_bool(
 /// // ... push it to a sink or write it ...
 /// vx_array_free(vx);
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_from_arrow(
+pub unsafe extern "C" fn vx_array_from_arrow(
     session: *const vx_session,
     array: *mut FFI_ArrowArray,
     schema: *mut FFI_ArrowSchema,
@@ -499,76 +538,115 @@ pub unsafe extern "C-unwind" fn vx_array_from_arrow(
     error_out: *mut *mut vx_error,
 ) -> *const vx_array {
     try_or_default(error_out, || {
-        vortex_ensure!(!array.is_null(), "null arrow array");
-        vortex_ensure!(!schema.is_null(), "null arrow schema");
-        let session = vx_session::as_ref(session);
-        let ffi_array = unsafe { ptr::replace(array, FFI_ArrowArray::empty()) };
-        let ffi_schema = unsafe { ptr::replace(schema, FFI_ArrowSchema::empty()) };
+        let ffi_array =
+            (!array.is_null()).then(|| unsafe { ptr::replace(array, FFI_ArrowArray::empty()) });
+        let ffi_schema =
+            (!schema.is_null()).then(|| unsafe { ptr::replace(schema, FFI_ArrowSchema::empty()) });
+        let ffi_array = ffi_array.ok_or_else(|| vortex_err!("null arrow array"))?;
+        let ffi_schema = ffi_schema.ok_or_else(|| vortex_err!("null arrow schema"))?;
+        let session = vx_session::try_as_ref(session)?;
         let array_data = unsafe { from_ffi(ffi_array, &ffi_schema) }?;
         let field = Field::try_from(&ffi_schema)?.with_nullable(nullable);
         drop(ffi_schema);
         let arrow_array = make_array(array_data);
         let vortex_array = session.arrow().from_arrow_array(arrow_array, &field)?;
+
         Ok(vx_array::new(vortex_array))
     })
 }
 
-/// SAFETY: "array" must be null or a valid "vx_array"
-unsafe fn varbinview_at(
+enum ByteViewKind {
+    Utf8,
+    Binary,
+}
+
+/// The returned view borrows the array and must not outlive it.
+fn byte_view_at(array: &ArrayRef, index: usize, kind: ByteViewKind) -> VortexResult<vx_view> {
+    vortex_ensure!(
+        index < array.len(),
+        "index out of bounds: expected an index less than {}, got {index}",
+        array.len()
+    );
+
+    match (kind, array.dtype()) {
+        (ByteViewKind::Binary, DType::FixedSizeBinary(..)) => {
+            fixed_size_binary_view_at(array, index)
+        }
+        (ByteViewKind::Utf8, DType::Utf8(_)) | (ByteViewKind::Binary, DType::Binary(_)) => {
+            let views = array.as_opt::<VarBinView>().ok_or_else(|| {
+                vortex_err!("expected a canonical array, got {}", array.encoding_id())
+            })?;
+
+            Ok(vx_view::from_bytes(views.bytes_at(index).as_slice()))
+        }
+        (ByteViewKind::Utf8, dtype) => vortex_bail!("expected Utf8, got {dtype}"),
+        (ByteViewKind::Binary, dtype) => {
+            vortex_bail!("expected Binary or FixedSizeBinary, got {dtype}")
+        }
+    }
+}
+
+fn fixed_size_binary_view_at(array: &ArrayRef, index: usize) -> VortexResult<vx_view> {
+    let array = array.as_opt::<FixedSizeBinary>().ok_or_else(|| {
+        vortex_err!(
+            "expected a canonical FixedSizeBinary array, got {}",
+            array.encoding_id()
+        )
+    })?;
+    vortex_ensure!(
+        array.buffer_handle().as_host_opt().is_some(),
+        "expected fixed-size binary values in host memory, got device memory"
+    );
+
+    Ok(vx_view::from_bytes(array.value(index)))
+}
+
+/// Return the UTF-8 string at `index` in a canonical Utf8 array.
+///
+/// Check validity with `vx_array_get_validity`; the bytes of null rows are unspecified.
+/// Errors if the index is out of bounds or the array is not a canonical Utf8 array.
+///
+/// # Safety
+///
+/// The pointer and view lifetime requirements are the same as for `vx_array_binary_at`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_array_utf8_at(
     array: *const vx_array,
     index: usize,
-    want_utf8: bool,
     error_out: *mut *mut vx_error,
 ) -> vx_view {
     try_or(error_out, vx_view::null(), || {
+        // SAFETY: The caller keeps any non-NULL array handle live through this call.
         let array = unsafe { vx_array_ref(array) }?;
-        vortex_ensure!(index < array.len(), "index {index} out of bounds");
-        let dtype_matches = if want_utf8 {
-            matches!(array.dtype(), DType::Utf8(_))
-        } else {
-            matches!(array.dtype(), DType::Binary(_))
-        };
-        vortex_ensure!(
-            dtype_matches,
-            "expected a {} array, got {}",
-            if want_utf8 { "Utf8" } else { "Binary" },
-            array.dtype()
-        );
-        let Some(views) = array.as_opt::<VarBinView>() else {
-            vortex_bail!("expected a canonical array, got {}", array.encoding_id());
-        };
-        Ok(vx_view::from_bytes(views.bytes_at(index).as_slice()))
+
+        byte_view_at(array, index, ByteViewKind::Utf8)
     })
 }
 
-/// Return UTF-8 string at "index" in a canonical Utf8 array.
+/// Return the bytes at `index` in a canonical Binary or FixedSizeBinary array.
 ///
-/// For invalid elements the returned value is unspecified, check validity via
-/// vx_array_get_validity.
-/// Returned view is valid as long as "array" is valid.
-/// Errors if index is out of bounds or array is not a canonical Utf8 array.
+/// Check validity with `vx_array_get_validity`; the bytes of null rows are unspecified.
+/// The returned view borrows `array`.
+///
+/// Errors if the index is out of bounds, the array is not canonical, the type does not match,
+/// or the fixed-size binary values are not on the host.
+///
+/// # Safety
+///
+/// A non-NULL `array` must be a live array handle. A non-NULL `error_out` must point to a
+/// writable error slot. Do not read from the returned view after freeing the array.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_utf8_at(
+pub unsafe extern "C" fn vx_array_binary_at(
     array: *const vx_array,
     index: usize,
     error_out: *mut *mut vx_error,
 ) -> vx_view {
-    unsafe { varbinview_at(array, index, true, error_out) }
-}
+    try_or(error_out, vx_view::null(), || {
+        // SAFETY: The caller keeps any non-NULL array handle live through this call.
+        let array = unsafe { vx_array_ref(array) }?;
 
-/// Return a binary string at "index" in a canonical Binary array.
-///
-/// For invalid elements the returned value is unspecified, check validity via
-/// vx_array_get_validity.
-/// Returned view is valid as long as "array" is valid.
-/// Errors if index is out of bounds or array is not a canonical Binary array.
-#[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_binary_at(
-    array: *const vx_array,
-    index: usize,
-    error_out: *mut *mut vx_error,
-) -> vx_view {
-    unsafe { varbinview_at(array, index, false, error_out) }
+        byte_view_at(array, index, ByteViewKind::Binary)
+    })
 }
 
 /// For a canonical Bool array, return bool at "index".
@@ -579,7 +657,7 @@ pub unsafe extern "C-unwind" fn vx_array_binary_at(
 /// Panics if "array" is not a Bool array.
 /// Panics if "index" is out of bounds.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_get_bool(array: *const vx_array, index: usize) -> bool {
+pub unsafe extern "C" fn vx_array_get_bool(array: *const vx_array, index: usize) -> bool {
     let array = vx_array::as_ref(array);
     let bool_array = array
         .as_opt::<Bool>()
@@ -604,15 +682,15 @@ pub unsafe extern "C-unwind" fn vx_array_get_bool(array: *const vx_array, index:
 ///
 /// Errors if "index" is out of bounds.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_get_scalar(
+pub unsafe extern "C" fn vx_array_get_scalar(
     session: *const vx_session,
     array: *const vx_array,
     index: usize,
     error_out: *mut *mut vx_error,
 ) -> *const vx_scalar {
     try_or_default(error_out, || {
-        let session = vx_session::as_ref(session);
-        let array = vx_array::as_ref(array);
+        let session = vx_session::try_as_ref(session)?;
+        let array = vx_array::try_as_ref(array)?;
         let scalar = array.execute_scalar(index, &mut session.create_execution_ctx())?;
         Ok(vx_scalar::new(scalar))
     })
@@ -622,14 +700,14 @@ pub unsafe extern "C-unwind" fn vx_array_get_scalar(
 ///
 /// On error returns NULL and "sets error_out".
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_canonicalize(
+pub unsafe extern "C" fn vx_array_canonicalize(
     session: *const vx_session,
     array: *const vx_array,
     error_out: *mut *mut vx_error,
 ) -> *const vx_array {
     try_or_default(error_out, || {
-        let session = vx_session::as_ref(session);
-        let array = vx_array::as_ref(array);
+        let session = vx_session::try_as_ref(session)?;
+        let array = vx_array::try_as_ref(array)?;
         let mut ctx = session.create_execution_ctx();
         let canonical = array.clone().execute::<Canonical>(&mut ctx)?;
         Ok(vx_array::new(canonical.into_array()))
@@ -641,12 +719,12 @@ pub unsafe extern "C-unwind" fn vx_array_canonicalize(
 ///
 /// Errors if array is not a canonical Primitive.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_data_ptr_primitive(
+pub unsafe extern "C" fn vx_array_data_ptr_primitive(
     array: *const vx_array,
     error_out: *mut *mut vx_error,
 ) -> *const c_void {
     try_or(error_out, ptr::null(), || {
-        let array = vx_array::as_ref(array);
+        let array = vx_array::try_as_ref(array)?;
         let primitive = array.as_opt::<Primitive>().ok_or_else(|| {
             vortex_err!(
                 "vx_array_data_ptr_primitive requires a canonical Primitive array, got {}",
@@ -679,7 +757,7 @@ pub unsafe extern "C-unwind" fn vx_array_data_ptr_primitive(
 ///
 /// vx_array_free(array);
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_data_ptr_bool(
+pub unsafe extern "C" fn vx_array_data_ptr_bool(
     array: *const vx_array,
     error_out: *mut *mut vx_error,
 ) -> vx_bool_view {
@@ -711,10 +789,8 @@ pub unsafe extern "C" fn vx_array_apply(
     error: *mut *mut vx_error,
 ) -> *const vx_array {
     try_or_default(error, || {
-        vortex_ensure!(!array.is_null());
-        vortex_ensure!(!expression.is_null());
-        let array = vx_array::as_ref(array);
-        let expression = vx_expression::as_ref(expression);
+        let array = vx_array::try_as_ref(array)?;
+        let expression = vx_expression::try_as_ref(expression)?;
         Ok(vx_array::new(array.clone().apply(expression)?))
     })
 }
@@ -726,6 +802,12 @@ mod tests {
     use std::sync::Arc;
     use std::sync::LazyLock;
 
+    use arrow_array::Array as ArrowArray;
+    use arrow_array::FixedSizeBinaryArray as ArrowFixedSizeBinaryArray;
+    use arrow_array::StructArray as ArrowStructArray;
+    use arrow_array::ffi::to_ffi;
+    use arrow_schema::DataType;
+    use rstest::rstest;
     use vortex::array::IntoArray;
     use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::BoolArray;
@@ -741,10 +823,14 @@ mod tests {
     use vortex::session::VortexSession;
 
     use crate::array::*;
+    use crate::dtype::vx_dtype_fixed_size_binary_width;
     use crate::dtype::vx_dtype_free;
+    use crate::dtype::vx_dtype_from_arrow_schema;
     use crate::dtype::vx_dtype_get_variant;
+    use crate::dtype::vx_dtype_to_arrow_schema;
     use crate::dtype::vx_dtype_variant;
     use crate::error::vx_error_free;
+    use crate::error::vx_error_message;
     use crate::expression::vx_expression_free;
     use crate::scalar::*;
     use crate::session::vx_session_free;
@@ -754,6 +840,117 @@ mod tests {
     use crate::tests::assert_no_error;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[rstest]
+    #[case::wrong_length(1, "expected 2 bytes for fixed-size binary values, got 1")]
+    #[case::overflow(usize::MAX, "fixed-size binary byte count must fit in usize")]
+    fn test_fixed_size_binary_checks_byte_count_before_view(
+        #[case] len: usize,
+        #[case] expected_error: &str,
+    ) -> VortexResult<()> {
+        let values = vx_view {
+            ptr: ptr::null(),
+            len: 1,
+        };
+        let validity = vx_validity::from(Validity::NonNullable);
+        let mut error = ptr::null_mut();
+
+        // SAFETY: The byte pointer is null, the validity is live, and the error slot is writable.
+        let array = unsafe {
+            vx_array_new_fixed_size_binary(values, 2, len, &raw const validity, &raw mut error)
+        };
+        assert!(array.is_null());
+        assert!(!error.is_null());
+
+        // SAFETY: The error is live while its message is copied.
+        let message = unsafe { vx_error_message(error).as_str().map(str::to_owned) };
+        // SAFETY: The constructor returned ownership of the error.
+        unsafe { vx_error_free(error) };
+        let message = message?;
+        assert!(message.starts_with(expected_error), "{message}");
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::zero_width(b"")]
+    #[case::non_zero_width(b"abc")]
+    #[case::sixteen_bytes_is_not_uuid(b"0123456789abcdef")]
+    #[cfg_attr(miri, ignore)]
+    fn test_arrow_import_nested_fixed_size_binary(#[case] bytes: &[u8]) -> VortexResult<()> {
+        let width = i32::try_from(bytes.len())?;
+        let prefix = vec![0; bytes.len()];
+        let values = ArrowFixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [Some(prefix.as_slice()), Some(bytes), None].into_iter(),
+            width,
+        )?
+        .slice(1, 2);
+        let array = ArrowStructArray::try_new(
+            vec![Field::new("bytes", DataType::FixedSizeBinary(width), true)].into(),
+            vec![Arc::new(values)],
+            None,
+        )?;
+        let (mut ffi_array, mut ffi_schema) = to_ffi(&array.to_data())?;
+        let mut schema = FFI_ArrowSchema::try_from(array.data_type())?;
+        let session = vx_session_new_with(|s| s);
+        let mut error = ptr::null_mut();
+
+        // SAFETY: The Arrow array and schema match. Each owned handle is freed after its last use.
+        unsafe {
+            let imported = vx_array_from_arrow(
+                session,
+                &raw mut ffi_array,
+                &raw mut ffi_schema,
+                false,
+                &raw mut error,
+            );
+            assert_no_error(error);
+            assert!(ffi_array.is_released());
+            assert!(ffi_schema.release().is_none());
+
+            let field = vx_array_get_field(imported, 0, &raw mut error);
+            assert_no_error(error);
+            assert_eq!(vx_array_len(field), 2);
+            let dtype = vx_array_dtype(field);
+            assert_eq!(
+                vx_dtype_get_variant(dtype),
+                vx_dtype_variant::DTYPE_FIXED_SIZE_BINARY
+            );
+            assert_eq!(
+                vx_dtype_fixed_size_binary_width(dtype) as usize,
+                bytes.len()
+            );
+            let view = vx_array_binary_at(field, 0, &raw mut error);
+            assert_no_error(error);
+            assert_eq!(view.as_bytes()?, bytes);
+            let value = vx_array_get_scalar(session, field, 0, &raw mut error);
+            assert_no_error(error);
+            assert!(!vx_scalar_is_null(value));
+            assert_eq!(vx_scalar_get_binary(value).as_bytes()?, bytes);
+            let null = vx_array_get_scalar(session, field, 1, &raw mut error);
+            assert_no_error(error);
+            assert!(vx_scalar_is_null(null));
+            vx_scalar_free(null);
+            vx_scalar_free(value);
+            vx_dtype_free(dtype);
+            vx_array_free(field);
+            vx_array_free(imported);
+
+            let dtype = vx_dtype_from_arrow_schema(session, &raw mut schema, &raw mut error);
+            assert_no_error(error);
+            assert!(schema.release().is_none());
+            let mut exported = FFI_ArrowSchema::empty();
+            assert_eq!(
+                vx_dtype_to_arrow_schema(session, dtype, &raw mut exported, &raw mut error),
+                0
+            );
+            assert_no_error(error);
+            assert_eq!(&DataType::try_from(&exported)?, array.data_type());
+            vx_dtype_free(dtype);
+            vx_session_free(session);
+        }
+
+        Ok(())
+    }
 
     unsafe fn get_i32(session: *const vx_session, array: *const vx_array, index: usize) -> i32 {
         let mut error = ptr::null_mut();
@@ -1147,6 +1344,55 @@ mod tests {
             vx_array_free(vx);
             vx_session_free(session);
         }
+
+        // Verify array and schema are consumed and released on null session or mixed-null errors.
+        let (mut ffi_array, mut ffi_schema) = to_ffi(&data).unwrap();
+        let mut error = ptr::null_mut();
+        let vx = unsafe {
+            vx_array_from_arrow(
+                ptr::null(),
+                &raw mut ffi_array,
+                &raw mut ffi_schema,
+                false,
+                &raw mut error,
+            )
+        };
+        assert!(vx.is_null());
+        assert!(!error.is_null());
+        assert!(ffi_array.is_released());
+        assert!(ffi_schema.release().is_none());
+        unsafe { vx_error_free(error) };
+
+        let (mut ffi_array, mut ffi_schema) = to_ffi(&data).unwrap();
+        let mut error = ptr::null_mut();
+        let vx = unsafe {
+            vx_array_from_arrow(
+                ptr::null(),
+                &raw mut ffi_array,
+                ptr::null_mut(),
+                false,
+                &raw mut error,
+            )
+        };
+        assert!(vx.is_null());
+        assert!(!error.is_null());
+        assert!(ffi_array.is_released());
+        unsafe { vx_error_free(error) };
+
+        let mut error = ptr::null_mut();
+        let vx = unsafe {
+            vx_array_from_arrow(
+                ptr::null(),
+                ptr::null_mut(),
+                &raw mut ffi_schema,
+                false,
+                &raw mut error,
+            )
+        };
+        assert!(vx.is_null());
+        assert!(!error.is_null());
+        assert!(ffi_schema.release().is_none());
+        unsafe { vx_error_free(error) };
     }
 
     #[test]

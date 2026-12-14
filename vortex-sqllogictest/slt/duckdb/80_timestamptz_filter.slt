@@ -3,8 +3,6 @@
 
 # TIMESTAMPTZ literals keep microsecond precision
 
-include ../setup.slt.no
-
 statement ok
 SET TimeZone = 'UTC';
 
@@ -15,7 +13,7 @@ statement ok
 INSERT INTO tz VALUES ('2020-01-01 10:00:00+00'), ('2021-06-15 12:30:00+00'), ('2020-01-01 10:00:00.123456+00');
 
 statement ok
-COPY tz TO '${WORK_DIR}/ctz.vortex';
+COPY tz TO '${TMP_FILE}';
 
 query I
 SELECT count(*) FROM tz WHERE t = TIMESTAMPTZ '2020-01-01 10:00:00+00';
@@ -23,7 +21,8 @@ SELECT count(*) FROM tz WHERE t = TIMESTAMPTZ '2020-01-01 10:00:00+00';
 1
 
 query I
-SELECT count(*) FROM '${WORK_DIR}/ctz.vortex' WHERE t = TIMESTAMPTZ '2020-01-01 10:00:00+00';
+SELECT count(*) FROM '${TMP_FILE}'
+WHERE t = TIMESTAMPTZ '2020-01-01 10:00:00+00';
 ----
 1
 
@@ -33,7 +32,8 @@ SELECT count(*) FROM tz WHERE t > TIMESTAMPTZ '2020-06-01 00:00:00+00';
 1
 
 query I
-SELECT count(*) FROM '${WORK_DIR}/ctz.vortex' WHERE t > TIMESTAMPTZ '2020-06-01 00:00:00+00';
+SELECT count(*) FROM '${TMP_FILE}'
+WHERE t > TIMESTAMPTZ '2020-06-01 00:00:00+00';
 ----
 1
 
@@ -43,11 +43,12 @@ SELECT min(t), max(t) FROM tz;
 2020-01-01 10:00:00+00 2021-06-15 12:30:00+00
 
 query PP
-SELECT min(t), max(t) FROM '${WORK_DIR}/ctz.vortex';
+SELECT min(t), max(t) FROM '${TMP_FILE}';
 ----
 2020-01-01 10:00:00+00 2021-06-15 12:30:00+00
 
 query P
-SELECT t FROM '${WORK_DIR}/ctz.vortex' WHERE t = TIMESTAMPTZ '2020-01-01 10:00:00.123456+00';
+SELECT t FROM '${TMP_FILE}'
+WHERE t = TIMESTAMPTZ '2020-01-01 10:00:00.123456+00';
 ----
 2020-01-01 10:00:00.123456+00

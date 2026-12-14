@@ -17,7 +17,6 @@ use vortex_error::vortex_panic;
 use crate::ArrayRef;
 use crate::ArraySlots;
 use crate::ExecutionCtx;
-use crate::IntoArray;
 use crate::array::Array;
 use crate::array::ArrayParts;
 use crate::array::TypedArrayRef;
@@ -25,21 +24,17 @@ use crate::array::child_to_validity;
 use crate::array::validity_to_child;
 use crate::array_slots;
 use crate::arrays::Decimal;
-use crate::arrays::DecimalArray;
-use crate::arrays::PrimitiveArray;
 use crate::arrays::decimal::cast_value_in_precision;
 use crate::arrays::decimal::check_precision;
 use crate::arrays::decimal::precision_bounds;
-use crate::arrays::primitive::PrimitiveArrayExt;
+use crate::arrays::fixed_width;
 use crate::buffer::BufferHandle;
 use crate::dtype::DType;
 use crate::dtype::DecimalDType;
 use crate::dtype::DecimalType;
-use crate::dtype::IntegerPType;
 use crate::dtype::NativeDecimalType;
 use crate::dtype::Nullability;
 use crate::match_each_decimal_value_type;
-use crate::match_each_unsigned_integer_ptype;
 use crate::patches::Patches;
 use crate::validity::Validity;
 
@@ -50,7 +45,7 @@ pub struct DecimalSlots {
     pub validity_child: Option<ArrayRef>,
 }
 
-/// The decimal dtype and values buffer of a [`DecimalArray`].
+/// The decimal dtype and values buffer of a [`DecimalArray`](crate::arrays::DecimalArray).
 ///
 /// A valid row stores a signed integer whose logical value is `integer / 10^scale`. The
 /// precision determines the integer type through [`DecimalDType::canonical_values_type`].
@@ -105,7 +100,7 @@ impl Display for DecimalData {
     }
 }
 
-/// Decimal storage and validity, as returned by [`DecimalArray::into_data_parts`].
+/// Decimal storage and validity, as returned by [`DecimalArray::into_data_parts`](crate::arrays::DecimalArray::into_data_parts).
 pub struct DecimalDataParts {
     /// The precision and scale of the values.
     pub decimal_dtype: DecimalDType,
@@ -490,58 +485,7 @@ impl Array<Decimal> {
 
     /// Replaces the values and validity at the patch indices.
     pub fn patch(self, patches: &Patches, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
-        vortex_ensure!(
-            self.dtype().eq_ignore_nullability(patches.values().dtype()),
-            "Decimal patch values have dtype {}, expected {}",
-            patches.values().dtype(),
-            self.dtype(),
-        );
-        let patch_indices = patches.indices().clone().execute::<PrimitiveArray>(ctx)?;
-        let patch_values = patches.values().clone().execute::<DecimalArray>(ctx)?;
-        let decimal_dtype = self.decimal_dtype();
-
-        let validity = self.validity()?.patch(
-            self.len(),
-            patches.offset(),
-            &patch_indices.clone().into_array(),
-            &patch_values.validity()?,
-            ctx,
-        )?;
-        // Patch indices are non-negative, so signed and unsigned indices can share a kernel.
-        let indices = patch_indices.reinterpret_cast(patch_indices.ptype().to_unsigned());
-        match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
-            match_each_decimal_value_type!(decimal_dtype.canonical_values_type(), |T| {
-                self.patch_typed(
-                    indices.as_slice::<I>(),
-                    patches.offset(),
-                    &patch_values.buffer::<T>(),
-                    validity,
-                )
-            })
-        })
-    }
-
-    fn patch_typed<I: IntegerPType, T: NativeDecimalType>(
-        self,
-        indices: &[I],
-        offset: usize,
-        patch_values: &[T],
-        validity: Validity,
-    ) -> VortexResult<Self> {
-        let decimal_dtype = self.decimal_dtype();
-        let bytes = self.into_data().values.unwrap_host();
-        let mut values = Buffer::<T>::from_byte_buffer(bytes).into_mut();
-        for (index, value) in itertools::zip_eq(indices, patch_values) {
-            values[index.as_() - offset] = *value;
-        }
-
-        // Each row gets its value and validity from the same decimal input.
-        Self::try_new_handle_from_trusted_values(
-            BufferHandle::new_host(values.freeze().into_byte_buffer()),
-            T::DECIMAL_TYPE,
-            decimal_dtype,
-            validity,
-        )
+        fixed_width::patch(self, patches, ctx)
     }
 }
 

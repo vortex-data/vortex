@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::ops::Not;
-
-use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
@@ -11,11 +8,11 @@ use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayView;
-use crate::arrays::BoolArray;
 use crate::arrays::Primitive;
-use crate::arrays::PrimitiveArray;
+use crate::arrays::fixed_width;
+use crate::dtype::DType;
 use crate::dtype::ToBytes;
-use crate::match_each_ptype_width;
+use crate::kernel::SupportsFn;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::fill_null::FillNullKernel;
 use crate::validity::Validity;
@@ -27,39 +24,18 @@ impl FillNullKernel for Primitive {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let result_validity = Validity::from(fill_value.dtype().nullability());
+        let fill_value = fill_value.as_primitive();
+        assert_eq!(array.ptype(), fill_value.ptype());
+        let fill_value = fill_value
+            .pvalue()
+            .vortex_expect("fill_null dispatch validates that the fill value is non-null");
 
-        Ok(Some(match array.validity()? {
-            Validity::Array(is_valid) => {
-                let is_invalid = is_valid.execute::<BoolArray>(ctx)?.into_bit_buffer().not();
-                let fill_value = fill_value.as_primitive();
-                assert_eq!(array.ptype(), fill_value.ptype());
-                let fill_value = fill_value
-                    .pvalue()
-                    .vortex_expect("fill_null requires a non-null fill value");
-                let values = array.buffer_handle().to_host_sync();
-                let alignment = values.alignment();
+        fixed_width::fill_null(array, fill_value.to_le_bytes(), result_validity, ctx)
+            .map(|filled| Some(filled.into_array()))
+    }
 
-                match_each_ptype_width!(
-                    array.ptype(),
-                    |W| {
-                        let mut buffer =
-                            Buffer::<[u8; W]>::from_byte_buffer_aligned(values, alignment).into_mut();
-                        let mut fill_bytes = [0u8; W];
-                        fill_bytes.copy_from_slice(fill_value.to_le_bytes());
-                        buffer.fill_where::<false>(&is_invalid, fill_bytes);
-
-                        PrimitiveArray::from_byte_buffer(
-                            buffer.freeze().into_byte_buffer(),
-                            array.ptype(),
-                            result_validity,
-                        )
-                        .into_array()
-                    },
-                    _ => { unreachable!("primitive widths are specialized") },
-                )
-            }
-            _ => unreachable!("checked in entry point"),
-        }))
+    fn supports(_supports: SupportsFn<'_>, input: &DType, _fill: &DType) -> bool {
+        input.is_primitive()
     }
 }
 
@@ -72,8 +48,8 @@ mod tests {
 
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::BoolArray;
     use crate::arrays::PrimitiveArray;
-    use crate::arrays::primitive::compute::fill_null::BoolArray;
     use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::scalar::Scalar;

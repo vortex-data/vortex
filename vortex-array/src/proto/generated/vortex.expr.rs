@@ -31,6 +31,58 @@ pub struct NumericalAggregateOpts {
     #[prost(bool, tag = "1")]
     pub skip_nans: bool,
 }
+/// A declared lexicographic ordering, checked by `vortex.is_compound_sorted`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct IsCompoundSortedOpts {
+    #[prost(message, repeated, tag = "1")]
+    pub fields: ::prost::alloc::vec::Vec<is_compound_sorted_opts::SortField>,
+}
+/// Nested message and enum types in `IsCompoundSortedOpts`.
+pub mod is_compound_sorted_opts {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct SortField {
+        #[prost(string, tag = "1")]
+        pub name: ::prost::alloc::string::String,
+        #[prost(enumeration = "SortDirection", tag = "2")]
+        pub direction: i32,
+    }
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        Hash,
+        PartialOrd,
+        Ord,
+        ::prost::Enumeration
+    )]
+    #[repr(i32)]
+    pub enum SortDirection {
+        Asc = 0,
+        Desc = 1,
+    }
+    impl SortDirection {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Asc => "ASC",
+                Self::Desc => "DESC",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "ASC" => Some(Self::Asc),
+                "DESC" => Some(Self::Desc),
+                _ => None,
+            }
+        }
+    }
+}
 /// Options for `vortex.literal`
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LiteralOpts {
@@ -64,8 +116,9 @@ pub struct VariantGetOpts {
 pub struct VariantPackOpts {
     #[prost(bool, tag = "1")]
     pub complete: bool,
+    /// Every SQL-null core row is also null in the shredded child.
     #[prost(bool, tag = "2")]
-    pub shredded_validity: bool,
+    pub shredded_is_masked: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct VariantPathElement {
@@ -335,82 +388,6 @@ pub mod numeric_opts {
         }
     }
 }
-/// Options for the legacy `vortex.binary` function. Vortex no longer writes it. A reader converts
-/// it to `vortex.compare`, `vortex.boolean`, or `vortex.numeric`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct BinaryOpts {
-    #[prost(enumeration = "binary_opts::BinaryOp", tag = "1")]
-    pub op: i32,
-}
-/// Nested message and enum types in `BinaryOpts`.
-pub mod binary_opts {
-    #[derive(
-        Clone,
-        Copy,
-        Debug,
-        PartialEq,
-        Eq,
-        Hash,
-        PartialOrd,
-        Ord,
-        ::prost::Enumeration
-    )]
-    #[repr(i32)]
-    pub enum BinaryOp {
-        Eq = 0,
-        NotEq = 1,
-        Gt = 2,
-        Gte = 3,
-        Lt = 4,
-        Lte = 5,
-        And = 6,
-        Or = 7,
-        Add = 8,
-        Sub = 9,
-        Mul = 10,
-        Div = 11,
-    }
-    impl BinaryOp {
-        /// String value of the enum field names used in the ProtoBuf definition.
-        ///
-        /// The values are not transformed in any way and thus are considered stable
-        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
-        pub fn as_str_name(&self) -> &'static str {
-            match self {
-                Self::Eq => "Eq",
-                Self::NotEq => "NotEq",
-                Self::Gt => "Gt",
-                Self::Gte => "Gte",
-                Self::Lt => "Lt",
-                Self::Lte => "Lte",
-                Self::And => "And",
-                Self::Or => "Or",
-                Self::Add => "Add",
-                Self::Sub => "Sub",
-                Self::Mul => "Mul",
-                Self::Div => "Div",
-            }
-        }
-        /// Creates an enum from field names used in the ProtoBuf definition.
-        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
-            match value {
-                "Eq" => Some(Self::Eq),
-                "NotEq" => Some(Self::NotEq),
-                "Gt" => Some(Self::Gt),
-                "Gte" => Some(Self::Gte),
-                "Lt" => Some(Self::Lt),
-                "Lte" => Some(Self::Lte),
-                "And" => Some(Self::And),
-                "Or" => Some(Self::Or),
-                "Add" => Some(Self::Add),
-                "Sub" => Some(Self::Sub),
-                "Mul" => Some(Self::Mul),
-                "Div" => Some(Self::Div),
-                _ => None,
-            }
-        }
-    }
-}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct BetweenOpts {
     #[prost(bool, tag = "1")]
@@ -424,15 +401,6 @@ pub struct LikeOpts {
     pub negated: bool,
     #[prost(bool, tag = "2")]
     pub case_insensitive: bool,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ListContainsOpts {
-    #[prost(bool, tag = "1")]
-    pub sql_null_semantics: bool,
-    /// How the needle and the elements compare. Options written before the mode existed have none,
-    /// and compare in total order.
-    #[prost(message, optional, tag = "2")]
-    pub compare_mode: ::core::option::Option<CompareMode>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CastOpts {

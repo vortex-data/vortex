@@ -8,7 +8,10 @@ use std::sync::atomic::Ordering;
 use anyhow::anyhow;
 use arrow_array::ArrayRef;
 use arrow_array::Int32Array;
+use arrow_array::ListArray;
+use arrow_array::MapArray;
 use arrow_array::RecordBatch;
+use arrow_array::StringArray;
 use arrow_array::StructArray;
 use arrow_array::cast::AsArray;
 use arrow_array::record_batch as arrow_record_batch;
@@ -24,6 +27,7 @@ use datafusion::assert_batches_eq;
 use datafusion::prelude::SessionContext;
 use datafusion_common::Result as DFResult;
 use datafusion_common::ScalarValue;
+use datafusion_common::arrow::buffer::OffsetBuffer;
 use datafusion_common::arrow::compute::concat_batches;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::stats::Precision;
@@ -32,13 +36,19 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_datasource::source::DataSource;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_expr::Operator;
+use datafusion_expr::col;
+use datafusion_functions::core::expr_ext::FieldAccessor;
 use datafusion_functions::core::get_field;
+use datafusion_functions::string::expr_fn::upper;
 use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
+use datafusion_physical_expr::planner::logical2physical;
 use datafusion_physical_expr::projection::ProjectionExpr;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_plan::ExecutionPlan;
+use datafusion_physical_plan::displayable;
 use datafusion_physical_plan::expressions as df_expr;
 use datafusion_physical_plan::expressions::lit as df_lit;
 use datafusion_physical_plan::filter::FilterExec;
@@ -247,14 +257,16 @@ async fn statistics_follow_filter_and_fetch() -> anyhow::Result<()> {
 }
 
 #[rstest]
-#[case(Operator::And, vec![30, 20], vec![30], vec![20])]
-#[case(Operator::Or, vec![30, 10, 20], vec![30, 20], vec![30, 20])]
+#[case(Operator::And, vec![30, 20], vec![30], vec![20], 10, vec![30])]
+#[case(Operator::Or, vec![30, 10, 20], vec![30, 20], vec![30, 20], 0, vec![30, 20])]
 #[tokio::test]
 async fn dynamic_filters_refresh_projected_bounds_and_keep_residuals(
     #[case] operator: Operator,
     #[case] unrestricted: Vec<i32>,
     #[case] above_bound: Vec<i32>,
     #[case] equal_bound: Vec<i32>,
+    #[case] remainder: i32,
+    #[case] with_residual: Vec<i32>,
 ) -> anyhow::Result<()> {
     let source = vortex_source()
         .await?
@@ -294,18 +306,19 @@ async fn dynamic_filters_refresh_projected_bounds_and_keep_residuals(
         })
     })?;
     assert!(visited);
-    // An unsupported dynamic predicate must not erase the static AND restriction.
+    // The scan evaluates a dynamic predicate that Vortex cannot convert with DataFusion, beside the
+    // static restriction. Each case's result changes if the scan drops either of them.
     let unsupported = Arc::new(df_expr::BinaryExpr::new(
         Arc::new(df_expr::BinaryExpr::new(
             Arc::clone(&column),
             Operator::Modulo,
-            df_expr::lit(2_i32),
+            df_expr::lit(20_i32),
         )),
         Operator::Eq,
-        df_expr::lit(1_i32),
+        df_expr::lit(remainder),
     ));
     for (predicate, expected) in [
-        (df_expr::lit(true), unrestricted.clone()),
+        (df_expr::lit(true), unrestricted),
         (above(25_i32), above_bound),
         (
             Arc::new(df_expr::BinaryExpr::new(
@@ -315,7 +328,7 @@ async fn dynamic_filters_refresh_projected_bounds_and_keep_residuals(
             )) as Arc<dyn PhysicalExpr>,
             equal_bound,
         ),
-        (unsupported as Arc<dyn PhysicalExpr>, unrestricted),
+        (unsupported as Arc<dyn PhysicalExpr>, with_residual),
     ] {
         let stream = source.open(0, SessionContext::new().task_ctx())?;
         let schema = stream.schema();
@@ -668,11 +681,7 @@ async fn test_dynamic_extension_literals_refresh_and_keep_residuals(
         (fixture.comparison(2), vec![3], vec![3]),                //
         (fixture.comparison(3), vec![], vec![]),                  //
         (fixture.membership()?, vec![2], vec![2]),                //
-        (
-            unsupported as Arc<dyn PhysicalExpr>,
-            vec![1, 2, 3, 4],
-            vec![2],
-        ), //
+        (unsupported as Arc<dyn PhysicalExpr>, vec![2], vec![2]), //
     ] {
         bound.update(predicate)?;
         let scan = Arc::new(DataSourceExec::new(Arc::clone(&source))) as Arc<dyn ExecutionPlan>;
@@ -735,6 +744,179 @@ async fn test_build_rejects_extension_column_over_plain() -> anyhow::Result<()> 
         ),
         "{error}"
     );
+
+    Ok(())
+}
+
+/// Nullable `Int32` fields with the given names.
+fn int_fields(names: &[&str]) -> Fields {
+    names
+        .iter()
+        .map(|name| Field::new(*name, DataType::Int32, true))
+        .collect()
+}
+
+/// The schema `{id, s: {struct_children}, l: [{element_children}], extra_columns}`.
+fn struct_and_list_schema(
+    struct_children: &[&str],
+    element_children: &[&str],
+    extra_columns: &[&str],
+) -> Schema {
+    let element_field =
+        Field::new_list_field(DataType::Struct(int_fields(element_children)), false);
+    let mut fields = vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("s", DataType::Struct(int_fields(struct_children)), false),
+        Field::new_list("l", element_field, false),
+    ];
+    fields.extend(
+        extra_columns
+            .iter()
+            .map(|name| Field::new(*name, DataType::Int32, true)),
+    );
+
+    Schema::new(fields)
+}
+
+/// The source has no adapter that fills a missing field with nulls, so the builder must reject a
+/// declared field that the source does not store, at any depth.
+#[rstest]
+#[case::matching(          &["a", "c"],      &["a"],      &[],        None)]
+#[case::column(            &["a", "c"],      &["a"],      &["extra"], Some("extra"))]
+#[case::struct_child(      &["a", "b", "c"], &["a"],      &[],        Some("s.b"))]
+#[case::list_element_child(&["a", "c"],      &["a", "b"], &[],        Some("l.item.b"))]
+#[tokio::test]
+async fn test_build_rejects_declared_fields_missing_from_source(
+    #[case] struct_children: &[&str],
+    #[case] element_children: &[&str],
+    #[case] extra_columns: &[&str],
+    #[case] unstored_path: Option<&str>,
+) -> anyhow::Result<()> {
+    let stored_schema = struct_and_list_schema(&["a", "c"], &["a"], &[]);
+    let stored_element_children = int_fields(&["a"]);
+    let element_field =
+        Field::new_list_field(DataType::Struct(stored_element_children.clone()), false);
+    let elements = StructArray::new(
+        stored_element_children,
+        vec![Arc::new(Int32Array::from(vec![5, 6]))],
+        None,
+    );
+    let batch = RecordBatch::try_new(
+        Arc::new(stored_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            Arc::new(StructArray::new(
+                int_fields(&["a", "c"]),
+                vec![
+                    Arc::new(Int32Array::from(vec![1, 2])),
+                    Arc::new(Int32Array::from(vec![3, 4])),
+                ],
+                None,
+            )),
+            Arc::new(ListArray::try_new(
+                Arc::new(element_field),
+                OffsetBuffer::from_lengths([1, 1]),
+                Arc::new(elements),
+                None,
+            )?),
+        ],
+    )?;
+    let session = VortexSession::default();
+    let data_source = data_source_from_batch(batch, &session).await?;
+
+    let declared_schema = struct_and_list_schema(struct_children, element_children, extra_columns);
+    let result = VortexDataSource::builder(data_source, session)
+        .with_arrow_schema(Arc::new(declared_schema))
+        .build()
+        .await;
+    match unstored_path {
+        None => {
+            result?;
+        }
+        Some(unstored_path) => {
+            let error = result.expect_err("the builder must reject an unstored declared field");
+            let expected =
+                format!("Arrow field {unstored_path} must be stored in the Vortex data source");
+            assert!(error.to_string().contains(&expected), "{error}");
+        }
+    }
+
+    Ok(())
+}
+
+/// The schema `{m: map<key_label: Int32, value_label: {value_children}>}`.
+fn map_schema(key_label: &str, value_label: &str, value_children: &[&str]) -> Schema {
+    Schema::new(vec![Field::new_map(
+        "m",
+        "entries",
+        Field::new(key_label, DataType::Int32, false),
+        Field::new(
+            value_label,
+            DataType::Struct(int_fields(value_children)),
+            true,
+        ),
+        false,
+        false,
+    )])
+}
+
+/// Map entries pair the key and value by position, so a repeated label must not make the builder
+/// check the value against the key.
+#[rstest]
+#[case::matching(       "key", "value", &["a"],      None)]
+#[case::value_child(    "key", "value", &["a", "b"], Some("m.entries.value.b"))]
+#[case::repeated_labels("x",   "x",     &["a", "b"], Some("m.entries.x.b"))]
+#[tokio::test]
+async fn test_build_rejects_map_values_missing_from_source(
+    #[case] key_label: &str,
+    #[case] value_label: &str,
+    #[case] value_children: &[&str],
+    #[case] unstored_path: Option<&str>,
+) -> anyhow::Result<()> {
+    let stored_schema = Arc::new(map_schema("key", "value", &["a"]));
+    let DataType::Map(entries_field, _) = stored_schema.field(0).data_type() else {
+        unreachable!("map_schema declares `m` as a map");
+    };
+    let DataType::Struct(entry_fields) = entries_field.data_type() else {
+        unreachable!("Field::new_map declares the entries as a struct");
+    };
+    let values = StructArray::new(
+        int_fields(&["a"]),
+        vec![Arc::new(Int32Array::from(vec![5, 6]))],
+        None,
+    );
+    let entries = StructArray::new(
+        entry_fields.clone(),
+        vec![Arc::new(Int32Array::from(vec![1, 2])), Arc::new(values)],
+        None,
+    );
+    let map = MapArray::try_new(
+        Arc::clone(entries_field),
+        OffsetBuffer::from_lengths([1, 1]),
+        entries,
+        None,
+        false,
+    )?;
+    let batch = RecordBatch::try_new(Arc::clone(&stored_schema), vec![Arc::new(map)])?;
+    let session = VortexSession::default();
+    let data_source = data_source_from_batch(batch, &session).await?;
+
+    let declared_schema = map_schema(key_label, value_label, value_children);
+    let result = VortexDataSource::builder(data_source, session)
+        .with_arrow_schema(Arc::new(declared_schema))
+        .build()
+        .await;
+    match unstored_path {
+        None => {
+            result?;
+        }
+        Some(unstored_path) => {
+            let error = result.expect_err("the builder must reject an unstored declared field");
+            let expected =
+                format!("Arrow field {unstored_path} must be stored in the Vortex data source");
+            assert!(error.to_string().contains(&expected), "{error}");
+        }
+    }
 
     Ok(())
 }
@@ -1030,5 +1212,74 @@ async fn dynamic_filter_uses_advisory_conversion_and_keeps_residual() -> anyhow:
     let exact = source.try_pushdown_filters(vec![df_lit(true)], &ConfigOptions::new())?;
     assert!(exact.updated_node.is_none());
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+/// A filter on a kept field converts against the narrowed scan output and reads the field through
+/// the narrowed struct.
+#[tokio::test]
+async fn test_filter_pushes_down_over_pruned_struct() -> anyhow::Result<()> {
+    let strings = |values: [&str; 2]| Arc::new(StringArray::from(values.to_vec())) as ArrayRef;
+    let utf8 = |name: &str| Field::new(name, DataType::Utf8, false);
+    let s = StructArray::try_new(
+        vec![utf8("a"), utf8("b")].into(),
+        vec![strings(["sa1", "sa2"]), strings(["sb1", "sb2"])],
+        None,
+    )?;
+    let t = StructArray::try_new(
+        vec![utf8("a"), utf8("x")].into(),
+        vec![strings(["ta1", "ta2"]), strings(["tx1", "tx2"])],
+        None,
+    )?;
+    let batch = RecordBatch::try_from_iter([
+        ("s", Arc::new(s) as ArrayRef),
+        ("t", Arc::new(t) as ArrayRef),
+    ])?;
+    let schema = batch.schema();
+    let source = vortex_source_from_batch(batch).await?;
+
+    let projection = ProjectionExprs::from(vec![
+        ProjectionExpr::new(logical2physical(&col("s").field("a"), &schema), "s_a"),
+        ProjectionExpr::new(
+            logical2physical(&upper(col("t").field("x")), &schema),
+            "upper_t_x",
+        ),
+    ]);
+    let projected = source
+        .try_swapping_with_projection(&projection)?
+        .ok_or_else(|| anyhow!("projection was not swapped"))?;
+    let filter: PhysicalExprRef = Arc::new(df_expr::BinaryExpr::new(
+        Arc::new(df_expr::Column::new("s_a", 0)),
+        Operator::Eq,
+        df_expr::lit("sa2"),
+    ));
+    let pushed = projected.try_pushdown_filters(vec![filter], &ConfigOptions::new())?;
+    assert!(matches!(pushed.filters.as_slice(), [PushedDown::Yes]));
+
+    let filtered = pushed
+        .updated_node
+        .ok_or_else(|| anyhow!("filter was not added to the source"))?;
+    let plan = Arc::new(DataSourceExec::new(filtered)) as Arc<dyn ExecutionPlan>;
+    let display = displayable(plan.as_ref()).one_line().to_string();
+    let batches = datafusion_physical_plan::collect(plan, SessionContext::new().task_ctx()).await?;
+
+    assert!(
+        display.contains(
+            "projection=pack(s: $.s{a}, t: $.t{x}), \
+             filter=(pack(s: $.s{a}, t: $.t{x}).s.a = \"sa2\")"
+        ),
+        "{display}"
+    );
+    assert_batches_eq!(
+        [
+            "+-----+-----------+",
+            "| s_a | upper_t_x |",
+            "+-----+-----------+",
+            "| sa2 | TX2       |",
+            "+-----+-----------+",
+        ],
+        &batches
+    );
+
     Ok(())
 }

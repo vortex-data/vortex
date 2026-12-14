@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 statement ok
 COPY (SELECT id, CAST(value AS DECIMAL(21,1)) AS value FROM (VALUES
     (1, '0.0'),
@@ -13,10 +11,10 @@ COPY (SELECT id, CAST(value AS DECIMAL(21,1)) AS value FROM (VALUES
     (6, '-9223372036854775808.0'),
     (7, '9223372036854775807.0'),
     (8, NULL)
-) AS t(id, value)) TO '${WORK_DIR}/decimal_to_integer.vortex';
+) AS t(id, value)) TO '${TMP_FILE}';
 
 statement ok
-CREATE VIEW decimals AS SELECT * FROM '${WORK_DIR}/decimal_to_integer.vortex';
+CREATE VIEW decimals AS SELECT * FROM '${TMP_FILE}';
 
 # DuckDB rounds decimal fractions instead of truncating them. Decimal casts must
 # stay outside the Vortex scan even though Vortex now supports integer targets.
@@ -30,14 +28,14 @@ EXPLAIN SELECT CAST(value AS BIGINT) AS integer_value FROM decimals;
 ----
 <!REGEX>:.*SELECT projections.*
 
-query I
-SELECT CAST(value AS BIGINT) FROM decimals ORDER BY id;
+query I rowsort
+SELECT CAST(value AS BIGINT) FROM decimals;
 ----
+-20
+-9223372036854775808
 0
 1
--20
-20
 1786639777684000001
--9223372036854775808
+20
 9223372036854775807
 NULL

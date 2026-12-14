@@ -28,6 +28,8 @@ use crate::executor::ExecutionResult;
 use crate::scalar::Scalar;
 use crate::validity::Validity;
 
+mod data_ref;
+pub use data_ref::*;
 mod erased;
 pub use erased::*;
 
@@ -123,6 +125,9 @@ impl std::ops::Index<usize> for SlotSlice<'_> {
 pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
     /// Returns the array as a reference to a generic [`Any`] trait object.
     fn as_any(&self) -> &dyn Any;
+
+    /// Returns a copy of the array's vtable and data, erased.
+    fn array_data(&self) -> ArrayDataRef;
 
     /// Classifies the concrete vtable independently of its logical dtype or encoding ID.
     fn canonical_kind(&self) -> Option<CanonicalKind>;
@@ -255,8 +260,24 @@ pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
 /// An encoding's execute step: see [`DynArrayData::execute_fn`].
 pub(crate) type ExecuteFn = fn(ArrayRef, &mut ExecutionCtx) -> VortexResult<ExecutionResult>;
 
+/// Run `V`'s execute step on `this`, failing if it is not an array of `V`.
+///
+/// This is the step the session registers for `V`. An array can carry `V`'s id without being an
+/// array of `V`, such as a foreign array read without `V`'s plugin, which cannot execute either way.
+pub(crate) fn execute_registered<V: VTable>(
+    this: ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ExecutionResult> {
+    vortex_ensure!(
+        this.is::<V>(),
+        "Cannot execute array with encoding '{}': it is not an array of the registered encoding",
+        this.encoding_id()
+    );
+    execute_encoding::<V>(this, ctx)
+}
+
 /// Run `V`'s execute step on `this`, which must be an array of `V`.
-fn execute_encoding<V: VTable>(
+pub(crate) fn execute_encoding<V: VTable>(
     this: ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ExecutionResult> {
@@ -295,6 +316,10 @@ impl<V: VTable> DynArrayData for ArrayData<V> {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn array_data(&self) -> ArrayDataRef {
+        self.clone().erased()
     }
 
     fn validity(&self, this: &ArrayRef) -> VortexResult<Validity> {

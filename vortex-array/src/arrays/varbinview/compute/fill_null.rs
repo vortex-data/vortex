@@ -19,6 +19,7 @@ use crate::arrays::VarBinView;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::varbinview::BinaryView;
 use crate::dtype::DType;
+use crate::kernel::SupportsFn;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::fill_null::FillNullKernel;
 use crate::validity::Validity;
@@ -74,6 +75,10 @@ impl FillNullKernel for VarBinView {
             )
         };
         Ok(Some(filled.into_array()))
+    }
+
+    fn supports(_supports: SupportsFn<'_>, input: &DType, _fill: &DType) -> bool {
+        input.is_utf8() || input.is_binary()
     }
 }
 

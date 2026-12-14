@@ -3,6 +3,7 @@
 
 use vortex_session::VortexSession;
 
+use crate::array::VTable;
 use crate::arrays::Dict;
 use crate::arrays::Filter;
 use crate::arrays::Slice;
@@ -17,4 +18,5 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
     kernels.register_reduce_parent_rule(Slice, Variant, const { &SliceReduceAdaptor(Variant) });
     kernels.register_reduce_parent_rule(Filter, Variant, const { &FilterReduceAdaptor(Variant) });
     kernels.register_reduce_parent_rule(Dict, Variant, const { &TakeReduceAdaptor(Variant) });
+    kernels.register_execute_parent_kernel(Dict.id(), Variant, TakeReduceAdaptor(Variant));
 }

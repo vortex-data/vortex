@@ -5,6 +5,8 @@
 
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::hash::Hash;
+use std::hash::Hasher;
 
 use itertools::Itertools;
 use vortex_buffer::ByteBuffer;
@@ -16,9 +18,9 @@ use crate::scalar::ScalarValue;
 
 /// A scalar value representing binary data.
 ///
-/// This type provides a view into a binary scalar value, which can be either
+/// This type provides a view into a binary or fixed-size binary scalar value, which can be either
 /// a valid byte buffer or null.
-#[derive(Debug, Clone, Copy, Hash)]
+#[derive(Debug, Clone, Copy)]
 pub struct BinaryScalar<'a> {
     /// The data type of this scalar.
     dtype: &'a DType,
@@ -47,15 +49,21 @@ impl PartialEq for BinaryScalar<'_> {
 
 impl Eq for BinaryScalar<'_> {}
 
+/// `Ord` is not implemented because binary and fixed-size binary values, or fixed-size binary
+/// values of different widths, are not comparable.
 impl PartialOrd for BinaryScalar<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
+        if !self.dtype.eq_ignore_nullability(other.dtype) {
+            return None;
+        }
+        self.value.partial_cmp(&other.value)
     }
 }
 
-impl Ord for BinaryScalar<'_> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value.cmp(&other.value)
+impl Hash for BinaryScalar<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.dtype.hash_ignore_nullability(state);
+        self.value.hash(state);
     }
 }
 
@@ -64,9 +72,9 @@ impl<'a> BinaryScalar<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the data type is not a binary type.
+    /// Returns an error if the data type is not a binary or fixed-size binary type.
     pub fn try_new(dtype: &'a DType, value: Option<&'a ScalarValue>) -> VortexResult<Self> {
-        if !matches!(dtype, DType::Binary(..)) {
+        if !matches!(dtype, DType::Binary(..) | DType::FixedSizeBinary(..)) {
             vortex_bail!("Can only construct binary scalar from binary dtype, found {dtype}")
         }
 
@@ -102,8 +110,11 @@ impl<'a> BinaryScalar<'a> {
 #[cfg(test)]
 mod tests {
     use std::cmp::Ordering;
+    use std::hash::BuildHasher;
+    use std::hash::RandomState;
 
     use rstest::rstest;
+    use vortex_buffer::ByteBuffer;
     use vortex_buffer::buffer;
 
     use crate::dtype::DType;
@@ -165,8 +176,6 @@ mod tests {
 
     #[test]
     fn test_binary_len_and_empty() {
-        use vortex_buffer::ByteBuffer;
-
         let empty = Scalar::binary(ByteBuffer::empty(), Nullability::NonNullable);
         let non_empty = Scalar::binary(buffer![1u8, 2, 3], Nullability::NonNullable);
 
@@ -243,8 +252,6 @@ mod tests {
 
     #[test]
     fn test_try_from_scalar_to_bytebuffer() {
-        use vortex_buffer::ByteBuffer;
-
         let data = vec![5u8, 6, 7];
         let scalar = Scalar::binary(ByteBuffer::from(data.clone()), Nullability::NonNullable);
 
@@ -261,8 +268,6 @@ mod tests {
 
     #[test]
     fn test_try_from_scalar_to_option_bytebuffer() {
-        use vortex_buffer::ByteBuffer;
-
         // Non-null case
         let data = vec![5u8, 6, 7];
         let scalar = Scalar::binary(ByteBuffer::from(data.clone()), Nullability::Nullable);
@@ -277,8 +282,6 @@ mod tests {
 
     #[test]
     fn test_try_from_non_binary_to_bytebuffer() {
-        use vortex_buffer::ByteBuffer;
-
         use crate::dtype::Nullability;
 
         let scalar = Scalar::primitive(42i32, Nullability::NonNullable);
@@ -292,8 +295,6 @@ mod tests {
 
     #[test]
     fn test_from_bytebuffer() {
-        use vortex_buffer::ByteBuffer;
-
         let data = vec![10u8, 20, 30];
         let buffer = ByteBuffer::from(data.clone());
         assert_eq!(
@@ -305,5 +306,50 @@ mod tests {
         assert_eq!(scalar.dtype(), &DType::Binary(Nullability::NonNullable));
         let binary = scalar.as_binary();
         assert_eq!(binary.value().unwrap().as_slice(), &data);
+    }
+
+    /// Ordering agrees with equality: values of different binary dtypes are unequal and so
+    /// unordered, even when their bytes match.
+    #[rstest]
+    #[case::same_width(
+        Scalar::fixed_size_binary(vec![1u8, 2], Nullability::NonNullable),
+        Scalar::fixed_size_binary(vec![1u8, 3], Nullability::Nullable),
+        Some(Ordering::Less),
+    )]
+    #[case::binary_and_fixed_size(
+        Scalar::binary(vec![1u8], Nullability::NonNullable),
+        Scalar::fixed_size_binary(vec![1u8], Nullability::NonNullable),
+        None,
+    )]
+    #[case::different_widths(
+        Scalar::fixed_size_binary(vec![1u8, 2], Nullability::NonNullable),
+        Scalar::fixed_size_binary(vec![1u8, 2, 3], Nullability::NonNullable),
+        None,
+    )]
+    fn binary_scalar_ordering_respects_dtype(
+        #[case] left: Scalar,
+        #[case] right: Scalar,
+        #[case] expected: Option<Ordering>,
+    ) {
+        let (left, right) = (left.as_binary(), right.as_binary());
+        assert_eq!(left.partial_cmp(&right), expected);
+        assert_eq!(left == right, expected == Some(Ordering::Equal));
+    }
+
+    /// Hashing agrees with equality, which ignores nullability but not the binary dtype.
+    #[test]
+    fn binary_scalar_hash_ignores_nullability() {
+        let nullable = Scalar::binary(vec![1u8], Nullability::Nullable);
+        let non_nullable = Scalar::binary(vec![1u8], Nullability::NonNullable);
+        let fixed = Scalar::fixed_size_binary(vec![1u8], Nullability::NonNullable);
+        let state = RandomState::new();
+        assert_eq!(
+            state.hash_one(nullable.as_binary()),
+            state.hash_one(non_nullable.as_binary())
+        );
+        assert_ne!(
+            state.hash_one(non_nullable.as_binary()),
+            state.hash_one(fixed.as_binary())
+        );
     }
 }

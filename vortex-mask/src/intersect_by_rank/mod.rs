@@ -432,7 +432,7 @@ fn select_bit_buffers<P: DepositBits>() -> IntersectBuffers {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if std::arch::is_aarch64_feature_detected!("sve2-bitperm") {
+        if sve::is_supported() {
             return sve::intersect_bit_buffers_sve2;
         }
     }
@@ -451,7 +451,7 @@ fn select_rank_indices<P: DepositBits>() -> IntersectRankIndices {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if std::arch::is_aarch64_feature_detected!("sve2-bitperm") {
+        if sve::is_supported() {
             return sve::intersect_bit_buffer_by_rank_indices_sve2;
         }
     }
@@ -515,7 +515,7 @@ where
     }
 
     #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("sve2-bitperm") {
+    if sve::is_supported() {
         // SAFETY: SVE2 BITPERM was just detected.
         return unsafe { sve::intersect_mask_driven_sve2(self_buffer, mask_indices, true_count) };
     }
@@ -655,6 +655,8 @@ mod tests {
     use super::SelectBit;
     use super::intersect_bit_buffer_by_rank_indices;
     use super::intersect_bit_buffers;
+    #[cfg(target_arch = "aarch64")]
+    use super::sve;
     #[cfg(target_arch = "aarch64")]
     use super::sve::Sve2Bdep;
     use crate::Mask;
@@ -814,7 +816,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn sve2_bdep_matches_reference() {
-        if !std::arch::is_aarch64_feature_detected!("sve2-bitperm") {
+        if !sve::is_supported() {
             return;
         }
         deposit_matches_reference::<Sve2Bdep>();

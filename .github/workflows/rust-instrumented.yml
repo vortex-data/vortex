@@ -51,12 +51,10 @@ jobs:
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - uses: ./.github/actions/setup-prebuild
         with:
+          components: clippy, rustfmt, llvm-tools
           enable-sccache: "true"
       - name: Ensure llvm-tools are installed
         run: |
-          rustup component add llvm-tools || \
-            rustup component add llvm-tools-preview
-
           # Verify llvm-profdata is accessible (grcov needs it for coverage merging)
           RUST_SYSROOT="$(rustc --print sysroot)"
           RUST_HOST="$(rustc --print host-tuple)"
@@ -151,7 +149,9 @@ jobs:
       - uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: "true"
+      # The CI images include lcov.
       - name: Install lcov
+        if: github.repository != 'vortex-data/vortex'
         run: |
           if ! command -v lcov >/dev/null || ! dpkg-query -W libjson-xs-perl >/dev/null 2>&1; then
             sudo apt-get update

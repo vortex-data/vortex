@@ -3,22 +3,22 @@
 
 # Boolean operations tests - derived from vortex-duckdb vortex_scan_test.rs
 
-include ./setup.slt.no
-
 # Create a file with boolean data
 query I
-COPY (SELECT * FROM (VALUES (true), (false), (true), (true), (false)) AS t(flag)) TO '${WORK_DIR}/booleans.vortex';
+COPY (SELECT * FROM (VALUES (true), (false), (true), (true), (false))
+    AS t(flag))
+TO '${TMP_FILE}';
 ----
 5
 
 # Test COUNT with boolean filter
 query I
-SELECT COUNT(*) FROM '${WORK_DIR}/booleans.vortex' WHERE flag = true;
+SELECT COUNT(*) FROM '${TMP_FILE}' WHERE flag = true;
 ----
 3
 
 # Test COUNT for false values
 query I
-SELECT COUNT(*) FROM '${WORK_DIR}/booleans.vortex' WHERE flag = false;
+SELECT COUNT(*) FROM '${TMP_FILE}' WHERE flag = false;
 ----
 2

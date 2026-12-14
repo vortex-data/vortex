@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 statement ok
 COPY (SELECT i::DOUBLE AS x FROM generate_series(1, 5000) t(i))
 TO '${WORK_DIR}/agg_partition_stats-double.vortex';

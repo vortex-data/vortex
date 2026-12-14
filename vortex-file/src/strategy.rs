@@ -3,6 +3,7 @@
 
 //! This module defines the default layout strategy for a Vortex file.
 
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -124,6 +125,7 @@ pub struct WriteStrategyBuilder {
     row_block_size: usize,
     data_block_target_bytes: Option<u64>,
     dict_max_bytes: usize,
+    column_buffer_bytes: u64,
     field_writers: HashMap<FieldPath, Arc<dyn LayoutStrategy>>,
     flat_strategy: Option<Arc<dyn LayoutStrategy>>,
     probe_compressor: Option<Arc<dyn CompressorPlugin>>,
@@ -144,6 +146,7 @@ impl WriteStrategyBuilder {
             row_block_size: 8192,
             data_block_target_bytes: Some(ONE_MEG),
             dict_max_bytes: DictLayoutConstraints::default().max_bytes,
+            column_buffer_bytes: 2 * ONE_MEG,
             field_writers: HashMap::new(),
             flat_strategy: None,
             probe_compressor: None,
@@ -157,6 +160,11 @@ impl WriteStrategyBuilder {
     ///
     /// Larger blocks reduce footer/statistics overhead. Smaller blocks can improve pruning and
     /// random-access locality.
+    ///
+    /// The metadata of a zoned layout stores its zone length as a `u32`, so a row block of more
+    /// rows is written with zones of `u32::MAX` rows. A write that permits only the legacy
+    /// `vortex.stats` layout writes one zone per row block, and fails at a block that is longer
+    /// than that.
     pub fn with_row_block_size(mut self, row_block_size: usize) -> Self {
         self.row_block_size = row_block_size;
         self
@@ -179,6 +187,16 @@ impl WriteStrategyBuilder {
     /// dictionary.
     pub fn with_dict_max_bytes(mut self, max_bytes: usize) -> Self {
         self.dict_max_bytes = max_bytes;
+        self
+    }
+
+    /// Override how many compressed bytes each column buffers so its chunks are written next to
+    /// each other.
+    ///
+    /// Each column holds up to about twice this size. Larger values write longer contiguous runs;
+    /// smaller values hold less memory. Defaults to 2 MiB.
+    pub fn with_column_buffer_bytes(mut self, bytes: u64) -> Self {
+        self.column_buffer_bytes = bytes;
         self
     }
 
@@ -240,7 +258,7 @@ impl WriteStrategyBuilder {
         // 7. for each chunk create a flat layout
         let chunked = ChunkedLayoutStrategy::new(Arc::clone(&flat));
         // 6. buffer chunks so they end up with closer segment ids physically
-        let buffered = BufferedStrategy::new(chunked, 2 * ONE_MEG); // 2MB
+        let buffered = BufferedStrategy::new(chunked, self.column_buffer_bytes);
 
         // 4. coalesce chunks up to a minimum size, then 5. compress each chunk.
         // Dict codes and the chunks DictStrategy rejects get separate pipelines because they use
@@ -285,16 +303,11 @@ impl WriteStrategyBuilder {
         );
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
+        let zone_len = NonZeroU32::try_from(row_block_size).unwrap_or(NonZeroU32::MAX);
+        let zoned = ZonedLayoutOptions::with_one_default_zone(zone_len);
 
         // 2. calculate stats for each row group
-        let stats = ZonedStrategy::new(
-            dict,
-            compress_then_flat.clone(),
-            ZonedLayoutOptions {
-                block_size: row_block_size,
-                ..Default::default()
-            },
-        );
+        let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());
 
         // 1. repartition each column to fixed row counts
         let repartition = RepartitionStrategy::new(
@@ -325,14 +338,8 @@ impl WriteStrategyBuilder {
             // We need a closure here to enable recursive application of list layout.
             table_strategy = table_strategy.with_list_layout_factory(
                 move |list_layout: ListLayoutStrategy| -> Arc<dyn LayoutStrategy> {
-                    let zoned = ZonedStrategy::new(
-                        list_layout,
-                        compress_then_flat.clone(),
-                        ZonedLayoutOptions {
-                            block_size: row_block_size,
-                            ..Default::default()
-                        },
-                    );
+                    let zoned =
+                        ZonedStrategy::new(list_layout, compress_then_flat.clone(), zoned.clone());
                     Arc::new(RepartitionStrategy::new(
                         zoned,
                         RepartitionWriterOptions {

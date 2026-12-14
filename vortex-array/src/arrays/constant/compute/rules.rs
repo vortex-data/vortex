@@ -7,6 +7,7 @@ use vortex_session::VortexSession;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::array::ArrayView;
+use crate::array::VTable;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::Dict;
@@ -37,6 +38,7 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
     kernels.register_reduce_parent_rule(Not, Constant, const { &NotReduceAdaptor(Constant) });
     kernels.register_reduce_parent_rule(Slice, Constant, const { &SliceReduceAdaptor(Constant) });
     kernels.register_reduce_parent_rule(Dict, Constant, const { &TakeReduceAdaptor(Constant) });
+    kernels.register_execute_parent_kernel(Dict.id(), Constant, TakeReduceAdaptor(Constant));
 }
 
 #[derive(Debug)]

@@ -4,8 +4,6 @@
 # avg(i64) whose sum overflows i64: duckdb computes it, vortex Mean
 # accumulates the numerator in i64 and returns NULL on overflow
 
-include ../setup.slt.no
-
 statement ok
 CREATE TABLE t1(i BIGINT);
 
@@ -13,7 +11,7 @@ statement ok
 INSERT INTO t1 VALUES (9223372036854775807), (9223372036854775807);
 
 statement ok
-COPY t1 TO '${WORK_DIR}/c1.vortex';
+COPY t1 TO '${TMP_FILE}';
 
 query R
 SELECT avg(i) FROM t1;
@@ -21,6 +19,6 @@ SELECT avg(i) FROM t1;
 9223372036854776000
 
 query R
-SELECT avg(i) FROM '${WORK_DIR}/c1.vortex';
+SELECT avg(i) FROM '${TMP_FILE}';
 ----
 9223372036854776000

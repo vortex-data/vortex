@@ -11,6 +11,9 @@ These rules apply to array plugins, layouts, and any other serialized component 
 children. Apply them before a format leaves the [unstable edition](editions.md#unstable): after it
 is frozen, the contract can no longer change.
 
+For array encodings, choose which data types a reader must support under each ID. See
+[Data type families and array wire IDs](array-wire-ids.md).
+
 ## Locating children
 
 The position of every child must follow from the metadata and data type alone:
@@ -75,8 +78,8 @@ allocation:
 - Derive lengths from the logical length where possible, and require any stored length to match
   exactly. A stored length that is only bounded below lets a small file claim a large physical size.
 - Use checked arithmetic for lengths computed from metadata.
-- Run these checks before reading children. The in-memory children passed to a deserializer assert
-  that each child has the requested data type and length.
+- Run these checks before reading children. Every child must have the requested data type and
+  length.
 
 Values that need a scan to check, such as offsets that must not decrease, are validated where they
 are read.

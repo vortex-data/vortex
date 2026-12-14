@@ -5,14 +5,12 @@ mod cast;
 mod compare;
 mod fill_null;
 mod filter;
-pub(crate) mod is_constant;
-pub(crate) mod is_sorted;
 mod mask;
-pub(crate) mod min_max;
 pub(crate) mod rules;
-mod select;
+pub(crate) mod select;
 mod slice;
 
+pub(super) use select::contains_fallible_scalar_fn;
 use select::select_codes;
 use vortex_error::VortexResult;
 

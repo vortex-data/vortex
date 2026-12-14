@@ -52,7 +52,10 @@ enum UploadState {
     Aborted,
 }
 
+#[cfg(not(test))]
 const CHUNK_SIZE: usize = 16 * 1024 * 1024;
+#[cfg(test)]
+const CHUNK_SIZE: usize = 64 * 1024;
 
 impl ObjectStoreWrite {
     /// Start a multipart upload. The object is not published until shutdown succeeds.

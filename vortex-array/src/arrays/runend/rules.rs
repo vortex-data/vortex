@@ -110,7 +110,6 @@ fn supports_run_values(parent: ArrayView<'_, ScalarFn>, child_idx: usize) -> boo
             parent.dtype(),
             DType::Bool(_) | DType::Primitive(..) | DType::Utf8(_)
         );
-    // During execution the current child can be detached from its parent.
     supported_dtype
         && (0..parent.nchildren())
             .all(|idx| idx == child_idx || parent.get_child(idx).is::<Constant>())

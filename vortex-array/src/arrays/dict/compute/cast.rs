@@ -13,12 +13,13 @@ use crate::arrays::dict::DictArraySlotsExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::scalar_fn::builtin::cast::CastReduce;
+use crate::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 
 impl CastReduce for Dict {
     fn cast(array: ArrayView<'_, Dict>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
         // Casting unused entries must not introduce errors that a cast over the rows would skip.
         if !array.has_all_values_referenced()
-            && !casts_non_null_values_losslessly(array.dtype(), dtype)
+            && !cast_is_infallible_for_values(array.dtype(), dtype)
         {
             return Ok(None);
         }
@@ -56,14 +57,6 @@ impl CastReduce for Dict {
             }
             .into_array(),
         ))
-    }
-}
-
-/// Returns whether a cast from `from` to `to` cannot fail on a non-null value.
-pub(super) fn casts_non_null_values_losslessly(from: &DType, to: &DType) -> bool {
-    match (from, to) {
-        (DType::Primitive(from, _), DType::Primitive(to, _)) => from.casts_losslessly_to(*to),
-        (from, to) => from.as_nullable() == to.as_nullable(),
     }
 }
 

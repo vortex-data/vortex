@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 query I
 COPY (SELECT CAST(column1 AS DOUBLE) AS x FROM (VALUES (1), (2), (3))) TO '${WORK_DIR}/float_min_max_stats.vortex';
 ----

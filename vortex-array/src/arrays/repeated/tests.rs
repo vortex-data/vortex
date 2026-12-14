@@ -43,8 +43,7 @@ use crate::builders::VariantBuilder;
 use crate::builders::builder_with_capacity_in;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
+use crate::extension::tests::extension_dtype;
 use crate::optimizer::ArrayOptimizer;
 use crate::scalar::Scalar;
 use crate::validity::Validity;
@@ -319,10 +318,14 @@ fn list_view_child() -> ArrayRef {
     .into_array()
 }
 
-/// Three timestamps.
+/// Three extension values.
 fn extension_child() -> ArrayRef {
     ExtensionArray::new(
-        Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
+        extension_dtype(
+            vec![0],
+            DType::Primitive(crate::dtype::PType::I64, Nullability::NonNullable),
+        )
+        .expect("build foreign extension dtype"),
         buffer![1i64, 2, 3].into_array(),
     )
     .into_array()

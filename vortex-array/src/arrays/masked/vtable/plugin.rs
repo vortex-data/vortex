@@ -8,6 +8,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
 use crate::Array;
@@ -39,6 +40,11 @@ impl ArrayPlugin for Masked {
             array.encoding_id(),
             ArrayPlugin::id(self),
             "Masked plugin cannot serialize an array of another encoding",
+        );
+        vortex_ensure!(
+            array.dtype().has_non_nullable_form(),
+            "Masked wire format requires a non-nullable child dtype, got {}",
+            array.dtype()
         );
         Ok(Some(ArraySerialization::from_array(
             ArrayPlugin::id(self),
@@ -81,7 +87,10 @@ impl ArrayPlugin for Masked {
             children.len()
         );
 
-        let child = children.get(0, &dtype.as_nonnullable(), len)?;
+        let child_dtype = dtype.try_as_nonnullable().ok_or_else(|| {
+            vortex_err!("Masked wire format requires a non-nullable child dtype, got {dtype}")
+        })?;
+        let child = children.get(0, &child_dtype, len)?;
 
         let validity = if children.len() == 2 {
             let validity = children.get(1, &Validity::DTYPE, len)?;

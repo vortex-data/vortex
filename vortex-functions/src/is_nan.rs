@@ -47,8 +47,10 @@ impl RowFn for IsNan {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::LazyLock;
 
+    use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
@@ -57,17 +59,23 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::optimizer::kernels::ArrayKernelsExt;
     use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::EmptyOptions;
+    use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
+    use vortex_expr::fill_null;
     use vortex_expr::get_item;
     use vortex_expr::lit;
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
+    use super::IsNan;
     use crate::expr::is_nan;
+    use crate::expr::zip_expr;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -103,6 +111,36 @@ mod tests {
             is_nan(root())
                 .return_dtype(&DType::Bool(Nullability::NonNullable))
                 .is_err()
+        );
+    }
+
+    fn primitive(ptype: PType) -> DType {
+        DType::Primitive(ptype, Nullability::NonNullable)
+    }
+
+    fn nullable(ptype: PType) -> DType {
+        DType::Primitive(ptype, Nullability::Nullable)
+    }
+
+    #[rstest]
+    #[case::f16(vec![primitive(PType::F16)], true)]
+    #[case::f32(vec![primitive(PType::F32)], true)]
+    #[case::f64(vec![primitive(PType::F64)], true)]
+    #[case::nullable_f16(vec![nullable(PType::F16)], true)]
+    #[case::nullable_f32(vec![nullable(PType::F32)], true)]
+    #[case::nullable_f64(vec![nullable(PType::F64)], true)]
+    #[case::i32(vec![primitive(PType::I32)], false)]
+    #[case::utf8(vec![DType::Utf8(Nullability::NonNullable)], false)]
+    #[case::f32_list(
+        vec![DType::List(Arc::new(primitive(PType::F32)), Nullability::NonNullable)],
+        false
+    )]
+    #[case::no_args(vec![], false)]
+    #[case::two_args(vec![primitive(PType::F32), primitive(PType::F32)], false)]
+    fn is_nan_supports(#[case] args: Vec<DType>, #[case] supported: bool) {
+        assert_eq!(
+            SESSION.kernels().supports(&IsNan.bind(EmptyOptions), &args),
+            supported
         );
     }
 
@@ -178,6 +216,21 @@ mod tests {
             let result = test_array.clone().apply(&is_nan(expr_child))?;
             assert_arrays_eq!(result, expected, &mut ctx);
         }
+        Ok(())
+    }
+
+    /// A lazy input that executes to a constant keeps the result constant, so it can be the
+    /// fill value of `fill_null`.
+    #[test]
+    fn lazy_constant_input_fills_null() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let fill = is_nan(zip_expr(lit(true), lit(1.0f64), lit(2.0f64)));
+
+        let result = BoolArray::from_iter([None::<bool>])
+            .into_array()
+            .apply(&fill_null(root(), fill))?;
+
+        assert_arrays_eq!(result, BoolArray::from_iter([false]), &mut ctx);
         Ok(())
     }
 

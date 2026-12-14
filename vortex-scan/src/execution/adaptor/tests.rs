@@ -20,7 +20,6 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_io::request::IoIntent;
 use vortex_io::request::IoRequestId;
-use vortex_io::request::IoResult;
 use vortex_io::request::IoTarget;
 use vortex_mask::Mask;
 
@@ -136,8 +135,7 @@ fn batches_consecutive_reads_and_retains_pending_output() -> VortexResult<()> {
     )?
     .into_plan();
     let mut locs_vec = store.input(plan.clone()).locations.to_vec();
-    // Give the two segments distinct alignments so the test verifies per-segment alignment
-    // forwarding rather than matching a uniform default.
+    // Give the two segments distinct alignments, as a file's segments may have.
     locs_vec[0].alignment = Alignment::new(8);
     locs_vec[1].alignment = Alignment::new(64);
     let locs: Arc<[SegmentLocation]> = Arc::from(locs_vec);
@@ -169,23 +167,12 @@ fn batches_consecutive_reads_and_retains_pending_output() -> VortexResult<()> {
     assert!(batch.iter().all(|req| req.intent == IoIntent::Fetch));
     assert_ne!(batch[0].request, batch[1].request);
     let mut targets: Vec<_> = batch.iter().map(|req| req.target).collect();
-    targets.sort_by_key(|target| match target {
-        IoTarget::Range { offset, .. } => *offset,
-        IoTarget::Size => u64::MAX,
-    });
+    targets.sort_by_key(|target| target.segment);
     assert_eq!(
         targets,
         vec![
-            IoTarget::Range {
-                offset: locs[0].offset,
-                len: usize::try_from(locs[0].length)?,
-                alignment: locs[0].alignment,
-            },
-            IoTarget::Range {
-                offset: locs[1].offset,
-                len: usize::try_from(locs[1].length)?,
-                alignment: locs[1].alignment,
-            },
+            IoTarget::segment(SegmentId::from(0)),
+            IoTarget::segment(SegmentId::from(1)),
         ]
     );
     // Split 0's output is buffered in `pending`, so the adaptor stays NeedsCompute before IO.
@@ -207,25 +194,10 @@ fn batches_consecutive_reads_and_retains_pending_output() -> VortexResult<()> {
 
     // Deliver the two reads in reverse order, choosing bytes from each request's target so a
     // swapped request-to-read mapping would decode the wrong array.
-    let bytes_for = |target: IoTarget| -> VortexResult<BufferHandle> {
-        let IoTarget::Range { offset, .. } = target else {
-            vortex_bail!("expected range target");
-        };
-        let seg_idx = locs
-            .iter()
-            .position(|loc| loc.offset == offset)
-            .ok_or_else(|| vortex_err!("unexpected target offset {offset}"))?;
-        Ok(store.read(SegmentId::try_from(seg_idx)?))
-    };
-    adaptor.set_io_result(
-        batch[1].request,
-        IoResult::Bytes(bytes_for(batch[1].target)?),
-    );
+    let bytes_for = |target: &IoTarget| store.read(target.segment);
+    adaptor.set_io_result(batch[1].request, bytes_for(&batch[1].target));
     assert_eq!(adaptor.state(), State::NeedsCompute);
-    adaptor.set_io_result(
-        batch[0].request,
-        IoResult::Bytes(bytes_for(batch[0].target)?),
-    );
+    adaptor.set_io_result(batch[0].request, bytes_for(&batch[0].target));
 
     let mut remaining = Vec::new();
     while adaptor.state() != State::Done {
@@ -317,10 +289,7 @@ fn set_io_result_aligns_delivered_buffer_to_segment_alignment() -> VortexResult<
     // Slice at offset 1 so the buffer is intentionally unaligned for 64-byte alignment.
     let unaligned = ByteBuffer::from(vec![99u8, 1, 2, 3, 4]).slice(1..5);
     assert!(!unaligned.as_ptr().addr().is_multiple_of(64));
-    adaptor.set_io_result(
-        batch[0].request,
-        IoResult::Bytes(BufferHandle::new_host(unaligned)),
-    );
+    adaptor.set_io_result(batch[0].request, BufferHandle::new_host(unaligned));
 
     assert!(matches!(adaptor.compute()?, AdaptorStep::Piece(_)));
     assert!(aligned_ok.load(Ordering::SeqCst));
@@ -371,7 +340,7 @@ fn corrupt_delivered_segment_errors_on_next_compute() -> VortexResult<()> {
     };
     adaptor.set_io_result(
         batch[0].request,
-        IoResult::Bytes(BufferHandle::new_host(ByteBuffer::from(vec![0u8; 2]))),
+        BufferHandle::new_host(ByteBuffer::from(vec![0u8; 2])),
     );
     assert_eq!(adaptor.state(), State::NeedsCompute);
     let err = adaptor
@@ -400,25 +369,5 @@ fn set_io_result_panics_on_unknown_request_id() {
     )
     .expect("scan");
     let mut adaptor = ScanAdaptor::new(scan, Arc::new([]));
-    adaptor.set_io_result(IoRequestId(99), IoResult::Bytes(empty_segment()));
-}
-
-#[test]
-#[should_panic(expected = "answered with a size")]
-fn set_io_result_panics_on_size_result() {
-    let plan = RowSource::plan(1, vec![1], Some(SegmentId::from(0)), false);
-    let scan = Scan::try_new(
-        SESSION.clone(),
-        plan,
-        vec![Split {
-            rows: 0..1,
-            mask: Mask::new_true(1),
-        }],
-    )
-    .expect("scan");
-    let mut adaptor = ScanAdaptor::new(scan, locations(&[(0, 4, 1)]));
-    let AdaptorStep::NeedsIO(batch) = adaptor.compute().expect("compute") else {
-        panic!("expected NeedsIO");
-    };
-    adaptor.set_io_result(batch[0].request, IoResult::Size(4));
+    adaptor.set_io_result(IoRequestId(99), empty_segment());
 }

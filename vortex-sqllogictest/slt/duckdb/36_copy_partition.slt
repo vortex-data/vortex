@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 statement ok
 CREATE TABLE partitioned AS SELECT range % 3 AS i, range AS j FROM range(30);
 

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::ffi::c_int;
+use std::ptr;
 
 use vortex::VortexSessionDefault;
 use vortex::editions::EditionSessionExt;
@@ -37,19 +38,21 @@ pub fn vx_session_new_with(
 ///
 /// The caller is responsible for freeing the session with [`vx_session_free`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_session_new() -> *mut vx_session {
+pub unsafe extern "C" fn vx_session_new() -> *mut vx_session {
     vx_session_new_with(|session| session)
 }
 
 /// Clone a vx_session
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_session_clone(session: *const vx_session) -> *mut vx_session {
-    let session = vx_session::as_ref(session);
+pub unsafe extern "C" fn vx_session_clone(session: *const vx_session) -> *mut vx_session {
+    let Ok(session) = vx_session::try_as_ref(session) else {
+        return ptr::null_mut();
+    };
     vx_session::new(session.clone())
 }
 
-/// Enable a registered edition by its UTF-8 name. For core editions, use a `VX_EDITION_CORE_*`
-/// macro with `vx_view_from_cstr`.
+/// Enable a registered edition by its UTF-8 name. Pass an edition macro with `vx_view_from_cstr`,
+/// for example `VX_EDITION_DEFAULT_PREVIEW` to opt in to this header's preview edition.
 ///
 /// This replaces the enabled edition of the same family on the shared session. Call this
 /// before opening a file sink. Use separate sessions for overlapping writes with different editions.
@@ -63,7 +66,7 @@ pub unsafe extern "C-unwind" fn vx_session_clone(session: *const vx_session) -> 
 /// readable for `name.len` bytes, or NULL when `name.len` is zero. If non-NULL, `error_out` must be
 /// writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_session_enable_edition(
+pub unsafe extern "C" fn vx_session_enable_edition(
     session: *const vx_session,
     name: vx_view,
     error_out: *mut *mut vx_error,

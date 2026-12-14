@@ -51,6 +51,7 @@ vortex-spatial = { workspace = true }
 vortex-utils = { workspace = true, features = ["dashmap"] }
 
 [features]
+_test-harness = []
 opendal = ["vortex/opendal"]
 static-extensions = []
 

@@ -220,6 +220,36 @@ fn test_serde() -> VortexResult<()> {
     Ok(())
 }
 
+/// A corrupt file can give a Pco array a dtype that Pco cannot encode. Decoding it must fail with
+/// an error rather than panic.
+#[test]
+fn test_deserialize_rejects_unsupported_dtype() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = PrimitiveArray::from_iter([1u16, 2, 3, 4]);
+    let pco = Pco::from_primitive(values.as_view(), 3, 0, &mut ctx)?.into_array();
+    let context = ArrayContext::empty();
+    let bytes = pco
+        .serialize(&context, &SESSION, &SerializeOptions::default())?
+        .into_iter()
+        .flat_map(|x| x.into_iter())
+        .collect::<BufferMut<u8>>()
+        .freeze();
+    let parts = SerializedArray::try_from(bytes)?;
+    let read_ctx = ReadContext::new(context.to_ids());
+
+    for dtype in [
+        DType::Primitive(PType::U8, Nullability::NonNullable),
+        DType::Primitive(PType::I8, Nullability::NonNullable),
+        DType::Utf8(Nullability::NonNullable),
+    ] {
+        assert!(
+            parts.decode(&dtype, 4, &read_ctx, &SESSION).is_err(),
+            "decoding Pco as {dtype} must fail"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn sliced_pco_cannot_be_serialized() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();

@@ -205,6 +205,7 @@ jobs:
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
             with:
               fetch-depth: 0
+      # The CI images include Zig and cargo-zigbuild, but not a JDK 17 on JAVA_HOME.
       - parallel:
           - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6
             with:
@@ -213,13 +214,6 @@ jobs:
           - uses: ./.github/actions/setup-prebuild
             with:
               enable-sccache: ${{ github.repository == 'vortex-data/vortex' && 'true' || 'false' }}
-          - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2.2.1
-            with:
-              version: 0.17.0
-      - name: Install cargo-zigbuild
-        uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
-        with:
-          tool: cargo-zigbuild
       - run: cargo zigbuild --release --target ${{ matrix.target }}.2.31 --package vortex-jni
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:

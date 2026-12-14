@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 statement ok
 SET disabled_optimizers='statistics_propagation';
 
@@ -11,37 +9,37 @@ COPY (
 WITH cte AS (SELECT generate_series AS i FROM generate_series(100000))
 SELECT (CASE WHEN i > 0 THEN i::INTEGER ELSE NULL END) AS i FROM cte
 )
-TO '${WORK_DIR}/agg-pushdown.vortex';
+TO '${TMP_FILE}';
 
 query TT
 EXPLAIN (FORMAT json)
 SELECT sum(i), min(i), max(i), avg(i), mean(i), any_value(i), first(i), count(*), count(i)
-FROM '${WORK_DIR}/agg-pushdown.vortex';
+FROM '${TMP_FILE}';
 ----
 <!REGEX>:.*UNGROUPED_AGGREGATE.*
 
 query I
-SELECT sum(i) FROM '${WORK_DIR}/agg-pushdown.vortex';
+SELECT sum(i) FROM '${TMP_FILE}';
 ----
 5000050000
 
 query II
-SELECT min(i), max(i) FROM '${WORK_DIR}/agg-pushdown.vortex';
+SELECT min(i), max(i) FROM '${TMP_FILE}';
 ----
 1 100000
 
 query RR
-SELECT avg(i), mean(i) FROM '${WORK_DIR}/agg-pushdown.vortex';
+SELECT avg(i), mean(i) FROM '${TMP_FILE}';
 ----
 50000.5 50000.5
 
 query II
-SELECT count(*), count(i) FROM '${WORK_DIR}/agg-pushdown.vortex';
+SELECT count(*), count(i) FROM '${TMP_FILE}';
 ----
 100001 100000
 
 # inverse order to test count(*) not being first
 query II
-SELECT count(i), count(*) FROM '${WORK_DIR}/agg-pushdown.vortex';
+SELECT count(i), count(*) FROM '${TMP_FILE}';
 ----
 100000 100001

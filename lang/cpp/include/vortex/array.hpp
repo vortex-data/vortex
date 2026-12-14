@@ -183,6 +183,16 @@ public:
     static Array bool_array(const BoolView &view, const Validity &validity = ValidityType::NonNullable);
 
     /**
+     * Copy packed bytes into a fixed-size binary array. Supply len * byte_width
+     * bytes, including bytes for null rows. At width zero, len supplies the row
+     * count and the byte view must be empty.
+     */
+    static Array fixed_size_binary(BinaryView values,
+                                   uint32_t byte_width,
+                                   size_t len,
+                                   const Validity &validity = ValidityType::NonNullable);
+
+    /**
      * Import an Arrow array. Consumes both "array" and "schema", do not use
      * or release them afterwards. For a record batch pass nullable = false.
      */
@@ -259,7 +269,7 @@ public:
     // Bulk view over Utf8 values.
     StringView strings(const Session &session) const;
 
-    // Bulk view over Binary values.
+    // Bulk view over Binary or FixedSizeBinary values.
     BytesView bytes(const Session &session) const;
 
     Scalar scalar_at(const Session &session, size_t index) const;

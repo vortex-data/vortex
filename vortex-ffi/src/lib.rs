@@ -87,30 +87,55 @@ macro_rules! box_wrapper {
                     Box::into_raw(Box::new(obj)).cast::<$ffi_ident>()
                 }
 
+                /// Extract a borrowed reference from a const pointer, returning an error on null.
+                pub(crate) fn try_as_ref<'a>(
+                    ptr: *const $ffi_ident,
+                ) -> vortex::error::VortexResult<&'a $T> {
+                    unsafe { ptr.as_ref() }
+                        .map(|inner| &inner.0)
+                        .ok_or_else(|| {
+                            vortex::error::vortex_err!(concat!("null ", stringify!($ffi_ident)))
+                        })
+                }
+
                 /// Extract a borrowed reference from a const pointer.
                 pub(crate) fn as_ref<'a>(ptr: *const $ffi_ident) -> &'a $T {
                     use vortex::error::VortexExpect;
-                    // TODO(joe): propagate this error up instead of expecting
-                    &unsafe { ptr.as_ref() }
-                        .vortex_expect("null pointer")
-                        .0
+                    Self::try_as_ref(ptr).vortex_expect("null pointer")
+                }
+
+                /// Extract a borrowed mutable reference from a mut pointer, returning an error on
+                /// null.
+                pub(crate) fn try_as_mut<'a>(
+                    ptr: *mut $ffi_ident,
+                ) -> vortex::error::VortexResult<&'a mut $T> {
+                    unsafe { ptr.as_mut() }
+                        .map(|inner| &mut inner.0)
+                        .ok_or_else(|| {
+                            vortex::error::vortex_err!(concat!("null ", stringify!($ffi_ident)))
+                        })
                 }
 
                 /// Extract a borrowed mutable reference from a mut pointer.
                 pub(crate) fn as_mut<'a>(ptr: *mut $ffi_ident) -> &'a mut $T {
                     use vortex::error::VortexExpect;
-                    // TODO(joe): propagate this error up instead of expecting
-                    &mut unsafe { ptr.as_mut() }
-                        .vortex_expect("null pointer")
-                        .0
+                    Self::try_as_mut(ptr).vortex_expect("null pointer")
+                }
+
+                /// Extract an owned reference, returning an error on null.
+                pub(crate) fn try_into_box(
+                    ptr: *mut $ffi_ident,
+                ) -> vortex::error::VortexResult<Box<$T>> {
+                    if ptr.is_null() {
+                        vortex::error::vortex_bail!(concat!("null ", stringify!($ffi_ident)));
+                    }
+                    Ok(unsafe { Box::from_raw(ptr.cast::<$T>()) })
                 }
 
                 /// Extract an owned reference.
-                pub(crate) fn into_box(ptr: *mut $ffi_ident) -> Box<$T>{
-                    if ptr.is_null() {
-                        vortex::error::vortex_panic!("null pointer");
-                    }
-                    unsafe { Box::from_raw(ptr.cast::<$T>()) }
+                pub(crate) fn into_box(ptr: *mut $ffi_ident) -> Box<$T> {
+                    use vortex::error::VortexExpect;
+                    Self::try_into_box(ptr).vortex_expect("null pointer")
                 }
             }
 
@@ -120,7 +145,7 @@ macro_rules! box_wrapper {
             #[allow(clippy::missing_safety_doc)]
             #[allow(rustdoc::private_intra_doc_links)]
             #[unsafe(no_mangle)]
-            pub unsafe extern "C-unwind" fn [<$ffi_ident _free>](ptr: *const $ffi_ident) {
+            pub unsafe extern "C" fn [<$ffi_ident _free>](ptr: *const $ffi_ident) {
                 if !ptr.is_null() {
                     std::mem::drop(unsafe { Box::from_raw(ptr.cast::<$T>().cast_mut()) })
                 }
@@ -191,18 +216,25 @@ mod tests {
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::validity::Validity;
 
-    use crate::array::vx_array;
-    use crate::array::vx_array_free;
+    use crate::array::*;
+    use crate::data_source::*;
     use crate::dtype::vx_dtype;
     use crate::dtype::vx_dtype_free;
     use crate::error::vx_error;
+    use crate::error::vx_error_code;
     use crate::error::vx_error_free;
+    use crate::error::vx_error_get_code;
     use crate::error::vx_error_message;
+    use crate::ptype::vx_ptype;
+    use crate::scalar::*;
+    use crate::scan::*;
     use crate::session::vx_session;
+    use crate::session::vx_session_clone;
     use crate::sink::vx_array_sink_close;
     use crate::sink::vx_array_sink_open_file;
     use crate::sink::vx_array_sink_push;
     use crate::string::vx_view;
+    use crate::struct_array::vx_struct_column_builder_new;
     use crate::vx_runtime_set_worker_threads;
     use crate::vx_runtime_worker_count;
 
@@ -287,5 +319,88 @@ mod tests {
         }
 
         (file, struct_array)
+    }
+
+    #[test]
+    fn test_null_pointer_guards_across_ffi_entrypoints() {
+        unsafe {
+            assert!(vx_error_message(ptr::null()).ptr.is_null());
+            assert_eq!(
+                vx_error_get_code(ptr::null()),
+                vx_error_code::VX_ERROR_CODE_OTHER
+            );
+
+            assert_eq!(vx_array_len(ptr::null()), 0);
+            assert!(vx_array_dtype(ptr::null()).is_null());
+            assert!(vx_array_clone(ptr::null()).is_null());
+
+            let invalid_validity = vx_validity {
+                r#type: vx_validity_type::VX_VALIDITY_ARRAY,
+                array: ptr::null(),
+            };
+            assert!(vx_struct_column_builder_new(&raw const invalid_validity, 1).is_null());
+            let mut error = ptr::null_mut();
+            let prim = vx_array_new_primitive(
+                vx_ptype::PTYPE_I32,
+                ptr::null(),
+                0,
+                &raw const invalid_validity,
+                &raw mut error,
+            );
+            assert!(prim.is_null());
+            assert_eq!(vx_error_get_code(error), vx_error_code::VX_ERROR_CODE_OTHER);
+            vx_error_free(error);
+
+            assert!(vx_scalar_clone(ptr::null()).is_null());
+            assert!(vx_scalar_dtype(ptr::null()).is_null());
+            assert!(!vx_scalar_is_null(ptr::null()));
+        }
+    }
+
+    #[test]
+    fn test_null_pointer_guards_session_data_source_and_scan() {
+        unsafe {
+            assert!(vx_session_clone(ptr::null()).is_null());
+            assert!(vx_data_source_clone(ptr::null()).is_null());
+            assert!(vx_data_source_dtype(ptr::null()).is_null());
+            let mut estimate = vx_estimate {
+                r#type: vx_estimate_type::VX_ESTIMATE_EXACT,
+                estimate: 42,
+            };
+            vx_data_source_get_row_count(ptr::null(), &raw mut estimate);
+            assert_eq!(estimate.r#type, vx_estimate_type::VX_ESTIMATE_UNKNOWN);
+            vx_data_source_get_row_count(ptr::null(), ptr::null_mut());
+
+            let mut error = ptr::null_mut();
+            assert!(vx_scan_next_partition(ptr::null_mut(), &raw mut error).is_null());
+            assert_eq!(vx_error_get_code(error), vx_error_code::VX_ERROR_CODE_OTHER);
+            vx_error_free(error);
+
+            error = ptr::null_mut();
+            assert!(vx_partition_next(ptr::null_mut(), &raw mut error).is_null());
+            assert_eq!(vx_error_get_code(error), vx_error_code::VX_ERROR_CODE_OTHER);
+            vx_error_free(error);
+
+            error = ptr::null_mut();
+            assert_eq!(
+                vx_partition_row_count(ptr::null(), ptr::null_mut(), &raw mut error),
+                1
+            );
+            assert_eq!(vx_error_get_code(error), vx_error_code::VX_ERROR_CODE_OTHER);
+            vx_error_free(error);
+
+            error = ptr::null_mut();
+            assert_eq!(
+                vx_partition_scan_arrow(
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &raw mut error,
+                ),
+                1
+            );
+            assert_eq!(vx_error_get_code(error), vx_error_code::VX_ERROR_CODE_OTHER);
+            vx_error_free(error);
+        }
     }
 }

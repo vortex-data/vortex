@@ -33,7 +33,6 @@ MEDIUM_PR_LINES, MEDIUM_PR_BOOST = 500, 1 * _WORKING_DAY
 
 
 class Category(StrEnum):
-    FUZZER = "fuzzer"
     # An issue with the bug label that a teammate or a bot opened.
     INTERNAL_BUG = "internal_bug"
     EXTERNAL_PR = "external_pr"
@@ -109,7 +108,7 @@ def ago(moment: datetime, now: datetime) -> str:
 def categorize(item: Item) -> Category | None:
     """Return the item's category, or None when the bot does not track it."""
     if item.kind == "issue" and FUZZER_LABEL in item.labels:
-        return Category.FUZZER
+        return None
     if item.kind == "issue" and BUG_LABEL in item.labels and (item.author_team or item.author_bot):
         return Category.INTERNAL_BUG
     if item.author_bot:
@@ -122,6 +121,19 @@ def categorize(item: Item) -> Category | None:
     return None
 
 
+def owner_logins(item: Item, category: Category) -> tuple[str, ...]:
+    """Return the GitHub logins of the people who own the item, before Slack mapping.
+
+    Assignees own their item. A bug that a teammate filed belongs to its filer while nobody is
+    assigned; everything else falls to the on-call engineer.
+    """
+    if item.assignees:
+        return tuple(item.assignees)
+    if category is Category.INTERNAL_BUG and item.author_team and not item.author_bot:
+        return (item.author,)
+    return ()
+
+
 def _relevant(item: Item) -> list[Event]:
     # Opening a draft or pushing to it is work in progress, not a request for review, so only the
     # contributor's comments can make Vortex owe the next move on a draft.
@@ -131,8 +143,6 @@ def _relevant(item: Item) -> list[Event]:
 
 
 def _owes(item: Item, category: Category, now: datetime) -> tuple[Owes, str, datetime | None]:
-    if category is Category.FUZZER:
-        return Owes.VORTEX, "open fuzzer issue", parse_time(item.created_at)
     if category is Category.INTERNAL_BUG:
         # Nobody outside the team takes the next step on a bug that the team or a bot filed.
         return Owes.VORTEX, "open bug", parse_time(item.created_at)
@@ -177,8 +187,6 @@ def _owes(item: Item, category: Category, now: datetime) -> tuple[Owes, str, dat
 def _tier(
     item: Item, category: Category, last_external: datetime | None, now: datetime
 ) -> tuple[Tier, str]:
-    if category is Category.FUZZER:
-        return Tier.HIGH, "fuzzer issue"
     if category is Category.INTERNAL_BUG:
         return Tier.NORMAL, "bug filed by the team"
     age = (now - last_external).days if last_external else 10**6
@@ -207,7 +215,7 @@ def _tier(
 
 
 # Categories where nobody outside the team can owe the next move.
-ALWAYS_VORTEX = (Category.FUZZER, Category.INTERNAL_BUG)
+ALWAYS_VORTEX = (Category.INTERNAL_BUG,)
 
 
 def verdict_context(item: Item) -> str:
@@ -251,7 +259,7 @@ def assess(
         and (cached_context is None or cached_context == verdict_context(item))
         else None
     )
-    # A fuzzer issue or a team's bug always waits on Vortex, so Claude only judges its tier.
+    # A team or bot bug always waits on Vortex, so Claude only judges its tier.
     from_claude = valid is not None and category not in ALWAYS_VORTEX
     if from_claude and valid is not None:
         owes, owes_reason = valid.owes, valid.reason

@@ -18,6 +18,7 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::ExecutionArgs;
@@ -36,6 +37,7 @@ use crate::options::deserialize_row_encoding_options;
 use crate::options::serialize_row_encoding_options;
 use crate::size::ColKind;
 use crate::size::compute_sizes;
+use crate::size::supports_row_encoding;
 
 /// Variadic scalar function that encodes N input columns into a single `List<u8>`
 /// [`ListViewArray`] where row `i` contains the row-encoded bytes for column values
@@ -79,6 +81,10 @@ impl ScalarFnVTable for RowEncode {
             Arc::new(DType::Primitive(PType::U8, Nullability::NonNullable)),
             Nullability::NonNullable,
         ))
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
+        supports_row_encoding(options, args)
     }
 
     fn execute(

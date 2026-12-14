@@ -62,6 +62,11 @@ impl ExtDTypeRef {
         self.nullability().is_nullable()
     }
 
+    /// Whether the dtype is already non-nullable or can be narrowed.
+    pub(crate) fn has_non_nullable_form(&self) -> bool {
+        self.0.has_non_nullable_form()
+    }
+
     /// Returns a new [`ExtDTypeRef`] with the given nullability.
     pub fn with_nullability(&self, nullability: Nullability) -> Self {
         if self.nullability() == nullability {

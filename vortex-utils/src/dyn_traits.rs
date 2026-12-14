@@ -36,10 +36,10 @@ impl<T: std::hash::Hash + 'static> DynHash for T {
 
 mod private {
     pub trait SealedEq {}
-    impl<T: PartialEq + ?Sized> SealedEq for T {}
+    impl<T: PartialEq + 'static> SealedEq for T {}
 
     pub trait SealedHash {}
-    impl<T: std::hash::Hash + ?Sized> SealedHash for T {}
+    impl<T: std::hash::Hash + 'static> SealedHash for T {}
 }
 
 #[cfg(test)]

@@ -119,30 +119,16 @@ impl Scheme for DeltaScheme {
         }]
     }
 
-    /// Delta over dictionary codes just adds indirection: codes are compact integers with no
-    /// monotone structure, so (like FoR/Sequence) skip the codes child.
+    /// Delta directly over dictionary codes just adds indirection because codes are compact
+    /// integers with no monotone structure. Keep the exclusion direct-parent-only so deeper
+    /// monotone descendants under codes (such as `RunEnd` ends or `RLE` indices) remain eligible.
     fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
         vec![
-            AncestorExclusion {
-                ancestor: IntDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: FloatDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: StringDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: BinaryDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: DecimalDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
+            AncestorExclusion::direct_parent(IntDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::direct_parent(FloatDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::direct_parent(StringDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::direct_parent(BinaryDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::direct_parent(DecimalDictScheme.id(), ChildSelection::One(1)),
         ]
     }
 

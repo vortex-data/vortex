@@ -34,6 +34,7 @@ classifiers = [
 ]
 
 [project.scripts]
+vortex-data = "vortex.cli:main"
 vx = "vortex.cli:main"
 
 [project.optional-dependencies]

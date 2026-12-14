@@ -3,16 +3,39 @@
 
 # Float operations tests - derived from vortex-duckdb vortex_scan_test.rs
 
-include ./setup.slt.no
-
 # Create a file with float data
 query I
-COPY (SELECT CAST(val AS DOUBLE) AS val FROM (VALUES (1.5), (-2.5), (0.0), (42.42)) AS t(val)) TO '${WORK_DIR}/floats.vortex';
+COPY (SELECT CAST(val AS DOUBLE) AS val
+    FROM (VALUES (1.5), (-2.5), (0.0), (42.42)) AS t(val))
+TO '${TMP_FILE}';
 ----
 4
 
 # Test COUNT with filter on floats
 query I
-SELECT COUNT(*) FROM '${WORK_DIR}/floats.vortex' WHERE val > 0;
+SELECT COUNT(*) FROM '${TMP_FILE}' WHERE val > 0;
 ----
 2
+
+# Signed-zero IN/OR pruning
+query I
+COPY (SELECT CAST('-1.0' AS DOUBLE) AS x
+      UNION ALL SELECT CAST('-0.0' AS DOUBLE))
+TO '${WORK_DIR}/signed_zero.vortex';
+----
+2
+
+query TI rowsort
+SELECT 'equals', COUNT(*) FROM '${WORK_DIR}/signed_zero.vortex' WHERE x = 0.0
+UNION ALL
+SELECT 'IN', COUNT(*) FROM '${WORK_DIR}/signed_zero.vortex' WHERE x IN (0.0, 2.0)
+UNION ALL
+SELECT 'OR', COUNT(*) FROM '${WORK_DIR}/signed_zero.vortex' WHERE x = 0.0 OR x = 2.0
+UNION ALL
+SELECT 'large_IN', COUNT(*) FROM '${WORK_DIR}/signed_zero.vortex'
+WHERE x IN (0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0);
+----
+IN 1
+OR 1
+equals 1
+large_IN 1

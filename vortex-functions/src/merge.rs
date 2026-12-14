@@ -16,6 +16,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::ExecutionArgs;
@@ -119,6 +120,10 @@ impl ScalarFnVTable for Merge {
             StructFields::new(FieldNames::from(field_names), arrays),
             merge_nullability,
         ))
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
+        self.return_dtype(options, args).is_ok()
     }
 
     fn execute(

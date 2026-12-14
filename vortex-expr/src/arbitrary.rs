@@ -5,12 +5,15 @@ use std::cmp::max;
 
 use arbitrary::Result as AResult;
 use arbitrary::Unstructured;
+use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 
+use crate::ArrayExprExt;
 use crate::Expression;
 use crate::ScalarFnExprExt;
 use crate::and_collect;
@@ -35,8 +38,12 @@ pub fn projection_expr(u: &mut Unstructured<'_>, dtype: &DType) -> AResult<Optio
     Ok(Some(pack(cols, u.arbitrary()?)))
 }
 
-pub fn filter_expr(u: &mut Unstructured<'_>, dtype: &DType) -> AResult<Option<Expression>> {
-    let Some(struct_dtype) = dtype.as_struct_fields_opt() else {
+pub fn filter_expr(
+    u: &mut Unstructured<'_>,
+    array: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> AResult<Option<Expression>> {
+    let Some(struct_dtype) = array.dtype().as_struct_fields_opt() else {
         return Ok(None);
     };
 
@@ -46,7 +53,7 @@ pub fn filter_expr(u: &mut Unstructured<'_>, dtype: &DType) -> AResult<Option<Ex
         .map(|_| {
             let (col, dtype) =
                 u.choose_iter(struct_dtype.names().iter().zip(struct_dtype.fields()))?;
-            random_comparison(u, col, &dtype)
+            random_comparison(u, col, &dtype, array, ctx)
         })
         .collect::<AResult<Vec<_>>>()?;
 
@@ -57,8 +64,22 @@ fn random_comparison(
     u: &mut Unstructured<'_>,
     name: &FieldName,
     dtype: &DType,
+    array: &ArrayRef,
+    ctx: &mut ExecutionCtx,
 ) -> AResult<Expression> {
-    let scalar = random_scalar(u, dtype)?;
+    let sampled = if !array.is_empty() && u.arbitrary()? {
+        let row = u.choose_index(array.len())?;
+        let values = array.clone().apply(&col(name.clone()));
+        values
+            .and_then(|values| values.execute_scalar(row, ctx))
+            .ok()
+    } else {
+        None
+    };
+    let scalar = match sampled {
+        Some(scalar) => scalar,
+        None => random_scalar(u, dtype, &[])?,
+    };
     Ok(Compare.new_expr(
         arbitrary_comparison_operator(u)?.into(),
         [col(name.clone()), lit(scalar)],

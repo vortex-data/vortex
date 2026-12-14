@@ -1,9 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright the Vortex contributors
-
-# This is a common setup script to enable shared functionality
-
-# Enables substitution so that ${WORK_DIR} is replaced with this test's scratch
-# directory. The runner sets WORK_DIR per test and normalizes the path back to
-# ${WORK_DIR} in output (see the crate README).
-control substitution on

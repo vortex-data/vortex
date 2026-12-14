@@ -1,0 +1,323 @@
+name: Fuzzer Fix Automation
+
+concurrency:
+  group: fuzzer-fix-automation-${{ inputs.issue_number || github.run_id }}
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        required: true
+        # number is rendered as float, 8189 -> 8189.0, useless for issues
+        type: string
+  workflow_call:
+    inputs:
+      issue_number:
+        required: true
+        type: string
+
+env:
+  NIGHTLY_TOOLCHAIN: nightly-2026-11-13
+  # Renders review.json findings in markdown
+  FINDINGS_JQ: >-
+    .findings[]? | "- **\(.severity)** `\(.file)\(if .line then ":\(.line)" else "" end)`: \(.issue)"
+
+jobs:
+  attempt-fix:
+    name: "Attempt to Fix Fuzzer Crash"
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+        !startsWith(github.event_name, 'pull_request') &&
+      (github.event_name != 'workflow_run' ||
+       github.event.workflow_run.head_branch == github.event.repository.default_branch)
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    environment:
+      name: claude-automation
+      deployment: false
+
+    permissions:
+      # Needed to download crash artifact
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+
+      - run: cp -r .github/scripts/fuzz/fix "$RUNNER_TEMP/fuzz-fix-ci"
+
+      - name: Fetch issue details
+        id: fetch_issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          WORK_DIR: ${{ runner.temp }}/fuzz-fix
+        run: "$RUNNER_TEMP/fuzz-fix-ci/fetch-issue.sh"
+
+      - name: Post started status
+        id: status_started
+        uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b  # v3
+        with:
+          pr-number: ${{ inputs.issue_number }}
+          comment-tag: fuzzer-fix-status
+          message: |
+            Fuzzer fix started. This comment will update when it finishes.
+            [Run ${{ github.run_id }}, attempt ${{ github.run_attempt }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+            Started ${{ steps.fetch_issue.outputs.started_at }}
+            <!-- fuzzer-fix-state: started -->
+
+      - name: Extract crash details
+        id: extract
+        env:
+          WORK_DIR: ${{ runner.temp }}/fuzz-fix
+        run: "$RUNNER_TEMP/fuzz-fix-ci/extract-crash.sh"
+
+      - name: Check for an open fix pull request
+        id: open_pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+        run: "$RUNNER_TEMP/fuzz-fix-ci/check-open-pr.sh"
+
+      - name: Download crash artifact
+        id: download
+        if: steps.open_pr.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ARTIFACT_ID: ${{ steps.extract.outputs.artifact_id }}
+          TARGET: ${{ steps.extract.outputs.target }}
+          CRASH_FILE: ${{ steps.extract.outputs.crash_file }}
+          WORK_DIR: ${{ runner.temp }}/fuzz-fix
+        run: "$RUNNER_TEMP/fuzz-fix-ci/download-crash.sh"
+
+      # cargo test/clippu use stable
+      - name: Setup Rust (stable)
+        if: steps.open_pr.outputs.exists == 'false'
+        uses: ./.github/actions/setup-rust
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # cargo fuzz and rustfmt need nightly
+      - name: Setup Rust (nightly)
+        if: steps.open_pr.outputs.exists == 'false'
+        uses: ./.github/actions/setup-rust
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+
+      - name: Setup fuzz LLVM
+        if: steps.open_pr.outputs.exists == 'false'
+        uses: ./.github/actions/setup-fuzz-llvm
+
+      - name: Setup fuzz linker
+        if: steps.open_pr.outputs.exists == 'false'
+        uses: ./.github/actions/setup-fuzz-linker
+
+      - name: Install cargo-fuzz
+        if: steps.open_pr.outputs.exists == 'false'
+        uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
+        with:
+          tool: cargo-fuzz
+
+      - name: Build fuzzer target
+        if: steps.open_pr.outputs.exists == 'false'
+        env:
+          TARGET: ${{ steps.extract.outputs.target }}
+          WORK_DIR: ${{ runner.temp }}/fuzz-fix
+        run: "$RUNNER_TEMP/fuzz-fix-ci/build-target.sh"
+
+      - name: Reproduce crash
+        id: reproduce
+        if: steps.open_pr.outputs.exists == 'false'
+        env:
+          TARGET: ${{ steps.extract.outputs.target }}
+          CRASH_FILE_PATH: ${{ steps.download.outputs.crash_file_path }}
+          RSS_LIMIT_MB: ${{ steps.extract.outputs.rss_limit_mb }}
+          WORK_DIR: ${{ runner.temp }}/fuzz-fix
+        run: "$RUNNER_TEMP/fuzz-fix-ci/reproduce.sh"
+
+      - name: Generate GitHub App token for the Claude session
+        id: app-token
+        if: steps.reproduce.outputs.crash_reproduced == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510  # v3.3.0
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-issues: write
+
+      - name: Render the prompt
+        id: prompt
+        if: steps.reproduce.outputs.crash_reproduced == 'true'
+        env:
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          TARGET: ${{ steps.extract.outputs.target }}
+          CRASH_FILE_PATH: ${{ steps.download.outputs.crash_file_path }}
+          RSS_LIMIT_MB: ${{ steps.extract.outputs.rss_limit_mb }}
+          REPRO_SUMMARY: ${{ steps.reproduce.outputs.repro_summary }}
+          WORK_DIR: ${{ runner.temp }}/fuzz-fix
+        run: "$RUNNER_TEMP/fuzz-fix-ci/render-prompt.sh"
+
+      - name: Attempt to fix crash with Claude
+        id: claude
+        if: steps.reproduce.outputs.crash_reproduced == 'true'
+        env:
+          # Fuzz builds, tests and clippy on a cold runner take longer than the
+          # Bash tool's 2-minute default.
+          BASH_DEFAULT_TIMEOUT_MS: "1200000"
+          BASH_MAX_TIMEOUT_MS: "2400000"
+        uses: anthropics/claude-code-action@f3b070c88125d33dbae5653df5f143101d4ea9dc  # v1.0.276
+        with:
+          # If you rename this file, update the rule, or token exchange will fail
+          anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_WRITE }}
+          anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic_service_account_id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          github_token: ${{ steps.app-token.outputs.token }}
+          show_full_output: true
+          prompt: ${{ steps.prompt.outputs.text }}
+          claude_args: |
+            --model claude-opus-5-5
+            --permission-mode default
+            --effort high
+            --max-turns 150
+            --add-dir ${{ runner.temp }}/fuzz-fix
+            --allowedTools "Read,Write,Edit,Glob,Grep,Agent,Skill(fuzz-fix-review),Skill(fuzz-fix-review *),Bash(cargo:*),Bash(RUST_BACKTRACE=* cargo:*),Bash(git diff:*),Bash(git status:*),Bash(git show:*),Bash(git log:*),Bash(git blame:*),Bash(git grep:*),Bash(gh issue comment:*),Bash(find:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(xxd:*),Bash(jq:*)"
+
+      - name: Record the Claude session
+        id: session
+        if: ${{ !cancelled() && steps.claude.outcome != 'skipped' }}
+        env:
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+        run: "$RUNNER_TEMP/fuzz-fix-ci/record-session.sh"
+
+      - name: Upload the Claude session
+        if: ${{ !cancelled() && steps.session.outputs.execution_file != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: fuzzer-fix-session-issue-${{ inputs.issue_number }}
+          path: ${{ steps.session.outputs.execution_file }}
+          retention-days: 90
+          overwrite: true
+
+      - name: Check that Claude commented on the issue
+        if: ${{ !cancelled() && steps.reproduce.outputs.crash_reproduced == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          BOT_LOGIN: ${{ steps.app-token.outputs.app-slug }}[bot]
+          SINCE: ${{ steps.fetch_issue.outputs.started_at }}
+        run: "$RUNNER_TEMP/fuzz-fix-ci/check-comment.sh"
+
+      - name: Stage fix
+        id: stage
+        if: ${{ !cancelled() && steps.reproduce.outputs.crash_reproduced == 'true' }}
+        run: "$RUNNER_TEMP/fuzz-fix-ci/stage-fix.sh"
+
+      - name: Read review verdict
+        id: review
+        if: ${{ !cancelled() && steps.reproduce.outputs.crash_reproduced == 'true' }}
+        env:
+          REVIEW_FILE: ${{ runner.temp }}/fuzz-fix/review.json
+        run: "$RUNNER_TEMP/fuzz-fix-ci/read-verdict.sh"
+
+      - name: Save unapproved fix as an artifact
+        if: ${{ !cancelled() && steps.stage.outputs.has_changes == 'true' && steps.review.outputs.verdict != 'approve' }}
+        env:
+          WORK_DIR: ${{ runner.temp }}/fuzz-fix
+        run: git diff --cached > "$WORK_DIR/proposed-fix.patch"
+
+      - name: Upload unapproved fix and review
+        id: upload_unapproved
+        if: ${{ !cancelled() && steps.stage.outputs.has_changes == 'true' && steps.review.outputs.verdict != 'approve' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: fuzzer-fix-issue-${{ inputs.issue_number }}
+          path: |
+            ${{ runner.temp }}/fuzz-fix/proposed-fix.patch
+            ${{ runner.temp }}/fuzz-fix/review.json
+          if-no-files-found: warn
+          retention-days: 90
+          overwrite: true
+
+      - name: Generate GitHub App token for the fix branch and pull request
+        id: push-token
+        if: ${{ !cancelled() && steps.stage.outputs.has_changes == 'true' && steps.review.outputs.verdict == 'approve' }}
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510  # v3.3.0
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+
+      - name: Commit and push fix branch
+        id: commit
+        if: ${{ !cancelled() && steps.push-token.outputs.token != '' }}
+        env:
+          # The App token, not GITHUB_TOKEN, so the branch and its draft pull
+          # request trigger normal CI.
+          GH_TOKEN: ${{ steps.push-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          ISSUE_TITLE: ${{ steps.fetch_issue.outputs.issue_title }}
+          REVIEW_FILE: ${{ runner.temp }}/fuzz-fix/review.json
+        run: "$RUNNER_TEMP/fuzz-fix-ci/push-fix.sh"
+
+      - name: Open draft pull request for fix branch
+        id: pr
+        if: ${{ !cancelled() && steps.commit.outputs.branch != '' }}
+        env:
+          GH_TOKEN: ${{ steps.push-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          BRANCH_NAME: ${{ steps.commit.outputs.branch }}
+          PR_TITLE: ${{ steps.commit.outputs.title }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          REVIEW_FILE: ${{ runner.temp }}/fuzz-fix/review.json
+          WORK_DIR: ${{ runner.temp }}/fuzz-fix
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: "$RUNNER_TEMP/fuzz-fix-ci/open-pr.sh"
+
+      - name: Write final status
+        id: status_final
+        if: ${{ always() && steps.status_started.outcome == 'success' }}
+        env:
+          JOB_STATUS: ${{ job.status }}
+          OPEN_PR_URL: ${{ steps.open_pr.outputs.url }}
+          EXTRACT_OUTCOME: ${{ steps.extract.outcome }}
+          MISSING_IN_ARTIFACT: ${{ steps.download.outputs.missing_in_artifact }}
+          ARTIFACT_ID: ${{ steps.extract.outputs.artifact_id }}
+          CRASH_REPRODUCED: ${{ steps.reproduce.outputs.crash_reproduced }}
+          TARGET: ${{ steps.extract.outputs.target }}
+          CRASH_FILE: ${{ steps.extract.outputs.crash_file }}
+          RSS_LIMIT_MB: ${{ steps.extract.outputs.rss_limit_mb }}
+          CLAUDE_OUTCOME: ${{ steps.claude.outcome }}
+          HAS_CHANGES: ${{ steps.stage.outputs.has_changes }}
+          VERDICT: ${{ steps.review.outputs.verdict }}
+          UNAPPROVED_URL: ${{ steps.upload_unapproved.outputs.artifact-url }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          STARTED_AT: ${{ steps.fetch_issue.outputs.started_at }}
+          RUN_LINK: "[Run ${{ github.run_id }}, attempt ${{ github.run_attempt }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          WORK_DIR: ${{ runner.temp }}/fuzz-fix
+        run: "$RUNNER_TEMP/fuzz-fix-ci/final-status.sh"
+
+      - name: Post final status
+        if: ${{ always() && steps.status_final.outputs.file != '' }}
+        uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b  # v3
+        with:
+          pr-number: ${{ inputs.issue_number }}
+          comment-tag: fuzzer-fix-status
+          file-path: ${{ steps.status_final.outputs.file }}

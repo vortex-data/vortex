@@ -17,6 +17,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::kernel::ExecuteParentKernel;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
@@ -103,6 +104,15 @@ impl ScalarFnVTable for ByteLength {
         }
     }
 
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [DType::Utf8(_) | DType::Binary(_)])
+    }
+
     fn execute(
         &self,
         _options: &Self::Options,
@@ -171,6 +181,7 @@ pub(crate) fn byte_length(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::LazyLock;
 
     use rstest::rstest;
@@ -184,12 +195,17 @@ mod tests {
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::optimizer::kernels::ArrayKernelsExt;
     use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::EmptyOptions;
+    use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
+    use crate::byte_length::ByteLength;
     use crate::expr::byte_length;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -274,5 +290,31 @@ mod tests {
     fn test_display() {
         let expr = byte_length(root());
         assert_eq!(expr.to_string(), "vortex.byte_length($)");
+    }
+
+    #[rstest]
+    #[case::utf8(vec![DType::Utf8(Nullability::NonNullable)], true)]
+    #[case::binary(vec![DType::Binary(Nullability::NonNullable)], true)]
+    #[case::nullable_utf8(vec![DType::Utf8(Nullability::Nullable)], true)]
+    #[case::i32(vec![DType::Primitive(PType::I32, Nullability::NonNullable)], false)]
+    #[case::list(
+        vec![DType::List(
+            Arc::new(DType::Utf8(Nullability::NonNullable)),
+            Nullability::NonNullable,
+        )],
+        false
+    )]
+    #[case::no_args(vec![], false)]
+    #[case::two_args(
+        vec![DType::Utf8(Nullability::NonNullable), DType::Utf8(Nullability::NonNullable)],
+        false
+    )]
+    fn byte_length_supports(#[case] args: Vec<DType>, #[case] supported: bool) {
+        assert_eq!(
+            SESSION
+                .kernels()
+                .supports(&ByteLength.bind(EmptyOptions), &args),
+            supported
+        );
     }
 }

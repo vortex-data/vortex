@@ -10,9 +10,10 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# The library is empty on other targets, so every dependency is wasm-only.
+# The library is empty on other targets, so runtime dependencies are wasm-only.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
 console_error_panic_hook = "0.1.7"
@@ -34,6 +35,14 @@ web-sys = { version = "0.3.85", features = [
     "File",
     "FileReader",
 ] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
+vortex = { path = "../../vortex", default-features = false }
+vortex-arrow = { workspace = true }
 
 [lints]
 workspace = true

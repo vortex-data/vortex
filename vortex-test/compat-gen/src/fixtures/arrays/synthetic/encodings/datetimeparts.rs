@@ -7,13 +7,13 @@ use vortex::array::ArrayVTable;
 use vortex::array::IntoArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::StructArray;
-use vortex::array::arrays::TemporalArray;
 use vortex::array::dtype::FieldNames;
-use vortex::array::extension::datetime::TimeUnit;
 use vortex::array::validity::Validity;
 use vortex::encodings::datetime_parts::DateTimeParts;
 use vortex::encodings::datetime_parts::split_temporal;
 use vortex::error::VortexResult;
+use vortex::extension::datetime::TimeUnit;
+use vortex::temporal::arrays::TemporalArray;
 use vortex_array::ExecutionCtx;
 
 use super::N;

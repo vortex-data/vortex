@@ -20,6 +20,14 @@ impl ArrayPlugin for PythonVTable {
         VTable::id(self)
     }
 
+    fn serialized_id(
+        &self,
+        _array: &ArrayRef,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<ArrayId>> {
+        Ok(None)
+    }
+
     fn serialize(
         &self,
         _array: &ArrayRef,

@@ -33,6 +33,7 @@ use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::block::BlockSource;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
@@ -48,7 +49,9 @@ use vortex_array::vtable::validity_to_child;
 use vortex_buffer::BufferMut;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexError;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
@@ -197,6 +200,13 @@ impl VTable for Pco {
         PcoSlots::NAMES[idx].to_string()
     }
 
+    fn block_source(
+        array: ArrayView<'_, Self>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        crate::block::pco_source(array, ctx)
+    }
+
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         require_validity!(array, PcoSlots::VALIDITY_CHILD);
 
@@ -215,7 +225,11 @@ pub(crate) fn number_type_from_dtype(dtype: &DType) -> NumberType {
 }
 
 pub(crate) fn number_type_from_ptype(ptype: PType) -> NumberType {
-    match ptype {
+    try_number_type_from_ptype(ptype).vortex_expect("PType not supported by Pco")
+}
+
+fn try_number_type_from_ptype(ptype: PType) -> VortexResult<NumberType> {
+    Ok(match ptype {
         PType::F16 => NumberType::F16,
         PType::F32 => NumberType::F32,
         PType::F64 => NumberType::F64,
@@ -225,8 +239,8 @@ pub(crate) fn number_type_from_ptype(ptype: PType) -> NumberType {
         PType::U16 => NumberType::U16,
         PType::U32 => NumberType::U32,
         PType::U64 => NumberType::U64,
-        _ => unreachable!("PType not supported by Pco: {:?}", ptype),
-    }
+        PType::U8 | PType::I8 => vortex_bail!("PType not supported by Pco: {ptype}"),
+    })
 }
 
 fn collect_valid(
@@ -339,8 +353,8 @@ impl Display for PcoData {
 impl PcoData {
     /// Validate dtype, validity, slice, and Pco component invariants.
     pub fn validate(&self, dtype: &DType, len: usize, validity: &Validity) -> VortexResult<()> {
-        let _ = number_type_from_ptype(self.ptype);
-        vortex_ensure_eq!(dtype.as_ptype(), self.ptype);
+        try_number_type_from_ptype(self.ptype)?;
+        vortex_ensure_eq!(PType::try_from(dtype)?, self.ptype);
         vortex_ensure_eq!(dtype.nullability(), validity.nullability());
         vortex_ensure!(
             self.slice_start <= self.slice_stop && self.slice_stop <= self.unsliced_n_rows,
@@ -849,7 +863,7 @@ mod tests {
                 len,
                 &Validity::NonNullable,
             ),
-            "dtype.as_ptype() == self.ptype",
+            "PType::try_from(dtype)? == self.ptype",
         );
 
         // Wrong nullability.

@@ -22,6 +22,16 @@ use crate::plan::builtins::ExpressionTakeRule;
 use crate::plan::builtins::ExpressionZonedRule;
 use crate::plan::builtins::ZonedDataRule;
 
+/// Whether the optimizer must preserve exact values or only true pruning proofs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OptimizeMode {
+    /// Preserves the exact value of every row.
+    Exact,
+    /// May weaken a pruning proof from `true` to `false` or `null`, but never turn `false` or
+    /// `null` into `true`.
+    Pruning,
+}
+
 static EVAL_IDENTITY_RULE: PlanReduceRuleAdapter<Eval, EvalIdentityRule> =
     PlanReduceRuleAdapter::new(EvalIdentityRule);
 
@@ -39,14 +49,25 @@ static EXPRESSION_CONCAT_RULE: PlanParentReduceRuleAdapter<Concat, ExpressionCon
 static EXPRESSION_TAKE_RULE: PlanParentReduceRuleAdapter<Take, ExpressionTakeRule> =
     PlanParentReduceRuleAdapter::new(ExpressionTakeRule);
 static EXPRESSION_PACK_RULE: PlanParentReduceRuleAdapter<Pack, ExpressionPackRule> =
-    PlanParentReduceRuleAdapter::new(ExpressionPackRule);
+    PlanParentReduceRuleAdapter::new(ExpressionPackRule::Exact);
+static PRUNING_EXPRESSION_PACK_RULE: PlanParentReduceRuleAdapter<Pack, ExpressionPackRule> =
+    PlanParentReduceRuleAdapter::new(ExpressionPackRule::Pruning);
 static EXPRESSION_ZONED_RULE: PlanParentReduceRuleAdapter<Zoned, ExpressionZonedRule> =
     PlanParentReduceRuleAdapter::new(ExpressionZonedRule);
+
 static PARENT_RULES: PlanParentRuleSet = PlanParentRuleSet::new(&[
     &PlanParentReduceRuleAdapter::new(EvalEvalRule),
     &EXPRESSION_CONCAT_RULE,
     &EXPRESSION_TAKE_RULE,
     &EXPRESSION_PACK_RULE,
+    &EXPRESSION_ZONED_RULE,
+]);
+
+static PRUNING_PARENT_RULES: PlanParentRuleSet = PlanParentRuleSet::new(&[
+    &PlanParentReduceRuleAdapter::new(EvalEvalRule),
+    &EXPRESSION_CONCAT_RULE,
+    &EXPRESSION_TAKE_RULE,
+    &PRUNING_EXPRESSION_PACK_RULE,
     &EXPRESSION_ZONED_RULE,
 ]);
 
@@ -67,8 +88,14 @@ pub(crate) fn reduce_parent(
     parent: &PlanRef,
     slot: usize,
     session: &VortexSession,
+    mode: OptimizeMode,
 ) -> VortexResult<Option<PlanRef>> {
-    match PARENT_RULES.evaluate(child, parent, slot, session)? {
+    let rules = match mode {
+        OptimizeMode::Exact => &PARENT_RULES,
+        OptimizeMode::Pruning => &PRUNING_PARENT_RULES,
+    };
+
+    match rules.evaluate(child, parent, slot, session)? {
         Some(plan) => Ok(Some(plan)),
         None => child.reduce_parent(parent, slot, session),
     }

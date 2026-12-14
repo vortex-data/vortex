@@ -123,16 +123,6 @@ impl CUmemPool_attribute {
 /// The memory pool attribute type under the name of the driver header's enum.
 pub type CUmemPool_attribute_enum = CUmemPool_attribute;
 
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CUpointer_attribute(pub c_int);
-
-impl CUpointer_attribute {
-    pub const CU_POINTER_ATTRIBUTE_MEMORY_TYPE: Self = Self(2);
-}
-
-pub const CU_MEMORYTYPE_HOST: c_uint = 0x1;
-
 pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 0x1;
 pub const CU_MEM_HANDLE_TYPE_NONE: c_int = 0x0;
 pub const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 0x1;
@@ -161,6 +151,82 @@ pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x1;
 pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x2;
 pub const CU_MEMHOSTALLOC_WRITECOMBINED: c_uint = 0x4;
 
+// CUDA 13.0's CUmemcpyAttributes_v1. Zero location types leave the hints unspecified.
+#[repr(C)]
+struct CUmemcpyAttributes {
+    srcAccessOrder: c_uint,
+    srcLocHint: CUmemLocation,
+    dstLocHint: CUmemLocation,
+    flags: c_uint,
+}
+
+const CU_MEMCPY_SRC_ACCESS_ORDER_DURING_API_CALL: c_uint = 0x2;
+
+// Unlike the unversioned entry point, v2 has no failIdx argument.
+type CuMemcpyBatchAsyncV2 = unsafe extern "C" fn(
+    dsts: *mut CUdeviceptr,
+    srcs: *mut CUdeviceptr,
+    sizes: *mut usize,
+    count: usize,
+    attrs: *mut CUmemcpyAttributes,
+    attrs_idxs: *mut usize,
+    num_attrs: usize,
+    stream: CUstream,
+) -> CUresult;
+
+/// A host-to-device copy whose source can be released as soon as the call returns.
+#[derive(Clone, Copy)]
+pub(crate) struct BorrowedHtoDCopy(CuMemcpyBatchAsyncV2);
+
+impl BorrowedHtoDCopy {
+    /// Enqueues a stream-ordered destination write; only the source read must finish by return.
+    ///
+    /// # Safety
+    ///
+    /// `stream` must be valid in the current context and must not be the legacy NULL stream.
+    /// `source` must hold `bytes` of host memory readable immediately, without a prior GPU
+    /// write that must complete first. CUDA rejects ranges spanning registered and unregistered memory.
+    /// `target` must be a disjoint device range valid for a write of `bytes` until the copy
+    /// completes, with conflicting accesses ordered.
+    pub(crate) unsafe fn enqueue(
+        self,
+        mut target: CUdeviceptr,
+        source: *const c_void,
+        mut bytes: usize,
+        stream: CUstream,
+    ) -> CUresult {
+        let mut source = source as CUdeviceptr;
+        let no_hint = CUmemLocation { type_: 0, id: 0 };
+        let mut attrs = CUmemcpyAttributes {
+            srcAccessOrder: CU_MEMCPY_SRC_ACCESS_ORDER_DURING_API_CALL,
+            srcLocHint: no_hint,
+            dstLocHint: no_hint,
+            flags: 0,
+        };
+        let mut first_copy = 0;
+        // SAFETY: Each local backs one entry for the duration of the call; attribute 0
+        // applies to the only copy. Its access order bounds reads of the borrowed source
+        // to this call. The caller guarantees the buffers and stream meet the requirements.
+        unsafe {
+            (self.0)(
+                &raw mut target,
+                &raw mut source,
+                &raw mut bytes,
+                1,
+                &raw mut attrs,
+                &raw mut first_copy,
+                1,
+                stream,
+            )
+        }
+    }
+}
+
+/// Returns the cached borrowed-copy entry point, if the loaded driver provides it.
+pub(crate) fn borrowed_htod_copy() -> Option<BorrowedHtoDCopy> {
+    driver().ok()?.borrowed_htod_copy
+}
+
 /// Shared-library names tried, in order, when loading the driver.
 const DRIVER_LIBRARIES: &[&str] = &["libcuda.so.1", "libcuda.so", "nvcuda.dll"];
 
@@ -187,6 +253,7 @@ macro_rules! driver_api {
         /// Resolved driver entry points, kept alive with their library.
         struct Driver {
             $( $name: unsafe extern "C" fn( $( $ty ),* ) -> CUresult, )*
+            borrowed_htod_copy: Option<BorrowedHtoDCopy>,
             _library: Library,
         }
 
@@ -200,6 +267,12 @@ macro_rules! driver_api {
                                 concat!(stringify!($name), "\0").as_bytes(),
                             )
                             .map_err(|error| format!("{}: {error}", stringify!($name)))?, )*
+                        // Only the versioned symbol has this ABI. The process-wide Driver
+                        // keeps the library alive for every copy of the function pointer.
+                        borrowed_htod_copy: library
+                            .get::<CuMemcpyBatchAsyncV2>(b"cuMemcpyBatchAsync_v2\0")
+                            .ok()
+                            .map(|symbol| BorrowedHtoDCopy(*symbol)),
                         _library: library,
                     })
                 }
@@ -295,13 +368,6 @@ driver_api! {
     fn cuMemcpyDtoH_v2(target: *mut c_void, source: CUdeviceptr, bytes: usize);
     fn cuMemHostAlloc(pointer: *mut *mut c_void, bytes: usize, flags: c_uint);
     fn cuMemFreeHost(pointer: *mut c_void);
-    fn cuPointerGetAttribute(data: *mut c_void, attribute: CUpointer_attribute, pointer: CUdeviceptr);
-    fn cuPointerGetAttributes(
-        count: c_uint,
-        attributes: *mut CUpointer_attribute,
-        data: *mut *mut c_void,
-        pointer: CUdeviceptr,
-    );
     fn cuMemPoolCreate(pool: *mut CUmemoryPool, props: *const CUmemPoolProps);
     fn cuMemPoolDestroy(pool: CUmemoryPool);
     fn cuMemPoolSetAttribute(

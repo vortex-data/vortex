@@ -9,11 +9,13 @@ use std::hash::Hasher;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use vortex_array::ArrayDataRef;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::DType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::scalar_fn::Arity;
@@ -99,6 +101,26 @@ impl ScalarFnVTable for DynamicComparison {
         Ok(DType::Bool(
             lhs.nullability() | dynamic.rhs.dtype.nullability(),
         ))
+    }
+
+    fn supports(
+        &self,
+        supports: SupportsFn<'_>,
+        dynamic: &DynamicComparisonExpr,
+        args: &[DType],
+    ) -> bool {
+        let [lhs] = args else {
+            return false;
+        };
+        if !dynamic.rhs.dtype.eq_ignore_nullability(lhs) {
+            return false;
+        }
+
+        let compare = ArrayDataRef::from(
+            &Compare.bind(CompareOptions::new(dynamic.operator, dynamic.compare_mode)),
+        );
+
+        supports(&compare, &[lhs.clone(), dynamic.rhs.dtype.clone()])
     }
 
     fn execute(

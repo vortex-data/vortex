@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 # array_length / array_length(_, 1) / list_length over a list column is rewritten to Vortex's list_length and
 # pushed into the scan.
 
@@ -33,8 +31,8 @@ logical_plan
 03)----TableScan: list_test projection=[id, a], partial_filters=[array_length(list_test.a) >= UInt64(4)]
 physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/list_test/<slt:ignore>_0.vortex]]}, projection=[id], file_type=vortex, predicate: array_length(a@1) >= 4
 
-query I
-SELECT id FROM list_test WHERE array_length(a) >= 4 ORDER BY id;
+query I rowsort
+SELECT id FROM list_test WHERE array_length(a) >= 4;
 ----
 2
 4
@@ -50,7 +48,7 @@ logical_plan
 03)----TableScan: list_test projection=[id, a, b], partial_filters=[array_length(list_test.a) >= UInt64(4), array_length(list_test.b) >= UInt64(3)]
 physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/list_test/<slt:ignore>_0.vortex]]}, projection=[id], file_type=vortex, predicate: array_length(a@1) >= 4 AND array_length(b@2) >= 3
 
-query I
-SELECT id FROM list_test WHERE array_length(a) >= 4 AND array_length(b) >= 3 ORDER BY id;
+query I rowsort
+SELECT id FROM list_test WHERE array_length(a) >= 4 AND array_length(b) >= 3;
 ----
 4

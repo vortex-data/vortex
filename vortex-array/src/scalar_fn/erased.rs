@@ -117,7 +117,12 @@ impl ScalarFnRef {
         ScalarFnSignature { inner: &*self.0 }
     }
 
-    /// Compute the return [`DType`] of this expression given the input argument types.
+    /// Infers the return [`DType`] from the argument types and bound options.
+    ///
+    /// Does not check execution support; use [`ArrayKernels::supports`] during planning (for
+    /// example, casting `I32` to `Utf8` infers `Utf8` even without a registered kernel).
+    ///
+    /// [`ArrayKernels::supports`]: crate::optimizer::kernels::ArrayKernels::supports
     pub fn return_dtype(&self, arg_types: &[DType]) -> VortexResult<DType> {
         self.0.return_dtype(arg_types)
     }

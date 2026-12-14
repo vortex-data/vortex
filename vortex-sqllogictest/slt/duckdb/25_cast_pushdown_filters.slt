@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 statement ok
 COPY (SELECT * FROM (
     VALUES (1, 0),(1, 0),(1, 0),(1, 0),(1, 0),(1, 0),(2, 0),(3, 0),(3, 0),(3, 257)
@@ -16,9 +14,9 @@ WHERE column00 > 0;
 ----
 <!REGEX>:.*PROJECTION.*
 
-query I
+query I rowsort
 SELECT column00 FROM '$__TEST_DIR__/cast_pushdown.vortex'
-WHERE column00 > 0 ORDER BY 1;
+WHERE column00 > 0;
 ----
 1
 1
@@ -40,9 +38,9 @@ WHERE column00::UTINYINT > 0;
 ----
 <!REGEX>:.*FILTER.*
 
-query I
+query I rowsort
 SELECT column00 FROM '$__TEST_DIR__/cast_pushdown.vortex'
-WHERE column00::UTINYINT > 0 ORDER BY 1;
+WHERE column00::UTINYINT > 0;
 ----
 1
 1
@@ -62,9 +60,9 @@ WHERE column01 = 0;
 ----
 <!REGEX>:.*(FILTER|PROJECTION).*
 
-query I
+query I rowsort
 SELECT DISTINCT column00::UTINYINT FROM '$__TEST_DIR__/cast_pushdown.vortex'
-WHERE column01 = 0 ORDER BY 1;
+WHERE column01 = 0;
 ----
 1
 2

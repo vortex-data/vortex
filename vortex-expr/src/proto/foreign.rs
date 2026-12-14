@@ -9,6 +9,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::ExecutionArgs;
@@ -107,6 +108,15 @@ impl ScalarFnVTable for ForeignScalarFnVTable {
 
     fn return_dtype(&self, _options: &Self::Options, _args: &[DType]) -> VortexResult<DType> {
         Ok(DType::Variant(Nullability::Nullable))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        _args: &[DType],
+    ) -> bool {
+        false
     }
 
     fn execute(

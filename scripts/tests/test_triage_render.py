@@ -101,12 +101,35 @@ def test_waiting_list_names_owners_without_mentions():
 
 def test_people_mention_mapped_logins_and_give_unassigned_items_to_on_call():
     assigned = item(1, assignees=["Alice", "bob"])
-    assert MENTIONS.owners(assigned) == "<@UALICE>, bob"
-    assert MENTIONS.owners(item(2)) == "<@UGATESN> (on call)"
+    assert MENTIONS.owners(assigned, Category.EXTERNAL_ISSUE) == "<@UALICE>, bob"
+    assert MENTIONS.owners(item(2), Category.EXTERNAL_ISSUE) == "<@UGATESN> (on call)"
     # A post names everyone by login, so it notifies nobody.
-    assert MENTIONS.plain().owners(assigned) == "Alice, bob"
-    assert MENTIONS.plain().owners(item(2)) == "gatesn (on call)"
-    assert PLAIN.owners(item(2)) == "unassigned"
+    assert MENTIONS.plain().owners(assigned, Category.EXTERNAL_ISSUE) == "Alice, bob"
+    assert MENTIONS.plain().owners(item(2), Category.EXTERNAL_ISSUE) == "gatesn (on call)"
+    assert PLAIN.owners(item(2), Category.EXTERNAL_ISSUE) == "unassigned"
+
+
+def test_a_team_bug_belongs_to_its_filer_until_assigned():
+    bug = item(3, author=TEAMMATE, labels=["bug"])
+    assert MENTIONS.owners(bug, Category.INTERNAL_BUG) == "<@UGATESN>"
+    assert MENTIONS.plain().owners(bug, Category.INTERNAL_BUG) == "gatesn"
+    # An assignee wins over the filer.
+    assigned = item(4, author=TEAMMATE, labels=["bug"], assignees=["alice"])
+    assert MENTIONS.owners(assigned, Category.INTERNAL_BUG) == "<@UALICE>"
+    # A bot-filed bug has no filer to own it, so it stays with on-call.
+    bot_bug = item(5, author="github-actions[bot]", labels=["bug"], author_bot=True)
+    assert MENTIONS.owners(bot_bug, Category.INTERNAL_BUG) == "<@UGATESN> (on call)"
+
+
+def test_a_reassignment_names_its_slack_users_as_owners():
+    bug = item(3, author=TEAMMATE, labels=["bug"])
+    override = state.ItemState(3, owners=("UALICE", "UNEW"), owners_by="UGATESN")
+    assert MENTIONS.owners(bug, Category.INTERNAL_BUG, override) == "<@UALICE>, <@UNEW>"
+    # Without a mention, a mapped user appears as their GitHub login, and an unmapped user as
+    # their Slack ID.
+    assert MENTIONS.plain().owners(bug, Category.INTERNAL_BUG, override) == "alice, UNEW"
+    # An empty override falls back to the filer.
+    assert MENTIONS.owners(bug, Category.INTERNAL_BUG, state.ItemState(3)) == "<@UGATESN>"
 
 
 def test_overview_hides_snoozed_items_and_counts_them():

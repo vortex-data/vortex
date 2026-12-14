@@ -8,6 +8,7 @@ use vortex_session::VortexSession;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::array::ArrayView;
+use crate::array::VTable;
 use crate::arrays::ConstantArray;
 use crate::arrays::Dict;
 use crate::arrays::Slice;
@@ -36,6 +37,7 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
     kernels.register_reduce_parent_rule(MaskFn, Struct, const { &MaskReduceAdaptor(Struct) });
     kernels.register_reduce_parent_rule(Slice, Struct, const { &SliceReduceAdaptor(Struct) });
     kernels.register_reduce_parent_rule(Dict, Struct, const { &TakeReduceAdaptor(Struct) });
+    kernels.register_execute_parent_kernel(Dict.id(), Struct, TakeReduceAdaptor(Struct));
 }
 
 /// Casts a struct by casting its fields, when the cast only changes what the validity can hold.

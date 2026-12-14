@@ -6,8 +6,8 @@ name = "spatial"
 origin = "vortex-spatial"
 
 doc = """
-The geometry extension dtypes and the axis-aligned bounding-box zone aggregate. Spatial
-support is opt-in: a reader built without `vortex-spatial` cannot resolve `vortex.st.*`, so
-these members are versioned independently of `core` and a session enables this family only
-by initializing the crate.
+The geometry extension dtypes and the axis-aligned bounding-box aggregate. Spatial support
+is opt-in: a reader built without `vortex-spatial` cannot resolve `vortex.st.*`, so these
+members are versioned independently of `core` and a session enables this family only by
+initializing the crate.
 """

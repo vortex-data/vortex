@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 # str has storage_index=1. This tests cases where column_index (i.e. 0 in
 # SELECT strlen(str)) is different from storage_index.
 statement ok
@@ -12,33 +10,33 @@ statement ok
 INSERT INTO pep_test VALUES (0, 'Hello', 0), (1, 'Hi', 1), (2, 'Hey', 2);
 
 statement ok
-COPY (SELECT * FROM pep_test) TO '${WORK_DIR}/pe-pushdown.vortex';
+COPY (SELECT * FROM pep_test) TO '${TMP_FILE}';
 
-query II
-SELECT before, strlen(str) AS l FROM '${WORK_DIR}/pe-pushdown.vortex' ORDER BY before;
+query II rowsort
+SELECT before, strlen(str) AS l FROM '${TMP_FILE}';
 ----
 0 5
 1 2
 2 3
 
-query II
-SELECT strlen(str) AS l, after FROM '${WORK_DIR}/pe-pushdown.vortex' ORDER BY after;
+query II rowsort
+SELECT strlen(str) AS l, after FROM '${TMP_FILE}';
 ----
-5 0
 2 1
 3 2
+5 0
 
 # virtual column don't block pushdown
-query II
-SELECT strlen(str) AS l, file_row_number FROM '${WORK_DIR}/pe-pushdown.vortex' ORDER BY l DESC;
+query II rowsort
+SELECT strlen(str) AS l, file_row_number FROM '${TMP_FILE}';
 ----
-5 0
-3 2
 2 1
-
-query II
-SELECT strlen(str) AS l, file_index FROM '${WORK_DIR}/pe-pushdown.vortex' ORDER BY l DESC;
-----
+3 2
 5 0
-3 0
+
+query II rowsort
+SELECT strlen(str) AS l, file_index FROM '${TMP_FILE}';
+----
 2 0
+3 0
+5 0

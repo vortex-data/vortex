@@ -27,6 +27,7 @@ use crate::array::validity_to_child;
 use crate::array_slots;
 use crate::arrays::Bool;
 use crate::arrays::BoolArray;
+use crate::arrays::bool::bool_bounds;
 use crate::buffer::BufferHandle;
 use crate::dtype::DType;
 use crate::validity::Validity;
@@ -115,7 +116,7 @@ pub trait BoolArrayExt: TypedArrayRef<Bool> {
         let all_valid = match &BoolArrayExt::validity(self) {
             Validity::NonNullable | Validity::AllValid => true,
             Validity::AllInvalid => false,
-            Validity::Array(a) => a.statistics().compute_min::<bool>(ctx).unwrap_or(false),
+            Validity::Array(a) => bool_bounds(a, ctx)?.is_some_and(|bounds| bounds.all_true),
         };
         Ok(all_valid.then(|| Mask::from_buffer(self.to_bit_buffer())))
     }
@@ -126,16 +127,14 @@ pub trait BoolArrayExt: TypedArrayRef<Bool> {
             .vortex_expect("cannot convert nullable boolean array to mask")
     }
 
-    fn to_mask_fill_null_false(&self, ctx: &mut ExecutionCtx) -> Mask {
-        let validity_mask = BoolArrayExt::validity(self)
-            .execute_mask(self.len(), ctx)
-            .vortex_expect("Failed to compute validity mask");
+    fn to_mask_fill_null_false(&self, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
+        let validity_mask = BoolArrayExt::validity(self).execute_mask(self.len(), ctx)?;
         let buffer = match validity_mask {
             Mask::AllTrue(_) => self.to_bit_buffer(),
-            Mask::AllFalse(_) => return Mask::new_false(self.len()),
+            Mask::AllFalse(_) => return Ok(Mask::new_false(self.len())),
             Mask::Values(validity) => validity.bit_buffer() & self.to_bit_buffer(),
         };
-        Mask::from_buffer(buffer)
+        Ok(Mask::from_buffer(buffer))
     }
 }
 impl<T: TypedArrayRef<Bool>> BoolArrayExt for T {}

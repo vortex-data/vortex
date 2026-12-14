@@ -17,6 +17,7 @@ use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
@@ -65,6 +66,16 @@ pub(crate) struct SizePassResult {
     pub col_kinds: Vec<ColKind>,
     pub first_varlen_idx: Option<usize>,
     pub columns: Vec<PreparedField>,
+}
+
+/// Returns whether [`RowSize`] and [`RowEncode`](super::encode::RowEncode) execute these column
+/// dtypes: at least one column, one sort field per column, and a dtype the row codec encodes.
+pub(crate) fn supports_row_encoding(options: &RowEncodingOptions, args: &[DType]) -> bool {
+    !args.is_empty()
+        && options.len() == args.len()
+        && args
+            .iter()
+            .all(|dtype| codec::row_width_for_dtype(dtype).is_ok())
 }
 
 /// Walk N input columns once, classifying each as fixed-width or variable-length and
@@ -215,6 +226,10 @@ impl ScalarFnVTable for RowSize {
 
     fn return_dtype(&self, _options: &Self::Options, _args: &[DType]) -> VortexResult<DType> {
         Ok(row_size_struct_dtype())
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
+        supports_row_encoding(options, args)
     }
 
     fn execute(

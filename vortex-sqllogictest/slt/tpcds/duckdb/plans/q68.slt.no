@@ -552,7 +552,7 @@ logical_opt [
                                                                                                 "name": "READ_VORTEX",
                                                                                                 "children": [],
                                                                                                 "extra_info": {
-                                                                                                    "Filters": "vortex.list.contains([\"Fairview\", \"Midway\"], $.s_city, opts=sql_null_semantics)",
+                                                                                                    "Filters": "vortex.in_list($.s_city, [\"Fairview\", \"Midway\"])",
                                                                                                     "Function": "Vortex Scan",
                                                                                                     "Estimated Cardinality": "1"
                                                                                                 }
@@ -835,7 +835,7 @@ physical_plan [
                                                                                                         "children": [],
                                                                                                         "extra_info": {
                                                                                                             "Function": "Vortex Scan",
-                                                                                                            "Filters": "vortex.list.contains([\"Fairview\", \"Midway\"], $.s_city, opts=sql_null_semantics)",
+                                                                                                            "Filters": "vortex.in_list($.s_city, [\"Fairview\", \"Midway\"])",
                                                                                                             "Projections": "s_store_sk",
                                                                                                             "Estimated Cardinality": "1"
                                                                                                         }

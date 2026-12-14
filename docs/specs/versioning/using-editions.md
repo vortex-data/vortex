@@ -36,8 +36,10 @@ same family. Set the selection before starting the write, because that is when t
 the permitted wire IDs.
 
 The C, C++, Java, and Python bindings select an edition by name. The `vortex.h` header provides
-`VX_EDITION_CORE_*` string macros for C and C++. In C, call `vx_session_enable_edition` before
-`vx_array_sink_open_file`.
+versioned `VX_EDITION_CORE_*` and `VX_EDITION_PREVIEW_*` string macros for C and C++.
+`VX_EDITION_DEFAULT_CORE` and `VX_EDITION_DEFAULT_PREVIEW` name the Rust default editions for the
+version of the header you compile against. New sessions enable core but leave preview opt-in.
+In C, call `vx_session_enable_edition` before `vx_array_sink_open_file`.
 
 ```c
 int configure_edition(vx_session *session, vx_error **error) {
@@ -53,7 +55,7 @@ In C++, call `enable_edition` before `Writer::open`. An unknown edition name thr
 
 ```cpp
 vortex::Session session;
-session.enable_edition(VX_EDITION_CORE_2025_10_0);
+session.enable_edition(VX_EDITION_DEFAULT_PREVIEW);
 ```
 
 In Java, enable the edition on the session before opening a writer.
@@ -110,12 +112,14 @@ plugin available.
 
 ## Write errors
 
-The writer rejects forbidden formats in arrays, children, layouts, nested extension dtypes, and
+The writer rejects forbidden formats in canonical arrays, layouts, nested extension dtypes, and
 stored aggregate functions.
 
-Selecting an edition restricts the permitted output, but does not automatically reconfigure a custom
-strategy or compressor. Those implementations must therefore construct permitted representations
-themselves. The default compressor's filtering is described in [Compression](design.md#compression).
+For non-canonical array encodings, flat layout serialization checks each node's wire ID against the
+selected editions before serializing it and falls back to write-time rewrites or execution when a
+wire ID is forbidden. Selecting an edition still does not reconfigure a custom strategy or
+compressor, so a custom compressor that emits disallowed encodings pays that fallback cost. The
+default compressor's filtering is described in [Compression](design.md#compression).
 
 When a write fails because a format is forbidden, choose a permitted representation or strategy.
 Alternatively, select a later edition after confirming that the readers meet its requirements.

@@ -13,6 +13,7 @@
 #include "duckdb.h"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/default/default_functions.hpp"
+#include "duckdb/common/constants.hpp"
 #include "duckdb/common/enums/file_glob_options.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/identifier.hpp"
@@ -48,7 +49,13 @@ static void *get_ffi_bind(const FunctionData *bind_data) {
     return bind_data->Cast<MultiFileBindData>().bind_data->Cast<VortexBindData>().ffi_bind_data->DataPtr();
 }
 
+extern "C" constinit const idx_t DUCKDB_VX_FILE_ROW_NUMBER_COLUMN_ID = COLUMN_IDENTIFIER_FILE_ROW_NUMBER;
+
 extern "C" {
+bool duckdb_vx_is_virtual_column(idx_t column_id) {
+    return duckdb::IsVirtualColumn(column_id);
+}
+
 idx_t duckdb_vx_aggregate_len(duckdb_vx_agg_input ffi_input) {
     return reinterpret_cast<const TableFunctionUngroupedAggregateInput *>(ffi_input)->projections.size();
 }

@@ -65,6 +65,9 @@ impl DTypeVerifier<'_> {
             fb::Type::Binary => {
                 required(dtype.type__as_binary(), "binary")?;
             }
+            fb::Type::FixedSizeBinary => {
+                required(dtype.type__as_fixed_size_binary(), "fixed-size binary")?;
+            }
             fb::Type::Variant => {
                 required(dtype.type__as_variant(), "variant")?;
             }

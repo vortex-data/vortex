@@ -60,7 +60,7 @@ impl ExecuteParentKernel<RunEnd> for RunEndSliceKernel {
     }
 }
 
-fn slice(
+pub(super) fn slice(
     array: ArrayView<'_, RunEnd>,
     range: Range<usize>,
     ctx: &mut ExecutionCtx,

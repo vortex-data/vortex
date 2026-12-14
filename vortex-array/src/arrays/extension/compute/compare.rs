@@ -22,8 +22,7 @@ impl CompareKernel for Extension {
         operator: CompareOperator,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        // Storage values are only comparable when both sides share the same extension dtype
-        // (e.g. timestamps in different units must not compare their raw storage).
+        // Storage values are only comparable when both sides share the same extension dtype.
         if !lhs.dtype().eq_ignore_nullability(rhs.dtype()) {
             return Ok(None);
         }

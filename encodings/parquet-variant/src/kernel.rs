@@ -21,6 +21,7 @@ use parquet_variant_compute::ShreddedSchemaBuilder;
 use parquet_variant_compute::VariantArray as ArrowVariantArray;
 use parquet_variant_compute::shred_variant;
 use parquet_variant_compute::variant_get as arrow_variant_get;
+use vortex_array::ArrayDataRef;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayVTable;
 use vortex_array::ArrayView;
@@ -33,6 +34,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::Extension;
 use vortex_array::arrays::Filter;
+use vortex_array::arrays::ScalarFn;
 use vortex_array::arrays::Slice;
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::VarBinViewArray;
@@ -49,9 +51,16 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::kernel::ExecuteParentKernel;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::mask::Mask as MaskFn;
+use vortex_array::scalar_fn::builtin::mask::MaskExecuteAdaptor;
+use vortex_array::scalar_fn::builtin::mask::MaskKernel;
+use vortex_array::scalar_fn::builtin::mask::MaskReduce;
+use vortex_array::scalar_fn::builtin::mask::MaskReduceAdaptor;
+use vortex_array::validity::Validity;
 use vortex_arrow::ArrowExportOptions;
 use vortex_arrow::ArrowSession;
 use vortex_arrow::ArrowSessionExt;
@@ -62,6 +71,7 @@ use vortex_error::vortex_err;
 use vortex_functions::variant_get::VariantGet;
 use vortex_functions::variant_get::VariantPath;
 use vortex_functions::variant_get::VariantPathElement;
+use vortex_functions::variant_shred::VariantShred;
 use vortex_json::Json;
 use vortex_json::JsonToVariant;
 use vortex_mask::Mask;
@@ -73,6 +83,7 @@ use crate::ParquetVariantArraySlotsExt;
 use crate::compute::AllNonDistinctParquetVariant;
 use crate::extract::covers;
 use crate::extract::extract;
+use crate::shred::shred;
 
 pub(crate) fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
@@ -91,7 +102,18 @@ pub(crate) fn initialize(session: &VortexSession) {
         ParquetVariant,
         TakeExecuteAdaptor(ParquetVariant),
     );
+    kernels.register_execute_parent_kernel(
+        MaskFn.id(),
+        ParquetVariant,
+        MaskExecuteAdaptor(ParquetVariant),
+    );
+    kernels.register_reduce_parent_rule(
+        MaskFn,
+        ParquetVariant,
+        const { &MaskReduceAdaptor(ParquetVariant) },
+    );
     kernels.register_execute_parent_kernel(VariantGet.id(), ParquetVariant, VariantGetKernel);
+    kernels.register_execute_parent_kernel(VariantShred.id(), ParquetVariant, VariantShredKernel);
     kernels.register_execute_parent_kernel(
         JsonToVariant.id(),
         Extension,
@@ -103,6 +125,48 @@ pub(crate) fn initialize(session: &VortexSession) {
         Some(AllNonDistinct.id()),
         &AllNonDistinctParquetVariant,
     );
+}
+
+/// Shreds unshredded storage. Storage that is shredded already is left to
+/// [`VariantShred`] itself, which rejects it.
+#[derive(Default, Debug)]
+struct VariantShredKernel;
+
+impl ExecuteParentKernel<ParquetVariant> for VariantShredKernel {
+    type Parent = ExactScalarFn<VariantShred>;
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
+        matches!(children, [input] if input.is_variant())
+            && parent
+                .as_opt::<ScalarFn>()
+                .and_then(|array| array.scalar_fn().as_opt::<VariantShred>())
+                .is_some_and(|options| crate::shred::shredding_type(options.schema()).is_ok())
+    }
+
+    fn execute_parent(
+        &self,
+        array: ArrayView<'_, ParquetVariant>,
+        parent: ScalarFnArrayView<'_, VariantShred>,
+        child_idx: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if child_idx != 0 || array.typed_value().is_some() {
+            return Ok(None);
+        }
+
+        shred(
+            &array,
+            parent.options.schema(),
+            parent.dtype().is_nullable(),
+            ctx,
+        )
+        .map(Some)
+    }
 }
 
 #[derive(Default, Debug)]
@@ -313,6 +377,18 @@ impl ExecuteParentKernel<Extension> for JsonExtensionToVariantKernel {
         }
         json_strings_to_variant(array.storage_array().clone(), parent, ctx).map(Some)
     }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
+        match children {
+            [input] => input.as_extension_opt().is_some_and(|ext| ext.is::<Json>()),
+            _ => false,
+        }
+    }
 }
 
 pub(crate) fn to_parquet_variant_path(path: &VariantPath) -> VortexResult<PqVariantPath<'static>> {
@@ -341,11 +417,18 @@ fn to_arrow_as_type(
     session: &ArrowSession,
 ) -> VortexResult<Option<FieldRef>> {
     match dtype {
-        Some(dtype) if !dtype.is_variant() => Ok(Some(Arc::new(
-            session
-                .to_arrow_field("variant_get", dtype)?
-                .with_nullable(true),
-        ))),
+        Some(dtype) if !dtype.is_variant() => {
+            let mut field = session.to_arrow_field("variant_get", dtype)?;
+            // Arrow assumes Int64 and Int32 have at most 18 and 9 digits. At precision 38
+            // it can therefore multiply by 10^20 or 10^29 unchecked. Use a wider buffer
+            // so the product cannot wrap before null_if_decimal_overflows checks it.
+            // Remove this workaround once we pick up the fix for
+            // https://github.com/apache/arrow-rs/issues/11309.
+            if let DataType::Decimal128(38, scale @ (20 | 29)) = *field.data_type() {
+                field = field.with_data_type(DataType::Decimal256(38, scale));
+            }
+            Ok(Some(Arc::new(field.with_nullable(true))))
+        }
         Some(_) | None => Ok(None),
     }
 }
@@ -413,6 +496,34 @@ impl TakeExecute for ParquetVariant {
     }
 }
 
+impl MaskReduce for ParquetVariant {
+    const VALIDITY_IS_METADATA_ONLY: bool = true;
+
+    fn mask(array: ArrayView<'_, Self>, mask: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
+        Ok(Some(
+            ParquetVariant::try_new(
+                array
+                    .parquet_variant_validity()
+                    .and(Validity::Array(mask.clone()))?,
+                array.metadata().clone(),
+                array.value().cloned(),
+                array.typed_value().cloned(),
+            )?
+            .into_array(),
+        ))
+    }
+}
+
+impl MaskKernel for ParquetVariant {
+    fn mask(
+        array: ArrayView<'_, Self>,
+        mask: &ArrayRef,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        <Self as MaskReduce>::mask(array, mask)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -443,7 +554,10 @@ mod tests {
     use vortex_array::Canonical;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::Constant;
+    use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray as VortexStructArray;
     use vortex_array::arrays::VarBinArray;
@@ -452,8 +566,10 @@ mod tests {
     use vortex_array::arrays::VariantArray;
     use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::arrays::variant::VariantArraySlotsExt;
+    use vortex_array::arrays::variant::decode_unshredded_storage;
     use vortex_array::assert_arrays_eq;
     use vortex_array::assert_nth_scalar_is_null;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::compute::conformance::filter::test_filter_conformance;
     use vortex_array::compute::conformance::take::test_take_conformance;
     use vortex_array::dtype::DType as VortexDType;
@@ -466,6 +582,7 @@ mod tests {
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::validity::Validity;
     use vortex_arrow::ArrowSessionExt;
+    use vortex_arrow::ExecuteArrowExt;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
@@ -1566,6 +1683,70 @@ mod tests {
         Ok(())
     }
 
+    /// Decoding the storage once leaves a storage array whose children need no more decoding,
+    /// whether or not the Variant was filtered first, and extracts the same values.
+    #[rstest]
+    #[case::whole(false)]
+    #[case::filtered(true)]
+    fn test_decode_unshredded_storage(#[case] filtered: bool) -> VortexResult<()> {
+        let rows = vec![Some(r#"{"a":1}"#), Some(r#"{"a":2}"#), Some(r#"{"a":3}"#)];
+        let array = make_unshredded_json_array(rows)?;
+        let (array, expected) = if filtered {
+            (
+                array.filter(Mask::from_iter([true, false, true]))?,
+                [Some(1i64), Some(3)].as_slice(),
+            )
+        } else {
+            (array, [Some(1i64), Some(2), Some(3)].as_slice())
+        };
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let decoded = decode_unshredded_storage(array, &mut ctx)?;
+
+        let variant = decoded.as_::<Variant>();
+        let storage = variant
+            .core_storage()
+            .as_opt::<ParquetVariant>()
+            .ok_or_else(|| vortex_err!("expected parquet variant core storage"))?;
+        assert!(storage.metadata().is_canonical());
+        assert!(storage.value().is_some_and(|value| value.is_canonical()));
+        assert_arrays_eq!(
+            execute_variant_get(
+                decoded,
+                "$.a",
+                Some(VortexDType::Primitive(PType::I64, Nullability::Nullable)),
+            )?,
+            PrimitiveArray::from_option_iter(expected.iter().copied()),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    /// A shredded Variant is left alone: its extractions read the shredded children.
+    #[test]
+    fn test_decode_unshredded_storage_keeps_shredded() -> VortexResult<()> {
+        let events = make_nested_shredded_events()?;
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let decoded = decode_unshredded_storage(events.clone(), &mut ctx)?;
+
+        assert!(decoded.as_::<Variant>().shredded().is_some());
+        assert_arrays_eq!(
+            execute_variant_get(
+                decoded,
+                "$.kind",
+                Some(VortexDType::Utf8(Nullability::Nullable)),
+            )?,
+            execute_variant_get(
+                events,
+                "$.kind",
+                Some(VortexDType::Utf8(Nullability::Nullable)),
+            )?,
+            &mut ctx
+        );
+        Ok(())
+    }
+
     /// Events shredded as `kind` and `commit.collection`, canonicalized. Only some events have a
     /// `commit`, and `commit.rev` stays in the residual value of `commit`.
     fn make_nested_shredded_events() -> VortexResult<ArrayRef> {
@@ -1860,10 +2041,29 @@ mod tests {
         Ok(())
     }
 
-    #[hegel::test(test_cases = 300)]
+    #[vortex_hegel::test(test_cases = 300)]
     fn shredded_strings_convert_to_decimals_as_arrow_does(tc: TestCase) {
         check_strings_convert_to_decimals_as_arrow_does(&tc)
             .vortex_expect("shredded strings must convert to decimals as Arrow converts them");
+    }
+
+    #[test]
+    fn test_variant_get_nulls_integers_that_overflow_when_scaled() -> VortexResult<()> {
+        let array = make_unshredded_json_array(vec![
+            Some(r#"{"a":-9223372036854775808}"#),
+            Some(r#"{"a":9223372036854775807}"#),
+            Some(r#"{"a":999999999999999999}"#),
+        ])?;
+        let decimal = DecimalDType::new(38, 20);
+        let requested = VortexDType::Decimal(decimal, Nullability::Nullable);
+        let largest_scaled_integer = (10i128.pow(18) - 1) * 10i128.pow(20);
+        let mut ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(
+            execute_variant_get(array, "$.a", Some(requested))?,
+            DecimalArray::from_option_iter([None, None, Some(largest_scaled_integer)], decimal),
+            &mut ctx
+        );
+        Ok(())
     }
 
     fn check_values_convert_to_decimals_as_arrow_does(tc: &TestCase) -> VortexResult<()> {
@@ -1927,7 +2127,7 @@ mod tests {
 
     /// The typed values of each shredded type convert through Vortex, the unshredded values
     /// through Arrow.
-    #[hegel::test(test_cases = 300)]
+    #[vortex_hegel::test(test_cases = 300)]
     fn shredded_values_convert_to_decimals_as_arrow_does(tc: TestCase) {
         check_values_convert_to_decimals_as_arrow_does(&tc)
             .vortex_expect("shredded values must convert to decimals as Arrow converts them");
@@ -2115,6 +2315,60 @@ mod tests {
                 Some(expected)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_masked_nullable_parquet_variant_exports_and_extracts() -> VortexResult<()> {
+        let storage = make_unshredded_json_array(vec![
+            Some(r#"{"a":1}"#),
+            None,
+            Some(r#"{"a":3}"#),
+            Some(r#"{"a":4}"#),
+        ])?;
+        let masked = storage.mask(BoolArray::from_iter([true, true, false, true]).into_array())?;
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let arrow = masked.clone().execute_arrow(None, &mut ctx)?;
+        assert_eq!(arrow.null_count(), 2);
+
+        let requested = VortexDType::Primitive(PType::I64, Nullability::Nullable);
+        assert_arrays_eq!(
+            execute_variant_get(masked, "$.a", Some(requested))?,
+            PrimitiveArray::from_option_iter([Some(1i64), None, None, Some(4)]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_complete_shredded_field_uses_constant_metadata() -> VortexResult<()> {
+        let events = make_nested_shredded_events()?;
+        let mut ctx = SESSION.create_execution_ctx();
+        let variant = events.as_::<Variant>();
+        let shredded = variant
+            .shredded()
+            .vortex_expect("shredded struct")
+            .clone()
+            .execute::<VortexStructArray>(&mut ctx)?;
+
+        let kind = shredded
+            .unmasked_field_by_name("kind")?
+            .as_::<Variant>()
+            .core_storage()
+            .as_::<ParquetVariant>();
+        assert!(kind.metadata().is::<Constant>());
+        assert!(kind.value().vortex_expect("kind value").is::<Constant>());
+
+        let commit = shredded
+            .unmasked_field_by_name("commit")?
+            .as_::<Variant>()
+            .core_storage()
+            .as_::<ParquetVariant>();
+        assert!(!commit.metadata().is::<Constant>());
+
+        let arrow = events.clone().execute_arrow(None, &mut ctx)?;
+        assert_eq!(arrow.len(), 3);
         Ok(())
     }
 }

@@ -30,8 +30,6 @@ use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::MapDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::extension::datetime::Date;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::memory::MemorySession;
 use vortex_array::optimizer::kernels::KernelSession;
 use vortex_array::test_harness::mark_optimized;
@@ -40,6 +38,8 @@ use vortex_buffer::BufferMut;
 use vortex_functions::builtins::ArrayFunctions;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
+use vortex_temporal::datetime::Date;
+use vortex_temporal::datetime::TimeUnit;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -55,6 +55,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .with::<MemorySession>();
     vortex_array::initialize(&session);
     vortex_functions::initialize(&session);
+    vortex_temporal::initialize(&session);
     session
 });
 

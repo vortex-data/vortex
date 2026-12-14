@@ -19,18 +19,19 @@
 //! ```
 
 mod array;
+mod block;
 mod compute;
 mod probe;
 mod rules;
 mod slice;
 
 pub use array::*;
-use vortex_array::session::ArraySessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_session::VortexSession;
 
 /// Register the Pco encoding and its parent-reduce rules with the session.
 pub fn initialize(session: &VortexSession) {
-    session.arrays().register(Pco);
+    session.register_array(Pco, Pco);
     rules::register_parent_rules(session);
 }
 

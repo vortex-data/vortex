@@ -13,7 +13,9 @@ mod tests {
     use std::f64;
     use std::sync::Arc;
 
+    use rstest::rstest;
     use vortex_buffer::ByteBuffer;
+    use vortex_error::VortexResult;
 
     use crate::dtype::DType;
     use crate::dtype::DecimalDType;
@@ -23,6 +25,7 @@ mod tests {
     use crate::proto::scalar as pb;
     use crate::scalar::DecimalValue;
     use crate::scalar::Scalar;
+    use crate::scalar::ScalarValue;
     use crate::scalar::tests::SESSION;
 
     // Test that primitive scalars round-trip through ScalarValue
@@ -308,5 +311,30 @@ mod tests {
         // Try to convert a boolean to a decimal.
         let bool_scalar = Scalar::bool(true, Nullability::NonNullable);
         assert!(bool_scalar.as_decimal_opt().is_none());
+    }
+
+    #[rstest]
+    #[case::value(Scalar::fixed_size_binary(vec![9u8, 8, 7, 6], Nullability::Nullable))]
+    #[case::null(Scalar::null(DType::FixedSizeBinary(4, Nullability::Nullable)))]
+    fn fixed_size_binary_proto_round_trip(#[case] scalar: Scalar) -> VortexResult<()> {
+        let pb = pb::Scalar::from(&scalar);
+        let read_back = Scalar::from_proto(&pb, &SESSION)?;
+        assert_eq!(read_back, scalar);
+        assert_eq!(read_back.dtype(), scalar.dtype());
+        Ok(())
+    }
+
+    /// Fixed-size binary values are only written as bytes, so a `StringValue` is rejected.
+    #[test]
+    fn fixed_size_binary_proto_rejects_string_value() {
+        let value = pb::ScalarValue {
+            kind: Some(pb::scalar_value::Kind::StringValue("abcd".to_string())),
+        };
+        let result = ScalarValue::from_proto(
+            &value,
+            &DType::FixedSizeBinary(4, Nullability::NonNullable),
+            &SESSION,
+        );
+        assert!(result.is_err());
     }
 }

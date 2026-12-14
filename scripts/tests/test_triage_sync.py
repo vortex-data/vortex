@@ -231,6 +231,41 @@ def test_priority_set_in_the_thread_holds_until_auto():
     assert len(item_reminders(fake, 1)) == 1
 
 
+def test_reassign_in_the_thread_holds_until_auto():
+    target = item(1, created=ago(days=1), assignees=["alice"])
+    fake = FakeSlack()
+    run(fake, [target])
+    root = fake.root(1)["ts"]
+    fake.say(root, "!reassign <@UBOB>", NOW + timedelta(minutes=1), user="UGATESN")
+    run(fake, [target], NOW + HOUR, pings=True)
+    assert fake.bot_replies(root)[0] == (
+        "👥 Ownership of this item goes to <@UBOB>, set by <@UGATESN>. It stays until someone sends `!reassign auto`."
+    )
+    assert (payload(fake, 1)["owners"], payload(fake, 1)["owners_by"]) == ("UBOB", "UGATESN")
+    assert "owner <@UBOB>" in card_text(fake, 1)
+    # The reminder goes to the new owner, not to the assignee.
+    assert item_reminders(fake, 1)[0].startswith("⏰ <@UBOB>, this item waits on you")
+    assert overview_replies(fake) == ["Due today: <@UBOB> 1 item"]
+
+    # A bare `!reassign` gives the item to whoever sent it.
+    fake.say(root, "!reassign", NOW + HOUR + timedelta(minutes=1), user="UGATESN")
+    run(fake, [target], NOW + 2 * HOUR, pings=True)
+    assert "goes to <@UGATESN>" in fake.bot_replies(root)[-1]
+    assert payload(fake, 1)["owners"] == "UGATESN"
+    assert "owner <@UGATESN>" in card_text(fake, 1)
+
+    fake.say(root, "!reassign auto", NOW + 2 * HOUR + timedelta(minutes=1), user="UGATESN")
+    fake.say(root, "!reassign auto", NOW + 2 * HOUR + timedelta(minutes=2), user="UGATESN")
+    run(fake, [target], NOW + 3 * HOUR, pings=True)
+    assert fake.bot_replies(root)[-2:] == [
+        "🔄 <@UGATESN> handed the ownership back to the bot.",
+        "🔄 <@UGATESN>, the bot already assigns this item's owners.",
+    ]
+    assert payload(fake, 1)["owners"] == ""
+    # The assignee owns the item again.
+    assert "owner <@UALICE>" in card_text(fake, 1)
+
+
 def test_end_of_a_snooze_reminds_the_owners_once_whoever_owes_the_next_move():
     # A ready PR stays High however old it gets, so it is due every working day.
     owed = item(1, kind="pr", created=ago(days=1), assignees=["alice"])
@@ -377,6 +412,29 @@ def test_item_whose_author_joins_the_team_is_no_longer_tracked():
     run(fake, [joined], NOW + HOUR)
     assert payload(fake, 6)["status"] == "untracked"
     assert "No longer tracked" in card_text(fake, 6)
+
+
+def test_fuzzer_issues_are_ignored_and_existing_roots_become_untracked():
+    fake = FakeSlack()
+    fuzzer_bot = item(7, author="fuzz-bot", author_bot=True, labels=["bug", "fuzzer"], created=ago(days=1))
+    # An open team issue with an external comment starts tracked, then gains the `fuzzer` label.
+    team_issue = item(8, author=TEAMMATE, labels=["bug"], created=ago(days=2), events=[event(ago(days=1))])
+    assert run(fake, [fuzzer_bot, team_issue], pings=True) == []
+    assert [m["metadata"]["event_payload"]["number"] for m in fake.top(state.ITEM_EVENT)] == ["8"]
+    assert "issues/7|" not in json.dumps(fake.messages[overview_ts(fake)], ensure_ascii=False)
+
+    labeled_fuzzer = item(
+        8,
+        author=TEAMMATE,
+        labels=["bug", "fuzzer"],
+        created=ago(days=2),
+        events=[event(ago(days=1))],
+    )
+    assert run(fake, [fuzzer_bot, labeled_fuzzer], NOW + HOUR, pings=True) == []
+    assert payload(fake, 8)["status"] == "untracked"
+    assert "No longer tracked" in card_text(fake, 8)
+    assert "issues/8|" not in json.dumps(fake.top(state.OVERVIEW_EVENT)[0]["attachments"], ensure_ascii=False)
+    assert overview_replies(fake) == ["Due today: all clear"]
 
 
 def test_closed_item_gets_a_final_card_and_is_left_alone():
@@ -632,6 +690,18 @@ def test_reminders_go_to_each_item_thread_after_one_summary():
     run(fake, [*items, later], NOW + 2 * HOUR, pings=True)
     assert len(overview_replies(fake)) == 1
     assert item_reminders(fake, 4)[0].startswith("⏰ <@UALICE>, this item waits on you")
+
+
+def test_a_team_bug_reminds_its_filer_not_on_call():
+    bug = item(1, author=TEAMMATE, labels=["bug"], created=ago(days=6))
+    bot_bug = item(2, author="github-actions[bot]", author_bot=True, labels=["bug"], created=ago(days=6))
+    assigned = item(3, author=TEAMMATE, labels=["bug"], created=ago(days=6), assignees=["alice"])
+    fake = FakeSlack()
+    run(fake, [bug, bot_bug, assigned], pings=True, users={"alice": "UALICE", "gatesn": "UGATESN"})
+    assert item_reminders(fake, 1)[0].startswith("⏰ <@UGATESN>, this item waits on you")
+    assert item_reminders(fake, 2)[0].startswith("⏰ <@UONCALL> (on call), this item waits on you")
+    assert item_reminders(fake, 3)[0].startswith("⏰ <@UALICE>, this item waits on you")
+    assert overview_replies(fake) == ["Due today: <@UGATESN> 1 item, <@UONCALL> 1 item, <@UALICE> 1 item"]
 
 
 def reminder_link(fake, number) -> str:

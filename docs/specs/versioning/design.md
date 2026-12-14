@@ -137,9 +137,10 @@ particular, a custom edition that permits only the v2 decimal ID cannot write th
 through this serializer, which selects v1.
 
 This policy preserves compatibility with readers of the earlier wire format when the existing
-representation allows it. If compatibility requires a different encoding of the same values, the
-write path must arrange recompression before serialization or fail. Selecting an edition does not
-perform that conversion automatically.
+representation allows it. When a non-canonical encoding would emit a forbidden wire ID, flat layout
+serialization probes its wire ID first and falls back to write-time rewrites or single-step
+execution until a permitted representation is reached. If compatibility requires a different
+canonical encoding, layout, extension dtype, or aggregate function, the write fails.
 
 ## Write and read checks
 

@@ -11,11 +11,12 @@ platforms = [
 
 [dependencies]
 libcudf = { version = "==26.06.01", build = "cuda13_*" }
-# Keep the compiler and NVRTC compatible with CI GPU drivers.
-cuda-version = "13.0.*"
-cuda-nvrtc = "13.0.*"
-cuda-nvcc = "13.0.*"
-cuda-cudart-dev = "13.0.*"
+cuda-version = "13.4.*"
+cuda-nvrtc = "13.4.*"
+cuda-nvcc = "13.4.*"
+cuda-cudart-dev = "13.4.*"
+# Compute Sanitizer 2026.3 tracks cuMemcpyBatchAsync writes in initcheck.
+cuda-sanitizer-api = "13.4.*"
 cxx-compiler = "*"
 gtest = ">=1.15,<2"
 cmake = ">=4.5,<5"

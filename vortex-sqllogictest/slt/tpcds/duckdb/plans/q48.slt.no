@@ -357,7 +357,7 @@ logical_opt [
                                                         "children": [],
                                                         "extra_info": {
                                                             "Filters": [
-                                                                "((vortex.list.contains([\"CO\", \"OH\", \"TX\"], $.ca_state, opts=sql_null_semantics) or vortex.list.contains([\"KY\", \"MN\", \"OR\"], $.ca_state, opts=sql_null_semantics)) or vortex.list.contains([\"CA\", \"MS\", \"VA\"], $.ca_state, opts=sql_null_semantics))",
+                                                                "((vortex.in_list($.ca_state, [\"CO\", \"OH\", \"TX\"]) or vortex.in_list($.ca_state, [\"KY\", \"MN\", \"OR\"])) or vortex.in_list($.ca_state, [\"CA\", \"MS\", \"VA\"]))",
                                                                 "($.ca_country = \"United States\")"
                                                             ],
                                                             "Function": "Vortex Scan",
@@ -499,7 +499,7 @@ physical_plan [
                                                         "extra_info": {
                                                             "Function": "Vortex Scan",
                                                             "Filters": [
-                                                                "((vortex.list.contains([\"CO\", \"OH\", \"TX\"], $.ca_state, opts=sql_null_semantics) or vortex.list.contains([\"KY\", \"MN\", \"OR\"], $.ca_state, opts=sql_null_semantics)) or vortex.list.contains([\"CA\", \"MS\", \"VA\"], $.ca_state, opts=sql_null_semantics))",
+                                                                "((vortex.in_list($.ca_state, [\"CO\", \"OH\", \"TX\"]) or vortex.in_list($.ca_state, [\"KY\", \"MN\", \"OR\"])) or vortex.in_list($.ca_state, [\"CA\", \"MS\", \"VA\"]))",
                                                                 "($.ca_country = \"United States\")"
                                                             ],
                                                             "Projections": [

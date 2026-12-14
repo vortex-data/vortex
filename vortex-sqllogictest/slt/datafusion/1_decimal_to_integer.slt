@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 statement ok
 SET vortex.projection_pushdown = true;
 
@@ -16,10 +14,10 @@ COPY (SELECT id, CAST(value AS DECIMAL(21,1)) AS value FROM (VALUES
     (6, '-9223372036854775808.0'),
     (7, '9223372036854775807.0'),
     (8, NULL)
-) AS t(id, value)) TO '${WORK_DIR}/decimal_to_integer.vortex';
+) AS t(id, value)) TO '${TMP_FILE}';
 
 statement ok
-CREATE VIEW decimals AS SELECT * FROM '${WORK_DIR}/decimal_to_integer.vortex';
+CREATE VIEW decimals AS SELECT * FROM '${TMP_FILE}';
 
 # EXPLAIN verifies that the cast executes inside the Vortex scan.
 query TT
@@ -28,19 +26,19 @@ EXPLAIN SELECT CAST(value AS BIGINT) AS integer_value FROM decimals;
 logical_plan
 01)Projection: CAST(decimals.value AS Int64) AS integer_value
 02)--SubqueryAlias: decimals
-03)----TableScan: ${WORK_DIR}/decimal_to_integer.vortex projection=[value]
-physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/decimal_to_integer.vortex]]}, projection=[CAST(value@1 AS Int64) as integer_value], file_type=vortex
+03)----TableScan: ${TMP_FILE} projection=[value]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[CAST(value@1 AS Int64) as integer_value], file_type=vortex
 
 # Fractions truncate toward zero; large integers remain exact and nulls survive.
-query I
-SELECT CAST(value AS BIGINT) FROM decimals ORDER BY id;
+query I rowsort
+SELECT CAST(value AS BIGINT) FROM decimals;
 ----
+-19
+-9223372036854775808
 0
 1
--19
-19
 1786639777684000001
--9223372036854775808
+19
 9223372036854775807
 NULL
 
@@ -48,14 +46,14 @@ NULL
 statement ok
 SET vortex.projection_pushdown = false;
 
-query I
-SELECT CAST(value AS BIGINT) FROM decimals ORDER BY id;
+query I rowsort
+SELECT CAST(value AS BIGINT) FROM decimals;
 ----
+-19
+-9223372036854775808
 0
 1
--19
-19
 1786639777684000001
--9223372036854775808
+19
 9223372036854775807
 NULL

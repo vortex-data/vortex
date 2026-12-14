@@ -134,14 +134,20 @@ pub fn try_or<T>(
 ///
 /// `error` must be a non-null, live `vx_error` handle and remain live while the view is used.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_error_message(error: *const vx_error) -> vx_view {
-    vx_view::from_str(&vx_error::as_ref(error).message)
+pub unsafe extern "C" fn vx_error_message(error: *const vx_error) -> vx_view {
+    let Ok(error) = vx_error::try_as_ref(error) else {
+        return vx_view::null();
+    };
+    vx_view::from_str(&error.message)
 }
 
 /// Return category code for "error".
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_error_get_code(error: *const vx_error) -> vx_error_code {
-    vx_error::as_ref(error).code
+pub unsafe extern "C" fn vx_error_get_code(error: *const vx_error) -> vx_error_code {
+    let Ok(error) = vx_error::try_as_ref(error) else {
+        return vx_error_code::VX_ERROR_CODE_OTHER;
+    };
+    error.code
 }
 
 #[cfg(test)]

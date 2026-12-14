@@ -3,8 +3,6 @@
 
 # infinity dates survive the roundtrip, ordering, and filtering
 
-include ../setup.slt.no
-
 statement ok
 CREATE TABLE td(d DATE);
 
@@ -12,7 +10,7 @@ statement ok
 INSERT INTO td VALUES ('infinity'), ('-infinity'), ('2020-01-01');
 
 statement ok
-COPY td TO '${WORK_DIR}/dsv.vortex';
+COPY td TO '${TMP_FILE}';
 
 query DD
 SELECT min(d), max(d) FROM td;
@@ -20,7 +18,7 @@ SELECT min(d), max(d) FROM td;
 -infinity infinity
 
 query DD
-SELECT min(d), max(d) FROM '${WORK_DIR}/dsv.vortex';
+SELECT min(d), max(d) FROM '${TMP_FILE}';
 ----
 -infinity infinity
 
@@ -30,6 +28,6 @@ SELECT count(*) FROM td WHERE d > DATE '2021-01-01';
 1
 
 query I
-SELECT count(*) FROM '${WORK_DIR}/dsv.vortex' WHERE d > DATE '2021-01-01';
+SELECT count(*) FROM '${TMP_FILE}' WHERE d > DATE '2021-01-01';
 ----
 1

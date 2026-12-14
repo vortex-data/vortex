@@ -249,6 +249,10 @@ TEST_CASE("Project multiple fields", "[projection]") {
     verify_sample_array(session, *array);
 }
 
+TEST_CASE("Select invalid UTF-8 field name throws", "[projection]") {
+    REQUIRE_THROWS_AS(expr::root().select({"\xFF\xFE"}), VortexException);
+}
+
 TEST_CASE("Filter age", "[filter]") {
     Session session;
     TempPath path = write_sample(session);

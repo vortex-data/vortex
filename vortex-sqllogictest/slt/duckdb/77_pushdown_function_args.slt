@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 statement ok
 COPY (SELECT * FROM (VALUES
     ('abc', 'b', [1, 2], ['pii', 'x']),
@@ -28,28 +26,29 @@ SELECT s FROM '${WORK_DIR}/pushdown-function-args.vortex' WHERE upper(s) LIKE 'A
 abc
 
 # A pattern that isn't a constant string is evaluated by DuckDB.
-query T
-SELECT s FROM '${WORK_DIR}/pushdown-function-args.vortex' WHERE contains(s, p) ORDER BY s;
+query T rowsort
+SELECT s FROM '${WORK_DIR}/pushdown-function-args.vortex' WHERE contains(s, p);
 ----
 abc
 fghi
 
-query T
-SELECT s FROM '${WORK_DIR}/pushdown-function-args.vortex' WHERE prefix(s, s) ORDER BY s;
+query T rowsort
+SELECT s FROM '${WORK_DIR}/pushdown-function-args.vortex' WHERE prefix(s, s);
 ----
 abc
 de
 fghi
 
 # contains() over lists is DuckDB's list_contains.
-query T
-SELECT s FROM '${WORK_DIR}/pushdown-function-args.vortex' WHERE contains(l, 2) ORDER BY s;
+query T rowsort
+SELECT s FROM '${WORK_DIR}/pushdown-function-args.vortex' WHERE contains(l, 2);
 ----
 abc
 fghi
 
-query T
-SELECT s FROM '${WORK_DIR}/pushdown-function-args.vortex' WHERE contains(list_distinct(l), 2) ORDER BY s;
+query T rowsort
+SELECT s FROM '${WORK_DIR}/pushdown-function-args.vortex'
+WHERE contains(list_distinct(l), 2);
 ----
 abc
 fghi

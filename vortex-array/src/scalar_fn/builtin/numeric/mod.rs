@@ -34,6 +34,7 @@ use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::arrays::ScalarFnArray;
 use crate::dtype::DType;
+use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
 use crate::scalar::NumericOperator;
 pub(crate) use crate::scalar::decimal_numeric_result_dtype as numeric_op_result_decimal_dtype;
@@ -141,6 +142,19 @@ impl ScalarFnVTable for Numeric {
             lhs,
             rhs
         );
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        operator: &NumericOperator,
+        args: &[DType],
+    ) -> bool {
+        // `execute` handles exactly the operand dtypes `return_dtype` accepts.
+        match args {
+            [_, _] => self.return_dtype(operator, args).is_ok(),
+            _ => false,
+        }
     }
 
     fn execute(

@@ -29,6 +29,7 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DType::Bool;
 use vortex_array::dtype::NativePType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::proto::expr as pb;
 use vortex_array::require_input;
@@ -40,11 +41,12 @@ use vortex_array::scalar_fn::ScalarFnExecutionResult;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::builtin::compare::comparable;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::scalar_fn::display::ExprDisplay;
-use vortex_array::scalar_fn::session::ScalarFnSessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
@@ -54,7 +56,7 @@ use crate::builtins::ArrayFunctions;
 
 /// Registers [`Between`] and its kernels for vortex-array's canonical encodings.
 pub(crate) fn initialize(session: &VortexSession) {
-    session.scalar_fns().register(Between);
+    session.register_scalar_fn(Between);
     let kernels = session.kernels();
     kernels.register_execute_parent_kernel(
         Between.id(),
@@ -361,6 +363,23 @@ impl ScalarFnVTable for Between {
         Ok(Bool(
             arr_dt.nullability() | lower_dt.nullability() | upper_dt.nullability(),
         ))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        // Whatever the kernels do not handle falls back to two `Compare`s.
+        match args {
+            [arr, lower, upper] => {
+                arr.eq_ignore_nullability(lower)
+                    && arr.eq_ignore_nullability(upper)
+                    && comparable(arr)
+            }
+            _ => false,
+        }
     }
 
     fn execute(

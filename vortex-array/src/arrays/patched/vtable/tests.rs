@@ -100,7 +100,7 @@ fn allow_integer_patches_independently_of_float_patches() -> VortexResult<()> {
     session.arrays().register(Patched);
     let mut ctx = session.create_execution_ctx();
     let wire = ArrayContext::empty().with_allowed_ids(
-        ["vortex.integer.patches".into(), "vortex.primitive".into()]
+        ["vortex.patched.integer".into(), "vortex.primitive".into()]
             .into_iter()
             .collect(),
     );
@@ -169,7 +169,7 @@ fn strategy_matches_dtype_family() -> VortexResult<()> {
         PatchStrategy::Float(FloatPatchStrategy::Replace)
     );
     let wire = Patched.serialize(array.as_ref(), &session)?.unwrap();
-    assert_eq!(wire.serialized_id.as_str(), "vortex.float.patches");
+    assert_eq!(wire.serialized_id.as_str(), "vortex.patched.float");
     let decoded = Patched.deserialize(
         ArrayDeserialization::new(
             wire.serialized_id,
@@ -204,7 +204,7 @@ fn wire_requires_core_slots_and_accepts_trailing_slots() -> VortexResult<()> {
     let array = Patched::from_array_and_patches(base, &patches, &mut ctx)?.into_array();
     let wire = ArrayPlugin::serialize(&Patched, &array, &session)?.unwrap();
     assert_eq!(array.encoding_id().as_str(), "vortex.patches");
-    assert_eq!(wire.serialized_id.as_str(), "vortex.integer.patches");
+    assert_eq!(wire.serialized_id.as_str(), "vortex.patched.integer");
     for id in Patched
         .read_ids()
         .into_iter()
@@ -262,7 +262,7 @@ fn wire_requires_core_slots_and_accepts_trailing_slots() -> VortexResult<()> {
     assert!(
         error
             .to_string()
-            .contains("Unsupported patch operation 127 for vortex.integer.patches")
+            .contains("Unsupported patch operation 127 for vortex.patched.integer")
     );
     Ok(())
 }
@@ -313,7 +313,7 @@ fn validity_projects_shared_positions_before_materializing() -> VortexResult<()>
         original.patch_chunk_offsets()
     ));
     let wire = Patched.serialize(&projected, &session)?.unwrap();
-    assert_eq!(wire.serialized_id.as_str(), "vortex.bool.patches");
+    assert_eq!(wire.serialized_id.as_str(), "vortex.patched.bool");
     let read = Patched.deserialize(
         ArrayDeserialization::new(
             wire.serialized_id,

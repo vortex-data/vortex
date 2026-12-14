@@ -633,7 +633,7 @@ logical_opt [
                                                                         "children": [],
                                                                         "extra_info": {
                                                                             "Filters": [
-                                                                                "vortex.list.contains([\"tv series\"], $.kind, opts=sql_null_semantics)",
+                                                                                "vortex.in_list($.kind, [\"tv series\"])",
                                                                                 "($.id >= 2i32)"
                                                                             ],
                                                                             "Function": "Vortex Scan",
@@ -819,7 +819,7 @@ logical_opt [
                                                                                                                 "children": [],
                                                                                                                 "extra_info": {
                                                                                                                     "Filters": [
-                                                                                                                        "vortex.list.contains([\"tv series\"], $.kind, opts=sql_null_semantics)",
+                                                                                                                        "vortex.in_list($.kind, [\"tv series\"])",
                                                                                                                         "($.id >= 2i32)"
                                                                                                                     ],
                                                                                                                     "Function": "Vortex Scan",
@@ -1019,7 +1019,7 @@ physical_plan [
                                                                 "extra_info": {
                                                                     "Function": "Vortex Scan",
                                                                     "Filters": [
-                                                                        "vortex.list.contains([\"tv series\"], $.kind, opts=sql_null_semantics)",
+                                                                        "vortex.in_list($.kind, [\"tv series\"])",
                                                                         "($.id >= 2i32)"
                                                                     ],
                                                                     "Projections": "id",
@@ -1198,7 +1198,7 @@ physical_plan [
                                                                                                         "extra_info": {
                                                                                                             "Function": "Vortex Scan",
                                                                                                             "Filters": [
-                                                                                                                "vortex.list.contains([\"tv series\"], $.kind, opts=sql_null_semantics)",
+                                                                                                                "vortex.in_list($.kind, [\"tv series\"])",
                                                                                                                 "($.id >= 2i32)"
                                                                                                             ],
                                                                                                             "Projections": "id",

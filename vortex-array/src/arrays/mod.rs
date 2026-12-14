@@ -5,8 +5,8 @@
 //!
 //! Canonical arrays are the default uncompressed representation for a logical dtype:
 //! [`NullArray`], [`BoolArray`], [`PrimitiveArray`], [`DecimalArray`], [`VarBinViewArray`],
-//! [`ListViewArray`], [`MapArray`], [`FixedSizeListArray`], [`StructArray`], [`UnionArray`],
-//! [`ExtensionArray`], and [`VariantArray`].
+//! [`FixedSizeBinaryArray`], [`ListViewArray`], [`MapArray`], [`FixedSizeListArray`],
+//! [`StructArray`], [`UnionArray`], [`ExtensionArray`], and [`VariantArray`].
 //!
 //! Utility and lazy arrays represent common transformations without immediately materializing
 //! their result. Examples include [`ChunkedArray`] for concatenation, [`ConstantArray`] for repeated
@@ -17,6 +17,13 @@
 //! Some public arrays are primarily internal building blocks. Their constructors and extension
 //! traits document the stable contract; avoid depending on undocumented slot order or metadata
 //! details.
+
+use std::sync::LazyLock;
+
+use vortex_session::VortexSession;
+
+use crate::optimizer::kernels::ArrayKernels;
+use crate::optimizer::kernels::ArrayKernelsExt;
 
 #[cfg(any(test, feature = "_test-harness"))]
 mod assertions;
@@ -42,9 +49,6 @@ pub mod constant;
 pub use constant::Constant;
 pub use constant::ConstantArray;
 
-pub mod datetime;
-pub use datetime::TemporalArray;
-
 pub mod decimal;
 pub use decimal::Decimal;
 pub use decimal::DecimalArray;
@@ -62,6 +66,10 @@ pub use filter::Filter;
 pub use filter::FilterArray;
 
 pub(crate) mod fixed_width;
+
+pub mod fixed_size_binary;
+pub use fixed_size_binary::FixedSizeBinary;
+pub use fixed_size_binary::FixedSizeBinaryArray;
 
 pub mod fixed_size_list;
 pub use fixed_size_list::FixedSizeList;
@@ -138,7 +146,6 @@ pub use varbinview::VarBinViewArray;
 pub mod variant;
 pub use variant::Variant;
 pub use variant::VariantArray;
-use vortex_session::VortexSession;
 
 pub mod widen;
 pub use widen::Widen;
@@ -152,6 +159,7 @@ pub(crate) fn initialize(session: &VortexSession) {
     dict::initialize(session);
     extension::initialize(session);
     filter::initialize(session);
+    fixed_size_binary::initialize(session);
     fixed_size_list::initialize(session);
     list::initialize(session);
     listview::initialize(session);
@@ -170,6 +178,51 @@ pub(crate) fn initialize(session: &VortexSession) {
     varbinview::initialize(session);
     variant::initialize(session);
     widen::initialize(session);
+    register_executes(session);
+}
+
+/// Registers the `execute` of every encoding in this crate with the session, so that the executor
+/// runs them from the session's registry. `ScalarFn` arrays are registered per function, in
+/// [`scalar_fn::initialize`].
+fn register_executes(session: &VortexSession) {
+    let kernels = session.kernels();
+    kernels.register_execute(Bool);
+    kernels.register_execute(Chunked);
+    kernels.register_execute(Constant);
+    kernels.register_execute(Decimal);
+    kernels.register_execute(Dict);
+    kernels.register_execute(Extension);
+    kernels.register_execute(Filter);
+    kernels.register_execute(FixedSizeBinary);
+    kernels.register_execute(FixedSizeList);
+    kernels.register_execute(Interleave);
+    kernels.register_execute(List);
+    kernels.register_execute(ListView);
+    kernels.register_execute(Map);
+    kernels.register_execute(Masked);
+    kernels.register_execute(Null);
+    kernels.register_execute(Patched);
+    kernels.register_execute(PiecewiseSequence);
+    kernels.register_execute(Primitive);
+    kernels.register_execute(Repeated);
+    kernels.register_execute(RunEnd);
+    kernels.register_execute(Slice);
+    kernels.register_execute(Struct);
+    kernels.register_execute(Union);
+    kernels.register_execute(VarBin);
+    kernels.register_execute(VarBinView);
+    kernels.register_execute(Variant);
+    kernels.register_execute(Widen);
+}
+
+/// Write-time parent reductions tried before executing a disallowed wrapper encoding.
+pub(crate) fn write_parent_reductions() -> &'static ArrayKernels {
+    static KERNELS: LazyLock<ArrayKernels> = LazyLock::new(|| {
+        let kernels = ArrayKernels::default();
+        widen::compute::rules::register_write_parent_rules(&kernels);
+        kernels
+    });
+    &KERNELS
 }
 
 #[cfg(feature = "arbitrary")]

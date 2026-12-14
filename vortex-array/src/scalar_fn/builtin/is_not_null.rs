@@ -15,6 +15,7 @@ use crate::ExecutionCtx;
 use crate::arrays::ScalarFnArray;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
+use crate::kernel::SupportsFn;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
 use crate::scalar_fn::EmptyOptions;
@@ -171,6 +172,15 @@ impl ScalarFnVTable for IsNotNull {
         Ok(DType::Bool(Nullability::NonNullable))
     }
 
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [_])
+    }
+
     fn execute(
         &self,
         _data: &Self::Options,
@@ -191,5 +201,56 @@ impl ScalarFnVTable for IsNotNull {
 
     fn is_infallible(&self, _instance: &Self::Options) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::LazyLock;
+
+    use rstest::rstest;
+    use vortex_session::VortexSession;
+
+    use crate::dtype::DType;
+    use crate::dtype::Nullability::NonNullable;
+    use crate::dtype::Nullability::Nullable;
+    use crate::dtype::PType;
+    use crate::dtype::StructFields;
+    use crate::optimizer::kernels::ArrayKernelsExt;
+    use crate::optimizer::kernels::KernelSession;
+    use crate::scalar_fn::EmptyOptions;
+    use crate::scalar_fn::ScalarFnVTableExt;
+    use crate::scalar_fn::builtin::is_not_null::IsNotNull;
+
+    static SESSION: LazyLock<VortexSession> =
+        LazyLock::new(|| VortexSession::empty().with::<KernelSession>());
+
+    /// `execute` only reads the validity of its single argument, so it supports every dtype.
+    #[rstest]
+    #[case::null(vec![DType::Null], true)]
+    #[case::primitive(vec![DType::Primitive(PType::I32, Nullable)], true)]
+    #[case::utf8(vec![DType::Utf8(NonNullable)], true)]
+    #[case::list(
+        vec![DType::List(Arc::new(DType::Primitive(PType::I32, NonNullable)), Nullable)],
+        true
+    )]
+    #[case::struct_(
+        vec![DType::Struct(
+            [("a", DType::Utf8(Nullable))].into_iter().collect::<StructFields>(),
+            Nullable,
+        )],
+        true
+    )]
+    #[case::fixed_size_binary(vec![DType::FixedSizeBinary(16, Nullable)], true)]
+    #[case::no_args(vec![], false)]
+    #[case::two_args(vec![DType::Utf8(Nullable), DType::Utf8(Nullable)], false)]
+    fn is_not_null_supports(#[case] args: Vec<DType>, #[case] supported: bool) {
+        assert_eq!(
+            SESSION
+                .kernels()
+                .supports(&IsNotNull.bind(EmptyOptions), &args),
+            supported
+        );
     }
 }

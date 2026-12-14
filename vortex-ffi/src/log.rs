@@ -42,17 +42,19 @@ pub enum vx_log_level {
 ///
 /// The logger will only be installed on the first call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_set_log_level(level: vx_log_level) {
+pub unsafe extern "C" fn vx_set_log_level(level: vx_log_level) {
     if !LOGGER_INIT.fetch_or(true, Ordering::SeqCst) {
         let filter = EnvFilter::builder()
             .with_default_directive(to_level_filter(level).into())
             .parse_lossy("");
 
-        tracing_subscriber::fmt()
-            .compact()
-            .with_writer(std::io::stderr)
-            .with_env_filter(filter)
-            .init();
+        drop(
+            tracing_subscriber::fmt()
+                .compact()
+                .with_writer(std::io::stderr)
+                .with_env_filter(filter)
+                .try_init(),
+        );
     }
 }
 
