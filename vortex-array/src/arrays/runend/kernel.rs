@@ -72,10 +72,16 @@ fn slice(
         end: slice_end,
     } = array.find_physical_range(range.clone(), ctx)?;
 
-    // If the sliced range contains only a single run, opt to return a ConstantArray.
+    // If the sliced range contains only a single run, opt to return a ConstantArray for
+    // non-nested dtypes. Nested values stay sliced in place to avoid materializing a wide Scalar.
     if slice_begin + 1 == slice_end {
-        let value = array.values().execute_scalar(slice_begin, ctx)?;
-        return Ok(ConstantArray::new(value, new_length).into_array());
+        if !array.dtype().is_nested() {
+            let value = array.values().execute_scalar(slice_begin, ctx)?;
+            return Ok(ConstantArray::new(value, new_length).into_array());
+        }
+        if new_length == 1 {
+            return array.values().slice(slice_begin..slice_end);
+        }
     }
 
     // SAFETY: we maintain the ends invariant in our slice implementation

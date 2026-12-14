@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
@@ -36,24 +37,30 @@ impl DynAggregateKernel for RunEndIsConstantKernel {
             return Ok(None);
         };
 
-        if run_end.is_empty() {
-            return Ok(Some(IsConstant::make_partial(batch, false, ctx)?));
-        }
-
-        let active_range = active_physical_range(run_end, ctx)?;
-        let result = if active_range.len() == 1 {
-            true
-        } else {
-            let values = run_end.values();
-            if active_range == (0..values.len()) {
-                is_constant(values, ctx)?
-            } else {
-                let sliced_values = values.slice(active_range)?;
-                is_constant(&sliced_values, ctx)?
-            }
-        };
-
+        let result = run_end_is_constant(run_end, ctx)?;
         Ok(Some(IsConstant::make_partial(batch, result, ctx)?))
+    }
+}
+
+/// Checks whether `run_end` is constant without constructing an [`IsConstant`] partial scalar.
+pub(crate) fn run_end_is_constant(
+    run_end: ArrayView<'_, RunEnd>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    if run_end.is_empty() {
+        return Ok(false);
+    }
+
+    let active_range = active_physical_range(run_end, ctx)?;
+    if active_range.len() == 1 {
+        return Ok(true);
+    }
+
+    let values = run_end.values();
+    if active_range == (0..values.len()) {
+        is_constant(values, ctx)
+    } else {
+        is_constant(&values.slice(active_range)?, ctx)
     }
 }
 
