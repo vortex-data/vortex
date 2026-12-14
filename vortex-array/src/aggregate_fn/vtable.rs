@@ -167,7 +167,7 @@ pub trait AggregateFnVTable: 'static + Sized + Clone + Send + Sync {
 
     /// The return [`DType`] of the aggregate.
     ///
-    /// Returns `None` if the aggregate function cannot be applied to the input dtype.
+    /// Returns `None` if unsupported. Must not depend on `input_dtype`'s top-level nullability.
     fn return_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType>;
 
     /// DType of the intermediate partial accumulator state.
@@ -175,7 +175,7 @@ pub trait AggregateFnVTable: 'static + Sized + Clone + Send + Sync {
     /// Use a struct dtype when multiple fields are needed
     /// (e.g., Mean: `Struct { sum: f64, count: u64 }`).
     ///
-    /// Returns `None` if the aggregate function cannot be applied to the input dtype.
+    /// Returns `None` if unsupported. Must not depend on `input_dtype`'s top-level nullability.
     fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType>;
 
     /// The partial state of a group with no accumulated values.
@@ -263,6 +263,9 @@ pub trait AggregateFnVTable: 'static + Sized + Clone + Send + Sync {
     /// accumulators accept non-nullable batches as well). An aggregate whose result is not a
     /// function of the logical values, such as the size of the stored array, overrides this to
     /// define its own semantics.
+    ///
+    /// Only `batch.stored().dtype()` is checked before this call; logical aggregates must check
+    /// `args.dtype.is_nullable()` themselves if `batch` has undefined rows.
     fn try_accumulate_defined(
         &self,
         _args: AggregateArgs<'_, Self::Options>,

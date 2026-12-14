@@ -518,6 +518,8 @@ impl LayoutStrategy for IndexedStrategy {
             dtype,
             stream.map(move |item| {
                 let (sequence_id, chunk, defined) = item?.into_parts();
+                // Indexes track stored row positions and dtype; `StructReader` only unmasks
+                // conservative pruning predicates beneath nullable structs.
                 feed_state.lock().push(&chunk, &feed_tracker)?;
                 SequentialChunk::try_new(sequence_id, chunk, defined)
             }),

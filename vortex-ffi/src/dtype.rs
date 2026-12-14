@@ -10,7 +10,6 @@ use arrow_schema::Schema;
 use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
 use vortex::error::VortexExpect;
-use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_panic;
 use vortex_arrow::ArrowSessionExt;
@@ -60,6 +59,8 @@ pub enum vx_dtype_variant {
     DTYPE_DECIMAL = 8,
     /// Nested fixed-size list type.
     DTYPE_FIXED_SIZE_LIST = 9,
+    /// Binary values with a fixed byte width.
+    DTYPE_FIXED_SIZE_BINARY = 10,
 }
 
 impl vx_dtype_variant {
@@ -71,13 +72,12 @@ impl vx_dtype_variant {
             DType::Decimal(..) => Some(vx_dtype_variant::DTYPE_DECIMAL),
             DType::Utf8(_) => Some(vx_dtype_variant::DTYPE_UTF8),
             DType::Binary(_) => Some(vx_dtype_variant::DTYPE_BINARY),
+            DType::FixedSizeBinary(..) => Some(vx_dtype_variant::DTYPE_FIXED_SIZE_BINARY),
             DType::List(..) => Some(vx_dtype_variant::DTYPE_LIST),
             DType::FixedSizeList(..) => Some(vx_dtype_variant::DTYPE_FIXED_SIZE_LIST),
             DType::Struct(..) => Some(vx_dtype_variant::DTYPE_STRUCT),
             DType::Extension(_) => Some(vx_dtype_variant::DTYPE_EXTENSION),
-            DType::FixedSizeBinary(..) | DType::Map(..) | DType::Union(..) | DType::Variant(_) => {
-                None
-            }
+            DType::Map(..) | DType::Union(..) | DType::Variant(_) => None,
         }
     }
 }
@@ -129,6 +129,15 @@ pub unsafe extern "C" fn vx_dtype_new_utf8(is_nullable: bool) -> *const vx_dtype
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_new_binary(is_nullable: bool) -> *const vx_dtype {
     vx_dtype::new(DType::Binary(is_nullable.into()))
+}
+
+/// Create a fixed-size binary data type. The byte width may be zero.
+#[unsafe(no_mangle)]
+pub extern "C" fn vx_dtype_new_fixed_size_binary(
+    byte_width: u32,
+    is_nullable: bool,
+) -> *const vx_dtype {
+    vx_dtype::new(DType::FixedSizeBinary(byte_width, is_nullable.into()))
 }
 
 /// Create a new list data type.
@@ -284,6 +293,20 @@ pub unsafe extern "C" fn vx_dtype_fixed_size_list_size(dtype: *const vx_dtype) -
     }
 }
 
+/// Return the byte width of a fixed-size binary data type.
+///
+/// Panics if `dtype` is not a fixed-size binary data type.
+///
+/// # Safety
+///
+/// `dtype` must be a live data type handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_dtype_fixed_size_binary_width(dtype: *const vx_dtype) -> u32 {
+    vx_dtype::as_ref(dtype)
+        .as_fixed_size_binary_opt()
+        .vortex_expect("not a fixed-size binary dtype")
+}
+
 /// Convert a dtype to ArrowSchema, resolving extension types through `session`'s Arrow
 /// conversion registry.
 /// You can use the dtype after conversion
@@ -314,8 +337,6 @@ pub unsafe extern "C" fn vx_dtype_to_arrow_schema(
 /// release it afterwards. The returned dtype is a non-nullable struct, mirroring how Arrow record
 /// batches map to Vortex arrays.
 ///
-/// Plain FixedSizeBinary fields are not supported, including inside nested fields.
-///
 /// On error, returns NULL and sets `err`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_from_arrow_schema(
@@ -330,46 +351,9 @@ pub unsafe extern "C" fn vx_dtype_from_arrow_schema(
         let arrow_schema = Schema::try_from(&ffi_schema)?;
         drop(ffi_schema);
         let dtype = session.arrow().from_arrow_schema(&arrow_schema)?;
-        check_arrow_import_dtype(&dtype)?;
 
         Ok(vx_dtype::new(dtype))
     })
-}
-
-/// Reject logical dtypes that the C ABI cannot expose after Arrow import.
-pub(crate) fn check_arrow_import_dtype(dtype: &DType) -> VortexResult<()> {
-    vortex_ensure!(
-        !contains_fixed_size_binary(dtype),
-        "FixedSizeBinary Arrow imports are not supported in FFI yet"
-    );
-
-    Ok(())
-}
-
-/// Inspect logical children but leave extension storage opaque.
-fn contains_fixed_size_binary(dtype: &DType) -> bool {
-    match dtype {
-        DType::FixedSizeBinary(..) => true,
-        DType::List(element, _) | DType::FixedSizeList(element, ..) => {
-            contains_fixed_size_binary(element)
-        }
-        DType::Struct(fields, _) => fields.field_dtypes().any(contains_fixed_size_binary),
-        DType::Map(map, _) => {
-            contains_fixed_size_binary(&map.key_dtype())
-                || contains_fixed_size_binary(&map.value_dtype())
-        }
-        DType::Union(variants, _) => variants
-            .variants()
-            .any(|variant| contains_fixed_size_binary(&variant)),
-        DType::Null
-        | DType::Bool(_)
-        | DType::Primitive(..)
-        | DType::Decimal(..)
-        | DType::Utf8(_)
-        | DType::Binary(_)
-        | DType::Variant(_)
-        | DType::Extension(_) => false,
-    }
 }
 
 #[cfg(test)]
@@ -670,6 +654,7 @@ mod tests {
             DType::Decimal(DecimalDType::new(10, 2), true.into()),
             DType::Utf8(false.into()),
             DType::Binary(true.into()),
+            DType::FixedSizeBinary(4, true.into()),
             DType::FixedSizeList(
                 Arc::new(DType::Primitive(vortex::dtype::PType::U8, false.into())),
                 4,
@@ -686,6 +671,9 @@ mod tests {
                 DType::Decimal(..) => assert_eq!(variant, vx_dtype_variant::DTYPE_DECIMAL),
                 DType::Utf8(_) => assert_eq!(variant, vx_dtype_variant::DTYPE_UTF8),
                 DType::Binary(_) => assert_eq!(variant, vx_dtype_variant::DTYPE_BINARY),
+                DType::FixedSizeBinary(..) => {
+                    assert_eq!(variant, vx_dtype_variant::DTYPE_FIXED_SIZE_BINARY)
+                }
                 DType::FixedSizeList(..) => {
                     assert_eq!(variant, vx_dtype_variant::DTYPE_FIXED_SIZE_LIST)
                 }

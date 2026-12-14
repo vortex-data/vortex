@@ -35,7 +35,7 @@ use crate::VTable;
 use crate::expr_cache::WeakExprCache;
 use crate::layouts::SharedFutureSlot;
 use crate::layouts::is_shared_future_usable;
-use crate::layouts::zoned::spec::ZoneMapSpec;
+use crate::layouts::zoned::ZoneMapSpec;
 use crate::layouts::zoned::zone_map::ZoneMap;
 
 type SharedZoneMap = Shared<BoxFuture<'static, SharedVortexResult<ZoneMap>>>;

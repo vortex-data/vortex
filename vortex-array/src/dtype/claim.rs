@@ -139,8 +139,8 @@ mod tests {
     use crate::dtype::PType;
     use crate::dtype::UnionVariants;
     use crate::dtype::extension::ExtDType;
-    use crate::dtype::extension::ExtDTypePlugin;
     use crate::dtype::extension::ExtId;
+    use crate::dtype::extension::ExtPlugin;
     use crate::dtype::extension::ExtVTable;
     use crate::extension::tests::DivisibleInt;
     use crate::extension::tests::Divisor;
@@ -298,7 +298,7 @@ mod tests {
         let storage = DType::list(opaque_dtype()?, NonNullable);
         let from_metadata = ExtDType::<ClaimsEq>::try_new(storage.clone(), NonNullable)
             .expect_err("List<Opaque> cannot support Eq");
-        let from_storage = ExtDTypePlugin::deserialize(&ClaimsEq, &[], storage.clone())
+        let from_storage = ExtPlugin::deserialize(&ClaimsEq, &[], storage.clone())
             .expect_err("List<Opaque> cannot support Eq when read");
 
         for error in [from_metadata, from_storage] {

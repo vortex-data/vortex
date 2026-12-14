@@ -17,6 +17,7 @@ use vortex_error::vortex_panic;
 
 use crate::ArrayRef;
 use crate::ArraySlots;
+use crate::Columnar;
 use crate::Executable;
 use crate::ExecutionCtx;
 use crate::IntoArray;
@@ -857,7 +858,28 @@ impl Executable for RecursiveCanonical {
                 })))
             }
             Canonical::List(list) => {
-                let list = list.rebuild(ListViewRebuildMode::TrimElements, ctx)?;
+                if list.is_empty() {
+                    return Ok(RecursiveCanonical(Canonical::try_empty(list.dtype())?));
+                }
+                let zctl = list.is_zero_copy_to_list();
+                let ListViewDataParts {
+                    elements,
+                    offsets,
+                    sizes,
+                    validity,
+                    ..
+                } = list.into_data_parts();
+                let offsets = offsets.execute::<Columnar>(ctx)?.into_array();
+                let sizes = sizes.execute::<Columnar>(ctx)?.into_array();
+                let validity = validity.execute(ctx)?;
+
+                // SAFETY: executing `offsets`, `sizes`, and `validity` preserves all
+                // `ListViewArray` invariants and `is_zero_copy_to_list`.
+                let list = unsafe {
+                    ListViewArray::new_unchecked(elements, offsets, sizes, validity)
+                        .with_zero_copy_to_list(zctl)
+                }
+                .rebuild(ListViewRebuildMode::TrimElements, ctx)?;
                 let zctl = list.is_zero_copy_to_list();
                 let ListViewDataParts {
                     elements,
@@ -869,9 +891,9 @@ impl Executable for RecursiveCanonical {
                 Ok(RecursiveCanonical(Canonical::List(unsafe {
                     ListViewArray::new_unchecked(
                         elements.execute::<RecursiveCanonical>(ctx)?.0.into_array(),
-                        offsets.execute::<RecursiveCanonical>(ctx)?.0.into_array(),
-                        sizes.execute::<RecursiveCanonical>(ctx)?.0.into_array(),
-                        validity.execute(ctx)?,
+                        offsets.execute::<PrimitiveArray>(ctx)?.into_array(),
+                        sizes.execute::<PrimitiveArray>(ctx)?.into_array(),
+                        validity,
                     )
                     .with_zero_copy_to_list(zctl)
                 })))

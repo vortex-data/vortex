@@ -7,10 +7,9 @@
 //! This can add matches, so a zone that rules out the broader filter also rules out the original.
 //! Exact filtering still applies the parent mask.
 //!
-//! The child reader proves this with the field's own zone map. Releases up to 0.88.0 wrote zone
-//! maps beneath nullable structs over the stored values, so their null counts miss the struct's
-//! nulls. No file records whether a zone map excludes hidden values, so the mask must only be
-//! removed where showing a hidden value cannot remove a match.
+//! Releases up to 0.88.0 and legacy `vortex.stats` zone maps recorded stored values, and this
+//! reader does not yet check `ZonedMetadata::logical_stats`, so masks are only removed where
+//! showing a hidden value cannot drop a match.
 
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
@@ -24,7 +23,7 @@ use vortex_functions::dynamic::DynamicComparison;
 /// Removes masks for `parent_validity` where every original match is preserved.
 ///
 /// Each struct reader owns the mask for its own level.
-pub(super) fn unmask_pruning_filter(
+pub(in crate::layouts) fn unmask_pruning_filter(
     filter: BoundExpression,
     parent_validity: &BoundExpression,
 ) -> VortexResult<BoundExpression> {
@@ -112,7 +111,7 @@ fn unmaskable_children(
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::num::NonZeroU32;
     use std::sync::Arc;
 
     use async_trait::async_trait;
@@ -350,10 +349,9 @@ mod tests {
             let zoned = ZonedStrategy::new(
                 ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                 FlatLayoutStrategy::default(),
-                ZonedLayoutOptions {
-                    block_size: NonZeroUsize::new(CHUNK_ROWS).unwrap_or(NonZeroUsize::MIN),
-                    ..Default::default()
-                },
+                ZonedLayoutOptions::with_one_default_zone(
+                    NonZeroU32::new(u32::try_from(CHUNK_ROWS)?).unwrap_or(NonZeroU32::MIN),
+                ),
             );
             let strategy = TableStrategy::new(
                 Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())),

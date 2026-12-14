@@ -56,6 +56,9 @@ use vortex_onpair::onpair_compress;
 use vortex_session::VortexSession;
 use vortex_zstd::Zstd;
 
+#[path = "to_arrow/run_end.rs"]
+mod run_end;
+
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 

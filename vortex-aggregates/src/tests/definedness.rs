@@ -23,6 +23,7 @@ use vortex_array::aggregate_fn::fns::all_non_distinct::AllNonDistinct;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::DictArray;
@@ -211,6 +212,14 @@ fn non_nullable_batches(ctx: &mut ExecutionCtx) -> VortexResult<Vec<ArrayRef>> {
             buffer![100u64, 200, 300].into_array(),
         )
         .into_array(),
+        ConstantArray::new(
+            Scalar::extension::<TestU64Ext>(
+                PType::U64,
+                Scalar::primitive(100u64, Nullability::NonNullable),
+            ),
+            3,
+        )
+        .into_array(),
         FixedSizeListArray::try_new(
             buffer![1u8, 2, 3, 4].into_array(),
             2,
@@ -361,18 +370,30 @@ fn invalid_definedness_and_dtype_inputs() -> VortexResult<()> {
     assert!(DefinedBatch::try_new(&batch, &Definedness::new_true(2)).is_err());
     assert!(Definedness::try_new(Mask::new_true(2), Mask::new_true(3)).is_err());
 
-    // Non-nullable accumulator rejects undefined rows.
-    let mut acc = Sum
-        .bind(NumericalAggregateOpts::default())
-        .accumulator(batch.dtype())?;
+    // Non-nullable accumulators reject undefined rows, including through `ExtensionStoragePushdown`.
+    let ext_batch = ExtensionArray::new(
+        ExtDType::<TestU64Ext>::try_new(PType::U64, Nullability::NonNullable)?.erased(),
+        buffer![1u64, 2, 3].into_array(),
+    )
+    .into_array();
     let definedness = from_defined(Mask::from_iter([true, false, true]));
-    let err = acc
-        .accumulate_defined(&DefinedBatch::try_new(&batch, &definedness)?, &mut ctx)
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("Input DType mismatch"),
-        "unexpected error: {err}"
-    );
+    for (aggregate, input) in [
+        (Sum.bind(NumericalAggregateOpts::default()), &batch),
+        (
+            ExtensionStoragePushdown::new(MinMax, TestU64Ext)
+                .bind(NumericalAggregateOpts::default()),
+            &ext_batch,
+        ),
+    ] {
+        let mut acc = aggregate.accumulator(input.dtype())?;
+        let err = acc
+            .accumulate_defined(&DefinedBatch::try_new(input, &definedness)?, &mut ctx)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Input DType mismatch"),
+            "unexpected error for {aggregate}: {err}"
+        );
+    }
 
     // Nullable accumulator rejects mismatched nested nullability.
     let non_nullable_field = StructArray::from_fields(&[("a", buffer![1i32, 2].into_array())])?;
@@ -567,22 +588,33 @@ fn definedness_and_nullable_accumulators_preserve_dtypes() -> VortexResult<()> {
 #[test]
 fn uncompressed_size_ignores_definedness() -> VortexResult<()> {
     let mut ctx = ctx();
-    let size = UncompressedSizeInBytes.bind(EmptyOptions);
-    for batch in non_nullable_batches(&mut ctx)? {
-        let mut defined_acc = size.accumulator(batch.dtype())?;
-        defined_acc.accumulate_defined(
-            &DefinedBatch::try_new(
-                &batch,
-                &Definedness::try_new(
-                    Mask::from_iter((0..batch.len()).map(|i| i % 3 != 2)),
-                    Mask::from_iter((0..batch.len()).map(|i| i % 2 == 0)),
+    let batches = non_nullable_batches(&mut ctx)?;
+    for size in [
+        UncompressedSizeInBytes.bind(EmptyOptions),
+        ExtensionStoragePushdown::new(UncompressedSizeInBytes, TestU64Ext).bind(EmptyOptions),
+    ] {
+        let mut exercised = false;
+        for batch in &batches {
+            if size.return_dtype(batch.dtype()).is_none() {
+                continue;
+            }
+            let mut defined_acc = size.accumulator(batch.dtype())?;
+            defined_acc.accumulate_defined(
+                &DefinedBatch::try_new(
+                    batch,
+                    &Definedness::try_new(
+                        Mask::from_iter((0..batch.len()).map(|i| i % 3 != 2)),
+                        Mask::from_iter((0..batch.len()).map(|i| i % 2 == 0)),
+                    )?,
                 )?,
-            )?,
-            &mut ctx,
-        )?;
-        let mut stored = size.accumulator(batch.dtype())?;
-        stored.accumulate(&batch, &mut ctx)?;
-        assert_eq!(defined_acc.finish()?, stored.finish()?, "{}", batch.dtype());
+                &mut ctx,
+            )?;
+            let mut stored = size.accumulator(batch.dtype())?;
+            stored.accumulate(batch, &mut ctx)?;
+            assert_eq!(defined_acc.finish()?, stored.finish()?, "{}", batch.dtype());
+            exercised = true;
+        }
+        assert!(exercised, "missing a supported input for {size}");
     }
     Ok(())
 }

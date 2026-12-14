@@ -405,7 +405,9 @@ impl RunEndData {
             vortex_bail!("First run end {first_run_end} must be >= offset {offset}");
         }
 
-        let min_required_end = offset + length;
+        let min_required_end = offset
+            .checked_add(length)
+            .ok_or_else(|| vortex_err!("offset {offset} + length {length} overflowed usize"))?;
         if last_run_end < min_required_end {
             vortex_bail!("Last run end {last_run_end} must be >= offset+length {min_required_end}");
         }
@@ -1069,6 +1071,20 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("non-zero length provided for empty RunEndArray"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_try_new_rejects_offset_length_overflow() {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ends = buffer![u64::MAX].into_array();
+        let values = buffer![1i32].into_array();
+
+        let err =
+            RunEnd::try_new_offset_length(ends, values, usize::MAX - 5, 10, &mut ctx).unwrap_err();
+        assert!(
+            err.to_string().contains("overflowed usize"),
             "unexpected error: {err}"
         );
     }

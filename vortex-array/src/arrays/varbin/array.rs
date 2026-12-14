@@ -677,9 +677,9 @@ impl Array<VarBin> {
         validity: Validity,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
-        let len = offsets.len() - 1;
         let bytes = BufferHandle::new_host(bytes);
         VarBinData::validate(&offsets, &bytes, &dtype, &validity, ctx)?;
+        let len = offsets.len() - 1;
         let slots = VarBinData::make_slots(offsets, &validity, len);
         // SAFETY: validate ensures all invariants are met.
         let data = unsafe { VarBinData::new_unchecked_from_handle(bytes) };

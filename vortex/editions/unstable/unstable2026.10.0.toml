@@ -17,8 +17,12 @@ arrays = [
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",
+    "vortex.pivco",
 ]
-layouts = []
+layouts = [
+    "vortex.variant",
+    "vortex.zoned.v2",
+]
 dtypes = [
     "vortex.duration",
     "vortex.enum",
@@ -33,8 +37,12 @@ arrays = [
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",
+    "vortex.pivco",
 ]
-layouts = []
+layouts = [
+    "vortex.variant",
+    "vortex.zoned.v2",
+]
 dtypes = [
     "vortex.duration",
     "vortex.enum",

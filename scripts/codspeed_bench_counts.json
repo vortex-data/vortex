@@ -84,7 +84,8 @@
     "widen_decimal": 9
   },
   "vortex-arrow": {
-    "to_arrow": 137
+    "null_buffer": 2,
+    "to_arrow": 140
   },
   "vortex-buffer": {
     "allocation": 35,
@@ -147,6 +148,7 @@
     "rle_decode": 0
   },
   "vortex-file": {
+    "in_list_scan": 4,
     "split_collection": 3
   },
   "vortex-fsst": {
@@ -196,6 +198,9 @@
   "vortex-pco": {
     "pco_decode": 1,
     "scalar": 4
+  },
+  "vortex-pivco": {
+    "pivco": 4
   },
   "vortex-row": {
     "row_encode": 5

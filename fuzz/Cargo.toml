@@ -46,11 +46,9 @@ arrow-array = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
 flatbuffers = { workspace = true }
 itertools = { workspace = true }
-num-traits = { workspace = true }
 parquet-variant = { workspace = true, optional = true }
 parquet-variant-compute = { workspace = true, optional = true }
 rand = { workspace = true }
-strum = { workspace = true, features = ["derive"] }
 
 # Vortex core - no default features for WASM compatibility (files feature pulls in tokio)
 vortex = { path = "../vortex", default-features = false }
@@ -58,6 +56,7 @@ vortex-aggregates = { workspace = true }
 vortex-array = { workspace = true, features = ["arbitrary", "_test-harness"] }
 vortex-btrblocks = { workspace = true }
 vortex-buffer = { workspace = true }
+vortex-enum = { workspace = true }
 vortex-error = { workspace = true }
 vortex-expr = { workspace = true, features = ["arbitrary"] }
 vortex-io = { workspace = true, features = ["wasm-bindgen"] }

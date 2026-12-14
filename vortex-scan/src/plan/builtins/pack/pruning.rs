@@ -8,9 +8,8 @@
 //! by `s` can lower the stored minimum, making the proof harder to satisfy. When the stored
 //! minimum is still at least 10, the scan can skip the zone.
 //!
-//! Every zone map beneath a nullable struct must be treated as covering hidden values. Releases
-//! up to 0.88.0 wrote them over the stored values, so their null counts miss the struct's nulls,
-//! and no file records whether a zone map excludes hidden values.
+//! Zone maps beneath a nullable struct are treated as covering hidden values: releases up to
+//! 0.88.0 and legacy `vortex.stats` wrote stored stats, and `logical_stats` is not checked yet.
 
 use vortex_aggregates::all_non_nan::AllNonNan;
 use vortex_aggregates::bounded_max::BoundedMax;
