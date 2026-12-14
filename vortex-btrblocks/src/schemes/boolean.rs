@@ -560,7 +560,11 @@ mod tests {
             compressed.display_tree()
         );
         // Smaller than the values bitmap alone, even when we also store nulls.
-        assert!(compressed.nbytes() < 65_536 / 8, "{} B", compressed.nbytes());
+        assert!(
+            compressed.nbytes() < 65_536 / 8,
+            "{} B",
+            compressed.nbytes()
+        );
         assert_eq!(compressed.dtype(), input.dtype());
         assert_arrays_eq!(compressed, input, &mut ctx);
         Ok(())
