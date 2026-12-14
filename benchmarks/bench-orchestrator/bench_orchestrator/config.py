@@ -94,6 +94,7 @@ class Benchmark(Enum):
     GHARCHIVE = "gh-archive"
     JOB = "job"
     TSBS = "tsbs"
+    TSM_BENCH = "tsm-bench"
     POLARSIGNALS = "polarsignals"
     PUBLIC_BI = "public-bi"
     STATPOPGEN = "statpopgen"
