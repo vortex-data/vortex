@@ -314,6 +314,18 @@ impl ArrayBuilder for FixedSizeListBuilder {
         self.nulls.append_n_nulls(n);
     }
 
+    /// A non-nullable default fixed-size list holds `m` default elements, matching
+    /// [`Scalar::default_value`], so nullable elements default to null rather than to zero.
+    fn append_defaults(&mut self, n: usize) {
+        if self.dtype.is_nullable() {
+            self.append_nulls(n);
+        } else {
+            self.elements_builder
+                .append_defaults(n * self.list_size() as usize);
+            self.nulls.append_n_non_nulls(n);
+        }
+    }
+
     fn append_scalar(&mut self, scalar: &Scalar) -> VortexResult<()> {
         vortex_ensure_eq!(
             scalar.dtype(),

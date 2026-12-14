@@ -165,8 +165,10 @@ pub trait ArrayBuilder: Send {
 
     /// Appends n default values to the array.
     ///
-    /// If the array builder is nullable, then this has the behavior of `self.append_nulls(n)`.
-    /// If the array builder is non-nullable, then it has the behavior of `self.append_zeros(n)`.
+    /// Default values are determined by [`Scalar::default_value`]. If the array builder is
+    /// nullable, then this has the behavior of `self.append_nulls(n)`. If the array builder is
+    /// non-nullable, then it has the behavior of `self.append_zeros(n)`, except that builders of
+    /// nested types with fixed children append default children, which are null when nullable.
     fn append_defaults(&mut self, n: usize) {
         if self.dtype().is_nullable() {
             self.append_nulls(n);
