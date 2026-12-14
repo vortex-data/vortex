@@ -4,6 +4,7 @@
 use std::fs;
 
 use arrow_array::Array;
+use arrow_array::RecordBatchReader;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float64Type;
 use arrow_array::types::Int64Type;
