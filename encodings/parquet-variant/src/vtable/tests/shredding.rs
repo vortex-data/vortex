@@ -26,7 +26,9 @@ use vortex_array::dtype::PType;
 use vortex_array::field_path;
 use vortex_array::scalar::Scalar;
 use vortex_array::stream::ArrayStreamExt;
+use vortex_array::validity::Validity;
 use vortex_arrow::ArrowSessionExt;
+use vortex_buffer::BitBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -170,6 +172,64 @@ async fn inferred_schema_spans_input_chunks(
             &raw.execute_scalar(row, &mut ctx)?
         ));
     }
+    Ok(())
+}
+
+/// The two visible rows in the sample determine the schema. Values under null parents
+/// and the next visible row must not contribute fields, even across a chunk boundary.
+#[rstest]
+#[case::one_chunk(false)]
+#[case::cross_chunk(true)]
+#[tokio::test]
+async fn inferred_schema_skips_hidden_variant_rows(
+    parquet_variant_file_session: VortexResult<VortexSession>,
+    #[case] split: bool,
+) -> VortexResult<()> {
+    let session = parquet_variant_file_session?;
+    crate::initialize(&session);
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"hidden":"first"}"#,
+        r#"{"kind":"push"}"#,
+        r#"{"hidden":"second"}"#,
+        r#"{"tag":"post"}"#,
+        r#"{"late":"outside the sample"}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &session.arrow())?;
+    let validity = Validity::from(BitBuffer::from_iter([false, true, false, true, true]));
+    let event = VxStruct::try_new(["payload"].into(), [raw], 5, validity)?.into_array();
+    let table = VxStruct::from_fields(&[("event", event)])?.into_array();
+    let input = if split {
+        let chunks = [table.slice(0..2)?, table.slice(2..5)?];
+        ChunkedArray::try_new(chunks, table.dtype().clone())?.into_array()
+    } else {
+        table.clone()
+    };
+
+    let policy = InferredShredding::default().with_max_sampled_rows(2);
+    let mut bytes = ByteBufferMut::empty();
+    session
+        .write_options()
+        .with_strategy(
+            WriteStrategyBuilder::from_session(&session)
+                .with_variant_shredding(policy)
+                .build(),
+        )
+        .write(&mut bytes, input.to_array_stream())
+        .await?;
+    let file = session.open_options().open_buffer(bytes)?;
+    // The nullable event stores its validity before its payload.
+    let payload = &file.footer().layout().children()?[0].children()?[1];
+    let dtype = payload
+        .as_::<VariantLayoutEncoding>()
+        .load_shredded_dtype(file.segment_source().as_ref(), &session)
+        .await?;
+    let fields = dtype.as_struct_fields();
+    assert_eq!(fields.nfields(), 2);
+    assert!(fields.field("kind").is_some());
+    assert!(fields.field("tag").is_some());
+
+    let read = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(read, table, &mut session.create_execution_ctx());
     Ok(())
 }
 
@@ -487,12 +547,15 @@ async fn inferred_shredding_adapts_to_schema_drift(
     Ok(())
 }
 
-/// Resampling a stable single-chunk stream keeps the active `VariantLayout` run open when the
-/// inferred schema does not change.
+/// A refresh that spans chunks or ends at EOF still produces one layout for a stable schema.
 #[rstest]
+#[case::within_chunk(2)]
+#[case::cross_chunk(3)]
+#[case::short_at_eof(5)]
 #[tokio::test]
 async fn resample_keeps_single_run_when_schema_is_unchanged(
     parquet_variant_file_session: VortexResult<VortexSession>,
+    #[case] sample_rows: usize,
 ) -> VortexResult<()> {
     let session = parquet_variant_file_session?;
     crate::initialize(&session);
@@ -504,13 +567,14 @@ async fn resample_keeps_single_run_when_schema_is_unchanged(
         [
             make_chunk(&[r#"{"a":"x"}"#, r#"{"a":"y"}"#])?,
             make_chunk(&[r#"{"a":"z"}"#, r#"{"a":"w"}"#])?,
+            make_chunk(&[r#"{"a":"v"}"#, r#"{"a":"u"}"#])?,
         ],
         DType::Variant(Nullability::NonNullable),
     )?
     .into_array();
 
     let policy = InferredShredding::default()
-        .with_max_sampled_rows(2)
+        .with_max_sampled_rows(sample_rows)
         .with_resample_interval(2);
     let strategy = WriteStrategyBuilder::from_session(&session)
         .with_variant_shredding(policy)
@@ -524,6 +588,8 @@ async fn resample_keeps_single_run_when_schema_is_unchanged(
 
     let file = session.open_options().open_buffer(bytes)?;
     assert!(file.footer().layout().is::<VariantLayoutEncoding>());
+    let read = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(read, input, &mut session.create_execution_ctx());
     Ok(())
 }
 
