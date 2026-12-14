@@ -21,6 +21,7 @@ use vortex_array::validity::Validity;
 use vortex_buffer::BitBufferView;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
+use vortex_buffer::collect_bool_word;
 use vortex_buffer::simd_level;
 use vortex_compute::lane_kernels::for_each_mask_word;
 use vortex_compute::lane_kernels::low_bits_mask;
@@ -230,7 +231,8 @@ fn encode_chunks_simd<S: Simd, T: ALPMultiplier>(
     assert_eq!(encoded.len(), values.len());
     debug_assert!(mask.is_none_or(|m| m.len() == values.len()));
 
-    let initially_had_fill = fill_value.is_some();
+    // Only words before the first encodable value need to be filled after the loop.
+    let mut unfilled_prefix = 0;
 
     for (chunk_idx, chunk_values) in values.chunks(ENCODE_CHUNK_SIZE).enumerate() {
         let chunk_base = chunk_idx * ENCODE_CHUNK_SIZE;
@@ -239,92 +241,59 @@ fn encode_chunks_simd<S: Simd, T: ALPMultiplier>(
 
         let chunk_mask = mask.map(|m| m.slice(chunk_base..chunk_base + chunk_len));
         let chunk_out = &mut encoded[chunk_base..chunk_base + chunk_len];
-        let mut is_exc = [0u8; ENCODE_CHUNK_SIZE];
-        let flags = &mut is_exc[..chunk_len];
-        let mut chunk_patch_count = 0usize;
-        let lanes = chunk_out.iter_mut().zip(chunk_values).zip(flags.iter_mut());
-        match scale {
-            EncodeScale::Exponents(exp) => {
-                for ((out, &v), flag) in lanes {
-                    let enc = T::encode_single_unchecked(v, exp);
-                    out.write(enc);
-                    *flag = u8::from(!ALPFloat::is_eq(T::decode_single(enc, exp), v));
-                    chunk_patch_count += usize::from(*flag);
-                }
-            }
-            EncodeScale::Multiplier(m) => {
-                let inverse = T::inv_multiplier(m);
-                for ((out, &v), flag) in lanes {
-                    let (q, ok) = T::encode_multiplier_fast(v, m, inverse);
-                    out.write(q);
-                    *flag = u8::from(!ok);
-                    chunk_patch_count += usize::from(*flag);
-                }
-            }
-        }
-
-        // SAFETY: Both loops initialized every element of `chunk_out`.
-        let chunk_encoded: &mut [T::ALPInt] = unsafe {
-            std::slice::from_raw_parts_mut(chunk_out.as_mut_ptr().cast::<T::ALPInt>(), chunk_len)
-        };
-        if chunk_patch_count == 0 && chunk_mask.is_none() {
-            fill_value.get_or_insert(chunk_encoded[0]);
-            continue;
-        }
-
         let mut process_word = |valid_word: u64, word_start: usize, word_len: usize| {
-            let mut fail_bits = 0u64;
-            let word_flags = &is_exc[word_start..word_start + word_len];
-            let (blocks, rem) = word_flags.as_chunks::<8>();
-            for (block_idx, &bytes) in blocks.iter().enumerate() {
-                let mut flags = u64::from_le_bytes(bytes);
-                while flags != 0 {
-                    let lane = block_idx * 8 + flags.trailing_zeros() as usize / 8;
-                    fail_bits |= 1u64 << lane;
-                    flags &= flags - 1;
+            let word = word_start..word_start + word_len;
+            let inputs = &chunk_values[word.clone()];
+            let outputs = &mut chunk_out[word];
+            let fail_bits = match scale {
+                EncodeScale::Exponents(exp) => collect_bool_word(word_len, |i| {
+                    let q = T::encode_single_unchecked(inputs[i], exp);
+                    outputs[i].write(q);
+                    !ALPFloat::is_eq(T::decode_single(q, exp), inputs[i])
+                }),
+                EncodeScale::Multiplier(m) => {
+                    let inverse = m.recip();
+                    collect_bool_word(word_len, |i| {
+                        let (q, ok) = T::encode_multiplier_fast(inputs[i], m, inverse);
+                        outputs[i].write(q);
+                        !ok
+                    })
                 }
-            }
-            let rem_base = blocks.len() * 8;
-            for (offset, &flag) in rem.iter().enumerate() {
-                fail_bits |= u64::from(flag) << (rem_base + offset);
-            }
+            };
 
-            let mut valid_failures = fail_bits & valid_word;
-            // Multiplication by the reciprocal can round differently from exact division.
-            if let EncodeScale::Multiplier(m) = scale {
-                let mut retry = valid_failures;
-                while retry != 0 {
-                    let bit = retry.trailing_zeros() as usize;
-                    let i = word_start + bit;
-                    if let Some(q) = T::encode_multiplier(chunk_values[i], m) {
-                        chunk_encoded[i] = q;
-                        valid_failures &= !(1 << bit);
-                    }
-                    retry &= retry - 1;
-                }
-            }
-            if fill_value.is_none() {
-                let valid_successes = valid_word & !valid_failures;
-                if valid_successes != 0 {
-                    let ok_idx = word_start + valid_successes.trailing_zeros() as usize;
-                    fill_value = Some(chunk_encoded[ok_idx]);
-                }
-            }
-
-            let mut failures = valid_failures;
+            let mut failures = fail_bits & valid_word;
+            let mut patch_bits = failures;
             while failures != 0 {
                 let bit = failures.trailing_zeros() as usize;
-                let local_idx = word_start + bit;
-                patch_indices.push((chunk_base + local_idx) as u64);
-                patch_values.push(chunk_values[local_idx]);
                 failures &= failures - 1;
+                // Multiplying by the reciprocal can round differently from division.
+                if let EncodeScale::Multiplier(m) = scale
+                    && let Some(q) = T::encode_multiplier(inputs[bit], m)
+                {
+                    outputs[bit].write(q);
+                    patch_bits &= !(1 << bit);
+                    continue;
+                }
+                patch_indices.push((chunk_base + word_start + bit) as u64);
+                patch_values.push(inputs[bit]);
+            }
+
+            if fill_value.is_none() {
+                let valid_successes = valid_word & !patch_bits;
+                if valid_successes != 0 {
+                    let bit = valid_successes.trailing_zeros() as usize;
+                    // SAFETY: collect_bool_word initialized every lane, including this one.
+                    fill_value = Some(unsafe { outputs[bit].assume_init() });
+                } else {
+                    unfilled_prefix = chunk_base + word_start + word_len;
+                }
             }
 
             if let Some(fill) = fill_value {
-                let mut to_fill = (!valid_word & low_bits_mask(word_len)) | valid_failures;
+                let mut to_fill = (!valid_word & low_bits_mask(word_len)) | patch_bits;
                 while to_fill != 0 {
                     let bit = to_fill.trailing_zeros() as usize;
-                    chunk_encoded[word_start + bit] = fill;
+                    outputs[bit].write(fill);
                     to_fill &= to_fill - 1;
                 }
             }
@@ -339,22 +308,9 @@ fn encode_chunks_simd<S: Simd, T: ALPMultiplier>(
         }
     }
 
-    if !initially_had_fill {
+    if unfilled_prefix != 0 {
         let fill = fill_value.unwrap_or_else(T::ALPInt::zero);
-        for &idx in patch_indices.iter() {
-            #[expect(clippy::cast_possible_truncation)]
-            encoded[idx as usize].write(fill);
-        }
-        let Some(mask) = mask else { return };
-        for_each_mask_word(mask, |valid_word, word_start, word_len| {
-            let mut nulls = !valid_word & low_bits_mask(word_len);
-            while nulls != 0 {
-                let bit = nulls.trailing_zeros() as usize;
-                // SAFETY: `word_start + bit < encoded.len()`.
-                unsafe { encoded.get_unchecked_mut(word_start + bit).write(fill) };
-                nulls &= nulls - 1;
-            }
-        });
+        encoded[..unfilled_prefix].fill(MaybeUninit::new(fill));
     }
 }
 
