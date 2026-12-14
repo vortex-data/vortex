@@ -212,7 +212,7 @@ fn generate_cpu_parquet(path: &Path) -> anyhow::Result<()> {
         Ok(())
     });
     if result.is_err() {
-        let _ = child.kill();
+        drop(child.kill());
     }
     let status = child.wait()?;
     let rows = result?;
@@ -338,7 +338,9 @@ cpu,1451606410000000000,59,4,25,60,23,62,5,47,80,38
         assert_eq!(batches[0].num_rows(), 2);
         assert_eq!(batches[1].num_rows(), 1);
 
-        let time = batches[0].column(0).as_primitive::<TimestampMicrosecondType>();
+        let time = batches[0]
+            .column(0)
+            .as_primitive::<TimestampMicrosecondType>();
         assert_eq!(time.value(0), 1_451_606_400_000_000);
         let hostname = batches[0].column_by_name("hostname").context("hostname")?;
         assert_eq!(hostname.as_string::<i32>().value(1), "host_1");
