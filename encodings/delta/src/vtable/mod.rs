@@ -301,7 +301,14 @@ fn validate_parts(
         deltas.len()
     );
 
+    // The wire length is determined by the logical window. Reject extra whole blocks
+    // here so every valid array can be serialized without trimming its children.
     let num_blocks = deltas.len() / block_size;
+    vortex_ensure_eq!(
+        num_blocks,
+        (offset + len).div_ceil(block_size),
+        "DeltaArray has surplus physical blocks"
+    );
     let expected_bases = num_blocks
         .checked_mul(data.order() as usize)
         .and_then(|v| v.checked_mul(expected_lanes))

@@ -433,6 +433,26 @@ fn lazy_sliced_bitpacked_child_fuses() -> VortexResult<()> {
 }
 
 #[test]
+fn reject_surplus_physical_blocks() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = make_sequence(PType::U64, 2 * STRIP_SIZE, false);
+    let array = Delta::try_from_primitive_array(&values, 1, 1, &mut ctx)?;
+    let result = Delta::try_new(
+        array.bases().clone(),
+        array.deltas().clone(),
+        Validity::NonNullable,
+        0,
+        1,
+        1,
+        u32::try_from(array.lanes())?,
+        u32::try_from(array.strip_len())?,
+    );
+    let err = result.expect_err("one logical row cannot cover two physical blocks");
+    assert!(err.to_string().contains("surplus physical blocks"));
+    Ok(())
+}
+
+#[test]
 fn block_source_streaming_with_for_parent() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let source = make_sequence(PType::I32, 4500, true);
