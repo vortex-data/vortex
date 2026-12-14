@@ -16,6 +16,7 @@
 //!
 //! [paper]: https://ir.cwi.nl/pub/33334/33334.pdf
 
+use vortex_aggregates::min_max::MinMax;
 use vortex_aggregates::nan_count::NanCount;
 use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnVTable;
@@ -124,6 +125,11 @@ pub fn initialize(session: &VortexSession) {
         ALP.id(),
         Some(NanCount.id()),
         &compute::nan_count::ALPNanCountKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        ALP.id(),
+        Some(MinMax.id()),
+        &compute::min_max::ALPMinMaxKernel,
     );
 }
 

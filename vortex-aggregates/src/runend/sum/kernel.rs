@@ -130,7 +130,7 @@ fn sum_typed_runs<E: UnsignedPType, T: NativePType, A: NativePType + Into<PValue
     (sum, is_empty)
 }
 
-fn empty_partial(aggregate_fn: &AggregateFnRef, dtype: &DType) -> VortexResult<Scalar> {
+pub(crate) fn empty_partial(aggregate_fn: &AggregateFnRef, dtype: &DType) -> VortexResult<Scalar> {
     let sum_dtype = aggregate_fn
         .return_dtype(dtype)
         .vortex_expect("The primitive sum kernel accepts only supported dtypes");
@@ -139,7 +139,7 @@ fn empty_partial(aggregate_fn: &AggregateFnRef, dtype: &DType) -> VortexResult<S
 }
 
 /// Wrap the sum in the aggregate's partial representation without finalizing empty inputs.
-fn partial_scalar(
+pub(crate) fn partial_scalar(
     aggregate_fn: &AggregateFnRef,
     sum: Scalar,
     is_empty: bool,

@@ -26,6 +26,7 @@ pub(crate) mod classes;
 #[cfg(feature = "tui")]
 mod cli;
 mod compress;
+mod compute;
 mod dataset;
 pub(crate) mod dtype;
 mod error;
@@ -193,6 +194,7 @@ fn _lib(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     #[cfg(feature = "tui")]
     cli::init(py, m)?;
     compress::init(py, m)?;
+    compute::init(py, m)?;
     dataset::init(py, m)?;
     dtype::init(py, m)?;
     expr::init(py, m)?;

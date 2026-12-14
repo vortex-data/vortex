@@ -6,3 +6,4 @@
 pub(crate) mod is_constant;
 pub(crate) mod is_sorted;
 pub(crate) mod min_max;
+pub(crate) mod sum;

@@ -14,8 +14,13 @@
 
 mod kernel;
 pub(crate) use kernel::RunEndSumKernel;
+pub(crate) use kernel::empty_partial;
+pub(crate) use kernel::partial_scalar;
 
 mod runs;
+pub(crate) use runs::add_float_run;
+pub(crate) use runs::add_signed_run;
+pub(crate) use runs::add_unsigned_run;
 
 #[cfg(test)]
 mod tests;

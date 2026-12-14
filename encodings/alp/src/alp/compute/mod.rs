@@ -6,6 +6,7 @@ mod cast;
 mod compare;
 mod filter;
 mod mask;
+pub(crate) mod min_max;
 pub(crate) mod nan_count;
 mod predicate;
 #[cfg(test)]
