@@ -272,6 +272,7 @@ fn constant_fixed_size_list_of_fixed_size_binary_detaches_input_buffer() -> Vort
         input_buf,
         u32::try_from(elem_bytes)?,
         Validity::NonNullable,
+        rows * width,
     )?
     .into_array();
     let array =
