@@ -406,10 +406,10 @@ fn unified_pow2_and_explicit_all_int_widths_and_wire_roundtrip() -> VortexResult
         .collect();
     let prim_geom = PrimitiveArray::new(Buffer::from(geom_u32), Validity::NonNullable);
     let mask_all = vortex_mask::Mask::new_true(n);
-    let u32_est = estimate_int_binned_bpv(prim_geom.as_view(), &mask_all)
+    let u32_est = estimate_int_binned_bpv(prim_geom.as_view(), &mask_all, f64::INFINITY)
         .expect("u32 estimate should succeed");
     assert_eq!(u32_est.strategy, BinnedIntStrategy::Pow2);
-    let i16_est = estimate_int_binned_bpv(prim_i16.as_view(), &mask_all)
+    let i16_est = estimate_int_binned_bpv(prim_i16.as_view(), &mask_all, f64::INFINITY)
         .expect("i16 estimate should succeed");
     assert_eq!(i16_est.strategy, BinnedIntStrategy::Explicit);
 

@@ -55,10 +55,15 @@ impl Scheme for BinnedFloatScheme {
     fn expected_compression_ratio(
         &self,
         data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
+        compress_ctx: CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
-        if data.array_len() < MIN_BINNED_LEN {
+        // Skip subsamples, such as a child of a parent scheme's sample trial. A subsample is too
+        // small for the bin table and per-block overhead to amortize as they do on the whole
+        // array, so binned wins children there that it loses in the real encode. That inflates
+        // the parent's estimate and picks the wrong parent, and the DP estimate is the most
+        // expensive part of the selection.
+        if compress_ctx.is_sample() || data.array_len() < MIN_BINNED_LEN {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         }
         let ptype = data.array_as_primitive().ptype();
@@ -74,10 +79,20 @@ impl Scheme for BinnedFloatScheme {
                 let prim = data.array_as_primitive();
                 let full_width = prim.ptype().bit_width() as f64;
                 let validity = prim.validity()?;
+                let validity_bpv = if matches!(validity, Validity::Array(_)) {
+                    1.0
+                } else {
+                    0.0
+                };
+                let max_bpv = max_useful_bpv(full_width, validity_bpv, best_so_far);
                 let mask = validity.execute_mask(prim.len(), exec_ctx)?;
                 let est_bpv = match prim.ptype() {
-                    PType::F64 => estimate_learned_f64_bpv(prim.as_slice::<f64>(), &mask),
-                    PType::F32 => estimate_learned_f32_bpv(prim.as_slice::<f32>(), &mask),
+                    PType::F64 => {
+                        estimate_learned_f64_bpv(prim.as_slice::<f64>(), &mask, max_bpv)
+                    }
+                    PType::F32 => {
+                        estimate_learned_f32_bpv(prim.as_slice::<f32>(), &mask, max_bpv)
+                    }
                     _ => None,
                 };
                 let Some(bpv) = est_bpv else {
@@ -86,11 +101,6 @@ impl Scheme for BinnedFloatScheme {
                 if bpv >= full_width * 0.85 {
                     return Ok(EstimateVerdict::Skip);
                 }
-                let validity_bpv = if matches!(validity, Validity::Array(_)) {
-                    1.0
-                } else {
-                    0.0
-                };
                 let ratio = (full_width + validity_bpv)
                     / (bpv + validity_bpv).max(MIN_RATIO_DENOMINATOR_BPV);
                 if best_so_far
@@ -120,5 +130,21 @@ impl Scheme for BinnedFloatScheme {
                 .vortex_expect("compressing validity keeps a primitive leaf primitive");
             Ok(Binned::encode(prim, exec_ctx)?.into_array())
         })
+    }
+}
+
+/// The highest estimated bits per value, excluding validity, at which binned can still pass the
+/// checks in [`BinnedFloatScheme::expected_compression_ratio`]: below 85% of the full width, and
+/// at least one bit and 15% below `best_so_far`.
+///
+/// The estimator stops before its DP when the sample's entropy is already above this.
+fn max_useful_bpv(full_width: f64, validity_bpv: f64, best_so_far: Option<EstimateScore>) -> f64 {
+    let max_bpv = full_width * 0.85;
+    match best_so_far.and_then(EstimateScore::finite_ratio) {
+        Some(best) => {
+            let best_bpv = (full_width + validity_bpv) / best;
+            max_bpv.min((best_bpv - 1.0).min(best_bpv * 0.85) - validity_bpv)
+        }
+        None => max_bpv,
     }
 }

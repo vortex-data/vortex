@@ -647,8 +647,28 @@ pub(crate) fn encode_u64_learned(
     }
 }
 
+/// Order-0 entropy, in bits per value, of the values in `sample`.
+///
+/// A prefix code over bins plus each value's offset within its bin cannot average fewer bits than
+/// this, so it is a lower bound for the estimators below that costs a sort rather than the DP.
+fn sample_entropy_bpv(sample: &[u64]) -> f64 {
+    let mut sorted = sample.to_vec();
+    sorted.sort_unstable();
+    let n = sorted.len() as f64;
+    sorted
+        .chunk_by(|a, b| a == b)
+        .map(|run| {
+            let p = run.len() as f64 / n;
+            -p * p.log2()
+        })
+        .sum()
+}
+
 /// Fast estimated bits-per-value for `BinTable::Explicit` on an `f64` sample.
-pub fn estimate_learned_f64_bpv(vals: &[f64], mask: &Mask) -> Option<f64> {
+///
+/// Returns `None` without running the DP when the sample's entropy shows that the estimate would
+/// exceed `max_bpv`.
+pub fn estimate_learned_f64_bpv(vals: &[f64], mask: &Mask, max_bpv: f64) -> Option<f64> {
     let n = vals.len();
     if n < 256 || matches!(mask, Mask::AllFalse(_)) {
         return None;
@@ -693,6 +713,9 @@ pub fn estimate_learned_f64_bpv(vals: &[f64], mask: &Mask) -> Option<f64> {
     if mn == mx {
         return Some(0.1);
     }
+    if sample_entropy_bpv(&sample) > max_bpv {
+        return None;
+    }
     let sn = sample.len();
     let (lowers, ebits) = learn_bins_dp(&mut sample, n, mn, mx);
     let num_bins = lowers.len();
@@ -730,7 +753,10 @@ pub fn estimate_learned_f64_bpv(vals: &[f64], mask: &Mask) -> Option<f64> {
 }
 
 /// Fast estimated bits-per-value for `BinTable::Explicit` on an `f32` sample.
-pub fn estimate_learned_f32_bpv(vals: &[f32], mask: &Mask) -> Option<f64> {
+///
+/// Returns `None` without running the DP when the sample's entropy shows that the estimate would
+/// exceed `max_bpv`.
+pub fn estimate_learned_f32_bpv(vals: &[f32], mask: &Mask, max_bpv: f64) -> Option<f64> {
     let n = vals.len();
     if n < 256 || matches!(mask, Mask::AllFalse(_)) {
         return None;
@@ -770,6 +796,9 @@ pub fn estimate_learned_f32_bpv(vals: &[f32], mask: &Mask) -> Option<f64> {
     }
     if mn == mx {
         return Some(0.1);
+    }
+    if sample_entropy_bpv(&sample) > max_bpv {
+        return None;
     }
     let sn = sample.len();
     let (lowers, ebits) = learn_bins_dp(&mut sample, n, mn, mx);
@@ -820,9 +849,13 @@ pub struct IntBinnedEstimate {
 
 /// Evaluates both `Pow2` (when `min >= 0`) and DP-learned `Explicit` bin tables on a sampled
 /// integer array, returning the winning [`BinnedIntStrategy`] and its estimated bits per value.
+///
+/// Returns `None` without evaluating either table when the sample's entropy shows that the
+/// estimate would exceed `max_bpv`.
 pub fn estimate_int_binned_bpv(
     prim: vortex_array::ArrayView<'_, vortex_array::arrays::Primitive>,
     mask: &Mask,
+    max_bpv: f64,
 ) -> Option<IntBinnedEstimate> {
     let n = prim.len();
     if n == 0 || matches!(mask, Mask::AllFalse(_)) {
@@ -979,6 +1012,9 @@ pub fn estimate_int_binned_bpv(
     let m = sn as f64;
     let num_blocks = n.div_ceil(DEFAULT_BINNED_BLOCK_SIZE);
     let block_overhead_bpv = ((num_blocks * 16 + 32) * 8) as f64 / (n as f64);
+    if sample_entropy_bpv(&sample_ordered) + block_overhead_bpv > max_bpv {
+        return None;
+    }
 
     // 1. Evaluate implicit Pow2 table when every sampled value is non-negative.
     let pow2_bpv = if all_nonneg {
