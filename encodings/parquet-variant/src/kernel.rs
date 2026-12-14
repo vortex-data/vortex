@@ -218,10 +218,22 @@ impl ExecuteParentKernel<ParquetVariant> for VariantGetKernel {
             return Ok(Some(extracted));
         }
 
+        let session = ctx.session().clone();
+        let arrow = session.arrow();
+        let as_type = to_arrow_as_type(parent.options.dtype(), &arrow)?;
+
+        // An ordered dictionary field omits the enum variants. Arrow builds the dictionary from
+        // the extracted values, so it can omit or reorder variants even in a nested field.
+        if let Some(field) = &as_type
+            && !arrow
+                .from_arrow_field(field)
+                .is_ok_and(|dtype| &dtype == parent.dtype())
+        {
+            return Ok(None);
+        }
+
         let arrow_variant = array.to_arrow(&ArrowExportOptions::default(), ctx)?;
         let arrow_input: ArrowArrayRef = Arc::new(arrow_variant.into_inner());
-        let session = ctx.session().clone();
-        let as_type = to_arrow_as_type(parent.options.dtype(), &session.arrow())?;
         let get_options =
             GetOptions::new_with_path(to_parquet_variant_path(parent.options.path())?)
                 .with_as_type(as_type.clone());
@@ -229,17 +241,14 @@ impl ExecuteParentKernel<ParquetVariant> for VariantGetKernel {
         let arrow_output = null_if_decimal_overflows(arrow_variant_get(&arrow_input, get_options)?);
         let output = if parent.options.dtype().is_none_or(DType::is_variant) {
             let arrow_variant_output = ArrowVariantArray::try_new(arrow_output.as_ref())?;
-            ParquetVariant::from_arrow_variant_nullable(
-                &arrow_variant_output,
-                &ctx.session().arrow(),
-            )?
+            ParquetVariant::from_arrow_variant_nullable(&arrow_variant_output, &arrow)?
         } else {
             // Import through the same `as_type` field the cast targeted, so an extension target
             // dtype comes back as that extension rather than as its bare storage type.
             let as_type = as_type.ok_or_else(|| {
                 vortex_err!("a non-variant target dtype must produce an as_type field")
             })?;
-            session.arrow().from_arrow_array(arrow_output, &as_type)?
+            arrow.from_arrow_array(arrow_output, &as_type)?
         };
 
         vortex_ensure_eq!(
@@ -557,6 +566,7 @@ mod tests {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::Constant;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray as VortexStructArray;
@@ -578,11 +588,15 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::dtype::extension::ExtDType;
     use vortex_array::expr::BoundExpression;
     use vortex_array::optimizer::ArrayOptimizer;
+    use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_arrow::ArrowSessionExt;
     use vortex_arrow::ExecuteArrowExt;
+    use vortex_enum::Enum;
+    use vortex_enum::EnumMetadata;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
@@ -618,7 +632,6 @@ mod tests {
     fn to_arrow_as_type_keeps_extension_metadata() -> VortexResult<()> {
         use arrow_schema::extension::ExtensionType;
         use arrow_schema::extension::Uuid as ArrowUuid;
-        use vortex_array::dtype::extension::ExtDType;
         use vortex_uuid::Uuid;
         use vortex_uuid::UuidMetadata;
 
@@ -933,6 +946,43 @@ mod tests {
         );
         let mut ctx = SESSION.create_execution_ctx();
         assert_arrays_eq!(result, PrimitiveArray::from_option_iter(expected), &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_variant_get_preserves_enum_variants() -> VortexResult<()> {
+        let array = make_unshredded_json_array(vec![
+            Some(r#"{"kind":"b"}"#), // The second variant appears first.
+            Some(r#"{"kind":"a"}"#), // The third variant never appears.
+        ])?;
+
+        let metadata = EnumMetadata::try_new(["a", "b", "c"])?;
+        let dtype = ExtDType::<Enum>::try_new(metadata, Nullability::Nullable)?;
+        let requested = VortexDType::Extension(dtype.erased());
+
+        // Casting a string to an enum fails even when the string names a variant.
+        let result = execute_variant_get(array, "$.kind", Some(requested.clone()))?;
+        let expected = ConstantArray::new(Scalar::null(requested), 2);
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_variant_get_missing_struct_with_required_enum_field() -> VortexResult<()> {
+        let array = make_unshredded_json_array(vec![Some(r#"{"other":1}"#)])?;
+
+        let metadata = EnumMetadata::try_new(["a"])?;
+        let dtype = ExtDType::<Enum>::try_new(metadata, Nullability::NonNullable)?;
+        let requested = VortexDType::struct_(
+            [("kind", VortexDType::Extension(dtype.erased()))],
+            Nullability::Nullable,
+        );
+
+        let result = execute_variant_get(array, "$.missing", Some(requested.clone()))?;
+        let expected = ConstantArray::new(Scalar::null(requested), 1);
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+
         Ok(())
     }
 
