@@ -432,7 +432,9 @@ mod test {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::DictArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::RunEnd;
     use vortex_array::arrays::extension::ExtensionArrayExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::validity::Validity;
@@ -583,6 +585,42 @@ mod test {
             &mut ctx,
         )?;
         assert_arrays_eq!(decoded, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::direct(false)]
+    #[case::dictionary(true)]
+    fn decode_sliced_second_runs(#[case] dictionary: bool) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = if dictionary {
+            buffer![1u8, 0, 1].into_array()
+        } else {
+            buffer![7u16, 13, 7].into_array()
+        };
+        let runs = RunEnd::try_new(buffer![4u32, 7, 11].into_array(), values, &mut ctx)?;
+        let seconds = runs.into_array().slice(2..9)?;
+        let seconds = if dictionary {
+            DictArray::try_new(seconds, buffer![13u16, 7].into_array())?.into_array()
+        } else {
+            seconds
+        };
+        let expected = PrimitiveArray::from_iter(
+            [7i64, 7, 13, 13, 13, 7, 7].map(|s| (86_400 + s) * 1_000_000 + 123),
+        );
+        let timestamp = TemporalArray::new_timestamp(
+            expected.clone().into_array(),
+            TimeUnit::Microseconds,
+            Some("UTC".into()),
+        );
+        let parts = DateTimeParts::try_new(
+            timestamp.dtype().clone(),
+            ConstantArray::new(1u16, 7).into_array(),
+            seconds,
+            ConstantArray::new(123u32, 7).into_array(),
+        )?;
+        let actual = execute_storage(parts.into_array(), &mut ctx)?;
+        assert_arrays_eq!(actual, expected, &mut ctx);
         Ok(())
     }
 

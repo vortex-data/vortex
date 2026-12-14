@@ -19,7 +19,17 @@ use vortex_array::ExecutionCtx;
 use vortex_array::ExecutionResult;
 use vortex_array::IntoArray;
 use vortex_array::array_slots;
+use vortex_array::arrays::Dict;
+use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::Primitive;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::RunEnd;
+use vortex_array::arrays::Slice;
+use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::runend::RunEndArrayExt;
+use vortex_array::arrays::runend::RunEndArraySlotsExt;
+use vortex_array::arrays::runend::execute_runs;
+use vortex_array::arrays::slice::SliceArraySlotsExt;
 use vortex_array::block::BlockOp;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -142,6 +152,9 @@ impl VTable for DateTimeParts {
             if array.seconds().as_constant().is_some() {
                 require_spine!(array, array.subseconds(), DateTimePartsSlots::SUBSECONDS => AnyColumnar)
             } else if array.subseconds().as_constant().is_some() {
+                if let Some(result) = decode_seconds_runs(&array, ctx)? {
+                    return Ok(ExecutionResult::done(result));
+                }
                 require_spine!(array, array.seconds(), DateTimePartsSlots::SECONDS => AnyColumnar)
             } else {
                 array
@@ -201,6 +214,53 @@ impl VTable for DateTimeParts {
             _ => None,
         })
     }
+}
+
+/// For a single day with a fixed fractional second, reconstruct one timestamp per
+/// run before expanding repeated seconds. Slicing a scan batch can split both end runs.
+fn decode_seconds_runs(
+    array: &DateTimePartsArray,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let seconds = array.seconds();
+    let dict = seconds.as_opt::<Dict>();
+    let codes = dict.map_or(seconds, |dict| dict.codes());
+    let child = codes.as_opt::<Slice>().map_or(codes, |slice| slice.child());
+    if !child.is::<RunEnd>() {
+        return Ok(None);
+    }
+    let encoded = execute_runs(codes.clone(), ctx)?;
+    let Some(runs) = encoded.as_opt::<RunEnd>() else {
+        return Ok(None);
+    };
+    let n = runs.values().len();
+    if n >= array.len() {
+        return Ok(None);
+    }
+    let seconds = match dict {
+        Some(dict) => dict.values().take(runs.values().clone())?,
+        None => runs.values().clone(),
+    };
+    let parts = DateTimePartsParts {
+        days: array
+            .days()
+            .slice(0..n)?
+            .execute::<PrimitiveArray>(ctx)?
+            .into_array(),
+        seconds,
+        subseconds: array.subseconds().slice(0..n)?,
+    };
+    let times = decode_to_temporal(parts, array.dtype(), ctx)?;
+    let storage = RunEnd::try_new_offset_length(
+        runs.ends().clone(),
+        times.temporal_values().clone(),
+        runs.offset(),
+        runs.len(),
+        ctx,
+    )?;
+    Ok(Some(
+        ExtensionArray::try_new(times.ext_dtype(), storage.into_array())?.into_array(),
+    ))
 }
 
 #[array_slots(DateTimeParts)]
