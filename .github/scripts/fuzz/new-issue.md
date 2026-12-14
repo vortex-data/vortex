@@ -1,5 +1,10 @@
 {% set corruption = target == "file_corruption" %}
-Target crashed in [`{{ commit[:10] }}`]({{ repo }}/commit/{{ commit }})
+{% if hegel %}
+Property test failed
+{%- else %}
+Target crashed
+{%- endif %}
+ in [`{{ commit[:10] }}`]({{ repo }}/commit/{{ commit }})
 {%- if branch != "develop" %}
  on [{{ branch }}]({{ repo }}/tree/{{ branch }})
 {%- endif %}
@@ -29,6 +34,12 @@ Target crashed in [`{{ commit[:10] }}`]({{ repo }}/commit/{{ commit }})
 Reproduce:
 
 ```bash
+{% if hegel %}
+gh run download {{ run }} --repo {{ slug }} \
+  --pattern 'hegel-db-*' --merge-multiple --dir hegel-db
+HEGEL_DATABASE=$PWD/hegel-db cargo nextest run --all-features \
+  -p {{ target.split("::")[0] }} '{{ crash.file }}'
+{% else %}
 gh run download {{ run }} --repo {{ slug }} \
   --name {{ name }}-crash-artifacts --dir fuzz-artifacts
 {% if corruption %}
@@ -43,6 +54,7 @@ RUST_BACKTRACE=1 cargo +nightly fuzz run -D --sanitizer=none \
   --corruption-files=fuzz/corruption_files \
 {% endif %}
   -rss_limit_mb={{ rss_limit_mb }}
+{% endif %}
 ```
 
 <!-- fuzz {{ meta }} -->

@@ -6,13 +6,16 @@ import json
 import os
 import re
 import subprocess
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from xml.etree import ElementTree
 
 from jinja2 import Environment
 
 REPO = os.environ["GH_REPO"]
-TARGET = os.environ["FUZZ_TARGET"]
+TARGET = os.environ.get("FUZZ_TARGET")
+LABEL = "fuzzer" if TARGET else "hegel-bug"
 SKIPPED_PATHS = ("/", "vortex-error/", "vortex-buffer/")
 FRAME = re.compile(
     r"^\s+\d+: (?P<rust>.+)\n\s+at \./(?P<rust_path>[^:\n]+):(?P<rust_line>\d+)"
@@ -96,6 +99,32 @@ def read_crash(log: str, file: str) -> dict[str, str] | None:
     }
 
 
+def read_crashes() -> Iterator[dict[str, str]]:
+    for log in sorted(Path("logs/fuzz_repro").glob("*.log")):
+        crash = read_crash(log.read_text(errors="replace"), log.stem)
+        if crash is not None:
+            yield crash
+
+
+def read_failures() -> Iterator[dict[str, str]]:
+    for report in sorted(Path("logs").glob("*/junit.xml")):
+        for case in ElementTree.parse(report).iter("testcase"):
+            failure = case.find("failure")
+            if failure is None:
+                continue
+            package, test = case.get("classname"), case.get("name")
+            log = case.findtext("system-err") or failure.get("message") or ""
+            panic = PANIC.search(log)
+            yield {
+                "file": test,
+                "key": f"{package}:{test}",
+                "location": panic[1] if panic else package,
+                "title": test,
+                "target": package,
+                "message": log.strip()[-MESSAGE_LIMIT:],
+            }
+
+
 def read_meta(body: str) -> dict | None:
     found = META.findall(body or "")
     return json.loads(found[-1]) if found else None
@@ -134,14 +163,15 @@ def fix_attempt_due(existing: list[dict]) -> bool:
 
 
 def render(crash: dict[str, str]) -> str:
-    artifact = os.environ["ARTIFACT_URL"].split("/")
+    target = crash.get("target", TARGET)
     meta = {
         "key": crash["key"],
-        "target": TARGET,
+        "target": target,
         "file": crash["file"],
-        "run": int(artifact[7]),
-        "artifact": int(artifact[9]),
+        "run": int(os.environ["GITHUB_RUN_ID"]),
     }
+    if TARGET:
+        meta["artifact"] = int(os.environ["ARTIFACT_URL"].split("/")[9])
     template = Path(__file__).with_name("new-issue.md").read_text()
     environment = Environment(keep_trailing_newline=True, trim_blocks=True, lstrip_blocks=True)
     return environment.from_string(template).render(
@@ -150,7 +180,8 @@ def render(crash: dict[str, str]) -> str:
         repo=f"https://github.com/{REPO}",
         slug=REPO,
         run=meta["run"],
-        target=TARGET,
+        target=target,
+        hegel=not TARGET,
         name=os.environ.get("FUZZ_NAME") or TARGET,
         branch=os.environ["BRANCH"],
         commit=os.environ["COMMIT"],
@@ -161,14 +192,15 @@ def render(crash: dict[str, str]) -> str:
 def create_issue(crash: dict[str, str]) -> int:
     body = Path("issue-body.md")
     body.write_text(render(crash))
-    title = f"Fuzzing Crash: {crash['title']} in {TARGET}"
-    url = gh(f"issue create -l bug,fuzzer -F {body} -t", title)
+    kind = "Fuzzing Crash" if TARGET else "Hegel Failure"
+    title = f"{kind}: {crash['title']} in {crash.get('target', TARGET)}"
+    url = gh(f"issue create -l bug,{LABEL} -F {body} -t", title)
     print(f"Created {url.strip()}")
     return int(url.strip().rstrip("/").split("/")[-1])
 
 
 def main() -> int:
-    listed = gh("issue list -l fuzzer -s open -L 500 --json number,body")
+    listed = gh(f"issue list -l {LABEL} -s open -L 500 --json number,body")
     issues: dict[str, int] = {}
     for issue in json.loads(listed):
         meta = read_meta(issue["body"])
@@ -177,10 +209,7 @@ def main() -> int:
 
     status = 0
     fix_issue = None
-    for log in sorted(Path("logs/fuzz_repro").glob("*.log")):
-        crash = read_crash(log.read_text(errors="replace"), log.stem)
-        if crash is None:
-            continue
+    for crash in read_crashes() if TARGET else read_failures():
         try:
             issue = issues.get(crash["key"])
             if issue is None:
@@ -191,7 +220,8 @@ def main() -> int:
                 count_recurrence(issue, existing)
                 due = fix_attempt_due(existing)
         except subprocess.CalledProcessError as error:
-            print(f"::warning::Failed to report {log.stem}: {error.stderr}")
+            warning = f"::warning::Failed to report {crash['file']}"
+            print(f"{warning}: {error.stderr}")
             status = 1
             continue
         if due and fix_issue is None:

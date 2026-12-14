@@ -1,22 +1,6 @@
-# Nightly Hegel property tests: many more cases than pull requests run, with fresh random seeds.
-#
-# Every property test uses `#[vortex_hegel::test]`, which multiplies its `test_cases` by
-# `VORTEX_HEGEL_SCALE`. This workflow sets the scale and runs each test of the crates that use the
-# macro once, split across shards with `--partition`, so no test runs twice in one night.
-#
-# On CI, hegeltest's `ci` profile fixes each test's seed and disables its example database.
-# `HEGEL_DERANDOMIZE=false` gives every test process a random seed, so the cases differ between
-# nights, and `HEGEL_DATABASE` turns the database back on.
-#
-# hegeltest saves each failing example to the database and replays saved examples before
-# generating new ones. Passing examples are not saved. The cache below carries each shard's
-# database from one run to the next, and `--partition hash:` keeps a test on the same shard, so a
-# failure found one night is retried first every night until it is fixed.
-
 name: Hegel Nightly
 
 on:
-  # A short run checks changes to this workflow and the macro.
   pull_request:
     paths:
       - .github/workflows/hegel-nightly.yml
@@ -24,13 +8,6 @@ on:
       - vortex-hegel/**
   schedule:
     - cron: "17 3 * * *"
-  workflow_dispatch:
-    inputs:
-      scale:
-        description: "Multiply each Hegel test's test_cases by this"
-        required: false
-        type: number
-        default: 50
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -48,13 +25,16 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     runs-on: >-
-      ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=arm64-ci-test/image=ubuntu26-full-arm64-pre-v2/extras=s3-cache/tag=hegel-nightly-{1}', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'), matrix.shard)
-          || 'ubuntu-24.04-arm' }}
+      ${{ github.repository == 'vortex-data/vortex' && format(
+            'runs-on={0}/region={1}/{2}/extras=s3-cache/tag=hegel-nightly-{3}',
+            github.run_id, vars.CI_REGION || 'us-east-1',
+            'runner=arm64-ci-test/image=ubuntu26-full-arm64-pre-v2',
+            matrix.shard
+          ) || 'ubuntu-24.04-arm' }}
     env:
-      VORTEX_HEGEL_SCALE: ${{ github.event_name == 'pull_request' && 2 || inputs.scale || 50 }}
+      VORTEX_HEGEL_SCALE: ${{ github.event_name == 'pull_request' && 2 || 500 }}
       HEGEL_DERANDOMIZE: "false"
-      # One database for every crate: hegeltest keys each test by its module path.
+      # One database for every crate
       HEGEL_DATABASE: ${{ github.workspace }}/.hegel/nightly
     steps:
       - parallel:
@@ -83,10 +63,10 @@ jobs:
             | tail -n +2 | awk '{printf "-p %s ", $1}')
           echo "HEGEL_PACKAGES=$packages" >> "$GITHUB_ENV"
       - name: Build tests
-        run: cargo nextest run --cargo-profile ci --locked --all-features $HEGEL_PACKAGES --no-run
+        run: cargo nextest run --cargo-profile bench_assert --locked --all-features $HEGEL_PACKAGES --no-run
       - name: Run tests with VORTEX_HEGEL_SCALE=${{ env.VORTEX_HEGEL_SCALE }}
         run: |
-          cargo nextest run --cargo-profile ci --locked --all-features \
+          cargo nextest run --cargo-profile bench_assert --locked --all-features \
             $HEGEL_PACKAGES --profile hegel-nightly --partition "hash:${{ matrix.shard }}/4" --no-fail-fast
       - name: Keep the cache in step with the database
         if: always()
@@ -107,3 +87,38 @@ jobs:
           path: ${{ env.HEGEL_DATABASE }}
           include-hidden-files: true
           if-no-files-found: ignore
+      - name: Upload test report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: hegel-junit-${{ matrix.shard }}
+          path: target/nextest/hegel-nightly/junit.xml
+          if-no-files-found: ignore
+
+  report:
+    name: "Report Hegel failures"
+    needs: hegel
+    if: failure() && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          pattern: hegel-junit-*
+          path: ./logs
+      - name: Create or count issues
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          pip install --quiet jinja2
+          gh label create hegel-bug --color d4c5f9 \
+            --description "Issues detected by nightly Hegel run" \
+            2> /dev/null || true
+          .github/scripts/fuzz/report.py
