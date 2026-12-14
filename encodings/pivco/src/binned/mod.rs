@@ -868,6 +868,12 @@ fn decode_generic(
     )
 }
 
+fn nonnegative(x: impl TryInto<u64> + Copy + Display) -> VortexResult<u64> {
+    x.try_into().map_err(|_| {
+        vortex_err!("Binned::encode_pow2 requires non-negative signed integers, got {x}")
+    })
+}
+
 impl Binned {
     /// Constructs a validated [`BinnedArray`].
     pub fn try_new(
@@ -946,56 +952,29 @@ impl Binned {
         let mask = validity.execute_mask(len, ctx)?;
         let all_valid = mask.all_true();
 
-        let mut ordered = Vec::with_capacity(len);
-        let mut max_val = 0u64;
-        if len > 0 && !matches!(mask, vortex_mask::Mask::AllFalse(_)) {
-            macro_rules! fill_unsigned {
-                ($ty:ty) => {{
-                    for (i, &x) in array.as_slice::<$ty>().iter().enumerate() {
-                        if all_valid || mask.value(i) {
-                            let v = u64::from(x);
-                            max_val = max_val.max(v);
-                            ordered.push(v);
-                        } else {
-                            ordered.push(0);
-                        }
-                    }
-                }};
-            }
-            macro_rules! fill_nonneg_signed {
-                ($ty:ty) => {{
-                    for (i, &x) in array.as_slice::<$ty>().iter().enumerate() {
-                        if all_valid || mask.value(i) {
-                            vortex_ensure!(
-                                x >= 0,
-                                "Binned::encode_pow2 requires non-negative signed integers, got {x}"
-                            );
-                            let v = x as u64;
-                            max_val = max_val.max(v);
-                            ordered.push(v);
-                        } else {
-                            ordered.push(0);
-                        }
-                    }
-                }};
-            }
-            match ptype {
-                PType::U8 => fill_unsigned!(u8),
-                PType::U16 => fill_unsigned!(u16),
-                PType::U32 => fill_unsigned!(u32),
-                PType::U64 => fill_unsigned!(u64),
-                PType::I8 => fill_nonneg_signed!(i8),
-                PType::I16 => fill_nonneg_signed!(i16),
-                PType::I32 => fill_nonneg_signed!(i32),
-                PType::I64 => fill_nonneg_signed!(i64),
-                _ => unreachable!(),
-            }
+        // The packer accepts u64 directly. Only widen narrower inputs or replace nulls.
+        let widened;
+        let values = if ptype == PType::U64 && all_valid {
+            array.as_slice::<u64>()
         } else {
-            ordered.resize(len, 0);
-        }
-
+            widened = vortex_array::match_each_integer_ptype!(ptype, |I| {
+                array
+                    .as_slice::<I>()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &x)| {
+                        if all_valid || mask.value(i) {
+                            nonnegative(x)
+                        } else {
+                            Ok(0)
+                        }
+                    })
+                    .collect::<VortexResult<Vec<_>>>()?
+            });
+            &widened
+        };
         let (syms, raw_lane_offsets_vec, raw_bits_vec, max_ebits) =
-            codec::encode_ordered_pow2(&ordered, max_val, block_size);
+            binned::encode_pow2_u64(values, block_size);
         let opts = match explicit_opts {
             Some(o) if o.block_size > 0 => o,
             Some(o) => o.with_block_size(block_size),

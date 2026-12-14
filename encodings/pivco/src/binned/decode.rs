@@ -15,6 +15,7 @@ use super::codec::read_lane_offsets;
 pub(super) struct Decoder {
     luts: DecodeLuts,
     bins: usize,
+    pow2: bool,
     max_ebits: u8,
     tz: u8,
     offsets: ByteBuffer,
@@ -26,6 +27,7 @@ impl Decoder {
         Ok(Self {
             luts: DecodeLuts::from_slices(data.lowers(), data.ebits()),
             bins: data.bin_count(),
+            pow2: data.is_pow2_table(),
             max_ebits: data.max_ebits(),
             tz: data.tz(),
             offsets: data.raw_lane_offsets().try_to_host_sync()?,
@@ -53,16 +55,11 @@ impl Decoder {
                 "Missing residual padding"
             );
             // Complete quads use all four lanes. The final one to three rows use lane zero.
-            let (quads, tail) = ids.as_chunks::<4>();
-            let mut bits = [0usize; 4];
-            for quad in quads {
-                for lane in 0..4 {
-                    bits[lane] += usize::from(self.luts.eb[usize::from(quad[lane])]);
-                }
-            }
-            for &id in tail {
-                bits[0] += usize::from(self.luts.eb[usize::from(id)]);
-            }
+            let bits = if self.pow2 {
+                lane_bits(ids, |id| id.saturating_sub(1))
+            } else {
+                lane_bits(ids, |id| self.luts.eb[usize::from(id)])
+            };
             for lane in 0..4 {
                 let next = offsets.get(lane + 1).copied().unwrap_or(last);
                 vortex_ensure!(
@@ -171,4 +168,18 @@ impl Block<'_> {
             )
         }
     }
+}
+
+fn lane_bits(ids: &[u8], width: impl Fn(u8) -> u8) -> [usize; 4] {
+    let (quads, tail) = ids.as_chunks::<4>();
+    let mut bits = [0usize; 4];
+    for quad in quads {
+        for lane in 0..4 {
+            bits[lane] += usize::from(width(quad[lane]));
+        }
+    }
+    for &id in tail {
+        bits[0] += usize::from(width(id));
+    }
+    bits
 }

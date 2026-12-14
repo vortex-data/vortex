@@ -4,8 +4,6 @@
 //! Unified `Pow2` + DP-learned `Explicit` binned wavelet-tree integer compression scheme
 //! (`vortex.int.binned`).
 
-use std::cell::Cell;
-
 use vortex_array::ArrayId;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
@@ -13,11 +11,7 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
-use vortex_array::validity::Validity;
 use vortex_compressor::scheme::CompressionEstimate;
-use vortex_compressor::scheme::DeferredEstimate;
-use vortex_compressor::scheme::EstimateScore;
-use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_pivco::Binned;
@@ -30,9 +24,6 @@ use crate::ArrayAndStats;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
-
-const MIN_BINNED_LEN: usize = 1024;
-const MIN_RATIO_DENOMINATOR_BPV: f64 = 0.05;
 
 /// Unified binned wavelet-tree integer compression scheme (`vortex.int.binned`).
 ///
@@ -59,55 +50,10 @@ impl Scheme for BinnedIntScheme {
     fn expected_compression_ratio(
         &self,
         data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
+        compress_ctx: CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
-        if data.array_len() < MIN_BINNED_LEN {
-            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-        }
-
-        CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
-            move |_compressor, data, best_so_far, _compress_ctx, exec_ctx| {
-                if matches!(best_so_far, Some(EstimateScore::ZeroBytes)) {
-                    return Ok(EstimateVerdict::Skip);
-                }
-                let prim = data.array_as_primitive();
-                let full_width = prim.ptype().bit_width() as f64;
-                let validity = prim.validity()?;
-                let mask = validity.execute_mask(prim.len(), exec_ctx)?;
-                let Some(est) = estimate_int_binned_bpv(prim, &mask) else {
-                    return Ok(EstimateVerdict::Skip);
-                };
-                let bpv = est.bpv;
-                if bpv >= full_width * 0.85 {
-                    return Ok(EstimateVerdict::Skip);
-                }
-                if est
-                    .dict_bpv
-                    .is_some_and(|dict_bpv| dict_bpv - bpv < 1.0 || bpv > dict_bpv * 0.80)
-                {
-                    return Ok(EstimateVerdict::Skip);
-                }
-                let validity_bpv = if matches!(validity, Validity::Array(_)) {
-                    1.0
-                } else {
-                    0.0
-                };
-                let ratio = (full_width + validity_bpv)
-                    / (bpv + validity_bpv).max(MIN_RATIO_DENOMINATOR_BPV);
-                if best_so_far
-                    .and_then(EstimateScore::finite_ratio)
-                    .is_some_and(|best| {
-                        let best_bpv = (full_width + validity_bpv) / best;
-                        let total_bpv = bpv + validity_bpv;
-                        best_bpv - total_bpv < 1.0 || total_bpv > best_bpv * 0.80
-                    })
-                {
-                    return Ok(EstimateVerdict::Skip);
-                }
-                Ok(EstimateVerdict::Ratio(ratio))
-            },
-        )))
+        super::super::binned_estimate(data, compress_ctx)
     }
 
     fn encode(
@@ -120,15 +66,19 @@ impl Scheme for BinnedIntScheme {
         let mask = prim.validity()?.execute_mask(prim.len(), exec_ctx)?;
         let strategy = estimate_int_binned_bpv(prim, &mask)
             .map_or(BinnedIntStrategy::Explicit, |est| est.strategy);
-        let chosen = Cell::new(strategy);
+        // A sample can miss a negative value. Check the cached column minimum
+        // before choosing Pow2 so genuine encoder errors propagate.
+        let pow2 = strategy == BinnedIntStrategy::Pow2
+            && (!prim.ptype().is_signed_int()
+                || !data.integer_stats(exec_ctx).erased().min_is_negative());
         Encoded::of_leaf(data.array().clone(), move |input, exec_ctx| {
             let prim = input
                 .as_opt::<Primitive>()
                 .vortex_expect("compressing validity keeps a primitive leaf primitive");
-            let encoded = match chosen.get() {
-                BinnedIntStrategy::Pow2 => Binned::encode_pow2(prim, exec_ctx)
-                    .or_else(|_| Binned::encode(prim, exec_ctx))?,
-                BinnedIntStrategy::Explicit => Binned::encode(prim, exec_ctx)?,
+            let encoded = if pow2 {
+                Binned::encode_pow2(prim, exec_ctx)?
+            } else {
+                Binned::encode(prim, exec_ctx)?
             };
             Ok(encoded.into_array())
         })

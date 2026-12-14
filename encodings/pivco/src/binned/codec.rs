@@ -30,7 +30,6 @@ pub(crate) use binned::POW2_LOWERS;
 pub(crate) use binned::f32_to_ordered_quant;
 pub(crate) use binned::f64_to_ordered_quant;
 pub(crate) use binned::f64_to_ordered_tz0;
-pub(crate) use binned::find_bin_256;
 pub(crate) use binned::learn_bins_dp;
 pub(crate) use binned::ordered_quant_to_f32;
 pub(crate) use binned::ordered_quant_to_f64;
@@ -123,16 +122,6 @@ pub(crate) fn choose_auto_byte_options(syms: &[u8], block_size: usize) -> crate:
     } else {
         pha_opts
     }
-}
-
-/// Encodes non-negative `u64` values using the implicit `Pow2` bin table (`O(1)` `leading_zeros`,
-/// zero DP, zero binary search) and 4-way interleaved `raw_bits`.
-pub(crate) fn encode_ordered_pow2(
-    vals: &[u64],
-    _max_val: u64,
-    block_size: usize,
-) -> (Vec<u8>, Vec<u8>, Vec<u8>, u8) {
-    binned::encode_pow2_u64(vals, block_size)
 }
 
 /// Encodes already-ordered `u64` integer values (with nulls filled to `global_min`) via DP-learned
@@ -565,164 +554,104 @@ pub(crate) fn encode_u64_learned(
     }
 }
 
-/// Fast estimated bits-per-value for `BinTable::Explicit` on an `f64` sample.
-pub fn estimate_learned_f64_bpv(vals: &[f64], mask: &Mask) -> Option<f64> {
-    let n = vals.len();
-    if n < 256 || matches!(mask, Mask::AllFalse(_)) {
-        return None;
-    }
-    let sample_cap = 8_192usize.min(n);
-    let step = (n / sample_cap).max(1);
-    let mut tz = 52u32;
-    let mut i = 0;
-    while i < n {
-        if mask.value(i) {
-            let b = vals[i].to_bits();
-            if b != 0 && b != (1u64 << 63) {
-                tz = tz.min(b.trailing_zeros());
-            }
-        }
-        i += step;
-    }
-    let tz = tz as u8;
-    let width_mask = u64::MAX >> tz;
-    let top_bit = 1u64 << (63 - tz);
-
-    let mut sample = Vec::with_capacity(sample_cap);
-    let mut mn = u64::MAX;
-    let mut mx = 0u64;
-    i = 0;
-    while i < n {
-        if mask.value(i) {
-            let q = if tz == 0 {
-                f64_to_ordered_tz0(vals[i])
-            } else {
-                f64_to_ordered_quant(vals[i], tz, width_mask, top_bit)
-            };
-            mn = mn.min(q);
-            mx = mx.max(q);
-            sample.push(q);
-        }
-        i += step;
-    }
-    if sample.is_empty() {
-        return None;
-    }
-    if mn == mx {
-        return Some(0.1);
-    }
+// Estimation is repeated across candidates and children. Bound the quadratic
+// interval search with quantiles, then score the bins against the entire sample.
+// The actual encoder still learns its table from the full training sample.
+fn estimate_explicit(sample: &mut [u64], n: usize, ordered_tree: bool) -> Option<f64> {
+    const QUANTILES: usize = 32;
+    sample.sort_unstable();
     let sn = sample.len();
-    let (lowers, ebits) = learn_bins_dp(&mut sample, n, mn, mx);
-    let num_bins = lowers.len();
+    let min = *sample.first()?;
+    let max = *sample.last()?;
+    let mut training = [0; QUANTILES];
+    let points = if sn <= QUANTILES {
+        &mut *sample
+    } else {
+        for (i, q) in training.iter_mut().enumerate() {
+            *q = sample[i * (sn - 1) / (QUANTILES - 1)];
+        }
+        &mut training[..]
+    };
+    let (lowers, widths) = learn_bins_dp(points, n, min, max);
     let mut counts = [0u64; 256];
-    for &u in &sample {
-        let idx = lowers.partition_point(|&lo| lo <= u).saturating_sub(1);
-        counts[idx] += 1;
+    let mut start = 0;
+    let mut raw_bits = 0;
+    for (bin, &width) in widths.iter().enumerate() {
+        let end = match lowers.get(bin + 1) {
+            Some(&next) => start + sample[start..].partition_point(|&q| q < next),
+            None => sn,
+        };
+        counts[bin] = (end - start) as u64;
+        raw_bits += counts[bin] * u64::from(width);
+        start = end;
     }
-    let pha_bits = pivco::estimate_byte_compressed_bits(
-        &counts,
-        sn,
-        DEFAULT_BINNED_BLOCK_SIZE,
-        crate::ByteOptions::pha().with_block_size(DEFAULT_BINNED_BLOCK_SIZE),
-    )
-    .ok()?
-    .0;
-    let op_bits = pivco::estimate_byte_compressed_bits(
-        &counts,
-        sn,
-        DEFAULT_BINNED_BLOCK_SIZE,
-        crate::ByteOptions::op_pha().with_block_size(DEFAULT_BINNED_BLOCK_SIZE),
-    )
-    .ok()?
-    .0;
-    let sym_bits = pha_bits.min(op_bits) as f64;
-    let raw_bits: f64 = counts
-        .iter()
-        .enumerate()
-        .take(num_bins)
-        .map(|(i, &c)| (c as f64) * f64::from(ebits[i]))
-        .sum();
-    let num_blocks = n.div_ceil(DEFAULT_BINNED_BLOCK_SIZE);
-    let overhead_bpv = ((num_bins * 9 + num_blocks * 16 + 32) * 8) as f64 / (n as f64);
-    Some((sym_bits + raw_bits) / (sn as f64) + overhead_bpv)
+    let estimate = |opts: crate::ByteOptions| {
+        pivco::estimate_byte_compressed_bits(
+            &counts,
+            sn,
+            DEFAULT_BINNED_BLOCK_SIZE,
+            opts.with_block_size(DEFAULT_BINNED_BLOCK_SIZE),
+        )
+        .ok()
+        .map(|(bits, _)| bits)
+    };
+    let mut bits = estimate(crate::ByteOptions::pha())?;
+    if ordered_tree {
+        bits = bits.min(estimate(crate::ByteOptions::op_pha())?);
+    }
+    let overhead = (lowers.len() * 9 + n.div_ceil(DEFAULT_BINNED_BLOCK_SIZE) * 16 + 32) * 8;
+    Some((bits as f64 + raw_bits as f64) / sn as f64 + overhead as f64 / n as f64)
 }
 
-/// Fast estimated bits-per-value for `BinTable::Explicit` on an `f32` sample.
-pub fn estimate_learned_f32_bpv(vals: &[f32], mask: &Mask) -> Option<f64> {
-    let n = vals.len();
-    if n < 256 || matches!(mask, Mask::AllFalse(_)) {
-        return None;
-    }
-    let sample_cap = 8_192usize.min(n);
-    let step = (n / sample_cap).max(1);
-    let mut tz = 23u32;
-    let mut i = 0;
-    while i < n {
-        if mask.value(i) {
-            let b = vals[i].to_bits();
-            if b != 0 && b != (1u32 << 31) {
-                tz = tz.min(b.trailing_zeros());
-            }
-        }
-        i += step;
-    }
-    let tz = tz as u8;
-    let width_mask = u32::MAX >> tz;
-    let top_bit = 1u32 << (31 - tz);
-
-    let mut sample = Vec::with_capacity(sample_cap);
-    let mut mn = u64::MAX;
-    let mut mx = 0u64;
-    i = 0;
-    while i < n {
-        if mask.value(i) {
-            let q = f32_to_ordered_quant(vals[i], tz, width_mask, top_bit);
-            mn = mn.min(q);
-            mx = mx.max(q);
-            sample.push(q);
-        }
-        i += step;
-    }
-    if sample.is_empty() {
-        return None;
-    }
-    if mn == mx {
-        return Some(0.1);
-    }
-    let sn = sample.len();
-    let (lowers, ebits) = learn_bins_dp(&mut sample, n, mn, mx);
-    let num_bins = lowers.len();
-    let mut counts = [0u64; 256];
-    for &u in &sample {
-        let idx = lowers.partition_point(|&lo| lo <= u).saturating_sub(1);
-        counts[idx] += 1;
-    }
-    let pha_bits = pivco::estimate_byte_compressed_bits(
-        &counts,
-        sn,
-        DEFAULT_BINNED_BLOCK_SIZE,
-        crate::ByteOptions::pha().with_block_size(DEFAULT_BINNED_BLOCK_SIZE),
-    )
-    .ok()?
-    .0;
-    let op_bits = pivco::estimate_byte_compressed_bits(
-        &counts,
-        sn,
-        DEFAULT_BINNED_BLOCK_SIZE,
-        crate::ByteOptions::op_pha().with_block_size(DEFAULT_BINNED_BLOCK_SIZE),
-    )
-    .ok()?
-    .0;
-    let sym_bits = pha_bits.min(op_bits) as f64;
-    let raw_bits: f64 = counts
-        .iter()
+// Use short consecutive runs spread over the column. A single fixed stride
+// can keep sampling the same value in periodic inputs.
+fn sample_values<T: Copy>(values: &[T], mask: &Mask) -> impl Iterator<Item = T> + Clone {
+    const RUN: usize = 16;
+    let stride = values.len().div_ceil(2048).max(1) * RUN;
+    values
+        .chunks(stride)
         .enumerate()
-        .take(num_bins)
-        .map(|(i, &c)| (c as f64) * f64::from(ebits[i]))
-        .sum();
-    let num_blocks = n.div_ceil(DEFAULT_BINNED_BLOCK_SIZE);
-    let overhead_bpv = ((num_bins * 9 + num_blocks * 16 + 32) * 8) as f64 / (n as f64);
-    Some((sym_bits + raw_bits) / (sn as f64) + overhead_bpv)
+        .flat_map(move |(i, chunk)| {
+            chunk
+                .iter()
+                .take(RUN)
+                .enumerate()
+                .filter_map(move |(j, &x)| mask.value(i * stride + j).then_some(x))
+        })
+}
+
+/// Fast estimated bits-per-value for an explicit f64 bin table.
+pub fn estimate_learned_f64_bpv(vals: &[f64], mask: &Mask) -> Option<f64> {
+    if vals.len() < 256 {
+        return None;
+    }
+    let values = sample_values(vals, mask);
+    let tz = values
+        .clone()
+        .map(|x| x.to_bits().trailing_zeros())
+        .min()?
+        .min(52) as u8;
+    let mut sample: Vec<_> = values
+        .map(|x| f64_to_ordered_quant(x, tz, u64::MAX >> tz, 1 << (63 - tz)))
+        .collect();
+    estimate_explicit(&mut sample, vals.len(), true)
+}
+
+/// Fast estimated bits-per-value for an explicit f32 bin table.
+pub fn estimate_learned_f32_bpv(vals: &[f32], mask: &Mask) -> Option<f64> {
+    if vals.len() < 256 {
+        return None;
+    }
+    let values = sample_values(vals, mask);
+    let tz = values
+        .clone()
+        .map(|x| x.to_bits().trailing_zeros())
+        .min()?
+        .min(23) as u8;
+    let mut sample: Vec<_> = values
+        .map(|x| f32_to_ordered_quant(x, tz, u32::MAX >> tz, 1 << (31 - tz)))
+        .collect();
+    estimate_explicit(&mut sample, vals.len(), true)
 }
 
 /// Sampled compression estimate for an integer column under `vortex.binned`.
@@ -750,149 +679,17 @@ pub fn estimate_int_binned_bpv(
     if !ptype.is_int() {
         return None;
     }
-    let sample_cap = 4_096usize.min(n);
-    let step = (n / sample_cap).max(1);
-    let mut sample_ordered = Vec::with_capacity(sample_cap + 1);
-    let mut sample_raw_nonneg = Vec::with_capacity(sample_cap + 1);
-    let mut all_nonneg = true;
-    let mut gmin = u64::MAX;
-    let mut gmax = 0u64;
-
-    let all_valid = mask.all_true();
-    let push_sample = |ord: u64,
-                       nonneg: Option<u64>,
-                       sample_ordered: &mut Vec<u64>,
-                       sample_raw_nonneg: &mut Vec<u64>,
-                       all_nonneg: &mut bool,
-                       gmin: &mut u64,
-                       gmax: &mut u64| {
-        *gmin = (*gmin).min(ord);
-        *gmax = (*gmax).max(ord);
-        sample_ordered.push(ord);
-        if let Some(v) = nonneg {
-            sample_raw_nonneg.push(v);
-        } else {
-            *all_nonneg = false;
-        }
+    // Bias signed values into their natural sort order. Subtract the same
+    // bias to recover non-negative inputs for the implicit Pow2 histogram.
+    let bias = if ptype.is_signed_int() {
+        1u64 << (ptype.bit_width() - 1)
+    } else {
+        0
     };
-
-    let mut i = 0;
-    while i < n {
-        if all_valid || mask.value(i) {
-            match ptype {
-                PType::U8 => {
-                    let v = u64::from(prim.as_slice::<u8>()[i]);
-                    push_sample(
-                        v,
-                        Some(v),
-                        &mut sample_ordered,
-                        &mut sample_raw_nonneg,
-                        &mut all_nonneg,
-                        &mut gmin,
-                        &mut gmax,
-                    );
-                }
-                PType::U16 => {
-                    let v = u64::from(prim.as_slice::<u16>()[i]);
-                    push_sample(
-                        v,
-                        Some(v),
-                        &mut sample_ordered,
-                        &mut sample_raw_nonneg,
-                        &mut all_nonneg,
-                        &mut gmin,
-                        &mut gmax,
-                    );
-                }
-                PType::U32 => {
-                    let v = u64::from(prim.as_slice::<u32>()[i]);
-                    push_sample(
-                        v,
-                        Some(v),
-                        &mut sample_ordered,
-                        &mut sample_raw_nonneg,
-                        &mut all_nonneg,
-                        &mut gmin,
-                        &mut gmax,
-                    );
-                }
-                PType::U64 => {
-                    let v = prim.as_slice::<u64>()[i];
-                    push_sample(
-                        v,
-                        Some(v),
-                        &mut sample_ordered,
-                        &mut sample_raw_nonneg,
-                        &mut all_nonneg,
-                        &mut gmin,
-                        &mut gmax,
-                    );
-                }
-                PType::I8 => {
-                    let x = prim.as_slice::<i8>()[i];
-                    let ord = u64::from((x as u8) ^ 0x80);
-                    let nonneg = (x >= 0).then_some(x as u64);
-                    push_sample(
-                        ord,
-                        nonneg,
-                        &mut sample_ordered,
-                        &mut sample_raw_nonneg,
-                        &mut all_nonneg,
-                        &mut gmin,
-                        &mut gmax,
-                    );
-                }
-                PType::I16 => {
-                    let x = prim.as_slice::<i16>()[i];
-                    let ord = u64::from((x as u16) ^ 0x8000);
-                    let nonneg = (x >= 0).then_some(x as u64);
-                    push_sample(
-                        ord,
-                        nonneg,
-                        &mut sample_ordered,
-                        &mut sample_raw_nonneg,
-                        &mut all_nonneg,
-                        &mut gmin,
-                        &mut gmax,
-                    );
-                }
-                PType::I32 => {
-                    let x = prim.as_slice::<i32>()[i];
-                    let ord = u64::from((x as u32) ^ 0x8000_0000);
-                    let nonneg = (x >= 0).then_some(x as u64);
-                    push_sample(
-                        ord,
-                        nonneg,
-                        &mut sample_ordered,
-                        &mut sample_raw_nonneg,
-                        &mut all_nonneg,
-                        &mut gmin,
-                        &mut gmax,
-                    );
-                }
-                PType::I64 => {
-                    let x = prim.as_slice::<i64>()[i];
-                    let ord = (x as u64) ^ (1u64 << 63);
-                    let nonneg = (x >= 0).then_some(x as u64);
-                    push_sample(
-                        ord,
-                        nonneg,
-                        &mut sample_ordered,
-                        &mut sample_raw_nonneg,
-                        &mut all_nonneg,
-                        &mut gmin,
-                        &mut gmax,
-                    );
-                }
-                _ => return None,
-            }
-        }
-        i += step;
-    }
-
-    if sample_ordered.is_empty() {
-        return None;
-    }
+    let mut sample_ordered = vortex_array::match_each_integer_ptype!(ptype, |I| {
+        sample_integers(prim.as_slice::<I>(), mask, bias)
+    });
+    let all_nonneg = *sample_ordered.iter().min()? >= bias;
     let sn = sample_ordered.len();
     let m = sn as f64;
     let num_blocks = n.div_ceil(DEFAULT_BINNED_BLOCK_SIZE);
@@ -902,8 +699,8 @@ pub fn estimate_int_binned_bpv(
     let pow2_bpv = if all_nonneg {
         let mut counts = [0u64; 256];
         let mut raw_bits_total = 0u64;
-        for &v in &sample_raw_nonneg {
-            let s = pow2_sym(v);
+        for &v in &sample_ordered {
+            let s = pow2_sym(v - bias);
             counts[usize::from(s)] += 1;
             raw_bits_total += u64::from(POW2_EBITS[usize::from(s)]);
         }
@@ -921,33 +718,8 @@ pub fn estimate_int_binned_bpv(
     };
 
     // 2. Evaluate DP-learned Explicit bin table (include amortized table metadata cost).
-    let mut dp_sample = sample_ordered.clone();
-    let (lowers, ebits) = learn_bins_dp(&mut dp_sample, n, gmin, gmax);
-    let mut counts = [0u64; 256];
-    let mut raw_bits_total = 0u64;
-    let last_bin = lowers.len() - 1;
-    let mut lowers_256 = [u64::MAX; 256];
-    for (idx, &lo) in lowers.iter().enumerate() {
-        lowers_256[idx] = lo;
-    }
-    for &u in &sample_ordered {
-        let b = find_bin_256(&lowers_256, last_bin, u);
-        counts[b] += 1;
-        raw_bits_total += u64::from(ebits[b]);
-    }
-    let sym_bits = pivco::estimate_byte_compressed_bits(
-        &counts,
-        sn,
-        DEFAULT_BINNED_BLOCK_SIZE,
-        crate::ByteOptions::pha().with_block_size(DEFAULT_BINNED_BLOCK_SIZE),
-    )
-    .ok()?
-    .0;
-    let table_bpv = ((lowers.len() * 9) * 8) as f64 / (n as f64);
-    let explicit_bpv =
-        (sym_bits as f64 + raw_bits_total as f64) / m + block_overhead_bpv + table_bpv;
-
-    let distinct = dp_sample.chunk_by(|a, b| a == b).count();
+    let explicit_bpv = estimate_explicit(&mut sample_ordered, n, false)?;
+    let distinct = sample_ordered.chunk_by(|a, b| a == b).count();
     let dict_bpv = (distinct * 4 <= sn).then(|| {
         let full_width = ptype.bit_width() as f64;
         f64::from(usize::BITS - distinct.saturating_sub(1).leading_zeros())
@@ -964,4 +736,10 @@ pub fn estimate_int_binned_bpv(
         bpv,
         dict_bpv,
     })
+}
+
+fn sample_integers<T: Copy + Into<i128>>(values: &[T], mask: &Mask, bias: u64) -> Vec<u64> {
+    sample_values(values, mask)
+        .map(|x| (x.into() + i128::from(bias)) as u64)
+        .collect()
 }
