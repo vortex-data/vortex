@@ -248,15 +248,7 @@ mod builtin {
     }
 
     fn flat(u: &mut Unstructured<'_>, _: usize) -> AResult<DType> {
-        Ok(match u.int_in_range(0..=6u8)? {
-            0 => DType::Bool(u.arbitrary()?),
-            1 => DType::Primitive(u.arbitrary()?, u.arbitrary()?),
-            2 => DType::Decimal(u.arbitrary()?, u.arbitrary()?),
-            3 => DType::Utf8(u.arbitrary()?),
-            4 => DType::Binary(u.arbitrary()?),
-            5 => DType::Null,
-            _ => DType::FixedSizeBinary(u.int_in_range(1..=16)?, u.arbitrary()?),
-        })
+        DType::arbitrary_flat(u)
     }
 
     fn new_struct(u: &mut Unstructured<'_>, depth: usize) -> AResult<DType> {
