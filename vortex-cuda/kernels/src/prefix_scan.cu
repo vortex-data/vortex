@@ -6,7 +6,6 @@
 // The Rust launcher selects by input length: one block for a small scan, independent blocks
 // that reread a bounded prefix for medium inputs, and descriptor lookback for larger inputs.
 
-
 #include "uint4_tile.cuh"
 
 #include <cuda/atomic>
@@ -14,7 +13,6 @@
 #include <stdint.h>
 
 namespace {
-
 
 constexpr uint32_t WARP = 32;
 constexpr uint32_t WARPS = 8;
@@ -298,7 +296,6 @@ extern "C" __global__ __launch_bounds__(WARP *WARP) void prefix_scan_reread_pref
     }
     scan_tile<WARP, true>(input + start, output + start, len - start, prior);
 }
-
 
 /// Initializes the lookback descriptors to `EMPTY`.
 ///
