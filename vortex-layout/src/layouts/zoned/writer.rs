@@ -18,17 +18,21 @@ use vortex_aggregates::max::Max;
 use vortex_aggregates::min::Min;
 use vortex_aggregates::nan_count::NanCount;
 use vortex_aggregates::null_count::NullCount;
+use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
+use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::stream::ArrayStreamAdapter;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
-use vortex_error::vortex_ensure;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 use vortex_utils::parallelism::get_available_parallelism;
@@ -37,12 +41,14 @@ use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
 use crate::VTable;
+use crate::layouts::chunked::Chunked;
+use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
 use crate::layouts::zoned::AggregateStatsAccumulator;
 use crate::layouts::zoned::LegacyStats;
 use crate::layouts::zoned::ZonedLayout;
+use crate::layouts::zoned::default_bounded_stat_max_bytes;
 use crate::layouts::zoned::legacy_stats::LegacyStatsStrategy;
-use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
-use crate::layouts::zoned::schema::zone_map_state_dtype;
+use crate::layouts::zoned::schema::aggregate_state_dtype;
 use crate::layouts::zoned::zoned_v1_id;
 use crate::layouts::zoned::zoned_v2_id;
 use crate::segments::SegmentSinkRef;
@@ -55,6 +61,9 @@ use crate::sequence::SequentialStreamExt;
 
 /// The number of rows in each zone of a default zone map.
 const DEFAULT_ZONE_LEN: NonZeroU32 = NonZeroU32::new(8192).unwrap();
+
+/// Array serialization uses `u16` buffer indices across the entire array tree.
+const MAX_SEGMENT_BUFFERS: usize = u16::MAX as usize;
 
 /// Says whether an override by dtype applies to a column of a dtype.
 type DTypeMatcher = Arc<dyn Fn(&DType) -> bool + Send + Sync>;
@@ -75,6 +84,16 @@ pub enum ZoneMapAggregates {
     /// They are not filtered by dtype: a write fails for a column whose dtype one of them has no
     /// state for, rather than leaving it out. An empty list writes no zone map.
     Explicit(Arc<[AggregateFnRef]>),
+}
+
+impl ZoneMapAggregates {
+    fn resolve(&self, dtype: &DType) -> Option<Arc<[AggregateFnRef]>> {
+        let aggregates = match self {
+            Self::Default => default_aggregates_with_state(dtype),
+            Self::Explicit(aggregates) => Arc::clone(aggregates),
+        };
+        (!aggregates.is_empty()).then_some(aggregates)
+    }
 }
 
 /// One zone map: a table holding one row of aggregate partials per `zone_len` rows.
@@ -243,7 +262,9 @@ impl ZonedLayoutOptions {
         mut self,
         aggregates: impl IntoIterator<Item = AggregateFnRef>,
     ) -> Self {
-        self.file_stats = Some(ZoneMapAggregates::Explicit(aggregates.into_iter().collect()));
+        self.file_stats = Some(ZoneMapAggregates::Explicit(
+            aggregates.into_iter().collect(),
+        ));
         self
     }
 
@@ -264,13 +285,7 @@ impl ZonedLayoutOptions {
 
         zone_maps
             .iter()
-            .filter_map(|zone_map| {
-                let aggregates = match &zone_map.aggregates {
-                    ZoneMapAggregates::Default => default_aggregates_with_state(dtype),
-                    ZoneMapAggregates::Explicit(aggregates) => Arc::clone(aggregates),
-                };
-                (!aggregates.is_empty()).then_some((zone_map.zone_len, aggregates))
-            })
+            .filter_map(|zone_map| Some((zone_map.zone_len, zone_map.aggregates.resolve(dtype)?)))
             .collect()
     }
 }
@@ -279,9 +294,9 @@ impl ZonedLayoutOptions {
 fn default_aggregates_with_state(dtype: &DType) -> Arc<[AggregateFnRef]> {
     // A zone map aggregates the nullable column: see `AggregateStatsAccumulator::try_new`.
     let column_dtype = dtype.as_nullable();
-    default_zoned_aggregate_fns(dtype)
+    default_pruning_aggregate_fns(dtype)
         .iter()
-        .filter(|aggregate_fn| zone_map_state_dtype(&column_dtype, aggregate_fn).is_some())
+        .filter(|aggregate_fn| aggregate_state_dtype(&column_dtype, aggregate_fn).is_some())
         .cloned()
         .collect()
 }
@@ -324,11 +339,7 @@ impl LayoutStrategy for ZonedStrategy {
             .options
             .file_stats
             .as_ref()
-            .map(|aggs| match aggs {
-                ZoneMapAggregates::Default => default_aggregates_with_state(stream.dtype()),
-                ZoneMapAggregates::Explicit(aggs) => Arc::clone(aggs),
-            })
-            .filter(|aggs| !aggs.is_empty());
+            .and_then(|aggs| aggs.resolve(stream.dtype()));
         if chosen.is_empty() && file_stats.is_none() {
             return self
                 .child
@@ -384,36 +395,23 @@ impl LayoutStrategy for ZonedStrategy {
         }
 
         let dtype = stream.dtype().clone();
-        // The accumulator aggregates the nullable column, so that is the dtype an aggregate needs
-        // a state for.
-        let column_dtype = dtype.as_nullable();
-        // Keep the file accumulator last so its inputs are available without a second pass.
+        // Keep the whole-column accumulator last so it can reuse fine-zone partials.
         let has_file_stats = file_stats.is_some();
-        let zone_maps = chosen
-            .into_iter()
-            .map(|(len, aggs)| Ok((NonZeroUsize::try_from(len)?, aggs)))
-            .chain(file_stats.map(|aggs| Ok((NonZeroUsize::MAX, aggs))))
-            .map(|item: VortexResult<_>| {
-                let (zone_len, aggregates) = item?;
-                // Explicit aggregates are exactly the ones to store. One that this dtype has no
-                // state for fails the write: dropping it silently would leave a file that prunes
-                // worse than the caller asked for, with nothing in the output saying so.
-                for aggregate_fn in aggregates.iter() {
-                    vortex_ensure!(
-                        zone_map_state_dtype(&column_dtype, aggregate_fn).is_some(),
-                        "Aggregate {} has no zone map state for a column of dtype {}",
-                        aggregate_fn.id(),
-                        dtype
-                    );
-                }
-                AggregateStatsAccumulator::try_new(&dtype, zone_len, &aggregates)
-            })
-            .collect::<VortexResult<Arc<[_]>>>()?;
+        let zone_maps =
+            chosen
+                .into_iter()
+                .map(|(len, aggs)| {
+                    AggregateStatsAccumulator::try_new(&dtype, NonZeroUsize::try_from(len)?, aggs)
+                })
+                .chain(file_stats.map(|aggs| {
+                    AggregateStatsAccumulator::try_new(&dtype, NonZeroUsize::MAX, aggs)
+                }))
+                .collect::<VortexResult<Arc<[_]>>>()?;
 
         // An aggregate the context forbids fails the write too, like a forbidden array or
         // layout.
         for zone_map in zone_maps.iter() {
-            for aggregate_fn in zone_map.aggregate_fns().iter() {
+            for aggregate_fn in zone_map.aggregate_fns() {
                 if !ctx.allows_aggregate(&aggregate_fn.id()) {
                     vortex_bail!("Aggregate {} not permitted by ctx", aggregate_fn.id());
                 }
@@ -515,12 +513,27 @@ impl LayoutStrategy for ZonedStrategy {
             let Some((zone_table, aggregate_fns)) = zone_table else {
                 continue;
             };
-            let stats_stream = zone_table
-                .into_array()
-                .to_array_stream()
-                .sequenced(eof.split_off());
-            let zones_layout = self
-                .stats
+
+            let table = zone_table.into_array();
+            let mut stats = Arc::clone(&self.stats);
+            let pointer = eof.split_off();
+
+            let stats_stream = if ctx.allows_layout(&Chunked.id()) && needs_split(&table) {
+                let mut chunks = Vec::new();
+                split_zone_table(&table, &mut chunks, &mut exec_ctx)?;
+
+                // A flat writer accepts one chunk, so each part needs its own child layout.
+                stats = Arc::new(ChunkedLayoutStrategy {
+                    chunk_strategy: stats,
+                });
+
+                let stream = futures::stream::iter(chunks.into_iter().map(Ok));
+                ArrayStreamAdapter::new(table.dtype().clone(), stream).sequenced(pointer)
+            } else {
+                table.to_array_stream().sequenced(pointer)
+            };
+
+            let zones_layout = stats
                 .write_stream(
                     ctx.clone(),
                     Arc::clone(&segment_sink),
@@ -539,7 +552,47 @@ impl LayoutStrategy for ZonedStrategy {
     }
 }
 
-fn default_zoned_aggregate_fns(dtype: &DType) -> Arc<[AggregateFnRef]> {
+/// A single zone cannot be split. Let the configured writer compress it or report the limit.
+fn needs_split(table: &ArrayRef) -> bool {
+    table.len() > 1 && table.nbuffers_recursive() > MAX_SEGMENT_BUFFERS
+}
+
+/// The final set of columns is only known once all-null aggregates have been removed.
+/// Split oversized tables at zone boundaries and keep slices that fit in a segment.
+fn split_zone_table(
+    table: &ArrayRef,
+    chunks: &mut Vec<ArrayRef>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    let mut probe = table.repeated_probe();
+    let mid = table.len() / 2;
+
+    for rows in [0..mid, mid..table.len()] {
+        let slice = table.slice(rows.clone())?.optimize_ctx(ctx)?;
+        if slice.nbuffers_recursive() <= MAX_SEGMENT_BUFFERS {
+            chunks.push(slice);
+            continue;
+        }
+        // Lazy slices can retain the entire input, even for one zone. Materialize only
+        // the selected rows so that each recursive split makes progress.
+        let mut builder = builder_with_capacity_in(table.dtype(), rows.len(), ctx.allocator());
+        for row in rows {
+            builder.append_scalar(&probe.execute_scalar(row, ctx)?)?;
+        }
+
+        let chunk = builder.finish();
+
+        if needs_split(&chunk) {
+            split_zone_table(&chunk, chunks, ctx)?;
+        } else {
+            chunks.push(chunk);
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn default_pruning_aggregate_fns(dtype: &DType) -> [AggregateFnRef; 4] {
     let (max, min) = match dtype {
         DType::Utf8(_) | DType::Binary(_) => {
             let max_bytes = default_bounded_stat_max_bytes();
@@ -555,12 +608,12 @@ fn default_zoned_aggregate_fns(dtype: &DType) -> Arc<[AggregateFnRef]> {
     };
 
     // Zone maps store statistics that can rule out matches.
-    Arc::from([
+    [
         max,
         min,
         NanCount.bind(EmptyOptions),
         NullCount.bind(EmptyOptions),
-    ])
+    ]
 }
 
 #[cfg(test)]
@@ -572,27 +625,30 @@ mod tests {
     use rstest::rstest;
     use vortex_aggregates::bounded_max::BoundedMax;
     use vortex_aggregates::bounded_min::BoundedMin;
+    use vortex_aggregates::first::First;
+    use vortex_aggregates::last::Last;
     use vortex_aggregates::max::Max;
     use vortex_aggregates::min::Min;
     use vortex_aggregates::sum::Sum;
     use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
     use vortex_array::ArrayContext;
-    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::aggregate_fn::definedness::Definedness;
     use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::arrays::VariantArray;
     use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::assert_arrays_eq;
-    use vortex_array::builders::builder_with_capacity_in;
     use vortex_array::dtype::FieldName;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::scalar::Scalar;
     use vortex_array::stats::Stat;
     use vortex_array::validity::Validity;
     use vortex_buffer::BufferAllocatorRef;
@@ -610,14 +666,11 @@ mod tests {
 
     use super::*;
     use crate::LayoutId;
-    use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
-    use crate::layouts::file_stats::contains_variant;
     use crate::layouts::flat::Flat;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::table::TableStrategy;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::ZonedMetadata;
-    use crate::layouts::zoned::schema::aggregate_state_dtype;
     use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
@@ -634,17 +687,11 @@ mod tests {
         StructFields::new(["v"].into(), vec![DType::Variant(Nullability::Nullable)]),
         Nullability::NonNullable,
     ))]
-    fn zone_maps_hold_no_variant_state(#[case] dtype: DType) -> VortexResult<()> {
-        let accumulator = AggregateStatsAccumulator::try_new(
-            &dtype,
-            NonZeroUsize::MIN,
-            &default_zoned_aggregate_fns(&dtype),
-        )?;
-        for aggregate_fn in accumulator.aggregate_fns().iter() {
-            let state = aggregate_state_dtype(&dtype, aggregate_fn).vortex_expect("kept state");
-            assert!(!contains_variant(&state), "{aggregate_fn} keeps a variant");
-        }
-        Ok(())
+    fn variant_columns_default_to_null_count(#[case] dtype: DType) {
+        assert_eq!(
+            default_aggregates_with_state(&dtype).as_ref(),
+            &[NullCount.bind(EmptyOptions)]
+        );
     }
 
     /// Write three zones of primitives through `ctx`, returning the aggregates the zoned
@@ -871,7 +918,7 @@ mod tests {
 
     #[test]
     fn default_aggregates_bound_variable_length_min_max() {
-        let aggregate_fns = default_zoned_aggregate_fns(&DType::Utf8(Nullability::NonNullable));
+        let aggregate_fns = default_pruning_aggregate_fns(&DType::Utf8(Nullability::NonNullable));
 
         assert_eq!(
             aggregate_fns[0].as_::<BoundedMax>().max_bytes,
@@ -885,7 +932,7 @@ mod tests {
 
     #[test]
     fn default_aggregates_keep_fixed_width_min_max_exact() {
-        let aggregate_fns = default_zoned_aggregate_fns(&PType::I32.into());
+        let aggregate_fns = default_pruning_aggregate_fns(&PType::I32.into());
 
         assert!(aggregate_fns[0].is::<Max>());
         assert!(aggregate_fns[1].is::<Min>());
@@ -899,7 +946,7 @@ mod tests {
         Timestamp::new(TimeUnit::Microseconds, Nullability::Nullable).erased(),
     ))]
     fn default_aggregates_never_record_sum(#[case] dtype: DType) {
-        let aggregate_fns = default_zoned_aggregate_fns(&dtype);
+        let aggregate_fns = default_pruning_aggregate_fns(&dtype);
 
         assert!(
             aggregate_fns
@@ -1107,6 +1154,80 @@ mod tests {
                 &mut SESSION.create_execution_ctx()
             );
         }
+        Ok(())
+    }
+
+    /// Write two rows per zone and read back the first and last values of each zone.
+    fn first_and_last_zones(input: ArrayRef) -> VortexResult<ArrayRef> {
+        let aggregates = [First.bind(EmptyOptions), Last.bind(EmptyOptions)];
+        let zone_map = ZoneMapOptions::new(zone_len(2), aggregates);
+        let strategy = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions::default().with_default_zone_maps([zone_map]),
+        );
+
+        let (segments, layout) = write(strategy, input)?;
+
+        zone_table(&layout, &segments, 0)
+    }
+
+    #[test]
+    fn first_and_last_preserve_mixed_variant_values() -> VortexResult<()> {
+        let variant =
+            |value| ConstantArray::new(Scalar::variant(value).into_nullable(), 1).into_array();
+
+        let number = variant(Scalar::from(42i32));
+        let flag = variant(Scalar::from(true));
+        let input = ChunkedArray::from_iter([
+            number.clone(), // First value of zone 0.
+            flag.clone(),   // Last value of zone 0.
+            flag.clone(),   // First value of zone 1.
+            number.clone(), // Last value of zone 1.
+        ]);
+
+        let first = ChunkedArray::from_iter([number.clone(), flag.clone()]);
+        let last = ChunkedArray::from_iter([flag, number]);
+        let expected = StructArray::try_from_iter([
+            (First.bind(EmptyOptions).to_string(), first),
+            (Last.bind(EmptyOptions).to_string(), last),
+        ])?;
+
+        assert_arrays_eq!(
+            first_and_last_zones(input.into_array())?,
+            expected,
+            &mut SESSION.create_execution_ctx()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn variant_zone_table_exceeding_one_segment_preserves_zone_order() -> VortexResult<()> {
+        // The shredded input fits in one segment. Each two-row zone contributes two distinct
+        // Variant partials, so the zone table needs at least 65,536 buffers.
+        let rows = usize::from(u16::MAX) + 1;
+        let core = ConstantArray::new(Scalar::variant(Scalar::null(DType::Null)), rows);
+        let values = PrimitiveArray::from_iter(0..i32::try_from(rows)?);
+        let input = VariantArray::try_new(core.into_array(), Some(values.into_array()))?;
+
+        let table = first_and_last_zones(input.into_array())?;
+        assert_eq!(table.len(), rows / 2);
+
+        // Comparing whole arrays canonicalizes tens of thousands of single-value chunks.
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut probe = table.repeated_probe();
+
+        for zone in 0..table.len() {
+            let first = i32::try_from(2 * zone)?;
+            let expected = [first, first + 1].map(|v| Scalar::variant(v.into()).into_nullable());
+
+            assert_eq!(
+                probe.execute_scalar(zone, &mut ctx)?,
+                Scalar::struct_(table.dtype().clone(), expected)
+            );
+        }
+
         Ok(())
     }
 
@@ -1360,21 +1481,9 @@ mod tests {
         assert_eq!(fine_zones_layout.row_count(), 3);
 
         let mut ctx = SESSION.create_execution_ctx();
-        let reader = whole_zones_layout.new_reader(
-            "zones_0".into(),
-            Arc::new(segments) as Arc<dyn SegmentSource>,
-            &SESSION,
-            &crate::LayoutReaderContext::default(),
-        )?;
-        let bound_root = root().bind(whole_zones_layout.dtype())?;
-        let table = block_on(|_| async move {
-            reader
-                .projection_evaluation(&(0..1), &bound_root, MaskFuture::new_true(1))?
-                .await
-        })?
-        .execute::<StructArray>(&mut ctx)?;
+        let table = zone_table(&layout, &segments, 0)?.execute::<StructArray>(&mut ctx)?;
 
-        let mut find_scalar = |agg: AggregateFnRef| -> VortexResult<vortex_array::scalar::Scalar> {
+        let mut find_scalar = |agg: AggregateFnRef| -> VortexResult<Scalar> {
             let pos = zone_maps[0]
                 .aggregate_fns()
                 .iter()

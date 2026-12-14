@@ -30,9 +30,11 @@ use rand::rngs::StdRng;
 use rstest::rstest;
 use tempfile::tempdir;
 use tokio::sync::watch;
+use vortex_aggregates::first::First;
 use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
 use vortex_aggregates::is_compound_sorted::IsCompoundSortedOptions;
 use vortex_aggregates::is_compound_sorted::SortDirection;
+use vortex_aggregates::last::Last;
 use vortex_aggregates::max::Max;
 use vortex_aggregates::min::Min;
 use vortex_aggregates::sum_v2::SumV2;
@@ -42,6 +44,7 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::BoolArray;
@@ -2889,6 +2892,51 @@ async fn unreadable_file_statistics_do_not_fail_the_open() -> VortexResult<()> {
     Ok(())
 }
 
+#[rstest]
+#[case::legacy(false)]
+#[case::nested(true)]
+#[tokio::test]
+async fn variant_file_stats_preserve_footer_positions(#[case] nested: bool) -> VortexResult<()> {
+    let value = Scalar::null(DType::Variant(Nullability::Nullable));
+    let array = StructArray::from_fields(&[
+        ("v", ConstantArray::new(value, 2).into_array()),
+        ("ids", buffer![7i32, 3].into_array()),
+    ])?;
+    let mut options = SESSION
+        .write_options()
+        .disable_editions()
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()));
+    if nested {
+        options = options.include_nested_statistics();
+    }
+
+    let mut buf = ByteBufferMut::empty();
+    options
+        .write(&mut buf, array.into_array().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let stats = file.file_stats().expect("file statistics");
+    if nested {
+        // Released readers expect exactly one nested entry here, for ids.
+        assert!(stats.get_by_path(&field_path!(v)).is_none());
+        assert_eq!(stats.into_iter().count(), 1);
+    } else {
+        let (v, _) = stats
+            .get_by_path(&field_path!(v))
+            .expect("legacy Variant slot");
+        assert_eq!(
+            stat_value(v, Stat::NullCount),
+            Precision::exact(ScalarValue::from(2u64))
+        );
+    }
+    let (ids, _) = stats.get_by_path(&field_path!(ids)).expect("ids entry");
+    assert_eq!(
+        stat_value(ids, Stat::Min),
+        Precision::exact(ScalarValue::from(3i32))
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn file_data_source_returns_mergeable_partials() -> VortexResult<()> {
     let sum = SumV2.bind(NumericalAggregateOpts::default());
@@ -4001,6 +4049,62 @@ async fn several_zone_maps_need_the_unstable_edition(#[case] unstable: bool) -> 
     Ok(())
 }
 
+#[rstest]
+#[case::fine_zones(false, false)]
+#[case::whole_column(true, false)]
+#[case::whole_column_with_footer(true, true)]
+#[tokio::test]
+async fn variant_file_stats_use_zone_partials(
+    #[case] whole_column: bool,
+    #[case] legacy: bool,
+) -> VortexResult<()> {
+    let first = First.bind(EmptyOptions);
+    let last = Last.bind(EmptyOptions);
+    let aggregates = [first.clone(), last.clone()];
+    let mut options = ZonedLayoutOptions::default()
+        .with_default_zone_maps([ZoneMapOptions::new(NonZeroU32::MIN, aggregates.clone())]);
+    if whole_column {
+        options = options.with_file_stats_aggregates(aggregates);
+    }
+    let strategy = ZonedStrategy::new(
+        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+        FlatLayoutStrategy::default(),
+        options,
+    );
+    let a = Scalar::variant(Scalar::from(true)).into_nullable();
+    let b = Scalar::variant(Scalar::from(42i32)).into_nullable();
+    let input = ChunkedArray::try_new(
+        vec![
+            ConstantArray::new(a.clone(), 2).into_array(),
+            ConstantArray::new(b.clone(), 1).into_array(),
+        ],
+        a.dtype().clone(),
+    )?;
+    let mut buf = ByteBufferMut::empty();
+    let mut writer = SESSION.write_options().disable_editions();
+    if !legacy {
+        writer = writer.exclude_legacy_statistics();
+    }
+    writer
+        .with_strategy(Arc::new(strategy))
+        .write(&mut buf, input.into_array().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let stats = file
+        .expression_stats(&root().bind(file.dtype())?)
+        .await?
+        .vortex_expect("Variant statistics");
+    assert_eq!(stats.get(&first), Precision::exact(a));
+    assert_eq!(stats.get(&last), Precision::exact(b));
+    if legacy {
+        assert_eq!(
+            stat_value(&stats, Stat::NullCount),
+            Precision::exact(ScalarValue::from(0u64))
+        );
+    }
+    Ok(())
+}
+
 /// Whole-column file-statistics zone maps in `vortex.zoned.v2` answer `VortexFile::expression_stats`
 /// and `VortexFile::can_prune_bound_async` for top-level and nested struct fields without legacy
 /// footer `FileStatistics`, and also fall back to rolling up single-zone-map files.
@@ -4018,7 +4122,8 @@ async fn multi_zone_file_stats_expression_stats_and_pruning() -> VortexResult<()
     session.enable_edition(CORE_2026_08_3)?;
     session.enable_edition(UNSTABLE)?;
 
-    let ids = PrimitiveArray::from_option_iter([Some(10i32), None, Some(20), Some(30)]).into_array();
+    let ids =
+        PrimitiveArray::from_option_iter([Some(10i32), None, Some(20), Some(30)]).into_array();
     let ts =
         PrimitiveArray::from_option_iter([Some(100i64), Some(250), None, Some(900)]).into_array();
     let nested = StructArray::from_fields(&[("ts", ts)])?.into_array();
@@ -4047,8 +4152,7 @@ async fn multi_zone_file_stats_expression_stats_and_pruning() -> VortexResult<()
 
     let min_agg = Min.bind(NumericalAggregateOpts::skip_nans());
     let max_agg = Max.bind(NumericalAggregateOpts::skip_nans());
-    let null_agg = vortex_aggregates::null_count::NullCount
-        .bind(vortex_array::aggregate_fn::EmptyOptions);
+    let null_agg = vortex_aggregates::null_count::NullCount.bind(EmptyOptions);
 
     // Top-level `id` via 1-row zones_0.
     let id_expr = get_item("id", root()).bind(file.dtype())?;
@@ -4080,15 +4184,20 @@ async fn multi_zone_file_stats_expression_stats_and_pruning() -> VortexResult<()
 
     // The same mask a nullable shredded parent introduces can hide both extrema.
     let masked = mask(get_item("id", root()), get_item("visible", root())).bind(file.dtype())?;
-    let bounds = file.expression_stats(&masked).await?.vortex_expect("masked bounds");
+    let bounds = file
+        .expression_stats(&masked)
+        .await?
+        .vortex_expect("masked bounds");
     assert_eq!(bounds.get(&min_agg), id_stats.get(&min_agg).into_inexact());
     assert_eq!(bounds.get(&max_agg), id_stats.get(&max_agg).into_inexact());
     assert!(bounds.get(&null_agg).is_absent());
 
     // Widening cast `cast(id, i64)` preserves exact min/max/null_count.
-    let id_i64_expr =
-        cast(get_item("id", root()), DType::Primitive(PType::I64, Nullability::Nullable))
-            .bind(file.dtype())?;
+    let id_i64_expr = cast(
+        get_item("id", root()),
+        DType::Primitive(PType::I64, Nullability::Nullable),
+    )
+    .bind(file.dtype())?;
     let id_i64_stats = file
         .expression_stats(&id_i64_expr)
         .await?
@@ -4130,12 +4239,12 @@ async fn multi_zone_file_stats_expression_stats_and_pruning() -> VortexResult<()
     );
 
     // Whole-file pruning via 1-row zones_0 (prunes out-of-range, keeps in-range).
-    let out_of_range = lt(get_item("ts", get_item("nested", root())), lit(100i64))
-        .bind(file.dtype())?;
+    let out_of_range =
+        lt(get_item("ts", get_item("nested", root())), lit(100i64)).bind(file.dtype())?;
     assert!(file.can_prune_bound_async(&out_of_range).await?);
 
-    let in_range = gt_eq(get_item("ts", get_item("nested", root())), lit(500i64))
-        .bind(file.dtype())?;
+    let in_range =
+        gt_eq(get_item("ts", get_item("nested", root())), lit(500i64)).bind(file.dtype())?;
     assert!(!file.can_prune_bound_async(&in_range).await?);
 
     // Standard single-zone-map `vortex.zoned` file (no whole-column map): `expression_stats`

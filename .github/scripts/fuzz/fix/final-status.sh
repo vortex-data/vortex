@@ -100,7 +100,8 @@ fi
   echo
   echo "$detail"
   echo
-  echo "$RUN_LINK · started $STARTED_AT ·" \
+  echo "[Run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT]($RUN_URL) ·" \
+    "started $STARTED_AT ·" \
     "finished $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo
   echo "<!-- fuzzer-fix-state: $fix_state -->"

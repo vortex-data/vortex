@@ -337,6 +337,14 @@ typedef enum {
      * Exclude rows at the indices in vx_scan_selection.idx.
      */
     VX_SELECTION_EXCLUDE_RANGE = 2,
+    /**
+     * Include rows in vx_scan_selection.roaring_bitmap.
+     */
+    VX_SELECTION_INCLUDE_ROARING = 3,
+    /**
+     * Exclude rows in vx_scan_selection.roaring_bitmap.
+     */
+    VX_SELECTION_EXCLUDE_ROARING = 4,
 } vx_scan_selection_include;
 
 /**
@@ -542,20 +550,26 @@ typedef struct {
 
 /**
  * Scan row selection.
- * "idx" is copied while calling vx_data_source_scan and can be freed after.
+ * The caller may free the selection data once vx_data_source_scan returns.
  */
 typedef struct {
     /**
-     * Used only when "include" is not VX_SELECTION_INCLUDE_ALL.
-     * If set, must point to an array of len "idx_len" row_indices.
+     * Selection mode. VX_SELECTION_INCLUDE_ALL ignores the remaining fields.
+     */
+    vx_scan_selection_include include;
+    /**
+     * Strictly increasing row indices for *_RANGE modes.
      * May be NULL when idx_len is 0.
      */
     const uint64_t *idx;
     /**
-     * Used only when "include" is not VX_SELECTION_INCLUDE_ALL
+     * Number of row indices in idx for *_RANGE modes.
      */
     size_t idx_len;
-    vx_scan_selection_include include;
+    /**
+     * Portable Roaring64 bytes for *_ROARING modes.
+     */
+    vx_view roaring_bitmap;
 } vx_scan_selection;
 
 /**

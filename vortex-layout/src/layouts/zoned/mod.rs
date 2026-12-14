@@ -45,7 +45,6 @@ pub use plugin::ZonedMetadata;
 pub use plugin::zoned_v1_id;
 pub use plugin::zoned_v2_id;
 pub(crate) use schema::default_bounded_stat_max_bytes;
-pub(crate) use schema::zone_map_state_dtype;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::proto::expr as pb;

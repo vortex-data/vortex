@@ -299,7 +299,8 @@ impl VortexFile {
     /// [`DType`]).
     ///
     /// Uses footer [`FileStatistics`] with zero extra I/O when `expr` is a direct field path
-    /// present in the footer, and otherwise evaluates `expr` through the scan plan optimizer over
+    /// present in the footer, except that Variant fields can have additional zone-only aggregates.
+    /// For those and other expressions, evaluates `expr` through the scan plan optimizer over
     /// `vortex.zoned` / `vortex.zoned.v2` zone maps (preferring single-zone whole-column maps).
     ///
     /// Returns `Ok(None)` when `expr` cannot be answered from file-level statistics alone.
@@ -307,7 +308,8 @@ impl VortexFile {
         &self,
         expr: &BoundExpression,
     ) -> VortexResult<Option<AggregateStats>> {
-        self.expression_stats_for_range(expr, 0..self.row_count()).await
+        self.expression_stats_for_range(expr, 0..self.row_count())
+            .await
     }
 
     /// For a partial range, return only conservative bounds from the zones that overlap it.
@@ -329,6 +331,7 @@ impl VortexFile {
         if rows.is_empty() {
             return Ok(None);
         }
+        let mut footer = AggregateStats::default();
         if rows == (0..self.row_count())
             && let Some(stats) = self.footer.statistics()
             && let Some(path) = extract_direct_field_path(expr)
@@ -336,16 +339,28 @@ impl VortexFile {
             && !aggs.is_empty()
             && stats_dtype.as_nullable() == expr.dtype().as_nullable()
         {
-            return Ok(Some(aggs.clone()));
+            if !stats_dtype.is_variant() {
+                return Ok(Some(aggs.clone()));
+            }
+            // A legacy Variant slot can contain NullCount while First and Last live
+            // only in zone maps. Preserve both sources when they coexist.
+            footer = aggs.clone();
         }
-        eval_plan_expression_stats(
+        let zones = eval_plan_expression_stats(
             self.footer.layout(),
             expr,
             rows,
             &self.segment_source,
             &self.session,
         )
-        .await
+        .await?;
+        if footer.is_empty() {
+            return Ok(zones);
+        }
+        if let Some(zones) = zones {
+            footer.extend_missing(&zones);
+        }
+        Ok(Some(footer))
     }
 
     /// Returns `true` if file-level statistics prove the expression cannot

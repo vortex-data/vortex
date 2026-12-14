@@ -53,9 +53,10 @@ use vortex_array::dtype::FieldName;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
 
-use crate::layouts::zoned::schema::zone_map_state_dtype;
+use crate::layouts::zoned::schema::aggregate_state_dtype;
 
 /// Builds a zone table from chunks that need not align with zone boundaries.
 ///
@@ -95,33 +96,41 @@ struct ZoneTable {
 }
 
 impl AggregateStatsAccumulator {
-    /// Creates an empty table, omitting aggregates whose state cannot be stored for `dtype`.
+    /// Creates a table for the selected aggregates. Each must have a state for the nullable column.
     pub(crate) fn try_new(
         dtype: &DType,
         zone_len: NonZeroUsize,
-        aggregate_fns: &[AggregateFnRef],
+        aggregate_fns: Arc<[AggregateFnRef]>,
     ) -> VortexResult<Self> {
         // Columns beneath a nullable ancestor may receive undefined rows (which become null), so
         // derive both the builders and accumulators from the nullable dtype; nullable accumulators
         // also accept non-nullable batches.
         let acc_dtype = dtype.as_nullable();
+
+        // The writer has already filtered the defaults. Silently dropping an explicit aggregate
+        // would leave the file with less pruning information than the caller requested.
         let builders = aggregate_fns
             .iter()
-            .filter_map(|aggregate_fn| {
-                let partial_dtype = zone_map_state_dtype(&acc_dtype, aggregate_fn)?;
+            .map(|aggregate_fn| {
+                let Some(partial_dtype) = aggregate_state_dtype(&acc_dtype, aggregate_fn) else {
+                    vortex_bail!(
+                        "Aggregate {} has no zone map state for a column of dtype {}",
+                        aggregate_fn.id(),
+                        dtype
+                    );
+                };
 
-                Some(AggregateStatsArrayBuilder::new(
+                Ok(AggregateStatsArrayBuilder::new(
                     aggregate_fn.clone(),
                     &partial_dtype.as_nullable(),
-                    if zone_len == NonZeroUsize::MAX { 1 } else { 1024 },
+                    if zone_len == NonZeroUsize::MAX {
+                        1
+                    } else {
+                        1024
+                    },
                 ))
             })
-            .collect::<Vec<_>>();
-
-        let aggregate_fns: Arc<[AggregateFnRef]> = builders
-            .iter()
-            .map(|builder| builder.aggregate_fn.clone())
-            .collect();
+            .collect::<VortexResult<Vec<_>>>()?;
 
         let open = empty_accumulators(&aggregate_fns, &acc_dtype)?;
 
@@ -142,9 +151,9 @@ impl AggregateStatsAccumulator {
         self.zone_len
     }
 
-    /// Returns the retained aggregates in accumulator order.
-    pub(crate) fn aggregate_fns(&self) -> Arc<[AggregateFnRef]> {
-        Arc::clone(&self.aggregate_fns)
+    /// Returns the aggregates in accumulator order.
+    pub(crate) fn aggregate_fns(&self) -> &[AggregateFnRef] {
+        &self.aggregate_fns
     }
 
     /// Aggregates the defined rows of each piece of `chunk`, which starts at row `start` of the
@@ -177,7 +186,10 @@ impl AggregateStatsAccumulator {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ChunkAggregates> {
         if chunk.is_empty() {
-            return Ok(ChunkAggregates { start, pieces: Vec::new() });
+            return Ok(ChunkAggregates {
+                start,
+                pieces: Vec::new(),
+            });
         }
         let batch = DefinedBatch::try_new(chunk, defined)?;
         let mut accumulators = empty_accumulators(&self.aggregate_fns, &self.dtype)?;

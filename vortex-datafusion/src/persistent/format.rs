@@ -702,11 +702,7 @@ impl FileFormat for VortexFormat {
                             else {
                                 return ColumnStatistics::default();
                             };
-                            aggregate_stats_to_df(
-                                &aggregates,
-                                bound.dtype(),
-                                field.data_type(),
-                            )
+                            aggregate_stats_to_df(&aggregates, bound.dtype(), field.data_type())
                         }
                     });
                     join_all(futs).await

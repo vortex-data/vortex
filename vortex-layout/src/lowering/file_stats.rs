@@ -51,6 +51,7 @@ use vortex_expr::BoundExpression;
 use vortex_expr::lambda::row_count::contains_row_count;
 use vortex_expr::lambda::row_count::substitute_row_count;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
+use vortex_scan::execution::zone_map::aggregate_state_dtype;
 use vortex_scan::plan::Concat;
 use vortex_scan::plan::Eval;
 use vortex_scan::plan::EvalPlan;
@@ -69,7 +70,6 @@ use crate::layouts::file_stats::AggregateStat;
 use crate::layouts::file_stats::AggregateStats;
 use crate::layouts::variant::contains_variant;
 use crate::layouts::variant::load_variant_dtypes;
-use crate::layouts::zoned::zone_map_state_dtype;
 use crate::lowering::SegmentScan;
 use crate::lowering::segment_scan::decode_segment;
 use crate::scan::scan_builder::referenced_field_masks;
@@ -141,7 +141,7 @@ fn eval_expression_stats_plan<'a>(
             let Some(target) = target else {
                 return Ok(None);
             };
-            let mut combined = Vec::new();
+            let mut combined = AggregateStats::default();
             for (index, spec) in zone_maps.iter().enumerate() {
                 let width = spec.zone_len() as u64;
                 if spec.zone_len() != target && !(full && width >= row_count) {
@@ -160,15 +160,9 @@ fn eval_expression_stats_plan<'a>(
                     session,
                 )
                 .await?;
-                for stat in stats.iter() {
-                    if !combined.iter().any(|prev: &AggregateStat| {
-                        prev.aggregate_fn() == stat.aggregate_fn()
-                    }) {
-                        combined.push(stat.clone());
-                    }
-                }
+                combined.extend_missing(&stats);
             }
-            return Ok((!combined.is_empty()).then(|| AggregateStats::new(combined)));
+            return Ok((!combined.is_empty()).then_some(combined));
         }
 
         if let Some(concat) = plan.as_opt::<Concat>() {
@@ -183,7 +177,8 @@ fn eval_expression_stats_plan<'a>(
                     continue;
                 }
                 let Some(child_stats) =
-                    eval_expression_stats_plan(child, start..end, cache, segment_source, session).await?
+                    eval_expression_stats_plan(child, start..end, cache, segment_source, session)
+                        .await?
                 else {
                     return Ok(None);
                 };
@@ -216,7 +211,8 @@ fn eval_expression_stats_plan<'a>(
             {
                 let values = pack.field(index)?;
                 let Some(stats) =
-                    eval_expression_stats_plan(&values, rows, cache, segment_source, session).await?
+                    eval_expression_stats_plan(&values, rows, cache, segment_source, session)
+                        .await?
                 else {
                     return Ok(None);
                 };
@@ -280,7 +276,9 @@ pub async fn eval_plan_file_pruning(
 
 fn is_whole_column_pruning_only(plan: &PlanRef) -> VortexResult<bool> {
     if let Some(zoned) = plan.as_opt::<Zoned>() {
-        return Ok(zoned.is_pruning() && zoned.zone_maps()[0].zone_len() as u64 >= zoned.row_count());
+        return Ok(
+            zoned.is_pruning() && zoned.zone_maps()[0].zone_len() as u64 >= zoned.row_count()
+        );
     }
     if let Some(eval) = plan.as_opt::<Eval>() {
         if contains_stat_fn(eval.expression())? {
@@ -515,7 +513,7 @@ async fn read_zone_table_stats(
 
     let mut stats = Vec::with_capacity(aggregate_fns.len());
     for (idx, aggregate_fn) in aggregate_fns.iter().enumerate() {
-        let Some(state_dtype) = zone_map_state_dtype(column_dtype, aggregate_fn) else {
+        let Some(state_dtype) = aggregate_state_dtype(column_dtype, aggregate_fn) else {
             continue;
         };
         let field = table.unmasked_field(idx);
@@ -619,7 +617,10 @@ fn inexact_bounds(stats: AggregateStats) -> Option<AggregateStats> {
         .iter()
         .filter(|stat| is_bound(stat.aggregate_fn()))
         .map(|stat| {
-            AggregateStat::from_value(stat.aggregate_fn().clone(), stat.value().clone().into_inexact())
+            AggregateStat::from_value(
+                stat.aggregate_fn().clone(),
+                stat.value().clone().into_inexact(),
+            )
         })
         .collect();
     (!bounds.is_empty()).then(|| AggregateStats::new(bounds))
