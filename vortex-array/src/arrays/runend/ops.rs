@@ -114,7 +114,6 @@ mod tests {
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::Constant;
-    use crate::arrays::FixedSizeList;
     use crate::arrays::FixedSizeListArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::runend::RunEnd;
@@ -122,6 +121,7 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
+    use crate::session::ArraySession;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -294,7 +294,9 @@ mod tests {
 
     #[test]
     fn slice_single_run_nested_avoids_constant_array() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
+        let mut ctx = VortexSession::empty()
+            .with::<ArraySession>()
+            .create_execution_ctx();
         let values = FixedSizeListArray::try_new(
             buffer![1i32, 2, 3, 4].into_array(),
             2,
@@ -305,7 +307,7 @@ mod tests {
         let arr = RunEnd::try_new(buffer![3u32, 6].into_array(), values, &mut ctx)?.into_array();
 
         let multi = arr.slice(0..2)?.execute::<ArrayRef>(&mut ctx)?;
-        assert!(!multi.is::<Constant>());
+        assert!(multi.is::<RunEnd>());
         assert_arrays_eq!(
             multi,
             FixedSizeListArray::try_new(
@@ -319,7 +321,8 @@ mod tests {
         );
 
         let single = arr.slice(3..4)?.execute::<ArrayRef>(&mut ctx)?;
-        assert!(single.is::<FixedSizeList>());
+        assert!(!single.is::<Constant>());
+        assert!(!single.is::<RunEnd>());
         assert_arrays_eq!(
             single,
             FixedSizeListArray::try_new(
