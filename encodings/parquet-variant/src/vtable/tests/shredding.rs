@@ -303,10 +303,8 @@ async fn test_file_variant_shredding_infers_independent_column_schemas(
             [("kind", DType::Utf8(Nullability::Nullable))],
             Nullability::Nullable,
         );
-        builder = builder.with_variant_shredding_for(
-            field_path!(event.payload),
-            FixedShredding::new(schema),
-        );
+        builder = builder
+            .with_variant_shredding_for(field_path!(event.payload), FixedShredding::new(schema));
     }
     let strategy = builder.build();
     let mut bytes = ByteBufferMut::empty();
@@ -329,7 +327,10 @@ async fn test_file_variant_shredding_infers_independent_column_schemas(
     assert!(payload_shredded.as_struct_fields().field("kind").is_some());
     assert!(payload_shredded.as_struct_fields().field("tag").is_none());
     assert_eq!(
-        payload_shredded.as_struct_fields().field("commit").is_some(),
+        payload_shredded
+            .as_struct_fields()
+            .field("commit")
+            .is_some(),
         !fixed_payload
     );
     if infer_by_default {
