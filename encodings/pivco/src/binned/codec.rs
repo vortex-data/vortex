@@ -665,8 +665,8 @@ pub struct IntBinnedEstimate {
     pub dict_bpv: Option<f64>,
 }
 
-/// Evaluates both `Pow2` (when `min >= 0`) and DP-learned `Explicit` bin tables on a sampled
-/// integer array, returning the winning [`BinnedIntStrategy`] and its estimated bits per value.
+/// Estimate integer compression from a sample, trying `Pow2` first when all
+/// sampled values are non-negative. Binary samples need no learned table.
 pub fn estimate_int_binned_bpv(
     prim: vortex_array::ArrayView<'_, vortex_array::arrays::Primitive>,
     mask: &Mask,
@@ -695,7 +695,14 @@ pub fn estimate_int_binned_bpv(
     let num_blocks = n.div_ceil(DEFAULT_BINNED_BLOCK_SIZE);
     let block_overhead_bpv = ((num_blocks * 16 + 32) * 8) as f64 / (n as f64);
 
-    // 1. Evaluate implicit Pow2 table when every sampled value is non-negative.
+    let dict_bpv = |distinct: usize| {
+        (distinct * 4 <= sn).then(|| {
+            let full_width = ptype.bit_width() as f64;
+            f64::from(usize::BITS - distinct.saturating_sub(1).leading_zeros())
+                + (distinct as f64 * full_width) / (n as f64)
+        })
+    };
+
     let pow2_bpv = if all_nonneg {
         let mut counts = [0u64; 256];
         let mut raw_bits_total = 0u64;
@@ -712,19 +719,28 @@ pub fn estimate_int_binned_bpv(
         )
         .ok()?
         .0;
-        Some((sym_bits as f64 + raw_bits_total as f64) / m + block_overhead_bpv)
+        let bpv = (sym_bits as f64 + raw_bits_total as f64) / m + block_overhead_bpv;
+        // Only symbols 0 and 1 have no residuals. Their ID stream already
+        // represents every sampled value exactly without a learned table.
+        if raw_bits_total == 0 {
+            let distinct = usize::from(counts[0] != 0) + usize::from(counts[1] != 0);
+            return Some(IntBinnedEstimate {
+                strategy: BinnedIntStrategy::Pow2,
+                bpv,
+                dict_bpv: dict_bpv(distinct),
+            });
+        }
+        Some(bpv)
     } else {
         None
     };
 
-    // 2. Evaluate DP-learned Explicit bin table (include amortized table metadata cost).
     let explicit_bpv = estimate_explicit(&mut sample_ordered, n, false)?;
-    let distinct = sample_ordered.chunk_by(|a, b| a == b).count();
-    let dict_bpv = (distinct * 4 <= sn).then(|| {
-        let full_width = ptype.bit_width() as f64;
-        f64::from(usize::BITS - distinct.saturating_sub(1).leading_zeros())
-            + (distinct as f64 * full_width) / (n as f64)
-    });
+    // The estimator sorted the sample, so adjacent changes count distinct values.
+    let distinct = 1 + sample_ordered
+        .windows(2)
+        .map(|w| usize::from(w[0] != w[1]))
+        .sum::<usize>();
 
     let (strategy, bpv) = match pow2_bpv {
         // Prefer Pow2 on ties or within 0.05 bpv (faster encode + 0 table metadata).
@@ -734,7 +750,7 @@ pub fn estimate_int_binned_bpv(
     Some(IntBinnedEstimate {
         strategy,
         bpv,
-        dict_bpv,
+        dict_bpv: dict_bpv(distinct),
     })
 }
 

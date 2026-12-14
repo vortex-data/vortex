@@ -17,7 +17,6 @@ use vortex_error::VortexResult;
 use vortex_pivco::Binned;
 use vortex_pivco::BinnedIntStrategy;
 use vortex_pivco::binned_id;
-use vortex_pivco::estimate_int_binned_bpv;
 use vortex_pivco::pivco_id;
 
 use crate::ArrayAndStats;
@@ -64,7 +63,7 @@ impl Scheme for BinnedIntScheme {
     ) -> VortexResult<Encoded> {
         let prim = data.array_as_primitive();
         let mask = prim.validity()?.execute_mask(prim.len(), exec_ctx)?;
-        let strategy = estimate_int_binned_bpv(prim, &mask)
+        let strategy = super::super::int_binned_estimate(data, &mask)
             .map_or(BinnedIntStrategy::Explicit, |est| est.strategy);
         // A sample can miss a negative value. Check the cached column minimum
         // before choosing Pow2 so genuine encoder errors propagate.

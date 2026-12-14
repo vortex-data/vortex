@@ -579,3 +579,25 @@ fn compare_sliced_boundary_bins_without_fallback() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn binary_estimate_preserves_dictionary_cost() {
+    use vortex_mask::Mask;
+
+    use super::BinnedIntStrategy;
+    use super::estimate_int_binned_bpv;
+
+    let n = 16_384;
+    let values = PrimitiveArray::from_iter((0..n).map(|i| [0i32, 1, -1, 0][i % 4]));
+    for (valid, expected) in [
+        ([true, true, false, true], 1.0 + 64.0 / 16_384.0),
+        ([false, true, false, false], 32.0 / 16_384.0),
+    ] {
+        let mask = Mask::from_iter(valid.into_iter().cycle().take(n));
+        let est = estimate_int_binned_bpv(values.as_view(), &mask).unwrap();
+        assert_eq!(est.strategy, BinnedIntStrategy::Pow2);
+        assert_eq!(est.dict_bpv, Some(expected));
+    }
+    let signed = estimate_int_binned_bpv(values.as_view(), &Mask::new_true(n)).unwrap();
+    assert_eq!(signed.strategy, BinnedIntStrategy::Explicit);
+}

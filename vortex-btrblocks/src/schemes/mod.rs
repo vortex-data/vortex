@@ -44,6 +44,9 @@ use vortex_compressor::scheme::EstimateVerdict;
 use vortex_compressor::scheme::Scheme;
 use vortex_compressor::scheme::SchemeExt;
 use vortex_error::VortexResult;
+use vortex_mask::Mask;
+use vortex_pivco::IntBinnedEstimate;
+use vortex_pivco::estimate_int_binned_bpv;
 use vortex_sparse::Sparse;
 use vortex_sparse::SparseExt as _;
 
@@ -53,6 +56,17 @@ use crate::CompressorContext;
 use crate::Encoded;
 use crate::schemes::integer::RunEndScheme;
 use crate::schemes::integer::SparseScheme;
+
+/// The array's stats cache is shared between selection and encoding. Keep only
+/// the estimate so the sample and candidate tables can be dropped immediately.
+fn int_binned_estimate(data: &ArrayAndStats, mask: &Mask) -> Option<IntBinnedEstimate> {
+    struct CachedEstimate(Option<IntBinnedEstimate>);
+
+    data.get_or_insert_with(|| {
+        CachedEstimate(estimate_int_binned_bpv(data.array_as_primitive(), mask))
+    })
+    .0
+}
 
 /// Account for the validity bitmap and leave room for estimation error before
 /// picking a more expensive codec. Skip learning during discarded parent trials.
@@ -87,7 +101,7 @@ fn binned_estimate(data: &ArrayAndStats, ctx: CompressorContext) -> CompressionE
             let estimate = match prim.ptype() {
                 PType::F64 => vortex_pivco::estimate_learned_f64_bpv(prim.as_slice::<f64>(), &mask),
                 PType::F32 => vortex_pivco::estimate_learned_f32_bpv(prim.as_slice::<f32>(), &mask),
-                _ => vortex_pivco::estimate_int_binned_bpv(prim, &mask)
+                _ => int_binned_estimate(data, &mask)
                     .filter(|e| {
                         !e.dict_bpv
                             .is_some_and(|dict| dict - e.bpv < 1.0 || e.bpv > dict * 0.80)
