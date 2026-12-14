@@ -14,6 +14,7 @@ use vortex_array::CanonicalValidity;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
+use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::Extension;
@@ -702,6 +703,10 @@ impl CascadingCompressor {
 /// Recursively copies every host buffer in `array` and its child slots into fresh allocations so
 /// a folded 1-row dictionary value does not pin the multi-row input's backing buffers.
 fn detach_buffers(array: ArrayRef) -> VortexResult<ArrayRef> {
+    if array.is::<Constant>() {
+        return Ok(array);
+    }
+
     let raw_slots = array.slots();
     let with_slots = if raw_slots.iter().any(Option::is_some) {
         let slots = raw_slots
@@ -733,9 +738,12 @@ fn detach_buffers(array: ArrayRef) -> VortexResult<ArrayRef> {
         })
         .collect::<VortexResult<Vec<_>>>()?;
 
+    // Encodings whose exposed buffers are synthesized from owned metadata rather than runtime
+    // backing buffers (for example, `Sparse`'s fill value) reject `with_buffers`; their child
+    // slots are already detached in `with_slots`.
     // SAFETY: `buffers` preserves each buffer's exact byte contents and alignment via
     // `ByteBuffer::copy_from_aligned`.
-    unsafe { with_slots.with_buffers(buffers) }
+    Ok(unsafe { with_slots.clone().with_buffers(buffers) }.unwrap_or(with_slots))
 }
 
 /// The bytes `array`'s rows use once canonical, read from the exact statistic the writer caches
