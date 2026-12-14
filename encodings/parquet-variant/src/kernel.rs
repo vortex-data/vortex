@@ -371,11 +371,16 @@ fn to_arrow_as_type(
     session: &ArrowSession,
 ) -> VortexResult<Option<FieldRef>> {
     match dtype {
-        Some(dtype) if !dtype.is_variant() => Ok(Some(Arc::new(
-            session
-                .to_arrow_field("variant_get", dtype)?
-                .with_nullable(true),
-        ))),
+        Some(dtype) if !dtype.is_variant() => {
+            let mut field = session.to_arrow_field("variant_get", dtype)?;
+            // Arrow assumes Int64 and Int32 have at most 18 and 9 digits. At precision 38
+            // it can therefore multiply by 10^20 or 10^29 unchecked. Use a wider buffer
+            // so the product cannot wrap before null_if_decimal_overflows checks it.
+            if let DataType::Decimal128(38, scale @ (20 | 29)) = *field.data_type() {
+                field = field.with_data_type(DataType::Decimal256(38, scale));
+            }
+            Ok(Some(Arc::new(field.with_nullable(true))))
+        }
         Some(_) | None => Ok(None),
     }
 }
@@ -504,6 +509,7 @@ mod tests {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::Constant;
+    use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray as VortexStructArray;
     use vortex_array::arrays::VarBinArray;
@@ -1991,6 +1997,25 @@ mod tests {
     fn shredded_strings_convert_to_decimals_as_arrow_does(tc: TestCase) {
         check_strings_convert_to_decimals_as_arrow_does(&tc)
             .vortex_expect("shredded strings must convert to decimals as Arrow converts them");
+    }
+
+    #[test]
+    fn test_variant_get_nulls_integers_that_overflow_when_scaled() -> VortexResult<()> {
+        let array = make_unshredded_json_array(vec![
+            Some(r#"{"a":-9223372036854775808}"#),
+            Some(r#"{"a":9223372036854775807}"#),
+            Some(r#"{"a":999999999999999999}"#),
+        ])?;
+        let decimal = DecimalDType::new(38, 20);
+        let requested = VortexDType::Decimal(decimal, Nullability::Nullable);
+        let largest_scaled_integer = (10i128.pow(18) - 1) * 10i128.pow(20);
+        let mut ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(
+            execute_variant_get(array, "$.a", Some(requested))?,
+            DecimalArray::from_option_iter([None, None, Some(largest_scaled_integer)], decimal),
+            &mut ctx
+        );
+        Ok(())
     }
 
     fn check_values_convert_to_decimals_as_arrow_does(tc: &TestCase) -> VortexResult<()> {
