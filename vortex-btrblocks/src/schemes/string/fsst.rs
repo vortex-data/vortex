@@ -28,6 +28,7 @@ use crate::Child;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
+use crate::SchemeExt;
 
 /// FSST (Fast Static Symbol Table) compression.
 ///
@@ -77,12 +78,18 @@ impl Scheme for FSSTScheme {
     fn encode(
         &self,
         data: &ArrayAndStats,
-        _compress_ctx: &CompressorContext,
+        compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let array = data.array();
-        let compressor_fsst = fsst_train_compressor(array, exec_ctx)?;
-        let fsst = fsst_compress(array, &compressor_fsst, exec_ctx)?;
+        let fsst = if let Some(trained) = compress_ctx.replay_state(self.id()) {
+            fsst_compress(array, trained, exec_ctx)?
+        } else {
+            let trained = fsst_train_compressor(array, exec_ctx)?;
+            let fsst = fsst_compress(array, &trained, exec_ctx)?;
+            compress_ctx.record_plan_state(self.id(), trained);
+            fsst
+        };
 
         let uncompressed_lengths = fsst
             .uncompressed_lengths()
