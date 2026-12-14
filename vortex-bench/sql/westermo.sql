@@ -6,7 +6,8 @@
 -- a 1 hour window = [871200000, 874800000), week 2 = [604800000, 1209600000).
 -- A step of N ms buckets a sample with `ts - ts % N`. Every query runs unchanged on DataFusion
 -- and DuckDB, and regexes are anchored because DuckDB's `~` matches the whole string.
--- Each query is a PromQL expression translated to SQL, given in the comment above it.
+-- The queries model PromQL workloads and metadata lookups. Each time bucket aggregates
+-- every sample from its start (inclusive) to its end (exclusive).
 
 -- Q0: cpu_user{instance="system-7"}[1h], a raw range read of one series.
 SELECT ts, value
@@ -16,7 +17,7 @@ SELECT ts, value
    AND ts >= 871200000 AND ts < 874800000
  ORDER BY ts;
 
--- Q1: avg by (instance) (load_15m) at a 5m step over a day.
+-- Q1: average load_15m per instance in 5m buckets over a day.
 SELECT ts - ts % 300000 AS bucket, labels.instance AS instance, avg(value) AS value
   FROM samples
  WHERE labels.__name__ = 'load_15m'
@@ -24,7 +25,7 @@ SELECT ts - ts % 300000 AS bucket, labels.instance AS instance, avg(value) AS va
  GROUP BY bucket, instance
  ORDER BY bucket, instance;
 
--- Q2: max by (instance) (cpu_user{instance=~"system-1[0-9]"}) at a 1m step over 6 hours.
+-- Q2: maximum cpu_user per matching instance in 1m buckets over 6 hours.
 SELECT ts - ts % 60000 AS bucket, labels.instance AS instance, max(value) AS value
   FROM samples
  WHERE labels.__name__ = 'cpu_user'
@@ -33,7 +34,7 @@ SELECT ts - ts % 60000 AS bucket, labels.instance AS instance, max(value) AS val
  GROUP BY bucket, instance
  ORDER BY bucket, instance;
 
--- Q3: sum by (__name__) ({__name__=~"disk_.*", instance!~"system-(1|2)"}) at a 1h step over a week.
+-- Q3: sum each disk metric in hourly buckets over a week, excluding system-1 and system-2.
 SELECT ts - ts % 3600000 AS bucket, labels.__name__ AS metric, sum(value) AS value
   FROM samples
  WHERE labels.__name__ ~ '^disk_.*$'
@@ -42,7 +43,7 @@ SELECT ts - ts % 3600000 AS bucket, labels.__name__ AS metric, sum(value) AS val
  GROUP BY bucket, metric
  ORDER BY bucket, metric;
 
--- Q4: avg by (__name__) ({__name__=~"cpu_.*"}) at a 15m step over a day.
+-- Q4: average each CPU metric across instances in 15m buckets over a day.
 SELECT ts - ts % 900000 AS bucket, labels.__name__ AS metric, avg(value) AS value
   FROM samples
  WHERE labels.__name__ ~ '^cpu_.*$'
@@ -77,7 +78,7 @@ SELECT avail.ts - avail.ts % 3600000 AS bucket, avail.instance AS instance,
  GROUP BY bucket, avail.instance
  ORDER BY bucket, instance;
 
--- Q7: count_over_time((load_1m > 2)[30d]) over the whole data set.
+-- Q7: count samples where load_1m exceeds 2 per instance over the whole data set.
 SELECT labels.instance AS instance, count(*) AS samples
   FROM samples
  WHERE labels.__name__ = 'load_1m'
@@ -124,7 +125,7 @@ SELECT DISTINCT labels
  WHERE labels.__name__ ~ '^sys_mem_.*$'
    AND ts >= 864000000 AND ts < 950400000;
 
--- Q13: max(cpu_user) at a 1m step, the newest 5 buckets before day 20.
+-- Q13: maximum cpu_user in each of the newest 5 one-minute buckets before day 20.
 SELECT ts - ts % 60000 AS bucket, max(value) AS value
   FROM samples
  WHERE labels.__name__ = 'cpu_user'

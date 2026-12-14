@@ -25,25 +25,34 @@ Prometheus layout:
 
 That gives 434 series and about 37.5 million samples.
 
-The queries in [`westermo.sql`](./westermo.sql), numbered from Q0 in file order, are PromQL
-expressions translated to SQL, with the PromQL in a comment above each. They cover single
-series range reads, aggregations by label at a fixed step, regex and negated regex label
-matchers, one-to-one vector matching, newest-point and newest-N queries, and the label values,
-metric names and series metadata APIs. Every query runs unchanged on DataFusion and DuckDB:
-time steps are integer arithmetic on `ts`, and regexes are anchored because DuckDB's `~`
-matches the whole string. The harness lives in [`src/westermo`](../src/westermo).
+The queries in [`westermo.sql`](./westermo.sql), numbered from Q0 in file order, model
+PromQL workloads and Prometheus metadata APIs. They cover single-series range reads, label
+filters, vector matching, recent samples and lookups of label values, metric names and series.
+Time buckets aggregate every sample in the interval, including the start and excluding the end.
+This differs from evaluating an instant vector at each PromQL step.
+
+Every query runs unchanged on DataFusion and DuckDB. Buckets use integer arithmetic on `ts`,
+and regexes are anchored because DuckDB's `~` matches the whole string. The harness lives in
+[`src/westermo`](../src/westermo).
 
 The source values were exported from Grafana, so counters such as CPU seconds arrive already
 converted to rates. The suite therefore has no `rate()` queries over raw counters.
 
-## CI variant
+## CI coverage
 
-The extended SQL matrix (`action/bench-sql-extended`) and its union with other suites
-(`action/bench-all`) run all 15 queries on DataFusion and DuckDB over Parquet and Vortex.
+The `develop` matrix records a baseline for all 15 queries on DataFusion and DuckDB over
+Parquet and Vortex. Both `action/bench-sql-extended` and `action/bench-all` run the same targets.
 For a targeted run, select the `pr-full` preset and `westermo` in PR SQL Benchmarks.
 
 ## Running locally
 
+Generate the files separately with `data-gen` or run the full suite with `vx-bench`.
+
 ```bash
+cargo run --release -p vortex-bench --bin data-gen -- westermo --formats parquet,vortex
 uv run --project benchmarks/bench-orchestrator vx-bench run westermo -e datafusion,duckdb -f parquet,vortex
 ```
+
+The default cache under `vortex-bench/data/westermo` regenerates files when the Parquet
+layout changes. If you supply a custom `file://` directory with `--opt remote-data-dir=...`,
+use a fresh directory when changing layouts. Existing files there are reused.

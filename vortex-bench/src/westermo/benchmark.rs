@@ -27,6 +27,7 @@ const TABLE_NAME: &str = "samples";
 /// matchers, label metadata queries and time-bucketed aggregation.
 pub struct WestermoBenchmark {
     data_url: Url,
+    manage_layout: bool,
 }
 
 impl WestermoBenchmark {
@@ -34,6 +35,7 @@ impl WestermoBenchmark {
     pub fn new(remote_data_dir: Option<&str>) -> Result<Self> {
         Ok(Self {
             data_url: resolve_data_url(remote_data_dir, DATASET_NAME)?,
+            manage_layout: remote_data_dir.is_none(),
         })
     }
 }
@@ -64,7 +66,10 @@ impl Benchmark for WestermoBenchmark {
             .to_file_path()
             .map_err(|_| anyhow::anyhow!("Invalid Westermo URL"))?;
         let parquet_dir = base.join(Format::Parquet.name());
-        prepare_parquet_dir(&parquet_dir, LOCAL_ROW_GROUP_ROWS)?;
+        // Layout changes clear sibling directories. Only the default cache belongs to us.
+        if self.manage_layout {
+            prepare_parquet_dir(&parquet_dir, LOCAL_ROW_GROUP_ROWS)?;
+        }
         let parquet_path = parquet_dir.join(format!("{TABLE_NAME}.parquet"));
         if parquet_path.exists() {
             return Ok(());
@@ -116,7 +121,28 @@ impl Benchmark for WestermoBenchmark {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+
+    #[tokio::test]
+    async fn preserves_existing_data_in_a_custom_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let parquet = dir.path().join("parquet");
+        fs::create_dir(&parquet)?;
+        let samples = parquet.join("samples.parquet");
+        fs::write(&samples, b"existing samples")?;
+        let sibling = dir.path().join("unrelated");
+        fs::create_dir(&sibling)?;
+
+        let url = Url::from_directory_path(dir.path()).expect("absolute temporary directory");
+        let benchmark = WestermoBenchmark::new(Some(url.as_str()))?;
+        benchmark.generate_base_data().await?;
+
+        assert_eq!(fs::read(samples)?, b"existing samples");
+        assert!(sibling.is_dir());
+        Ok(())
+    }
 
     #[test]
     fn westermo_query_ids_match_the_workload() -> Result<()> {

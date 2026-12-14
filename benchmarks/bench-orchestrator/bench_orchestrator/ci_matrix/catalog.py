@@ -416,7 +416,10 @@ BENCHMARKS = (
         id="westermo",
         benchmark=Benchmark.WESTERMO,
         name="Westermo node_exporter metrics",
-        runs={"pr-full": DEFAULT},
+        runs={
+            "pr-full": DEFAULT,
+            "develop": DEFAULT,
+        },
     ),
 )
 

@@ -47,7 +47,7 @@ REGULAR_IDS = (
 COMPACT_IDS = tuple(
     benchmark_id for benchmark_id in REGULAR_IDS if benchmark_id not in {"polarsignals", "vortex-queries"}
 )
-DEVELOP_IDS = (*REGULAR_IDS[:-1], "job-nvme", "tpch-nested-nvme", "vortex-queries")
+DEVELOP_IDS = (*REGULAR_IDS[:-1], "job-nvme", "tpch-nested-nvme", "vortex-queries", "westermo")
 # TPC-DS SF=10 on NVMe runs in the PR presets and nightly, not on every develop commit.
 PR_IDS = (*REGULAR_IDS[:7], "tpcds-nvme-10", *REGULAR_IDS[7:])
 PR_FULL_IDS = (*PR_IDS[:-1], "job-nvme", "tpch-nested-nvme", "vortex-queries", "westermo")
@@ -311,8 +311,9 @@ def test_pr_all_is_union_of_pr_compact_and_full() -> None:
                 assert cast("set[str]", source["data_formats"]) <= cast("set[str]", group["data_formats"])
 
 
-def test_westermo_runs_on_both_engines_and_formats() -> None:
-    assert _group_targets("pr-full")["westermo"] == DEFAULT_SCANS
+@pytest.mark.parametrize("preset", ["develop", "pr-full", "pr-all"])
+def test_westermo_runs_on_both_engines_and_formats(preset: str) -> None:
+    assert _group_targets(preset)["westermo"] == DEFAULT_SCANS
 
 
 def test_pr_full_covers_pr() -> None:
