@@ -8,8 +8,11 @@ use std::sync::Arc;
 use futures::FutureExt;
 use futures::TryFutureExt;
 use futures::future::BoxFuture;
+use futures::future::WeakShared;
 use futures::try_join;
+use parking_lot::Mutex;
 use vortex_array::ArrayRef;
+use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
@@ -21,6 +24,7 @@ use vortex_array::dtype::Nullability;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::cast::cast_is_infallible_for_values;
+use vortex_error::SharedVortexResult;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -46,7 +50,6 @@ use crate::SplitRange;
 use crate::arrays::shared::Shared;
 use crate::expr_cache::WeakExprCache;
 use crate::layouts::SharedArrayFuture;
-use crate::layouts::SharedFutureSlot;
 use crate::layouts::is_shared_future_usable;
 use crate::segments::SegmentSource;
 
@@ -57,8 +60,11 @@ pub struct DictReader {
 
     /// Length of the values array
     values_len: usize,
-    /// Cached dict values array
-    values_array: SharedFutureSlot<ArrayRef>,
+    /// The dict values array, see [`ValuesSlot`].
+    values_array: Mutex<ValuesSlot>,
+    /// Whether the reader keeps the values for its whole lifetime: its tree is reused across
+    /// scans, which then read the values only once.
+    retain_values: bool,
     /// Cache of expression evaluation results on the values array by expression
     values_evals: WeakExprCache<SharedArrayFuture>,
 
@@ -99,33 +105,49 @@ impl DictReader {
             name,
             session,
             values_len,
-            values_array: Default::default(),
+            values_array: Mutex::new(ValuesSlot::Empty),
+            retain_values: ctx.is_reused_across_scans(),
             values_evals: WeakExprCache::with_shard_amount(8),
             values,
             codes,
         })
     }
 
-    fn values_array(&self) -> SharedArrayFuture {
+    fn load_values_array(&self) -> SharedArrayFuture {
         // We capture the name, so it may be wrong if we re-use the same reader within multiple
         // different parent readers. But that's rare...
         let values_len = self.values_len;
         let root = root()
             .bind(self.values.dtype())
             .vortex_expect("root must bind against the dictionary values dtype");
-        self.values_array.get_or_init(move || {
-            self.values
-                .projection_evaluation(
-                    &(0..values_len as u64),
-                    &root,
-                    MaskFuture::new_true(values_len),
-                )
-                .vortex_expect("must construct dict values array evaluation")
-                .map_err(Arc::new)
-                .map(move |array| Ok(Shared::new(array?).into_array()))
-                .boxed()
-                .shared()
-        })
+        self.values
+            .projection_evaluation(
+                &(0..values_len as u64),
+                &root,
+                MaskFuture::new_true(values_len),
+            )
+            .vortex_expect("must construct dict values array evaluation")
+            .map_err(Arc::new)
+            .map(move |array| Ok(Shared::new(array?).into_array()))
+            .boxed()
+            .shared()
+    }
+
+    /// The values array for a read of `row_range`, which holds it until the read is done.
+    fn values_array(&self, row_range: &Range<u64>) -> SharedArrayFuture {
+        let mut slot = self.values_array.lock();
+        let values = slot.current().unwrap_or_else(|| self.load_values_array());
+        // Splits are built in row order. One that reads the first row starts a pass over the
+        // dictionary, and once one that reads the last row is built, the pending splits are the
+        // only ones left that need the values.
+        let hold = self.retain_values
+            || (row_range.end < self.layout.row_count()
+                && (row_range.start == 0 || !matches!(*slot, ValuesSlot::Released(_))));
+        *slot = match values.downgrade() {
+            Some(weak) if !hold => ValuesSlot::Released(weak),
+            _ => ValuesSlot::Held(values.clone()),
+        };
+        values
     }
 
     // This is the dict values array without canonicalization, if not already canonical
@@ -136,7 +158,7 @@ impl DictReader {
         let root = root()
             .bind(self.values.dtype())
             .vortex_expect("root must bind against the dictionary values dtype");
-        self.values_array.get().unwrap_or_else(|| {
+        self.values_array.lock().current().unwrap_or_else(|| {
             self.values
                 .projection_evaluation(
                     &(0..values_len as u64),
@@ -154,14 +176,41 @@ impl DictReader {
         self.values_evals
             .get_or_insert_valid_with(expr, is_shared_future_usable, || {
                 let expr = expr.detach_identity();
+                let session = self.session.clone();
                 self.values_array_uncanonical()
                     .map(move |array| {
+                        // The entry lives as long as the filter. A lazy result would keep the
+                        // values alive with it, so only the evaluated result is kept.
+                        let mut ctx = session.create_execution_ctx();
                         let array = array?.apply_bound(&expr)?;
-                        Ok(Shared::new(array).into_array())
+                        Ok(array.execute::<Canonical>(&mut ctx)?.into_array())
                     })
                     .boxed()
                     .shared()
             })
+    }
+}
+
+/// Who keeps the values array of a [`DictReader`] alive.
+///
+/// A reader whose tree is reused across scans always holds the values. Any other reader holds them
+/// until a split that reads the last row of the dictionary is built, and then keeps only a weak
+/// handle, so that the values are freed with the last pending split rather than with the reader.
+enum ValuesSlot {
+    Empty,
+    Held(SharedArrayFuture),
+    Released(WeakShared<BoxFuture<'static, SharedVortexResult<ArrayRef>>>),
+}
+
+impl ValuesSlot {
+    /// The values array if it is alive and has not failed.
+    fn current(&self) -> Option<SharedArrayFuture> {
+        match self {
+            Self::Empty => None,
+            Self::Held(values) => Some(values.clone()),
+            Self::Released(values) => values.upgrade(),
+        }
+        .filter(is_shared_future_usable)
     }
 }
 
@@ -320,7 +369,7 @@ impl LayoutReader for DictReader {
             let total_row_count = self.layout.row_count();
             let is_full_range = row_range.start == 0 && row_range.end == total_row_count;
             let layout_all_values_referenced = self.layout.has_all_values_referenced();
-            let values_eval = self.values_array();
+            let values_eval = self.values_array(row_range);
             let expr = expr.detach_identity();
             return Ok(MaskFuture::new(mask.len(), async move {
                 let (codes, values) =
@@ -409,7 +458,7 @@ impl LayoutReader for DictReader {
                 .boxed()
                 .shared()
         } else {
-            self.values_array()
+            self.values_array(row_range)
         };
         let total_row_count = self.layout.row_count();
         let is_full_range = row_range.start == 0 && row_range.end == total_row_count;
@@ -512,6 +561,7 @@ mod tests {
     use vortex_session::VortexSession;
 
     use crate::LayoutId;
+    use crate::LayoutReaderContext;
     use crate::LayoutRef;
     use crate::LayoutStrategy;
     use crate::arrays::shared::Shared;
@@ -1040,13 +1090,121 @@ mod tests {
             calls: AtomicUsize::new(0),
         });
 
+        // Only a reader that is reused across scans keeps the values after its reads are done.
         let reader = layout.new_reader(
             "dict".into(),
             Arc::clone(&source) as Arc<dyn SegmentSource>,
             session,
-            &Default::default(),
+            &LayoutReaderContext::new().with_reuse_across_scans(),
         )?;
         Ok((reader, source))
+    }
+
+    struct CountingSegmentSource {
+        inner: Arc<TestSegments>,
+        target: SegmentId,
+        calls: AtomicUsize,
+    }
+
+    impl SegmentSource for CountingSegmentSource {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            if id == self.target {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.request(id)
+        }
+    }
+
+    /// A reader of a 120-row dictionary that counts the reads of its values segment.
+    #[expect(clippy::disallowed_methods, reason = "test-only id")]
+    async fn setup_counting_dict_reader(
+        session: &VortexSession,
+        ctx: &LayoutReaderContext,
+    ) -> VortexResult<(crate::LayoutReaderRef, Arc<CountingSegmentSource>)> {
+        let input = VarBinArray::from_iter(
+            [Some("abc"), Some("def"), Some("ghi")]
+                .into_iter()
+                .cycle()
+                .take(120),
+            DType::Utf8(Nullability::Nullable),
+        )
+        .into_array();
+        let (layout, segments) = write_dict_layout(input, session).await;
+        assert_eq!(layout.encoding_id(), LayoutId::new("vortex.dict"));
+
+        let values_segment = layout
+            .slot(0)?
+            .ok_or_else(|| vortex_err!("dict layout missing values child"))?
+            .segment_ids()[0];
+        let source = Arc::new(CountingSegmentSource {
+            inner: segments,
+            target: values_segment,
+            calls: AtomicUsize::new(0),
+        });
+        let reader = layout.new_reader(
+            "dict".into(),
+            Arc::clone(&source) as Arc<dyn SegmentSource>,
+            session,
+            ctx,
+        )?;
+        Ok((reader, source))
+    }
+
+    const SPLITS: [Range<u64>; 3] = [0..40, 40..80, 80..120];
+
+    #[test]
+    fn values_are_read_once_per_pass_and_released_after_it() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let (reader, source) =
+                setup_counting_dict_reader(&session, &LayoutReaderContext::new()).await?;
+            let expr = root().bind(reader.dtype())?;
+            let split = |range: Range<u64>| {
+                reader.projection_evaluation(&range, &expr, MaskFuture::new_true(40))
+            };
+            let reads = || source.calls.load(Ordering::SeqCst);
+
+            // Splits that are all built before any runs.
+            let splits = SPLITS
+                .into_iter()
+                .map(split)
+                .collect::<VortexResult<Vec<_>>>()?;
+            future::try_join_all(splits).await?;
+            assert_eq!(reads(), 1);
+
+            // Splits that are built one at a time, each after the previous one is done.
+            for range in SPLITS {
+                split(range)?.await?;
+            }
+            assert_eq!(reads(), 2);
+
+            // The last split of the pass released the values.
+            split(SPLITS[0].clone())?.await?;
+            assert_eq!(reads(), 3);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn values_are_kept_across_scans_when_the_reader_tree_is_reused() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let (reader, source) = setup_counting_dict_reader(
+                &session,
+                &LayoutReaderContext::new().with_reuse_across_scans(),
+            )
+            .await?;
+            let expr = root().bind(reader.dtype())?;
+            for _ in 0..2 {
+                for range in SPLITS {
+                    reader
+                        .projection_evaluation(&range, &expr, MaskFuture::new_true(40))?
+                        .await?;
+                }
+            }
+            assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+            Ok(())
+        })
     }
 
     #[test]

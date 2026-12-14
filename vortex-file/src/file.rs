@@ -20,6 +20,7 @@ use vortex_error::vortex_ensure;
 use vortex_expr::BoundExpression;
 use vortex_expr::Expression;
 use vortex_layout::LayoutReader;
+use vortex_layout::LayoutReaderContext;
 use vortex_layout::scan::layout::LayoutReaderDataSource;
 use vortex_layout::scan::metrics::ScanUsage;
 use vortex_layout::scan::scan_builder::ScanBuilder;
@@ -74,11 +75,12 @@ fn layout_reader(
     segment_source: Arc<dyn SegmentSource>,
     footer: &Footer,
     session: &VortexSession,
+    ctx: &LayoutReaderContext,
 ) -> VortexResult<Arc<dyn LayoutReader>> {
     let root_reader = footer
         .layout()
         // TODO(ngates): we may want to allow the user pass in a name here?
-        .new_reader("".into(), segment_source, session, &Default::default())?;
+        .new_reader("".into(), segment_source, session, ctx)?;
 
     Ok(if let Some(stats) = footer.statistics().cloned() {
         Arc::new(FileStatsLayoutReader::new(
@@ -229,6 +231,7 @@ impl VortexFile {
                 Arc::clone(&self.segment_source),
                 &self.footer,
                 &self.session,
+                &LayoutReaderContext::new(),
             ),
             Some(reader) => {
                 // get_or_try_init is unstable
@@ -239,6 +242,7 @@ impl VortexFile {
                         Arc::clone(&self.segment_source),
                         &self.footer,
                         &self.session,
+                        &LayoutReaderContext::new().with_reuse_across_scans(),
                     )?;
                     Ok(if let Err(val) = reader.set(Arc::clone(&inner)) {
                         val

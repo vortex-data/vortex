@@ -4,8 +4,11 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use vortex_session::registry::CachedId;
 use vortex_session::registry::Id;
 use vortex_utils::aliases::hash_map::HashMap;
+
+static REUSED_ACROSS_SCANS: CachedId = CachedId::new("vortex.layout.reused_across_scans");
 
 /// Per-reader-tree dependency context, threaded through [`crate::VTable::new_reader`].
 ///
@@ -48,6 +51,17 @@ impl LayoutReaderContext {
         Self {
             values: Arc::new(values),
         }
+    }
+
+    /// Returns a context for a reader tree that is reused across scans, such as the cached reader
+    /// of a file. Its readers may keep state that later scans use, like decoded dictionary values.
+    pub fn with_reuse_across_scans(&self) -> Self {
+        self.with(*REUSED_ACROSS_SCANS, Arc::new(()))
+    }
+
+    /// Whether the reader tree is reused across scans, see [`Self::with_reuse_across_scans`].
+    pub fn is_reused_across_scans(&self) -> bool {
+        self.get::<()>(*REUSED_ACROSS_SCANS).is_some()
     }
 
     /// Returns the value published under `id`, downcast to `T`. Returns `None` if no

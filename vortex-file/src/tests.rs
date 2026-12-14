@@ -140,6 +140,7 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_layout::layouts::zoned::writer::ZonedStrategy;
+use vortex_layout::scan::metrics::ScanUsage;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::DEFAULT_MAX_SPLIT_ROWS;
 use vortex_layout::scan::split_by::SplitBy;
@@ -295,6 +296,47 @@ async fn test_read_simple() {
 
     let result = ChunkedArray::try_new(chunks, st.dtype().clone()).unwrap();
     assert_arrays_eq!(result, st, &mut SESSION.create_execution_ctx());
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_cached_layout_reader_keeps_dict_values_between_scans() -> VortexResult<()> {
+    let strings = VarBinArray::from_iter(
+        (0..65_536u32).map(|i| Some(format!("value-{:04}", i % 1024))),
+        DType::Utf8(Nullability::NonNullable),
+    )
+    .into_array();
+    let array = StructArray::from_fields(&[("s", strings)])?.into_array();
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+    let buf = buf.freeze();
+
+    for cache in [false, true] {
+        let mut options = SESSION.open_options();
+        if cache {
+            options = options.with_layout_reader_cache();
+        }
+        let usage = Arc::new(ScanUsage::default());
+        let file = options
+            .open_buffer(buf.clone())?
+            .with_usage(Arc::clone(&usage));
+        let mut segments = Vec::new();
+        for _ in 0..2 {
+            let before = usage.snapshot().segments_requested;
+            file.scan()?.into_array_stream()?.read_all().await?;
+            segments.push(usage.snapshot().segments_requested - before);
+        }
+        if cache {
+            // The second scan reads the codes again, but not the dictionary values.
+            assert!(segments[1] < segments[0], "{segments:?}");
+        } else {
+            assert_eq!(segments[1], segments[0]);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
