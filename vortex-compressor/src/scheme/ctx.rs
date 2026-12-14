@@ -44,8 +44,10 @@ pub struct CompressorContext {
     /// [`ancestor_exclusions`]: crate::scheme::Scheme::ancestor_exclusions
     cascade_history: Vec<(SchemeId, usize)>,
 
-    /// The plan to replay and record into. Discarded trials never carries one.
+    /// The plan to replay and record into. Discarded trials never carry one.
     plan: Option<Arc<PlanState>>,
+    /// Only the replay attempt may consult cached state. A fresh challenger trains anew.
+    replaying: bool,
 }
 
 impl CompressorContext {
@@ -60,6 +62,7 @@ impl CompressorContext {
             merged_stats_options: GenerateStatsOptions::default(),
             cascade_history: Vec::new(),
             plan: None,
+            replaying: false,
         }
     }
 
@@ -68,6 +71,17 @@ impl CompressorContext {
     pub(crate) fn with_plan(mut self, plan: Arc<PlanState>) -> Self {
         self.plan = Some(plan);
         self
+    }
+
+    /// Enables state lookup for the current replay attempt.
+    pub(crate) fn for_replay(mut self) -> Self {
+        self.replaying = true;
+        self
+    }
+
+    /// Whether the current scheme is replaying its recorded decision.
+    pub(crate) fn is_replaying(&self) -> bool {
+        self.replaying
     }
 
     /// Returns the plan state of this context, if any.
@@ -92,6 +106,29 @@ impl CompressorContext {
     /// the output that is kept, such as trying a candidate that itself runs nested trials.
     pub fn is_trial(&self) -> bool {
         self.is_trial
+    }
+
+    /// Borrows the state recorded by `scheme` at this cascade position during plan replay.
+    ///
+    /// Returns `None` during fresh selection, in discarded trials, or if the type differs.
+    /// Replays can run concurrently. Treat this state as immutable and validate any
+    /// data-dependent assumptions against the current input.
+    pub fn replay_state<T: Send + Sync + 'static>(&self, scheme: SchemeId) -> Option<&T> {
+        if !self.replaying {
+            return None;
+        }
+        self.plan()?.state(self.cascade_history(), scheme)
+    }
+
+    /// Attaches a scheme's reusable state, such as a trained symbol table, to its plan.
+    ///
+    /// Call from `encode` with the scheme's own ID. Only the winning scheme's state is kept,
+    /// with one value per cascade position. The state is never serialized. Recording is a
+    /// no-op when plan reuse is off or the output is a discarded trial.
+    pub fn record_plan_state<T: Send + Sync + 'static>(&self, scheme: SchemeId, state: T) {
+        if let Some(plan) = self.plan() {
+            plan.record_state(self.cascade_history(), scheme, Arc::new(state));
+        }
     }
 
     /// Returns the merged stats generation options for this compression site.
@@ -144,6 +181,7 @@ impl CompressorContext {
     pub fn with_trial(mut self) -> Self {
         self.is_trial = true;
         self.plan = None;
+        self.replaying = false;
         self
     }
 
@@ -166,6 +204,7 @@ impl CompressorContext {
             .allowed_cascading
             .checked_sub(1)
             .vortex_expect("cannot descend: cascade depth exhausted");
+        self.replaying = false;
         self.cascade_history.push((id, child_index));
         self
     }

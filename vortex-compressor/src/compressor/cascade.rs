@@ -174,14 +174,6 @@ impl Selection {
             Selection::Unchanged(..) => 1.0,
         }
     }
-
-    /// Returns the decision for this selection, when `scheme` made it.
-    fn decision(&self, scheme: SchemeId) -> Decision {
-        match self {
-            Selection::Compressed(_) => Decision::Scheme(scheme),
-            Selection::Unchanged(..) => Decision::Unchanged,
-        }
-    }
 }
 
 impl CascadingCompressor {
@@ -546,7 +538,7 @@ impl CascadingCompressor {
                     ..
                 },
             ) => {
-                if let Some(&scheme) = eligible_schemes.iter().find(|s| s.id() == id)
+                if let Some(&scheme) = eligible_schemes.iter().find(|s| s.id() == *id)
                     && let Some(replayed) = self.replay(
                         scheme,
                         default_scheme,
@@ -559,14 +551,13 @@ impl CascadingCompressor {
                     // `compress_reusing` checks the root ratio itself.
                     let replayed_ratio = replayed.ratio(before_nbytes);
                     if compress_ctx.cascade_history().is_empty()
-                        || plan.accepts(replayed_ratio, &planned)
+                        || plan.accepts(replayed_ratio, planned)
                     {
                         return Ok(replayed);
                     }
 
                     // The child data changed: select again and keep the smaller result.
                     plan.mark_child_replanned();
-                    let replayed_decision = replayed.decision(id);
                     let replayed_subtree = plan.take_subtree(compress_ctx.cascade_history());
                     let selected = self.select_and_compress(
                         &eligible_schemes,
@@ -581,7 +572,6 @@ impl CascadingCompressor {
                     }
 
                     plan.restore_subtree(compress_ctx.cascade_history(), replayed_subtree);
-                    record_decision(&compress_ctx, replayed_decision, replayed_ratio);
                     return Ok(replayed);
                 }
             }
@@ -589,6 +579,8 @@ impl CascadingCompressor {
         }
 
         if plan.has_replay() {
+            // A failed replay may already have staged state and compressed children.
+            plan.take_subtree(compress_ctx.cascade_history());
             if compress_ctx.cascade_history().is_empty() {
                 plan.mark_root_selected();
             } else {
@@ -663,7 +655,10 @@ impl CascadingCompressor {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Selection>> {
         let opts = scheme.stats_options();
-        let compress_ctx = compress_ctx.clone().with_merged_stats_options(opts);
+        let compress_ctx = compress_ctx
+            .clone()
+            .with_merged_stats_options(opts)
+            .for_replay();
         let data = ArrayAndStats::new(array.clone(), opts);
 
         let usable = match scheme.expected_compression_ratio(&data, compress_ctx.clone(), exec_ctx)
@@ -857,7 +852,12 @@ impl CascadingCompressor {
 /// Records `decision` at the cascade position of `compress_ctx`, if it carries a plan.
 fn record_decision(compress_ctx: &CompressorContext, decision: Decision, ratio: f64) {
     if let Some(plan) = compress_ctx.plan() {
-        plan.record(compress_ctx.cascade_history(), decision, ratio);
+        plan.record(
+            compress_ctx.cascade_history(),
+            decision,
+            ratio,
+            compress_ctx.is_replaying(),
+        );
     }
 }
 
