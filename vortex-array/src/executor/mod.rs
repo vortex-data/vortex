@@ -16,6 +16,8 @@ use std::any::Any;
 use std::any::TypeId;
 use std::fmt;
 use std::fmt::Display;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::sync::Arc;
 use std::sync::OnceLock;
 #[cfg(debug_assertions)]
@@ -27,6 +29,8 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
+use vortex_mask::Mask;
+use vortex_mask::MaskValuesRef;
 use vortex_session::SessionExt;
 use vortex_session::SessionVar;
 use vortex_session::VortexSession;
@@ -203,6 +207,10 @@ impl ArrayRef {
     /// all (a marker entry in the same kernel snapshot), so a pure compression encoding does not
     /// probe the registry once for each of its children. Step 2a probes only one pair, so a
     /// marker check there cannot remove a probe.
+    ///
+    /// Steps 2a and 2b first look for a kernel's earlier rewrite of a filter of the same child by
+    /// the same mask. A filter pushed below an expression gives each reference to an array its own
+    /// filter, and the kernel runs for the first of them only.
     ///
     /// Step 2a is skipped while a builder is active on either `current_array` or `stack.top`, and
     /// Step 2b is skipped while `current_builder` is active. `AppendChild` partially consumes an
@@ -381,6 +389,15 @@ impl ArrayRef {
                             .parent_array
                             .put_slot_unchecked(slot_idx, current_array)
                     }?;
+                    // A kernel may already have rewritten another filter of this child by the
+                    // same mask.
+                    if let Some(reused) = shared_results.filter_rewrite(&parent) {
+                        trace_op!(record_execute_parent_cached(slot_idx, &parent, &reused));
+                        current_array = reused;
+                        current_builder = frame.parent_builder;
+                        child_rewritten = !stack.is_empty();
+                        continue;
+                    }
                     let child = parent.slots()[slot_idx]
                         .as_ref()
                         .vortex_expect("slot was just put back");
@@ -395,6 +412,7 @@ impl ArrayRef {
                         result.statistics().inherit_from(parent.statistics());
                         let optimized = optimizer.optimize_array(&result)?;
                         trace_op!(record_execute_optimized(&result, &optimized));
+                        shared_results.keep_filter_rewrite(&stack, &parent, &optimized);
                         current_array = optimized;
                         current_builder = frame.parent_builder;
                         child_rewritten = !stack.is_empty();
@@ -415,15 +433,23 @@ impl ArrayRef {
             }
 
             // Step 2b: execute_parent against current_array's own children.
-            if current_builder.is_none()
-                && has_execute_parent_kernels(kernels, &current_array)
-                && let Some(rewritten) = try_execute_parent(&current_array, kernels, ctx)?
-            {
-                let optimized = optimizer.optimize_array(&rewritten)?;
-                trace_op!(record_execute_optimized(&rewritten, &optimized));
-                current_array = optimized;
-                child_rewritten = !stack.is_empty();
-                continue;
+            if current_builder.is_none() && has_execute_parent_kernels(kernels, &current_array) {
+                // A kernel may already have rewritten another filter of the same child by the
+                // same mask.
+                if let Some(reused) = shared_results.filter_rewrite(&current_array) {
+                    trace_op!(record_execute_parent_cached(0, &current_array, &reused));
+                    current_array = reused;
+                    child_rewritten = !stack.is_empty();
+                    continue;
+                }
+                if let Some(rewritten) = try_execute_parent(&current_array, kernels, ctx)? {
+                    let optimized = optimizer.optimize_array(&rewritten)?;
+                    trace_op!(record_execute_optimized(&rewritten, &optimized));
+                    shared_results.keep_filter_rewrite(&stack, &current_array, &optimized);
+                    current_array = optimized;
+                    child_rewritten = !stack.is_empty();
+                    continue;
+                }
             }
             if current_builder.is_none() {
                 trace_op!(record_execute_parent_none(
@@ -752,6 +778,14 @@ struct SharedResults {
     /// counting cannot make an array shared. An array built after the count has none, so its
     /// result is not kept.
     remaining_parents: Option<HashMap<usize, usize>>,
+    /// The arrays that execute-parent kernels rewrote filters into, keyed by the filtered array
+    /// and the mask.
+    ///
+    /// A filter pushed below an expression becomes one filter for each reference to an array,
+    /// all with the same mask. A kernel rewrites such a filter before the array below it
+    /// executes, so `executed` never holds that array, and without this the kernel would run
+    /// once for each reference.
+    filter_rewrites: HashMap<FilterByPtr, ArrayRef>,
 }
 
 impl SharedResults {
@@ -797,6 +831,111 @@ impl SharedResults {
             *count = count.saturating_sub(1);
             *count
         })
+    }
+
+    /// The parents of the tree, other than `parent`, that still hold `child`, which is in a slot
+    /// of `parent`.
+    fn other_parents_of_slot(
+        &mut self,
+        stack: &[StackFrame],
+        parent: &ArrayRef,
+        child: &ArrayRef,
+    ) -> usize {
+        let remaining = self.remaining_parents.get_or_insert_with(|| {
+            // `parent` was detached from the parent on top of `stack`, and every other array of
+            // the tree hangs below a suspended parent or `parent` itself.
+            let roots = stack
+                .iter()
+                .map(|frame| &frame.parent_array)
+                .chain([parent]);
+            count_parents(roots)
+        });
+        // The count includes the edge from `parent`, which has now reached `child`.
+        remaining.get_mut(&child.addr()).map_or(0, |count| {
+            *count = count.saturating_sub(1);
+            *count
+        })
+    }
+
+    /// The array that a kernel rewrote another filter of the same array by the same mask into.
+    fn filter_rewrite(&self, filter: &ArrayRef) -> Option<ArrayRef> {
+        if self.filter_rewrites.is_empty() {
+            return None;
+        }
+        let view = filter.as_opt::<Filter>()?;
+        let Mask::Values(mask) = view.filter_mask() else {
+            return None;
+        };
+        let child = filter.slots().first()?.as_ref()?;
+        self.filter_rewrites
+            .get(&FilterByPtr::new(child, mask))
+            .cloned()
+    }
+
+    /// Keeps `rewritten`, the array that a kernel rewrote `filter` into, for the other filters of
+    /// the same array by the same mask.
+    ///
+    /// Only a filter whose array another parent of the tree holds is kept. A kept array is
+    /// shared, so its parent can no longer decode into it in place, and that is worth paying only
+    /// when another parent will ask for it. The checks of the two reference counts come first,
+    /// because they are cheap and counting the parents of the tree is not: a caller that keeps
+    /// the array but passes the mask by value fails them.
+    fn keep_filter_rewrite(
+        &mut self,
+        stack: &[StackFrame],
+        filter: &ArrayRef,
+        rewritten: &ArrayRef,
+    ) {
+        let Some(view) = filter.as_opt::<Filter>() else {
+            return;
+        };
+        let Mask::Values(mask) = view.filter_mask() else {
+            return;
+        };
+        let Some(child) = filter.slots().first().and_then(Option::as_ref) else {
+            return;
+        };
+        if !child.is_shared() || Arc::strong_count(mask) == 1 {
+            return;
+        }
+        if self.other_parents_of_slot(stack, filter, child) == 0 {
+            return;
+        }
+        self.filter_rewrites
+            .insert(FilterByPtr::new(child, mask), rewritten.clone());
+    }
+}
+
+/// A filter, identified by the array it filters and by its mask.
+///
+/// Two filters are the same when they hold the same array and the same mask values, both by
+/// address. The key holds both, so neither address can be freed and reused while the key exists.
+struct FilterByPtr {
+    child: ArrayByPtr,
+    mask: MaskValuesRef,
+}
+
+impl FilterByPtr {
+    fn new(child: &ArrayRef, mask: &MaskValuesRef) -> Self {
+        Self {
+            child: ArrayByPtr(child.clone()),
+            mask: Arc::clone(mask),
+        }
+    }
+}
+
+impl PartialEq for FilterByPtr {
+    fn eq(&self, other: &Self) -> bool {
+        self.child == other.child && Arc::ptr_eq(&self.mask, &other.mask)
+    }
+}
+
+impl Eq for FilterByPtr {}
+
+impl Hash for FilterByPtr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.child.hash(state);
+        Arc::as_ptr(&self.mask).addr().hash(state);
     }
 }
 

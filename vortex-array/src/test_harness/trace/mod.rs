@@ -675,6 +675,17 @@ pub(crate) fn record_execute_slot_cached(slot_idx: usize, parent: &ArrayRef, cac
     });
 }
 
+/// A filter that a kernel already rewrote for another parent of the same child, reused instead of
+/// running the kernel again.
+pub(crate) fn record_execute_parent_cached(slot_idx: usize, parent: &ArrayRef, cached: &ArrayRef) {
+    record(TraceEvent::SlotTransition {
+        step: "ExecuteParentCached",
+        slot_idx,
+        parent: ArraySummary::new(parent),
+        child: ArraySummary::new(cached),
+    });
+}
+
 pub(crate) fn record_fuse_start(array: &ArrayRef) {
     record(TraceEvent::FuseStart {
         array: ArraySummary::new(array),
