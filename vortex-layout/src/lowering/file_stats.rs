@@ -100,7 +100,7 @@ pub async fn eval_plan_expression_stats(
     Ok(if full {
         stats
     } else {
-        stats.and_then(inexact_bounds)
+        stats.map(inexact_bounds)
     })
 }
 
@@ -216,7 +216,7 @@ fn eval_expression_stats_plan<'a>(
                 else {
                     return Ok(None);
                 };
-                return Ok(inexact_bounds(stats));
+                return Ok(Some(inexact_bounds(stats)));
             }
             // Statistics-preserving `Cast` chain directly over a leaf column.
             if is_stats_preserving_cast_chain(&expr) {
@@ -492,8 +492,7 @@ fn read_plan_array<'a>(
 
 /// Reads a zone-table plan and converts its stored partials into file-level [`AggregateStats`].
 ///
-/// For a 1-row whole-column zone table this reads row 0 directly; for a multi-row zone table it
-/// merges partials across all zone rows in order.
+/// Fold in zone order and keep a slot even when every partial in a column is null.
 async fn read_zone_table_stats(
     table_plan: &PlanRef,
     aggregate_fns: &[AggregateFnRef],
@@ -514,35 +513,18 @@ async fn read_zone_table_stats(
     let mut stats = Vec::with_capacity(aggregate_fns.len());
     for (idx, aggregate_fn) in aggregate_fns.iter().enumerate() {
         let Some(state_dtype) = aggregate_state_dtype(column_dtype, aggregate_fn) else {
+            stats.push(AggregateStat::absent(aggregate_fn.clone()));
             continue;
         };
         let field = table.unmasked_field(idx);
-        if num_zones == 1 {
-            let partial = field.execute_scalar(0, &mut ctx)?;
+        let mut acc = aggregate_fn.accumulator(column_dtype)?;
+        for row in 0..num_zones {
+            let partial = field.execute_scalar(row, &mut ctx)?;
             if !partial.is_null() {
-                stats.push(AggregateStat::try_from_partial(
-                    aggregate_fn.clone(),
-                    partial.cast(&state_dtype)?,
-                    column_dtype,
-                )?);
-            }
-        } else {
-            let mut acc = aggregate_fn.accumulator(column_dtype)?;
-            for row in 0..num_zones {
-                let partial = field.execute_scalar(row, &mut ctx)?;
-                if !partial.is_null() {
-                    acc.combine_partials(&partial.cast(&state_dtype)?)?;
-                }
-            }
-            let partial = acc.partial_scalar()?;
-            if !partial.is_null() {
-                stats.push(AggregateStat::try_from_partial(
-                    aggregate_fn.clone(),
-                    partial,
-                    column_dtype,
-                )?);
+                acc.combine_partials(&partial.cast(&state_dtype)?)?;
             }
         }
+        stats.push(AggregateStat::from_accumulator(aggregate_fn.clone(), &acc)?);
     }
 
     Ok(AggregateStats::new(stats))
@@ -612,18 +594,20 @@ fn is_stats_preserving_cast(from: &DType, to: &DType) -> bool {
 }
 
 // A mask or a partial zone can hide any value. Neither counts nor exact extrema survive.
-fn inexact_bounds(stats: AggregateStats) -> Option<AggregateStats> {
-    let bounds: Vec<_> = stats
-        .iter()
-        .filter(|stat| is_bound(stat.aggregate_fn()))
-        .map(|stat| {
-            AggregateStat::from_value(
-                stat.aggregate_fn().clone(),
-                stat.value().clone().into_inexact(),
-            )
-        })
-        .collect();
-    (!bounds.is_empty()).then(|| AggregateStats::new(bounds))
+fn inexact_bounds(stats: AggregateStats) -> AggregateStats {
+    AggregateStats::new(
+        stats
+            .iter()
+            .map(|stat| {
+                let agg = stat.aggregate_fn().clone();
+                if is_bound(&agg) {
+                    AggregateStat::from_value(agg, stat.value().clone().into_inexact())
+                } else {
+                    AggregateStat::absent(agg)
+                }
+            })
+            .collect(),
+    )
 }
 
 fn is_bound(agg: &AggregateFnRef) -> bool {
@@ -655,9 +639,9 @@ fn cast_aggregate_stats(aggs: &AggregateStats, from: &DType, to: &DType) -> Opti
                 .value()
                 .clone()
                 .and_then(|scalar| scalar.cast(&target).ok());
-            if !casted.is_absent() {
-                out.push(AggregateStat::from_value(agg.clone(), casted));
-            }
+            out.push(AggregateStat::from_value(agg.clone(), casted));
+        } else {
+            out.push(AggregateStat::absent(agg.clone()));
         }
     }
     Some(AggregateStats::new(out))

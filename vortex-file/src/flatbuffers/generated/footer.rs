@@ -940,6 +940,7 @@ impl<'a> ::flatbuffers::Follow<'a> for AggregateSet<'a> {
 
 impl<'a> AggregateSet<'a> {
   pub const VT_SPECS: ::flatbuffers::VOffsetT = 4;
+  pub const VT_SLOTS: ::flatbuffers::VOffsetT = 6;
 
   #[inline]
   pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -951,6 +952,7 @@ impl<'a> AggregateSet<'a> {
     args: &'args AggregateSetArgs<'args>
   ) -> ::flatbuffers::WIPOffset<AggregateSet<'bldr>> {
     let mut builder = AggregateSetBuilder::new(_fbb);
+    if let Some(x) = args.slots { builder.add_slots(x); }
     if let Some(x) = args.specs { builder.add_specs(x); }
     builder.finish()
   }
@@ -965,6 +967,15 @@ impl<'a> AggregateSet<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u16>>>(AggregateSet::VT_SPECS, None).unwrap()}
   }
+  /// Full selection, including aggregates unavailable for this field. Omitted when equal to
+  /// specs. Only specs has partials, in the same order, so older readers stay aligned.
+  #[inline]
+  pub fn slots(&self) -> Option<::flatbuffers::Vector<'a, u16>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u16>>>(AggregateSet::VT_SLOTS, None)}
+  }
 }
 
 impl ::flatbuffers::Verifiable for AggregateSet<'_> {
@@ -974,18 +985,21 @@ impl ::flatbuffers::Verifiable for AggregateSet<'_> {
   ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
     v.visit_table(pos)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u16>>>("specs", Self::VT_SPECS, true)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u16>>>("slots", Self::VT_SLOTS, false)?
      .finish();
     Ok(())
   }
 }
 pub struct AggregateSetArgs<'a> {
     pub specs: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u16>>>,
+    pub slots: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u16>>>,
 }
 impl<'a> Default for AggregateSetArgs<'a> {
   #[inline]
   fn default() -> Self {
     AggregateSetArgs {
       specs: None, // required field
+      slots: None,
     }
   }
 }
@@ -998,6 +1012,10 @@ impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> AggregateSetBuilder<'a, 'b, A
   #[inline]
   pub fn add_specs(&mut self, specs: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , u16>>) {
     self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(AggregateSet::VT_SPECS, specs);
+  }
+  #[inline]
+  pub fn add_slots(&mut self, slots: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , u16>>) {
+    self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(AggregateSet::VT_SLOTS, slots);
   }
   #[inline]
   pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> AggregateSetBuilder<'a, 'b, A> {
@@ -1019,6 +1037,7 @@ impl ::core::fmt::Debug for AggregateSet<'_> {
   fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
     let mut ds = f.debug_struct("AggregateSet");
       ds.field("specs", &self.specs());
+      ds.field("slots", &self.slots());
       ds.finish()
   }
 }

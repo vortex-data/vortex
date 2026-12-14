@@ -215,14 +215,18 @@ pub fn accumulate_stats(
 #[derive(Clone, Debug)]
 pub struct AggregateStat {
     aggregate_fn: AggregateFnRef,
-    /// The aggregate's partial state, which is what the footer stores. `None` for values recovered
-    /// from the legacy `ArrayStats` footer format, which only stores results.
+    /// The partial is absent for unsupported aggregates and legacy result-only statistics.
     partial: Option<Scalar>,
     value: Precision<Scalar>,
 }
 
 impl AggregateStat {
-    fn from_accumulator(
+    /// A selected aggregate with no usable state for this field.
+    pub fn absent(aggregate_fn: AggregateFnRef) -> Self {
+        Self::from_value(aggregate_fn, Precision::Absent)
+    }
+
+    pub(crate) fn from_accumulator(
         aggregate_fn: AggregateFnRef,
         accumulator: &AccumulatorRef,
     ) -> VortexResult<Self> {
@@ -302,6 +306,9 @@ impl AggregateStats {
     pub fn get(&self, requested: &AggregateFnRef) -> Precision<Scalar> {
         let mut approximate = Precision::Absent;
         for stat in &self.aggregates {
+            if stat.value.is_absent() {
+                continue;
+            }
             match stat.aggregate_fn.can_satisfy(requested) {
                 AggregateFnSatisfaction::Exact => return non_null(stat.value.clone()),
                 AggregateFnSatisfaction::Approximate => {
@@ -317,31 +324,30 @@ impl AggregateStats {
     /// result for each aggregate, so a footer and a zone map never double-count rows.
     pub fn extend_missing(&mut self, other: &Self) {
         for stat in &other.aggregates {
-            if !self
+            match self
                 .aggregates
-                .iter()
-                .any(|prev| prev.aggregate_fn == stat.aggregate_fn)
+                .iter_mut()
+                .find(|prev| prev.aggregate_fn == stat.aggregate_fn)
             {
-                self.aggregates.push(stat.clone());
+                Some(prev) if prev.value.is_absent() => *prev = stat.clone(),
+                Some(_) => {}
+                None => self.aggregates.push(stat.clone()),
             }
         }
     }
 
     /// Merges two [`AggregateStats`] over independent partitions of `dtype` by combining matching
-    /// aggregate partial states. Aggregates missing from either side or lacking partial states are
-    /// omitted so the merged result remains exact.
+    /// aggregate partial states. An incomplete pair retains its slot with an absent value.
     pub fn merge_partials(&self, other: &Self, dtype: &DType) -> VortexResult<Self> {
-        let mut merged = Vec::new();
+        let mut merged = Vec::with_capacity(self.aggregates.len());
         for stat in &self.aggregates {
-            let Some(left_partial) = stat.partial() else {
-                continue;
-            };
-            let Some(right_partial) = other
+            let right = other
                 .aggregates
                 .iter()
                 .find(|candidate| candidate.aggregate_fn == stat.aggregate_fn)
-                .and_then(AggregateStat::partial)
-            else {
+                .and_then(AggregateStat::partial);
+            let Some((left_partial, right_partial)) = stat.partial().zip(right) else {
+                merged.push(AggregateStat::absent(stat.aggregate_fn.clone()));
                 continue;
             };
             let mut acc = stat.aggregate_fn.accumulator(dtype)?;
@@ -351,6 +357,15 @@ impl AggregateStats {
                 stat.aggregate_fn.clone(),
                 &acc,
             )?);
+        }
+        for stat in &other.aggregates {
+            if !self
+                .aggregates
+                .iter()
+                .any(|left| left.aggregate_fn == stat.aggregate_fn)
+            {
+                merged.push(AggregateStat::absent(stat.aggregate_fn.clone()));
+            }
         }
         Ok(Self::new(merged))
     }
@@ -391,7 +406,7 @@ fn fills_legacy_stat_slot(aggregate_fn: &AggregateFnRef) -> bool {
 
 /// Accumulates write-time statistics for a single file column.
 struct StatsAccumulator {
-    aggregates: Vec<(AggregateFnRef, AccumulatorRef)>,
+    aggregates: Vec<(AggregateFnRef, Option<AccumulatorRef>)>,
 }
 
 impl StatsAccumulator {
@@ -419,19 +434,13 @@ impl StatsAccumulator {
         let acc_dtype = dtype.as_nullable();
         let mut aggregates = Vec::new();
         for aggregate_fn in stats.iter().filter(|aggregate_fn| allowed(aggregate_fn)) {
-            // A dtype that doesn't support a given aggregate is silently skipped, matching this
-            // stat's absence from the result. Check the dtypes first: a failed `accumulator` call
-            // builds an error, and an error captures a backtrace, which is expensive for wide
-            // schemas.
-            if aggregate_fn.return_dtype(&acc_dtype).is_none()
-                || aggregate_fn.state_dtype(&acc_dtype).is_none()
-            {
-                continue;
-            }
-
-            if let Ok(accumulator) = aggregate_fn.accumulator(&acc_dtype) {
-                aggregates.push((aggregate_fn.clone(), accumulator));
-            }
+            // Reserve the slot even if this field cannot produce a partial. Check support
+            // before constructing the accumulator to avoid capturing a backtrace per field.
+            let accumulator = aggregate_fn
+                .return_dtype(&acc_dtype)
+                .and_then(|_| aggregate_fn.state_dtype(&acc_dtype))
+                .and_then(|_| aggregate_fn.accumulator(&acc_dtype).ok());
+            aggregates.push((aggregate_fn.clone(), accumulator));
         }
 
         Self { aggregates }
@@ -446,7 +455,9 @@ impl StatsAccumulator {
     ) -> VortexResult<()> {
         let batch = DefinedBatch::try_new(array, defined)?;
         for (_, accumulator) in &mut self.aggregates {
-            accumulator.accumulate_defined(&batch, ctx)?;
+            if let Some(accumulator) = accumulator {
+                accumulator.accumulate_defined(&batch, ctx)?;
+            }
         }
         Ok(())
     }
@@ -458,7 +469,9 @@ impl StatsAccumulator {
             .iter_mut()
             .zip_eq(other.aggregates.iter_mut())
         {
-            accumulator.merge_from(other.as_mut())?;
+            if let (Some(accumulator), Some(other)) = (accumulator, other) {
+                accumulator.merge_from(other.as_mut())?;
+            }
         }
         Ok(())
     }
@@ -471,8 +484,11 @@ impl StatsAccumulator {
         self.aggregates
             .iter()
             .filter(|(aggregate_fn, _)| allowed(aggregate_fn))
-            .map(|(aggregate_fn, accumulator)| {
-                AggregateStat::from_accumulator(aggregate_fn.clone(), accumulator)
+            .map(|(aggregate_fn, accumulator)| match accumulator {
+                Some(accumulator) => {
+                    AggregateStat::from_accumulator(aggregate_fn.clone(), accumulator)
+                }
+                None => Ok(AggregateStat::absent(aggregate_fn.clone())),
             })
             .collect::<VortexResult<_>>()
             .map(AggregateStats::new)

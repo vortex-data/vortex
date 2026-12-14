@@ -491,9 +491,7 @@ impl LayoutStrategy for ZonedStrategy {
             )
             .await?;
 
-        // We must defer creating the stats table LayoutWriters until now, because the DType of
-        // a table depends on which stats were successfully computed. A zone map with no stats,
-        // such as any zone map of an empty stream, is left out.
+        // The last zone can be partial. Only an empty stream has no zones to write.
         let mut zone_tables = zone_maps
             .iter()
             .map(|zone_map| Ok((zone_map.zone_len(), zone_map.finish()?)))

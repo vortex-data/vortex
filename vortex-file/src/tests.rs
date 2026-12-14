@@ -2933,6 +2933,8 @@ async fn variant_file_stats_preserve_footer_positions(#[case] nested: bool) -> V
 async fn nested_variant_file_stats_keep_first_last_and_sibling_min() -> VortexResult<()> {
     let first = First.bind(EmptyOptions);
     let last = Last.bind(EmptyOptions);
+    let min = vortex_aggregates::stat_aggregate_fn(Stat::Min).expect("min");
+    let selection = [first.clone(), min.clone(), last.clone()];
     let first_value = Scalar::variant(Scalar::from(true)).into_nullable();
     let last_value = Scalar::variant(Scalar::from(42i32)).into_nullable();
     let values = ChunkedArray::from_iter([
@@ -2950,7 +2952,7 @@ async fn nested_variant_file_stats_keep_first_last_and_sibling_min() -> VortexRe
         .disable_editions()
         .include_nested_statistics()
         .exclude_legacy_statistics()
-        .with_field_file_statistics(field_path!(payload.v), vec![first.clone(), last.clone()])
+        .with_field_file_statistics(field_path!(payload.v), selection.to_vec())
         .with_strategy(Arc::new(FlatLayoutStrategy::default()))
         .write(&mut buf, input.into_array().to_array_stream())
         .await?;
@@ -2959,6 +2961,14 @@ async fn nested_variant_file_stats_keep_first_last_and_sibling_min() -> VortexRe
     let (variant_stats, _) = stats
         .get_by_path(&field_path!(payload.v))
         .expect("payload.v");
+    // Variant has no min state. Its slot must not consume the partial for Last.
+    assert!(
+        variant_stats
+            .iter()
+            .map(|stat| stat.aggregate_fn())
+            .eq(selection.iter())
+    );
+    assert_eq!(variant_stats.get(&min), Precision::Absent);
     let expr = get_item("v", col("payload")).bind(file.dtype())?;
     let projected = file
         .expression_stats(&expr)
@@ -4089,6 +4099,51 @@ async fn several_zone_maps_need_the_unstable_edition(#[case] unstable: bool) -> 
 }
 
 #[rstest]
+#[case::fine(false)]
+#[case::whole_column(true)]
+#[tokio::test]
+async fn null_variant_zone_slots(#[case] whole_column: bool) -> VortexResult<()> {
+    let first = First.bind(EmptyOptions);
+    let last = Last.bind(EmptyOptions);
+    let count = vortex_aggregates::stat_aggregate_fn(Stat::NullCount).expect("null count");
+    let aggregates = [first.clone(), last.clone(), count.clone()];
+    let mut options = ZonedLayoutOptions::default()
+        .with_default_zone_maps([ZoneMapOptions::new(NonZeroU32::MIN, aggregates.clone())]);
+    if whole_column {
+        options = options.with_file_stats_aggregates(aggregates.clone());
+    }
+    let strategy = ZonedStrategy::new(
+        FlatLayoutStrategy::default(),
+        FlatLayoutStrategy::default(),
+        options,
+    );
+    let input = ConstantArray::new(Scalar::null(DType::Variant(Nullability::Nullable)), 3);
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .disable_editions()
+        .exclude_legacy_statistics()
+        .with_strategy(Arc::new(strategy))
+        .write(&mut buf, input.into_array().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let stats = file
+        .expression_stats(&root().bind(file.dtype())?)
+        .await?
+        .expect("zone statistics");
+    assert!(
+        stats
+            .iter()
+            .map(|stat| stat.aggregate_fn())
+            .eq(aggregates.iter())
+    );
+    assert_eq!(stats.get(&first), Precision::Absent);
+    assert_eq!(stats.get(&last), Precision::Absent);
+    assert_eq!(stats.get(&count), Precision::exact(Scalar::from(3u64)));
+    Ok(())
+}
+
+#[rstest]
 #[case::fine_zones(false, false, false)]
 #[case::whole_column(true, false, false)]
 #[case::whole_column_with_footer(true, true, false)]
@@ -4244,6 +4299,12 @@ async fn multi_zone_file_stats_expression_stats_and_pruning() -> VortexResult<()
     assert_eq!(bounds.get(&min_agg), id_stats.get(&min_agg).into_inexact());
     assert_eq!(bounds.get(&max_agg), id_stats.get(&max_agg).into_inexact());
     assert!(bounds.get(&null_agg).is_absent());
+    assert!(
+        bounds
+            .iter()
+            .map(|stat| stat.aggregate_fn())
+            .eq(id_stats.iter().map(|stat| stat.aggregate_fn()))
+    );
 
     // Widening cast `cast(id, i64)` preserves exact min/max/null_count.
     let id_i64_expr = cast(

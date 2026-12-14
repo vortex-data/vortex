@@ -74,6 +74,9 @@ table AggregateSet {
     /// Indices into `FileStatistics.aggregate_specs`, in the order their partial states appear in
     /// `FileStatistics.partials`. May be empty for an entry that records nothing.
     specs: [uint16] (required);
+    /// Full selection, including aggregates unavailable for this field. Omitted when equal to
+    /// specs. Only specs has partials, in the same order, so older readers stay aligned.
+    slots: [uint16];
 }
 
 /// The `FileStatistics` object contains file-level statistics for the Vortex file.
