@@ -2912,20 +2912,56 @@ async fn variant_file_stats_preserve_footer_positions(#[case] nested: bool) -> V
         .await?;
     let file = SESSION.open_options().open_buffer(buf)?;
     let stats = file.file_stats().expect("file statistics");
-    if nested {
-        // Released readers expect exactly one nested entry here, for ids.
-        assert!(stats.get_by_path(&field_path!(v)).is_none());
-        assert_eq!(stats.into_iter().count(), 1);
-    } else {
-        let (v, _) = stats
-            .get_by_path(&field_path!(v))
-            .expect("legacy Variant slot");
-        assert_eq!(
-            stat_value(v, Stat::NullCount),
-            Precision::exact(ScalarValue::from(2u64))
-        );
-    }
+    let (v, _) = stats.get_by_path(&field_path!(v)).expect("Variant slot");
+    assert_eq!(
+        stat_value(v, Stat::NullCount),
+        Precision::exact(ScalarValue::from(2u64))
+    );
     let (ids, _) = stats.get_by_path(&field_path!(ids)).expect("ids entry");
+    assert_eq!(
+        stat_value(ids, Stat::Min),
+        Precision::exact(ScalarValue::from(3i32))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_variant_file_stats_keep_first_last_and_sibling_min() -> VortexResult<()> {
+    use vortex_aggregates::first::First;
+    use vortex_aggregates::last::Last;
+    use vortex_array::aggregate_fn::EmptyOptions;
+
+    let first = First.bind(EmptyOptions);
+    let last = Last.bind(EmptyOptions);
+    let a = Scalar::variant(Scalar::from(true)).into_nullable();
+    let b = Scalar::variant(Scalar::from(42i32)).into_nullable();
+    let values = ChunkedArray::from_iter([
+        ConstantArray::new(a.clone(), 1).into_array(),
+        ConstantArray::new(b.clone(), 1).into_array(),
+    ]);
+    let payload = StructArray::from_fields(&[("v", values.into_array())])?;
+    let input = StructArray::from_fields(&[
+        ("payload", payload.into_array()),
+        ("ids", buffer![7i32, 3].into_array()),
+    ])?;
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .disable_editions()
+        .include_nested_statistics()
+        .exclude_legacy_statistics()
+        .with_field_file_statistics(field_path!(payload.v), vec![first.clone(), last.clone()])
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()))
+        .write(&mut buf, input.into_array().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let stats = file.file_stats().expect("nested statistics");
+    let (v, _) = stats
+        .get_by_path(&field_path!(payload.v))
+        .expect("payload.v");
+    assert_eq!(v.get(&first), Precision::exact(a));
+    assert_eq!(v.get(&last), Precision::exact(b));
+    let (ids, _) = stats.get_by_path(&field_path!(ids)).expect("ids");
     assert_eq!(
         stat_value(ids, Stat::Min),
         Precision::exact(ScalarValue::from(3i32))
