@@ -432,8 +432,7 @@ async fn convert_directory(
                             "Processing file '{filename}' with {:?} strategy",
                             compaction
                         );
-                        convert_file(&parquet_file_path, &vtx_file, compaction, strategy)
-                            .await
+                        convert_file(&parquet_file_path, &vtx_file, compaction, strategy).await
                     })
                     .await
                     .expect("Failed to write Vortex file")
