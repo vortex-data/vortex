@@ -2888,6 +2888,51 @@ async fn unreadable_file_statistics_do_not_fail_the_open() -> VortexResult<()> {
     Ok(())
 }
 
+#[rstest]
+#[case::legacy(false)]
+#[case::nested(true)]
+#[tokio::test]
+async fn variant_file_stats_preserve_footer_positions(#[case] nested: bool) -> VortexResult<()> {
+    let value = Scalar::null(DType::Variant(Nullability::Nullable));
+    let array = StructArray::from_fields(&[
+        ("v", ConstantArray::new(value, 2).into_array()),
+        ("ids", buffer![7i32, 3].into_array()),
+    ])?;
+    let mut options = SESSION
+        .write_options()
+        .disable_editions()
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()));
+    if nested {
+        options = options.include_nested_statistics();
+    }
+
+    let mut buf = ByteBufferMut::empty();
+    options
+        .write(&mut buf, array.into_array().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let stats = file.file_stats().expect("file statistics");
+    if nested {
+        // Released readers expect exactly one nested entry here, for ids.
+        assert!(stats.get_by_path(&field_path!(v)).is_none());
+        assert_eq!(stats.into_iter().count(), 1);
+    } else {
+        let (v, _) = stats
+            .get_by_path(&field_path!(v))
+            .expect("legacy Variant slot");
+        assert_eq!(
+            stat_value(v, Stat::NullCount),
+            Precision::exact(ScalarValue::from(2u64))
+        );
+    }
+    let (ids, _) = stats.get_by_path(&field_path!(ids)).expect("ids entry");
+    assert_eq!(
+        stat_value(ids, Stat::Min),
+        Precision::exact(ScalarValue::from(3i32))
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn file_data_source_returns_mergeable_partials() -> VortexResult<()> {
     let sum = SumV2.bind(NumericalAggregateOpts::default());
