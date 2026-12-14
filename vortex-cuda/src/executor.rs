@@ -482,7 +482,8 @@ impl CudaArrayExt for ArrayRef {
         // fusion with subtree fallbacks, and single-kernel fallback.
         // If none succeed, fall back to CPU execution only when all buffers
         // remain host-resident.
-        let gpu_error = match hybrid_dispatch::try_gpu_dispatch(&array, ctx).await {
+        let gpu_error = match hybrid_dispatch::try_gpu_dispatch_optimized(&self, &array, ctx).await
+        {
             Ok(canonical) => return Ok(canonical),
             Err(e) => {
                 debug!(

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Walks an encoding tree and produces a [`DispatchPlan`] for a single GPU
-//! kernel launch. The tree is inspected in a single pass, identifying unfusable
+//! decode kernel. The tree is inspected in a single pass, identifying unfusable
 //! subtrees and computing shared memory requirements upfront — before any
 //! device allocation or kernel work.
 
@@ -14,11 +14,13 @@ use tracing::trace;
 use vortex::array::ArrayRef;
 use vortex::array::ArrayVTable;
 use vortex::array::arrays::Dict;
+use vortex::array::arrays::Filter;
 use vortex::array::arrays::Primitive;
 use vortex::array::arrays::ScalarFn;
 use vortex::array::arrays::Slice;
 use vortex::array::arrays::Widen;
 use vortex::array::arrays::dict::DictArraySlotsExt;
+use vortex::array::arrays::filter::FilterArraySlotsExt;
 use vortex::array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex::array::arrays::slice::SliceArraySlotsExt;
 use vortex::array::arrays::widen::WidenArraySlotsExt;
@@ -54,7 +56,9 @@ use vortex::encodings::zigzag::ZigZag;
 use vortex::encodings::zigzag::ZigZagArraySlotsExt;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
+use vortex::error::vortex_ensure_eq;
 use vortex::error::vortex_err;
+use vortex::mask::Mask;
 use vortex::scalar_fn::ScalarFnVTable;
 use vortex::scalar_fn::builtin::cast::Cast;
 use vortex::session::VortexSession;
@@ -67,7 +71,6 @@ use super::PTypeTag;
 use super::PTypeTag_PTYPE_F32;
 use super::PTypeTag_PTYPE_F64;
 use super::PackedStage;
-use super::PlanHeader;
 use super::PlanPacker;
 use super::SMEM_TILE_SIZE;
 use super::ScalarOp;
@@ -83,6 +86,7 @@ use super::tag_to_ptype;
 use crate::CudaBufferExt;
 use crate::CudaExecutionCtx;
 use crate::executor::CudaDispatchMode;
+use crate::filter::FilterOffsets;
 use crate::kernel::bitpacked_codes_fit_dictionary;
 use crate::kernel::bitpacked_slice_view;
 use crate::kernel::load_patches_to_gpu;
@@ -523,7 +527,8 @@ pub enum DispatchPlan {
     /// A registered standalone kernel can decode the entire tree in a single
     /// launch without recursing into child encodings.
     Standalone,
-    /// Entire encoding tree is fusable into a single kernel launch.
+    /// Entire encoding tree is fusable into a single decode kernel. A filter may
+    /// first need mask-only count and scan passes.
     Fused(FusedPlan),
     /// Some subtrees need separate execution before the fused plan can run.
     PartiallyFused {
@@ -593,6 +598,8 @@ pub struct FusedPlan {
     output_elem_bytes: u32,
     /// PType of the root (output) array, as a C ABI tag.
     output_ptype: PTypeTag,
+    /// A root filter changes only the final stores, never the input stages' coordinates.
+    filter: Option<Mask>,
     /// Validity of the root array, propagated to the output.
     validity: Validity,
 }
@@ -617,11 +624,30 @@ impl DispatchPlan {
             return Ok(Self::Standalone);
         }
 
-        if PType::try_from(array.dtype()).is_err() || !is_dyn_dispatch_compatible(array) {
+        // A filter changes cardinality, so it cannot be walked like a scalar op. Peel only
+        // the root and leave nested filters to the usual subtree/fallback handling.
+        let (input, mask) = if let Some(filter) = array.as_opt::<Filter>() {
+            let mask = filter.data().filter_mask();
+            vortex_ensure_eq!(filter.child().len(), mask.len());
+            let needs_filter = matches!(mask, Mask::Values(_));
+            if mode == CudaDispatchMode::Auto && (!needs_filter || filter.child().is::<Primitive>())
+            {
+                // No decode to fuse or no rows to compact: keep the standalone fast paths.
+                return Ok(Self::Unfused);
+            }
+            // The filtered kernel reads the decode length from PackedStage and ranks in u32.
+            if u32::try_from(mask.len()).is_err() {
+                return Ok(Self::Unfused);
+            }
+            (filter.child().clone(), needs_filter.then(|| mask.clone()))
+        } else {
+            (array.clone(), None)
+        };
+        if PType::try_from(input.dtype()).is_err() || !is_dyn_dispatch_compatible(&input) {
             return Ok(Self::Unfused);
         }
 
-        let (plan, pending_subtrees) = match FusedPlan::build(array) {
+        let (plan, pending_subtrees) = match FusedPlan::build(array, input, mask) {
             Ok(result) => result,
             Err(_) => return Ok(Self::Unfused),
         };
@@ -661,7 +687,11 @@ impl FusedPlan {
     ///
     /// During the walk, incompatible nodes are discovered and recorded in the
     /// returned `Vec<ArrayRef>`.
-    fn build(array: &ArrayRef) -> VortexResult<(Self, Vec<ArrayRef>)> {
+    fn build(
+        array: &ArrayRef,
+        input: ArrayRef,
+        filter: Option<Mask>,
+    ) -> VortexResult<(Self, Vec<ArrayRef>)> {
         let output_ptype_rust = PType::try_from(array.dtype()).map_err(|_| {
             vortex_err!(
                 "dyn dispatch requires primitive dtype, got {:?}",
@@ -679,11 +709,12 @@ impl FusedPlan {
             source_buffers: Vec::new(),
             output_elem_bytes,
             output_ptype,
+            filter,
             validity,
         };
 
-        let len = array.len() as u32;
-        let output = plan.walk(array.clone(), &mut pending_subtrees)?;
+        let len = input.len() as u32;
+        let output = plan.walk(input, &mut pending_subtrees)?;
         plan.stages.push((output, plan.smem_byte_cursor, len));
 
         Ok((plan, pending_subtrees))
@@ -697,7 +728,13 @@ impl FusedPlan {
 
     /// Total shared memory (fixed + dynamic) for limit checking.
     fn total_shared_mem_bytes(&self) -> u32 {
-        Self::FIXED_SHARED_MEM_BYTES.saturating_add(self.dynamic_shared_mem_bytes())
+        let fixed = Self::FIXED_SHARED_MEM_BYTES
+            + if self.filter.is_some() {
+                super::FILTER_SHARED_BYTES
+            } else {
+                0
+            };
+        fixed.saturating_add(self.dynamic_shared_mem_bytes())
     }
 
     /// Returns `true` if this plan's shared memory requirement exceeds
@@ -718,7 +755,7 @@ impl FusedPlan {
     /// Yields the packed bytes of each stage in execution order, output stage last.
     ///
     /// Counts the stage header, scalar ops, and any ALP-RD dictionary bytes in the plan tail.
-    /// It excludes the plan header and is not a shared-memory size. The planner and packer use
+    /// It excludes the plan header and optional filter offsets. The planner and packer use
     /// the same byte counts to check the plan limit and reserve space.
     fn stage_bytes(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
         self.stages.iter().map(|(stage, ..)| stage.packed_bytes())
@@ -727,7 +764,15 @@ impl FusedPlan {
     /// Selects the kernel entry point, which also determines the grid size.
     fn kernel(&self) -> DispatchKernel {
         let mut scalar_ops = self.stages.iter().flat_map(|(stage, ..)| &stage.scalar_ops);
-        if scalar_ops.any(|op| matches!(op, StageOp::Delta { .. })) {
+        let delta = scalar_ops.any(|op| matches!(op, StageOp::Delta { .. }));
+        if let Some(mask) = &self.filter {
+            return DispatchKernel::Filter {
+                input_len: mask.len(),
+                output_len: mask.true_count(),
+                delta,
+            };
+        }
+        if delta {
             return DispatchKernel::Delta;
         }
         // Each block preloads every stage but the last (output) stage.
@@ -743,7 +788,8 @@ impl FusedPlan {
     /// Returns `true` if the packed plan does not fit the `DispatchPlanParam` kernel parameter,
     /// logging a trace message when it does not.
     fn exceeds_plan_size_limit(&self) -> bool {
-        let required = size_of::<PlanHeader>() + self.stage_bytes().sum::<usize>();
+        let required =
+            PlanPacker::header_bytes(self.filter.is_some()) + self.stage_bytes().sum::<usize>();
         if required > MAX_PLAN_BYTES as usize {
             trace!(
                 required,
@@ -760,8 +806,12 @@ impl FusedPlan {
         let shared_mem_bytes = self.dynamic_shared_mem_bytes();
         let mut packer = PlanPacker::new(self.output_ptype, self.kernel(), self.stage_bytes());
 
-        let mut device_buffers = Vec::with_capacity(self.source_buffers.len());
+        let filter_buffers = if self.filter.is_some() { 2 } else { 0 };
+        let mut device_buffers = Vec::with_capacity(self.source_buffers.len() + filter_buffers);
         let mut source_ptrs = Vec::with_capacity(self.source_buffers.len());
+        if let Some(mask) = self.filter {
+            packer.push(&FilterOffsets::upload(mask, &mut device_buffers, ctx)?);
+        }
 
         // Copy each source buffer to the device and record its address.
         // Reads of every buffer in `device_buffers` are ordered and tracked around kernel launch

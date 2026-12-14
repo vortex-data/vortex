@@ -10,7 +10,7 @@
 // such a tree in a single launch by decomposing it into a linear sequence
 // of stages described by a packed plan passed as a kernel parameter.
 //
-// Each block produces ELEMENTS_PER_BLOCK output elements. Input stages
+// Each block decodes up to ELEMENTS_PER_BLOCK rows per range. Input stages
 // are fully decoded per block (every block independently decodes the
 // complete dict values, run-end endpoints, etc. into its own shared
 // memory).
@@ -23,9 +23,9 @@
 //
 // The output stage then processes the full block through:
 //
-//   source_op → scalar_op (FoR/ZigZag/ALP/DICT) → streaming store
+//   source_op → scalar_op (FoR/ZigZag/ALP/DICT) → optional filter → streaming store
 //
-// in register batches of VALUES_PER_TILE (8 for u32) per thread.
+// in register batches of VALUES_PER_TILE per thread.
 //
 // ## Source ops
 //
@@ -60,6 +60,7 @@
 
 #include "bit_unpack.cuh"
 #include "dynamic_dispatch.h"
+#include "packed_filter.cuh"
 #include "patches.cuh"
 #include "types.cuh"
 #include "upper_bound.cuh"
@@ -139,6 +140,82 @@ __device__ inline uint64_t wrap_to_ptype(uint64_t value, enum PTypeTag ptype) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// Stage output
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// The mask and tile counts or prefixes follow PlanHeader only in filtered plans.
+struct FilterOffsets {
+    packed_filter::Mask mask;
+    const uint64_t *levels;
+};
+static_assert(sizeof(FilterOffsets) == 32);
+
+/// Each warp ranks one 1,024-row tile. Store absolute word offsets so any thread can
+/// look up a row, including patches and batches straddling a sliced chunk boundary.
+struct FilterWord {
+    uint32_t bits;
+    uint32_t before;
+};
+static_assert(BLOCK_SIZE * sizeof(FilterWord) == FILTER_SHARED_BYTES);
+static_assert(BLOCK_SIZE * 32 == ELEMENTS_PER_BLOCK);
+
+__device__ inline bool
+prepare_filter(const FilterOffsets &filter, FilterWord *words, uint64_t start, uint64_t len) {
+    constexpr unsigned tile_rows = packed_filter::BOUNDED_TILE_ROWS;
+    const uint64_t row = start + threadIdx.x * 32;
+    const unsigned tile = row / tile_rows;
+    const unsigned num_tiles = (len + tile_rows - 1) / tile_rows;
+    uint32_t base = 0;
+    if (num_tiles > 1 && num_tiles <= FILTER_MAX_BOUNDED_TILES) {
+        // Sum earlier counts across the warp to avoid separate scan launches on short inputs.
+        unsigned sum = 0;
+        for (unsigned i = threadIdx.x % warp_scan::WARP; i < tile; i += warp_scan::WARP) {
+            sum += static_cast<uint32_t>(filter.levels[i]);
+        }
+        base = __shfl_sync(warp_scan::FULL_MASK, warp_scan::sum_warp_lanes(sum), 0);
+    } else if (tile < num_tiles) {
+        // The last block may have an entirely inactive second warp with no prefix entry.
+        base = packed_filter::tile_output_start(filter.levels, tile, num_tiles);
+    }
+    const uint32_t bits = filter.mask.selection_word(row, len);
+    const unsigned count = __popc(bits);
+    const unsigned before = warp_scan::inclusive_scan_warp<warp_scan::WARP>(count) - count;
+    words[threadIdx.x] = {bits, base + before};
+    return __syncthreads_or(bits != 0);
+}
+
+enum class StoreMode { Shared, Streaming, Filtered };
+
+/// Decode and apply scalar ops in logical input coordinates. Only final stores and
+/// exception writes map to compacted positions; dependency stages remain unfiltered.
+template <typename T, StoreMode MODE>
+struct StageOutput {
+    T *data;
+    const FilterWord *words = nullptr;
+
+    __device__ bool map_row(uint64_t &row) const {
+        if constexpr (MODE == StoreMode::Filtered) {
+            const auto word = words[(row % ELEMENTS_PER_BLOCK) / 32];
+            const uint32_t bit = 1u << (row % 32);
+            if (!(word.bits & bit)) {
+                return false;
+            }
+            row = word.before + __popc(word.bits & (bit - 1));
+        }
+        return true;
+    }
+
+    __device__ void store(uint64_t row, T value) const {
+        if constexpr (MODE == StoreMode::Shared) {
+            data[row] = value;
+        } else if (map_row(row)) {
+            // Evict streaming output before the packed inputs needed by later tiles.
+            __stcs(&data[row], value);
+        }
+    }
+};
+
+// ═══════════════════════════════════════════════════════════════════════════
 // Patches
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -163,9 +240,11 @@ scatter_patches_chunk(const GPUPatches &patches, T *__restrict out, uint32_t chu
 /// so add `patches.offset` while locating chunks and subtract it when addressing `out`.
 /// Every thread cooperates on each overlapping FastLanes chunk.
 /// `apply_patch(T &row, V payload)` updates the decoded row in place using the patch payload.
-template <typename T, typename V, typename F>
-__device__ inline void scatter_patches_range(const GPUPatches &patches,
-                                             T *__restrict out,
+/// The patch metadata never aliases the output. Keep this explicit so NVCC can hoist
+/// `patches.offset` out of the scatter loop even when the destination is wrapped.
+template <typename T, typename V, StoreMode MODE, typename F>
+__device__ inline void scatter_patches_range(const GPUPatches &__restrict patches,
+                                             StageOutput<T, MODE> out,
                                              uint64_t logical_start,
                                              uint32_t range_len,
                                              F apply_patch) {
@@ -186,7 +265,10 @@ __device__ inline void scatter_patches_range(const GPUPatches &patches,
         while (patch.index != FL_CHUNK) {
             const uint64_t original_pos = static_cast<uint64_t>(original_chunk) * FL_CHUNK + patch.index;
             if (original_pos >= original_start && original_pos < original_end) {
-                apply_patch(out[original_pos - patches.offset], patch.value);
+                uint64_t row = original_pos - patches.offset;
+                if (out.map_row(row)) {
+                    apply_patch(out.data[row], patch.value);
+                }
             }
             patch = cursor.next();
         }
@@ -194,9 +276,11 @@ __device__ inline void scatter_patches_range(const GPUPatches &patches,
 }
 
 /// Apply patch payloads attached to scalar operations after their stage has decoded.
-template <typename T>
-__device__ inline void
-scatter_scalar_patches(const Stage &stage, T *__restrict out, uint64_t logical_start, uint32_t range_len) {
+template <typename T, StoreMode MODE>
+__device__ inline void scatter_scalar_patches(const Stage &stage,
+                                              StageOutput<T, MODE> out,
+                                              uint64_t logical_start,
+                                              uint32_t range_len) {
     for (uint8_t op_idx = 0; op_idx < stage.num_scalar_ops; ++op_idx) {
         const auto &op = stage.scalar_ops[op_idx];
         if (op.op_code == ScalarOp::ALP && op.params.alp.patches_ptr != 0) {
@@ -585,14 +669,6 @@ enum class DeltaMode {
     Enabled,
 };
 
-/// How `execute_delta_stage` writes its decoded elements to `dst`.
-enum class StoreMode {
-    /// Normal shared-memory store for input stages.
-    Shared,
-    /// Cache-streaming (`st.cs`) global-memory store for the output stage.
-    Streaming,
-};
-
 /// Maps an output index `output_idx` in `[0, FL_CHUNK)` to its index in the FastLanes transposed
 /// layout. `FL_ORDER` is its own inverse, so iterating in output order keeps global stores
 /// coalesced.
@@ -723,7 +799,7 @@ __device__ inline cuda::std::optional<uint8_t> find_delta_op(const Stage &stage)
 /// of pre-delta values into `scratch`, undoes the FastLanes delta in place, then untransposes,
 /// applies post-delta scalar ops, and writes to `dst`.
 template <typename T, StoreMode STORE_MODE>
-__device__ void execute_delta_stage(T *__restrict dst,
+__device__ void execute_delta_stage(StageOutput<T, STORE_MODE> dst,
                                     const Stage &stage,
                                     uint8_t delta_idx,
                                     T *__restrict scratch,
@@ -750,11 +826,7 @@ __device__ void execute_delta_stage(T *__restrict dst,
             const uint64_t gpos = range_start + elem_idx + i;
             T val = scratch[fl_untranspose_index(smem_align + i)];
             apply_scalar_ops<T, 1>(&val, post_ops, num_post_ops, gpos, smem);
-            if constexpr (STORE_MODE == StoreMode::Streaming) {
-                __stcs(&dst[gpos], val);
-            } else {
-                dst[gpos] = val;
-            }
+            dst.store(gpos, val);
         }
         __syncthreads();
         elem_idx += chunk_len;
@@ -782,21 +854,21 @@ __device__ inline uint32_t bitunpack_tile_len(const Stage &stage, uint32_t block
 /// Process the final / output stage: decode source → apply scalar ops →
 /// streaming-store to global memory. Handles the full block, tiling through
 /// smem scratch for BITUNPACK.
-template <typename T, DeltaMode DELTA_MODE>
-__device__ void execute_output_stage(T *__restrict output,
+template <typename T, DeltaMode DELTA_MODE, StoreMode MODE>
+__device__ void execute_output_stage(StageOutput<T, MODE> output,
                                      const Stage &stage,
                                      char *__restrict smem,
                                      uint64_t block_start,
                                      uint32_t block_len) {
     if constexpr (DELTA_MODE == DeltaMode::Enabled) {
         if (const auto delta_idx = find_delta_op(stage)) {
-            execute_delta_stage<T, StoreMode::Streaming>(output,
-                                                         stage,
-                                                         *delta_idx,
-                                                         reinterpret_cast<T *>(smem + stage.smem_byte_offset),
-                                                         smem,
-                                                         block_start,
-                                                         block_len);
+            execute_delta_stage(output,
+                                stage,
+                                *delta_idx,
+                                reinterpret_cast<T *>(smem + stage.smem_byte_offset),
+                                smem,
+                                block_start,
+                                block_len);
             return;
         }
     }
@@ -842,13 +914,7 @@ __device__ void execute_output_stage(T *__restrict output,
 
 #pragma unroll
             for (uint32_t j = 0; j < VALUES_PER_TILE; ++j) {
-                // st.cs (cache streaming): marks this line for earliest
-                // eviction in L1 and L2. Output data is written once and
-                // never read again by this kernel, so keeping it cached
-                // would only compete with the packed input buffers and
-                // smem-resident dict/runend data that the next tiles still
-                // need to read. Evict-first lets those stay resident.
-                __stcs(&output[thread_pos<VALUES_PER_TILE>(tile_start, j)], values[j]);
+                output.store(thread_pos<VALUES_PER_TILE>(tile_start, j), values[j]);
             }
         }
 
@@ -857,7 +923,7 @@ __device__ void execute_output_stage(T *__restrict output,
             const uint64_t gpos = block_start + elem_idx + i;
             T val;
             decode_batch<T, 1>(&val, stage, smem_src, i, gpos, smem);
-            __stcs(&output[gpos], val);
+            output.store(gpos, val);
         }
 
         if (src.op_code == SourceOp::BITUNPACK) {
@@ -891,7 +957,7 @@ __device__ void execute_input_stage(const Stage &stage,
     T *smem_out = reinterpret_cast<T *>(smem + stage.smem_byte_offset);
     if constexpr (DELTA_MODE == DeltaMode::Enabled) {
         if (const auto delta_idx = find_delta_op(stage)) {
-            execute_delta_stage<T, StoreMode::Shared>(smem_out,
+            execute_delta_stage<T, StoreMode::Shared>({smem_out},
                                                       stage,
                                                       *delta_idx,
                                                       reinterpret_cast<T *>(smem + scratch_byte_offset),
@@ -902,7 +968,7 @@ __device__ void execute_input_stage(const Stage &stage,
         }
     }
     smem_out = decode_stage_to_smem<T>(stage, smem_out, 0, stage.len, smem);
-    scatter_scalar_patches<T>(stage, smem_out, 0, stage.len);
+    scatter_scalar_patches<T, StoreMode::Shared>(stage, {smem_out}, 0, stage.len);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -923,7 +989,7 @@ enum class LoopMode {
 /// `LOOP_MODE` and `DELTA_MODE` are separate kernel instantiations because
 /// their extra control flow increases register spills on plans that don't
 /// need them.
-template <typename T, LoopMode LOOP_MODE, DeltaMode DELTA_MODE>
+template <typename T, LoopMode LOOP_MODE, DeltaMode DELTA_MODE, StoreMode MODE = StoreMode::Streaming>
 __device__ void
 dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__restrict packed_plan) {
     extern __shared__ char smem[];
@@ -931,6 +997,10 @@ dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__rest
     const auto *hdr = reinterpret_cast<const struct PlanHeader *>(packed_plan);
     const uint8_t *cursor = packed_plan + sizeof(struct PlanHeader);
     const uint8_t last = hdr->num_stages - 1;
+    const auto *filter = reinterpret_cast<const FilterOffsets *>(cursor);
+    if constexpr (MODE == StoreMode::Filtered) {
+        cursor += sizeof(FilterOffsets);
+    }
 
     // Input stages with `ScalarOp::DELTA` borrow the output stage's scratch tile, which is free
     // until all input stages finish.
@@ -948,10 +1018,25 @@ dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__rest
     }
 
     Stage output_stage = parse_stage(cursor);
+    if constexpr (MODE == StoreMode::Filtered) {
+        // The launch length is the compacted size, not the number of rows to decode.
+        array_len = output_stage.len;
+    }
     auto run_range = [&](uint64_t block_start) {
         const uint64_t block_end = min(block_start + ELEMENTS_PER_BLOCK, array_len);
         const uint32_t block_len = static_cast<uint32_t>(block_end - block_start);
-        execute_output_stage<T, DELTA_MODE>(output, output_stage, smem, block_start, block_len);
+        StageOutput<T, MODE> dst {output};
+        if constexpr (MODE == StoreMode::Filtered) {
+            __shared__ FilterWord words[BLOCK_SIZE];
+            if (!prepare_filter(*filter, words, block_start, array_len)) {
+                return;
+            }
+            dst.words = words;
+        }
+        execute_output_stage<T, DELTA_MODE>(dst, output_stage, smem, block_start, block_len);
+        if constexpr (MODE == StoreMode::Filtered) {
+            __syncthreads(); // All patch and store lookups must finish before reusing words.
+        }
     };
 
     if constexpr (LOOP_MODE == LoopMode::SingleRange) {
@@ -992,6 +1077,22 @@ dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__rest
                                           uint64_t array_len,                                                \
                                           const __grid_constant__ struct DispatchPlanParam plan) {           \
         dynamic_dispatch<Type, LoopMode::LoopRanges, DeltaMode::Enabled>(output, array_len, plan.bytes);     \
+    }                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(BLOCK_SIZE, 16)                                             \
+        dynamic_dispatch_##suffix##_filter(Type *__restrict output,                                          \
+                                           uint64_t array_len,                                               \
+                                           const __grid_constant__ struct DispatchPlanParam plan) {          \
+        dynamic_dispatch<Type, LoopMode::LoopRanges, DeltaMode::Disabled, StoreMode::Filtered>(output,       \
+                                                                                               array_len,    \
+                                                                                               plan.bytes);  \
+    }                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(BLOCK_SIZE, 16)                                             \
+        dynamic_dispatch_##suffix##_filter_delta(Type *__restrict output,                                    \
+                                                 uint64_t array_len,                                         \
+                                                 const __grid_constant__ struct DispatchPlanParam plan) {    \
+        dynamic_dispatch<Type, LoopMode::LoopRanges, DeltaMode::Enabled, StoreMode::Filtered>(output,        \
+                                                                                              array_len,     \
+                                                                                              plan.bytes);   \
     }
 
 FOR_EACH_UNSIGNED_INT(GENERATE_KERNEL)

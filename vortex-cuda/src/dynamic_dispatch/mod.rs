@@ -4,8 +4,9 @@
 //! Host interface for dynamic CUDA kernel dispatch.
 //!
 //! [`DispatchPlan::new`] walks an encoding tree (e.g., `ALP(FoR(BitPacked))`)
-//! in a single pass and returns one of three variants:
+//! in a single pass and returns one of four variants:
 //!
+//! - [`Standalone`](DispatchPlan::Standalone) — use a specialized kernel.
 //! - [`Fused`](DispatchPlan::Fused) — call [`FusedPlan::materialize`].
 //! - [`PartiallyFused`](DispatchPlan::PartiallyFused) — execute pending
 //!   subtrees, then call [`FusedPlan::materialize_with_subtrees`].
@@ -44,7 +45,10 @@ use vortex_cuda_driver::sys::CUdevice_attribute;
 use crate::CudaDeviceBuffer;
 use crate::CudaReadGuards;
 use crate::executor::CudaExecutionCtx;
+use crate::filter::FilterOffsets;
 
+#[cfg(test)]
+mod filter_tests;
 pub(crate) mod plan_builder;
 pub use plan_builder::DispatchPlan;
 pub use plan_builder::FusedPlan;
@@ -91,8 +95,8 @@ pub fn tag_to_ptype(tag: PTypeTag) -> PType {
 /// # Safety
 ///
 /// The caller must ensure `T` is a `#[repr(C)]` type whose layout is
-/// compatible with the C ABI.  All the types we serialise (`PlanHeader`,
-/// `PackedStage`, `ScalarOp`) are bindgen-generated `#[repr(C)]` structs.
+/// compatible with the C ABI. Stage records are bindgen-generated, while
+/// `FilterOffsets` matches the packed filter's device parameter layout.
 /// Padding bytes may be uninitialised on the Rust side, but the C reader
 /// never inspects them, so the values are irrelevant.
 unsafe trait AsPackedBytes: Sized {
@@ -103,6 +107,8 @@ unsafe trait AsPackedBytes: Sized {
 }
 
 unsafe impl AsPackedBytes for PlanHeader {}
+// SAFETY: Both fields are repr(C) or integers and match FilterOffsets in dynamic_dispatch.cu.
+unsafe impl AsPackedBytes for FilterOffsets {}
 unsafe impl AsPackedBytes for PackedStage {}
 unsafe impl AsPackedBytes for ScalarOp {}
 
@@ -132,6 +138,12 @@ enum DispatchKernel {
     LoopRanges,
     /// `dynamic_dispatch_<ptype>_delta`: loops over output ranges like `LoopRanges`.
     Delta,
+    /// Loop over input ranges, writing only selected elements to the output.
+    Filter {
+        input_len: usize,
+        output_len: usize,
+        delta: bool,
+    },
 }
 
 /// The kernel and number of blocks for a plan producing `len` elements of `ptype`.
@@ -145,7 +157,21 @@ pub fn dispatch_kernel(
     len: usize,
     shared_mem_bytes: u32,
 ) -> VortexResult<(CudaFunction, u32)> {
-    let ranges = u32::try_from(len.div_ceil(ELEMENTS_PER_BLOCK as usize))?;
+    let input_len = match plan.kernel {
+        DispatchKernel::Filter {
+            input_len,
+            output_len,
+            ..
+        } => {
+            vortex_ensure!(
+                len == output_len,
+                "Filter output length must be {output_len}"
+            );
+            input_len
+        }
+        _ => len,
+    };
+    let ranges = u32::try_from(input_len.div_ceil(ELEMENTS_PER_BLOCK as usize))?;
     let ptype = ptype.to_string();
     let suffix = match plan.kernel {
         DispatchKernel::SingleRange => {
@@ -154,6 +180,8 @@ pub fn dispatch_kernel(
         }
         DispatchKernel::LoopRanges => "loop_ranges",
         DispatchKernel::Delta => "delta",
+        DispatchKernel::Filter { delta: false, .. } => "filter",
+        DispatchKernel::Filter { delta: true, .. } => "filter_delta",
     };
     let function = ctx.load_function_with_suffixes("dynamic_dispatch", &[&ptype, suffix])?;
 
@@ -179,6 +207,7 @@ unsafe impl DeviceRepr for DispatchPlanParam {}
 ///
 /// ```text
 /// [PlanHeader]                            — sizeof(PlanHeader) bytes
+/// [FilterOffsets]                         — filtered kernels only
 /// [PackedStage 0][ScalarOp × N0]          — variable
 /// [PackedStage 1][ScalarOp × N1]          — variable
 /// ...
@@ -204,6 +233,16 @@ struct PlanPacker {
 }
 
 impl PlanPacker {
+    /// Bytes before the first stage, shared by the planner's limit check and the packer.
+    fn header_bytes(filtered: bool) -> usize {
+        size_of::<PlanHeader>()
+            + if filtered {
+                size_of::<FilterOffsets>()
+            } else {
+                0
+            }
+    }
+
     /// Reserves a kernel parameter for stages given in execution order by their packed bytes.
     fn new(
         output_ptype: PTypeTag,
@@ -212,7 +251,8 @@ impl PlanPacker {
     ) -> Self {
         let num_stages = stage_bytes.len();
         assert!(num_stages > 0);
-        let total_size = size_of::<PlanHeader>() + stage_bytes.sum::<usize>();
+        let filtered = matches!(kernel, DispatchKernel::Filter { .. });
+        let total_size = Self::header_bytes(filtered) + stage_bytes.sum::<usize>();
         assert!(
             total_size <= MAX_PLAN_BYTES as usize,
             "packed plan size {total_size} exceeds MAX_PLAN_BYTES"
@@ -488,12 +528,8 @@ impl MaterializedPlan {
         let nullability = self.validity.nullability();
 
         if len == 0 {
-            return Ok(Canonical::Primitive(PrimitiveArray::empty::<T>(
-                nullability,
-            )));
+            return Canonical::try_empty(&DType::Primitive(output_ptype, nullability));
         }
-
-        let mut output = ctx.device_alloc::<T>(len.next_multiple_of(1024))?;
 
         let (cuda_function, num_blocks) = dispatch_kernel(
             ctx,
@@ -502,6 +538,11 @@ impl MaterializedPlan {
             len,
             self.shared_mem_bytes,
         )?;
+        let capacity = match self.dispatch_plan.kernel {
+            DispatchKernel::Filter { .. } => len,
+            _ => len.next_multiple_of(1024),
+        };
+        let mut output = ctx.device_alloc::<T>(capacity)?;
         let config = LaunchConfig {
             grid_dim: (num_blocks, 1, 1),
             block_dim: (BLOCK_SIZE, 1, 1),
@@ -2880,14 +2921,48 @@ mod tests {
         Ok(())
     }
 
-    /// Filtering after fused decode must preserve nulls at the selected positions.
+    /// Force a single resident block to reuse its word ranks across disjoint ranges.
+    #[crate::test]
+    async fn test_filter_grid_stride() -> VortexResult<()> {
+        let mut ctx = CudaSession::create_execution_ctx(&cuda_session())?;
+        let rows = 0..8197u32;
+        let keep = |row: u32| !(2048..4096).contains(&row) && row.is_multiple_of(3);
+        let mask = Mask::from_iter(rows.clone().map(keep));
+        let expected = PrimitiveArray::from_iter(rows.clone().filter(|&row| keep(row)));
+        let filter = PrimitiveArray::from_iter(rows).into_array().filter(mask)?;
+        let plan = dispatch_plan(&filter, &mut ctx).await?;
+        let (function, _) = dispatch_kernel(
+            &ctx,
+            PType::U32,
+            &plan.dispatch_plan,
+            filter.len(),
+            plan.shared_mem_bytes,
+        )?;
+        let actual = run_dynamic_dispatch_plan_with_grid(
+            &ctx,
+            &function,
+            filter.len(),
+            &plan.dispatch_plan,
+            plan.shared_mem_bytes,
+            1,
+        )?;
+        assert_arrays_eq!(
+            PrimitiveArray::from_iter(actual),
+            expected,
+            ctx.execution_ctx()
+        );
+        Ok(())
+    }
+
+    /// Fused filtering must preserve nulls at the selected positions.
     #[rstest]
     #[case::primitive(false)]
     #[case::for_bitpacked(true)]
     #[crate::test]
-    async fn test_nullable_fused_then_filter(#[case] compressed: bool) -> VortexResult<()> {
+    async fn test_nullable_fused_filter(#[case] compressed: bool) -> VortexResult<()> {
         let mut cpu_ctx = SESSION.create_execution_ctx();
-        let mut cuda_ctx = CudaSession::create_execution_ctx(&cuda_session())?;
+        let mut cuda_ctx = CudaSession::create_execution_ctx(&cuda_session())?
+            .with_dispatch_mode(CudaDispatchMode::DynDispatchOnly);
 
         let len = 2048usize;
         let values: Vec<Option<u32>> = (0..len)
@@ -2909,12 +2984,8 @@ mod tests {
         } else {
             prim.into_array()
         };
-        let filter_array = FilterArray::try_new(child, mask)?;
-
-        let gpu = filter_array
-            .clone()
-            .into_array()
-            .execute_cuda(&mut cuda_ctx)
+        let filter_array = FilterArray::try_new(child, mask)?.into_array();
+        let gpu = try_gpu_dispatch(&filter_array, &mut cuda_ctx)
             .await?
             .into_host(cuda_ctx.execution_ctx())
             .await?

@@ -4,7 +4,7 @@
 //! Hybrid dispatch: routes arrays to standalone kernels or fused dynamic-dispatch plans.
 //!
 //! When an array is executed on the GPU, we fuse as much of its encoding
-//! tree as possible into a single kernel launch via [`DispatchPlan`].
+//! tree as possible into a single decode kernel via [`DispatchPlan`].
 //! Unfusable subtrees are identified automatically by [`DispatchPlan::new`],
 //! executed by their own kernels, and their outputs fed back into the fused
 //! plan as `LOAD` sources via `FusedPlan::materialize_with_subtrees`.
@@ -40,24 +40,21 @@
 //!
 //! All four compose recursively.
 //!
-//! Zone-map pruning is handled by ZonedReader before chunks reach the plan
-//! builder. Filtering within a chunk is done after decompression, not as push-down.
-//!
-//! ```text
-//!   ZonedReader (zone-map pruning, skips whole chunks)
-//!     └── CudaFlatReader (per chunk)
-//!           └── try_gpu_dispatch
-//!                 └── FilterExecutor (packed-mask filter on full output)
-//! ```
+//! ZonedReader prunes whole chunks before planning. Within a chunk, a root filter can
+//! compact the final decode stores directly into the selected rows. The packed-mask
+//! count and scan passes read only the mask, not a full-sized decoded intermediate.
+//! Canonical inputs and unsupported plans retain the standalone filter in Auto mode.
 
 use tracing::trace;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
+use vortex::array::arrays::Filter;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 
 use crate::dynamic_dispatch::plan_builder::DispatchPlan;
 use crate::executor::CudaArrayExt;
+use crate::executor::CudaDispatchMode;
 use crate::executor::CudaExecutionCtx;
 
 /// Try to execute `array` on the GPU, attempting four strategies in order:
@@ -72,13 +69,41 @@ use crate::executor::CudaExecutionCtx;
 ///
 /// Returns `Ok(Canonical)` on success. Returns `Err` when the array
 /// cannot be handled (non-primitive output dtype, no registered kernel).
-#[allow(clippy::cognitive_complexity)]
 pub async fn try_gpu_dispatch(
     array: &ArrayRef,
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<Canonical> {
-    use crate::executor::CudaDispatchMode;
+    try_gpu_dispatch_optimized(array, array, ctx).await
+}
 
+/// The array optimizer may turn Filter(FoR(BP)) into FoR(Filter(BP)), or push a
+/// filter into dictionary codes. Prefer the original tree when it removes that
+/// materialization boundary. Keep reductions to slices and other complete plans.
+fn plan_for_execution(
+    original: &ArrayRef,
+    optimized: &ArrayRef,
+    mode: CudaDispatchMode,
+) -> VortexResult<DispatchPlan> {
+    let plan = DispatchPlan::new(optimized, mode)?;
+    if let DispatchPlan::PartiallyFused {
+        pending_subtrees, ..
+    } = &plan
+        && original.is::<Filter>()
+        && !optimized.is::<Filter>()
+        && pending_subtrees.iter().any(|child| child.is::<Filter>())
+        && let DispatchPlan::Fused(fused) = DispatchPlan::new(original, mode)?
+    {
+        return Ok(DispatchPlan::Fused(fused));
+    }
+    Ok(plan)
+}
+
+#[allow(clippy::cognitive_complexity)]
+pub(crate) async fn try_gpu_dispatch_optimized(
+    original: &ArrayRef,
+    array: &ArrayRef,
+    ctx: &mut CudaExecutionCtx,
+) -> VortexResult<Canonical> {
     trace!(encoding = %array.encoding_id(), dtype = ?array.dtype(), len = array.len(), "try GPU dispatch");
 
     // Short-circuit: standalone-only skips the plan builder entirely.
@@ -92,7 +117,7 @@ pub async fn try_gpu_dispatch(
             .await;
     }
 
-    match DispatchPlan::new(array, ctx.dispatch_mode())? {
+    match plan_for_execution(original, array, ctx.dispatch_mode())? {
         DispatchPlan::Standalone => {
             trace!(encoding = %array.encoding_id(), "standalone dispatch");
             ctx.cuda_session()
@@ -160,6 +185,7 @@ mod tests {
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::extension::ExtensionArrayExt;
     use vortex::array::assert_arrays_eq;
+    use vortex::array::optimizer::ArrayOptimizer;
     use vortex::array::patches::Patches;
     use vortex::array::validity::Validity::NonNullable;
     use vortex::buffer::Buffer;
@@ -179,6 +205,8 @@ mod tests {
     use vortex::session::VortexSession;
     use vortex_array::VortexSessionExecute;
 
+    use super::DispatchPlan;
+    use super::plan_for_execution;
     use super::try_gpu_dispatch;
     use crate::CanonicalCudaExt;
     use crate::executor::CudaArrayExt;
@@ -334,7 +362,7 @@ mod tests {
         Ok(())
     }
 
-    /// Filter(FoR(BP), mask) — FoR+BP fuses via dyn dispatch, then the mask filters the result.
+    /// Filter(FoR(BP), mask) — compact the selected rows as FoR+BP decodes.
     #[crate::test]
     async fn test_filter_fused_child() -> VortexResult<()> {
         let mut cpu_ctx = SESSION.create_execution_ctx();
@@ -354,6 +382,11 @@ mod tests {
         // Keep every other element.
         let mask = Mask::from_iter((0..len as usize).map(|i| i % 2 == 0));
         let filtered = for_arr.into_array().filter(mask)?;
+        let optimized = filtered.optimize_ctx(ctx.execution_ctx())?;
+        assert!(matches!(
+            plan_for_execution(&filtered, &optimized, ctx.dispatch_mode())?,
+            DispatchPlan::Fused(_)
+        ));
 
         let expected: Vec<u32> = data.iter().step_by(2).map(|v| v + 100).collect();
         let cpu = PrimitiveArray::new(Buffer::from(expected), NonNullable).into_array();
