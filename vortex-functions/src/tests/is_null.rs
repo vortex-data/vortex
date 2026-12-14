@@ -35,6 +35,7 @@ use vortex_expr::get_item;
 use vortex_expr::lit;
 use vortex_expr::not;
 use vortex_expr::or;
+use vortex_expr::pack;
 use vortex_expr::root;
 use vortex_expr::test_harness;
 use vortex_session::VortexSession;
@@ -195,6 +196,23 @@ fn reduce_kleene() -> VortexResult<()> {
     assert_eq!(
         optimized(is_null(or(col("a"), col("b"))), &dtype)?,
         and(is_null(col("a")), not(col("b"))).bind(&dtype)?
+    );
+    Ok(())
+}
+
+/// A nullable `pack` is never null, so its null check folds to `false`, which then decides an
+/// enclosing `and`.
+#[test]
+fn reduce_null_check_of_valid_nullable_pack() -> VortexResult<()> {
+    let dtype = bool_dtype();
+    let packed = is_null(pack([("x", col("a"))], Nullability::Nullable));
+    assert_eq!(
+        packed.bind(&dtype)?.optimize_recursive()?,
+        lit(false).bind(&dtype)?
+    );
+    assert_eq!(
+        and(col("b"), packed).bind(&dtype)?.optimize_recursive()?,
+        lit(false).bind(&dtype)?
     );
     Ok(())
 }

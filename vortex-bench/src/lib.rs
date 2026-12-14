@@ -30,6 +30,7 @@ use tpcds::TpcDsBenchmark;
 use tpch::benchmark::TpcHBenchmark;
 use tpch_nested::Shape;
 use tpch_nested::TpcHNestedBenchmark;
+use tsbs::TsbsBenchmark;
 pub use utils::file::*;
 pub use utils::logging::*;
 use vortex::compressor::BtrBlocksCompressorBuilder;
@@ -67,6 +68,7 @@ pub mod statpopgen;
 pub mod tpcds;
 pub mod tpch;
 pub mod tpch_nested;
+pub mod tsbs;
 pub mod utils;
 pub mod v3;
 pub mod vector_dataset;
@@ -433,6 +435,7 @@ pub enum BenchmarkArg {
     PublicBi,
     #[clap(name = "spatialbench")]
     SpatialBench,
+    Tsbs,
     #[clap(name = "vortex")]
     VortexQueries,
     Westermo,
@@ -541,6 +544,7 @@ pub fn create_benchmark(b: BenchmarkArg, opts: &Opts) -> anyhow::Result<Box<dyn 
             let benchmark = SpatialBenchBenchmark::new(scale_factor.to_string(), remote_data_dir)?;
             Ok(Box::new(benchmark) as _)
         }
+        BenchmarkArg::Tsbs => Ok(Box::new(TsbsBenchmark::new(opts.get(REMOTE_DATA_KEY))?)),
         BenchmarkArg::Westermo => Ok(Box::new(WestermoBenchmark::new(opts.get(REMOTE_DATA_KEY))?)),
         BenchmarkArg::VortexQueries => {
             let mut benchmark = VortexBenchmark::new()?;

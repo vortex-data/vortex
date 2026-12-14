@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 set -e
 
-[ "$TARGET" != file_corruption ] ||
+[[ "$TARGET" != file_corruption* ]] ||
   curl -fsSL https://ci.vortex.dev/file_corruption_files.tar.zst |
   tar --zstd -x
 # debug is faster to compile, debug assertions catch more errors

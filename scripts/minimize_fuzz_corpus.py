@@ -309,8 +309,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--corpus", type=Path, required=True)
-    parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--shards", type=int, default=8)
     parser.add_argument("--rss-limit-mb", type=int, default=2048)
     parser.add_argument("--max-failed-fraction", type=float, default=0.01)
@@ -319,12 +317,13 @@ def main() -> None:
         parser.error("--shards must be positive")
     if not args.binary.is_file() or not args.corpus.is_dir():
         parser.error("the compiled binary and corpus directory must exist")
+    work_dir = args.corpus.parent.parent / "minimize" / args.corpus.name
     success = asyncio.run(
         minimize(
             args.binary.resolve(),
             args.corpus,
-            args.work_dir,
-            args.artifacts,
+            work_dir,
+            work_dir / "artifacts",
             args.shards,
             args.rss_limit_mb,
             args.max_failed_fraction,

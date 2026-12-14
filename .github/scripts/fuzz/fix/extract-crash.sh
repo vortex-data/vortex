@@ -11,7 +11,6 @@ field() {
 }
 TARGET=$(field target)
 CRASH_FILE=$(field file)
-RUN_ID=$(field run)
 ARTIFACT_ID=$(field artifact)
 
 if [[ ! "$TARGET" =~ ^[a-z0-9_]+$ ]] ||
@@ -27,8 +26,8 @@ if [[ ! "$CRASH_FILE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
   exit 1
 fi
 
-if [[ ! "$RUN_ID" =~ ^[0-9]+$ ]] || [[ ! "$ARTIFACT_ID" =~ ^[0-9]+$ ]]; then
-  echo "::error::The issue has no run or artifact number"
+if [[ ! "$ARTIFACT_ID" =~ ^[0-9]+$ ]]; then
+  echo "::error::The issue has no artifact number"
   exit 1
 fi
 
@@ -43,5 +42,5 @@ fi
   echo "artifact_id=$ARTIFACT_ID"
   echo "rss_limit_mb=$RSS_LIMIT_MB"
 } >> "$GITHUB_OUTPUT"
-echo "Extracted: target=$TARGET, crash_file=$CRASH_FILE, run=$RUN_ID," \
+echo "Extracted: target=$TARGET, crash_file=$CRASH_FILE," \
   "artifact=$ARTIFACT_ID, rss_limit_mb=$RSS_LIMIT_MB"
