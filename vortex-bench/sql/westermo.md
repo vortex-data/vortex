@@ -56,6 +56,9 @@ cargo run --release -p vortex-bench --bin data-gen -- westermo --formats parquet
 uv run --project benchmarks/bench-orchestrator vx-bench run westermo -e datafusion,duckdb -f parquet,vortex
 ```
 
+Only the base Parquet file is shared through the CI data cache. Each fresh runner
+converts it to Vortex using the code under test.
+
 The default cache under `vortex-bench/data/westermo` regenerates files when the Parquet
 layout changes. If you supply a custom `file://` directory with `--opt remote-data-dir=...`,
 use a fresh directory when changing layouts. Existing files there are reused.
