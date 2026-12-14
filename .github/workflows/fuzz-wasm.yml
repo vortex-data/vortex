@@ -1,16 +1,13 @@
 name: WASM Fuzz
 
 concurrency:
-  # The group causes runs to queue instead of running in parallel.
   group: wasm-fuzz
-  # This lets long-running fuzz tests complete to maximize coverage.
   cancel-in-progress: false
 
 on:
   workflow_dispatch: { }
   schedule:
-    # Run daily at 2 AM UTC
-    - cron: "0 2 * * *"
+    - cron: "0 2 * * *"  # daily at 2 AM UTC
 
 permissions:
   contents: read
@@ -34,7 +31,6 @@ jobs:
           targets: "wasm32-wasip1"
           components: "rust-src"
 
-      # setup-fuzz-linker below sets RUSTFLAGS for mold, so the wasm32 build stays ahead of it.
       - parallel:
           - name: Build WASM fuzz target
             run: |
@@ -50,12 +46,8 @@ jobs:
 
       - name: Verify WASM exports
         run: |
-          echo "Checking for required wasmfuzz exports..."
           wasm-objdump -x target/wasm32-wasip1/release/array_ops_wasm.wasm | grep -E "(LLVMFuzzerTestOneInput|wasmfuzz_malloc|wasmfuzz_free)"
-
-      # Apply native linker flags only after building the WebAssembly target.
       - uses: ./.github/actions/setup-fuzz-linker
-
       - name: Install wasmfuzz
         run: cargo install --git https://github.com/CISPA-SysSec/wasmfuzz --locked wasmfuzz
 
@@ -63,7 +55,6 @@ jobs:
         id: fuzz
         run: |
           mkdir -p corpus-wasm
-          # Capture exit code - wasmfuzz exits with error on crash
           set +e
           wasmfuzz fuzz \
             --timeout=3h30m \
@@ -72,7 +63,6 @@ jobs:
             target/wasm32-wasip1/release/array_ops_wasm.wasm
           FUZZ_EXIT=$?
           set -e
-          echo "exit_code=$FUZZ_EXIT" >> $GITHUB_OUTPUT
           if [ $FUZZ_EXIT -ne 0 ]; then
             echo "crash_found=true" >> $GITHUB_OUTPUT
           fi
@@ -80,7 +70,6 @@ jobs:
       - name: Replay crash inputs
         if: steps.fuzz.outputs.crash_found == 'true'
         run: |
-          echo "::error::Crash found during fuzzing! Replaying inputs for debug output..."
           for input in corpus-wasm/*; do
             echo "=== Replaying: $input ==="
             wasmfuzz run --trace target/wasm32-wasip1/release/array_ops_wasm.wasm "$input" || true

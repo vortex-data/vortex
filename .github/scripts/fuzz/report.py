@@ -182,7 +182,6 @@ def render(crash: dict[str, str]) -> str:
         run=meta["run"],
         target=target,
         hegel=not TARGET,
-        name=os.environ.get("FUZZ_NAME") or TARGET,
         branch=os.environ["BRANCH"],
         commit=os.environ["COMMIT"],
         rss_limit_mb=2048 if crash["file"].startswith("oom-") else 0,
