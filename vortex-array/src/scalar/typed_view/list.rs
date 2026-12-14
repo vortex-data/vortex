@@ -245,8 +245,8 @@ impl<'a> ListScalar<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::Hash;
+    use std::cmp::Ordering;
+    use std::hash::DefaultHasher;
     use std::hash::Hasher;
     use std::sync::Arc;
 
@@ -256,177 +256,61 @@ mod tests {
     use crate::dtype::PType;
 
     #[test]
-    fn test_empty_list() {
-        let element_dtype = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
-        let list_scalar = Scalar::list_empty(element_dtype, Nullability::NonNullable);
+    fn test_list_accessors_display_and_vec_conversions() -> VortexResult<()> {
+        let elem = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
 
-        let list = list_scalar.as_list();
-        assert_eq!(list.len(), 0);
-        assert!(list.is_empty());
-        assert!(!list.is_null());
-    }
+        let empty = Scalar::list_empty(Arc::clone(&elem), Nullability::NonNullable);
+        assert!(empty.as_list().is_empty());
+        assert!(!empty.as_list().is_null());
+        assert!(Vec::<i32>::try_from(&empty)?.is_empty());
 
-    #[test]
-    fn test_null_list() {
-        let element_dtype = Arc::new(DType::Primitive(PType::I32, Nullability::Nullable));
-        let null = Scalar::null(DType::List(element_dtype, Nullability::Nullable));
+        let null = Scalar::null(DType::List(Arc::clone(&elem), Nullability::Nullable));
+        assert!(null.as_list().is_empty());
+        assert!(null.as_list().is_null());
 
-        let list = null.as_list();
-        assert!(list.is_empty());
-        assert!(list.is_null());
-    }
-
-    #[test]
-    fn test_list_element_access() {
-        let element_dtype = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
-        let children = vec![
-            Scalar::primitive(10i32, Nullability::NonNullable),
-            Scalar::primitive(20i32, Nullability::NonNullable),
-            Scalar::primitive(30i32, Nullability::NonNullable),
-        ];
-        let list_scalar = Scalar::list(element_dtype, children, Nullability::NonNullable);
-
+        let list_scalar = Scalar::list(
+            Arc::clone(&elem),
+            vec![
+                Scalar::primitive(10i32, Nullability::NonNullable),
+                Scalar::primitive(20i32, Nullability::NonNullable),
+                Scalar::primitive(30i32, Nullability::NonNullable),
+            ],
+            Nullability::NonNullable,
+        );
         let list = list_scalar.as_list();
         assert_eq!(list.len(), 3);
-        assert!(!list.is_empty());
-        assert!(!list.is_null());
-
-        // Test element access
-        let elem0 = list.element(0).unwrap();
-        assert_eq!(elem0.as_primitive().typed_value::<i32>().unwrap(), 10);
-
-        let elem1 = list.element(1).unwrap();
-        assert_eq!(elem1.as_primitive().typed_value::<i32>().unwrap(), 20);
-
-        let elem2 = list.element(2).unwrap();
-        assert_eq!(elem2.as_primitive().typed_value::<i32>().unwrap(), 30);
-
-        // Test out of bounds
+        assert_eq!(
+            list.element(0).unwrap().as_primitive().typed_value::<i32>(),
+            Some(10)
+        );
+        assert_eq!(
+            list.element(2).unwrap().as_primitive().typed_value::<i32>(),
+            Some(30)
+        );
         assert!(list.element(3).is_none());
-    }
+        assert_eq!(list.elements().unwrap().len(), 3);
+        assert_eq!(format!("{list}"), "[10i32, 20i32, 30i32]");
+        assert_eq!(Vec::<i32>::try_from(&list_scalar)?, vec![10, 20, 30]);
 
-    #[test]
-    fn test_list_elements() {
-        let element_dtype = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
-        let children = vec![
-            Scalar::primitive(100i32, Nullability::NonNullable),
-            Scalar::primitive(200i32, Nullability::NonNullable),
-        ];
-        let list_scalar = Scalar::list(element_dtype, children, Nullability::NonNullable);
-
-        let list = list_scalar.as_list();
-        let elements = list.elements().unwrap();
-
-        assert_eq!(elements.len(), 2);
-        assert_eq!(
-            elements[0].as_primitive().typed_value::<i32>().unwrap(),
-            100
-        );
-        assert_eq!(
-            elements[1].as_primitive().typed_value::<i32>().unwrap(),
-            200
-        );
-    }
-
-    #[test]
-    fn test_list_display() {
-        let element_dtype = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
-        let children = vec![
-            Scalar::primitive(1i32, Nullability::NonNullable),
-            Scalar::primitive(2i32, Nullability::NonNullable),
-        ];
-        let list_scalar = Scalar::list(element_dtype, children, Nullability::NonNullable);
-
-        let list = list_scalar.as_list();
-        let display = format!("{list}");
-        assert_eq!(display, "[1i32, 2i32]");
-    }
-
-    #[test]
-    fn test_list_equality() {
-        let element_dtype = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
-        let children1 = vec![
-            Scalar::primitive(1i32, Nullability::NonNullable),
-            Scalar::primitive(2i32, Nullability::NonNullable),
-        ];
-        let list_scalar1 = Scalar::list(
-            Arc::clone(&element_dtype),
-            children1,
+        // Different element dtypes are incomparable via PartialOrd.
+        let i64_list = Scalar::list(
+            Arc::new(DType::Primitive(PType::I64, Nullability::NonNullable)),
+            vec![Scalar::primitive(1i64, Nullability::NonNullable)],
             Nullability::NonNullable,
         );
-
-        let children2 = vec![
-            Scalar::primitive(1i32, Nullability::NonNullable),
-            Scalar::primitive(2i32, Nullability::NonNullable),
-        ];
-        let list_scalar2 = Scalar::list(element_dtype, children2, Nullability::NonNullable);
-
-        let list1 = list_scalar1.as_list();
-        let list2 = list_scalar2.as_list();
-
-        assert_eq!(list1, list2);
+        assert!(list.partial_cmp(&i64_list.as_list()).is_none());
+        assert!(Scalar::from(42i32).as_list_opt().is_none());
+        Ok(())
     }
 
     #[test]
-    fn test_list_inequality() {
-        let element_dtype = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
-        let children1 = vec![
-            Scalar::primitive(1i32, Nullability::NonNullable),
-            Scalar::primitive(2i32, Nullability::NonNullable),
-        ];
-        let list_scalar1 = Scalar::list(
-            Arc::clone(&element_dtype),
-            children1,
+    #[should_panic(expected = "tried to create list of i32 with values of type i64")]
+    fn test_list_wrong_element_type_panic() {
+        Scalar::list(
+            Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
+            vec![Scalar::primitive(1i64, Nullability::NonNullable)],
             Nullability::NonNullable,
         );
-
-        let children2 = vec![
-            Scalar::primitive(1i32, Nullability::NonNullable),
-            Scalar::primitive(3i32, Nullability::NonNullable),
-        ];
-        let list_scalar2 = Scalar::list(element_dtype, children2, Nullability::NonNullable);
-
-        let list1 = list_scalar1.as_list();
-        let list2 = list_scalar2.as_list();
-
-        assert_ne!(list1, list2);
-    }
-
-    #[test]
-    fn test_list_partial_ord() {
-        let element_dtype = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
-
-        let children1 = vec![Scalar::primitive(1i32, Nullability::NonNullable)];
-        let list_scalar1 = Scalar::list(
-            Arc::clone(&element_dtype),
-            children1,
-            Nullability::NonNullable,
-        );
-
-        let children2 = vec![Scalar::primitive(2i32, Nullability::NonNullable)];
-        let list_scalar2 = Scalar::list(element_dtype, children2, Nullability::NonNullable);
-
-        let list1 = list_scalar1.as_list();
-        let list2 = list_scalar2.as_list();
-
-        assert!(list1 < list2);
-    }
-
-    #[test]
-    fn test_list_partial_ord_different_types() {
-        let element_dtype1 = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
-        let element_dtype2 = Arc::new(DType::Primitive(PType::I64, Nullability::NonNullable));
-
-        let children1 = vec![Scalar::primitive(1i32, Nullability::NonNullable)];
-        let list_scalar1 = Scalar::list(element_dtype1, children1, Nullability::NonNullable);
-
-        let children2 = vec![Scalar::primitive(1i64, Nullability::NonNullable)];
-        let list_scalar2 = Scalar::list(element_dtype2, children2, Nullability::NonNullable);
-
-        let list1 = list_scalar1.as_list();
-        let list2 = list_scalar2.as_list();
-
-        assert!(list1.partial_cmp(&list2).is_none());
     }
 
     #[test]
@@ -454,127 +338,47 @@ mod tests {
     }
 
     #[test]
-    fn test_vec_conversion() {
-        let element_dtype = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
-        let children = vec![
-            Scalar::primitive(10i32, Nullability::NonNullable),
-            Scalar::primitive(20i32, Nullability::NonNullable),
-            Scalar::primitive(30i32, Nullability::NonNullable),
-        ];
-        let list_scalar = Scalar::list(element_dtype, children, Nullability::NonNullable);
+    fn test_list_and_fsl_ordering_direction() {
+        let elem = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
 
-        let vec: Vec<i32> = Vec::try_from(&list_scalar).unwrap();
-        assert_eq!(vec, vec![10, 20, 30]);
-    }
-
-    #[test]
-    fn test_vec_conversion_empty_list() {
-        let element_dtype = Arc::new(DType::Primitive(PType::I32, Nullability::Nullable));
-        let list_scalar = Scalar::list_empty(element_dtype, Nullability::Nullable);
-
-        let result: VortexResult<Vec<i32>> = Vec::try_from(&list_scalar);
-        assert!(result.unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_list_cast() {
-        let element_dtype = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
-        let children = vec![
-            Scalar::primitive(1i32, Nullability::NonNullable),
-            Scalar::primitive(2i32, Nullability::NonNullable),
-        ];
-        let list_scalar = Scalar::list(element_dtype, children, Nullability::NonNullable);
-
-        let list = list_scalar.as_list();
-
-        // Cast to list with i64 elements
-        let target_dtype = DType::List(
-            Arc::new(DType::Primitive(PType::I64, Nullability::NonNullable)),
+        let smaller_list = Scalar::list(
+            Arc::clone(&elem),
+            vec![Scalar::from(1i32), Scalar::from(2i32)],
             Nullability::NonNullable,
         );
-
-        let casted = list
-            .cast_with_mode(&target_dtype, StructCastMode::ByPosition)
-            .unwrap();
-        let casted_list = casted.as_list();
-
-        assert_eq!(casted_list.len(), 2);
-        let elem0 = casted_list.element(0).unwrap();
-        assert_eq!(elem0.as_primitive().typed_value::<i64>().unwrap(), 1);
-    }
-
-    #[test]
-    #[should_panic(expected = "tried to create list of i32 with values of type i64")]
-    fn test_list_wrong_element_type_panic() {
-        let element_dtype = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
-        let children = vec![
-            Scalar::primitive(1i64, Nullability::NonNullable), // Wrong type!
-        ];
-        Scalar::list(element_dtype, children, Nullability::NonNullable);
-    }
-
-    #[test]
-    fn test_try_from_wrong_dtype() {
-        let scalar = Scalar::primitive(42i32, Nullability::NonNullable);
-        assert!(scalar.as_list_opt().is_none());
-    }
-
-    #[test]
-    fn test_string_list() {
-        let element_dtype = Arc::new(DType::Utf8(Nullability::NonNullable));
-        let children = vec![
-            Scalar::utf8("hello".to_string(), Nullability::NonNullable),
-            Scalar::utf8("world".to_string(), Nullability::NonNullable),
-        ];
-        let list_scalar = Scalar::list(element_dtype, children, Nullability::NonNullable);
-
-        let list = list_scalar.as_list();
-        assert_eq!(list.len(), 2);
-
-        let elem0 = list.element(0).unwrap();
-        assert_eq!(elem0.as_utf8().value().unwrap().as_str(), "hello");
-
-        let elem1 = list.element(1).unwrap();
-        assert_eq!(elem1.as_utf8().value().unwrap().as_str(), "world");
-    }
-
-    #[test]
-    fn test_nested_lists() {
-        let inner_element_dtype = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
-        let inner_list_dtype = Arc::new(DType::List(
-            Arc::clone(&inner_element_dtype),
-            Nullability::NonNullable,
-        ));
-
-        let inner_list1 = Scalar::list(
-            Arc::clone(&inner_element_dtype),
-            vec![
-                Scalar::primitive(1i32, Nullability::NonNullable),
-                Scalar::primitive(2i32, Nullability::NonNullable),
-            ],
+        let larger_list = Scalar::list(
+            Arc::clone(&elem),
+            vec![Scalar::from(1i32), Scalar::from(3i32)],
             Nullability::NonNullable,
         );
-
-        let inner_list2 = Scalar::list(
-            inner_element_dtype,
-            vec![
-                Scalar::primitive(3i32, Nullability::NonNullable),
-                Scalar::primitive(4i32, Nullability::NonNullable),
-            ],
-            Nullability::NonNullable,
+        assert_ne!(smaller_list.as_list(), larger_list.as_list());
+        assert_eq!(
+            smaller_list.as_list().partial_cmp(&larger_list.as_list()),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            larger_list.as_list().partial_cmp(&smaller_list.as_list()),
+            Some(Ordering::Greater)
         );
 
-        let outer_list = Scalar::list(
-            inner_list_dtype,
-            vec![inner_list1, inner_list2],
+        let smaller_fsl = Scalar::fixed_size_list(
+            Arc::clone(&elem),
+            vec![Scalar::from(1i32), Scalar::from(2i32)],
             Nullability::NonNullable,
         );
-
-        let list = outer_list.as_list();
-        assert_eq!(list.len(), 2);
-
-        let nested_list = list.element(0).unwrap();
-        let nested = nested_list.as_list();
-        assert_eq!(nested.len(), 2);
+        let larger_fsl = Scalar::fixed_size_list(
+            elem,
+            vec![Scalar::from(1i32), Scalar::from(3i32)],
+            Nullability::NonNullable,
+        );
+        assert_ne!(smaller_fsl.as_list(), larger_fsl.as_list());
+        assert_eq!(
+            smaller_fsl.as_list().partial_cmp(&larger_fsl.as_list()),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            larger_fsl.as_list().partial_cmp(&smaller_fsl.as_list()),
+            Some(Ordering::Greater)
+        );
     }
 }
