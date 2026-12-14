@@ -41,9 +41,8 @@ pub(crate) fn grow(data: &ArrayRef, slots: &[u8], seed: u64) -> Vec<BoundExpress
     let leaves = leaves(data.dtype());
     let literals = (0..LITERAL_DTYPES).filter_map(|_| {
         let bytes: [u8; 64] = rng.random();
-        REGISTRY
-            .dtype(&mut Unstructured::new(&bytes), TYPE_DEPTH)
-            .ok()
+        let u = &mut Unstructured::new(&bytes);
+        REGISTRY.dtype(u, TYPE_DEPTH).ok()
     });
     let fixed = leaves.iter().flat_map(|leaf| inner(leaf.dtype()));
     let fixed = literals.chain(fixed).collect_vec();
@@ -96,12 +95,20 @@ fn grow_step(
             if Some(index) == place {
                 return Some(current.clone());
             }
-            let same = |built: &&BoundExpression| built.dtype().eq_ignore_nullability(arg);
+
+            let allow_same = rng.random_range(0..20) == 0;
+            let same = |built: &&BoundExpression| {
+                built.dtype().eq_ignore_nullability(arg) && (**built != current || allow_same)
+            };
+
             let matching = expressions.iter().filter(same).collect_vec();
-            match matching.choose(rng) {
-                Some(built) if rng.random_range(0..4) != 0 => Some((*built).clone()),
-                _ => literal(leaves, data, rng, arg),
+            let Some(candidate) = matching.choose(rng) else {
+                return literal(leaves, data, rng, arg);
+            };
+            if rng.random_range(0..4) == 0 {
+                return literal(leaves, data, rng, arg);
             }
+            Some((*candidate).clone())
         });
         let Some(children) = children.collect::<Option<Vec<_>>>() else {
             continue;

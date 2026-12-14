@@ -102,7 +102,6 @@ jobs:
   fuzz:
     name: "Run ${{ inputs.fuzz_name || inputs.fuzz_target }}"
     concurrency:
-      # Exploration and minimization share this lock for each stored corpus.
       group: fuzz-corpus-${{ inputs.fuzz_name || inputs.fuzz_target }}
       cancel-in-progress: false
       queue: max
@@ -163,7 +162,7 @@ jobs:
               AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_FUZZ_SECRET_ACCESS_KEY }}
               AWS_REGION: "us-east-1"
               AWS_ENDPOINT_URL: "https://01e9655179bbec953276890b183039bc.r2.cloudflarestorage.com"
-            run: .github/scripts/fuzz/restore-corpus.sh explore
+            run: .github/scripts/fuzz/restore-corpus.sh
 
       - name: Extract precompiled fuzzer
         if: inputs.fuzzer_artifact != ''
@@ -208,13 +207,15 @@ jobs:
           path: fuzz/artifacts
           retention-days: 180
 
-      # file_scan_expr and v2 fuzzers grow input a lot with each run.
-      # Minimizing corpus nightly is not enough, otherwise we mostly time out
-      # on corpus merge and restart without any corpus at all.
       - name: Minimize corpus
-        if: startsWith(inputs.fuzz_target, 'file_scan_expr') || inputs.fuzz_target == 'array_ops'
         env:
-          MAX_CORPUS_FILES: 2000
+          MAX_CORPUS_FILES: >-
+            ${{ inputs.fuzz_target == 'file_session' && 30
+                || inputs.fuzz_target == 'file_corruption' && 30 || 2000 }}
+          MAX_FAILED_FRACTION: >-
+            ${{ inputs.runner == 'gpu' && '0.1'
+                || inputs.fuzz_target == 'file_corruption' && '0.5' || '0.01' }}
+          MINIMIZE_SHARDS: ${{ inputs.runner == 'gpu' && 1 || 8 }}
           MINIMIZE_DEADLINE: 600
         run: .github/scripts/fuzz/minimize-corpus.sh
         continue-on-error: true
@@ -244,6 +245,7 @@ jobs:
           name: ${{ env.FUZZ_NAME }}-logs
           path: |
             fuzz_output.log
+            fuzz-minimize.log
             fuzz_repro
           retention-days: ${{ steps.check.outputs.crashes_found == 'true' && 90 || 7 }}
 

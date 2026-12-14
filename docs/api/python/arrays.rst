@@ -49,6 +49,14 @@ of the array, and are also zero-copy to Apache Arrow.
     :members:
 
 
+.. autoclass:: vortex.FixedSizeBinaryArray
+    :members:
+
+    To create a fixed-size binary array from Python byte strings, supply the byte width to PyArrow::
+
+        vortex.array(pyarrow.array([b"abc", None], type=pyarrow.binary(3)))
+
+
 .. autoclass:: vortex.StructArray
     :members:
 

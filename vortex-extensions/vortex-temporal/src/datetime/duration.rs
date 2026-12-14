@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use vortex_array::dtype::Claim;
+use vortex_array::dtype::Claims;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -108,6 +110,10 @@ impl ExtVTable for Duration {
 
     fn storage_dtype(_metadata: &Self::Metadata) -> DType {
         DType::Primitive(PType::I64, Nullability::NonNullable)
+    }
+
+    fn claims(_metadata: &Self::Metadata) -> Claims {
+        Claims::none().with(Claim::Ord)
     }
 
     fn validate_metadata(metadata: &Self::Metadata) -> VortexResult<()> {

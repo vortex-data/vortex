@@ -4,6 +4,8 @@
 use std::fmt;
 
 use jiff::Span;
+use vortex_array::dtype::Claim;
+use vortex_array::dtype::Claims;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -117,6 +119,10 @@ impl ExtVTable for Time {
     fn storage_dtype(metadata: &Self::Metadata) -> DType {
         let ptype = time_ptype(metadata).vortex_expect("Time::validate_metadata rejects days");
         DType::Primitive(ptype, Nullability::NonNullable)
+    }
+
+    fn claims(_metadata: &Self::Metadata) -> Claims {
+        Claims::none().with(Claim::Ord)
     }
 
     fn validate_metadata(metadata: &Self::Metadata) -> VortexResult<()> {

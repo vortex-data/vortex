@@ -12,17 +12,20 @@ use arbitrary::Result as AResult;
 use arbitrary::Unstructured;
 use itertools::Itertools;
 use itertools::iproduct;
+use vortex::dtype::extension::ExtDTypeRef;
 use vortex::expr as vx;
 use vortex::expr::Expression;
 use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
 use vortex::functions::variant_get::VariantPath;
+use vortex::scalar::arbitrary::ExtScalarGen;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::RESERVED_VALIDITY_FIELD_NAME;
 use vortex_array::dtype::StructFields;
+use vortex_array::dtype::extension::ExtDType;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::arbitrary::random_scalar;
@@ -50,10 +53,6 @@ const MAX_ELEMENTS: usize = 3;
 
 /// Given entropy and remaining nesting depth, generate a dtype
 type NewDType = fn(&mut Unstructured<'_>, usize) -> AResult<DType>;
-/// Given entropy and a dtype, generate a non-null value of that dtype. None if
-/// dtype does not belong to this generator. Register for dtypes whose random
-/// values are mostly invalid.
-type NewValue = fn(&mut Unstructured<'_>, &DType) -> AResult<Option<Scalar>>;
 /// Given argument dtypes A..., return expression valid for R(A...) for some R
 type Rule = fn(&[DType]) -> Vec<Call>;
 
@@ -65,22 +64,22 @@ pub(crate) struct Call {
 
 #[derive(Default)]
 pub(crate) struct Registry {
-    pub(crate) types: Vec<(Weight, NewDType, Option<NewValue>)>,
+    pub(crate) types: Vec<(Weight, NewDType)>,
     /// Weighted generators for given argument dtypes
     pub(crate) rules: Vec<(Weight, Rule)>,
+    /// Custom scalar value generators for extensions
+    pub(crate) ext_generators: Vec<ExtScalarGen>,
 }
 
 impl Registry {
     /// Add a type generator from entropy. Value for this dtype is created via
     /// random_scalar
     fn add_type(&mut self, weight: Weight, dtype: NewDType) {
-        self.types.push((checked(weight), dtype, None));
+        self.types.push((checked(weight), dtype));
     }
 
-    /// Add a type and an optional non-null value generator from entropy
-    #[allow(dead_code)] // Will be used once we add fuzzing for Enum and UUID
-    fn add_type_value(&mut self, weight: Weight, dtype: NewDType, value: NewValue) {
-        self.types.push((checked(weight), dtype, Some(value)));
+    fn add_ext_scalar_generator(&mut self, generator: ExtScalarGen) {
+        self.ext_generators.push(generator);
     }
 
     /// Add a generator which returns expressions valid for given argument
@@ -92,7 +91,7 @@ impl Registry {
     pub(crate) fn dtype(&self, u: &mut Unstructured<'_>, depth: usize) -> AResult<DType> {
         let total = self.types.iter().map(|(weight, ..)| weight).sum::<usize>();
         let mut point = u.int_in_range(0..=total.saturating_sub(1))?;
-        for (weight, dtype, _) in &self.types {
+        for (weight, dtype) in &self.types {
             if point < *weight {
                 return dtype(u, depth);
             }
@@ -116,11 +115,6 @@ impl Registry {
             && let Some(scalar) = data(u, dtype)
         {
             return Ok(scalar);
-        }
-        for value in self.types.iter().filter_map(|(.., value)| *value) {
-            if let Some(scalar) = value(u, dtype)? {
-                return Ok(scalar);
-            }
         }
         let values = |u: &mut Unstructured<'_>, dtype: &DType, count: usize| {
             let values = (0..count).map(|_| self.value(u, dtype, data));
@@ -148,7 +142,7 @@ impl Registry {
                 let children = children.collect::<AResult<Vec<_>>>()?;
                 Ok(Scalar::struct_(dtype.clone(), children))
             }
-            _ => random_scalar(u, dtype),
+            _ => random_scalar(u, dtype, &self.ext_generators),
         }
     }
 }
@@ -169,6 +163,7 @@ pub(crate) static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
 fn register(registry: &mut Registry) {
     builtin::register(registry);
     temporal::register(registry);
+    enum_::register(registry);
 }
 
 pub(crate) fn hole() -> Expression {
@@ -236,16 +231,16 @@ mod builtin {
         r.add_rule(10, cast);
         r.add_rule(15, fill_null);
         r.add_rule(5, mask);
-        r.add_rule(10, case_when_no_else);
+        r.add_rule(8, case_when_no_else);
         r.add_rule(20, zip);
-        r.add_rule(10, case_when);
+        r.add_rule(8, case_when);
         r.add_rule(20, variant_get);
         r.add_rule(20, null_test);
         r.add_rule(35, compare);
         r.add_rule(20, between);
         r.add_rule(20, like);
         r.add_rule(5, is_nan);
-        r.add_rule(15, list_contains);
+        r.add_rule(10, list_contains);
         r.add_rule(30, list_sum);
         r.add_rule(20, list_length);
         r.add_rule(20, byte_length);
@@ -361,9 +356,11 @@ mod builtin {
     }
 
     fn cast(pool: &[DType]) -> Vec<Call> {
-        let flipped = pool.iter().filter(|dtype| !matches!(dtype, DType::Null));
-        let flipped = iproduct!(flipped, NULLABILITIES)
-            .map(|(dtype, nullability)| (dtype, dtype.with_nullability(nullability)));
+        // Skip dtypes which have no non-nullable form
+        let flipped = pool
+            .iter()
+            .filter_map(|from| Some((from, from.try_as_nonnullable()?)))
+            .flat_map(|(from, to)| [(from, to.as_nullable()), (from, to)]);
         let pairs = iproduct!(pool, pool).map(|(from, to)| (from, to.clone()));
         let calls = pairs
             .chain(flipped)
@@ -549,5 +546,69 @@ mod temporal {
             )
         });
         calls.collect()
+    }
+}
+
+mod enum_ {
+    use vortex_array::dtype::extension::ExtVTable;
+    use vortex_enum::Enum;
+    use vortex_enum::EnumMetadata;
+
+    use super::*;
+
+    pub(super) fn register(r: &mut Registry) {
+        r.add_type(10, new_enum);
+        r.add_ext_scalar_generator((Enum.id(), enum_value));
+        r.add_rule(10, enum_to_utf8);
+        r.add_rule(10, utf8_to_enum);
+    }
+
+    fn new_enum(u: &mut Unstructured<'_>, _: usize) -> AResult<DType> {
+        let count = u.int_in_range(0..=MAX_ELEMENTS)?;
+        let values = (0..count).map(|i| format!("enum_{i}"));
+        let metadata = EnumMetadata::try_new(values).vortex_expect("enum");
+        let nullability = if count == 0 {
+            Nullability::Nullable
+        } else {
+            u.arbitrary()?
+        };
+        let storage = DType::Primitive(PType::U32, nullability);
+        let ext_dtype =
+            ExtDType::<Enum>::try_from_storage(metadata, storage).vortex_expect("enum extension");
+        Ok(DType::Extension(ext_dtype.erased()))
+    }
+
+    fn enum_value(u: &mut Unstructured<'_>, ext_dtype: &ExtDTypeRef) -> AResult<Scalar> {
+        let metadata = ext_dtype.metadata::<Enum>();
+        let len = metadata.len();
+        if len == 0 {
+            return Ok(Scalar::null(DType::Extension(ext_dtype.clone())));
+        }
+        let len: u32 = len.try_into().vortex_expect("overflow");
+        let value = u.int_in_range(0..=len - 1)?.into();
+        let storage_dtype = ext_dtype.storage_dtype().clone();
+        let storage_scalar =
+            Scalar::try_new(storage_dtype, Some(value)).vortex_expect("storage scalar");
+        Ok(Scalar::extension_ref(ext_dtype.clone(), storage_scalar))
+    }
+
+    fn is_enum(dtype: &DType) -> bool {
+        let dtype = dtype.as_extension_opt();
+        dtype.is_some_and(|e| e.is::<Enum>())
+    }
+
+    fn enum_to_utf8(pool: &[DType]) -> Vec<Call> {
+        let expr = vortex_enum::enum_to_utf8(hole());
+        over(pool, is_enum, expr, 1)
+    }
+
+    fn utf8_to_enum(pool: &[DType]) -> Vec<Call> {
+        let dtype = pool.iter().find(|d| is_enum(d));
+        let Some(dtype) = dtype else {
+            return vec![];
+        };
+        let metadata = dtype.as_extension().metadata::<Enum>();
+        let expr = vortex_enum::utf8_to_enum(hole(), metadata.clone());
+        over(pool, DType::is_utf8, expr, 1)
     }
 }

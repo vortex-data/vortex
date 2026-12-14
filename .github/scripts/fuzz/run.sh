@@ -72,22 +72,10 @@ start_fuzzer() {
   FUZZ_PID=$!
 }
 
-# Fuzzer occasionally generates slow inputs (>10s execution for each).
-# Retain them in corpus but don't count in MAX_ERRORS.
 failing_inputs() {
   find "$ARTIFACTS" -type f \( -name "crash-*" -o -name "leak-*" -o -name "timeout-*" -o -name "oom-*" \)
 }
 
-signatures() {
-  {
-    grep -A1 "panicked at" fuzz_output.log | grep -v -e "panicked at" -e "^--$" | sed -E "s/[0-9]+/N/g"
-    failing_inputs | sed -E "s|.*/([a-z]+)-[^/]*$|\1|" | grep -v crash
-  } | sort -u | wc -l
-}
-
-MAX_ERRORS=20
-MAX_ARTIFACTS=400
-STOPPED=0
 : > fuzz_output.log
 start_fuzzer "$MAX_TIME"
 if [ "${SEED_MERGE_TIMEOUT:-0}" -gt 0 ]; then
@@ -100,19 +88,8 @@ if [ "${SEED_MERGE_TIMEOUT:-0}" -gt 0 ]; then
   fi
 fi
 
-while kill -0 "$FUZZ_PID" 2>/dev/null; do
-  if [ "$(signatures)" -gt "$MAX_ERRORS" ] || [ "$(failing_inputs | wc -l)" -gt "$MAX_ARTIFACTS" ]; then
-    echo "Found $(signatures) distinct errors in $(failing_inputs | wc -l) artifacts, stopping"
-    STOPPED=1
-    kill -INT -- "-$FUZZ_PID" || true
-    break
-  fi
-  sleep 5
-done
-
 FUZZ_STATUS=0
 wait "$FUZZ_PID" || FUZZ_STATUS=$?
-[ "$STOPPED" -eq 0 ] || FUZZ_STATUS=0
 
 find "$ARTIFACTS" -name "slow-unit-*" -printf "::error::Slow input %f\n"
 failing_inputs | sed "s|.*-|$CORPUS_DIR/|" | xargs -r rm -f
