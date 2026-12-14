@@ -268,6 +268,12 @@ impl BtrBlocksCompressorBuilder {
         self
     }
 
+    /// Bench-only control for the paired FloatMult measurements.
+    pub fn without_float_mult(mut self) -> Self {
+        self.allowed.excluded.insert(float_mult_id());
+        self
+    }
+
     /// Sets a policy that decides, child by child, whether to compress the children schemes
     /// register, overriding the schemes' own decisions.
     pub fn with_child_policy(mut self, policy: Arc<dyn ChildPolicy>) -> Self {

@@ -61,6 +61,8 @@ use vortex_bench::setup_logging_and_tracing_with_format;
 use vortex_bench::statpopgen::StatPopGenBenchmark;
 use vortex_bench::v3;
 
+mod float_mult;
+
 /// The size record name of Parquet with Snappy, beside `parquet`, which is zstd level 3. Every
 /// other writer setting is the same.
 const PARQUET_SNAPPY_FORMAT: &str = "parquet-snappy";
@@ -643,6 +645,10 @@ async fn run_benchmark_for_dataset(
             )
             .await?,
         );
+    }
+
+    if !mode.is_gpu() {
+        float_mult::run(&parquet_path, bench_name)?;
     }
 
     // Calculate cross-format ratios after all measurements.
