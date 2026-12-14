@@ -2933,11 +2933,11 @@ async fn nested_variant_file_stats_keep_first_last_and_sibling_min() -> VortexRe
 
     let first = First.bind(EmptyOptions);
     let last = Last.bind(EmptyOptions);
-    let a = Scalar::variant(Scalar::from(true)).into_nullable();
-    let b = Scalar::variant(Scalar::from(42i32)).into_nullable();
+    let first_value = Scalar::variant(Scalar::from(true)).into_nullable();
+    let last_value = Scalar::variant(Scalar::from(42i32)).into_nullable();
     let values = ChunkedArray::from_iter([
-        ConstantArray::new(a.clone(), 1).into_array(),
-        ConstantArray::new(b.clone(), 1).into_array(),
+        ConstantArray::new(first_value.clone(), 1).into_array(),
+        ConstantArray::new(last_value.clone(), 1).into_array(),
     ]);
     let payload = StructArray::from_fields(&[("v", values.into_array())])?;
     let input = StructArray::from_fields(&[
@@ -2956,11 +2956,11 @@ async fn nested_variant_file_stats_keep_first_last_and_sibling_min() -> VortexRe
         .await?;
     let file = SESSION.open_options().open_buffer(buf)?;
     let stats = file.file_stats().expect("nested statistics");
-    let (v, _) = stats
+    let (variant_stats, _) = stats
         .get_by_path(&field_path!(payload.v))
         .expect("payload.v");
-    assert_eq!(v.get(&first), Precision::exact(a));
-    assert_eq!(v.get(&last), Precision::exact(b));
+    assert_eq!(variant_stats.get(&first), Precision::exact(first_value));
+    assert_eq!(variant_stats.get(&last), Precision::exact(last_value));
     let (ids, _) = stats.get_by_path(&field_path!(ids)).expect("ids");
     assert_eq!(
         stat_value(ids, Stat::Min),
