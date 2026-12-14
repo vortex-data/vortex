@@ -415,7 +415,7 @@ BENCHMARKS = (
     BenchmarkCase(
         id="westermo",
         benchmark=Benchmark.WESTERMO,
-        name="Westermo node_exporter metrics",
+        name="Prometheus time-series queries (Westermo)",
         runs={
             "pr-full": DEFAULT,
             "develop": DEFAULT,

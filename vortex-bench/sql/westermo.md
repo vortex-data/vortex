@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- SPDX-FileCopyrightText: Copyright the Vortex contributors -->
 
-# Westermo node_exporter metrics benchmark
+# Prometheus time-series queries (Westermo)
 
 A benchmark over real Prometheus metrics: the
 [Westermo test system performance data set](https://github.com/westermo/test-system-performance-dataset)
