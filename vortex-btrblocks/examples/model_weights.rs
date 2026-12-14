@@ -32,6 +32,7 @@ use vortex_zstd::Zstd;
 
 struct Tensor {
     name: String,
+    shape: Vec<usize>,
     bits: Vec<u16>,
 }
 
@@ -44,6 +45,12 @@ fn load(path: &str) -> Vec<Tensor> {
         i += 4;
         let name = String::from_utf8(data[i..i + nl].to_vec()).unwrap();
         i += nl;
+        let nd = u32::from_le_bytes(data[i..i + 4].try_into().unwrap()) as usize;
+        i += 4;
+        let shape: Vec<usize> = (0..nd)
+            .map(|d| u64::from_le_bytes(data[i + 8 * d..i + 8 * d + 8].try_into().unwrap()) as usize)
+            .collect();
+        i += 8 * nd;
         let n = u64::from_le_bytes(data[i..i + 8].try_into().unwrap()) as usize;
         i += 8;
         let bits = data[i..i + 2 * n]
@@ -51,7 +58,7 @@ fn load(path: &str) -> Vec<Tensor> {
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         i += 2 * n;
-        out.push(Tensor { name, bits });
+        out.push(Tensor { name, shape, bits });
     }
     out
 }
@@ -76,6 +83,75 @@ fn exp_of(b: u16) -> u8 {
 /// Sign bit in bit 7, mantissa in bits 0..7.
 fn sm_of(b: u16) -> u8 {
     (((b >> 8) & 0x80) | (b & 0x7F)) as u8
+}
+
+/// The tensor's values in column-major order (2-D tensors only).
+fn column_major(t: &Tensor) -> Vec<u16> {
+    if t.shape.len() != 2 {
+        return t.bits.clone();
+    }
+    let (r, c) = (t.shape[0], t.shape[1]);
+    let mut out = Vec::with_capacity(r * c);
+    for j in 0..c {
+        for i in 0..r {
+            out.push(t.bits[i * c + j]);
+        }
+    }
+    out
+}
+
+/// hi = dict code of `(exp, top k mantissa bits)` coded with PIVCO;
+/// lo = `sign << (7 - k) | low (7 - k) mantissa bits`, left to BtrBlocks (bit-packing).
+fn joint_split(
+    bits: &[u16],
+    k: u32,
+    opts: ByteOptions,
+    compressor: &BtrBlocksCompressor,
+    ctx: &mut ExecutionCtx,
+) -> Vec<ArrayRef> {
+    let lo_bits = 7 - k;
+    let key = |b: u16| (b & 0x7FFF) >> lo_bits;
+    let mut keys: Vec<u16> = bits.iter().map(|b| key(*b)).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    assert!(keys.len() <= 256, "{} distinct hi symbols", keys.len());
+    let mut rank = vec![0u8; 1 << (15 - lo_bits)];
+    for (i, k) in keys.iter().enumerate() {
+        rank[*k as usize] = i as u8;
+    }
+    let codes = prim(bits.iter().map(|b| rank[key(*b) as usize]).collect::<Vec<u8>>());
+    let lo = prim(
+        bits.iter()
+            .map(|b| ((((b >> 15) as u8) << lo_bits) | (b & ((1 << lo_bits) - 1)) as u8))
+            .collect::<Vec<u8>>(),
+    );
+    let codes = Pivco::encode_with_options(codes.as_view(), opts, ctx)
+        .unwrap()
+        .into_array();
+    let hi = vortex_array::arrays::DictArray::try_new(codes, prim(keys).into_array())
+        .unwrap()
+        .into_array();
+    vec![hi, compressor.compress(&lo.into_array(), ctx).unwrap()]
+}
+
+/// Same split as [`joint_split`], but the cascading compressor picks every encoding.
+fn joint_btr(
+    bits: &[u16],
+    k: u32,
+    compressor: &BtrBlocksCompressor,
+    ctx: &mut ExecutionCtx,
+) -> Vec<ArrayRef> {
+    let lo_bits = 7 - k;
+    let hi = prim(bits.iter().map(|b| (b & 0x7FFF) >> lo_bits).collect::<Vec<u16>>());
+    let lo = prim(
+        bits.iter()
+            .map(|b| ((((b >> 15) as u8) << lo_bits) | (b & ((1 << lo_bits) - 1)) as u8))
+            .collect::<Vec<u8>>(),
+    );
+    vec![
+        compressor.compress(&hi.into_array(), ctx).unwrap(),
+        compressor.compress(&lo.into_array(), ctx).unwrap(),
+    ]
 }
 
 struct Row {
@@ -255,6 +331,49 @@ fn main() {
                 ]
             }),
         ),
+        (
+            "joint k=2: dict(exp,mant_hi2)->pivco + btrblocks(sign,mant_lo5)",
+            Box::new(move |t, ctx| joint_split(&t.bits, 2, pha, &default, ctx)),
+        ),
+        (
+            "joint k=3: dict(exp,mant_hi3)->pivco + btrblocks(sign,mant_lo4)",
+            Box::new(move |t, ctx| joint_split(&t.bits, 3, pha, &default, ctx)),
+        ),
+        (
+            "joint k=3, column-major",
+            Box::new(move |t, ctx| joint_split(&column_major(t), 3, pha, &default, ctx)),
+        ),
+        (
+            "split: pivco(exp) + raw, column-major",
+            Box::new(move |t, ctx| {
+                let bits = column_major(t);
+                let e = prim(bits.iter().map(|b| exp_of(*b)).collect());
+                let sm = prim(bits.iter().map(|b| sm_of(*b)).collect());
+                vec![
+                    Pivco::encode_with_options(e.as_view(), pha, ctx).unwrap().into_array(),
+                    sm.into_array(),
+                ]
+            }),
+        ),
+        (
+            "joint k=3, both streams -> btrblocks (unrestricted)",
+            Box::new(|t, ctx| joint_btr(&t.bits, 3, &default, ctx)),
+        ),
+        (
+            "joint k=3, both streams -> btrblocks compact",
+            Box::new(|t, ctx| joint_btr(&t.bits, 3, &compact, ctx)),
+        ),
+        (
+            "split exp/sm, both -> btrblocks compact",
+            Box::new(|t, ctx| {
+                let e = prim(t.bits.iter().map(|b| exp_of(*b)).collect());
+                let sm = prim(t.bits.iter().map(|b| sm_of(*b)).collect());
+                vec![
+                    compact.compress(&e.into_array(), ctx).unwrap(),
+                    compact.compress(&sm.into_array(), ctx).unwrap(),
+                ]
+            }),
+        ),
     ];
 
     let mut example_trees: Vec<(String, String)> = Vec::new();
@@ -269,7 +388,7 @@ fn main() {
             bytes += arrays.iter().map(|a| a.nbytes()).sum::<u64>();
             all.extend(arrays);
         }
-        if name.starts_with("btrblocks") || name.contains("btrblocks(exp)") {
+        if name.contains("btrblocks") {
             // Show what the compressor picked for the largest tensor.
             let largest = tensors.iter().max_by_key(|t| t.bits.len()).unwrap();
             let arrays = strat(largest, &mut ctx);
