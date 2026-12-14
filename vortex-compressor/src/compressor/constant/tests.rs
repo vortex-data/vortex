@@ -15,6 +15,7 @@ use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::List;
@@ -251,6 +252,57 @@ fn constant_fixed_size_list_of_nulls_stays_zero_buffer() -> VortexResult<()> {
     assert!(compressed.is::<FixedSizeList>());
     assert_eq!(compressed.nbytes(), 0);
     assert_arrays_eq!(compressed, array, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn constant_fixed_size_list_of_fixed_size_binary_detaches_input_buffer() -> VortexResult<()> {
+    let rows = 64usize;
+    let width = 8usize;
+    let elem_bytes = 16usize;
+    let row_bytes: Vec<u8> = (0..(width * elem_bytes))
+        .map(|i| u8::try_from(i).unwrap_or(0))
+        .collect();
+    let input_buf = ByteBuffer::from(row_bytes.repeat(rows));
+    let input_start = input_buf.as_ptr() as usize;
+    let input_end = input_start + input_buf.len();
+
+    let elements = FixedSizeBinaryArray::try_new(
+        input_buf,
+        u32::try_from(elem_bytes)?,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let array =
+        FixedSizeListArray::try_new(elements, u32::try_from(width)?, Validity::NonNullable, rows)?
+            .into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let compressed = empty_compressor().compress(&array, &mut ctx)?;
+    assert!(compressed.is::<Dict>());
+    assert!(compressed.nbytes() < array.nbytes());
+    assert_arrays_eq!(compressed, array, &mut ctx);
+
+    // Ensure no retained host buffer aliases the original multi-row input allocation.
+    fn assert_buffers_detached(node: &ArrayRef, start: usize, end: usize) -> VortexResult<()> {
+        for handle in node.buffer_handles() {
+            let host = handle.try_into_host_sync()?;
+            if !host.is_empty() {
+                let ptr = host.as_ptr() as usize;
+                assert!(
+                    ptr < start || ptr >= end,
+                    "folded constant nested row retained a slice of the original input buffer"
+                );
+            }
+        }
+        for slot in node.slots().iter().flatten() {
+            assert_buffers_detached(slot, start, end)?;
+        }
+        Ok(())
+    }
+
+    assert_buffers_detached(&compressed, input_start, input_end)?;
 
     Ok(())
 }

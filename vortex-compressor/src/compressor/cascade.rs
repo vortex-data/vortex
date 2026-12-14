@@ -20,7 +20,6 @@ use vortex_array::arrays::Extension;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
-use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::UnionArray;
 use vortex_array::arrays::Variant;
@@ -35,9 +34,10 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::union::UnionArrayExt;
 use vortex_array::arrays::union::UnionArraySlotsExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::Nullability;
-use vortex_array::dtype::PType;
 use vortex_array::scalar::Scalar;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
@@ -304,12 +304,11 @@ impl CascadingCompressor {
             }
             Canonical::List(list_view_array) => {
                 // A single-row `ListView` is always contiguous, so converting it to `List` trims
-                // unreferenced elements as long as its size fits in the offset integer type.
+                // unreferenced elements (`list_from_list_view` widens offsets if needed).
                 if list_view_array.is_zero_copy_to_list()
                     || list_view_array.is_empty()
                     || list_view_array.elements().is_empty()
-                    || (list_view_array.len() == 1
-                        && single_row_size_fits_offsets(&list_view_array, exec_ctx))
+                    || list_view_array.len() == 1
                 {
                     let list_array = list_from_list_view(list_view_array, exec_ctx)?;
                     self.compress_list_array(list_array, compress_ctx, exec_ctx)
@@ -683,32 +682,53 @@ impl CascadingCompressor {
 
         let before_nbytes = exact_uncompressed_size(array, exec_ctx)?;
         let row = self.compress_with_ctx(&array.slice(0..1)?, compress_ctx.clone(), exec_ctx)?;
+        // Use `u64` codes rather than `u8` so `0.54.0` readers do not overflow narrow code types
+        // when gathering wide `FixedSizeList` values.
         let codes = ConstantArray::new(
             Scalar::primitive(0u64, Nullability::NonNullable),
             array.len(),
         )
         .into_array();
-        let dict = DictArray::try_new(codes, row)?.into_array();
+        let dict = DictArray::try_new(codes.clone(), row.clone())?.into_array();
+        if dict.nbytes() >= before_nbytes {
+            return Ok(None);
+        }
 
-        Ok((dict.nbytes() < before_nbytes).then_some(dict))
+        let row = detach_buffers(row)?;
+
+        Ok(Some(DictArray::try_new(codes, row)?.into_array()))
     }
 }
 
-/// Returns whether a 1-row `ListView` can be converted to `List` without overflowing its offset
-/// integer type when appending the final offset.
-fn single_row_size_fits_offsets(list_view: &ListViewArray, ctx: &mut ExecutionCtx) -> bool {
-    let size = list_view.size_at(0, ctx);
-    match list_view.offsets().dtype().as_ptype() {
-        PType::U8 => u8::try_from(size).is_ok(),
-        PType::U16 => u16::try_from(size).is_ok(),
-        PType::U32 => u32::try_from(size).is_ok(),
-        PType::U64 => u64::try_from(size).is_ok(),
-        PType::I8 => i8::try_from(size).is_ok(),
-        PType::I16 => i16::try_from(size).is_ok(),
-        PType::I32 => i32::try_from(size).is_ok(),
-        PType::I64 => i64::try_from(size).is_ok(),
-        _ => false,
-    }
+/// Recursively copies every host buffer in `array` and its child slots into fresh allocations so
+/// a folded 1-row dictionary value does not pin the multi-row input's backing buffers.
+fn detach_buffers(array: ArrayRef) -> VortexResult<ArrayRef> {
+    let slots = array
+        .slots()
+        .iter()
+        .map(|slot| slot.as_ref().cloned().map(detach_buffers).transpose())
+        .collect::<VortexResult<Vec<_>>>()?;
+
+    let buffers = array
+        .buffer_handles()
+        .into_iter()
+        .map(|handle| {
+            let alignment = handle.alignment();
+            let host = handle.try_into_host_sync()?;
+            Ok(BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+                host.as_slice(),
+                alignment,
+            )))
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+
+    // SAFETY: `slots` preserves each slot's presence, dtype, and length because `detach_buffers`
+    // only replaces backing buffers with identical bytes.
+    let with_slots = unsafe { array.with_slots(slots.into())? };
+
+    // SAFETY: `buffers` preserves each buffer's exact byte contents and alignment via
+    // `ByteBuffer::copy_from_aligned`.
+    unsafe { with_slots.with_buffers(buffers) }
 }
 
 /// The bytes `array`'s rows use once canonical, read from the exact statistic the writer caches
