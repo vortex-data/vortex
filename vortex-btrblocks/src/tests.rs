@@ -56,6 +56,8 @@ use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_compressor::CascadingCompressor;
+use vortex_compressor::PlanReuse;
+use vortex_compressor::PlanReuseOptions;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::CompressorContext;
 use vortex_compressor::scheme::EstimateVerdict;
@@ -75,6 +77,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_fastlanes::BitPacked;
 use vortex_fastlanes::Delta;
+use vortex_fsst::FSST;
 use vortex_onpair::DEFAULT_CONFIG;
 use vortex_onpair::OnPair;
 #[cfg(feature = "zstd")]
@@ -984,6 +987,30 @@ fn unique_prose(rows: usize, seed: u64) -> ArrayRef {
         &pool[start..start + len]
     });
     VarBinViewArray::from_iter_str(values).into_array()
+}
+
+#[test]
+fn test_fsst_reuses_the_trained_table_across_chunks() -> VortexResult<()> {
+    let compressor = CascadingCompressor::new(vec![&FSSTScheme]);
+    let mut options = PlanReuseOptions::default();
+    options.max_ratio_deviation = 0.99;
+    options.challenge_after = None;
+    let reuse = PlanReuse::try_new(options)?;
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let first = compressor.compress_reusing(&unique_prose(4096, 1), &reuse, &mut ctx)?;
+    let next = unique_prose(4096, 2);
+    let replayed = compressor.compress_reusing(&next, &reuse, &mut ctx)?;
+    let independent = compressor.compress(&next, &mut ctx)?;
+    assert_arrays_eq!(replayed, next, &mut ctx);
+
+    let first = first.as_opt::<FSST>().unwrap();
+    let replayed = replayed.as_opt::<FSST>().unwrap();
+    let independent = independent.as_opt::<FSST>().unwrap();
+    assert_ne!(first.symbols(), independent.symbols());
+    assert_eq!(replayed.symbols(), first.symbols());
+    assert_eq!(replayed.symbol_lengths(), first.symbol_lengths());
+    Ok(())
 }
 
 /// The sampled estimates used to flip between FSST and OnPair from chunk to chunk on unique text,
