@@ -236,7 +236,7 @@
     "zigzag_decode": 1
   },
   "vortex-zstd": {
-    "filter_zstd": 5,
-    "take_zstd": 6
+    "filter_zstd": 2,
+    "take_zstd": 2
   }
 }
