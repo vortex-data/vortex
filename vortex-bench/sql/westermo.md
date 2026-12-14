@@ -46,7 +46,10 @@ For a targeted run, select the `pr-full` preset and `westermo` in PR SQL Benchma
 
 ## Running locally
 
-Generate the files separately with `data-gen` or run the full suite with `vx-bench`.
+The standard `data-gen` binary downloads the CSVs and turns each metric on each system
+into one Arrow batch. It writes Parquet with the same writer as TPC-H, then converts
+Parquet to Vortex when requested. Run `data-gen` to prepare files or `vx-bench` to run
+the suite.
 
 ```bash
 cargo run --release -p vortex-bench --bin data-gen -- westermo --formats parquet,vortex

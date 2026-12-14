@@ -12,7 +12,6 @@
 //! order, which is ascending time. Missing scrapes in the source stay missing, so the timestamp
 //! column keeps its real gaps.
 
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -25,18 +24,18 @@ use arrow_array::DictionaryArray;
 use arrow_array::Float64Array;
 use arrow_array::Int64Array;
 use arrow_array::RecordBatch;
+use arrow_array::RecordBatchIterator;
+use arrow_array::RecordBatchReader;
 use arrow_array::StringArray;
 use arrow_array::StructArray;
 use arrow_array::UInt32Array;
 use arrow_array::types::UInt32Type;
-use arrow_schema::Schema;
-use parquet::arrow::ArrowWriter;
+use arrow_schema::ArrowError;
+use arrow_schema::SchemaRef;
 
 use super::schema::JOB;
 use super::schema::SAMPLES_SCHEMA;
 use super::schema::label_fields;
-use crate::utils::parquet::LOCAL_ROW_GROUP_ROWS;
-use crate::utils::parquet::parquet_writer_properties;
 
 /// Commit of the upstream repository the CSVs are pinned to.
 const DATASET_COMMIT: &str = "47e0ccdc10c30e86327d6eb828ed48d164469fd4";
@@ -123,35 +122,39 @@ fn parse_system_csv(instance: String, contents: &str) -> Result<SystemTable> {
 }
 
 /// Build the record batch for one series.
-fn series_batch(schema: &Arc<Schema>, system: &SystemTable, metric: usize) -> Result<RecordBatch> {
+fn series_batch(
+    schema: &SchemaRef,
+    system: &SystemTable,
+    metric: usize,
+) -> Result<RecordBatch, ArrowError> {
     let (name, values) = &system.metrics[metric];
     let n = values.len();
 
     // Every row of a series has the same labels, so each label is a one-entry dictionary.
     let label_arrays = [name.as_str(), system.instance.as_str(), JOB]
         .into_iter()
-        .map(|value| -> Result<ArrayRef> {
+        .map(|value| -> Result<ArrayRef, ArrowError> {
             let keys = UInt32Array::from(vec![0u32; n]);
             let dictionary = Arc::new(StringArray::from(vec![value]));
             Ok(Arc::new(DictionaryArray::<UInt32Type>::try_new(
                 keys, dictionary,
             )?))
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>, ArrowError>>()?;
     let labels = StructArray::try_new(label_fields(), label_arrays, None)?;
 
-    Ok(RecordBatch::try_new(
+    RecordBatch::try_new(
         Arc::clone(schema),
         vec![
             Arc::new(labels),
             Arc::new(system.timestamps_ms.clone()),
             Arc::new(values.clone()),
         ],
-    )?)
+    )
 }
 
-/// Parse every CSV and write all series to one Parquet file in Prometheus layout.
-pub(super) fn convert_to_parquet(inputs: &[PathBuf], output_path: &Path) -> Result<()> {
+/// Read the systems' wide CSVs and yield one Arrow batch per series in label order.
+pub(super) fn sample_batches(inputs: &[PathBuf]) -> Result<impl RecordBatchReader> {
     let systems: Vec<SystemTable> = std::thread::scope(|scope| {
         let handles: Vec<_> = inputs
             .iter()
@@ -189,16 +192,11 @@ pub(super) fn convert_to_parquet(inputs: &[PathBuf], output_path: &Path) -> Resu
     });
 
     let schema = Arc::new(SAMPLES_SCHEMA.clone());
-    let file = std::fs::File::create(output_path)?;
-    let props = parquet_writer_properties()
-        .set_max_row_group_row_count(Some(LOCAL_ROW_GROUP_ROWS))
-        .build();
-    let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(props))?;
-    for (system, metric) in series {
-        writer.write(&series_batch(&schema, &systems[system], metric)?)?;
-    }
-    writer.close()?;
-    Ok(())
+    let batch_schema = Arc::clone(&schema);
+    let batches = series
+        .into_iter()
+        .map(move |(system, metric)| series_batch(&batch_schema, &systems[system], metric));
+    Ok(RecordBatchIterator::new(batches, schema))
 }
 
 #[cfg(test)]
@@ -243,24 +241,39 @@ mod tests {
     }
 
     #[test]
-    fn series_batch_matches_schema() -> Result<()> {
-        let schema = Arc::new(SAMPLES_SCHEMA.clone());
-        let table = parse_system_csv("system-7".to_string(), CSV)?;
-        let batch = series_batch(&schema, &table, 1)?;
-
-        assert_eq!(batch.schema(), schema);
-        assert_eq!(batch.num_rows(), 3);
-
-        let labels = batch.column(0).as_struct();
-        for (column, expected) in [(0, "sys_mem_total"), (1, "system-7"), (2, JOB)] {
-            let dict = labels.column(column).as_dictionary::<UInt32Type>();
-            let values = dict.values().as_string::<i32>();
-            assert_eq!(values.len(), 1);
-            assert_eq!(values.value(0), expected);
+    fn sample_batches_follow_label_order_and_preserve_gaps() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let inputs = [
+            dir.path().join("system-7.csv"),
+            dir.path().join("system-1.csv"),
+        ];
+        for input in &inputs {
+            std::fs::write(input, CSV)?;
         }
-
-        let ts = batch.column(1).as_primitive::<Int64Type>();
-        assert_eq!(ts.values().as_ref(), &[0, 30_000, 90_000]);
+        let reader = sample_batches(&inputs)?;
+        let schema = reader.schema();
+        assert_eq!(schema.as_ref(), &*SAMPLES_SCHEMA);
+        let batches = reader.collect::<Result<Vec<_>, _>>()?;
+        let expected = [
+            ("load_1m", "system-1"),
+            ("load_1m", "system-7"),
+            ("sys_mem_total", "system-1"),
+            ("sys_mem_total", "system-7"),
+        ];
+        assert_eq!(batches.len(), expected.len());
+        for (batch, (metric, instance)) in batches.iter().zip(expected) {
+            assert_eq!(batch.schema(), schema);
+            assert_eq!(batch.num_rows(), 3);
+            let labels = batch.column(0).as_struct();
+            for (column, label) in [metric, instance, JOB].into_iter().enumerate() {
+                let dict = labels.column(column).as_dictionary::<UInt32Type>();
+                let values = dict.values().as_string::<i32>();
+                assert_eq!(values.len(), 1);
+                assert_eq!(values.value(0), label);
+            }
+            let ts = batch.column(1).as_primitive::<Int64Type>();
+            assert_eq!(ts.values().as_ref(), &[0, 30_000, 90_000]);
+        }
         Ok(())
     }
 }

@@ -7,8 +7,8 @@ use anyhow::Result;
 use url::Url;
 
 use super::data::NUM_SYSTEMS;
-use super::data::convert_to_parquet;
 use super::data::csv_url;
+use super::data::sample_batches;
 use super::schema::SAMPLES_SCHEMA;
 use crate::Benchmark;
 use crate::BenchmarkDataset;
@@ -19,6 +19,7 @@ use crate::idempotent;
 use crate::utils::file::resolve_data_url;
 use crate::utils::parquet::LOCAL_ROW_GROUP_ROWS;
 use crate::utils::parquet::prepare_parquet_dir;
+use crate::utils::parquet::write_parquet_batches;
 
 const DATASET_NAME: &str = "westermo";
 const TABLE_NAME: &str = "samples";
@@ -79,13 +80,17 @@ impl Benchmark for WestermoBenchmark {
         let downloads = (1..=NUM_SYSTEMS)
             .map(|system| (raw.join(format!("system-{system}.csv")), csv_url(system)));
         let inputs = download_many(downloads).await?;
-        idempotent(&parquet_path, |tmp_path| {
-            tracing::info!(
-                path = %parquet_path.display(),
-                "converting Westermo CSVs to Prometheus layout"
-            );
-            convert_to_parquet(&inputs, tmp_path)
-        })?;
+        tokio::task::spawn_blocking(move || {
+            idempotent(&parquet_path, |tmp_path| {
+                tracing::info!(
+                    path = %parquet_path.display(),
+                    "converting Westermo CSVs to Prometheus layout"
+                );
+                let batches = sample_batches(&inputs)?;
+                write_parquet_batches(tmp_path, batches, LOCAL_ROW_GROUP_ROWS)
+            })
+        })
+        .await??;
         Ok(())
     }
 
