@@ -73,3 +73,7 @@ test = false
 name = "string_dict_selection"
 harness = false
 test = false
+
+[[example]]
+name = "model_weights"
+required-features = ["pco", "zstd"]
