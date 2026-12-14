@@ -295,10 +295,7 @@ impl FileStatistics {
     /// Returns `true` if there is no statistical information at all, in either the nested or the
     /// legacy layout.
     ///
-    /// These can disagree: a non-nullable struct field whose entire subtree is unsupported dtypes
-    /// (e.g. all-`Variant`) contributes no entries to the nested post-order layout (every leaf is
-    /// skipped, and there's no nullable struct along the way to emit an own entry), but still gets
-    /// a legacy top-level entry with a real `NullCount`, since that stat is dtype-agnostic.
+    /// An empty, non-nullable struct field has a legacy entry but contributes no nested entries.
     pub fn is_empty(&self) -> bool {
         self.aggregates.is_empty() && self.legacy_aggregates.is_empty()
     }
@@ -599,6 +596,7 @@ mod tests {
     use vortex_array::dtype::FieldPath;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::dtype::StructFields;
     use vortex_array::flatbuffers::WriteFlatBufferExt;
     use vortex_array::scalar::ScalarValue;
     use vortex_array::stats::Precision;
@@ -1065,23 +1063,10 @@ mod tests {
 
     #[test]
     fn is_empty_considers_legacy_stats_too() {
-        // Regression test: the nested (post-order) layout can be empty while the legacy layout
-        // still carries real content, e.g. a non-nullable struct field whose entire subtree is
-        // unsupported dtypes contributes no nested entries, but still gets a legacy NullCount
-        // (dtype-agnostic). `is_empty` must not report "nothing to write" in that case, or the
-        // caller (the footer serializer) would silently drop the legacy stats too.
-        // A non-nullable struct field whose only child is an unsupported dtype (`Variant`)
-        // contributes zero entries to the nested post-order layout: the leaf is skipped, and the
-        // struct itself is non-nullable so it gets no own entry either.
-        let file_dtype = DType::struct_(
-            [("a", DType::Variant(Nullability::NonNullable))],
-            Nullability::NonNullable,
-        );
+        let empty = DType::Struct(StructFields::empty(), Nullability::NonNullable);
+        let file_dtype = DType::struct_([("a", empty.clone())], Nullability::NonNullable);
         assert_eq!(postorder_stats_layout(&file_dtype), Vec::new());
-        let legacy = AggregateStats::new(vec![null_count(
-            0,
-            &DType::Variant(Nullability::NonNullable),
-        )]);
+        let legacy = AggregateStats::new(vec![null_count(0, &empty)]);
 
         let file_stats =
             FileStatistics::new_with_dtype(Arc::from([]), Arc::from([legacy]), &file_dtype);

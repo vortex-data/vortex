@@ -48,7 +48,6 @@ use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::LayoutWriterContext;
-use crate::layouts::variant::contains_variant;
 use crate::layouts::zoned::default_bounded_stat_max_bytes;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequentialChunk;
@@ -362,13 +361,6 @@ struct StatsAccumulator {
 }
 
 impl StatsAccumulator {
-    /// An accumulator that records nothing.
-    fn empty() -> Self {
-        Self {
-            aggregates: Vec::new(),
-        }
-    }
-
     /// Builds the accumulators for `stats`, or for the dtype's defaults when `None`, skipping any
     /// aggregate `allowed` rejects so that it is not computed only to be dropped.
     fn new(
@@ -376,10 +368,6 @@ impl StatsAccumulator {
         stats: Option<&[AggregateFnRef]>,
         allowed: &dyn Fn(&AggregateFnRef) -> bool,
     ) -> Self {
-        if !supports_file_stats(dtype) {
-            return Self::empty();
-        }
-
         // When no explicit list is requested, each leaf picks its own default the way
         // `default_zoned_aggregate_fns` does for zoned layouts: a byte-bounded min/max for
         // variable-length columns, exact min/max otherwise.
@@ -457,12 +445,6 @@ impl StatsAccumulator {
     }
 }
 
-fn supports_file_stats(dtype: &DType) -> bool {
-    // Readers infer the number and order of footer entries from the schema. Counting a leaf
-    // that contains a Variant would make them expect an extra entry in existing files.
-    !contains_variant(dtype)
-}
-
 fn is_varlen_dtype(dtype: &DType) -> bool {
     matches!(dtype, DType::Utf8(_) | DType::Binary(_))
 }
@@ -503,9 +485,7 @@ fn default_aggregate_fns(dtype: &DType) -> Vec<AggregateFnRef> {
 /// Each leaf field (including opaque `List`/`FixedSizeList` columns, which are not recursed into)
 /// gets one entry. Each **nullable** struct additionally gets a trailing entry, keyed by its own
 /// path and dtype, inserted immediately after its children's entries — this carries the struct's
-/// own null count. Dtypes that don't support file stats (see `supports_file_stats`), such as
-/// [`DType::Variant`], are skipped entirely: no entry is emitted for them or anything beneath
-/// them.
+/// own null count.
 ///
 /// Entries beneath a nullable struct describe the logical column, which is null wherever any
 /// ancestor struct is null, whatever the unmasked child holds there.
@@ -542,7 +522,6 @@ fn postorder_stats_layout_into(
                 out.push((path, dtype.clone()));
             }
         }
-        None if !supports_file_stats(dtype) => {}
         None => out.push((path, dtype.clone())),
     }
     Ok(())
@@ -552,7 +531,7 @@ fn postorder_stats_layout_into(
 enum StatsNode {
     /// An opaque leaf: a dtype with no addressable children. Currently includes List/FixedSizeList and Map.
     Leaf(StatsAccumulator),
-    /// A dtype that does not support file stats (e.g. [`DType::Variant`]); contributes no entries.
+    /// A non-nullable struct has no entry of its own in the nested layout.
     Skipped,
     /// Stats accumulated only for the legacy top-level-only layout; contributes no nested entries.
     ///
@@ -693,7 +672,6 @@ impl StatsNode {
                     own: Box::new(own),
                 }
             }
-            None if !supports_file_stats(dtype) => Self::Skipped,
             None => Self::Leaf(StatsAccumulator::new(dtype, stats, allowed)),
         }
     }
@@ -994,6 +972,7 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::builders::ArrayBuilder;
     use vortex_array::builders::VarBinViewBuilder;
@@ -1196,9 +1175,17 @@ mod tests {
         Arc::new(DType::Variant(Nullability::Nullable)),
         Nullability::Nullable,
     ))]
-    fn variant_columns_record_no_file_statistics(#[case] dtype: DType) {
-        let acc = StatsAccumulator::new(&dtype, None, &|_| true);
-        assert!(acc.aggregates.is_empty());
+    fn variant_columns_record_null_counts(#[case] dtype: DType) -> VortexResult<()> {
+        let array = ConstantArray::new(Scalar::null(dtype.as_nullable()), 3).into_array();
+        let mut acc = StatsAccumulator::new(array.dtype(), None, &|_| true);
+        acc.push_all(&array, &mut SESSION.create_execution_ctx())?;
+
+        assert_eq!(
+            stats_set(&acc)?.get(Stat::NullCount).as_exact(),
+            Some(ScalarValue::from(3u64))
+        );
+
+        Ok(())
     }
 
     fn i32_dtype() -> DType {
@@ -1275,20 +1262,6 @@ mod tests {
 
         let layout = postorder_stats_layout(&dtype);
         assert_eq!(layout, vec![(FieldPath::from_name("a"), list_dtype)]);
-    }
-
-    #[test]
-    fn postorder_layout_variant_field_is_skipped() {
-        let dtype = DType::struct_(
-            [
-                ("a", i32_dtype()),
-                ("v", DType::Variant(Nullability::NonNullable)),
-            ],
-            Nullability::NonNullable,
-        );
-
-        let layout = postorder_stats_layout(&dtype);
-        assert_eq!(layout, vec![(FieldPath::from_name("a"), i32_dtype())]);
     }
 
     #[test]

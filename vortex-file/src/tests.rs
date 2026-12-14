@@ -30,6 +30,7 @@ use rand::rngs::StdRng;
 use rstest::rstest;
 use tempfile::tempdir;
 use tokio::sync::watch;
+use vortex_aggregates::first::First;
 use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
 use vortex_aggregates::is_compound_sorted::IsCompoundSortedOptions;
 use vortex_aggregates::is_compound_sorted::SortDirection;
@@ -42,6 +43,7 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::BoolArray;
@@ -2885,6 +2887,39 @@ async fn unreadable_file_statistics_do_not_fail_the_open() -> VortexResult<()> {
     assert!(file.file_stats().is_none());
     let actual = file.scan()?.into_array_stream()?.read_all().await?;
     assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_file_stats_round_trip_variant_and_following_field() -> VortexResult<()> {
+    let first = First.bind(EmptyOptions);
+    let value = Scalar::variant(Scalar::from(true)).into_nullable();
+    let array = StructArray::from_fields(&[
+        ("v", ConstantArray::new(value.clone(), 2).into_array()),
+        ("ids", buffer![7i32, 3].into_array()),
+    ])?;
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .disable_editions()
+        .include_nested_statistics()
+        .with_field_file_statistics(field_path!(v), vec![first.clone()])
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()))
+        .write(&mut buf, array.into_array().to_array_stream())
+        .await?;
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let stats = file.file_stats().expect("file statistics");
+    let (variant, _) = stats.get_by_path(&field_path!(v)).expect("v entry");
+    assert_eq!(variant.get(&first), Precision::exact(value));
+
+    let (ids, _) = stats.get_by_path(&field_path!(ids)).expect("ids entry");
+    assert_eq!(
+        stat_value(ids, Stat::Min),
+        Precision::exact(ScalarValue::from(3i32))
+    );
+
     Ok(())
 }
 
