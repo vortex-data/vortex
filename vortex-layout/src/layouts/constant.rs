@@ -179,6 +179,18 @@ impl ConstantValue {
     }
 }
 
+/// Controls whether `compact_and_detach_inner` filters hidden child positions under partially
+/// valid `Struct` and `FixedSizeList` parents before evaluating them.
+#[derive(Clone, Copy)]
+enum HiddenChildren {
+    /// Filter out hidden child positions before evaluating so lazy expressions under null slots
+    /// are never executed.
+    Filter,
+    /// Children have already been filtered and materialized; skip re-filtering to avoid redundant
+    /// work and infinite recursion on scattered arrays.
+    AlreadyDefined,
+}
+
 /// Recursively canonicalizes, compacts, and copies host buffers into fresh allocations so a
 /// retained representative does not pin the first input chunk's backing buffers.
 ///
@@ -186,12 +198,12 @@ impl ConstantValue {
 /// valid `Struct` and `FixedSizeList` parents filter out hidden child entries before recursing, so
 /// lazy expressions under null slots are not evaluated.
 fn compact_and_detach(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-    compact_and_detach_inner(array, true, ctx)
+    compact_and_detach_inner(array, HiddenChildren::Filter, ctx)
 }
 
 fn compact_and_detach_inner(
     array: ArrayRef,
-    mask_hidden_children: bool,
+    hidden_children: HiddenChildren,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     if !array.is_empty() && array.dtype().is_nullable() && array.all_invalid(ctx)? {
@@ -209,55 +221,31 @@ fn compact_and_detach_inner(
         // `MapArray` stores its entries as a `ListView` slot; recursing below rebuilds it with
         // `MakeExactWithEmptyNulls`.
         Canonical::Map(map) => map.into_array(),
-        Canonical::Struct(struct_array) if mask_hidden_children => {
-            let validity = struct_array.struct_validity();
-            let valid = validity.execute_mask(struct_array.len(), ctx)?;
-            if !valid.all_true() {
-                let fields = struct_array
-                    .iter_unmasked_fields()
-                    .map(|field| compact_and_detach_defined(field.clone(), &valid, ctx))
-                    .collect::<VortexResult<Vec<_>>>()?;
-                let validity = detach_validity(&validity, ctx)?;
-                return Ok(StructArray::try_new_with_dtype(
-                    fields,
-                    struct_array.struct_fields().clone(),
-                    struct_array.len(),
-                    validity,
-                )?
-                .into_array());
+        Canonical::Struct(struct_array) if matches!(hidden_children, HiddenChildren::Filter) => {
+            if let Some(detached) = detach_partially_valid_struct(&struct_array, ctx)? {
+                return Ok(detached);
             }
+
             struct_array.into_array()
         }
-        Canonical::FixedSizeList(fsl_array) if mask_hidden_children => {
-            let validity = fsl_array.validity()?;
-            let valid = validity.execute_mask(fsl_array.len(), ctx)?;
-            if !valid.all_true() {
-                let list_size = fsl_array.list_size();
-                let elements = if list_size == 0 {
-                    compact_and_detach_inner(fsl_array.elements().clone(), false, ctx)?
-                } else {
-                    let elem_valid = expand_mask(&valid, list_size as usize);
-                    compact_and_detach_defined(fsl_array.elements().clone(), &elem_valid, ctx)?
-                };
-                let validity = detach_validity(&validity, ctx)?;
-                return Ok(FixedSizeListArray::try_new(
-                    elements,
-                    list_size,
-                    validity,
-                    fsl_array.len(),
-                )?
-                .into_array());
+        Canonical::FixedSizeList(fsl_array)
+            if matches!(hidden_children, HiddenChildren::Filter) =>
+        {
+            if let Some(detached) = detach_partially_valid_fsl(&fsl_array, ctx)? {
+                return Ok(detached);
             }
+
             fsl_array.into_array()
         }
         other => other.compact(ctx)?.into_array(),
     };
+
     let slots = canonical
         .slots()
         .iter()
         .map(|slot| {
             slot.as_ref()
-                .map(|child| compact_and_detach_inner(child.clone(), mask_hidden_children, ctx))
+                .map(|child| compact_and_detach_inner(child.clone(), hidden_children, ctx))
                 .transpose()
         })
         .collect::<VortexResult<Vec<_>>>()?;
@@ -275,9 +263,72 @@ fn compact_and_detach_inner(
         })
         .collect::<VortexResult<Vec<_>>>()?;
 
-    // SAFETY: Each child slot is logically equivalent after compaction and detachment, and each
-    // replacement buffer holds identical bytes and alignment to the original.
-    unsafe { canonical.with_slots(slots.into())?.with_buffers(buffers) }
+    // SAFETY: `slots` preserves each slot's presence, dtype, and length because
+    // `compact_and_detach_inner` returns a logically equivalent array for every present slot.
+    let with_slots = unsafe { canonical.with_slots(slots.into())? };
+
+    // SAFETY: `buffers` preserves each buffer's exact byte contents and alignment via
+    // `ByteBuffer::copy_from_aligned`.
+    unsafe { with_slots.with_buffers(buffers) }
+}
+
+/// Detaches a partially valid `StructArray` by filtering each field to the struct's valid rows
+/// before evaluation. Returns `None` when the struct has no nulls.
+fn detach_partially_valid_struct(
+    struct_array: &StructArray,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let validity = struct_array.struct_validity();
+    let valid = validity.execute_mask(struct_array.len(), ctx)?;
+    if valid.all_true() {
+        return Ok(None);
+    }
+
+    let fields = struct_array
+        .iter_unmasked_fields()
+        .map(|field| compact_and_detach_defined(field.clone(), &valid, ctx))
+        .collect::<VortexResult<Vec<_>>>()?;
+    let validity = detach_validity(&validity, ctx)?;
+
+    Ok(Some(
+        StructArray::try_new_with_dtype(
+            fields,
+            struct_array.struct_fields().clone(),
+            struct_array.len(),
+            validity,
+        )?
+        .into_array(),
+    ))
+}
+
+/// Detaches a partially valid `FixedSizeListArray` by filtering its elements to valid list slots
+/// before evaluation. Returns `None` when the list has no nulls.
+fn detach_partially_valid_fsl(
+    fsl_array: &FixedSizeListArray,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let validity = fsl_array.validity()?;
+    let valid = validity.execute_mask(fsl_array.len(), ctx)?;
+    if valid.all_true() {
+        return Ok(None);
+    }
+
+    let list_size = fsl_array.list_size();
+    let elements = if list_size == 0 {
+        compact_and_detach_inner(
+            fsl_array.elements().clone(),
+            HiddenChildren::AlreadyDefined,
+            ctx,
+        )?
+    } else {
+        let elem_valid = expand_mask(&valid, list_size as usize);
+        compact_and_detach_defined(fsl_array.elements().clone(), &elem_valid, ctx)?
+    };
+    let validity = detach_validity(&validity, ctx)?;
+
+    Ok(Some(
+        FixedSizeListArray::try_new(elements, list_size, validity, fsl_array.len())?.into_array(),
+    ))
 }
 
 /// Evaluates and detaches only `defined` positions of `child`, then scatters them back to
@@ -289,7 +340,8 @@ fn compact_and_detach_defined(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let filtered = child.filter(defined.clone())?;
-    let detached = compact_and_detach_inner(filtered, true, ctx)?;
+    let detached = compact_and_detach_inner(filtered, HiddenChildren::Filter, ctx)?;
+
     let mut next_valid = 0u64;
     let indices = PrimitiveArray::from_iter((0..defined.len()).map(|i| {
         if defined.value(i) {
@@ -301,21 +353,25 @@ fn compact_and_detach_defined(
         }
     }))
     .into_array();
+
     let restored = detached.take(indices)?;
-    compact_and_detach_inner(restored, false, ctx)
+
+    compact_and_detach_inner(restored, HiddenChildren::AlreadyDefined, ctx)
 }
 
+/// Detaches any backing buffer owned by `validity`.
 fn detach_validity(validity: &Validity, ctx: &mut ExecutionCtx) -> VortexResult<Validity> {
     match validity {
         Validity::Array(array) => Ok(Validity::Array(compact_and_detach_inner(
             array.clone(),
-            false,
+            HiddenChildren::AlreadyDefined,
             ctx,
         )?)),
         other => Ok(other.clone()),
     }
 }
 
+/// Repeats each bit of `mask` `factor` times to expand a list-level mask to element positions.
 fn expand_mask(mask: &Mask, factor: usize) -> Mask {
     Mask::from_iter((0..mask.len()).flat_map(|i| std::iter::repeat_n(mask.value(i), factor)))
 }

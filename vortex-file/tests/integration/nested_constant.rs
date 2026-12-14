@@ -49,6 +49,17 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     session
 });
 
+/// Returns deterministic pseudo-random `u32` values so incompressible data cannot hide retained
+/// buffers behind integer compression.
+fn pseudorandom_u32s(mut state: u32, len: usize) -> Vec<u32> {
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        })
+        .collect()
+}
+
 /// Writes `chunks` to an in-memory Vortex file, reads it back, verifies equality, and returns the
 /// serialized file size in bytes.
 async fn round_trip_file_bytes(chunks: Vec<ArrayRef>, dtype: DType) -> VortexResult<usize> {
@@ -194,13 +205,7 @@ async fn constant_list_view_trims_unreferenced_elements() -> VortexResult<()> {
 async fn constant_gapped_list_view_drops_interior_elements() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let gap_len = 100_000u32;
-    let mut state = 0x1234_5678u32;
-    let elements_data: Vec<u32> = (0..gap_len)
-        .map(|_| {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            state
-        })
-        .collect();
+    let elements_data = pseudorandom_u32s(0x1234_5678, gap_len as usize);
 
     let chunk = |ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> {
         let elements = PrimitiveArray::from_iter(elements_data.iter().copied()).into_array();
@@ -231,13 +236,7 @@ async fn constant_gapped_list_view_drops_interior_elements() -> VortexResult<()>
 async fn non_constant_fixed_size_list_prefix_crossing_block_boundary() -> VortexResult<()> {
     let width = 32u32;
     let prefix_rows = 8_192usize;
-    let mut state = 0x9e37_79b9u32;
-    let row: Vec<u32> = (0..width)
-        .map(|_| {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            state
-        })
-        .collect();
+    let row = pseudorandom_u32s(0x9e37_79b9, width as usize);
     let prefix_elements: Vec<u32> = std::iter::repeat_n(&row, prefix_rows)
         .flat_map(|r| r.iter().copied())
         .collect();
