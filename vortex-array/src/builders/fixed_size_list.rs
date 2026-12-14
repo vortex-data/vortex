@@ -314,8 +314,6 @@ impl ArrayBuilder for FixedSizeListBuilder {
         self.nulls.append_n_nulls(n);
     }
 
-    /// A non-nullable default fixed-size list holds `m` default elements, matching
-    /// [`Scalar::default_value`], so nullable elements default to null rather than to zero.
     fn append_defaults(&mut self, n: usize) {
         if self.dtype.is_nullable() {
             self.append_nulls(n);

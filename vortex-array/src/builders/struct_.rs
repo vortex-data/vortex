@@ -203,8 +203,6 @@ impl ArrayBuilder for StructBuilder {
         self.nulls.append_n_nulls(n);
     }
 
-    /// A non-nullable default struct holds a default value in every field, matching
-    /// [`Scalar::default_value`], so nullable fields default to null rather than to zero.
     fn append_defaults(&mut self, n: usize) {
         if self.dtype.is_nullable() {
             self.append_nulls(n);
