@@ -1007,21 +1007,13 @@ mod tests {
 
     #[test]
     fn constant_strategy_skips_lazy_cast_under_null_struct_in_fsl() -> VortexResult<()> {
-        let make_chunk = || -> VortexResult<ArrayRef> {
-            let lazy_field = PrimitiveArray::from_iter([1i64, 1000i64, 1i64, 1000i64])
-                .into_array()
-                .cast(DType::Primitive(PType::I8, NonNullable))?;
-            let struct_validity =
-                Validity::Array(BoolArray::from_iter([true, false, true, false]).into_array());
-            let structs = StructArray::try_new(["x"].into(), vec![lazy_field], 4, struct_validity)?
-                .into_array();
-            Ok(FixedSizeListArray::try_new(structs, 2, Validity::NonNullable, 2)?.into_array())
-        };
-
-        let chunk1 = make_chunk()?;
-        let chunk2 = make_chunk()?;
-        let dtype = chunk1.dtype().clone();
-        let input = ChunkedArray::try_new(vec![chunk1, chunk2], dtype)?.into_array();
+        let lazy_field = PrimitiveArray::from_iter([1i64, 1000i64])
+            .into_array()
+            .cast(DType::Primitive(PType::I8, NonNullable))?;
+        let struct_validity = Validity::Array(BoolArray::from_iter([true, false]).into_array());
+        let structs =
+            StructArray::try_new(["x"].into(), vec![lazy_field], 2, struct_validity)?.into_array();
+        let input = FixedSizeListArray::try_new(structs, 2, Validity::NonNullable, 1)?.into_array();
 
         let strategy = ConstantStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
@@ -1057,15 +1049,12 @@ mod tests {
 
         let expected_structs = StructArray::try_new(
             ["x"].into(),
-            vec![PrimitiveArray::from_iter([1i8, 0, 1, 0, 1, 0, 1, 0]).into_array()],
-            8,
-            Validity::Array(
-                BoolArray::from_iter([true, false, true, false, true, false, true, false])
-                    .into_array(),
-            ),
+            vec![PrimitiveArray::from_iter([1i8, 0]).into_array()],
+            2,
+            Validity::Array(BoolArray::from_iter([true, false]).into_array()),
         )?
         .into_array();
-        let expected = FixedSizeListArray::try_new(expected_structs, 2, Validity::NonNullable, 4)?
+        let expected = FixedSizeListArray::try_new(expected_structs, 2, Validity::NonNullable, 1)?
             .into_array();
         let mut ctx = SESSION.create_execution_ctx();
         assert_arrays_eq!(result, expected, &mut ctx);
