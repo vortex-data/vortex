@@ -154,6 +154,20 @@ fn joint_btr(
     ]
 }
 
+/// [`joint_split`] on chunks of `chunk` values, so every chunk gets its own PIVCO tree.
+fn joint_split_chunked(
+    bits: &[u16],
+    k: u32,
+    chunk: usize,
+    opts: ByteOptions,
+    compressor: &BtrBlocksCompressor,
+    ctx: &mut ExecutionCtx,
+) -> Vec<ArrayRef> {
+    bits.chunks(chunk)
+        .flat_map(|c| joint_split(c, k, opts, compressor, ctx))
+        .collect()
+}
+
 struct Row {
     name: &'static str,
     bytes: u64,
@@ -372,6 +386,24 @@ fn main() {
                     compact.compress(&e.into_array(), ctx).unwrap(),
                     compact.compress(&sm.into_array(), ctx).unwrap(),
                 ]
+            }),
+        ),
+        (
+            "joint k=3, best orientation per tensor",
+            Box::new(move |t, ctx| {
+                let a = joint_split(&t.bits, 3, pha, &default, ctx);
+                let b = joint_split(&column_major(t), 3, pha, &default, ctx);
+                let size = |v: &Vec<ArrayRef>| v.iter().map(|x| x.nbytes()).sum::<u64>();
+                if size(&b) < size(&a) { b } else { a }
+            }),
+        ),
+        (
+            "joint k=3, best orientation, pivco tree per 64K chunk",
+            Box::new(move |t, ctx| {
+                let a = joint_split_chunked(&t.bits, 3, 1 << 16, pha, &default, ctx);
+                let b = joint_split_chunked(&column_major(t), 3, 1 << 16, pha, &default, ctx);
+                let size = |v: &Vec<ArrayRef>| v.iter().map(|x| x.nbytes()).sum::<u64>();
+                if size(&b) < size(&a) { b } else { a }
             }),
         ),
     ];
