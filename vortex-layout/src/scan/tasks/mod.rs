@@ -22,6 +22,7 @@ use vortex_session::VortexSession;
 
 use crate::LayoutReaderRef;
 use crate::scan::filter::FilterExpr;
+use crate::scan::filter::UnselectiveLikes;
 use crate::scan::metrics::ScanRecorder;
 
 /// This future returns the projected rows of one split or `None`.
@@ -105,6 +106,7 @@ fn build_filter_mask<const TRACK_COUNTERS: bool>(
     MaskFuture::new(row_mask.len(), async move {
         let reader = &ctx.reader;
         let filter = ctx.filter.as_ref().vortex_expect("filter exists");
+        let split_rows = row_mask.true_count();
         let mut mask = row_mask;
         let mut dynamic_versions = vec![None; filter.conjuncts().len()];
 
@@ -132,6 +134,19 @@ fn build_filter_mask<const TRACK_COUNTERS: bool>(
         let mut remaining = BitVec::from_elem(filter.conjuncts().len(), true);
         while let Some(idx) = filter.next_conjunct(&remaining) {
             remaining.set(idx, false);
+            if ctx
+                .unselective_likes
+                .as_ref()
+                .is_some_and(|likes| likes.skips(idx))
+            {
+                tracing::debug!(
+                    row_start = row_range.start,
+                    row_end = row_range.end,
+                    conjunct = idx,
+                    "unselective LIKE conjunct switched off"
+                );
+                continue;
+            }
             let conjunct = &filter.conjuncts()[idx];
 
             // If the dynamic expression has changed since pruning, re-run the pruning.
@@ -153,10 +168,12 @@ fn build_filter_mask<const TRACK_COUNTERS: bool>(
             let conjunct_mask = reader
                 .filter_evaluation(&row_range, conjunct, MaskFuture::ready(mask))?
                 .await?;
-            filter.report_selectivity(
-                idx,
-                conditional_selectivity(input_true_count, conjunct_mask.true_count()),
-            );
+            let selectivity = conditional_selectivity(input_true_count, conjunct_mask.true_count());
+            filter.report_selectivity(idx, selectivity);
+            if let Some(likes) = &ctx.unselective_likes {
+                let removed = input_true_count - conjunct_mask.true_count();
+                likes.report(idx, selectivity, 1.0 - removed as f64 / split_rows as f64);
+            }
 
             // Filter evaluations return a mask already intersected with the input mask.
             mask = conjunct_mask;
@@ -215,6 +232,8 @@ fn conditional_selectivity(input_true_count: usize, output_true_count: usize) ->
 pub(crate) struct TaskContext {
     /// The shared filter expression.
     pub filter: Option<Arc<FilterExpr>>,
+    /// Set when the scan may skip the units of the filter that contain a LIKE and keep most rows.
+    pub(crate) unselective_likes: Option<Arc<UnselectiveLikes>>,
     /// The layout reader.
     pub reader: LayoutReaderRef,
     /// The projection expression to apply to gather the scanned rows.

@@ -299,6 +299,23 @@ pub fn keep_odd(row: u64) -> bool {
     row % 2 == 1
 }
 
+pub fn keep_most(row: u64) -> bool {
+    !row.is_multiple_of(8)
+}
+
+pub fn keep_few(row: u64) -> bool {
+    row.is_multiple_of(8)
+}
+
+/// [`keep_most`] for the first 256 rows, [`keep_few`] after them.
+pub fn keep_most_then_few(row: u64) -> bool {
+    if row < 256 {
+        keep_most(row)
+    } else {
+        keep_few(row)
+    }
+}
+
 /// Canonicalize every chunk of a scan into a flat list of `i32` values.
 pub fn collect_scan_values<I>(iter: I) -> VortexResult<Vec<i32>>
 where

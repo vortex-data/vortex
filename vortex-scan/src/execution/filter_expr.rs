@@ -18,6 +18,7 @@ use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_expr::bound::and_collect as bound_and_collect;
 use vortex_functions::dynamic::DynamicExprUpdates;
+use vortex_functions::like::Like;
 
 use crate::analysis::referenced_field_paths;
 
@@ -33,7 +34,7 @@ const DEFAULT_SELECTIVITY_QUANTILE: f64 = 0.1;
 /// prefix of a field path of the other, so the conjuncts over one field are evaluated together on
 /// each batch, while conjuncts on sibling fields of a struct stay in separate units. A conjunct
 /// with dynamic expressions stays a unit of its own, so that switching it off never skips a static
-/// conjunct.
+/// conjunct, and so does a conjunct with a LIKE when built by [`FilterExpr::with_separate_likes`].
 pub struct FilterExpr {
     /// The units of the filter expression: each is the conjunction of its members.
     conjuncts: Vec<BoundExpression>,
@@ -87,18 +88,23 @@ fn paths_overlap(lhs: &FieldPath, rhs: &FieldPath) -> bool {
 /// overlapping field paths, where one path is a prefix of the other. Conjuncts on sibling fields
 /// of one struct stay apart, so each can still narrow the mask for the next. A conjunct reading
 /// the whole scope links with every conjunct that reads any field, and a conjunct with dynamic
-/// expressions links with none. Members and groups keep their input order.
-fn group_conjuncts(conjuncts: Vec<BoundExpression>) -> Vec<Vec<BoundExpression>> {
+/// expressions, or with a LIKE when `separate_likes` is set, links with none. Members and groups
+/// keep their input order.
+fn group_conjuncts(
+    conjuncts: Vec<BoundExpression>,
+    separate_likes: bool,
+) -> Vec<Vec<BoundExpression>> {
     struct Group {
         members: Vec<usize>,
         paths: Vec<FieldPath>,
-        dynamic: bool,
+        /// Whether the group has to stay a unit of its own.
+        alone: bool,
     }
 
     impl Group {
         fn links(&self, other: &Group) -> bool {
-            !self.dynamic
-                && !other.dynamic
+            !self.alone
+                && !other.alone
                 && self
                     .paths
                     .iter()
@@ -111,7 +117,8 @@ fn group_conjuncts(conjuncts: Vec<BoundExpression>) -> Vec<Vec<BoundExpression>>
         let mut group = Group {
             members: vec![idx],
             paths: field_paths(conjunct),
-            dynamic: DynamicExprUpdates::new(conjunct).is_some(),
+            alone: DynamicExprUpdates::new(conjunct).is_some()
+                || (separate_likes && conjunct.contains::<Like>().unwrap_or(false)),
         };
         let (linked, mut rest): (Vec<_>, Vec<_>) =
             groups.into_iter().partition(|g| g.links(&group));
@@ -141,7 +148,17 @@ impl FilterExpr {
     /// Splits a bound predicate into conjuncts, groups them into units and initializes their
     /// ordering.
     pub fn new(expr: BoundExpression) -> Self {
-        let members = group_conjuncts(bound_conjuncts(&expr));
+        Self::grouped(expr, false)
+    }
+
+    /// Like [`Self::new`], but each conjunct with a LIKE stays a unit of its own, so that a scan
+    /// that switches off unselective LIKEs still evaluates the other conjuncts over their column.
+    pub fn with_separate_likes(expr: BoundExpression) -> Self {
+        Self::grouped(expr, true)
+    }
+
+    fn grouped(expr: BoundExpression, separate_likes: bool) -> Self {
+        let members = group_conjuncts(bound_conjuncts(&expr), separate_likes);
         let conjuncts = members
             .iter()
             .map(|members| {
@@ -276,6 +293,7 @@ mod tests {
     use vortex_expr::not;
     use vortex_expr::root;
     use vortex_functions::expr::dynamic;
+    use vortex_functions::expr::like;
 
     use super::FilterExpr;
     use super::bound_conjuncts;
@@ -427,6 +445,26 @@ mod tests {
         assert_eq!(filter.members(1), [a_dynamic.bind(&dtype)?].as_slice());
         assert!(filter.dynamic_updates(0).is_none());
         assert!(filter.dynamic_updates(1).is_some());
+        Ok(())
+    }
+
+    /// With separate LIKEs, a LIKE conjunct does not share a unit with the other conjuncts over its
+    /// column.
+    #[test]
+    fn separate_like_stays_its_own_unit() -> VortexResult<()> {
+        let dtype = DType::Struct(
+            StructFields::from_iter([("s", DType::Utf8(Nullability::NonNullable))]),
+            Nullability::NonNullable,
+        );
+        let s_like = like(col("s"), lit("%x%"));
+        let s_gt = gt(col("s"), lit("a"));
+        let bound = and(s_like.clone(), s_gt.clone()).bind(&dtype)?;
+
+        assert_eq!(FilterExpr::new(bound.clone()).conjuncts().len(), 1);
+        let filter = FilterExpr::with_separate_likes(bound);
+        assert_eq!(filter.conjuncts().len(), 2);
+        assert_eq!(filter.members(0), [s_like.bind(&dtype)?].as_slice());
+        assert_eq!(filter.members(1), [s_gt.bind(&dtype)?].as_slice());
         Ok(())
     }
 

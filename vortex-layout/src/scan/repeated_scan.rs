@@ -41,6 +41,7 @@ use vortex_utils::parallelism::get_available_parallelism;
 use crate::LayoutReader;
 use crate::LayoutReaderRef;
 use crate::scan::filter::FilterExpr;
+use crate::scan::filter::UnselectiveLikes;
 use crate::scan::limit::RowLimit;
 use crate::scan::limit::ScanLimit;
 use crate::scan::metrics::ScanMetrics;
@@ -79,6 +80,8 @@ pub struct RepeatedScan<A> {
     limit: Option<ScanLimit>,
     /// The dtype of the projected arrays.
     dtype: DType,
+    /// Set when the scan may skip the units of the filter that contain a LIKE and keep most rows.
+    unselective_likes: Option<Arc<UnselectiveLikes>>,
 }
 
 /// Split tasks for one scan execution.
@@ -167,6 +170,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
         metrics: Option<ScanMetrics>,
         limit: Option<ScanLimit>,
         dtype: DType,
+        unselective_likes: Option<Arc<UnselectiveLikes>>,
     ) -> Self {
         Self {
             session,
@@ -183,16 +187,23 @@ impl<A: 'static + Send> RepeatedScan<A> {
             metrics,
             limit,
             dtype,
+            unselective_likes,
         }
     }
 
     /// Each execution gets its own recorder, so file events count once for each execution.
     fn task_context(&self) -> Arc<TaskContext> {
         Arc::new(TaskContext {
-            filter: self
-                .filter
-                .clone()
-                .map(|filter| Arc::new(FilterExpr::new(filter))),
+            filter: self.filter.clone().map(|filter| {
+                // A scan that may switch off unselective LIKEs evaluates each on its own, so
+                // that switching one off never skips another conjunct.
+                Arc::new(if self.unselective_likes.is_some() {
+                    FilterExpr::with_separate_likes(filter)
+                } else {
+                    FilterExpr::new(filter)
+                })
+            }),
+            unselective_likes: self.unselective_likes.clone(),
             reader: Arc::clone(&self.layout_reader),
             projection: self.projection.clone(),
             session: self.session.clone(),

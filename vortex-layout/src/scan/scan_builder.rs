@@ -39,6 +39,8 @@ use crate::LayoutReaderRef;
 use crate::analysis::referenced_field_paths;
 use crate::layouts::row_idx::RowIdx;
 use crate::layouts::row_idx::RowIdxLayoutReader;
+use crate::scan::filter::FilterExpr;
+use crate::scan::filter::UnselectiveLikes;
 use crate::scan::limit::RowLimit;
 use crate::scan::limit::ScanLimit;
 use crate::scan::metrics::ScanMetrics;
@@ -90,6 +92,8 @@ pub struct ScanBuilder<A> {
     /// The row-offset assigned to the first row of the file. Used by the `row_idx` expression,
     /// but not by the scan [`Selection`] which remains relative.
     row_offset: u64,
+    /// Whether the scan may skip the filter conjuncts containing a LIKE that keep most rows.
+    skip_unselective_like: bool,
 }
 
 impl ScanBuilder<ArrayRef> {
@@ -117,6 +121,7 @@ impl ScanBuilder<ArrayRef> {
             metrics: None,
             limit: None,
             row_offset: 0,
+            skip_unselective_like: false,
         }
     }
 
@@ -317,6 +322,22 @@ impl<A: 'static + Send> ScanBuilder<A> {
         self.with_some_limit(Some(limit))
     }
 
+    /// Allows the scan to stop evaluating a filter conjunct with a LIKE once it has kept at least
+    /// 30% of its input rows and removed at most half of the split's rows on 4 consecutive splits.
+    /// A LIKE costs a pass over a split's strings however few rows reach it, which the rows it
+    /// removes do not repay once most remain. Every 32nd split still evaluates it, so that it is
+    /// switched on again where it becomes selective. Such a conjunct is evaluated on its own rather
+    /// than with the other conjuncts over its column, which stay on. All executions of a prepared
+    /// scan share this state.
+    ///
+    /// The scan may then return rows the filter rejects, so only enable this when the caller
+    /// applies the filter to the returned rows again. A scan with a row limit ignores it. Off by
+    /// default.
+    pub fn with_skip_unselective_like(mut self, skip: bool) -> Self {
+        self.skip_unselective_like = skip;
+        self
+    }
+
     /// Draw rows from a budget shared with sibling partitions instead of a limit of its own.
     pub(crate) fn with_shared_limit(mut self, limit: RowLimit) -> Self {
         self.limit = Some(ScanLimit::Shared(limit));
@@ -354,6 +375,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             metrics: self.metrics,
             limit: self.limit,
             row_offset: self.row_offset,
+            skip_unselective_like: self.skip_unselective_like,
             map_fn: Arc::new(move |a| old_map_fn(a).and_then(&map_fn)),
         }
     }
@@ -413,6 +435,14 @@ impl<A: 'static + Send> ScanBuilder<A> {
                 )
             };
 
+        // The rows a limited scan returns count against its limit, so it never skips a unit.
+        let unselective_likes = match &bound_filter {
+            Some(filter) if self.skip_unselective_like && self.limit.is_none() => Some(Arc::new(
+                UnselectiveLikes::new(&FilterExpr::with_separate_likes(filter.clone()))?,
+            )),
+            _ => None,
+        };
+
         Ok(RepeatedScan::new(
             self.session.clone(),
             layout_reader,
@@ -428,6 +458,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             self.metrics,
             self.limit,
             dtype,
+            unselective_likes,
         ))
     }
 
@@ -533,6 +564,7 @@ pub fn referenced_field_masks(
 
 #[cfg(test)]
 mod test {
+    use std::num::NonZeroUsize;
     use std::ops::Range;
     use std::pin::Pin;
     use std::sync::Arc;
@@ -565,6 +597,7 @@ mod test {
     use vortex_error::vortex_err;
     use vortex_expr::BoundExpression;
     use vortex_expr::ExactBoundExpr;
+    use vortex_expr::Expression;
     use vortex_expr::and;
     use vortex_expr::col;
     use vortex_expr::eq;
@@ -577,6 +610,7 @@ mod test {
     use vortex_functions::between::BetweenOptions;
     use vortex_functions::between::StrictComparison;
     use vortex_functions::expr::between;
+    use vortex_functions::expr::like;
     use vortex_io::runtime::BlockingRuntime;
     use vortex_io::runtime::single::SingleThreadRuntime;
     use vortex_io::runtime::tokio::TokioRuntime;
@@ -598,6 +632,9 @@ mod test {
     use crate::scan::test::collect_scan_values;
     use crate::scan::test::drain_runtime;
     use crate::scan::test::keep_all;
+    use crate::scan::test::keep_few;
+    use crate::scan::test::keep_most;
+    use crate::scan::test::keep_most_then_few;
     use crate::scan::test::keep_odd;
     use crate::scan::test::session_with_handle;
 
@@ -1441,6 +1478,121 @@ mod test {
             assert!(sparse_err.to_string().contains("must be greater than zero"));
         }
 
+        Ok(())
+    }
+
+    /// Scans 64 splits of 8 rows one at a time, with a filter whose units each keep the rows of
+    /// `keep_row`. Returns the projected rows, the rows the filter keeps, in row order, and the
+    /// expressions of the evaluated units.
+    fn scan_filtered(
+        filter: Expression,
+        keep_row: fn(u64) -> bool,
+        skip_unselective_like: bool,
+        limit: Option<u64>,
+    ) -> VortexResult<(Vec<i32>, Vec<i32>, Vec<BoundExpression>)> {
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let dtype = DType::Struct(
+            StructFields::from_iter([
+                ("s", DType::Utf8(Nullability::NonNullable)),
+                ("b", DType::Primitive(PType::I32, Nullability::NonNullable)),
+            ]),
+            Nullability::NonNullable,
+        );
+        let filter_exprs = Arc::new(Mutex::new(Vec::new()));
+        let reader = Arc::new(
+            TestLayoutReader::new(512)
+                .with_dtype(dtype.clone())
+                .with_split_size(8)
+                .with_keep_row(keep_row)
+                .with_filter_exprs(Arc::clone(&filter_exprs)),
+        );
+        let values = collect_scan_values(
+            ScanBuilder::new(session, reader)
+                .with_projection(col("b").bind(&dtype)?)
+                .with_filter(filter.bind(&dtype)?)
+                .with_some_limit(limit)
+                .with_some_max_splits_in_flight(NonZeroUsize::new(1))
+                .with_skip_unselective_like(skip_unselective_like)
+                .into_array_iter(&runtime)?,
+        )?;
+        drain_runtime(&runtime);
+        let kept = (0..512u64)
+            .filter(|&row| keep_row(row))
+            .map(i32::try_from)
+            .collect::<Result<_, _>>()?;
+        let evaluated = filter_exprs.lock().clone();
+        Ok((values, kept, evaluated))
+    }
+
+    /// A LIKE that keeps most rows is switched off: the scan returns every row it keeps, and some
+    /// that it rejects.
+    #[test]
+    fn unselective_like_is_skipped() -> VortexResult<()> {
+        let (values, kept, _) = scan_filtered(like(col("s"), lit("%x%")), keep_most, true, None)?;
+
+        assert!(kept.iter().all(|row| values.binary_search(row).is_ok()));
+        assert!(values.len() > kept.len());
+        Ok(())
+    }
+
+    /// While a LIKE is switched off, the other conjuncts, also those over its column, are still
+    /// evaluated on every split.
+    #[rstest]
+    #[case::other_column(is_not_null(col("b")))]
+    #[case::same_column(is_not_null(col("s")))]
+    fn other_units_are_evaluated_while_like_is_skipped(
+        #[case] other: Expression,
+    ) -> VortexResult<()> {
+        let dtype = DType::Struct(
+            StructFields::from_iter([
+                ("s", DType::Utf8(Nullability::NonNullable)),
+                ("b", DType::Primitive(PType::I32, Nullability::NonNullable)),
+            ]),
+            Nullability::NonNullable,
+        );
+        let like_unit = like(col("s"), lit("%x%"));
+        let (_, _, evaluated) =
+            scan_filtered(and(like_unit.clone(), other.clone()), keep_most, true, None)?;
+
+        let count = |unit: Expression| -> VortexResult<usize> {
+            let unit = unit.bind(&dtype)?;
+            Ok(evaluated.iter().filter(|expr| **expr == unit).count())
+        };
+        assert_eq!(count(other)?, 64);
+        assert!(count(like_unit)? < 64);
+        Ok(())
+    }
+
+    /// A LIKE unit that becomes selective is switched on again by a probing split.
+    #[test]
+    fn like_becoming_selective_is_switched_on_again() -> VortexResult<()> {
+        let (values, kept, _) =
+            scan_filtered(like(col("s"), lit("%x%")), keep_most_then_few, true, None)?;
+
+        assert!(values.len() > kept.len());
+        let last_quarter = |rows: &[i32]| rows.iter().filter(|&&row| row >= 384).count();
+        assert_eq!(last_quarter(&values), last_quarter(&kept));
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::off_by_default(like(col("s"), lit("%x%")), keep_most, false, None)]
+    #[case::selective_like(like(col("s"), lit("%x%")), keep_few, true, None)]
+    #[case::limited_scan(like(col("s"), lit("%x%")), keep_most, true, Some(100))]
+    #[case::without_like(is_not_null(col("s")), keep_most, true, None)]
+    fn filter_is_applied_exactly(
+        #[case] filter: Expression,
+        #[case] keep_row: fn(u64) -> bool,
+        #[case] skip_unselective_like: bool,
+        #[case] limit: Option<u64>,
+    ) -> VortexResult<()> {
+        let (values, mut kept, _) = scan_filtered(filter, keep_row, skip_unselective_like, limit)?;
+
+        if let Some(limit) = limit {
+            kept.truncate(usize::try_from(limit)?);
+        }
+        assert_eq!(values, kept);
         Ok(())
     }
 }
