@@ -46,6 +46,7 @@ use vortex_array::aggregate_fn::AccumulatorRef;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::aggregate_fn::definedness::Definedness;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::builder_with_capacity_in;
@@ -330,6 +331,8 @@ impl ZoneTable {
 
     /// Appends the open zone to the builders, which leaves the open accumulators empty.
     fn close_zone(&mut self) -> VortexResult<()> {
+        const BATCH_LIMIT: usize = u16::MAX as usize / 2;
+
         for open in &mut self.open {
             self.row.push(open.flush()?);
         }
@@ -341,8 +344,26 @@ impl ZoneTable {
                 .iter()
                 .map(|v| scalar_slots(v.value()))
                 .sum::<usize>();
-            if used + slots > usize::from(u16::MAX) / 2 {
+            if used + slots > BATCH_LIMIT {
                 self.finish_batch()?;
+                if slots > BATCH_LIMIT {
+                    // Keep each scalar intact. Expanding a list into Variant runs can
+                    // exhaust the buffer indices even in a single-row batch.
+                    let fields = self
+                        .builders
+                        .iter()
+                        .zip_eq(self.row.drain(..))
+                        .map(|(builder, value)| {
+                            Ok(ConstantArray::new(value.cast(builder.dtype())?, 1).into_array())
+                        })
+                        .collect::<VortexResult<Vec<_>>>()?;
+                    self.batches.push(
+                        StructArray::try_new(self.names.clone(), fields, 1, Validity::NonNullable)?
+                            .into_array(),
+                    );
+                    self.variant_slots = Some(0);
+                    return Ok(());
+                }
                 self.variant_slots = Some(slots);
             } else {
                 self.variant_slots = Some(used + slots);

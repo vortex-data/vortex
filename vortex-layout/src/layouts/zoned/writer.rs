@@ -1179,12 +1179,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn nested_variant_partials_split_between_zones() -> VortexResult<()> {
-        // Just two non-null zones, but each list expands into thousands of Variant runs.
+    #[rstest]
+    #[case::between_zones(16_383)]
+    #[case::single_zone_over_buffer_limit(40_000)]
+    fn nested_variant_partials_keep_zone_boundaries(#[case] len: i32) -> VortexResult<()> {
+        // First and Last can exceed the buffer limit even within one zone.
         let list = Scalar::list(
             DType::Variant(Nullability::NonNullable),
-            (0..16_384i32).map(|v| Scalar::variant(v.into())).collect(),
+            (0..len).map(|v| Scalar::variant(v.into())).collect(),
             Nullability::Nullable,
         );
         let nulls = ConstantArray::new(Scalar::null(list.dtype().clone()), 2);
