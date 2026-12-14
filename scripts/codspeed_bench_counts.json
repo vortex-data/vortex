@@ -111,7 +111,7 @@
     "nested_schema": 2
   },
   "vortex-datetime-parts": {
-    "date_time_parts_decode": 3,
+    "date_time_parts_decode": 4,
     "split_temporal": 6
   },
   "vortex-decimal-byte-parts": {
