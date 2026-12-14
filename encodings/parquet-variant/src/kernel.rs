@@ -376,6 +376,8 @@ fn to_arrow_as_type(
             // Arrow assumes Int64 and Int32 have at most 18 and 9 digits. At precision 38
             // it can therefore multiply by 10^20 or 10^29 unchecked. Use a wider buffer
             // so the product cannot wrap before null_if_decimal_overflows checks it.
+            // Remove this workaround once we pick up the fix for
+            // https://github.com/apache/arrow-rs/issues/11309.
             if let DataType::Decimal128(38, scale @ (20 | 29)) = *field.data_type() {
                 field = field.with_data_type(DataType::Decimal256(38, scale));
             }
