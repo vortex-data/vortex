@@ -48,6 +48,7 @@ use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::LayoutWriterContext;
+use crate::layouts::variant::contains_variant;
 use crate::layouts::zoned::default_bounded_stat_max_bytes;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequentialChunk;
@@ -456,22 +457,9 @@ impl StatsAccumulator {
     }
 }
 
-/// Whether `dtype` is, or holds anywhere within it, a variant, which no builder can hold.
-pub(crate) fn contains_variant(dtype: &DType) -> bool {
-    match dtype {
-        DType::Variant(_) => true,
-        DType::Struct(fields, _) => fields.fields().any(|field| contains_variant(&field)),
-        DType::List(element, _) | DType::FixedSizeList(element, ..) => contains_variant(element),
-        DType::Map(map, _) => {
-            contains_variant(&map.key_dtype()) || contains_variant(&map.value_dtype())
-        }
-        DType::Extension(ext) => contains_variant(ext.storage_dtype()),
-        _ => false,
-    }
-}
-
 fn supports_file_stats(dtype: &DType) -> bool {
-    // A variant, also one nested in a struct or list, has no builder to hold its statistics.
+    // Readers infer the number and order of footer entries from the schema. Counting a leaf
+    // that contains a Variant would make them expect an extra entry in existing files.
     !contains_variant(dtype)
 }
 
