@@ -427,6 +427,25 @@ fn unified_pow2_and_explicit_all_int_widths_and_wire_roundtrip() -> VortexResult
 }
 
 #[test]
+fn pow2_checks_all_signed_values_and_ignores_null_payloads() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    let mut values = vec![1_i64; 16_385];
+    values[16_384] = i64::MAX;
+    let input = PrimitiveArray::from_iter(values.iter().copied());
+    let encoded = Binned::encode_pow2(input.as_view(), &mut ctx)?;
+    assert_arrays_eq!(encoded.into_array(), input.into_array(), &mut ctx);
+
+    values[16_383] = -1;
+    let negative = PrimitiveArray::from_iter(values.iter().copied());
+    assert!(Binned::encode_pow2(negative.as_view(), &mut ctx).is_err());
+    let validity = Validity::from_iter(values.iter().map(|&x| x >= 0));
+    let nullable = PrimitiveArray::new(Buffer::from(values), validity);
+    let encoded = Binned::encode_pow2(nullable.as_view(), &mut ctx)?;
+    assert_arrays_eq!(encoded.into_array(), nullable.into_array(), &mut ctx);
+    Ok(())
+}
+
+#[test]
 fn raw_pivco_tail_block_non_multiple_of_four_roundtrips() -> VortexResult<()> {
     let session = test_session();
     let mut ctx = session.create_execution_ctx();

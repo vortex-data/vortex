@@ -605,19 +605,25 @@ fn estimate_explicit(sample: &mut [u64], n: usize, ordered_tree: bool) -> Option
 
 // Use short consecutive runs spread over the column. A single fixed stride
 // can keep sampling the same value in periodic inputs.
-fn sample_values<T: Copy>(values: &[T], mask: &Mask) -> impl Iterator<Item = T> + Clone {
+fn sample_values<T: Copy, U>(values: &[T], mask: &Mask, map: impl Fn(T) -> U) -> Vec<U> {
     const RUN: usize = 16;
-    let stride = values.len().div_ceil(2048).max(1) * RUN;
-    values
-        .chunks(stride)
-        .enumerate()
-        .flat_map(move |(i, chunk)| {
-            chunk
-                .iter()
-                .take(RUN)
-                .enumerate()
-                .filter_map(move |(j, &x)| mask.value(i * stride + j).then_some(x))
-        })
+    const LIMIT: usize = 2048;
+    let stride = values.len().div_ceil(LIMIT).max(1) * RUN;
+    let mut sample = Vec::with_capacity(values.len().min(LIMIT));
+    let all_valid = mask.all_true();
+    for (i, chunk) in values.chunks(stride).enumerate() {
+        let run = &chunk[..RUN.min(chunk.len())];
+        if all_valid {
+            sample.extend(run.iter().copied().map(&map));
+        } else {
+            for (j, &x) in run.iter().enumerate() {
+                if mask.value(i * stride + j) {
+                    sample.push(map(x));
+                }
+            }
+        }
+    }
+    sample
 }
 
 /// Fast estimated bits-per-value for an explicit f64 bin table.
@@ -625,13 +631,11 @@ pub fn estimate_learned_f64_bpv(vals: &[f64], mask: &Mask) -> Option<f64> {
     if vals.len() < 256 {
         return None;
     }
-    let values = sample_values(vals, mask);
-    let tz = values
-        .clone()
-        .map(|x| x.to_bits().trailing_zeros())
-        .min()?
-        .min(52) as u8;
+    let values = sample_values(vals, mask, std::convert::identity);
+    let bits = values.iter().fold(0, |acc, v| acc | v.to_bits());
+    let tz = bits.trailing_zeros().min(52) as u8;
     let mut sample: Vec<_> = values
+        .into_iter()
         .map(|x| f64_to_ordered_quant(x, tz, u64::MAX >> tz, 1 << (63 - tz)))
         .collect();
     estimate_explicit(&mut sample, vals.len(), true)
@@ -642,13 +646,11 @@ pub fn estimate_learned_f32_bpv(vals: &[f32], mask: &Mask) -> Option<f64> {
     if vals.len() < 256 {
         return None;
     }
-    let values = sample_values(vals, mask);
-    let tz = values
-        .clone()
-        .map(|x| x.to_bits().trailing_zeros())
-        .min()?
-        .min(23) as u8;
+    let values = sample_values(vals, mask, std::convert::identity);
+    let bits = values.iter().fold(0, |acc, v| acc | v.to_bits());
+    let tz = bits.trailing_zeros().min(23) as u8;
     let mut sample: Vec<_> = values
+        .into_iter()
         .map(|x| f32_to_ordered_quant(x, tz, u32::MAX >> tz, 1 << (31 - tz)))
         .collect();
     estimate_explicit(&mut sample, vals.len(), true)
@@ -755,7 +757,5 @@ pub fn estimate_int_binned_bpv(
 }
 
 fn sample_integers<T: Copy + Into<i128>>(values: &[T], mask: &Mask, bias: u64) -> Vec<u64> {
-    sample_values(values, mask)
-        .map(|x| (x.into() + i128::from(bias)) as u64)
-        .collect()
+    sample_values(values, mask, |x| (x.into() + i128::from(bias)) as u64)
 }

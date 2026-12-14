@@ -97,6 +97,18 @@ fn binned_estimate(data: &ArrayAndStats, ctx: CompressorContext) -> CompressionE
             if best_bpv.is_some_and(|bits| bits <= overhead + 1.0) {
                 return Ok(EstimateVerdict::Skip);
             }
+            // Sparse can compress the exceptions as well as their positions.
+            // A flat dictionary estimate misses this on highly skewed columns
+            // whose codes fit in three bits. Reuse existing counts only.
+            if best_bpv.is_some()
+                && prim.ptype().is_int()
+                && let Some(stats) = data.cached_integer_stats()
+                && stats.distinct_count().is_some_and(|n| n <= 8)
+                && let Some((_, count)) = stats.most_frequent_value_and_count()
+                && u64::from(count) * 10 >= u64::from(stats.value_count()) * 9
+            {
+                return Ok(EstimateVerdict::Skip);
+            }
             let mask = validity.execute_mask(prim.len(), exec_ctx)?;
             let estimate = match prim.ptype() {
                 PType::F64 => vortex_pivco::estimate_learned_f64_bpv(prim.as_slice::<f64>(), &mask),

@@ -1076,3 +1076,16 @@ fn binned_numeric_selection() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn binned_leaves_low_cardinality_sparse_columns_to_sparse() -> VortexResult<()> {
+    use crate::schemes::integer::BinnedIntScheme;
+
+    let input =
+        PrimitiveArray::from_iter((0..65_536_i64).map(|i| if i % 13 == 0 { 2 + i % 6 } else { 1 }))
+            .into_array();
+    let compressor = compressor_with_patched(&[&IntSparseScheme, &BinnedIntScheme], false);
+    let compressed = assert_roundtrip(&compressor, &input)?;
+    assert!(compressed.is::<Sparse>(), "{}", compressed.encoding_id());
+    Ok(())
+}
