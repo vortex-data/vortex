@@ -41,9 +41,9 @@ use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
 use crate::layouts::zoned::AggregateStatsAccumulator;
 use crate::layouts::zoned::LegacyStats;
 use crate::layouts::zoned::ZonedLayout;
-use crate::layouts::zoned::default_bounded_stat_max_bytes;
 use crate::layouts::zoned::legacy_stats::LegacyStatsStrategy;
 use crate::layouts::zoned::schema::aggregate_state_dtype;
+use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
 use crate::layouts::zoned::zoned_v1_id;
 use crate::layouts::zoned::zoned_v2_id;
 use crate::segments::SegmentSinkRef;
@@ -263,7 +263,7 @@ impl ZonedLayoutOptions {
 fn default_aggregates_with_state(dtype: &DType) -> Arc<[AggregateFnRef]> {
     // A zone map aggregates the nullable column: see `AggregateStatsAccumulator::try_new`.
     let column_dtype = dtype.as_nullable();
-    default_pruning_aggregate_fns(dtype)
+    default_zoned_aggregate_fns(dtype)
         .iter()
         .filter(|aggregate_fn| aggregate_state_dtype(&column_dtype, aggregate_fn).is_some())
         .cloned()
@@ -488,7 +488,7 @@ impl LayoutStrategy for ZonedStrategy {
     }
 }
 
-pub(crate) fn default_pruning_aggregate_fns(dtype: &DType) -> [AggregateFnRef; 4] {
+fn default_zoned_aggregate_fns(dtype: &DType) -> Arc<[AggregateFnRef]> {
     let (max, min) = match dtype {
         DType::Utf8(_) | DType::Binary(_) => {
             let max_bytes = default_bounded_stat_max_bytes();
@@ -504,12 +504,12 @@ pub(crate) fn default_pruning_aggregate_fns(dtype: &DType) -> [AggregateFnRef; 4
     };
 
     // Zone maps store statistics that can rule out matches.
-    [
+    Arc::from([
         max,
         min,
         NanCount.bind(EmptyOptions),
         NullCount.bind(EmptyOptions),
-    ]
+    ])
 }
 
 #[cfg(test)]
@@ -814,7 +814,7 @@ mod tests {
 
     #[test]
     fn default_aggregates_bound_variable_length_min_max() {
-        let aggregate_fns = default_pruning_aggregate_fns(&DType::Utf8(Nullability::NonNullable));
+        let aggregate_fns = default_zoned_aggregate_fns(&DType::Utf8(Nullability::NonNullable));
 
         assert_eq!(
             aggregate_fns[0].as_::<BoundedMax>().max_bytes,
@@ -828,7 +828,7 @@ mod tests {
 
     #[test]
     fn default_aggregates_keep_fixed_width_min_max_exact() {
-        let aggregate_fns = default_pruning_aggregate_fns(&PType::I32.into());
+        let aggregate_fns = default_zoned_aggregate_fns(&PType::I32.into());
 
         assert!(aggregate_fns[0].is::<Max>());
         assert!(aggregate_fns[1].is::<Min>());
@@ -842,7 +842,7 @@ mod tests {
         Timestamp::new(TimeUnit::Microseconds, Nullability::Nullable).erased(),
     ))]
     fn default_aggregates_never_record_sum(#[case] dtype: DType) {
-        let aggregate_fns = default_pruning_aggregate_fns(&dtype);
+        let aggregate_fns = default_zoned_aggregate_fns(&dtype);
 
         assert!(
             aggregate_fns
