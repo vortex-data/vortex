@@ -1145,26 +1145,27 @@ mod tests {
     fn variant_zone_table_exceeding_one_segment_preserves_zone_order() -> VortexResult<()> {
         // The shredded input fits in one segment. Each two-row zone contributes two distinct
         // Variant partials, so the zone table needs at least 65,536 buffers.
-        let rows = i32::from(u16::MAX) + 1;
-        let shredded = |values: PrimitiveArray| {
-            let null = Scalar::variant(Scalar::null(DType::Null)).into_nullable();
-            let core = ConstantArray::new(null, values.len());
-            VariantArray::try_new(core.into_array(), Some(values.into_array()))
-        };
+        let rows = usize::from(u16::MAX) + 1;
+        let core = ConstantArray::new(Scalar::variant(Scalar::null(DType::Null)), rows);
+        let values = PrimitiveArray::from_iter(0..i32::try_from(rows)?);
+        let input = VariantArray::try_new(core.into_array(), Some(values.into_array()))?;
 
-        let input = shredded(PrimitiveArray::from_iter(0..rows))?;
-        let first = shredded(PrimitiveArray::from_iter((0..rows).step_by(2)))?;
-        let last = shredded(PrimitiveArray::from_iter((1..rows).step_by(2)))?;
-        let expected = StructArray::try_from_iter([
-            (First.bind(EmptyOptions).to_string(), first),
-            (Last.bind(EmptyOptions).to_string(), last),
-        ])?;
+        let table = first_and_last_zones(input.into_array())?;
+        assert_eq!(table.len(), rows / 2);
 
-        assert_arrays_eq!(
-            first_and_last_zones(input.into_array())?,
-            expected,
-            &mut SESSION.create_execution_ctx()
-        );
+        // Comparing whole arrays canonicalizes tens of thousands of single-value chunks.
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut probe = table.repeated_probe();
+
+        for zone in 0..table.len() {
+            let first = i32::try_from(2 * zone)?;
+            let expected = [first, first + 1].map(|v| Scalar::variant(v.into()).into_nullable());
+
+            assert_eq!(
+                probe.execute_scalar(zone, &mut ctx)?,
+                Scalar::struct_(table.dtype().clone(), expected)
+            );
+        }
 
         Ok(())
     }
