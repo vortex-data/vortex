@@ -449,7 +449,7 @@ def array(
     pandas = sys.modules.get("pandas")
     if pandas is not None and isinstance(obj, pandas.DataFrame):
         return Array.from_arrow(pyarrow.Table.from_pandas(obj))
-    return Array.from_arrow(obj)
+    raise ValueError("Cannot convert object to Vortex array")
 
 
 class PyArray(Array, metaclass=abc.ABCMeta):
