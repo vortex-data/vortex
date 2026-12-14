@@ -161,3 +161,59 @@ pub fn cuda_session() -> vortex::session::VortexSession {
     vortex::file::register_default_encodings(&session);
     session
 }
+
+/// Stable packed-mask filtering for CUDA benchmark fixtures.
+#[cfg(feature = "_test-harness")]
+#[doc(hidden)]
+pub mod filter_test_harness;
+
+/// Standalone offset primitives for CUDA test and benchmark fixtures.
+#[cfg(feature = "_test-harness")]
+#[doc(hidden)]
+pub mod offsets_test_harness {
+    use vortex::array::buffer::BufferHandle;
+    use vortex::buffer::Alignment;
+    use vortex::error::VortexResult;
+    use vortex::error::vortex_ensure;
+    use vortex_cuda_driver::CudaSlice;
+
+    use crate::CudaExecutionCtx;
+    use crate::cub;
+
+    /// Scan the entire device slice, excluding the current element from each sum.
+    pub fn exclusive_sum_i32(
+        input: &CudaSlice<i32>,
+        ctx: &mut CudaExecutionCtx,
+    ) -> VortexResult<CudaSlice<i32>> {
+        cub::exclusive_sum_i32(input, input.len(), ctx)
+    }
+
+    /// Compute offsets for 128-token batches, including the trailing total.
+    /// Supply a zeroed status word; an out-of-range code sets it to one.
+    pub fn onpair_batch_offsets(
+        codes: &BufferHandle,
+        code_width: u32,
+        lens: &BufferHandle,
+        status: &mut CudaSlice<u32>,
+        ctx: &mut CudaExecutionCtx,
+    ) -> VortexResult<CudaSlice<u64>> {
+        vortex_ensure!(matches!(code_width, 1 | 2), "expected u8 or u16 codes");
+        let width = code_width as usize;
+        vortex_ensure!(
+            codes.len().is_multiple_of(width) && codes.is_ptr_aligned(Alignment::new(width)),
+            "code buffer does not match code width"
+        );
+        vortex_ensure!(!status.is_empty(), "missing status word");
+        let num_tokens = codes.len() / width;
+        cub::onpair_batch_offsets(
+            codes,
+            code_width,
+            lens,
+            u32::try_from(lens.len())?,
+            num_tokens,
+            num_tokens.div_ceil(128),
+            status,
+            ctx,
+        )
+    }
+}
