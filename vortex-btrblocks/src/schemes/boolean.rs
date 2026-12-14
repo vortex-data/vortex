@@ -16,11 +16,9 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
-use vortex_array::arrays::runend::compress::bool_run_count;
 use vortex_array::arrays::runend::compress::bool_run_count_nullable;
 use vortex_array::arrays::runend::compress::runend_encode_bool;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::scalar::Scalar;
 use vortex_compressor::builtins::IntDictScheme;
@@ -63,6 +61,18 @@ fn sparse_index_width(last_index: usize) -> usize {
 /// Whether `canonical` is a boolean array, of either nullability.
 fn is_bool(canonical: &Canonical) -> bool {
     matches!(canonical.dtype(), DType::Bool(_))
+}
+
+/// Share the run count between the run-end and PIVCO estimates. Bits under nulls must
+/// not affect whether PIVCO yields to run-end encoding.
+fn run_count(data: &ArrayAndStats, ctx: &mut ExecutionCtx) -> usize {
+    struct RunCount(usize);
+
+    data.get_or_insert_with(|| {
+        let array = data.array().as_opt::<Bool>().vortex_expect("boolean input");
+        RunCount(bool_run_count_nullable(array, ctx).vortex_expect("boolean validity"))
+    })
+    .0
 }
 
 /// How `BoolSparseScheme` encodes an array.
@@ -170,13 +180,10 @@ impl Scheme for BoolRunEndScheme {
         _compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
-        let array = data.array().as_opt::<Bool>().vortex_expect("boolean input");
         // `runend_encode_bool` narrows 1-based ends (`1..=len`) to the tightest unsigned type and
         // stores one value bit per run, and one validity bit per run if there are nulls. A run
         // ends wherever the value or the validity changes.
-        let runs = bool_run_count_nullable(array, exec_ctx)
-            .vortex_expect("boolean validity")
-            .max(1);
+        let runs = run_count(data, exec_ctx).max(1);
         let has_nulls = data.bool_stats(exec_ctx).null_count() > 0;
         let bytes_per_run = runend_bytes_per_run(data.array_len(), has_nulls);
         CompressionEstimate::Verdict(EstimateVerdict::Ratio(
@@ -364,7 +371,7 @@ const PIVCO_BOOL_MIN_RATIO: f64 = 1.10;
 const PIVCO_BOOL_METADATA_OVERHEAD_BYTES: usize = 24;
 
 /// PIVCO-Huffman adaptive skewed-bitmap compression (`PHA`: sparse minority indices + 32-lane
-/// static Bernoulli byte-rANS) for non-nullable boolean arrays, including validity bitmaps.
+/// static Bernoulli byte-rANS) for boolean arrays, including validity bitmaps.
 ///
 /// Tracks Shannon binary entropy `H(p)` across the `1%–15%` density range where `BoolSparseScheme`
 /// breaks even on `u16`/`u32` exception indices, while decoding straight into a packed `BitBuffer`.
@@ -377,7 +384,7 @@ impl Scheme for BoolPivcoScheme {
     }
 
     fn matches(&self, canonical: &Canonical) -> bool {
-        canonical.dtype() == &DType::Bool(Nullability::NonNullable)
+        is_bool(canonical)
     }
 
     fn produced_encodings(&self) -> Vec<ArrayId> {
@@ -404,18 +411,15 @@ impl Scheme for BoolPivcoScheme {
         // When minority bits cluster into multi-row runs (`avg minority run >= 1.5`), yield to
         // `BoolRunEndScheme` whose `ends` child compresses recursively via Delta/Sequence/FoR.
         let n_minor = true_count.min(false_count);
-        let bits = data
-            .array()
-            .as_opt::<Bool>()
-            .vortex_expect("boolean input")
-            .to_bit_buffer();
-        let runs = u64::try_from(bool_run_count(&bits)).unwrap_or(u64::MAX);
+        let runs = u64::try_from(run_count(data, exec_ctx)).unwrap_or(u64::MAX);
         if runs.saturating_mul(3) <= n_minor.saturating_mul(4) {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         }
         let mut counts = [0u64; 256];
         counts[0] = false_count;
         counts[1] = true_count;
+        // The encoder fills null slots with the majority valid bit, choosing false on ties.
+        counts[usize::from(true_count > false_count)] += u64::from(stats.null_count());
         let opts = ByteOptions::pha().with_block_size(PIVCO_BOOL_BLOCK_SIZE);
         let Ok((bits, _)) =
             estimate_byte_compressed_bits(&counts, len, PIVCO_BOOL_BLOCK_SIZE, opts)
@@ -425,8 +429,14 @@ impl Scheme for BoolPivcoScheme {
         let num_blocks = len.div_ceil(PIVCO_BOOL_BLOCK_SIZE);
         let est_bytes =
             bits.div_ceil(8) + (num_blocks + 1) * 4 + PIVCO_BOOL_METADATA_OVERHEAD_BYTES;
-        let nbytes = data.array().nbytes();
-        let ratio = nbytes as f64 / est_bytes.max(1) as f64;
+        // Charge for the validity bitmap on both sides until its own compression is known.
+        let bitmap_bytes = len.div_ceil(8);
+        let validity_bytes = if stats.null_count() > 0 {
+            bitmap_bytes
+        } else {
+            0
+        };
+        let ratio = (bitmap_bytes + validity_bytes) as f64 / (est_bytes + validity_bytes) as f64;
         if ratio < PIVCO_BOOL_MIN_RATIO {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         }
@@ -437,12 +447,13 @@ impl Scheme for BoolPivcoScheme {
         &self,
         data: &ArrayAndStats,
         _compress_ctx: &CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
+        _exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        let array = data.array().as_opt::<Bool>().vortex_expect("boolean input");
-        let opts = ByteOptions::pha().with_block_size(PIVCO_BOOL_BLOCK_SIZE);
-        let encoded = Pivco::encode_bool_with_options(array, opts, exec_ctx)?;
-        Ok(Encoded::leaf(encoded.into_array()))
+        Encoded::of_leaf(data.array().clone(), |input, exec_ctx| {
+            let array = input.as_opt::<Bool>().vortex_expect("boolean input");
+            let opts = ByteOptions::pha().with_block_size(PIVCO_BOOL_BLOCK_SIZE);
+            Ok(Pivco::encode_bool_with_options(array, opts, exec_ctx)?.into_array())
+        })
     }
 }
 
@@ -709,6 +720,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[rstest]
+    #[case::all_valid(|i: usize| Some(i.is_multiple_of(22)))]
+    #[case::mostly_false(|i: usize| (!i.is_multiple_of(97)).then_some(i.is_multiple_of(10)))]
+    #[case::mostly_true(|i: usize| (!i.is_multiple_of(97)).then_some(!i.is_multiple_of(10)))]
+    fn test_bool_pivco_compresses_nullable(
+        #[case] value: fn(usize) -> Option<bool>,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let input = BoolArray::from_iter((0..65_536).map(value)).into_array();
+        let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+            .with_compact()
+            .unrestricted()
+            .build();
+
+        let compressed = compressor.compress(&input, &mut ctx)?;
+        assert!(compressed.is::<Pivco>(), "{}", compressed.display_tree());
+        // Values and validity together should fit below one raw bitmap.
+        assert!(compressed.nbytes() < 65_536 / 8);
+        assert_eq!(compressed.dtype(), input.dtype());
+        assert_arrays_eq!(compressed, input, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_bool_pivco_skips_balanced_values_with_nulls() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // Only the validity bitmap benefits from compression.
+        let values = (0..65_536).map(|i| (i % 97 != 0).then_some(i % 2 == 0));
+        let input = BoolArray::from_iter(values).into_array();
+        let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+            .with_compact()
+            .unrestricted()
+            .build();
+
+        let compressed = compressor.compress(&input, &mut ctx)?;
+        assert!(!compressed.is::<Pivco>());
+        assert!(compressed.nbytes() < input.nbytes());
+        assert_arrays_eq!(compressed, input, &mut ctx);
+        Ok(())
     }
 
     #[test]
