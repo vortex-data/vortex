@@ -397,7 +397,8 @@ impl WriteStrategyBuilder {
         // 0. start with splitting columns
         let validity_strategy = CollectStrategy::new(compress_then_flat.clone());
 
-        let mut table_strategy = TableStrategy::new(Arc::new(validity_strategy), Arc::new(constant));
+        let mut table_strategy =
+            TableStrategy::new(Arc::new(validity_strategy), Arc::new(constant));
 
         if let Some(policy) = self.variant_shredding {
             table_strategy = table_strategy.with_variant_shredding(policy);

@@ -264,7 +264,11 @@ fn select_schema(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<DType>> {
     let schema = policy.schema(sample, ctx)?;
-    debug!(rows = sample.len(), ?schema, "Selected Variant shredding schema");
+    debug!(
+        rows = sample.len(),
+        ?schema,
+        "Selected Variant shredding schema"
+    );
     Ok(schema)
 }
 
