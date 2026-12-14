@@ -26,7 +26,6 @@ use vortex_array::arrays::Primitive;
 use vortex_array::block::BlockOp;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::NativePType;
 use vortex_array::dtype::PType;
 use vortex_array::patches::PatchSlotIndices;
 use vortex_array::patches::Patches;
@@ -43,14 +42,13 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
-use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_session::registry::CachedId;
 
-use crate::ALPFloat;
 use crate::alp::Exponents;
 use crate::alp::block::alp_block_op;
 use crate::alp::decompress::execute_decompress;
+use crate::alp::multiplier::ALPMultiplier;
 
 mod plugin;
 
@@ -271,66 +269,32 @@ impl ALPData {
         scale: ALPScale,
         patches: Option<&Patches>,
     ) -> VortexResult<()> {
-        vortex_ensure!(
-            matches!(
-                encoded.dtype(),
-                DType::Primitive(PType::I32 | PType::I64, _)
-            ),
-            "ALP encoded ints have invalid DType {}",
-            encoded.dtype(),
-        );
-
-        // Validate scale parameters are in-bounds for the float, and that patches have the proper
-        // length and type.
-        match (encoded.dtype().as_ptype(), scale) {
-            (PType::I32, ALPScale::Exponents(Exponents { e, f })) => {
-                vortex_ensure!(e <= f32::MAX_EXPONENT, "e out of bounds: {e}");
-                vortex_ensure!(f <= f32::MAX_EXPONENT, "f out of bounds: {f}");
-                if let Some(patches) = patches {
-                    Self::validate_patches::<f32>(patches, encoded)?;
-                }
-            }
-            (PType::I64, ALPScale::Exponents(Exponents { e, f })) => {
-                vortex_ensure!(e <= f64::MAX_EXPONENT, "e out of bounds: {e}");
-                vortex_ensure!(f <= f64::MAX_EXPONENT, "f out of bounds: {f}");
-
-                if let Some(patches) = patches {
-                    Self::validate_patches::<f64>(patches, encoded)?;
-                }
-            }
-            (PType::I32, ALPScale::Multiplier(bits)) => {
-                let bits32 = u32::try_from(bits).map_err(|_| {
-                    vortex_err!("vortex.float_mult f32 multiplier bits out of u32 range: {bits}")
-                })?;
-                let multiplier = f32::from_bits(bits32);
-                vortex_ensure!(
-                    multiplier.is_finite() && multiplier != 0.0,
-                    "vortex.float_mult f32 multiplier must be finite and nonzero, got {multiplier}"
-                );
-                if let Some(patches) = patches {
-                    Self::validate_patches::<f32>(patches, encoded)?;
-                }
-            }
-            (PType::I64, ALPScale::Multiplier(bits)) => {
-                let multiplier = f64::from_bits(bits);
-                vortex_ensure!(
-                    multiplier.is_finite() && multiplier != 0.0,
-                    "vortex.float_mult f64 multiplier must be finite and nonzero, got {multiplier}"
-                );
-                if let Some(patches) = patches {
-                    Self::validate_patches::<f64>(patches, encoded)?;
-                }
-            }
-            _ => unreachable!(),
+        match encoded.dtype() {
+            DType::Primitive(PType::I32, _) => Self::validate_typed::<f32>(encoded, scale, patches),
+            DType::Primitive(PType::I64, _) => Self::validate_typed::<f64>(encoded, scale, patches),
+            dtype => vortex_bail!("ALP encoded ints have invalid DType {dtype}"),
         }
+    }
 
-        // Validate patches
+    fn validate_typed<T: ALPMultiplier>(
+        encoded: &ArrayRef,
+        scale: ALPScale,
+        patches: Option<&Patches>,
+    ) -> VortexResult<()> {
+        match scale {
+            ALPScale::Exponents(Exponents { e, f }) => {
+                vortex_ensure!(e <= T::MAX_EXPONENT, "e out of bounds: {e}");
+                vortex_ensure!(f <= T::MAX_EXPONENT, "f out of bounds: {f}");
+            }
+            ALPScale::Multiplier(bits) => {
+                T::from_scale_bits(bits)?;
+            }
+        }
         if let Some(patches) = patches {
             vortex_ensure_eq!(patches.array_len(), encoded.len());
-
-            // Verify that the patches DType are of the proper DType.
+            let expected = DType::Primitive(T::PTYPE, encoded.dtype().nullability());
+            vortex_ensure_eq!(patches.dtype(), &expected);
         }
-
         Ok(())
     }
 
@@ -347,26 +311,10 @@ impl ALPData {
             }
         }
     }
-
-    /// Validate that any patches provided are valid for the ALPArray.
-    fn validate_patches<T: ALPFloat + NativePType>(
-        patches: &Patches,
-        encoded: &ArrayRef,
-    ) -> VortexResult<()> {
-        vortex_ensure_eq!(patches.array_len(), encoded.len());
-
-        let expected_type = DType::Primitive(T::PTYPE, encoded.dtype().nullability());
-        vortex_ensure_eq!(patches.dtype(), &expected_type);
-
-        Ok(())
-    }
 }
 
 impl ALPData {
-    /// Build a new `ALPArray` from components, panicking on validation failure.
-    ///
-    /// See [`ALP::try_new`] for reference on preconditions that must pass before
-    /// calling this method.
+    /// Build classic ALP metadata from exponents and optional patches.
     pub fn new(exponents: Exponents, patches: Option<Patches>) -> Self {
         Self::new_with_scale(ALPScale::Exponents(exponents), patches)
     }

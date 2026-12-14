@@ -3,10 +3,11 @@
 
 //! Arbitrary-multiplier ALP (`vortex.float_mult`) encoding and base estimation.
 //!
-//! TODO: Move the slice-level multiplier estimation and encode/decode primitives upstream into
-//! `spiraldb/alp` once the `vortex.float_mult` heuristic and wire contract stabilize out of
-//! `Edition::Unstable`.
+//! The adaptive encoder scores the sample divisor and its snapped form against classic ALP.
+//! The standalone estimator instead compares their cost to the original float width.
 
+use itertools::Itertools;
+use num_traits::Bounded;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::Primitive;
@@ -38,16 +39,34 @@ pub(crate) trait ALPMultiplier: ALPFloat + NativePType {
     fn from_scale_bits(bits: u64) -> VortexResult<Self>;
     fn to_scale_bits(self) -> u64;
     fn into_f64(self) -> f64;
-    fn decode_multiplier(encoded: Self::ALPInt, multiplier: Self) -> Self;
-    fn encode_multiplier(value: Self, multiplier: Self) -> Option<Self::ALPInt>;
-    fn inv_multiplier(multiplier: Self) -> Self;
-    fn encode_multiplier_fast(
-        value: Self,
-        multiplier: Self,
-        inv_multiplier: Self,
-    ) -> (Self::ALPInt, bool);
     fn to_alp_int_bits(self) -> Self::ALPInt;
     fn alp_int_span_bits(min: Self::ALPInt, max: Self::ALPInt) -> u32;
+
+    #[inline]
+    fn decode_multiplier(encoded: Self::ALPInt, multiplier: Self) -> Self {
+        Self::from_int(encoded) * multiplier
+    }
+
+    #[inline]
+    fn encode_multiplier(value: Self, multiplier: Self) -> Option<Self::ALPInt> {
+        let rounded = (value / multiplier).round();
+        let q = rounded.as_int();
+        (rounded.abs() <= Self::MAX_EXACT_INT
+            && ALPFloat::is_eq(Self::decode_multiplier(q, multiplier), value))
+        .then_some(q)
+    }
+
+    /// Try the reciprocal first. Callers retry failures with division before patching.
+    #[inline]
+    fn encode_multiplier_fast(value: Self, m: Self, inverse: Self) -> (Self::ALPInt, bool) {
+        let rounded = (value * inverse).round();
+        let q = rounded.as_int();
+        // Within the exact range, conversion to an integer and back only changes -0 to +0.
+        // Adding zero reproduces that sign change without waiting for the integer conversion.
+        let decoded = (rounded + Self::zero()) * m;
+        let ok = (rounded.abs() <= Self::MAX_EXACT_INT) & ALPFloat::is_eq(decoded, value);
+        (q, ok)
+    }
 }
 
 impl ALPMultiplier for f32 {
@@ -87,37 +106,6 @@ impl ALPMultiplier for f32 {
     #[inline]
     fn into_f64(self) -> f64 {
         f64::from(self)
-    }
-
-    #[inline]
-    fn decode_multiplier(encoded: i32, multiplier: f32) -> f32 {
-        (encoded as f32) * multiplier
-    }
-
-    #[inline]
-    fn encode_multiplier(value: f32, multiplier: f32) -> Option<i32> {
-        let q_f = (value / multiplier).round();
-        if !q_f.is_finite() || q_f.abs() > Self::MAX_EXACT_INT {
-            return None;
-        }
-        #[expect(clippy::cast_possible_truncation)]
-        let q = q_f as i32;
-        (((q as f32) * multiplier).to_bits() == value.to_bits()).then_some(q)
-    }
-
-    #[inline]
-    fn inv_multiplier(multiplier: f32) -> f32 {
-        1.0_f32 / multiplier
-    }
-
-    #[inline]
-    fn encode_multiplier_fast(value: f32, multiplier: f32, inv_multiplier: f32) -> (i32, bool) {
-        let q_f = (value * inv_multiplier).round();
-        #[expect(clippy::cast_possible_truncation)]
-        let q = q_f as i32;
-        let ok = q_f.abs() <= Self::MAX_EXACT_INT
-            && ((q as f32) * multiplier).to_bits() == value.to_bits();
-        (q, ok)
     }
 
     #[inline]
@@ -163,37 +151,6 @@ impl ALPMultiplier for f64 {
     #[inline]
     fn into_f64(self) -> f64 {
         self
-    }
-
-    #[inline]
-    fn decode_multiplier(encoded: i64, multiplier: f64) -> f64 {
-        (encoded as f64) * multiplier
-    }
-
-    #[inline]
-    fn encode_multiplier(value: f64, multiplier: f64) -> Option<i64> {
-        let q_f = (value / multiplier).round();
-        if !q_f.is_finite() || q_f.abs() > Self::MAX_EXACT_INT {
-            return None;
-        }
-        #[expect(clippy::cast_possible_truncation)]
-        let q = q_f as i64;
-        (((q as f64) * multiplier).to_bits() == value.to_bits()).then_some(q)
-    }
-
-    #[inline]
-    fn inv_multiplier(multiplier: f64) -> f64 {
-        1.0_f64 / multiplier
-    }
-
-    #[inline]
-    fn encode_multiplier_fast(value: f64, multiplier: f64, inv_multiplier: f64) -> (i64, bool) {
-        let q_f = (value * inv_multiplier).round();
-        #[expect(clippy::cast_possible_truncation)]
-        let q = q_f as i64;
-        let ok = q_f.abs() <= Self::MAX_EXACT_INT
-            && ((q as f64) * multiplier).to_bits() == value.to_bits();
-        (q, ok)
     }
 
     #[inline]
@@ -253,17 +210,20 @@ pub(super) fn best_multiplier<T: ALPMultiplier>(sample: &[T], budget: f64) -> Op
     }
     // Zero and repeated magnitudes give no useful divisor when paired. Keep them in the
     // original sample for scoring, along with non-finite values that require patches.
-    let mut magnitudes: Vec<f64> = sample
+    let mut magnitudes = sample
         .iter()
         .copied()
         .map(T::into_f64)
         .map(f64::abs)
         .filter(|v| v.is_finite() && *v > 0.0)
-        .collect();
-    magnitudes.dedup();
-    let base = match magnitudes.as_slice() {
-        [only] => *only,
-        values => approximate_common_divisor(values, T::ESTIMATE_EPSILON)?,
+        .dedup();
+    let first = magnitudes.next()?;
+    let base = match magnitudes.next() {
+        None => first,
+        Some(second) => {
+            let pairs = std::iter::once((first, second)).chain(magnitudes.tuples());
+            approximate_common_divisor(pairs, T::ESTIMATE_EPSILON)?
+        }
     };
     let snapped = snap_base(base);
     let raw = (snapped.to_bits() != base.to_bits()).then_some(base);
@@ -331,7 +291,7 @@ fn score_multiplier<T: ALPMultiplier>(
     multiplier: T,
     cutoff_bits: f64,
 ) -> Option<MultiplierScore> {
-    let inv_multiplier = T::inv_multiplier(multiplier);
+    let inv_multiplier = multiplier.recip();
     let patch_bits = f64::from(T::SOURCE_BITS) + 16.0;
     let n = values.len();
     #[expect(clippy::cast_possible_truncation)]
@@ -341,8 +301,8 @@ fn score_multiplier<T: ALPMultiplier>(
     let patch_limit = (n / 2).min(max_patches);
 
     let mut patch_count = 0usize;
-    let mut min_q: Option<T::ALPInt> = None;
-    let mut max_q: Option<T::ALPInt> = None;
+    let mut min_q = T::ALPInt::max_value();
+    let mut max_q = T::ALPInt::min_value();
 
     for &v in values {
         let (q, ok) = T::encode_multiplier_fast(v, multiplier, inv_multiplier);
@@ -352,14 +312,8 @@ fn score_multiplier<T: ALPMultiplier>(
             T::encode_multiplier(v, multiplier)
         };
         if let Some(q) = encoded {
-            min_q = Some(match min_q {
-                Some(cur) if cur <= q => cur,
-                _ => q,
-            });
-            max_q = Some(match max_q {
-                Some(cur) if cur >= q => cur,
-                _ => q,
-            });
+            min_q = min_q.min(q);
+            max_q = max_q.max(q);
         } else {
             patch_count += 1;
             if patch_count >= patch_limit {
@@ -368,12 +322,7 @@ fn score_multiplier<T: ALPMultiplier>(
         }
     }
 
-    let (min_q, max_q) = (min_q?, max_q?);
     let patch_ratio = patch_count as f64 / n as f64;
-    if patch_ratio >= 0.5 {
-        return None;
-    }
-
     let span_bits = T::alp_int_span_bits(min_q, max_q);
     // Account for encoded integer bit-width plus patched value + index overhead.
     let estimated_bits = f64::from(span_bits) + patch_ratio * patch_bits;
@@ -385,26 +334,29 @@ fn score_multiplier<T: ALPMultiplier>(
     })
 }
 
-fn approximate_common_divisor(values: &[f64], epsilon: f64) -> Option<f64> {
-    let mut divisors = values
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .filter_map(|&[first, second]| {
-            approximate_pair_divisor(first.max(second), first.min(second), epsilon)
-        })
-        .collect::<Vec<_>>();
-    if divisors.len() < 2 {
+fn approximate_common_divisor(pairs: impl Iterator<Item = (f64, f64)>, eps: f64) -> Option<f64> {
+    // Each pair in the bounded sample yields at most one divisor.
+    let mut divisors = [0.0; ESTIMATE_SAMPLE_SIZE / 2];
+    let mut len = 0;
+    for (a, b) in pairs {
+        if let Some(d) = approximate_pair_divisor(a.max(b), a.min(b), eps) {
+            divisors[len] = d;
+            len += 1;
+        }
+    }
+    if len < 2 {
         return None;
     }
+    let divisors = &mut divisors[..len];
     divisors.sort_unstable_by(f64::total_cmp);
     for percentile in [1usize, 3, 5] {
-        let candidate = divisors[percentile * divisors.len() / 10];
-        let similar = divisors
-            .iter()
-            .filter(|divisor| (**divisor - candidate).abs() < candidate * 0.01)
-            .count();
-        if similar >= 2 {
+        let i = percentile * len / 10;
+        let candidate = divisors[i];
+        // Only the nearest neighbors can decide whether a second divisor is within 1%.
+        let tolerance = candidate * 0.01;
+        if (i > 0 && candidate - divisors[i - 1] < tolerance)
+            || (i + 1 < len && divisors[i + 1] - candidate < tolerance)
+        {
             return Some(candidate);
         }
     }
@@ -441,11 +393,12 @@ fn approximate_pair_divisor(greater: f64, lesser: f64, epsilon: f64) -> Option<f
 fn snap_base(base: f64) -> f64 {
     let inverse = base.recip();
     let rounded = inverse.round();
-    let decimal = 10.0_f64.powf(inverse.log10().round());
     let integer_tolerance = (inverse * 0.005).clamp(0.02, 0.25);
     if rounded >= 1.0 && (inverse - rounded).abs() < integer_tolerance {
-        rounded.recip()
-    } else if (inverse - decimal).abs() / inverse < 0.01 {
+        return rounded.recip();
+    }
+    let decimal = 10.0_f64.powf(inverse.log10().round());
+    if (inverse - decimal).abs() / inverse < 0.01 {
         decimal.recip()
     } else if base >= 1.0 && (base - base.round()).abs() < base * 0.005 {
         base.round()

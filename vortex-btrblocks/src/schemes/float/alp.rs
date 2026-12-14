@@ -39,13 +39,10 @@ use crate::schemes::patches::KeptPatches;
 pub struct ALPScheme;
 
 #[derive(Debug)]
-struct PatchedALPScheme;
-
-#[derive(Debug)]
-struct FloatMultALPScheme;
-
-#[derive(Debug)]
-struct PatchedFloatMultALPScheme;
+struct RefinedALPScheme {
+    patched: bool,
+    allow_float_mult: bool,
+}
 
 impl Scheme for ALPScheme {
     fn scheme_name(&self) -> &'static str {
@@ -63,9 +60,18 @@ impl Scheme for ALPScheme {
 
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
         match (allowed(&float_patches_id()), allowed(&float_mult_id())) {
-            (true, true) => &PatchedFloatMultALPScheme,
-            (true, false) => &PatchedALPScheme,
-            (false, true) => &FloatMultALPScheme,
+            (true, true) => &RefinedALPScheme {
+                patched: true,
+                allow_float_mult: true,
+            },
+            (true, false) => &RefinedALPScheme {
+                patched: true,
+                allow_float_mult: false,
+            },
+            (false, true) => &RefinedALPScheme {
+                patched: false,
+                allow_float_mult: true,
+            },
             (false, false) => self,
         }
     }
@@ -147,90 +153,36 @@ impl ALPScheme {
     }
 }
 
-impl Scheme for PatchedALPScheme {
+impl Scheme for RefinedALPScheme {
     fn scheme_name(&self) -> &'static str {
         ALPScheme.scheme_name()
     }
-    fn matches(&self, canonical: &Canonical) -> bool {
-        ALPScheme.matches(canonical)
-    }
-    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        ALPScheme.refine(allowed)
-    }
-    fn produced_encodings(&self) -> Vec<ArrayId> {
-        vec![ALP.id(), float_patches_id()]
-    }
-    fn num_children(&self) -> usize {
-        ALPScheme.num_children()
-    }
-    fn expected_compression_ratio(
-        &self,
-        data: &ArrayAndStats,
-        ctx: CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> CompressionEstimate {
-        ALPScheme.expected_compression_ratio(data, ctx, exec_ctx)
-    }
-    fn encode(
-        &self,
-        data: &ArrayAndStats,
-        _ctx: &CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Encoded> {
-        ALPScheme.encode_patches(data, exec_ctx, true, false)
-    }
-}
 
-impl Scheme for FloatMultALPScheme {
-    fn scheme_name(&self) -> &'static str {
-        ALPScheme.scheme_name()
-    }
     fn matches(&self, canonical: &Canonical) -> bool {
         ALPScheme.matches(canonical)
     }
-    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        ALPScheme.refine(allowed)
-    }
-    fn produced_encodings(&self) -> Vec<ArrayId> {
-        vec![ALP.id(), float_mult_id(), Constant.id()]
-    }
-    fn num_children(&self) -> usize {
-        ALPScheme.num_children()
-    }
-    fn expected_compression_ratio(
-        &self,
-        data: &ArrayAndStats,
-        ctx: CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> CompressionEstimate {
-        ALPScheme.expected_compression_ratio(data, ctx, exec_ctx)
-    }
-    fn encode(
-        &self,
-        data: &ArrayAndStats,
-        _ctx: &CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Encoded> {
-        ALPScheme.encode_patches(data, exec_ctx, false, true)
-    }
-}
 
-impl Scheme for PatchedFloatMultALPScheme {
-    fn scheme_name(&self) -> &'static str {
-        ALPScheme.scheme_name()
-    }
-    fn matches(&self, canonical: &Canonical) -> bool {
-        ALPScheme.matches(canonical)
-    }
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
         ALPScheme.refine(allowed)
     }
+
     fn produced_encodings(&self) -> Vec<ArrayId> {
-        vec![ALP.id(), float_mult_id(), float_patches_id()]
+        let mut ids = vec![ALP.id()];
+        if self.allow_float_mult {
+            ids.push(float_mult_id());
+        }
+        ids.push(if self.patched {
+            float_patches_id()
+        } else {
+            Constant.id()
+        });
+        ids
     }
+
     fn num_children(&self) -> usize {
         ALPScheme.num_children()
     }
+
     fn expected_compression_ratio(
         &self,
         data: &ArrayAndStats,
@@ -239,13 +191,14 @@ impl Scheme for PatchedFloatMultALPScheme {
     ) -> CompressionEstimate {
         ALPScheme.expected_compression_ratio(data, ctx, exec_ctx)
     }
+
     fn encode(
         &self,
         data: &ArrayAndStats,
         _ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        ALPScheme.encode_patches(data, exec_ctx, true, true)
+        ALPScheme.encode_patches(data, exec_ctx, self.patched, self.allow_float_mult)
     }
 }
 
