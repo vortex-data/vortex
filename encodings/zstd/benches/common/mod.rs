@@ -12,11 +12,11 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_session::VortexSession;
 use vortex_zstd::Zstd;
 
-/// Three frames, the fewest that let a selection skip one between two it needs.
-pub const NUM_VALUES: usize = 3 * VALUES_PER_FRAME;
-/// `vortex_btrblocks` writes 8,192 values per frame. Inflating frames that large costs several
-/// times CodSpeed's 1 ms per iteration, so the frames are scaled down.
-const VALUES_PER_FRAME: usize = 1_024;
+/// Few enough rows that inflating every frame stays inside CodSpeed's 1 ms per iteration.
+pub const NUM_VALUES: usize = 1_024;
+/// Gives 16 frames. `vortex_btrblocks` writes 8,192 values per frame, which the row budget above
+/// cannot afford, so the frames are scaled down and only their count is kept meaningful.
+const VALUES_PER_FRAME: usize = 64;
 
 pub static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -43,7 +43,7 @@ pub static UNCOMPRESSED: LazyLock<ArrayRef> = LazyLock::new(|| values().into_arr
 
 #[derive(Clone, Copy, Debug)]
 pub enum Shape {
-    /// Selection clusters into the first and last frames; the one between is never inflated.
+    /// Selection clusters into two separate frames; the rest are never inflated.
     TwoClusters,
     /// Selection reaches every frame, so a full decompress is unavoidable.
     Spread,
@@ -54,12 +54,12 @@ pub const SHAPES: &[Shape] = &[Shape::TwoClusters, Shape::Spread];
 pub fn selected(shape: Shape, row: usize) -> bool {
     match shape {
         Shape::TwoClusters => {
-            (row < NUM_VALUES / 50 || (NUM_VALUES * 4 / 5..NUM_VALUES * 82 / 100).contains(&row))
+            (row < NUM_VALUES / 50 || (NUM_VALUES * 3 / 5..NUM_VALUES * 62 / 100).contains(&row))
                 && row.is_multiple_of(4)
         }
         Shape::Spread => {
             // A cheap hash so the selection is spread without pulling in an rng. One row in 16
-            // leaves about 64 rows in each frame.
+            // leaves about four rows in each frame, and none of the frames empty.
             let mut state = row as u64 ^ 0x9e37_79b9_7f4a_7c15;
             state ^= state << 13;
             state ^= state >> 7;
