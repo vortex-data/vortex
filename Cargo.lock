@@ -12701,6 +12701,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-edition",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "zstd 0.14.5",

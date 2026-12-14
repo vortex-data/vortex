@@ -121,7 +121,7 @@ mod tests {
 
     /// Filters a slice of a drawn array with a drawn mask. The result must equal the same filter
     /// of the uncompressed array, whether the kernel prunes frames or declines.
-    #[hegel::test(test_cases = 50)]
+    #[vortex_hegel::test(test_cases = 50)]
     fn hegel_filter_matches_uncompressed(tc: TestCase) {
         check_filter_matches_uncompressed(&tc).vortex_expect("frame-pruning filter");
     }
@@ -138,15 +138,17 @@ mod tests {
             .expect("Zstd slice reduces");
         let plain = plain.slice(start..end)?;
 
-        let selected: Vec<bool> =
-            tc.draw(gs::vecs(gs::booleans()).min_size(end - start).max_size(end - start));
+        let selected: Vec<bool> = tc.draw(
+            gs::vecs(gs::booleans())
+                .min_size(end - start)
+                .max_size(end - start),
+        );
         let mask = Mask::from_iter(selected);
 
         let expected = plain.filter(mask.clone())?;
-        if let Some(pruned) =
-            <Zstd as FilterKernel>::filter(sliced.as_::<Zstd>(), &mask, &mut ctx)?
+        if let Some(pruned) = <Zstd as FilterKernel>::filter(sliced.as_::<Zstd>(), &mask, &mut ctx)?
         {
-            assert_arrays_eq!(pruned, expected.clone(), &mut ctx);
+            assert_arrays_eq!(pruned, expected, &mut ctx);
         }
         assert_arrays_eq!(sliced.filter(mask)?, expected, &mut ctx);
         Ok(())
@@ -234,8 +236,7 @@ mod tests {
         let (vbv, compressed) = compressed(&borrowed, 8, &mut ctx)?;
 
         let sliced_len = slice.end - slice.start;
-        let mask =
-            Mask::from_iter((0..sliced_len).map(|i| i < 2 || i + 2 >= sliced_len));
+        let mask = Mask::from_iter((0..sliced_len).map(|i| i < 2 || i + 2 >= sliced_len));
         assert_arrays_eq!(
             compressed
                 .into_array()
