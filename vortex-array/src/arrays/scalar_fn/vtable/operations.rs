@@ -81,6 +81,7 @@ impl OperationsVTable<ScalarFn> for ScalarFn {
 mod tests {
     use std::sync::LazyLock;
 
+    use rstest::rstest;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
@@ -382,6 +383,45 @@ mod tests {
         );
         test_scalar_probe_consistency(&or_rhs_true, ctx);
 
+        Ok(())
+    }
+
+    #[test]
+    fn null_input_skips_failing_mask() -> VortexResult<()> {
+        let ctx = &mut SESSION.create_execution_ctx();
+        let input = ConstantArray::new(Scalar::from(None::<i32>), 2).into_array();
+        let mask = BoolArray::from_iter([None, Some(true)])
+            .into_array()
+            .cast(DType::Bool(Nullability::NonNullable))?;
+
+        let masked = input.clone().mask(mask)?;
+        assert_arrays_eq!(masked, input, ctx);
+        test_scalar_probe_consistency(&masked, ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::and(BooleanOperator::And, false)]
+    #[case::or(BooleanOperator::Or, true)]
+    fn nonconstant_boolean_propagates_rhs_error(
+        #[case] operator: BooleanOperator,
+        #[case] first: bool,
+    ) -> VortexResult<()> {
+        let ctx = &mut SESSION.create_execution_ctx();
+        let lhs = BoolArray::from_iter([first, !first]).into_array();
+        let rhs = PrimitiveArray::from_iter([i64::MAX, 0])
+            .into_array()
+            .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?
+            .compare(
+                ConstantArray::new(0i32, 2).into_array(),
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
+            )?;
+        let result = lhs.boolean(rhs, operator)?;
+
+        assert!(result.clone().execute::<BoolArray>(ctx).is_err());
+        assert!(result.execute_scalar(0, ctx).is_err());
+        assert!(result.repeated_probe().execute_scalar(0, ctx).is_err());
         Ok(())
     }
 

@@ -46,6 +46,7 @@ use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
+use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::IntegerPType;
@@ -554,11 +555,26 @@ fn probe_membership(
     index: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Scalar>> {
+    let nullability = state.array().dtype().nullability();
+
+    // SQL IN returns null for a null needle without reading list elements. Check the
+    // list first because a null list also skips a fallible needle.
+    if options.sql_null_semantics && state.array().child_at(needle_slot).dtype().is_nullable() {
+        for slot in [list_slot, needle_slot] {
+            if state
+                .slot(slot)?
+                .vortex_expect("membership child slot is present")
+                .execute_is_invalid(index, ctx)?
+            {
+                return Ok(Some(Scalar::null(DType::Bool(nullability))));
+            }
+        }
+    }
+
     let list_scalar = state
         .slot(list_slot)?
         .vortex_expect("membership list slot is present")
         .execute_scalar(index, ctx)?;
-    let nullability = state.array().dtype().nullability();
 
     if list_scalar.is_null() {
         return Ok(Some(Scalar::null(DType::Bool(nullability))));

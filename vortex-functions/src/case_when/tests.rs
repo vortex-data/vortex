@@ -943,6 +943,16 @@ fn test_expression_serialization_roundtrip(
     vec![DType::Bool(Nullability::NonNullable), DType::Primitive(PType::I32, Nullability::NonNullable)],
     "expects 3 argument dtypes, got 2",
 )]
+#[case::non_boolean_second_condition(
+    CaseWhenOptions { num_when_then_pairs: 2, has_else: false },
+    vec![
+        DType::Bool(Nullability::Nullable),
+        DType::Utf8(Nullability::NonNullable),
+        DType::Primitive(PType::I32, Nullability::NonNullable),
+        DType::Utf8(Nullability::NonNullable),
+    ],
+    "WHEN condition 1 must be boolean",
+)]
 #[case::mismatched_then_else(
     CaseWhenOptions { num_when_then_pairs: 1, has_else: true },
     vec![

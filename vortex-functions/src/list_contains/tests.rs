@@ -1460,6 +1460,28 @@ fn test_constant_needle_ignores_null_value_bits(
 }
 
 #[test]
+fn test_in_list_null_needle_skips_failing_elements() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let elements = PrimitiveArray::from_iter([i64::MAX, 42])
+        .into_array()
+        .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?;
+    let lists = ListArray::try_new(
+        elements,
+        buffer![0u32, 1, 2].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    let needle = ConstantArray::new(Scalar::from(None::<i32>), 2).into_array();
+    let result = InList::try_new(needle, lists)?.into_array();
+
+    assert_arrays_eq!(result, BoolArray::from_iter([None, None]), &mut ctx);
+    assert!(result.execute_scalar(0, &mut ctx)?.is_null());
+    assert!(result.repeated_probe().execute_scalar(0, &mut ctx)?.is_null());
+    Ok(())
+}
+
+#[test]
 fn test_probe_skips_failing_needle_on_null_or_empty_list() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let failing_needle = PrimitiveArray::from_iter([i64::MAX, i64::MAX])

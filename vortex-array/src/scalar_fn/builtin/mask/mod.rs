@@ -20,6 +20,7 @@ use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::masked::mask_validity_canonical;
+use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::builtins::ArrayBuiltins;
 use crate::child_to_validity;
 use crate::dtype::DType;
@@ -132,6 +133,12 @@ impl ScalarFnVTable for Mask {
         index: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Scalar>> {
+        if let Some(input) = state.array().child_at(0).as_constant()
+            && input.is_null()
+        {
+            return Ok(Some(input.clone()));
+        }
+
         let mask_value = state
             .slot(1)?
             .vortex_expect("Mask mask slot is present")
@@ -190,7 +197,12 @@ impl ScalarFnVTable for Mask {
         _options: &Self::Options,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
-        let input_validity = is_not_null_node(&node.child(0))?;
+        let input = node.child(0);
+        if input.as_constant().is_some_and(Scalar::is_null) {
+            return Ok(ReduceNodeValidity::Reduced(node.new_constant(false.into())));
+        }
+
+        let input_validity = is_not_null_node(&input)?;
         Ok(ReduceNodeValidity::Reduced(input_validity.new_node(
             Boolean.bind(BooleanOperator::And),
             &[input_validity.clone(), node.child(1)],
