@@ -355,7 +355,10 @@ fn validate_view_codes<C: IntegerPType>(
         AllOr::None => true,
         AllOr::Some(bits) => bits.set_indices().all(|row| in_bounds(codes[row])),
     };
-    vortex_ensure!(valid, "dictionary code out of bounds for {values_len} values");
+    vortex_ensure!(
+        valid,
+        "dictionary code out of bounds for {values_len} values"
+    );
 
     Ok(())
 }
