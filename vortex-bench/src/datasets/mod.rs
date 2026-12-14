@@ -94,6 +94,8 @@ pub enum BenchmarkDataset {
     GhArchive,
     #[serde(rename = "job")]
     Job,
+    #[serde(rename = "tsbs")]
+    Tsbs,
     #[serde(rename = "vortex")]
     VortexQueries,
 }
@@ -114,6 +116,7 @@ impl BenchmarkDataset {
             BenchmarkDataset::Fineweb => "fineweb",
             BenchmarkDataset::GhArchive => "gharchive",
             BenchmarkDataset::Job => "job",
+            BenchmarkDataset::Tsbs => "tsbs",
             BenchmarkDataset::VortexQueries => "vortex",
         }
     }
@@ -148,6 +151,7 @@ impl Display for BenchmarkDataset {
             BenchmarkDataset::Fineweb => write!(f, "fineweb"),
             BenchmarkDataset::GhArchive => write!(f, "gharchive"),
             BenchmarkDataset::Job => write!(f, "job"),
+            BenchmarkDataset::Tsbs => write!(f, "tsbs"),
             BenchmarkDataset::VortexQueries => write!(f, "vortex"),
         }
     }
@@ -209,6 +213,7 @@ impl BenchmarkDataset {
             BenchmarkDataset::Fineweb => &["fineweb"],
             BenchmarkDataset::GhArchive => &["events"],
             BenchmarkDataset::Job => crate::job::TABLES,
+            BenchmarkDataset::Tsbs => &["cpu"],
             // See VortexBenchmark::table_specs
             BenchmarkDataset::VortexQueries => &[],
         }

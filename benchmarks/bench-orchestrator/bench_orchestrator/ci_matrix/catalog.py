@@ -365,6 +365,13 @@ BENCHMARKS = (
         },
     ),
     BenchmarkCase(
+        id="tsbs-nvme",
+        benchmark=Benchmark.TSBS,
+        name="TSBS CPU time series on NVMe",
+        iterations=3,
+        runs={"pr-full": DEFAULT, "develop": DEFAULT},
+    ),
+    BenchmarkCase(
         id="job-nvme",
         benchmark=Benchmark.JOB,
         name="JOB on NVME",

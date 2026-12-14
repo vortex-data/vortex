@@ -93,6 +93,7 @@ class Benchmark(Enum):
     FINEWEB = "fineweb"
     GHARCHIVE = "gh-archive"
     JOB = "job"
+    TSBS = "tsbs"
     POLARSIGNALS = "polarsignals"
     PUBLIC_BI = "public-bi"
     STATPOPGEN = "statpopgen"
