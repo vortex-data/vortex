@@ -127,7 +127,11 @@ impl Dataset for WestermoBenchmark {
         if self.local {
             return download_data(path, format!("{SOURCE}/{DATA_DIR}/{file}")).await;
         }
-        anyhow::ensure!(path.is_file(), "Missing Westermo input at {}", path.display());
+        anyhow::ensure!(
+            path.is_file(),
+            "Missing Westermo input at {}",
+            path.display()
+        );
         Ok(path)
     }
 }
