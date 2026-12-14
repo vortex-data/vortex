@@ -622,10 +622,9 @@ impl FileOpener for VortexOpener {
                 // A shredded Variant stores its schema in a segment. Resolve deferred metadata
                 // before the synchronous planner asks for the dtypes of the layout's children.
                 let mut builder = EngineScanBuilder::from(builder);
-                builder
-                    .resolve_io()
-                    .await
-                    .map_err(|e| exec_datafusion_err!("Failed to load Vortex scan metadata: {e}"))?;
+                builder.resolve_io().await.map_err(|e| {
+                    exec_datafusion_err!("Failed to load Vortex scan metadata: {e}")
+                })?;
                 let handle = vxf.session().handle();
                 // Lowering and planning a wide file is real CPU: it runs where compute runs.
                 let scan = handle
