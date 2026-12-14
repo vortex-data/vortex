@@ -44,6 +44,9 @@ use vortex_compressor::scheme::EstimateVerdict;
 use vortex_compressor::scheme::Scheme;
 use vortex_compressor::scheme::SchemeExt;
 use vortex_error::VortexResult;
+use vortex_mask::Mask;
+use vortex_pivco::IntBinnedEstimate;
+use vortex_pivco::estimate_int_binned_bpv;
 use vortex_sparse::Sparse;
 use vortex_sparse::SparseExt as _;
 
@@ -53,6 +56,72 @@ use crate::CompressorContext;
 use crate::Encoded;
 use crate::schemes::integer::RunEndScheme;
 use crate::schemes::integer::SparseScheme;
+
+/// The array's stats cache is shared between selection and encoding. Keep only
+/// the estimate so the sample and candidate tables can be dropped immediately.
+fn int_binned_estimate(data: &ArrayAndStats, mask: &Mask) -> Option<IntBinnedEstimate> {
+    struct CachedEstimate(Option<IntBinnedEstimate>);
+
+    data.get_or_insert_with(|| {
+        CachedEstimate(estimate_int_binned_bpv(data.array_as_primitive(), mask))
+    })
+    .0
+}
+
+/// Account for the validity bitmap and leave room for estimation error before
+/// picking a more expensive codec. Skip learning during discarded parent trials.
+fn binned_estimate(data: &ArrayAndStats, ctx: CompressorContext) -> CompressionEstimate {
+    // Amortize table learning over at least two full blocks.
+    if ctx.is_trial()
+        || ctx.is_sample()
+        || data.array_len() < 2 * vortex_pivco::DEFAULT_BINNED_BLOCK_SIZE
+    {
+        return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+    }
+    CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
+        |_compressor, data, best_so_far, _ctx, exec_ctx| {
+            if matches!(best_so_far, Some(EstimateScore::ZeroBytes)) {
+                return Ok(EstimateVerdict::Skip);
+            }
+            let prim = data.array_as_primitive();
+            let width = prim.ptype().bit_width() as f64;
+            let validity = prim.validity()?;
+            let overhead = if matches!(validity, vortex_array::validity::Validity::Array(_)) {
+                1.0
+            } else {
+                0.0
+            };
+            let best_bpv = best_so_far
+                .and_then(EstimateScore::finite_ratio)
+                .map(|ratio| (width + overhead) / ratio);
+            if best_bpv.is_some_and(|bits| bits <= overhead + 1.0) {
+                return Ok(EstimateVerdict::Skip);
+            }
+            let mask = validity.execute_mask(prim.len(), exec_ctx)?;
+            let estimate = match prim.ptype() {
+                PType::F64 => vortex_pivco::estimate_learned_f64_bpv(prim.as_slice::<f64>(), &mask),
+                PType::F32 => vortex_pivco::estimate_learned_f32_bpv(prim.as_slice::<f32>(), &mask),
+                _ => int_binned_estimate(data, &mask)
+                    .filter(|e| {
+                        !e.dict_bpv
+                            .is_some_and(|dict| dict - e.bpv < 1.0 || e.bpv > dict * 0.80)
+                    })
+                    .map(|e| e.bpv),
+            };
+            let Some(bpv) = estimate else {
+                return Ok(EstimateVerdict::Skip);
+            };
+            let total = bpv + overhead;
+            let fraction = if prim.ptype().is_int() { 0.80 } else { 0.85 };
+            if bpv >= width * 0.85
+                || best_bpv.is_some_and(|best| best - total < 1.0 || total > best * fraction)
+            {
+                return Ok(EstimateVerdict::Skip);
+            }
+            Ok(EstimateVerdict::Ratio((width + overhead) / total.max(0.05)))
+        },
+    )))
+}
 
 /// Shared descendant exclusion rules for RLE schemes.
 ///
