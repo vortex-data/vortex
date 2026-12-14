@@ -69,7 +69,7 @@ class CudaCodegenTests(CMakeTest):
                 let fatbin = nvcc_compile_kernel(&root, &output, &source, "release")?;
                 assert_eq!(fatbin, output.join("kernel.fatbin"));
                 compile_shared_library(&root, &[source], &output);
-                generate_embedded_kernels(&output, &[fatbin])
+                generate_embedded_kernels(&output, &[(fatbin, &["alias"])])
             }
             """,
         )
@@ -126,13 +126,14 @@ class CudaCodegenTests(CMakeTest):
             with self.subTest(empty=empty):
                 self.command(self.harness, self.work, "empty" if empty else "compile")
                 fatbin = (self.output / "kernel.fatbin").read_bytes()
-                expected = "None" if empty else f"Some(&{list(fatbin)}[..])"
+                expected = "None" if empty else f'Some(("kernel", &{list(fatbin)}[..]))'
                 source = self.write(
                     "consumer.rs",
                     f"""\
                     include!(r#"{self.output.as_posix()}/embedded_kernels.rs"#);
                     fn main() {{
                         assert_eq!(embedded_kernel("kernel"), {expected});
+                        assert_eq!(embedded_kernel("alias"), {expected});
                         assert_eq!(embedded_kernel("stale"), None);
                         assert_eq!(embedded_kernel("missing"), None);
                     }}
