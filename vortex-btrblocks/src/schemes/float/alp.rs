@@ -7,17 +7,14 @@ use vortex_alp::ALP;
 use vortex_alp::ALPArrayExt;
 use vortex_alp::ALPArraySlotsExt;
 use vortex_alp::alp_encode;
-use vortex_alp::alp_encode_multiplier;
-use vortex_alp::estimate_multiplier;
+use vortex_alp::alp_encode_adaptive;
 use vortex_alp::float_mult_id;
 use vortex_array::ArrayId;
-use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::arrays::Constant;
-use vortex_array::arrays::Primitive;
 use vortex_array::arrays::patched::float_patches_id;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
@@ -118,38 +115,11 @@ impl ALPScheme {
         allow_float_mult: bool,
     ) -> VortexResult<Encoded> {
         let primitive = data.array_as_primitive();
-        let mut alp_encoded = alp_encode(primitive, None, exec_ctx)?;
-
-        if allow_float_mult {
-            let classic_patches = alp_encoded
-                .patches()
-                .as_ref()
-                .map_or(0, |p| p.num_patches());
-            let classic_bits = encoded_span_bits(alp_encoded.encoded());
-
-            if (classic_patches > 0 || classic_bits > 0)
-                && let Some(multiplier) = estimate_multiplier(primitive, exec_ctx)?
-            {
-                let candidate = alp_encode_multiplier(primitive, multiplier, exec_ctx)?;
-                let cand_patches = candidate.patches().as_ref().map_or(0, |p| p.num_patches());
-                let cand_bits = encoded_span_bits(candidate.encoded());
-
-                // Compare total estimated bit cost (encoded integer span + patch storage) and
-                // require at least a 5% win so decimal columns stay on frozen `vortex.alp` and
-                // slightly fewer patches cannot hide a much wider encoded integer span.
-                let classic_cost = alp_estimated_bits(
-                    primitive.len(),
-                    classic_bits,
-                    classic_patches,
-                    primitive.ptype(),
-                );
-                let cand_cost =
-                    alp_estimated_bits(primitive.len(), cand_bits, cand_patches, primitive.ptype());
-                if cand_cost.saturating_mul(100) < classic_cost.saturating_mul(95) {
-                    alp_encoded = candidate;
-                }
-            }
-        }
+        let alp_encoded = if allow_float_mult {
+            alp_encode_adaptive(primitive, exec_ctx)?
+        } else {
+            alp_encode(primitive, None, exec_ctx)?
+        };
 
         let alp_stats = alp_encoded.as_array().statistics().to_owned();
         let scale = alp_encoded.scale();
@@ -174,40 +144,6 @@ impl ALPScheme {
                 Ok(array)
             },
         ))
-    }
-}
-
-fn alp_estimated_bits(len: usize, span_bits: u32, num_patches: usize, ptype: PType) -> u128 {
-    let patch_bits = (ptype.bit_width() + 16) as u128;
-    (len as u128) * u128::from(span_bits) + (num_patches as u128) * patch_bits
-}
-
-fn encoded_span_bits(encoded: &ArrayRef) -> u32 {
-    let Some(prim) = encoded.as_opt::<Primitive>() else {
-        return u32::MAX;
-    };
-    match prim.ptype() {
-        PType::I32 => {
-            let slice = prim.as_slice::<i32>();
-            let Some((&first, rest)) = slice.split_first() else {
-                return 0;
-            };
-            let (min, max) = rest
-                .iter()
-                .fold((first, first), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-            u32::BITS - max.abs_diff(min).leading_zeros()
-        }
-        PType::I64 => {
-            let slice = prim.as_slice::<i64>();
-            let Some((&first, rest)) = slice.split_first() else {
-                return 0;
-            };
-            let (min, max) = rest
-                .iter()
-                .fold((first, first), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-            u64::BITS - max.abs_diff(min).leading_zeros()
-        }
-        _ => u32::MAX,
     }
 }
 
@@ -450,17 +386,5 @@ mod tests {
         });
         assert!(!has_multiplier_alp);
         Ok(())
-    }
-
-    #[test]
-    fn float_mult_cost_rejects_wider_ints_with_fewer_patches() {
-        let len = 65_536;
-        let classic = super::alp_estimated_bits(len, 16, 100, super::PType::F64);
-        let wider_cand = super::alp_estimated_bits(len, 24, 90, super::PType::F64);
-        assert!(wider_cand.saturating_mul(100) >= classic.saturating_mul(95));
-
-        let real_win = super::alp_estimated_bits(len, 16, 2_500, super::PType::F64);
-        let classic_heavy_patches = super::alp_estimated_bits(len, 16, 17_000, super::PType::F64);
-        assert!(real_win.saturating_mul(100) < classic_heavy_patches.saturating_mul(95));
     }
 }

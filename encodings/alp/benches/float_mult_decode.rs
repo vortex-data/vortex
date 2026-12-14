@@ -19,6 +19,7 @@ use mimalloc::MiMalloc;
 use vortex_alp::ALP;
 use vortex_alp::ALPArrayExt;
 use vortex_alp::ALPArraySlotsExt;
+use vortex_alp::alp_encode_adaptive;
 use vortex_alp::alp_encode_multiplier;
 use vortex_alp::estimate_multiplier;
 use vortex_array::ArrayRef;
@@ -128,14 +129,14 @@ fn float_mult_estimate_f64(bencher: Bencher) {
 }
 
 #[divan::bench]
-fn float_mult_encode_f64(bencher: Bencher) {
-    let input = make_f64_input(ENCODE_LEN);
+fn float_mult_adaptive_encode_f64(bencher: Bencher) {
+    // Leave room for both scale searches in the CodSpeed simulation budget.
+    let len = 4096;
+    let input = make_f64_input(len);
     bencher
-        .counter(ItemsCount::new(ENCODE_LEN))
+        .counter(ItemsCount::new(len))
         .with_inputs(|| (&input, SESSION.create_execution_ctx()))
-        .bench_refs(|(input, ctx)| {
-            divan::black_box(alp_encode_multiplier(input.as_view(), 1.0_f64 / 53.0, ctx).unwrap())
-        });
+        .bench_refs(|(input, ctx)| alp_encode_adaptive(input.as_view(), ctx).unwrap());
 }
 
 #[divan::bench]

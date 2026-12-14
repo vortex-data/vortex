@@ -7,7 +7,8 @@ pub use ::alp::ALPFloat;
 pub use ::alp::Exponents;
 pub use array::*;
 pub use compress::alp_encode;
-pub use multiplier::alp_encode_multiplier;
+pub use compress::alp_encode_adaptive;
+pub use compress::alp_encode_multiplier;
 pub use multiplier::estimate_multiplier;
 use vortex_session::VortexSession;
 

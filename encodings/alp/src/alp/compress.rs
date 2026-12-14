@@ -29,9 +29,13 @@ use vortex_error::vortex_bail;
 use vortex_mask::Mask;
 
 use crate::ALP;
+use crate::ALPScale;
 use crate::Exponents;
 use crate::alp::ALPArray;
 use crate::alp::ALPFloat;
+use crate::alp::multiplier::ALPMultiplier;
+use crate::alp::multiplier::best_multiplier;
+use crate::alp::multiplier::sample_values;
 use crate::sample_valid_values;
 
 /// Matches the `alp` crate's exponent search sample budget and run length.
@@ -58,19 +62,52 @@ macro_rules! match_each_alp_float_ptype {
     }};
 }
 
+/// Encodes using classic ALP, choosing decimal exponents if none are supplied.
 pub fn alp_encode(
     parray: ArrayView<'_, Primitive>,
     exponents: Option<Exponents>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ALPArray> {
-    let (exponents, encoded, patches) = match parray.ptype() {
-        PType::F32 => alp_encode_components_typed::<f32>(parray, exponents, ctx)?,
-        PType::F64 => alp_encode_components_typed::<f64>(parray, exponents, ctx)?,
+    encode(parray, Selection::Classic(exponents), ctx)
+}
+
+/// Encodes with a finite, nonzero multiplier. Values that fail to round-trip are patched.
+pub fn alp_encode_multiplier(
+    parray: ArrayView<'_, Primitive>,
+    multiplier: f64,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ALPArray> {
+    encode(parray, Selection::Multiplier(multiplier), ctx)
+}
+
+/// Chooses between classic ALP and an arbitrary multiplier on a shared sample of valid rows.
+/// Only the winning scale is applied to the full array.
+pub fn alp_encode_adaptive(
+    parray: ArrayView<'_, Primitive>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ALPArray> {
+    encode(parray, Selection::Adaptive, ctx)
+}
+
+enum Selection {
+    Classic(Option<Exponents>),
+    Multiplier(f64),
+    Adaptive,
+}
+
+fn encode(
+    parray: ArrayView<'_, Primitive>,
+    selection: Selection,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ALPArray> {
+    let (scale, encoded, patches) = match parray.ptype() {
+        PType::F32 => alp_encode_components_typed::<f32>(parray, selection, ctx)?,
+        PType::F64 => alp_encode_components_typed::<f64>(parray, selection, ctx)?,
         _ => vortex_bail!("ALP can only encode f32 and f64"),
     };
 
-    // SAFETY: alp_encode_components_typed must return well-formed components
-    unsafe { Ok(ALP::new_unchecked(encoded, exponents, patches)) }
+    // SAFETY: The typed encoder validates the scale and constructs matching integers and patches.
+    unsafe { Ok(ALP::new_with_scale_unchecked(encoded, scale, patches)) }
 }
 
 /// Runs the `alp` encoder compiled for the best SIMD level the CPU supports.
@@ -125,27 +162,47 @@ fn find_best_exponents_simd<S: Simd, T: ALPFloat>(_: S, values: &[T]) -> Exponen
     ::alp::find_best_exponents(values)
 }
 
-/// Encodes `values` directly with a validity mask, skipping exception emission on null lanes and
-/// writing `fill_value` into null and patched slots without copying the input buffer.
+fn choose_scale<T: ALPMultiplier>(sample: &[T]) -> ALPScale {
+    if sample.is_empty() {
+        return ALPScale::Exponents(Exponents { e: 0, f: 0 });
+    }
+
+    let exp = find_best_exponents(sample);
+    // Keep decimal ALP unless the integer span and patch cost improve by more than 5%.
+    let classic_bytes = T::estimate_encoded_size_for_exponents(sample, exp);
+    let budget = 0.95 * (classic_bytes * 8) as f64 / sample.len() as f64;
+    match best_multiplier(sample, budget) {
+        Some(m) => ALPScale::Multiplier(m.to_scale_bits()),
+        None => ALPScale::Exponents(exp),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EncodeScale<T> {
+    Exponents(Exponents),
+    Multiplier(T),
+}
+
+/// Encodes nullable ALP and arbitrary multipliers, sharing null and patch handling.
 #[expect(
     clippy::too_many_arguments,
     reason = "SIMD kernel passes pre-allocated output buffers directly"
 )]
-fn encode_masked_into<T: ALPFloat>(
+fn encode_chunks<T: ALPMultiplier>(
     values: &[T],
-    mask: BitBufferView<'_>,
-    exp: Exponents,
+    mask: Option<BitBufferView<'_>>,
+    scale: EncodeScale<T>,
     encoded: &mut [MaybeUninit<T::ALPInt>],
     patch_indices: &mut Vec<u64>,
     patch_values: &mut Vec<T>,
     chunk_offsets: &mut Vec<u64>,
     fill_value: Option<T::ALPInt>,
 ) {
-    dispatch!(simd_level(), simd => encode_masked_into_simd(
+    dispatch!(simd_level(), simd => encode_chunks_simd(
         simd,
         values,
         mask,
-        exp,
+        scale,
         encoded,
         patch_indices,
         patch_values,
@@ -159,11 +216,11 @@ fn encode_masked_into<T: ALPFloat>(
     clippy::too_many_arguments,
     reason = "SIMD kernel passes pre-allocated output buffers directly"
 )]
-fn encode_masked_into_simd<S: Simd, T: ALPFloat>(
+fn encode_chunks_simd<S: Simd, T: ALPMultiplier>(
     _: S,
     values: &[T],
-    mask: BitBufferView<'_>,
-    exp: Exponents,
+    mask: Option<BitBufferView<'_>>,
+    scale: EncodeScale<T>,
     encoded: &mut [MaybeUninit<T::ALPInt>],
     patch_indices: &mut Vec<u64>,
     patch_values: &mut Vec<T>,
@@ -171,7 +228,7 @@ fn encode_masked_into_simd<S: Simd, T: ALPFloat>(
     mut fill_value: Option<T::ALPInt>,
 ) {
     assert_eq!(encoded.len(), values.len());
-    assert_eq!(mask.len(), values.len());
+    debug_assert!(mask.is_none_or(|m| m.len() == values.len()));
 
     let initially_had_fill = fill_value.is_some();
 
@@ -180,50 +237,42 @@ fn encode_masked_into_simd<S: Simd, T: ALPFloat>(
         let chunk_len = chunk_values.len();
         chunk_offsets.push(patch_indices.len() as u64);
 
-        let chunk_mask = mask.slice(chunk_base..chunk_base + chunk_len);
+        let chunk_mask = mask.map(|m| m.slice(chunk_base..chunk_base + chunk_len));
         let chunk_out = &mut encoded[chunk_base..chunk_base + chunk_len];
-
-        // Pass 1: encode the whole 1024-element chunk branchlessly so LLVM vectorizes it the same
-        // way as the non-nullable `alp::encode_into` loop.
+        let mut is_exc = [0u8; ENCODE_CHUNK_SIZE];
+        let flags = &mut is_exc[..chunk_len];
         let mut chunk_patch_count = 0usize;
-        for (out, &v) in chunk_out.iter_mut().zip(chunk_values) {
-            let enc = T::encode_single_unchecked(v, exp);
-            let dec = T::decode_single(enc, exp);
-            chunk_patch_count += usize::from(!dec.is_eq(v));
-            out.write(enc);
+        let lanes = chunk_out.iter_mut().zip(chunk_values).zip(flags.iter_mut());
+        match scale {
+            EncodeScale::Exponents(exp) => {
+                for ((out, &v), flag) in lanes {
+                    let enc = T::encode_single_unchecked(v, exp);
+                    out.write(enc);
+                    *flag = u8::from(!ALPFloat::is_eq(T::decode_single(enc, exp), v));
+                    chunk_patch_count += usize::from(*flag);
+                }
+            }
+            EncodeScale::Multiplier(m) => {
+                let inverse = T::inv_multiplier(m);
+                for ((out, &v), flag) in lanes {
+                    let (q, ok) = T::encode_multiplier_fast(v, m, inverse);
+                    out.write(q);
+                    *flag = u8::from(!ok);
+                    chunk_patch_count += usize::from(*flag);
+                }
+            }
         }
 
-        // SAFETY: Pass 1 initialized every element of `chunk_out`.
+        // SAFETY: Both loops initialized every element of `chunk_out`.
         let chunk_encoded: &mut [T::ALPInt] = unsafe {
             std::slice::from_raw_parts_mut(chunk_out.as_mut_ptr().cast::<T::ALPInt>(), chunk_len)
         };
-
-        if chunk_patch_count == 0 {
-            for_each_mask_word(chunk_mask, |valid_word, word_start, word_len| {
-                if fill_value.is_none() && valid_word != 0 {
-                    let ok_idx = word_start + valid_word.trailing_zeros() as usize;
-                    fill_value = Some(chunk_encoded[ok_idx]);
-                }
-                if let Some(fill) = fill_value {
-                    let mut nulls = !valid_word & low_bits_mask(word_len);
-                    while nulls != 0 {
-                        let bit = nulls.trailing_zeros() as usize;
-                        chunk_encoded[word_start + bit] = fill;
-                        nulls &= nulls - 1;
-                    }
-                }
-            });
+        if chunk_patch_count == 0 && chunk_mask.is_none() {
+            fill_value.get_or_insert(chunk_encoded[0]);
             continue;
         }
 
-        // Pass 2: compute per-lane exception flags in a separate branchless SIMD loop, then mask
-        // against the validity words so null lanes never emit patches.
-        let mut is_exc = [0u8; ENCODE_CHUNK_SIZE];
-        for ((&enc, &v), flag) in chunk_encoded.iter().zip(chunk_values).zip(&mut is_exc) {
-            *flag = u8::from(!T::decode_single(enc, exp).is_eq(v));
-        }
-
-        for_each_mask_word(chunk_mask, |valid_word, word_start, word_len| {
+        let mut process_word = |valid_word: u64, word_start: usize, word_len: usize| {
             let mut fail_bits = 0u64;
             let word_flags = &is_exc[word_start..word_start + word_len];
             let (blocks, rem) = word_flags.as_chunks::<8>();
@@ -240,7 +289,20 @@ fn encode_masked_into_simd<S: Simd, T: ALPFloat>(
                 fail_bits |= u64::from(flag) << (rem_base + offset);
             }
 
-            let valid_failures = fail_bits & valid_word;
+            let mut valid_failures = fail_bits & valid_word;
+            // Multiplication by the reciprocal can round differently from exact division.
+            if let EncodeScale::Multiplier(m) = scale {
+                let mut retry = valid_failures;
+                while retry != 0 {
+                    let bit = retry.trailing_zeros() as usize;
+                    let i = word_start + bit;
+                    if let Some(q) = T::encode_multiplier(chunk_values[i], m) {
+                        chunk_encoded[i] = q;
+                        valid_failures &= !(1 << bit);
+                    }
+                    retry &= retry - 1;
+                }
+            }
             if fill_value.is_none() {
                 let valid_successes = valid_word & !valid_failures;
                 if valid_successes != 0 {
@@ -266,7 +328,15 @@ fn encode_masked_into_simd<S: Simd, T: ALPFloat>(
                     to_fill &= to_fill - 1;
                 }
             }
-        });
+        };
+        if let Some(mask) = chunk_mask {
+            for_each_mask_word(mask, process_word);
+        } else {
+            for start in (0..chunk_len).step_by(64) {
+                let len = (chunk_len - start).min(64);
+                process_word(low_bits_mask(len), start, len);
+            }
+        }
     }
 
     if !initially_had_fill {
@@ -275,6 +345,7 @@ fn encode_masked_into_simd<S: Simd, T: ALPFloat>(
             #[expect(clippy::cast_possible_truncation)]
             encoded[idx as usize].write(fill);
         }
+        let Some(mask) = mask else { return };
         for_each_mask_word(mask, |valid_word, word_start, word_len| {
             let mut nulls = !valid_word & low_bits_mask(word_len);
             while nulls != 0 {
@@ -289,11 +360,11 @@ fn encode_masked_into_simd<S: Simd, T: ALPFloat>(
 
 fn alp_encode_components_typed<T>(
     values: ArrayView<'_, Primitive>,
-    exponents: Option<Exponents>,
+    selection: Selection,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<(Exponents, ArrayRef, Option<Patches>)>
+) -> VortexResult<(ALPScale, ArrayRef, Option<Patches>)>
 where
-    T: ALPFloat + NativePType,
+    T: ALPMultiplier,
     T::ALPInt: NativePType,
 {
     let values_slice = values.as_slice::<T>();
@@ -301,11 +372,32 @@ where
     let validity = values.validity()?;
     let validity_mask = validity.execute_mask(len, ctx)?;
 
+    let mut sample = Vec::new();
+    let scale = match selection {
+        Selection::Classic(exponents) => {
+            if let Mask::Values(mask) = &validity_mask {
+                sample = sample_valid_values(values_slice, mask, ALP_SAMPLE_SIZE, ALP_SAMPLE_BLOCK);
+            }
+            let exp = exponents.unwrap_or_else(|| match &validity_mask {
+                Mask::AllTrue(_) => find_best_exponents(values_slice),
+                Mask::Values(_) => find_best_exponents(&sample),
+                Mask::AllFalse(_) => Exponents { e: 0, f: 0 },
+            });
+            ALPScale::Exponents(exp)
+        }
+        Selection::Multiplier(value) => {
+            ALPScale::Multiplier(T::from_f64_multiplier(value)?.to_scale_bits())
+        }
+        Selection::Adaptive => {
+            sample = sample_values(values_slice, &validity_mask);
+            choose_scale(&sample)
+        }
+    };
+
     if matches!(validity_mask, Mask::AllFalse(_)) {
-        let exponents = exponents.unwrap_or(Exponents { e: 0, f: 0 });
         let encoded_array =
             PrimitiveArray::new(Buffer::<T::ALPInt>::zeroed(len), validity).into_array();
-        return Ok((exponents, encoded_array, None));
+        return Ok((scale, encoded_array, None));
     }
 
     // Encode straight into a Vortex buffer, so that the encoded array owns its values rather than
@@ -319,46 +411,41 @@ where
     // There's exactly one offset per chunk.
     let mut chunk_offsets = Vec::with_capacity(len.div_ceil(ENCODE_CHUNK_SIZE));
 
-    let exponents = match validity_mask {
-        Mask::AllFalse(_) => unreachable!("handled above"),
-        Mask::AllTrue(_) => encode_into::<T>(
+    let output = &mut encoded.spare_capacity_mut()[..len];
+    if let (ALPScale::Exponents(exp), Mask::AllTrue(_)) = (scale, &validity_mask) {
+        encode_into::<T>(
             values_slice,
-            exponents,
-            &mut encoded.spare_capacity_mut()[..len],
+            Some(exp),
+            output,
             &mut exceptional_positions,
             &mut exceptional_values,
             &mut chunk_offsets,
-        ),
-        Mask::Values(mask_values) => {
-            // Sample only valid values so dirty garbage bits in null slots cannot corrupt exponent
-            // selection, then encode directly with the validity mask so null indices never emit
-            // patches or widen the encoded integer range.
-            let sample = sample_valid_values(
-                values_slice,
-                &mask_values,
-                ALP_SAMPLE_SIZE,
-                ALP_SAMPLE_BLOCK,
-            );
-            let exp = exponents.unwrap_or_else(|| find_best_exponents::<T>(&sample));
-            let fill_value = sample
-                .iter()
-                .copied()
-                .find_map(|value| T::encode_single(value, exp));
-
-            encode_masked_into::<T>(
-                values_slice,
-                mask_values.bit_buffer().into(),
-                exp,
-                &mut encoded.spare_capacity_mut()[..len],
-                &mut exceptional_positions,
-                &mut exceptional_values,
-                &mut chunk_offsets,
-                fill_value,
-            );
-            exp
-        }
-    };
-    // SAFETY: `encode_into` initializes exactly one element per value.
+        );
+    } else {
+        let mask = match &validity_mask {
+            Mask::Values(mask) => Some(mask.bit_buffer().into()),
+            _ => None,
+        };
+        let scale = match scale {
+            ALPScale::Exponents(exp) => EncodeScale::Exponents(exp),
+            ALPScale::Multiplier(bits) => EncodeScale::Multiplier(T::from_scale_bits(bits)?),
+        };
+        let fill_value = sample.iter().find_map(|&v| match scale {
+            EncodeScale::Exponents(exp) => T::encode_single(v, exp),
+            EncodeScale::Multiplier(m) => T::encode_multiplier(v, m),
+        });
+        encode_chunks(
+            values_slice,
+            mask,
+            scale,
+            output,
+            &mut exceptional_positions,
+            &mut exceptional_values,
+            &mut chunk_offsets,
+            fill_value,
+        );
+    }
+    // SAFETY: Both encoder paths initialize exactly one element per value.
     unsafe { encoded.set_len(len) };
 
     let encoded_array = PrimitiveArray::new(encoded.freeze(), validity).into_array();
@@ -383,7 +470,7 @@ where
             ctx,
         )?)
     };
-    Ok((exponents, encoded_array, patches))
+    Ok((scale, encoded_array, patches))
 }
 
 #[cfg(test)]
@@ -413,6 +500,38 @@ mod tests {
         crate::initialize(&session);
         session
     });
+
+    #[test]
+    fn adaptive_keeps_decimal_scale_for_a_wider_multiplier() -> VortexResult<()> {
+        // Every value is an exact multiple of 2^-20, but classic ALP needs only one patch.
+        let input = PrimitiveArray::from_iter((0..256).map(|i| {
+            if i == 17 {
+                2.0_f64.powi(-20)
+            } else {
+                f64::from(i)
+            }
+        }));
+        let mut ctx = SESSION.create_execution_ctx();
+        let encoded = alp_encode_adaptive(input.as_view(), &mut ctx)?;
+        assert!(matches!(encoded.scale(), ALPScale::Exponents(_)));
+        assert_arrays_eq!(encoded, input, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_multiplier_with_nulls_and_outliers() -> VortexResult<()> {
+        let input = PrimitiveArray::from_option_iter((0..4097).map(|i| match i % 97 {
+            0 => None,
+            1 => Some(f64::INFINITY),
+            2 => Some(-0.0),
+            _ => Some(f64::from(i) * (1.0 / 53.0)),
+        }));
+        let mut ctx = SESSION.create_execution_ctx();
+        let encoded = alp_encode_adaptive(input.as_view(), &mut ctx)?;
+        assert!(matches!(encoded.scale(), ALPScale::Multiplier(_)));
+        assert_arrays_eq!(encoded, input, &mut ctx);
+        Ok(())
+    }
 
     #[test]
     fn test_compress() {
@@ -1035,7 +1154,7 @@ mod tests {
         #[case] unencodable: T,
     ) -> VortexResult<()>
     where
-        T: ALPFloat + NativePType,
+        T: ALPMultiplier,
     {
         let mut ctx = SESSION.create_execution_ctx();
         let len = 4096;
