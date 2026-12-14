@@ -241,15 +241,23 @@ impl<A: 'static + Send> RepeatedScan<A> {
         row_range: Option<Range<u64>>,
     ) -> VortexResult<BoxStream<'static, VortexResult<A>>> {
         self.check_row_range(row_range.as_ref())?;
-        let concurrency = self.concurrency.splits_in_flight();
-        let handle = self.session.handle();
-        let ordered = self.ordered;
         let limit = self.limit.as_ref().map(ScanLimit::budget);
         if limit.as_ref().is_some_and(RowLimit::is_exhausted) {
             return Ok(stream::empty().boxed());
         }
+
+        self.execute_ranges(self.split_ranges(row_range), limit)
+    }
+
+    fn execute_ranges(
+        &self,
+        mut ranges: impl Iterator<Item = Range<u64>> + Send + 'static,
+        limit: Option<RowLimit>,
+    ) -> VortexResult<BoxStream<'static, VortexResult<A>>> {
+        let concurrency = self.concurrency.splits_in_flight();
+        let handle = self.session.handle();
+        let ordered = self.ordered;
         let ctx = self.task_context();
-        let mut ranges = self.split_ranges(row_range);
         let first_mask = ranges
             .by_ref()
             .find_map(|range| selected_mask(&self.selection, &range));
@@ -313,32 +321,34 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 // rows from a limit as it is prepared, in split order.
                 let selection = self.selection.clone();
                 let map_fn = Arc::clone(map_fn);
+                let mut masks = iter::once(first_mask)
+                    .chain(ranges.filter_map(move |range| selected_mask(&selection, &range)));
                 let mut failed = false;
-                let tasks = iter::once(first_mask)
-                    .chain(ranges.filter_map(move |range| selected_mask(&selection, &range)))
-                    .map_while(move |row_mask| {
-                        if failed {
+                let tasks = iter::from_fn(move || {
+                    // Finding the next selected row can walk every remaining split.
+                    if failed || limit.as_ref().is_some_and(RowLimit::is_exhausted) {
+                        return None;
+                    }
+
+                    let mut row_mask = masks.next()?;
+                    if let Some(limit) = &limit {
+                        let mask = limit.limit(row_mask.mask().clone());
+                        // Another partition may have spent the shared budget during the search.
+                        if mask.all_false() {
                             return None;
                         }
 
-                        let row_mask = match &limit {
-                            Some(limit) if limit.is_exhausted() => return None,
-                            Some(limit) => RowMask::new(
-                                row_mask.row_range().start,
-                                limit.limit(row_mask.mask().clone()),
-                            ),
-                            None => row_mask,
-                        };
+                        row_mask = RowMask::new(row_mask.row_range().start, mask);
+                    }
 
-                        // An error ends the stream, so no later split needs a task.
-                        Some(match split_exec(&ctx, row_mask) {
-                            Ok(task) => map_split(task, &map_fn),
-                            Err(error) => {
-                                failed = true;
-                                future::ready(Err(error)).boxed()
-                            }
-                        })
-                    });
+                    Some(match split_exec(&ctx, row_mask) {
+                        Ok(task) => map_split(task, &map_fn),
+                        Err(error) => {
+                            failed = true;
+                            future::ready(Err(error)).boxed()
+                        }
+                    })
+                });
 
                 buffer(
                     prepare_tasks(handle.clone(), tasks).map(move |task| handle.spawn(task)),
@@ -547,9 +557,11 @@ mod tests {
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_buffer::Buffer;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
     use vortex_io::runtime::single::block_on;
+    use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 
     use super::SPLIT_PREPARE_BATCH;
     use super::SplitConcurrency;
@@ -557,6 +569,53 @@ mod tests {
     use super::prepare_tasks;
     use super::stop_on_error;
     use crate::scan::limit::RowLimit;
+    use crate::scan::scan_builder::ScanBuilder;
+    use crate::scan::split_by::SplitBy;
+    use crate::scan::test::TestLayoutReader;
+    use crate::scan::test::collect_scan_values;
+    use crate::scan::test::session_with_handle;
+
+    #[rstest]
+    #[case::limit(false)]
+    #[case::prepare_error(true)]
+    fn stops_before_searching_for_the_next_mask(#[case] fail_prepare: bool) -> VortexResult<()> {
+        block_on(|handle| async move {
+            let mut reader = TestLayoutReader::new(1_000_000);
+            let limit = if fail_prepare {
+                reader = reader.with_fail_prepare_at_row(0);
+                None
+            } else {
+                Some(RowLimit::new(1))
+            };
+
+            // The first two indices force natural splits. Only the first and last splits
+            // contain selected rows, so counting projections would miss the intervening work.
+            let indices = StrictSortedBuffer::try_new(Buffer::from_iter([0u64, 4_000, 999_999]))?;
+            let scan = ScanBuilder::new(session_with_handle(handle), Arc::new(reader))
+                .with_row_indices(indices)
+                .with_split_by(SplitBy::RowCount(10_000))
+                .prepare()?;
+
+            let visited = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&visited);
+            let ranges = scan.split_ranges(None).inspect(move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            });
+            let mut stream = scan.execute_ranges(ranges, limit)?;
+            let first = stream.next().await.expect("the first split selects rows");
+
+            if fail_prepare {
+                let err = first.expect_err("the first split fails during preparation");
+                assert!(err.to_string().contains("projection preparation failed"));
+            } else {
+                assert_eq!(collect_scan_values([first])?, [0]);
+            }
+            assert!(stream.next().await.is_none());
+            assert_eq!(visited.load(Ordering::Relaxed), 1);
+
+            Ok(())
+        })
+    }
 
     /// The single-thread runtime runs a CPU task only while it is driven, so a refill cannot run
     /// during a manual poll. A task that the poll prepared itself would show in `prepared`.
