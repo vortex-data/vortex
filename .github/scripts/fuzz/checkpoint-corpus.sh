@@ -54,9 +54,9 @@ for attempt in 1 2 3; do
   status=$?
   set -e
 
-  if [ "$status" -eq 0 ]; then exit 0 fi
-  if [ "$status" -ne 3 ]; then exit "$status" fi
-  if [ "$attempt" -eq 3 ]; then break fi
+  if [ "$status" -eq 0 ]; then exit 0; fi
+  if [ "$status" -ne 3 ]; then exit "$status"; fi
+  if [ "$attempt" -eq 3 ]; then break; fi
 
   echo "Corpus changed remotely"
   python3 scripts/s3-download.py \
