@@ -215,11 +215,16 @@ fn compact_and_detach_inner(
     let canonical = match array.execute::<Canonical>(ctx)? {
         // `MakeExactWithEmptyNulls` trims leading and trailing excess even on sliced views that
         // are already zero-copy-to-list, drops interior gaps, and empties elements under nulls.
-        Canonical::List(list_view) => list_view
-            .rebuild(ListViewRebuildMode::MakeExactWithEmptyNulls, ctx)?
-            .into_array(),
+        // Skip re-compacting on `AlreadyDefined` arrays (for example, after scattering row 0 into
+        // undefined slots) so views keep sharing their already-detached buffers without amplifying
+        // elements across null parent positions.
+        Canonical::List(list_view) if matches!(hidden_children, HiddenChildren::Filter) => {
+            list_view
+                .rebuild(ListViewRebuildMode::MakeExactWithEmptyNulls, ctx)?
+                .into_array()
+        }
         // `MapArray` stores its entries as a `ListView` slot; recursing below rebuilds it with
-        // `MakeExactWithEmptyNulls`.
+        // `MakeExactWithEmptyNulls` when filtering.
         Canonical::Map(map) => map.into_array(),
         Canonical::Struct(struct_array) if matches!(hidden_children, HiddenChildren::Filter) => {
             if let Some(detached) = detach_partially_valid_struct(&struct_array, ctx)? {
@@ -237,7 +242,10 @@ fn compact_and_detach_inner(
 
             fsl_array.into_array()
         }
-        other => other.compact(ctx)?.into_array(),
+        other if matches!(hidden_children, HiddenChildren::Filter) => {
+            other.compact(ctx)?.into_array()
+        }
+        other => other.into_array(),
     };
 
     let slots = canonical
@@ -332,8 +340,8 @@ fn detach_partially_valid_fsl(
 }
 
 /// Evaluates and detaches only `defined` positions of `child`, then scatters them back to
-/// `defined.len()` by filling undefined positions with the first valid value so the child's
-/// physical dtype (including `NonNullable`) is preserved.
+/// `defined.len()`. Undefined positions take `None` for nullable children and index `0` for
+/// non-nullable children so the child's physical dtype (including `NonNullable`) is preserved.
 fn compact_and_detach_defined(
     child: ArrayRef,
     defined: &Mask,
@@ -343,16 +351,27 @@ fn compact_and_detach_defined(
     let detached = compact_and_detach_inner(filtered, HiddenChildren::Filter, ctx)?;
 
     let mut next_valid = 0u64;
-    let indices = PrimitiveArray::from_iter((0..defined.len()).map(|i| {
-        if defined.value(i) {
-            let idx = next_valid;
-            next_valid += 1;
-            idx
-        } else {
-            0
-        }
-    }))
-    .into_array();
+    let indices = if child.dtype().is_nullable() {
+        PrimitiveArray::from_option_iter((0..defined.len()).map(|i| {
+            defined.value(i).then(|| {
+                let idx = next_valid;
+                next_valid += 1;
+                idx
+            })
+        }))
+        .into_array()
+    } else {
+        PrimitiveArray::from_iter((0..defined.len()).map(|i| {
+            if defined.value(i) {
+                let idx = next_valid;
+                next_valid += 1;
+                idx
+            } else {
+                0
+            }
+        }))
+        .into_array()
+    };
 
     let restored = detached.take(indices)?;
 
@@ -936,6 +955,120 @@ mod tests {
             .into_array();
         assert_eq!(detached.dtype(), expected.dtype());
         assert_arrays_eq!(detached, expected, &mut ctx);
+
+        Ok(())
+    }
+
+    #[test]
+    fn compact_and_detach_does_not_amplify_list_view_under_null_structs() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let num_slots = 100usize;
+        let list_len = 1_000u32;
+        let elements = PrimitiveArray::from_iter(0u32..list_len).into_array();
+        let mut offsets = vec![0u32; num_slots];
+        let mut sizes = vec![0u32; num_slots];
+        offsets[0] = 0;
+        sizes[0] = list_len;
+        let items = ListViewArray::try_new(
+            elements,
+            PrimitiveArray::from_iter(offsets).into_array(),
+            PrimitiveArray::from_iter(sizes).into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?
+        .into_array();
+
+        let validity =
+            Validity::Array(BoolArray::from_iter((0..num_slots).map(|i| i == 0)).into_array());
+        let structs =
+            StructArray::try_new(["items"].into(), vec![items], num_slots, validity)?.into_array();
+        let fsl = FixedSizeListArray::try_new(
+            structs,
+            u32::try_from(num_slots)?,
+            Validity::NonNullable,
+            1,
+        )?
+        .into_array();
+
+        let detached = compact_and_detach(fsl.clone(), &mut ctx)?;
+        let detached_items = detached
+            .as_::<FixedSizeList>()
+            .elements()
+            .as_::<vortex_array::arrays::Struct>()
+            .unmasked_field(0);
+        assert_eq!(
+            detached_items.as_::<ListView>().elements().len(),
+            list_len as usize
+        );
+        assert_arrays_eq!(detached, fsl, &mut ctx);
+
+        Ok(())
+    }
+
+    #[test]
+    fn constant_strategy_skips_lazy_cast_under_null_struct_in_fsl() -> VortexResult<()> {
+        let make_chunk = || -> VortexResult<ArrayRef> {
+            let lazy_field = PrimitiveArray::from_iter([1i64, 1000i64, 1i64, 1000i64])
+                .into_array()
+                .cast(DType::Primitive(PType::I8, NonNullable))?;
+            let struct_validity =
+                Validity::Array(BoolArray::from_iter([true, false, true, false]).into_array());
+            let structs = StructArray::try_new(["x"].into(), vec![lazy_field], 4, struct_validity)?
+                .into_array();
+            Ok(FixedSizeListArray::try_new(structs, 2, Validity::NonNullable, 2)?.into_array())
+        };
+
+        let chunk1 = make_chunk()?;
+        let chunk2 = make_chunk()?;
+        let dtype = chunk1.dtype().clone();
+        let input = ChunkedArray::try_new(vec![chunk1, chunk2], dtype)?.into_array();
+
+        let strategy = ConstantStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+        );
+
+        let result = block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            let segments = Arc::new(TestSegments::default());
+            let (ptr, eof) = SequenceId::root().split();
+
+            let layout = strategy
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    Arc::<TestSegments>::clone(&segments),
+                    input.to_array_stream().sequenced(ptr),
+                    eof,
+                    &session,
+                )
+                .await?;
+            assert!(layout.is::<Flat>());
+
+            let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+            let expr = root().bind(reader.dtype())?;
+            reader
+                .projection_evaluation(
+                    &(0..layout.row_count()),
+                    &expr,
+                    MaskFuture::new_true(usize::try_from(layout.row_count())?),
+                )?
+                .await
+        })?;
+
+        let expected_structs = StructArray::try_new(
+            ["x"].into(),
+            vec![PrimitiveArray::from_iter([1i8, 0, 1, 0, 1, 0, 1, 0]).into_array()],
+            8,
+            Validity::Array(
+                BoolArray::from_iter([true, false, true, false, true, false, true, false])
+                    .into_array(),
+            ),
+        )?
+        .into_array();
+        let expected = FixedSizeListArray::try_new(expected_structs, 2, Validity::NonNullable, 4)?
+            .into_array();
+        let mut ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(result, expected, &mut ctx);
 
         Ok(())
     }
