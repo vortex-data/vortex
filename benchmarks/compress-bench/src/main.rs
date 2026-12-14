@@ -61,6 +61,7 @@ use vortex_bench::setup_logging_and_tracing_with_format;
 use vortex_bench::statpopgen::StatPopGenBenchmark;
 use vortex_bench::v3;
 
+mod file_sizes;
 mod float_mult;
 
 /// The size record name of Parquet with Snappy, beside `parquet`, which is zstd level 3. Every
@@ -498,6 +499,7 @@ async fn size_only_records(
         let compact_size = vortex_compact_size(&input)
             .await
             .with_context(|| format!("compressing {bench_name} as compact Vortex"))?;
+        file_sizes::run(&input, bench_name).await?;
         records.push(v3::compression_size_record(
             v3_dataset,
             v3_variant,
