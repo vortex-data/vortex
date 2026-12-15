@@ -59,6 +59,7 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::builders::ArrayBuilder;
@@ -79,6 +80,7 @@ use crate::layouts::repartition::exact_size;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
@@ -190,10 +192,11 @@ impl LayoutStrategy for CdcRepartitionStrategy {
             let mut cutter = RollingCutter::new(&options);
             // Canonical slices accumulated since the previous emitted boundary.
             let mut pending: Vec<ArrayRef> = Vec::new();
+            let mut pending_defined = Vec::new();
             let mut reservations = Vec::new();
 
             while let Some(chunk) = stream.as_mut().next().await {
-                let (sequence_id, chunk) = chunk?;
+                let (sequence_id, chunk, defined) = chunk?.into_parts();
                 let mut sequence_pointer = sequence_id.descend();
 
                 let canonical = chunk.execute::<Canonical>(&mut exec_ctx)?;
@@ -203,9 +206,12 @@ impl LayoutStrategy for CdcRepartitionStrategy {
                 let mut start = 0;
                 for cut in cuts {
                     pending.push(canonical.slice(start..cut)?);
+                    pending_defined.push(defined.slice(start..cut));
                     start = cut;
                     let block = take_block(&mut pending, &dtype_clone, &mut exec_ctx)?;
-                    yield (sequence_pointer.advance(), block);
+                    let block_defined = Definedness::concat(pending_defined.iter())?;
+                    pending_defined.clear();
+                    yield SequentialChunk::try_new(sequence_pointer.advance(), block, block_defined)?;
                     drop(std::mem::take(&mut reservations));
                 }
                 if start < canonical.len() {
@@ -213,12 +219,15 @@ impl LayoutStrategy for CdcRepartitionStrategy {
                     // Keep retained tails in the file size estimate while awaiting more input.
                     let size = exact_size(&tail, &mut exec_ctx)?;
                     reservations.push(backpressure.reserve_pending(size));
+                    pending_defined.push(defined.slice(start..canonical.len()));
                     pending.push(tail);
                 }
 
                 if stream.as_mut().peek().await.is_none() && !pending.is_empty() {
                     let block = take_block(&mut pending, &dtype_clone, &mut exec_ctx)?;
-                    yield (sequence_pointer.advance(), block);
+                    let block_defined = Definedness::concat(pending_defined.iter())?;
+                    pending_defined.clear();
+                    yield SequentialChunk::try_new(sequence_pointer.advance(), block, block_defined)?;
                     drop(std::mem::take(&mut reservations));
                 }
             }
