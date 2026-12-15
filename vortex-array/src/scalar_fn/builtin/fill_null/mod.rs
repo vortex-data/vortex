@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Replaces null rows with a non-null scalar.
+//! Replaces null rows with the same rows of a fill value.
 //!
-//! This module checks dtype compatibility and dispatches replacement to encoding-specific kernels.
+//! This module checks dtype compatibility and dispatches a scalar fill to encoding-specific
+//! kernels. A fill that does not execute to a constant is copied row by row.
 
 mod kernel;
 
@@ -12,12 +13,12 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
+use vortex_mask::AllOr;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::AnyColumnar;
 use crate::ArrayRef;
-use crate::Canonical;
 use crate::CanonicalView;
 use crate::ColumnarView;
 use crate::ExecutionCtx;
@@ -30,6 +31,8 @@ use crate::arrays::FixedSizeBinary;
 use crate::arrays::Primitive;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::VarBinView;
+use crate::builders::builder_with_capacity_in;
+use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::kernel::SupportsFn;
 use crate::optimizer::ArrayOptimizer;
@@ -164,16 +167,7 @@ impl ScalarFnVTable for FillNull {
         };
 
         let Some(fill_scalar) = fill_value.as_constant() else {
-            // Slicing a constant fill to an empty range yields an empty canonical array rather
-            // than a constant. An empty input has no nulls to fill, so there is nothing to do.
-            vortex_ensure!(
-                input.is_empty(),
-                "fill_null fill_value must be a constant/scalar"
-            );
-            let dtype = input
-                .dtype()
-                .with_nullability(fill_value.dtype().nullability());
-            return Ok(Canonical::empty(&dtype).into_array());
+            return fill_null_array(&input, &fill_value, ctx);
         };
 
         // Filling nulls with null changes nothing.
@@ -295,6 +289,46 @@ fn contains_unsupported_dtype(dtype: &DType) -> bool {
         | DType::Binary(_)
         | DType::FixedSizeBinary(..) => false,
     }
+}
+
+/// Fills the null rows of a nullable `input` with the same rows of a non-constant `fill`.
+///
+/// The encoding-specific kernels only take a scalar fill, so this copies the valid runs of `input`
+/// and the rows of `fill` between them into a builder, which every supported dtype has.
+fn fill_null_array(
+    input: &ArrayRef,
+    fill: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let dtype = FillNull::output_dtype(input.dtype(), fill.dtype())?;
+    if !FillNull::supports_dtype(&dtype) {
+        vortex_bail!("fill_null is not supported for {} arrays", dtype);
+    }
+    let len = input.len();
+    let valid = input.validity()?.execute_mask(len, ctx)?;
+    let valid_runs = match valid.slices() {
+        AllOr::All => return input.cast(dtype),
+        AllOr::None => return fill.cast(dtype),
+        AllOr::Some(valid_runs) => valid_runs,
+    };
+
+    // `append_to_builder` requires the builder's exact dtype, which is the nullable input's.
+    let fill = fill.cast(input.dtype().clone())?;
+    let mut builder = builder_with_capacity_in(input.dtype(), len, ctx.allocator());
+    for &(start, end) in valid_runs {
+        if builder.len() < start {
+            fill.slice(builder.len()..start)?
+                .append_to_builder(builder.as_mut(), ctx)?;
+        }
+        input
+            .slice(start..end)?
+            .append_to_builder(builder.as_mut(), ctx)?;
+    }
+    if builder.len() < len {
+        fill.slice(builder.len()..len)?
+            .append_to_builder(builder.as_mut(), ctx)?;
+    }
+    builder.finish().cast(dtype)
 }
 
 /// Fill nulls on a canonical array by directly dispatching to the appropriate kernel.

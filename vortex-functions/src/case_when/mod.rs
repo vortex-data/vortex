@@ -307,8 +307,8 @@ impl ScalarFnVTable for CaseWhen {
         //   CASE WHEN is_null(x)     THEN c ELSE x END  ==>  fill_null(x, c)
         //   CASE WHEN is_not_null(x) THEN x ELSE c END  ==>  fill_null(x, c)
         //
-        // The fill `c` must be a constant: `fill_null`'s kernel reads the fill value via
-        // `as_constant()`, so a non-constant fill would produce an unexecutable node.
+        // The fill `c` must be a constant: only a scalar fill reaches `fill_null`'s
+        // encoding-specific kernels, and an array fill is copied row by row instead.
         if options.num_when_then_pairs != 1 || !options.has_else {
             return Ok(None);
         }

@@ -17,6 +17,7 @@ use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::scalar_fn::ExactScalarFn;
 use vortex_array::assert_arrays_eq;
@@ -183,9 +184,9 @@ fn evaluate_lazy_fill_preserves_chunked_input() -> VortexResult<()> {
 }
 
 #[test]
-fn non_constant_fill_declines_and_errors() -> VortexResult<()> {
+fn non_constant_fill_declines_kernels() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let varying = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
+    let varying = PrimitiveArray::from_iter([4i32, 5, 6]).into_array();
 
     let constant_input = ConstantArray::new(Scalar::null_native::<i32>(), 3).into_array();
     let constant_parent = FillNull::try_new(constant_input.clone(), varying.clone())?.into_array();
@@ -211,11 +212,61 @@ fn non_constant_fill_declines_and_errors() -> VortexResult<()> {
     )?;
     assert!(executed.is_none());
 
-    let err = primitive_parent.execute::<ArrayRef>(&mut ctx).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("fill_null fill_value must be a constant/scalar")
+    assert_arrays_eq!(
+        primitive_parent,
+        PrimitiveArray::from_iter([1i32, 5, 3]),
+        &mut ctx
     );
+    Ok(())
+}
+
+/// A fill that is not a literal takes the same row of the fill wherever the input is null.
+#[rstest]
+#[case::primitive(
+    PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), None]).into_array(),
+    PrimitiveArray::from_option_iter([Some(7i32), Some(8), None, None]).into_array(),
+    PrimitiveArray::from_option_iter([Some(1i32), Some(8), Some(3), None]).into_array(),
+)]
+#[case::utf8(
+    VarBinViewArray::from_iter_nullable_str([Some("a"), None, Some("c"), None]).into_array(),
+    VarBinViewArray::from_iter_nullable_str([Some("x"), Some("y"), None, None]).into_array(),
+    VarBinViewArray::from_iter_nullable_str([Some("a"), Some("y"), Some("c"), None]).into_array(),
+)]
+fn column_fill(
+    #[case] input: ArrayRef,
+    #[case] fill: ArrayRef,
+    #[case] expected: ArrayRef,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let data = StructArray::from_fields(&[("input", input), ("fill", fill)])?.into_array();
+
+    let result = data.apply(&fill_null(
+        get_item("input", root()),
+        get_item("fill", root()),
+    ))?;
+
+    assert_arrays_eq!(result, expected, &mut ctx);
+    Ok(())
+}
+
+/// A nullable input without nulls is returned whatever the fill, and a non-nullable fill makes
+/// the result non-nullable.
+#[test]
+fn nullable_constant_input_with_column_fill() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let data = StructArray::from_fields(&[(
+        "fill",
+        BoolArray::from_iter([false, true, false]).into_array(),
+    )])?
+    .into_array();
+
+    let result = data.apply(&fill_null(
+        lit(Scalar::bool(true, Nullability::Nullable)),
+        get_item("fill", root()),
+    ))?;
+
+    assert_eq!(result.dtype(), &DType::Bool(Nullability::NonNullable));
+    assert_arrays_eq!(result, BoolArray::from_iter([true, true, true]), &mut ctx);
     Ok(())
 }
 
