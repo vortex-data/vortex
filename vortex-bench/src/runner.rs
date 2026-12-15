@@ -328,6 +328,9 @@ impl SqlBenchmarkRunner {
                             )
                         });
 
+                        let explain_query = format!("EXPLAIN ANALYZE {query}");
+                        let (_, result) = execute(&mut ctx, query_idx, format, &explain_query)?;
+                        println!("Plan Q{query_idx} [{format}]\n{}", result.display());
                         progress_bar.inc(1);
                     }
                 }
@@ -417,6 +420,9 @@ impl SqlBenchmarkRunner {
                         let row_count = row_count.expect("iterations must be > 0");
                         self.record_query(query_idx, format, runs, row_count);
 
+                        let explain_query = format!("EXPLAIN ANALYZE {query}");
+                        let (_, result) = execute(query_idx, &ctx, &explain_query).await?;
+                        println!("Plan Q{query_idx} [{format}]\n{}", result.display());
                         progress_bar.inc(1);
                     }
                 }
