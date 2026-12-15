@@ -609,7 +609,8 @@ mod tests {
     fn test_zip_reports_failing_lazy_condition_validity() -> VortexResult<()> {
         let null_to_non_nullable = BoolArray::from_iter([Some(true), None])
             .into_array()
-            .cast(DType::Bool(Nullability::NonNullable))?;
+            .cast(DType::Bool(Nullability::NonNullable))?
+            .assert_not_null()?;
         let condition = BoolArray::from_iter([true, true])
             .into_array()
             .mask(null_to_non_nullable)?;
@@ -691,7 +692,8 @@ mod tests {
         let validity = Validity::Array(BoolArray::from_iter([false]).into_array());
         let failing_cast = PrimitiveArray::new(buffer![0i32], validity)
             .into_array()
-            .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?;
+            .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?
+            .assert_not_null()?;
         let all_true = ConstantArray::new(true, 1).into_array();
         let all_false = ConstantArray::new(false, 1).into_array();
         let mask = all_true.zip(all_false, all_true.clone())?;
