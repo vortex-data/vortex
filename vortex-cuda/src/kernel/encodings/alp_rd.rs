@@ -20,6 +20,9 @@ use vortex::encodings::alp::ALPRD;
 use vortex::encodings::alp::ALPRDArray;
 use vortex::encodings::alp::ALPRDArrayExt;
 use vortex::encodings::alp::ALPRDArraySlotsExt;
+use vortex::encodings::fastlanes::BitPacked;
+use vortex::encodings::fastlanes::BitPackedArrayExt;
+use vortex::encodings::fastlanes::BitWidthsView;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
@@ -188,15 +191,18 @@ where
     drop(device_patches);
     drop(device_validity);
 
-    let invalid_code = ctx
-        .stream()
-        .clone_dtoh(&invalid_code)
-        .map_err(|e| vortex_err!("Failed to copy the ALP-RD invalid code flag to the host: {e}"))?;
-    // With every row null, no code can be invalid.
-    vortex_ensure!(
-        invalid_code[0] == 0 || matches!(validity, Validity::AllInvalid),
-        "ALP-RD left-parts code in a valid row is not in the {dictionary_len}-entry dictionary"
-    );
+    // Avoid synchronizing the stream when no valid row can have an out-of-range code.
+    if !matches!(validity, Validity::AllInvalid)
+        && !codes_fit_dictionary(array.left_parts(), dictionary_len)
+    {
+        let invalid_code = ctx.stream().clone_dtoh(&invalid_code).map_err(|e| {
+            vortex_err!("Failed to copy the ALP-RD invalid code flag to the host: {e}")
+        })?;
+        vortex_ensure!(
+            invalid_code[0] == 0,
+            "ALP-RD left-parts code in a valid row is not in the {dictionary_len}-entry dictionary"
+        );
+    }
 
     // The kernel writes the float bits, so the buffer is read back as floats of `float_ptype`.
     let output_buf = CudaDeviceBuffer::new(output_slice)?;
@@ -207,6 +213,21 @@ where
         float_ptype,
         validity,
     )))
+}
+
+fn codes_fit_dictionary(codes: &ArrayRef, dictionary_len: u32) -> bool {
+    let Some(packed) = codes.as_opt::<BitPacked>() else {
+        return false;
+    };
+    let BitWidthsView::Global(width) = packed.bit_widths() else {
+        return false;
+    };
+    // BitPacked exceptions can exceed the packed width. ALP-RD's own exceptions
+    // replace dictionary lookups after decoding, not the codes themselves.
+    packed.patches().is_none()
+        && 1u32
+            .checked_shl(u32::from(width))
+            .is_some_and(|n| n <= dictionary_len)
 }
 
 #[cfg(test)]

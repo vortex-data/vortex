@@ -13,7 +13,10 @@ use vortex::array::arrays::slice::SliceKernel;
 use vortex::array::assert_arrays_eq;
 use vortex::array::patches::Patches;
 use vortex::buffer::Buffer;
+use vortex::buffer::buffer;
 use vortex::compressor::BtrBlocksCompressorBuilder;
+use vortex::dtype::DType;
+use vortex::dtype::Nullability;
 use vortex::encodings::alp::ALPRD;
 use vortex::encodings::alp::ALPRDArrayExt;
 use vortex::encodings::alp::RDEncoder;
@@ -337,6 +340,33 @@ fn with_code_outside_the_dictionary(
         encoded.right_bit_width(),
         encoded.left_parts_patches(),
     )
+}
+
+#[rstest]
+#[case::patched(1)]
+#[case::wide(2)]
+#[crate::test]
+async fn test_cuda_alp_rd_rejects_bad_packed_code(#[case] width: u8) -> VortexResult<()> {
+    let mut cuda = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+    let codes = BitPacked::encode(
+        &buffer![0u16, 1, 2].into_array(),
+        width,
+        &mut SESSION.create_execution_ctx(),
+    )?;
+    assert_eq!(codes.patches().is_some(), width == 1);
+    let array = ALPRD::try_new(
+        DType::Primitive(PType::F32, Nullability::NonNullable),
+        codes.into_array(),
+        buffer![0u16, 1],
+        buffer![0u32, 0, 0].into_array(),
+        16,
+        None,
+    )?;
+    let err = decode_on_gpu(array.into_array(), &mut cuda)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not in the 2-entry dictionary"));
+    Ok(())
 }
 
 /// Like the CPU decoder, the kernel accepts a code outside the dictionary only in a null row. The
