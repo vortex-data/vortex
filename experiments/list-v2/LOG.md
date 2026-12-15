@@ -1502,6 +1502,55 @@ Also in that commit: the golden file of the list layout's metadata bytes
 and which this branch had left failing, is replaced by one that scans a list layout with and
 without a filter.
 
+### Correctness on the E29 tree
+
+`VORTEX_BENCH_CHECKSUM=1`, V1 against V2, NVMe, the three suites (139 queries): every row
+count equal, 128 hashes equal. The 11 that differ are the nine `LIMIT 10` shapes (no `ORDER
+BY`) and the two sums of doubles over an unnest (`structs` 31, `events` 43), whose last bits
+follow the order of the batches: V1 gives two different hashes for `structs` 31 in three runs
+of its own.
+
+## E31: where a small chunk's time goes, and a floor under the rows of a chunk
+
+Four chunks to a slot (E29) puts PolarSignals' last S3 queries ahead of V1 and costs filtered
+scans of heavy rows 5-20% on NVMe. Profiles of `structs` shape 30 (unnest under a 10% filter)
+at 4M and at 1M values a chunk, 20 iterations, `perf` at 1999 Hz:
+
+- 187 ms against 226 ms, and 25% more CPU. No one function: array trees deserialized from
+  their segments once per chunk (`SerializedArrayView::decode`, the stats sets with them),
+  slices, the projection compiled, requests submitted. Zeroed allocations double (3.7% to
+  6.0% of a larger total). A chunk's fixed cost is by segment touched, and a table of structs
+  in lists touches many. Nothing to fix in the list source; two to a slot stays.
+- Decoding the offsets is 19% of the query at either size: they are RLE over delta over 4-bit
+  packing, decoded whole for the span of a chunk's selected lists, because a delta cannot be
+  decoded sparsely. V1 pays the same.
+
+The same profile of StatPopGen q07 (`SELECT *` of one variant) found a real one:
+
+- The scan cut 64-row chunks, the floor E9 set without measuring it: `SELECT *` of that table
+  reads over 32,000 values a row. Pruning keeps one 8,192-row zone, so 128 chunks each
+  compiled the projection, announced its segments (27% of the query's CPU was creating and
+  dropping those requests) and set up the filter, to find one row.
+- 3% of its CPU was this branch's experiment knobs calling `getenv` in `ListPack::compile`.
+
+| StatPopGen, NVMe, 15 iterations, to V1 (min, median) | 64 rows    | 512 rows   | 4,096 rows |
+| ---------------------------------------------------- | ---------- | ---------- | ---------- |
+| q07 one variant                                      | 1.01, 1.03 | 0.95, 0.93 | 0.95, 0.93 |
+| q08 a 700 bp window                                  | 1.03, 1.03 | 0.96, 0.94 | 0.95, 0.94 |
+| q10 no pushed filter                                 | 1.06, 1.00 | 1.05, 1.03 | 1.04, 0.93 |
+
+Change (`8e951023f`): `MIN_ROWS_PER_CHUNK` is 512. No other table of the three suites is cut
+that small (listbench `long` is cut at 512 rows, PolarSignals at 4,096), so nothing else
+moves. The cost of a chunk is by column and the cut is by value, so a floor in rows is what
+keeps the two apart; 512 and 4,096 measure the same, and 512 keeps an unfiltered chunk of
+such rows nearest its 2M values.
+
+Removed in the same commit, as settled: the predicate read-ahead (E24/E25; opt-in, and the
+engine owners' call: `git show 02f9c19dc:vortex-scan/src/execution/prune.rs` has it),
+projection pieces as planners (E7), the output-row, chunk-budget and list-announce knobs, and
+the read-ahead counters. `prune.rs`, `projection.rs` and the DataFusion source are upstream's
+again. The three knobs left on a per-chunk path are read once.
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
@@ -1515,7 +1564,7 @@ Kept up to date so the search is auditable. "Measured" names the experiment.
 | Shredded + the average list length as a guess | Superseded, E10-E14: right for even lists read densely, misses 82% of segments on heavy-tailed lists, nothing for scattered rows. |
 | **Shredded + sparse element index in the layout metadata** | **Current**, E15: one round at every depth, no misses; footer +2.6% (StatPopGen) to +18% (events). |
 | Index in a segment of its own instead of the footer | Open. Costs a round unless it is in the file's tail read. Only worth it if the footer bytes are the problem (E25 measures how coarse the index can be). |
-| Index derived from the offsets' zone maps (min and max per zone are element bounds) | Open, no format change. Granularity is list rows, not elements (a zone of long lists spans many chunks), and the zone table is a segment: a round at scan start. |
+| Index derived from the offsets' zone maps (min and max per zone are element bounds) | Rejected on reasoning, though it needs no format change. Its granularity is list rows: a zone of 8,192 StatPopGen lists is 26M elements, 400 anchors' worth, so one variant would read 26 MB of genotypes. And the zone table is a segment: a round at scan start. |
 | Chunk-local lists (every row chunk holds its own offsets and elements) | Not built. The same row-to-element map, paid for with a layout node per chunk and per field (about 30 B each) instead of 5 B an anchor, and with compression windows cut at row chunks. |
 | Lengths instead of offsets (ORC, ListView) | Not built. Needs a prefix sum to find anything, so it needs the same index, and offsets already compress as deltas. |
 | Repetition and definition levels (Parquet, Lance) | Rejected on research: a leaf then needs no separate offsets read, which the index already gives in one round, and assembling from levels costs more CPU than offsets. |
@@ -1537,19 +1586,19 @@ footer so that it costs no read.
 | Offsets first when the read is heavy | Rejected, E27: PolarSignals' heavy queries gain on S3 by an accident of file layout, StatPopGen loses 15-35%. |
 | The average list length as a guess when there is no index | Deleted, E27: no file lacks the index. |
 | Narrowing every run of a scattered selection | Rejected, E18. |
-| Decode the superset and slice it, with no second scan of the elements | Not built: simpler source, but decodes every row between anchors for a scattered selection. |
+| Decode the superset and slice it, with no second scan of the elements | Rejected on reasoning: a file without an index still needs offsets-then-elements, so this would be a second path beside it. As built, the index only changes when the bytes are asked for; the lists are assembled the same way with or without it. |
 
 ### Scan engine (not list-specific, but the gaps were here)
 
 | Option | Status |
 | ------ | ------ |
-| Chunks sized by leaf values, not rows | Kept, E9: 2M values a chunk. |
+| Chunks sized by leaf values, not rows | Kept, E9: 2M values a chunk, and 512 rows or more (E31). |
 | 2M-value chunks with twice the slots | Best everywhere (E24), but the slots are the shared budget of every scan, and 2M with the budget unchanged loses on S3 (E25). |
 | **Chunks of heavy rows two to a slot** | **Current**, E29: the same in flight as 4M-value chunks, the budget untouched, light rows unchanged. |
 | A list's read-ahead announced by the filter | Removed, E28: every filtered shape on S3 gains 15-20%. |
 | Withdrawing a filter's unneeded announcements | Kept, E24: on default IO it is worth 8-10% on single rows on both storages and on sparse filters on S3. |
 | Projection pieces as parallel planners | Rejected, E7: nested spawns run inline. |
-| Reading close-together predicates with the zone maps | Opt-in experiment, E24/E25: PolarSignals on S3 0.85 to 0.72. Breaks the engine's read-only-what-pruning-keeps invariant, so it is the engine owners' call. |
+| Reading close-together predicates with the zone maps | Measured, E24/E25, and removed (E31): PolarSignals on S3 0.85 to 0.72. Breaks the engine's read-only-what-pruning-keeps invariant, so it is the engine owners' call. |
 | Offsets kept in their stored type | Kept, E24: four passes over every offsets buffer became two. |
 | Partition grid, morsel rows, LIMIT pushdown, lengths from offsets | Kept, E4-E6, E13. |
 
