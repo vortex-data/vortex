@@ -99,9 +99,12 @@ struct ZoneTable {
     builders: Vec<Box<dyn ArrayBuilder>>,
     /// Completed batches share zone boundaries. Drop all-null columns only at end of stream.
     batches: Vec<Vec<ArrayRef>>,
+    /// One flag per aggregate, set once any zone has a non-null partial.
     has_value: Vec<bool>,
     /// Reuse the row of partials when checking whether the next zone fits.
     row: Vec<Scalar>,
+    /// Estimated buffer slots used by the current batch, or None when the table
+    /// has no Variant values or the layout cannot split the table into chunks.
     variant_slots: Option<usize>,
     /// The zone that is still receiving rows, with one accumulator for each aggregate.
     open: Vec<AccumulatorRef>,
