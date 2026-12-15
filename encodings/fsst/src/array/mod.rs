@@ -977,6 +977,7 @@ mod test {
     use rstest::rstest;
     use vortex_array::ArrayDeserialization;
     use vortex_array::ArrayPlugin;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::VarBinViewArray;
@@ -992,7 +993,6 @@ mod test {
     use vortex_buffer::Alignment;
     use vortex_buffer::Buffer;
     use vortex_buffer::ByteBuffer;
-    use vortex_buffer::ByteBufferMut;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
     use vortex_error::vortex_err;
@@ -1181,78 +1181,37 @@ mod test {
 
     /// The symbols buffer alignment and byte length come from untrusted wire metadata and must be
     /// checked before the buffer is reinterpreted as [`Symbol`]s.
-    #[test]
-    fn deserialize_rejects_invalid_symbols_buffer() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let compressor = Compressor::rebuild_from([Symbol::from_slice(b"abc00000")], [3]);
-        let input = VarBinViewArray::from_iter_str(["abcabcab", "defghijk"]).into_array();
-        let fsst_array = fsst_compress(&input, &compressor, &mut ctx)?;
-        let metadata = FSSTMetadata {
-            uncompressed_lengths_ptype: fsst_array
-                .uncompressed_lengths()
-                .dtype()
-                .as_ptype()
-                .into(),
-            codes_offsets_ptype: fsst_array.codes_offsets().dtype().as_ptype().into(),
-        }
-        .encode_to_vec();
-        let children = [
-            fsst_array.uncompressed_lengths().clone(),
-            fsst_array.codes_offsets().clone(),
-        ];
-
-        // Under-aligned symbols buffer.
-        let symbol_size = size_of::<Symbol>();
-        let mut bytes =
-            ByteBufferMut::with_capacity_aligned(symbol_size + 1, Alignment::of::<Symbol>());
-        bytes.push(0);
-        bytes.extend_from_slice(FSST::buffer(fsst_array.as_view(), 0).as_host().as_ref());
-        let underaligned = bytes.freeze().slice_unaligned(1..symbol_size + 1);
-        assert!(!underaligned.is_aligned(Alignment::of::<Symbol>()));
-
-        let underaligned_buffers = [
-            BufferHandle::new_host(underaligned),
-            FSST::buffer(fsst_array.as_view(), 1),
-            fsst_array.codes_bytes_handle().clone(),
-        ];
+    #[rstest]
+    #[case::underaligned(
+        ByteBuffer::copy_from_aligned([0u8; 9], Alignment::of::<Symbol>()).slice_unaligned(1..9),
+        "must be aligned to 8",
+    )]
+    #[case::truncated(
+        ByteBuffer::copy_from_aligned([0u8; 5], Alignment::of::<Symbol>()),
+        "must be a multiple of 8",
+    )]
+    fn deserialize_rejects_invalid_symbols_buffer(
+        #[case] symbols: ByteBuffer,
+        #[case] expected_error: &str,
+    ) -> VortexResult<()> {
+        let empty = BufferHandle::new_host(ByteBuffer::empty());
+        let buffers = [BufferHandle::new_host(symbols), empty.clone(), empty];
+        let children: [ArrayRef; 0] = [];
         let Err(error) = ArrayPlugin::deserialize(
             &FSST,
             ArrayDeserialization::new(
-                vortex_array::ArrayVTable::id(&FSST),
+                ArrayPlugin::id(&FSST),
                 &DType::Utf8(Nullability::NonNullable),
-                2,
-                &metadata,
-                &underaligned_buffers,
+                0,
+                &[],
+                &buffers,
                 &children,
             ),
             &SESSION,
         ) else {
-            vortex_bail!("expected FSST::deserialize to reject underaligned symbols buffer");
+            vortex_bail!("expected FSST::deserialize to reject invalid symbols buffer");
         };
-        assert!(error.to_string().contains("must be aligned to 8"), "{error}");
-
-        // Properly aligned symbols buffer whose byte length is not a multiple of `Symbol` size.
-        let truncated = ByteBuffer::copy_from_aligned([0u8; 5], Alignment::of::<Symbol>());
-        let truncated_buffers = [
-            BufferHandle::new_host(truncated),
-            FSST::buffer(fsst_array.as_view(), 1),
-            fsst_array.codes_bytes_handle().clone(),
-        ];
-        let Err(error) = ArrayPlugin::deserialize(
-            &FSST,
-            ArrayDeserialization::new(
-                vortex_array::ArrayVTable::id(&FSST),
-                &DType::Utf8(Nullability::NonNullable),
-                2,
-                &metadata,
-                &truncated_buffers,
-                &children,
-            ),
-            &SESSION,
-        ) else {
-            vortex_bail!("expected FSST::deserialize to reject truncated symbols buffer");
-        };
-        assert!(error.to_string().contains("must be a multiple of 8"), "{error}");
+        assert!(error.to_string().contains(expected_error), "{error}");
         Ok(())
     }
 

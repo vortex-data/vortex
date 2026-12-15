@@ -166,14 +166,9 @@ pub fn deserialize_null_views() -> VortexResult<()> {
 /// buffer is reinterpreted as [`BinaryView`]s.
 #[test]
 pub fn deserialize_rejects_underaligned_views() -> VortexResult<()> {
-    let views = Buffer::<BinaryView>::copy_from([BinaryView::new_inlined(b"abc")]);
-    let mut bytes = ByteBufferMut::with_capacity_aligned(17, Alignment::of::<BinaryView>());
-    bytes.push(0);
-    bytes.extend_from_slice(views.into_byte_buffer().as_ref());
-    let underaligned = bytes.freeze().slice_unaligned(1..17);
-    assert!(!underaligned.is_aligned(Alignment::of::<BinaryView>()));
-
-    let buffers = [BufferHandle::new_host(underaligned)];
+    let views = ByteBuffer::copy_from_aligned([0u8; 17], Alignment::of::<BinaryView>())
+        .slice_unaligned(1..17);
+    let buffers = [BufferHandle::new_host(views)];
     let children: [ArrayRef; 0] = [];
     let Err(error) = VarBinView.deserialize(
         ArrayDeserialization::new(
