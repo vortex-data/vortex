@@ -48,6 +48,7 @@ use vortex_expr::lit;
 use vortex_expr::mask;
 use vortex_expr::root;
 use vortex_functions::variant_shred::FixedShredding;
+use vortex_functions::variant_shred::Reshred;
 use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_io::Backpressure;
@@ -426,7 +427,7 @@ async fn sample_releases_input_sequence_ids_before_polling_and_replay() -> Vorte
     );
     let mut replay = SamplingStream::new(input);
     let sample = sample_prefix(
-        &FixedShredding::new(DType::Primitive(PType::I32, Nullability::Nullable)),
+        false,
         (chunk.clone(), first_defined, chunk),
         10,
         &mut replay,
@@ -679,6 +680,25 @@ fn alternating_completeness_writes_separate_runs() -> VortexResult<()> {
             .data()
             .to_string()
             .contains("complete=false")
+    );
+    Ok(())
+}
+
+#[test]
+fn requested_reshredding_fails_without_a_kernel() -> VortexResult<()> {
+    let core = ConstantArray::new(Scalar::variant(Scalar::from(7i32)), 2).into_array();
+    let typed = PrimitiveArray::from_option_iter([Some(7i32), Some(7)]).into_array();
+    let policy = Reshred(FixedShredding::new(typed.dtype().clone()));
+    let input = VariantArray::try_new(core, Some(typed))?.into_array();
+    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+    let strategy = VariantStrategy::new(Arc::clone(&flat), flat).with_shredding(Arc::new(policy));
+
+    let err = write_and_reload(input, &strategy)
+        .map(|_| ())
+        .expect_err("the writer must surface a missing reshredding kernel");
+    assert!(
+        err.to_string().contains("has no kernel to reshred it"),
+        "{err}"
     );
     Ok(())
 }

@@ -10,6 +10,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 
 pub use policy::FixedShredding;
+pub use policy::Reshred;
 pub use policy::VariantShreddingPolicy;
 use prost::Message;
 use vortex_array::ArrayId;
@@ -97,8 +98,7 @@ impl VariantShred {
         Ok(variant)
     }
 
-    /// Checks for a registered kernel on raw core storage or a canonical shredded Variant.
-    /// A canonical kernel may still decline a particular underlying storage encoding.
+    /// Returns whether `core` can be shredded by a kernel registered in `session`.
     pub fn can_shred(core: &ArrayRef, session: &VortexSession) -> bool {
         let current = unwrap_masked(core);
         session

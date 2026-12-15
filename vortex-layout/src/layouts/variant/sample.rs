@@ -16,7 +16,6 @@ use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_error::VortexResult;
 use vortex_functions::variant_shred::VariantShred;
-use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_io::Backpressure;
 use vortex_io::BackpressureReservation;
 
@@ -68,21 +67,15 @@ pub(super) fn sample_rows(
 }
 
 /// Both lookahead and replay must apply the policy to the same set of chunks.
-pub(super) fn eligible(
-    policy: &dyn VariantShreddingPolicy,
-    variant: &VariantArray,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<bool> {
-    if variant.shredded().is_some() {
-        policy.can_reshred(variant, ctx)
-    } else {
-        Ok(VariantShred::can_shred(variant.core_storage(), ctx.session()))
-    }
+pub(super) fn eligible(variant: &VariantArray, reshred: bool, ctx: &ExecutionCtx) -> bool {
+    reshred
+        || (variant.shredded().is_none()
+            && VariantShred::can_shred(variant.core_storage(), ctx.session()))
 }
 
 /// Extend a short sample while retaining the original chunks and masks for replay.
 pub(super) async fn sample_prefix(
-    policy: &dyn VariantShreddingPolicy,
+    reshred: bool,
     first: (ArrayRef, Definedness, ArrayRef),
     rows: usize,
     input: &mut SamplingStream,
@@ -107,7 +100,7 @@ pub(super) async fn sample_prefix(
         if !chunk.is_empty() {
             let variant = chunk.clone().execute::<VariantArray>(ctx)?;
             let variant = VariantShred::resolve_storage(variant, ctx)?;
-            if eligible(policy, &variant, ctx)? {
+            if eligible(&variant, reshred, ctx) {
                 let visible = sample_rows(&chunk, &defined, remaining)?;
                 remaining -= visible.len();
                 if !visible.is_empty() {

@@ -251,7 +251,7 @@ fn unshred_storage<T: ParquetVariantArrayExt>(
 
 /// Stop before canonicalization hides constant, masked, and chunked storage behind a Variant
 /// wrapper.
-pub(crate) struct ParquetVariantExportable;
+struct ParquetVariantExportable;
 
 impl Matcher for ParquetVariantExportable {
     type Match<'a> = &'a ArrayRef;
@@ -273,18 +273,24 @@ fn is_non_empty_chunked(array: &ArrayRef) -> bool {
         .is_some_and(|chunked| chunked.nchunks() > 0)
 }
 
-/// Executes the Variant `array` down to one Parquet Variant storage array, attaching
+/// Executes the Variant `input` down to one Parquet Variant storage array, attaching
 /// `typed_value` as its shredded child.
 pub(crate) fn prepare_variant_for_export_with_mode(
-    array: ArrayRef,
+    input: ArrayRef,
     typed_value: Option<ArrayRef>,
     mode: PrepareMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let array = array.execute_until::<ParquetVariantExportable>(ctx)?;
+    let array = input.clone().execute_until::<ParquetVariantExportable>(ctx)?;
 
     if let Some(variant) = array.as_opt::<Variant>() {
         let core = variant.core_storage().clone();
+        // A storage encoding can canonicalize to a Variant over itself.
+        vortex_ensure!(
+            !ArrayRef::ptr_eq(&input, &core),
+            "cannot export Variant with {} core storage to Arrow",
+            core.encoding_id()
+        );
         let Some(shredded) = variant.shredded() else {
             return prepare_variant_for_export_with_mode(core, typed_value, mode, ctx);
         };

@@ -167,7 +167,7 @@ impl WriteStrategyBuilder {
 
     /// Chooses typed fields for Variant columns when the write edition permits the Variant layout.
     /// By default the writer preserves the shredding supplied by the input. A policy can opt
-    /// into replacing it through [`VariantShreddingPolicy::can_reshred`].
+    /// into replacing it through [`Reshred`](vortex_functions::variant_shred::Reshred).
     ///
     /// A policy may select a fixed schema, infer one from a bounded sample spanning input chunks
     /// (and re-sample on schema drift), or return `None` to leave a column unshredded. For

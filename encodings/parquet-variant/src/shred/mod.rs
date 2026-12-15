@@ -16,7 +16,6 @@
 //! scale-zero decimal to occupy an integer column, which would change its type on an untyped read.
 
 mod infer;
-mod reshred;
 #[cfg(test)]
 mod tests;
 
@@ -29,8 +28,6 @@ pub use infer::InferredShredding;
 use parquet_variant::Variant as PqVariant;
 use parquet_variant_compute::shred_variant;
 use parquet_variant_compute::unshred_variant;
-pub use reshred::Reshred;
-pub(crate) use reshred::parquet_core;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;

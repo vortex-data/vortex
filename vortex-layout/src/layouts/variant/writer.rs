@@ -114,6 +114,7 @@ impl LayoutStrategy for VariantStrategy {
         let dtype = stream.dtype().clone();
         let mut stream = SamplingStream::new(stream);
         let policy = self.shredding.as_deref();
+        let reshred = policy.is_some_and(VariantShreddingPolicy::reshred);
         let mut pending_sample = policy.and_then(|policy| policy.sample_rows(0, None));
         let mut schema: Option<DType> = None;
         let mut run_rows: u64 = 0;
@@ -132,7 +133,7 @@ impl LayoutStrategy for VariantStrategy {
                 variant = VariantShred::resolve_storage(variant, &mut exec)?;
             }
             if let Some(policy) = policy
-                && eligible(policy, &variant, &mut exec)?
+                && eligible(&variant, reshred, &exec)
             {
                 if let Some(rows) = pending_sample.take() {
                     run_rows = 0;
@@ -147,7 +148,7 @@ impl LayoutStrategy for VariantStrategy {
                         drop(variant);
                         let sample_eof = eof.split_off();
                         let sample = sample_prefix(
-                            policy,
+                            reshred,
                             (chunk, defined, sample),
                             rows,
                             &mut stream,

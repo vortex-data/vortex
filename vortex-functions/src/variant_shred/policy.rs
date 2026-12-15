@@ -17,14 +17,12 @@ use vortex_error::VortexResult;
 /// `Some(n)`, the writer buffers up to `n` eligible rows on the next eligible chunk and calls
 /// [`schema`](Self::schema). Return `Some(dtype)` to shred matching values, or `None` to leave
 /// values unshredded. By default a pre-shredded batch keeps its own schema. A policy that
-/// opts into [reshredding](Self::can_reshred) also samples and counts those batches, and
+/// opts into [reshredding](Self::reshred) also samples and counts those batches, and
 /// returning `None` folds their typed values back into storage. Columns may be written concurrently.
 pub trait VariantShreddingPolicy: Send + Sync + 'static {
-    /// Whether to include this already shredded batch in sampling and apply the active schema.
-    /// Called only for batches with a shredded child. The default preserves them unchanged.
-    /// The answer must be stable across lookahead and replay of the same batch.
-    fn can_reshred(&self, _variant: &VariantArray, _ctx: &mut ExecutionCtx) -> VortexResult<bool> {
-        Ok(false)
+    /// Whether to sample and rewrite already shredded batches. Defaults to preserving them.
+    fn reshred(&self) -> bool {
+        false
     }
 
     /// Returns how many eligible rows to sample for the next [`schema`](Self::schema) call,
@@ -57,8 +55,8 @@ where
 }
 
 impl VariantShreddingPolicy for Arc<dyn VariantShreddingPolicy> {
-    fn can_reshred(&self, variant: &VariantArray, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
-        self.as_ref().can_reshred(variant, ctx)
+    fn reshred(&self) -> bool {
+        self.as_ref().reshred()
     }
 
     fn sample_rows(&self, run_rows: u64, last_chunk: Option<&VariantArray>) -> Option<usize> {
@@ -84,5 +82,26 @@ impl FixedShredding {
 impl VariantShreddingPolicy for FixedShredding {
     fn schema(&self, _sample: &ArrayRef, _ctx: &mut ExecutionCtx) -> VortexResult<Option<DType>> {
         Ok(Some(self.0.clone()))
+    }
+}
+
+/// Applies a write policy to already shredded Variants as well as raw input.
+///
+/// The wrapped policy controls sampling and schema selection. A decision of `None`
+/// requests plain storage. If the input cannot be reshredded, the write fails.
+#[derive(Clone, Debug)]
+pub struct Reshred<P>(pub P);
+
+impl<P: VariantShreddingPolicy> VariantShreddingPolicy for Reshred<P> {
+    fn reshred(&self) -> bool {
+        true
+    }
+
+    fn sample_rows(&self, run_rows: u64, last_chunk: Option<&VariantArray>) -> Option<usize> {
+        self.0.sample_rows(run_rows, last_chunk)
+    }
+
+    fn schema(&self, sample: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<DType>> {
+        self.0.schema(sample, ctx)
     }
 }

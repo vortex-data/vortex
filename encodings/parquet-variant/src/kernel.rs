@@ -85,7 +85,6 @@ use crate::ParquetVariantArraySlotsExt;
 use crate::compute::AllNonDistinctParquetVariant;
 use crate::extract::covers;
 use crate::extract::extract;
-use crate::shred::parquet_core;
 use crate::shred::shred;
 
 pub(crate) fn initialize(session: &VortexSession) {
@@ -180,10 +179,7 @@ impl ExecuteParentKernel<Variant> for VariantShredKernel {
         child_idx: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        if child_idx != 0
-            || array.shredded().is_none()
-            || !parquet_core(array.core_storage(), ctx)?
-        {
+        if child_idx != 0 || array.shredded().is_none() {
             return Ok(None);
         }
         shred(array.array().clone(), parent.options.schema(), ctx).map(Some)
