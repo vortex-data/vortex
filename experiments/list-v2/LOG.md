@@ -766,3 +766,27 @@ for 16 MiB, so the simulator's cost for large GETs is not an artifact.)
 
 `SUM(array_length(v))` (shape 6) reads the same bytes as `SELECT v`: DataFusion evaluates the
 length above the scan, so it is a full scan on both engines.
+
+## E16: is the chunk budget the reason small chunks are slow on S3?
+
+A chunk holds one of the driver's 128 slots while it waits for its reads, so E11 chose 4M-value
+chunks for S3 and paid for it on NVMe, where PolarSignals q00 wants more, smaller chunks. If the
+budget counted values rather than chunks, 1M-value chunks would get 512 slots. No code, two
+knobs (`VORTEX_SCAN_CHUNK_VALUES`, `VORTEX_SCAN_CHUNK_BUDGET`), ratio to V1 list (`e15` V1):
+
+| Suite, storage     | 4M values, 128 slots | 1M values, 128 slots | 1M values, 512 slots |
+| ------------------ | -------------------- | -------------------- | -------------------- |
+| PolarSignals, NVMe | 0.86x (q00 1.20x)    | 0.79x                | 0.80x (q00 0.62x)    |
+| PolarSignals, S3   | 0.80x (q00 1.06x)    | 0.84x                | 0.85x (q00 1.20x)    |
+| StatPopGen, NVMe   | 1.01x                | 1.00x                | 1.02x                |
+| StatPopGen, S3     | 0.86x                | 1.13x                | 0.83x                |
+
+- StatPopGen on S3: yes. With the slots scaled, small chunks are as good as large ones.
+- PolarSignals on S3: no. Small chunks are 5% worse with either budget (q00 1.06x to 1.20x,
+  q08 1.05x to 1.18x, q11 0.42x to 0.61x). Its queries filter, so a chunk is two rounds
+  (predicates, then projection), and a query is as slow as its slowest GET: four times the
+  chunks is four times the draws from a latency distribution whose p99 is 2.7x its median.
+- So one chunk size is not right for both storages: local disk wants about 1M values a chunk
+  (the unit of parallel compute), object storage wants about 4M (the unit of IO), and
+  PolarSignals q00 moves 2x between them on NVMe. Open: size chunks by where the file is, or
+  let a chunk's compute run on several tasks while its reads stay together.
