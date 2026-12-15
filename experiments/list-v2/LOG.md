@@ -553,3 +553,73 @@ StatPopGen, NVMe, ratio to V1 list:
 | geomean | 1.11x              | 1.02x            | 1.00x            |
 
 Every StatPopGen query is now within 9% of V1 on NVMe.
+
+## E14: the three-way table with the defaults (2026-12-15)
+
+Defaults on the branch at this point: read-ahead from the average list (slack 0.1), chunks of
+4M values, the finer partition grid. Ratio to V1 on the list layout; `e1-*`/`e11-*` are the V1
+baselines (NVMe 5 iterations, S3 7), `e14-*` the V2 runs. "V2 flat" reads the copies written
+without the list layout.
+
+| Suite, storage      | V2 flat | V2 list | V2 list, queries above 1.05x                 |
+| ------------------- | ------- | ------- | -------------------------------------------- |
+| PolarSignals, NVMe  | 1.00x   | 0.85x   | q00 1.26x                                    |
+| PolarSignals, S3    | 0.91x   | 0.83x   | q01 1.13x, q03 1.38x, q05 1.37x, q08 1.09x   |
+| StatPopGen, NVMe    | 1.04x   | 1.02x   | q03 1.12x, q04 1.08x                         |
+| StatPopGen, S3      | 0.89x   | 0.85x   | q07 1.06x                                    |
+| listbench SF10, NVMe| -       | 0.84x   | see below                                    |
+| listbench SF10, S3  | -       | 1.05x   | see below                                    |
+
+- The flat layout on V2 got much closer once chunks were sized by values and the partition
+  grid was fixed (StatPopGen NVMe 1.87x in E1, 1.04x now). What the list layout still buys V2:
+  PolarSignals q00 (3.30x flat), q01, q03 (1.6x), q08 (1.4x) and StatPopGen q07, q08 (1.4x) on
+  NVMe, that is, every query that reads part of a nested value.
+- PolarSignals q05 on S3 reads no list and is as slow on the flat layout (1.54x): V2's, not
+  the list's. PolarSignals q00 on NVMe was 0.60x with 1M-value chunks; 4M-value chunks give
+  its narrow time range too few chunks to spread over the cores.
+- listbench on NVMe, worst cells: `vectors` point lookup 1.95x, `structs` 1% range 1.73x,
+  `structs` `LIMIT 10` 1.66x, `deep` 1% range 1.48x, `events` 1% range 1.37x.
+- listbench on S3 is 1.05x with read-ahead and 1.10x without
+  (`e14-noahead-listbench-s3-v2-list`). Single cells move by 30% between runs of the same
+  binary (these three runs also overlapped test builds), so only the pattern is worth reading:
+  the filtered shapes (3, 4, 5, 7: `k = 7`, `k < 10`, `k < 100`) are the slow ones, 1.0x to 1.8x.
+
+### A nested list could finish without its read-ahead
+
+listbench q409 (`structs`, `LIMIT 10`) failed with "A source that queues reads must block on
+IO" once read-ahead was the default. `structs` holds a nested list. The inner list asks for
+elements ahead of its offsets and can finish without some of them; the outer list passed those
+reads on at once and then reported itself ready with reads queued. Now it passes a nested
+scan's reads on only when that scan waits. `a_nested_list_finishes_without_its_read_ahead`
+reproduces it exactly (it fails with that error with the fix reverted), and
+`nested_lists_survive_any_shape_and_read_order` is a property test over lengths at both
+levels, selections, segment sizes and the order reads complete in.
+
+### What the average-length guess reads (listbench SF10, per query)
+
+`VORTEX_LIST_GUESS_STATS=1`, summed over a query's list sources: segments asked for ahead,
+those the element scan then used, and segments it needed that were not asked for ahead
+(`/data/logs/guess/e14-nvme.txt`).
+
+| Table, shape                        | ahead  | used   | missed |
+| ----------------------------------- | ------ | ------ | ------ |
+| `short`, everything                 | 8,415  | 7,273  | 7      |
+| `fixed_long`, everything            | 2,735  | 1,960  | 0      |
+| `structs`, everything               | 36,446 | 30,785 | 4      |
+| `deep`, everything                  | 9,774  | 8,317  | 0      |
+| `sparse` (mostly null), everything  | 3,342  | 2,941  | 100    |
+| `heavy_tail`, everything            | 6,867  | 1,015  | 4,840  |
+| `heavy_tail`, 1% range              | 69     | 0      | 55     |
+| `short`, `k < 10` (scattered 1%)    | 0      | 0      | 6,483  |
+| `structs`, `k < 10`                 | 0      | 0      | 29,134 |
+| `events`, `k < 10`                  | 0      | 0      | 12,690 |
+
+- Lists of even length: the guess never misses and over-reads about 15%.
+- `heavy_tail`: the guess reads the wrong rows. 85% of what it reads is unused and 83% of what
+  is needed is read a round late.
+- Any scattered selection: the guess does not apply (a sparse mask reads few of the elements
+  its rows span, and the average cannot say which), so every list takes two rounds. That is
+  about half the shapes in the suite and all of the slow ones on S3.
+
+So the guess is right for PolarSignals and StatPopGen and wrong for skewed data and for
+filtered reads. An index is what covers those: next experiment.
