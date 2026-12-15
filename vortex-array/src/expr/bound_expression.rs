@@ -409,8 +409,7 @@ impl BoundExpression {
             if function.is::<Cast>() {
                 let from = node.child(0).dtype();
                 let to = node.dtype();
-                return (from.is_nullable() && !to.is_nullable())
-                    || !cast_is_infallible_for_values(from, to);
+                return !cast_is_infallible_for_values(from, to);
             }
             !function.signature().is_infallible()
         })

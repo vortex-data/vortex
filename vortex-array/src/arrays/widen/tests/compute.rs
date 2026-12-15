@@ -129,7 +129,10 @@ fn test_cast_preserves_checked_nullability() -> VortexResult<()> {
     let expected = PrimitiveArray::from_option_iter([Some(1i64), None]);
     assert_arrays_eq!(widened, expected, &mut ctx);
 
-    let non_nullable = array.cast(PType::I64.into())?.optimize_ctx(&SESSION)?;
+    let non_nullable = array
+        .cast(PType::I64.into())?
+        .assert_not_null()?
+        .optimize_ctx(&SESSION)?;
     assert!(non_nullable.is::<Widen>());
     let error = non_nullable
         .execute::<PrimitiveArray>(&mut ctx)

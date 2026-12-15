@@ -28,7 +28,7 @@ use crate::ScalarFnExprExt;
 
 /// Builds expressions over the core scalar functions.
 pub trait ExprBuiltins: Sized {
-    /// Cast to the given data type.
+    /// Convert values while preserving outer nullability.
     fn cast(&self, dtype: DType) -> VortexResult<Expression>;
 
     /// Builds an expression that rejects null rows and preserves nested nullability.

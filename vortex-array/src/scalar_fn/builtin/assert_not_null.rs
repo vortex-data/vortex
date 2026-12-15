@@ -21,17 +21,21 @@ use crate::CanonicalView;
 use crate::ColumnarView;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::array::ArrayView;
 use crate::arrays::ConstantArray;
 use crate::arrays::ExtensionArray;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::UnionArray;
 use crate::arrays::VariantArray;
 use crate::arrays::extension::ExtensionArrayExt;
+use crate::arrays::scalar_fn::ExactScalarFn;
+use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::arrays::variant::VariantArraySlotsExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::kernel::SupportsFn;
+use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
@@ -41,6 +45,7 @@ use crate::scalar_fn::ReduceNode;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
+use crate::scalar_fn::builtin::cast::CastReduce;
 use crate::scalar_fn::builtin::cast::cast_canonical;
 use crate::scalar_fn::display::ExprDisplay;
 
@@ -53,6 +58,23 @@ pub struct AssertNotNull;
 impl AssertNotNull {
     pub(crate) fn try_new(input: ArrayRef) -> VortexResult<ScalarFnArray> {
         ScalarFnArray::try_new(AssertNotNull.bind(EmptyOptions), [input])
+    }
+}
+
+/// Reuse the encoding's outer validity change without rebinding an ordinary cast.
+#[derive(Debug)]
+pub(crate) struct AssertNotNullReduce<V>(pub V);
+
+impl<V: CastReduce> ArrayParentReduceRule<V> for AssertNotNullReduce<V> {
+    type Parent = ExactScalarFn<AssertNotNull>;
+
+    fn reduce_parent(
+        &self,
+        array: ArrayView<'_, V>,
+        parent: ScalarFnArrayView<'_, AssertNotNull>,
+        _: usize,
+    ) -> VortexResult<Option<ArrayRef>> {
+        V::cast(array, parent.dtype())
     }
 }
 

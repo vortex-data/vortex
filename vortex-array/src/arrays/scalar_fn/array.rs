@@ -115,16 +115,7 @@ pub(crate) fn scalar_fn_is_infallible(array: &ArrayView<'_, ScalarFn>) -> bool {
         return false;
     }
 
-    let child = array.get_child(0);
-    let from = child.dtype();
-    let to = array.dtype();
-    let null_safe = to.is_nullable()
-        || !from.is_nullable()
-        || child
-            .validity()
-            .is_ok_and(|validity| validity.definitely_no_nulls());
-
-    null_safe && cast_is_infallible_for_values(from, to)
+    cast_is_infallible_for_values(array.get_child(0).dtype(), array.dtype())
 }
 
 impl Array<ScalarFn> {

@@ -134,11 +134,17 @@ mod tests {
         DType::Binary(Nullability::Nullable)
     )]
     fn try_cast_varbin_nullable(#[case] source: DType, #[case] target: DType) {
+        let source_nullable = source.is_nullable();
         let varbin = VarBinArray::from_iter(vec![Some("a"), Some("b"), Some("c")], source);
 
         let res = varbin.into_array().cast(target.clone());
+        let result = if source_nullable && !target.is_nullable() {
+            res.unwrap().assert_not_null().unwrap()
+        } else {
+            res.unwrap()
+        };
         assert_arrays_eq!(
-            res.unwrap(),
+            result,
             VarBinViewArray::from_iter([Some("a"), Some("b"), Some("c")], target),
             &mut SESSION.create_execution_ctx()
         );
@@ -155,6 +161,7 @@ mod tests {
         let result = varbin
             .into_array()
             .cast(non_nullable_source)
+            .and_then(|a| a.assert_not_null())
             .and_then(|a| a.execute::<Canonical>(&mut ctx).map(|c| c.into_array()));
         assert!(result.is_err(), "Expected error, got: {result:?}");
     }
@@ -181,6 +188,7 @@ mod tests {
         let result = varbin
             .into_array()
             .cast(DType::Utf8(Nullability::NonNullable))
+            .and_then(|a| a.assert_not_null())
             .and_then(|a| a.execute::<Canonical>(&mut ctx));
 
         assert!(result.is_err(), "Expected error, got: {result:?}");

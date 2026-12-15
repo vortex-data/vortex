@@ -34,7 +34,9 @@ use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::optimizer::rules::ArrayReduceRule;
 use crate::optimizer::rules::ReduceRuleSet;
+use crate::scalar_fn::builtin::assert_not_null::AssertNotNull;
 use crate::scalar_fn::builtin::cast::Cast;
+use crate::scalar_fn::builtin::cast::CastReduce;
 use crate::scalar_fn::builtin::cast::CastReduceAdaptor;
 use crate::scalar_fn::builtin::mask::Mask as MaskFn;
 use crate::scalar_fn::builtin::mask::MaskReduceAdaptor;
@@ -155,6 +157,11 @@ impl ArrayParentReduceRule<Dict> for DictionaryScalarFnValuesPushDownRule {
         // Preserve pack expressions so exporters can unpack them later.
         if scalar_fn.is::<Pack>() {
             return Ok(None);
+        }
+
+        // Only strip validity when both codes and values are known to be valid.
+        if scalar_fn.is::<AssertNotNull>() {
+            return <Dict as CastReduce>::cast(array, parent.dtype());
         }
 
         // CastReduceAdaptor handles casts eagerly. If it declines the rewrite, leave the cast on

@@ -102,6 +102,7 @@ mod tests {
         let array = FixedSizeBinaryArray::from_option_iter([Some(b"ab"), None], 2).into_array();
         let error = array
             .cast(DType::FixedSizeBinary(2, Nullability::NonNullable))
+            .and_then(|array| array.assert_not_null())
             .and_then(|array| array.execute::<FixedSizeBinaryArray>(&mut ctx))
             .unwrap_err()
             .to_string();

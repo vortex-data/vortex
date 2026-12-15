@@ -30,13 +30,19 @@ use crate::arrays::FixedSizeBinary;
 use crate::arrays::FixedSizeList;
 use crate::arrays::ListView;
 use crate::arrays::Map;
+use crate::arrays::MaskedArray;
 use crate::arrays::Null;
 use crate::arrays::Primitive;
 use crate::arrays::ScalarFnArray;
+use crate::arrays::UnionArray;
 use crate::arrays::VarBinView;
+use crate::arrays::VariantArray;
 use crate::arrays::struct_::compute::cast::struct_cast;
+use crate::arrays::union::union_type_ids_dtype;
+use crate::arrays::variant::VariantArraySlotsExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
+use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::StructFields;
 use crate::kernel::SupportsFn;
@@ -54,6 +60,7 @@ use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::display::ExprDisplay;
 use crate::scalar_fn::is_not_null_node;
+use crate::validity::Validity;
 
 /// Returns whether casting from `from` to `to` cannot fail on any non-null value, assuming a cast
 /// kernel supports the `(from, to)` pair.
@@ -103,7 +110,7 @@ pub(crate) fn check_extension_cast_with_mode(
     mode: StructCastMode,
 ) -> VortexResult<()> {
     if source.is_extension() || target.is_extension() {
-        if !source.eq_ignore_nullability(target)
+        if source.as_nullable() != target.as_nullable()
             && !(*source == DType::Null && target.is_nullable())
         {
             match extension_cast_hint(source, target) {
@@ -162,7 +169,12 @@ fn check_struct_extension_cast(
     })
 }
 
-/// A cast expression that converts values to a target data type.
+/// Convert values to the requested dtype, preserving the input's outer nullability.
+///
+/// The serialized `vortex.cast` options store the requested dtype, not the result dtype.
+/// Python expression pickles and DuckDB scan state written before this change rebind with
+/// the new null semantics. Recreate them with an explicit assertion if they relied on a
+/// required target rejecting nulls.
 #[derive(Clone)]
 pub struct Cast;
 
@@ -233,15 +245,18 @@ impl ScalarFnVTable for Cast {
 
     fn return_dtype(&self, dtype: &DType, arg_dtypes: &[DType]) -> VortexResult<DType> {
         let source = &arg_dtypes[0];
-        check_extension_cast(source, dtype)?;
-        check_struct_cast_dtypes(source, dtype, StructCastMode::ByName)?;
-        Ok(dtype.clone())
+        let target = dtype.union_nullability(source.nullability());
+        check_extension_cast(source, &target)?;
+        check_struct_cast_dtypes(source, &target, StructCastMode::ByName)?;
+        Ok(target)
     }
 
     fn supports(&self, _supports: SupportsFn<'_>, target: &DType, args: &[DType]) -> bool {
         // What `execute` handles itself; the canonical encodings' cast kernels declare the rest.
         match args {
-            [source] => source == target,
+            [DType::Union(source, _)] => matches!(target, DType::Union(t, _) if source == t),
+            [DType::Variant(_)] => target.is_variant(),
+            [source] => *source == target.union_nullability(source.nullability()),
             _ => false,
         }
     }
@@ -253,6 +268,10 @@ impl ScalarFnVTable for Cast {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let input = args.get(0)?;
+        let target_dtype = &target_dtype.union_nullability(input.dtype().nullability());
+        if input.dtype() == target_dtype {
+            return Ok(input);
+        }
         let Some(columnar) = input.as_opt::<AnyColumnar>() else {
             return input.execute::<ArrayRef>(ctx)?.cast(target_dtype.clone());
         };
@@ -280,18 +299,16 @@ impl ScalarFnVTable for Cast {
         }
     }
 
-    fn reduce<T: ReduceNode>(&self, target_dtype: &DType, node: &T) -> VortexResult<Option<T>> {
+    fn reduce<T: ReduceNode>(&self, _: &DType, node: &T) -> VortexResult<Option<T>> {
         let child = node.child(0);
-        if &child.node_dtype()? == target_dtype {
-            return Ok(Some(child));
-        }
-        Ok(None)
+        Ok((child.node_dtype()? == node.node_dtype()?).then_some(child))
     }
 
-    fn simplify<T: ReduceNode>(&self, target_dtype: &DType, node: &T) -> VortexResult<Option<T>> {
+    fn simplify<T: ReduceNode>(&self, _: &DType, node: &T) -> VortexResult<Option<T>> {
         let child = node.child(0);
+        let target_dtype = &node.node_dtype()?;
         if let Some(scalar) = child.as_constant() {
-            // A failing cast (e.g. null to a non-nullable dtype) is left in place so the error
+            // A failing cast (e.g. integer overflow) is left in place so the error
             // surfaces at execution time rather than during optimization.
             return Ok(scalar
                 .cast_with_mode(target_dtype, StructCastMode::ByName)
@@ -305,25 +322,17 @@ impl ScalarFnVTable for Cast {
         Ok(None)
     }
 
-    fn validity<T: ReduceNode>(
-        &self,
-        dtype: &DType,
-        node: &T,
-    ) -> VortexResult<ReduceNodeValidity<T>> {
+    fn validity<T: ReduceNode>(&self, _: &DType, node: &T) -> VortexResult<ReduceNodeValidity<T>> {
         if !node.is_infallible() {
             return Ok(ReduceNodeValidity::Irreducible);
         }
-        Ok(ReduceNodeValidity::Reduced(if dtype.is_nullable() {
-            is_not_null_node(&node.child(0))?
-        } else {
-            node.new_constant(true.into())
-        }))
+        Ok(ReduceNodeValidity::Reduced(is_not_null_node(
+            &node.child(0),
+        )?))
     }
 
-    fn is_strict(&self, dtype: &DType) -> bool {
-        // A cast to a nullable dtype keeps every null input null, as `validity` shows. A cast to a
-        // non-nullable dtype fails on a null input instead.
-        dtype.is_nullable()
+    fn is_strict(&self, _: &DType) -> bool {
+        true
     }
 }
 
@@ -333,8 +342,8 @@ impl ScalarFnVTable for Cast {
 /// Canonical encodings that can manipulate validity directly all implement [`CastKernel`] —
 /// the kernel is the execution-time complement of their [`CastReduce`] rule and can compute
 /// statistics (e.g. min of the validity array) when the reduce rule had to give up.
-/// Encodings that delegate to scalars or storage (e.g. [`Null`], [`Constant`], [`Extension`])
-/// only implement [`CastReduce`] because they never need execution-level information.
+/// The assertion handles encodings that delegate validity to a child before calling this
+/// function. Ordinary casts can only widen outer nullability.
 pub(super) fn cast_canonical(
     canonical: CanonicalView<'_>,
     dtype: &DType,
@@ -351,15 +360,34 @@ pub(super) fn cast_canonical(
         CanonicalView::Map(a) => <Map as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::FixedSizeList(a) => <FixedSizeList as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::Struct(a) => struct_cast(a, dtype, ctx),
-        CanonicalView::Union(_) => {
-            vortex_bail!(
-                "TODO(connor)[Union]: implement Union casting with conformance coverage for \
-                 outer nullability changes, including validation of nullable-to-nonnullable casts"
-            )
+        CanonicalView::Union(array) => {
+            let DType::Union(variants, Nullability::Nullable) = dtype else {
+                return Ok(None);
+            };
+
+            let parts = array.into_owned().into_data_parts();
+            if &parts.variants != variants {
+                return Ok(None);
+            }
+
+            let ids = parts
+                .type_ids
+                .cast(union_type_ids_dtype(Nullability::Nullable))?;
+
+            Ok(Some(
+                UnionArray::try_new(ids, parts.variants, parts.children)?.into_array(),
+            ))
         }
         CanonicalView::Extension(a) => <Extension as CastReduce>::cast(a, dtype),
-        CanonicalView::Variant(_) => {
-            vortex_bail!("Variant arrays don't support casting")
+        CanonicalView::Variant(array) => {
+            if !matches!(dtype, DType::Variant(Nullability::Nullable)) {
+                return Ok(None);
+            }
+
+            let core = MaskedArray::try_new(array.core_storage().clone(), Validity::AllValid, ctx)?;
+            let result = VariantArray::try_new(core.into_array(), array.shredded().cloned())?;
+
+            Ok(Some(result.into_array()))
         }
     }
 }
