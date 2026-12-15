@@ -80,6 +80,12 @@ def read_crash(log: str, file: str) -> dict[str, str] | None:
     harness = HARNESS.search(log)
     if not frame:
         key = location = f"{TARGET}:{kind}"
+        if message and message[1].startswith(SKIPPED_PATHS):
+            summary = message[2].strip().split("\n")[0][:200]
+            key = f"{TARGET}:{re.sub(r'0x[0-9a-f]+|[0-9]+', 'N', summary)}"
+        elif message and message[1]:
+            location = message[1]
+            key = f"{TARGET}:{location.rsplit(':', 1)[0]}"
     else:
         path, function, line = frame
         location = f"{path}:{line}"
