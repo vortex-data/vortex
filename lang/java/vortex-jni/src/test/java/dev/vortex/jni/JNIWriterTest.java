@@ -569,7 +569,8 @@ public final class JNIWriterTest {
         VortexWriter.Builder builder = toStream
                 ? VortexWriter.builder(session, sink, schema, allocator)
                 : VortexWriter.builder(session, path, schema, allocator);
-        try (VortexWriter writer = builder.editions("core2026.08.2", "unstable2026.10.0").build();
+        try (VortexWriter writer =
+                        builder.editions("core2026.08.2", "unstable2026.10.0").build();
                 VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
             DurationVector elapsed = (DurationVector) root.getVector("elapsed");
             elapsed.allocateNew(3);
@@ -602,11 +603,12 @@ public final class JNIWriterTest {
         String path = tempDir.resolve("editions.vortex").toUri().toString();
         Schema schema = new Schema(List.of(Field.nullable("elapsed", new ArrowType.Duration(TimeUnit.MICROSECOND))));
 
-        RuntimeException error = assertThrows(
-                RuntimeException.class, () -> session.enableEditions("unstable2026.10.0", "unknown"));
+        RuntimeException error =
+                assertThrows(RuntimeException.class, () -> session.enableEditions("unstable2026.10.0", "unknown"));
         assertTrue(error.getMessage().contains("Unknown Vortex edition: unknown"));
-        IOException rejected = assertThrows(
-                IOException.class, () -> VortexWriter.builder(session, path, schema, allocator).build());
+        IOException rejected =
+                assertThrows(IOException.class, () -> VortexWriter.builder(session, path, schema, allocator)
+                        .build());
         assertTrue(rejected.getCause().getMessage().contains("vortex.duration not permitted"));
 
         session.enableEditions("unstable2026.10.0", "preview2026.11.0");

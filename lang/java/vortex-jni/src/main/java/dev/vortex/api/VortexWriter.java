@@ -194,10 +194,8 @@ public final class VortexWriter implements AutoCloseable {
                         writeSession = NativeSession.newWriteSession(writeSession, editions);
                     }
                     pointer = uri != null
-                            ? NativeWriter.create(
-                                    writeSession, uri, ffi.memoryAddress(), options, metadata, compact)
-                            : NativeWriter.createStream(
-                                    writeSession, writable, ffi.memoryAddress(), metadata, compact);
+                            ? NativeWriter.create(writeSession, uri, ffi.memoryAddress(), options, metadata, compact)
+                            : NativeWriter.createStream(writeSession, writable, ffi.memoryAddress(), metadata, compact);
                 } catch (RuntimeException e) {
                     // Native failures arrive as RuntimeException. Wrap them so callers can handle every
                     // failure to open a writer as an IOException, as writeBatch and finish already do.
