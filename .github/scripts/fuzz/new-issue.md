@@ -37,7 +37,7 @@ Reproduce:
 ```bash
 {% if hegel %}
 gh run download {{ run }} --repo {{ slug }} \
-  --pattern 'hegel-db-*' --merge-multiple --dir hegel-db
+  --name hegel-db --dir hegel-db
 HEGEL_DATABASE=$PWD/hegel-db cargo nextest run --all-features \
   -p {{ target.split("::")[0] }} '{{ crash.file }}'
 {% elif wasm %}

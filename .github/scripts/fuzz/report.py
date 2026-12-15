@@ -113,22 +113,21 @@ def read_crashes() -> Iterator[dict[str, str]]:
 
 
 def read_failures() -> Iterator[dict[str, str]]:
-    for report in sorted(Path("logs").glob("*/junit.xml")):
-        for case in ElementTree.parse(report).iter("testcase"):
-            failure = case.find("failure")
-            if failure is None:
-                continue
-            package, test = case.get("classname"), case.get("name")
-            log = case.findtext("system-err") or failure.get("message") or ""
-            panic = PANIC.search(log)
-            yield {
-                "file": test,
-                "key": f"{package}:{test}",
-                "location": panic[1] if panic else package,
-                "title": test,
-                "target": package,
-                "message": log.strip()[-MESSAGE_LIMIT:],
-            }
+    for case in ElementTree.parse("logs/junit.xml").iter("testcase"):
+        failure = case.find("failure")
+        if failure is None:
+            continue
+        package, test = case.get("classname"), case.get("name")
+        log = case.findtext("system-err") or failure.get("message") or ""
+        panic = PANIC.search(log)
+        yield {
+            "file": test,
+            "key": f"{package}:{test}",
+            "location": panic[1] if panic else package,
+            "title": test,
+            "target": package,
+            "message": log.strip()[-MESSAGE_LIMIT:],
+        }
 
 
 def read_meta(body: str) -> dict | None:
