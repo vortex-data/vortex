@@ -479,25 +479,4 @@ pub(crate) fn fill_random(bytes: &mut [u8]) -> VortexResult<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn generate_validates_key_length_before_allocating() -> VortexResult<()> {
-        for len in KEY_LENGTHS {
-            let key = EncryptionKey::generate(len)?;
-            assert_eq!(key.as_bytes().len(), len);
-        }
-
-        for invalid in [0, 15, 17, 33, usize::MAX] {
-            let err = EncryptionKey::generate(invalid).unwrap_err();
-            assert!(
-                err.to_string()
-                    .contains("Encryption key must be 16, 24, or 32 bytes"),
-                "unexpected error for len {invalid}: {err}"
-            );
-        }
-
-        Ok(())
-    }
-}
+mod tests;
