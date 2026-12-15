@@ -6,6 +6,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
+use arrow_schema::Fields;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
@@ -786,9 +787,29 @@ impl FileFormat for VortexFormat {
             source = source.with_footer_prefix(footer_prefix.clone());
         }
 
-        let conf = FileScanConfigBuilder::from(file_scan_config)
-            .with_source(Arc::new(source))
-            .build();
+        // DataFusion loses distinct counts through get_field. When both sides of a
+        // join have the same row estimate, the narrower projection can still win.
+        let schema = file_scan_config.projected_schema()?;
+        let builder = if schema
+            .fields()
+            .iter()
+            .any(|field| matches!(field.data_type(), DataType::Struct(_)))
+        {
+            let mut stats = file_scan_config.statistics();
+            let threshold = state
+                .config_options()
+                .optimizer
+                .hash_join_single_partition_threshold_rows;
+            let mut builder = FileScanConfigBuilder::from(file_scan_config);
+            if let Some(size) = projected_struct_bytes(&schema, &stats, threshold) {
+                stats.total_byte_size = DFPrecision::Inexact(size);
+                builder = builder.with_statistics(stats);
+            }
+            builder
+        } else {
+            FileScanConfigBuilder::from(file_scan_config)
+        };
+        let conf = builder.with_source(Arc::new(source)).build();
 
         Ok(DataSourceExec::from_data_source(conf))
     }
@@ -821,6 +842,31 @@ impl FileFormat for VortexFormat {
         }
         Arc::new(source) as _
     }
+}
+
+/// Estimate just the inline Arrow buffers. Views have a fixed 16-byte descriptor,
+/// but their external bytes and the validity bitmaps are not counted.
+fn projected_struct_bytes(schema: &Schema, stats: &Statistics, threshold: usize) -> Option<usize> {
+    fn width(fields: &Fields) -> Option<usize> {
+        fields.iter().try_fold(0usize, |total, field| {
+            let bytes = match field.data_type() {
+                DataType::Struct(children) => width(children)?,
+                DataType::Utf8View | DataType::BinaryView => 16,
+                dtype => dtype.primitive_width()?,
+            };
+            total.checked_add(bytes)
+        })
+    }
+
+    // Preserve row-based broadcast decisions for small scans and avoid extrapolating
+    // unfiltered input sizes to a filtered scan.
+    let DFPrecision::Exact(rows) = stats.num_rows else {
+        return None;
+    };
+    if rows < threshold || stats.total_byte_size != DFPrecision::Absent {
+        return None;
+    }
+    rows.checked_mul(width(schema.fields())?)
 }
 
 fn scalar_stat_to_df(
@@ -876,6 +922,21 @@ mod tests {
     use crate::convert::DefaultExpressionConverter;
     use crate::convert::ProcessedProjection;
     use crate::convert::scalar_from_df;
+
+    #[test]
+    fn estimate_nested_projection_size_only_for_large_scans() {
+        let labels = Field::new_struct(
+            "labels",
+            vec![Field::new("name", DataType::Utf8View, true)],
+            true,
+        );
+        let schema = Schema::new(vec![labels, Field::new("ts", DataType::Int64, false)]);
+        let mut stats = Statistics::new_unknown(&schema).with_num_rows(DFPrecision::Exact(100));
+        assert_eq!(projected_struct_bytes(&schema, &stats, 100), Some(2400));
+        assert_eq!(projected_struct_bytes(&schema, &stats, 101), None);
+        stats.num_rows = DFPrecision::Inexact(100);
+        assert_eq!(projected_struct_bytes(&schema, &stats, 100), None);
+    }
 
     #[tokio::test]
     async fn schema_cache_matches_rebuilt_prefix_views() -> anyhow::Result<()> {
