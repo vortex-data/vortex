@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::hash::DefaultHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -8,6 +11,8 @@ use std::time::Instant;
 use clap::Parser;
 use clap::value_parser;
 use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::row::RowConverter;
+use datafusion::arrow::row::SortField;
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::common::runtime::set_join_set_tracer;
 use datafusion::datasource::listing::ListingOptions;
@@ -352,7 +357,13 @@ pub struct DataFusionQueryResult(pub Vec<RecordBatch>);
 
 impl BenchmarkQueryResult for DataFusionQueryResult {
     fn row_count(&self) -> usize {
-        self.0.iter().map(|batch| batch.num_rows()).sum()
+        let rows = self.0.iter().map(|batch| batch.num_rows()).sum();
+        // Experiment (experiments/list-v2): print a hash of the rows, whatever their order, to
+        // compare the results of two scans.
+        if std::env::var_os("VORTEX_BENCH_CHECKSUM").is_some() {
+            eprintln!("checksum rows {rows} hash {:016x}", checksum(&self.0));
+        }
+        rows
     }
 
     fn display(self) -> String {
@@ -360,6 +371,34 @@ impl BenchmarkQueryResult for DataFusionQueryResult {
             .map(|d| d.to_string())
             .unwrap_or_else(|e| format!("<error: {e}>"))
     }
+}
+
+/// The sum of the hashes of the rows of `batches`, so that their order does not matter.
+fn checksum(batches: &[RecordBatch]) -> u64 {
+    let Some(first) = batches.first() else {
+        return 0;
+    };
+    let fields = first
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| SortField::new(field.data_type().clone()))
+        .collect();
+    let Ok(converter) = RowConverter::new(fields) else {
+        return u64::MAX;
+    };
+    let mut sum = 0u64;
+    for batch in batches {
+        let Ok(rows) = converter.convert_columns(batch.columns()) else {
+            return u64::MAX;
+        };
+        for row in rows.iter() {
+            let mut hasher = DefaultHasher::new();
+            row.as_ref().hash(&mut hasher);
+            sum = sum.wrapping_add(hasher.finish());
+        }
+    }
+    sum
 }
 
 pub async fn execute_query(

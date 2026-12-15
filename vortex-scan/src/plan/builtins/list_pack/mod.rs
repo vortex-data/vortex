@@ -265,3 +265,6 @@ fn validate_slots(dtype: &DType, row_count: u64, slots: &PlanSlots) -> VortexRes
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
