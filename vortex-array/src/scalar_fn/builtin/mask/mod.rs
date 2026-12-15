@@ -113,11 +113,10 @@ impl ScalarFnVTable for Mask {
         _options: &Self::Options,
         args: &mut ScalarFnProbe<'_, '_>,
     ) -> VortexResult<Scalar> {
-        if bool::try_from(args.get(1)?)? {
-            args.branch(0)
-        } else {
-            Ok(Scalar::null(args.dtype().clone()))
+        if args.input_matches(0, is_null_constant)? || !bool::try_from(args.get(1)?)? {
+            return Ok(Scalar::null(args.dtype().clone()));
         }
+        args.branch(0)
     }
 
     fn execute(
@@ -186,6 +185,10 @@ impl ScalarFnVTable for Mask {
     }
 }
 
+fn is_null_constant(input: &ArrayRef) -> bool {
+    input.as_constant().is_some_and(Scalar::is_null)
+}
+
 /// Try to handle masking when at least one of the input or mask is a constant array.
 ///
 /// Returns `Ok(Some(result))` if the constant case was handled, `Ok(None)` if not.
@@ -203,9 +206,7 @@ fn execute_constant(input: &ArrayRef, mask_array: &ArrayRef) -> VortexResult<Opt
         };
     }
 
-    if let Some(constant_input) = input.as_opt::<Constant>()
-        && constant_input.scalar().is_null()
-    {
+    if is_null_constant(input) {
         return Ok(Some(
             ConstantArray::new(Scalar::null(input.dtype().as_nullable()), len).into_array(),
         ));
