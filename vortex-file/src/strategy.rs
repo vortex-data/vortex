@@ -7,8 +7,6 @@ use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use vortex_array::aggregate_fn::AggregateFnVTable;
-use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::SchemeExt;
@@ -34,12 +32,9 @@ use vortex_layout::layouts::list::writer::ListLayoutStrategy;
 use vortex_layout::layouts::repartition::RepartitionStrategy;
 use vortex_layout::layouts::repartition::RepartitionWriterOptions;
 use vortex_layout::layouts::table::TableStrategy;
-use vortex_layout::layouts::zoned::aggregates::bloom_filter::AdaptiveBloomOptions;
-use vortex_layout::layouts::zoned::aggregates::bloom_filter::BloomFilter;
 use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_layout::layouts::zoned::writer::ZonedStrategy;
-use vortex_layout::layouts::zoned::zoned_v2_id;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -120,6 +115,7 @@ fn coalesce_then_compress(
 enum FieldWriter {
     Layout(Arc<dyn LayoutStrategy>),
     Variant(Arc<dyn VariantShreddingPolicy>),
+    ZoneMaps(Vec<ZoneMapOptions>),
 }
 
 /// Build a new [writer strategy](LayoutStrategy) to compress and reorganize chunks of a Vortex
@@ -150,30 +146,6 @@ pub struct WriteStrategyBuilder {
     use_list_layout: bool,
 }
 
-/// The zone maps to write when the editions enabled on `session` permit both the Bloom filter
-/// aggregate and the layout that holds several zone maps: the default zone map for every column,
-/// and beside it a Bloom filter in adaptive zones for integer, string and binary columns.
-///
-/// Returns `None` when the session does not permit them, which leaves the default zone map.
-fn bloom_zone_maps(session: &VortexSession) -> Option<ZonedLayoutOptions> {
-    let permits_bloom = session
-        .enabled_component_ids(ComponentKind::Aggregate)
-        .contains(&BloomFilter.id());
-    let permits_several = session
-        .enabled_component_ids(ComponentKind::Layout)
-        .contains(&zoned_v2_id());
-    const ZONE_LEN: NonZeroU32 = NonZeroU32::new(8192).unwrap();
-    (permits_bloom && permits_several).then(|| {
-        ZonedLayoutOptions::default().with_type_zone_maps(
-            |dtype| dtype.is_int() || matches!(dtype, DType::Utf8(_) | DType::Binary(_)),
-            [
-                ZoneMapOptions::default_with_zone_len(ZONE_LEN),
-                ZoneMapOptions::adaptive_bloom(ZONE_LEN, AdaptiveBloomOptions::default()),
-            ],
-        )
-    })
-}
-
 impl WriteStrategyBuilder {
     /// Create a new builder that compresses with the schemes registered on `session`. It can be
     /// further configured, and then finally built yielding the [`LayoutStrategy`].
@@ -184,7 +156,7 @@ impl WriteStrategyBuilder {
                 session,
             )),
             row_block_size: 8192,
-            zoned: bloom_zone_maps(session),
+            zoned: None,
             data_block_target_bytes: Some(ONE_MEG),
             dict_max_bytes: DictLayoutConstraints::default().max_bytes,
             column_buffer_bytes: 2 * ONE_MEG,
@@ -276,6 +248,24 @@ impl WriteStrategyBuilder {
     /// that layout.
     pub fn with_zoned(mut self, zoned: ZonedLayoutOptions) -> Self {
         self.zoned = Some(zoned);
+        self
+    }
+
+    /// Write `zone_maps` for the column at `field` in place of the zone maps that
+    /// [`Self::with_zoned`] chooses for it, and write it as every other column otherwise.
+    ///
+    /// Use it to add a zone map that only some columns are worth, such as a Bloom filter for a
+    /// column that queries look up by equality. Like [`Self::with_field_writer`], this replaces a
+    /// previous override at the same path.
+    pub fn with_field_zone_maps(
+        mut self,
+        field: impl Into<FieldPath>,
+        zone_maps: impl IntoIterator<Item = ZoneMapOptions>,
+    ) -> Self {
+        self.field_writers.insert(
+            field.into(),
+            FieldWriter::ZoneMaps(zone_maps.into_iter().collect()),
+        );
         self
     }
 
@@ -418,25 +408,25 @@ impl WriteStrategyBuilder {
             .zoned
             .unwrap_or_else(|| ZonedLayoutOptions::with_one_default_zone(zone_len));
 
-        // 2. calculate stats for each row group
-        let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());
-
-        // 1. repartition each column to fixed row counts
-        let repartition = RepartitionStrategy::new(
-            stats,
-            RepartitionWriterOptions {
-                // No minimum block size in bytes
-                block_size_minimum: 0,
-                // Always repartition into 8K row blocks
-                block_len_multiple: self.row_block_size,
-                block_size_target: None,
-                canonicalize: false,
-            },
-        );
-
-        // 0.1. write a column with one value in all rows as one constant chunk, without the
-        // repartition steps that follow
-        let constant = ConstantStrategy::new(repartition, Arc::clone(&flat));
+        // 2. calculate stats for each row group, 1. after repartitioning each column to fixed
+        // row counts, 0.1. unless it holds one value in all rows, which is written as one
+        // constant chunk without the repartition steps.
+        let column = |zoned: ZonedLayoutOptions| {
+            let stats = ZonedStrategy::new(dict.clone(), compress_then_flat.clone(), zoned);
+            let repartition = RepartitionStrategy::new(
+                stats,
+                RepartitionWriterOptions {
+                    // No minimum block size in bytes
+                    block_size_minimum: 0,
+                    // Always repartition into 8K row blocks
+                    block_len_multiple: self.row_block_size,
+                    block_size_target: None,
+                    canonicalize: false,
+                },
+            );
+            ConstantStrategy::new(repartition, Arc::clone(&flat))
+        };
+        let constant = column(zoned.clone());
 
         // 0. start with splitting columns
         let validity_strategy = CollectStrategy::new(compress_then_flat.clone());
@@ -449,6 +439,7 @@ impl WriteStrategyBuilder {
         }
 
         if self.use_list_layout {
+            let compress_then_flat = compress_then_flat.clone();
             // We need a closure here to enable recursive application of list layout.
             table_strategy = table_strategy.with_list_layout_factory(
                 move |list_layout: ListLayoutStrategy| -> Arc<dyn LayoutStrategy> {
@@ -470,6 +461,10 @@ impl WriteStrategyBuilder {
         for (path, field) in self.field_writers {
             let writer: Arc<dyn LayoutStrategy> = match field {
                 FieldWriter::Layout(writer) => writer,
+                FieldWriter::ZoneMaps(zone_maps) => Arc::new(column(
+                    ZonedLayoutOptions::with_one_default_zone(zone_len)
+                        .with_default_zone_maps(zone_maps),
+                )),
                 FieldWriter::Variant(policy) => Arc::new(
                     table_strategy
                         .child_dispatcher()

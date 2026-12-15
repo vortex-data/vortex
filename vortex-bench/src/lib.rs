@@ -159,11 +159,10 @@ static BLOOM_BENCH_DECLARATION: EditionDeclaration = EditionDeclaration {
     added: &[EditionMember::aggregate(&"vortex.bloom_filter.sbbf")],
 };
 
-/// Makes `session` write a Bloom filter zone map for each integer, string and binary column, and
-/// prune `column = literal` with the ones it reads.
+/// Lets `session` write Bloom filter zone maps, and prune `column = literal` with the ones it reads.
 ///
-/// The write side works through the editions: the default write strategy adds the Bloom zone map
-/// once the session permits the aggregate and `vortex.zoned.v2`, which the unstable edition holds.
+/// Only the columns the Parquet conversion opts in get one: see `BLOOM_FILTER_COLUMNS`. A column
+/// with two zone maps is written as `vortex.zoned.v2`, which the unstable edition holds.
 fn enable_bloom_zone_maps(session: &VortexSession) {
     bloom_filter::register_pruning(session, BloomOptions::default());
     session
