@@ -7,6 +7,7 @@
 
 mod array;
 mod block;
+mod compress;
 mod decompress;
 mod ops;
 
