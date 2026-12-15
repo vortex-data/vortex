@@ -1044,6 +1044,36 @@ against 191B cycles. The decode work is the same; the difference is per-chunk fi
 With a 2 MiB cap an unneeded announcement can add at most 2 MiB to a read, so withdrawing
 may no longer be worth its compile. E23 measures the candidate with and without it.
 
+## E23: the candidate with and without withdraw, narrowing and more slots (partial)
+
+Run with the late cut and the 2 MiB cap, which are no longer candidates (see "IO layer" in the
+solution space), and stopped before its synthetic-suite S3 part. What it says that does not
+depend on the IO policy (2M-value chunks; ratio to V1 list at default IO, min and median):
+
+| Suite, storage      | 256 slots    | no withdraw  | 128 slots    | 128, no withdraw | 128, no withdraw, no narrowing |
+| ------------------- | ------------ | ------------ | ------------ | ---------------- | ------------------------------ |
+| PolarSignals, NVMe  | 0.82, 0.80   | 0.83, 0.81   | 0.82, 0.81   | 0.83, 0.80       | 0.83, 0.81                     |
+| StatPopGen, NVMe    | 1.04, 1.02   | 1.01, 0.99   | 1.02, 1.00   | 1.02, 0.99       | 1.01, 0.99                     |
+| PolarSignals, S3 r1 | 0.73, 0.70   | 0.74, 0.70   | 0.74, 0.70   | 0.75, 0.69       | 0.72, 0.69                     |
+| StatPopGen, S3 r1   | 0.72, 0.68   | 0.72, 0.67   | 0.83, 0.83   | 0.81, 0.82       | 0.80, 0.82                     |
+
+- Withdraw and narrowing move neither acceptance suite on either storage. On listbench NVMe
+  narrowing is `LIMIT 10` only (1.11-1.18x with it, 1.42x without; 1 ms queries), as in E19.
+- Halving the chunk needs twice the slots on S3 (StatPopGen 0.72 against 0.83): what the
+  budget bounds is values in flight, as E16 found.
+- NVMe gaps that no variant moves, and that are compute: `structs` full scan (q400, 1.11-1.13x,
+  +40 ms), `structs` 1% range (q401, 1.23x), `events` full scan (q800, 1.10-1.13x), `vectors`
+  full scan (q200, 1.08-1.19x), `deep` 1% range (q701, 1.12-1.17x).
+
+### List offsets stay in their stored type
+
+V1 leaves the offsets as it read them (encoded, with the rebase a lazy subtraction that runs
+when the batch is exported). V2 decoded them, cast them to `u64`, checked them sorted, rebased
+them into a new buffer and cast that back: four passes, each over a buffer twice the size of
+the stored `u32`s. `structs` at SF 10 has 310M offsets. Now (`select` in
+`list_pack/execute.rs`): one vectorized sortedness pass and one rebase pass, in the stored
+type. Checksums of all 139 queries against V1 unchanged. Measured with E24.
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
@@ -1091,8 +1121,15 @@ footer so that it costs no read.
 
 ### IO layer
 
+**Out of scope (owner, 2026-12-15): "the 2mb coalescing change might be a pretty bad idea...
+find ways not to drastically alter the core functionality. these should be general fixes."**
+The read driver and the coalescer are upstream's again (`832c15993`); V1 and V2 are compared on
+the same default IO. What E12 and E19-E22 measured stays in this log as an observation for
+whoever owns the object-store defaults, with the caveat that it rests on the simulator's cost
+of large GETs and says nothing about what requests cost in dollars.
+
 | Option | Status |
 | ------ | ------ |
-| Late cut: emit a request only when a slot is free | Proposed, E19-E22. |
-| Object-store coalescing cap 16 MiB to 2 MiB | Proposed, E20/E22. Equal to the adaptive rule. |
+| Late cut: emit a request only when a slot is free | Not this branch's. Measured E19-E22. |
+| Object-store coalescing cap 16 MiB to 2 MiB | Not this branch's. Measured E20/E22; helps V1 4-14% too. |
 | Cap sized by free slots (share rule) | Deleted, E22: no gain over the constant. |
