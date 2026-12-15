@@ -13,12 +13,12 @@ for StatPopGen and PolarSignals, on NVMe and S3. Build a broader list benchmark 
 
 Ratio to V1 with the list layout, DataFusion, geomean of the minimum (E32, E34, E36):
 
-| Suite | NVMe | Simulated S3 |
-| ----- | ---- | ------------ |
-| PolarSignals SF 1 | 0.82 | 0.81 |
-| StatPopGen SF 100 | 1.01 (0.97 by median) | 0.78 |
-| Nested TPC-H SF 10 (not tuned on) | 0.90 | 1.03 |
-| listbench SF 10, everything | 0.96 | 0.90 |
+| Suite | NVMe | Simulated S3, stock | Simulated S3 with shared bandwidth (E37) |
+| ----- | ---- | ------------------- | ---------------------------------------- |
+| PolarSignals SF 1 | 0.82 | 0.81 | 0.82 |
+| StatPopGen SF 100 | 1.01 (0.97 by median) | 0.78 | 0.75 |
+| Nested TPC-H SF 10 (not tuned on) | 0.90 | 1.03 | 0.96 |
+| listbench SF 10, everything | 0.96 | 0.90 | 0.89 |
 
 The design, each piece with the experiment that shows what it buys (E36 has the ablation):
 
@@ -39,11 +39,10 @@ rows on all 139 listbench queries and 22 nested TPC-H queries. clippy and fmt ha
 
 What is left behind V1, and whose it is:
 
-- S3 request sizes on heavy reads (PolarSignals q01/q08 1.0-1.2, nested TPC-H q12/q13 1.3,
-  `structs` full scan 1.4): the stock coalescer, which sizes requests without regard to
-  whether connections are idle or busy. **Mostly the simulator's, not S3's**: measured on real
-  S3 after E36, a 350 MB read takes the same time cut at 4, 8 or 16 MiB, because the instance's
-  bandwidth is shared and the simulator's is not. Only `structs` (requests too small) holds.
+- S3 request sizes on heavy reads (PolarSignals q01/q08, nested TPC-H q12/q13, `structs` full
+  scan) **were the simulator's, not S3's**: measured on real S3 after E36, a 350 MB read takes
+  the same time cut at 4, 8 or 16 MiB, because the instance's bandwidth is shared. With that in
+  the simulator (E37) they are 1.00-1.06.
 - PolarSignals q05 on S3 (1.4; reads no list): a predicate read that costs a round. Measured
   fix in `02f9c19dc`, removed because it breaks an engine invariant.
 - StatPopGen q03-q05 on NVMe: 6-11% behind at the best run, level at the median (E32).
@@ -2025,6 +2024,75 @@ Sources: [AWS S3 performance guidelines](https://docs.aws.amazon.com/AmazonS3/la
 [`object_store` `util.rs`](https://github.com/apache/arrow-rs-object-store/blob/main/src/util.rs),
 [Lance `scheduler.rs`](https://github.com/lance-format/lance/blob/main/rust/lance-io/src/scheduler.rs),
 [DuckDB `thrift_tools.hpp`](https://github.com/duckdb/duckdb/blob/main/extension/parquet/include/thrift_tools.hpp).
+
+## E37: the simulator with shared bandwidth, and the S3 comparisons again (`3dca2390f`)
+
+Two optional limits in `vortex-bench/src/s3/server.rs`, both off unless set:
+
+- `S3_SIMULATE_BANDWIDTH_MIB`: MiB a second that all responses share, first come first served
+  by 16 KiB frame; a frame the limit delays delays the rest of its response by as much. With it
+  on, a request's own cost is drawn from the profile's uncontended samples, because the
+  profile's costs by in-flight count are its approximation of the same thing.
+- `S3_SIMULATE_STEADY_MIB`: MiB a second a response gets beyond the largest size the profile
+  observed (8 MiB), in place of extrapolating the first 8 MiB's rate.
+
+Set to this instance's 15 Gbit/s (1788) and the 95 MiB/s measured above, and the experiment
+of the previous section replayed against the simulator (`sim-*.tsv`, wall ms, median):
+
+| Read, request size | Real S3 | Stock | With limits |
+| ------------------ | ------- | ----- | ----------- |
+| 64 MiB, 1 MiB | 263 | 85 | 124 |
+| 64 MiB, 2 MiB | 140 | 79 | 74 |
+| 64 MiB, 4 MiB | 80 | 93 | 88 |
+| 64 MiB, 8 MiB | 107 | 111 | 95 |
+| 64 MiB, 16 MiB | 172 | 164 | 180 |
+| 64 MiB, 32 MiB | 339 | 286 | 343 |
+| 64 MiB, 64 MiB | 674 | 534 | 678 |
+| 64 MiB, two rounds of 2 MiB | 116 | 104 | 124 |
+| 352 MiB, 1 MiB | 345 | 279 | 372 |
+| 352 MiB, 2 MiB | 316 | 101 | 220 |
+| 352 MiB, 4 MiB | 265 | 128 | 252 |
+| 352 MiB, 8 MiB | 244 | 207 | 255 |
+| 352 MiB, 16 MiB | 274 | 301 | 314 |
+| 352 MiB, two rounds of 2 MiB | 523 | 174 | 261 |
+
+Stock, a 352 MiB read is three times faster in 2 MiB requests than in 16 MiB ones; on S3 they
+are level. With the limits the cuts from 4 to 16 MiB are within 15% of S3. Still wrong, both
+in V1's favour: many small requests have no tail (2 MiB: 220 against 316; 1 MiB of a small
+read: 124 against 263), and a second round costs half of what it does (261 against 523).
+(A first version slept on a timer for every frame and capped each response at 16 MiB/s; the
+table is from the fixed one, and with both variables unset the pacing is the stock code path.)
+
+The S3 comparisons with the limits on, three rounds pooled (5, 4, 3 iterations), ratio to V1
+with the list layout, minimum and median (`e37-*`):
+
+| Suite | V2 | no index | upstream sizing | no slot sharing | 4M-value chunks, no sharing |
+| ----- | -- | -------- | --------------- | --------------- | --------------------------- |
+| PolarSignals | 0.82, 0.85 | 0.86, 0.94 | 0.85, 0.90 | 0.82, 0.84 | 0.83, 0.83 |
+| StatPopGen | 0.75, 0.78 | 0.93, 0.94 | 0.80, 0.82 | 0.84, 1.03 | 0.76, 0.80 |
+| listbench, everything | 0.89, 0.88 | 0.95, 0.99 | 1.02, 1.00 | 1.07, 1.08 | 0.89, 0.87 |
+| listbench, 1% range | 0.71, 0.72 | 0.92, 0.91 | 0.84, 0.75 | 0.76, 0.72 | 0.72, 0.69 |
+| listbench, one row | 0.71, 0.67 | 0.98, 0.93 | 0.71, 0.68 | 0.71, 0.69 | 0.71, 0.67 |
+| listbench, filter 1% | 0.77, 0.80 | 0.78, 0.85 | 0.86, 0.88 | 0.91, 0.95 | 0.78, 0.81 |
+| listbench, filter 50% | 0.87, 0.88 | 0.91, 0.94 | 0.95, 0.95 | 1.02, 1.04 | 0.89, 0.88 |
+| listbench, limit 10 | 0.54, 0.59 | 0.99, 0.97 | 0.55, 0.57 | 0.56, 0.60 | 0.55, 0.56 |
+| Nested TPC-H | 0.96, 0.97 | | | | |
+
+- **The suite results hold**, a little better than on the stock simulator: PolarSignals 0.81
+  to 0.82, StatPopGen 0.78 to 0.75, nested TPC-H 1.03 to 0.96, listbench everything 0.90 to
+  0.89.
+- **The gaps that were request size are gone**: PolarSignals q01 1.01, 0.99 and q08 1.00, 1.00
+  (were 1.04-1.17); nested TPC-H q12 0.97 and q13 1.01 by minimum (were 1.3); `structs` full
+  scan 1.06 (was 1.40) and filter 50% 1.05. A 6.3 GB scan is now 3.6 s on either engine: it
+  is the instance's bandwidth.
+- **Every mechanism still earns its place on S3**: the index (StatPopGen 0.75 to 0.93, a
+  single row 0.71 to 0.98, `LIMIT 10` 0.54 to 0.99), sizing by values (PolarSignals q00 1.40,
+  q01 1.25, q08 1.20 without it; `sparse` 1.82), slot sharing (StatPopGen median 0.78 to 1.03,
+  `sparse` 1.88, `structs` 1.28).
+- **2M-value chunks that share a slot equal 4M-value chunks on S3** in every row, so the
+  smaller chunk costs nothing there and keeps what it wins on NVMe (E24).
+- **What is left on the acceptance suites on S3 is PolarSignals q05** (1.43, 1.32): the
+  predicate round (E24), in a query that reads no list. StatPopGen has no query behind V1.
 
 ### `LIMIT 10` on the wide nested tables: the plan for the whole file (NVMe)
 
