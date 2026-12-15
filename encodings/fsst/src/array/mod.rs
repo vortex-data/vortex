@@ -48,6 +48,7 @@ use vortex_array::vtable::VTable;
 use vortex_array::vtable::ValidityVTable;
 use vortex_array::vtable::child_to_validity;
 use vortex_array::vtable::validity_to_child;
+use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_buffer::ByteBuffer;
@@ -98,6 +99,20 @@ fn read_symbol_table(
     symbols: &BufferHandle,
     lengths: &BufferHandle,
 ) -> VortexResult<(Buffer<Symbol>, Buffer<u8>)> {
+    // Check declared alignment on the wire (matching `Primitive` and `VarBinView`), not just
+    // pointer alignment.
+    let required = Alignment::of::<Symbol>();
+    vortex_ensure!(
+        symbols.is_aligned_to(required),
+        "FSST symbols buffer must be aligned to {required}, got {}",
+        symbols.alignment(),
+    );
+    vortex_ensure!(
+        symbols.len().is_multiple_of(size_of::<Symbol>()),
+        "FSST symbols buffer length {} must be a multiple of {}",
+        symbols.len(),
+        size_of::<Symbol>(),
+    );
     // An empty table encodes every byte as an escape. Even a zero-byte device copy can wait
     // for the stream, so use the buffer lengths rather than issuing two readbacks.
     if symbols.is_empty() && lengths.is_empty() {
@@ -962,6 +977,7 @@ mod test {
     use rstest::rstest;
     use vortex_array::ArrayDeserialization;
     use vortex_array::ArrayPlugin;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::VarBinViewArray;
@@ -1160,6 +1176,42 @@ mod test {
         assert_eq!(padded.n_symbols(), fsst_array.symbols().len());
 
         assert_arrays_eq!(deserialized, input, &mut ctx);
+        Ok(())
+    }
+
+    /// The symbols buffer alignment and byte length come from untrusted wire metadata and must be
+    /// checked before the buffer is reinterpreted as [`Symbol`]s.
+    #[rstest]
+    #[case::underaligned(
+        ByteBuffer::copy_from_aligned([0u8; 9], Alignment::of::<Symbol>()).slice_unaligned(1..9),
+        "must be aligned to 8",
+    )]
+    #[case::truncated(
+        ByteBuffer::copy_from_aligned([0u8; 5], Alignment::of::<Symbol>()),
+        "must be a multiple of 8",
+    )]
+    fn deserialize_rejects_invalid_symbols_buffer(
+        #[case] symbols: ByteBuffer,
+        #[case] expected_error: &str,
+    ) -> VortexResult<()> {
+        let empty = BufferHandle::new_host(ByteBuffer::empty());
+        let buffers = [BufferHandle::new_host(symbols), empty.clone(), empty];
+        let children: [ArrayRef; 0] = [];
+        let Err(error) = ArrayPlugin::deserialize(
+            &FSST,
+            ArrayDeserialization::new(
+                ArrayPlugin::id(&FSST),
+                &DType::Utf8(Nullability::NonNullable),
+                0,
+                &[],
+                &buffers,
+                &children,
+            ),
+            &SESSION,
+        ) else {
+            vortex_bail!("expected FSST::deserialize to reject invalid symbols buffer");
+        };
+        assert!(error.to_string().contains(expected_error), "{error}");
         Ok(())
     }
 
