@@ -11056,6 +11056,7 @@ dependencies = [
  "vortex-alp",
  "vortex-array",
  "vortex-arrow",
+ "vortex-binned",
  "vortex-btrblocks",
  "vortex-buffer",
  "vortex-bytebool",
@@ -11329,6 +11330,7 @@ name = "vortex-binned"
 version = "0.1.0"
 dependencies = [
  "binned",
+ "prost 0.14.6",
  "rand 0.10.4",
  "vortex-array",
  "vortex-buffer",
@@ -11878,6 +11880,7 @@ dependencies = [
  "vortex-alp",
  "vortex-array",
  "vortex-arrow",
+ "vortex-binned",
  "vortex-btrblocks",
  "vortex-buffer",
  "vortex-bytebool",

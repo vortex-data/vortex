@@ -17,6 +17,7 @@ workspace = true
 
 [dependencies]
 binned = { workspace = true }
+prost = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
