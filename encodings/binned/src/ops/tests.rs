@@ -53,3 +53,20 @@ fn scalar_reads_across_physical_blocks() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn scalar_residuals_in_partial_quads() -> VortexResult<()> {
+    let session = test_session();
+    let mut ctx = session.create_execution_ctx();
+    for len in 9..=11 {
+        let input = PrimitiveArray::from_iter((0..len).map(|i| 1000u64 + i as u64 * 321));
+        let array = Binned::encode_pow2(input.as_view(), &mut ctx)?;
+        for i in 0..len {
+            assert_eq!(
+                array.as_array().execute_scalar(i, &mut ctx)?,
+                input.as_array().execute_scalar(i, &mut ctx)?
+            );
+        }
+    }
+    Ok(())
+}
