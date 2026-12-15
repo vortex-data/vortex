@@ -964,6 +964,7 @@ mod test {
     use vortex_array::ArrayPlugin;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::buffer::BufferHandle;
@@ -1308,6 +1309,54 @@ mod test {
         assert_eq!(decompressed.bytes_at(0).as_slice(), b"abcabcab".as_ref());
         assert!(mask.value(1));
         assert_eq!(decompressed.bytes_at(1).as_slice(), b"defghijk".as_ref());
+        Ok(())
+    }
+
+    #[test]
+    fn test_deserialize_rejects_validity_child_on_non_nullable_dtype() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let input = VarBinViewArray::from_iter_nullable_str([Some("abcabcab"), None]).into_array();
+        let compressor = Compressor::rebuild_from([Symbol::from_slice(b"abc00000")], [3]);
+        let fsst_array = fsst_compress(&input, &compressor, &mut ctx)?;
+
+        let buffers = [
+            FSST::buffer(fsst_array.as_view(), 0),
+            FSST::buffer(fsst_array.as_view(), 1),
+            fsst_array.codes_bytes_handle().clone(),
+        ];
+        let children = vec![
+            fsst_array.uncompressed_lengths().clone(),
+            fsst_array.codes_offsets().clone(),
+            BoolArray::from_iter([true, false]).into_array(),
+        ];
+
+        let err = ArrayPlugin::deserialize(
+            &FSST,
+            ArrayDeserialization::new(
+                vortex_array::ArrayVTable::id(&FSST),
+                &DType::Utf8(Nullability::NonNullable),
+                2,
+                &FSSTMetadata {
+                    uncompressed_lengths_ptype: fsst_array
+                        .uncompressed_lengths()
+                        .dtype()
+                        .as_ptype()
+                        .into(),
+                    codes_offsets_ptype: fsst_array.codes_offsets().dtype().as_ptype().into(),
+                }
+                .encode_to_vec(),
+                &buffers,
+                &children.as_slice(),
+            ),
+            &SESSION,
+        )
+        .err()
+        .ok_or_else(|| vortex_err!("decoded a validity child of a non-nullable FSST"))?;
+        assert!(
+            err.to_string()
+                .contains("A validity child requires a nullable dtype"),
+            "unexpected error: {err}"
+        );
         Ok(())
     }
 }

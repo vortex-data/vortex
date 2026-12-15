@@ -228,6 +228,7 @@ mod tests {
     use arrow_array::StringArray;
     use arrow_array::StructArray;
     use arrow_array::builder::BinaryViewBuilder;
+    use arrow_buffer::NullBuffer;
     use arrow_schema::DataType;
     use arrow_schema::Field;
     use parquet_variant_compute::ShreddedSchemaBuilder;
@@ -508,6 +509,57 @@ mod tests {
 
         let parts = SerializedArray::try_from(concat)?;
         parts.decode(&dtype, len, &ReadContext::new(ctx.to_ids()), &session)
+    }
+
+    #[test]
+    fn test_decode_rejects_validity_child_on_non_nullable_dtype() -> VortexResult<()> {
+        let mut metadata = BinaryViewBuilder::new();
+        for _ in 0..2 {
+            metadata.append_value(b"\x01\x00");
+        }
+        let metadata: ArrowArrayRef = Arc::new(metadata.finish());
+        let typed_value: ArrowArrayRef = Arc::new(Int32Array::from(vec![Some(10), None]));
+        let arrow_storage = StructArray::try_new(
+            vec![
+                Arc::new(Field::new("metadata", DataType::BinaryView, false)),
+                Arc::new(Field::new("typed_value", DataType::Int32, true)),
+            ]
+            .into(),
+            vec![metadata, typed_value],
+            Some(NullBuffer::from(vec![true, false])),
+        )?;
+        let array = ParquetVariant::from_arrow_variant(
+            &ArrowVariantArray::try_new(&arrow_storage)?,
+            &SESSION.arrow(),
+        )?;
+        let len = array.len();
+
+        let session = VortexSession::empty();
+        session.arrays().register(ParquetVariant);
+        let ctx = ArrayContext::empty();
+        let serialized = array.serialize(&ctx, &session, &SerializeOptions::default())?;
+        let mut concat = ByteBufferMut::empty();
+        for buf in serialized {
+            concat.extend_from_slice(buf.as_ref());
+        }
+        let parts = SerializedArray::try_from(concat.freeze())?;
+        let err = parts
+            .decode(
+                &DType::Variant(Nullability::NonNullable),
+                len,
+                &ReadContext::new(ctx.to_ids()),
+                &session,
+            )
+            .err()
+            .ok_or_else(|| {
+                vortex_err!("decoded a validity child of a non-nullable ParquetVariant")
+            })?;
+        assert!(
+            err.to_string()
+                .contains("A validity child requires a nullable dtype"),
+            "unexpected error: {err}"
+        );
+        Ok(())
     }
 
     #[fixture]

@@ -24,6 +24,7 @@ use crate::arrays::Primitive;
 use crate::arrays::fixed_width::vtable as fixed_width;
 use crate::arrays::primitive::PrimitiveData;
 use crate::dtype::PType;
+use crate::vtable::deserialize_validity;
 
 impl ArrayPlugin for Primitive {
     fn id(&self) -> ArrayId {
@@ -73,7 +74,7 @@ impl ArrayPlugin for Primitive {
         }
         let buffer = fixed_width::single_buffer(buffers)?;
 
-        let validity = fixed_width::deserialize_validity(dtype.nullability(), len, children)?;
+        let validity = deserialize_validity(children, 0, dtype.nullability(), len)?;
 
         let ptype = PType::try_from(dtype)?;
 

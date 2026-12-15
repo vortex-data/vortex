@@ -251,6 +251,39 @@ fn test_deserialize_rejects_unsupported_dtype() -> VortexResult<()> {
 }
 
 #[test]
+fn test_deserialize_rejects_validity_child_on_non_nullable_dtype() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), None]);
+    let pco = Pco::from_primitive(values.as_view(), 3, 0, &mut ctx)?.into_array();
+    let context = ArrayContext::empty();
+    let bytes = pco
+        .serialize(&context, &SESSION, &SerializeOptions::default())?
+        .into_iter()
+        .flat_map(|x| x.into_iter())
+        .collect::<BufferMut<u8>>()
+        .freeze();
+    let parts = SerializedArray::try_from(bytes)?;
+
+    let err = parts
+        .decode(
+            &DType::Primitive(PType::I32, Nullability::NonNullable),
+            4,
+            &ReadContext::new(context.to_ids()),
+            &SESSION,
+        )
+        .err()
+        .ok_or_else(|| {
+            vortex_error::vortex_err!("decoded a validity child of a non-nullable Pco")
+        })?;
+    assert!(
+        err.to_string()
+            .contains("A validity child requires a nullable dtype"),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}
+
+#[test]
 fn sliced_pco_cannot_be_serialized() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let values = PrimitiveArray::from_iter(0..100_i32);

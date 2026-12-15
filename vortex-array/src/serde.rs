@@ -1152,12 +1152,20 @@ mod tests {
     use crate::arrays::Bool;
     use crate::arrays::BoolArray;
     use crate::arrays::DictArray;
+    use crate::arrays::FixedSizeListArray;
+    use crate::arrays::ListArray;
+    use crate::arrays::ListViewArray;
+    use crate::arrays::MaskedArray;
     use crate::arrays::Primitive;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::RunEnd;
     use crate::arrays::Struct;
     use crate::arrays::StructArray;
+    use crate::arrays::VarBinArray;
+    use crate::arrays::VarBinViewArray;
     use crate::assert_arrays_eq;
+    use crate::dtype::FieldNames;
+    use crate::dtype::Nullability;
     use crate::session::ArraySession;
     use crate::validity::Validity;
 
@@ -1777,6 +1785,86 @@ mod tests {
             err.to_string().contains("exceeds"),
             "unexpected error: {err}"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn decode_rejects_validity_child_on_non_nullable_dtype() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let validity = Validity::from_iter([true, false]);
+        let arrays = [
+            VarBinViewArray::from_iter_nullable_str([Some("a"), None]).into_array(),
+            VarBinArray::from_iter([Some("a"), None], DType::Utf8(Nullability::Nullable))
+                .into_array(),
+            ListArray::try_new(
+                PrimitiveArray::from_iter([1i32, 2]).into_array(),
+                PrimitiveArray::from_iter([0u32, 2, 2]).into_array(),
+                validity.clone(),
+                &mut ctx,
+            )?
+            .into_array(),
+            ListViewArray::try_new(
+                PrimitiveArray::from_iter([1i32, 2]).into_array(),
+                PrimitiveArray::from_iter([0u32, 0]).into_array(),
+                PrimitiveArray::from_iter([2u32, 0]).into_array(),
+                validity.clone(),
+                &mut ctx,
+            )?
+            .into_array(),
+            FixedSizeListArray::try_new(
+                PrimitiveArray::from_iter([1i32, 2, 3, 4]).into_array(),
+                2,
+                validity.clone(),
+                2,
+            )?
+            .into_array(),
+            StructArray::try_new(
+                FieldNames::from(["a"]),
+                vec![PrimitiveArray::from_iter([1i32, 2]).into_array()],
+                2,
+                validity.clone(),
+            )?
+            .into_array(),
+            MaskedArray::try_new(
+                PrimitiveArray::from_iter([1i32, 2]).into_array(),
+                validity,
+                &mut ctx,
+            )?
+            .into_array(),
+        ];
+
+        for array in arrays {
+            let encoding = array.encoding_id();
+            let len = array.len();
+            let non_nullable_dtype = array.dtype().as_nonnullable();
+            let array_ctx = ArrayContext::empty();
+            let serialized = array.serialize(&array_ctx, &SESSION, &SerializeOptions::default())?;
+            let mut concat = ByteBufferMut::empty();
+            for buf in serialized {
+                concat.extend_from_slice(buf.as_ref());
+            }
+            let parts = SerializedArray::try_from(concat.freeze())?;
+            let err = parts
+                .decode(
+                    &non_nullable_dtype,
+                    len,
+                    &ReadContext::new(array_ctx.to_ids()),
+                    &SESSION,
+                )
+                .err()
+                .ok_or_else(|| {
+                    vortex_err!(
+                        "{encoding} decoded a validity child with non-nullable dtype \
+                         {non_nullable_dtype}"
+                    )
+                })?;
+            assert!(
+                err.to_string()
+                    .contains("A validity child requires a nullable dtype"),
+                "{encoding}: unexpected error: {err}"
+            );
+        }
 
         Ok(())
     }
