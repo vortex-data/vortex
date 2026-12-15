@@ -108,8 +108,8 @@ impl CompressionMode {
         excluded
     }
 
-    /// Returns the variant of `scheme` this mode compresses with.
-    fn variant(self, scheme: &'static dyn Scheme) -> &'static dyn Scheme {
+    /// Returns the mode-specific implementation of `scheme`, if any, or `scheme` itself.
+    fn scheme_for_mode(self, scheme: &'static dyn Scheme) -> &'static dyn Scheme {
         if self == Self::Cuda {
             if scheme.id() == integer::SparseScheme.id() {
                 return &integer::CudaSparseScheme;
@@ -354,7 +354,7 @@ impl BtrBlocksCompressorBuilder {
             .iter()
             .copied()
             .filter(|s| !excluded.contains(&s.id()))
-            .map(|s| self.mode.variant(s))
+            .map(|s| self.mode.scheme_for_mode(s))
             .map(|s| s.refine(allowed))
             .filter(|s| s.produced_encodings().iter().all(allowed))
             .collect()
