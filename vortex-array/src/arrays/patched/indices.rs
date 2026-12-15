@@ -116,6 +116,24 @@ pub(super) fn lower_bound(
     Ok(lo)
 }
 
+/// Whether each position is greater than the one before it.
+///
+/// Valid chunks dominate reads, so each block of 64 adjacent pairs is compared without
+/// short-circuiting, which lets the compiler vectorize and unroll it. Only whole blocks
+/// short-circuit. `is_sorted_by` can exit after any pair, so it stays scalar and is several
+/// times slower on a full chunk.
+fn strictly_increasing(positions: &[u16]) -> bool {
+    fn all_less(lhs: &[u16], rhs: &[u16]) -> bool {
+        lhs.iter().zip(rhs).fold(true, |less, (a, b)| less & (a < b))
+    }
+    let Some(pairs) = positions.len().checked_sub(1) else {
+        return true;
+    };
+    let (lhs, lhs_rest) = positions[..pairs].as_chunks::<64>();
+    let (rhs, rhs_rest) = positions[1..].as_chunks::<64>();
+    lhs.iter().zip(rhs).all(|(a, b)| all_less(a, b)) && all_less(lhs_rest, rhs_rest)
+}
+
 /// Visit each chunk with its physical row origin and local positions.
 pub(super) fn visit_positions(
     array: ArrayView<'_, Patched>,
@@ -142,12 +160,7 @@ pub(super) fn visit_positions(
             .ok_or_else(|| vortex_err!("Invalid patch chunk range"))?;
         let base = (first_chunk + chunk) * PATCH_CHUNK_SIZE;
         if validate {
-            // Valid chunks dominate reads. Check adjacent positions without short-circuiting
-            // so the compiler can vectorize the comparisons.
-            let sorted = entries
-                .array_windows::<2>()
-                .fold(true, |sorted, [a, b]| sorted & (a < b));
-            vortex_ensure!(sorted);
+            vortex_ensure!(strictly_increasing(entries));
             if let (Some(&first), Some(&last)) = (entries.first(), entries.last()) {
                 vortex_ensure!(usize::from(last) < PATCH_CHUNK_SIZE);
                 vortex_ensure!(
@@ -162,4 +175,25 @@ pub(super) fn visit_positions(
         array.share_position_check().store(true, Ordering::Relaxed);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strictly_increasing;
+
+    #[test]
+    fn strictly_increasing_rejects_any_unordered_pair() {
+        // Lengths around the 64-pair block, with a repeat or a descent in each block.
+        for len in [0u16, 1, 2, 64, 65, 66, 129, 1024] {
+            let sorted: Vec<u16> = (0..len).map(|i| i * 2).collect();
+            assert!(strictly_increasing(&sorted), "len {len}");
+            for at in [1, 63, 64, 65, 128, 1023].into_iter().filter(|&at| at < sorted.len()) {
+                for value in [sorted[at - 1], 0] {
+                    let mut positions = sorted.clone();
+                    positions[at] = value;
+                    assert!(!strictly_increasing(&positions), "len {len}, at {at}");
+                }
+            }
+        }
+    }
 }
