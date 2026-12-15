@@ -1,65 +1,126 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
 use async_channel::Sender;
 use async_trait::async_trait;
-use parking_lot::Mutex;
+use futures::channel::oneshot;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_io::Backpressure;
 use vortex_io::BackpressureReservation;
 use vortex_layout::segments::SegmentId;
+use vortex_layout::segments::SegmentSeal;
 use vortex_layout::segments::SegmentSink;
 use vortex_layout::sequence::SequenceId;
 
-use crate::footer::SegmentSpec;
-
-/// A buffer of a segment on its way to the file.
+/// A segment on its way to the file, in file order.
 ///
-/// The last buffer of each segment carries the reservation that counts the segment as buffered.
-/// The writer drops it after it writes the buffer, so the bytes of a segment are always in the
-/// buffered bytes or in the bytes written.
-pub struct SegmentBuffer {
-    buffer: ByteBuffer,
-    reservation: Option<BackpressureReservation>,
+/// The writer aligns the segment at its write position and records where it put it. It drops the
+/// reservation after it writes the segment, so the bytes of a segment are always in the buffered
+/// bytes or in the bytes written.
+pub(crate) struct SegmentBuffer {
+    bytes: PendingBytes,
+    alignment: Alignment,
+    reservation: BackpressureReservation,
+}
+
+/// The bytes of a segment sent from a [`BufferedSegmentSink`] to the file.
+enum PendingBytes {
+    Ready(Vec<ByteBuffer>),
+    /// A segment that is still being sealed. It is sent in order before the seal starts, so
+    /// that segments can be sealed in parallel and still be written in order.
+    Sealing(oneshot::Receiver<VortexResult<ByteBuffer>>),
+}
+
+/// A segment that is ready to write.
+pub(crate) struct ResolvedSegment {
+    pub(crate) buffers: Vec<ByteBuffer>,
+    pub(crate) alignment: Alignment,
+    pub(crate) reservation: BackpressureReservation,
 }
 
 impl SegmentBuffer {
-    /// Returns the buffer and the reservation to drop after the buffer is written.
-    pub fn into_parts(self) -> (ByteBuffer, Option<BackpressureReservation>) {
-        (self.buffer, self.reservation)
+    /// Wait for the bytes of the segment.
+    pub(crate) async fn resolve(self) -> VortexResult<ResolvedSegment> {
+        let buffers = match self.bytes {
+            PendingBytes::Ready(buffers) => buffers,
+            PendingBytes::Sealing(receiver) => vec![
+                receiver
+                    .await
+                    .map_err(|_| vortex_err!("Segment seal was cancelled"))??,
+            ],
+        };
+
+        Ok(ResolvedSegment {
+            buffers,
+            alignment: self.alignment,
+            reservation: self.reservation,
+        })
     }
 }
 
-pub struct BufferedSegmentSink {
-    buffers: Sender<SegmentBuffer>,
-    byte_offset: AtomicU64,
-    segment_specs: Mutex<Vec<SegmentSpec>>,
+/// The segment sink of a file. It assigns segment ids in file order, and the writer records the
+/// offset of each segment when it writes it.
+pub(crate) struct BufferedSegmentSink {
+    segments: Sender<SegmentBuffer>,
+    next_id: AtomicU32,
     /// Counts the segments that the sink has not written yet, so that the writer's buffered bytes
     /// include them.
     backpressure: Backpressure,
 }
 
 impl BufferedSegmentSink {
-    pub fn new(send: Sender<SegmentBuffer>, byte_offset: u64, backpressure: Backpressure) -> Self {
+    pub(crate) fn new(segments: Sender<SegmentBuffer>, backpressure: Backpressure) -> Self {
         Self {
-            buffers: send,
-            byte_offset: AtomicU64::new(byte_offset),
-            segment_specs: Default::default(),
+            segments,
+            next_id: AtomicU32::new(0),
             backpressure,
         }
     }
 
-    /// Close the sink, returning the segment specs and the final byte offset.
-    pub fn segment_specs(&self) -> Arc<[SegmentSpec]> {
-        let specs = self.segment_specs.lock();
-        specs.clone().into()
+    /// Wait for the turn of `sequence_id`, and assign the next segment id.
+    ///
+    /// The caller must send the segment before it drops `sequence_id`, so that the ids follow
+    /// the file order.
+    async fn next_segment(
+        &self,
+        sequence_id: &mut SequenceId,
+        buffers: &[ByteBuffer],
+    ) -> VortexResult<(SegmentId, Alignment, BackpressureReservation)> {
+        // Segments reach the file in sequence order. A layout that holds an early sequence ID,
+        // such as a dictionary that writes its values last, can hold back every later segment
+        // until the end of the file. Count the segment as buffered until the writer writes it.
+        let segment_bytes: usize = buffers.iter().map(ByteBuffer::len).sum();
+        let reservation = self.backpressure.reserve_buffered(segment_bytes as u64);
+
+        // We wait for all segment IDs before this one to be dropped. Then while we hold a strong
+        // reference to this one, we essentially have an exclusive lock on the segment writer.
+        sequence_id.collapse().await;
+
+        // The sequence ID orders this call after all earlier ones, so no other call changes the
+        // counter until this one returns.
+        let segment_id = self.next_id.load(Ordering::Relaxed);
+        let next_id = segment_id
+            .checked_add(1)
+            .ok_or_else(|| vortex_err!("Too many segments, u32 overflow"))?;
+        self.next_id.store(next_id, Ordering::Relaxed);
+
+        // The API requires us to write these buffers contiguously. Therefore, we can only
+        // respect the alignment of the first one.
+        // Don't worry, in most cases the caller knows what they're doing and will align the
+        // buffers themselves, inserting padding buffers where necessary.
+        let alignment = buffers
+            .first()
+            .map(ByteBuffer::alignment)
+            .unwrap_or_else(Alignment::none);
+
+        Ok((SegmentId::from(segment_id), alignment, reservation))
     }
 }
 
@@ -70,74 +131,55 @@ impl SegmentSink for BufferedSegmentSink {
         mut sequence_id: SequenceId,
         buffers: Vec<ByteBuffer>,
     ) -> VortexResult<SegmentId> {
-        // Segments reach the file in sequence order. A layout that holds an early sequence ID,
-        // such as a dictionary that writes its values last, can hold back every later segment
-        // until the end of the file. Count the segment as buffered until the writer writes it.
-        let segment_bytes: usize = buffers.iter().map(|buffer| buffer.len()).sum();
-        let reservation = self.backpressure.reserve_buffered(segment_bytes as u64);
+        let (segment_id, alignment, reservation) =
+            self.next_segment(&mut sequence_id, &buffers).await?;
 
-        // We wait for all segment IDs before this one to be dropped. Then while we hold a strong
-        // reference to this one, we essentially have an exclusive lock on the segment writer.
-        sequence_id.collapse().await;
+        // A failed send drops the segment with its reservation. The writer has failed already,
+        // and reports why itself.
+        drop(
+            self.segments
+                .send(SegmentBuffer {
+                    bytes: PendingBytes::Ready(buffers),
+                    alignment,
+                    reservation,
+                })
+                .await,
+        );
 
-        let (segment_id, padding_buffer) = {
-            let mut specs = self.segment_specs.lock();
-            let segment_id = SegmentId::from(
-                u32::try_from(specs.len())
-                    .map_err(|_| vortex_err!("Too mant segments, u32 overflow"))?,
-            );
+        Ok(segment_id)
+    }
 
-            // The API requires us to write these buffers contiguously. Therefore, we can only
-            // respect the alignment of the first one.
-            // Don't worry, in most cases the caller knows what they're doing and will align the
-            // buffers themselves, inserting padding buffers where necessary.
-            let alignment = buffers
-                .first()
-                .map(|buffer| buffer.alignment())
-                .unwrap_or_else(Alignment::none);
-            let length = u32::try_from(buffers.iter().map(|buffer| buffer.len()).sum::<usize>())
-                .map_err(|_| vortex_err!("segment buffer length exceeds maximum u32"))?;
+    async fn write_sealed(
+        &self,
+        mut sequence_id: SequenceId,
+        buffers: Vec<ByteBuffer>,
+        seal: SegmentSeal,
+    ) -> VortexResult<SegmentId> {
+        let (segment_id, alignment, reservation) =
+            self.next_segment(&mut sequence_id, &buffers).await?;
 
-            // Add any padding required to align the segment.
-            let byte_offset = self.byte_offset.load(Ordering::Relaxed);
-            let padding = byte_offset.next_multiple_of(alignment.as_usize() as u64) - byte_offset;
-            let offset = byte_offset + padding;
-            specs.push(SegmentSpec {
-                offset,
-                length,
-                alignment,
-            });
+        // Reserve the segment's place in the stream, then release the ordering before sealing,
+        // so that later segments, of this column or others, are not held up by it.
+        let (sealed_tx, sealed_rx) = oneshot::channel();
+        drop(
+            self.segments
+                .send(SegmentBuffer {
+                    bytes: PendingBytes::Sealing(sealed_rx),
+                    alignment,
+                    reservation,
+                })
+                .await,
+        );
+        drop(sequence_id);
 
-            self.byte_offset
-                .store(byte_offset + padding + u64::from(length), Ordering::Relaxed);
+        let sealed = seal(segment_id, buffers);
+        let failed = sealed.is_err();
 
-            // Send the buffers to the stream.
-            if padding > 0 {
-                (segment_id, Some(ByteBuffer::zeroed(padding as usize)))
-            } else {
-                (segment_id, None)
-            }
-        };
-
-        let buffers: Vec<ByteBuffer> = padding_buffer.into_iter().chain(buffers).collect();
-        let last = buffers.len().saturating_sub(1);
-        let mut reservation = Some(reservation);
-
-        // A failed send drops the buffer with its reservation.
-        for (index, buffer) in buffers.into_iter().enumerate() {
-            let reservation = if index == last {
-                reservation.take()
-            } else {
-                None
-            };
-            drop(
-                self.buffers
-                    .send(SegmentBuffer {
-                        buffer,
-                        reservation,
-                    })
-                    .await,
-            );
+        // The file writer reports the error it receives, before it awaits the layout. If it
+        // dropped the receiver, it failed already, and reports why itself.
+        drop(sealed_tx.send(sealed));
+        if failed {
+            vortex_bail!("Failed to seal segment {}", *segment_id);
         }
 
         Ok(segment_id)
@@ -147,6 +189,7 @@ impl SegmentSink for BufferedSegmentSink {
 #[cfg(test)]
 mod tests {
     use std::pin::pin;
+    use std::sync::Arc;
 
     use async_channel::bounded;
     use futures::poll;
@@ -154,6 +197,7 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
     use vortex_io::Backpressure;
+    use vortex_layout::segments::SegmentSeal;
     use vortex_layout::segments::SegmentSink;
     use vortex_layout::sequence::SequenceId;
 
@@ -163,7 +207,7 @@ mod tests {
     async fn segments_count_as_buffered_until_written() -> VortexResult<()> {
         let tracker = Backpressure::new();
         let (send, recv) = bounded(4);
-        let sink = BufferedSegmentSink::new(send, 0, tracker.clone());
+        let sink = BufferedSegmentSink::new(send, tracker.clone());
 
         let mut pointer = SequenceId::root();
         let first = pointer.advance();
@@ -179,16 +223,58 @@ mod tests {
         write.await?;
         assert_eq!(tracker.buffered_bytes(), 24);
 
-        let (buffer, reservation) = recv
+        let segment = recv
             .recv()
             .await
             .map_err(|e| vortex_err!("The sink sent no segment: {e}"))?
-            .into_parts();
-        assert_eq!(buffer.len(), 24);
+            .resolve()
+            .await?;
+        assert_eq!(
+            segment.buffers.iter().map(ByteBuffer::len).sum::<usize>(),
+            24
+        );
         assert_eq!(tracker.buffered_bytes(), 24);
 
-        drop(reservation);
+        drop(segment.reservation);
         assert_eq!(tracker.buffered_bytes(), 0);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sealed_segments_are_sealed_with_their_ids_in_order() -> VortexResult<()> {
+        let (send, recv) = bounded(4);
+        let sink = BufferedSegmentSink::new(send, Backpressure::new());
+
+        // The seal replaces the bytes with the segment id, so the test sees which id it got.
+        let seal: SegmentSeal =
+            Arc::new(|segment_id, _buffers| Ok(ByteBuffer::copy_from(segment_id.to_le_bytes())));
+
+        let mut pointer = SequenceId::root();
+        let first = pointer.advance();
+        let second = pointer.advance();
+        let third = pointer.advance();
+
+        // Written out of order, the segments still get ids and file positions in sequence order.
+        let third = sink.write_sealed(third, vec![ByteBuffer::zeroed(8)], Arc::clone(&seal));
+        let second = sink.write(second, vec![ByteBuffer::zeroed(8)]);
+        let first = sink.write_sealed(first, vec![ByteBuffer::zeroed(8)], seal);
+        let (first, second, third) = futures::try_join!(first, second, third)?;
+        assert_eq!((*first, *second, *third), (0, 1, 2));
+
+        let mut written = Vec::new();
+        for _ in 0..3 {
+            let segment = recv
+                .recv()
+                .await
+                .map_err(|e| vortex_err!("The sink sent no segment: {e}"))?
+                .resolve()
+                .await?;
+            written.push(segment.buffers);
+        }
+        assert_eq!(written[0], vec![ByteBuffer::copy_from(0u32.to_le_bytes())]);
+        assert_eq!(written[1], vec![ByteBuffer::zeroed(8)]);
+        assert_eq!(written[2], vec![ByteBuffer::copy_from(2u32.to_le_bytes())]);
 
         Ok(())
     }
