@@ -64,6 +64,11 @@ use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::io::object_store::ObjectStoreReadAt;
 use vortex::io::session::RuntimeSessionExt;
+use vortex::layout::DynLayout;
+use vortex::layout::layouts::dict::Dict;
+use vortex::layout::layouts::struct_::Struct;
+use vortex::layout::layouts::struct_::StructLayout;
+use vortex::layout::layouts::zoned::Zoned;
 use vortex::scalar::Scalar;
 use vortex::scalar::ScalarValue as VortexScalarValue;
 use vortex::session::VortexSession;
@@ -643,14 +648,14 @@ impl FileFormat for VortexFormat {
                         .filter(|m| m.matches_scope(&store_scope))
                         .map(|m| {
                             (
-                                m.footer().dtype().clone(),
+                                Arc::clone(m.footer().layout()),
                                 m.footer().statistics().cloned(),
                                 m.footer().row_count(),
                             )
                         })
                 });
 
-            let (_dtype, file_stats, row_count) = match cached_metadata {
+            let (layout, file_stats, row_count) = match cached_metadata {
                 Some(metadata) => metadata,
                 None => {
                     // Not entry - open the file
@@ -680,7 +685,7 @@ impl FileFormat for VortexFormat {
                     file_metadata_cache.put(cache_key.as_ref(), entry);
 
                     (
-                        vxf.dtype().clone(),
+                        Arc::clone(vxf.footer().layout()),
                         vxf.file_stats().cloned(),
                         vxf.row_count(),
                     )
@@ -741,8 +746,18 @@ impl FileFormat for VortexFormat {
                 let null_count = stats_set
                     .get_as::<usize>(Stat::NullCount, &PType::U64.into())
                     .to_df();
-                let distinct_count =
+                let mut distinct_count =
                     constant_distinct_count(stats_set, stats_dtype, &null_count, &min, &max);
+                if distinct_count == DFPrecision::Absent
+                    && stats_dtype.is_utf8()
+                    && matches!(
+                        field.data_type(),
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    )
+                    && let Some(count) = dictionary_size(layout.as_ref(), field.name())
+                {
+                    distinct_count = DFPrecision::Inexact(count);
+                }
 
                 column_statistics.push(ColumnStatistics {
                     null_count,
@@ -821,6 +836,22 @@ impl FileFormat for VortexFormat {
         }
         Arc::new(source) as _
     }
+}
+
+/// Estimate group counts without reading the codes. A single dictionary bounds the number
+/// of distinct keys, but entries may be unused, duplicated or null. Independent dictionaries
+/// can overlap, so leave chunked columns to DataFusion's default estimate.
+fn dictionary_size(layout: &dyn DynLayout, name: &str) -> Option<usize> {
+    let table = layout.as_opt::<Struct>()?;
+    let index = table.struct_fields().find(name)?;
+    let column = table.slot(StructLayout::field_slot(index)).ok()??;
+    let data = if column.is::<Zoned>() {
+        column.slot(0).ok()??
+    } else {
+        column
+    };
+    let dict = data.as_opt::<Dict>()?;
+    usize::try_from(dict.child_row_count(0).min(dict.row_count())).ok()
 }
 
 fn scalar_stat_to_df(
