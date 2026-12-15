@@ -13,6 +13,9 @@ mod decompress;
 mod estimate;
 mod ops;
 
+/// Rows per Binned block in Vortex. Smaller blocks limit how many
+/// bin IDs a point read or sparse gather has to decompress.
+pub const DEFAULT_BINNED_BLOCK_SIZE: usize = 2_048;
 pub use array::BinTable;
 pub use array::Binned;
 pub use array::BinnedArray;
@@ -22,7 +25,6 @@ pub use array::BinnedMetadata;
 pub use array::BinnedSlots;
 pub use array::binned_id;
 pub use binned::BinnedIntStrategy;
-pub use binned::DEFAULT_BLOCK_SIZE as DEFAULT_BINNED_BLOCK_SIZE;
 pub use estimate::IntBinnedEstimate;
 pub use estimate::estimate_int_binned_bpv;
 pub use estimate::estimate_learned_f32_bpv;

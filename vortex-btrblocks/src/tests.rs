@@ -1103,6 +1103,7 @@ fn binned_numeric_selection() -> VortexResult<()> {
             .as_opt::<Binned>()
             .expect("skewed column should use Binned");
         assert_eq!(binned.data().is_pow2_table(), pow2);
+        assert_eq!(binned.data().block_size(), 2_048);
         assert_arrays_eq!(encoded, input, &mut ctx);
     }
     Ok(())

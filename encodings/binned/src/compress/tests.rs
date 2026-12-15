@@ -73,13 +73,13 @@ fn test_binned_f64_roundtrip_specials_and_nulls() -> VortexResult<()> {
         &mut ctx
     );
 
-    // Slice across block boundary (8192)
+    // Slice across several blocks.
     let sliced = encoded.as_array().slice(5000..12_000)?;
     let expected_slice = prim.as_array().slice(5000..12_000)?;
     assert_arrays_eq!(sliced, expected_slice, &mut ctx);
 
     // Scalar access across blocks
-    for idx in [0, 7, 100, 8191, 8192, 19_999] {
+    for idx in [0, 7, 100, 2047, 2048, 8191, 8192, 19_999] {
         let actual = encoded.as_array().execute_scalar(idx, &mut ctx)?;
         let expected = prim.as_array().execute_scalar(idx, &mut ctx)?;
         assert_eq!(actual, expected, "scalar_at mismatch at {idx}");
