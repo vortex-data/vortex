@@ -55,23 +55,28 @@ pub(super) fn probe_numeric_primitive<T: CheckedArithmetic + Into<PValue>>(
     let Some(lhs) = args.get(0)?.as_primitive().typed_value::<T>() else {
         return Ok(Scalar::null(args.dtype().clone()));
     };
+
     let Some(rhs) = args.get(1)?.as_primitive().typed_value::<T>() else {
         return Ok(Scalar::null(args.dtype().clone()));
     };
+
     let value = match op {
         NumericOperator::Add => probe_checked::<T, CheckedAdd>(lhs, rhs)?,
         NumericOperator::Sub => probe_checked::<T, CheckedSub>(lhs, rhs)?,
         NumericOperator::Mul => probe_checked::<T, CheckedMul>(lhs, rhs)?,
         NumericOperator::Div => probe_checked::<T, CheckedDiv>(lhs, rhs)?,
     };
+
     Ok(Scalar::primitive(value, args.dtype().nullability()))
 }
 
 fn probe_checked<T: NativePType, Op: CheckedPrimitiveOp<T>>(lhs: T, rhs: T) -> VortexResult<T> {
     let (value, failure) = Op::apply(lhs, rhs);
+
     if failure != Op::Fail::default() {
         return Err(numeric_error(Op::ERROR));
     }
+
     Ok(value)
 }
 

@@ -168,6 +168,7 @@ impl ScalarFnVTable for Numeric {
         let DType::Primitive(ptype, _) = args.dtype() else {
             return args.probe_all();
         };
+
         match_each_native_ptype!(*ptype, |T| {
             row::probe_numeric_primitive::<T>(args, *operator)
         })
