@@ -199,8 +199,13 @@ impl ScanBuilder {
         // chunks that make one up run in it together. Rows of long or nested lists come in
         // smaller chunks, and chunks of short or mostly empty lists share a slot.
         let (values_per_row, lists) = values_per_row(&projection)?;
-        let weigh_all = std::env::var("VORTEX_SCAN_WEIGH").as_deref() == Ok("all");
-        let (chunk_rows, chunks_per_slot) = if lists || weigh_all {
+        // Experiment (experiments/list-v2): `VORTEX_SCAN_WEIGH` is `all` to size every scan by
+        // values, `off` to size none, `noshare` to keep every chunk in a slot of its own.
+        let weigh = std::env::var("VORTEX_SCAN_WEIGH").ok();
+        let weigh = weigh.as_deref();
+        let (chunk_rows, chunks_per_slot) = if (lists || weigh == Some("all"))
+            && weigh != Some("off")
+        {
             let rows_holding = |values: f64| {
                 ((values / values_per_row) as usize)
                     .checked_next_power_of_two()
@@ -210,7 +215,12 @@ impl ScanBuilder {
             let chunk_rows = chunk_rows
                 .min(rows_holding(knob("VORTEX_SCAN_CHUNK_VALUES", CHUNK_VALUES)))
                 .min(slot_rows);
-            (chunk_rows, slot_rows / chunk_rows)
+            let share = if weigh == Some("noshare") {
+                1
+            } else {
+                slot_rows / chunk_rows
+            };
+            (chunk_rows, share)
         } else {
             (chunk_rows, 1)
         };
