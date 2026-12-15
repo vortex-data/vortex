@@ -49,26 +49,6 @@ struct ZonePruning {
     announced: bool,
     /// Ids for hints, counting down from `u32::MAX` so they never meet an adaptor's fetch ids.
     next_hint: u32,
-    /// Whether predicates that lie close together are read with the zone maps.
-    reads_predicates: bool,
-    /// Whether the predicates were read with the zone maps.
-    predicates_read: bool,
-}
-
-/// The most predicate segments a scan reads with its zone maps. A read that pruning proves
-/// unneeded costs a request to the segment source for each.
-const PREDICATE_SEGMENTS: usize = 32;
-
-/// The most bytes of the file a scan's predicates may span to be read with its zone maps.
-///
-/// Experiment (experiments/list-v2), off unless `VORTEX_SCAN_PREDICATE_SPAN=<bytes>` is set:
-/// it reads predicates of rows that pruning may exclude, which the engine otherwise never does.
-/// A megabyte is about what an object store serves in one request at the price of a small one.
-fn predicate_span() -> u64 {
-    std::env::var("VORTEX_SCAN_PREDICATE_SPAN")
-        .ok()
-        .and_then(|bytes| bytes.parse().ok())
-        .unwrap_or(0)
 }
 
 /// What a step of [`ZonePruning`] leaves its planner to do.
@@ -89,8 +69,6 @@ impl ZonePruning {
             pieces: Vec::new(),
             announced: false,
             next_hint: u32::MAX,
-            reads_predicates: false,
-            predicates_read: false,
         }
     }
 
@@ -127,40 +105,6 @@ impl ZonePruning {
                 &mut seen,
                 &mut batch,
             );
-            // Pruning costs a round of reads before any chunk can read its predicates. When
-            // the predicates of the rows are few segments within one request's reach of each
-            // other, their read starts with the zone maps': one more request at most. Other
-            // predicates wait for pruning to say which rows are kept.
-            if self.reads_predicates
-                && !batch.is_empty()
-                && let Some(filter) = &scan.filter
-            {
-                let predicates = segments_read(
-                    &scan.session,
-                    filter.predicates(),
-                    self.rows.clone(),
-                    &self.mask,
-                )?;
-                let span = predicates
-                    .iter()
-                    .filter_map(|segment| {
-                        let location = scan.locations.get(**segment as usize)?;
-                        Some((location.offset, location.offset + u64::from(location.length)))
-                    })
-                    .reduce(|hull, span| (hull.0.min(span.0), hull.1.max(span.1)));
-                if predicates.len() <= PREDICATE_SEGMENTS
-                    && span.is_some_and(|(start, end)| end - start < predicate_span())
-                {
-                    self.predicates_read = true;
-                    hint(
-                        &mut self.next_hint,
-                        IoIntent::Prefetch,
-                        &predicates,
-                        &mut seen,
-                        &mut batch,
-                    );
-                }
-            }
             if !batch.is_empty() {
                 return Ok(PruneStep::Output(PlannerOutput::NeedsIO(batch)));
             }
@@ -221,8 +165,6 @@ pub struct PrunePlanner {
     /// Whether any pruning plan runs, so the kept rows mean something.
     pruned: bool,
     pruning: ZonePruning,
-    /// The predicate reads of the kept rows that have yet to arrive, once published.
-    predicates: Option<usize>,
     done: bool,
 }
 
@@ -239,13 +181,9 @@ impl PrunePlanner {
             })
             .collect();
         let len = usize::try_from(rows.end - rows.start).unwrap_or(usize::MAX);
-        let pruned = !plans.is_empty();
-        let mut pruning = ZonePruning::new(rows, Mask::new_true(len), plans);
-        pruning.reads_predicates = true;
         Self {
-            pruned,
-            pruning,
-            predicates: None,
+            pruned: !plans.is_empty(),
+            pruning: ZonePruning::new(rows, Mask::new_true(len), plans),
             scan,
             next: Some(next),
             done: false,
@@ -255,12 +193,6 @@ impl PrunePlanner {
 
 impl IoConsumer for PrunePlanner {
     fn set_io_result(&mut self, request: IoRequestId, result: BufferHandle) {
-        // Hints count down from the top, so this is a predicate read for the chunks, which the
-        // scan retains.
-        if request.0 > self.pruning.next_hint {
-            self.predicates = self.predicates.map(|waiting| waiting.saturating_sub(1));
-            return;
-        }
         self.pruning.set_io_result(request, result);
     }
 }
@@ -270,52 +202,20 @@ impl Planner for PrunePlanner {
         if self.done {
             return State::Done;
         }
-        match self.predicates {
-            None => self.pruning.state(),
-            // The chunks find their predicates read only once they have arrived.
-            Some(waiting) if waiting > 0 => State::Waiting,
-            Some(_) => State::NeedsCompute,
-        }
+        self.pruning.state()
     }
 
     fn compute(&mut self) -> VortexResult<PlannerOutput> {
         if self.done {
             return Ok(PlannerOutput::Done);
         }
-        if self.predicates.is_none() {
-            if let PruneStep::Output(output) = self.pruning.compute(&self.scan)? {
-                return Ok(output);
-            }
-            if self.pruning.mask.all_false() {
-                self.done = true;
-                return Ok(PlannerOutput::Done);
-            }
-            // The reads started with the zone maps end with this planner's session, so the
-            // kept rows' predicates are taken up here. The scan retains them for its chunks.
-            let mut batch = Vec::new();
-            if self.pruning.predicates_read
-                && let Some(filter) = &self.scan.filter
-            {
-                let predicates = segments_read(
-                    &self.scan.session,
-                    filter.predicates(),
-                    self.pruning.rows.clone(),
-                    &self.pruning.mask,
-                )?;
-                hint(
-                    &mut self.pruning.next_hint,
-                    IoIntent::Fetch,
-                    &predicates,
-                    &mut FxHashSet::default(),
-                    &mut batch,
-                );
-            }
-            self.predicates = Some(batch.len());
-            if !batch.is_empty() {
-                return Ok(PlannerOutput::NeedsIO(batch));
-            }
+        if let PruneStep::Output(output) = self.pruning.compute(&self.scan)? {
+            return Ok(output);
         }
         self.done = true;
+        if self.pruning.mask.all_false() {
+            return Ok(PlannerOutput::Done);
+        }
         // Every pruning plan has run: the planner this one continues into gets the kept rows.
         let rows = self.pruning.rows.clone();
         tracing::debug!(

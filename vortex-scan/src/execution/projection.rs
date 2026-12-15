@@ -36,25 +36,18 @@ const MAX_OUTPUT_ROWS: usize = 65_536;
 pub(super) struct ProjectionPlanner {
     scan: Arc<PreparedScan>,
     selected: IntoIter<SelectedRows>,
-    /// Whether each piece is spawned as a planner of its own.
-    spawn: bool,
 }
 
 impl ProjectionPlanner {
     /// Creates a planner for `selected`.
     pub(super) fn new(scan: Arc<PreparedScan>, selected: SelectedRows) -> Self {
-        // Experiment knob (experiments/list-v2): override the rows of a projection morsel.
-        let max_rows = std::env::var("VORTEX_SCAN_OUTPUT_ROWS")
-            .ok()
-            .and_then(|rows| rows.parse().ok())
-            .unwrap_or(MAX_OUTPUT_ROWS);
-        let selected = if selected.mask.true_count() <= max_rows {
+        let selected = if selected.mask.true_count() <= MAX_OUTPUT_ROWS {
             vec![selected]
         } else {
             (0..selected.mask.len())
-                .step_by(max_rows)
+                .step_by(MAX_OUTPUT_ROWS)
                 .filter_map(|start| {
-                    let end = (start + max_rows).min(selected.mask.len());
+                    let end = (start + MAX_OUTPUT_ROWS).min(selected.mask.len());
                     let mask = selected.mask.slice(start..end);
                     if mask.all_false() {
                         return None;
@@ -70,11 +63,9 @@ impl ProjectionPlanner {
                 })
                 .collect()
         };
-        let spawn = selected.len() > 1 && std::env::var_os("VORTEX_SCAN_SPAWN_PIECES").is_some();
         Self {
             scan,
             selected: selected.into_iter(),
-            spawn,
         }
     }
 }
@@ -98,20 +89,6 @@ impl Planner for ProjectionPlanner {
         };
         if selected.mask.all_false() {
             return Ok(PlannerOutput::Done);
-        }
-        // Experiment (experiments/list-v2): a selection cut into several pieces runs each piece as
-        // a planner of its own, which the driver may run beside the others, instead of running
-        // every piece's morsel on this chunk's task.
-        if self.spawn {
-            let scope = selected.scope.clone();
-            return Ok(PlannerOutput::Spawn(
-                scope,
-                Box::new(Self {
-                    scan: Arc::clone(&self.scan),
-                    selected: vec![selected].into_iter(),
-                    spawn: false,
-                }),
-            ));
         }
         Ok(PlannerOutput::Morsel(
             selected.scope.clone(),

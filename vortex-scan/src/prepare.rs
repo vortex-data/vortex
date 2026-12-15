@@ -237,8 +237,10 @@ const CHUNK_VALUES: f64 = 2_097_152.0;
 /// The leaf values one of a driver's slots aims to carry. A slot's reads are in flight
 /// together, so on object storage this is what bounds the throughput of a scan (E11, E16).
 const SLOT_VALUES: f64 = 4_194_304.0;
-/// The fewest rows of a chunk, however much each row weighs.
-const MIN_ROWS_PER_CHUNK: usize = 64;
+/// The fewest rows of a chunk, however much each row weighs. A chunk compiles its plan and sets
+/// up its filter whatever its rows, a cost by column, so a filter that keeps few rows of a
+/// table of heavy ones pays it once for every chunk it looks at (experiments/list-v2, E31).
+const MIN_ROWS_PER_CHUNK: usize = 512;
 
 pub(crate) fn filtered_rows_per_chunk(
     dtype: &DType,

@@ -102,10 +102,6 @@ struct Speculation {
     pending: FxHashSet<SegmentId>,
     /// Segments that arrived, kept for the element scan to ask for.
     arrived: FxHashMap<SegmentId, BufferHandle>,
-    /// Experiment counters: read-ahead segments the element scan used, and segments it needed
-    /// that were not read ahead.
-    used: FxHashSet<SegmentId>,
-    missed: usize,
 }
 
 /// A scan of the elements the selected lists hold, run inside the list's own pipeline.
@@ -282,7 +278,6 @@ impl ElementScan {
             match self.scan.step()? {
                 Turn::Read(read) => {
                     if let Some(bytes) = speculation.arrived.get(&read.segment_id) {
-                        speculation.used.insert(read.segment_id);
                         arrived.push((read.id, bytes.clone()));
                         continue;
                     }
@@ -290,15 +285,12 @@ impl ElementScan {
                         .entry(read.segment_id)
                         .or_default()
                         .push_back(read.id);
-                    if speculation.pending.contains(&read.segment_id) {
-                        speculation.used.insert(read.segment_id);
-                    } else {
+                    if !speculation.pending.contains(&read.segment_id) {
                         missed.push(read.segment_id);
                     }
                 }
                 Turn::Output(_, array) => self.elements.push(array),
                 Turn::Waiting if arrived.is_empty() => {
-                    speculation.missed += missed.len();
                     for segment in missed {
                         cx.request_read(segment);
                     }
@@ -345,14 +337,6 @@ impl Source for ListSource {
                 return Ok(SourceReady::Blocked(SourceBlocked::Io));
             }
             self.state = State::Assemble(std::mem::take(&mut scan.elements));
-            if std::env::var_os("VORTEX_LIST_GUESS_STATS").is_some() {
-                let ahead = self.speculation.arrived.len() + self.speculation.pending.len();
-                eprintln!(
-                    "listguess ahead {ahead} used {} missed {}",
-                    self.speculation.used.len(),
-                    self.speculation.missed
-                );
-            }
             self.speculation = Speculation::default();
         }
         Ok(SourceReady::Ready)

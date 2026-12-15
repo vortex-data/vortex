@@ -8,6 +8,7 @@ pub(crate) mod lengths;
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use vortex_array::EmptyMetadata;
 use vortex_array::dtype::DType;
@@ -200,7 +201,7 @@ impl PlanVTable for ListPack {
         // recorded so that a list around this one reads them ahead too. Without an index the
         // offsets are read first.
         let ahead = match plan.element_index().and_then(thinned) {
-            Some(index) if compiler.wants_ahead() || announces_ahead() => {
+            Some(index) if compiler.wants_ahead() => {
                 index.element_selection(&list_rows, &mask, exact_ahead())?
             }
             _ => None,
@@ -212,11 +213,7 @@ impl PlanVTable for ListPack {
             None => Vec::new(),
         };
         for &segment in &ahead {
-            if announces_ahead() {
-                compiler.register_segment(segment);
-            } else {
-                compiler.register_ahead(segment);
-            }
+            compiler.register_ahead(segment);
         }
         let source = ListSource::new(
             elements,
@@ -236,9 +233,14 @@ impl PlanVTable for ListPack {
 /// Experiment (experiments/list-v2): `VORTEX_LIST_INDEX=off` ignores the index and
 /// `VORTEX_LIST_INDEX=<n>` keeps every `n`-th anchor of it.
 fn thinned(index: &ElementIndex) -> Option<Cow<'_, ElementIndex>> {
-    Some(match std::env::var("VORTEX_LIST_INDEX") {
-        Ok(stride) => Cow::Owned(index.thinned(stride.parse().ok()?)),
-        Err(_) => Cow::Borrowed(index),
+    static STRIDE: LazyLock<Option<Option<usize>>> = LazyLock::new(|| {
+        std::env::var("VORTEX_LIST_INDEX")
+            .ok()
+            .map(|stride| stride.parse().ok())
+    });
+    Some(match *STRIDE {
+        Some(stride) => Cow::Owned(index.thinned(stride?)),
+        None => Cow::Borrowed(index),
     })
 }
 
@@ -247,15 +249,9 @@ fn thinned(index: &ElementIndex) -> Option<Cow<'_, ElementIndex>> {
 ///
 /// Experiment (experiments/list-v2): `VORTEX_LIST_INDEX_EXACT` set.
 fn exact_ahead() -> bool {
-    std::env::var_os("VORTEX_LIST_INDEX_EXACT").is_some()
-}
-
-/// Whether the segments a list reads ahead are among its chain's dependencies, which a filter
-/// announces before it runs and withdraws after.
-///
-/// Experiment (experiments/list-v2): `VORTEX_LIST_ANNOUNCE` set.
-fn announces_ahead() -> bool {
-    std::env::var_os("VORTEX_LIST_ANNOUNCE").is_some()
+    static EXACT: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VORTEX_LIST_INDEX_EXACT").is_some());
+    *EXACT
 }
 
 fn validate_slots(dtype: &DType, row_count: u64, slots: &PlanSlots) -> VortexResult<()> {

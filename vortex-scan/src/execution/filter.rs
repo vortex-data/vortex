@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use bit_vec::BitVec;
 use parking_lot::Mutex;
@@ -110,11 +111,6 @@ impl DynamicConjunct {
 }
 
 impl FilterPlans {
-    /// The plan of every conjunct.
-    pub(super) fn predicates(&self) -> impl Iterator<Item = &PlanRef> {
-        self.conjuncts.iter().map(|conjunct| &conjunct.predicate)
-    }
-
     /// Plans `expression`'s conjuncts over `root`.
     pub(crate) fn new(
         expression: BoundExpression,
@@ -446,7 +442,10 @@ impl FilterPlanner {
 ///
 /// Experiment (experiments/list-v2): `VORTEX_SCAN_WITHDRAW=off` keeps them.
 fn withdraws() -> bool {
-    !matches!(std::env::var("VORTEX_SCAN_WITHDRAW").as_deref(), Ok("off"))
+    static WITHDRAWS: LazyLock<bool> = LazyLock::new(|| {
+        !matches!(std::env::var("VORTEX_SCAN_WITHDRAW").as_deref(), Ok("off"))
+    });
+    *WITHDRAWS
 }
 
 /// Publishes a hint for each of `segments` not in `seen`, and adds it there.

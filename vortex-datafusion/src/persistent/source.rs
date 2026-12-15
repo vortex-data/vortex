@@ -301,13 +301,7 @@ impl VortexSource {
             vortex_predicate: None,
             df_metrics: Default::default(),
             store_caches: Arc::new(DashMap::default()),
-            chunk_budget: ChunkBudget::new(
-                // Experiment (experiments/list-v2): `VORTEX_SCAN_CHUNK_BUDGET` overrides.
-                std::env::var("VORTEX_SCAN_CHUNK_BUDGET")
-                    .ok()
-                    .and_then(|chunks| chunks.parse().ok())
-                    .unwrap_or(4 * get_available_parallelism().unwrap_or(1)),
-            ),
+            chunk_budget: ChunkBudget::new(4 * get_available_parallelism().unwrap_or(1)),
             dynamic_filters: Arc::new(DashMap::default()),
             expression_converter,
             vortex_reader_factory: None,
