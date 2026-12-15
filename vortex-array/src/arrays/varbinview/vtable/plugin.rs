@@ -6,9 +6,11 @@
 use std::mem::size_of;
 use std::sync::Arc;
 
+use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
@@ -98,6 +100,14 @@ impl ArrayPlugin for VarBinView {
                 views_nbytes
             );
         }
+
+        // Check declared alignment on the wire (matching `Primitive`), not just pointer alignment.
+        let required = Alignment::of::<BinaryView>();
+        vortex_ensure!(
+            views_handle.is_aligned_to(required),
+            "VarBinViewArray views buffer must be aligned to {required}, got {}",
+            views_handle.alignment(),
+        );
 
         // If any buffer is on device, skip host validation and use try_new_handle.
         if buffers.iter().any(|b| b.is_on_device()) {
