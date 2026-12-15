@@ -12,6 +12,8 @@ use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::assert_arrays_eq;
@@ -192,8 +194,72 @@ fn shreds_strings_alone(#[case] leaf: DType) -> VortexResult<()> {
 }
 
 #[test]
-fn does_not_shred_a_shredded_variant() -> VortexResult<()> {
-    assert!(shred_into(shredded()?, object(&[("kind", utf8())])).is_err());
+fn plain_target_is_idempotent_and_nested_variant_remains_unsupported() -> VortexResult<()> {
+    let raw = variants()?;
+    let plain = shred_into(raw.clone(), raw.dtype().clone())?;
+    assert!(plain.as_::<Variant>().shredded().is_none());
+    assert_arrays_eq!(plain, raw, &mut SESSION.create_execution_ctx());
+    let nested = object(&[("kind", raw.dtype().clone())]);
+    assert!(shred_into(shredded()?, nested).is_err());
+    Ok(())
+}
+
+#[test]
+fn reshreds_nested_and_mixed_fields_without_losing_values() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = variants()?;
+    let first = shredded()?;
+    let target = object(&[("kind", utf8()), ("mixed", utf8())]);
+    let second = shred_into(first, target.clone())?;
+    assert_eq!(shredded_names(second.clone())?, ["kind", "mixed"]);
+    assert_arrays_eq!(second, raw, &mut ctx);
+
+    // Reapplying the schema must retain the integer in the mixed field's residual.
+    let again = shred_into(second, target)?;
+    let plain = shred_into(again, DType::Variant(Nullability::Nullable))?;
+    assert!(plain.as_::<Variant>().shredded().is_none());
+    assert_arrays_eq!(plain, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn reshreds_padded_fields_from_different_chunks() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = variants()?;
+    let target = object(&[("kind", utf8())]);
+    // Only the first row has kind in the typed tree. The same path is in the
+    // residual of both a differently shredded chunk and a raw chunk.
+    let chunks = ChunkedArray::from_iter([
+        shred_into(raw.slice(0..1)?, target.clone())?,
+        shred_into(raw.slice(1..3)?, object(&[("mixed", utf8())]))?,
+        raw.slice(3..4)?,
+    ])
+    .into_array();
+    let policy = InferredShredding::default().with_min_presence_percent(100);
+    assert_eq!(policy.infer_schema(&chunks, &mut ctx)?, Some(target.clone()));
+
+    let result = shred_into(chunks, target)?;
+    assert_eq!(shredded_names(result.clone())?, ["kind"]);
+    assert_arrays_eq!(result, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn reshredding_preserves_sql_null_variant_null_and_missing_fields() -> VortexResult<()> {
+    let json: ArrowArrayRef = Arc::new(StringArray::from(vec![
+        None,
+        Some("null"),
+        Some("{}"),
+        Some(r#"{"a":null}"#),
+        Some(r#"{"a":["one",null,3],"b":"two"}"#),
+        Some(r#""scalar""#),
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let list = DType::List(Arc::new(utf8()), Nullability::Nullable);
+    let first = shred_into(raw.clone(), object(&[("a", list)]))?;
+    let second = shred_into(first, object(&[("b", utf8())]))?;
+    let plain = shred_into(second, DType::Variant(Nullability::NonNullable))?;
+    assert_arrays_eq!(plain, raw, &mut SESSION.create_execution_ctx());
     Ok(())
 }
 

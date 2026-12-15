@@ -40,6 +40,7 @@ use super::Variant;
 use super::VariantLayout;
 use super::sample::MAX_BUFFERED_BYTES;
 use super::sample::SamplingStream;
+use super::sample::eligible;
 use super::sample::sample_prefix;
 use super::sample::sample_rows;
 use crate::LayoutRef;
@@ -81,7 +82,7 @@ impl VariantStrategy {
         }
     }
 
-    /// Applies a schema policy to unshredded batches of this Variant stream.
+    /// Applies a schema policy to eligible batches of this Variant stream.
     pub fn with_shredding(mut self, policy: Arc<dyn VariantShreddingPolicy>) -> Self {
         self.shredding = Some(policy);
         self
@@ -130,10 +131,9 @@ impl LayoutStrategy for VariantStrategy {
             if policy.is_some() {
                 variant = VariantShred::resolve_storage(variant, &mut exec)?;
             }
-            let policy_handled = policy.is_some()
-                && variant.shredded().is_none()
-                && VariantShred::can_shred(variant.core_storage(), session);
-            if let Some(policy) = policy.filter(|_| policy_handled) {
+            if let Some(policy) = policy
+                && eligible(policy, &variant, &mut exec)?
+            {
                 if let Some(rows) = pending_sample.take() {
                     run_rows = 0;
                     let sample = sample_rows(&chunk, &defined, rows)?;
@@ -147,8 +147,8 @@ impl LayoutStrategy for VariantStrategy {
                         drop(variant);
                         let sample_eof = eof.split_off();
                         let sample = sample_prefix(
-                            (chunk, defined),
-                            sample,
+                            policy,
+                            (chunk, defined, sample),
                             rows,
                             &mut stream,
                             sample_eof,
@@ -161,13 +161,18 @@ impl LayoutStrategy for VariantStrategy {
                     }
                     schema = select_schema(policy, &sample, &mut exec)?;
                 }
-                if let Some(active_schema) = &schema {
-                    variant = VariantShred::try_new(
-                        variant.core_storage().clone(),
-                        active_schema.clone(),
-                    )?
-                    .into_array()
-                    .execute::<VariantArray>(&mut exec)?;
+                if schema.is_some() || variant.shredded().is_some() {
+                    // A missing schema requests plain storage. Pass both children so that
+                    // demoted values can be recovered even when the core has no residual.
+                    let target = schema.as_ref().unwrap_or(&dtype);
+                    let input = if variant.shredded().is_some() {
+                        variant.into_array()
+                    } else {
+                        variant.core_storage().clone()
+                    };
+                    variant = VariantShred::try_new(input, target.clone())?
+                        .into_array()
+                        .execute::<VariantArray>(&mut exec)?;
                 }
                 run_rows = run_rows.saturating_add(chunk_rows as u64);
                 pending_sample = policy.sample_rows(run_rows, Some(&variant));

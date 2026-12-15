@@ -251,7 +251,7 @@ fn unshred_storage<T: ParquetVariantArrayExt>(
 
 /// Stop before canonicalization hides constant, masked, and chunked storage behind a Variant
 /// wrapper.
-struct ParquetVariantExportable;
+pub(crate) struct ParquetVariantExportable;
 
 impl Matcher for ParquetVariantExportable {
     type Match<'a> = &'a ArrayRef;

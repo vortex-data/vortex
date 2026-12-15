@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Shreds unshredded Parquet Variant storage.
+//! Shreds Parquet Variant storage.
 //!
 //! A reader of an unshredded Variant decodes every value to extract one field of it. Shredding
 //! the fields that the values have in common moves each into a typed column of its own, which a
@@ -16,6 +16,7 @@
 //! scale-zero decimal to occupy an integer column, which would change its type on an untyped read.
 
 mod infer;
+mod reshred;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +28,9 @@ use arrow_schema::Fields;
 pub use infer::InferredShredding;
 use parquet_variant::Variant as PqVariant;
 use parquet_variant_compute::shred_variant;
+use parquet_variant_compute::unshred_variant;
+pub use reshred::Reshred;
+pub(crate) use reshred::parquet_core;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
@@ -42,23 +46,52 @@ use vortex_error::vortex_err;
 use crate::ParquetVariant;
 use crate::ParquetVariantArrayExt;
 use crate::ParquetVariantArraySlotsExt;
+use crate::arrow::PrepareMode;
+use crate::arrow::prepare_variant_for_export_with_mode;
 
-/// Shreds the unshredded storage `array` by `schema`.
-///
-/// The result holds the same values as `array`, in Parquet Variant storage with a shredded
-/// child, and is `nullable` or not.
+/// Materialize the requested representation, preserving the input's logical dtype.
 pub(crate) fn shred(
-    array: &ArrayView<'_, ParquetVariant>,
+    input: ArrayRef,
     schema: &DType,
-    nullable: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let shredding = shredding_type(schema)?;
-    visit_rows(array, ctx, |_, _| Ok(()))?;
-    let variants = array.to_arrow(&ArrowExportOptions::default(), ctx)?;
-    let shredded = shred_variant(&variants, &shredding)?;
+    let target = (!schema.is_variant())
+        .then(|| shredding_type(schema))
+        .transpose()?;
+    apply_shredding(input, target, ctx)
+}
 
-    ParquetVariant::from_arrow_variant_with_nullability(&shredded, nullable, &ctx.session().arrow())
+/// A missing target folds the entire typed tree into plain Parquet storage.
+fn apply_shredding(
+    input: ArrayRef,
+    target: Option<DataType>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let nullable = input.dtype().is_nullable();
+    // Mixed chunks can have a path in both the typed tree and residual objects.
+    // Resolve those rows before asking Arrow to fold the tree back into bytes.
+    let storage = if input.is::<ParquetVariant>() {
+        input
+    } else {
+        prepare_variant_for_export_with_mode(input, None, PrepareMode::Unify, ctx)?
+    };
+    let array = storage.as_::<ParquetVariant>();
+    let options = ArrowExportOptions::default();
+    let plain = if array.typed_value().is_some() {
+        // Unshredding validates the residual bytes. Keep this intermediate in Arrow.
+        unshred_variant(&array.to_arrow(&options, ctx)?)?
+    } else {
+        if target.is_none() {
+            return Ok(storage);
+        }
+        visit_rows(&array, ctx, |_, _| Ok(()))?;
+        array.to_arrow(&options, ctx)?
+    };
+    let output = match target {
+        Some(target) => shred_variant(&plain, &target)?,
+        None => plain,
+    };
+    ParquetVariant::from_arrow_variant_with_nullability(&output, nullable, &ctx.session().arrow())
 }
 
 /// Arrow's VariantArray::value and even try_value use the panicking Variant::new for

@@ -47,6 +47,7 @@ use vortex_expr::get_item;
 use vortex_expr::lit;
 use vortex_expr::mask;
 use vortex_expr::root;
+use vortex_functions::variant_shred::FixedShredding;
 use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_io::Backpressure;
@@ -425,8 +426,8 @@ async fn sample_releases_input_sequence_ids_before_polling_and_replay() -> Vorte
     );
     let mut replay = SamplingStream::new(input);
     let sample = sample_prefix(
-        (chunk.clone(), first_defined),
-        chunk,
+        &FixedShredding::new(DType::Primitive(PType::I32, Nullability::Nullable)),
+        (chunk.clone(), first_defined, chunk),
         10,
         &mut replay,
         eof,

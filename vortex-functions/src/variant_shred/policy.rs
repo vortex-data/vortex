@@ -13,17 +13,25 @@ use vortex_error::VortexResult;
 ///
 /// The writer calls [`sample_rows`](Self::sample_rows) with `last_chunk = None` (`run_rows == 0`)
 /// to schedule the initial decision, and with `last_chunk = Some(&variant)` after processing each
-/// unshredded chunk under the active schema. Whenever [`sample_rows`](Self::sample_rows) returns
-/// `Some(n)`, the writer buffers up to `n` unshredded rows on the next unshredded chunk and calls
+/// eligible chunk under the active schema. Whenever [`sample_rows`](Self::sample_rows) returns
+/// `Some(n)`, the writer buffers up to `n` eligible rows on the next eligible chunk and calls
 /// [`schema`](Self::schema). Return `Some(dtype)` to shred matching values, or `None` to leave
-/// values unshredded. Pre-shredded batches keep their own schemas. Columns may be written
-/// concurrently.
+/// values unshredded. By default a pre-shredded batch keeps its own schema. A policy that
+/// opts into [reshredding](Self::can_reshred) also samples and counts those batches, and
+/// returning `None` folds their typed values back into storage. Columns may be written concurrently.
 pub trait VariantShreddingPolicy: Send + Sync + 'static {
-    /// Returns how many unshredded rows to sample for the next [`schema`](Self::schema) call,
+    /// Whether to include this already shredded batch in sampling and apply the active schema.
+    /// Called only for batches with a shredded child. The default preserves them unchanged.
+    /// The answer must be stable across lookahead and replay of the same batch.
+    fn can_reshred(&self, _variant: &VariantArray, _ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        Ok(false)
+    }
+
+    /// Returns how many eligible rows to sample for the next [`schema`](Self::schema) call,
     /// or `None` to keep the active schema.
     ///
     /// Called with `last_chunk = None` (`run_rows == 0`) initially, and with
-    /// `last_chunk = Some(&variant)` after each unshredded chunk has been processed under the
+    /// `last_chunk = Some(&variant)` after each eligible chunk has been processed under the
     /// active schema — so `variant.core_storage()` and `variant.shredded()` reflect the actual
     /// post-shred result. Returning `Some(0)` calls [`schema`](Self::schema) with an empty sample
     /// (no lookahead); larger requests may span input chunks up to the writer's buffer limit.
@@ -49,6 +57,10 @@ where
 }
 
 impl VariantShreddingPolicy for Arc<dyn VariantShreddingPolicy> {
+    fn can_reshred(&self, variant: &VariantArray, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        self.as_ref().can_reshred(variant, ctx)
+    }
+
     fn sample_rows(&self, run_rows: u64, last_chunk: Option<&VariantArray>) -> Option<usize> {
         self.as_ref().sample_rows(run_rows, last_chunk)
     }

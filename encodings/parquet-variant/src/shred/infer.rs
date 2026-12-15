@@ -22,15 +22,15 @@ use vortex_functions::variant_get::VariantPathElement;
 use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 
+use super::apply_shredding;
+use super::reshred::parquet_core;
 use super::visit_rows;
 use crate::ParquetVariant;
-use crate::arrow::PrepareMode;
-use crate::arrow::prepare_variant_for_export_with_mode;
 
 /// Caps the total path nodes allocated while sampling, bounding memory on dynamic map keys.
 const MAX_TRACKED_NODES: usize = 16_384;
 
-/// Default unshredded rows written before re-sampling to pick up schema drift.
+/// Default number of eligible rows written before re-sampling to pick up schema drift.
 const DEFAULT_RESAMPLE_INTERVAL: u64 = 1_000_000;
 
 /// Shreds the object fields that a sample of the values has in common.
@@ -38,7 +38,7 @@ const DEFAULT_RESAMPLE_INTERVAL: u64 = 1_000_000;
 /// A bounded prefix selects fields with string values among non-null observations.
 /// Explicit overrides take priority over inference, including on later samples.
 ///
-/// Every [`with_resample_interval`](Self::with_resample_interval) unshredded rows, the writer
+/// Every [`with_resample_interval`](Self::with_resample_interval) eligible rows, the writer
 /// re-samples to adapt to schema drift while keeping per-chunk overhead at zero.
 #[derive(Clone, Debug)]
 pub struct InferredShredding {
@@ -95,7 +95,7 @@ impl InferredShredding {
         self
     }
 
-    /// Requests up to `rows` unshredded rows from the writer. The default is 1024.
+    /// Requests up to `rows` eligible rows from the writer. The default is 1024.
     pub fn with_max_sampled_rows(mut self, rows: usize) -> Self {
         self.max_sampled_rows = rows.max(1);
         self
@@ -120,7 +120,7 @@ impl InferredShredding {
         self
     }
 
-    /// Re-samples after at least `rows` unshredded rows have been written under the active schema.
+    /// Re-samples after at least `rows` eligible rows have been written under the active schema.
     /// The default is 1,000,000.
     pub fn with_resample_interval(mut self, rows: u64) -> Self {
         self.resample_interval = Some(rows.max(1));
@@ -149,7 +149,8 @@ impl VariantShreddingPolicy for InferredShredding {
 }
 
 impl InferredShredding {
-    /// Infers a shredding schema from the leading rows of an unshredded Parquet Variant array.
+    /// Infers a shredding schema from the leading rows of a Parquet Variant array.
+    /// Existing typed and residual values contribute equally to the bounded sample.
     pub fn infer_schema(
         &self,
         array: &ArrayRef,
@@ -178,12 +179,8 @@ impl InferredShredding {
         let mut sampled = 0usize;
         let mut remaining_nodes = MAX_TRACKED_NODES;
         for chunk in chunks {
-            let storage = prepare_variant_for_export_with_mode(
-                chunk,
-                None,
-                PrepareMode::ExportShredded,
-                ctx,
-            )?;
+            // Infer from complete logical rows using the same path as explicit unshredding.
+            let storage = apply_shredding(chunk, None, ctx)?;
             visit_rows(&storage.as_::<ParquetVariant>(), ctx, |_, value| {
                 sampled += 1;
                 root.observe(&value, 0, self.max_depth, &mut remaining_nodes)
@@ -292,8 +289,9 @@ fn collect_shreddable_chunks(
     }
     let variant = array.execute::<VariantArray>(ctx)?;
     let variant = VariantShred::resolve_storage(variant, ctx)?;
-    if variant.shredded().is_none()
-        && VariantShred::can_shred(variant.core_storage(), ctx.session())
+    if (variant.shredded().is_some()
+        || VariantShred::can_shred(variant.core_storage(), ctx.session()))
+        && parquet_core(variant.core_storage(), ctx)?
     {
         chunks.push(variant.into_array());
     }

@@ -122,7 +122,7 @@ impl TableDispatch for ListDispatch {
 /// Custom rules can be prepended with [`with_dispatcher`][Self::with_dispatcher] or replaced
 /// wholesale with [`with_dispatchers`][Self::with_dispatchers].
 pub struct TableStrategy {
-    /// Schema policy for unshredded Variant columns, cleared inside a Variant's stored struct.
+    /// Schema policy for Variant columns, cleared inside a Variant's stored struct.
     variant_shredding: Option<Arc<dyn VariantShreddingPolicy>>,
     /// A set of field-path overrides, e.g. to force one column to be compact-compressed. Keys are
     /// paths relative to the level this dispatcher sits at.

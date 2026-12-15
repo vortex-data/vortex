@@ -52,6 +52,7 @@ use super::file_session_with_layout_edition;
 use super::typed_value_variant_array;
 use crate::InferredShredding;
 use crate::ParquetVariant;
+use crate::Reshred;
 
 const WRITER_ROWS: [&str; 3] = [
     r#"{"kind":"commit","n":1,"commit":{"collection":"post"},"mixed":1}"#,
@@ -483,4 +484,69 @@ async fn writer_shreds_parquet_variant_beside_constant_chunks(
             .any(|child| child.is::<VariantLayoutEncoding>())
     );
     assert_variant_rows(&file, &input).await
+}
+
+#[tokio::test]
+async fn compaction_can_preserve_replace_or_remove_shredding() -> VortexResult<()> {
+    let session = file_session()?;
+    let raw = variants(&session, &WRITER_ROWS)?;
+    let builder = || WriteStrategyBuilder::from_session(&session);
+    let original = write_file(
+        &session,
+        &raw,
+        builder().with_variant_shredding(InferredShredding::default()),
+    )
+    .await?;
+    let input = original.scan()?.into_array_stream()?.read_all().await?;
+    let fixed = FixedShredding::new(kind_schema());
+
+    let preserved = write_file(
+        &session,
+        &input,
+        builder().with_variant_shredding(fixed.clone()),
+    )
+    .await?;
+    assert_eq!(
+        shredded_fields(&preserved, preserved.footer().layout()).await?,
+        ["commit", "kind"]
+    );
+
+    let replaced = write_file(
+        &session,
+        &input,
+        builder().with_variant_shredding(Reshred(fixed)),
+    )
+    .await?;
+    assert_eq!(
+        shredded_fields(&replaced, replaced.footer().layout()).await?,
+        ["kind"]
+    );
+    assert_variant_rows(&replaced, &raw).await?;
+
+    let plain = write_file(
+        &session,
+        &input,
+        builder().with_variant_shredding(Reshred(InferredShredding::default().with_max_fields(0))),
+    )
+    .await?;
+    assert!(!plain.footer().layout().is::<VariantLayoutEncoding>());
+    assert_variant_rows(&plain, &raw).await
+}
+
+#[tokio::test]
+async fn compaction_samples_typed_and_residual_fields_across_batches() -> VortexResult<()> {
+    let session = file_session()?;
+    // Skipping the typed second row would make rare appear in 100% of the sample.
+    let rows = [r#"{"kind":"one","rare":"x"}"#, r#"{"kind":"two"}"#];
+    let raw = variants(&session, &rows)?;
+    let typed = VariantShred::try_new(raw.slice(1..2)?, kind_schema())?
+        .into_array()
+        .execute::<VariantArray>(&mut session.create_execution_ctx())?;
+    let input = ChunkedArray::from_iter([raw.slice(0..1)?, typed.into_array()]).into_array();
+    let policy = InferredShredding::default().with_min_presence_percent(100);
+    let builder =
+        WriteStrategyBuilder::from_session(&session).with_variant_shredding(Reshred(policy));
+    let file = write_file(&session, &input, builder).await?;
+    assert_eq!(shredded_fields(&file, file.footer().layout()).await?, ["kind"]);
+    assert_variant_rows(&file, &raw).await
 }
