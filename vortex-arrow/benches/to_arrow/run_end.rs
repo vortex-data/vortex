@@ -11,6 +11,7 @@ use arrow_schema::Field;
 use divan::Bencher;
 use divan::counter::ItemsCount;
 use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
@@ -119,8 +120,7 @@ impl Case {
         }
     }
 
-    fn array(self, total: usize) -> ArrayRef {
-        let mut ctx = SESSION.create_execution_ctx();
+    fn array(self, total: usize, ctx: &mut ExecutionCtx) -> ArrayRef {
         match self {
             Self::DictionaryCodes => {
                 return DictArray::try_new(
@@ -160,7 +160,7 @@ impl Case {
                         false.into(),
                     ),
                 };
-                let sparse = Sparse::try_new(indices.into_array(), values, total, fill, &mut ctx)
+                let sparse = Sparse::try_new(indices.into_array(), values, total, fill, ctx)
                     .unwrap()
                     .into_array();
                 return match self {
@@ -173,7 +173,7 @@ impl Case {
                     Self::MaskedSparseValidity => MaskedArray::try_new(
                         ConstantArray::new(STRINGS[0], total).into_array(),
                         Validity::Array(sparse),
-                        &mut ctx,
+                        ctx,
                     )
                     .unwrap()
                     .into_array(),
@@ -187,7 +187,7 @@ impl Case {
                         BoolArray::from_iter((0..total).map(|row| (row / 127).is_multiple_of(2)))
                             .into_array(),
                     ),
-                    &mut ctx,
+                    ctx,
                 )
                 .unwrap()
                 .into_array();
@@ -214,13 +214,13 @@ impl Case {
                 let validity = RunEnd::try_new(
                     PrimitiveArray::from_iter(ends).into_array(),
                     BoolArray::from_iter(bits).into_array(),
-                    &mut ctx,
+                    ctx,
                 )
                 .unwrap();
                 MaskedArray::try_new(
                     ConstantArray::new("west", end - start).into_array(),
                     Validity::Array(validity.into_array()),
-                    &mut ctx,
+                    ctx,
                 )
                 .unwrap()
                 .into_array()
@@ -244,7 +244,8 @@ fn export(bencher: Bencher, case: Case) {
         0
     };
     let total = rows + 2 * offset;
-    let source = case.array(total);
+    let mut ctx = SESSION.create_execution_ctx();
+    let source = case.array(total, &mut ctx);
     mark_decoded(&source);
     let array = source.slice(offset..offset + rows).unwrap();
     let dtype = DataType::RunEndEncoded(
@@ -256,10 +257,7 @@ fn export(bencher: Bencher, case: Case) {
         )),
     );
     let field = Field::new("value", dtype, true);
-    let output = array
-        .clone()
-        .execute_arrow(Some(&field), &mut SESSION.create_execution_ctx())
-        .unwrap();
+    let output = array.clone().execute_arrow(Some(&field), &mut ctx).unwrap();
     assert_eq!(output.data_type(), field.data_type());
     let flat = arrow_cast::cast(&output, &DataType::Utf8).unwrap();
     let expected = StringArray::from_iter((offset..offset + rows).map(|row| case.value(row)));
@@ -269,7 +267,7 @@ fn export(bencher: Bencher, case: Case) {
     );
 
     bencher
-        .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
-        .input_counter(|(array, _)| ItemsCount::new(array.len()))
-        .bench_values(|(array, mut ctx)| array.execute_arrow(Some(&field), &mut ctx).unwrap());
+        .counter(ItemsCount::new(rows))
+        .with_inputs(|| array.clone())
+        .bench_local_values(|array| array.execute_arrow(Some(&field), &mut ctx).unwrap());
 }
