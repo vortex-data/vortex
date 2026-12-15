@@ -29,6 +29,7 @@ use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::IntegerPType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::half::f16;
@@ -760,7 +761,11 @@ pub(crate) fn decode_binned(
                         Ok(())
                     },
                 )?;
-                return Ok(PrimitiveArray::new(out.freeze(), validity));
+                return Ok(PrimitiveArray::from_byte_buffer(
+                    out.freeze().into_byte_buffer(),
+                    ptype,
+                    validity,
+                ));
             }};
         }
         macro_rules! decode_direct {
@@ -826,8 +831,8 @@ pub(crate) fn decode_binned(
                 decode_pivco_mapped!(i32, |q: u64| ((q as u32) ^ flip) as i32);
             }
             PType::I64 if !pow2_table => decode_direct!(i64, unpack_i64),
-            PType::I64 => decode_pivco_mapped!(i64, |q: u64| q as i64),
-            PType::U64 => decode_direct!(u64, unpack),
+            // Pow2 stores nonnegative i64 values with their original bit pattern.
+            PType::I64 | PType::U64 => decode_direct!(u64, unpack),
         }
     }
 
@@ -875,16 +880,26 @@ fn nonnegative(x: impl TryInto<u64> + Copy + Display) -> VortexResult<u64> {
     })
 }
 
-fn widen_pow2(input: &[impl TryInto<u64> + Copy + Display], mask: &Mask) -> VortexResult<Vec<u64>> {
-    let mut values = Vec::with_capacity(input.len());
+fn widen_pow2<T: IntegerPType + Into<i128> + TryInto<u64>>(
+    input: &[T],
+    mask: &Mask,
+) -> VortexResult<Vec<u64>> {
     if mask.all_true() {
-        for &x in input {
-            values.push(nonnegative(x)?);
+        // Keep the fallible conversion out of the widening loop so it can vectorize.
+        if T::PTYPE.is_signed_int() {
+            nonnegative(input.iter().copied().min().unwrap_or_default())?;
         }
-    } else {
-        for (&x, valid) in input.iter().zip(mask.iter()) {
-            values.push(if valid { nonnegative(x)? } else { 0 });
-        }
+        return Ok(input.iter().map(|&x| x.into() as u64).collect());
+    }
+
+    let mut values = vec![0; input.len()];
+    if let Mask::Values(valid) = mask {
+        valid
+            .bit_buffer()
+            .try_for_each_set_index(|i| -> VortexResult<()> {
+                values[i] = nonnegative(input[i])?;
+                Ok(())
+            })?;
     }
     Ok(values)
 }
@@ -1014,7 +1029,6 @@ impl Binned {
         Ok(out)
     }
 
-    #[expect(clippy::cognitive_complexity)]
     fn encode_inner(
         array: ArrayView<'_, Primitive>,
         explicit_opts: Option<ByteOptions>,
@@ -1028,34 +1042,11 @@ impl Binned {
         let len = array.len();
         let validity = array.validity()?;
         let mask = validity.execute_mask(len, ctx)?;
-        let all_valid = mask.all_true();
 
         macro_rules! encode_narrow_int {
-            ($ty:ty, $to_ord:expr) => {{
-                let vals = array.as_slice::<$ty>();
-                let mut ordered = Vec::with_capacity(len);
-                let mut gmin = u64::MAX;
-                let mut gmax = 0u64;
-                let to_ord = $to_ord;
-                for (i, &x) in vals.iter().enumerate() {
-                    if all_valid || mask.value(i) {
-                        let q = to_ord(x);
-                        gmin = gmin.min(q);
-                        gmax = gmax.max(q);
-                        ordered.push(q);
-                    } else {
-                        ordered.push(0);
-                    }
-                }
-                if !all_valid && gmin <= gmax {
-                    for (i, slot) in ordered.iter_mut().enumerate() {
-                        if !mask.value(i) {
-                            *slot = gmin;
-                        }
-                    }
-                }
-                codec::encode_ordered_learned(&ordered, &mask, gmin, gmax, block_size)
-            }};
+            ($ty:ty, $to_ord:expr) => {
+                codec::encode_narrow_learned(array.as_slice::<$ty>(), &mask, block_size, $to_ord)
+            };
         }
 
         let parts = match array.ptype() {

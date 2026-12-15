@@ -446,6 +446,48 @@ fn pow2_checks_all_signed_values_and_ignores_null_payloads() -> VortexResult<()>
 }
 
 #[test]
+fn narrow_integers_validate_only_non_null_rows() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    let mut values = vec![1_i16; 16_385];
+    values[16_383] = -1;
+    values[16_384] = i16::MAX;
+    let negative = PrimitiveArray::from_iter(values.iter().copied());
+    assert!(Binned::encode_pow2(negative.as_view(), &mut ctx).is_err());
+
+    for valid in [16_383, 16_384] {
+        let validity = Validity::from_iter((0..values.len()).map(|i| i == valid));
+        let input = PrimitiveArray::new(Buffer::copy_from(&values), validity);
+        let encoded = Binned::encode(input.as_view(), &mut ctx)?;
+        assert_arrays_eq!(encoded.into_array(), input.clone().into_array(), &mut ctx);
+        let pow2 = Binned::encode_pow2(input.as_view(), &mut ctx);
+        if valid == 16_383 {
+            assert!(pow2.is_err());
+        } else {
+            assert_arrays_eq!(pow2?.into_array(), input.into_array(), &mut ctx);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pow2_i64_slice_preserves_signed_type_and_nulls() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    let values = [Some(i64::MAX), None, Some(0), Some(1023)];
+    let input = PrimitiveArray::from_option_iter(values.into_iter().cycle().take(300));
+    let encoded = Binned::encode_pow2_with_options(
+        input.as_view(),
+        crate::ByteOptions::pha().with_block_size(64),
+        &mut ctx,
+    )?;
+    assert_arrays_eq!(
+        encoded.as_array().slice(3..299)?,
+        input.as_array().slice(3..299)?,
+        &mut ctx
+    );
+    Ok(())
+}
+
+#[test]
 fn raw_pivco_tail_block_non_multiple_of_four_roundtrips() -> VortexResult<()> {
     let session = test_session();
     let mut ctx = session.create_execution_ctx();

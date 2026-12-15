@@ -124,17 +124,15 @@ pub(crate) fn choose_auto_byte_options(syms: &[u8], block_size: usize) -> crate:
     }
 }
 
-/// Encodes already-ordered `u64` integer values (with nulls filled to `global_min`) via DP-learned
-/// bins and 4-way packing.
-pub(crate) fn encode_ordered_learned(
-    ordered: &[u64],
+/// Learn bins for narrow integers using a monotone map to ordered u64 values.
+pub(super) fn encode_narrow_learned<T: Copy + Ord>(
+    values: &[T],
     mask: &Mask,
-    global_min: u64,
-    global_max: u64,
     block_size: usize,
+    to_ordered: impl Fn(T) -> u64,
 ) -> EncodedBinnedParts {
-    let n = ordered.len();
-    if n == 0 || matches!(mask, Mask::AllFalse(_)) {
+    let n = values.len();
+    if n == 0 || mask.all_false() {
         return EncodedBinnedParts {
             syms: vec![0u8; n],
             raw_lane_offsets: Vec::new(),
@@ -144,23 +142,43 @@ pub(crate) fn encode_ordered_learned(
             ebits: vec![0],
         };
     }
-    let sample_cap = 16_384usize.min(n);
-    let step = (n / sample_cap).max(1);
-    let mut sample = Vec::with_capacity(sample_cap + 1);
-    let all_valid = mask.all_true();
-    let mut i = 0;
-    while i < n {
-        if all_valid || mask.value(i) {
-            sample.push(ordered[i]);
+    let step = (n / 16_384).max(1);
+    let mut sample = Vec::with_capacity(n.div_ceil(step));
+    let (ordered, global_min, global_max) = if let Mask::Values(valid) = mask {
+        let bits = valid.bit_buffer();
+        let mut ordered = vec![0; n];
+        let mut min = u64::MAX;
+        let mut max = 0;
+        bits.for_each_set_index(|i| {
+            let q = to_ordered(values[i]);
+            min = min.min(q);
+            max = max.max(q);
+            ordered[i] = q;
+        });
+        // Nulls must be encodable but must not influence the learned table.
+        bits.for_each_unset_index(|i| ordered[i] = min);
+        for i in (0..n).step_by(step) {
+            if bits.value(i) {
+                sample.push(ordered[i]);
+            }
         }
-        i += step;
-    }
+        (ordered, min, max)
+    } else {
+        // Reduce at the original integer width so the loops can vectorize.
+        let (min, max) = values
+            .iter()
+            .copied()
+            .fold((values[0], values[0]), |(lo, hi), x| (lo.min(x), hi.max(x)));
+        let ordered: Vec<_> = values.iter().copied().map(&to_ordered).collect();
+        sample.extend(ordered.iter().step_by(step).copied());
+        (ordered, to_ordered(min), to_ordered(max))
+    };
     if sample.is_empty() {
         sample.push(global_min);
     }
     let (lowers, ebits) = learn_bins_dp(&mut sample, n, global_min, global_max);
     let (syms, raw_lane_offsets, raw_bits) =
-        pack_4way_from_ordered(ordered, &lowers, &ebits, block_size);
+        pack_4way_from_ordered(&ordered, &lowers, &ebits, block_size);
     EncodedBinnedParts {
         syms,
         raw_lane_offsets,
