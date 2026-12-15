@@ -25,7 +25,6 @@ use crate::scalar_fn::ReduceNodeValidity;
 use crate::scalar_fn::ScalarFnRef;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
-use crate::scalar_fn::builtin::fill_null::FillNull;
 use crate::scalar_fn::builtin::is_not_null::IsNotNull;
 use crate::scalar_fn::builtin::literal::Literal;
 use crate::scalar_fn::display::ExprDisplay;
@@ -295,16 +294,6 @@ impl BoundExpression {
             .collect_vec();
         let scalar_fn = scalar_fn.bind_options(&arg_dtypes)?;
         let dtype = scalar_fn.return_dtype(&arg_dtypes)?;
-
-        // A column and a literal can have the same dtype. Check the fill before a rewrite
-        // can discard it, even when the input is non-nullable.
-        if scalar_fn.is::<FillNull>() {
-            let fill = &children[1];
-            vortex_ensure!(
-                fill.is::<Literal>(),
-                "fill_null requires a literal fill value, got {fill}"
-            );
-        }
 
         Ok(Self::Scalar {
             dtype,

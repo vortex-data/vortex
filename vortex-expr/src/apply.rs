@@ -6,7 +6,6 @@ use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ScalarFnArray;
-use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -60,12 +59,6 @@ impl ArrayExprExt for ArrayRef {
         // Manually convert literals to ConstantArray.
         if let Some(scalar) = expr.as_opt::<Literal>() {
             return Ok(ConstantArray::new(scalar.clone(), self.len()).into_array());
-        }
-
-        // A column can become a constant array, so validate the fill before applying it.
-        if expr.is::<FillNull>() {
-            let bound = expr.bind(self.dtype())?;
-            return self.apply_bound(&bound);
         }
 
         // Otherwise, collect the child arrays.

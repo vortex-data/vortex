@@ -44,7 +44,6 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::ArrayExprExt;
-use crate::checked_add;
 use crate::fill_null;
 use crate::get_item;
 use crate::is_not_null;
@@ -302,10 +301,10 @@ fn null_fill_keeps_input_validity_when_optimized() -> VortexResult<()> {
     Ok(())
 }
 
-/// The optimizer can answer a validity check without executing the fill.
-/// Binding must reject a column fill before that rewrite.
+/// Reducing the null check to the two columns' validities would hide the scalar fill error.
 #[test]
-fn validity_check_rejects_column_fill() -> VortexResult<()> {
+fn validity_check_preserves_column_fill_error() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let input = StructArray::from_fields(&[
         (
             "x",
@@ -319,25 +318,17 @@ fn validity_check_rejects_column_fill() -> VortexResult<()> {
     .into_array();
 
     let expr = is_not_null(fill_null(get_item("x", root()), get_item("y", root())));
-    let errors = [
-        expr.bind(input.dtype()).expect_err("column fill"),
-        expr.return_dtype(input.dtype()).expect_err("column fill"),
-        input.apply(&expr).expect_err("column fill"),
-    ];
-    let rule = "fill_null requires a literal fill value";
-    for error in errors {
+    let bound = expr.bind(input.dtype())?;
+    let optimized = bound.optimize_recursive()?;
+    for check in [&bound, &optimized] {
+        let result = input.clone().apply_bound(check)?;
+        let error = result
+            .execute::<ArrayRef>(&mut ctx)
+            .expect_err("a varying fill cannot supply a scalar");
+        let rule = "fill_null fill_value must be a constant/scalar";
         assert!(error.to_string().contains(rule), "{error}");
     }
     Ok(())
-}
-
-#[test]
-fn non_nullable_input_rejects_computed_fill() {
-    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-    let expr = fill_null(root(), checked_add(lit(40i32), lit(2i32)));
-    let error = expr.bind(&dtype).expect_err("the fill must be a literal");
-    let rule = "fill_null requires a literal fill value";
-    assert!(error.to_string().contains(rule), "{error}");
 }
 
 #[test]

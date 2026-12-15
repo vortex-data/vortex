@@ -941,13 +941,12 @@ pub fn is_not_null(child: PyIntoExpr) -> PyExpr {
     }
 }
 
-/// Replace null values with a literal of the same base dtype as the input.
+/// Replace null values with a fill value.
 ///
 /// Parameters
 /// ----------
 /// child : :class:`Any`
 /// fill_value : :class:`Any`
-///     A scalar or literal expression. A null literal leaves the input unchanged.
 ///
 /// Returns
 /// -------

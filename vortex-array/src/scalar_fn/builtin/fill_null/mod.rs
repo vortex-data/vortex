@@ -45,8 +45,6 @@ use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
-use crate::scalar_fn::builtin::boolean::Boolean;
-use crate::scalar_fn::builtin::operators::BooleanOperator;
 use crate::scalar_fn::is_not_null_node;
 
 /// An expression that replaces null values in the input with a fill value.
@@ -240,26 +238,25 @@ impl ScalarFnVTable for FillNull {
         _options: &Self::Options,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
-        // A non-nullable input stays non-nullable, whatever the fill.
-        if !node.child(0).node_dtype()?.is_nullable() {
+        let input = node.child(0);
+        if !input.node_dtype()?.is_nullable() {
             return Ok(ReduceNodeValidity::Reduced(
                 node.new_constant(Scalar::from(true)),
             ));
         }
-        // A non-nullable fill makes every row valid.
+
+        // Execution requires a scalar fill. Reading only the two validities would skip
+        // that check for a column fill and could also hide errors in a lazy fill.
         let fill = node.child(1);
-        if !fill.node_dtype()?.is_nullable() {
-            return Ok(ReduceNodeValidity::Reduced(
-                node.new_constant(Scalar::from(true)),
-            ));
+        let Some(value) = fill.as_constant() else {
+            return Ok(ReduceNodeValidity::Irreducible);
+        };
+        if value.is_null() {
+            return Ok(ReduceNodeValidity::Reduced(is_not_null_node(&input)?));
         }
-        let fill_valid = is_not_null_node(&fill)?;
-        // A null fill leaves the input's nulls in place, so a row is valid when either is.
-        let input_valid = is_not_null_node(&node.child(0))?;
-        Ok(ReduceNodeValidity::Reduced(node.new_node(
-            Boolean.bind(BooleanOperator::Or),
-            &[input_valid, fill_valid],
-        )?))
+        Ok(ReduceNodeValidity::Reduced(
+            node.new_constant(Scalar::from(true)),
+        ))
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {
