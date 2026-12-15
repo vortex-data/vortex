@@ -6,20 +6,73 @@
 use vortex_array::ArrayView;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
-use vortex_array::IntoArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::NativePType;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::half::f16;
+use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::Scalar;
-use vortex_array::validity::Validity;
 use vortex_array::vtable::ValidityVTable;
-use vortex_buffer::Buffer;
+use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
-use vortex_error::vortex_ensure;
+use vortex_pivco::Pivco;
 
 use crate::Binned;
 use crate::BinnedArraySlotsExt;
+use crate::block::Block;
 use crate::block::Decoder;
+
+/// Matches `$ptype`, binding `$T` to its native type and `$convert` to a closure that maps a
+/// decoded order-preserving `u64` back to a `$T`.
+macro_rules! match_each_ordered_ptype {
+    ($ptype:expr, $data:expr, | $T:ident, $convert:ident | $body:block) => {{
+        let tz = $data.tz();
+        match $ptype {
+            PType::F64 => {
+                type $T = f64;
+                let width_mask = u64::MAX >> tz;
+                let top_bit = 1u64 << (63 - tz);
+                let $convert = move |q: u64| {
+                    if tz == 0 {
+                        binned::ordered_to_f64_tz0(q)
+                    } else {
+                        binned::ordered_quant_to_f64(q, tz, width_mask, top_bit)
+                    }
+                };
+                $body
+            }
+            PType::F32 => {
+                type $T = f32;
+                let width_mask = u32::MAX >> tz;
+                let top_bit = 1u32 << (31 - tz);
+                let $convert =
+                    move |q: u64| binned::ordered_quant_to_f32(q, tz, width_mask, top_bit);
+                $body
+            }
+            PType::F16 => {
+                type $T = f16;
+                let width_mask = u16::MAX >> tz;
+                let top_bit = 1u16 << (15 - tz);
+                let $convert = move |q: u64| {
+                    f16::from_bits(binned::ordered_quant_to_f16_bits(
+                        q, tz, width_mask, top_bit,
+                    ))
+                };
+                $body
+            }
+            ptype => match_each_integer_ptype!(ptype, |$T| {
+                // Learned signed bins are ordered by flipping the sign bit.
+                let flip = if !$data.is_pow2_table() && ptype.is_signed_int() {
+                    1u64 << ($T::BITS - 1)
+                } else {
+                    0
+                };
+                let $convert = move |q: u64| (q ^ flip) as $T;
+                $body
+            }),
+        }
+    }};
+}
 
 /// Decodes a [`crate::BinnedArray`] into a canonical [`PrimitiveArray`].
 pub(crate) fn decode_binned(
@@ -29,168 +82,79 @@ pub(crate) fn decode_binned(
     if array.is_empty() {
         return Ok(Canonical::empty(array.dtype()).into_primitive());
     }
-    let validity = Binned::validity(array)?;
-    let decoder = Decoder::new(array.data())?;
-    decode_generic(array, &decoder, validity, ctx)
+    let data = array.data();
+    match array.dtype().as_ptype() {
+        PType::F64 => decode_direct(array, ctx, |block, dst| block.unpack_f64(dst)),
+        PType::U64 => decode_direct(array, ctx, |block, dst| block.unpack(dst)),
+        PType::I64 if !data.is_pow2_table() => {
+            decode_direct(array, ctx, |block, dst| block.unpack_i64(dst))
+        }
+        ptype => match_each_ordered_ptype!(ptype, data, |T, convert| {
+            let mut scratch = Vec::new();
+            decode_blocks(array, ctx, |block, skip, dst: &mut [T]| {
+                scratch.resize(block.len(), 0);
+                block.unpack(&mut scratch);
+                for (value, &q) in dst.iter_mut().zip(&scratch[skip..]) {
+                    *value = convert(q);
+                }
+            })
+        }),
+    }
 }
 
-fn decode_generic(
+/// Unpack complete blocks into the final buffer. Only sliced edges need scratch space.
+fn decode_direct<T: NativePType>(
     array: ArrayView<'_, Binned>,
-    decoder: &Decoder,
-    validity: Validity,
     ctx: &mut ExecutionCtx,
+    unpack: impl Fn(&Block<'_>, &mut [T]),
+) -> VortexResult<PrimitiveArray> {
+    let mut scratch = Vec::new();
+    decode_blocks(array, ctx, |block, skip, dst| {
+        if dst.len() == block.len() {
+            unpack(block, dst);
+        } else {
+            scratch.resize(block.len(), T::default());
+            unpack(block, &mut scratch);
+            dst.copy_from_slice(&scratch[skip..skip + dst.len()]);
+        }
+    })
+}
+
+/// Both ID sources feed the same validated block into the typed output.
+fn decode_blocks<T: NativePType>(
+    array: ArrayView<'_, Binned>,
+    ctx: &mut ExecutionCtx,
+    mut unpack: impl FnMut(&Block<'_>, usize, &mut [T]),
 ) -> VortexResult<PrimitiveArray> {
     let data = array.data();
-    let len = array.len();
-    let ptype = array.dtype().as_ptype();
-    let tz = data.tz();
-    let pow2_table = data.is_pow2_table();
-    // Generic fallback when `bin_ids` is any other `u8` Vortex array (requires offset == 0).
-    vortex_ensure!(
-        data.offset() == 0 || data.max_ebits() == 0,
-        "Binned with non-Pivco bin_ids and non-zero offset is unsupported"
-    );
-    let sym_prim = array.bin_ids().clone().execute::<PrimitiveArray>(ctx)?;
-    let syms_all = sym_prim.as_slice::<u8>();
-    let block_size = data.block_size();
-
-    let mut ordered = vec![0u64; len];
-    for (b, (syms, dst)) in syms_all
-        .chunks(block_size)
-        .zip(ordered.chunks_mut(block_size))
-        .enumerate()
-    {
-        decoder.block(b, syms)?.unpack(dst);
-    }
-    Ok(ordered_to_typed_primitive(
-        ordered, ptype, tz, pow2_table, validity,
-    ))
-}
-
-/// Decodes the single row at `index` by unpacking only the block that holds it.
-pub(crate) fn decode_scalar(
-    array: ArrayView<'_, Binned>,
-    index: usize,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Scalar> {
-    let data = array.data();
-    vortex_ensure!(
-        data.offset() == 0 || data.max_ebits() == 0,
-        "Binned with non-Pivco bin_ids and non-zero offset is unsupported"
-    );
-    let block_size = data.block_size();
-    let block = index / block_size;
-    let start = block * block_size;
-    let end = (start + block_size).min(array.len());
-    let ids = array
-        .bin_ids()
-        .slice(start..end)?
-        .execute::<PrimitiveArray>(ctx)?;
-    let mut ordered = vec![0u64; end - start];
-    Decoder::new(data)?
-        .block(block, ids.as_slice::<u8>())?
-        .unpack(&mut ordered);
-    ordered_to_typed_primitive(
-        vec![ordered[index - start]],
-        array.dtype().as_ptype(),
-        data.tz(),
-        data.is_pow2_table(),
-        array.dtype().nullability().into(),
-    )
-    .into_array()
-    .execute_scalar(0, ctx)
-}
-
-pub(crate) fn ordered_to_typed_primitive(
-    ordered: Vec<u64>,
-    ptype: PType,
-    tz: u8,
-    pow2_table: bool,
-    validity: Validity,
-) -> PrimitiveArray {
-    match ptype {
-        PType::F64 => {
-            let wm = u64::MAX >> tz;
-            let tb = 1u64 << (63 - tz);
-            let vals: Buffer<f64> = if tz == 0 {
-                ordered
-                    .into_iter()
-                    .map(binned::ordered_to_f64_tz0)
-                    .collect()
-            } else {
-                ordered
-                    .into_iter()
-                    .map(|q| binned::ordered_quant_to_f64(q, tz, wm, tb))
-                    .collect()
-            };
-            PrimitiveArray::new(vals, validity)
-        }
-        PType::F32 => {
-            let wm = u32::MAX >> tz;
-            let tb = 1u32 << (31 - tz);
-            let vals: Buffer<f32> = ordered
-                .into_iter()
-                .map(|q| binned::ordered_quant_to_f32(q, tz, wm, tb))
-                .collect();
-            PrimitiveArray::new(vals, validity)
-        }
-        PType::F16 => {
-            let wm = u16::MAX >> tz;
-            let tb = 1u16 << (15 - tz);
-            let vals: Buffer<f16> = ordered
-                .into_iter()
-                .map(|q| ordered_quant_to_f16(q, tz, wm, tb))
-                .collect();
-            PrimitiveArray::new(vals, validity)
-        }
-        PType::U8 => {
-            let vals: Buffer<u8> = ordered.into_iter().map(|q| q as u8).collect();
-            PrimitiveArray::new(vals, validity)
-        }
-        PType::U16 => {
-            let vals: Buffer<u16> = ordered.into_iter().map(|q| q as u16).collect();
-            PrimitiveArray::new(vals, validity)
-        }
-        PType::U32 => {
-            let vals: Buffer<u32> = ordered.into_iter().map(|q| q as u32).collect();
-            PrimitiveArray::new(vals, validity)
-        }
-        PType::U64 => PrimitiveArray::new(Buffer::from(ordered), validity),
-        PType::I8 => {
-            let flip = if pow2_table { 0u8 } else { 0x80u8 };
-            let vals: Buffer<i8> = ordered
-                .into_iter()
-                .map(|q| ((q as u8) ^ flip) as i8)
-                .collect();
-            PrimitiveArray::new(vals, validity)
-        }
-        PType::I16 => {
-            let flip = if pow2_table { 0u16 } else { 0x8000u16 };
-            let vals: Buffer<i16> = ordered
-                .into_iter()
-                .map(|q| ((q as u16) ^ flip) as i16)
-                .collect();
-            PrimitiveArray::new(vals, validity)
-        }
-        PType::I32 => {
-            let flip = if pow2_table { 0u32 } else { 0x8000_0000u32 };
-            let vals: Buffer<i32> = ordered
-                .into_iter()
-                .map(|q| ((q as u32) ^ flip) as i32)
-                .collect();
-            PrimitiveArray::new(vals, validity)
-        }
-        PType::I64 => {
-            let flip = if pow2_table { 0u64 } else { 1u64 << 63 };
-            let vals: Buffer<i64> = ordered.into_iter().map(|q| (q ^ flip) as i64).collect();
-            PrimitiveArray::new(vals, validity)
+    let decoder = Decoder::new(data)?;
+    let mut out = BufferMut::<T>::zeroed_in(array.len(), ctx.allocator().clone());
+    let mut visit = |b: usize, start: usize, syms: &[u8]| -> VortexResult<()> {
+        let block = decoder.block(b, syms)?;
+        let skip = data.offset().saturating_sub(start);
+        let first = start.saturating_sub(data.offset());
+        let count = (syms.len() - skip).min(array.len() - first);
+        unpack(&block, skip, &mut out.as_mut_slice()[first..first + count]);
+        Ok(())
+    };
+    if let Some(pivco) = array.bin_ids().as_opt::<Pivco>() {
+        pivco
+            .data()
+            .try_for_each_selected_block(array.len(), |_, _, _| true, visit)?;
+    } else {
+        // Generic IDs already cover just the logical rows.
+        let ids = array.bin_ids().clone().execute::<PrimitiveArray>(ctx)?;
+        for (b, syms) in ids.as_slice::<u8>().chunks(data.block_size()).enumerate() {
+            visit(b, data.offset() + b * data.block_size(), syms)?;
         }
     }
+    Ok(PrimitiveArray::new(out.freeze(), Binned::validity(array)?))
 }
 
-#[inline]
-pub(crate) fn ordered_quant_to_f16(q: u64, tz: u8, width_mask: u16, top_bit: u16) -> f16 {
-    f16::from_bits(binned::ordered_quant_to_f16_bits(
-        q, tz, width_mask, top_bit,
-    ))
+/// Convert a single ordered value with the same rules as bulk decode.
+pub(crate) fn ordered_to_scalar(array: ArrayView<'_, Binned>, q: u64) -> Scalar {
+    let dtype = array.dtype();
+    match_each_ordered_ptype!(dtype.as_ptype(), array.data(), |_T, convert| {
+        Scalar::primitive(convert(q), dtype.nullability())
+    })
 }
