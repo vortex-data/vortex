@@ -130,16 +130,21 @@ mod tests {
     use vortex_array::ArrayDeserialization;
     use vortex_array::ArrayPlugin;
     use vortex_array::ArrayRef;
+    use vortex_array::Canonical;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::MaskedArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::scalar_fn::plugin::ScalarFnArrayPlugin;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::NativePType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::scalar::NumericOperator;
     use vortex_array::validity::Validity;
+    use vortex_buffer::buffer;
     use vortex_error::VortexResult;
 
     use crate::scalar_fns::inner_product::InnerProduct;
@@ -276,6 +281,39 @@ mod tests {
             ],
         )?;
         assert_close(&evaluate_inner_product(lhs, rhs)?, &[25.0, 0.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn null_vector_preserves_error_in_other_coordinate() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let lhs = FixedSizeListArray::new(buffer![0f32].into_array(), 1, Validity::AllInvalid, 1);
+        let coordinate = buffer![1i32]
+            .into_array()
+            .numeric(buffer![0i32].into_array(), NumericOperator::Div)?
+            .cast(PType::F32.into())?;
+        let rhs = FixedSizeListArray::new(coordinate, 1, Validity::NonNullable, 1);
+        let result = InnerProduct::try_new(
+            Vector::try_new_vector_array(lhs.into_array())?,
+            Vector::try_new_vector_array(rhs.into_array())?,
+        )?
+        .into_array();
+
+        for err in [
+            result
+                .clone()
+                .execute::<Canonical>(&mut ctx)
+                .expect_err("batch"),
+            result
+                .execute_scalar(0, &mut ctx)
+                .expect_err("one-off probe"),
+            result
+                .repeated_probe()
+                .execute_scalar(0, &mut ctx)
+                .expect_err("repeated probe"),
+        ] {
+            assert!(err.to_string().contains("division by zero"), "{err}");
+        }
         Ok(())
     }
 

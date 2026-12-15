@@ -11,6 +11,8 @@ use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::ListArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::builtins::ArrayBuiltins;
@@ -23,6 +25,7 @@ use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
@@ -85,6 +88,30 @@ fn null_list_preserves_needle_error() -> VortexResult<()> {
     let list_dtype = DType::List(Arc::new(bad.dtype().clone()), Nullable);
     let list = ConstantArray::new(Scalar::null(list_dtype), 1).into_array();
     assert_division_error(InList::try_new(bad, list)?.into_array());
+    Ok(())
+}
+
+#[test]
+fn in_list_preserves_error_on_null_needle_row() -> VortexResult<()> {
+    let mut ctx = VortexSession::empty().create_execution_ctx();
+    let lists = ListArray::try_new(
+        buffer![1i32, 2].into_array(),
+        buffer![0u32, 1, 2].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    let ones = buffer![1i32, 1].into_array();
+    let division = ones.numeric(buffer![0i32, 1].into_array(), NumericOperator::Div)?;
+    let mixed = PrimitiveArray::from_option_iter([None, Some(1i32)]).into_array();
+    let offset = mixed.numeric(ones, NumericOperator::Add)?;
+    let needle = division.numeric(offset, NumericOperator::Add)?;
+    let result = InList::try_new(needle, lists)?.into_array();
+    assert_eq!(
+        result.execute_scalar(1, &mut ctx)?,
+        Scalar::from(Some(false))
+    );
+    assert_division_error(result);
     Ok(())
 }
 

@@ -751,22 +751,27 @@ fn null_comparison_preserves_nested_error() -> VortexResult<()> {
     let division = zero.numeric(zero.clone(), NumericOperator::Div)?;
     let list = FixedSizeListArray::new(division, 1, Validity::NonNullable, 1).into_array();
     let null = ConstantArray::new(Scalar::null(list.dtype().as_nullable()), 1).into_array();
-    let result = null.compare(list, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
+    let all_invalid = FixedSizeListArray::new(zero, 1, Validity::AllInvalid, 1).into_array();
 
-    for err in [
-        result
-            .clone()
-            .execute::<Canonical>(&mut ctx)
-            .expect_err("batch"),
-        result
-            .execute_scalar(0, &mut ctx)
-            .expect_err("one-off probe"),
-        result
-            .repeated_probe()
-            .execute_scalar(0, &mut ctx)
-            .expect_err("repeated probe"),
+    for result in [
+        null.compare(list.clone(), CompareOperator::Eq, CompareMode::TOTAL_ORDER)?,
+        list.compare(all_invalid, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?,
     ] {
-        assert!(err.to_string().contains("division by zero"), "{err}");
+        for err in [
+            result
+                .clone()
+                .execute::<Canonical>(&mut ctx)
+                .expect_err("batch"),
+            result
+                .execute_scalar(0, &mut ctx)
+                .expect_err("one-off probe"),
+            result
+                .repeated_probe()
+                .execute_scalar(0, &mut ctx)
+                .expect_err("repeated probe"),
+        ] {
+            assert!(err.to_string().contains("division by zero"), "{err}");
+        }
     }
     Ok(())
 }
