@@ -8,9 +8,9 @@ mod slice;
 #[cfg(test)]
 mod tests;
 
+use num_traits::AsPrimitive;
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
@@ -231,17 +231,19 @@ impl<T: NativePType> PatchReplace<T> {
     pub fn apply(&self, start: usize, values: &mut [T], validity: &mut BlockValidity<'_>) {
         let begin = self.offset + start;
         let end = begin + values.len();
-        let first_chunk = self.offset / PATCH_CHUNK_SIZE;
-        let skip_validity = self.valid.all_true() && validity.known_all_valid();
+        let keep_validity = validity.known_all_valid() && self.valid.all_true();
+
+        // A block usually spans one patch chunk. A slice can straddle two.
         for chunk in begin / PATCH_CHUNK_SIZE..end.div_ceil(PATCH_CHUNK_SIZE) {
+            let lane = chunk - self.offset / PATCH_CHUNK_SIZE;
+            // Validated offsets index the patch values, so they fit usize.
+            let first: usize = self.offsets[lane].as_();
+            let last = self
+                .offsets
+                .get(lane + 1)
+                .map_or(self.indices.len(), |n| n.as_());
             let base = chunk * PATCH_CHUNK_SIZE;
-            let i = chunk - first_chunk;
-            // Chunk offsets have been validated against the number of patch values.
-            let first = usize::try_from(self.offsets[i]).vortex_expect("validated chunk offset");
-            let stop = self.offsets.get(i + 1).map_or(self.indices.len(), |&v| {
-                usize::try_from(v).vortex_expect("validated chunk offset")
-            });
-            let positions = &self.indices[first..stop];
+            let positions = &self.indices[first..last];
             let from = if begin > base {
                 positions.partition_point(|&p| usize::from(p) < begin - base)
             } else {
@@ -257,7 +259,7 @@ impl<T: NativePType> PatchReplace<T> {
             for (&p, &value) in positions.iter().zip(replacements) {
                 values[base + usize::from(p) - begin] = value;
             }
-            if !skip_validity {
+            if !keep_validity {
                 for (index, &p) in positions.iter().enumerate() {
                     validity.set(
                         base + usize::from(p) - begin,

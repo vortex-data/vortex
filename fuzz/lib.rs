@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-#![expect(clippy::use_debug)]
-
 use std::str::FromStr;
 
 use tracing::level_filters::LevelFilter;
@@ -102,6 +100,7 @@ mod wasm_runtime {
 
     pub static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::default().with_handle(WasmRuntime::handle());
+        vortex_json::initialize(&session);
         super::enable_fuzz_editions(&session);
         session
     });
@@ -121,6 +120,7 @@ mod wasi_runtime {
 
     pub static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::default();
+        vortex_json::initialize(&session);
         super::enable_fuzz_editions(&session);
         session
     });

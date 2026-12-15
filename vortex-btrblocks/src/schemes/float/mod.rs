@@ -13,6 +13,7 @@ mod pco;
 
 pub use alp::ALPScheme;
 pub use alprd::ALPRDScheme;
+pub(crate) use alprd::CudaALPRDScheme;
 #[cfg(feature = "pco")]
 pub use pco::PcoScheme;
 pub use rle::FloatRLEScheme;

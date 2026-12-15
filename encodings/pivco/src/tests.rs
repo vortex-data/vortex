@@ -945,3 +945,23 @@ fn test_bool_roundtrip_ops_and_serde() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn selected_blocks_stop_at_callback_error() {
+    let input = primitive(&skewed_bytes(4096, 42), None);
+    let encoded = encode(&input, ByteOptions::pha().with_block_size(1024));
+    let mut visited = Vec::new();
+    let result = encoded.data().try_for_each_selected_block(
+        input.len(),
+        |block, _, _| block != 0,
+        |block, start, bytes| {
+            visited.push((block, start, bytes.len()));
+            if block == 2 {
+                vortex_bail!("stop after block 2");
+            }
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(visited, [(1, 1024, 1024), (2, 2048, 1024)]);
+}
