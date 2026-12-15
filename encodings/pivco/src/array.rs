@@ -1136,6 +1136,8 @@ impl VTable for Pivco {
             data: data.clone(),
             decoder: ByteDecoder::for_tree(data.tree(), data.block_size()),
             validity,
+            cached: None,
+            cache: Vec::new(),
         })))
     }
 
@@ -1187,6 +1189,11 @@ struct PivcoBlockSource {
     data: PivcoData,
     decoder: ByteDecoder,
     validity: Mask,
+    /// The last native block that a fill read only part of, decoded, and its index. A fill
+    /// that ends inside a native block leaves the rest of it to the next fill, which reuses
+    /// it here instead of decoding the block again.
+    cached: Option<usize>,
+    cache: Vec<u8>,
 }
 
 impl PivcoBlockSource {
@@ -1205,21 +1212,37 @@ impl PivcoBlockSource {
             } else {
                 data.block_size
             };
+            let rows = start.saturating_sub(base)..(end - base).min(len);
+            if self.cached == Some(block) {
+                emit(&self.cache[rows]);
+                continue;
+            }
             let lo = le_u32_at(offsets, block)?;
             let entry = le_u32_entry(offsets, block + 1)?;
             let hi = (entry & BLOCK_OFFSET_MASK) as usize;
             let wire = payload
                 .get(lo..hi)
                 .ok_or_else(|| vortex_err!("Invalid Pivco block {block}"))?;
-            let bytes = if entry & RAW_BLOCK_BIT != 0 {
-                wire.get(..len)
-                    .ok_or_else(|| vortex_err!("Short raw Pivco block {block}"))?
-            } else {
+            if entry & RAW_BLOCK_BIT != 0 {
+                let bytes = wire
+                    .get(..len)
+                    .ok_or_else(|| vortex_err!("Short raw Pivco block {block}"))?;
+                emit(&bytes[rows]);
+            } else if rows.end < len {
+                // The next fill starts inside this block: keep it decoded for that fill.
+                self.cache.resize(len, 0);
                 self.decoder
+                    .decode_block(&data.tree, wire, len, &mut self.cache[..len])
+                    .map_err(map_pivco_err)?;
+                self.cached = Some(block);
+                emit(&self.cache[rows]);
+            } else {
+                let bytes = self
+                    .decoder
                     .decode_block_slice(&data.tree, wire, len)
-                    .map_err(map_pivco_err)?
-            };
-            emit(&bytes[start.saturating_sub(base)..(end - base).min(len)]);
+                    .map_err(map_pivco_err)?;
+                emit(&bytes[rows]);
+            }
         }
         Ok(())
     }

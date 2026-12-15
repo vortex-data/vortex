@@ -24,7 +24,10 @@ use vortex_array::arrays::filter::FilterKernel;
 use vortex_array::arrays::slice::SliceReduce;
 use vortex_array::assert_arrays_eq;
 use vortex_array::block::BLOCK_LEN;
+use vortex_array::block::Block;
+use vortex_array::block::BlockOp;
 use vortex_array::block::BlockProgram;
+use vortex_array::block::Written;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::compute::conformance::cast::test_cast_conformance;
@@ -976,6 +979,50 @@ fn block_source_direct_and_sliced_output() -> VortexResult<()> {
             let sliced_out = BlockProgram::new(sliced_source, PType::U8, sliced.len())
                 .run(sliced.dtype().nullability(), &mut ctx)?;
             assert_arrays_eq!(sliced_out, prim.into_array().slice(1_300..8_900)?, &mut ctx);
+        }
+    }
+    Ok(())
+}
+
+/// Widens `u8` to `u32`, so the program fills scratch blocks of `BLOCK_LEN` rows instead of
+/// decoding straight into the output.
+struct WidenOp;
+
+impl BlockOp for WidenOp {
+    fn process<'a>(&mut self, block: Block<'a>) -> VortexResult<Written<'a>> {
+        Ok(block.map(|value: u8| u32::from(value)))
+    }
+}
+
+#[test]
+fn block_source_scratch_fills_span_native_blocks() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = skewed_bytes(9_500, 13);
+
+    // 1_000-row blocks straddle fills; 4_096-row blocks serve four fills each.
+    for block_size in [1_000, 4_096] {
+        for nulls_every in [None, Some(7)] {
+            let prim = primitive(&values, nulls_every);
+            let encoded = encode(&prim, ByteOptions::pha().with_block_size(block_size));
+            for rows in [0..values.len(), 1_300..8_900] {
+                let sliced = slice_reduce(encoded.as_array(), rows.clone())?;
+                let source = Pivco::block_source(sliced.as_::<Pivco>(), &mut ctx)?
+                    .vortex_expect("host PivcoArray provides a BlockSource");
+                let mut program = BlockProgram::new(source, PType::U8, sliced.len());
+                program.push(Box::new(WidenOp), PType::U32);
+                let out = program.run(sliced.dtype().nullability(), &mut ctx)?;
+                let expected = PrimitiveArray::from_option_iter(rows.map(|i| {
+                    nulls_every
+                        .is_none_or(|n| i % n != 0)
+                        .then(|| u32::from(values[i]))
+                }));
+                let expected = if nulls_every.is_none() {
+                    PrimitiveArray::new(expected.to_buffer::<u32>(), Validity::NonNullable)
+                } else {
+                    expected
+                };
+                assert_arrays_eq!(out, expected, &mut ctx);
+            }
         }
     }
     Ok(())
