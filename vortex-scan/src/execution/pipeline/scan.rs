@@ -287,6 +287,8 @@ pub(crate) struct Core {
     dirty_flags: Vec<bool>,
     /// The segment of every scan source compiled so far, in compile order.
     pub(crate) segments: Vec<SegmentId>,
+    /// The segments sources compiled so far read ahead of knowing which they need.
+    pub(crate) ahead: Vec<SegmentId>,
     /// Whole values kept for later scans of the same split.
     pub(crate) values: ValueCache,
 }
@@ -307,6 +309,7 @@ impl Core {
             dirty: Vec::new(),
             dirty_flags: Vec::new(),
             segments: Vec::new(),
+            ahead: Vec::new(),
             values: ValueCache::default(),
         }
     }
@@ -663,6 +666,23 @@ impl Scan {
         let mut core = Core::new(session.clone(), 0);
         core.compile(plan, rows, mask)?;
         let mut segments = core.segments;
+        segments.sort_unstable();
+        segments.dedup();
+        Ok(segments)
+    }
+
+    /// [`Self::segments`], and the segments the sources of `plan` read ahead: everything a
+    /// source reading `plan` ahead itself asks for.
+    pub(crate) fn segments_ahead(
+        session: &VortexSession,
+        plan: &PlanRef,
+        rows: Range<u64>,
+        mask: &Mask,
+    ) -> VortexResult<Vec<SegmentId>> {
+        let mut core = Core::new(session.clone(), 0);
+        core.compile(plan, rows, mask)?;
+        let mut segments = core.segments;
+        segments.append(&mut core.ahead);
         segments.sort_unstable();
         segments.dedup();
         Ok(segments)

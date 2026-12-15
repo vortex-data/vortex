@@ -196,11 +196,10 @@ impl PlanVTable for ListPack {
         }
         let elements = plan.elements()?;
         // An index says which element rows hold the lists, so the segments of those rows are
-        // asked for with the offsets, a round before the offsets can say which they are. They
-        // are registered like any segment the chain reads, so that a filter prefetches them
-        // and a nested list reads ahead too. A selection of under half the lists it spans
-        // reads its offsets first: most of what the index names would be read for nothing
-        // (experiments/list-v2, E26).
+        // asked for with the offsets, a round before the offsets can say which they are, and
+        // recorded so that a list around this one reads them ahead too. A selection of under
+        // half the lists it spans reads its offsets first: most of what the index names would
+        // be read for nothing (experiments/list-v2, E26).
         let ahead = match plan.element_index().and_then(thinned) {
             Some(index) if mask.true_count() * dense() >= mask.len() => {
                 index.element_selection(&list_rows, &mask, exact_ahead())?
@@ -208,11 +207,17 @@ impl PlanVTable for ListPack {
             _ => None,
         };
         let ahead = match ahead {
-            Some((rows, mask)) => Scan::segments(compiler.session(), &elements, rows, &mask)?,
+            Some((rows, mask)) => {
+                Scan::segments_ahead(compiler.session(), &elements, rows, &mask)?
+            }
             None => Vec::new(),
         };
         for &segment in &ahead {
-            compiler.register_segment(segment);
+            if announces_ahead() {
+                compiler.register_segment(segment);
+            } else {
+                compiler.register_ahead(segment);
+            }
         }
         let source = ListSource::new(
             elements,
@@ -244,6 +249,14 @@ fn thinned(index: &ElementIndex) -> Option<Cow<'_, ElementIndex>> {
 /// Experiment (experiments/list-v2): `VORTEX_LIST_INDEX_EXACT` set.
 fn exact_ahead() -> bool {
     std::env::var_os("VORTEX_LIST_INDEX_EXACT").is_some()
+}
+
+/// Whether the segments a list reads ahead are among its chain's dependencies, which a filter
+/// announces before it runs and withdraws after.
+///
+/// Experiment (experiments/list-v2): `VORTEX_LIST_ANNOUNCE` set.
+fn announces_ahead() -> bool {
+    std::env::var_os("VORTEX_LIST_ANNOUNCE").is_some()
 }
 
 /// A selection reads ahead when it takes at least one in this many of the lists it spans.

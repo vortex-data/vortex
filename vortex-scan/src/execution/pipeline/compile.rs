@@ -136,6 +136,15 @@ impl Compiler<'_> {
     pub fn register_segment(&mut self, segment: SegmentId) {
         self.core.segments.push(segment);
     }
+
+    /// Records a segment a source reads ahead, before it knows which segments it needs.
+    ///
+    /// These are not among the chain's dependencies: the source asks for them itself when it
+    /// starts, and may not need them. A source that reads the plan ahead in turn finds them
+    /// with [`Scan::segments_ahead`](super::scan::Scan::segments_ahead).
+    pub(crate) fn register_ahead(&mut self, segment: SegmentId) {
+        self.core.ahead.push(segment);
+    }
 }
 
 /// The chunks of `concat` overlapping `rows`: each chunk's index, where it starts, and the rows
