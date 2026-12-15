@@ -19,7 +19,6 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
-use vortex_error::vortex_panic;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 use vortex_utils::aliases::hash_map::HashMap;
@@ -678,7 +677,12 @@ impl SerializedArray {
 
     /// Returns the nth child of the array.
     pub fn child(&self, idx: usize) -> SerializedArray {
-        self.with_root(self.view().child(idx).flatbuffer())
+        self.with_root(
+            self.view()
+                .child(idx)
+                .vortex_expect("child index must be less than nchildren")
+                .flatbuffer(),
+        )
     }
 
     /// Returns the number of buffers.
@@ -799,7 +803,7 @@ impl<'a> SerializedArrayView<'a> {
     ) -> VortexResult<ArrayRef> {
         let children = (0..self.nchildren())
             .map(|idx| {
-                let child = self.child(idx);
+                let child = self.child(idx)?;
                 let child_encoding_idx = child.flatbuffer().encoding();
                 let child_encoding_id = ctx
                     .resolve(child_encoding_idx)
@@ -837,22 +841,21 @@ impl<'a> SerializedArrayView<'a> {
             .map_or(0, |children| children.len())
     }
 
-    fn child(&self, idx: usize) -> Self {
-        let children = self
+    fn child(&self, idx: usize) -> VortexResult<Self> {
+        let Some(children) = self
             .flatbuffer()
             .children()
-            .vortex_expect("Expected array to have children");
-        if idx >= children.len() {
-            vortex_panic!(
-                "Invalid child index {} for array with {} children",
-                idx,
-                children.len()
+            .filter(|children| idx < children.len())
+        else {
+            vortex_bail!(
+                "Invalid child index {idx} for array with {} children",
+                self.nchildren()
             );
-        }
-        Self {
+        };
+        Ok(Self {
             flatbuffer: children.get(idx),
             buffers: self.buffers,
-        }
+        })
     }
 
     fn nbuffers(&self) -> usize {
@@ -862,19 +865,27 @@ impl<'a> SerializedArrayView<'a> {
     }
 
     fn buffer(&self, idx: usize) -> VortexResult<BufferHandle> {
-        let buffer_idx = self
+        let Some(fb_buffers) = self
             .flatbuffer()
             .buffers()
-            .ok_or_else(|| vortex_err!("Array has no buffers"))?
-            .get(idx);
+            .filter(|buffers| idx < buffers.len())
+        else {
+            vortex_bail!(
+                "Invalid buffer index {idx} for array with {} buffers",
+                self.nbuffers()
+            );
+        };
+        self.resolve_buffer(fb_buffers.get(idx))
+    }
+
+    fn resolve_buffer(&self, buffer_idx: u16) -> VortexResult<BufferHandle> {
         self.buffers
             .get(buffer_idx as usize)
             .cloned()
             .ok_or_else(|| {
                 vortex_err!(
-                    "Invalid buffer index {} for array with {} buffers",
-                    buffer_idx,
-                    self.nbuffers()
+                    "Buffer index {buffer_idx} out of range for {} buffers",
+                    self.buffers.len()
                 )
             })
     }
@@ -895,25 +906,31 @@ impl<'a> SerializedArrayView<'a> {
         let contiguous = fb_buffers
             .iter()
             .enumerate()
-            .all(|(i, idx)| idx as usize == start + i);
+            .all(|(i, idx)| start.checked_add(i) == Some(idx as usize));
         if contiguous {
-            self.buffers.get(start..start + count).map_or_else(
+            let end = start.checked_add(count).ok_or_else(|| {
+                vortex_err!(
+                    "buffer index range starting at {start} with {count} buffers overflows usize"
+                )
+            })?;
+            return self.buffers.get(start..end).map_or_else(
                 || {
                     vortex_bail!(
                         "buffer indices {}..{} out of range for {} buffers",
                         start,
-                        start + count,
+                        end,
                         self.buffers.len()
                     )
                 },
                 |slice| Ok(Cow::Borrowed(slice)),
-            )
-        } else {
-            (0..count)
-                .map(|idx| self.buffer(idx))
-                .collect::<VortexResult<Vec<_>>>()
-                .map(Cow::Owned)
+            );
         }
+
+        fb_buffers
+            .iter()
+            .map(|buffer_idx| self.resolve_buffer(buffer_idx))
+            .collect::<VortexResult<Vec<_>>>()
+            .map(Cow::Owned)
     }
 }
 
@@ -1088,7 +1105,7 @@ struct SerializedArrayChildren<'a> {
 impl ArrayChildren for SerializedArrayChildren<'_> {
     fn get(&self, index: usize, dtype: &DType, len: usize) -> VortexResult<ArrayRef> {
         self.ser
-            .child(index)
+            .child(index)?
             .decode(dtype, len, self.ctx, self.session, self.plugins)
     }
 
@@ -1110,12 +1127,11 @@ impl TryFrom<ByteBuffer> for SerializedArray {
         let value = value.aligned(Alignment::none());
 
         let fb_length = u32::try_from_le_bytes(&value.as_slice()[value.len() - 4..])? as usize;
-        if value.len() < 4 + fb_length {
+        let Some(fb_offset) = (value.len() - 4).checked_sub(fb_length) else {
             vortex_bail!("SerializedArray buffer is too short for flatbuffer");
-        }
+        };
 
-        let fb_offset = value.len() - 4 - fb_length;
-        let array_tree = value.slice(fb_offset..fb_offset + fb_length);
+        let array_tree = value.slice(fb_offset..value.len() - 4);
         let segment = BufferHandle::new_host(value.slice(0..fb_offset));
 
         Self::from_flatbuffer_and_segment(array_tree, segment)
@@ -1841,5 +1857,280 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    fn build_corrupt_serialized_array(
+        build_root: impl for<'a> FnOnce(&mut FlatBufferBuilder<'a>) -> WIPOffset<fba::ArrayNode<'a>>,
+        buffers: Vec<BufferHandle>,
+    ) -> VortexResult<SerializedArray> {
+        let mut fbb = FlatBufferBuilder::new();
+        let fb_root = build_root(&mut fbb);
+        let fb_array = fba::Array::create(
+            &mut fbb,
+            &fba::ArrayArgs {
+                root: Some(fb_root),
+                buffers: None,
+            },
+        );
+        fbb.finish_minimal(fb_array);
+        let (fb_vec, fb_start) = fbb.collapse();
+        let fb_end = fb_vec.len();
+        let array_tree = ByteBuffer::from(fb_vec).slice(fb_start..fb_end);
+        SerializedArray::from_flatbuffer_with_buffers(array_tree, buffers)
+    }
+
+    #[test]
+    fn decode_rejects_missing_or_truncated_children() -> VortexResult<()> {
+        let mut exec_ctx = SESSION.create_execution_ctx();
+        let runend = RunEnd::try_new(
+            PrimitiveArray::from_iter([2u32, 5]).into_array(),
+            PrimitiveArray::from_iter([10i32, 20]).into_array(),
+            &mut exec_ctx,
+        )?
+        .into_array();
+
+        let write_ctx = ArrayContext::empty();
+        let valid = SerializedArray::try_from(serialize_blob(&runend, &write_ctx, &SESSION)?)?;
+        let read_ctx = ReadContext::new(write_ctx.to_ids());
+        let runend_encoding = valid.encoding_id();
+        let runend_metadata = valid.metadata().to_vec();
+        let ends_encoding = valid.child(0).encoding_id();
+        let ends_buffer = valid.child(0).buffer(0)?;
+
+        // Case 1: flatbuffer omits the `children` vector entirely.
+        let omitted_children = build_corrupt_serialized_array(
+            |fbb| {
+                let metadata = fbb.create_vector(&runend_metadata);
+                fba::ArrayNode::create(
+                    fbb,
+                    &fba::ArrayNodeArgs {
+                        encoding: runend_encoding,
+                        metadata: Some(metadata),
+                        children: None,
+                        buffers: None,
+                        stats: None,
+                    },
+                )
+            },
+            vec![],
+        )?;
+        let err = omitted_children
+            .decode(runend.dtype(), runend.len(), &read_ctx, &SESSION)
+            .expect_err("omitted children vector must return an error");
+        assert_eq!(
+            err.to_string().lines().next(),
+            Some("Invalid child index 0 for array with 0 children"),
+        );
+
+        // Case 2: flatbuffer carries an explicit empty `children` vector (issue #13332).
+        let empty_children = build_corrupt_serialized_array(
+            |fbb| {
+                let metadata = fbb.create_vector(&runend_metadata);
+                let children = fbb.create_vector::<WIPOffset<fba::ArrayNode<'_>>>(&[]);
+                fba::ArrayNode::create(
+                    fbb,
+                    &fba::ArrayNodeArgs {
+                        encoding: runend_encoding,
+                        metadata: Some(metadata),
+                        children: Some(children),
+                        buffers: None,
+                        stats: None,
+                    },
+                )
+            },
+            vec![],
+        )?;
+        let err = empty_children
+            .decode(runend.dtype(), runend.len(), &read_ctx, &SESSION)
+            .expect_err("empty children vector must return an error");
+        assert_eq!(
+            err.to_string().lines().next(),
+            Some("Invalid child index 0 for array with 0 children"),
+        );
+
+        // Case 3: flatbuffer has only the `ends` child, missing `values` at index 1.
+        let truncated_children = build_corrupt_serialized_array(
+            |fbb| {
+                let ends_buffers = fbb.create_vector(&[0u16]);
+                let ends_node = fba::ArrayNode::create(
+                    fbb,
+                    &fba::ArrayNodeArgs {
+                        encoding: ends_encoding,
+                        metadata: None,
+                        children: None,
+                        buffers: Some(ends_buffers),
+                        stats: None,
+                    },
+                );
+                let metadata = fbb.create_vector(&runend_metadata);
+                let children = fbb.create_vector(&[ends_node]);
+                fba::ArrayNode::create(
+                    fbb,
+                    &fba::ArrayNodeArgs {
+                        encoding: runend_encoding,
+                        metadata: Some(metadata),
+                        children: Some(children),
+                        buffers: None,
+                        stats: None,
+                    },
+                )
+            },
+            vec![ends_buffer],
+        )?;
+        let err = truncated_children
+            .decode(runend.dtype(), runend.len(), &read_ctx, &SESSION)
+            .expect_err("truncated children vector must return an error");
+        assert_eq!(
+            err.to_string().lines().next(),
+            Some("Invalid child index 1 for array with 1 children"),
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn buffer_rejects_out_of_bounds_indices() -> VortexResult<()> {
+        let buf = BufferHandle::new_host(ByteBuffer::from(vec![0u8; 4]));
+
+        let omitted_buffers = build_corrupt_serialized_array(
+            |fbb| fba::ArrayNode::create(fbb, &fba::ArrayNodeArgs::default()),
+            vec![],
+        )?;
+        let err = omitted_buffers
+            .buffer(0)
+            .expect_err("omitted buffers vector must return an error");
+        assert_eq!(
+            err.to_string().lines().next(),
+            Some("Invalid buffer index 0 for array with 0 buffers"),
+        );
+
+        let empty_buffers = build_corrupt_serialized_array(
+            |fbb| {
+                let buffers = fbb.create_vector::<u16>(&[]);
+                fba::ArrayNode::create(
+                    fbb,
+                    &fba::ArrayNodeArgs {
+                        buffers: Some(buffers),
+                        ..Default::default()
+                    },
+                )
+            },
+            vec![],
+        )?;
+        let err = empty_buffers
+            .buffer(0)
+            .expect_err("empty buffers vector must return an error");
+        assert_eq!(
+            err.to_string().lines().next(),
+            Some("Invalid buffer index 0 for array with 0 buffers"),
+        );
+
+        let single_buffer = build_corrupt_serialized_array(
+            |fbb| {
+                let buffers = fbb.create_vector(&[0u16]);
+                fba::ArrayNode::create(
+                    fbb,
+                    &fba::ArrayNodeArgs {
+                        buffers: Some(buffers),
+                        ..Default::default()
+                    },
+                )
+            },
+            vec![buf.clone()],
+        )?;
+        let err = single_buffer
+            .buffer(1)
+            .expect_err("out-of-bounds node buffer index must return an error");
+        assert_eq!(
+            err.to_string().lines().next(),
+            Some("Invalid buffer index 1 for array with 1 buffers"),
+        );
+
+        let invalid_backing_idx = build_corrupt_serialized_array(
+            |fbb| {
+                let buffers = fbb.create_vector(&[0u16, 2u16]);
+                fba::ArrayNode::create(
+                    fbb,
+                    &fba::ArrayNodeArgs {
+                        buffers: Some(buffers),
+                        ..Default::default()
+                    },
+                )
+            },
+            vec![buf],
+        )?;
+        assert_eq!(invalid_backing_idx.buffer(0)?.len(), 4);
+        let err = invalid_backing_idx
+            .buffer(1)
+            .expect_err("out-of-range backing buffer index must return an error");
+        assert_eq!(
+            err.to_string().lines().next(),
+            Some("Buffer index 2 out of range for 1 buffers"),
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn decode_rejects_out_of_range_buffer_indices() -> VortexResult<()> {
+        let buf = BufferHandle::new_host(ByteBuffer::from(vec![0u8; 4]));
+        let read_ctx = ReadContext::new([ArrayVTable::id(&Primitive)]);
+        let dtype = PrimitiveArray::from_iter([0i32]).dtype().clone();
+
+        let contiguous_oob = build_corrupt_serialized_array(
+            |fbb| {
+                let buffers = fbb.create_vector(&[0u16, 1u16]);
+                fba::ArrayNode::create(
+                    fbb,
+                    &fba::ArrayNodeArgs {
+                        encoding: 0,
+                        buffers: Some(buffers),
+                        ..Default::default()
+                    },
+                )
+            },
+            vec![buf.clone()],
+        )?;
+        let err = contiguous_oob
+            .decode(&dtype, 1, &read_ctx, &SESSION)
+            .expect_err("contiguous out-of-range buffers must return an error");
+        assert_eq!(
+            err.to_string().lines().next(),
+            Some("buffer indices 0..2 out of range for 1 buffers"),
+        );
+
+        let non_contiguous_oob = build_corrupt_serialized_array(
+            |fbb| {
+                let buffers = fbb.create_vector(&[2u16, 0u16]);
+                fba::ArrayNode::create(
+                    fbb,
+                    &fba::ArrayNodeArgs {
+                        encoding: 0,
+                        buffers: Some(buffers),
+                        ..Default::default()
+                    },
+                )
+            },
+            vec![buf],
+        )?;
+        let err = non_contiguous_oob
+            .decode(&dtype, 1, &read_ctx, &SESSION)
+            .expect_err("non-contiguous out-of-range buffers must return an error");
+        assert_eq!(
+            err.to_string().lines().next(),
+            Some("Buffer index 2 out of range for 1 buffers"),
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn try_from_rejects_corrupt_flatbuffer_length() {
+        let err = SerializedArray::try_from(ByteBuffer::from(u32::MAX.to_le_bytes().to_vec()))
+            .expect_err("oversized flatbuffer length must return an error");
+        assert_eq!(
+            err.to_string().lines().next(),
+            Some("SerializedArray buffer is too short for flatbuffer"),
+        );
     }
 }
