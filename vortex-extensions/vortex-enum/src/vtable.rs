@@ -82,12 +82,16 @@ impl ExtVTable for Enum {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::builders::builder_with_capacity_in;
     use vortex_array::dtype::Claim;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
@@ -95,6 +99,7 @@ mod tests {
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
+    use vortex_buffer::BufferAllocatorRef;
     use vortex_error::VortexResult;
 
     use crate::Enum;
@@ -150,6 +155,41 @@ mod tests {
 
         assert!(result.is_err_and(|error| error.to_string().contains("must be nullable")));
         assert!(DType::Extension(dtype).try_as_nonnullable().is_none());
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::fixed_size_list(|enum_dtype| DType::FixedSizeList(
+        Arc::new(DType::FixedSizeList(Arc::new(enum_dtype), 2, Nullability::NonNullable)),
+        2,
+        Nullability::Nullable,
+    ))]
+    #[case::struct_(|enum_dtype| DType::struct_(
+        [(
+            "inner",
+            DType::struct_([("value", enum_dtype)], Nullability::NonNullable),
+        )],
+        Nullability::Nullable,
+    ))]
+    fn test_builder_null_placeholders_hold_valid_empty_enum_values(
+        #[case] wrap: fn(DType) -> DType,
+    ) -> VortexResult<()> {
+        let enum_dtype = enum_dtype(&[])?;
+        let dtype = wrap(enum_dtype.clone());
+        let mut builder = builder_with_capacity_in(&dtype, 1, BufferAllocatorRef::static_ref());
+        builder.append_null();
+        let array = builder.finish();
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let enums = array
+            .depth_first_traversal()
+            .filter(|child| child.dtype() == &enum_dtype)
+            .collect::<Vec<_>>();
+        assert_eq!(enums.len(), 1);
+        for idx in 0..enums[0].len() {
+            assert!(enums[0].execute_scalar(idx, &mut ctx)?.is_null());
+        }
 
         Ok(())
     }

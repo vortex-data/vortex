@@ -55,26 +55,18 @@
 #include <cuda/std/optional>
 #include <cuda_runtime.h>
 #include <stdint.h>
-#include <thrust/binary_search.h>
-#include <thrust/execution_policy.h>
+
 #include <type_traits>
 
 #include "bit_unpack.cuh"
 #include "dynamic_dispatch.h"
 #include "patches.cuh"
 #include "types.cuh"
+#include "upper_bound.cuh"
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Primitives
 // ═══════════════════════════════════════════════════════════════════════════
-
-/// Binary search for the first element in `data[0..len)` strictly greater
-/// than `value`. Returns `len` if all elements are ≤ value.
-template <typename T>
-__device__ inline uint64_t upper_bound(const T *data, uint64_t len, uint64_t value) {
-    auto it = thrust::upper_bound(thrust::seq, data, data + len, value);
-    return it - data;
-}
 
 /// Read one element from global memory at `ptype` width, widen to T.
 /// Signed types are sign-extended; unsigned types are zero-extended.

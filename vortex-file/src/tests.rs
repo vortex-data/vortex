@@ -143,6 +143,7 @@ use vortex_layout::layouts::zoned::writer::ZonedStrategy;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::DEFAULT_MAX_SPLIT_ROWS;
 use vortex_layout::scan::split_by::SplitBy;
+use vortex_layout::scan::v2::ScanBuilder as V2ScanBuilder;
 use vortex_layout::session::LayoutSession;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
@@ -161,6 +162,8 @@ use crate::VortexFile;
 use crate::WriteOptionsSessionExt;
 use crate::flatbuffers::footer as fb;
 use crate::footer::SegmentSpec;
+use crate::v2::ScanDriver;
+
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty()
         .with::<LayoutSession>()
@@ -386,6 +389,49 @@ async fn test_fixed_size_binary_file_round_trip(
     let actual = write_read_roundtrip(expected.clone().into_array()).await?;
 
     assert_arrays_eq!(actual, expected, &mut ctx);
+    Ok(())
+}
+
+#[rstest]
+#[case::zero_width(0)]
+#[case::four_byte_alignment(4)]
+#[case::wide_odd(33)]
+#[case::wide_power_of_two(64)]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn flat_fixed_size_binary_round_trips_through_both_scans(
+    #[case] width: u8,
+) -> VortexResult<()> {
+    let rows = [
+        Some((0..width).collect::<Vec<_>>()),
+        None,
+        Some((0..width).rev().collect()),
+    ];
+    let expected = FixedSizeBinaryArray::from_option_iter(rows, width.into()).into_array();
+
+    // Bypass compression so both scans read the FixedSizeBinary encoding even at width zero.
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()))
+        .write(&mut buf, expected.to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    let v1 = file.scan()?.into_array_stream()?.read_all().await?;
+
+    let scan = V2ScanBuilder::new(SESSION.clone(), file.scan_file());
+    let driver = ScanDriver::new(TokioRuntime::current(), 1, true);
+    let v2 = ArrayStreamAdapter::new(scan.dtype().clone(), driver.run(scan))
+        .read_all()
+        .await?;
+
+    let mut ctx = SESSION.create_execution_ctx();
+    for actual in [v1, v2] {
+        assert_eq!(actual.encoding_id(), expected.encoding_id());
+        assert_arrays_eq!(actual, expected, &mut ctx);
+    }
+
     Ok(())
 }
 

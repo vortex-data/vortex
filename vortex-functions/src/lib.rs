@@ -50,6 +50,7 @@ pub mod select;
 pub mod strpos;
 pub mod variant_get;
 pub mod variant_pack;
+pub mod variant_shred;
 pub mod zip;
 
 #[cfg(test)]
@@ -76,6 +77,7 @@ pub fn initialize(session: &VortexSession) {
     session.register_scalar_fn(select::Select);
     session.register_scalar_fn(strpos::Strpos);
     session.register_scalar_fn(variant_pack::VariantPack);
+    session.register_scalar_fn(variant_shred::VariantShred);
     // Pruning builds `LowerBound` against this session, though it is not serializable.
     session
         .kernels()

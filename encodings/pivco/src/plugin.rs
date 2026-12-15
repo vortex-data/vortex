@@ -84,8 +84,8 @@ impl ArrayPlugin for Pivco {
         } = parts;
 
         vortex_ensure!(
-            matches!(dtype, DType::Primitive(PType::U8, _)),
-            "PivcoArray requires a u8 dtype, got {dtype}"
+            matches!(dtype, DType::Primitive(PType::U8, _) | DType::Bool(_)),
+            "PivcoArray requires a u8 or bool dtype, got {dtype}"
         );
         vortex_ensure_eq!(
             buffers.len(),

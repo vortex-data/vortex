@@ -26,7 +26,7 @@ use crate::arrays::list::ListData;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
-use crate::validity::Validity;
+use crate::vtable::deserialize_validity;
 
 impl ArrayPlugin for List {
     fn id(&self) -> ArrayId {
@@ -75,14 +75,7 @@ impl ArrayPlugin for List {
         } = parts;
         let metadata = ListMetadata::decode(metadata)?;
         let offset_ptype = metadata.get_offset_ptype()?;
-        let validity = if children.len() == 2 {
-            Validity::from(dtype.nullability())
-        } else if children.len() == 3 {
-            let validity = children.get(2, &Validity::DTYPE, len)?;
-            Validity::Array(validity)
-        } else {
-            vortex_bail!("Expected 2 or 3 children, got {}", children.len());
-        };
+        let validity = deserialize_validity(children, 2, dtype.nullability(), len)?;
 
         let DType::List(element_dtype, _) = &dtype else {
             vortex_bail!("Expected List dtype, got {:?}", dtype);

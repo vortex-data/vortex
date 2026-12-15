@@ -145,6 +145,10 @@ impl FilterKernel for Pivco {
             }
             Ok(())
         })?;
+        if matches!(array.dtype(), DType::Bool(_)) {
+            let bits = BitBuffer::from_iter(out.into_iter().map(|b| b != 0));
+            return Ok(Some(BoolArray::new(bits, validity).into_array()));
+        }
         Ok(Some(
             PrimitiveArray::new(Buffer::from(out), validity).into_array(),
         ))
@@ -173,6 +177,10 @@ impl TakeExecute for Pivco {
         let values = match_each_integer_ptype!(indices.ptype(), |I| {
             take_values::<I>(data, array.len(), indices.as_slice::<I>(), &index_mask)?
         });
+        if matches!(array.dtype(), DType::Bool(_)) {
+            let bits = BitBuffer::from_iter(values.into_iter().map(|b| b != 0));
+            return Ok(Some(BoolArray::new(bits, validity).into_array()));
+        }
         Ok(Some(
             PrimitiveArray::new(Buffer::from(values), validity).into_array(),
         ))
@@ -258,15 +266,23 @@ impl CompareKernel for Pivco {
         let Some(constant) = rhs.as_constant() else {
             return Ok(None);
         };
-        let Some(constant) = constant.as_primitive_opt() else {
-            return Ok(None);
-        };
-        if constant.ptype() != PType::U8 {
-            return Ok(None);
-        }
-        // The adaptor answers a null constant before dispatching.
-        let Some(value) = constant.typed_value::<u8>() else {
-            return Ok(None);
+        let (value, is_bool) = if matches!(lhs.dtype(), DType::Bool(_)) {
+            let Some(b) = constant.as_bool_opt().and_then(|s| s.value()) else {
+                return Ok(None);
+            };
+            (u8::from(b), true)
+        } else {
+            let Some(prim) = constant.as_primitive_opt() else {
+                return Ok(None);
+            };
+            if prim.ptype() != PType::U8 {
+                return Ok(None);
+            }
+            // The adaptor answers a null constant before dispatching.
+            let Some(v) = prim.typed_value::<u8>() else {
+                return Ok(None);
+            };
+            (v, false)
         };
         let pred = match operator {
             CompareOperator::Eq => BytePredicate::Eq(value),
@@ -279,16 +295,29 @@ impl CompareKernel for Pivco {
         let nullability = lhs.dtype().nullability() | rhs.dtype().nullability();
         let validity = Self::validity(lhs)?;
 
-        // A byte comparison every value answers the same way needs no decoding.
+        // A comparison every value answers the same way needs no decoding.
+        let max_val = if is_bool { 1 } else { u8::MAX };
         let constant_answer = match pred {
-            BytePredicate::Lt(0) | BytePredicate::Gt(u8::MAX) => Some(false),
-            BytePredicate::Gte(0) | BytePredicate::Lte(u8::MAX) => Some(true),
+            BytePredicate::Lt(0) => Some(false),
+            BytePredicate::Gt(v) if v >= max_val => Some(false),
+            BytePredicate::Gte(0) => Some(true),
+            BytePredicate::Lte(v) if v >= max_val => Some(true),
             _ => None,
         };
         if let Some(answer) = constant_answer {
             return constant_bool_preserving_validity(lhs.len(), validity, answer, nullability)
                 .map(Some);
         }
+        // For boolean `{0, 1}`, ordering against 0/1 reduces to Eq/NotEq (works even on non-OP trees).
+        let pred = if is_bool {
+            match (operator, value) {
+                (CompareOperator::Gt, 0) | (CompareOperator::Gte, 1) => BytePredicate::Eq(1),
+                (CompareOperator::Lt, 1) | (CompareOperator::Lte, 0) => BytePredicate::Eq(0),
+                _ => pred,
+            }
+        } else {
+            pred
+        };
 
         let Some(bits) = data.evaluate_predicate(lhs.len(), pred)? else {
             return Ok(None);
@@ -440,6 +469,9 @@ impl CastKernel for Pivco {
                 )?
                 .into_array(),
             ));
+        }
+        if matches!(array.dtype(), DType::Bool(_)) {
+            return Ok(None);
         }
         let DType::Primitive(tgt, tgt_nullability) = *dtype else {
             return Ok(None);

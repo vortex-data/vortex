@@ -111,12 +111,24 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
             let result = assert_array_eq(expected, actual, 0, &mut ctx);
             result.err().map(|error| format!("{name}: {error}"))
         };
+        let infallible = is_infallible(&projection) && filter.as_ref().is_none_or(is_infallible);
+
         let against = match (&expected, &plain) {
             (Ok(expected), Ok(plain)) => differs("array against scan", expected, plain),
+            (Err(error), _) if infallible => {
+                Some(format!("infallible memory evaluation failed: {error}"))
+            }
             _ => None,
         };
+
         let difference = match (&plain, &optimized) {
+            (Err(error), _) | (_, Err(error)) if infallible => {
+                Some(format!("infallible scan failed: {error}"))
+            }
             (Err(_), Err(_)) => None,
+            // A scan can legitimately avoid an error that unoptimized full evaluation hits, for
+            // example via zone pruning, conjunct ordering, or dead-branch elimination.
+            (Ok(_), Err(_)) | (Err(_), Ok(_)) if expected.is_err() => None,
             (Ok(_), Err(error)) => Some(format!("only optimized scan failed: {error}")),
             (Err(error), Ok(_)) => Some(format!("only plain scan failed: {error}")),
             (Ok(plain), Ok(optimized)) => differs("scan against optimized scan", plain, optimized),
@@ -164,6 +176,17 @@ fn filter(expressions: &[BoundExpression]) -> Option<BoundExpression> {
             !optimized.is_ok_and(|optimized| optimized.is::<Literal>())
         });
     filter.cloned()
+}
+
+fn is_infallible(expr: &BoundExpression) -> bool {
+    match expr {
+        BoundExpression::Root { .. } => true,
+        BoundExpression::Scalar {
+            scalar_fn,
+            children,
+            ..
+        } => scalar_fn.signature().is_infallible() && children.iter().all(is_infallible),
+    }
 }
 
 const SCANS: usize = 16;
