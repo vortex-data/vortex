@@ -108,6 +108,34 @@ use crate::convert::exprs::DefaultExpressionConverter;
 use crate::convert::exprs::ExpressionConverter;
 use crate::convert::exprs::ProcessedProjection;
 
+#[tokio::test]
+async fn infer_distinct_count_from_shared_dictionary() -> anyhow::Result<()> {
+    let ctx = TestSessionContext::default();
+    let keys = ["one", "two", "three"].into_iter().cycle().take(8192);
+    let ids = Int32Array::from_iter_values(0..8192);
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(ids) as Arc<dyn Array>),
+        ("key", Arc::new(StringArray::from_iter_values(keys))),
+    ])?;
+    let path = Path::from("keys.vortex");
+    ctx.write_arrow_batch(path.clone(), &batch).await?;
+    let meta = ctx.store.head(&path).await?;
+    let format = VortexFormat::new(VortexSession::default());
+    // Exercise both the initial open and the cached footer with a reordered table schema.
+    let schema = Arc::new(batch.schema().project(&[1, 0])?);
+    for _ in 0..2 {
+        let stats = format
+            .infer_stats(&ctx.session.state(), &ctx.store, Arc::clone(&schema), &meta)
+            .await?;
+        assert_eq!(
+            stats.column_statistics[0].distinct_count,
+            Precision::Inexact(3)
+        );
+        assert_eq!(stats.column_statistics[1].distinct_count, Precision::Absent);
+    }
+    Ok(())
+}
+
 #[rstest]
 #[case::ordered_bytes(2, [Some(&[0x80, 0][..]), None, Some(&[0xff, 0])], &[0x80, 0])]
 #[case::zero_width(0, [Some(&[][..]), None, Some(&[])], &[])]
