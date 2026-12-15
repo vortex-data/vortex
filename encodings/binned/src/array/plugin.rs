@@ -170,21 +170,6 @@ impl ArrayPlugin for Binned {
 
         let tz =
             u8::try_from(meta.tz).map_err(|_| vortex_err!("Binned tz {} overflows u8", meta.tz))?;
-        let ids_len = len
-            .checked_add(meta.offset as usize)
-            .and_then(|end| end.checked_add(meta.trailing_ids as usize))
-            .ok_or_else(|| vortex_err!("Binned ID count overflow"))?;
-        let bin_ids = children.get(
-            0,
-            &DType::Primitive(PType::U8, Nullability::NonNullable),
-            ids_len,
-        )?;
-        let validity = if meta.has_validity {
-            Validity::Array(children.get(1, &Validity::DTYPE, len)?)
-        } else {
-            Validity::from(dtype.nullability())
-        };
-
         let data = if meta.pow2_table {
             vortex_ensure!(
                 dtype.as_ptype().is_int(),
@@ -217,6 +202,30 @@ impl ArrayPlugin for Binned {
                 buffers[0].clone(),
                 buffers[1].clone(),
             )?
+        };
+        data.validate_buffers(len)?;
+        let end = data
+            .offset()
+            .checked_add(len)
+            .ok_or_else(|| vortex_err!("Binned row range overflow"))?;
+        let ids_len = end
+            .checked_add(meta.trailing_ids as usize)
+            .ok_or_else(|| vortex_err!("Binned ID count overflow"))?;
+        vortex_ensure!(
+            ids_len.div_ceil(data.block_size()) == end.div_ceil(data.block_size())
+                && (len != 0 || ids_len == 0),
+            "Binned IDs must cover the logical rows without extra blocks"
+        );
+
+        let bin_ids = children.get(
+            0,
+            &DType::Primitive(PType::U8, Nullability::NonNullable),
+            ids_len,
+        )?;
+        let validity = if meta.has_validity {
+            Validity::Array(children.get(1, &Validity::DTYPE, len)?)
+        } else {
+            Validity::from(dtype.nullability())
         };
         Ok(Binned::try_new(dtype.clone(), len, data, bin_ids, validity)?.into_array())
     }

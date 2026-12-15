@@ -14,10 +14,14 @@ use vortex_array::arrays::slice::SliceReduce;
 use vortex_array::assert_arrays_eq;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::serde::ArrayChildren;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
 use vortex_array::test_harness::check_metadata;
@@ -33,6 +37,7 @@ use vortex_pivco::Pivco;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
+use super::id_features;
 use crate::Binned;
 use crate::BinnedArraySlotsExt;
 use crate::BinnedMetadata;
@@ -329,4 +334,77 @@ fn nested_slices_keep_complete_id_blocks() -> VortexResult<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn deserialize_validates_block_geometry_before_reading_children() {
+    struct PanicChildren;
+
+    impl ArrayChildren for PanicChildren {
+        fn get(&self, _index: usize, _dtype: &DType, _len: usize) -> VortexResult<ArrayRef> {
+            panic!("deserialize must reject invalid block geometry before requesting children");
+        }
+
+        fn len(&self) -> usize {
+            1
+        }
+    }
+
+    let session = test_session();
+    let dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
+    let empty = BufferHandle::new_host(ByteBuffer::empty());
+    let buffers = [empty.clone(), empty];
+    let cases = [
+        // Block size above MAX_BYTE_BLOCK_SIZE.
+        BinnedMetadata {
+            offset: 0,
+            block_size: (vortex_pivco::MAX_BYTE_BLOCK_SIZE + 1) as u32,
+            tz: 0,
+            lowers: vec![0],
+            ebits: vec![0],
+            has_validity: false,
+            pow2_table: false,
+            trailing_ids: 0,
+            features: 0,
+        },
+        // trailing_ids spills past the logical block boundary.
+        BinnedMetadata {
+            offset: 0,
+            block_size: 16,
+            tz: 0,
+            lowers: vec![0],
+            ebits: vec![0],
+            has_validity: false,
+            pow2_table: false,
+            trailing_ids: 16,
+            features: id_features(0, 16),
+        },
+        // offset >= block_size.
+        BinnedMetadata {
+            offset: 16,
+            block_size: 16,
+            tz: 0,
+            lowers: vec![0],
+            ebits: vec![0],
+            has_validity: false,
+            pow2_table: false,
+            trailing_ids: 0,
+            features: id_features(16, 0),
+        },
+    ];
+    for meta in cases {
+        let bytes = meta.encode_to_vec();
+        let res = Binned.deserialize(
+            ArrayDeserialization::new(
+                Binned.id(),
+                &dtype,
+                1,
+                &bytes,
+                &buffers,
+                &PanicChildren,
+            ),
+            &session,
+        );
+        assert!(res.is_err(), "expected invalid metadata to be rejected: {meta:?}");
+    }
 }

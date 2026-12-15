@@ -156,8 +156,9 @@ impl BinnedData {
         raw_bits: BufferHandle,
     ) -> VortexResult<Self> {
         vortex_ensure!(
-            block_size > 0 && u32::try_from(block_size).is_ok(),
-            "Binned block_size must fit a nonzero u32"
+            (1..=vortex_pivco::MAX_BYTE_BLOCK_SIZE).contains(&block_size),
+            "Binned block_size {block_size} must be in 1..={}",
+            vortex_pivco::MAX_BYTE_BLOCK_SIZE
         );
         vortex_ensure!(
             offset < block_size,
@@ -205,8 +206,9 @@ impl BinnedData {
         raw_bits: BufferHandle,
     ) -> VortexResult<Self> {
         vortex_ensure!(
-            block_size > 0 && u32::try_from(block_size).is_ok(),
-            "Binned block_size must fit a nonzero u32"
+            (1..=vortex_pivco::MAX_BYTE_BLOCK_SIZE).contains(&block_size),
+            "Binned block_size {block_size} must be in 1..={}",
+            vortex_pivco::MAX_BYTE_BLOCK_SIZE
         );
         vortex_ensure!(
             offset < block_size,
