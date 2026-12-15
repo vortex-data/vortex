@@ -61,7 +61,9 @@ impl CompressorPlugin for BtrBlocksCompressor {
         if chunk.len() == 1
             && let Some(row) = chunk.as_opt::<Struct>()
             && contains_variant(chunk.dtype())
-            && row.iter_unmasked_fields().all(|field| field.is::<Constant>())
+            && row
+                .iter_unmasked_fields()
+                .all(|field| field.is::<Constant>())
         {
             return Ok(chunk.clone());
         }
