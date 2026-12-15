@@ -460,10 +460,13 @@ fn execute_membership(
     compute_list_contains(&list_array, &value_array, options, ctx)
 }
 
-/// A null literal list folds to null without reading the needle. A constant list and a constant
-/// needle fold to their constant answer in expression and array trees alike. Otherwise a constant
-/// list becomes a [`PreparedSet`], so that every batch, and every part of the needle that the set
-/// is pushed into, looks up its needles in one shared set rather than preparing the list again.
+/// Reduces membership in a constant list in both expression and array trees.
+///
+/// 1. A null list folds to null without evaluating the needle.
+/// 2. If the needle is constant and the comparison needs no float normalization, the membership
+///    check folds to a constant result.
+/// 3. Otherwise, all batches and parts of the needle share one [`PreparedSet`] to avoid
+///    preparing the list again.
 fn reduce_membership<T: ReduceNode>(
     options: &MembershipOptions,
     node: &T,
