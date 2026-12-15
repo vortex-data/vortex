@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 
 use rstest::rstest;
 use vortex_array::ArrayRef;
+use vortex_array::DeserializeMetadata;
 use vortex_array::EmptyMetadata;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -17,6 +18,7 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::MapArray;
@@ -31,6 +33,8 @@ use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::assert_arrays_eq;
+use vortex_array::dtype::Claim;
+use vortex_array::dtype::Claims;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::FieldName;
@@ -40,10 +44,14 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::dtype::UnionVariants;
+use vortex_array::dtype::extension::ExtDType;
+use vortex_array::dtype::extension::ExtId;
+use vortex_array::dtype::extension::ExtVTable;
 use vortex_array::dtype::half::f16;
 use vortex_array::dtype::i256;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar::ScalarValue;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::test_harness::ExpectedOutcome;
 use vortex_array::test_harness::assert_execution_paths;
@@ -52,6 +60,7 @@ use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_json::Json;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 use vortex_temporal::datetime::Date;
 use vortex_temporal::datetime::TimeUnit;
 use vortex_temporal::datetime::Timestamp;
@@ -214,6 +223,90 @@ fn row_encoding_accepts_nested_ordered_extension(
         value_ranks[i].cmp(&value_ranks[j])
     });
 
+    Ok(())
+}
+
+/// Lets the tests vary the storage dtype independently of the ordering claim.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct Ordered;
+
+impl ExtVTable for Ordered {
+    type Metadata = DType;
+    type StoredMetadata = EmptyMetadata;
+    type NativeValue<'a> = &'a ScalarValue;
+
+    fn id(&self) -> ExtId {
+        static ID: CachedId = CachedId::new("test.ordered");
+        *ID
+    }
+
+    fn serialize_metadata(&self, _metadata: &Self::Metadata) -> VortexResult<Vec<u8>> {
+        Ok(Vec::new())
+    }
+
+    fn deserialize_metadata(&self, bytes: &[u8]) -> VortexResult<Self::StoredMetadata> {
+        EmptyMetadata::deserialize(bytes)
+    }
+
+    fn metadata_from_storage(
+        &self,
+        _stored_metadata: Self::StoredMetadata,
+        storage_dtype: &DType,
+    ) -> VortexResult<Self::Metadata> {
+        Ok(storage_dtype.clone())
+    }
+
+    fn storage_dtype(metadata: &Self::Metadata) -> DType {
+        metadata.clone()
+    }
+
+    fn claims(_metadata: &Self::Metadata) -> Claims {
+        Claims::none().with(Claim::Ord)
+    }
+
+    fn unpack_native<'a>(
+        _ext_dtype: &'a ExtDType<Self>,
+        storage_value: &'a ScalarValue,
+    ) -> VortexResult<Self::NativeValue<'a>> {
+        Ok(storage_value)
+    }
+}
+
+fn ordered(storage: ArrayRef) -> VortexResult<ArrayRef> {
+    Ok(ExtensionArray::try_from_storage::<Ordered>(EmptyMetadata, storage)?.into_array())
+}
+
+#[test]
+fn nested_utf8_extension_uses_storage_null_sentinel() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let encoder = RowEncoder::new([RowSortField::ascending().nulls_last()]);
+    let strings = VarBinViewArray::from_iter_str(["a", "hidden", ""]).into_array();
+    let wrap = |child| {
+        StructArray::try_from_iter_with_validity(
+            [("value", child)],
+            Validity::from_iter([true, false, true]),
+        )
+        .map(IntoArray::into_array)
+    };
+    let inner = ordered(strings.clone())?;
+    let extension = wrap(ordered(inner)?)?;
+    let storage = wrap(strings)?;
+    let rows = encoder.encode(&[extension], &mut ctx)?;
+    let expected = encoder.encode(&[storage], &mut ctx)?;
+    assert_arrays_eq!(rows, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn ordered_extension_requires_supported_storage() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let storage = FixedSizeBinaryArray::from_iter([[1u8, 2]], 2).into_array();
+    let column = ordered(storage)?;
+    assert!(column.dtype().holds(Claim::Ord));
+    let function = RowEncode.bind(RowEncodingOptions::default_for_columns(1));
+    let kernels = ROW_FN_SESSION.kernels();
+    assert!(!kernels.supports(&function, std::slice::from_ref(column.dtype())));
+    assert!(RowEncoder::default().encode(&[column], &mut ctx).is_err());
     Ok(())
 }
 

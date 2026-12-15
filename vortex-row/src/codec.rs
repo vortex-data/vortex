@@ -232,6 +232,8 @@ impl PreparedField {
 
 /// Classify a column's per-row encoded width by inspecting only its [`DType`].
 ///
+/// Callers must check `Claim::Ord` first because width depends only on the storage dtype.
+///
 /// Returns `Fixed(w)` when every row encodes to exactly `w` bytes (sentinel + value),
 /// regardless of null-ness or value. Returns `Variable` when per-row sizes depend on the
 /// data.

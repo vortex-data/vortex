@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use smallvec::SmallVec;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -79,8 +80,7 @@ pub(crate) fn supports_row_encoding(options: &RowEncodingOptions, args: &[DType]
             .all(|dtype| dtype.holds(Claim::Ord) && codec::row_width_for_dtype(dtype).is_ok())
 }
 
-/// Walk N input columns once, classifying each as fixed-width or variable-length and
-/// accumulating per-row size contributions.
+/// Validate the column dtypes before computing their per-row size contributions.
 ///
 /// Fixed-width columns contribute a single scalar increment to `fixed_per_row`; they do
 /// not touch `var_lengths`. Variable-length columns add per-row contributions into the
@@ -108,13 +108,9 @@ pub(crate) fn compute_sizes(
     }
     let nrows = args.row_count();
 
-    let mut columns: Vec<PreparedField> = Vec::with_capacity(n_inputs);
-    let mut col_kinds: Vec<ColKind> = Vec::with_capacity(n_inputs);
-    let mut fixed_per_row: u32 = 0;
-    let mut var_lengths: Option<Vec<u32>> = None;
-    let mut first_varlen_idx: Option<usize> = None;
-    let mut running_fixed_prefix: u32 = 0;
-
+    // Direct RowEncoder calls bypass return_dtype. Reject unsupported columns before
+    // canonicalizing any of the inputs.
+    let mut inputs: SmallVec<[(ArrayRef, RowWidth); 4]> = SmallVec::with_capacity(n_inputs);
     for i in 0..n_inputs {
         let col = args.get(i)?;
         if col.len() != nrows {
@@ -125,9 +121,19 @@ pub(crate) fn compute_sizes(
                 nrows
             );
         }
-        // RowEncoder also calls this path with raw columns, bypassing return_dtype.
         col.dtype().require_claim(Claim::Ord, function)?;
         let width = codec::row_width_for_dtype(col.dtype())?;
+        inputs.push((col, width));
+    }
+
+    let mut columns: Vec<PreparedField> = Vec::with_capacity(n_inputs);
+    let mut col_kinds: Vec<ColKind> = Vec::with_capacity(n_inputs);
+    let mut fixed_per_row: u32 = 0;
+    let mut var_lengths: Option<Vec<u32>> = None;
+    let mut first_varlen_idx: Option<usize> = None;
+    let mut running_fixed_prefix: u32 = 0;
+
+    for (i, (col, width)) in inputs.into_iter().enumerate() {
         // Canonicalize once and reuse for both sizing (variable columns) and encoding.
         let canonical = codec::canonicalize_storage(col, ctx)?;
         match width {
