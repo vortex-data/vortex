@@ -3,7 +3,7 @@
 
 import operator
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 import pyarrow as pa
@@ -219,7 +219,7 @@ def _list_element_type(types: list[_dtype.DType]) -> _dtype.DType:
 
     # Empty lists declare the child type while populated lists infer it from values.
     # Merge the nullable flags at every depth, keeping the leaf types strict.
-    def merge(fields: list[pa.Field]) -> pa.Field:
+    def merge(fields: list["pa.Field[Any]"]) -> "pa.Field[Any]":
         nullable = any(field.nullable for field in fields)
         dtype = fields[0].type
         list_types = (pa.ListType, pa.LargeListType, pa.ListViewType, pa.LargeListViewType)
