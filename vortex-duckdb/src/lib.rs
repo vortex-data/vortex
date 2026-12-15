@@ -19,6 +19,8 @@ use vortex::error::VortexResult;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::runtime::current::CurrentThreadRuntime;
 use vortex::io::session::RuntimeSessionExt;
+use vortex::layout::layouts::zoned::aggregates::bloom_filter;
+use vortex::layout::layouts::zoned::aggregates::bloom_filter::BloomOptions;
 use vortex::session::VortexSession;
 
 use crate::duckdb::Database;
@@ -64,6 +66,8 @@ fn new_session() -> VortexSession {
         .enable_edition(CORE_2026_08_3)
         .vortex_expect("DuckDB-supported draft core edition is registered");
     vortex_spatial::initialize(&session);
+    // Prune `column = literal` with the Bloom filter zone maps of the files that have them.
+    bloom_filter::register_pruning(&session, BloomOptions::default());
     session
 }
 

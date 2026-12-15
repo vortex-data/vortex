@@ -40,6 +40,9 @@ use crate::VTable;
 use crate::layouts::zoned::AggregateStatsAccumulator;
 use crate::layouts::zoned::LegacyStats;
 use crate::layouts::zoned::ZonedLayout;
+use crate::layouts::zoned::aggregates::bloom_filter::AdaptiveBloomOptions;
+use crate::layouts::zoned::aggregates::bloom_filter::BloomFilter;
+use crate::layouts::zoned::aggregates::bloom_filter::adaptive;
 use crate::layouts::zoned::legacy_stats::LegacyStatsStrategy;
 use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
 use crate::layouts::zoned::schema::zone_map_state_dtype;
@@ -84,6 +87,9 @@ pub struct ZoneMapOptions {
     zone_len: NonZeroU32,
     /// The aggregate partials to store for each zone.
     aggregates: ZoneMapAggregates,
+    /// Prototype: let the writer choose the zones and sizes of the Bloom filters of this zone
+    /// map, of which `zone_len` is then the granule.
+    adaptive_bloom: Option<AdaptiveBloomOptions>,
 }
 
 impl Default for ZoneMapOptions {
@@ -100,6 +106,7 @@ impl ZoneMapOptions {
         Self {
             zone_len,
             aggregates: ZoneMapAggregates::Default,
+            adaptive_bloom: None,
         }
     }
 
@@ -109,6 +116,18 @@ impl ZoneMapOptions {
         Self {
             zone_len,
             aggregates: ZoneMapAggregates::Explicit(aggregates.into_iter().collect()),
+            adaptive_bloom: None,
+        }
+    }
+
+    /// Prototype: a zone map of Bloom filters whose zones and sizes the writer chooses from the
+    /// data. It builds one filter for each `granule` rows, then merges and folds them as
+    /// `options` say, and writes none for a column that its min and max prune already.
+    pub fn adaptive_bloom(granule: NonZeroU32, options: AdaptiveBloomOptions) -> Self {
+        let filter = BloomFilter.bind(options.build_options(granule));
+        Self {
+            adaptive_bloom: Some(options),
+            ..Self::new(granule, [filter])
         }
     }
 
@@ -236,7 +255,10 @@ impl ZonedLayoutOptions {
     /// Default aggregates are narrowed to those with a state for `dtype`. Explicit aggregates are
     /// returned as they are, for the writer to check once it knows that it writes a zone map. A
     /// zone map with no aggregates has no table to write, and is left out.
-    fn resolve(&self, dtype: &DType) -> Vec<(NonZeroU32, Arc<[AggregateFnRef]>)> {
+    fn resolve(
+        &self,
+        dtype: &DType,
+    ) -> Vec<(NonZeroU32, Arc<[AggregateFnRef]>, Option<AdaptiveBloomOptions>)> {
         let type_override = self
             .type_overrides
             .iter()
@@ -252,7 +274,11 @@ impl ZonedLayoutOptions {
                     ZoneMapAggregates::Default => default_aggregates_with_state(dtype),
                     ZoneMapAggregates::Explicit(aggregates) => Arc::clone(aggregates),
                 };
-                (!aggregates.is_empty()).then_some((zone_map.zone_len, aggregates))
+                (!aggregates.is_empty()).then_some((
+                    zone_map.zone_len,
+                    aggregates,
+                    zone_map.adaptive_bloom,
+                ))
             })
             .collect()
     }
@@ -327,7 +353,7 @@ impl LayoutStrategy for ZonedStrategy {
 
         if !allows_zoned {
             // The legacy layout holds one zone table.
-            let [(zone_len, _)] = chosen.as_slice() else {
+            let [(zone_len, ..)] = chosen.as_slice() else {
                 vortex_bail!(
                     "{} zone maps for one column cannot be written as legacy vortex.stats",
                     chosen.len()
@@ -360,7 +386,7 @@ impl LayoutStrategy for ZonedStrategy {
         let column_dtype = dtype.as_nullable();
         let zone_maps = chosen
             .iter()
-            .map(|(zone_len, aggregates)| {
+            .map(|(zone_len, aggregates, _)| {
                 // Explicit aggregates are exactly the ones to store. One that this dtype has no
                 // state for fails the write: dropping it silently would leave a file that prunes
                 // worse than the caller asked for, with nothing in the output saying so.
@@ -456,10 +482,36 @@ impl LayoutStrategy for ZonedStrategy {
         // a table depends on which stats were successfully computed. A zone map with no stats,
         // such as any zone map of an empty stream, is left out.
         let mut exec_ctx = session.create_execution_ctx();
-        let zone_tables = zone_maps
+        let mut zone_tables = zone_maps
             .iter()
             .map(|zone_map| Ok((zone_map.zone_len(), zone_map.finish(&mut exec_ctx)?)))
             .collect::<VortexResult<Vec<_>>>()?;
+
+        // Prototype: every granule filter of the column is in hand here, so this is where an
+        // adaptive Bloom zone map chooses its zones and filter sizes, or to write nothing.
+        let mut coverage = None;
+        for (_, zone_table) in &zone_tables {
+            if let Some((table, aggregate_fns)) = zone_table
+                && coverage.is_none()
+            {
+                coverage = adaptive::min_max_coverage(table, aggregate_fns, &mut exec_ctx)?;
+            }
+        }
+        for ((zone_len, zone_table), (.., options)) in zone_tables.iter_mut().zip(&chosen) {
+            let (Some(options), Some((table, aggregate_fns))) = (options, zone_table.as_ref())
+            else {
+                continue;
+            };
+            let clustered = f64::from(options.clustered_percent) / 100.0;
+            if coverage.is_some_and(|coverage| coverage < clustered) {
+                *zone_table = None;
+                continue;
+            }
+            let (adapted_len, adapted) =
+                adaptive::adapt_table(table, aggregate_fns, *zone_len, options, &mut exec_ctx)?;
+            *zone_len = adapted_len;
+            *zone_table = Some((adapted, Arc::clone(aggregate_fns)));
+        }
 
         let mut written = Vec::new();
         for (zone_len, zone_table) in zone_tables {

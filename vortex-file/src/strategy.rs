@@ -7,6 +7,8 @@ use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::SchemeExt;
@@ -32,7 +34,11 @@ use vortex_layout::layouts::list::writer::ListLayoutStrategy;
 use vortex_layout::layouts::repartition::RepartitionStrategy;
 use vortex_layout::layouts::repartition::RepartitionWriterOptions;
 use vortex_layout::layouts::table::TableStrategy;
+use vortex_layout::layouts::zoned::aggregates::bloom_filter::AdaptiveBloomOptions;
+use vortex_layout::layouts::zoned::aggregates::bloom_filter::BloomFilter;
+use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
+use vortex_layout::layouts::zoned::zoned_v2_id;
 use vortex_layout::layouts::zoned::writer::ZonedStrategy;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
@@ -131,6 +137,7 @@ pub struct WriteStrategyBuilder {
     compressor: CompressorConfig,
     variant_shredding: Option<Arc<dyn VariantShreddingPolicy>>,
     row_block_size: usize,
+    zoned: Option<ZonedLayoutOptions>,
     data_block_target_bytes: Option<u64>,
     dict_max_bytes: usize,
     column_buffer_bytes: u64,
@@ -143,6 +150,30 @@ pub struct WriteStrategyBuilder {
     use_list_layout: bool,
 }
 
+/// The zone maps to write when the editions enabled on `session` permit both the Bloom filter
+/// aggregate and the layout that holds several zone maps: the default zone map for every column,
+/// and beside it a Bloom filter in adaptive zones for integer, string and binary columns.
+///
+/// Returns `None` when the session does not permit them, which leaves the default zone map.
+fn bloom_zone_maps(session: &VortexSession) -> Option<ZonedLayoutOptions> {
+    let permits_bloom = session
+        .enabled_component_ids(ComponentKind::Aggregate)
+        .contains(&BloomFilter.id());
+    let permits_several = session
+        .enabled_component_ids(ComponentKind::Layout)
+        .contains(&zoned_v2_id());
+    const ZONE_LEN: NonZeroU32 = NonZeroU32::new(8192).unwrap();
+    (permits_bloom && permits_several).then(|| {
+        ZonedLayoutOptions::default().with_type_zone_maps(
+            |dtype| dtype.is_int() || matches!(dtype, DType::Utf8(_) | DType::Binary(_)),
+            [
+                ZoneMapOptions::default_with_zone_len(ZONE_LEN),
+                ZoneMapOptions::adaptive_bloom(ZONE_LEN, AdaptiveBloomOptions::default()),
+            ],
+        )
+    })
+}
+
 impl WriteStrategyBuilder {
     /// Create a new builder that compresses with the schemes registered on `session`. It can be
     /// further configured, and then finally built yielding the [`LayoutStrategy`].
@@ -153,6 +184,7 @@ impl WriteStrategyBuilder {
                 session,
             )),
             row_block_size: 8192,
+            zoned: bloom_zone_maps(session),
             data_block_target_bytes: Some(ONE_MEG),
             dict_max_bytes: DictLayoutConstraints::default().max_bytes,
             column_buffer_bytes: 2 * ONE_MEG,
@@ -234,6 +266,16 @@ impl WriteStrategyBuilder {
     /// than that.
     pub fn with_row_block_size(mut self, row_block_size: usize) -> Self {
         self.row_block_size = row_block_size;
+        self
+    }
+
+    /// Choose the zone maps of each column, instead of one default zone map of
+    /// [`Self::with_row_block_size`] rows.
+    ///
+    /// A column with several zone maps is written as `vortex.zoned.v2`, so the write must permit
+    /// that layout.
+    pub fn with_zoned(mut self, zoned: ZonedLayoutOptions) -> Self {
+        self.zoned = Some(zoned);
         self
     }
 
@@ -372,7 +414,9 @@ impl WriteStrategyBuilder {
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
         let zone_len = NonZeroU32::try_from(row_block_size).unwrap_or(NonZeroU32::MAX);
-        let zoned = ZonedLayoutOptions::with_one_default_zone(zone_len);
+        let zoned = self
+            .zoned
+            .unwrap_or_else(|| ZonedLayoutOptions::with_one_default_zone(zone_len));
 
         // 2. calculate stats for each row group
         let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());

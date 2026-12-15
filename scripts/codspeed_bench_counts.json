@@ -148,6 +148,7 @@
     "rle_decode": 0
   },
   "vortex-file": {
+    "bloom_zone_scan": 0,
     "in_list_scan": 4,
     "split_collection": 3
   },

@@ -35,10 +35,8 @@ use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
-use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_expr::BoundExpression;
 use vortex_expr::ScalarFnExprExt;
@@ -115,7 +113,7 @@ impl ScalarFnVTable for BloomContains {
     // 3. A `BloomFilter` fails to deserialize.
     fn execute(
         &self,
-        options: &Self::Options,
+        _options: &Self::Options,
         args: &dyn ExecutionArgs,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
@@ -181,17 +179,8 @@ impl ScalarFnVTable for BloomContains {
             // and perform the check on that small subset.
             let partial = BloomPartial::deserialize(bytes)?;
 
-            // [`BloomPartial`] validates that the byte length is valid, but it doesn't know
-            // what the initial options were. This assertion compares the partial block count
-            // with the options' block count as an extra guard.
-            // Still, this could conflict with a future `BloomPartial` optimization (folding),
-            // where the partial's block count can be smaller than the initial options.
-            vortex_ensure_eq!(
-                // Bloom filter length is never larger than a `u32`. This is intentional
-                // and a property of the implementation.
-                u32::try_from(partial.len()).vortex_expect("valid u32 size"),
-                options.blocks_count().get()
-            );
+            // The block count comes from the bytes of the filter, so a writer may fold each
+            // filter to the size its zone needs.
             partial.contains_scalar(needle)
         };
 
@@ -237,11 +226,10 @@ impl ScalarFnVTable for BloomContains {
 
 /// Equality rewrite that turns a Bloom miss into a zone falsifier.
 ///
-/// For now it is currently not enabled. This will be enabled
-/// when <https://github.com/vortex-data/vortex/pull/9413> lands.
+/// A session prunes with it once [`register_pruning`](super::register_pruning) registers it.
 #[derive(Clone, Debug)]
-struct BloomEqRewrite {
-    options: BloomOptions,
+pub(super) struct BloomEqRewrite {
+    pub(super) options: BloomOptions,
 }
 
 impl StatsRewriteRule for BloomEqRewrite {

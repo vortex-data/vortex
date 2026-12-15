@@ -18,23 +18,30 @@ use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateArgs;
 use vortex_array::aggregate_fn::AggregateFnId;
+use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::AggregateFnSatisfaction;
 use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::session::ScalarFnSessionExt;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
+use vortex_expr::stats::StatsSessionExt;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
+pub(in crate::layouts::zoned) mod adaptive;
 mod canonical;
 mod partial;
 mod scalar_fn;
 
 pub(in crate::layouts::zoned) mod constant;
+pub use adaptive::AdaptiveBloomOptions;
 pub use partial::BloomPartial;
 pub use partial::HashFn;
 
@@ -43,6 +50,18 @@ pub(crate) fn initialize(session: &VortexSession) {
     session
         .kernels()
         .register_scalar_fn(scalar_fn::BloomContains);
+}
+
+/// Registers the Bloom filter with `session`, so that a scan prunes `column = literal` with the
+/// zone maps that store a filter of exactly `options`.
+///
+/// The filter is unstable: see [`BloomFilter`].
+pub fn register_pruning(session: &VortexSession, options: BloomOptions) {
+    session.aggregate_fns().register(BloomFilter);
+    session.scalar_fns().register(scalar_fn::BloomContains);
+    session
+        .stats()
+        .register_rewrite(scalar_fn::BloomEqRewrite { options });
 }
 
 /// The default value is derived from the default `WriteStrategyBuilder::row_block_size`
@@ -288,6 +307,19 @@ impl AggregateFnVTable for BloomFilter {
 
     fn serialize(&self, options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
         Ok(Some(options.serialize()))
+    }
+
+    /// A stored filter answers a request for one of any size, as long as both hash alike: the
+    /// probe takes the block count from the bytes of each filter.
+    fn can_satisfy(
+        &self,
+        options: &Self::Options,
+        requested: &AggregateFnRef,
+    ) -> AggregateFnSatisfaction {
+        match requested.as_opt::<Self>() {
+            Some(other) if other.hash_fn == options.hash_fn => AggregateFnSatisfaction::Exact,
+            _ => AggregateFnSatisfaction::No,
+        }
     }
 
     fn deserialize(

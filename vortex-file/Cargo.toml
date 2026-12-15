@@ -81,6 +81,10 @@ vortex-temporal = { workspace = true }
 workspace = true
 
 [[bench]]
+name = "bloom_zone_scan"
+harness = false
+
+[[bench]]
 name = "in_list_scan"
 harness = false
 
