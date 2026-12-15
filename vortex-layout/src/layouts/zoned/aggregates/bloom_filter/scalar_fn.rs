@@ -252,10 +252,8 @@ impl StatsRewriteRule for BloomEqRewrite {
             return Ok(None);
         }
 
-        let (column, literal) = match (
-            expr.child(0).is::<Literal>(),
-            expr.child(1).is::<Literal>(),
-        ) {
+        let (column, literal) = match (expr.child(0).is::<Literal>(), expr.child(1).is::<Literal>())
+        {
             (false, true) => (expr.child(0), expr.child(1)),
             (true, false) => (expr.child(1), expr.child(0)),
             _ => return Ok(None),
@@ -327,9 +325,9 @@ mod tests {
 
     use super::BloomContains;
     use super::BloomOptions;
-    use crate::layouts::zoned::aggregates::bloom_filter::HashFn;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomFilter;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomPartial;
+    use crate::layouts::zoned::aggregates::bloom_filter::HashFn;
     use crate::layouts::zoned::aggregates::bloom_filter::scalar_fn::BloomEqRewrite;
     use crate::layouts::zoned::zone_map::ZoneMap;
 

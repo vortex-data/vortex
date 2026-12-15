@@ -7,9 +7,12 @@
 //! This is an exploratory report, not a CodSpeed benchmark: it prints one table of metadata
 //! sizes, bytes read and scan times for each shape of data, each averaged over several lookups.
 
+#![expect(
+    clippy::use_debug,
+    reason = "the report prints shapes and timings with Debug"
+)]
 #![expect(clippy::unwrap_used)]
 
-use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -65,6 +68,7 @@ use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
+use vortex_utils::aliases::hash_set::HashSet;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -285,7 +289,10 @@ fn segments_under(layout: &dyn DynLayout, segments: &mut HashSet<u32>) {
 fn zone_segments(layout: &dyn DynLayout, segments: &mut HashSet<u32>) {
     if let Some(zoned) = layout.as_opt::<Zoned>() {
         for zone_map in 0..zoned.zone_maps().len() {
-            segments_under(layout.slot(zone_map + 1).unwrap().unwrap().as_ref(), segments);
+            segments_under(
+                layout.slot(zone_map + 1).unwrap().unwrap().as_ref(),
+                segments,
+            );
         }
         zone_segments(layout.slot(0).unwrap().unwrap().as_ref(), segments);
         return;
@@ -429,7 +436,7 @@ impl Written {
             rows.iter().sum(),
             counting.zone_bytes.load(Ordering::Relaxed) / scans,
             counting.data_bytes.load(Ordering::Relaxed) / scans,
-            total / filters.len() as u32,
+            total / u32::try_from(filters.len()).unwrap_or(u32::MAX),
         )
     }
 }
@@ -459,7 +466,10 @@ fn report(shape: Shape, coarse: &[u32]) {
     let queries = [
         (
             "id = present",
-            present.iter().map(|value| eq(id(), lit(*value))).collect::<Vec<_>>(),
+            present
+                .iter()
+                .map(|value| eq(id(), lit(*value)))
+                .collect::<Vec<_>>(),
         ),
         (
             "id = absent",
@@ -514,7 +524,7 @@ fn report(shape: Shape, coarse: &[u32]) {
     for config in configs {
         let written = Written::new(&data, config);
         let bloom_zone = bloom_zone_len(written.file.footer().layout().as_ref())
-            .map_or("none".to_string(), |zone_len| zone_len.to_string());
+            .map_or_else(|| "none".to_string(), |zone_len| zone_len.to_string());
         for ((query, filters), expected) in queries.iter().zip(expected) {
             let (rows, zone_bytes, data_bytes, median) = written.measure(filters);
             assert_eq!(rows, expected, "{config:?} {query}");

@@ -84,7 +84,10 @@ impl AdaptiveBloomOptions {
             };
         }
         let blocks = u32::try_from(blocks).unwrap_or(u32::MAX);
-        BloomOptions::new(NonZeroU32::new(blocks).unwrap_or(NonZeroU32::MIN), HashFn::XxHash3_64)
+        BloomOptions::new(
+            NonZeroU32::new(blocks).unwrap_or(NonZeroU32::MIN),
+            HashFn::XxHash3_64,
+        )
     }
 }
 
@@ -119,6 +122,8 @@ impl Zone {
             return self.filter.serialize();
         }
         let blocks = self.filter.len();
+        // The estimate is finite and at most a few blocks per granule, so the cast cannot truncate.
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let needed = ((self.distinct * f64::from(options.bits_per_value) / 256.0).ceil() as usize)
             .clamp(1, blocks);
         let divisor = (1..=blocks / needed)
@@ -135,19 +140,19 @@ fn uniform_zones(mut zones: Vec<Zone>, options: &AdaptiveBloomOptions) -> Vortex
     let mut merged_granules = 1;
     while zones.len() > 1 && merged_granules * 2 <= options.max_merged_granules {
         let mut next = Vec::with_capacity(zones.len().div_ceil(2));
-        let mut pairs = zones.chunks_exact(2);
-        for pair in &mut pairs {
-            let mut filter = pair[0].filter.thawed_copy();
-            filter.union(&pair[1].filter)?;
-            next.push(Zone::new(filter, pair[0].granules + pair[1].granules));
+        let (pairs, remainder) = zones.as_chunks::<2>();
+        for [first, second] in pairs {
+            let mut filter = first.filter.thawed_copy();
+            filter.union(&second.filter)?;
+            next.push(Zone::new(filter, first.granules + second.granules));
         }
         let before: f64 = zones.iter().map(|zone| zone.distinct).sum();
         let after: f64 = next.iter().map(|zone| zone.distinct).sum::<f64>()
-            + pairs.remainder().iter().map(|zone| zone.distinct).sum::<f64>();
+            + remainder.iter().map(|zone| zone.distinct).sum::<f64>();
         if after > before * f64::from(options.merge_percent) / 100.0 {
             break;
         }
-        if let [last] = pairs.remainder() {
+        if let [last] = remainder {
             next.push(Zone::new(last.filter.thawed_copy(), last.granules));
         }
         zones = next;
@@ -228,8 +233,14 @@ pub(in crate::layouts::zoned) fn min_max_coverage(
             ranges.push((min, max));
         }
     }
-    let lowest = ranges.iter().map(|range| range.0).fold(f64::INFINITY, f64::min);
-    let highest = ranges.iter().map(|range| range.1).fold(f64::NEG_INFINITY, f64::max);
+    let lowest = ranges
+        .iter()
+        .map(|range| range.0)
+        .fold(f64::INFINITY, f64::min);
+    let highest = ranges
+        .iter()
+        .map(|range| range.1)
+        .fold(f64::NEG_INFINITY, f64::max);
     if ranges.is_empty() || highest <= lowest {
         return Ok(None);
     }
@@ -246,7 +257,11 @@ pub(in crate::layouts::zoned) fn adapt_table(
     options: &AdaptiveBloomOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(NonZeroUsize, StructArray)> {
-    vortex_ensure_eq!(aggregate_fns.len(), 1, "an adaptive zone map stores one filter");
+    vortex_ensure_eq!(
+        aggregate_fns.len(),
+        1,
+        "an adaptive zone map stores one filter"
+    );
     let build = aggregate_fns[0].as_::<BloomFilter>();
     let stored = table.unmasked_field(0);
 
@@ -272,21 +287,29 @@ pub(in crate::layouts::zoned) fn adapt_table(
     } else {
         (zones.first().map_or(1, |zone| zone.granules), false)
     };
-    let folded: Vec<_> = zones.iter().map(|zone| Some(zone.folded(options))).collect();
+    let folded: Vec<_> = zones
+        .iter()
+        .map(|zone| Some(zone.folded(options)))
+        .collect();
     let filters = VarBinViewArray::from_iter_nullable_bin(folded).into_array();
     let filters = if repeats {
         // A zone of several granules stores its filter once, and each granule refers to it.
         let codes: Buffer<u32> = zones
             .iter()
-            .enumerate()
-            .flat_map(|(zone, filter)| std::iter::repeat_n(zone as u32, filter.granules))
+            .zip(0u32..)
+            .flat_map(|(filter, zone)| std::iter::repeat_n(zone, filter.granules))
             .collect();
         DictArray::try_new(codes.into_array(), filters)?.into_array()
     } else {
         filters
     };
     let len = filters.len();
-    let table = StructArray::try_new(table.names().clone(), vec![filters], len, Validity::NonNullable)?;
+    let table = StructArray::try_new(
+        table.names().clone(),
+        vec![filters],
+        len,
+        Validity::NonNullable,
+    )?;
     let zone_len = NonZeroUsize::new(granule.get() * zone_granules).unwrap_or(granule);
     Ok((zone_len, table))
 }

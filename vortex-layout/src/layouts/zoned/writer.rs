@@ -258,7 +258,11 @@ impl ZonedLayoutOptions {
     fn resolve(
         &self,
         dtype: &DType,
-    ) -> Vec<(NonZeroU32, Arc<[AggregateFnRef]>, Option<AdaptiveBloomOptions>)> {
+    ) -> Vec<(
+        NonZeroU32,
+        Arc<[AggregateFnRef]>,
+        Option<AdaptiveBloomOptions>,
+    )> {
         let type_override = self
             .type_overrides
             .iter()

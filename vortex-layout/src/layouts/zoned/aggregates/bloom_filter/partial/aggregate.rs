@@ -6,10 +6,9 @@
 //! This module contains implementation details for the operations
 //! required by `AggregateFnVTable`.
 
+use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
-
-use vortex_buffer::BufferMut;
 
 use super::Block;
 use super::Blocks;
@@ -64,7 +63,10 @@ impl BloomPartial {
     /// each block. Infinite for a filter with every bit set.
     pub(in crate::layouts::zoned) fn estimated_distinct(&self) -> f64 {
         let splits = self.blocks().as_flattened();
-        let unset: u64 = splits.iter().map(|split| u64::from(split.count_zeros())).sum();
+        let unset: u64 = splits
+            .iter()
+            .map(|split| u64::from(split.count_zeros()))
+            .sum();
         if unset == 0 {
             return f64::INFINITY;
         }
@@ -80,7 +82,11 @@ impl BloomPartial {
     pub(in crate::layouts::zoned) fn fold(&self, divisor: usize) -> BloomPartial {
         debug_assert!(divisor > 0 && self.len().is_multiple_of(divisor));
         let mut blocks = BufferMut::<Block>::zeroed(self.len() / divisor);
-        for (folded, group) in blocks.as_mut_slice().iter_mut().zip(self.blocks().chunks(divisor)) {
+        for (folded, group) in blocks
+            .as_mut_slice()
+            .iter_mut()
+            .zip(self.blocks().chunks(divisor))
+        {
             for block in group {
                 for split in 0..SPLITS_PER_BLOCK {
                     folded[split] |= block[split];

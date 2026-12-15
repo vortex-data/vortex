@@ -38,8 +38,8 @@ use vortex_layout::layouts::zoned::aggregates::bloom_filter::AdaptiveBloomOption
 use vortex_layout::layouts::zoned::aggregates::bloom_filter::BloomFilter;
 use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
-use vortex_layout::layouts::zoned::zoned_v2_id;
 use vortex_layout::layouts::zoned::writer::ZonedStrategy;
+use vortex_layout::layouts::zoned::zoned_v2_id;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
