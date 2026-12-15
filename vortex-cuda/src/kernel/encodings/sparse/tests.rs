@@ -8,6 +8,7 @@ use rstest::rstest;
 use vortex::VortexSessionDefault;
 use vortex::array::ArrayRef;
 use vortex::array::IntoArray;
+use vortex::array::arrays::ConstantArray;
 use vortex::array::arrays::DictArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::assert_arrays_eq;
@@ -108,6 +109,27 @@ async fn test_cuda_sparse_non_nullable_f64() -> VortexResult<()> {
     assert_arrays_eq!(
         gpu_result,
         sparse.execute::<PrimitiveArray>(&mut ctx)?,
+        &mut ctx
+    );
+    Ok(())
+}
+
+#[crate::test]
+async fn test_cuda_sparse_constant_f16_patches() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let value = f16::from_f32(-3.25);
+    let sparse = Sparse::try_new(
+        Buffer::from(vec![1u8, 3]).into_array(),
+        ConstantArray::new(value, 2).into_array(),
+        4,
+        Scalar::from(f16::ZERO),
+        &mut ctx,
+    )?;
+
+    let result = decode_on_gpu(sparse.into_array()).await?;
+    assert_arrays_eq!(
+        result,
+        PrimitiveArray::from_iter([f16::ZERO, value, f16::ZERO, value]),
         &mut ctx
     );
     Ok(())
