@@ -666,25 +666,7 @@ impl PivcoData {
     where
         F: FnMut(usize, &[u8]),
     {
-        if len == 0 {
-            return Ok(());
-        }
-        self.with_view(|view| {
-            let mut decoder = ByteDecoder::for_tree(self.tree.as_ref(), self.block_size);
-            let num_blocks = view.num_blocks();
-            for block in 0..num_blocks {
-                let blen = view.block_len(block);
-                let slice = if view.block_is_raw(block) {
-                    &view.block_payload(block)[..blen]
-                } else {
-                    decoder
-                        .decode_block_slice(view.block_tree(block), view.block_payload(block), blen)
-                        .map_err(map_pivco_err)?
-                };
-                f(block, slice);
-            }
-            Ok(())
-        })
+        self.for_each_selected_block(len, |_, _, _| true, |b, _, bytes| f(b, bytes))
     }
 
     /// Decodes only blocks for which `should_decode(block_idx, elem_start, block_len)` returns
@@ -692,12 +674,28 @@ impl PivcoData {
     pub fn for_each_selected_block<P, F>(
         &self,
         len: usize,
-        mut should_decode: P,
+        should_decode: P,
         mut f: F,
     ) -> VortexResult<()>
     where
         P: FnMut(usize, usize, usize) -> bool,
         F: FnMut(usize, usize, &[u8]),
+    {
+        self.try_for_each_selected_block(len, should_decode, |block, start, bytes| {
+            f(block, start, bytes);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn try_for_each_selected_block<P, F>(
+        &self,
+        len: usize,
+        mut should_decode: P,
+        mut f: F,
+    ) -> VortexResult<()>
+    where
+        P: FnMut(usize, usize, usize) -> bool,
+        F: FnMut(usize, usize, &[u8]) -> VortexResult<()>,
     {
         if len == 0 {
             return Ok(());
@@ -722,7 +720,7 @@ impl PivcoData {
                         )
                         .map_err(map_pivco_err)?
                     };
-                    f(block, elem_start, slice);
+                    f(block, elem_start, slice)?;
                 }
                 elem_start += blen;
             }

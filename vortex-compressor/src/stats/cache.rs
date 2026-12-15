@@ -208,6 +208,11 @@ impl ArrayAndStats {
         })
     }
 
+    /// Returns integer statistics only if another scheme has already computed them.
+    pub fn cached_integer_stats(&self) -> Option<Arc<IntegerStats>> {
+        self.cache.get::<IntegerStats>()
+    }
+
     /// Returns integer stats, generating them lazily on first access.
     pub fn integer_stats(&self, ctx: &mut ExecutionCtx) -> Arc<IntegerStats> {
         let array = self.array.clone();
