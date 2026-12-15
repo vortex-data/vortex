@@ -139,6 +139,17 @@ pub fn enable_unstable_encodings(session: &VortexSession) {
         .vortex_expect("unstable edition is registered");
 }
 
+// Permit exactly one additional encoding in the benchmark writer on this branch.
+const FLOAT_MULT: EditionId = EditionId::new("floatmult", 2026, 12, 0);
+static FLOAT_MULT_DECLARATION: EditionDeclaration = EditionDeclaration {
+    edition: Edition {
+        id: FLOAT_MULT,
+        immutable: false,
+        min_library_version: None,
+    },
+    added: &[EditionMember::array(&"vortex.float_mult")],
+};
+
 pub static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::default().with_tokio();
     vortex_spatial::initialize(&session);
@@ -150,6 +161,20 @@ pub static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .register_edition(&UNSTABLE_BENCH_DECLARATION)
         .vortex_expect("bench edition declaration is valid");
     enable_unstable_encodings(&session);
+    session
+        .editions()
+        .declare_family(&EditionFamily {
+            name: "floatmult",
+            origin: "vortex-bench",
+            doc: "Opt in to FloatMult for time-series SQL benchmarks.",
+        })
+        .vortex_expect("FloatMult family is valid");
+    session
+        .register_edition(&FLOAT_MULT_DECLARATION)
+        .vortex_expect("FloatMult declaration is valid");
+    session
+        .enable_edition(FLOAT_MULT)
+        .vortex_expect("FloatMult is registered");
     session
 });
 
