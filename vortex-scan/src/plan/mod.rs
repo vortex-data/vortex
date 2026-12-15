@@ -23,8 +23,10 @@ pub mod partition;
 mod slots;
 mod typed;
 mod vtable;
+mod weight;
 
 pub use builtins::Concat;
+pub use weight::values_per_row;
 pub use builtins::ConcatData;
 pub use builtins::ConcatPlan;
 pub use builtins::Eval;

@@ -36,6 +36,8 @@ const MAX_OUTPUT_ROWS: usize = 65_536;
 pub(super) struct ProjectionPlanner {
     scan: Arc<PreparedScan>,
     selected: IntoIter<SelectedRows>,
+    /// Whether each piece is spawned as a planner of its own.
+    spawn: bool,
 }
 
 impl ProjectionPlanner {
@@ -68,9 +70,11 @@ impl ProjectionPlanner {
                 })
                 .collect()
         };
+        let spawn = selected.len() > 1 && std::env::var_os("VORTEX_SCAN_SPAWN_PIECES").is_some();
         Self {
             scan,
             selected: selected.into_iter(),
+            spawn,
         }
     }
 }
@@ -94,6 +98,20 @@ impl Planner for ProjectionPlanner {
         };
         if selected.mask.all_false() {
             return Ok(PlannerOutput::Done);
+        }
+        // Experiment (experiments/list-v2): a selection cut into several pieces runs each piece as
+        // a planner of its own, which the driver may run beside the others, instead of running
+        // every piece's morsel on this chunk's task.
+        if self.spawn {
+            let scope = selected.scope.clone();
+            return Ok(PlannerOutput::Spawn(
+                scope,
+                Box::new(Self {
+                    scan: Arc::clone(&self.scan),
+                    selected: vec![selected].into_iter(),
+                    spawn: false,
+                }),
+            ));
         }
         Ok(PlannerOutput::Morsel(
             selected.scope.clone(),

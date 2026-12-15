@@ -321,3 +321,49 @@ of the partition's row range (`persistent/opener.rs`). `LIMIT 10` on listbench: 
 
 Not the cause of the nested range gap: structs shape 1 is 6.8x at the default, 7.6x at 4,096 and
 11.9x at 512. PolarSignals q08 improves at 4,096 (1.49x -> 1.04x), q00 does not (3.3x).
+
+## E7/E8: where the nested range and PolarSignals gaps come from
+
+`perf` on listbench q401 (`structs`, contiguous 1%): V1 burns *more* CPU than V2 (11.4B vs 7.6B
+cycles over 30 runs) and still finishes 7x sooner. V2 runs the selected rows on one task. The
+unit of parallel work in V2 is the chunk (`ChunkPlanner` spawns one planner per chunk; anything a
+chunk spawns itself runs inline on that chunk's run), and a filtered scan uses 131,072-row
+chunks, so 100,000 selected rows of 30-element struct lists are one or two tasks.
+
+- E7, spawning each projection piece as its own planner (`VORTEX_SCAN_SPAWN_PIECES`): no help,
+  because nested spawns run inline. Left in as a knob, off by default.
+- E8, `VORTEX_SCAN_CHUNK_ROWS` sweep (NVMe, ratio to V1 list):
+
+| chunk rows           | default | 16,384 | 4,096 | 1,024 |
+| -------------------- | ------- | ------ | ----- | ----- |
+| PolarSignals geomean | 1.02x   | 0.92x  | 0.83x | 0.98x |
+| PolarSignals q00     | 3.33x   | 1.83x  | 0.64x | 0.65x |
+| structs, 1% range    | 6.8x    | 1.73x  | 0.98x | 1.00x |
+| events, 1% range     | 2.5x    | 1.49x  | 0.80x | 0.65x |
+| vectors, 1% range    | 1.02x   | 0.89x  | 0.72x | 0.45x |
+| short, full scan     | 0.97x   | 1.08x  | 1.39x | 3.08x |
+
+The best chunk size differs by two orders of magnitude between tables, but it is about one
+million leaf values per chunk in all of them (StatPopGen from E3 included: 3,000 values a row,
+best at 512 rows).
+
+## E9: chunks sized by values, not rows
+
+`plan::values_per_row` (`vortex-scan/src/plan/weight.rs`) estimates the leaf values a plan reads
+per row from its shape alone: a struct is the sum of its fields, a list is one offset plus
+`elements.row_count / row_count` times its elements, recursively. `prepare` caps the chunk at
+`CHUNK_VALUES` = 1,048,576 values (floor 64 rows; `VORTEX_SCAN_CHUNK_VALUES` overrides). Scans
+of flat columns keep their sizes. It needs the list layout: a list stored in a flat layout shows
+the planner nothing about its length.
+
+NVMe, DataFusion, ratio to V1 list (geomean), with E2+E4+E5+E9:
+
+| Suite             | V2 flat (develop) | V2 list (this branch) |
+| ----------------- | ----------------- | --------------------- |
+| PolarSignals SF 1 | 1.01x             | **0.80x**             |
+| StatPopGen SF 100 | 1.87x             | **1.14x**             |
+| listbench SF 10   | 1.19x             | **0.82x**             |
+
+StatPopGen is within 9% of V1 on every query but q09 (1.56x) and q10 (1.84x). listbench's worst
+cells are now `structs` and `events` scattered reads and length scans at 1.1-1.2x, and
+`LIMIT 10` on `structs` at 1.5x (2.5 ms vs 3.7 ms).

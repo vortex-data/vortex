@@ -27,6 +27,7 @@ pub use crate::execution::cache::WeakScanCache;
 use crate::execution::rows_per_chunk;
 use crate::plan::optimize;
 use crate::plan::plan_row_idx_expression;
+use crate::plan::values_per_row;
 use crate::selection::Selection;
 use crate::source::ScanInput;
 use crate::strict_sorted_buffer::StrictSortedBuffer;
@@ -184,6 +185,18 @@ impl ScanBuilder {
         } else {
             MAX_ROWS_PER_CHUNK
         };
+        // A chunk is the unit of parallel work, so it holds about `CHUNK_VALUES` leaf values
+        // whatever its rows weigh: rows of long or nested lists come in smaller chunks.
+        let chunk_values = std::env::var("VORTEX_SCAN_CHUNK_VALUES")
+            .ok()
+            .and_then(|values| values.parse().ok())
+            .unwrap_or(CHUNK_VALUES);
+        let weighted = (chunk_values / values_per_row(&projection)?) as usize;
+        let chunk_rows = chunk_rows.min(
+            weighted
+                .checked_next_power_of_two()
+                .map_or(usize::MAX, |rows| rows.max(MIN_ROWS_PER_CHUNK)),
+        );
         // Experiment knob (experiments/list-v2): override the chunk size.
         let chunk_rows = std::env::var("VORTEX_SCAN_CHUNK_ROWS")
             .ok()
@@ -206,6 +219,11 @@ impl ScanBuilder {
         })
     }
 }
+
+/// The leaf values a chunk aims to hold.
+const CHUNK_VALUES: f64 = 1_048_576.0;
+/// The fewest rows of a chunk, however much each row weighs.
+const MIN_ROWS_PER_CHUNK: usize = 64;
 
 pub(crate) fn filtered_rows_per_chunk(
     dtype: &DType,
