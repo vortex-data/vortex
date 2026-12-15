@@ -203,6 +203,34 @@ async fn test_cuda_sparse_sliced(#[case] range: Range<usize>) -> VortexResult<()
     Ok(())
 }
 
+#[crate::test]
+async fn test_cuda_sparse_sliced_patches() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let indices = Buffer::from(vec![0u8, 3, 5, 6, 8, 10]).into_array();
+    let values =
+        PrimitiveArray::from_option_iter([None, Some(11i32), None, Some(22), None, Some(33)]);
+    let patches = Patches::new(12, 0, indices, values.into_array(), None, &mut ctx)?;
+
+    // Slice the patches directly: a lazy slice decodes the unsliced sparse array first.
+    let sliced = patches
+        .slice(2..8, &mut ctx)?
+        .ok_or_else(|| vortex_err!("expected patches in the slice"))?;
+    assert_eq!(sliced.offset(), 2);
+    let Validity::Array(validity) = sliced.values().validity()? else {
+        vortex_bail!("expected a sliced patch validity bitmap");
+    };
+    let validity = validity.execute::<BoolArray>(&mut ctx)?;
+    assert_eq!(validity.into_bit_buffer().offset(), 1);
+
+    let fill = Scalar::primitive(5i32, Nullability::Nullable);
+    let sparse = Sparse::try_new_from_patches(sliced, fill)?;
+    let result = decode_on_gpu(sparse.into_array()).await?;
+    let expected =
+        PrimitiveArray::from_option_iter([Some(5i32), Some(11), Some(5), None, Some(22), Some(5)]);
+    assert_arrays_eq!(result, expected, &mut ctx);
+    Ok(())
+}
+
 /// Mostly-null floats and mostly-one integers compress as sparse and decode on the GPU.
 #[rstest]
 #[case::mostly_null_floats(PrimitiveArray::from_option_iter(
