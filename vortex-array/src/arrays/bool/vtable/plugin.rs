@@ -22,7 +22,7 @@ use crate::IntoArray;
 use crate::VTable;
 use crate::arrays::Bool;
 use crate::arrays::bool::BoolData;
-use crate::validity::Validity;
+use crate::arrays::fixed_width::vtable as fixed_width;
 
 impl ArrayPlugin for Bool {
     fn id(&self) -> ArrayId {
@@ -76,14 +76,7 @@ impl ArrayPlugin for Bool {
             vortex_bail!("Expected 1 buffer, got {}", buffers.len());
         }
 
-        let validity = if children.is_empty() {
-            Validity::from(dtype.nullability())
-        } else if children.len() == 1 {
-            let validity = children.get(0, &Validity::DTYPE, len)?;
-            Validity::Array(validity)
-        } else {
-            vortex_bail!("Expected 0 or 1 child, got {}", children.len());
-        };
+        let validity = fixed_width::deserialize_validity(dtype.nullability(), len, children)?;
 
         let buffer = buffers[0].clone();
         let slots = BoolData::make_slots(&validity, len);
