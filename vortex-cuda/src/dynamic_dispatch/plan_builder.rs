@@ -72,6 +72,7 @@ use super::PlanPacker;
 use super::SMEM_TILE_SIZE;
 use super::ScalarOp;
 use super::ScalarOp_ScalarOpCode_ALPRD;
+use super::ScalarOp_ScalarOpCode_DICT_BOUNDED;
 use super::ScalarParams;
 use super::ScalarParams_AlpRdParams;
 use super::SourceOp;
@@ -82,6 +83,7 @@ use super::tag_to_ptype;
 use crate::CudaBufferExt;
 use crate::CudaExecutionCtx;
 use crate::executor::CudaDispatchMode;
+use crate::kernel::bitpacked_codes_fit_dictionary;
 use crate::kernel::bitpacked_slice_view;
 use crate::kernel::load_patches_to_gpu;
 
@@ -120,10 +122,9 @@ fn is_dyn_dispatch_compatible(array: &ArrayRef) -> bool {
     }
     if id == Dict.id() {
         let arr = array.as_::<Dict>();
-        // The fused gather checks bounds, not code validity. A null code can hold an
-        // in-bounds index, so leave possible nulls to the standalone decoder, which
-        // combines code and value validity via `Validity::take`. Sparse patch codes
-        // can retain a nullable dtype even when all codes are valid.
+        // Even a provably in-bounds index can be null. Leave possible nulls to the
+        // standalone decoder, which combines code and value validity via `Validity::take`.
+        // Sparse patch codes can retain a nullable dtype even when all codes are valid.
         let codes = arr.codes();
         if codes.dtype().is_nullable() && !codes.validity().is_ok_and(|v| v.definitely_no_nulls()) {
             return false;
@@ -1217,18 +1218,17 @@ impl FusedPlan {
         let values = dict.values().clone();
         let codes = dict.codes().clone();
 
-        let values_ptype = PType::try_from(values.dtype())?;
-
+        let output_ptype = ptype_to_tag(PType::try_from(values.dtype())?);
         let values_len = u32::try_from(values.len())?;
         let values_spec = self.walk_child(values, pending_subtrees)?;
         let values_smem_byte_offset = self.push_smem_stage(values_spec, values_len);
 
-        let pipeline = self.walk_child(codes, pending_subtrees)?;
-        Ok(pipeline.then(ScalarOp::dict(
-            values_smem_byte_offset,
-            values_len,
-            ptype_to_tag(values_ptype),
-        )))
+        let mut gather = ScalarOp::dict(values_smem_byte_offset, values_len, output_ptype);
+        // Check the codes themselves, not a BitPacked child beneath a transform like FoR.
+        if bitpacked_codes_fit_dictionary(&codes, values_len) {
+            gather.op_code = ScalarOp_ScalarOpCode_DICT_BOUNDED;
+        }
+        Ok(self.walk_child(codes, pending_subtrees)?.then(gather))
     }
 
     fn walk_sequence(&mut self, array: ArrayRef) -> VortexResult<Stage> {
@@ -1431,6 +1431,42 @@ mod tests {
             FusedPlan::smem_stage_bytes(&stage, len, output_elem_bytes),
             expected_bytes
         );
+    }
+
+    #[test]
+    fn test_dict_gather_requires_proven_bounds() -> VortexResult<()> {
+        let mut ctx = PLAN_SESSION.create_execution_ctx();
+        let codes = buffer![1u32, 3, 0].into_array();
+        let packed = BitPacked::encode(&codes, 2, &mut ctx)?.into_array();
+        let patched = BitPacked::encode(&codes, 1, &mut ctx)?;
+        assert!(patched.patches().is_some());
+        let shifted = FoR::try_new(packed.clone(), 1u32.into())?.into_array();
+
+        // A stray shared-memory load can also return zero, so check the guard itself.
+        for (codes, len, expected) in [
+            (packed.clone(), 4u64, ScalarOp_ScalarOpCode_DICT_BOUNDED),
+            (packed, 3, ScalarOp_ScalarOpCode_DICT),
+            (patched.into_array(), 3, ScalarOp_ScalarOpCode_DICT),
+            (shifted, 4, ScalarOp_ScalarOpCode_DICT),
+            (
+                buffer![1u64 << 32].into_array(),
+                4,
+                ScalarOp_ScalarOpCode_DICT,
+            ),
+        ] {
+            let values = PrimitiveArray::from_iter(0..len).into_array();
+            let dict = DictArray::try_new(codes, values)?.into_array();
+            let DispatchPlan::Fused(plan) =
+                DispatchPlan::new(&dict, CudaDispatchMode::DynDispatchOnly)?
+            else {
+                vortex_bail!("expected fused dictionary");
+            };
+            let Some(StageOp::Ready(gather)) = plan.stages[1].0.scalar_ops.last() else {
+                vortex_bail!("expected a dictionary gather");
+            };
+            assert_eq!(gather.op_code, expected);
+        }
+        Ok(())
     }
 
     #[rstest]

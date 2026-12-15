@@ -20,9 +20,6 @@ use vortex::encodings::alp::ALPRD;
 use vortex::encodings::alp::ALPRDArray;
 use vortex::encodings::alp::ALPRDArrayExt;
 use vortex::encodings::alp::ALPRDArraySlotsExt;
-use vortex::encodings::fastlanes::BitPacked;
-use vortex::encodings::fastlanes::BitPackedArrayExt;
-use vortex::encodings::fastlanes::BitWidthsView;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
@@ -39,6 +36,7 @@ use crate::executor::CudaArrayExt;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
 use crate::executor::execute_validity_cuda;
+use crate::kernel::bitpacked_codes_fit_dictionary;
 use crate::kernel::checked_grid_dim_x;
 use crate::kernel::patches::build_gpu_patches;
 use crate::kernel::patches::types::load_device_patches;
@@ -191,9 +189,10 @@ where
     drop(device_patches);
     drop(device_validity);
 
-    // Avoid synchronizing the stream when no valid row can have an out-of-range code.
+    // ALP-RD exceptions replace decoded values, not the codes themselves. If the codes
+    // fit, skip the synchronizing readback even when the float array has exceptions.
     if !matches!(validity, Validity::AllInvalid)
-        && !codes_fit_dictionary(array.left_parts(), dictionary_len)
+        && !bitpacked_codes_fit_dictionary(array.left_parts(), dictionary_len)
     {
         let invalid_code = ctx.stream().clone_dtoh(&invalid_code).map_err(|e| {
             vortex_err!("Failed to copy the ALP-RD invalid code flag to the host: {e}")
@@ -213,21 +212,6 @@ where
         float_ptype,
         validity,
     )))
-}
-
-fn codes_fit_dictionary(codes: &ArrayRef, dictionary_len: u32) -> bool {
-    let Some(packed) = codes.as_opt::<BitPacked>() else {
-        return false;
-    };
-    let BitWidthsView::Global(width) = packed.bit_widths() else {
-        return false;
-    };
-    // BitPacked exceptions can exceed the packed width. ALP-RD's own exceptions
-    // replace dictionary lookups after decoding, not the codes themselves.
-    packed.patches().is_none()
-        && 1u32
-            .checked_shl(u32::from(width))
-            .is_some_and(|n| n <= dictionary_len)
 }
 
 #[cfg(test)]

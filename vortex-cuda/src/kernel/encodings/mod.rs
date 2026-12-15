@@ -25,6 +25,7 @@ mod zstd_buffers;
 pub(crate) use alp::ALPExecutor;
 pub(crate) use alp_rd::ALPRDExecutor;
 pub(crate) use bitpacked::BitPackedExecutor;
+pub(crate) use bitpacked::bitpacked_codes_fit_dictionary;
 pub(crate) use bitpacked::bitpacked_slice_view;
 pub(crate) use date_time_parts::DateTimePartsExecutor;
 pub(crate) use decimal_byte_parts::DecimalBytePartsExecutor;

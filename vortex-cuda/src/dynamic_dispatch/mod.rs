@@ -2373,6 +2373,24 @@ mod tests {
     }
 
     #[crate::test]
+    async fn test_fused_dict_checks_unbounded_bitpacked_codes() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let codes = buffer![2u32, 3, 2].into_array();
+        let offsets = BitPacked::encode(&buffer![0u32, 1, 0].into_array(), 1, &mut ctx)?;
+        // Code 3 can come from a patch, from the packed bits, or from the FoR reference.
+        for codes in [
+            BitPacked::encode(&codes, 1, &mut ctx)?.into_array(),
+            BitPacked::encode(&codes, 2, &mut ctx)?.into_array(),
+            FoR::try_new(offsets.into_array(), 2u32.into())?.into_array(),
+        ] {
+            let dict = DictArray::try_new(codes, buffer![11u32, 22, 33].into_array())?;
+            let actual = decode_fused(&dict.into_array()).await?;
+            assert_arrays_eq!(actual, buffer![33u32, 0, 33].into_array(), &mut ctx);
+        }
+        Ok(())
+    }
+
+    #[crate::test]
     async fn test_dict_bitpacked_u8_codes_u32_values() -> VortexResult<()> {
         let mut cpu_ctx = SESSION.create_execution_ctx();
         // Dict with BitPacked u8 codes (narrower than u32 output) and u32 values.
