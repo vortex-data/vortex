@@ -273,7 +273,7 @@ impl<'py> FromPyObject<'_, 'py> for EditionNames {
 ///     An optional object store configuration to use for writing the output.
 ///
 /// edition : str | Sequence[str] | None
-///     One edition name or a sequence such as ``["preview2026.11.0", "unstable2026.10.0"]``.
+///     One edition name or a sequence such as ``["preview", "unstable"]``.
 ///     The last name in each family wins. Other families keep their defaults.
 ///     ``None`` and an empty sequence use the defaults.
 ///

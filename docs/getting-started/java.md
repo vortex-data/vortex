@@ -112,7 +112,7 @@ estimate the file size.
 `VortexWriter.Builder` has these optional settings:
 
 - `putMetadata(key, bytes)` and `metadata(map)` store your own metadata in the file footer.
-- `editions("preview2026.11.0", "unstable2026.10.0")` enables both editions for this writer.
+- `editions("preview", "unstable")` enables both editions for this writer.
   Other writers keep the session's selection.
 - `compact(true)` writes a smaller file that is slower to read. Readers need no special
   setting.
