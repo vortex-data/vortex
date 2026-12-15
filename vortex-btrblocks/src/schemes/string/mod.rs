@@ -12,9 +12,11 @@ mod zstd;
 mod zstd_buffers;
 
 mod onpair;
+mod pivco;
 
 pub use fsst::FSSTScheme;
 pub use onpair::OnPairScheme;
+pub use pivco::PivcoStringScheme;
 pub use sparse::NullDominatedSparseScheme;
 // Re-export builtin schemes from vortex-compressor.
 pub use vortex_compressor::builtins::StringDictScheme;

@@ -18,6 +18,7 @@ arrays = [
     "vortex.patched.float",
     "vortex.patched.integer",
     "vortex.pivco",
+    "vortex.varbin_adaptor",
 ]
 layouts = [
     "vortex.variant",
@@ -38,6 +39,7 @@ arrays = [
     "vortex.patched.float",
     "vortex.patched.integer",
     "vortex.pivco",
+    "vortex.varbin_adaptor",
 ]
 layouts = [
     "vortex.variant",

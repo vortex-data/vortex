@@ -9,9 +9,13 @@ use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::VarBinAdaptor;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::scalar_fn::ExactScalarFn;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
+use vortex_array::arrays::varbin_adaptor::VarBinAdaptorArrayExt;
+use vortex_array::arrays::varbin_adaptor::VarBinAdaptorArraySlotsExt;
+use vortex_array::arrays::varbin_adaptor::widen_offsets;
 use vortex_array::arrays::varbinview::VarBinViewArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -177,6 +181,19 @@ pub(crate) fn byte_length(
     let validity = array.varbinview_validity();
     let lengths: Buffer<u64> = array.views().iter().map(|v| v.len() as u64).collect();
     Ok(PrimitiveArray::new(lengths, validity.union_nullability(nullability)).into_array())
+}
+
+impl ByteLengthKernel for VarBinAdaptor {
+    fn byte_length(
+        array: ArrayView<'_, Self>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let offsets = widen_offsets(array.offsets(), array.bytes().len(), ctx)?;
+        let lengths: Buffer<u64> = offsets.windows(2).map(|w| (w[1] - w[0]) as u64).collect();
+        Ok(Some(
+            PrimitiveArray::new(lengths, array.varbin_adaptor_validity()).into_array(),
+        ))
+    }
 }
 
 #[cfg(test)]

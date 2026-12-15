@@ -16,6 +16,7 @@ version = { workspace = true }
 workspace = true
 
 [dependencies]
+num-traits = { workspace = true }
 pivco = { workspace = true }
 prost = { workspace = true }
 vortex-array = { workspace = true }
