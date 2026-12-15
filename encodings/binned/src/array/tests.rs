@@ -55,7 +55,11 @@ fn check_residual_lane_lengths_and_padding() -> VortexResult<()> {
         .execute::<PrimitiveArray>(&mut ctx)
         .unwrap_err();
     assert!(truncated.to_string().contains("Truncated residual lane 0"));
-    assert!(build(2, 20).is_err());
+    let unpadded = build(2, 20)?
+        .into_array()
+        .execute::<PrimitiveArray>(&mut ctx)
+        .unwrap_err();
+    assert!(unpadded.to_string().contains("Missing residual padding"));
     Ok(())
 }
 
@@ -170,25 +174,40 @@ fn read_explicit_and_implicit_bins() -> VortexResult<()> {
 }
 
 #[test]
-fn validate_residual_layout() {
-    let validate = |offsets: [u32; 5], bytes: usize| {
+fn validate_residual_layout() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    let build = |offsets: [u32; 5], bytes: usize| {
         let offsets: Vec<_> = offsets.into_iter().flat_map(u32::to_le_bytes).collect();
-        BinnedData::try_new_pow2(
+        let data = BinnedData::try_new_pow2(
             0,
             8,
             2,
             BufferHandle::new_host(ByteBuffer::from(offsets)),
             BufferHandle::new_host(ByteBuffer::from(vec![0u8; bytes])),
+        )?;
+        let ids = PrimitiveArray::from_iter([0u8; 8]);
+        Binned::try_new(
+            ids.dtype().clone(),
+            8,
+            data,
+            ids.into_array(),
+            Validity::NonNullable,
         )
-        .unwrap()
-        .validate_buffers(8)
+    };
+    let decode = |offsets, bytes, ctx: &mut _| {
+        build(offsets, bytes)?
+            .into_array()
+            .execute::<PrimitiveArray>(ctx)
     };
 
     // One block, four lanes and 16 bytes of trailing padding.
-    assert!(validate([0, 1, 2, 3, 4], 20).is_ok());
-    assert!(validate([0, 0, 0, 0, 0], 15).is_err());
-    assert!(validate([0, 2, 1, 3, 4], 20).is_err());
-    assert!(validate([0, 1, 2, 3, 5], 20).is_err());
+    decode([0, 1, 2, 3, 4], 20, &mut ctx)?;
+    // Residual bytes too short for the padding are rejected when the array is built.
+    assert!(build([0, 0, 0, 0, 0], 15).is_err());
+    // Offsets are checked as their block is decoded.
+    assert!(decode([0, 2, 1, 3, 4], 20, &mut ctx).is_err());
+    assert!(decode([0, 1, 2, 3, 5], 20, &mut ctx).is_err());
+    Ok(())
 }
 
 #[test]
