@@ -14,8 +14,8 @@ use crate::CanonicalView;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
-use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
+use crate::arrays::FixedSizeList;
 use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListArray;
 use crate::arrays::PiecewiseSequenceArray;
@@ -198,16 +198,12 @@ fn constant_code_gathers_nested_values_in_array_form() -> VortexResult<()> {
     let mut ctx = VortexSession::empty()
         .with::<ArraySession>()
         .create_execution_ctx();
-    let values = FixedSizeListArray::try_new(
-        buffer![1i32, 2, 3, 4].into_array(),
-        2,
-        Validity::NonNullable,
-        2,
-    )?;
-    let codes = ConstantArray::new(1u64, 2);
+    let values =
+        FixedSizeListArray::try_new(buffer![3i32, 4].into_array(), 2, Validity::NonNullable, 1)?;
+    let codes = ConstantArray::new(0u64, 2);
     let dict = DictArray::try_new(codes.into_array(), values.into_array())?;
     let result = dict.into_array().execute::<ArrayRef>(&mut ctx)?;
-    assert!(!result.is::<Constant>());
+    assert!(result.is::<FixedSizeList>());
     let expected = FixedSizeListArray::try_new(
         buffer![3i32, 4, 3, 4].into_array(),
         2,
