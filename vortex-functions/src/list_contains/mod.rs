@@ -460,16 +460,20 @@ fn execute_membership(
     compute_list_contains(&list_array, &value_array, options, ctx)
 }
 
-/// A constant list and a constant needle fold to their constant answer, in expression and
-/// array trees alike. Otherwise a constant list becomes a [`PreparedSet`], so that every
-/// batch, and every part of the needle that the set is pushed into, looks up its needles in
-/// one shared set rather than preparing the list again.
+/// A null literal list folds to null without reading the needle. A constant list and a constant
+/// needle fold to their constant answer in expression and array trees alike. Otherwise a constant
+/// list becomes a [`PreparedSet`], so that every batch, and every part of the needle that the set
+/// is pushed into, looks up its needles in one shared set rather than preparing the list again.
 fn reduce_membership<T: ReduceNode>(
     options: &MembershipOptions,
     node: &T,
     list: T,
     needle: T,
 ) -> VortexResult<Option<T>> {
+    if list.as_constant().is_some_and(Scalar::is_null) {
+        return Ok(Some(node.new_constant(Scalar::null(node.node_dtype()?))));
+    }
+
     if let Some(needle) = needle.as_constant()
         && let Some(list) = constant_list_node(&list)
         && FloatNormalization::try_new(options.compare_mode, needle.dtype())?.is_identity()
