@@ -91,8 +91,8 @@ pub(super) fn slice_constant_code(
     let code = code.as_primitive().as_::<usize>();
     if let Some(code) = code {
         let values = array.values().slice(code..code + 1)?;
-        // Vortex 0.54.0 expands fixed-size list codes to element indices of the same type.
-        // Narrowing the code to u8 would overflow for a list wider than 256 elements.
+        // Some readers use the code type for fixed-size list element indices.
+        // Narrowing to u8 would overflow for lists wider than 256 elements.
         let codes = ConstantArray::new(Scalar::zero_value(array.codes().dtype()), len);
         Ok(Some(
             DictArray::new(codes.into_array(), values).into_array(),
