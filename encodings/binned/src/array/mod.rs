@@ -7,17 +7,45 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::sync::Arc;
 
+use vortex_array::Array;
 use vortex_array::ArrayEq;
 use vortex_array::ArrayHash;
+use vortex_array::ArrayId;
+use vortex_array::ArrayParts;
+use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
 use vortex_array::EqMode;
+use vortex_array::ExecutionCtx;
+use vortex_array::ExecutionResult;
+use vortex_array::array_slots;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
+use vortex_array::smallvec::smallvec;
+use vortex_array::validity::Validity;
+use vortex_array::vtable::VTable;
+use vortex_array::vtable::ValidityVTable;
+use vortex_array::vtable::child_to_validity;
+use vortex_array::vtable::validity_to_child;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
+use vortex_error::vortex_panic;
+use vortex_pivco::Pivco;
+use vortex_session::registry::CachedId;
+
+use crate::decompress::decode_binned;
 
 #[cfg(test)]
 mod tests;
+
+/// The serialized and in-memory [`ArrayId`] of [`Binned`] (`"vortex.binned"`).
+pub fn binned_id() -> ArrayId {
+    static ID: CachedId = CachedId::new("vortex.binned");
+    *ID
+}
 
 /// Bin table representation for a numeric array.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -37,6 +65,24 @@ pub enum BinTable {
         max_ebits: u8,
     },
 }
+
+/// A [`Binned`]-encoded Vortex array.
+pub type BinnedArray = Array<Binned>;
+
+/// Child slots of a [`BinnedArray`].
+#[array_slots(Binned)]
+pub struct BinnedSlots {
+    /// Non-nullable `u8` bin symbol child (typically [`Pivco`]).
+    #[slot(0)]
+    pub bin_ids: ArrayRef,
+    /// Optional validity bitmap child (`None` for `NonNullable` and `AllValid`).
+    #[slot(1)]
+    pub validity_child: Option<ArrayRef>,
+}
+
+/// Marker struct for the `vortex.binned` encoding.
+#[derive(Clone, Debug)]
+pub struct Binned;
 
 /// Encoding-specific state and buffers for a numeric array.
 #[derive(Clone, Debug)]
@@ -242,12 +288,10 @@ impl BinnedData {
         &self.raw_bits
     }
 
-    #[inline]
-    pub(crate) fn is_on_host(&self) -> bool {
-        self.raw_lane_offsets.is_on_host() && self.raw_bits.is_on_host()
-    }
-
     /// Checks that the offsets and residual bytes cover the blocks of a view.
+    ///
+    /// Only the buffer lengths are checked here. The lane offsets are checked per block as each
+    /// one is decoded, against the residual bits its bin IDs need.
     pub fn validate_buffers(&self, len: usize) -> VortexResult<()> {
         if len == 0 || self.max_ebits() == 0 {
             vortex_ensure!(
@@ -277,25 +321,184 @@ impl BinnedData {
                 self.raw_bits.len() >= 16,
                 "BinnedArray raw_bits must include 16B trailing slack"
             );
-            if self.is_on_host() {
-                let offs_bytes = self.raw_lane_offsets.as_host().as_ref();
-                let max_valid_end = self.raw_bits.len() - 16;
-                let mut prev = 0usize;
-                for idx in 0..expected_bytes / 4 {
-                    let o = u32::from_le_bytes([
-                        offs_bytes[idx * 4],
-                        offs_bytes[idx * 4 + 1],
-                        offs_bytes[idx * 4 + 2],
-                        offs_bytes[idx * 4 + 3],
-                    ]) as usize;
-                    vortex_ensure!(
-                        o >= prev && o <= max_valid_end,
-                        "BinnedArray raw_lane_offsets[{idx}]={o} out of bounds (prev={prev}, max={max_valid_end})"
-                    );
-                    prev = o;
-                }
-            }
         }
         Ok(())
+    }
+
+    pub(crate) fn bin_count(&self) -> usize {
+        match &self.bin_table {
+            // Symbols 0 and 1 have no residual bits. Each subsequent symbol adds one.
+            BinTable::Pow2 { max_ebits } => usize::from(*max_ebits) + 2,
+            BinTable::Explicit { lowers, .. } => lowers.len(),
+        }
+    }
+}
+
+impl ValidityVTable<Binned> for Binned {
+    fn validity(array: ArrayView<'_, Binned>) -> VortexResult<Validity> {
+        Ok(child_to_validity(
+            array.validity_child(),
+            array.dtype().nullability(),
+        ))
+    }
+}
+
+impl VTable for Binned {
+    type TypedArrayData = BinnedData;
+    type OperationsVTable = Self;
+    type ValidityVTable = Self;
+
+    fn id(&self) -> ArrayId {
+        binned_id()
+    }
+
+    fn validate(
+        &self,
+        data: &BinnedData,
+        dtype: &DType,
+        len: usize,
+        slots: &[Option<ArrayRef>],
+    ) -> VortexResult<()> {
+        vortex_ensure!(
+            matches!(dtype, DType::Primitive(..)),
+            "BinnedArray requires a primitive dtype, got {dtype}"
+        );
+        vortex_ensure_eq!(
+            slots.len(),
+            BinnedSlots::COUNT,
+            "BinnedArray expects {} slots, got {}",
+            BinnedSlots::COUNT,
+            slots.len()
+        );
+        let ptype = dtype.as_ptype();
+        if data.is_pow2_table() {
+            vortex_ensure!(
+                ptype.is_int(),
+                "BinnedArray with pow2_table requires an integer dtype, got {dtype}"
+            );
+            vortex_ensure_eq!(data.tz, 0, "BinnedArray with pow2_table must have tz == 0");
+        }
+        vortex_ensure!(
+            data.tz <= max_tz_for(ptype),
+            "Binned tz {} exceeds max {} for {ptype}",
+            data.tz,
+            max_tz_for(ptype)
+        );
+        let slots_view = BinnedSlotsView::from_slots(slots);
+        vortex_ensure_eq!(
+            slots_view.bin_ids.dtype(),
+            &DType::Primitive(PType::U8, Nullability::NonNullable),
+            "BinnedArray bin_ids must be non-nullable u8"
+        );
+        vortex_ensure_eq!(
+            slots_view.bin_ids.len(),
+            len,
+            "BinnedArray bin_ids length must match array length"
+        );
+        if let Some(validity_child) = slots_view.validity_child {
+            vortex_ensure!(
+                dtype.is_nullable(),
+                "Non-nullable BinnedArray cannot have a validity child"
+            );
+            vortex_ensure_eq!(validity_child.len(), len);
+        }
+        vortex_ensure!(
+            data.offset == 0 || data.max_ebits() == 0,
+            "Offset residuals require block decoding"
+        );
+        if let Some(pb) = slots_view.bin_ids.as_opt::<Pivco>()
+            && len > 0
+        {
+            vortex_ensure_eq!(
+                pb.data().block_size(),
+                data.block_size,
+                "BinnedArray block_size mismatch with Pivco child"
+            );
+            vortex_ensure_eq!(
+                pb.data().offset(),
+                data.offset,
+                "BinnedArray offset mismatch with Pivco child"
+            );
+        }
+        data.validate_buffers(len)
+    }
+
+    fn nbuffers(_array: ArrayView<'_, Self>) -> usize {
+        2
+    }
+
+    fn buffer(array: ArrayView<'_, Self>, idx: usize) -> BufferHandle {
+        match idx {
+            0 => array.data().raw_lane_offsets.clone(),
+            1 => array.data().raw_bits.clone(),
+            _ => vortex_panic!("BinnedArray buffer index {idx} out of bounds"),
+        }
+    }
+
+    fn buffer_name(_array: ArrayView<'_, Self>, idx: usize) -> Option<String> {
+        match idx {
+            0 => Some("raw_lane_offsets".to_string()),
+            1 => Some("raw_bits".to_string()),
+            _ => None,
+        }
+    }
+
+    fn with_buffers(
+        &self,
+        array: ArrayView<'_, Self>,
+        buffers: &[BufferHandle],
+    ) -> VortexResult<ArrayParts<Self>> {
+        vortex_ensure_eq!(buffers.len(), 2);
+        let mut data = array.data().clone();
+        data.raw_lane_offsets = buffers[0].clone();
+        data.raw_bits = buffers[1].clone();
+        Ok(ArrayParts::new(
+            self.clone(),
+            array.dtype().clone(),
+            array.len(),
+            data,
+            smallvec![
+                Some(array.bin_ids().clone()),
+                array.validity_child().cloned(),
+            ],
+        ))
+    }
+
+    fn slot_name(_array: ArrayView<'_, Self>, idx: usize) -> String {
+        BinnedSlots::NAMES[idx].to_string()
+    }
+
+    fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
+        let decoded = decode_binned(array.as_view(), ctx)?;
+        Ok(ExecutionResult::done(decoded))
+    }
+}
+
+#[inline]
+const fn max_tz_for(ptype: PType) -> u8 {
+    match ptype {
+        PType::F64 => binned::MAX_TZ_F64,
+        PType::F32 => binned::MAX_TZ_F32,
+        PType::F16 => binned::MAX_TZ_F16,
+        _ => 0,
+    }
+}
+
+impl Binned {
+    /// Constructs a validated [`BinnedArray`].
+    pub fn try_new(
+        dtype: DType,
+        len: usize,
+        data: BinnedData,
+        bin_ids: ArrayRef,
+        validity: Validity,
+    ) -> VortexResult<BinnedArray> {
+        Array::try_from_parts(ArrayParts::new(
+            Binned,
+            dtype,
+            len,
+            data,
+            smallvec![Some(bin_ids), validity_to_child(&validity, len)],
+        ))
     }
 }
