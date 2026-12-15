@@ -91,8 +91,6 @@ pub(super) fn slice_constant_code(
     let code = code.as_primitive().as_::<usize>();
     if let Some(code) = code {
         let values = array.values().slice(code..code + 1)?;
-        // Some readers use the code type for fixed-size list element indices.
-        // Narrowing to u8 would overflow for lists wider than 256 elements.
         let codes = ConstantArray::new(Scalar::zero_value(array.codes().dtype()), len);
         Ok(Some(
             DictArray::new(codes.into_array(), values).into_array(),
