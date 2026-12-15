@@ -110,8 +110,13 @@ impl CompressionMode {
 
     /// Returns the variant of `scheme` this mode compresses with.
     fn variant(self, scheme: &'static dyn Scheme) -> &'static dyn Scheme {
-        if self == Self::Cuda && scheme.id() == integer::SparseScheme.id() {
-            return &integer::CudaSparseScheme;
+        if self == Self::Cuda {
+            if scheme.id() == integer::SparseScheme.id() {
+                return &integer::CudaSparseScheme;
+            }
+            if scheme.id() == float::ALPRDScheme.id() {
+                return &float::CudaALPRDScheme;
+            }
         }
         scheme
     }
@@ -774,6 +779,32 @@ mod tests {
         let has = |id: SchemeId| cuda.allowed_schemes().iter().any(|s| s.id() == id);
         assert!(has(string::StringDictScheme.id()));
         assert!(!has(binary::BinaryDictScheme.id()));
+    }
+
+    #[test]
+    fn test_only_cuda_skips_alprd_on_sparse_patches() -> VortexResult<()> {
+        let input = PrimitiveArray::from_option_iter(
+            (0..131_072u32).map(|row| (row % 20 == 0).then(|| f64::from(row).sqrt())),
+        )
+        .into_array();
+        let builder = BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(&float::ALPRDScheme)
+            .with_new_scheme(&float::NullDominatedSparseScheme);
+        let mut ctx = SESSION.create_execution_ctx();
+        let control = builder.clone().build().compress(&input, &mut ctx)?;
+        let cuda = builder
+            .only_cuda_compatible()
+            .build()
+            .compress(&input, &mut ctx)?;
+        let patches = |a: &ArrayRef| {
+            a.as_opt::<Sparse>()
+                .expect("expected sparse floats")
+                .patches()
+        };
+        assert!(patches(&control).values().is::<vortex_alp::ALPRD>());
+        assert!(!patches(&cuda).values().is::<vortex_alp::ALPRD>());
+        assert_arrays_eq!(cuda, input, &mut ctx);
+        Ok(())
     }
 
     #[test]
