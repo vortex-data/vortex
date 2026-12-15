@@ -86,7 +86,7 @@ impl Scalar {
         }
 
         // Check for solely nullability casting.
-        if self.dtype().eq_ignore_nullability(target_dtype) {
+        if self.dtype().as_nullable() == target_dtype.as_nullable() {
             // Cast from non-nullable to nullable or vice versa.
             // The `try_new` will handle nullability checks.
             return Scalar::try_new(target_dtype.clone(), self.value().cloned());

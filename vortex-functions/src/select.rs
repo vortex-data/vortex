@@ -208,7 +208,7 @@ impl ScalarFnVTable for Select {
         let child = node.child(0);
         let dtype = child.node_dtype()?;
         let names = dtype.as_struct_fields().names();
-        if !selection.normalize_to_included_fields(names)?.is_empty() {
+        if !selection.normalize_to_included_fields(names)?.is_empty() || !child.is_infallible() {
             return Ok(None);
         }
 
@@ -264,6 +264,13 @@ impl ScalarFnVTable for Select {
         let Some(child_pack) = child_struct.scalar_fn().and_then(|f| f.as_opt::<Pack>()) else {
             return Ok(None);
         };
+
+        // Projecting the pack removes evaluation of every field the selection drops.
+        if child_pack.names.iter().enumerate().any(|(idx, name)| {
+            !included_fields.as_ref().contains(name) && !child_struct.child(idx).is_infallible()
+        }) {
+            return Ok(None);
+        }
 
         // A selection keeps field dtypes as declared. Reading a non-nullable field from a nullable
         // struct makes the field nullable, so only rewrite when the field reads keep their dtypes.

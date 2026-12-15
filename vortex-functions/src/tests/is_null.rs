@@ -30,8 +30,11 @@ use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
 use vortex_expr::and;
+use vortex_expr::cast;
+use vortex_expr::cast_exact;
 use vortex_expr::col;
 use vortex_expr::get_item;
+use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::not;
 use vortex_expr::or;
@@ -56,6 +59,43 @@ fn dtype() {
         is_null(root()).return_dtype(&dtype).unwrap(),
         DType::Bool(Nullability::NonNullable)
     );
+}
+
+#[test]
+fn null_checks_preserve_cast_errors_through_optimization() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = buffer![300i32].into_array();
+    for nullability in [Nullability::NonNullable, Nullability::Nullable] {
+        let narrow = cast(root(), DType::Primitive(PType::I8, nullability));
+        for expr in [
+            is_null(narrow.clone()),
+            is_not_null(narrow.clone()),
+            is_null(is_not_null(narrow)),
+        ] {
+            let bound = expr.bind(input.dtype())?.optimize_recursive()?;
+            let result = input.clone().apply_bound(&bound)?.optimize_ctx(&SESSION)?;
+            assert!(result.execute::<BoolArray>(&mut ctx).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn null_checks_evaluate_exact_cast_on_the_requested_rows() -> VortexResult<()> {
+    let input = PrimitiveArray::from_option_iter([Some(7i32), None]).into_array();
+    let exact = cast_exact(root(), DType::Primitive(PType::I32, Nullability::NonNullable));
+    let mut ctx = SESSION.create_execution_ctx();
+    let asserted = input.clone().apply(&exact)?;
+    assert!(asserted.is_valid(0, &mut ctx)?);
+    assert!(asserted.is_valid(1, &mut ctx).is_err());
+    let mut probe = asserted.repeated_probe();
+    assert!(probe.execute_is_valid(0, &mut ctx)?);
+    assert!(probe.execute_is_valid(1, &mut ctx).is_err());
+
+    let check = is_null(exact).bind(input.dtype())?.optimize_recursive()?;
+    let result = input.apply_bound(&check)?;
+    assert!(result.execute::<BoolArray>(&mut ctx).is_err());
+    Ok(())
 }
 
 #[test]

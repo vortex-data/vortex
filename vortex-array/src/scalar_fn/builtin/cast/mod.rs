@@ -42,6 +42,7 @@ use crate::dtype::StructFields;
 use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
 use crate::scalar::StructCastMode;
+use crate::scalar::check_struct_cast_dtypes;
 use crate::scalar::visit_struct_cast_fields;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
@@ -227,6 +228,7 @@ impl ScalarFnVTable for Cast {
     fn return_dtype(&self, dtype: &DType, arg_dtypes: &[DType]) -> VortexResult<DType> {
         let source = &arg_dtypes[0];
         check_extension_cast(source, dtype)?;
+        check_struct_cast_dtypes(source, dtype, StructCastMode::ByName)?;
         Ok(dtype.clone())
     }
 
@@ -302,6 +304,9 @@ impl ScalarFnVTable for Cast {
         dtype: &DType,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
+        if !node.is_infallible() {
+            return Ok(ReduceNodeValidity::Irreducible);
+        }
         Ok(ReduceNodeValidity::Reduced(if dtype.is_nullable() {
             is_not_null_node(&node.child(0))?
         } else {

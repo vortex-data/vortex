@@ -10,7 +10,8 @@ use crate::array::ArrayView;
 use crate::arrays::ListView;
 use crate::arrays::ListViewArray;
 use crate::arrays::listview::ListViewArraySlotsExt;
-use crate::builtins::ArrayBuiltins;
+use crate::arrays::listview::ListViewRebuildMode;
+use crate::arrays::nested_cast::cast_child;
 use crate::dtype::DType;
 use crate::kernel::SupportsFn;
 use crate::scalar_fn::builtin::cast::CastKernel;
@@ -38,10 +39,12 @@ fn build_with_validity(
 
 impl CastReduce for ListView {
     fn cast(array: ArrayView<'_, ListView>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
-        // Check if we're casting to a `List` type.
         let Some(target_element_type) = dtype.as_list_element_opt() else {
             return Ok(None);
         };
+        if array.elements().dtype() != target_element_type.as_ref() {
+            return Ok(None);
+        }
         let Some(validity) = array
             .validity()?
             .trivially_cast_nullability(dtype.nullability(), array.len())?
@@ -49,9 +52,11 @@ impl CastReduce for ListView {
             return Ok(None);
         };
 
-        // Cast the elements to the target element type.
-        let new_elements = array.elements().cast((**target_element_type).clone())?;
-        Ok(Some(build_with_validity(array, new_elements, validity)))
+        Ok(Some(build_with_validity(
+            array,
+            array.elements().clone(),
+            validity,
+        )))
     }
 }
 
@@ -77,8 +82,13 @@ impl CastKernel for ListView {
         let validity = array
             .validity()?
             .cast_nullability(dtype.nullability(), array.len(), ctx)?;
-        let new_elements = array.elements().cast((**target_element_type).clone())?;
-
-        Ok(Some(build_with_validity(array, new_elements, validity)))
+        if array.elements().dtype() == target_element_type.as_ref() {
+            return Ok(Some(build_with_validity(array, array.elements().clone(), validity)));
+        }
+        let view = array
+            .into_owned()
+            .rebuild(ListViewRebuildMode::MakeExactWithEmptyNulls, ctx)?;
+        let elements = cast_child(view.elements(), target_element_type, ctx)?;
+        Ok(Some(build_with_validity(view.as_view(), elements, validity)))
     }
 }

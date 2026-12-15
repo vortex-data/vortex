@@ -13,7 +13,6 @@ use crate::arrays::ConstantArray;
 use crate::arrays::Dict;
 use crate::arrays::Slice;
 use crate::arrays::Struct;
-use crate::arrays::StructArray;
 use crate::arrays::dict::TakeReduceAdaptor;
 use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
@@ -40,7 +39,7 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Dict.id(), Struct, TakeReduceAdaptor(Struct));
 }
 
-/// Casts a struct by casting its fields, when the cast only changes what the validity can hold.
+/// Reduces a struct cast when its fields need no value checks.
 #[derive(Debug)]
 struct StructCastRule;
 
@@ -76,14 +75,7 @@ fn reduce_struct_cast(
         return Ok(None);
     };
 
-    let new_fields = struct_cast_fields(array, target_fields)?;
-
-    Ok(Some(
-        unsafe {
-            StructArray::new_unchecked(new_fields, target_fields.clone(), array.len(), validity)
-        }
-        .into_array(),
-    ))
+    struct_cast_fields(array, target_fields, validity, None)
 }
 
 /// Rule to flatten get_item from struct by field name
@@ -117,7 +109,7 @@ impl ArrayParentReduceRule<Struct> for StructGetItemRule {
             }
             Validity::AllValid => {
                 // If struct is nullable, field must also be nullable
-                field.clone().cast(field.dtype().as_nullable()).map(Some)
+                field.cast_exact(field.dtype().as_nullable()).map(Some)
             }
             Validity::AllInvalid => {
                 // If everything is invalid, the field is also all invalid

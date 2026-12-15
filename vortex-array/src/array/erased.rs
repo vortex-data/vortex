@@ -19,6 +19,7 @@ use vortex_error::vortex_panic;
 use vortex_mask::Mask;
 
 use crate::AnyCanonical;
+use crate::AnyColumnar;
 use crate::Array;
 use crate::ArrayEq;
 use crate::ArrayHash;
@@ -45,6 +46,7 @@ use crate::arrays::FilterArray;
 use crate::arrays::SliceArray;
 use crate::arrays::bool::BoolArrayExt;
 use crate::arrays::bool::bool_bounds;
+use crate::arrays::scalar_fn::contains_fallible_scalar_fn;
 use crate::block::BlockOp;
 use crate::block::BlockSource;
 use crate::buffer::BufferHandle;
@@ -369,7 +371,7 @@ impl ArrayRef {
             return Ok(true);
         }
 
-        match self.validity()? {
+        match self.clone().execute_for_validity(ctx)?.validity()? {
             Validity::NonNullable | Validity::AllValid => Ok(true),
             Validity::AllInvalid => Ok(false),
             Validity::Array(a) => Ok(bool_bounds(&a, ctx)?.is_some_and(|bounds| bounds.all_true)),
@@ -382,7 +384,7 @@ impl ArrayRef {
             return Ok(true);
         }
 
-        match self.validity()? {
+        match self.clone().execute_for_validity(ctx)?.validity()? {
             Validity::NonNullable | Validity::AllValid => Ok(false),
             Validity::AllInvalid => Ok(true),
             Validity::Array(a) => Ok(!bool_bounds(&a, ctx)?.is_none_or(|bounds| bounds.any_true)),
@@ -397,7 +399,7 @@ impl ArrayRef {
             return Ok(len - invalid_count);
         }
 
-        let count = match self.validity()? {
+        let count = match self.clone().execute_for_validity(ctx)?.validity()? {
             Validity::NonNullable | Validity::AllValid => len,
             Validity::AllInvalid => 0,
             // The number of valid rows is the number of `true` values in the validity array, which
@@ -437,6 +439,15 @@ impl ArrayRef {
     /// Returns the number of invalid elements in the array.
     pub fn invalid_count(&self, ctx: &mut ExecutionCtx) -> VortexResult<usize> {
         Ok(self.len() - self.valid_count(ctx)?)
+    }
+
+    /// Evaluates fallible expressions before a consumer reads only the validity or selected
+    /// scalars. A non-nullable result can still fail to produce a value.
+    pub fn execute_for_validity(self, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+        if !self.is::<AnyColumnar>() && contains_fallible_scalar_fn(&self) {
+            return self.execute_until::<AnyColumnar>(ctx);
+        }
+        Ok(self)
     }
 
     /// Returns the [`Validity`] of the array.

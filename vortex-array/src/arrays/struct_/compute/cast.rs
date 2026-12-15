@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use itertools::Itertools;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::ArrayRef;
@@ -14,6 +14,7 @@ use crate::array::ArrayDataRef;
 use crate::arrays::ConstantArray;
 use crate::arrays::Struct;
 use crate::arrays::StructArray;
+use crate::arrays::nested_cast::cast_valid_rows;
 use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::arrays::struct_::StructArrayExt;
@@ -29,6 +30,7 @@ use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::cast::cast_supported;
 use crate::scalar_fn::builtin::cast::cast_target;
+use crate::validity::Validity;
 
 pub(crate) fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
@@ -83,13 +85,10 @@ impl ExecuteParentKernel<Struct> for StructCastKernel {
             return true;
         }
 
-        // Match `struct_cast_fields`: look up each target field by name, allowing missing source
-        // fields only when the target field is nullable so it can be filled with nulls.
-        target
-            .names()
-            .iter()
+        map_struct_cast_fields(source, target)
+            .into_iter()
             .zip(target.fields())
-            .all(|(name, target)| match source.find(name) {
+            .all(|(index, target)| match index {
                 None => target.is_nullable(),
                 Some(index) => source
                     .field_by_index(index)
@@ -107,68 +106,48 @@ pub(crate) fn struct_cast(
         return Ok(None);
     };
 
-    let cast_fields = struct_cast_fields(array, target_sdtype)?;
-
     let validity = array
         .validity()?
         .cast_nullability(dtype.nullability(), array.len(), ctx)?;
-
-    Ok(Some(
-        unsafe {
-            StructArray::new_unchecked(cast_fields, target_sdtype.clone(), array.len(), validity)
-        }
-        .into_array(),
-    ))
+    let visible = validity.execute_mask(array.len(), ctx)?;
+    struct_cast_fields(array, target_sdtype, validity, Some((&visible, ctx)))
 }
 
-pub(crate) fn struct_cast_fields(
+/// Reduction can reorder fields, add typed nulls and widen outer field nullability. Leave
+/// conversions that need to see values on the parent until execution can check every field.
+pub(super) fn struct_cast_fields(
     array: ArrayView<Struct>,
     target_type: &StructFields,
-) -> VortexResult<Vec<ArrayRef>> {
-    let source_sdtype = array.struct_fields();
+    validity: Validity,
+    mut execution: Option<(&Mask, &mut ExecutionCtx)>,
+) -> VortexResult<Option<ArrayRef>> {
+    let mut fields = Vec::with_capacity(target_type.nfields());
+    let indices = map_struct_cast_fields(array.struct_fields(), target_type);
+    for (index, target) in indices.into_iter().zip(target_type.fields()) {
+        let Some(index) = index else {
+            vortex_ensure!(
+                target.is_nullable(),
+                "CAST for struct only supports added nullable fields"
+            );
+            fields.push(ConstantArray::new(Scalar::null(target), array.len()).into_array());
+            continue;
+        };
 
-    let fields_match_order = target_type.nfields() == source_sdtype.nfields()
-        && target_type
-            .names()
-            .iter()
-            .zip(source_sdtype.names().iter())
-            .all(|(f1, f2)| f1 == f2);
-
-    let mut cast_fields = Vec::with_capacity(target_type.nfields());
-    // Re-order, handle fields by value instead.
-    if fields_match_order {
-        for (field, target_type) in array.iter_unmasked_fields().zip_eq(target_type.fields()) {
-            let cast_field = field.cast(target_type)?;
-            cast_fields.push(cast_field);
-        }
-    } else {
-        for (src_field_idx, target_type) in map_struct_cast_fields(source_sdtype, target_type)
-            .into_iter()
-            .zip_eq(target_type.fields())
-        {
-            match src_field_idx {
-                None => {
-                    // No source field with this name => evolve the schema compatibly.
-                    // If the field is nullable, we add a new ConstantArray field with the type.
-                    vortex_ensure!(
-                        target_type.is_nullable(),
-                        "CAST for struct only supports added nullable fields"
-                    );
-
-                    cast_fields.push(
-                        ConstantArray::new(Scalar::null(target_type), array.len()).into_array(),
-                    );
-                }
-                Some(src_field_idx) => {
-                    // Field exists in source field. Cast it to the target type.
-                    let cast_field = array.unmasked_field(src_field_idx).cast(target_type)?;
-                    cast_fields.push(cast_field);
-                }
-            }
+        let field = array.unmasked_field(index);
+        if field.dtype() == &target {
+            fields.push(field.clone());
+        } else if let Some((visible, ctx)) = execution.as_mut() {
+            fields.push(cast_valid_rows(field, &target, visible, ctx)?);
+        } else if validity.definitely_no_nulls() && field.dtype().as_nullable() == target {
+            fields.push(field.cast_exact(target)?);
+        } else {
+            return Ok(None);
         }
     }
 
-    Ok(cast_fields)
+    let result =
+        StructArray::try_new_with_dtype(fields, target_type.clone(), array.len(), validity)?;
+    Ok(Some(result.into_array()))
 }
 
 #[cfg(test)]
@@ -181,6 +160,7 @@ mod tests {
     use vortex_session::VortexSession;
 
     use crate::ArrayRef;
+    use crate::Canonical;
     use crate::ExecutionCtx;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
@@ -202,6 +182,7 @@ mod tests {
     use crate::optimizer::kernels::ExecuteParentFn;
     use crate::optimizer::kernels::KernelSession;
     use crate::scalar::Scalar;
+    use crate::scalar_fn::ScalarFnVTableExt;
     use crate::scalar_fn::builtin::cast::Cast;
     use crate::validity::Validity;
 
@@ -333,6 +314,95 @@ mod tests {
         let values = buffer![42u8].into_array();
 
         StructArray::try_new(names, vec![values], 1, Validity::NonNullable).unwrap()
+    }
+
+    #[test]
+    fn projection_checks_siblings_only_in_valid_structs() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let target = DType::struct_(
+            [("a", DType::from(PType::I64)), ("b", DType::from(PType::I8))],
+            Nullability::Nullable,
+        );
+        let project = |validity| {
+            StructArray::try_from_iter_with_validity(
+                [("a", buffer![1i32, 2]), ("b", buffer![1000i32, 3])],
+                validity,
+            )?
+            .into_array()
+            .cast_exact(target.clone())?
+            .get_item("a")
+        };
+
+        let visible = project(Validity::AllValid)?;
+        assert!(visible.execute::<Canonical>(&mut ctx).is_err());
+        assert_arrays_eq!(
+            project(Validity::from_iter([false, true]))?,
+            PrimitiveArray::from_option_iter([None, Some(2i64)]),
+            &mut ctx
+        );
+        assert_arrays_eq!(
+            project(Validity::AllInvalid)?,
+            PrimitiveArray::from_option_iter([None::<i64>, None]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_fields_use_the_same_occurrence_for_support_and_execution() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let source = StructArray::try_new(
+            ["x", "x"].into(),
+            vec![
+                buffer![7i32].into_array(),
+                VarBinArray::from_vec(vec!["s"], DType::Utf8(Nullability::NonNullable)).into_array(),
+            ],
+            1,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let target = DType::struct_(
+            [
+                ("x", DType::from(PType::I64)),
+                ("x", DType::Utf8(Nullability::NonNullable)),
+                ("x", DType::Bool(Nullability::Nullable)),
+            ],
+            Nullability::NonNullable,
+        );
+        let kernels = SESSION.kernels();
+        let inputs = std::slice::from_ref(source.dtype());
+        assert!(kernels.supports(&Cast.bind(target.clone()), inputs));
+        let expected = Scalar::struct_(
+            target.clone(),
+            [
+                Scalar::from(7i64),
+                Scalar::utf8("s", Nullability::NonNullable),
+                Scalar::null(DType::Bool(Nullability::Nullable)),
+            ],
+        );
+        assert_arrays_eq!(
+            source.cast_exact(target)?,
+            ConstantArray::new(expected, 1),
+            &mut ctx
+        );
+
+        let required = DType::struct_(
+            [
+                ("x", DType::from(PType::I64)),
+                ("x", DType::Utf8(Nullability::NonNullable)),
+                ("x", DType::from(PType::I32)),
+            ],
+            Nullability::NonNullable,
+        );
+        assert!(!kernels.supports(&Cast.bind(required.clone()), inputs));
+        let empty = Canonical::try_empty(source.dtype())?.into_array();
+        assert!(
+            empty
+                .cast_exact(required)
+                .and_then(|cast| cast.execute::<Canonical>(&mut ctx))
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

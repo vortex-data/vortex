@@ -268,8 +268,21 @@ fn select_reduces_below_mask() -> VortexResult<()> {
 
 #[test]
 fn empty_selection_of_non_nullable() -> VortexResult<()> {
+    let input = test_array().into_array();
+    let selection = select_exclude(["a", "b"], root()).bind(input.dtype())?;
+    let expected = StructArray::try_new(FieldNames::empty(), vec![], 3, Validity::NonNullable)?;
+    assert_arrays_eq!(
+        input.apply_bound(&selection.optimize_recursive()?)?,
+        expected,
+        &mut SESSION.create_execution_ctx()
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_selection_preserves_exact_cast_error() -> VortexResult<()> {
     let names = FieldNames::from(["a"]);
-    let field = ConstantArray::new(false, 1);
+    let field = ConstantArray::new(7i32, 1);
     let fields = vec![field.into_array()];
     let input = StructArray::try_new(names, fields, 1, Validity::AllInvalid)?.into_array();
     let dtype = DType::struct_([("a", I32)], Nullability::NonNullable);
@@ -278,12 +291,12 @@ fn empty_selection_of_non_nullable() -> VortexResult<()> {
         vortex_expr::assert_not_null(vortex_expr::cast(root(), dtype)),
     )
     .bind(input.dtype())?;
-    let expected = StructArray::try_new(FieldNames::empty(), vec![], 1, Validity::NonNullable)?;
 
     let mut ctx = SESSION.create_execution_ctx();
-    assert_arrays_eq!(input.clone().apply_bound(&selection)?, expected, &mut ctx);
-    let optimized = selection.optimize_recursive()?;
-    assert_arrays_eq!(input.apply_bound(&optimized)?, expected, &mut ctx);
+    for expr in [&selection, &selection.optimize_recursive()?] {
+        let projected = input.clone().apply_bound(expr)?;
+        assert!(projected.execute::<StructArray>(&mut ctx).is_err());
+    }
     Ok(())
 }
 

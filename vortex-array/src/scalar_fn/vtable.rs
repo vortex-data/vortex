@@ -23,6 +23,7 @@ use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::scalar_fn::ScalarFnProbe;
+use crate::arrays::scalar_fn::contains_fallible_scalar_fn;
 use crate::dtype::DType;
 use crate::dtype::FieldName;
 use crate::executor::DonePredicate;
@@ -406,6 +407,11 @@ pub trait ReduceNode: Clone {
     /// Produce a new constant node in the same scope as "self"
     fn new_constant(&self, value: Scalar) -> Self;
 
+    /// Whether evaluating this node and its children can never fail on their input values.
+    fn is_infallible(&self) -> bool {
+        false
+    }
+
     /// Symbolic validity of this node. Reduced() if you can get from node's
     /// validity to validity of its children or a constant without evaluating
     /// node.
@@ -484,7 +490,14 @@ impl ReduceNode for ExpressionReduceNode<'_> {
         }
     }
 
+    fn is_infallible(&self) -> bool {
+        self.expression.is_infallible()
+    }
+
     fn validity(&self) -> VortexResult<ReduceNodeValidity<Self>> {
+        if !self.is_infallible() {
+            return Ok(ReduceNodeValidity::Irreducible);
+        }
         match self.expression.as_scalar() {
             Some(scalar_fn) => scalar_fn.validity_expression(self),
             None => Ok(ReduceNodeValidity::Irreducible),
@@ -575,7 +588,14 @@ impl ReduceNode for ArrayReduceNode<'_> {
         }
     }
 
+    fn is_infallible(&self) -> bool {
+        !contains_fallible_scalar_fn(&self.array)
+    }
+
     fn validity(&self) -> VortexResult<ReduceNodeValidity<Self>> {
+        if !self.is_infallible() {
+            return Ok(ReduceNodeValidity::Irreducible);
+        }
         if let Some(scalar_fn) = self.array.as_opt::<ScalarFn>() {
             return scalar_fn.data().scalar_fn().validity_array(self);
         }

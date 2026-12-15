@@ -91,6 +91,23 @@ mod tests {
     }
 
     #[test]
+    fn decode_skips_unused_runs_with_lazy_cast_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = buffer![300i32, 5, 400]
+            .into_array()
+            .cast(DType::Primitive(PType::I8, Nullability::NonNullable))?;
+        let runs = RunEnd::try_new_offset_length(
+            buffer![1u32, 3, 4].into_array(),
+            values,
+            1,
+            2,
+            &mut ctx,
+        )?;
+        assert_arrays_eq!(runs, buffer![5i8, 5].into_array(), &mut ctx);
+        Ok(())
+    }
+
+    #[test]
     fn test_cast_runend_ignores_unreferenced_overflow() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let runs = RunEnd::try_new_offset_length(

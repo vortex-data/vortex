@@ -10,7 +10,7 @@ use crate::array::ArrayView;
 use crate::arrays::List;
 use crate::arrays::ListArray;
 use crate::arrays::list::ListArraySlotsExt;
-use crate::builtins::ArrayBuiltins;
+use crate::arrays::nested_cast::cast_child;
 use crate::dtype::DType;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
@@ -20,6 +20,9 @@ impl CastReduce for List {
         let Some(target_element_type) = dtype.as_list_element_opt() else {
             return Ok(None);
         };
+        if array.elements().dtype() != target_element_type.as_ref() {
+            return Ok(None);
+        }
 
         let Some(validity) = array
             .validity()?
@@ -28,11 +31,12 @@ impl CastReduce for List {
             return Ok(None);
         };
 
-        let new_elements = array.elements().cast((**target_element_type).clone())?;
-
+        // SAFETY: Only the outer nullability changes. The offsets and elements stay paired.
         Ok(Some(
-            unsafe { ListArray::new_unchecked(new_elements, array.offsets().clone(), validity) }
-                .into_array(),
+            unsafe {
+                ListArray::new_unchecked(array.elements().clone(), array.offsets().clone(), validity)
+            }
+            .into_array(),
         ))
     }
 }
@@ -51,10 +55,12 @@ impl CastKernel for List {
             .validity()?
             .cast_nullability(dtype.nullability(), array.len(), ctx)?;
 
-        let new_elements = array.elements().cast((**target_element_type).clone())?;
+        let list = array.into_owned().compact(ctx)?;
+        let new_elements = cast_child(list.elements(), target_element_type, ctx)?;
 
+        // SAFETY: The compacted offsets still address one result per retained element.
         Ok(Some(
-            unsafe { ListArray::new_unchecked(new_elements, array.offsets().clone(), validity) }
+            unsafe { ListArray::new_unchecked(new_elements, list.offsets().clone(), validity) }
                 .into_array(),
         ))
     }
@@ -67,11 +73,11 @@ mod tests {
 
     use rstest::rstest;
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::Canonical;
     use crate::IntoArray;
-    use crate::RecursiveCanonical;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
     use crate::arrays::ListArray;
@@ -86,6 +92,27 @@ mod tests {
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn cast_skips_unused_ends_and_null_lists() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let validity = Validity::from_iter([true, false, true]);
+        let list = ListArray::try_new(
+            buffer![1000i32, 1, 1000, 2, 1000].into_array(),
+            buffer![1u32, 2, 3, 4].into_array(),
+            validity.clone(),
+            &mut ctx,
+        )?;
+        let expected = ListArray::try_new(
+            buffer![1i8, 2].into_array(),
+            buffer![0u32, 1, 1, 2].into_array(),
+            validity,
+            &mut ctx,
+        )?;
+        let cast = list.into_array().cast_exact(expected.dtype().clone())?;
+        assert_arrays_eq!(cast, expected, &mut ctx);
+        Ok(())
+    }
 
     #[test]
     fn test_cast_list_success() {
@@ -135,7 +162,7 @@ mod tests {
 
         let result = list
             .into_array()
-            .cast(target_dtype)
+            .cast_exact(target_dtype)
             .and_then(|a| a.execute::<Canonical>(&mut SESSION.create_execution_ctx()))
             .map(|c| c.into_array());
         assert!(result.is_err());
@@ -167,8 +194,7 @@ mod tests {
             .map(|c| c.into_array());
         assert!(result.is_err());
 
-        // Nulls in list element array — the inner cast error is deferred until
-        // the elements are executed.
+        // A reachable null element must fail before a consumer can skip the elements.
         let list = ListArray::try_new(
             PrimitiveArray::from_option_iter([Some(0i32), Some(2), None, None]).into_array(),
             buffer![0, 2, 3].into_array(),
@@ -182,10 +208,10 @@ mod tests {
             Nullability::NonNullable,
         );
 
-        let result = list.into_array().cast(target_dtype).and_then(|a| {
-            a.execute::<RecursiveCanonical>(&mut SESSION.create_execution_ctx())
-                .map(|c| c.0.into_array())
-        });
+        let result = list
+            .into_array()
+            .cast_exact(target_dtype)
+            .and_then(|a| a.execute::<Canonical>(&mut ctx));
         assert!(result.is_err());
     }
 

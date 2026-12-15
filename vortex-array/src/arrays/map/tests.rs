@@ -42,6 +42,7 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::optimizer::ArrayOptimizer;
 use crate::scalar::Scalar;
+use crate::scalar::StructCastMode;
 use crate::serde::SerializeOptions;
 use crate::serde::SerializedArray;
 use crate::session::ArraySessionExt;
@@ -555,7 +556,10 @@ fn cast_widens_map_key_value_and_outer_nullability() -> VortexResult<()> {
         .as_map_opt()
         .vortex_expect("target dtype is map")
         .clone();
-    let cast = source.cast(target_dtype)?.optimize_ctx(&SESSION)?;
+    let mut ctx = SESSION.create_execution_ctx();
+    let cast = source
+        .cast_exact(target_dtype)?
+        .execute::<MapArray>(&mut ctx)?;
     let expected = map_array_from_rows(
         target_map_dtype,
         Nullability::Nullable,
@@ -573,9 +577,6 @@ fn cast_widens_map_key_value_and_outer_nullability() -> VortexResult<()> {
             Some(vec![]),
         ],
     )?;
-    let mut ctx = SESSION.create_execution_ctx();
-
-    assert!(cast.is::<Map>());
     assert_arrays_eq!(cast, expected, &mut ctx);
 
     Ok(())
@@ -630,14 +631,40 @@ fn cast_can_drop_but_not_create_sortedness_assertion() -> VortexResult<()> {
         true,
         Nullability::Nullable,
     )?;
-    // The cast is rejected when it is optimized.
     assert!(
         unsorted_source
-            .cast(sorted_target)?
-            .optimize_ctx(&SESSION)
+            .cast_exact(sorted_target)
+            .and_then(|cast| cast.execute::<Canonical>(&mut ctx))
             .is_err()
     );
 
+    Ok(())
+}
+
+#[test]
+fn reordering_struct_keys_cannot_preserve_a_sorted_map_assertion() -> VortexResult<()> {
+    let required = Nullability::NonNullable;
+    let int = DType::from(PType::I32);
+    let from = DType::struct_([("a", int.clone()), ("b", int.clone())], required);
+    let to = DType::struct_([("b", int.clone()), ("a", int.clone())], required);
+    let source = MapDType::try_new(from.clone(), int.clone(), true)?;
+    let target = DType::map(to, int, true, required)?;
+    let entries = vec![
+        (Scalar::struct_(from.clone(), [key(0), key(2)]), key(10)),
+        (Scalar::struct_(from, [key(1), key(1)]), key(20)),
+    ];
+    let scalar = Scalar::try_map(DType::Map(source.clone(), required), entries.clone())?;
+    assert!(scalar.cast_with_mode(&target, StructCastMode::ByName).is_err());
+
+    let mut ctx = SESSION.create_execution_ctx();
+    let array = map_array_from_rows(source, required, [Some(entries)])?;
+    assert!(
+        array
+            .into_array()
+            .cast_exact(target)
+            .and_then(|cast| cast.execute::<Canonical>(&mut ctx))
+            .is_err()
+    );
     Ok(())
 }
 
@@ -657,16 +684,19 @@ fn null_map_cast_cannot_create_sortedness_assertion() -> VortexResult<()> {
     )?;
     let scalar = Scalar::null(unsorted_dtype);
 
-    assert!(scalar.cast(&sorted_dtype).is_err());
-    let constant_cast = ConstantArray::new(scalar, 2)
-        .into_array()
-        .cast(sorted_dtype.clone())?;
+    assert!(scalar.cast_exact(&sorted_dtype).is_err());
+    let constant = ConstantArray::new(scalar, 2).into_array();
     let mut ctx = SESSION.create_execution_ctx();
-    assert!(constant_cast.execute::<Canonical>(&mut ctx).is_err());
-
     let all_null =
         map_array_from_rows(unsorted_map_dtype, Nullability::Nullable, [None, None])?.into_array();
-    assert!(all_null.cast(sorted_dtype)?.optimize_ctx(&SESSION).is_err());
+    for array in [constant, all_null] {
+        assert!(
+            array
+                .cast_exact(sorted_dtype.clone())
+                .and_then(|cast| cast.execute::<Canonical>(&mut ctx))
+                .is_err()
+        );
+    }
 
     Ok(())
 }
