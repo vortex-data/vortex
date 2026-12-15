@@ -188,9 +188,6 @@ struct ReadDriver<R> {
     num_active: usize,
     batches_done: bool,
     concurrency: usize,
-    // The reads that can start now, published to the request stream, which then emits a
-    // request only when a slot is free for it.
-    slots: Option<Arc<AtomicUsize>>,
     metrics: RequestMetrics,
 }
 
@@ -209,14 +206,8 @@ impl<R: VortexReadAt> ReadDriver<R> {
             num_active: 0,
             batches_done: false,
             concurrency,
-            slots: None,
             metrics,
         }
-    }
-
-    fn with_slots(mut self, slots: Arc<AtomicUsize>) -> Self {
-        self.slots = Some(slots);
-        self
     }
 
     fn submit_pending(&mut self) {
@@ -257,16 +248,6 @@ impl<R: VortexReadAt> Stream for ReadDriver<R> {
         // Observe every batch already available so submission can fill all free slots at once.
         if !this.batches_done {
             loop {
-                if let Some(slots) = &this.slots {
-                    let free = this
-                        .concurrency
-                        .saturating_sub(this.num_active + this.pending.len());
-                    slots.store(free, Ordering::Relaxed);
-                    // A completed read wakes the driver, which then asks for more.
-                    if free == 0 {
-                        break;
-                    }
-                }
                 match this.batches.poll_next_unpin(cx) {
                     Poll::Ready(Some(batch)) => this.pending.extend(batch),
                     Poll::Ready(None) => {
@@ -334,14 +315,6 @@ impl FileSegmentSource {
             .max()
             .unwrap_or_else(Alignment::none);
         let coalesce_config = reader.coalesce_config().map(|mut config| {
-            // Experiment (experiments/list-v2): cap the coalesced read of an object store.
-            if config.max_size == crate::CoalesceConfig::object_storage().max_size
-                && let Some(max_size) = std::env::var("VORTEX_COALESCE_MAX")
-                    .ok()
-                    .and_then(|max_size| max_size.parse().ok())
-            {
-                config.max_size = max_size;
-            }
             // Aligning the coalesced start down can add up to (alignment - 1) bytes.
             // Increase max_size to keep the effective payload window consistent.
             let extra = (max_alignment.as_usize() as u64).saturating_sub(1);
@@ -362,22 +335,10 @@ impl FileSegmentSource {
             max_alignment,
             concurrency,
             metrics.clone(),
-        );
-        // Experiment (experiments/list-v2): `VORTEX_IO_LATE` takes requests from the stream
-        // only as read slots free up.
-        let slots = std::env::var_os("VORTEX_IO_LATE")
-            .is_some()
-            .then(|| Arc::new(AtomicUsize::new(concurrency)));
-        let stream = match &slots {
-            Some(slots) => stream.with_slots(Arc::clone(slots)).boxed(),
-            None => stream.boxed(),
-        };
+        )
+        .boxed();
 
-        let mut driver = ReadDriver::new(reader, stream, concurrency, metrics);
-        if let Some(slots) = slots {
-            driver = driver.with_slots(slots);
-        }
-        let drive_fut = driver.collect::<()>();
+        let drive_fut = ReadDriver::new(reader, stream, concurrency, metrics).collect::<()>();
 
         // Spawn the driver so the runtime makes I/O progress independently of any reader. Readers
         // join it (below) only to surface a panic raised while driving reads.

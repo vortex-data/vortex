@@ -4,9 +4,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 
@@ -39,10 +36,6 @@ pin_project! {
         coalesce_window: Option<CoalesceConfig>,
         // Maximum physical reads returned by one stream item.
         batch_size: usize,
-        // The reads the driver can start now, when it publishes them: the stream then emits
-        // no more than that, so a request that must wait for a slot waits uncut and can still
-        // merge with the neighbours registered meanwhile.
-        slots: Option<Arc<AtomicUsize>>,
         state: State,
     }
 }
@@ -66,16 +59,8 @@ impl<S> IoRequestStream<S> {
             inner_done: false,
             coalesce_window,
             batch_size,
-            slots: None,
             state: State::new(metrics, coalesced_buffer_alignment),
         }
-    }
-
-    /// The stream emitting no more reads at a time than `slots`, which its driver keeps at
-    /// the number of reads it can start.
-    pub(crate) fn with_slots(mut self, slots: Arc<AtomicUsize>) -> Self {
-        self.slots = Some(slots);
-        self
     }
 }
 
@@ -105,14 +90,9 @@ where
             }
         }
 
-        let batch_size = match this.slots.as_ref() {
-            Some(slots) => slots.load(Ordering::Relaxed).min(*this.batch_size),
-            None => *this.batch_size,
-        };
-
         // Emit a partial batch immediately so the downstream driver can fill free I/O slots.
-        let mut batch = Vec::with_capacity(batch_size);
-        while batch.len() < batch_size {
+        let mut batch = Vec::with_capacity(*this.batch_size);
+        while batch.len() < *this.batch_size {
             let Some(request) = this.state.next(this.coalesce_window.as_ref()) else {
                 break;
             };

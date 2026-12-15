@@ -1043,3 +1043,56 @@ against 191B cycles. The decode work is the same; the difference is per-chunk fi
 
 With a 2 MiB cap an unneeded announcement can add at most 2 MiB to a read, so withdrawing
 may no longer be worth its compile. E23 measures the candidate with and without it.
+
+## Solution space, and where each branch stands (2026-12-15)
+
+Kept up to date so the search is auditable. "Measured" names the experiment.
+
+### How lists are stored
+
+| Option | Status |
+| ------ | ------ |
+| Lists inside row chunks, not shredded (the flat layout) | Rejected, E1: 1.4-2.0x slower than shredded on StatPopGen under V1, 1.9x under V2. |
+| Shredded, global offsets, nothing else (develop today, #12435) | Baseline, E2/E10: two read rounds per list level. Fine on NVMe, a round per level on S3. |
+| Shredded + the average list length as a guess | Superseded, E10-E14: right for even lists read densely, misses 82% of segments on heavy-tailed lists, nothing for scattered rows. |
+| **Shredded + sparse element index in the layout metadata** | **Current**, E15: one round at every depth, no misses; footer +2.6% (StatPopGen) to +18% (events). |
+| Index in a segment of its own instead of the footer | Open. Costs a round unless it is in the file's tail read. Only worth it if the footer bytes are the problem (E25 measures how coarse the index can be). |
+| Index derived from the offsets' zone maps (min and max per zone are element bounds) | Open, no format change. Granularity is list rows, not elements (a zone of long lists spans many chunks), and the zone table is a segment: a round at scan start. |
+| Chunk-local lists (every row chunk holds its own offsets and elements) | Not built. The same row-to-element map, paid for with a layout node per chunk and per field (about 30 B each) instead of 5 B an anchor, and with compression windows cut at row chunks. |
+| Lengths instead of offsets (ORC, ListView) | Not built. Needs a prefix sum to find anything, so it needs the same index, and offsets already compress as deltas. |
+| Repetition and definition levels (Parquet, Lance) | Rejected on research: a leaf then needs no separate offsets read, which the index already gives in one round, and assembling from levels costs more CPU than offsets. |
+| Fixed-size lists for constant lengths | Not needed: with equally long lists the index's estimate is exact. |
+
+Other formats reach the same structure by another road: Parquet's offset index (first row of
+each page), ORC's row index (positions every 10,000 rows), Lance's repetition index. All are a
+sparse map from rows to positions in the element stream. The anchors are that map, kept in the
+footer so that it costs no read.
+
+### How a scan reads them
+
+| Option | Status |
+| ------ | ------ |
+| Offsets, then exactly the elements they name | The fallback path; what a file without an index does. |
+| Everything between the anchors around the selection, with the offsets | Current default for all but short single runs, E15. |
+| The rows one run probably holds, by interpolation | Kept for now, E17/E19: only `LIMIT` and short ranges on nested columns gain. First to delete. |
+| Narrowing every run of a scattered selection | Rejected, E18. |
+| Decode the superset and slice it, with no second scan of the elements | Not built: simpler source, but decodes every row between anchors for a scattered selection. |
+
+### Scan engine (not list-specific, but the gaps were here)
+
+| Option | Status |
+| ------ | ------ |
+| Chunks sized by leaf values, not rows | Kept, E9. 2M values is the size that works on both storages (E21). |
+| Slots scaled with the chunk size | Open, E23. |
+| Withdrawing a filter's unneeded announcements | Works (E18/E19); may be redundant under a 2 MiB cap and costs a compile per chunk. E23 decides. |
+| Projection pieces as parallel planners | Rejected, E7: nested spawns run inline. |
+| Reading small predicates with the zone maps | Open, E24: would remove the round V2 spends on zone maps (PolarSignals q05). |
+| Partition grid, morsel rows, LIMIT pushdown, lengths from offsets | Kept, E4-E6, E13. |
+
+### IO layer
+
+| Option | Status |
+| ------ | ------ |
+| Late cut: emit a request only when a slot is free | Proposed, E19-E22. |
+| Object-store coalescing cap 16 MiB to 2 MiB | Proposed, E20/E22. Equal to the adaptive rule. |
+| Cap sized by free slots (share rule) | Deleted, E22: no gain over the constant. |

@@ -12,12 +12,11 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::IntegerPType;
 use vortex_array::dtype::Nullability;
-use vortex_array::dtype::PType;
+use vortex_array::match_each_integer_ptype;
 use vortex_array::validity::Validity;
-use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -50,19 +49,33 @@ pub(crate) const OFFSETS_INLET: usize = 0;
 /// The inlet holding the validity of the selected lists, when the list is nullable.
 pub(crate) const VALIDITY_INLET: usize = 1;
 
-/// The dtype list offsets are decoded to.
-fn wide_offsets_dtype() -> DType {
-    DType::Primitive(PType::U64, Nullability::NonNullable)
-}
-
-/// The element rows the lists `mask` selects hold, merged where they touch, in order.
+/// The offsets of the lists `mask` selects among the elements those lists hold, and the element
+/// rows they hold, merged where they touch, in order.
 ///
-/// `stored` holds the offsets of the lists `mask` covers, and one more.
-fn element_spans(stored: &[u64], mask: &Mask) -> Vec<(u64, u64)> {
+/// `stored` holds the offsets of the lists `mask` covers, and one more. The offsets keep their
+/// type: the selected elements are no more than the elements `stored` spans.
+fn select<T: IntegerPType>(stored: &[T], mask: &Mask) -> VortexResult<(ArrayRef, Vec<(u64, u64)>)> {
+    // A fold, not a search, so that it is one vectorized pass.
+    let sorted = stored
+        .windows(2)
+        .fold(true, |sorted, pair| sorted & (pair[0] <= pair[1]));
+    vortex_ensure!(
+        sorted && stored.first().is_some_and(|first| *first >= T::zero()),
+        "List offsets decrease"
+    );
+    let mut offsets = BufferMut::<T>::with_capacity(mask.true_count() + 1);
     let mut spans: Vec<(u64, u64)> = Vec::new();
+    // The selected elements so far.
+    let mut total = T::zero();
+    offsets.push(total);
     let mut add = |start: usize, end: usize| {
         let (first, last) = (stored[start], stored[end]);
+        let shift = first - total;
+        offsets.extend_trusted(stored[start + 1..=end].iter().map(|&offset| offset - shift));
+        total = last - shift;
         if first < last {
+            let (first, last): (usize, usize) = (first.as_(), last.as_());
+            let (first, last) = (first as u64, last as u64);
             match spans.last_mut() {
                 Some(span) if span.1 == first => span.1 = last,
                 _ => spans.push((first, last)),
@@ -78,30 +91,8 @@ fn element_spans(stored: &[u64], mask: &Mask) -> Vec<(u64, u64)> {
             }
         }
     }
-    spans
-}
-
-/// Where each selected list starts among the selected elements, and the end of the last.
-fn selected_offsets(stored: &[u64], mask: &Mask) -> BufferMut<u64> {
-    let mut offsets = BufferMut::<u64>::with_capacity(mask.true_count() + 1);
-    match mask.slices() {
-        AllOr::All => {
-            let base = stored[0];
-            offsets.extend(stored.iter().map(|offset| offset - base));
-        }
-        AllOr::None => offsets.push(0),
-        AllOr::Some(slices) => {
-            let mut total = 0u64;
-            offsets.push(0);
-            for &(start, end) in slices {
-                for window in stored[start..=end].windows(2) {
-                    total += window[1] - window[0];
-                    offsets.push(total);
-                }
-            }
-        }
-    }
-    offsets
+    let offsets = PrimitiveArray::new(offsets.freeze(), Validity::NonNullable).into_array();
+    Ok((offsets, spans))
 }
 
 /// Element segments read before the offsets say which are needed.
@@ -150,7 +141,9 @@ pub(crate) struct ListSource {
     values: ValueCache,
     row_offset: u64,
     /// The selected lists' offsets among the selected elements, once the stored ones arrived.
-    offsets: Option<Buffer<u64>>,
+    offsets: Option<ArrayRef>,
+    /// The elements the selected lists hold.
+    selected: u64,
     /// The element segments to ask for before the offsets arrive.
     ahead: Vec<SegmentId>,
     speculation: Speculation,
@@ -175,6 +168,7 @@ impl ListSource {
             values,
             row_offset,
             offsets: None,
+            selected: 0,
             ahead,
             speculation: Speculation::default(),
             state: State::Lists,
@@ -184,13 +178,13 @@ impl ListSource {
     /// Takes the offsets and starts the scan of the elements they name.
     fn start_elements(&mut self, cx: &mut Cx<'_>) -> VortexResult<State> {
         let stored = join_inlet(cx, OFFSETS_INLET, &self.offsets_dtype)?
-            .cast(wide_offsets_dtype())?
             .execute::<PrimitiveArray>(cx.exec())?;
         vortex_ensure_eq!(stored.len(), self.mask.len() + 1);
-        let stored = stored.as_slice::<u64>();
-        vortex_ensure!(stored.is_sorted(), "List offsets decrease");
-        self.offsets = Some(selected_offsets(stored, &self.mask).freeze());
-        let spans = element_spans(stored, &self.mask);
+        let (offsets, spans) = match_each_integer_ptype!(stored.ptype(), |T| {
+            select(stored.as_slice::<T>(), &self.mask)?
+        });
+        self.offsets = Some(offsets);
+        self.selected = spans.iter().map(|&(start, end)| end - start).sum();
         let Some((rows, mask)) = spans_selection(&spans)? else {
             return Ok(State::Assemble(Vec::new()));
         };
@@ -224,21 +218,10 @@ impl ListSource {
             .take()
             .ok_or_else(|| vortex_err!("List assembled before its offsets arrived"))?;
         vortex_ensure_eq!(
-            offsets.last().copied().unwrap_or(0),
+            self.selected,
             elements.len() as u64,
             "List elements do not match the selected offsets"
         );
-        let offsets = PrimitiveArray::new(offsets, Validity::NonNullable).into_array();
-        let offsets = if self.offsets_dtype.as_ptype() == PType::U64 {
-            offsets
-        } else {
-            // The selected elements are no more than the elements the stored offsets span, so
-            // they fit the stored type.
-            offsets
-                .cast(self.offsets_dtype.clone())?
-                .execute::<PrimitiveArray>(cx.exec())?
-                .into_array()
-        };
         let validity = if self.nullable {
             Validity::Array(join_inlet(
                 cx,

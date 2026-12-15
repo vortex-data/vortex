@@ -110,6 +110,11 @@ impl DynamicConjunct {
 }
 
 impl FilterPlans {
+    /// The plan of every conjunct.
+    pub(super) fn predicates(&self) -> impl Iterator<Item = &PlanRef> {
+        self.conjuncts.iter().map(|conjunct| &conjunct.predicate)
+    }
+
     /// Plans `expression`'s conjuncts over `root`.
     pub(crate) fn new(
         expression: BoundExpression,

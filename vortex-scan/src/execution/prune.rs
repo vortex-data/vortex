@@ -39,6 +39,11 @@ pub type PruneNext = Box<dyn FnOnce(Option<Mask>) -> Box<dyn Planner> + Send>;
 
 /// Runs pruning plans one after another over some rows, narrowing the mask of rows no plan has
 /// excluded yet. The zone maps are the only reads, started together on the first compute.
+///
+/// Experiment (experiments/list-v2): with `VORTEX_SCAN_SPECULATE=<bytes>`, a scan whose
+/// predicates read no more than that reads them with its zone maps, a round before it knows
+/// which rows pruning keeps. The scan retains what it reads, so the chunks pruning keeps find
+/// their predicates read and filter at once.
 struct ZonePruning {
     rows: Range<u64>,
     /// The rows no pruning plan has excluded yet, over `rows`.
@@ -49,6 +54,16 @@ struct ZonePruning {
     announced: bool,
     /// Ids for hints, counting down from `u32::MAX` so they never meet an adaptor's fetch ids.
     next_hint: u32,
+    /// Whether the predicates of the rows may be read with the zone maps.
+    speculates: bool,
+}
+
+/// The bytes of predicate segments a scan reads with its zone maps.
+fn speculated_bytes() -> u64 {
+    std::env::var("VORTEX_SCAN_SPECULATE")
+        .ok()
+        .and_then(|bytes| bytes.parse().ok())
+        .unwrap_or(0)
 }
 
 /// What a step of [`ZonePruning`] leaves its planner to do.
@@ -69,6 +84,7 @@ impl ZonePruning {
             pieces: Vec::new(),
             announced: false,
             next_hint: u32::MAX,
+            speculates: false,
         }
     }
 
@@ -80,6 +96,10 @@ impl ZonePruning {
     }
 
     fn set_io_result(&mut self, request: IoRequestId, result: BufferHandle) {
+        // A predicate read with the zone maps is for the chunks, not for pruning.
+        if request.0 > self.next_hint {
+            return;
+        }
         if let Some(adaptor) = &mut self.active {
             adaptor.set_io_result(request, result);
         }
@@ -105,6 +125,34 @@ impl ZonePruning {
                 &mut seen,
                 &mut batch,
             );
+            let budget = speculated_bytes();
+            if self.speculates
+                && budget > 0
+                && !batch.is_empty()
+                && let Some(filter) = &scan.filter
+            {
+                let predicates = segments_read(
+                    &scan.session,
+                    filter.predicates(),
+                    self.rows.clone(),
+                    &self.mask,
+                )?;
+                let bytes: u64 = predicates
+                    .iter()
+                    .filter_map(|segment| scan.locations.get(**segment as usize))
+                    .map(|location| u64::from(location.length))
+                    .sum();
+                if bytes <= budget {
+                    // Fetched, so that the reads are driven to their end and retained.
+                    hint(
+                        &mut self.next_hint,
+                        IoIntent::Fetch,
+                        &predicates,
+                        &mut seen,
+                        &mut batch,
+                    );
+                }
+            }
             if !batch.is_empty() {
                 return Ok(PruneStep::Output(PlannerOutput::NeedsIO(batch)));
             }
@@ -181,9 +229,12 @@ impl PrunePlanner {
             })
             .collect();
         let len = usize::try_from(rows.end - rows.start).unwrap_or(usize::MAX);
+        let pruned = !plans.is_empty();
+        let mut pruning = ZonePruning::new(rows, Mask::new_true(len), plans);
+        pruning.speculates = true;
         Self {
-            pruned: !plans.is_empty(),
-            pruning: ZonePruning::new(rows, Mask::new_true(len), plans),
+            pruned,
+            pruning,
             scan,
             next: Some(next),
             done: false,
