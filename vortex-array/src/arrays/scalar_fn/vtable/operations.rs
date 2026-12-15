@@ -1,300 +1,143 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::cell::RefCell;
-
-use smallvec::SmallVec;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_error::vortex_err;
 
 use crate::AnyColumnar;
 use crate::ArrayRef;
-use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::ProbeState;
+use crate::RepeatedArrayProbe;
 use crate::array::ArrayView;
 use crate::array::OperationsVTable;
-use crate::array::ProbeChildren;
-use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
-use crate::arrays::SliceArray;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::vtable::ScalarFn;
-use crate::builtins::ArrayBuiltins;
 use crate::columnar::Columnar;
 use crate::dtype::DType;
 use crate::matcher::Matcher;
+use crate::optimizer::ArrayOptimizer;
 use crate::scalar::Scalar;
-use crate::scalar_fn::ExecutionArgs;
-use crate::scalar_fn::ScalarFnExecutionStep;
-use crate::scalar_fn::builtin::cast::Cast;
+use crate::scalar_fn::VecExecutionArgs;
 
-/// Retained state for repeated probes over a [`ScalarFnArray`](crate::arrays::ScalarFnArray).
-#[derive(Default)]
-pub struct ScalarFnProbeState {
-    /// Cached 1-row [`SliceArray`] proxies for non-constant columnar children, reused by
-    /// [`ProbeExecutionArgs::input_matches`] so `AnyColumnar`/`AnyCanonical` predicates prompt
-    /// `execute_step` to request `ExecuteInput` without allocating per read.
-    unprobed_proxies: SmallVec<[Option<ArrayRef>; 4]>,
-}
-
-enum ProbeSlot {
-    Unprobed,
-    Sliced(ArrayRef),
-    Probed(ArrayRef),
-}
-
-struct ProbeExecutionArgs<'a, 'p> {
-    array: ArrayView<'a, ScalarFn>,
-    row: usize,
-    slots: RefCell<SmallVec<[ProbeSlot; 4]>>,
-    proxies: RefCell<&'p mut SmallVec<[Option<ArrayRef>; 4]>>,
-}
-
-impl ExecutionArgs for ProbeExecutionArgs<'_, '_> {
-    fn get(&self, index: usize) -> VortexResult<ArrayRef> {
-        let mut slots = self.slots.borrow_mut();
-        let num_inputs = slots.len();
-        let slot = slots.get_mut(index).ok_or_else(|| {
-            vortex_err!(
-                "Input index {} out of bounds (num_inputs={})",
-                index,
-                num_inputs
-            )
-        })?;
-        match slot {
-            ProbeSlot::Probed(array) | ProbeSlot::Sliced(array) => Ok(array.clone()),
-            ProbeSlot::Unprobed => {
-                let sliced = self.array.get_child(index).slice(self.row..self.row + 1)?;
-                *slot = ProbeSlot::Sliced(sliced.clone());
-                Ok(sliced)
-            }
-        }
-    }
-
-    fn num_inputs(&self) -> usize {
-        self.array.child_count()
-    }
-
-    fn row_count(&self) -> usize {
-        1
-    }
-
-    fn input_matches(&self, index: usize, predicate: fn(&ArrayRef) -> bool) -> VortexResult<bool> {
-        let slots = self.slots.borrow();
-        let slot = slots.get(index).ok_or_else(|| {
-            vortex_err!(
-                "Input index {} out of bounds (num_inputs={})",
-                index,
-                slots.len()
-            )
-        })?;
-        match slot {
-            ProbeSlot::Probed(array) | ProbeSlot::Sliced(array) => Ok(predicate(array)),
-            ProbeSlot::Unprobed => {
-                let child = self.array.get_child(index);
-                if !AnyColumnar::matches(child) {
-                    return Ok(predicate(child));
-                }
-                let mut proxies = self.proxies.borrow_mut();
-                let proxy = proxies[index]
-                    .get_or_insert_with(|| SliceArray::new(child.clone(), 0..1).into_array());
-                Ok(predicate(proxy))
-            }
-        }
-    }
-}
-
-fn find_sliced_slot(target: &ArrayRef, slots: &[ProbeSlot]) -> Option<usize> {
-    slots.iter().enumerate().find_map(|(idx, slot)| match slot {
-        ProbeSlot::Sliced(sliced) if ArrayRef::ptr_eq(target, sliced) => Some(idx),
-        _ => None,
-    })
-}
-
-fn extract_probed_scalar(
-    result: ArrayRef,
-    slots: &[ProbeSlot],
-    children: &mut ProbeChildren<'_, '_, ScalarFn>,
+/// Access to one row of a scalar function. Each input is read through its own child probe.
+pub struct ScalarFnProbe<'p, 'a> {
+    state: &'p mut ProbeState<'a, ScalarFn>,
     index: usize,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Scalar> {
-    if let Some(constant) = result.as_opt::<Constant>() {
-        return Ok(constant.scalar().clone());
+    ctx: &'p mut ExecutionCtx,
+}
+
+impl ScalarFnProbe<'_, '_> {
+    /// The result dtype, including the nullability inferred from all branches.
+    pub fn dtype(&self) -> &DType {
+        self.state.array().array().dtype()
     }
 
-    // If the function passed an unprobed child straight through (e.g. `Zip`, `CaseWhen`,
-    // `FillNull`, or `Boolean` identity), read it through the retained child probe.
-    if let Some(slot) = find_sliced_slot(&result, slots) {
-        return children
+    /// Read the input at `slot` for this row, reusing its preparation across repeated reads.
+    pub fn get(&mut self, slot: usize) -> VortexResult<Scalar> {
+        self.state
             .slot(slot)?
             .vortex_expect("ScalarFnArray child slot is present")
-            .execute_scalar(index, ctx);
+            .execute_scalar(self.index, self.ctx)
     }
 
-    // Same when the function wrapped a pass-through child in a `Cast` (e.g. nullability widening).
-    if let Some(scalar_fn) = result.as_opt::<ScalarFn>()
-        && let Some(target_dtype) = scalar_fn.scalar_fn().as_opt::<Cast>()
-        && let Some(slot) = find_sliced_slot(scalar_fn.get_child(0), slots)
-    {
-        let scalar = children
-            .slot(slot)?
-            .vortex_expect("ScalarFnArray child slot is present")
-            .execute_scalar(index, ctx)?;
-        if scalar.dtype() == target_dtype {
-            return Ok(scalar);
+    /// Read a selected branch, widening its nullability to the result dtype if needed.
+    pub fn branch(&mut self, slot: usize) -> VortexResult<Scalar> {
+        let value = self.get(slot)?;
+        if value.dtype() == self.dtype() {
+            return Ok(value);
         }
-        let casted = ConstantArray::new(scalar, 1)
-            .into_array()
-            .cast(target_dtype.clone())?;
-        return match casted.execute::<Columnar>(ctx)? {
-            Columnar::Canonical(arr) => arr.into_array().execute_scalar(0, ctx),
-            Columnar::Constant(constant) => Ok(constant.scalar().clone()),
-        };
+        value.cast(self.dtype())
     }
 
-    match result.execute::<Columnar>(ctx)? {
-        Columnar::Canonical(arr) => arr.into_array().execute_scalar(0, ctx),
-        Columnar::Constant(constant) => Ok(constant.scalar().clone()),
+    pub(crate) fn probe_all(&mut self) -> VortexResult<Scalar> {
+        let array = self.state.array();
+        let mut inputs = Vec::with_capacity(array.child_count());
+        for slot in 0..array.child_count() {
+            let value = self.get(slot)?;
+            if value.is_null()
+                && slot + 1 < array.child_count()
+                && array.scalar_fn().signature().is_strict()
+            {
+                return Ok(Scalar::null(array.dtype().clone()));
+            }
+            inputs.push(ConstantArray::new(value, 1).into_array());
+        }
+
+        let args = VecExecutionArgs::new(inputs, 1);
+        let result = array.scalar_fn().execute(&args, self.ctx)?;
+        match result.execute::<Columnar>(self.ctx)? {
+            Columnar::Canonical(arr) => arr.into_array().execute_scalar(0, self.ctx),
+            Columnar::Constant(constant) => Ok(constant.scalar().clone()),
+        }
     }
+}
+
+/// The result of preparing a scalar function for repeated reads.
+#[derive(Default)]
+pub enum ScalarFnProbeState {
+    /// The first read applies the same metadata-only reductions as batch execution.
+    #[default]
+    Unprepared,
+    /// The function still uses its original child slots.
+    Direct,
+    /// A rewrite can change the slots, so retain the rewritten tree's own probe.
+    Rewritten(RepeatedArrayProbe),
 }
 
 impl OperationsVTable<ScalarFn> for ScalarFn {
     type ProbeState = ScalarFnProbeState;
 
-    /// The evaluated scalar carries the row's nullness, so no separate validity check is needed.
-    ///
-    /// Drives [`ScalarFnRef::execute_step`](crate::scalar_fn::ScalarFnRef::execute_step) over
-    /// single-row lazy arguments so the function decides which children to evaluate, just as
-    /// batch execution does:
-    /// - `ExecuteInput(slot, done)` probes that child through [`ProbeState::slot`] (reusing
-    ///   retained child probes across repeated reads) into a length-1 [`ConstantArray`], or into a
-    ///   1-row [`Canonical`] array when `done` requires canonical form.
-    /// - Children never requested by `execute_step` are never probed; unmigrated `execute`
-    ///   implementations that read inputs directly via `args.get(slot)` receive a lazy 1-row slice
-    ///   of that child.
     fn probe_scalar(
         state: &mut ProbeState<'_, ScalarFn>,
         index: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         let array = state.array();
-        let child_count = array.child_count();
-        let (mut retained, mut children) = state.split();
+        match state.retained() {
+            Some(ScalarFnProbeState::Rewritten(probe)) => return probe.execute_scalar(index, ctx),
+            Some(ScalarFnProbeState::Direct) => {}
+            retained => {
+                let optimized = array.array().optimize_ctx(ctx)?;
+                if !ArrayRef::ptr_eq(&optimized, array.array()) {
+                    let Some(retained) = retained else {
+                        return optimized.execute_scalar(index, ctx);
+                    };
+                    let mut probe = optimized.repeated_probe();
+                    let result = probe.execute_scalar(index, ctx);
+                    *retained = ScalarFnProbeState::Rewritten(probe);
+                    return result;
+                }
+                if let Some(retained) = retained {
+                    *retained = ScalarFnProbeState::Direct;
+                }
+            }
+        }
 
-        // For strict functions with multiple children, short-circuit on a null constant or a null
-        // row in a columnar child before probing a potentially fallible non-columnar sibling,
-        // matching `execute_strict_step`.
-        if array.scalar_fn().signature().is_strict() && child_count > 1 {
-            let mut has_non_columnar = false;
-            for child in array.iter_children() {
-                if child.as_constant().is_some_and(Scalar::is_null)
-                    || matches!(child.dtype(), DType::Null)
+        // A null columnar operand can decide a strict result before a fallible sibling runs.
+        if array.dtype().is_nullable()
+            && array.child_count() > 1
+            && array.scalar_fn().signature().is_strict()
+            && array.iter_children().any(|c| !AnyColumnar::matches(c))
+        {
+            for (slot, child) in array.iter_children().enumerate() {
+                if child.dtype().is_nullable()
+                    && AnyColumnar::matches(child)
+                    && state
+                        .slot(slot)?
+                        .vortex_expect("ScalarFnArray child slot is present")
+                        .execute_is_invalid(index, ctx)?
                 {
                     return Ok(Scalar::null(array.dtype().clone()));
                 }
-                if !AnyColumnar::matches(child) {
-                    has_non_columnar = true;
-                }
-            }
-            if has_non_columnar {
-                for slot in 0..child_count {
-                    let child = array.get_child(slot);
-                    if child.dtype().is_nullable() && AnyColumnar::matches(child) {
-                        let valid = children
-                            .slot(slot)?
-                            .vortex_expect("ScalarFnArray child slot is present")
-                            .execute_is_valid(index, ctx)?;
-                        if !valid {
-                            return Ok(Scalar::null(array.dtype().clone()));
-                        }
-                    }
-                }
             }
         }
 
-        let mut slots: SmallVec<[ProbeSlot; 4]> = (0..child_count)
-            .map(|slot| {
-                let child = array.get_child(slot);
-                if let Some(constant) = child.as_constant() {
-                    ProbeSlot::Probed(ConstantArray::new(constant.clone(), 1).into_array())
-                } else if matches!(child.dtype(), DType::Null) {
-                    ProbeSlot::Probed(ConstantArray::new(Scalar::null(DType::Null), 1).into_array())
-                } else {
-                    ProbeSlot::Unprobed
-                }
-            })
-            .collect();
-
-        if let Some(cached) = retained.as_deref_mut()
-            && cached.unprobed_proxies.is_empty()
-        {
-            cached.unprobed_proxies.resize_with(child_count, || None);
-        }
-        let mut local_proxies: SmallVec<[Option<ArrayRef>; 4]> = SmallVec::new();
-
-        let result = loop {
-            let proxies = match retained.as_deref_mut() {
-                Some(cached) => &mut cached.unprobed_proxies,
-                None => {
-                    if local_proxies.is_empty() {
-                        local_proxies.resize_with(child_count, || None);
-                    }
-                    &mut local_proxies
-                }
-            };
-
-            let step = {
-                let args = ProbeExecutionArgs {
-                    array,
-                    row: index,
-                    slots: RefCell::new(slots),
-                    proxies: RefCell::new(proxies),
-                };
-                let step = array.scalar_fn().execute_step(&args, ctx)?.into_step();
-                slots = args.slots.into_inner();
-                step
-            };
-
-            match step {
-                ScalarFnExecutionStep::ExecuteInput(slot, done) => {
-                    let resolved = match std::mem::replace(&mut slots[slot], ProbeSlot::Unprobed) {
-                        ProbeSlot::Probed(already) => {
-                            already.execute::<Canonical>(ctx)?.into_array()
-                        }
-                        ProbeSlot::Unprobed | ProbeSlot::Sliced(_) => {
-                            let scalar = children
-                                .slot(slot)?
-                                .vortex_expect("ScalarFnArray child slot is present")
-                                .execute_scalar(index, ctx)?;
-                            let constant = ConstantArray::new(scalar, 1).into_array();
-                            if done(&constant) {
-                                constant
-                            } else {
-                                constant.execute::<Canonical>(ctx)?.into_array()
-                            }
-                        }
-                    };
-                    slots[slot] = ProbeSlot::Probed(resolved);
-                }
-                ScalarFnExecutionStep::Done(result) => break result,
-            }
-        };
-
-        let scalar = extract_probed_scalar(result, &slots, &mut children, index, ctx)?;
-
-        debug_assert_eq!(
-            scalar.dtype(),
-            array.dtype(),
-            "Scalar function {} returned dtype {:?} but expected {:?}",
-            array.scalar_fn(),
-            scalar.dtype(),
-            array.dtype()
-        );
-
-        Ok(scalar)
+        array
+            .scalar_fn()
+            .probe_scalar(&mut ScalarFnProbe { state, index, ctx })
     }
 
     fn scalar_at(

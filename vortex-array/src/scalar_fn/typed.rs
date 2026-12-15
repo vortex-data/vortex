@@ -25,8 +25,10 @@ use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::arrays::ScalarFnArray;
+use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::dtype::DType;
 use crate::dtype::FieldName;
+use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ArrayReduceNode;
 use crate::scalar_fn::ChildName;
@@ -110,6 +112,7 @@ pub(super) trait DynScalarFn: 'static + Send + Sync + super::sealed::Sealed {
     fn options_any(&self) -> &dyn Any;
 
     // Bound methods — options accessed from self
+    fn probe_scalar(&self, args: &mut ScalarFnProbe<'_, '_>) -> VortexResult<Scalar>;
     fn execute(&self, args: &dyn ExecutionArgs, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
     fn execute_step(
         &self,
@@ -172,6 +175,10 @@ impl<V: ScalarFnVTable> DynScalarFn for TypedScalarFnInstance<V> {
         &self.options
     }
 
+    fn probe_scalar(&self, args: &mut ScalarFnProbe<'_, '_>) -> VortexResult<Scalar> {
+        self.vtable.probe_scalar(&self.options, args)
+    }
+
     fn execute(&self, args: &dyn ExecutionArgs, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         match self.execute_step(args, ctx)?.into_step() {
             ScalarFnExecutionStep::Done(result) => Ok(result),
@@ -207,7 +214,7 @@ impl<V: ScalarFnVTable> DynScalarFn for TypedScalarFnInstance<V> {
                 );
                 // Requesting an input that already matches would loop without progress.
                 vortex_ensure!(
-                    !args.input_matches(*idx, *done)?,
+                    !done(&args.get(*idx)?),
                     "Scalar function {} requested execution of input {idx}, which is already done",
                     self.vtable.id(),
                 );

@@ -22,7 +22,6 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 pub use kernel::*;
-use vortex_array::AnyColumnar;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -41,6 +40,7 @@ use vortex_array::arrays::Struct;
 use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::Widen;
 use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
@@ -49,13 +49,12 @@ use vortex_array::dtype::StructFields;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
-use vortex_array::require_input;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ReduceNode;
-use vortex_array::scalar_fn::ScalarFnExecutionResult;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
@@ -230,15 +229,13 @@ impl ScalarFnVTable for Zip {
         zip_impl(&if_true, &if_false, &mask, ctx)
     }
 
-    fn execute_step(
+    fn probe_scalar(
         &self,
-        options: &Self::Options,
-        args: &dyn ExecutionArgs,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ScalarFnExecutionResult> {
-        require_input!(args, 2 => AnyColumnar);
-        self.execute(options, args, ctx)
-            .map(ScalarFnExecutionResult::done)
+        _options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        let select_true = args.get(2)?.as_bool().value() == Some(true);
+        args.branch(if select_true { 0 } else { 1 })
     }
 
     fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
@@ -454,6 +451,7 @@ mod tests {
     use vortex_array::ArrayRef;
     use vortex_array::Canonical;
     use vortex_array::Columnar;
+    use vortex_array::ExecutionConfig;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
@@ -461,12 +459,14 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::RunEnd;
     use vortex_array::arrays::Struct;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::UnionArray;
     use vortex_array::arrays::VarBinView;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::VariantArray;
+    use vortex_array::arrays::WidenArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builders::ArrayBuilder;
     use vortex_array::builders::BufferGrowthStrategy;
@@ -549,11 +549,11 @@ mod tests {
         assert_eq!(probe.execute_scalar(1, &mut ctx)?, Scalar::from(2u32));
 
         // Mixed mask: each row only probes the branch it selects, widening nullability to match.
-        let mixed_mask = BoolArray::from_iter([Some(true), Some(false)]).into_array();
-        let left = buffer![10u32, 20]
+        let mixed_mask = BoolArray::from_iter([Some(true), Some(false), Some(true)]).into_array();
+        let left = buffer![10u32, 20, 30]
             .into_array()
-            .numeric(buffer![2u32, 0].into_array(), NumericOperator::Div)?;
-        let right = PrimitiveArray::from_option_iter([None, Some(7u32)]).into_array();
+            .numeric(buffer![2u32, 0, 0].into_array(), NumericOperator::Div)?;
+        let right = PrimitiveArray::from_option_iter([None, Some(7u32), None]).into_array();
         let mixed = mixed_mask.zip(left, right)?;
         let mut mixed_probe = mixed.repeated_probe();
         assert_eq!(
@@ -563,6 +563,44 @@ mod tests {
         assert_eq!(
             mixed_probe.execute_scalar(1, &mut ctx)?,
             Scalar::from(Some(7u32))
+        );
+        // The same division by zero must still fail when its branch is selected.
+        let err = mixed_probe
+            .execute_scalar(2, &mut ctx)
+            .expect_err("selected division by zero");
+        assert!(err.to_string().contains("division by zero"));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_zip_probe_reuses_decoded_run_ends() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ends = WidenArray::try_new(buffer![2u8, 4].into_array(), PType::U32.into())?;
+        let runs = RunEnd::try_new(ends.into_array(), buffer![10i32, 20].into_array(), &mut ctx)?;
+        let mask = BoolArray::from_iter([true, false, false, true]).into_array();
+        let zipped = mask.zip(runs.into_array(), buffer![1i32, 2, 3, 4].into_array())?;
+        let mut probe = zipped.repeated_probe();
+        assert_eq!(probe.execute_scalar(0, &mut ctx)?, Scalar::from(10i32));
+
+        // Decoding the widened ends needs the executor. Only a fresh probe should need it now.
+        let mut restricted = VortexSession::empty()
+            .with_some(ExecutionConfig { max_iterations: 0 })
+            .create_execution_ctx();
+        let err = zipped
+            .repeated_probe()
+            .execute_scalar(3, &mut restricted)
+            .expect_err("a fresh probe must decode the run ends");
+        assert!(
+            err.to_string()
+                .contains("Exceeded maximum execution iterations")
+        );
+        assert_eq!(
+            probe.execute_scalar(1, &mut restricted)?,
+            Scalar::from(2i32)
+        );
+        assert_eq!(
+            probe.execute_scalar(3, &mut restricted)?,
+            Scalar::from(20i32)
         );
         Ok(())
     }

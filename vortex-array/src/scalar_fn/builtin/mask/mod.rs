@@ -10,7 +10,6 @@ use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-use crate::AnyColumnar;
 use crate::ArrayRef;
 use crate::Canonical;
 use crate::ExecutionCtx;
@@ -19,12 +18,12 @@ use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::masked::mask_validity_canonical;
+use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::builtins::ArrayBuiltins;
 use crate::child_to_validity;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::kernel::SupportsFn;
-use crate::require_input;
 use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
@@ -32,7 +31,6 @@ use crate::scalar_fn::EmptyOptions;
 use crate::scalar_fn::ExecutionArgs;
 use crate::scalar_fn::ReduceNode;
 use crate::scalar_fn::ReduceNodeValidity;
-use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
@@ -110,6 +108,18 @@ impl ScalarFnVTable for Mask {
         matches!(args, [_, DType::Bool(Nullability::NonNullable)])
     }
 
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        if bool::try_from(args.get(1)?)? {
+            args.branch(0)
+        } else {
+            Ok(Scalar::null(args.dtype().clone()))
+        }
+    }
+
     fn execute(
         &self,
         _options: &Self::Options,
@@ -124,17 +134,6 @@ impl ScalarFnVTable for Mask {
         }
 
         execute_canonical(input, mask_array, ctx)
-    }
-
-    fn execute_step(
-        &self,
-        options: &Self::Options,
-        args: &dyn ExecutionArgs,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ScalarFnExecutionResult> {
-        require_input!(args, 1 => AnyColumnar);
-        self.execute(options, args, ctx)
-            .map(ScalarFnExecutionResult::done)
     }
 
     fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
@@ -244,6 +243,7 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
+    use crate::scalar::NumericOperator;
     use crate::scalar::Scalar;
     use crate::scalar_fn::builtin::fill_null::FillNull;
     use crate::scalar_fn::builtin::operators::CompareMode;
@@ -251,6 +251,28 @@ mod tests {
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn null_input_skips_fallible_mask() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let zero = buffer![0u32, 0].into_array();
+        let mask = zero.numeric(zero.clone(), NumericOperator::Div)?.compare(
+            zero,
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )?;
+        let input = ConstantArray::new(Scalar::null_native::<i32>(), 2).into_array();
+        let masked = input.clone().mask(mask)?;
+        assert!(masked.execute_scalar(0, &mut ctx)?.is_null());
+        assert!(
+            masked
+                .repeated_probe()
+                .execute_scalar(1, &mut ctx)?
+                .is_null()
+        );
+        assert_arrays_eq!(masked, input, &mut ctx);
+        Ok(())
+    }
 
     /// A comparison with an all-false mask is null without evaluating its other operand, here a
     /// cast that fails, as it is after the expression optimizer folds the mask.
@@ -267,6 +289,13 @@ mod tests {
             failing_cast.compare(masked, CompareOperator::Gte, CompareMode::TOTAL_ORDER)?;
 
         let expected = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 1);
+        assert!(result.execute_scalar(0, &mut ctx)?.is_null());
+        assert!(
+            result
+                .repeated_probe()
+                .execute_scalar(0, &mut ctx)?
+                .is_null()
+        );
         assert_arrays_eq!(result, expected, &mut ctx);
         Ok(())
     }
