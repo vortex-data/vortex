@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! A CUDA-optimized flat layout that inlines constant scalars and small FSST tables.
+//! A CUDA-optimized flat layout that inlines constants, sparse fills, and small FSST tables.
 
 mod plugin;
 
@@ -42,6 +42,7 @@ use vortex::editions::EditionId;
 use vortex::editions::EditionMember;
 use vortex::editions::EditionSessionExt;
 use vortex::encodings::fsst::FSST;
+use vortex::encodings::sparse::Sparse;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
@@ -331,7 +332,7 @@ impl LayoutReader for CudaFlatReader {
     }
 }
 
-/// A [`LayoutStrategy`] that inlines constant scalars and small FSST tables for GPU reads.
+/// A [`LayoutStrategy`] that inlines constants, sparse fills, and small FSST tables for GPU reads.
 #[derive(Clone)]
 pub struct CudaFlatLayoutStrategy {
     /// Whether to include padding for memory-mapped reads.
@@ -472,7 +473,7 @@ impl LayoutStrategy for CudaFlatLayoutStrategy {
     }
 }
 
-/// Bounds footer growth per leaf. Constants are not charged to this budget.
+/// Bounds FSST footer growth per leaf. Constants and sparse fills are not charged to this budget.
 const FSST_INLINE_BYTES_MAX: usize = 4 * 1024;
 
 /// Collect buffers that deserializers need on the host. Use the serialized tree: a serializer
@@ -491,7 +492,7 @@ fn extract_host_buffers(
         nodes.extend(node.children().unwrap_or_default().iter());
         let indices = node.buffers().unwrap_or_default();
         let inlined = match ctx.resolve(node.encoding()) {
-            Some(id) if id == Constant.id() => indices.len(),
+            Some(id) if id == Constant.id() || id == Sparse.id() => indices.len(),
             Some(id) if id == FSST.id() && indices.len() >= 2 => {
                 // Both FSST layouts store symbols and lengths before the codes.
                 let symbols = payloads[usize::from(indices.get(0))];
@@ -703,6 +704,25 @@ mod tests {
             .unwrap_or_default();
         assert!(descriptors.iter().any(|desc| desc.padding() > 0));
         extract_host_buffers(&chunks, &ReadContext::new(ctx.to_ids()))
+    }
+
+    #[test]
+    fn test_inline_sparse_fill_without_patch_buffers() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let sparse = Sparse::try_new(
+            PrimitiveArray::from_iter([1u32, 3]).into_array(),
+            PrimitiveArray::from_iter([10i32, 20]).into_array(),
+            5,
+            Scalar::from(42i32),
+            &mut session.create_execution_ctx(),
+        )?
+        .into_array();
+        let array = StructArray::from_fields(&[("sparse", sparse.clone())])?;
+
+        let host = serialized_host_buffers(array, &session)?;
+        assert_eq!(host.len(), 1);
+        assert_eq!(host[&0], sparse.buffers()[0]);
+        Ok(())
     }
 
     #[test]
