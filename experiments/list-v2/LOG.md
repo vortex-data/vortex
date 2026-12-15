@@ -1551,6 +1551,44 @@ projection pieces as planners (E7), the output-row, chunk-budget and list-announ
 the read-ahead counters. `prune.rs`, `projection.rs` and the DataFusion source are upstream's
 again. The three knobs left on a per-chunk path are read once.
 
+### The cleaned tree against V1, and the withdraw ablated again (`e31-*`)
+
+`new` is `8e951023f`; `nowd` is the same with `VORTEX_SCAN_WITHDRAW=off`. Ratio to V1 list of
+the same session, min and median; S3 is two pooled rounds.
+
+| Suite, storage     | new        | no withdraw |
+| ------------------ | ---------- | ----------- |
+| PolarSignals, NVMe | 0.83, 0.80 | 0.83, 0.80  |
+| PolarSignals, S3   | 0.80, 0.83 | 0.84, 0.84  |
+| StatPopGen, NVMe   | 1.01, 0.99 | 1.00, 0.98  |
+| StatPopGen, S3     | 0.80, 0.78 | 0.79, 0.79  |
+
+| listbench shape, storage | new        | no withdraw |
+| ------------------------ | ---------- | ----------- |
+| everything, NVMe         | 0.93, 0.90 | 0.93, 0.90  |
+| 1% range, NVMe           | 0.85, 0.80 | 0.84, 0.79  |
+| one row, NVMe            | 0.68, 0.67 | 0.69, 0.66  |
+| filter 1%, NVMe          | 0.71, 0.71 | 0.69, 0.70  |
+| filter 10%, NVMe         | 0.76, 0.76 | 0.75, 0.76  |
+| filter 50%, NVMe         | 0.81, 0.80 | 0.81, 0.80  |
+| `LIMIT 10`, NVMe         | 1.08, 1.12 | 1.10, 1.09  |
+| everything, S3           | 1.11, 1.03 | 1.10, 1.05  |
+| 1% range, S3             | 0.77, 0.77 | 0.78, 0.76  |
+| one row, S3              | 0.67, 0.70 | 0.67, 0.70  |
+| filter 1%, S3            | 0.82, 0.76 | 0.85, 0.77  |
+| filter 50%, S3           | 0.95, 0.90 | 0.92, 0.85  |
+| `LIMIT 10`, S3           | 0.51, 0.53 | 0.54, 0.54  |
+
+- **The chunk floor**: StatPopGen q07 and q08 are 0.94 and 0.95 on NVMe (1.02 and 1.07 in
+  E29) and 0.64 and 0.66 on S3; the suite on S3 goes from 0.84 to 0.80.
+- **Withdraw no longer earns its place.** E24 measured 8-10% on single rows, but what it
+  withdrew then was mostly the element segments a list had registered, and since E28 a list
+  does not register them. Nothing above is outside the noise. Removed (next commit), and with
+  it the branch's only change to `vortex-io`; `filter.rs` and `io.rs` are upstream's again.
+- Still behind V1 in the acceptance suites: StatPopGen q04 and q05 on NVMe (1.07 and 1.11 by
+  min, 1.06 and 1.05 by median), PolarSignals q05 on S3 (1.48, 1.39: the predicate round) and
+  q01 and q08 on S3 by median (1.22 and 1.13; 1.05 and 0.95 by min).
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
@@ -1596,7 +1634,7 @@ footer so that it costs no read.
 | 2M-value chunks with twice the slots | Best everywhere (E24), but the slots are the shared budget of every scan, and 2M with the budget unchanged loses on S3 (E25). |
 | **Chunks of heavy rows two to a slot** | **Current**, E29: the same in flight as 4M-value chunks, the budget untouched, light rows unchanged. |
 | A list's read-ahead announced by the filter | Removed, E28: every filtered shape on S3 gains 15-20%. |
-| Withdrawing a filter's unneeded announcements | Kept, E24: on default IO it is worth 8-10% on single rows on both storages and on sparse filters on S3. |
+| Withdrawing a filter's unneeded announcements | Removed, E31: worth 8-10% on single rows while lists registered their read-ahead (E24), nothing since they do not (E28). |
 | Projection pieces as parallel planners | Rejected, E7: nested spawns run inline. |
 | Reading close-together predicates with the zone maps | Measured, E24/E25, and removed (E31): PolarSignals on S3 0.85 to 0.72. Breaks the engine's read-only-what-pruning-keeps invariant, so it is the engine owners' call. |
 | Offsets kept in their stored type | Kept, E24: four passes over every offsets buffer became two. |

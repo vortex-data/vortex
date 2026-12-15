@@ -185,18 +185,6 @@ impl ScanBuilder {
         } else {
             MAX_ROWS_PER_CHUNK
         };
-        // A chunk is the unit of parallel work, so it holds about `CHUNK_VALUES` leaf values
-        // whatever its rows weigh: rows of long or nested lists come in smaller chunks. A
-        // driver's slot carries about `SLOT_VALUES`, so several such chunks run in one.
-        let values_per_row = values_per_row(&projection)?;
-        let rows_holding = |values: f64| {
-            let weighted = (values / values_per_row) as usize;
-            chunk_rows.min(
-                weighted
-                    .checked_next_power_of_two()
-                    .map_or(usize::MAX, |rows| rows.max(MIN_ROWS_PER_CHUNK)),
-            )
-        };
         // Experiment knobs (experiments/list-v2).
         let knob = |name: &str, default: f64| {
             std::env::var(name)
@@ -204,9 +192,28 @@ impl ScanBuilder {
                 .and_then(|values| values.parse().ok())
                 .unwrap_or(default)
         };
-        let slot_rows = rows_holding(knob("VORTEX_SCAN_SLOT_VALUES", SLOT_VALUES));
-        let chunk_rows = rows_holding(knob("VORTEX_SCAN_CHUNK_VALUES", CHUNK_VALUES)).min(slot_rows);
-        let chunks_per_slot = slot_rows / chunk_rows;
+        // Rows are sized for columns of one value each. A scan that reads lists holds as many
+        // values in a row as its lists hold elements, so its chunks and slots are sized by
+        // values: a chunk, the unit of parallel work, holds about `CHUNK_VALUES` and no more
+        // rows than any other scan's, and a driver's slot carries about `SLOT_VALUES`, so the
+        // chunks that make one up run in it together. Rows of long or nested lists come in
+        // smaller chunks, and chunks of short or mostly empty lists share a slot.
+        let (values_per_row, lists) = values_per_row(&projection)?;
+        let weigh_all = std::env::var("VORTEX_SCAN_WEIGH").as_deref() == Ok("all");
+        let (chunk_rows, chunks_per_slot) = if lists || weigh_all {
+            let rows_holding = |values: f64| {
+                ((values / values_per_row) as usize)
+                    .checked_next_power_of_two()
+                    .map_or(usize::MAX, |rows| rows.max(MIN_ROWS_PER_CHUNK))
+            };
+            let slot_rows = rows_holding(knob("VORTEX_SCAN_SLOT_VALUES", SLOT_VALUES));
+            let chunk_rows = chunk_rows
+                .min(rows_holding(knob("VORTEX_SCAN_CHUNK_VALUES", CHUNK_VALUES)))
+                .min(slot_rows);
+            (chunk_rows, slot_rows / chunk_rows)
+        } else {
+            (chunk_rows, 1)
+        };
         // Experiment knob (experiments/list-v2): override the chunk size.
         let chunk_rows = std::env::var("VORTEX_SCAN_CHUNK_ROWS")
             .ok()

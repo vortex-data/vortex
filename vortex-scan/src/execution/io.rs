@@ -117,10 +117,6 @@ impl IoSource for SegmentIoSource {
                     .push_back(self.segments.request(segment));
                 continue;
             }
-            if request.intent == IoIntent::Withdraw {
-                self.announced.lock().remove(&segment);
-                continue;
-            }
             if request.intent == IoIntent::Prefetch {
                 prefetched.entry(segment).or_insert_with(|| {
                     let read = self
@@ -417,42 +413,6 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(segments.0.load(Ordering::Relaxed), 2);
-        Ok(())
-    }
-
-    /// Counts the requests it has handed out that are still held.
-    #[derive(Default)]
-    struct HeldSegments(Arc<()>);
-
-    impl SegmentSource for HeldSegments {
-        fn request(&self, _id: SegmentId) -> SegmentFuture {
-            let held = Arc::clone(&self.0);
-            async move {
-                let _held = held;
-                Ok(BufferHandle::new_host(ByteBuffer::from(vec![0; 4])))
-            }
-            .boxed()
-        }
-    }
-
-    #[test]
-    fn a_withdrawn_announcement_drops_its_request() -> VortexResult<()> {
-        let segments = Arc::new(HeldSegments::default());
-        let io = SegmentIoSource::new(Arc::clone(&segments) as _);
-        io.submit(
-            IoOwnerId(0),
-            vec![
-                request(IoIntent::Announce, 0),
-                request(IoIntent::Announce, 1),
-            ],
-        )?;
-        assert_eq!(Arc::strong_count(&segments.0), 3);
-        // A source that coalesces requests can no longer fold the segment into a read.
-        io.submit(IoOwnerId(0), vec![request(IoIntent::Withdraw, 2)])?;
-        assert_eq!(Arc::strong_count(&segments.0), 1);
-        // Withdrawing what was never announced does nothing.
-        io.submit(IoOwnerId(0), vec![request(IoIntent::Withdraw, 3)])?;
-        assert_eq!(Arc::strong_count(&segments.0), 1);
         Ok(())
     }
 
