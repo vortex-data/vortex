@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! Arbitrary-multiplier ALP (`vortex.float_mult`) encoding and base estimation.
+//!
+//! The adaptive encoder scores the sample divisor and its snapped form against classic ALP.
+//! The standalone estimator instead compares their cost to the original float width.
+
+use itertools::Itertools;
+use num_traits::Bounded;
+use vortex_array::ArrayView;
+use vortex_array::ExecutionCtx;
+use vortex_array::arrays::Primitive;
+use vortex_array::dtype::NativePType;
+use vortex_array::dtype::PType;
+use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
+use vortex_mask::Mask;
+
+use crate::ALPFloat;
+use crate::sample_valid_values;
+
+const ESTIMATE_SAMPLE_SIZE: usize = 256;
+// Use short runs like classic ALP so the sample covers more of a heterogeneous column.
+const ESTIMATE_SAMPLE_BLOCK: usize = 8;
+const MIN_ESTIMATE_VALUES: usize = 4;
+
+/// Floating-point operations for arbitrary-multiplier ALP (`vortex.float_mult`).
+pub(crate) trait ALPMultiplier: ALPFloat + NativePType {
+    /// Largest integer magnitude exactly representable without rounding in `Self`.
+    const MAX_EXACT_INT: Self;
+    /// Bit width of `Self`.
+    const SOURCE_BITS: u32;
+    /// Machine epsilon as `f64` for approximate common divisor estimation.
+    const ESTIMATE_EPSILON: f64;
+
+    fn from_f64_multiplier(multiplier: f64) -> VortexResult<Self>;
+    fn from_scale_bits(bits: u64) -> VortexResult<Self>;
+    fn to_scale_bits(self) -> u64;
+    fn into_f64(self) -> f64;
+    fn to_alp_int_bits(self) -> Self::ALPInt;
+    fn alp_int_span_bits(min: Self::ALPInt, max: Self::ALPInt) -> u32;
+
+    #[inline]
+    fn decode_multiplier(encoded: Self::ALPInt, multiplier: Self) -> Self {
+        Self::from_int(encoded) * multiplier
+    }
+
+    #[inline]
+    fn encode_multiplier(value: Self, multiplier: Self) -> Option<Self::ALPInt> {
+        let rounded = (value / multiplier).round();
+        let q = rounded.as_int();
+        (rounded.abs() <= Self::MAX_EXACT_INT
+            && ALPFloat::is_eq(Self::decode_multiplier(q, multiplier), value))
+        .then_some(q)
+    }
+
+    /// Try the reciprocal first. Callers retry failures with division before patching.
+    #[inline]
+    fn encode_multiplier_fast(value: Self, m: Self, inverse: Self) -> (Self::ALPInt, bool) {
+        let rounded = (value * inverse).round();
+        let q = rounded.as_int();
+        // Within the exact range, conversion to an integer and back only changes -0 to +0.
+        // Adding zero reproduces that sign change without waiting for the integer conversion.
+        let decoded = (rounded + Self::zero()) * m;
+        let ok = (rounded.abs() <= Self::MAX_EXACT_INT) & ALPFloat::is_eq(decoded, value);
+        (q, ok)
+    }
+}
+
+impl ALPMultiplier for f32 {
+    const MAX_EXACT_INT: Self = (1_u32 << 24) as f32;
+    const SOURCE_BITS: u32 = u32::BITS;
+    const ESTIMATE_EPSILON: f64 = f32::EPSILON as f64;
+
+    #[inline]
+    fn from_f64_multiplier(multiplier: f64) -> VortexResult<Self> {
+        #[expect(clippy::cast_possible_truncation)]
+        let m = multiplier as f32;
+        vortex_ensure!(
+            m.is_finite() && m != 0.0,
+            "vortex.float_mult f32 multiplier must be finite and nonzero, got {m}"
+        );
+        Ok(m)
+    }
+
+    #[inline]
+    fn from_scale_bits(bits: u64) -> VortexResult<Self> {
+        let bits32 = u32::try_from(bits).map_err(|_| {
+            vortex_err!("vortex.float_mult f32 multiplier bits out of u32 range: {bits}")
+        })?;
+        let m = f32::from_bits(bits32);
+        vortex_ensure!(
+            m.is_finite() && m != 0.0,
+            "vortex.float_mult f32 multiplier must be finite and nonzero, got {m}"
+        );
+        Ok(m)
+    }
+
+    #[inline]
+    fn to_scale_bits(self) -> u64 {
+        u64::from(self.to_bits())
+    }
+
+    #[inline]
+    fn into_f64(self) -> f64 {
+        f64::from(self)
+    }
+
+    #[inline]
+    fn to_alp_int_bits(self) -> i32 {
+        self.to_bits().cast_signed()
+    }
+
+    #[inline]
+    fn alp_int_span_bits(min: i32, max: i32) -> u32 {
+        u32::BITS - max.abs_diff(min).leading_zeros()
+    }
+}
+
+impl ALPMultiplier for f64 {
+    const MAX_EXACT_INT: Self = (1_u64 << 53) as f64;
+    const SOURCE_BITS: u32 = u64::BITS;
+    const ESTIMATE_EPSILON: f64 = f64::EPSILON;
+
+    #[inline]
+    fn from_f64_multiplier(multiplier: f64) -> VortexResult<Self> {
+        vortex_ensure!(
+            multiplier.is_finite() && multiplier != 0.0,
+            "vortex.float_mult f64 multiplier must be finite and nonzero, got {multiplier}"
+        );
+        Ok(multiplier)
+    }
+
+    #[inline]
+    fn from_scale_bits(bits: u64) -> VortexResult<Self> {
+        let m = f64::from_bits(bits);
+        vortex_ensure!(
+            m.is_finite() && m != 0.0,
+            "vortex.float_mult f64 multiplier must be finite and nonzero, got {m}"
+        );
+        Ok(m)
+    }
+
+    #[inline]
+    fn to_scale_bits(self) -> u64 {
+        self.to_bits()
+    }
+
+    #[inline]
+    fn into_f64(self) -> f64 {
+        self
+    }
+
+    #[inline]
+    fn to_alp_int_bits(self) -> i64 {
+        self.to_bits().cast_signed()
+    }
+
+    #[inline]
+    fn alp_int_span_bits(min: i64, max: i64) -> u32 {
+        u64::BITS - max.abs_diff(min).leading_zeros()
+    }
+}
+
+/// Estimates a common finite, nonzero float multiplier base from a bounded sample of valid values.
+///
+/// Returns `None` when no candidate multiplier achieves meaningful compression on the sample.
+pub fn estimate_multiplier(
+    parray: ArrayView<'_, Primitive>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<f64>> {
+    match parray.ptype() {
+        PType::F32 => estimate_multiplier_typed::<f32>(parray, ctx),
+        PType::F64 => estimate_multiplier_typed::<f64>(parray, ctx),
+        _ => Ok(None),
+    }
+}
+
+fn estimate_multiplier_typed<T: ALPMultiplier>(
+    parray: ArrayView<'_, Primitive>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<f64>> {
+    let mask = parray.validity()?.execute_mask(parray.len(), ctx)?;
+    let sample = sample_values(parray.as_slice::<T>(), &mask);
+    Ok(best_multiplier(&sample, f64::INFINITY).map(T::into_f64))
+}
+
+/// Use the same valid rows for both scale families, including non-finite values in patch costs.
+pub(super) fn sample_values<T: Copy>(values: &[T], mask: &Mask) -> Vec<T> {
+    match mask {
+        Mask::AllFalse(_) => Vec::new(),
+        Mask::AllTrue(_) => sample_all_valid(values, ESTIMATE_SAMPLE_SIZE, ESTIMATE_SAMPLE_BLOCK),
+        Mask::Values(mask_values) => sample_valid_values(
+            values,
+            mask_values,
+            ESTIMATE_SAMPLE_SIZE,
+            ESTIMATE_SAMPLE_BLOCK,
+        ),
+    }
+}
+
+/// Score the sample's common divisor and its snapped form against the bit budget.
+/// Bounding the search to these two candidates keeps it cheap when classic ALP wins.
+pub(super) fn best_multiplier<T: ALPMultiplier>(sample: &[T], budget: f64) -> Option<T> {
+    let max_bits = budget.min(f64::from(T::SOURCE_BITS) - 2.0);
+    if max_bits <= 0.0 || sample.len() < MIN_ESTIMATE_VALUES {
+        return None;
+    }
+    // Zero and repeated magnitudes give no useful divisor when paired. Keep them in the
+    // original sample for scoring, along with non-finite values that require patches.
+    let mut magnitudes = sample
+        .iter()
+        .copied()
+        .map(T::into_f64)
+        .map(f64::abs)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .dedup();
+    let first = magnitudes.next()?;
+    let base = match magnitudes.next() {
+        None => first,
+        Some(second) => {
+            let pairs = std::iter::once((first, second)).chain(magnitudes.tuples());
+            approximate_common_divisor(pairs, T::ESTIMATE_EPSILON)?
+        }
+    };
+    let snapped = snap_base(base);
+    let raw = (snapped.to_bits() != base.to_bits()).then_some(base);
+    let mut best: Option<(MultiplierScore, T)> = None;
+    for base in std::iter::once(snapped).chain(raw) {
+        let Ok(m) = T::from_f64_multiplier(base) else {
+            continue;
+        };
+        let cutoff = best.as_ref().map_or(max_bits, |(s, _)| s.estimated_bits);
+        let Some(score) = score_multiplier(sample, m, cutoff) else {
+            continue;
+        };
+        if score.estimated_bits >= max_bits {
+            continue;
+        }
+        let is_better = match &best {
+            None => true,
+            Some((cur, _)) => score
+                .estimated_bits
+                .total_cmp(&cur.estimated_bits)
+                .then_with(|| score.patch_count.cmp(&cur.patch_count))
+                .then_with(|| score.span_bits.cmp(&cur.span_bits))
+                .is_lt(),
+        };
+        if is_better {
+            best = Some((score, m));
+        }
+    }
+
+    best.map(|(_, m)| m)
+}
+
+fn sample_all_valid<T: Copy>(values: &[T], max_sample: usize, block: usize) -> Vec<T> {
+    if values.len() <= max_sample {
+        return values.to_vec();
+    }
+    let num_blocks = (max_sample / block.max(1)).max(1);
+    let base_quota = max_sample / num_blocks;
+    let quota_rem = max_sample % num_blocks;
+    let gap_total = values.len() - max_sample;
+    let (base_gap, gap_rem) = if num_blocks > 1 {
+        (gap_total / (num_blocks - 1), gap_total % (num_blocks - 1))
+    } else {
+        (0, 0)
+    };
+
+    let mut sample = Vec::with_capacity(max_sample);
+    let mut pos = 0;
+    for b in 0..num_blocks {
+        let quota = base_quota + usize::from(b < quota_rem);
+        sample.extend_from_slice(&values[pos..pos + quota]);
+        pos += quota + base_gap + usize::from(b < gap_rem);
+    }
+    sample
+}
+
+struct MultiplierScore {
+    estimated_bits: f64,
+    patch_count: usize,
+    span_bits: u32,
+}
+
+fn score_multiplier<T: ALPMultiplier>(
+    values: &[T],
+    multiplier: T,
+    cutoff_bits: f64,
+) -> Option<MultiplierScore> {
+    let inv_multiplier = multiplier.recip();
+    let patch_bits = f64::from(T::SOURCE_BITS) + 16.0;
+    let n = values.len();
+    #[expect(clippy::cast_possible_truncation)]
+    let max_patches = ((cutoff_bits / patch_bits) * (n as f64))
+        .ceil()
+        .clamp(1.0, n as f64) as usize;
+    let patch_limit = (n / 2).min(max_patches);
+
+    let mut patch_count = 0usize;
+    let mut min_q = T::ALPInt::max_value();
+    let mut max_q = T::ALPInt::min_value();
+
+    for &v in values {
+        let (q, ok) = T::encode_multiplier_fast(v, multiplier, inv_multiplier);
+        let encoded = if ok {
+            Some(q)
+        } else {
+            T::encode_multiplier(v, multiplier)
+        };
+        if let Some(q) = encoded {
+            min_q = min_q.min(q);
+            max_q = max_q.max(q);
+        } else {
+            patch_count += 1;
+            if patch_count >= patch_limit {
+                return None;
+            }
+        }
+    }
+
+    let patch_ratio = patch_count as f64 / n as f64;
+    let span_bits = T::alp_int_span_bits(min_q, max_q);
+    // Account for encoded integer bit-width plus patched value + index overhead.
+    let estimated_bits = f64::from(span_bits) + patch_ratio * patch_bits;
+
+    Some(MultiplierScore {
+        estimated_bits,
+        patch_count,
+        span_bits,
+    })
+}
+
+fn approximate_common_divisor(pairs: impl Iterator<Item = (f64, f64)>, eps: f64) -> Option<f64> {
+    // Each pair in the bounded sample yields at most one divisor.
+    let mut divisors = [0.0; ESTIMATE_SAMPLE_SIZE / 2];
+    let mut len = 0;
+    for (a, b) in pairs {
+        if let Some(d) = approximate_pair_divisor(a.max(b), a.min(b), eps) {
+            divisors[len] = d;
+            len += 1;
+        }
+    }
+    if len < 2 {
+        return None;
+    }
+    let divisors = &mut divisors[..len];
+    divisors.sort_unstable_by(f64::total_cmp);
+    for percentile in [1usize, 3, 5] {
+        let i = percentile * len / 10;
+        let candidate = divisors[i];
+        // Only the nearest neighbors can decide whether a second divisor is within 1%.
+        let tolerance = candidate * 0.01;
+        if (i > 0 && candidate - divisors[i - 1] < tolerance)
+            || (i + 1 < len && divisors[i + 1] - candidate < tolerance)
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn approximate_pair_divisor(greater: f64, lesser: f64, epsilon: f64) -> Option<f64> {
+    if lesser == 0.0 || lesser == greater || lesser <= greater * 2.0_f64.powi(-46) {
+        return None;
+    }
+    let mut greater_value = greater;
+    let mut greater_error = greater * epsilon;
+    let mut lesser_value = lesser;
+    let mut lesser_error = lesser * epsilon;
+    for _ in 0..64 {
+        let ratio = (greater_value / lesser_value).round();
+        greater_error += ratio * lesser_error + greater_value * epsilon;
+        let previous = greater_value;
+        greater_value = (greater_value - ratio * lesser_value).abs();
+        if greater_value <= previous * 2.0_f64.powi(-16) || greater_value <= greater_error {
+            return Some(lesser_value);
+        }
+        if greater_value <= greater * 2.0_f64.powi(-46)
+            || greater_value <= greater_error * 2.0_f64.powi(6)
+        {
+            return None;
+        }
+        std::mem::swap(&mut greater_value, &mut lesser_value);
+        std::mem::swap(&mut greater_error, &mut lesser_error);
+    }
+    None
+}
+
+fn snap_base(base: f64) -> f64 {
+    let inverse = base.recip();
+    let rounded = inverse.round();
+    let integer_tolerance = (inverse * 0.005).clamp(0.02, 0.25);
+    if rounded >= 1.0 && (inverse - rounded).abs() < integer_tolerance {
+        return rounded.recip();
+    }
+    let decimal = 10.0_f64.powf(inverse.log10().round());
+    if (inverse - decimal).abs() / inverse < 0.01 {
+        decimal.recip()
+    } else if base >= 1.0 && (base - base.round()).abs() < base * 0.005 {
+        base.round()
+    } else {
+        base
+    }
+}

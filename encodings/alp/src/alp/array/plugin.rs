@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! [`ArrayPlugin`] implementation for [`ALP`], which reads and writes the `vortex.alp` form.
+//! [`ArrayPlugin`] implementation for [`ALP`], which reads and writes both the frozen `vortex.alp`
+//! form (classic power-of-10 exponents) and the `vortex.float_mult` form (arbitrary float
+//! multiplier).
 
 use prost::Message;
 use vortex_array::Array;
@@ -16,21 +18,60 @@ use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
+use vortex_array::patches::PATCH_CHUNK_SIZE;
 use vortex_array::patches::Patches;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 use super::ALP;
 use super::ALPArrayExt;
 use super::ALPData;
 use super::ALPMetadata;
+use super::ALPScale;
+use super::FloatMultMetadata;
 use crate::alp::Exponents;
+use crate::alp::multiplier::ALPMultiplier;
+
+/// The serialized ID for arbitrary-multiplier ALP arrays (`vortex.float_mult`).
+pub fn float_mult_id() -> ArrayId {
+    static ID: CachedId = CachedId::new("vortex.float_mult");
+    *ID
+}
 
 impl ArrayPlugin for ALP {
     fn id(&self) -> ArrayId {
         VTable::id(self)
+    }
+
+    fn read_ids(&self) -> Vec<ArrayId> {
+        vec![VTable::id(self), float_mult_id()]
+    }
+
+    fn write_ids(&self) -> Vec<ArrayId> {
+        vec![VTable::id(self), float_mult_id()]
+    }
+
+    fn serialized_id(
+        &self,
+        array: &ArrayRef,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<ArrayId>> {
+        let view = array.as_opt::<ALP>().ok_or_else(|| {
+            vortex_err!(
+                "ALP plugin cannot serialize an array of another encoding: {}",
+                array.encoding_id()
+            )
+        })?;
+        let id = match view.scale() {
+            ALPScale::Exponents(_) => VTable::id(self),
+            ALPScale::Multiplier(_) => float_mult_id(),
+        };
+        Ok(Some(id))
     }
 
     fn serialize(
@@ -44,18 +85,32 @@ impl ArrayPlugin for ALP {
             "ALP plugin cannot serialize an array of another encoding",
         );
         let array = array.as_::<ALP>();
-        let exponents = array.exponents();
-        let metadata = ALPMetadata {
-            exp_e: exponents.e as u32,
-            exp_f: exponents.f as u32,
-            patches: array
-                .patches()
-                .map(|p| p.to_metadata(array.len(), array.dtype()))
-                .transpose()?,
-        }
-        .encode_to_vec();
+        let patches = array
+            .patches()
+            .map(|p| p.to_metadata(array.len(), array.dtype()))
+            .transpose()?;
+
+        let (id, metadata) = match array.scale() {
+            ALPScale::Exponents(exponents) => (
+                VTable::id(self),
+                ALPMetadata {
+                    exp_e: exponents.e as u32,
+                    exp_f: exponents.f as u32,
+                    patches,
+                }
+                .encode_to_vec(),
+            ),
+            ALPScale::Multiplier(multiplier_bits) => (
+                float_mult_id(),
+                FloatMultMetadata {
+                    multiplier_bits,
+                    patches,
+                }
+                .encode_to_vec(),
+            ),
+        };
         Ok(Some(ArraySerialization::from_array(
-            ArrayPlugin::id(self),
+            id,
             array.array(),
             metadata,
         )))
@@ -66,28 +121,46 @@ impl ArrayPlugin for ALP {
         parts: ArrayDeserialization<'_>,
         session: &VortexSession,
     ) -> VortexResult<ArrayRef> {
-        vortex_ensure_eq!(
-            parts.serialized_id,
-            ArrayPlugin::id(self),
-            "ALP plugin does not recognize the serialized ID",
-        );
         let ArrayDeserialization {
+            serialized_id,
             dtype,
             len,
             metadata,
+            buffers,
             children,
             ..
         } = parts;
-        let metadata = ALPMetadata::decode(metadata)?;
-        let encoded_ptype = match &dtype {
+        let (scale, patches) = if serialized_id == VTable::id(self) {
+            let metadata = ALPMetadata::decode(metadata)?;
+            let exp = Exponents {
+                e: u8::try_from(metadata.exp_e)?,
+                f: u8::try_from(metadata.exp_f)?,
+            };
+            (ALPScale::Exponents(exp), metadata.patches)
+        } else if serialized_id == float_mult_id() {
+            vortex_ensure!(
+                buffers.is_empty(),
+                "vortex.float_mult expects 0 buffers, got {}",
+                buffers.len()
+            );
+            let metadata = FloatMultMetadata::decode(metadata)?;
+            validate_float_mult(&metadata, dtype, len, children.len())?;
+            (
+                ALPScale::Multiplier(metadata.multiplier_bits),
+                metadata.patches,
+            )
+        } else {
+            vortex_bail!("ALP plugin does not recognize the serialized ID {serialized_id}")
+        };
+
+        let encoded_dtype = match dtype {
             DType::Primitive(PType::F32, n) => DType::Primitive(PType::I32, *n),
             DType::Primitive(PType::F64, n) => DType::Primitive(PType::I64, *n),
             d => vortex_bail!("expected type: f32 or f64 but instead got {}", d),
         };
-        let encoded = children.get(0, &encoded_ptype, len)?;
+        let encoded = children.get(0, &encoded_dtype, len)?;
 
-        let patches = metadata
-            .patches
+        let patches = patches
             .map(|p| {
                 let indices = children.get(1, &p.indices_dtype()?, p.len()?)?;
                 let values = children.get(2, dtype, p.len()?)?;
@@ -108,13 +181,7 @@ impl ArrayPlugin for ALP {
             .transpose()?;
 
         let slots = ALPData::make_slots(&encoded, patches.as_ref());
-        let data = ALPData::new(
-            Exponents {
-                e: u8::try_from(metadata.exp_e)?,
-                f: u8::try_from(metadata.exp_f)?,
-            },
-            patches,
-        );
+        let data = ALPData::new_with_scale(scale, patches);
         Ok(Array::try_from_parts(ArrayParts::new(
             self.clone(),
             dtype.clone(),
@@ -124,4 +191,60 @@ impl ArrayPlugin for ALP {
         ))?
         .into_array())
     }
+}
+
+/// Check the FloatMult wire contract before loading any children.
+fn validate_float_mult(
+    metadata: &FloatMultMetadata,
+    dtype: &DType,
+    len: usize,
+    child_count: usize,
+) -> VortexResult<()> {
+    match dtype {
+        DType::Primitive(PType::F32, _) => {
+            f32::from_scale_bits(metadata.multiplier_bits)?;
+        }
+        DType::Primitive(PType::F64, _) => {
+            f64::from_scale_bits(metadata.multiplier_bits)?;
+        }
+        d => vortex_bail!("vortex.float_mult expected type f32 or f64, got {}", d),
+    }
+
+    let patch_children = match &metadata.patches {
+        None => 0,
+        Some(p) => {
+            let patches_len = p.len()?;
+            vortex_ensure!(
+                patches_len > 0 && patches_len <= len,
+                "vortex.float_mult patch count must be in 1..={len}, got {patches_len}"
+            );
+            p.indices_dtype()?;
+            match p.chunk_offsets_dtype()? {
+                None => 2,
+                Some(chunk_offsets_dtype) => {
+                    vortex_ensure!(
+                        chunk_offsets_dtype.is_unsigned_int(),
+                        "vortex.float_mult patch chunk offsets must be unsigned integers, got \
+                         {chunk_offsets_dtype}"
+                    );
+                    let chunk_offsets_len = usize::try_from(p.chunk_offsets_len())?;
+                    let max_chunks = len.div_ceil(PATCH_CHUNK_SIZE) + 1;
+                    vortex_ensure!(
+                        chunk_offsets_len > 0 && chunk_offsets_len <= max_chunks,
+                        "vortex.float_mult patch chunk offsets length must be in 1..={max_chunks}, \
+                         got {chunk_offsets_len}"
+                    );
+                    3
+                }
+            }
+        }
+    };
+
+    let required_children = 1 + patch_children;
+    vortex_ensure!(
+        child_count >= required_children,
+        "vortex.float_mult expects at least {required_children} children, got {}",
+        child_count
+    );
+    Ok(())
 }

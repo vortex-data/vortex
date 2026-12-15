@@ -7,6 +7,8 @@ use vortex_alp::ALP;
 use vortex_alp::ALPArrayExt;
 use vortex_alp::ALPArraySlotsExt;
 use vortex_alp::alp_encode;
+use vortex_alp::alp_encode_adaptive;
+use vortex_alp::float_mult_id;
 use vortex_array::ArrayId;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
@@ -32,12 +34,15 @@ use crate::schemes::patches::KeptPatches;
 ///
 /// Values ALP cannot encode become patches. They are stored inside the ALP array, or in a
 /// `vortex.patched.float` array that wraps it, which [`refine`](Scheme::refine) picks when that ID
-/// is allowed.
+/// is allowed. When `vortex.float_mult` is allowed, non-decimal multipliers are also considered.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct ALPScheme;
 
 #[derive(Debug)]
-struct PatchedALPScheme;
+struct RefinedALPScheme {
+    patched: bool,
+    allow_float_mult: bool,
+}
 
 impl Scheme for ALPScheme {
     fn scheme_name(&self) -> &'static str {
@@ -54,10 +59,20 @@ impl Scheme for ALPScheme {
     }
 
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        if allowed(&float_patches_id()) {
-            &PatchedALPScheme
-        } else {
-            self
+        match (allowed(&float_patches_id()), allowed(&float_mult_id())) {
+            (true, true) => &RefinedALPScheme {
+                patched: true,
+                allow_float_mult: true,
+            },
+            (true, false) => &RefinedALPScheme {
+                patched: true,
+                allow_float_mult: false,
+            },
+            (false, true) => &RefinedALPScheme {
+                patched: false,
+                allow_float_mult: true,
+            },
+            (false, false) => self,
         }
     }
 
@@ -93,7 +108,7 @@ impl Scheme for ALPScheme {
         _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        self.encode_patches(data, exec_ctx, false)
+        self.encode_patches(data, exec_ctx, false, false)
     }
 }
 
@@ -103,10 +118,17 @@ impl ALPScheme {
         data: &ArrayAndStats,
         exec_ctx: &mut ExecutionCtx,
         patched: bool,
+        allow_float_mult: bool,
     ) -> VortexResult<Encoded> {
-        let alp_encoded = alp_encode(data.array_as_primitive(), None, exec_ctx)?;
+        let primitive = data.array_as_primitive();
+        let alp_encoded = if allow_float_mult {
+            alp_encode_adaptive(primitive, exec_ctx)?
+        } else {
+            alp_encode(primitive, None, exec_ctx)?
+        };
+
         let alp_stats = alp_encoded.as_array().statistics().to_owned();
-        let exponents = alp_encoded.exponents();
+        let scale = alp_encoded.scale();
 
         let (patches, keep) = KeptPatches::new(
             self,
@@ -122,7 +144,7 @@ impl ALPScheme {
             move |children, _| {
                 let [encoded] = children.compressed()?;
                 let array = patches.build(children, |patches| {
-                    Ok(ALP::new(encoded, exponents, patches).into_array())
+                    Ok(ALP::new_with_scale(encoded, scale, patches).into_array())
                 })?;
                 array.statistics().set_all(alp_stats);
                 Ok(array)
@@ -131,22 +153,36 @@ impl ALPScheme {
     }
 }
 
-impl Scheme for PatchedALPScheme {
+impl Scheme for RefinedALPScheme {
     fn scheme_name(&self) -> &'static str {
         ALPScheme.scheme_name()
     }
+
     fn matches(&self, canonical: &Canonical) -> bool {
         ALPScheme.matches(canonical)
     }
+
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
         ALPScheme.refine(allowed)
     }
+
     fn produced_encodings(&self) -> Vec<ArrayId> {
-        vec![ALP.id(), float_patches_id()]
+        let mut ids = vec![ALP.id()];
+        if self.allow_float_mult {
+            ids.push(float_mult_id());
+        }
+        ids.push(if self.patched {
+            float_patches_id()
+        } else {
+            Constant.id()
+        });
+        ids
     }
+
     fn num_children(&self) -> usize {
         ALPScheme.num_children()
     }
+
     fn expected_compression_ratio(
         &self,
         data: &ArrayAndStats,
@@ -155,12 +191,153 @@ impl Scheme for PatchedALPScheme {
     ) -> CompressionEstimate {
         ALPScheme.expected_compression_ratio(data, ctx, exec_ctx)
     }
+
     fn encode(
         &self,
         data: &ArrayAndStats,
         _ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        ALPScheme.encode_patches(data, exec_ctx, true)
+        ALPScheme.encode_patches(data, exec_ctx, self.patched, self.allow_float_mult)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::PI as PI_F32;
+    use std::f64::consts::PI as PI_F64;
+
+    use rstest::rstest;
+    use vortex_alp::ALP;
+    use vortex_alp::ALPArrayExt;
+    use vortex_alp::ALPScale;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::Patched;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_array::session::ArraySessionExt;
+    use vortex_edition::EDITION_DECLARATIONS;
+    use vortex_edition::EDITION_FAMILIES;
+    use vortex_edition::EditionSessionExt;
+    use vortex_edition::declarations::core::CORE_2026_08_3;
+    use vortex_edition::declarations::preview::PREVIEW_2026_11_0;
+    use vortex_edition::declarations::unstable::UNSTABLE;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+
+    use crate::BtrBlocksCompressorBuilder;
+    use crate::CompressionSession;
+
+    fn make_session(enable_preview: bool, enable_unstable: bool) -> VortexResult<VortexSession> {
+        let session = VortexSession::empty().with::<CompressionSession>();
+        vortex_fastlanes::initialize(&session);
+        vortex_alp::initialize(&session);
+        session.arrays().register(vortex_sparse::Sparse);
+        session.arrays().register(Patched);
+        for family in EDITION_FAMILIES {
+            session.editions().declare_family(family)?;
+        }
+        for declaration in EDITION_DECLARATIONS {
+            session.register_edition(declaration)?;
+        }
+        session.enable_edition(CORE_2026_08_3)?;
+        if enable_preview {
+            session.enable_edition(PREVIEW_2026_11_0)?;
+        }
+        if enable_unstable {
+            session.enable_edition(UNSTABLE)?;
+        }
+        Ok(session)
+    }
+
+    #[rstest]
+    #[case::f64_unrestricted(false, false, false, true, true)]
+    #[case::f32_unrestricted(true, false, false, true, true)]
+    #[case::f64_core(false, false, false, false, false)]
+    #[case::f64_preview(false, true, false, false, false)]
+    #[case::f64_unstable(false, false, true, false, false)]
+    fn alp_scheme_uses_float_mult_only_when_allowed(
+        #[case] single: bool,
+        #[case] preview: bool,
+        #[case] unstable: bool,
+        #[case] unrestricted: bool,
+        #[case] expect_multiplier: bool,
+    ) -> VortexResult<()> {
+        let session = make_session(preview, unstable)?;
+        let mut ctx = session.create_execution_ctx();
+        let builder = BtrBlocksCompressorBuilder::from_session(&session);
+        let compressor = if unrestricted {
+            builder.unrestricted().build()
+        } else {
+            builder.build()
+        };
+
+        let len = 4096usize;
+        let input = if single {
+            let mult = 1.0_f32 / 53.0;
+            let values: Vec<f32> = (0..len)
+                .map(|i| {
+                    if i % 50 == 13 {
+                        f32::NAN
+                    } else if i % 50 == 29 {
+                        PI_F32 * (i as f32 + 1.0)
+                    } else {
+                        (i as f32) * mult
+                    }
+                })
+                .collect();
+            PrimitiveArray::from_iter(values).into_array()
+        } else {
+            let mult = 1.0_f64 / 53.0;
+            let values: Vec<f64> = (0..len)
+                .map(|i| {
+                    if i % 50 == 13 {
+                        f64::NAN
+                    } else if i % 50 == 29 {
+                        PI_F64 * (i as f64 + 1.0)
+                    } else {
+                        (i as f64) * mult
+                    }
+                })
+                .collect();
+            PrimitiveArray::from_iter(values).into_array()
+        };
+
+        let compressed = compressor.compress(&input, &mut ctx)?;
+        assert_arrays_eq!(compressed, input, &mut ctx);
+
+        let has_multiplier_alp = compressed.depth_first_traversal().any(|node| {
+            node.as_opt::<ALP>()
+                .is_some_and(|alp| matches!(alp.scale(), ALPScale::Multiplier(_)))
+        });
+        assert_eq!(
+            has_multiplier_alp,
+            expect_multiplier,
+            "tree:\n{}",
+            compressed.display_tree()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_excludes_float_mult() -> VortexResult<()> {
+        let session = make_session(true, true)?;
+        let mut ctx = session.create_execution_ctx();
+        let compressor = BtrBlocksCompressorBuilder::from_session(&session)
+            .unrestricted()
+            .only_cuda_compatible()
+            .build();
+        let mult = 1.0_f64 / 53.0;
+        let input =
+            PrimitiveArray::from_iter((0..4096).map(|i| ((i % 256) as f64) * mult)).into_array();
+        let compressed = compressor.compress(&input, &mut ctx)?;
+        assert_arrays_eq!(compressed, input, &mut ctx);
+        let has_multiplier_alp = compressed.depth_first_traversal().any(|node| {
+            node.as_opt::<ALP>()
+                .is_some_and(|alp| matches!(alp.scale(), ALPScale::Multiplier(_)))
+        });
+        assert!(!has_multiplier_alp);
+        Ok(())
     }
 }
