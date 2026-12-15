@@ -13,8 +13,10 @@ use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::Struct;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
@@ -85,6 +87,19 @@ fn shredded_names(array: ArrayRef) -> VortexResult<FieldNames> {
         .shredded()
         .ok_or_else(|| vortex_err!("not shredded"))?;
     Ok(shredded.dtype().as_struct_fields().names().clone())
+}
+
+fn typed_field(array: &ArrayRef, name: &str) -> VortexResult<ArrayRef> {
+    let variant = array.as_::<Variant>();
+    let object = variant
+        .shredded()
+        .ok_or_else(|| vortex_err!("not shredded"))?
+        .as_::<Struct>();
+    let field = object.unmasked_field_by_name(name)?.as_::<Variant>();
+    field
+        .shredded()
+        .cloned()
+        .ok_or_else(|| vortex_err!("{name} is not shredded"))
 }
 
 fn get(array: ArrayRef, path: &[&str], dtype: DType) -> VortexResult<ArrayRef> {
@@ -205,12 +220,47 @@ fn plain_target_is_idempotent_and_nested_variant_remains_unsupported() -> Vortex
 }
 
 #[test]
+fn reuses_complete_fields_when_adding_and_dropping_siblings() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // The first row has no residual after shredding kind. Adding extra must
+    // leave it missing there and extract it from the second row.
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"kind":"one"}"#,
+        r#"{"kind":"two","extra":"x"}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let narrow = object(&[("kind", utf8())]);
+    let wide = object(&[("extra", utf8()), ("kind", utf8())]);
+    let first = shred_into(raw.clone(), narrow.clone())?;
+    let kind = typed_field(&first, "kind")?;
+    let added = shred_into(first, wide.clone())?;
+    assert_eq!(shredded_names(added.clone())?, ["extra", "kind"]);
+    assert!(ArrayRef::ptr_eq(&kind, &typed_field(&added, "kind")?));
+    assert_arrays_eq!(
+        typed_field(&added, "extra")?,
+        get(raw.clone(), &["extra"], utf8())?,
+        &mut ctx
+    );
+    assert_arrays_eq!(added, raw, &mut ctx);
+
+    let same = shred_into(added, wide)?;
+    assert!(ArrayRef::ptr_eq(&kind, &typed_field(&same, "kind")?));
+    let dropped = shred_into(same, narrow)?;
+    assert_eq!(shredded_names(dropped.clone())?, ["kind"]);
+    assert!(ArrayRef::ptr_eq(&kind, &typed_field(&dropped, "kind")?));
+    assert_arrays_eq!(shred_into(dropped, raw.dtype().clone())?, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
 fn reshreds_nested_and_mixed_fields_without_losing_values() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let raw = variants()?;
     let first = shredded()?;
+    let kind = typed_field(&first, "kind")?;
     let target = object(&[("kind", utf8()), ("mixed", utf8())]);
     let second = shred_into(first, target.clone())?;
+    assert!(ArrayRef::ptr_eq(&kind, &typed_field(&second, "kind")?));
     assert_eq!(shredded_names(second.clone())?, ["kind", "mixed"]);
     assert_arrays_eq!(second, raw, &mut ctx);
 
@@ -240,6 +290,7 @@ fn reshreds_padded_fields_from_different_chunks() -> VortexResult<()> {
 
     let result = shred_into(chunks, target)?;
     assert_eq!(shredded_names(result.clone())?, ["kind"]);
+    assert!(typed_field(&result, "kind")?.all_valid(&mut ctx)?);
     assert_arrays_eq!(result, raw, &mut ctx);
     Ok(())
 }

@@ -16,6 +16,7 @@
 //! scale-zero decimal to occupy an integer column, which would change its type on an untyped read.
 
 mod infer;
+mod object;
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +26,7 @@ use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Fields;
 pub use infer::InferredShredding;
+use object::try_reshred_object;
 use parquet_variant::Variant as PqVariant;
 use parquet_variant_compute::shred_variant;
 use parquet_variant_compute::unshred_variant;
@@ -55,40 +57,53 @@ pub(crate) fn shred(
     let target = (!schema.is_variant())
         .then(|| shredding_type(schema))
         .transpose()?;
-    apply_shredding(input, target, ctx)
+    apply_shredding(input, target.as_ref(), ctx)
 }
 
 /// A missing target folds the entire typed tree into plain Parquet storage.
 fn apply_shredding(
     input: ArrayRef,
-    target: Option<DataType>,
+    target: Option<&DataType>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let nullable = input.dtype().is_nullable();
-    // Mixed chunks can have a path in both the typed tree and residual objects.
-    // Resolve those rows before asking Arrow to fold the tree back into bytes.
     let storage = if input.is::<ParquetVariant>() {
         input
     } else {
         prepare_variant_for_export_with_mode(input, None, PrepareMode::Unify, ctx)?
     };
     let array = storage.as_::<ParquetVariant>();
-    let options = ArrowExportOptions::default();
-    let plain = if array.typed_value().is_some() {
-        // Unshredding validates the residual bytes. Keep this intermediate in Arrow.
-        unshred_variant(&array.to_arrow(&options, ctx)?)?
-    } else {
+    if let Some(DataType::Struct(fields)) = target
+        && let Some(result) = try_reshred_object(array, fields, ctx)?
+    {
+        return Ok(result);
+    }
+    rewrite(array, target, ctx)
+}
+
+/// Fold any remaining typed values into the residual before shredding it.
+fn rewrite(
+    array: ArrayView<'_, ParquetVariant>,
+    target: Option<&DataType>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if array.typed_value().is_none() {
         if target.is_none() {
-            return Ok(storage);
+            return Ok(array.array().clone());
         }
         visit_rows(&array, ctx, |_, _| Ok(()))?;
-        array.to_arrow(&options, ctx)?
-    };
-    let output = match target {
-        Some(target) => shred_variant(&plain, &target)?,
-        None => plain,
-    };
-    ParquetVariant::from_arrow_variant_with_nullability(&output, nullable, &ctx.session().arrow())
+    }
+    let mut rows = array.to_arrow(&ArrowExportOptions::default(), ctx)?;
+    if array.typed_value().is_some() {
+        rows = unshred_variant(&rows)?;
+    }
+    if let Some(target) = target {
+        rows = shred_variant(&rows, target)?;
+    }
+    ParquetVariant::from_arrow_variant_with_nullability(
+        &rows,
+        array.dtype().is_nullable(),
+        &ctx.session().arrow(),
+    )
 }
 
 /// Arrow's VariantArray::value and even try_value use the panicking Variant::new for
