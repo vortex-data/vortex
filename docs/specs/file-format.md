@@ -148,7 +148,9 @@ The additional authenticated data (AAD) is the concatenation of these bytes:
    | 4   | Footer segment     | The postscript binding, as given below.                     |
    | 5   | Metadata segment   | The UTF-8 bytes of its key, without a length.               |
 
-A segment moved within or between files fails to decrypt.
+Authentication binds a segment to its file and logical identity. Substituting a segment from another file or
+changing its role, data index or metadata key changes the AAD. A byte offset is not part of the AAD, so relocating
+a segment and updating its locator can preserve authentication.
 
 The postscript binding of the footer segment binds the postscript entries that the footer does not list. It is a byte
 whose bit 0 is set if the postscript has a `DType` segment and whose bit 1 is set if it has a statistics segment,
