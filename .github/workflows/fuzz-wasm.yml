@@ -7,7 +7,7 @@ concurrency:
 on:
   workflow_dispatch: { }
   schedule:
-    - cron: "0 2 * * *"  # daily at 2 AM UTC
+    - cron: "0 2 */2 * *"  # 2am UTC, odd days
 
 permissions:
   contents: read

@@ -11957,6 +11957,7 @@ dependencies = [
  "parquet-variant-compute",
  "prost 0.14.6",
  "rand 0.10.4",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
