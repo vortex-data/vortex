@@ -4,6 +4,12 @@
 //! Decode throughput of `vortex.binned` on skewed integer and float columns.
 
 #![expect(clippy::unwrap_used)]
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    reason = "test data generation"
+)]
 
 use std::sync::LazyLock;
 

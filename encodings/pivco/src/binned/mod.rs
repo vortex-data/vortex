@@ -745,7 +745,6 @@ fn empty_primitive(ptype: PType, validity: Validity) -> PrimitiveArray {
 }
 
 /// Decodes a [`BinnedArray`] into a canonical [`PrimitiveArray`].
-#[expect(clippy::cognitive_complexity)]
 pub(crate) fn decode_binned(
     array: ArrayView<'_, Binned>,
     ctx: &mut ExecutionCtx,

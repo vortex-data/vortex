@@ -169,6 +169,10 @@ pub(crate) fn unpack_block_4way_u64(
 /// `dst.len() == syms.len()`, and when `max_ebits > 0`, `raw_bits` must hold every lane of this
 /// block starting at `lane_byte_offs` plus 16 bytes of trailing slack.
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::inline_always,
+    reason = "plain #[inline] leaves the per-value conversion behind a call and decodes 6-25% slower"
+)]
 #[inline(always)]
 pub(crate) unsafe fn unpack_block_4way_map<T>(
     syms: &[u8],

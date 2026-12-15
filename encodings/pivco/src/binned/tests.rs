@@ -442,6 +442,13 @@ fn raw_pivco_tail_block_non_multiple_of_four_roundtrips() -> VortexResult<()> {
     Ok(())
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "test data generation"
+)]
 mod decode_props {
     use hegel::TestCase;
     use hegel::generators as gs;
