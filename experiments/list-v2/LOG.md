@@ -1212,6 +1212,139 @@ pruning). Ratio to V1 list of the same session, min and median (`e25-*`; iterati
   so local disk wants many small chunks and object storage wants much in flight. Left open
   for the engine; nothing here changes it.
 
+## E26: how coarse can the index be, and what does reading ahead buy? (2026-12-15)
+
+Default IO, 4M-value chunks, 128 slots. One variable at a time against `base` (the branch as
+E25 left it, predicate read-ahead off). `thinN` keeps every N-th anchor (`VORTEX_LIST_INDEX=N`).
+`small0` narrows a single run whatever its size (`VORTEX_LIST_SMALL_READ=0`). `exact` never
+narrows (`VORTEX_LIST_INDEX_EXACT`). `noindex` ignores the index and the average-length guess:
+offsets first, then exactly the elements they name, a round per list level. listbench SF 10,
+ratio to V1 list, min and median (`e26-*`; NVMe 3 iterations, S3 one round of 5).
+
+| Shape, NVMe | base       | thin2      | thin4      | thin16     | small0     | exact      | noindex    |
+| ----------- | ---------- | ---------- | ---------- | ---------- | ---------- | ---------- | ---------- |
+| everything  | 0.95, 0.96 | 0.93, 0.94 | 0.93, 0.93 | 0.94, 0.94 | 0.93, 0.94 | 0.93, 0.93 | 0.92, 0.93 |
+| 1% range    | 1.08, 1.03 | 1.09, 1.03 | 1.10, 1.04 | 1.11, 1.05 | 1.09, 1.03 | 1.08, 1.02 | 1.05, 1.01 |
+| one row     | 0.77, 0.73 | 0.76, 0.73 | 0.75, 0.72 | 0.75, 0.72 | 0.74, 0.72 | 0.77, 0.72 | 0.75, 0.72 |
+| filter 1%   | 0.76, 0.77 | 0.78, 0.78 | 0.80, 0.80 | 0.88, 0.88 | 0.76, 0.76 | 0.74, 0.75 | **0.66, 0.66** |
+| filter 10%  | 0.78, 0.77 | 0.77, 0.77 | 0.78, 0.79 | 0.85, 0.84 | 0.78, 0.77 | 0.77, 0.76 | 0.74, 0.73 |
+| filter 50%  | 0.83, 0.83 | 0.83, 0.82 | 0.84, 0.83 | 0.88, 0.88 | 0.82, 0.82 | 0.82, 0.82 | 0.80, 0.79 |
+| `LIMIT 10`  | 1.14, 1.13 | 1.17, 1.19 | 1.19, 1.20 | 1.18, 1.16 | 1.13, 1.12 | **1.46, 1.45** | 1.11, 1.07 |
+
+| Shape, S3   | base       | thin2      | thin4      | thin16     | small0     | exact      | noindex    |
+| ----------- | ---------- | ---------- | ---------- | ---------- | ---------- | ---------- | ---------- |
+| everything  | 1.17, 1.08 | 1.14, 1.09 | 1.12, 1.05 | 1.12, 1.15 | 1.15, 1.09 | 1.15, 1.05 | **1.28, 1.23** |
+| 1% range    | 0.89, 0.87 | 0.91, 0.88 | 0.89, 0.85 | 0.92, 0.86 | 0.88, 0.86 | 0.90, 0.86 | **1.04, 1.03** |
+| one row     | 0.70, 0.69 | 0.69, 0.66 | 0.72, 0.67 | 0.71, 0.72 | 0.69, 0.70 | 0.70, 0.69 | **0.96, 0.95** |
+| filter 1%   | 1.12, 1.03 | 1.10, 0.98 | 1.10, 0.98 | 1.18, 1.08 | 1.04, 0.96 | 1.08, 1.01 | 1.10, 0.98 |
+| filter 50%  | 1.11, 1.10 | 1.15, 1.04 | 1.16, 1.11 | 1.17, 1.11 | 1.12, 1.04 | 1.19, 1.06 | 1.23, 1.15 |
+| `LIMIT 10`  | 0.50, 0.50 | 0.50, 0.50 | 0.53, 0.52 | 0.52, 0.51 | 0.50, 0.52 | 0.62, 0.60 | **0.99, 0.98** |
+
+PolarSignals geomean (NVMe 7 iterations; S3 two rounds of 7 pooled): NVMe 0.88, 0.86 in every
+variant. S3: base 0.85, 0.86; thin2 0.89, 0.85; thin4 0.89, 0.87; thin16 0.87, 0.87; small0
+0.87, 0.86; exact 0.87, 0.86; noindex 0.84, 0.88.
+
+What it says:
+
+- **The index can be 4x coarser for nothing.** A quarter of the anchors (one per 262,144 element
+  rows) moves no shape on either storage beyond noise. A sixteenth costs scattered filters on
+  NVMe (filter 1% 0.76 to 0.88, 10% 0.78 to 0.85): what lies between the anchors around each
+  run is then most of the chunk. So the footer cost quoted in E15 can be cut by four.
+- **Narrowing's size threshold does nothing** (`small0` is `base`): it can be deleted, and with
+  it the `weight` argument and `SMALL_READ`.
+- **Narrowing itself is `LIMIT` on nested tables**: without it `LIMIT 10` is 1.14 to 1.46 on
+  NVMe and 0.50 to 0.62 on S3, all of it `structs`, `deep` and `events` (q409 43 to 61 ms, q709
+  32 to 76 ms, q809 49 to 84 ms on S3), where what lies between the anchors multiplies at each
+  level down. Nothing else moves.
+- **On NVMe the index buys nothing, and for scattered rows it costs.** `noindex` is the best
+  column of the NVMe table. Filter 1% is 0.66 against 0.76: `fixed_long` q103 3.8 ms against
+  6.3, `vectors` q203 12.3 ms against 20.4. With long lists a 1% selection touches nearly every
+  anchor interval, so what is read ahead is most of the chunk where the offsets name 1% of it.
+- **On S3 the index is the round it saves**: one row 0.70 against 0.96, `LIMIT 10` 0.50 against
+  0.99, 1% range 0.89 against 1.04, full scans 1.17 against 1.28, filter 50% 1.11 against 1.23.
+  Filter 1% is level (1.12 and 1.10): there the round saved pays for the bytes read for nothing.
+
+### On default IO, reading ahead makes heavy reads slower on S3
+
+PolarSignals per query on S3 (ms, min / median; ratio to V1 in brackets):
+
+| Query | V1            | base                       | noindex                    |
+| ----- | ------------- | -------------------------- | -------------------------- |
+| q00   | 224.4 / 266.4 | 233.0 (1.04, 1.01)         | 211.4 (0.94, 0.97)         |
+| q01   | 263.2 / 385.3 | 387.9 (**1.47**, 1.11)     | 252.3 (0.96, 0.87)         |
+| q03   | 270.9 / 371.7 | 339.8 (**1.25**, 1.14)     | 233.5 (0.86, 0.89)         |
+| q08   | 333.6 / 385.8 | 399.5 (**1.20**, 1.25)     | 316.9 (0.95, 1.05)         |
+| q02   | 195.8 / 230.3 | 100.2 (0.51, 0.58)         | 132.1 (0.67, 0.85)         |
+| q10   | 222.8 / 258.9 | 104.9 (0.47, 0.59)         | 144.1 (0.65, 0.75)         |
+| q11   | 228.6 / 334.6 | 107.7 (0.47, 0.43)         | 139.9 (0.61, 0.50)         |
+| q12   | 92.8 / 122.0  | 58.9 (0.64, 0.65)          | 68.4 (0.74, 0.76)          |
+
+The four queries that read `locations` for many rows, which are the four where the index is
+behind V1, are ahead of V1 without it; the four that read it for few rows are the other way
+round. On NVMe the two are the same to a percent.
+
+A trace of q01 (`/data/logs/trace/e27-ps1-*`), one iteration, 332 MB of segments each:
+
+| Engine      | GETs | Largest GET | Slowest GET | Iteration |
+| ----------- | ---- | ----------- | ----------- | --------- |
+| V2, base    | 48   | 16.7 MB     | 350 ms      | 380-450 ms |
+| V2, noindex | 450  | 4-10 MB     | 70-150 ms   | 250-300 ms |
+| V1          | 170  | 13 MB       | 190-240 ms  | 300 ms    |
+
+The same bytes in a tenth of the requests take longer. With the index a chunk registers every
+segment of `locations` at once, both list levels, and the fields of the two levels are
+interleaved in the file, so the stock coalescer (1 MiB gaps, 16 MiB cap) joins them into
+contiguous 16 MiB GETs, and the simulator serves a GET at about 50 MB/s. Without the index the
+levels are registered a round apart, the gaps between one level's fields stay open, and the
+GETs are a megabyte. V1 is in between for the same reason. Nothing is wrong in the list: the
+scan says early and exactly what it needs and the IO layer does worse with it. It is E12 and
+E19-E22 again (a 2 MiB cap put all four queries ahead of V1 with the index), and it is out of
+scope here. What is in scope is whether a list should read ahead at all when the read is
+heavy: E27.
+
+## E27: should a heavy read go without the read-ahead? No. Should a scattered one? Yes.
+
+### Heavy reads (`e27a-*`)
+
+E26 suggests a size rule: read ahead only what is light, since PolarSignals' heavy queries are
+faster on S3 without it. StatPopGen says otherwise. Same variants, SF 100, two S3 rounds of 5
+pooled and 7 NVMe iterations, ratio to V1 list (min, median):
+
+| Storage | base (index) | noindex    |
+| ------- | ------------ | ---------- |
+| S3      | 0.86, 0.83   | 1.03, 0.95 |
+| NVMe    | 1.03, 1.00   | 1.03, 0.99 |
+
+Every StatPopGen query that reads lists is 15-35% slower on S3 without the read-ahead (q01
+28.8 to 47.9 ms, q05 98.8 to 124.9 ms, q07 523 to 625 ms), and its chunks are as heavy as
+PolarSignals'. Its GETs are the same size either way (3.1 MB and 2.7 MB on average): one list
+level, one column, so there is nothing for a later registration to keep apart, and the round
+is simply lost. PolarSignals gains without the index only because its two levels happen to be
+interleaved in the file. A rule keyed on the weight of the read would trade one acceptance
+suite for the other on an accident of file layout, and would cost a round on every heavy read
+the day the coalescer stops building 16 MiB requests. **Rejected: one round at every depth
+stays**, and PolarSignals q01, q03 and q08 on S3 stay 1.2-1.5x V1 by minimum (1.1-1.25x by
+median) on default IO. That gap is the IO policy's, measured in E12, E20, E22 and E26, and
+not this branch's to close.
+
+### Scattered reads
+
+What E26 shows without an accident: when the selection is scattered, most of what the index
+names is not the selection's, the read-ahead is waste on local disk (filter 1%: 0.76 with,
+0.66 without) and no gain on S3 (1.12 and 1.10). Change:
+
+- A selection that takes **under half of the lists it spans** reads its offsets first and then
+  exactly what they name. Anything denser reads ahead as before. (`VORTEX_LIST_DENSE=<n>`
+  moves "half" to one in `n` for the experiment.)
+- The size threshold on narrowing is gone (`SMALL_READ`, the `weight` argument): E26 `small0`.
+- **The average-length guess is gone** (45 lines, two knobs). A list without an index reads its
+  offsets first. Every file this branch writes has the index, and no released writer writes
+  the list layout by default.
+
+Several runs of a dense selection still each read what lies between their own anchors, not
+everything from the first run to the last: a writer anchors the list before a huge one, so a
+selection around a huge list it did not select does not read it.
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.

@@ -25,7 +25,6 @@ use crate::plan::pipeline::Chain;
 use crate::plan::pipeline::Compiler;
 use crate::plan::pipeline::Scan;
 use crate::plan::selection::selected_slice;
-use crate::plan::weight::values_per_row;
 
 use crate::plan::Plan;
 use crate::plan::PlanId;
@@ -196,24 +195,17 @@ impl PlanVTable for ListPack {
             chains.push(chain);
         }
         let elements = plan.elements()?;
-        // The element segments the lists need are asked for with the offsets, a round before the
-        // offsets can say which they are, and are registered like any segment the chain reads,
-        // so that a filter prefetches them and a nested list reads ahead too. An index names
-        // rows that hold all of them; without one they are guessed from the average list.
-        let element_rows = elements.row_count();
+        // An index says which element rows hold the lists, so the segments of those rows are
+        // asked for with the offsets, a round before the offsets can say which they are. They
+        // are registered like any segment the chain reads, so that a filter prefetches them
+        // and a nested list reads ahead too. A selection of under half the lists it spans
+        // reads its offsets first: most of what the index names would be read for nothing
+        // (experiments/list-v2, E26).
         let ahead = match plan.element_index().and_then(thinned) {
-            Some(index) => index.element_selection(
-                &list_rows,
-                &mask,
-                values_per_row(&elements)?,
-                exact_ahead(),
-            )?,
-            None => guess_elements(&list_rows, &mask, plan.row_count(), element_rows)
-                .map(|guess| -> VortexResult<_> {
-                    let len = usize::try_from(guess.end - guess.start)?;
-                    Ok((guess, Mask::new_true(len)))
-                })
-                .transpose()?,
+            Some(index) if mask.true_count() * dense() >= mask.len() => {
+                index.element_selection(&list_rows, &mask, exact_ahead())?
+            }
+            _ => None,
         };
         let ahead = match ahead {
             Some((rows, mask)) => Scan::segments(compiler.session(), &elements, rows, &mask)?,
@@ -240,14 +232,9 @@ impl PlanVTable for ListPack {
 /// Experiment (experiments/list-v2): `VORTEX_LIST_INDEX=off` ignores the index and
 /// `VORTEX_LIST_INDEX=<n>` keeps every `n`-th anchor of it.
 fn thinned(index: &ElementIndex) -> Option<Cow<'_, ElementIndex>> {
-    let index = match std::env::var("VORTEX_LIST_INDEX") {
+    Some(match std::env::var("VORTEX_LIST_INDEX") {
         Ok(stride) => Cow::Owned(index.thinned(stride.parse().ok()?)),
         Err(_) => Cow::Borrowed(index),
-    };
-    // Experiment: `VORTEX_LIST_SMALL_READ=<values>` overrides what is read without an estimate.
-    Some(match std::env::var("VORTEX_LIST_SMALL_READ") {
-        Ok(values) => Cow::Owned(index.into_owned().with_small_read(values.parse().ok()?)),
-        Err(_) => index,
     })
 }
 
@@ -259,32 +246,14 @@ fn exact_ahead() -> bool {
     std::env::var_os("VORTEX_LIST_INDEX_EXACT").is_some()
 }
 
-/// The fraction of the guessed element span read on either side of it, for lists that are
-/// longer or shorter than the average.
-const AHEAD_SLACK: f64 = 0.1;
-
-/// The element rows the lists `rows` of a column of `lists` lists and `elements` elements are
-/// guessed to hold, from the average list alone, so that they can be read before the offsets
-/// say exactly which they are. `None` when a guess is not worth reading for.
+/// A selection reads ahead when it takes at least one in this many of the lists it spans.
 ///
-/// Experiment (experiments/list-v2): `VORTEX_LIST_GUESS` overrides the slack, and `off`
-/// disables the guess.
-fn guess_elements(rows: &Range<u64>, mask: &Mask, lists: u64, elements: u64) -> Option<Range<u64>> {
-    let slack = match std::env::var("VORTEX_LIST_GUESS") {
-        Ok(slack) => slack.parse().ok()?,
-        Err(_) => AHEAD_SLACK,
-    };
-    // A sparse selection reads few of the elements its rows span.
-    if lists == 0 || elements == 0 || mask.true_count() * 2 < mask.len() {
-        return None;
-    }
-    let per_list = elements as f64 / lists as f64;
-    let start = rows.start as f64 * per_list;
-    let end = rows.end as f64 * per_list;
-    let slack = (end - start) * slack;
-    let start = (start - slack).floor().max(0.0) as u64;
-    let end = ((end + slack).ceil() as u64).min(elements);
-    (start < end).then_some(start..end)
+/// Experiment (experiments/list-v2): `VORTEX_LIST_DENSE=<n>` overrides it.
+fn dense() -> usize {
+    std::env::var("VORTEX_LIST_DENSE")
+        .ok()
+        .and_then(|dense| dense.parse().ok())
+        .unwrap_or(2)
 }
 
 fn validate_slots(dtype: &DType, row_count: u64, slots: &PlanSlots) -> VortexResult<()> {

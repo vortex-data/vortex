@@ -34,17 +34,10 @@ pub struct ElementIndex {
     element_rows: u64,
     /// The fewest element rows read on either side of an estimate.
     pad: u64,
-    /// The values up to which every element row the lists can hold is read.
-    small_read: u64,
 }
 
 /// The fewest element rows read on either side of the rows a run of lists is estimated to hold.
 const LIKELY_PAD: u64 = 2048;
-
-/// The values up to which every element row the lists can hold is read, and not only the rows
-/// they probably hold. A read this small costs an object store a request and no more, which is
-/// what a wrong estimate costs.
-const SMALL_READ: u64 = 1 << 18;
 
 impl ElementIndex {
     /// An index of `list_rows` lists holding `element_rows` elements, anchoring each of `lists`
@@ -89,7 +82,6 @@ impl ElementIndex {
             list_rows,
             element_rows,
             pad: LIKELY_PAD,
-            small_read: SMALL_READ,
         })
     }
 
@@ -97,13 +89,6 @@ impl ElementIndex {
     #[cfg(test)]
     pub(crate) fn with_pad(mut self, pad: u64) -> Self {
         self.pad = pad;
-        self
-    }
-
-    /// The index reading every element row the lists can hold when that is at most
-    /// `small_read` values.
-    pub(crate) fn with_small_read(mut self, small_read: u64) -> Self {
-        self.small_read = small_read;
         self
     }
 
@@ -126,7 +111,6 @@ impl ElementIndex {
             list_rows: self.list_rows,
             element_rows: self.element_rows,
             pad: self.pad,
-            small_read: self.small_read,
         }
     }
 
@@ -182,7 +166,8 @@ impl ElementIndex {
     /// The anchors around a few lists are far apart next to what the lists hold, and the lists
     /// of a nested list are the elements of the list around it, so reading everything between
     /// the anchors multiplies at each level down. When the estimate is under half the range it
-    /// is read instead, and a list that proves it wrong reads the rest a round later.
+    /// is read instead, and a list that proves it wrong reads the rest a round later. Without
+    /// it a `LIMIT` on a nested list takes 1.2 to 1.5 times as long (experiments/list-v2, E26).
     fn likely(&self, lists: &Range<u64>, range: &Range<u64>) -> Range<u64> {
         let first = self.position(lists.start).floor() as u64;
         let last = self.position(lists.end).ceil() as u64;
@@ -198,33 +183,24 @@ impl ElementIndex {
 
     /// Element rows to read for the lists `mask` selects among the lists `rows`, before their
     /// offsets say which they hold, and which of those rows to read. `None` when the index
-    /// shows the lists hold no element. An element row holds `weight` values.
+    /// shows the lists hold no element.
     ///
-    /// The mask on the element rows is cut on anchors, so a selection of few lists reads only
-    /// the element rows between the anchors around each of them: rows that hold every element
-    /// of the lists. When that is a small read, or with `exact`, those are the rows. A heavier
-    /// read of one run of lists that is short next to the anchors around it is narrowed to the
-    /// rows the run probably holds (see [`Self::likely`]). A selection of several runs is not:
-    /// each run is short, so its estimate is as often wrong as the lists are uneven, and
-    /// together the runs read most of what lies between the anchors anyway (E18: narrowing
-    /// them saves nothing on an object store and costs a round on local disk).
+    /// The mask on the element rows is cut on anchors: each run of lists reads the element rows
+    /// between the anchors around it, which hold every element of the run. A selection of one
+    /// run that is short next to the anchors around it reads the rows it probably holds instead
+    /// (see [`Self::likely`]), unless `exact`. A selection of several runs does not: each run
+    /// is short, so its estimate is as often wrong as the lists are uneven (E17, E18).
     pub fn element_selection(
         &self,
         rows: &Range<u64>,
         mask: &Mask,
-        weight: f64,
         exact: bool,
     ) -> VortexResult<Option<(Range<u64>, Mask)>> {
-        let spans = self.spans(rows, mask, false);
-        let held: u64 = spans.iter().map(|&(start, end)| end - start).sum();
-        let runs = match mask.slices() {
-            AllOr::Some(slices) => slices.len(),
-            _ => 1,
+        let one_run = match mask.slices() {
+            AllOr::Some(slices) => slices.len() == 1,
+            AllOr::All | AllOr::None => true,
         };
-        if exact || runs > 1 || held as f64 * weight <= self.small_read as f64 {
-            return spans_selection(&spans);
-        }
-        spans_selection(&self.spans(rows, mask, true))
+        spans_selection(&self.spans(rows, mask, one_run && !exact))
     }
 
     /// The element rows read for each run of lists `mask` selects among the lists `rows`, in
@@ -375,7 +351,7 @@ mod tests {
         for bits in 0u32..1 << len {
             let mask = Mask::from_iter((0..len).map(|list| bits >> list & 1 == 1));
             let rows = first as u64..(first + len) as u64;
-            let selection = index.element_selection(&rows, &mask, 1.0, true)?;
+            let selection = index.element_selection(&rows, &mask, true)?;
             for list in (0..len).filter(|list| bits >> list & 1 == 1) {
                 for element in offsets[first + list]..offsets[first + list + 1] {
                     let Some((range, held)) = &selection else {
@@ -404,16 +380,15 @@ mod tests {
         let anchored: Vec<u64> = (0..=list_rows).step_by(stride as usize).collect();
         let elements: Vec<u64> = anchored.iter().map(|list| list * length).collect();
         let index = ElementIndex::try_new(anchored, elements, list_rows, list_rows * length)?
-            .with_pad(pad)
-            .with_small_read(0);
+            .with_pad(pad);
         for (start, end) in [(0, 1), (5, 6), (30, 34), (63, 64), (0, 64), (10, 50)] {
             let rows = start..end;
             let mask = Mask::new_true(usize::try_from(end - start)?);
             let (range, held) = index
-                .element_selection(&rows, &mask, 1.0, true)?
+                .element_selection(&rows, &mask, true)?
                 .expect("lists hold elements");
             let (likely, read) = index
-                .element_selection(&rows, &mask, 1.0, false)?
+                .element_selection(&rows, &mask, false)?
                 .expect("lists hold elements");
             assert!(held.all_true() && read.all_true());
             assert!(range.start <= likely.start && likely.end <= range.end);
@@ -426,26 +401,24 @@ mod tests {
         Ok(())
     }
 
-    /// One run of a heavy selection reads the rows it probably holds. A small selection, and
-    /// one of several runs, reads every row that can hold it.
+    /// One run of lists reads the rows it probably holds. Several runs read every row that can
+    /// hold them.
     #[test]
-    fn only_a_heavy_read_of_one_run_is_narrowed() -> VortexResult<()> {
+    fn only_one_run_is_narrowed() -> VortexResult<()> {
         let (list_rows, length) = (64u64, 3u64);
         let index = ElementIndex::try_new(vec![0], vec![0], list_rows, list_rows * length)?
             .with_pad(0);
         let rows = 0..list_rows;
         let one = Mask::from_slices(64, vec![(40, 42)]);
         let two = Mask::from_slices(64, vec![(5, 6), (40, 42)]);
-        // The same rows weigh more than a small read when each holds many values.
-        let (light, heavy) = (1.0, 1e6);
 
-        for (mask, weight, expected) in [
-            (&one, light, 0..list_rows * length),
-            (&one, heavy, 120..126),
-            (&two, heavy, 0..list_rows * length),
+        for (mask, exact, expected) in [
+            (&one, false, 120..126),
+            (&one, true, 0..list_rows * length),
+            (&two, false, 0..list_rows * length),
         ] {
             let (range, held) = index
-                .element_selection(&rows, mask, weight, false)?
+                .element_selection(&rows, mask, exact)?
                 .expect("lists hold elements");
             assert_eq!(range, expected);
             assert!(held.all_true());

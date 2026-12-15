@@ -165,7 +165,7 @@ impl Lists {
         let element_rows = self.offsets[lists] - self.offsets[0];
         let index = ElementIndex::try_new(anchored, elements, lists as u64, element_rows)?;
         let index = match pad {
-            Some(pad) => index.with_pad(pad).with_small_read(0),
+            Some(pad) => index.with_pad(pad),
             None => index,
         };
         // SAFETY: the slots are those of the plan `try_new` checked, and the index anchors
@@ -362,8 +362,8 @@ fn assert_selected(expected: &ArrayRef, mask: &Mask, arrays: Vec<ArrayRef>) -> V
     Ok(())
 }
 
-/// The selected lists come out whole and in order. Every element segment they need is read,
-/// and the offsets and validity are asked for before any element they alone can name.
+/// The selected lists come out whole and in order. Without an element index the offsets and
+/// validity are read first, then exactly the element segments they name.
 #[rstest]
 fn lists_read_the_elements_they_select(
     #[values(
@@ -394,9 +394,7 @@ fn lists_read_the_elements_they_select(
         .into_iter()
         .filter(|&segment| lists.is_element_segment(segment))
         .collect();
-    let exact = lists.element_segments_for(&mask);
-    assert!(exact.iter().all(|segment| elements_read.contains(segment)));
-    // The offsets and validity, then at most the elements a guess did not cover.
+    assert_eq!(elements_read, lists.element_segments_for(&mask));
     assert!(run.rounds.len() <= 2, "{:?}", run.rounds);
     assert_selected(&lists.array, &mask, run.arrays)
 }
@@ -432,6 +430,35 @@ fn indexed_lists_read_their_elements_with_their_offsets(
     if stride == 1 {
         assert_eq!(elements_read, exact);
     }
+    assert_selected(&lists.array, &mask, run.arrays)
+}
+
+/// A selection of under half the lists it spans reads its offsets first, then exactly the
+/// elements they name, whatever the index: most of what lies between the anchors around the
+/// selected lists is not theirs.
+#[rstest]
+fn a_scattered_selection_reads_its_offsets_first(
+    #[values(1, 4, 100)] stride: usize,
+) -> VortexResult<()> {
+    let store = Store::default();
+    let lists = lists(
+        &store,
+        &Lengths::Varied.get(LISTS),
+        None,
+        PType::U32,
+        0,
+        |total| integers(&store, total),
+    )?
+    .indexed(stride)?;
+    let mask = Mask::from_indices(LISTS, [1, LISTS - 2]);
+    let run = run(&store, &lists.plan, mask.clone(), false)?;
+    assert_eq!(run.rounds.len(), 2, "{:?}", run.rounds);
+    assert!(
+        run.rounds[0]
+            .iter()
+            .all(|&segment| !lists.is_element_segment(segment))
+    );
+    assert_eq!(run.rounds[1], lists.element_segments_for(&mask));
     assert_selected(&lists.array, &mask, run.arrays)
 }
 
@@ -585,12 +612,13 @@ fn decreasing_offsets_fail_the_scan() -> VortexResult<()> {
 }
 
 /// An inner list may finish without elements it asked for ahead of its offsets. The outer
-/// list has not read them ahead itself when its own guess was shorter, and must not be left
+/// list has not read them ahead itself when its own estimate was shorter, and must not be left
 /// waiting for them.
 ///
-/// The first two outer lists are long and the rest short, so the outer list guesses few inner
+/// Both levels are anchored only at their first list and read what a run probably holds. The
+/// first two outer lists are long and the rest short, so the outer list estimates few inner
 /// lists for them. The first inner lists are nearly empty and the rest long, so the inner list
-/// guesses many elements for the ten it is asked for and needs two. Everything else arrives
+/// estimates many elements for the ten it is asked for and needs two. Everything else arrives
 /// before the outer offsets do, so the inner list runs to its end in one step.
 #[test]
 fn a_nested_list_finishes_without_its_read_ahead() -> VortexResult<()> {
@@ -599,12 +627,14 @@ fn a_nested_list_finishes_without_its_read_ahead() -> VortexResult<()> {
     inner_lengths.extend([9; 10]);
     let inner = lists_in(&store, &inner_lengths, None, PType::U32, 0, 4, 0, |total| {
         integers_in(&store, total, 4)
-    })?;
+    })?
+    .indexed_with(100, Some(0))?;
     let mut outer_lengths = vec![5, 5];
     outer_lengths.extend([1; 10]);
     let outer = lists_in(&store, &outer_lengths, None, PType::U32, 0, 4, 0, |_| {
         Ok((inner.array.clone(), inner.plan.clone()))
-    })?;
+    })?
+    .indexed_with(100, Some(0))?;
     let mask = Mask::from_iter((0..outer_lengths.len()).map(|list| list < 2));
     let run = run_in_order(&store, &outer.plan, mask.clone(), |inflight| {
         inflight
@@ -612,21 +642,20 @@ fn a_nested_list_finishes_without_its_read_ahead() -> VortexResult<()> {
             .position(|read| !outer.offsets_segments.contains(&*read.segment_id))
             .unwrap_or(0)
     })?;
-    // The inner list's guess reached element segments its two elements are not in.
+    // The inner list's estimate reached element segments its two elements are not in.
     let elements_read = run
         .segments()
         .into_iter()
         .filter(|&segment| inner.is_element_segment(segment))
         .count();
-    assert!(elements_read < inner.element_segments.len());
+    assert!(elements_read > 1 && elements_read < inner.element_segments.len());
     assert_selected(&outer.array, &mask, run.arrays)
 }
 
 /// A list of lists comes out whole whatever the lengths at either level, the lists selected,
 /// the size of the element segments, whether either level has an element index, and the order
-/// the reads complete in. Without an index the inner lists read elements ahead of their offsets
-/// and may finish without some of them. With one at both levels, everything is asked for at
-/// once.
+/// the reads complete in. A level without an index reads its offsets first. With one at both
+/// levels, a selection of at least half the lists it spans asks for everything at once.
 #[vortex_hegel::test(test_cases = 200)]
 fn nested_lists_survive_any_shape_and_read_order(tc: TestCase) {
     let outer_lengths = tc.draw(
@@ -645,7 +674,7 @@ fn nested_lists_survive_any_shape_and_read_order(tc: TestCase) {
             .min_size(inner_count)
             .max_size(inner_count),
     );
-    // Lists read elements ahead only when most of their rows are selected.
+    // Lists read elements ahead only when at least half of the rows they span are selected.
     let selected = if tc.draw(gs::booleans()) {
         vec![true; outer_lengths.len()]
     } else {
@@ -701,7 +730,7 @@ fn nested_lists_survive_any_shape_and_read_order(tc: TestCase) {
         tc.draw(gs::integers::<usize>().max_value(inflight.len() - 1))
     })
     .unwrap();
-    if inner_stride.is_some() && outer_stride.is_some() && pad.is_none() {
+    if inner_stride.is_some() && outer_stride.is_some() && pad.is_none() && mask.all_true() {
         assert!(run.rounds.len() <= 1, "{:?}", run.rounds);
     }
     assert_selected(&outer.array, &mask, run.arrays).unwrap();
