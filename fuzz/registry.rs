@@ -57,10 +57,26 @@ type NewDType = fn(&mut Unstructured<'_>, usize) -> AResult<DType>;
 /// Given argument dtypes A..., return expression valid for R(A...) for some R
 type Rule = fn(&[DType]) -> Vec<Call>;
 
+/// A candidate function call with a target dtype for each argument.
+///
+/// The tree builder places the current expression in one matching position
+/// and fills the rest with existing expressions or literals.
 #[derive(Clone)]
 pub(crate) struct Call {
     pub(crate) function: ScalarFnRef,
     pub(crate) args: Vec<DType>,
+    /// Indices of literal-only arguments.
+    pub(crate) literal_args: &'static [usize],
+}
+
+impl Call {
+    /// Where an expression of `dtype` fits, ignoring nullability.
+    pub(crate) fn matching_arg_indices(&self, dtype: &DType) -> impl Iterator<Item = usize> {
+        self.args
+            .iter()
+            .positions(move |arg| dtype.eq_ignore_nullability(arg))
+            .filter(|index| !self.literal_args.contains(index))
+    }
 }
 
 #[derive(Default)]
@@ -183,6 +199,7 @@ fn over(pool: &[DType], keep: fn(&DType) -> bool, shape: Expression) -> Vec<Call
     let calls = pool.iter().filter(|dtype| keep(dtype)).map(|dtype| Call {
         function: function.clone(),
         args: vec![dtype.clone(); arity],
+        literal_args: &[],
     });
     calls.collect()
 }
@@ -191,6 +208,7 @@ fn call(shape: Expression, args: Vec<DType>) -> Call {
     Call {
         function: function(shape),
         args,
+        literal_args: &[],
     }
 }
 
