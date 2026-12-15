@@ -5,6 +5,7 @@ use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 use vortex_mask::MaskValuesRef;
+use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
@@ -26,7 +27,7 @@ use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::builtins::ArrayBuiltins;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::cast::Cast;
-use crate::scalar_fn::builtin::cast::cast_is_infallible_for_values;
+use crate::scalar_fn::builtin::cast::cast_is_infallible_with_validity;
 use crate::validity::Validity;
 
 /// Returns the rows of `array` that `codes` select.
@@ -95,29 +96,16 @@ pub(crate) fn select_codes(
     }
 }
 
-/// Returns whether the scalar function tree of `array` contains a fallible function.
+/// Returns whether a function that dictionary selection can push through might fail.
 pub fn has_fallible_scalar_fn(array: &ArrayRef) -> bool {
-    // TODO(connor): Revisit once #10748 introduces a general mechanism for row-independent
-    // wrappers sitting below `Dict`. Special-casing `Extension` here does not scale as more
-    // encodings (`Widen`, etc.) pull `Dict` above themselves; `select_codes` should use a
-    // generic child-pushdown hook instead of matching encodings one by one.
-    if let Some(ext) = array.as_opt::<Extension>() {
-        return has_fallible_scalar_fn(ext.storage_array());
-    }
-    let Some(scalar_fn) = array.as_opt::<ScalarFn>() else {
-        return false;
-    };
-
-    !is_infallible(&scalar_fn) || scalar_fn.iter_children().any(has_fallible_scalar_fn)
+    // Stop where `take_through_scalar_fns` delegates selection to the encoding.
+    !array.all_scalar_fns_through(ArrayRef::is::<Extension>, is_infallible)
 }
 
 /// Returns whether `array` or any nested child (including array-backed validity) contains a
 /// fallible scalar function.
 pub(in crate::arrays::dict) fn contains_fallible_scalar_fn(array: &ArrayRef) -> bool {
-    array
-        .as_opt::<ScalarFn>()
-        .is_some_and(|scalar_fn| !is_infallible(&scalar_fn))
-        || array.children_iter().any(contains_fallible_scalar_fn)
+    !array.all_scalar_fns(is_infallible)
 }
 
 /// Like the signature's `is_infallible`, but also accepts lossless casts.
@@ -132,49 +120,64 @@ fn is_infallible(array: &ArrayView<'_, ScalarFn>) -> bool {
     }
 
     let child = array.get_child(0);
-    let from = child.dtype();
-    let to = array.dtype();
-    let null_safe = to.is_nullable()
-        || !from.is_nullable()
-        || child
+    cast_is_infallible_with_validity(child.dtype(), array.dtype(), || {
+        child
             .validity()
-            .is_ok_and(|validity| validity.definitely_no_nulls());
-
-    null_safe && cast_is_infallible_for_values(from, to)
+            .is_ok_and(|validity| validity.definitely_no_nulls())
+    })
 }
 
 /// Applies the scalar functions of `array` to the rows of their inputs that `codes` select.
 fn take_through_scalar_fns(array: &ArrayRef, codes: &ArrayRef) -> VortexResult<ArrayRef> {
-    // TODO(connor): Revisit alongside `has_fallible_scalar_fn` once #10748 generalizes
-    // row-independent wrapper pushdown below `Dict`.
-    if let Some(ext) = array.as_opt::<Extension>() {
-        let taken_storage = take_through_scalar_fns(ext.storage_array(), codes)?;
-        return Ok(ExtensionArray::new(
-            ext.ext_dtype()
-                .with_nullability(taken_storage.dtype().nullability()),
-            taken_storage,
-        )
-        .into_array());
+    enum Step {
+        Visit,
+        Rebuild,
     }
 
-    let Some(scalar_fn) = array.as_opt::<ScalarFn>() else {
-        return array.take(codes.clone());
-    };
+    // Every child uses the same codes. Keep shared inputs shared in the selected tree.
+    // The root owns all inputs until the walk finishes, so their addresses stay unique.
+    let mut selected: HashMap<_, ArrayRef> = HashMap::new();
+    let mut stack = vec![(array, Step::Visit)];
 
-    let children = scalar_fn
-        .iter_children()
-        .map(|child| match child.as_opt::<Constant>() {
-            Some(constant) => {
-                Ok(ConstantArray::new(constant.scalar().clone(), codes.len()).into_array())
+    while let Some((input, step)) = stack.pop() {
+        let key = input.ptr_addr();
+        if selected.contains_key(&key) {
+            continue;
+        }
+
+        // TODO(connor): Generalize extension pushdown together with `has_fallible_scalar_fn`
+        // once #10748 provides a hook for row-independent wrappers.
+        if matches!(step, Step::Visit) && (input.is::<ScalarFn>() || input.is::<Extension>()) {
+            // Rebuild the wrapper after selecting its children in argument order.
+            stack.push((input, Step::Rebuild));
+            for child in input.slots().iter().rev().flatten() {
+                stack.push((child, Step::Visit));
             }
-            None => take_through_scalar_fns(child, codes),
-        })
-        .collect::<VortexResult<Vec<_>>>()?;
+            continue;
+        }
 
-    let selected =
-        ScalarFnArray::try_new_with_len(scalar_fn.scalar_fn().clone(), children, codes.len())?;
+        let output = if let Some(ext) = input.as_opt::<Extension>() {
+            let storage = selected[&ext.storage_array().ptr_addr()].clone();
+            let dtype = ext
+                .ext_dtype()
+                .with_nullability(storage.dtype().nullability());
+            ExtensionArray::new(dtype, storage).into_array()
+        } else if let Some(node) = input.as_opt::<ScalarFn>() {
+            let children = node
+                .iter_children()
+                .map(|child| selected[&child.ptr_addr()].clone());
+            ScalarFnArray::try_new_with_len(node.scalar_fn().clone(), children, codes.len())?
+                .into_array()
+        } else if let Some(constant) = input.as_opt::<Constant>() {
+            ConstantArray::new(constant.scalar().clone(), codes.len()).into_array()
+        } else {
+            input.take(codes.clone())?
+        };
 
-    Ok(selected.into_array())
+        selected.insert(key, output);
+    }
+
+    Ok(selected[&array.ptr_addr()].clone())
 }
 
 #[cfg(test)]
@@ -188,6 +191,9 @@ mod tests {
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
+    use super::contains_fallible_scalar_fn;
+    use super::has_fallible_scalar_fn;
+    use super::select_codes;
     use crate::ArrayRef;
     use crate::Canonical;
     use crate::IntoArray;
@@ -200,6 +206,7 @@ mod tests {
     use crate::arrays::ScalarFn;
     use crate::arrays::dict::DictArraySlotsExt;
     use crate::arrays::filter::FilterReduce;
+    use crate::arrays::scalar_fn::ScalarFnArrayExt;
     use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
@@ -209,6 +216,7 @@ mod tests {
     use crate::scalar::NumericOperator;
     use crate::scalar_fn::builtin::boolean::Boolean;
     use crate::scalar_fn::builtin::operators::BooleanOperator;
+    use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -277,6 +285,58 @@ mod tests {
         let selected = select(&division)?.optimize_ctx(&SESSION)?;
 
         assert_arrays_eq!(selected, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn selection_preserves_shared_fallible_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let cast = buffer![1000i32, 7]
+            .into_array()
+            .cast(DType::Primitive(PType::I8, Nullability::NonNullable))?;
+        let values = cast.numeric(cast.clone(), NumericOperator::Add)?;
+        let codes = buffer![1u8].into_array();
+        let dict = DictArray::try_new(codes.clone(), values)?;
+
+        let selected = select_codes(dict.as_view(), codes, None)?
+            .vortex_expect("non-nullable codes can select values during reduction");
+        let add = selected.as_::<ScalarFn>();
+        assert!(ArrayRef::ptr_eq(add.child_at(0), add.child_at(1)));
+
+        let mut visits = 0;
+        assert!(selected.all_scalar_fns(|_| {
+            visits += 1;
+            true
+        }));
+        assert_eq!(visits, 2);
+
+        assert_arrays_eq!(selected, PrimitiveArray::from_iter([14i8]), &mut ctx);
+
+        Ok(())
+    }
+
+    #[test]
+    fn selection_stops_at_a_nested_dictionary() -> VortexResult<()> {
+        let values = buffer![1000i32, 7]
+            .into_array()
+            .cast(DType::Primitive(PType::I8, Nullability::NonNullable))?;
+        let nested = DictArray::try_new(buffer![1u8].into_array(), values)?.into_array();
+
+        assert!(!has_fallible_scalar_fn(&nested));
+        assert!(contains_fallible_scalar_fn(&nested));
+
+        Ok(())
+    }
+
+    #[test]
+    fn lossless_cast_needs_proof_of_validity_to_drop_nullability() -> VortexResult<()> {
+        let target = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let valid = PrimitiveArray::new(buffer![7i32], Validity::AllValid).into_array();
+        let null = PrimitiveArray::new(buffer![7i32], Validity::AllInvalid).into_array();
+
+        assert!(!has_fallible_scalar_fn(&valid.cast(target.clone())?));
+        assert!(has_fallible_scalar_fn(&null.cast(target)?));
+
         Ok(())
     }
 

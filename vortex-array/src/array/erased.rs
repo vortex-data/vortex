@@ -179,6 +179,11 @@ impl ArrayRef {
     pub fn ptr_eq(this: &ArrayRef, other: &ArrayRef) -> bool {
         Arc::ptr_eq(&this.0, &other.0)
     }
+
+    /// Identifies a shared array while the traversal keeps its root alive.
+    pub(crate) fn ptr_addr(&self) -> *const () {
+        Arc::as_ptr(&self.0).cast()
+    }
 }
 
 impl Debug for ArrayRef {

@@ -15,6 +15,7 @@ use itertools::Itertools;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
+use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::dtype::DType;
 use crate::expr::display::DisplayTreeExpr;
@@ -388,6 +389,39 @@ impl BoundExpression {
     /// Return whether this node uses the given scalar-function vtable.
     pub fn is<V: ScalarFnVTable>(&self) -> bool {
         self.as_scalar().is_some_and(ScalarFnRef::is::<V>)
+    }
+
+    /// Returns whether this expression can be evaluated without value-dependent errors.
+    ///
+    /// Binding supplies the input dtype for each cast. This allows a lossless cast that preserves
+    /// nullability to pass even when the function signature alone cannot prove it.
+    pub fn is_infallible(&self) -> bool {
+        if self.children().is_empty() {
+            return self
+                .as_scalar()
+                .is_none_or(|f| f.signature().is_infallible());
+        }
+
+        let mut stack = vec![self];
+        let mut visited = HashSet::new();
+
+        while let Some(expr) = stack.pop() {
+            let Some(scalar_fn) = expr.as_scalar() else {
+                continue;
+            };
+
+            if !scalar_fn.is_infallible_for(|| expr.child(0).dtype()) {
+                return false;
+            }
+
+            // Different functions can share a child vector. Only the descent can be deduplicated.
+            let children = expr.children();
+            if !children.is_empty() && visited.insert(children.as_ptr()) {
+                stack.extend(children);
+            }
+        }
+
+        true
     }
 
     /// Return whether this expression tree contains a node using the given scalar-function vtable.

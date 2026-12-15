@@ -9,6 +9,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
+use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::ArrayRef;
 use crate::ArraySlots;
@@ -16,6 +17,7 @@ use crate::array::Array;
 use crate::array::ArrayData;
 use crate::array::ArrayDataRef;
 use crate::array::ArrayParts;
+use crate::array::ArrayView;
 use crate::array::TypedArrayRef;
 use crate::arrays::ScalarFn;
 use crate::dtype::DType;
@@ -91,6 +93,53 @@ pub trait ScalarFnArrayExt: TypedArrayRef<ScalarFn> {
     }
 }
 impl<T: TypedArrayRef<ScalarFn>> ScalarFnArrayExt for T {}
+
+impl ArrayRef {
+    /// Checks each distinct scalar function array once, including those in chunks and validity.
+    ///
+    /// The root keeps every child alive, so allocation addresses are unique throughout the walk.
+    pub(crate) fn all_scalar_fns(
+        &self,
+        predicate: impl FnMut(&ArrayView<'_, ScalarFn>) -> bool,
+    ) -> bool {
+        self.all_scalar_fns_through(|_| true, predicate)
+    }
+
+    /// Follows scalar arguments and the children of non-scalar arrays accepted by `descend`.
+    pub(crate) fn all_scalar_fns_through(
+        &self,
+        descend: impl Fn(&ArrayRef) -> bool,
+        mut predicate: impl FnMut(&ArrayView<'_, ScalarFn>) -> bool,
+    ) -> bool {
+        // Leaves can answer without allocating a traversal stack or a visited set.
+        if self.children_iter().next().is_none() {
+            return self
+                .as_opt::<ScalarFn>()
+                .is_none_or(|node| predicate(&node));
+        }
+
+        let mut stack = SmallVec::<[_; 8]>::from_slice(&[self]);
+        let mut visited = HashSet::new();
+
+        while let Some(array) = stack.pop() {
+            if array.is_shared() && !visited.insert(array.ptr_addr()) {
+                continue;
+            }
+
+            if let Some(node) = array.as_opt::<ScalarFn>() {
+                if !predicate(&node) {
+                    return false;
+                }
+            } else if !descend(array) {
+                continue;
+            }
+
+            stack.extend(array.children_iter());
+        }
+
+        true
+    }
+}
 
 impl Array<ScalarFn> {
     /// Create a new ScalarFnArray from a scalar function and its children.
