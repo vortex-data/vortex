@@ -72,11 +72,11 @@ pub(super) fn slice(
         end: slice_end,
     } = array.find_physical_range(range.clone(), ctx)?;
 
-    let single_run = slice_begin + 1 == slice_end;
-    if single_run && !array.dtype().is_nested() {
+    let is_single_run = slice_begin + 1 == slice_end;
+    if is_single_run && !array.dtype().is_nested() {
         let value = array.values().execute_scalar(slice_begin, ctx)?;
         Ok(ConstantArray::new(value, new_length).into_array())
-    } else if single_run && new_length == 1 {
+    } else if is_single_run && new_length == 1 {
         // Return the nested row directly to avoid materializing its elements as scalars.
         array.values().slice(slice_begin..slice_end)
     } else {
