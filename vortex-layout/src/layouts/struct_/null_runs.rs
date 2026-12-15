@@ -131,7 +131,11 @@ mod tests {
     use futures::stream;
     use vortex_array::IntoArray;
     use vortex_array::aggregate_fn::definedness::Definedness;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
@@ -163,6 +167,27 @@ mod tests {
             actual,
             [Definedness::new_true(2), masks, Definedness::new_true(2)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_null_struct_does_not_wait_for_lookahead() -> VortexResult<()> {
+        let list = Scalar::list(DType::Null, vec![], Nullability::NonNullable);
+        let batch = StructArray::try_from_iter_with_validity(
+            [("items", ConstantArray::new(list, 2).into_array())],
+            Validity::AllInvalid,
+        )?
+        .into_array();
+        let dtype = batch.dtype().clone();
+        let chunk = SequentialChunk::fully_defined(SequenceId::root().advance(), batch.clone());
+        let input = stream::iter([Ok(chunk)]).chain(stream::pending());
+        let input = SequentialStreamAdapter::new(dtype, input).sendable();
+        let output = coalesce_null_structs(input, &SESSION)
+            .try_next()
+            .now_or_never()
+            .expect("unsupported batches must pass through immediately")?
+            .expect("expected the first batch");
+        assert_eq!(output.array().len(), batch.len());
         Ok(())
     }
 
