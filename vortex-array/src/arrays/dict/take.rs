@@ -275,6 +275,9 @@ impl ExecuteParentKernel<Constant> for DictConstantCodesKernel {
             return Ok(None);
         }
         let value = match array.scalar().as_primitive().as_::<usize>() {
+            // The values' take kernel can gather nested rows without constructing a scalar
+            // for every element of the selected row.
+            Some(_) if parent.dtype().is_nested() => return Ok(None),
             Some(code) => match parent.values().execute_scalar(code, ctx) {
                 Ok(scalar) => scalar.cast(parent.dtype())?,
                 // Invalid extension values must not prevent storage access or structural
