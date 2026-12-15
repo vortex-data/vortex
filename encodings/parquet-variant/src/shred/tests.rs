@@ -137,6 +137,77 @@ fn infers_the_fields_of_one_type() -> VortexResult<()> {
 }
 
 #[test]
+fn infers_fully_typed_strings_without_rebuilding_the_dictionary() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"a":"longer than an inline view","nested":{"short":"x"}}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let nested = object(&[("short", utf8())]);
+    let storage = shred(
+        raw,
+        &object(&[("a", utf8()), ("nested", nested.clone())]),
+        &mut ctx,
+    )?;
+    // A valid unsorted dictionary can contain duplicates. Extending it to
+    // unshred these fields would renumber IDs. Inference needs only the views.
+    let dictionary = [1, 2, 0, 1, 2, b'x', b'x'];
+    assert_eq!(VariantMetadata::try_new(&dictionary)?.len(), 2);
+    let input = ParquetVariant::try_new(
+        storage.validity()?,
+        VarBinViewArray::from_iter_bin([dictionary]).into_array(),
+        None,
+        storage.as_::<ParquetVariant>().typed_value().cloned(),
+    )?
+    .into_array();
+    let policy = InferredShredding::default().with_max_fields(1);
+    assert_eq!(
+        policy.infer_schema(&input, &mut ctx)?,
+        Some(object(&[("nested", nested)]))
+    );
+    assert_eq!(
+        policy.with_max_depth(1).infer_schema(&input, &mut ctx)?,
+        Some(object(&[("a", utf8())]))
+    );
+    Ok(())
+}
+
+#[test]
+fn inference_combines_typed_and_residual_observations() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from(vec![
+        Some(r#"{"event":{"name":"a","code":"x"},"mixed":"text"}"#),
+        Some(r#"{"event":{"name":"b"},"mixed":7}"#),
+        None,
+        Some(r#"{"event":{"name":"c","code":"z"},"mixed":null}"#),
+        Some(r#"{"event":{"name":"d"}}"#),
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let event = object(&[("code", utf8()), ("name", utf8())]);
+    let schema = object(&[("event", event.clone()), ("mixed", utf8())]);
+    let other = object(&[("event", object(&[("name", utf8())]))]);
+    let sample = ChunkedArray::from_iter([
+        shred_into(raw.slice(0..3)?, schema)?,
+        shred_into(raw.slice(3..4)?, other.clone())?,
+        raw.slice(4..5)?,
+    ])
+    .into_array();
+    // code occurs once in a column and once in a residual, among four non-SQL-null rows.
+    let policy = InferredShredding::default().with_min_presence_percent(50);
+    assert_eq!(
+        policy.infer_schema(&sample, &mut ctx)?,
+        Some(object(&[("event", event)]))
+    );
+    assert_eq!(
+        policy
+            .with_min_presence_percent(51)
+            .infer_schema(&sample, &mut ctx)?,
+        Some(other)
+    );
+    Ok(())
+}
+
+#[test]
 fn infers_from_a_bounded_sample() -> VortexResult<()> {
     // Sampling only row 0 sees `commit.rev` as a string before row 1 introduces an integer.
     let policy = InferredShredding::default().with_max_sampled_rows(1);

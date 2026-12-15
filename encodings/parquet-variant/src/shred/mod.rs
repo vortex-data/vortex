@@ -42,7 +42,7 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
-use vortex_error::vortex_err;
+use vortex_mask::Mask;
 
 use crate::ParquetVariant;
 use crate::ParquetVariantArrayExt;
@@ -59,28 +59,19 @@ pub(crate) fn shred(
     let target = (!schema.is_variant())
         .then(|| shredding_type(schema))
         .transpose()?;
-    apply_shredding(input, target.as_ref(), ctx)
-}
-
-/// A missing target folds the entire typed tree into plain Parquet storage.
-fn apply_shredding(
-    input: ArrayRef,
-    target: Option<&DataType>,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
     let storage = if input.is::<ParquetVariant>() {
         input
     } else {
         prepare_variant_for_export_with_mode(input, None, PrepareMode::Unify, ctx)?
     };
     let array = storage.as_::<ParquetVariant>();
-    if let Some(DataType::Struct(fields)) = target
+    if let Some(DataType::Struct(fields)) = &target
         && let Some(result) = try_reshred_object(array, fields, ctx)?
     {
         return Ok(result);
     }
     let prepared = prepare_unshredding(array, None, ctx)?;
-    rewrite(prepared.as_view(), target, ctx)
+    rewrite(prepared.as_view(), target.as_ref(), ctx)
 }
 
 /// Fold any remaining typed values into the residual before shredding it.
@@ -93,7 +84,9 @@ fn rewrite(
         if target.is_none() {
             return Ok(array.array().clone());
         }
-        visit_rows(&array, ctx, |_, _| Ok(()))?;
+        // Arrow's shredder uses the panicking Variant::new on binary storage.
+        let valid = array.validity()?.execute_mask(array.len(), ctx)?;
+        visit_values(array.metadata(), array.value(), &valid, ctx, |_| Ok(()))?;
     }
     let mut rows = array.to_arrow(&ArrowExportOptions::default(), ctx)?;
     if array.typed_value().is_some() {
@@ -109,35 +102,33 @@ fn rewrite(
     )
 }
 
-/// Arrow's VariantArray::value and even try_value use the panicking Variant::new for
-/// binary storage. Validate the bytes before handing them to the Arrow shredder.
-fn visit_rows(
-    array: &ArrayView<'_, ParquetVariant>,
+/// Visit only present residuals. Fully typed fields need neither their
+/// metadata nor a binary value buffer. Return the rows visited so a partial
+/// object with both residual and typed fields is counted just once.
+fn visit_values(
+    metadata: &ArrayRef,
+    value: Option<&ArrayRef>,
+    valid: &Mask,
     ctx: &mut ExecutionCtx,
-    mut visit: impl FnMut(usize, PqVariant<'_, '_>) -> VortexResult<()>,
-) -> VortexResult<()> {
-    let value = array
-        .value()
-        .ok_or_else(|| vortex_err!("missing Variant value"))?;
-    let valid = array
-        .parquet_variant_validity()
-        .execute_mask(array.len(), ctx)?;
-    let present = value.validity()?.execute_mask(array.len(), ctx)?;
-    let metadata = array.metadata().clone().execute::<VarBinViewArray>(ctx)?;
+    mut visit: impl FnMut(PqVariant<'_, '_>) -> VortexResult<()>,
+) -> VortexResult<Mask> {
+    let Some(value) = value else {
+        return Ok(Mask::new_false(valid.len()));
+    };
+    let present = valid & &value.validity()?.execute_mask(valid.len(), ctx)?;
+    if present.all_false() {
+        return Ok(present);
+    }
+    let metadata = metadata.clone().execute::<VarBinViewArray>(ctx)?;
     let values = value.clone().execute::<VarBinViewArray>(ctx)?;
     let metadata = metadata.resolved_views();
     let values = values.resolved_views();
-    for (row, (valid, present)) in valid.iter().zip(present.iter()).enumerate() {
-        if valid {
-            let value = if present {
-                PqVariant::try_new(metadata.bytes(row), values.bytes(row))?
-            } else {
-                PqVariant::Null
-            };
-            visit(row, value)?;
+    for (row, present) in present.iter().enumerate() {
+        if present {
+            visit(PqVariant::try_new(metadata.bytes(row), values.bytes(row))?)?;
         }
     }
-    Ok(())
+    Ok(present)
 }
 
 /// Converts a Vortex schema into the Arrow type accepted by the Parquet shredder.
