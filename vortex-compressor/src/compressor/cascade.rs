@@ -559,7 +559,6 @@ impl CascadingCompressor {
                     }
 
                     // The child data changed: select again and keep the smaller result.
-                    plan.mark_child_replanned();
                     let replayed_subtree = plan.take_subtree(compress_ctx.cascade_history());
                     let selected = self.select_and_compress(
                         &eligible_schemes,
@@ -570,6 +569,7 @@ impl CascadingCompressor {
                         exec_ctx,
                     )?;
                     if selected.ratio(before_nbytes) > replayed_ratio {
+                        plan.mark_child_replanned();
                         return Ok(selected);
                     }
 

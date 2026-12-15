@@ -59,7 +59,9 @@ impl Default for PlanReuseOptions {
 /// [`PlanReuseOptions`].
 ///
 /// Use one `PlanReuse` for each stream of chunks with the same dtype and similar data, for
-/// example the chunks of one column. It is safe to share between threads.
+/// example the chunks of one column. It is safe to share between threads. Within a wave
+/// each scheme sees the same immutable snapshot. The last explicit state update in stream
+/// order wins at each position, unless a replacement invalidates the snapshot.
 #[derive(Debug)]
 pub struct PlanReuse {
     /// The limits for a plan.
@@ -103,22 +105,11 @@ enum PlanUpdate {
         /// The achieved compression ratio for the newly selected plan.
         ratio: f64,
     },
-    /// Keep the cached plan after it won a comparison with `ratio`.
-    Keep {
-        /// The existing cached plan that won the comparison.
+    /// A successful replay may update scheme state independently of a ratio comparison.
+    Replay {
         expected: Arc<CompressionPlan>,
-        /// Updated plan when a child position was replanned during replay.
-        plan: Option<CompressionPlan>,
-        /// The refreshed baseline compression ratio.
-        ratio: f64,
-    },
-    /// Persist a replanned child subtree onto the cached plan without changing root baseline or
-    /// replay count.
-    UpdatePlan {
-        /// The existing cached plan this replay was based on.
-        expected: Arc<CompressionPlan>,
-        /// The updated plan with replanned child decisions.
-        plan: CompressionPlan,
+        recorded: RecordedPlan,
+        ratio: Option<f64>,
     },
 }
 
@@ -183,6 +174,9 @@ impl PlanReuseWave {
         if let (Some(entry), Some(snapshot)) = (cached.as_mut(), &self.snapshot) {
             entry.replays = snapshot.replays;
         }
+        // State writes can copy the plan. Check against the original snapshot until
+        // a replacement invalidates the remaining replays in this wave.
+        let mut base = cached.as_ref().map(|entry| Arc::clone(&entry.plan));
         for chunk in chunks {
             let PlanReuseMode::Detached { update, .. } = chunk.state.into_inner() else {
                 continue;
@@ -190,6 +184,7 @@ impl PlanReuseWave {
             match update {
                 Some(PlanUpdate::Replace { plan, ratio }) => {
                     if matches!(plan.root_decision(), Some(Decision::Scheme(_))) {
+                        base = None;
                         let replays = cached.as_ref().map_or(0, |entry| entry.replays);
                         *cached = Some(CachedPlan {
                             plan: Arc::new(plan),
@@ -198,25 +193,21 @@ impl PlanReuseWave {
                         });
                     }
                 }
-                Some(PlanUpdate::Keep {
+                Some(PlanUpdate::Replay {
                     expected,
-                    plan,
+                    recorded,
                     ratio,
                 }) => {
                     if let Some(entry) = cached.as_mut()
-                        && Arc::ptr_eq(&entry.plan, &expected)
+                        && base.as_ref().is_some_and(|plan| Arc::ptr_eq(plan, &expected))
                     {
-                        if let Some(plan) = plan {
-                            entry.plan = Arc::new(plan);
+                        if recorded.child_replanned {
+                            base = None;
                         }
-                        entry.ratio = ratio;
-                    }
-                }
-                Some(PlanUpdate::UpdatePlan { expected, plan }) => {
-                    if let Some(entry) = cached.as_mut()
-                        && Arc::ptr_eq(&entry.plan, &expected)
-                    {
-                        entry.plan = Arc::new(plan);
+                        CompressionPlan::commit_replay(&mut entry.plan, recorded);
+                        if let Some(ratio) = ratio {
+                            entry.ratio = ratio;
+                        }
                     }
                 }
                 None => {}
@@ -318,53 +309,35 @@ impl PlanReuse {
         }
     }
 
-    /// Keeps the cached plan after it won a comparison with `ratio`, applying `updated_plan` if
-    /// any child position was replanned.
+    /// Publish the winning replay. Only a comparison refreshes the root ratio and counter.
     fn keep(
         &self,
         expected: &Arc<CompressionPlan>,
-        updated_plan: Option<CompressionPlan>,
-        ratio: f64,
+        recorded: RecordedPlan,
+        ratio: Option<f64>,
     ) {
-        let mut state = self.state.lock();
-        match &mut *state {
-            PlanReuseMode::Shared(cached) => {
-                if let Some(entry) = cached.as_mut()
-                    && Arc::ptr_eq(&entry.plan, expected)
-                {
-                    if let Some(plan) = updated_plan {
-                        entry.plan = Arc::new(plan);
-                    }
-                    entry.ratio = ratio;
-                    entry.replays = 0;
-                }
-            }
-            PlanReuseMode::Detached { update, .. } => {
-                *update = Some(PlanUpdate::Keep {
-                    expected: Arc::clone(expected),
-                    plan: updated_plan,
-                    ratio,
-                });
-            }
+        if ratio.is_none() && !recorded.child_replanned && !recorded.plan.has_state_updates() {
+            return;
         }
-    }
 
-    /// Updates the cached plan in place when a child position was replanned while the root replay
-    /// was accepted, preserving the root baseline ratio and replay counter.
-    fn update_plan(&self, expected: &Arc<CompressionPlan>, plan: CompressionPlan) {
         let mut state = self.state.lock();
         match &mut *state {
             PlanReuseMode::Shared(cached) => {
                 if let Some(entry) = cached.as_mut()
                     && Arc::ptr_eq(&entry.plan, expected)
                 {
-                    entry.plan = Arc::new(plan);
+                    CompressionPlan::commit_replay(&mut entry.plan, recorded);
+                    if let Some(ratio) = ratio {
+                        entry.ratio = ratio;
+                        entry.replays = 0;
+                    }
                 }
             }
             PlanReuseMode::Detached { update, .. } => {
-                *update = Some(PlanUpdate::UpdatePlan {
+                *update = Some(PlanUpdate::Replay {
                     expected: Arc::clone(expected),
-                    plan,
+                    recorded,
+                    ratio,
                 });
             }
         }
@@ -433,8 +406,8 @@ impl CascadingCompressor {
         }
 
         if !always_challenge && reuse.accepts(replayed_ratio, &cached) {
-            if recorded.child_replanned && matches!(root_decision, Some(Decision::Scheme(_))) {
-                reuse.update_plan(&cached.plan, recorded.plan);
+            if matches!(root_decision, Some(Decision::Scheme(_))) {
+                reuse.keep(&cached.plan, recorded, None);
             }
             return Ok(replayed);
         }
@@ -447,11 +420,7 @@ impl CascadingCompressor {
         }
 
         if matches!(root_decision, Some(Decision::Scheme(_))) {
-            reuse.keep(
-                &cached.plan,
-                recorded.child_replanned.then_some(recorded.plan),
-                replayed_ratio,
-            );
+            reuse.keep(&cached.plan, recorded, Some(replayed_ratio));
         }
         Ok(replayed)
     }

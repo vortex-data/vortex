@@ -28,7 +28,6 @@ use crate::Child;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
-use crate::SchemeExt;
 
 /// FSST (Fast Static Symbol Table) compression.
 ///
@@ -82,13 +81,12 @@ impl Scheme for FSSTScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let array = data.array();
-        let fsst = if let Some(trained) = compress_ctx.replay_state(self.id()) {
-            fsst_compress(array, trained, exec_ctx)?
+        let (fsst, trained) = if let Some(previous) = compress_ctx.previous_state() {
+            (fsst_compress(array, previous, exec_ctx)?, None)
         } else {
             let trained = fsst_train_compressor(array, exec_ctx)?;
             let fsst = fsst_compress(array, &trained, exec_ctx)?;
-            compress_ctx.record_plan_state(self.id(), trained);
-            fsst
+            (fsst, compress_ctx.is_recording().then_some(trained))
         };
 
         let uncompressed_lengths = fsst
@@ -108,7 +106,7 @@ impl Scheme for FSSTScheme {
         let dtype = fsst.dtype().clone();
         let codes_bytes = codes.bytes().clone();
         let codes_dtype = codes.dtype().clone();
-        Ok(Encoded::new(
+        let encoded = Encoded::new(
             vec![
                 Child::new(self, 0, uncompressed_lengths.into_array()),
                 Child::new(self, 1, codes_offsets.into_array()),
@@ -133,6 +131,10 @@ impl Scheme for FSSTScheme {
                 .into_array())
             },
         )
-        .with_validity(codes.validity()?))
+        .with_validity(codes.validity()?);
+        Ok(match trained {
+            Some(trained) => encoded.with_state(trained),
+            None => encoded,
+        })
     }
 }

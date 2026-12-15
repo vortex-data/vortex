@@ -51,6 +51,40 @@ pub(crate) struct CompressionPlan {
 }
 
 impl CompressionPlan {
+    /// An unchanged replay with no explicit state writes needs no cache update.
+    pub(super) fn has_state_updates(&self) -> bool {
+        self.decisions
+            .values()
+            .any(|node| !node.inherited && matches!(node.decision, Decision::Scheme(_)))
+    }
+
+    /// Publish only explicit writes. Chunks in one wave read the same snapshot, so an
+    /// inherited value may have been superseded by an earlier chunk in stream order.
+    pub(super) fn commit_replay(cached: &mut Arc<Self>, recorded: RecordedPlan) {
+        let mut plan = recorded.plan;
+        if recorded.child_replanned {
+            for (path, node) in &mut plan.decisions {
+                if node.inherited
+                    && let Some(previous) = cached.decisions.get(path)
+                {
+                    node.state = previous.state.clone();
+                }
+            }
+            *cached = Arc::new(plan);
+            return;
+        }
+
+        // State-only updates preserve every ratio baseline and untouched subtree.
+        for (path, node) in plan.decisions {
+            if !node.inherited
+                && matches!(node.decision, Decision::Scheme(_))
+                && let Some(previous) = Arc::make_mut(cached).decisions.get_mut(&path)
+            {
+                previous.state = node.state;
+            }
+        }
+    }
+
     /// Returns the decision at the root position, if any.
     pub(crate) fn root_decision(&self) -> Option<Decision> {
         self.decision(&[])
