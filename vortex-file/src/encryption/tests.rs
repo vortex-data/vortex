@@ -428,7 +428,11 @@ async fn none_algorithm_fails() -> VortexResult<()> {
 #[tokio::test]
 async fn requires_decryption() -> VortexResult<()> {
     let bytes = write(Some(FileEncryption::new(footer_key()))).await?;
-    expect_err(open(bytes, None), "no FileDecryption");
+    expect_err(open(bytes.clone(), None), "no FileDecryption");
+    expect_err(
+        SESSION.open_options().open_read(bytes).await,
+        "no FileDecryption",
+    );
     Ok(())
 }
 
@@ -436,7 +440,15 @@ async fn requires_decryption() -> VortexResult<()> {
 async fn rejects_wrong_key() -> VortexResult<()> {
     let bytes = write(Some(FileEncryption::new(footer_key()))).await?;
     let wrong = FileDecryption::new(Arc::new(EncryptionKey::from([0; 32])));
-    expect_err(open(bytes, Some(wrong)), "Failed to decrypt");
+    expect_err(open(bytes.clone(), Some(wrong.clone())), "Failed to decrypt");
+    expect_err(
+        SESSION
+            .open_options()
+            .with_decryption(wrong)
+            .open_read(bytes)
+            .await,
+        "Failed to decrypt",
+    );
     Ok(())
 }
 
