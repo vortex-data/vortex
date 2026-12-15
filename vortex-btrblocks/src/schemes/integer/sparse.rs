@@ -36,6 +36,7 @@ use crate::Encoded;
 use crate::GenerateStatsOptions;
 use crate::Scheme;
 use crate::SchemeExt;
+use crate::schemes::float::ALPScheme;
 use crate::schemes::patches::encode_patched_constant;
 
 /// Sparse encoding for single-value-dominated arrays.
@@ -324,9 +325,11 @@ impl Scheme for CudaSparseScheme {
         SparseScheme.descendant_exclusions()
     }
 
-    /// Dictionary children: values=0, codes=1.
     fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
         vec![
+            // Prefer ALP on just the patches over decoding a dense integer array before ALP.
+            AncestorExclusion::direct_parent(ALPScheme.id(), ChildSelection::One(0)),
+            // Dictionary children: values=0, codes=1.
             AncestorExclusion::direct_parent(StringDictScheme.id(), ChildSelection::One(1)),
             AncestorExclusion::direct_parent(DecimalDictScheme.id(), ChildSelection::One(1)),
         ]

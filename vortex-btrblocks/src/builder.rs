@@ -401,6 +401,7 @@ mod tests {
     use vortex_fastlanes::for_v1_id;
     use vortex_fsst::FSST;
     use vortex_sparse::Sparse;
+    use vortex_sparse::SparseExt;
 
     use super::*;
     use crate::CompressionSession;
@@ -773,6 +774,29 @@ mod tests {
         let has = |id: SchemeId| cuda.allowed_schemes().iter().any(|s| s.id() == id);
         assert!(has(string::StringDictScheme.id()));
         assert!(!has(binary::BinaryDictScheme.id()));
+    }
+
+    #[test]
+    fn test_cuda_applies_alp_to_sparse_patches() -> VortexResult<()> {
+        let input = PrimitiveArray::from_option_iter(
+            (0..16_384u32).map(|row| (row % 20 == 0).then(|| f64::from(row % 10_000) / 100.0)),
+        )
+        .into_array();
+        let compressor = BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(&float::ALPScheme)
+            .with_new_scheme(&integer::SparseScheme)
+            .with_new_scheme(&float::NullDominatedSparseScheme)
+            .with_new_scheme(&integer::BITPACKING_V1)
+            .only_cuda_compatible()
+            .build();
+        let mut ctx = SESSION.create_execution_ctx();
+        let compressed = compressor.compress(&input, &mut ctx)?;
+        let sparse = compressed
+            .as_opt::<Sparse>()
+            .expect("expected sparse prices");
+        assert!(sparse.patches().values().is::<vortex_alp::ALP>());
+        assert_arrays_eq!(compressed, input, &mut ctx);
+        Ok(())
     }
 
     #[test]
