@@ -26,6 +26,7 @@ import dev.vortex.spark.io.HadoopWritable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -56,6 +57,39 @@ final class VortexOutputWriterTest {
 
     @TempDir
     Path tempDir;
+
+    @Test
+    void batchBytesMatchesExportedNestedVectors() {
+        StructType nested = new StructType()
+                .add("name", DataTypes.StringType, true)
+                .add("price", DataTypes.createDecimalType(9, 2), true)
+                .add("tags", DataTypes.createArrayType(DataTypes.StringType, true), true)
+                .add("counts", DataTypes.createMapType(DataTypes.StringType, DataTypes.LongType), true);
+        StructType schema = new StructType().add("nested", nested, true);
+        try (BufferAllocator allocator = new RootAllocator();
+                VectorSchemaRoot root = VectorSchemaRoot.create(SparkToArrowSchema.convert(schema), allocator)) {
+            root.allocateNew();
+            FieldVector vector = root.getVector(0);
+            ArrowFieldWriter<?> writer = ArrowFieldWriter.create(vector, nested);
+            VortexOutputWriter output = writer("nested-summary.vortex", schema, Map.of());
+            for (int i = 0; i < 11; i++) {
+                UTF8String value = UTF8String.fromString("value-" + i);
+                GenericInternalRow row = new GenericInternalRow(new Object[] {
+                    i % 3 == 1 ? null : value,
+                    org.apache.spark.sql.types.Decimal.apply(new java.math.BigDecimal("12.34")),
+                    new GenericArrayData(new Object[] {value, null}),
+                    new ArrayBasedMapData(
+                            new GenericArrayData(new Object[] {value}), new GenericArrayData(new long[] {i}))
+                });
+                GenericInternalRow input = new GenericInternalRow(new Object[] {i < 9 ? row : null});
+                writer.write(input, 0);
+                output.write(input);
+            }
+            root.setRowCount(11);
+            output.close();
+            assertEquals(vector.getBufferSize(), output.summary().orElseThrow().peakBatchBytes());
+        }
+    }
 
     @Test
     void anUnsetBatchSizeFallsBackToTheDefault() {
@@ -144,6 +178,8 @@ final class VortexOutputWriterTest {
         } finally {
             writer.close();
         }
+        assertEquals(2, writer.summary().orElseThrow().batchCount());
+        assertTrue(writer.summary().orElseThrow().peakBatchBytes() >= large.length());
         assertEquals(
                 List.of(
                         "0\t{\"s\":\"small\"}",
@@ -329,6 +365,38 @@ final class VortexOutputWriterTest {
         assertTrue(assertThrows(IllegalArgumentException.class, () -> new VortexOutputWriterFactory(schema, options))
                 .getMessage()
                 .contains("vortex.write.compact"));
+    }
+
+    @Test
+    void closeSummarizesTheFile() throws IOException {
+        StructType schema =
+                new StructType().add("id", DataTypes.LongType, false).add("s", DataTypes.StringType, true);
+        VortexOutputWriter writer = writer("summary.vortex", schema, Map.of("vortex.write.batch.size", "100"));
+        assertTrue(writer.summary().isEmpty());
+        int rows = 250;
+        for (long i = 0; i < rows; i++) {
+            writer.write(new GenericInternalRow(new Object[] {i, UTF8String.fromString("row-" + i)}));
+        }
+        writer.close();
+
+        VortexOutputWriteSummary summary = writer.summary().orElseThrow();
+        assertEquals(rows, summary.rowCount());
+        assertEquals(Files.size(tempDir.resolve("summary.vortex")), summary.fileSize());
+        assertEquals(3, summary.batchCount());
+        assertTrue(summary.peakBatchBytes() > 0, summary.toString());
+        assertTrue(summary.peakBufferedBytes() >= 0, summary.toString());
+        assertEquals(2, summary.fileSummary().columnStatistics().size());
+    }
+
+    @Test
+    void aFailedWriteLeavesNoSummary() {
+        StructType schema = new StructType().add("s", DataTypes.StringType, true);
+        VortexOutputWriter writer = writer("no-summary.vortex", schema, Map.of());
+        // A java.lang.String is not a UTF8String.
+        assertThrows(ClassCastException.class, () -> writer.write(new GenericInternalRow(new Object[] {"a"})));
+        writer.close();
+
+        assertTrue(writer.summary().isEmpty());
     }
 
     /**

@@ -177,6 +177,11 @@ field, or of the buffers holding a list or map's elements, that field starts the
 again, so one batch of outlier values does not inflate every later one. After a batch that reaches
 `vortex.write.batch.bytes`, every column starts the next batch small.
 
+After a successful close, `VortexOutputWriter.summary()` reports the file size, row count,
+column statistics, batch count, largest Arrow batch and peak buffered bytes observed after
+writes. The batch size in the summary counts the Arrow data in use. The flush threshold
+counts allocated capacity, which can be larger.
+
 ## Spark SQL
 
 Vortex works as a native file format on Spark 3.5 and 4.x:
