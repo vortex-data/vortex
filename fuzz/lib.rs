@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-#![expect(clippy::use_debug)]
-
 use std::str::FromStr;
 
 use tracing::level_filters::LevelFilter;
