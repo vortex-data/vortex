@@ -16,6 +16,7 @@ use vortex::array::arrays::bool::BoolDataParts;
 use vortex::array::arrays::primitive::PrimitiveDataParts;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::match_each_unsigned_integer_ptype;
+use vortex::array::patches::Patches;
 use vortex::array::validity::Validity;
 use vortex::dtype::DType;
 use vortex::dtype::NativePType;
@@ -40,7 +41,7 @@ use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
 use crate::executor::execute_validity_cuda;
 
-/// CUDA decoder for primitive sparse arrays.
+/// CUDA decoder for primitive sparse arrays and their sparse validity masks.
 #[derive(Debug)]
 pub(crate) struct SparseExecutor;
 
@@ -55,11 +56,11 @@ impl CudaExecute for SparseExecutor {
         let array = array
             .try_downcast::<Sparse>()
             .map_err(|_| vortex_err!("Expected SparseArray"))?;
+        if array.dtype() == &Validity::DTYPE {
+            return decode_sparse_mask(array, ctx).await.map(Canonical::Bool);
+        }
         let DType::Primitive(ptype, _) = array.dtype() else {
-            vortex_bail!(
-                "CUDA decodes primitive sparse arrays, got {}",
-                array.dtype()
-            );
+            vortex_bail!("Unsupported CUDA sparse dtype: {}", array.dtype());
         };
         let ptype = *ptype;
         // Floats decode as unsigned integers of the same width.
@@ -113,13 +114,6 @@ where
     }
 
     let num_patches = patches.num_patches();
-    let indices = patches
-        .indices()
-        .clone()
-        .execute_cuda(ctx)
-        .await?
-        .into_primitive();
-    let index_ptype = indices.ptype();
     let PrimitiveDataParts {
         buffer: values_buffer,
         validity: values_validity,
@@ -131,7 +125,6 @@ where
         .await?
         .into_primitive()
         .into_data_parts();
-    let values_validity = execute_validity_cuda(values_validity, num_patches, ctx).await?;
 
     // A validity bitmap is only needed when some rows are null and others aren't.
     let fill_valid = fill.is_some();
@@ -141,80 +134,21 @@ where
             (fill_valid, &values_validity),
             (true, Validity::NonNullable | Validity::AllValid) | (false, Validity::AllInvalid)
         );
-    let bitmap_bytes = len.div_ceil(8);
-    let mut bitmap = match (needs_bitmap, fill_valid) {
-        (false, _) => None,
-        (true, false) => {
-            let mut bitmap = ctx
-                .device_alloc::<u8>(bitmap_bytes.next_multiple_of(CUDF_VALIDITY_BUFFER_PADDING))?;
-            ctx.stream()
-                .memset_zeros(&mut bitmap)
-                .map_err(|e| vortex_err!("Failed to zero the sparse validity: {e}"))?;
-            Some(bitmap)
-        }
-        (true, true) => {
-            let mut bitmap = ctx.stream().device_alloc_bitmap(bitmap_bytes)?;
-            let init_function = ctx.load_function_with_suffixes("sparse", &["fill", "u8"])?;
-            let bitmap_bytes_u64 = bitmap_bytes as u64;
-            ctx.launch_kernel(&init_function, bitmap_bytes, |args| {
-                args.arg(&mut bitmap).arg(&u8::MAX).arg(&bitmap_bytes_u64);
-            })?;
-            Some(bitmap)
-        }
-    };
-
-    let values_validity_bits = match values_validity {
-        Validity::Array(validity) => {
-            let BoolDataParts { bits, meta } = validity
-                .try_downcast::<Bool>()
-                .map_err(|array| {
-                    vortex_err!("expected boolean validity, got {}", array.encoding_id())
-                })?
-                .into_data()
-                .into_parts(num_patches);
-            Some((bits, meta.offset() as u64))
-        }
-        _ => None,
-    };
-
-    if num_patches > 0 {
-        let device_indices = ctx.ensure_on_device(indices.into_data_parts().buffer)?;
-        let device_values = ctx.ensure_on_device(values_buffer)?;
-        let stream = ctx.stream().clone();
-        let mut guards = CudaReadGuards::new();
-        let values_validity_ptr = match &values_validity_bits {
-            Some((bits, _)) => guards.track_read(bits, &stream)?,
-            None => 0,
-        };
-        let scatter = Scatter {
-            num_patches,
-            offset: patches.offset() as u64,
-            len: len as u64,
-            values_validity_ptr,
-            values_validity_offset: values_validity_bits
-                .as_ref()
-                .map_or(0, |(_, offset)| *offset),
-            fill_valid: u8::from(fill_valid),
-        };
-        let launch_result = match_each_unsigned_integer_ptype!(index_ptype, |I| {
-            scatter.launch::<U, I>(
-                &device_values,
-                &device_indices,
-                &mut output,
-                bitmap.as_mut(),
-                ctx,
-            )
-        });
-        guards.finish_after(launch_result, "sparse patch validity")?;
-    }
+    let mut bitmap = needs_bitmap
+        .then(|| filled_bitmap(len, fill_valid, ctx))
+        .transpose()?;
+    scatter(
+        &patches,
+        Some((values_buffer, &mut output)),
+        bitmap.as_mut(),
+        values_validity,
+        fill_valid,
+        ctx,
+    )
+    .await?;
 
     let validity = if let Some(bitmap) = bitmap {
-        let bits = BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new_with_zeroed_tail(
-            bitmap,
-            bitmap_bytes,
-        )?))
-        .slice(0..bitmap_bytes);
-        Validity::Array(BoolArray::new_handle(bits, 0, len, Validity::NonNullable).into_array())
+        Validity::Array(into_bool(bitmap, len)?.into_array())
     } else if !nullable {
         Validity::NonNullable
     } else if fill_valid {
@@ -230,6 +164,122 @@ where
     )))
 }
 
+/// Parents can retain `Sparse::validity()` independently of the decoded primitive buffer.
+async fn decode_sparse_mask(
+    array: SparseArray,
+    ctx: &mut CudaExecutionCtx,
+) -> VortexResult<BoolArray> {
+    let fill = array
+        .data()
+        .fill_scalar()
+        .as_bool()
+        .value()
+        .ok_or_else(|| vortex_err!("Sparse validity fill must be non-null"))?;
+    let patches = array.patches();
+    let mut bitmap = filled_bitmap(array.len(), fill, ctx)?;
+    let bits = match patches.values().as_constant() {
+        Some(value) if value.as_bool().value() == Some(fill) => {
+            return into_bool(bitmap, array.len());
+        }
+        // Uniform patches opposite to the fill need no input bitmap.
+        Some(_) if fill => Validity::AllInvalid,
+        Some(_) => Validity::AllValid,
+        None => Validity::Array(patches.values().clone()),
+    };
+    scatter::<u8>(&patches, None, Some(&mut bitmap), bits, fill, ctx).await?;
+    into_bool(bitmap, array.len())
+}
+
+fn filled_bitmap(
+    len: usize,
+    fill: bool,
+    ctx: &mut CudaExecutionCtx,
+) -> VortexResult<CudaSlice<u8>> {
+    let bytes = len.div_ceil(8);
+    if fill {
+        let mut bitmap = ctx.stream().device_alloc_bitmap(bytes)?;
+        let function = ctx.load_function_with_suffixes("sparse", &["fill", "u8"])?;
+        let bytes_u64 = bytes as u64;
+        ctx.launch_kernel(&function, bytes, |args| {
+            args.arg(&mut bitmap).arg(&u8::MAX).arg(&bytes_u64);
+        })?;
+        Ok(bitmap)
+    } else {
+        let mut bitmap =
+            ctx.device_alloc::<u8>(bytes.next_multiple_of(CUDF_VALIDITY_BUFFER_PADDING))?;
+        ctx.stream()
+            .memset_zeros(&mut bitmap)
+            .map_err(|e| vortex_err!("Failed to zero the sparse bitmap: {e}"))?;
+        Ok(bitmap)
+    }
+}
+
+fn into_bool(bitmap: CudaSlice<u8>, len: usize) -> VortexResult<BoolArray> {
+    let bytes = len.div_ceil(8);
+    let device = CudaDeviceBuffer::new_with_zeroed_tail(bitmap, bytes)?;
+    let bits = BufferHandle::new_device(Arc::new(device)).slice(0..bytes);
+    Ok(BoolArray::new_handle(bits, 0, len, Validity::NonNullable))
+}
+
+async fn scatter<U: NativePType + DeviceRepr>(
+    patches: &Patches,
+    primitive: Option<(BufferHandle, &mut CudaSlice<U>)>,
+    bitmap: Option<&mut CudaSlice<u8>>,
+    values_validity: Validity,
+    fill_valid: bool,
+    ctx: &mut CudaExecutionCtx,
+) -> VortexResult<()> {
+    let num_patches = patches.num_patches();
+    if num_patches == 0 {
+        return Ok(());
+    }
+    let indices = patches
+        .indices()
+        .clone()
+        .execute_cuda(ctx)
+        .await?
+        .into_primitive();
+    let index_ptype = indices.ptype();
+    let values_validity_bits =
+        match execute_validity_cuda(values_validity, num_patches, ctx).await? {
+            Validity::Array(validity) => {
+                let BoolDataParts { bits, meta } = validity
+                    .try_downcast::<Bool>()
+                    .map_err(|array| {
+                        vortex_err!("expected boolean validity, got {}", array.encoding_id())
+                    })?
+                    .into_data()
+                    .into_parts(num_patches);
+                Some((bits, meta.offset() as u64))
+            }
+            _ => None,
+        };
+
+    let device_indices = ctx.ensure_on_device(indices.into_data_parts().buffer)?;
+    let primitive = match primitive {
+        Some((values, output)) => Some((ctx.ensure_on_device(values)?, output)),
+        None => None,
+    };
+    let stream = ctx.stream().clone();
+    let mut guards = CudaReadGuards::new();
+    let (values_validity_ptr, values_validity_offset) = match &values_validity_bits {
+        Some((bits, offset)) => (guards.track_read(bits, &stream)?, *offset),
+        None => (NULL_POINTER, 0),
+    };
+    let scatter = Scatter {
+        num_patches,
+        offset: patches.offset() as u64,
+        len: patches.array_len() as u64,
+        values_validity_ptr,
+        values_validity_offset,
+        fill_valid: u8::from(fill_valid),
+    };
+    let launch_result = match_each_unsigned_integer_ptype!(index_ptype, |I| {
+        scatter.launch::<U, I>(primitive, &device_indices, bitmap, ctx)
+    });
+    guards.finish_after(launch_result, "sparse patch validity")
+}
+
 const NULL_POINTER: u64 = 0;
 
 /// The scalar arguments of the scatter kernel.
@@ -243,12 +293,10 @@ struct Scatter {
 }
 
 impl Scatter {
-    /// Launches the scatter of `values` into `output` for patch indices of type `I`.
     fn launch<U, I>(
         &self,
-        values: &BufferHandle,
+        primitive: Option<(BufferHandle, &mut CudaSlice<U>)>,
         indices: &BufferHandle,
-        output: &mut CudaSlice<U>,
         bitmap: Option<&mut CudaSlice<u8>>,
         ctx: &mut CudaExecutionCtx,
     ) -> VortexResult<()>
@@ -260,13 +308,16 @@ impl Scatter {
             "sparse",
             &["scatter", &U::PTYPE.to_string(), &I::PTYPE.to_string()],
         )?;
-        let values = values.cuda_view::<U>()?;
+        let (values, output) = primitive.unzip();
+        let values = values.as_ref().map(|v| v.cuda_view::<U>()).transpose()?;
         let indices = indices.cuda_view::<I>()?;
         let num_patches = self.num_patches as u64;
         ctx.launch_kernel(&function, self.num_patches, |args| {
-            args.arg(output)
-                .arg(&values)
-                .arg(&indices)
+            match (output, &values) {
+                (Some(output), Some(values)) => args.arg(output).arg(values),
+                _ => args.arg(&NULL_POINTER).arg(&NULL_POINTER),
+            };
+            args.arg(&indices)
                 .arg(&num_patches)
                 .arg(&self.offset)
                 .arg(&self.len);

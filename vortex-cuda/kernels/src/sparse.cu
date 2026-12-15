@@ -13,9 +13,9 @@ __device__ void sparse_fill(ValueT *const output, ValueT fill, uint64_t len) {
     }
 }
 
-/// Writes each patch inside `[offset, offset + len)` to its row. With a `validity` bitmap, flips
-/// the row's bit when the patch's validity differs from the fill's; a null `values_validity` means
-/// every patch differs.
+/// Writes each patch inside `[offset, offset + len)` to its row. For a standalone validity mask,
+/// `output` and `values` are null and only the bitmap is scattered. A null `values_validity`
+/// with a non-null `validity` means every patch differs from the fill.
 template <typename ValueT, typename IndexT>
 __device__ void sparse_scatter(ValueT *const output,
                                const ValueT *const values,
@@ -35,7 +35,9 @@ __device__ void sparse_scatter(ValueT *const output,
             continue;
         }
         const uint64_t row = index - offset;
-        output[row] = values[patch];
+        if (output != nullptr) {
+            output[row] = values[patch];
+        }
         if (validity == nullptr) {
             continue;
         }
