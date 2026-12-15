@@ -54,13 +54,35 @@ const MAX_ELEMENTS: usize = 3;
 
 /// Given entropy and remaining nesting depth, generate a dtype
 type NewDType = fn(&mut Unstructured<'_>, usize) -> AResult<DType>;
-/// Given argument dtypes A..., return expression valid for R(A...) for some R
+
+/// A rule proposes calls from the pool of dtypes available to the tree builder.
 type Rule = fn(&[DType]) -> Vec<Call>;
 
+/// A candidate call specifies a scalar function and the target dtype of each argument.
+///
+/// A column and a literal can have the same dtype. In `fill_null(x, fill)`, both arguments have
+/// the same base dtype, but `fill` must be a scalar. Setting [`Self::literal_indices`] to `&[1]`
+/// leaves only `x` available for the current expression.
 #[derive(Clone)]
 pub(crate) struct Call {
     pub(crate) function: ScalarFnRef,
     pub(crate) args: Vec<DType>,
+    /// The tree builder **must** generate literals at these zero-based indices into [`Self::args`].
+    /// At other positions, it can reuse an expression or generate a literal.
+    pub(crate) literal_indices: &'static [usize],
+}
+
+impl Call {
+    /// Returns the positions that can accept the current expression, ignoring dtype nullability.
+    ///
+    /// Each step grows the tree by wrapping the current expression. If every matching position
+    /// requires a literal, the tree builder must skip this call.
+    pub(crate) fn matching_arg_indices(&self, dtype: &DType) -> impl Iterator<Item = usize> {
+        self.args
+            .iter()
+            .positions(move |arg| dtype.eq_ignore_nullability(arg))
+            .filter(|index| !self.literal_indices.contains(index))
+    }
 }
 
 #[derive(Default)]
@@ -183,6 +205,7 @@ fn over(pool: &[DType], keep: fn(&DType) -> bool, shape: Expression) -> Vec<Call
     let calls = pool.iter().filter(|dtype| keep(dtype)).map(|dtype| Call {
         function: function.clone(),
         args: vec![dtype.clone(); arity],
+        literal_indices: &[],
     });
     calls.collect()
 }
@@ -191,6 +214,7 @@ fn call(shape: Expression, args: Vec<DType>) -> Call {
     Call {
         function: function(shape),
         args,
+        literal_indices: &[],
     }
 }
 
