@@ -23,6 +23,18 @@ use crate::Encoded;
 use crate::EncodedChildren;
 use crate::Scheme;
 
+// Decoding another array for a small set of exceptions costs more than the bytes saved.
+// Repeated exceptions still benefit from a single constant value.
+const MIN_PATCH_VALUE_BYTES: u64 = 16 * 1024;
+
+fn is_constant(values: &ArrayRef, ctx: &mut ExecutionCtx) -> bool {
+    vortex_aggregates::compute_stat(values, Stat::IsConstant, ctx)
+        .ok()
+        .flatten()
+        .and_then(|value| value.as_bool().value())
+        .unwrap_or_default()
+}
+
 /// Compresses the given patches by downscaling integers and checking for constant values.
 pub fn compress_patches(patches: Patches, ctx: &mut ExecutionCtx) -> VortexResult<Patches> {
     // Downscale the patch indices.
@@ -35,12 +47,7 @@ pub fn compress_patches(patches: Patches, ctx: &mut ExecutionCtx) -> VortexResul
 
     // Check if the values are constant.
     let values = patches.values();
-    let is_constant = vortex_aggregates::compute_stat(values, Stat::IsConstant, ctx)
-        .ok()
-        .flatten()
-        .and_then(|value| value.as_bool().value())
-        .unwrap_or_default();
-    let values = if is_constant {
+    let values = if is_constant(values, ctx) {
         ConstantArray::new(values.execute_scalar(0, ctx)?, values.len()).into_array()
     } else {
         values.clone()
@@ -88,7 +95,7 @@ impl PatchChildren {
 /// Patches a scheme stores with its encoding.
 ///
 /// Patches inside the encoding hold the few values it cannot represent, so they are kept as they
-/// are. The values of a [`Patched`] array around the encoding cascade like any other child. Its
+/// are. Large or constant [`Patched`] value arrays cascade like any other child. Their
 /// positions, at most two bytes each, are kept: every lookup searches them, which needs them
 /// decoded.
 pub(crate) enum KeptPatches {
@@ -108,7 +115,10 @@ pub(crate) enum KeptPatches {
     /// Patches in a [`Patched`] array that wraps the encoding, which schemes select when the
     /// session's editions allow the Patched IDs. The array holds a placeholder for the encoding
     /// until it is built.
-    Patched(ArrayRef),
+    Patched {
+        array: ArrayRef,
+        compress_values: bool,
+    },
 }
 
 impl KeptPatches {
@@ -117,7 +127,7 @@ impl KeptPatches {
     /// The patches go in a [`Patched`] array around the encoding when `patched` is set, and inside
     /// the encoding otherwise. `array` is the input that `patches` patch.
     ///
-    /// A [`Patched`] array registers its values at `index` to be compressed, and keeps its
+    /// A [`Patched`] array registers its values at `index`, and keeps its
     /// positions at `index + 1` and chunk offsets at `index + 2`. Patches inside the encoding are
     /// kept, as [`interior`](Self::interior) describes.
     ///
@@ -138,14 +148,24 @@ impl KeptPatches {
 
         if patched {
             let patched = Patched::from_array_and_patches(array.clone(), &patches, ctx)?;
-            let children = PatchChildren {
-                compress: vec![Child::new(scheme, index, patched.patch_values().clone())],
-                keep: vec![
-                    Child::new(scheme, index + 1, patched.patch_indices().clone()),
-                    Child::new(scheme, index + 2, patched.lane_offsets().clone()),
-                ],
+            let values = patched.patch_values();
+            let compress_values =
+                values.nbytes() >= MIN_PATCH_VALUE_BYTES || is_constant(values, ctx);
+            let mut children = PatchChildren::keep(vec![
+                Child::new(scheme, index + 1, patched.patch_indices().clone()),
+                Child::new(scheme, index + 2, patched.lane_offsets().clone()),
+            ]);
+            let child = Child::new(scheme, index, values.clone());
+            if compress_values {
+                children.compress.push(child);
+            } else {
+                children.keep.push(child);
+            }
+            let patches = Self::Patched {
+                array: patched.into_array(),
+                compress_values,
             };
-            return Ok((Self::Patched(patched.into_array()), children));
+            return Ok((patches, children));
         }
 
         let (patches, keep) = Self::interior(scheme, index, Some(patches), ctx)?;
@@ -234,10 +254,17 @@ impl KeptPatches {
                 };
                 build(Some(patches))
             }
-            Self::Patched(patched) => {
+            Self::Patched {
+                array,
+                compress_values,
+            } => {
                 let inner = build(None)?;
-                let [patch_values] = children.compressed()?;
                 let [patch_indices, lane_offsets] = children.kept()?;
+                let [patch_values] = if compress_values {
+                    children.compressed()?
+                } else {
+                    children.kept()?
+                };
                 let slots = PatchedSlots {
                     inner,
                     lane_offsets,
@@ -249,7 +276,7 @@ impl KeptPatches {
                 // where the patches override it, so the patched values are unchanged; the array
                 // has no statistics yet. The compressed values are the same as the slot they
                 // replace, and the positions were kept as they were.
-                unsafe { patched.with_slots(slots) }
+                unsafe { array.with_slots(slots) }
             }
         }
     }
