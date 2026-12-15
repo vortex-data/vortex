@@ -288,12 +288,10 @@ impl BinnedData {
         &self.raw_bits
     }
 
-    #[inline]
-    pub(crate) fn is_on_host(&self) -> bool {
-        self.raw_lane_offsets.is_on_host() && self.raw_bits.is_on_host()
-    }
-
     /// Checks that the offsets and residual bytes cover the blocks of a view.
+    ///
+    /// Only the buffer lengths are checked here. The lane offsets are checked per block as each
+    /// one is decoded, against the residual bits its bin IDs need.
     pub fn validate_buffers(&self, len: usize) -> VortexResult<()> {
         if len == 0 || self.max_ebits() == 0 {
             vortex_ensure!(
@@ -323,24 +321,6 @@ impl BinnedData {
                 self.raw_bits.len() >= 16,
                 "BinnedArray raw_bits must include 16B trailing slack"
             );
-            if self.is_on_host() {
-                let offs_bytes = self.raw_lane_offsets.as_host().as_ref();
-                let max_valid_end = self.raw_bits.len() - 16;
-                let mut prev = 0usize;
-                for idx in 0..expected_bytes / 4 {
-                    let o = u32::from_le_bytes([
-                        offs_bytes[idx * 4],
-                        offs_bytes[idx * 4 + 1],
-                        offs_bytes[idx * 4 + 2],
-                        offs_bytes[idx * 4 + 3],
-                    ]) as usize;
-                    vortex_ensure!(
-                        o >= prev && o <= max_valid_end,
-                        "BinnedArray raw_lane_offsets[{idx}]={o} out of bounds (prev={prev}, max={max_valid_end})"
-                    );
-                    prev = o;
-                }
-            }
         }
         Ok(())
     }

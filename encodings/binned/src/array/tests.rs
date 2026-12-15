@@ -5,6 +5,9 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
@@ -52,7 +55,11 @@ fn check_residual_lane_lengths_and_padding() -> VortexResult<()> {
         .execute::<PrimitiveArray>(&mut ctx)
         .unwrap_err();
     assert!(truncated.to_string().contains("Truncated residual lane 0"));
-    assert!(build(2, 20).is_err());
+    let unpadded = build(2, 20)?
+        .into_array()
+        .execute::<PrimitiveArray>(&mut ctx)
+        .unwrap_err();
+    assert!(unpadded.to_string().contains("Missing residual padding"));
     Ok(())
 }
 
@@ -167,23 +174,71 @@ fn read_explicit_and_implicit_bins() -> VortexResult<()> {
 }
 
 #[test]
-fn validate_residual_layout() {
-    let validate = |offsets: [u32; 5], bytes: usize| {
+fn validate_residual_layout() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    let build = |offsets: [u32; 5], bytes: usize| {
         let offsets: Vec<_> = offsets.into_iter().flat_map(u32::to_le_bytes).collect();
-        BinnedData::try_new_pow2(
+        let data = BinnedData::try_new_pow2(
             0,
             8,
             2,
             BufferHandle::new_host(ByteBuffer::from(offsets)),
             BufferHandle::new_host(ByteBuffer::from(vec![0u8; bytes])),
+        )?;
+        let ids = PrimitiveArray::from_iter([0u8; 8]);
+        Binned::try_new(
+            ids.dtype().clone(),
+            8,
+            data,
+            ids.into_array(),
+            Validity::NonNullable,
         )
-        .unwrap()
-        .validate_buffers(8)
+    };
+    let decode = |offsets, bytes, ctx: &mut _| {
+        build(offsets, bytes)?
+            .into_array()
+            .execute::<PrimitiveArray>(ctx)
     };
 
     // One block, four lanes and 16 bytes of trailing padding.
-    assert!(validate([0, 1, 2, 3, 4], 20).is_ok());
-    assert!(validate([0, 0, 0, 0, 0], 15).is_err());
-    assert!(validate([0, 2, 1, 3, 4], 20).is_err());
-    assert!(validate([0, 1, 2, 3, 5], 20).is_err());
+    decode([0, 1, 2, 3, 4], 20, &mut ctx)?;
+    // Residual bytes too short for the padding are rejected when the array is built.
+    assert!(build([0, 0, 0, 0, 0], 15).is_err());
+    // Offsets are checked as their block is decoded.
+    assert!(decode([0, 2, 1, 3, 4], 20, &mut ctx).is_err());
+    assert!(decode([0, 1, 2, 3, 5], 20, &mut ctx).is_err());
+    Ok(())
+}
+
+#[test]
+fn scalar_reads_decode_one_block() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    let empty = || BufferHandle::new_host(ByteBuffer::empty());
+    // Block size 2 splits the three rows over two blocks.
+    let data = BinnedData::try_new(
+        0,
+        2,
+        0,
+        vec![12, 33].into(),
+        vec![0, 0].into(),
+        empty(),
+        empty(),
+    )?;
+    let ids = PrimitiveArray::from_iter([1u8, 0, 1]);
+    let array = Binned::try_new(
+        DType::Primitive(PType::U8, Nullability::Nullable),
+        3,
+        data,
+        ids.into_array(),
+        Validity::from_iter([true, false, true]),
+    )?
+    .into_array();
+    let expected = PrimitiveArray::from_option_iter([Some(33u8), None, Some(33)]).into_array();
+    for index in 0..3 {
+        assert_eq!(
+            array.execute_scalar(index, &mut ctx)?,
+            expected.execute_scalar(index, &mut ctx)?
+        );
+    }
+    Ok(())
 }
