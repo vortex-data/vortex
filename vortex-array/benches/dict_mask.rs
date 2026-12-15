@@ -62,6 +62,7 @@ fn filter_mask(len: usize, fraction_masked: f64, rng: &mut StdRng) -> Mask {
     (0.01, 0.01),
 ])]
 fn bench_dict_mask(bencher: Bencher, (fraction_valid, fraction_masked): (f64, f64)) {
+    let mut ctx = SESSION.create_execution_ctx();
     let mut rng = StdRng::seed_from_u64(0);
 
     // Sized to keep CodSpeed simulation under 1ms per benchmark.
@@ -75,7 +76,9 @@ fn bench_dict_mask(bencher: Bencher, (fraction_valid, fraction_masked): (f64, f6
     }))
     .into_array();
     let values = PrimitiveArray::from_option_iter([None, Some(42i32)]).into_array();
-    let array = DictArray::try_new(codes, values).unwrap().into_array();
+    let array = DictArray::try_new(codes, values, &mut ctx)
+        .unwrap()
+        .into_array();
     let filter_mask = filter_mask(len, fraction_masked, &mut rng);
     mark_optimized(&array, &SESSION).unwrap();
 

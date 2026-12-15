@@ -77,11 +77,12 @@ fn nullable_primitive(len: usize) -> ArrayRef {
 }
 
 fn dict_over_nullable_values() -> ArrayRef {
+    let mut ctx = SESSION.create_execution_ctx();
     let codes = (0..LEN)
         .map(|i| u16::try_from((i * 7919) % VALUES).vortex_expect("codes fit u16"))
         .collect::<Buffer<u16>>()
         .into_array();
-    DictArray::try_new(codes, nullable_primitive(VALUES))
+    DictArray::try_new(codes, nullable_primitive(VALUES), &mut ctx)
         .vortex_expect("dict fixture")
         .into_array()
 }

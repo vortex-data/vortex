@@ -214,16 +214,16 @@ mod tests {
 
     #[test]
     fn normalize_slice_of_dict_returns_dict() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let codes = PrimitiveArray::from_iter(vec![0u32, 1, 0, 1, 2]).into_array();
         let values = PrimitiveArray::from_iter(vec![10i32, 20, 30]).into_array();
-        let dict = DictArray::try_new(codes, values)?.into_array();
+        let dict = DictArray::try_new(codes, values, &mut ctx)?.into_array();
 
         // Slice the dict array to get a SliceArray wrapping a DictArray.
         let sliced = SliceArray::new(dict, 1..4).into_array();
         assert_eq!(sliced.encoding_id(), Slice.id());
 
         let allowed = HashSet::from_iter([Dict.id(), Primitive.id()]);
-        let mut ctx = SESSION.create_execution_ctx();
 
         let normalized = sliced.normalize(&mut NormalizeOptions {
             allowed: &allowed,

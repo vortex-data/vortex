@@ -14,6 +14,7 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::DictArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::dtype::DType;
@@ -27,6 +28,7 @@ use vortex_array::stats::Stat;
 use vortex_array::stats::StatsProvider;
 use vortex_array::stats::StatsProviderExt;
 use vortex_array::validity::Validity;
+use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
@@ -224,5 +226,27 @@ fn resolve_aggregate_fn_without_registered_aggregates() -> VortexResult<()> {
     let aggregate_fn =
         crate::resolve_aggregate_fn(Stat::Min.aggregate_fn_id(), &options, &session)?;
     assert_eq!(aggregate_fn, crate::stat_aggregate_fn(Stat::Min));
+    Ok(())
+}
+
+#[test]
+fn dict_construction_checks_codes_through_min_stat() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = buffer![10u32, 20].into_array();
+
+    let codes = PrimitiveArray::new(
+        buffer![1i16, -4, 0],
+        Validity::from_iter([true, false, true]),
+    )
+    .into_array();
+    DictArray::try_new(codes.clone(), values.clone(), &mut ctx)?;
+    assert_eq!(
+        codes.statistics().get_as::<i16>(Stat::Min),
+        Precision::Exact(0)
+    );
+
+    let negative = buffer![1i16, -4].into_array();
+    let err = DictArray::try_new(negative, values, &mut ctx).unwrap_err();
+    assert!(err.to_string().contains("negative"), "{err}");
     Ok(())
 }

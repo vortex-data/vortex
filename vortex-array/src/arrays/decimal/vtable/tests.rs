@@ -202,13 +202,14 @@ fn checked_constructor_reports_first_invalid_valid_row(
 
 #[test]
 fn checked_constructor_honors_encoded_validity() -> VortexResult<()> {
+    let mut ctx = VortexSession::empty().create_execution_ctx();
     let dtype = DecimalDType::new(2, 1);
     // Dictionary codes select false for the out-of-precision payloads at both ends.
     let validity = DictArray::try_new(
         buffer![0u8, 1, 1, 0].into_array(),
         BoolArray::from_iter([false, true]).into_array(),
+        &mut ctx,
     )?;
-    let mut ctx = VortexSession::empty().create_execution_ctx();
     let array = DecimalArray::try_new(
         buffer![100i8, -99, 99, -100],
         dtype,

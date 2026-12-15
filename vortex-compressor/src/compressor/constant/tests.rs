@@ -445,15 +445,15 @@ fn encoded_storage_constant_detection(
     #[case] values: ArrayRef,
     #[case] constant: bool,
 ) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let codes = PrimitiveArray::from_iter((0..100u32).map(|i| i % 3)).into_array();
-    let storage = DictArray::try_new(codes, values)?.into_array();
+    let storage = DictArray::try_new(codes, values, &mut ctx)?.into_array();
     let array = if storage.dtype().is_float() {
         let dtype = ExtDType::<FloatExtension>::try_new(0, storage.dtype().nullability())?;
         ExtensionArray::new(dtype.erased(), storage).into_array()
     } else {
         storage
     };
-    let mut ctx = SESSION.create_execution_ctx();
 
     assert_eq!(
         is_constant_for_compression(&array, true, &mut ctx)?,

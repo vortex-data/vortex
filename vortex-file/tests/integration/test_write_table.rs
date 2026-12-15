@@ -145,7 +145,7 @@ async fn test_dict_listview_validity_roundtrip() {
     )
     .into_array();
 
-    let dict = DictArray::new(codes, listview).into_array();
+    let dict = DictArray::new(codes, listview, &mut ctx).into_array();
 
     let data = StructArray::from_fields(&[("col", dict)])
         .expect("from_fields")

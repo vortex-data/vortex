@@ -1177,6 +1177,7 @@ mod tests {
             "dict" => DictArray::try_new(
                 buffer![0u32, 1, 1, 2, 2, 3].into_array(),
                 buffer![0u64, 1, 2, 3].into_array(),
+                &mut ctx,
             )?
             .into_array(),
             "runend" => RunEnd::try_new(

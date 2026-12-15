@@ -142,7 +142,7 @@ mod tests {
             2,
         )?;
         let codes = ConstantArray::new(Scalar::primitive(1u64, Nullable), 5);
-        let dict = DictArray::try_new(codes.into_array(), values.into_array())?;
+        let dict = DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx)?;
         let sliced = dict.slice(1..3)?.optimize_ctx(&ctx)?;
         let selected = sliced.as_::<Dict>();
         assert_eq!(
@@ -167,6 +167,7 @@ mod tests {
         let dict = DictArray::new(
             ConstantArray::new(1u8, 5).into_array(),
             buffer![10i32, 20, 30].into_array(),
+            &mut ctx,
         );
         let sliced = dict.slice(1..4)?;
         let expected = PrimitiveArray::from_iter([20i32, 20, 20]).into_array();
@@ -180,6 +181,7 @@ mod tests {
         let dict = DictArray::new(
             ConstantArray::new(Scalar::primitive(1u8, Nullable), 5).into_array(),
             buffer![10i32, 20, 30].into_array(),
+            &mut ctx,
         );
         let sliced = dict.slice(1..4)?;
         let expected = PrimitiveArray::from_option_iter([Some(20i32), Some(20), Some(20)]);
@@ -193,6 +195,7 @@ mod tests {
         let dict = DictArray::new(
             ConstantArray::new(Scalar::null(DType::Primitive(PType::U8, Nullable)), 5).into_array(),
             buffer![10i32, 20, 30].into_array(),
+            &mut ctx,
         );
         let sliced = dict.slice(1..4)?;
         let expected =

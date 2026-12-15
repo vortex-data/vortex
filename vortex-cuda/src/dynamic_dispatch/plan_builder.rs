@@ -1455,7 +1455,7 @@ mod tests {
             ),
         ] {
             let values = PrimitiveArray::from_iter(0..len).into_array();
-            let dict = DictArray::try_new(codes, values)?.into_array();
+            let dict = DictArray::try_new(codes, values, &mut ctx)?.into_array();
             let DispatchPlan::Fused(plan) =
                 DispatchPlan::new(&dict, CudaDispatchMode::DynDispatchOnly)?
             else {
@@ -1484,7 +1484,7 @@ mod tests {
         let bp = BitPacked::encode(&values, 4, &mut ctx)?.into_array();
         let sliced = SliceArray::new(bp, slice_start..slice_start + slice_len).into_array();
         let codes = PrimitiveArray::from_iter(0..slice_len as u32).into_array();
-        let dict = DictArray::try_new(codes, sliced)?.into_array();
+        let dict = DictArray::try_new(codes, sliced, &mut ctx)?.into_array();
 
         let DispatchPlan::Fused(plan) =
             DispatchPlan::new(&dict, CudaDispatchMode::DynDispatchOnly)?
@@ -1568,14 +1568,14 @@ mod tests {
         let codes = PrimitiveArray::from_iter([0u16, 1, 2, 3]).into_array();
 
         let unshifted = SliceArray::new(values_bp.clone(), 0..10_800).into_array();
-        let dict_unshifted = DictArray::try_new(codes.clone(), unshifted)?.into_array();
+        let dict_unshifted = DictArray::try_new(codes.clone(), unshifted, &mut ctx)?.into_array();
         assert!(matches!(
             DispatchPlan::new(&dict_unshifted, CudaDispatchMode::DynDispatchOnly)?,
             DispatchPlan::Fused(_)
         ));
 
         let shifted = SliceArray::new(values_bp, 500..11_300).into_array();
-        let dict_shifted = DictArray::try_new(codes, shifted)?.into_array();
+        let dict_shifted = DictArray::try_new(codes, shifted, &mut ctx)?.into_array();
         assert!(matches!(
             DispatchPlan::new(&dict_shifted, CudaDispatchMode::DynDispatchOnly)?,
             DispatchPlan::Unfused

@@ -37,6 +37,7 @@ fn main() {
     4096,    // Larger dictionary
 ])]
 fn bench_many_codes_few_values(bencher: Bencher, num_values: i32) {
+    let mut ctx = SESSION.create_execution_ctx();
     let mut rng = StdRng::seed_from_u64(0);
 
     let num_codes = 65_536;
@@ -51,7 +52,7 @@ fn bench_many_codes_few_values(bencher: Bencher, num_values: i32) {
     )
     .into_array();
 
-    let array = DictArray::try_new(codes, values).unwrap();
+    let array = DictArray::try_new(codes, values, &mut ctx).unwrap();
     mark_optimized(array.as_array(), &SESSION).unwrap();
 
     bencher
@@ -68,6 +69,7 @@ fn bench_many_codes_few_values(bencher: Bencher, num_values: i32) {
     0.9,    // 90% valid codes
 ])]
 fn bench_many_nulls(bencher: Bencher, fraction_valid: f64) {
+    let mut ctx = SESSION.create_execution_ctx();
     let mut rng = StdRng::seed_from_u64(0);
 
     // Sized to keep CodSpeed simulation under 1ms per benchmark.
@@ -85,7 +87,7 @@ fn bench_many_nulls(bencher: Bencher, fraction_valid: f64) {
     }))
     .into_array();
 
-    let array = DictArray::try_new(codes, values).unwrap();
+    let array = DictArray::try_new(codes, values, &mut ctx).unwrap();
     mark_optimized(array.as_array(), &SESSION).unwrap();
 
     bencher
@@ -101,6 +103,7 @@ fn bench_many_nulls(bencher: Bencher, fraction_valid: f64) {
     0.5,    // 50% of values referenced
 ])]
 fn bench_sparse_coverage(bencher: Bencher, fraction_coverage: f64) {
+    let mut ctx = SESSION.create_execution_ctx();
     let mut rng = StdRng::seed_from_u64(0);
 
     let num_codes = 65_536;
@@ -120,7 +123,7 @@ fn bench_sparse_coverage(bencher: Bencher, fraction_coverage: f64) {
     )
     .into_array();
 
-    let array = DictArray::try_new(codes, values).unwrap();
+    let array = DictArray::try_new(codes, values, &mut ctx).unwrap();
     mark_optimized(array.as_array(), &SESSION).unwrap();
 
     bencher

@@ -344,7 +344,7 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let codes = PrimitiveArray::from_iter([0u32, 1, 0, 2]).into_array();
         let values = PrimitiveArray::from_option_iter([Some(7i64), None, Some(9)]).into_array();
-        let array = DictArray::try_new(codes, values)?.into_array();
+        let array = DictArray::try_new(codes, values, &mut ctx)?.into_array();
         let expected = [Some(7i64), None, Some(7), Some(9)];
         let mut once = array.probe();
         let mut repeated = array.repeated_probe();
@@ -366,7 +366,7 @@ mod tests {
         let codes = PrimitiveArray::from_option_iter([Some(0u32), None, Some(1), Some(2), None])
             .into_array();
         let values = PrimitiveArray::from_option_iter([Some(7i64), None, Some(9)]).into_array();
-        let array = DictArray::try_new(codes, values)?.into_array();
+        let array = DictArray::try_new(codes, values, &mut ctx)?.into_array();
         let expected = [Some(7i64), None, None, Some(9), None];
         for (array, expected) in [
             (array.clone(), &expected[..]),

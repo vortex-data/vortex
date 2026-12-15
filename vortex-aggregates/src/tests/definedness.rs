@@ -265,6 +265,7 @@ fn definedness_matches_mask() -> VortexResult<()> {
         DictArray::new(
             buffer![0u32, 1, 0, 2, 2, 1].into_array(),
             buffer![7i32, -2, 4].into_array(),
+            &mut ctx,
         )
         .into_array(),
     ];
@@ -698,6 +699,7 @@ fn definedness_keeps_encoding_kernels() -> VortexResult<()> {
     let batch = DictArray::try_new(
         buffer![0u32, 1, 0].into_array(),
         buffer![7i32, 9].into_array(),
+        &mut ctx,
     )?
     .into_array();
     let mut acc = Sum

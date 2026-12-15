@@ -129,6 +129,7 @@ impl Case {
                     )
                     .into_array(),
                     VarBinViewArray::from_iter_str(STRINGS).into_array(),
+                    ctx,
                 )
                 .unwrap()
                 .into_array();
@@ -167,6 +168,7 @@ impl Case {
                     Self::DictionarySparseCodes => DictArray::try_new(
                         sparse,
                         VarBinViewArray::from_iter_str(STRINGS).into_array(),
+                        ctx,
                     )
                     .unwrap()
                     .into_array(),

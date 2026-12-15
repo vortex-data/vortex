@@ -37,9 +37,10 @@ fn decimal_widen() -> ArrayRef {
 
 /// An integer `Widen` that is the values of a `Dict`, as a lazy take leaves it.
 fn widen_below_dict() -> ArrayRef {
+    let mut ctx = SESSION.create_execution_ctx();
     let values = widen(buffer![1i8, 2], PType::I64).into_array();
 
-    DictArray::try_new(buffer![1u8, 0].into_array(), values)
+    DictArray::try_new(buffer![1u8, 0].into_array(), values, &mut ctx)
         .vortex_expect("the fixture codes index the values")
         .into_array()
 }

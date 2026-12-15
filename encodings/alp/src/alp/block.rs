@@ -227,13 +227,14 @@ block_op 0 copy {}->{} scratch0 -> output",
     #[case::primitive_table(false)]
     #[case::nullable_table(true)]
     fn dictionary_source_preserves_nullability(#[case] nullable: bool) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let table = if nullable {
             PrimitiveArray::from_option_iter([Some(125i64), None, Some(875)])
         } else {
             PrimitiveArray::from_iter([125i64, 350, 875])
         };
         let codes = PrimitiveArray::from_iter((0..3077).map(|row| (row % 3) as u8));
-        let dict = DictArray::try_new(codes.into_array(), table.into_array())?;
+        let dict = DictArray::try_new(codes.into_array(), table.into_array(), &mut ctx)?;
         let alp = ALP::try_new(dict.into_array(), crate::Exponents { e: 2, f: 0 }, None)?;
         let trace = fusion_trace(alp.into_array(), &SESSION)?;
         assert_eq!(

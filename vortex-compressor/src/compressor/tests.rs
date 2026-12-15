@@ -1564,12 +1564,13 @@ impl ExtVTable for BytesExtension {
 /// must not be returned as-is, because the slice is not serializable.
 #[test]
 fn extension_with_lazy_storage_is_not_passed_through() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     // Dictionaries of wide values keep the lazy array smaller than its canonical form, and
     // chunked arrays only slice on the execute path, so the slice stays lazy.
-    let dict = |offset: u64| -> VortexResult<ArrayRef> {
+    let mut dict = |offset: u64| -> VortexResult<ArrayRef> {
         let codes = PrimitiveArray::from_iter((0..1024u32).map(|i| (i % 4) as u8)).into_array();
         let values = PrimitiveArray::from_iter([offset, offset + 1, offset + 2, offset + 3]);
-        Ok(DictArray::try_new(codes, values.into_array())?.into_array())
+        Ok(DictArray::try_new(codes, values.into_array(), &mut ctx)?.into_array())
     };
     let chunks = vec![dict(0)?, dict(100)?];
     let elements_dtype = chunks[0].dtype().clone();
@@ -1784,6 +1785,7 @@ impl Scheme for TestDictScheme {
         _compress_ctx: &CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
+        let mut ctx = SESSION.create_execution_ctx();
         let codes = PrimitiveArray::new(
             [0u8, 1]
                 .into_iter()
@@ -1811,7 +1813,7 @@ impl Scheme for TestDictScheme {
                 } else {
                     PrimitiveArray::new(buffer![1i32, 2], Validity::NonNullable).into_array()
                 };
-                Ok(DictArray::try_new(codes, values)?.into_array())
+                Ok(DictArray::try_new(codes, values, &mut ctx)?.into_array())
             },
         ))
     }
@@ -1933,12 +1935,13 @@ impl Scheme for CompressOnlyDictScheme {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        let mut ctx = SESSION.create_execution_ctx();
         let dict = dict_encode(data.array(), exec_ctx)?;
         let values =
             compressor.compress_child(dict.values(), &compress_ctx, self.id(), 0, exec_ctx)?;
         let codes =
             compressor.compress_child(dict.codes(), &compress_ctx, self.id(), 1, exec_ctx)?;
-        Ok(DictArray::try_new(codes, values)?.into_array())
+        Ok(DictArray::try_new(codes, values, &mut ctx)?.into_array())
     }
 }
 
@@ -2404,9 +2407,9 @@ impl Scheme for WrappingDictScheme {
         Ok(codes.wrap(
             vec![Child::new(self, 1, values)],
             Vec::new(),
-            |codes, children, _| {
+            |codes, children, ctx| {
                 let [values] = children.compressed()?;
-                Ok(DictArray::try_new(codes, values)?.into_array())
+                Ok(DictArray::try_new(codes, values, ctx)?.into_array())
             },
         ))
     }

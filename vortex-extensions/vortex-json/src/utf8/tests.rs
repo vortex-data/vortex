@@ -433,6 +433,7 @@ fn check_dictionary(
     let dict = DictArray::try_new(
         PrimitiveArray::from_option_iter(codes.iter().copied()).into_array(),
         encoded_values,
+        &mut ctx,
     )?;
     let all_values_referenced = !matches!(invalid, InvalidValue::Unused);
     // SAFETY: The first three codes use both documents, and a used invalid value has its own code.

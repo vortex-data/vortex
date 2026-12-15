@@ -291,7 +291,7 @@ mod tests {
 
         let codes = ChunkedArray::from_iter([wide_codes.into_array(), narrow_codes.into_array()])
             .into_array();
-        let decoded = DictArray::try_new(codes, values)?.into_array();
+        let decoded = DictArray::try_new(codes, values, &mut ctx)?.into_array();
         let expected = ChunkedArray::from_iter([wide, narrow]).into_array();
         assert_arrays_eq!(decoded, expected, &mut ctx);
 

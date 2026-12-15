@@ -1580,10 +1580,11 @@ fn shredded_struct(a: Nullability) -> DType {
 
 #[test]
 fn variant_get_reads_dict_over_chunked_core_storage() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let values = variant_rows(
         [1i32, 2].map(|value| Scalar::variant(Scalar::primitive(value, Nullability::NonNullable))),
     )?;
-    let core = DictArray::try_new(buffer![1u64, 0].into_array(), values)?.into_array();
+    let core = DictArray::try_new(buffer![1u64, 0].into_array(), values, &mut ctx)?.into_array();
     let variant = VariantArray::try_new(core, None)?.into_array();
 
     let result = execute_variant_get(

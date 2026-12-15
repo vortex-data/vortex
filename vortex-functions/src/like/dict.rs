@@ -80,6 +80,7 @@ mod tests {
         let dict = DictArray::try_new(
             buffer![0u8, 1, 0, 2].into_array(),
             VarBinArray::from(vec!["hello", "world", "help"]).into_array(),
+            &mut ctx,
         )?
         .into_array();
 

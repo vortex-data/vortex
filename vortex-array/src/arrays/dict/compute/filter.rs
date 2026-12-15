@@ -78,6 +78,7 @@ mod tests {
         let dict = DictArray::new(
             ConstantArray::new(1u8, 5).into_array(),
             buffer![10i32, 20, 30].into_array(),
+            &mut ctx,
         );
         let filtered = dict
             .filter(Mask::from_iter([true, false, true, true, false]))?
@@ -99,6 +100,7 @@ mod tests {
 
     #[test]
     fn filter_inherits_true_order_stats_from_codes() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let codes = buffer![0u8, 0, 1, 2].into_array();
         codes
             .statistics()
@@ -106,7 +108,7 @@ mod tests {
         codes
             .statistics()
             .set(Stat::IsConstant, Precision::exact(ScalarValue::Bool(false)));
-        let dict = DictArray::new(codes, buffer![10i32, 20, 30].into_array());
+        let dict = DictArray::new(codes, buffer![10i32, 20, 30].into_array(), &mut ctx);
 
         let filtered = dict
             .filter(Mask::from_iter([true, false, true, true]))?

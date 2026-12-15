@@ -1226,6 +1226,7 @@ mod tests {
         let array = DictArray::try_new(
             PrimitiveArray::from_iter([1u8, 0, 1]).into_array(),
             PrimitiveArray::from_iter([10i32, 20]).into_array(),
+            ctx.execution_ctx(),
         )?
         .into_array();
         let mut exported =

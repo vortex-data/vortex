@@ -79,7 +79,8 @@ fn nullable_prefix(bencher: Bencher) {
 }
 
 fn bench_dict(bencher: Bencher, codes: PrimitiveArray) {
-    let dict = DictArray::new(codes.into_array(), VALUES.clone()).into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+    let dict = DictArray::new(codes.into_array(), VALUES.clone(), &mut ctx).into_array();
     bencher
         .with_inputs(|| (dict.clone(), SESSION.create_execution_ctx()))
         .bench_values(|(dict, mut ctx)| dict.execute::<VarBinViewArray>(&mut ctx).unwrap());

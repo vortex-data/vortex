@@ -13,6 +13,7 @@ use crate::ArrayRef;
 use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::DictArray;
@@ -121,10 +122,11 @@ fn trace_filter_on_runend() -> VortexResult<()> {
 
 #[test]
 fn trace_take_on_runend() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let runend = runend_array()?;
     // A take is expressed as a `DictArray` whose codes are the take indices.
     let indices = PrimitiveArray::from_iter([8u64, 0, 4, 4]).into_array();
-    let take = DictArray::try_new(indices, runend)?.into_array();
+    let take = DictArray::try_new(indices, runend, &mut ctx)?.into_array();
 
     let traced = trace_op(|| {
         take.execute::<Canonical>(&mut execution_ctx())

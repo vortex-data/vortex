@@ -444,12 +444,13 @@ mod tests {
             NonNullable,
         );
         let len = codes.len();
-        let expected = DictArray::try_new(codes.clone().into_array(), values.clone())?.into_array();
+        let expected =
+            DictArray::try_new(codes.clone().into_array(), values.clone(), &mut ctx)?.into_array();
 
         let codes_handle = cuda_ctx.ensure_on_device(codes.buffer_handle().clone())?;
         let device_codes =
             PrimitiveArray::from_buffer_handle(codes_handle, codes.ptype(), codes.validity()?);
-        let dict = DictArray::try_new(device_codes.into_array(), values)?.into_array();
+        let dict = DictArray::try_new(device_codes.into_array(), values, &mut ctx)?.into_array();
 
         let actual = DictExecutor.execute(dict, &mut cuda_ctx).await?;
         let bits = actual.clone().into_bool().into_data().into_parts(len).bits;
@@ -500,8 +501,9 @@ mod tests {
         let codes: Vec<u8> = vec![0, 1, 2, 3, 0, 1, 2, 3, 2, 2, 1, 0];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         // Execute on CUDA
         let cuda_result = DictExecutor
@@ -533,8 +535,9 @@ mod tests {
         let codes: Vec<u16> = vec![4, 3, 2, 1, 0, 0, 1, 2, 3, 4];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         // Execute on CUDA
         let cuda_result = DictExecutor
@@ -563,8 +566,9 @@ mod tests {
         let codes: Vec<u32> = vec![0, 1, 2, 3, 3, 2, 1, 0];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         // Execute on CUDA
         let cuda_result = DictExecutor
@@ -592,8 +596,12 @@ mod tests {
         let codes: Vec<u16> = (0..2050).map(|i| (i % 256) as u16).collect();
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values_array.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array = DictArray::try_new(
+            codes_array.into_array(),
+            values_array.into_array(),
+            &mut ctx,
+        )
+        .vortex_expect("failed to create Dict array");
 
         // Execute on CUDA
         let cuda_result = DictExecutor
@@ -623,8 +631,9 @@ mod tests {
         let codes: Vec<u8> = vec![0, 1, 2, 3, 0, 1, 2, 3];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         let cuda_result = DictExecutor
             .execute(dict_array.clone().into_array(), &mut cuda_ctx)
@@ -658,7 +667,7 @@ mod tests {
             Some(1),
         ]);
 
-        let dict_array = DictArray::try_new(codes.into_array(), values.into_array())
+        let dict_array = DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx)
             .vortex_expect("failed to create Dict array");
 
         // Execute on CUDA
@@ -700,7 +709,7 @@ mod tests {
             Some(3),
         ]);
 
-        let dict_array = DictArray::try_new(codes.into_array(), values.into_array())
+        let dict_array = DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx)
             .vortex_expect("failed to create Dict array");
 
         // Execute on CUDA
@@ -743,7 +752,7 @@ mod tests {
             Some(0),
         ]);
 
-        let dict_array = DictArray::try_new(codes.into_array(), values.into_array())
+        let dict_array = DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx)
             .vortex_expect("failed to create Dict array");
 
         // Execute on CUDA
@@ -774,7 +783,7 @@ mod tests {
             NonNullable,
         );
 
-        let dict_array = DictArray::try_new(codes.into_array(), values.into_array())
+        let dict_array = DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx)
             .vortex_expect("failed to create Dict array");
 
         // Execute on CUDA
@@ -814,8 +823,9 @@ mod tests {
         let codes: Vec<u8> = vec![0, 1, 2, 3, 0, 1, 2, 3, 2, 2, 1, 0];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         let cuda_result = DictExecutor
             .execute(dict_array.clone().into_array(), &mut cuda_ctx)
@@ -841,8 +851,9 @@ mod tests {
         let codes: Vec<u8> = vec![0, 1, 2, 3, 0, 1, 2, 3, 2, 2, 1, 0];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         let cuda_result = DictExecutor
             .execute(dict_array.clone().into_array(), &mut cuda_ctx)
@@ -868,8 +879,9 @@ mod tests {
         let codes: Vec<u8> = vec![0, 1, 2, 3, 0, 1, 2, 3, 2, 2, 1, 0];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         let cuda_result = DictExecutor
             .execute(dict_array.clone().into_array(), &mut cuda_ctx)
@@ -898,8 +910,9 @@ mod tests {
         let codes: Vec<u8> = vec![0, 1, 2, 3, 0, 1, 2, 3, 2, 2, 1, 0];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         let cuda_result = DictExecutor
             .execute(dict_array.clone().into_array(), &mut cuda_ctx)
@@ -933,8 +946,9 @@ mod tests {
         let codes: Vec<u8> = vec![0, 1, 2, 3, 0, 1, 2, 3, 2, 2, 1, 0];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         let cuda_result = DictExecutor
             .execute(dict_array.clone().into_array(), &mut cuda_ctx)
@@ -968,8 +982,9 @@ mod tests {
         let codes: Vec<u8> = vec![0, 1, 2, 3, 0, 1, 2, 3, 2, 2, 1, 0];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         let cuda_result = DictExecutor
             .execute(dict_array.clone().into_array(), &mut cuda_ctx)
@@ -992,8 +1007,9 @@ mod tests {
         let codes: Vec<u16> = vec![4, 3, 2, 1, 0, 0, 1, 2, 3, 4];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         let cuda_result = DictExecutor
             .execute(dict_array.clone().into_array(), &mut cuda_ctx)
@@ -1018,8 +1034,9 @@ mod tests {
         let codes: Vec<u8> = vec![0, 1, 2, 2, 1, 0, 0, 2];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         let cuda_result = DictExecutor
             .execute(dict_array.clone().into_array(), &mut cuda_ctx)
@@ -1047,8 +1064,9 @@ mod tests {
         let codes: Vec<u8> = vec![0, 1, 2, 1, 0, 2, 1];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         let cuda_result = DictExecutor
             .execute(dict_array.clone().into_array(), &mut cuda_ctx)
@@ -1071,8 +1089,9 @@ mod tests {
         let codes: Vec<u8> = vec![0, 1, 2, 0, 1, 2];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         let cuda_result = DictExecutor
             .execute(dict_array.clone().into_array(), &mut cuda_ctx)
@@ -1096,8 +1115,9 @@ mod tests {
         let codes: Vec<u8> = vec![0, 1, 2, 0, 1, 2];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         let cuda_result = DictExecutor
             .execute(dict_array.clone().into_array(), &mut cuda_ctx)
@@ -1128,8 +1148,9 @@ mod tests {
         let codes: Vec<u8> = vec![0, 1, 2, 3, 0, 2, 1, 3];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         let cuda_result = DictExecutor
             .execute(dict_array.clone().into_array(), &mut cuda_ctx)
@@ -1163,8 +1184,9 @@ mod tests {
         let codes: Vec<u8> = vec![0, 1, 2, 3, 0, 1, 2, 3, 2, 2, 1, 0];
         let codes_array = PrimitiveArray::new(Buffer::from(codes), NonNullable);
 
-        let dict_array = DictArray::try_new(codes_array.into_array(), values.into_array())
-            .vortex_expect("failed to create Dict array");
+        let dict_array =
+            DictArray::try_new(codes_array.into_array(), values.into_array(), &mut ctx)
+                .vortex_expect("failed to create Dict array");
 
         let cuda_result = DictExecutor
             .execute(dict_array.clone().into_array(), &mut cuda_ctx)
@@ -1215,8 +1237,8 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
-        let dict = DictArray::try_new(codes.into_array(), values.clone())?;
-        let expected = DictArray::try_new(sane.into_array(), values)?;
+        let dict = DictArray::try_new(codes.into_array(), values.clone(), &mut ctx)?;
+        let expected = DictArray::try_new(sane.into_array(), values, &mut ctx)?;
         let actual = gpu_dict_to_host(dict, &mut cuda_ctx).await?;
         assert_arrays_eq!(actual, expected, &mut ctx);
         Ok(())
@@ -1306,8 +1328,8 @@ mod tests {
                 .vortex_expect("failed to create execution context");
             let sliced = codes.clone().into_array().slice(range.clone())?;
             let sliced_sane = sane.clone().into_array().slice(range.clone())?;
-            let dict = DictArray::try_new(sliced, values.clone().into_array())?;
-            let expected = DictArray::try_new(sliced_sane, values.clone().into_array())?;
+            let dict = DictArray::try_new(sliced, values.clone().into_array(), &mut ctx)?;
+            let expected = DictArray::try_new(sliced_sane, values.clone().into_array(), &mut ctx)?;
             let actual = gpu_dict_to_host(dict, &mut cuda_ctx).await?;
             assert_arrays_eq!(actual, expected, &mut ctx);
         }
@@ -1385,8 +1407,8 @@ mod tests {
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
         let device_codes = codes_on_device(codes, &mut cuda_ctx).await?;
-        let dict = DictArray::try_new(device_codes.into_array(), values.clone())?;
-        let expected = DictArray::try_new(sane.into_array(), values)?;
+        let dict = DictArray::try_new(device_codes.into_array(), values.clone(), &mut ctx)?;
+        let expected = DictArray::try_new(sane.into_array(), values, &mut ctx)?;
         let actual = gpu_dict_to_host(dict, &mut cuda_ctx).await?;
         assert_arrays_eq!(actual, expected, &mut ctx);
         Ok(())

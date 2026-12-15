@@ -264,7 +264,7 @@ impl Shape {
                 Shape::List.wrap(array, struct_type, ctx)?
             }
             Shape::Dictionary => (
-                DictArray::try_new(buffer![0u8, 1, 2].into_array(), leaf)?.into_array(),
+                DictArray::try_new(buffer![0u8, 1, 2].into_array(), leaf, ctx)?.into_array(),
                 DataType::Dictionary(Box::new(DataType::UInt8), Box::new(leaf_type)),
             ),
         })

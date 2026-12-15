@@ -82,7 +82,7 @@ mod tests {
     fn make_dict_with_runend_codes(ctx: &mut ExecutionCtx) -> (RunEndArray, DictArray) {
         let codes = RunEnd::encode(buffer![0u32, 0, 0, 1, 1, 0, 0].into_array(), ctx).unwrap();
         let values = buffer![2i32, 3].into_array();
-        let dict = DictArray::try_new(codes.clone().into_array(), values).unwrap();
+        let dict = DictArray::try_new(codes.clone().into_array(), values, ctx).unwrap();
         (codes, dict)
     }
 

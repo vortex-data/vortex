@@ -227,9 +227,12 @@ mod tests {
             Box::new(DataType::Int32),
             Box::new(field.data_type().clone()),
         ));
-        let array =
-            DictArray::try_new(PrimitiveArray::from_iter([2u32, 1, 0]).into_array(), values)?
-                .into_array();
+        let array = DictArray::try_new(
+            PrimitiveArray::from_iter([2u32, 1, 0]).into_array(),
+            values,
+            &mut ctx,
+        )?
+        .into_array();
 
         let exported = array.clone().execute_arrow(Some(&field), &mut ctx)?;
         assert_eq!(exported.data_type(), field.data_type());

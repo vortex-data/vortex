@@ -423,7 +423,7 @@ impl LayoutReader for DictReader {
                 && is_full_range
                 && codes.len() as u64 == total_row_count;
 
-            let mut dict = DictArray::try_new(codes, values)?;
+            let mut dict = DictArray::try_new(codes, values, &mut session.create_execution_ctx())?;
             if all_values_referenced {
                 // SAFETY: The layout metadata asserts all values are referenced. Per `DictData`,
                 // an inaccurate flag only affects semantics, never memory safety.
@@ -1238,7 +1238,7 @@ mod tests {
         )
         .into_array();
         let codes = buffer![0u8, 2, 0, 2].into_array();
-        let dict = DictArray::try_new(codes, values)?.into_array();
+        let dict = DictArray::try_new(codes, values, &mut ctx)?.into_array();
         let mask = dict
             .cast(DType::Bool(Nullability::NonNullable))?
             .execute::<Mask>(&mut ctx)?;

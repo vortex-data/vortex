@@ -214,9 +214,10 @@ mod tests {
 
     /// Returns `12 / dict` with the division pushed into the values `[0, 1, 2]`.
     fn division_over_values(codes: ArrayRef) -> VortexResult<ArrayRef> {
+        let mut ctx = SESSION.create_execution_ctx();
         // SAFETY: The codes reference every value.
         let dict = unsafe {
-            DictArray::try_new(codes, buffer![0i32, 1, 2].into_array())?
+            DictArray::try_new(codes, buffer![0i32, 1, 2].into_array(), &mut ctx)?
                 .set_all_values_referenced(true)
         }
         .into_array();
@@ -286,6 +287,7 @@ mod tests {
         let dict = DictArray::try_new(
             buffer![0u8, 1, 0, 1].into_array(),
             buffer![10u8, 20].into_array(),
+            &mut ctx,
         )?
         .into_array();
 
@@ -322,6 +324,7 @@ mod tests {
             DictArray::try_new(
                 buffer![1u8, 0, 2].into_array(),
                 buffer![1000i32, 42, 7].into_array(),
+                &mut ctx,
             )?
             .set_all_values_referenced(true)
         };
@@ -369,7 +372,8 @@ mod tests {
         let fallible_values = ConstantArray::new(12i32, 2)
             .into_array()
             .numeric(buffer![1i32, 2].into_array(), NumericOperator::Div)?;
-        let fallible_dict = DictArray::try_new(codes.clone(), fallible_values)?.into_array();
+        let fallible_dict =
+            DictArray::try_new(codes.clone(), fallible_values, &mut ctx)?.into_array();
 
         let fallible_res = fallible_dict
             .mask(mask.clone())?
@@ -420,6 +424,7 @@ mod tests {
         let predicate = DictArray::try_new(
             codes,
             BoolArray::from_iter([false, true, true]).into_array(),
+            &mut ctx,
         )?
         .into_array();
 
@@ -460,7 +465,7 @@ mod tests {
         let fallible_values = ConstantArray::new(12i32, 2)
             .into_array()
             .numeric(buffer![1i32, 2].into_array(), NumericOperator::Div)?;
-        let dict = DictArray::try_new(codes, fallible_values)?.into_array();
+        let dict = DictArray::try_new(codes, fallible_values, &mut ctx)?.into_array();
 
         let res = dict
             .mask(BoolArray::from_iter([false, true, false, true]).into_array())?

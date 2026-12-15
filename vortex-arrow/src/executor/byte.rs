@@ -257,8 +257,8 @@ mod tests {
                 indices.dtype().clone(),
             )?
             .into_array();
-            input = DictArray::try_new(indices, input)?.into_array();
-            encoded = DictArray::try_new(codes, encoded)?.into_array();
+            input = DictArray::try_new(indices, input, &mut ctx)?.into_array();
+            encoded = DictArray::try_new(codes, encoded, &mut ctx)?.into_array();
         }
         let field = Field::new("text", target_dtype, true);
         for range in [0..input.len(), 1..5] {

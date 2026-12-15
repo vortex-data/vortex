@@ -227,7 +227,7 @@ mod tests {
         )
         .into_array();
         let codes = buffer![0u32, 2, 0].into_array();
-        let dict = DictArray::try_new(codes, values).unwrap();
+        let dict = DictArray::try_new(codes, values, ctx).unwrap();
 
         // The dict is Nullable (because values are nullable), but all codes point to valid values.
         assert_eq!(
@@ -274,6 +274,7 @@ mod tests {
         let dict = DictArray::try_new(
             buffer![1u8, 1, 1].into_array(),
             buffer![1000i64, 1].into_array(),
+            ctx,
         )?
         .into_array();
 
@@ -325,7 +326,7 @@ mod tests {
                 "Cannot cast array with invalid values to non-nullable type",
             ),
         ] {
-            let dict = DictArray::try_new(codes, values.clone())?.into_array();
+            let dict = DictArray::try_new(codes, values.clone(), ctx)?.into_array();
             let err = dict
                 .cast(target.clone())?
                 .optimize_ctx(&session)?
@@ -338,7 +339,7 @@ mod tests {
         }
 
         let valid_codes = PrimitiveArray::new(buffer![0u32, 0], Validity::AllValid).into_array();
-        let dict = DictArray::try_new(valid_codes, values)?.into_array();
+        let dict = DictArray::try_new(valid_codes, values, ctx)?.into_array();
         let casted = dict.cast(target)?.optimize_ctx(&session)?;
         assert!(casted.is::<Constant>());
         assert_arrays_eq!(casted, PrimitiveArray::from_iter([42i32, 42]), ctx);
@@ -364,7 +365,7 @@ mod tests {
                 "Cannot cast array with invalid values to non-nullable type",
             ),
         ] {
-            let dict = DictArray::try_new(codes, values.clone())?.into_array();
+            let dict = DictArray::try_new(codes, values.clone(), ctx)?.into_array();
             let err = dict
                 .cast(target.clone())?
                 .optimize_ctx(&session)?
@@ -393,7 +394,7 @@ mod tests {
         );
 
         let valid_codes = PrimitiveArray::new(buffer![0u64], Validity::AllValid).into_array();
-        let dict = DictArray::try_new(valid_codes, values)?.into_array();
+        let dict = DictArray::try_new(valid_codes, values, ctx)?.into_array();
         let casted = dict.cast(target)?.optimize_ctx(&session)?;
         assert_eq!(
             casted.as_::<Dict>().codes().dtype().nullability(),

@@ -50,7 +50,7 @@ fn repeated_and_null_codes(
     let range = if sliced { 1..7 } else { 0..8 };
     let codes = codes.slice(range.clone())?;
     let values = PrimitiveArray::from_option_iter([Some(10i32), None]).into_array();
-    let dict = DictArray::try_new(codes, values)?.into_array();
+    let dict = DictArray::try_new(codes, values, &mut ctx)?.into_array();
 
     let reduced = if sliced {
         dict.clone().execute_until::<Sparse>(&mut ctx)?
@@ -97,7 +97,7 @@ fn sparse_struct_uses_empty_nonnullable_list_defaults() -> VortexResult<()> {
         Scalar::null_native::<u8>(),
         &mut ctx,
     )?;
-    let dict = DictArray::try_new(codes.into_array(), values.into_array())?.into_array();
+    let dict = DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx)?.into_array();
 
     let reduced = dict.optimize_ctx(&session)?;
     assert!(reduced.is::<Sparse>(), "{}", reduced.display_tree());
@@ -144,8 +144,12 @@ fn nonnull_fill_keeps_dictionary() -> VortexResult<()> {
         Scalar::primitive(0u8, Nullability::Nullable),
         &mut ctx,
     )?;
-    let dict =
-        DictArray::try_new(codes.into_array(), buffer![10i32, 20].into_array())?.into_array();
+    let dict = DictArray::try_new(
+        codes.into_array(),
+        buffer![10i32, 20].into_array(),
+        &mut ctx,
+    )?
+    .into_array();
 
     assert!(dict.optimize_ctx(&session)?.is::<Dict>());
     assert_arrays_eq!(
@@ -173,7 +177,7 @@ fn unsupported_sparse_type_is_not_rewritten() -> VortexResult<()> {
 
     let values =
         ConstantArray::new(Scalar::null(DType::Variant(Nullability::Nullable)), 1).into_array();
-    let dict = DictArray::try_new(codes.clone(), values)?.into_array();
+    let dict = DictArray::try_new(codes.clone(), values, &mut ctx)?.into_array();
 
     assert!(session.kernels().reduce_parent(&codes, &dict, 0)?.is_none());
     Ok(())
@@ -201,7 +205,7 @@ fn sliced_codes_that_collapse_take_values<const N: usize>(
     .slice(range)?;
 
     let values = buffer![10i32, 20].into_array();
-    let dict = DictArray::try_new(codes, values)?.into_array();
+    let dict = DictArray::try_new(codes, values, &mut ctx)?.into_array();
 
     assert_arrays_eq!(dict, PrimitiveArray::from_option_iter(expected), &mut ctx);
     Ok(())
@@ -221,7 +225,8 @@ fn sparse_values_use_take() -> VortexResult<()> {
         &mut ctx,
     )?
     .into_array();
-    let dict = DictArray::try_new(buffer![1u8, 0, 2, 1].into_array(), values)?.into_array();
+    let dict =
+        DictArray::try_new(buffer![1u8, 0, 2, 1].into_array(), values, &mut ctx)?.into_array();
 
     assert_arrays_eq!(dict, PrimitiveArray::from_iter([5i32, 0, 0, 5]), &mut ctx);
     Ok(())

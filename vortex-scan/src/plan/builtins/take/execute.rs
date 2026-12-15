@@ -113,7 +113,7 @@ impl Operator for TakeSource {
                 {
                     Step::Final(compact_take(codes, shared.current_array_ref(), cx.exec())?)
                 } else {
-                    Step::Final(DictArray::try_new(codes, values)?.into_array())
+                    Step::Final(DictArray::try_new(codes, values, cx.exec())?.into_array())
                 }
             }
             None => Step::End,
@@ -158,7 +158,7 @@ fn compact_take(
         .take(selected)?
         .execute::<Canonical>(ctx)?
         .into_array();
-    Ok(DictArray::try_new(remapped, values)?.into_array())
+    Ok(DictArray::try_new(remapped, values, ctx)?.into_array())
 }
 
 fn compact_codes<P, O>(

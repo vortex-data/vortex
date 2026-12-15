@@ -136,6 +136,7 @@ fn test_encoded_msp(#[case] widen: bool, #[values(0, 2)] scale: i8) -> VortexRes
         DictArray::try_new(
             buffer![0u8, 1, 2, 2].into_array(),
             buffer![-9i64, 0, 7].into_array(),
+            &mut VortexSession::empty().create_execution_ctx(),
         )?
         .into_array()
     };

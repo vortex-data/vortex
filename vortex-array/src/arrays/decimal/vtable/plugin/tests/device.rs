@@ -93,6 +93,7 @@ fn device_validity() -> VortexResult<ArrayRef> {
 
 /// Returns the validity of `[true, false, true]` as a dict whose codes are in device memory.
 fn nested_device_validity() -> VortexResult<ArrayRef> {
+    let mut ctx = SESSION.create_execution_ctx();
     let codes = PrimitiveArray::from_buffer_handle(
         on_device(buffer![0u8, 1, 0].into_byte_buffer()),
         PType::U8,
@@ -101,6 +102,7 @@ fn nested_device_validity() -> VortexResult<ArrayRef> {
     let validity = DictArray::try_new(
         codes.into_array(),
         BoolArray::from_iter([true, false]).into_array(),
+        &mut ctx,
     )?;
 
     Ok(validity.into_array())

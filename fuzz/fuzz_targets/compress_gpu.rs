@@ -481,8 +481,12 @@ fn arbitrary_dict_with_garbage_null_codes(
             validity,
         ),
     };
-    let dict = DictArray::try_new(codes.into_array(), values)
-        .vortex_expect("DictArray with garbage null codes must be valid");
+    let dict = DictArray::try_new(
+        codes.into_array(),
+        values,
+        &mut SESSION.create_execution_ctx(),
+    )
+    .vortex_expect("DictArray with garbage null codes must be valid");
     Ok(dict.into_array())
 }
 

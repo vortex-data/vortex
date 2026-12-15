@@ -854,7 +854,7 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let dict_values = VarBinViewArray::from_iter_str(["x", "y", "z"]).into_array();
         let dict_codes = buffer![0u32, 1, 2].into_array();
-        let dict = DictArray::try_new(dict_codes, dict_values).unwrap();
+        let dict = DictArray::try_new(dict_codes, dict_values, &mut ctx).unwrap();
 
         let arr = RunEnd::try_new(
             buffer![2u32, 5, 10].into_array(),

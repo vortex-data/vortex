@@ -516,6 +516,7 @@ mod tests {
                 DictArray::try_new(
                     PrimitiveArray::from_iter([0u32, 2, 1]).into_array(),
                     core.clone(),
+                    &mut ctx,
                 )?
                 .into_array(),
                 Dict.id(),

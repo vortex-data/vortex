@@ -269,7 +269,8 @@ mod tests {
             .map(|(row, &valid)| if valid { row } else { u32::MAX })
             .collect::<Buffer<u32>>();
         let indices = PrimitiveArray::new(values, Validity::from_iter(valid.iter().copied()));
-        let dict = DictArray::try_new(indices.into_array(), fsst.into_array())?.into_array();
+        let dict =
+            DictArray::try_new(indices.into_array(), fsst.into_array(), &mut ctx)?.into_array();
 
         let in_bounds = selected
             .zip(&valid)
@@ -350,7 +351,7 @@ mod tests {
         buffer![u64::MAX, 1], Validity::from_iter([false, true]),
     ).into_array(), true)]
     #[case::encoded_indices(1, DictArray::new(
-        buffer![0u8, 0].into_array(), buffer![1u32].into_array(),
+        buffer![0u8, 0].into_array(), buffer![1u32].into_array(), &mut SESSION.create_execution_ctx()
     ).into_array(), true)]
     fn test_take_small_uneven_lengths(
         #[case] long_rows: usize,
@@ -379,9 +380,11 @@ mod tests {
 
     #[test]
     fn test_take_compressed_span_requires_exact_cached_bounds() {
+        let mut ctx = SESSION.create_execution_ctx();
         let offsets = DictArray::new(
             buffer![0u32, 1].into_array(),
             buffer![1000u64, 20000].into_array(),
+            &mut ctx,
         )
         .into_array();
         assert_eq!(known_offset_span(&offsets), None);

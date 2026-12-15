@@ -75,13 +75,14 @@ fn primitive_take_u32(bencher: Bencher) {
 
 #[divan::bench(args = NUM_INDICES, consts = VECTOR_SIZE, sample_count = 100_000)]
 fn dict_canonicalize_uniform<const NUM_VALUES: usize>(bencher: Bencher, num_indices: usize) {
+    let mut ctx = SESSION.create_execution_ctx();
     let values = PrimitiveArray::from_iter(0..NUM_VALUES as u32);
 
     let rng = StdRng::seed_from_u64(0);
     let range = Uniform::new(0u32, NUM_VALUES as u32).unwrap();
     let codes = PrimitiveArray::from_iter(rng.sample_iter(range).take(num_indices));
 
-    let dict = DictArray::try_new(codes.into_array(), values.into_array()).unwrap();
+    let dict = DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx).unwrap();
     mark_optimized(dict.as_array(), &SESSION).unwrap();
 
     bencher
@@ -91,6 +92,7 @@ fn dict_canonicalize_uniform<const NUM_VALUES: usize>(bencher: Bencher, num_indi
 
 #[divan::bench(args = NUM_INDICES, consts = VECTOR_SIZE, sample_count = 100_000)]
 fn dict_canonicalize_zipfian<const NUM_VALUES: usize>(bencher: Bencher, num_indices: usize) {
+    let mut ctx = SESSION.create_execution_ctx();
     let values = PrimitiveArray::from_iter(0..NUM_VALUES as u32);
 
     let rng = StdRng::seed_from_u64(0);
@@ -101,7 +103,7 @@ fn dict_canonicalize_zipfian<const NUM_VALUES: usize>(bencher: Bencher, num_indi
             .map(|i: f64| (i as u32 - 1).min(NUM_VALUES as u32 - 1)),
     );
 
-    let dict = DictArray::try_new(codes.into_array(), values.into_array()).unwrap();
+    let dict = DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx).unwrap();
     mark_optimized(dict.as_array(), &SESSION).unwrap();
 
     bencher
@@ -113,6 +115,7 @@ fn dict_canonicalize_zipfian<const NUM_VALUES: usize>(bencher: Bencher, num_indi
 #[vortex_bench_support::cpu_features]
 #[divan::bench(args = GT_NUM_INDICES)]
 fn dict_canonicalize_gt_u8(bencher: Bencher, num_indices: usize) {
+    let mut ctx = SESSION.create_execution_ctx();
     let values = PrimitiveArray::from_option_iter([Some(0u8), Some(1), Some(2), None]);
     let range = Uniform::new(0u16, 10_000).unwrap();
     let codes = PrimitiveArray::from_iter(
@@ -126,7 +129,7 @@ fn dict_canonicalize_gt_u8(bencher: Bencher, num_indices: usize) {
                 _ => 3,
             }),
     );
-    let dict = DictArray::try_new(codes.into_array(), values.into_array()).unwrap();
+    let dict = DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx).unwrap();
     mark_optimized(dict.as_array(), &SESSION).unwrap();
 
     bencher

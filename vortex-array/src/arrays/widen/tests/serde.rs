@@ -256,7 +256,7 @@ fn serialization_keeps_parent_statistics() -> VortexResult<()> {
     DictArray::try_new(
         buffer![2u8, 0, 1, 2].into_array(),
         DecimalArray::from_option_iter([Some(-5i32), None, Some(8)], DecimalDType::new(9, 2))
-            .into_array(),
+            .into_array(), &mut SESSION.create_execution_ctx()
     )?.into_array(),
     DType::Decimal(DecimalDType::new(38, 2), Nullability::Nullable),
     [16, 9],
@@ -403,10 +403,12 @@ fn serialization_does_not_execute_validity() -> VortexResult<()> {
 
 #[test]
 fn widen_decimal_dict_fallback_pushes_widen_into_values() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let dict = DictArray::try_new(
         buffer![2u8, 0, 1, 2].into_array(),
         DecimalArray::from_option_iter([Some(-5i32), None, Some(8)], DecimalDType::new(9, 2))
             .into_array(),
+        &mut ctx,
     )?
     .into_array();
     let widen = widen_over(
@@ -503,9 +505,11 @@ fn widen_decimal_over_slice_fallback_executes_lazy_child() -> VortexResult<()> {
 
 #[test]
 fn widen_decimal_dict_fallback_executes_when_dict_codes_disallowed() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let dict = DictArray::try_new(
         buffer![1u8, 0, 1].into_array(),
         DecimalArray::from_iter([-5i32, 8], DecimalDType::new(9, 2)).into_array(),
+        &mut ctx,
     )?
     .into_array();
     let widen = widen_over(
@@ -525,9 +529,11 @@ fn widen_decimal_dict_fallback_executes_when_dict_codes_disallowed() -> VortexRe
 #[test]
 fn widen_decimal_dict_fallback_preserves_nullable_codes_and_non_nullable_values() -> VortexResult<()>
 {
+    let mut ctx = SESSION.create_execution_ctx();
     let dict = DictArray::try_new(
         PrimitiveArray::from_option_iter([Some(1u8), None, Some(0)]).into_array(),
         DecimalArray::from_iter([-5i32, 8], DecimalDType::new(9, 2)).into_array(),
+        &mut ctx,
     )?
     .into_array();
     let widen = widen_over(

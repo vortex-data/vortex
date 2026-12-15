@@ -146,12 +146,13 @@ fn take_constant_length_slices() -> VortexResult<()> {
 
 #[test]
 fn dictionary_code_out_of_bounds_is_an_error() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let codes = buffer![1i32, 2];
     let values = buffer![10i16, 20];
-    let dict = DictArray::try_new(codes.into_array(), values.into_array())?.into_array();
+    let dict = DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx)?.into_array();
 
     let error = dict
-        .execute::<RecursiveCanonical>(&mut SESSION.create_execution_ctx())
+        .execute::<RecursiveCanonical>(&mut ctx)
         .map(|_| ())
         .expect_err("code 2 is out of bounds for 2 values");
     assert!(

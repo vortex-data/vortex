@@ -195,12 +195,14 @@ fn test_dict_pushdown_structure(
         DictArray::try_new(
             PrimitiveArray::from_option_iter([Some(0u8), Some(1), None, Some(0)]).into_array(),
             buffer![2i32, 3].into_array(),
+            &mut ctx,
         )?
         .into_array()
     } else {
         DictArray::try_new(
             buffer![0u8, 1, 0, 2, 1].into_array(),
             PrimitiveArray::from_option_iter([Some(2i32), Some(3), None]).into_array(),
+            &mut ctx,
         )?
         .into_array()
     };

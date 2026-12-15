@@ -41,9 +41,13 @@ fn fresh_session() -> VortexSession {
 }
 
 fn dict_of_seven() -> ArrayRef {
-    DictArray::try_new(buffer![0u32].into_array(), buffer![7.0f64].into_array())
-        .expect("valid dictionary")
-        .into_array()
+    DictArray::try_new(
+        buffer![0u32].into_array(),
+        buffer![7.0f64].into_array(),
+        &mut fresh_session().create_execution_ctx(),
+    )
+    .expect("valid dictionary")
+    .into_array()
 }
 
 /// Mean partial sentinel `{sum: 42.0, count: 1}` — distinguishable from the

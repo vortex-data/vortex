@@ -1336,12 +1336,14 @@ mod tests {
         #[case] lower_part: bool,
         #[case] expected: bool,
     ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let codes = buffer![0u8, 1, 0, 1].into_array();
         let msp = if widen {
-            let dict = DictArray::try_new(codes, buffer![100i16, -5].into_array())?.into_array();
+            let dict =
+                DictArray::try_new(codes, buffer![100i16, -5].into_array(), &mut ctx)?.into_array();
             WidenArray::try_new(dict, DType::Primitive(PType::I64, NonNullable))?.into_array()
         } else {
-            DictArray::try_new(codes, buffer![100i64, -5].into_array())?.into_array()
+            DictArray::try_new(codes, buffer![100i64, -5].into_array(), &mut ctx)?.into_array()
         };
 
         let parts = if lower_part {

@@ -963,7 +963,8 @@ mod tests {
     #[case::constant(ConstantArray::new(Scalar::null_native::<i32>(), 1).into_array())]
     fn singleton_null_is_strict_sorted(#[case] array: ArrayRef) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let dict = DictArray::try_new(buffer![0u32].into_array(), array.clone())?.into_array();
+        let dict =
+            DictArray::try_new(buffer![0u32].into_array(), array.clone(), &mut ctx)?.into_array();
         let runend =
             RunEnd::try_new(buffer![1u32].into_array(), array.clone(), &mut ctx)?.into_array();
 

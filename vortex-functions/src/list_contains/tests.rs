@@ -501,7 +501,7 @@ fn wrap_encoded_array(
             let codes_mask = codes_validity.execute_mask(codes_len, ctx)?;
             let codes_arr =
                 PrimitiveArray::new(Buffer::from(codes.clone()), codes_validity).into_array();
-            let mut dict = DictArray::try_new(codes_arr, dict_values)?.into_array();
+            let mut dict = DictArray::try_new(codes_arr, dict_values, ctx)?.into_array();
             let mut out_vals: Vec<Option<OracleVal>> = codes
                 .iter()
                 .enumerate()
@@ -554,6 +554,7 @@ fn wrap_encoded_array(
                     Buffer::from_iter(0..u32::try_from(c1.len()).vortex_expect("fits u32"))
                         .into_array(),
                     c1,
+                    ctx,
                 )?
                 .into_array();
                 vec![c0, c_empty, dict_c1]
@@ -726,6 +727,7 @@ fn build_variable_haystack(
                 _ if len > 0 => DictArray::try_new(
                     Buffer::from_iter(0..u32::try_from(len).vortex_expect("fits u32")).into_array(),
                     list_arr,
+                    ctx,
                 )?
                 .into_array(),
                 _ => list_arr,

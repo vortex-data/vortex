@@ -180,12 +180,15 @@ mod tests {
     use crate::exporter::new_array_exporter;
 
     fn dict_chunks() -> VortexResult<ChunkedArray> {
+        let mut ctx = SESSION.create_execution_ctx();
         let values0 = VarBinViewArray::from_iter_str(["a", "b"]).into_array();
-        let chunk0 = DictArray::try_new(buffer![0u8, 1].into_array(), values0)?.into_array();
+        let chunk0 =
+            DictArray::try_new(buffer![0u8, 1].into_array(), values0, &mut ctx)?.into_array();
         let dtype = chunk0.dtype().clone();
 
         let values1 = VarBinViewArray::from_iter_str(["c", "d", "e"]).into_array();
-        let chunk1 = DictArray::try_new(buffer![0u8, 1, 2].into_array(), values1)?.into_array();
+        let chunk1 =
+            DictArray::try_new(buffer![0u8, 1, 2].into_array(), values1, &mut ctx)?.into_array();
 
         ChunkedArray::try_new(vec![chunk0, chunk1], dtype)
     }
@@ -243,14 +246,15 @@ mod tests {
     /// exported as plain values, not as a dictionary.
     #[test]
     fn chunked_exporter_shares_dictionary_across_chunks() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let values = VarBinViewArray::from_iter_str(["x", "y", "z"]).into_array();
-        let chunk0 =
-            DictArray::try_new(buffer![2u8, 0, 1].into_array(), values.clone())?.into_array();
-        let chunk1 = DictArray::try_new(buffer![1u8, 2, 0].into_array(), values)?.into_array();
+        let chunk0 = DictArray::try_new(buffer![2u8, 0, 1].into_array(), values.clone(), &mut ctx)?
+            .into_array();
+        let chunk1 =
+            DictArray::try_new(buffer![1u8, 2, 0].into_array(), values, &mut ctx)?.into_array();
         let dtype = chunk0.dtype().clone();
         let array = ChunkedArray::try_new(vec![chunk0, chunk1], dtype)?.into_array();
 
-        let mut ctx = SESSION.create_execution_ctx();
         let exporter = new_array_exporter(array, &ConversionCache::default(), &mut ctx)?;
         let mut chunk = DataChunk::new([LogicalType::varchar()]);
 

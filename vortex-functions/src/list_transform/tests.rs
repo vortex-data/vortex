@@ -588,12 +588,14 @@ fn a_list_in_a_nested_field() -> VortexResult<()> {
 
 #[test]
 fn an_infallible_transform_pushes_into_dictionary_values() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let values = list_of(
         buffer![1_i32, 2, 3].into_array(),
         &[0, 2, 3],
         Validity::NonNullable,
     )?;
-    let dict = DictArray::try_new(buffer![0_u8, 1, 0, 1].into_array(), values)?.into_array();
+    let dict =
+        DictArray::try_new(buffer![0_u8, 1, 0, 1].into_array(), values, &mut ctx)?.into_array();
     let expr = list_transform(root(), Lambda::new(["x"], eq(var("x"), lit(1_i32)))?);
 
     let actual = dict.apply(&expr)?.optimize_ctx(&SESSION)?;
@@ -603,20 +605,20 @@ fn an_infallible_transform_pushes_into_dictionary_values() -> VortexResult<()> {
         &[0, 2, 3, 5, 6],
         Validity::NonNullable,
     )?;
-    let mut ctx = SESSION.create_execution_ctx();
     assert_arrays_eq!(actual, expected, &mut ctx);
     Ok(())
 }
 
 #[test]
 fn a_fallible_transform_skips_unused_dictionary_values() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     // Dictionary values `[[1], [i32::MAX]]`, of which the codes use only the first.
     let values = list_of(
         buffer![1_i32, i32::MAX].into_array(),
         &[0, 1, 2],
         Validity::NonNullable,
     )?;
-    let dict = DictArray::try_new(buffer![0_u8, 0].into_array(), values)?.into_array();
+    let dict = DictArray::try_new(buffer![0_u8, 0].into_array(), values, &mut ctx)?.into_array();
     let expected = list_of(
         buffer![2_i32, 2].into_array(),
         &[0, 1, 2],

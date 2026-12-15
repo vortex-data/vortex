@@ -112,7 +112,8 @@ fn decimal_dict_i16(len: usize) -> ArrayRef {
         Buffer::from_iter((0..50i16).map(|i| (i - 25) * 100)),
         NonNullable,
     );
-    let dict = DictArray::try_new(codes.into_array(), values.into_array()).vortex_expect("dict");
+    let dict =
+        DictArray::try_new(codes.into_array(), values.into_array(), &mut ctx).vortex_expect("dict");
     DecimalByteParts::try_new(widen_i64(dict.into_array()), DecimalDType::new(15, 2))
         .vortex_expect("decimal byte parts")
         .into_array()

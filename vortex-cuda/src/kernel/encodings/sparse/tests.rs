@@ -139,13 +139,14 @@ async fn test_cuda_sparse_constant_f16_patches() -> VortexResult<()> {
 
 #[crate::test]
 async fn test_cuda_sparse_dict_f16_patches() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let indices = Buffer::from(vec![2u16, 40, 41, 900]).into_array();
     let values = DictArray::try_new(
         Buffer::from(vec![1u8, 0, 1, 1]).into_array(),
         Buffer::from(vec![f16::from_f32(-0.5), f16::from_f32(3.25)]).into_array(),
+        &mut ctx,
     )?
     .into_array();
-    let mut ctx = SESSION.create_execution_ctx();
     let sparse = Sparse::try_new(
         indices,
         values,
