@@ -39,6 +39,7 @@ divan = { workspace = true }
 hegeltest = { workspace = true }
 mimalloc = { workspace = true }
 vortex-edition = { workspace = true }
+vortex-enum = { workspace = true }
 rstest = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 vortex-array = { workspace = true, features = ["_test-harness"] }

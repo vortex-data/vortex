@@ -218,10 +218,19 @@ impl ExecuteParentKernel<ParquetVariant> for VariantGetKernel {
             return Ok(Some(extracted));
         }
 
-        let arrow_variant = array.to_arrow(&ArrowExportOptions::default(), ctx)?;
-        let arrow_input: ArrowArrayRef = Arc::new(arrow_variant.into_inner());
         let session = ctx.session().clone();
         let as_type = to_arrow_as_type(parent.options.dtype(), &session.arrow())?;
+        // Arrow builds the values of a dictionary from the data it casts, so a target that only
+        // the data describes, such as the variants of a `vortex.enum`, would not survive the
+        // cast. Leave a target that its Arrow field does not describe to `VariantGet` itself.
+        if let Some(field) = &as_type
+            && session.arrow().from_arrow_field(field).ok().as_ref() != Some(parent.dtype())
+        {
+            return Ok(None);
+        }
+
+        let arrow_variant = array.to_arrow(&ArrowExportOptions::default(), ctx)?;
+        let arrow_input: ArrowArrayRef = Arc::new(arrow_variant.into_inner());
         let get_options =
             GetOptions::new_with_path(to_parquet_variant_path(parent.options.path())?)
                 .with_as_type(as_type.clone());
@@ -557,6 +566,7 @@ mod tests {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::Constant;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray as VortexStructArray;
@@ -578,11 +588,15 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::dtype::extension::ExtDType;
     use vortex_array::expr::BoundExpression;
     use vortex_array::optimizer::ArrayOptimizer;
+    use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_arrow::ArrowSessionExt;
     use vortex_arrow::ExecuteArrowExt;
+    use vortex_enum::Enum;
+    use vortex_enum::EnumMetadata;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
@@ -608,6 +622,7 @@ mod tests {
         vortex_functions::initialize(&session);
         crate::initialize(&session);
         vortex_uuid::initialize(&session);
+        vortex_enum::initialize(&session);
         session
     });
 
@@ -618,7 +633,6 @@ mod tests {
     fn to_arrow_as_type_keeps_extension_metadata() -> VortexResult<()> {
         use arrow_schema::extension::ExtensionType;
         use arrow_schema::extension::Uuid as ArrowUuid;
-        use vortex_array::dtype::extension::ExtDType;
         use vortex_uuid::Uuid;
         use vortex_uuid::UuidMetadata;
 
@@ -967,6 +981,37 @@ mod tests {
         );
         assert_nth_scalar_is_null!(result, 3, &mut ctx);
 
+        Ok(())
+    }
+
+    /// A string does not cast to an enum, so an enum target, alone or in a struct, reads as null.
+    #[rstest]
+    #[case::enum_target(false)]
+    #[case::struct_of_enum_target(true)]
+    fn test_variant_get_unshredded_as_enum(#[case] in_struct: bool) -> VortexResult<()> {
+        let metadata = EnumMetadata::try_new(["enum_0"])?;
+        let enum_dtype = VortexDType::Extension(
+            ExtDType::<Enum>::try_new(metadata, Nullability::NonNullable)?.erased(),
+        );
+        let dtype = if in_struct {
+            VortexDType::Struct(
+                StructFields::new(FieldNames::from([""]), vec![enum_dtype]),
+                Nullability::Nullable,
+            )
+        } else {
+            enum_dtype
+        };
+        let arr = make_unshredded_json_array(vec![
+            Some(r#""enum_0""#),
+            Some(r#""other""#),
+            Some("1"),
+            None,
+        ])?;
+
+        let result = execute_variant_get(arr, "$", Some(dtype.clone()))?;
+
+        let expected = ConstantArray::new(Scalar::null(dtype.as_nullable()), 4).into_array();
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 
