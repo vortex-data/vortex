@@ -430,7 +430,7 @@ mod tests {
         // GetItem on a Struct skips sibling fallible fields.
         let struct_arr = StructArray::try_from_iter([
             ("ok", buffer![42u32, 43].into_array()),
-            ("bad", div_zero.clone()),
+            ("bad", div_zero),
         ])?
         .into_array();
         let field = struct_arr.get_item("ok")?;

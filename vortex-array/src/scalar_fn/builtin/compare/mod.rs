@@ -249,7 +249,8 @@ impl ScalarFnVTable for Compare {
         node: &T,
     ) -> VortexResult<Option<T>> {
         fn infallible<T: ReduceNode>(node: &T) -> bool {
-            node.scalar_fn().is_none_or(|f| f.signature().is_infallible())
+            node.scalar_fn()
+                .is_none_or(|f| f.signature().is_infallible())
                 && (0..node.child_count()).all(|i| infallible(&node.child(i)))
         }
 
