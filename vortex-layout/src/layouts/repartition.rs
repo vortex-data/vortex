@@ -267,7 +267,11 @@ impl LayoutStrategy for RepartitionStrategy {
 }
 
 /// Whole blocks removed from [`ChunksBuffer`], paired with their byte reservations.
-type ExactBlocks = (Vec<(ArrayRef, Definedness)>, u64, Vec<BackpressureReservation>);
+type ExactBlocks = (
+    Vec<(ArrayRef, Definedness)>,
+    u64,
+    Vec<BackpressureReservation>,
+);
 
 /// Buffers blocks until they hold enough rows and bytes to emit.
 ///
