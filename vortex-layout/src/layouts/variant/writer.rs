@@ -23,6 +23,7 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::flatbuffers::WriteFlatBufferExt;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -126,10 +127,10 @@ impl LayoutStrategy for VariantStrategy {
             }
             let chunk_rows = chunk.len();
             let mut exec = session.create_execution_ctx();
-            let mut variant = chunk.clone().execute::<VariantArray>(&mut exec)?;
-            if policy.is_some() {
-                variant = VariantShred::resolve_storage(variant, &mut exec)?;
-            }
+            let mut variant = chunk
+                .clone()
+                .optimize_ctx(&mut exec)?
+                .execute::<VariantArray>(&mut exec)?;
             let policy_handled = policy.is_some()
                 && variant.shredded().is_none()
                 && VariantShred::can_shred(variant.core_storage(), session);
@@ -162,12 +163,9 @@ impl LayoutStrategy for VariantStrategy {
                     schema = select_schema(policy, &sample, &mut exec)?;
                 }
                 if let Some(active_schema) = &schema {
-                    variant = VariantShred::try_new(
-                        variant.core_storage().clone(),
-                        active_schema.clone(),
-                    )?
-                    .into_array()
-                    .execute::<VariantArray>(&mut exec)?;
+                    variant = VariantShred::try_new(variant.into_array(), active_schema.clone())?
+                        .into_array()
+                        .execute::<VariantArray>(&mut exec)?;
                 }
                 run_rows = run_rows.saturating_add(chunk_rows as u64);
                 pending_sample = policy.sample_rows(run_rows, Some(&variant));

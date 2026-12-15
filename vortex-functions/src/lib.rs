@@ -63,6 +63,7 @@ pub fn initialize(session: &VortexSession) {
     like::initialize(session);
     list_contains::initialize(session);
     variant_get::initialize(session);
+    variant_shred::initialize(session);
     zip::initialize(session);
     pruning::initialize(session);
     session.register_scalar_fn(byte_length::ByteLength);
@@ -77,7 +78,6 @@ pub fn initialize(session: &VortexSession) {
     session.register_scalar_fn(select::Select);
     session.register_scalar_fn(strpos::Strpos);
     session.register_scalar_fn(variant_pack::VariantPack);
-    session.register_scalar_fn(variant_shred::VariantShred);
     // Pruning builds `LowerBound` against this session, though it is not serializable.
     session
         .kernels()

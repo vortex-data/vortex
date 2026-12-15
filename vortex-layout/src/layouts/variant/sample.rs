@@ -14,6 +14,7 @@ use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_error::VortexResult;
 use vortex_functions::variant_shred::VariantShred;
 use vortex_io::Backpressure;
@@ -91,8 +92,10 @@ pub(super) async fn sample_prefix(
         };
         let (id, chunk, defined) = item.into_parts();
         if !chunk.is_empty() {
-            let variant = chunk.clone().execute::<VariantArray>(ctx)?;
-            let variant = VariantShred::resolve_storage(variant, ctx)?;
+            let variant = chunk
+                .clone()
+                .optimize_ctx(ctx)?
+                .execute::<VariantArray>(ctx)?;
             if variant.shredded().is_none()
                 && VariantShred::can_shred(variant.core_storage(), ctx.session())
             {
