@@ -124,7 +124,9 @@ pub(super) fn lower_bound(
 /// times slower on a full chunk.
 fn strictly_increasing(positions: &[u16]) -> bool {
     fn all_less(lhs: &[u16], rhs: &[u16]) -> bool {
-        lhs.iter().zip(rhs).fold(true, |less, (a, b)| less & (a < b))
+        lhs.iter()
+            .zip(rhs)
+            .fold(true, |less, (a, b)| less & (a < b))
     }
     let Some(pairs) = positions.len().checked_sub(1) else {
         return true;
@@ -187,7 +189,10 @@ mod tests {
         for len in [0u16, 1, 2, 64, 65, 66, 129, 1024] {
             let sorted: Vec<u16> = (0..len).map(|i| i * 2).collect();
             assert!(strictly_increasing(&sorted), "len {len}");
-            for at in [1, 63, 64, 65, 128, 1023].into_iter().filter(|&at| at < sorted.len()) {
+            for at in [1, 63, 64, 65, 128, 1023]
+                .into_iter()
+                .filter(|&at| at < sorted.len())
+            {
                 for value in [sorted[at - 1], 0] {
                     let mut positions = sorted.clone();
                     positions[at] = value;
