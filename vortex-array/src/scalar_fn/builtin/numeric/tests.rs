@@ -54,6 +54,28 @@ fn test_scalar_subtract_unsigned() {
     assert_arrays_eq!(result, PrimitiveArray::from_iter([0u16, 1, 2]), &mut ctx);
 }
 
+#[rstest]
+#[case(NumericOperator::Add, i8::MAX, 1, 8)]
+#[case(NumericOperator::Sub, i8::MIN, 1, 4)]
+#[case(NumericOperator::Mul, i8::MAX, 2, 12)]
+#[case(NumericOperator::Div, i8::MIN, -1, 3)]
+fn numeric_probe_checks_only_the_requested_row(
+    #[case] op: NumericOperator,
+    #[case] lhs: i8,
+    #[case] rhs: i8,
+    #[case] expected: i8,
+) -> VortexResult<()> {
+    let ctx = &mut SESSION.create_execution_ctx();
+    let values = buffer![6_i8, lhs, lhs].into_array();
+    let operands = PrimitiveArray::from_option_iter([Some(2_i8), Some(rhs), None]).into_array();
+    let result = values.numeric(operands, op)?;
+    let mut probe = result.repeated_probe();
+    assert_eq!(probe.execute_scalar(0, ctx)?, Scalar::from(Some(expected)));
+    assert!(probe.execute_scalar(1, ctx).is_err());
+    assert!(probe.execute_scalar(2, ctx)?.is_null());
+    Ok(())
+}
+
 #[test]
 fn test_scalar_subtract_signed() {
     let mut ctx = SESSION.create_execution_ctx();

@@ -33,10 +33,12 @@ use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::arrays::ScalarFnArray;
+use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::dtype::DType;
 use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
 use crate::scalar::NumericOperator;
+use crate::scalar::Scalar;
 pub(crate) use crate::scalar::decimal_numeric_result_dtype as numeric_op_result_decimal_dtype;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
@@ -154,6 +156,18 @@ impl ScalarFnVTable for Numeric {
         match args {
             [_, _] => self.return_dtype(operator, args).is_ok(),
             _ => false,
+        }
+    }
+
+    fn probe_scalar(
+        &self,
+        operator: &NumericOperator,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        if args.dtype().is_primitive() {
+            row::probe_numeric_primitive(args, *operator)
+        } else {
+            args.probe_all()
         }
     }
 
