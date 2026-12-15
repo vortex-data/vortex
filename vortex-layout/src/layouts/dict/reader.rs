@@ -1242,6 +1242,7 @@ mod tests {
         let dict = DictArray::try_new(codes, values)?.into_array();
         let mask = dict
             .cast(DType::Bool(Nullability::NonNullable))?
+            .assert_not_null()?
             .execute::<Mask>(&mut ctx)?;
         assert_eq!(mask, Mask::new_true(4));
         Ok(())

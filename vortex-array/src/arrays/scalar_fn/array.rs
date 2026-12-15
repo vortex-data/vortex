@@ -21,6 +21,7 @@ use crate::array::TypedArrayRef;
 use crate::arrays::ScalarFn;
 use crate::dtype::DType;
 use crate::scalar_fn::ScalarFnRef;
+use crate::scalar_fn::builtin::assert_not_null::AssertNotNull;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 use crate::scalar_fn::builtin::literal::Literal;
@@ -104,18 +105,24 @@ pub(crate) fn contains_fallible_scalar_fn(array: &ArrayRef) -> bool {
         || array.children_iter().any(contains_fallible_scalar_fn)
 }
 
-/// Like the signature's `is_infallible`, but also accepts lossless casts.
+/// Also account for casts and assertions proven safe by the input.
 pub(crate) fn scalar_fn_is_infallible(array: &ArrayView<'_, ScalarFn>) -> bool {
     let scalar_fn = array.scalar_fn();
     if scalar_fn.signature().is_infallible() {
         return true;
     }
 
-    if !scalar_fn.is::<Cast>() {
-        return false;
+    if scalar_fn.is::<AssertNotNull>() {
+        // A dictionary can push the assertion onto all-valid values. Pulling it back above
+        // the codes as a fallible function would repeat the same rewrite indefinitely.
+        return array
+            .get_child(0)
+            .validity()
+            .is_ok_and(|validity| validity.definitely_no_nulls());
     }
 
-    cast_is_infallible_for_values(array.get_child(0).dtype(), array.dtype())
+    scalar_fn.is::<Cast>()
+        && cast_is_infallible_for_values(array.get_child(0).dtype(), array.dtype())
 }
 
 impl Array<ScalarFn> {
