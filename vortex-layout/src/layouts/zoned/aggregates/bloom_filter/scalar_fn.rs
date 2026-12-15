@@ -41,7 +41,7 @@ use vortex_error::vortex_err;
 use vortex_expr::BoundExpression;
 use vortex_expr::ScalarFnExprExt;
 use vortex_expr::bound::not;
-use vortex_expr::stats::expr::bound::stat as bound_stat;
+use vortex_expr::stats::derive::stat_expr;
 use vortex_expr::stats::rewrite::StatsRewriteRule;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
@@ -237,29 +237,28 @@ impl StatsRewriteRule for BloomEqRewrite {
         Compare.id()
     }
 
-    /// Returns a falsifier for equality expression between the root column
-    /// and a non-null literal.
+    /// Returns a falsifier for an equality between a column and a non-null literal.
     ///
-    /// For example, `root == 42` and `42 == root` can be falsified,
-    /// while `root == <expr>` or `root == NULL` are inconclusive.
+    /// The column is any expression whose Bloom filter can be read, such as the scope itself or a
+    /// field of it: `$ == 42`, `42 == $` and `$.k == 42` can be falsified, while `$ == <expr>`
+    /// and `$ == NULL` are inconclusive.
     fn falsify(
         &self,
         expr: &BoundExpression,
-        _session: &VortexSession,
+        session: &VortexSession,
     ) -> VortexResult<Option<BoundExpression>> {
         let options = expr.as_::<Compare>();
         if options.operator() != CompareOperator::Eq {
             return Ok(None);
         }
 
-        // Case 1: root == <lit>
-        let (column, literal) = if expr.child(0).is_root() && expr.child(1).is::<Literal>() {
-            (expr.child(0), expr.child(1))
-        // Case 2: <lit> == root
-        } else if expr.child(1).is_root() && expr.child(0).is::<Literal>() {
-            (expr.child(1), expr.child(0))
-        } else {
-            return Ok(None);
+        let (column, literal) = match (
+            expr.child(0).is::<Literal>(),
+            expr.child(1).is::<Literal>(),
+        ) {
+            (false, true) => (expr.child(0), expr.child(1)),
+            (true, false) => (expr.child(1), expr.child(0)),
+            _ => return Ok(None),
         };
 
         // Nulls are not stored in Bloom filters, so it is not possible to determine
@@ -277,7 +276,12 @@ impl StatsRewriteRule for BloomEqRewrite {
             return Ok(None);
         }
 
-        let filter = bound_stat(column.clone(), BloomFilter.bind(self.options.clone()));
+        // A derivation decides the statistics of an expression such as a cast, and it knows no
+        // Bloom filter for one, so only a column read as it is stored is falsified.
+        let Some(filter) = stat_expr(column, &BloomFilter.bind(self.options.clone()), session)
+        else {
+            return Ok(None);
+        };
         let contains =
             BloomContains.try_new_bound_expr(self.options.clone(), [filter, literal.clone()])?;
 
@@ -287,6 +291,7 @@ impl StatsRewriteRule for BloomEqRewrite {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
     use std::sync::Arc;
     use std::sync::LazyLock;
 
@@ -322,6 +327,7 @@ mod tests {
 
     use super::BloomContains;
     use super::BloomOptions;
+    use crate::layouts::zoned::aggregates::bloom_filter::HashFn;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomFilter;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomPartial;
     use crate::layouts::zoned::aggregates::bloom_filter::scalar_fn::BloomEqRewrite;
@@ -440,26 +446,24 @@ mod tests {
         );
     }
 
-    // The following test is about having one set of options with an expected size (the default)
-    // and a zone with a smaller size (unexpected). This scenario shouldn't be possible
-    // with the current implementation, but it might become possible in the future
-    // with optimizations (folding).
+    // Folding stores each zone's filter at its own size, so the probe reads the block count from
+    // the filter rather than from the options.
     #[test]
-    fn mismatched_filter_block_count_is_an_error() {
+    fn probes_filters_of_any_block_count() -> VortexResult<()> {
         let options = BloomOptions::default();
-        // Smaller filter and empty
-        let filters = VarBinViewArray::from_iter_bin([vec![0; 32]]).into_array();
-        let needle = ConstantArray::new(42i64, 1).into_array();
-        let args = VecExecutionArgs::new(vec![filters, needle], 1);
+        let small = BloomOptions::new(NonZeroU32::MIN, HashFn::XxHash3_64);
+        let filters = VarBinViewArray::from_iter_bin([
+            serialized_filter(&small, &[Scalar::from(42i64)])?,
+            serialized_filter(&small, &[])?,
+        ])
+        .into_array();
+        let needle = ConstantArray::new(42i64, 2).into_array();
+        let args = VecExecutionArgs::new(vec![filters, needle], 2);
         let mut ctx = SESSION.create_execution_ctx();
 
-        let error = BloomContains
-            .execute(&options, &args, &mut ctx)
-            .expect_err("the Bloom filter block count should not match the options");
-        assert!(
-            error.to_string().contains("options.blocks_count().get()"),
-            "unexpected error: {error}"
-        );
+        let actual = BloomContains.execute(&options, &args, &mut ctx)?;
+        assert_arrays_eq!(actual, BoolArray::from_iter([true, false]), &mut ctx);
+        Ok(())
     }
 
     #[test]
