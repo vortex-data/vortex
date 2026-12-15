@@ -102,7 +102,7 @@ fn undefined_ids_fail_scalar_and_batch_reads() -> VortexResult<()> {
                 Validity::NonNullable,
             )?
             .into_array();
-
+            assert!(array.execute_scalar(0, &mut ctx).is_ok());
             assert!(array.execute_scalar(1, &mut ctx).is_err());
             assert!(array.execute::<PrimitiveArray>(&mut ctx).is_err());
         }
@@ -211,7 +211,7 @@ fn validate_residual_layout() -> VortexResult<()> {
 }
 
 #[test]
-fn scalar_reads_decode_one_block() -> VortexResult<()> {
+fn signed_bins_cross_zero_with_nulls() -> VortexResult<()> {
     let mut ctx = test_session().create_execution_ctx();
     let empty = || BufferHandle::new_host(ByteBuffer::empty());
     // Block size 2 splits the three rows over two blocks.
@@ -219,21 +219,22 @@ fn scalar_reads_decode_one_block() -> VortexResult<()> {
         0,
         2,
         0,
-        vec![12, 33].into(),
+        vec![127, 128].into(),
         vec![0, 0].into(),
         empty(),
         empty(),
     )?;
-    let ids = PrimitiveArray::from_iter([1u8, 0, 1]);
+    let ids = PrimitiveArray::from_iter([0u8, 0, 1]);
     let array = Binned::try_new(
-        DType::Primitive(PType::U8, Nullability::Nullable),
+        DType::Primitive(PType::I8, Nullability::Nullable),
         3,
         data,
         ids.into_array(),
         Validity::from_iter([true, false, true]),
     )?
     .into_array();
-    let expected = PrimitiveArray::from_option_iter([Some(33u8), None, Some(33)]).into_array();
+    let expected = PrimitiveArray::from_option_iter([Some(-1i8), None, Some(0)]).into_array();
+    vortex_array::assert_arrays_eq!(array.clone(), expected.clone(), &mut ctx);
     for index in 0..3 {
         assert_eq!(
             array.execute_scalar(index, &mut ctx)?,

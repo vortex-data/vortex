@@ -403,8 +403,8 @@ impl VTable for Binned {
             vortex_ensure_eq!(validity_child.len(), len);
         }
         vortex_ensure!(
-            data.offset == 0 || data.max_ebits() == 0,
-            "Offset residuals require block decoding"
+            data.offset == 0 || data.max_ebits() == 0 || slots_view.bin_ids.is::<Pivco>(),
+            "Offset residuals require Pivco bin IDs"
         );
         if let Some(pb) = slots_view.bin_ids.as_opt::<Pivco>()
             && len > 0
