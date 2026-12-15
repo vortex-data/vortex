@@ -38,6 +38,7 @@ use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::dtype::StructFields;
 use vortex_array::expr::BoundExpression;
 use vortex_array::memory::BufferAllocatorRef;
 use vortex_array::scalar::Scalar;
@@ -53,6 +54,8 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::Expression;
 use vortex_expr::cast;
+use vortex_expr::eq;
+use vortex_expr::get_item;
 use vortex_expr::gt;
 use vortex_expr::gt_eq;
 use vortex_expr::is_not_null;
@@ -70,10 +73,13 @@ use vortex_functions::expr::dynamic;
 use vortex_functions::expr::in_list;
 use vortex_functions::expr::in_list_of_with_mode;
 use vortex_functions::expr::is_null;
+use vortex_functions::expr::list_contains;
 use vortex_mask::Mask;
 
+use super::ROW_COUNT_FIELD;
 use super::ZoneMap;
 use super::aggregate_stats_table_dtype;
+use super::row_count_field_name;
 use crate::test::SESSION;
 
 fn falsify(expr: &Expression, dtype: DType) -> BoundExpression {
@@ -949,4 +955,106 @@ fn aggregate_stats_table_dtype_uses_display_names() {
             Sum.bind(NumericalAggregateOpts::skip_nans()).to_string(),
         ]
     );
+}
+
+#[test]
+fn stat_column_cannot_shadow_the_row_count_field() -> VortexResult<()> {
+    let null_count = NullCount.bind(EmptyOptions);
+    // SAFETY: The null count field holds the counts for each zone. The extra field is unused.
+    let zone_map = unsafe {
+        ZoneMap::new_unchecked(
+            PType::U64.into(),
+            StructArray::from_fields(&[
+                (
+                    null_count.to_string(),
+                    PrimitiveArray::new(buffer![0u64, 4, 2], Validity::AllValid).into_array(),
+                ),
+                (
+                    ROW_COUNT_FIELD.to_string(),
+                    PrimitiveArray::new(buffer![999u64, 999, 999], Validity::AllValid).into_array(),
+                ),
+            ])?,
+            Arc::new([null_count]),
+            4,
+            10,
+        )?
+    };
+
+    assert_ne!(zone_map.row_count_field.as_ref(), ROW_COUNT_FIELD);
+
+    let expr = is_not_null(root());
+    let pruning_expr = falsify(&expr, PType::U64.into());
+    let mask = zone_map.prune(&pruning_expr, &SESSION)?;
+    assert_arrays_eq!(
+        mask.into_array(),
+        BoolArray::from_iter([false, true, true]),
+        &mut SESSION.create_execution_ctx()
+    );
+    Ok(())
+}
+
+#[test]
+fn row_count_field_name_keeps_looking_until_it_is_free() {
+    let taken = StructFields::new(
+        FieldNames::from(["row_count", "row_count_"]),
+        vec![PType::U64.into(), PType::U64.into()],
+    );
+    assert_eq!(row_count_field_name(&taken).as_ref(), "row_count__");
+
+    let free = StructFields::new(FieldNames::from(["max"]), vec![PType::U64.into()]);
+    assert_eq!(row_count_field_name(&free).as_ref(), ROW_COUNT_FIELD);
+}
+
+#[test]
+fn constant_predicate_skips_per_zone_evaluation() -> VortexResult<()> {
+    let zone_map = ZoneMap::try_new(
+        PType::U64.into(),
+        StructArray::try_new(FieldNames::empty(), vec![], 3, Validity::NonNullable)?,
+        Arc::new([]),
+        4,
+        10,
+    )?;
+
+    let empty_list = Scalar::list(
+        Arc::new(DType::Primitive(PType::U64, Nullability::NonNullable)),
+        vec![],
+        Nullability::NonNullable,
+    );
+    let expr = list_contains(lit(empty_list), root());
+    let pruning_expr = falsify(&expr, PType::U64.into());
+    let mask = zone_map.prune(&pruning_expr, &SESSION)?;
+    assert_arrays_eq!(
+        mask.into_array(),
+        BoolArray::from_iter([true, true, true]),
+        &mut SESSION.create_execution_ctx()
+    );
+    Ok(())
+}
+
+#[test]
+fn duplicate_proofs_collapse_during_lowering() -> VortexResult<()> {
+    let null_count = NullCount.bind(EmptyOptions);
+    let null_count_name = null_count.to_string();
+    let zone_map = ZoneMap::try_new(
+        PType::U64.into(),
+        StructArray::from_fields(&[(
+            null_count_name.clone(),
+            PrimitiveArray::new(buffer![0u64, 4, 2], Validity::AllValid).into_array(),
+        )])?,
+        Arc::new([null_count]),
+        4,
+        10,
+    )?;
+    let scope_dtype = zone_map.scope.dtype();
+
+    let pruning_expr = falsify(&is_not_null(root()), PType::U64.into());
+    let lowered = zone_map.lower_stats(pruning_expr)?;
+
+    let expected = eq(
+        get_item(null_count_name, root()),
+        get_item(ROW_COUNT_FIELD, root()),
+    )
+    .bind(scope_dtype)?;
+    assert_eq!(lowered, expected);
+    Ok(())
 }
