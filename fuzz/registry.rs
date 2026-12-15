@@ -390,7 +390,7 @@ mod builtin {
     fn fill_null(pool: &[DType]) -> Vec<Call> {
         let mut calls = over(pool, |_| true, vx::fill_null(hole(), hole()));
         for call in &mut calls {
-            call.literal_args = &[1];
+            call.literal_indices = &[1];
         }
         calls
     }
