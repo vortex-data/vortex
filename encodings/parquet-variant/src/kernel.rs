@@ -86,6 +86,7 @@ use crate::compute::AllNonDistinctParquetVariant;
 use crate::extract::covers;
 use crate::extract::extract;
 use crate::shred::shred;
+use crate::shred::shredding_type;
 
 pub(crate) fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
@@ -149,8 +150,7 @@ impl ExecuteParentKernel<ParquetVariant> for VariantShredKernel {
                 .as_opt::<ScalarFn>()
                 .and_then(|array| array.scalar_fn().as_opt::<VariantShred>())
                 .is_some_and(|options| {
-                    options.schema().is_variant()
-                        || crate::shred::shredding_type(options.schema()).is_ok()
+                    options.schema().is_variant() || shredding_type(options.schema()).is_ok()
                 })
     }
 
