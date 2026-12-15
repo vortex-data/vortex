@@ -13,14 +13,17 @@ use vortex::expr::get_item;
 use vortex::expr::is_null;
 use vortex::expr::list_contains;
 use vortex::expr::lit;
+use vortex::expr::merge;
 use vortex::expr::not;
 use vortex::expr::or_collect;
+use vortex::expr::pack;
 use vortex::expr::root;
 use vortex::expr::select;
 use vortex::scalar::NumericOperator;
 use vortex::scalar_fn::builtin::operators::BinaryOperator;
 use vortex::scalar_fn::builtin::operators::BooleanOperator;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
+use vortex::scan::row_idx::row_idx;
 
 use crate::box_wrapper;
 use crate::error::try_or;
@@ -60,6 +63,13 @@ box_wrapper!(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_expression_root() -> *mut vx_expression {
     vx_expression::new(root())
+}
+
+/// Return the original zero-based UInt64 row index in a scan, before selection and filtering.
+/// This expression requires a scan and cannot be evaluated by vx_array_apply.
+#[unsafe(no_mangle)]
+pub extern "C" fn vx_expression_row_idx() -> *mut vx_expression {
+    vx_expression::new(row_idx())
 }
 
 /// Increase reference count on vx_expression
@@ -142,6 +152,74 @@ pub unsafe extern "C" fn vx_expression_select(
     vx_expression::new(select(names, child.clone()))
 }
 
+/// # Safety
+/// A non-NULL array must contain `len` readable pointers, each NULL or a live expression.
+unsafe fn clone_expressions(
+    expressions: *const *const vx_expression,
+    len: usize,
+) -> Option<Vec<Expression>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    if expressions.is_null() {
+        return None;
+    }
+    // SAFETY: The caller supplies len pointers and we checked for NULL above.
+    let children = unsafe { slice::from_raw_parts(expressions, len) };
+    children
+        .iter()
+        .map(|&child| vx_expression::try_as_ref(child).ok().cloned())
+        .collect()
+}
+
+/// Pack len expressions into a struct with the corresponding UTF-8 field names.
+/// is_nullable applies to the struct itself. Field nullability comes from each expression.
+/// Both arrays may be NULL for len == 0. Returns NULL for invalid names or missing inputs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_expression_pack(
+    names: *const vx_view,
+    expressions: *const *const vx_expression,
+    len: usize,
+    is_nullable: bool,
+) -> *mut vx_expression {
+    let (Ok(names), Some(children)) = (
+        // SAFETY: The caller keeps the len name views valid until copied.
+        unsafe { to_field_names(names, len) },
+        // SAFETY: The caller keeps the len expression handles valid until cloned.
+        unsafe { clone_expressions(expressions, len) },
+    ) else {
+        return ptr::null_mut();
+    };
+    vx_expression::new(pack(names.into_iter().zip(children), is_nullable.into()))
+}
+
+/// Merge the fields of len struct expressions in input order.
+/// Binding requires non-nullable structs with distinct field names across all inputs.
+/// expressions may be NULL for len == 0. Returns NULL for missing inputs.
+///
+/// To append a named row index to a scan projection:
+///
+/// const vx_expression* root = vx_expression_root();
+/// const vx_expression* row = vx_expression_row_idx();
+/// vx_view name = vx_view_from_cstr("position");
+/// const vx_expression* positions = vx_expression_pack(&name, &row, 1, false);
+/// const vx_expression* parts[] = {root, positions};
+/// vx_expression* projection = vx_expression_merge(parts, 2);
+/// vx_expression_free(positions);
+/// vx_expression_free(row);
+/// vx_expression_free(root);
+/// // Use projection in vx_scan_options, then call vx_expression_free(projection).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_expression_merge(
+    expressions: *const *const vx_expression,
+    len: usize,
+) -> *mut vx_expression {
+    // SAFETY: The caller supplies len expression handles for this call.
+    unsafe { clone_expressions(expressions, len) }
+        .map(merge)
+        .map_or(ptr::null_mut(), vx_expression::new)
+}
+
 /// Create an AND expression for multiple child expressions.
 /// Returns NULL if `len == 0` or `expressions` is NULL.
 #[unsafe(no_mangle)]
@@ -149,21 +227,10 @@ pub unsafe extern "C" fn vx_expression_and(
     expressions: *const *const vx_expression,
     len: usize,
 ) -> *mut vx_expression {
-    if len == 0 || expressions.is_null() {
-        return ptr::null_mut();
-    }
-    let slice = unsafe { slice::from_raw_parts(expressions, len) };
-    let Ok(children) = slice
-        .iter()
-        .map(|x| vx_expression::try_as_ref(*x).cloned())
-        .collect::<Result<Vec<_>, _>>()
-    else {
-        return ptr::null_mut();
-    };
-    match and_collect(children) {
-        Some(expr) => vx_expression::new(expr),
-        None => ptr::null_mut(),
-    }
+    // SAFETY: The caller supplies len expression handles for this call.
+    unsafe { clone_expressions(expressions, len) }
+        .and_then(and_collect)
+        .map_or(ptr::null_mut(), vx_expression::new)
 }
 
 /// Create an OR disjunction expression for multiple child expressions.
@@ -173,21 +240,10 @@ pub unsafe extern "C" fn vx_expression_or(
     expressions: *const *const vx_expression,
     len: usize,
 ) -> *mut vx_expression {
-    if len == 0 || expressions.is_null() {
-        return ptr::null_mut();
-    }
-    let slice = unsafe { slice::from_raw_parts(expressions, len) };
-    let Ok(children) = slice
-        .iter()
-        .map(|x| vx_expression::try_as_ref(*x).cloned())
-        .collect::<Result<Vec<_>, _>>()
-    else {
-        return ptr::null_mut();
-    };
-    match or_collect(children) {
-        Some(expr) => vx_expression::new(expr),
-        None => ptr::null_mut(),
-    }
+    // SAFETY: The caller supplies len expression handles for this call.
+    unsafe { clone_expressions(expressions, len) }
+        .and_then(or_collect)
+        .map_or(ptr::null_mut(), vx_expression::new)
 }
 
 /// Equalities, inequalities, and boolean operations over possibly null values.
@@ -364,6 +420,7 @@ mod tests {
     use vortex::array::validity::Validity;
     use vortex::buffer::buffer;
     use vortex::dtype::Nullability;
+    use vortex::error::VortexResult;
     use vortex::scalar::Scalar;
     use vortex::session::VortexSession;
 
@@ -381,13 +438,16 @@ mod tests {
     use crate::expression::vx_expression_is_null;
     use crate::expression::vx_expression_list_contains;
     use crate::expression::vx_expression_literal;
+    use crate::expression::vx_expression_merge;
     use crate::expression::vx_expression_not;
     use crate::expression::vx_expression_or;
+    use crate::expression::vx_expression_pack;
     use crate::expression::vx_expression_root;
     use crate::expression::vx_expression_select;
     use crate::scalar::vx_scalar_free;
     use crate::scalar::vx_scalar_new_i32;
     use crate::string::vx_view;
+    use crate::tests::assert_no_error;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -537,6 +597,44 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
+    fn test_pack_named_fields() -> VortexResult<()> {
+        let (source, names, ages) = struct_array();
+        let expected = StructArray::try_new(
+            ["years", "person"].into(),
+            [ages.into_array(), names.into_array()],
+            source.len(),
+            Validity::AllValid,
+        )?;
+        let mut ctx = SESSION.create_execution_ctx();
+        // SAFETY: Both arrays contain two live entries. Pack clones its inputs before we free them.
+        unsafe {
+            let root = vx_expression_root();
+            let fields = [
+                vx_expression_get_item(vx_view::from_str("age"), root).cast_const(),
+                vx_expression_get_item(vx_view::from_str("name"), root).cast_const(),
+            ];
+            let names = [vx_view::from_str("years"), vx_view::from_str("person")];
+            let packed = vx_expression_pack(names.as_ptr(), fields.as_ptr(), fields.len(), true);
+            assert!(!packed.is_null());
+            for field in fields {
+                vx_expression_free(field);
+            }
+            vx_expression_free(root);
+
+            let array = vx_array::new(source.into_array());
+            let mut error = ptr::null_mut();
+            let result = vx_array_apply(array, packed, &raw mut error);
+            assert_no_error(error);
+            assert_arrays_eq!(vx_array::as_ref(result), expected, &mut ctx);
+            vx_array_free(result);
+            vx_array_free(array);
+            vx_expression_free(packed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn test_and_or() {
         let mut ctx = SESSION.create_execution_ctx();
         let col1 = BoolArray::from_iter([true, false, true, true]);
@@ -678,7 +776,15 @@ mod tests {
             let bad_name = vx_view::from_bytes(&[0xff]);
             assert!(vx_expression_select(&raw const bad_name, 1, root).is_null());
 
-            let with_null = [root.cast_const(), ptr::null()];
+            let child = root.cast_const();
+            assert!(vx_expression_pack(ptr::null(), &raw const child, 1, false).is_null());
+            assert!(vx_expression_pack(&raw const bad_name, &raw const child, 1, false).is_null());
+            assert!(vx_expression_pack(&raw const name, ptr::null(), 1, false).is_null());
+            let with_null = [child, ptr::null()];
+            let names = [name, name];
+            assert!(vx_expression_pack(names.as_ptr(), with_null.as_ptr(), 2, false).is_null());
+            assert!(vx_expression_merge(ptr::null(), 1).is_null());
+            assert!(vx_expression_merge(with_null.as_ptr(), with_null.len()).is_null());
             assert!(vx_expression_and(with_null.as_ptr(), with_null.len()).is_null());
             assert!(vx_expression_or(with_null.as_ptr(), with_null.len()).is_null());
 
