@@ -72,6 +72,15 @@ fn empty_aligned_u32() -> BufferHandle {
     BufferHandle::new_host(ByteBufferMut::with_capacity_aligned(0, Alignment::of::<u32>()).freeze())
 }
 
+// `binned` stores lane byte offsets as u32 before appending 16 bytes of trailing slack.
+fn check_residual_payload_len(raw_bits_len: usize) -> VortexResult<()> {
+    vortex_ensure!(
+        u32::try_from(raw_bits_len.saturating_sub(16)).is_ok(),
+        "Binned residual payload ({raw_bits_len} bytes) exceeds 4 GiB u32 offset limit"
+    );
+    Ok(())
+}
+
 // Check the child codec's limit before the residual packer allocates lane buffers.
 fn encoding_block_size(opts: Option<ByteOptions>) -> VortexResult<usize> {
     let size = opts
@@ -160,6 +169,7 @@ impl Binned {
         parts: binned::EncodedBinned,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<BinnedArray> {
+        check_residual_payload_len(parts.raw_bits.len())?;
         let opts = match explicit_opts {
             Some(opts) => opts.with_block_size(block_size),
             None => choose_auto_byte_options(&parts.bin_ids, block_size),
@@ -186,3 +196,6 @@ impl Binned {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests;
