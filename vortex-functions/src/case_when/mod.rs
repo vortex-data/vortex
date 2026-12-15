@@ -6,9 +6,8 @@
 //! are treated as false. If no ELSE clause is provided, unmatched rows produce NULL;
 //! otherwise they get the ELSE value.
 //!
-//! Unlike SQL which coerces all branches to a common supertype, all THEN/ELSE
-//! branches must share the same base dtype (ignoring nullability). The result
-//! nullability is the union of all branches (forced nullable if no ELSE).
+//! [`DType::merge_nullability`] combines all THEN and ELSE dtypes, including
+//! nested nulls. A missing ELSE contributes an untyped null.
 //!
 //! The serialized expression format is not part of a Vortex edition and is not
 //! guaranteed to remain compatible across Vortex versions.
@@ -29,7 +28,6 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::builders::builder_with_capacity_in;
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::ArrayOptimizer;
@@ -59,8 +57,8 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::is_null::IsNull;
+use crate::zip::cast_branch;
 use crate::zip::has_builder;
-use crate::zip::zip_nullability_union;
 
 /// Options for the n-ary CaseWhen expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -191,40 +189,32 @@ impl ScalarFnVTable for CaseWhen {
             );
         }
 
-        // Unlike SQL which coerces all branches to a common supertype, we require
-        // all THEN/ELSE branches to have the same base dtype (ignoring nullability).
-        // The result nullability is the union of all branches, at every nesting level.
-        let first_then = &arg_dtypes[1];
-        let mut result_dtype = first_then.clone();
+        let mut result_dtype = arg_dtypes[1].clone();
 
         for i in 1..options.num_when_then_pairs as usize {
             let then_i = &arg_dtypes[i * 2 + 1];
-            let Some(union) = zip_nullability_union(&result_dtype, then_i) else {
+            let Some(union) = result_dtype.merge_nullability(then_i) else {
                 vortex_bail!(
                     "CaseWhen THEN dtypes must match (ignoring nullability), got {} and {}",
-                    first_then,
+                    result_dtype,
                     then_i
                 );
             };
             result_dtype = union;
         }
 
-        if options.has_else {
-            let else_dtype = &arg_dtypes[options.num_when_then_pairs as usize * 2];
-            let Some(union) = zip_nullability_union(&result_dtype, else_dtype) else {
-                vortex_bail!(
-                    "CaseWhen THEN and ELSE dtypes must match (ignoring nullability), got {} and {}",
-                    first_then,
-                    else_dtype
-                );
-            };
-            result_dtype = union;
-        } else {
-            // No ELSE means unmatched rows are NULL
-            result_dtype = result_dtype.as_nullable();
-        }
+        let else_dtype = arg_dtypes
+            .get(options.num_when_then_pairs as usize * 2)
+            .unwrap_or(&DType::Null);
+        let Some(output) = result_dtype.merge_nullability(else_dtype) else {
+            vortex_bail!(
+                "CaseWhen THEN and ELSE dtypes must match (ignoring nullability), got {} and {}",
+                result_dtype,
+                else_dtype
+            );
+        };
 
-        Ok(result_dtype)
+        Ok(output)
     }
 
     fn supports(&self, supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
@@ -234,15 +224,12 @@ impl ScalarFnVTable for CaseWhen {
         };
         let num_pairs = options.num_when_then_pairs as usize;
         let cast = ArrayDataRef::from(&Cast.bind(output.clone()));
-        // Without ELSE, unmatched rows come from a null constant of the first THEN's dtype.
-        let null_else = (!options.has_else).then(|| args[1].as_nullable());
 
         let whens_are_bool = (0..num_pairs).all(|i| matches!(args[2 * i], DType::Bool(_)));
         let values_cast = (0..num_pairs)
             .map(|i| &args[2 * i + 1])
             .chain(args.get(num_pairs * 2))
-            .chain(null_else.as_ref())
-            .all(|value| supports(&cast, slice::from_ref(value)));
+            .all(|value| value == &output || supports(&cast, slice::from_ref(value)));
 
         whens_are_bool && values_cast && has_builder(&output)
     }
@@ -278,6 +265,9 @@ impl ScalarFnVTable for CaseWhen {
             }
 
             let then_value = args.get(i * 2 + 1)?;
+            if effective_mask.all_true() {
+                return cast_branch(&then_value, &output_dtype);
+            }
             remaining = remaining.bitand_not(&effective_mask);
             branches.push((effective_mask, then_value));
         }
@@ -285,16 +275,18 @@ impl ScalarFnVTable for CaseWhen {
         let else_value: ArrayRef = if options.has_else {
             args.get(num_pairs * 2)?
         } else {
-            let then_dtype = args.get(1)?.dtype().as_nullable();
-            ConstantArray::new(Scalar::null(then_dtype), row_count).into_array()
+            ConstantArray::new(Scalar::null(output_dtype.clone()), row_count).into_array()
         };
 
         if branches.is_empty() {
-            return else_value.cast(output_dtype);
+            return cast_branch(&else_value, &output_dtype);
         }
 
-        // `remaining` now selects the rows that no branch matched.
-        merge_case_branches(&branches, &remaining, &else_value, &output_dtype, ctx)
+        if prefer_runs(&branches, row_count) {
+            return merge_runs(&branches, &remaining, &else_value, &output_dtype, ctx);
+        }
+
+        merge_compact(&branches, &remaining, &else_value, &output_dtype, ctx)
     }
 
     fn probe_scalar(
@@ -422,7 +414,7 @@ impl ScalarFnVTable for CaseWhen {
         // or `struct{a: i32?}`). A nullable `x` then fills to the CASE's dtype with no cast, and
         // the widening never asks a dtype for a non-nullable form it may not have.
         let fill = if scalar.dtype() != &node_dtype {
-            node.new_constant(scalar.cast(&node_dtype)?)
+            node.new_constant(scalar.cast_exact(&node_dtype)?)
         } else {
             fill
         };
@@ -438,28 +430,6 @@ impl ScalarFnVTable for CaseWhen {
     fn is_infallible(&self, _options: &Self::Options) -> bool {
         true
     }
-}
-
-/// Assemble coarse runs directly; compact fragmented branches before restoring row positions.
-///
-/// `else_mask` selects the rows that no branch matched. Every branch and the ELSE value
-/// are cast to `output_dtype`, the dtype that `return_dtype` reports.
-fn merge_case_branches(
-    branches: &[(Mask, ArrayRef)],
-    else_mask: &Mask,
-    else_value: &ArrayRef,
-    output_dtype: &DType,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    if let Some((_, value)) = branches.iter().find(|(mask, _)| mask.all_true()) {
-        return value.cast(output_dtype.clone());
-    }
-
-    if prefer_runs(branches, else_value.len()) {
-        return merge_runs(branches, else_value, output_dtype, ctx);
-    }
-
-    merge_compact(branches, else_mask, else_value, output_dtype, ctx)
 }
 
 fn prefer_runs(branches: &[(Mask, ArrayRef)], len: usize) -> bool {
@@ -493,7 +463,8 @@ fn prefer_runs(branches: &[(Mask, ArrayRef)], len: usize) -> bool {
     true
 }
 
-fn merge_compact(
+/// Filters each branch to its selected rows before casting and restoring row order.
+pub(crate) fn merge_compact(
     branches: &[(Mask, ArrayRef)],
     else_mask: &Mask,
     else_value: &ArrayRef,
@@ -512,10 +483,8 @@ fn merge_compact(
 
     for (mask, value) in selections {
         let offset = builder.len();
-        value
-            .filter(mask.clone())?
-            .cast(output_dtype.clone())?
-            .append_to_builder(builder.as_mut(), ctx)?;
+        let selected = value.filter(mask.clone())?;
+        cast_branch(&selected, output_dtype)?.append_to_builder(builder.as_mut(), ctx)?;
         assign_positions(&mut indices, mask, offset);
     }
 
@@ -524,6 +493,7 @@ fn merge_compact(
 
 fn merge_runs(
     branches: &[(Mask, ArrayRef)],
+    else_mask: &Mask,
     else_value: &ArrayRef,
     output_dtype: &DType,
     ctx: &mut ExecutionCtx,
@@ -536,12 +506,16 @@ fn merge_runs(
     }
     spans.sort_unstable_by_key(|&(start, ..)| start);
 
-    // Cast once up front: every span below is a slice of these arrays.
+    // A branch can contribute many spans, so normalize it once before slicing.
     let values = branches
         .iter()
-        .map(|(_, value)| value.cast(output_dtype.clone())?.optimize_ctx(ctx))
+        .map(|(_, value)| cast_branch(value, output_dtype)?.optimize_ctx(ctx))
         .collect::<VortexResult<Vec<_>>>()?;
-    let else_value = else_value.cast(output_dtype.clone())?.optimize_ctx(ctx)?;
+    let else_value = if else_mask.all_false() {
+        else_value.clone()
+    } else {
+        cast_branch(else_value, output_dtype)?.optimize_ctx(ctx)?
+    };
     let len = else_value.len();
 
     let mut builder = builder_with_capacity_in(output_dtype, len, ctx.allocator());

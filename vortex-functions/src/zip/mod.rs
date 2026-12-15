@@ -19,7 +19,6 @@ mod widen;
 
 use std::fmt::Display;
 use std::fmt::Formatter;
-use std::sync::Arc;
 
 pub use kernel::*;
 use vortex_array::ArrayRef;
@@ -40,12 +39,12 @@ use vortex_array::arrays::Struct;
 use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::Widen;
 use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::dict::has_fallible_scalar_fn;
 use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::StructFields;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
@@ -72,6 +71,7 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::builtins::ArrayFunctions;
+use crate::case_when::merge_compact;
 
 /// Registers [`Zip`] and its kernels for vortex-array's canonical encodings.
 pub(crate) fn initialize(session: &VortexSession) {
@@ -98,6 +98,7 @@ pub(crate) fn initialize(session: &VortexSession) {
 /// An expression that conditionally selects between two arrays based on a boolean mask.
 ///
 /// For each position `i`, `result[i] = if mask[i] then if_true[i] else if_false[i]`.
+/// [`DType::merge_nullability`] determines the result dtype before either branch is selected.
 ///
 /// Null values in the mask are treated as false (selecting `if_false`). This follows
 /// SQL semantics (DuckDB, Trino) where a null condition falls through to the ELSE branch,
@@ -186,9 +187,9 @@ impl ScalarFnVTable for Zip {
     ) -> bool {
         // A mixed mask zips through an array builder, which some dtypes do not have.
         match args {
-            [if_true, if_false, DType::Bool(_)] => {
-                zip_nullability_union(if_true, if_false).is_some_and(|dtype| has_builder(&dtype))
-            }
+            [if_true, if_false, DType::Bool(_)] => if_true
+                .merge_nullability(if_false)
+                .is_some_and(|dtype| has_builder(&dtype)),
             _ => false,
         }
     }
@@ -210,11 +211,19 @@ impl ScalarFnVTable for Zip {
         let return_dtype = zip_return_dtype(if_true.dtype(), if_false.dtype())?;
 
         if mask.all_true() {
-            return if_true.cast(return_dtype);
+            return cast_branch(&if_true, &return_dtype);
         }
 
         if mask.all_false() {
-            return if_false.cast(return_dtype);
+            return cast_branch(&if_false, &return_dtype);
+        }
+
+        // Executing an entire fallible branch can fail on rows selected from the other one.
+        if (has_fallible_scalar_fn(&if_true) || has_fallible_scalar_fn(&if_false))
+            && has_builder(&return_dtype)
+        {
+            let remaining = !&mask;
+            return merge_compact(&[(mask, if_true)], &remaining, &if_false, &return_dtype, ctx);
         }
 
         if !if_true.is_canonical() || !if_false.is_canonical() {
@@ -226,7 +235,7 @@ impl ScalarFnVTable for Zip {
         let Mask::Values(mask) = mask else {
             unreachable!("trivial masks returned above");
         };
-        zip_impl(&if_true, &if_false, &mask, ctx)
+        zip_impl(&if_true, &if_false, &mask, &return_dtype, ctx)
     }
 
     fn probe_scalar(
@@ -244,23 +253,17 @@ impl ScalarFnVTable for Zip {
             return Ok(None);
         };
 
-        if let Some(mask_value) = mask_constant.as_bool().value() {
-            let selected = if mask_value {
-                node.child(0)
-            } else {
-                node.child(1)
-            };
-            // The selected branch can be less nullable than the zip result, which unions
-            // both branches' nullability, so keep the dtype that binding inferred.
-            let dtype = node.node_dtype()?;
-            return Ok(Some(if selected.node_dtype()? == dtype {
-                selected
-            } else {
-                selected.new_node(Cast.bind(dtype), std::slice::from_ref(&selected))?
-            }));
+        let selected = if mask_constant.as_bool().value() == Some(true) {
+            node.child(0)
+        } else {
+            node.child(1)
+        };
+        let dtype = node.node_dtype()?;
+        if selected.node_dtype()? == dtype {
+            return Ok(Some(selected));
         }
 
-        Ok(None)
+        node.new_node(Cast.bind(dtype), &[selected]).map(Some)
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {
@@ -273,10 +276,19 @@ impl ScalarFnVTable for Zip {
     }
 }
 
+/// Normalizes a selected branch to the dtype inferred from all branches.
+pub(crate) fn cast_branch(value: &ArrayRef, dtype: &DType) -> VortexResult<ArrayRef> {
+    if value.dtype() == dtype {
+        return Ok(value.clone());
+    }
+    value.cast_exact(dtype.clone())
+}
+
 fn zip_impl(
     if_true: &ArrayRef,
     if_false: &ArrayRef,
     mask: &MaskValues,
+    return_type: &DType,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     assert_eq!(
@@ -285,8 +297,7 @@ fn zip_impl(
         "zip requires arrays to have the same size"
     );
 
-    let return_type = zip_return_dtype(if_true.dtype(), if_false.dtype())?;
-    if !has_builder(&return_type) {
+    if !has_builder(return_type) {
         vortex_bail!(
             "zip of {return_type} arrays with a mixed mask is not supported: the dtype has no \
              zip kernel and no array builder"
@@ -295,14 +306,14 @@ fn zip_impl(
 
     // `append_to_builder` requires exact dtype equality, so normalize branch
     // nullability to the output dtype before appending slices into the builder.
-    let if_true = if_true.cast(return_type.clone())?.optimize_ctx(ctx)?;
-    let if_false = if_false.cast(return_type.clone())?.optimize_ctx(ctx)?;
+    let if_true = cast_branch(if_true, return_type)?.optimize_ctx(ctx)?;
+    let if_false = cast_branch(if_false, return_type)?.optimize_ctx(ctx)?;
 
     zip_impl_with_builder(
         &if_true,
         &if_false,
         mask,
-        builder_with_capacity_in(&return_type, if_true.len(), ctx.allocator()),
+        builder_with_capacity_in(return_type, if_true.len(), ctx.allocator()),
         ctx,
     )
 }
@@ -328,66 +339,13 @@ pub(crate) fn has_builder(dtype: &DType) -> bool {
 }
 
 fn zip_return_dtype(if_true: &DType, if_false: &DType) -> VortexResult<DType> {
-    zip_nullability_union(if_true, if_false).ok_or_else(|| {
+    if_true.merge_nullability(if_false).ok_or_else(|| {
         vortex_err!(
             "zip requires if_true and if_false to have the same base type, got {} and {}",
             if_true,
             if_false
         )
     })
-}
-
-/// Unions the nullability of two dtypes at every nesting level.
-///
-/// Returns `None` when the dtypes differ in more than nullability.
-pub fn zip_nullability_union(lhs: &DType, rhs: &DType) -> Option<DType> {
-    let nullability = lhs.nullability() | rhs.nullability();
-
-    match (lhs, rhs) {
-        (DType::List(lhs_element, _), DType::List(rhs_element, _)) => Some(DType::List(
-            Arc::new(zip_nullability_union(lhs_element, rhs_element)?),
-            nullability,
-        )),
-        (
-            DType::FixedSizeList(lhs_element, lhs_size, _),
-            DType::FixedSizeList(rhs_element, rhs_size, _),
-        ) if lhs_size == rhs_size => Some(DType::FixedSizeList(
-            Arc::new(zip_nullability_union(lhs_element, rhs_element)?),
-            *lhs_size,
-            nullability,
-        )),
-        (DType::Map(lhs_map, _), DType::Map(rhs_map, _))
-            if lhs_map.keys_sorted() == rhs_map.keys_sorted() =>
-        {
-            DType::map(
-                zip_nullability_union(&lhs_map.key_dtype(), &rhs_map.key_dtype())?,
-                zip_nullability_union(&lhs_map.value_dtype(), &rhs_map.value_dtype())?,
-                lhs_map.keys_sorted(),
-                nullability,
-            )
-            .ok()
-        }
-        (DType::Struct(lhs_fields, _), DType::Struct(rhs_fields, _))
-            if lhs_fields.names() == rhs_fields.names() =>
-        {
-            let fields = lhs_fields
-                .fields()
-                .zip(rhs_fields.fields())
-                .map(|(lhs, rhs)| zip_nullability_union(&lhs, &rhs))
-                .collect::<Option<Vec<_>>>()?;
-            Some(DType::Struct(
-                StructFields::new(lhs_fields.names().clone(), fields),
-                nullability,
-            ))
-        }
-        (DType::Union(lhs_variants, _), DType::Union(rhs_variants, _))
-            if lhs_variants == rhs_variants =>
-        {
-            Some(DType::Union(lhs_variants.clone(), nullability))
-        }
-        _ if lhs.eq_ignore_nullability(rhs) => Some(lhs.with_nullability(nullability)),
-        _ => None,
-    }
 }
 
 fn zip_impl_with_builder(
@@ -458,6 +416,7 @@ mod tests {
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::FixedSizeBinaryArray;
+    use vortex_array::arrays::NullArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::RunEnd;
     use vortex_array::arrays::Struct;
@@ -528,6 +487,39 @@ mod tests {
         let expected = buffer![10, 2, 3, 40, 5].into_array();
 
         assert_arrays_eq!(result, expected, &mut ctx);
+    }
+
+    #[test]
+    fn test_zip_null_branch_skips_unselected_division() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let division = buffer![10i32, 20, 30]
+            .into_array()
+            .numeric(buffer![2i32, 0, 3].into_array(), NumericOperator::Div)?;
+        let mask = BoolArray::from_iter([Some(true), None, Some(true)]).into_array();
+        let result = mask.zip(division, NullArray::new(3).into_array())?;
+
+        let expected = PrimitiveArray::from_option_iter([Some(5i32), None, Some(10)]);
+        assert_arrays_eq!(result, expected, &mut ctx);
+        assert_eq!(result.execute_scalar(1, &mut ctx)?, Scalar::from(None::<i32>));
+        Ok(())
+    }
+
+    #[test]
+    fn test_zip_untyped_null_struct_fields() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let nulls = NullArray::new(2).into_array();
+        let values = buffer![1i32, 2].into_array();
+        let lhs = StructArray::from_fields(&[("a", nulls.clone()), ("b", values.clone())])?;
+        let rhs = StructArray::from_fields(&[("a", values), ("b", nulls)])?;
+        let result = Mask::from_iter([true, false])
+            .into_array()
+            .zip(lhs.into_array(), rhs.into_array())?;
+
+        let a = PrimitiveArray::from_option_iter([None, Some(2i32)]).into_array();
+        let b = PrimitiveArray::from_option_iter([Some(1i32), None]).into_array();
+        let expected = StructArray::from_fields(&[("a", a), ("b", b)])?;
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
     }
 
     #[test]
@@ -858,6 +850,10 @@ mod tests {
     #[case::zip_false(
         zip_expr(lit(false), root(), lit(1i32)),
         DType::Primitive(PType::I32, Nullability::Nullable)
+    )]
+    #[case::zip_null_mask_selects_untyped_null(
+        zip_expr(lit(None::<bool>), root(), lit(Scalar::null(DType::Null))),
+        DType::Primitive(PType::I32, Nullability::NonNullable)
     )]
     fn literal_simplification_preserves_result_dtype(
         #[case] expr: Expression,

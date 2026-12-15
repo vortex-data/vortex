@@ -8,12 +8,13 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::ListView;
 use vortex_array::arrays::MapArray;
 use vortex_array::arrays::map::Map;
-use vortex_array::arrays::map::MapArrayExt;
 use vortex_array::arrays::map::MapArraySlotsExt;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
 use crate::zip::ZipKernel;
+use crate::zip::zip_return_dtype;
 
 /// Zips the list-view entries of two maps and wraps the result in the map type.
 impl ZipKernel for Map {
@@ -27,11 +28,9 @@ impl ZipKernel for Map {
             return Ok(None);
         };
 
-        // The zipped entries keep the key and value dtypes of `if_true`, so maps whose nested
-        // nullability differs take the generic path.
-        if if_true.map_dtype() != if_false.map_dtype() {
-            return Ok(None);
-        }
+        let map_dtype = zip_return_dtype(if_true.dtype(), if_false.dtype())?
+            .into_map_opt()
+            .vortex_expect("merging two map dtypes produces a map");
 
         let Some(entries) = <ListView as ZipKernel>::zip(
             if_true.entries().as_::<ListView>(),
@@ -49,7 +48,7 @@ impl ZipKernel for Map {
                 arr.encoding_id()
             )
         })?;
-        MapArray::try_new(if_true.map_dtype().clone(), map_entries)
+        MapArray::try_new(map_dtype, map_entries)
             .map(IntoArray::into_array)
             .map(Some)
     }
@@ -126,6 +125,32 @@ mod tests {
             builder.append_scalar(&scalar?)?;
         }
         Ok(builder.finish())
+    }
+
+    #[test]
+    fn test_zip_maps_merges_values_and_drops_unproven_sortedness() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let build = |values: [Scalar; 2], sorted| -> VortexResult<ArrayRef> {
+            let dtype = DType::map(
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+                values[0].dtype().clone(),
+                sorted,
+                Nullability::NonNullable,
+            )?;
+            let mut builder = builder_with_capacity_in(&dtype, 2, ctx.allocator());
+            for value in values {
+                let entry = (Scalar::from(1i32), value);
+                builder.append_scalar(&Scalar::try_map(dtype.clone(), [entry])?)?;
+            }
+            Ok(builder.finish())
+        };
+        let null = Scalar::null(DType::Null);
+        let lhs = build([null.clone(), null], true)?;
+        let rhs = build([Scalar::from(10i32), Scalar::from(20i32)], false)?;
+        let expected = build([Scalar::from(None::<i32>), Scalar::from(Some(20i32))], false)?;
+        let result = Mask::from_iter([true, false]).into_array().zip(lhs, rhs)?;
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
     }
 
     /// A fragmented mask selects whole maps, including null maps, from the chosen side.

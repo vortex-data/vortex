@@ -8,10 +8,10 @@ use vortex_array::arrays::Extension;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_error::VortexResult;
-use vortex_error::vortex_ensure;
 
 use crate::builtins::ArrayFunctions;
 use crate::zip::ZipReduce;
+use crate::zip::zip_return_dtype;
 
 /// Zips the storage arrays of two extension arrays and wraps the result in the extension type.
 impl ZipReduce for Extension {
@@ -24,25 +24,14 @@ impl ZipReduce for Extension {
             return Ok(None);
         };
 
-        vortex_ensure!(
-            if_true
-                .ext_dtype()
-                .eq_ignore_nullability(if_false.ext_dtype()),
-            "zip requires if_true and if_false to share an extension type, got {} and {}",
-            if_true.dtype(),
-            if_false.dtype()
-        );
-
+        let dtype = zip_return_dtype(if_true.dtype(), if_false.dtype())?;
         let storage = mask.zip(
             if_true.storage_array().clone(),
             if_false.storage_array().clone(),
         )?;
-        let ext_dtype = if_true
-            .ext_dtype()
-            .with_nullability(storage.dtype().nullability());
 
         Ok(Some(
-            ExtensionArray::try_new(ext_dtype, storage)?.into_array(),
+            ExtensionArray::try_new(dtype.as_extension().clone(), storage)?.into_array(),
         ))
     }
 }
