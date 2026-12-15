@@ -197,6 +197,10 @@ pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
     /// Attempt to reduce the array to a simpler representation.
     fn reduce(&self, this: &ArrayRef) -> VortexResult<Option<ArrayRef>>;
 
+    /// See [`VTable::execute_runs`].
+    fn execute_runs_fn(&self)
+    -> Option<fn(&ArrayRef, &mut ExecutionCtx) -> VortexResult<ArrayRef>>;
+
     /// See [`VTable::block_source`].
     fn block_source(
         &self,
@@ -489,6 +493,16 @@ impl<V: VTable> DynArrayData for ArrayData<V> {
             reduced.dtype()
         );
         Ok(Some(reduced))
+    }
+
+    fn execute_runs_fn(
+        &self,
+    ) -> Option<fn(&ArrayRef, &mut ExecutionCtx) -> VortexResult<ArrayRef>> {
+        V::execute_runs().map(|_| {
+            (|array: &ArrayRef, ctx: &mut ExecutionCtx| {
+                V::execute_runs().vortex_expect("run execution is supported")(array.as_::<V>(), ctx)
+            }) as _
+        })
     }
 
     fn block_source(

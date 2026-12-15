@@ -258,16 +258,19 @@ mod tests {
     use arrow_array::types::Int64Type;
     use arrow_schema::DataType;
     use arrow_schema::Field;
+    use hegel::generators;
     use rstest::rstest;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::DictArray;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::MaskedArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::SliceArray;
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::Nullability::Nullable;
@@ -343,6 +346,99 @@ mod tests {
     fn execute(array: ArrayRef, dt: &DataType) -> VortexResult<arrow_array::ArrayRef> {
         let field = Field::new("", dt.clone(), array.dtype().is_nullable());
         array.execute_arrow(Some(&field), &mut SESSION.create_execution_ctx())
+    }
+
+    #[test]
+    fn dictionary_runs_use_codes_without_comparing_values() -> VortexResult<()> {
+        let dict = DictArray::try_new(
+            buffer![2i16, 2, 0, 0, 1, 1].into_array(),
+            VarBinViewArray::from_iter_str([
+                "same long value",
+                "different value",
+                "same long value",
+            ])
+            .into_array(),
+        )?
+        .into_array();
+        let output = execute(dict, &ree_type(DataType::Int32, DataType::Utf8))?;
+        let runs = output
+            .as_any()
+            .downcast_ref::<RunArray<Int32Type>>()
+            .unwrap();
+        assert_eq!(runs.run_ends().values(), &[2, 4, 6]);
+        let flat = arrow_cast::cast(&output, &DataType::Utf8)?;
+        assert_eq!(
+            flat.as_any().downcast_ref::<StringArray>().unwrap(),
+            &StringArray::from(vec![
+                "same long value",
+                "same long value",
+                "same long value",
+                "same long value",
+                "different value",
+                "different value"
+            ])
+        );
+        Ok(())
+    }
+
+    #[vortex_hegel::test]
+    fn encoded_runs_preserve_sliced_values(tc: hegel::TestCase) {
+        let codes = tc.draw(generators::vecs(generators::optional(
+            generators::integers::<i16>().min_value(0).max_value(3),
+        )));
+        let values = [
+            Some("same long dictionary value"),
+            None,
+            Some("different value"),
+            Some("same long dictionary value"),
+        ];
+        let dict = DictArray::try_new(
+            PrimitiveArray::from_option_iter(codes.iter().copied()).into_array(),
+            VarBinViewArray::from_iter_nullable_str(values).into_array(),
+        )
+        .unwrap()
+        .into_array();
+        let start = tc.draw(generators::integers::<usize>().max_value(codes.len()));
+        let end = tc.draw(
+            generators::integers::<usize>()
+                .min_value(start)
+                .max_value(codes.len()),
+        );
+        let mut ctx = SESSION.create_execution_ctx();
+        let masked = MaskedArray::try_new(
+            ConstantArray::new("same long dictionary value", codes.len()).into_array(),
+            Validity::Array(BoolArray::from_iter(codes.iter().map(Option::is_some)).into_array()),
+            &mut ctx,
+        )
+        .unwrap()
+        .into_array();
+        for (source, expected) in [
+            (
+                dict,
+                codes[start..end]
+                    .iter()
+                    .map(|code| code.and_then(|c| values[c as usize]))
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                masked,
+                codes[start..end]
+                    .iter()
+                    .map(|code| code.map(|_| "same long dictionary value"))
+                    .collect(),
+            ),
+        ] {
+            let exported = execute(
+                source.slice(start..end).unwrap(),
+                &ree_type(DataType::Int32, DataType::Utf8),
+            )
+            .unwrap();
+            let flat = arrow_cast::cast(&exported, &DataType::Utf8).unwrap();
+            assert_eq!(
+                flat.as_any().downcast_ref::<StringArray>().unwrap(),
+                &StringArray::from(expected)
+            );
+        }
     }
 
     fn constant_i32_with_i16_ends() -> arrow_array::ArrayRef {

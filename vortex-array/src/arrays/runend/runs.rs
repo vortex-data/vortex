@@ -14,27 +14,30 @@ use crate::ArrayView;
 use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::arrays::BoolArray;
 use crate::arrays::Chunked;
 use crate::arrays::ChunkedArray;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
+use crate::arrays::Dict;
 use crate::arrays::Masked;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::RunEnd;
-use crate::arrays::Slice;
 use crate::arrays::chunked::ChunkedArrayExt;
+use crate::arrays::dict::DictArraySlotsExt;
 use crate::arrays::masked::MaskedArrayExt;
 use crate::arrays::masked::MaskedArraySlotsExt;
 use crate::arrays::runend::RunEndArrayExt;
 use crate::arrays::runend::RunEndArraySlotsExt;
-use crate::arrays::runend::kernel::slice;
-use crate::arrays::slice::SliceArraySlotsExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::UnsignedPType;
 use crate::match_each_unsigned_integer_ptype;
 use crate::matcher::Matcher;
 use crate::scalar::Scalar;
 use crate::validity::Validity;
+
+/// Opt-in conversion of an encoding to an equivalent `RunEnd` or `Constant` array.
+pub type ExecuteRunsFn<V> = fn(ArrayView<'_, V>, &mut ExecutionCtx) -> VortexResult<ArrayRef>;
 
 struct RunsInput;
 
@@ -45,7 +48,9 @@ impl Matcher for RunsInput {
         (array.is::<RunEnd>()
             || array.is::<Constant>()
             || array.is::<Chunked>()
-            || array.is::<Masked>())
+            || array.is::<Masked>()
+            || array.is::<Dict>()
+            || array.execute_runs_fn().is_some())
         .then_some(array)
     }
 }
@@ -53,9 +58,10 @@ impl Matcher for RunsInput {
 /// Executes `array` into a [`RunEnd`] or [`Constant`] array when its encoding holds runs,
 /// otherwise executes as usual.
 ///
-/// Rewrites `Masked(Constant, RunEnd)` into `RunEnd(ends, Masked(Constant, valid))` and collapses
-/// chunks containing runs into one [`RunEnd`] with rebased ends and chunked values. Opt-in because
-/// decoding the run form of a masked constant is slower when the caller wants flat data.
+/// Encodes dictionary codes and masked-constant validity without comparing logical values,
+/// and preserves runs supplied by encoding hooks. Chunks containing runs become one [`RunEnd`]
+/// with rebased ends and chunked values. Adjacent runs need not have distinct values.
+/// Opt-in because decoding the run form of a masked constant is slower for flat-data callers.
 pub fn execute_runs(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     let array = execute_chunk(array, ctx)?;
     match array.as_opt::<Chunked>() {
@@ -66,6 +72,28 @@ pub fn execute_runs(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Arr
 
 fn execute_chunk(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     let array = array.execute_until::<RunsInput>(ctx)?;
+    if let Some(encode) = array.execute_runs_fn() {
+        return encode(&array, ctx);
+    }
+    if let Some(dict) = array.as_opt::<Dict>() {
+        let codes = execute_runs(dict.codes().clone(), ctx)?;
+        if let Some(constant) = codes.as_opt::<Constant>() {
+            let value = dict
+                .values()
+                .take(ConstantArray::new(constant.scalar().clone(), 1).into_array())?;
+            return Ok(ConstantArray::new(value.execute_scalar(0, ctx)?, dict.len()).into_array());
+        }
+        let runs = match codes.try_downcast::<RunEnd>() {
+            Ok(runs) => runs,
+            Err(codes) => RunEnd::encode(codes.execute::<PrimitiveArray>(ctx)?.into_array(), ctx)?,
+        };
+        let values = dict.values().take(runs.values().clone())?;
+        // SAFETY: the lookup changes only run values, retaining their count and the logical dtype.
+        return Ok(unsafe {
+            RunEnd::new_unchecked(runs.ends().clone(), values, runs.offset(), runs.len())
+        }
+        .into_array());
+    }
     if let Some(masked) = array.as_opt::<Masked>() {
         return match masked_constant_runs(masked, ctx)? {
             Some(runs) => Ok(runs),
@@ -96,15 +124,7 @@ fn masked_constant_runs(
     let Some(constant) = masked.child().as_opt::<Constant>() else {
         return Ok(None);
     };
-    let validity = if let Some(sliced) = validity.as_opt::<Slice>()
-        && let Some(runs) = sliced.child().as_opt::<RunEnd>()
-    {
-        slice(runs, sliced.slice_range().clone(), ctx)?
-    } else if validity.is::<RunEnd>() {
-        validity
-    } else {
-        return Ok(None);
-    };
+    let validity = execute_runs(validity, ctx)?;
     if let Some(const_validity) = validity.as_opt::<Constant>() {
         let scalar = if const_validity.scalar().as_bool().value().unwrap_or(false) {
             constant.scalar().clone().into_nullable()
@@ -115,8 +135,9 @@ fn masked_constant_runs(
             ConstantArray::new(scalar, constant.len()).into_array(),
         ));
     }
-    let Some(runs) = validity.as_opt::<RunEnd>() else {
-        return Ok(None);
+    let runs = match validity.try_downcast::<RunEnd>() {
+        Ok(runs) => runs,
+        Err(validity) => RunEnd::encode(validity.execute::<BoolArray>(ctx)?.into_array(), ctx)?,
     };
     let values = ConstantArray::new(constant.scalar().clone(), runs.values().len())
         .into_array()

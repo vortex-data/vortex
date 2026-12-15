@@ -37,6 +37,7 @@ use crate::IntoArray;
 pub use crate::array::plugin::*;
 use crate::arrays::ConstantArray;
 use crate::arrays::constant::Constant;
+use crate::arrays::runend::ExecuteRunsFn;
 use crate::block::BlockOp;
 use crate::block::BlockSource;
 use crate::buffer::BufferHandle;
@@ -166,6 +167,12 @@ pub trait VTable: 'static + Clone + Sized + Send + Sync + Debug {
     /// Debug builds will panic if the returned array is of the wrong type, wrong length, or
     /// incorrectly contains null values.
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult>;
+
+    /// Optional run-preserving execution for callers of [`crate::arrays::runend::execute_runs`].
+    /// The result must be a logically equivalent `RunEnd` or `Constant`, with the same dtype.
+    fn execute_runs() -> Option<ExecuteRunsFn<Self>> {
+        None
+    }
 
     /// Attempt to reduce the array to a simpler representation without changing logical values.
     ///
