@@ -6,6 +6,8 @@ use std::sync::LazyLock;
 
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::StringArray;
+use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
+use parquet_variant::VariantMetadata;
 use parquet_variant_compute::json_to_variant;
 use rstest::rstest;
 use vortex_array::ArrayRef;
@@ -14,6 +16,7 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -60,6 +63,10 @@ fn variants() -> VortexResult<ArrayRef> {
 
 fn utf8() -> DType {
     DType::Utf8(Nullability::Nullable)
+}
+
+fn list(element: DType) -> DType {
+    DType::List(Arc::new(element), Nullability::Nullable)
 }
 
 fn object(fields: &[(&str, DType)]) -> DType {
@@ -301,6 +308,67 @@ fn demotes_a_field_missing_from_the_metadata_dictionary() -> VortexResult<()> {
 }
 
 #[test]
+fn unshreds_root_list_keys_into_their_owning_rows() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"[{"a":"first"},null,{"a":"second"}]"#,
+        "[]",
+        r#"[{"b":"third"}]"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let schema = list(object(&[("a", utf8()), ("b", utf8())]));
+    let storage = shred(raw.clone(), &schema, &mut ctx)?;
+    let input = ParquetVariant::try_new(
+        storage.validity()?,
+        VarBinViewArray::from_iter_bin([EMPTY_VARIANT_METADATA_BYTES; 3]).into_array(),
+        None,
+        storage.as_::<ParquetVariant>().typed_value().cloned(),
+    )?;
+    let plain = shred_into(input.into_array(), raw.dtype().clone())?;
+    let metadata = plain
+        .as_::<Variant>()
+        .core_storage()
+        .as_::<ParquetVariant>()
+        .metadata()
+        .clone()
+        .execute::<VarBinViewArray>(&mut ctx)?;
+    let views = metadata.resolved_views();
+    for (row, expected) in [vec!["a"], vec![], vec!["b"]].iter().enumerate() {
+        let dict = VariantMetadata::try_new(views.bytes(row))?;
+        assert_eq!(&dict.iter().collect::<Vec<_>>(), expected);
+    }
+    assert_arrays_eq!(plain, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn demotes_nested_lists_without_renumbering_residual_fields() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"kind":"event","items":[[],[{"key":"x"}]],"z":{"id":1}}"#,
+        r#"{"kind":"empty","items":[null,[]]}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let items = list(list(object(&[("key", utf8())])));
+    let schema = object(&[("kind", utf8()), ("items", items)]);
+    let storage = shred(raw.clone(), &schema, &mut ctx)?;
+    let residual: ArrowArrayRef =
+        Arc::new(StringArray::from_iter_values([r#"{"z":{"id":1}}"#, "{}"]));
+    let core = ParquetVariant::from_arrow_variant(&json_to_variant(&residual)?, &SESSION.arrow())?;
+    let core = core.as_::<ParquetVariant>();
+    let input = ParquetVariant::try_new(
+        storage.validity()?,
+        core.metadata().clone(),
+        core.value().cloned(),
+        storage.as_::<ParquetVariant>().typed_value().cloned(),
+    )?;
+    let result = shred_into(input.into_array(), object(&[("kind", utf8())]))?;
+    assert_eq!(shredded_names(result.clone())?, ["kind"]);
+    assert_arrays_eq!(shred_into(result, raw.dtype().clone())?, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
 fn reshreds_nested_and_mixed_fields_without_losing_values() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let raw = variants()?;
@@ -357,8 +425,7 @@ fn reshredding_preserves_sql_null_variant_null_and_missing_fields() -> VortexRes
         Some(r#""scalar""#),
     ]));
     let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
-    let list = DType::List(Arc::new(utf8()), Nullability::Nullable);
-    let first = shred_into(raw.clone(), object(&[("a", list)]))?;
+    let first = shred_into(raw.clone(), object(&[("a", list(utf8()))]))?;
     let second = shred_into(first, object(&[("b", utf8())]))?;
     let plain = shred_into(second, DType::Variant(Nullability::NonNullable))?;
     assert_arrays_eq!(plain, raw, &mut SESSION.create_execution_ctx());

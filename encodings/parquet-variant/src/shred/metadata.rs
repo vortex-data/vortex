@@ -10,10 +10,16 @@ use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_mask::Mask;
@@ -21,6 +27,7 @@ use vortex_mask::Mask;
 use crate::ParquetVariant;
 use crate::ParquetVariantArray;
 use crate::ParquetVariantArraySlotsExt;
+use crate::array::shredded_list;
 
 /// Arrow looks up each field name in a read-only dictionary and panics if a
 /// name is missing. Complete the dictionary before projecting the fields to
@@ -30,17 +37,23 @@ pub(super) fn prepare_unshredding(
     projection: Option<&[FieldName]>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ParquetVariantArray> {
-    let Some(typed) = array.typed_value().filter(|t| t.dtype().is_struct()) else {
+    let Some(typed) = array.typed_value() else {
         return Ok(array.into_owned());
     };
-    let object = typed.clone().execute::<StructArray>(ctx)?;
     let valid = array.validity()?.execute_mask(array.len(), ctx)?;
     let mut fields = Vec::new();
-    collect_fields(&object, &valid, &mut fields, ctx)?;
+    collect_fields(typed, &valid, &mut fields, ctx)?;
+    if fields.is_empty() && projection.is_none() {
+        return Ok(array.into_owned());
+    }
     let metadata = extend_metadata(array.metadata(), &valid, &fields, ctx)?;
     let typed = match projection {
-        Some(names) => object.project(names)?.into_array(),
-        None => object.into_array(),
+        Some(names) => typed
+            .clone()
+            .execute::<StructArray>(ctx)?
+            .project(names)?
+            .into_array(),
+        None => typed.clone(),
     };
     ParquetVariant::try_new(
         array.validity()?,
@@ -104,11 +117,18 @@ fn extend_metadata(
 /// A missing field has two null children. Do not add every schema name to
 /// every row of a sparse object.
 fn collect_fields(
-    object: &StructArray,
+    typed: &ArrayRef,
     parent: &Mask,
     fields: &mut Vec<(FieldName, Mask)>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
+    if typed.dtype().is_list() {
+        return collect_list_fields(typed, parent, fields, ctx);
+    }
+    if !typed.dtype().is_struct() {
+        return Ok(());
+    }
+    let object = typed.clone().execute::<StructArray>(ctx)?;
     let valid = parent & &object.validity()?.execute_mask(object.len(), ctx)?;
     for (name, field) in object.names().iter().zip(object.iter_unmasked_fields()) {
         let wrapper = field.clone().execute::<StructArray>(ctx)?;
@@ -117,12 +137,47 @@ fn collect_fields(
             present = present | &child.validity()?.execute_mask(object.len(), ctx)?;
         }
         fields.push((name.clone(), present & &valid));
-        if let Some(child) = wrapper.unmasked_field_by_name_opt("typed_value")
-            && child.dtype().is_struct()
-        {
-            let nested = child.clone().execute::<StructArray>(ctx)?;
-            collect_fields(&nested, &valid, fields, ctx)?;
+        if let Some(child) = wrapper.unmasked_field_by_name_opt("typed_value") {
+            collect_fields(child, &valid, fields, ctx)?;
         }
+    }
+    Ok(())
+}
+
+/// Collect names at element granularity, then reduce each presence mask to
+/// the owning rows. Repeating this at each list boundary handles nested lists.
+fn collect_list_fields(
+    typed: &ArrayRef,
+    parent: &Mask,
+    fields: &mut Vec<(FieldName, Mask)>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    let list = shredded_list(typed.clone(), ctx)?;
+    let elements = list.elements().clone().execute::<StructArray>(ctx)?;
+    let Some(child) = elements.unmasked_field_by_name_opt("typed_value") else {
+        return Ok(());
+    };
+    let start = fields.len();
+    let active = elements.validity()?.execute_mask(elements.len(), ctx)?;
+    collect_fields(child, &active, fields, ctx)?;
+    if fields.len() == start {
+        return Ok(());
+    }
+
+    let valid = parent & &list.validity()?.execute_mask(list.len(), ctx)?;
+    let offsets = list
+        .offsets()
+        .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
+        .execute::<PrimitiveArray>(ctx)?;
+    let offsets = offsets
+        .as_slice::<u64>()
+        .iter()
+        .copied()
+        .map(usize::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
+    for (_, present) in &mut fields[start..] {
+        let counts = present.valid_counts_for_indices(&offsets);
+        *present = Mask::from_iter(counts.windows(2).map(|pair| pair[0] != pair[1])) & &valid;
     }
     Ok(())
 }
