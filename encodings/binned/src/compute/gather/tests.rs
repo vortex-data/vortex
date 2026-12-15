@@ -27,10 +27,12 @@ fn sparse_gather_on_sliced_blocks() -> VortexResult<()> {
     let range = 9_001..40_003;
     let expected = input.as_array().slice(range.clone())?;
     let last = expected.len() - 1;
-    let mask = Mask::from_indices(expected.len(), [0, 1, 2, last]);
+    // Isolated rows in interior blocks and the final partial quad exercise
+    // single-residual reads alongside a dense first block.
+    let mask = Mask::from_indices(expected.len(), [0, 1, 2, 9_004, 18_002, last]);
     let indices = PrimitiveArray::new(
-        Buffer::from(vec![last as i64, 1, -1, 0, 1, 2]),
-        Validity::from_iter([true, true, false, true, true, true]),
+        Buffer::from(vec![last as i64, 1, -1, 9_004, 0, 1, 18_002, 2]),
+        Validity::from_iter([true, true, false, true, true, true, true, true]),
     )
     .into_array();
     for encoded in [
