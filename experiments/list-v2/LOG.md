@@ -1736,6 +1736,56 @@ coalescer turns that into the wrong request size. The read driver's, as E32 says
 The three suites again after E31 and E32's changes: 139 row counts equal, 129 hashes equal,
 and the ten that differ are the nine `LIMIT 10` shapes and `events` 43.
 
+## E35: the other engines and formats on the final tree (NVMe, `e35-*`)
+
+Not a tuning experiment: where the final tree stands among the readers a user could pick
+instead. Three iterations each, NVMe, same machine and data as everything above. Ratios are to
+**DataFusion on Vortex with scan V1** (the acceptance reference), geomean of the minimum.
+
+| Suite | DF + Vortex V2 | DF + Parquet | DF + Lance | DuckDB + Vortex V1 | DuckDB + Vortex V2 | DuckDB + Parquet | DuckDB native |
+| ----- | -------------- | ------------ | ---------- | ------------------ | ------------------ | ---------------- | ------------- |
+| StatPopGen SF 100 | 0.99 | 2.12 | 3.81 (5 of 11) | 3.29 | 2.62 | 12.05 | 21.89 |
+| PolarSignals SF 1 | 0.82 | 5.56 | 3.41 | n/a | n/a | n/a | n/a |
+| Nested TPC-H SF 10 | 0.90 | 1.70 | not run | 0.99 | 0.91 | 1.67 | no database |
+| listbench: everything | 0.91 | 5.92 | 9.38 | 3.30 | 2.97 | 9.52 | 3.69 |
+| listbench: 1% range | 0.81 | 13.93 | 9.21 | 1.69 | 1.92 | 13.18 | 2.72 |
+| listbench: one row | 0.70 | 6.98 | 7.09 | 0.97 | 1.19 | 20.36 | 1.41 |
+| listbench: filter 1% | 0.69 | 12.27 | 3.60 | 1.60 | 1.15 | 14.92 | 2.40 |
+| listbench: filter 50% | 0.79 | 8.61 | 13.62 | 1.72 | 1.55 | 11.04 | 2.33 |
+| listbench: limit 10 | 1.09 | 0.87 | 0.59 | 4.48 | 3.27 | 19.96 | 2.03 |
+
+Notes on the table:
+
+- Lance is the E0 run (`e0-*-df-lance.jsonl`, same data and machine, older binary);
+  `lance-bench` registers neither `list_sum` nor lambdas, so its StatPopGen geomean covers five
+  queries and its listbench shapes exclude the `LIST_SUM` ones. PolarSignals has no DuckDB
+  column because its SQL uses `arrow_cast`. Nested TPC-H has no prepared native DuckDB database.
+- The DuckDB columns of listbench are the 54 queries of shapes 0, 1, 2, 3, 5 and 9, run one
+  query a process under a 40 GB cap (below).
+- **V2 with the list layout is the fastest reader of every suite and shape except `LIMIT 10`.**
+  On DuckDB the V2 scan needed no change to read list layouts and is ahead of V1 on StatPopGen
+  (0.80 of V1) and nested TPC-H (0.92), behind on listbench's range and single-row reads
+  (1.14, 1.23).
+- `LIMIT 10` is the one shape where another reader wins: these are 1 ms queries (Vortex V1
+  1.0, V2 1.0-1.2, Parquet 0.8, Lance 0.6-0.7 ms on the plain tables). The wide nested tables
+  are where V2 gives ground to V1: `structs` 2.8 to 3.9 ms, `events` 3.0 to 3.9 ms, against
+  Lance's 1.1-1.2 ms. Next to profile.
+- PolarSignals q03 (`labels.comm ~ '^comm_0$'`) is the one query of the two acceptance suites
+  where another format wins (Lance 0.60 of V1): the regex is not pushed into the Vortex scan
+  (E0), so lists are read for rows it then discards. Not a list layout matter; V1 and V2 pay
+  the same.
+
+### DuckDB on Vortex cannot read all of `structs` in 40 GB, on either scan
+
+The first E35 run ended when the kernel's OOM killer took `duckdb-bench` at 62 GB resident (and
+the session with it); the rerun caps every process at 40 GB with `systemd-run --user --scope -p
+MemoryMax=40G`. Under the cap one query fails, on **both** scans: listbench q400, the full
+scan of `structs` (`list<struct>`), killed at 41.8 GB. DataFusion runs the same query on the
+same file in 366 ms, DuckDB on Parquet in 2.0 s and native DuckDB in 1.3 s. So it is the
+DuckDB integration's export of `list<struct>`, it predates this branch (V1 does the same), and
+it is not a property of the list layout or of scan V2. Logged for whoever owns `vortex-duckdb`;
+not investigated further here.
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
