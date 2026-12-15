@@ -369,6 +369,17 @@ pub struct SumV2Partial {
 }
 
 impl SumV2Partial {
+    /// A checked reduction returns `None` on overflow, even if it saw valid inputs.
+    pub(crate) fn from_sum(sum: Option<SumState>, is_empty: bool, return_dtype: &DType) -> Self {
+        let is_overflow = sum.is_none();
+
+        Self {
+            sum: sum.unwrap_or_else(|| make_zero_state(return_dtype)),
+            is_overflow,
+            is_empty: is_empty && !is_overflow,
+        }
+    }
+
     /// The state of a group with no accumulated values.
     fn empty(return_dtype: &DType) -> Self {
         Self {

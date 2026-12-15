@@ -117,6 +117,17 @@ impl<V: AggregateFnVTable> Accumulator<V> {
         self.fold_partial(other)
     }
 
+    fn try_kernel(&mut self, batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        let Some(kernel) = ctx
+            .aggregate_kernels()
+            .find_aggregate_kernel(batch.encoding_id(), self.aggregate_fn.id())
+        else {
+            return Ok(false);
+        };
+
+        kernel.try_accumulate(self, batch, ctx)
+    }
+
     /// Accumulate `batch` into the partial state through kernel dispatch, the vtable's
     /// short-circuit, or execution to a columnar array, without consulting cached statistics.
     fn accumulate_batch(&mut self, batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
@@ -125,21 +136,8 @@ impl<V: AggregateFnVTable> Accumulator<V> {
         //    registry first gives kernels for `Combined<V>` aggregates a chance to fire —
         //    `Combined::try_accumulate` always returns true, so a later kernel check would be
         //    unreachable.
-        {
-            let kernel = ctx
-                .aggregate_kernels()
-                .find_aggregate_kernel(batch.encoding_id(), self.aggregate_fn.id());
-            if let Some(kernel) = kernel
-                && let Some(result) = kernel.aggregate(&self.aggregate_fn, batch, ctx)?
-            {
-                vortex_ensure_eq!(
-                    result.dtype(),
-                    &self.dtypes.partial_dtype,
-                    "Aggregate kernel returned the wrong partial dtype",
-                );
-                self.fold_partial_scalar(&result)?;
-                return Ok(());
-            }
+        if self.try_kernel(batch, ctx)? {
+            return Ok(());
         }
 
         // 2. Allow the vtable to short-circuit on the raw array before decompression.
@@ -163,17 +161,7 @@ impl<V: AggregateFnVTable> Accumulator<V> {
                 break;
             }
 
-            if let Some(kernel) = ctx
-                .aggregate_kernels()
-                .find_aggregate_kernel(batch.encoding_id(), self.aggregate_fn.id())
-                && let Some(result) = kernel.aggregate(&self.aggregate_fn, &batch, ctx)?
-            {
-                vortex_ensure_eq!(
-                    result.dtype(),
-                    &self.dtypes.partial_dtype,
-                    "Aggregate kernel returned the wrong partial dtype",
-                );
-                self.fold_partial_scalar(&result)?;
+            if self.try_kernel(&batch, ctx)? {
                 return Ok(());
             }
 
@@ -193,6 +181,12 @@ impl<V: AggregateFnVTable> Accumulator<V> {
 /// A trait object for type-erased accumulators, used for dynamic dispatch when the aggregate
 /// function is not known at compile time.
 pub trait DynAccumulator: 'static + Send {
+    /// The aggregate function and options bound to this accumulator.
+    fn aggregate_fn(&self) -> &AggregateFnRef;
+
+    /// The input, partial, and result dtypes resolved for this accumulator.
+    fn dtypes(&self) -> &AggregateDTypes;
+
     /// Accumulate a new array into the accumulator's state.
     ///
     /// A nullable accumulator also accepts batches with the corresponding non-nullable dtype.
@@ -271,6 +265,14 @@ fn ensure_batch_dtype_compatible(expected: &DType, actual: &DType) -> VortexResu
 }
 
 impl<V: AggregateFnVTable> DynAccumulator for Accumulator<V> {
+    fn aggregate_fn(&self) -> &AggregateFnRef {
+        &self.aggregate_fn
+    }
+
+    fn dtypes(&self) -> &AggregateDTypes {
+        &self.dtypes
+    }
+
     fn accumulate(&mut self, batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         if self.is_saturated() {
             return Ok(());
@@ -311,8 +313,11 @@ impl<V: AggregateFnVTable> DynAccumulator for Accumulator<V> {
         let batch_partial = std::mem::replace(&mut self.partial, running);
         accumulated?;
 
-        let Some(batch_partial) = batch_partial else {
-            return Ok(());
+        // A kernel can handle an empty batch without writing any state. Cache the aggregate's
+        // empty result just as we would for a batch that produced an explicit empty partial.
+        let batch_partial = match batch_partial {
+            Some(partial) => partial,
+            None => self.empty_partial()?,
         };
         let batch_result = self
             .vtable

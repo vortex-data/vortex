@@ -11,14 +11,32 @@ use vortex_error::VortexResult;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::aggregate_fn::AggregateFnRef;
+use crate::aggregate_fn::DynAccumulator;
 use crate::aggregate_fn::GroupedArray;
 use crate::scalar::Scalar;
 
-/// A pluggable kernel for an aggregate function.
-///
-/// The provided array should be aggregated into a single scalar representing the partial state
-/// of a single group.
+/// A pluggable kernel for a single aggregate group.
 pub trait DynAggregateKernel: 'static + Send + Sync + Debug {
+    /// Accumulate the entire batch, or return `false` with the accumulator unchanged.
+    ///
+    /// Override this to merge native state directly. The default implementation parses the
+    /// partial scalar returned by [`Self::aggregate`]. A nullable accumulator may receive a
+    /// non-nullable batch.
+    fn try_accumulate(
+        &self,
+        accumulator: &mut dyn DynAccumulator,
+        batch: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let Some(partial) = self.aggregate(accumulator.aggregate_fn(), batch, ctx)? else {
+            return Ok(false);
+        };
+
+        accumulator.combine_partials(&partial)?;
+        Ok(true)
+    }
+
+    /// Return this batch's partial scalar, or `None` if the kernel declines.
     fn aggregate(
         &self,
         aggregate_fn: &AggregateFnRef,
