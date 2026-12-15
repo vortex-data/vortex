@@ -48,7 +48,6 @@ use crate::arrays::extension::ExtensionArrayExt;
 use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
-use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::kernel::ExecuteParentKernel;
@@ -66,10 +65,10 @@ use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::binary::binary_child_name;
 use crate::scalar_fn::builtin::binary::execute_strict_step;
 use crate::scalar_fn::builtin::binary::fmt_infix;
-use crate::scalar_fn::builtin::binary::is_null_operand;
 use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 use crate::scalar_fn::display::ExprDisplay;
+use crate::scalar_fn::execute_for_errors;
 use crate::validity::Validity;
 
 mod boolean;
@@ -232,14 +231,6 @@ impl ScalarFnVTable for Compare {
         }
     }
 
-    fn probe_scalar(
-        &self,
-        _options: &Self::Options,
-        args: &mut ScalarFnProbe<'_, '_>,
-    ) -> VortexResult<Scalar> {
-        args.probe_until_null(is_null_operand)
-    }
-
     fn execute(
         &self,
         options: &CompareOptions,
@@ -257,12 +248,17 @@ impl ScalarFnVTable for Compare {
         _options: &CompareOptions,
         node: &T,
     ) -> VortexResult<Option<T>> {
-        let is_constant_null = |node: &T| node.as_constant().is_some_and(|s| s.is_null());
+        fn infallible<T: ReduceNode>(node: &T) -> bool {
+            node.scalar_fn().is_none_or(|f| f.signature().is_infallible())
+                && (0..node.child_count()).all(|i| infallible(&node.child(i)))
+        }
 
-        // Binding already rejected ill-typed comparisons such as `int_col = null_utf8`, so a
-        // comparison against a null constant always evaluates to null. The null operand is
-        // nullable, so the comparison's dtype is already the nullable bool of the result.
-        if is_constant_null(&node.child(0)) || is_constant_null(&node.child(1)) {
+        // Only walk the other operand when a null constant would discard it.
+        let lhs = node.child(0);
+        let rhs = node.child(1);
+        if (lhs.as_constant().is_some_and(Scalar::is_null) && infallible(&rhs))
+            || (rhs.as_constant().is_some_and(Scalar::is_null) && infallible(&lhs))
+        {
             return Ok(Some(
                 node.new_constant(Scalar::null(DType::Bool(Nullability::Nullable))),
             ));
@@ -364,6 +360,7 @@ where
 
         // Null constant on either side → all-null bool result
         if other.as_constant().is_some_and(|s| s.is_null()) {
+            execute_for_errors(array.as_ref(), ctx)?;
             return Ok(Some(
                 ConstantArray::new(Scalar::null(DType::Bool(nullable.into())), len).into_array(),
             ));
@@ -419,6 +416,7 @@ pub(crate) fn execute_compare(
     let left_constant_null = lhs.as_constant().map(|l| l.is_null()).unwrap_or(false);
     let right_constant_null = rhs.as_constant().map(|r| r.is_null()).unwrap_or(false);
     if left_constant_null || right_constant_null {
+        execute_for_errors(if left_constant_null { rhs } else { lhs }, ctx)?;
         return Ok(
             ConstantArray::new(Scalar::null(DType::Bool(nullable.into())), lhs.len()).into_array(),
         );

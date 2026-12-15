@@ -33,12 +33,10 @@ use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::arrays::ScalarFnArray;
-use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::dtype::DType;
 use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
 use crate::scalar::NumericOperator;
-use crate::scalar::Scalar;
 pub(crate) use crate::scalar::decimal_numeric_result_dtype as numeric_op_result_decimal_dtype;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
@@ -50,7 +48,6 @@ use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::binary::binary_child_name;
 use crate::scalar_fn::builtin::binary::execute_strict_step;
 use crate::scalar_fn::builtin::binary::fmt_infix;
-use crate::scalar_fn::builtin::binary::is_null_operand;
 use crate::scalar_fn::display::ExprDisplay;
 
 /// An arithmetic operation over two operands with a [`NumericOperator`].
@@ -158,14 +155,6 @@ impl ScalarFnVTable for Numeric {
             [_, _] => self.return_dtype(operator, args).is_ok(),
             _ => false,
         }
-    }
-
-    fn probe_scalar(
-        &self,
-        _options: &Self::Options,
-        args: &mut ScalarFnProbe<'_, '_>,
-    ) -> VortexResult<Scalar> {
-        args.probe_until_null(is_null_operand)
     }
 
     fn execute(

@@ -19,6 +19,7 @@ use super::args::BorrowedRowFnArgs;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::dtype::DType;
+use crate::scalar_fn::execute_for_errors;
 use crate::scalar_fn::unstable::row::execute::DenseAttempt;
 use crate::validity::Validity;
 
@@ -59,6 +60,9 @@ impl<'a> BatchInputs<'a> {
         // Every output row is null, so skip the kernel. Checking `has_null_const` as well keeps
         // this from relying on `BatchProbe::new` to mark a null literal as `AllInvalid`.
         if matches!(self.probe.validity, Validity::AllInvalid) || self.probe.has_null_const {
+            for input in self.inputs.iter() {
+                execute_for_errors(input, ctx)?;
+            }
             return Ok(Ok(self.with_plan(arg_dtypes, plan).all_null()));
         }
 

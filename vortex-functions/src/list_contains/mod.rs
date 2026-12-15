@@ -68,6 +68,7 @@ use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::scalar_fn::display::ExprDisplay;
+use vortex_array::scalar_fn::execute_for_errors;
 use vortex_array::scalar_fn::is_not_null_node;
 use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
@@ -587,7 +588,11 @@ fn compute_list_contains(
 
     // A null needle is null against every list only when the function is strict: otherwise an
     // empty list still answers `false`, which the paths below work out per list.
-    if array.all_invalid(ctx)? || (options.sql_null_semantics && value.all_invalid(ctx)?) {
+    let null_lists = array.all_invalid(ctx)?;
+    if null_lists || (options.sql_null_semantics && value.all_invalid(ctx)?) {
+        if options.sql_null_semantics {
+            execute_for_errors(if null_lists { value } else { array }, ctx)?;
+        }
         return Ok(ConstantArray::new(
             Scalar::null(DType::Bool(Nullability::Nullable)),
             array.len(),

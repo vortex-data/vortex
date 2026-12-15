@@ -48,6 +48,7 @@ use crate::scalar::NumericOperator;
 use crate::scalar::Scalar;
 use crate::scalar::decimal_numeric_result_dtype;
 use crate::scalar::decimal_numeric_work_dtype;
+use crate::scalar_fn::execute_for_errors;
 use crate::validity::Validity;
 
 /// Execute a numeric operation between two decimal arrays sharing a decimal dtype.
@@ -69,7 +70,9 @@ pub(super) fn execute_numeric_decimal(
     );
 
     // Fast path for null constant arrays.
-    if is_null_constant(lhs) || is_null_constant(rhs) {
+    let null_lhs = is_null_constant(lhs);
+    if null_lhs || is_null_constant(rhs) {
+        execute_for_errors(if null_lhs { rhs } else { lhs }, ctx)?;
         return Ok(null_result(&result_dtype, lhs.len()));
     }
 

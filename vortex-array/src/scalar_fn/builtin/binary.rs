@@ -13,8 +13,8 @@ use std::fmt::Formatter;
 use vortex_error::VortexResult;
 
 use crate::AnyColumnar;
-use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::arrays::dict::compute::select::contains_fallible_scalar_fn;
 use crate::matcher::Matcher;
 use crate::require_input;
 use crate::scalar_fn::ChildName;
@@ -46,16 +46,10 @@ pub(super) fn fmt_infix(
     write!(f, ")")
 }
 
-pub(super) fn is_null_operand(array: &ArrayRef) -> bool {
-    array.as_constant().is_some_and(|scalar| scalar.is_null())
-        || (AnyColumnar::matches(array) && matches!(array.validity(), Ok(Validity::AllInvalid)))
-}
-
 /// Executes a strict two-operand function when its operands are ready.
 ///
-/// The operands are ready when both are columnar. An all-null operand, such as a null constant or
-/// a columnar array whose validity is all invalid, also makes them ready, because it decides the
-/// result, such as `x < null`, so `execute` does not need the other operand executed.
+/// An all-null operand lets the kernel skip decoding an infallible sibling. Schedule a
+/// fallible sibling as usual so the executor evaluates it before the kernel returns null.
 pub(super) fn execute_strict_step<V: ScalarFnVTable>(
     vtable: &V,
     options: &V::Options,
@@ -63,9 +57,17 @@ pub(super) fn execute_strict_step<V: ScalarFnVTable>(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ScalarFnExecutionResult> {
     let columnar = |idx| args.input_matches(idx, AnyColumnar::matches);
-    let null = |idx| args.input_matches(idx, is_null_operand);
+    let null = |idx| {
+        args.input_matches(idx, |array| {
+            array.as_constant().is_some_and(|scalar| scalar.is_null())
+                || (AnyColumnar::matches(array)
+                    && matches!(array.validity(), Ok(Validity::AllInvalid)))
+        })
+    };
 
-    let ready = (columnar(0)? && columnar(1)?) || null(0)? || null(1)?;
+    let ready = (columnar(0)? && columnar(1)?)
+        || (null(0)? && !args.input_matches(1, contains_fallible_scalar_fn)?)
+        || (null(1)? && !args.input_matches(0, contains_fallible_scalar_fn)?);
     if !ready {
         require_input!(args, 0 => AnyColumnar);
         require_input!(args, 1 => AnyColumnar);
@@ -93,6 +95,7 @@ mod tests {
     use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::scalar::NumericOperator;
+    use crate::scalar::Scalar;
     use crate::scalar_fn::builtin::operators::BooleanOperator;
     use crate::scalar_fn::builtin::operators::CompareMode;
     use crate::scalar_fn::builtin::operators::CompareOperator;
@@ -125,10 +128,8 @@ mod tests {
         Ok(())
     }
 
-    /// An all-invalid operand decides the sum, so the other operand, which overflows here, is not
-    /// executed. The expression optimizer folds the same sum to null.
     #[test]
-    fn all_invalid_operand_skips_other_operand() -> VortexResult<()> {
+    fn all_invalid_operand_preserves_overflow() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let max = PrimitiveArray::from_iter([i8::MAX]).into_array();
         let overflow = max.numeric(max.clone(), NumericOperator::Add)?;
@@ -140,11 +141,21 @@ mod tests {
             overflow.numeric(null, NumericOperator::Add)?,
             lazy_null.numeric(overflow, NumericOperator::Add)?,
         ] {
-            let expected = PrimitiveArray::from_option_iter([None::<i8>]);
-            assert_arrays_eq!(result, expected, &mut ctx);
             let mut probe = result.repeated_probe();
-            assert!(result.execute_scalar(0, &mut ctx)?.is_null());
-            assert!(probe.execute_scalar(0, &mut ctx)?.is_null());
+            for err in [
+                result
+                    .clone()
+                    .execute::<Canonical>(&mut ctx)
+                    .expect_err("batch"),
+                result
+                    .execute_scalar(0, &mut ctx)
+                    .expect_err("one-off probe"),
+                probe
+                    .execute_scalar(0, &mut ctx)
+                    .expect_err("repeated probe"),
+            ] {
+                assert!(err.to_string().contains("overflow"), "{err}");
+            }
         }
 
         Ok(())
@@ -158,11 +169,15 @@ mod tests {
             .numeric(buffer![0i32, 1].into_array(), NumericOperator::Div)?;
         let mixed = PrimitiveArray::from_option_iter([None, Some(1i32)]).into_array();
         let lazy_mixed = mixed.numeric(buffer![1i32, 1].into_array(), NumericOperator::Add)?;
-        for result in [
-            division.numeric(mixed, NumericOperator::Add)?,
-            lazy_mixed.numeric(division, NumericOperator::Add)?,
+        for (result, expected) in [
+            (division.numeric(mixed, NumericOperator::Add)?, 2i32),
+            (lazy_mixed.numeric(division, NumericOperator::Add)?, 3i32),
         ] {
             let mut probe = result.repeated_probe();
+            assert_eq!(
+                probe.execute_scalar(1, &mut ctx)?,
+                Scalar::from(Some(expected))
+            );
 
             for err in [
                 result

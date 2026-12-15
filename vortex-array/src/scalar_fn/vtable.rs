@@ -19,9 +19,11 @@ use vortex_utils::iter::ReduceBalancedIterExt;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::RecursiveCanonical;
 use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
+use crate::arrays::dict::compute::select::contains_fallible_scalar_fn;
 use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::dtype::DType;
 use crate::dtype::FieldName;
@@ -57,6 +59,17 @@ pub enum ReduceNodeValidity<T: ReduceNode> {
     ///
     /// This is also the default case.
     Irreducible,
+}
+
+/// Evaluate an otherwise unused argument if skipping it could hide a scalar function error.
+///
+/// Call this only once a null has determined the result. A columnar array can still contain
+/// lazy fields, list elements or validity, so checking the outer encoding is insufficient.
+pub fn execute_for_errors(input: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    if contains_fallible_scalar_fn(input) {
+        input.clone().execute::<RecursiveCanonical>(ctx)?;
+    }
+    Ok(())
 }
 
 /// IsNotNull(child) as a reducible node
@@ -191,9 +204,9 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
         Ok(None)
     }
 
-    /// Read one row through the input probes. The default evaluates all arguments as constants.
-    /// Functions with conditional inputs must skip the same inputs as batch execution. A strict
-    /// function can still require every input because evaluating a child can fail.
+    /// Read one row through the input probes. The default reads every argument, even when
+    /// a null already determines the result, because evaluating another argument can fail.
+    /// Conditional functions should probe only the branches selected for this row.
     fn probe_scalar(
         &self,
         _options: &Self::Options,

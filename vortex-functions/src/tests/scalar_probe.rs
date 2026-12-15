@@ -13,7 +13,6 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::VarBinViewArray;
-use vortex_array::assert_arrays_eq;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability::Nullable;
@@ -44,56 +43,67 @@ fn failing_utf8() -> VortexResult<ArrayRef> {
     )
 }
 
+fn assert_division_error(array: ArrayRef) {
+    let mut ctx = VortexSession::empty().create_execution_ctx();
+    let mut probe = array.repeated_probe();
+    for err in [
+        array
+            .clone()
+            .execute::<Canonical>(&mut ctx)
+            .expect_err("batch"),
+        array
+            .execute_scalar(0, &mut ctx)
+            .expect_err("one-off probe"),
+        probe.execute_scalar(0, &mut ctx).expect_err("first probe"),
+        probe
+            .execute_scalar(0, &mut ctx)
+            .expect_err("repeated probe"),
+    ] {
+        assert!(err.to_string().contains("division by zero"), "{err}");
+    }
+}
+
 #[rstest]
 #[case::strpos(Strpos.bind(EmptyOptions))]
 #[case::like(Like.bind(LikeOptions::default()))]
 fn null_operand_preserves_sibling_error(#[case] function: ScalarFnRef) -> VortexResult<()> {
-    let mut ctx = VortexSession::empty().create_execution_ctx();
-    let null = VarBinViewArray::from_iter_nullable_str([None::<&str>]).into_array();
     let bad = failing_utf8()?;
-
-    for inputs in [[bad.clone(), null.clone()], [null, bad]] {
-        let array = ScalarFnArray::try_new(function.clone(), inputs)?.into_array();
-        let mut probe = array.repeated_probe();
-
-        for err in [
-            array
-                .clone()
-                .execute::<Canonical>(&mut ctx)
-                .expect_err("batch"),
-            array
-                .execute_scalar(0, &mut ctx)
-                .expect_err("one-off probe"),
-            probe.execute_scalar(0, &mut ctx).expect_err("first probe"),
-            probe
-                .execute_scalar(0, &mut ctx)
-                .expect_err("repeated probe"),
-        ] {
-            assert!(err.to_string().contains("division by zero"), "{err}");
+    for null in [
+        VarBinViewArray::from_iter_nullable_str([None::<&str>]).into_array(),
+        ConstantArray::new(Scalar::null(DType::Utf8(Nullable)), 1).into_array(),
+    ] {
+        for inputs in [[bad.clone(), null.clone()], [null, bad.clone()]] {
+            assert_division_error(ScalarFnArray::try_new(function.clone(), inputs)?.into_array());
         }
     }
-
     Ok(())
 }
 
 #[test]
-fn null_pattern_and_null_list_skip_the_input() -> VortexResult<()> {
-    let mut ctx = VortexSession::empty().create_execution_ctx();
+fn null_list_preserves_needle_error() -> VortexResult<()> {
     let bad = failing_utf8()?;
-    let pattern = ConstantArray::new(Scalar::null(DType::Utf8(Nullable)), 1).into_array();
     let list_dtype = DType::List(Arc::new(bad.dtype().clone()), Nullable);
     let list = ConstantArray::new(Scalar::null(list_dtype), 1).into_array();
+    assert_division_error(InList::try_new(bad, list)?.into_array());
+    Ok(())
+}
 
-    for array in [
-        Like::try_new(bad.clone(), pattern, LikeOptions::default())?.into_array(),
-        InList::try_new(bad, list)?.into_array(),
-    ] {
-        let expected = Scalar::null(DType::Bool(Nullable));
-        let mut probe = array.repeated_probe();
-        assert_arrays_eq!(array, ConstantArray::new(expected.clone(), 1), &mut ctx);
-        assert_eq!(array.execute_scalar(0, &mut ctx)?, expected);
-        assert_eq!(probe.execute_scalar(0, &mut ctx)?, expected);
-    }
-
+#[test]
+fn null_probe_does_not_read_a_later_row() -> VortexResult<()> {
+    let mut ctx = VortexSession::empty().create_execution_ctx();
+    let ones = buffer![1i32, 1].into_array();
+    let division = ones.numeric(buffer![1i32, 0].into_array(), NumericOperator::Div)?;
+    let condition =
+        division.compare(ones.clone(), CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
+    let null = ConstantArray::new(Scalar::null_native::<i32>(), 2).into_array();
+    let lhs = condition.zip(null, ones.clone())?;
+    let sum = lhs.numeric(ones, NumericOperator::Add)?;
+    let mut probe = sum.repeated_probe();
+    assert!(sum.execute_scalar(0, &mut ctx)?.is_null());
+    assert!(probe.execute_scalar(0, &mut ctx)?.is_null());
+    let err = probe
+        .execute_scalar(1, &mut ctx)
+        .expect_err("division by zero");
+    assert!(err.to_string().contains("division by zero"), "{err}");
     Ok(())
 }

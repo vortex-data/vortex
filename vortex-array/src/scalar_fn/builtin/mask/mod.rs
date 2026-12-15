@@ -37,6 +37,7 @@ use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::boolean::Boolean;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
+use crate::scalar_fn::execute_for_errors;
 use crate::scalar_fn::is_not_null_node;
 
 /// An expression that masks an input based on a boolean mask.
@@ -113,10 +114,11 @@ impl ScalarFnVTable for Mask {
         _options: &Self::Options,
         args: &mut ScalarFnProbe<'_, '_>,
     ) -> VortexResult<Scalar> {
-        if args.input_matches(0, is_null_constant)? || !bool::try_from(args.get(1)?)? {
-            return Ok(Scalar::null(args.dtype().clone()));
+        if bool::try_from(args.get(1)?)? {
+            args.branch(0)
+        } else {
+            Ok(Scalar::null(args.dtype().clone()))
         }
-        args.branch(0)
     }
 
     fn execute(
@@ -128,7 +130,7 @@ impl ScalarFnVTable for Mask {
         let input = args.get(0)?;
         let mask_array = args.get(1)?;
 
-        if let Some(result) = execute_constant(&input, &mask_array)? {
+        if let Some(result) = execute_constant(&input, &mask_array, ctx)? {
             return Ok(result);
         }
 
@@ -185,14 +187,14 @@ impl ScalarFnVTable for Mask {
     }
 }
 
-fn is_null_constant(input: &ArrayRef) -> bool {
-    input.as_constant().is_some_and(Scalar::is_null)
-}
-
 /// Try to handle masking when at least one of the input or mask is a constant array.
 ///
 /// Returns `Ok(Some(result))` if the constant case was handled, `Ok(None)` if not.
-fn execute_constant(input: &ArrayRef, mask_array: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
+fn execute_constant(
+    input: &ArrayRef,
+    mask_array: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
     let len = input.len();
 
     if let Some(constant_mask) = mask_array.as_opt::<Constant>() {
@@ -206,7 +208,8 @@ fn execute_constant(input: &ArrayRef, mask_array: &ArrayRef) -> VortexResult<Opt
         };
     }
 
-    if is_null_constant(input) {
+    if input.as_constant().is_some_and(Scalar::is_null) {
+        execute_for_errors(mask_array, ctx)?;
         return Ok(Some(
             ConstantArray::new(Scalar::null(input.dtype().as_nullable()), len).into_array(),
         ));
@@ -234,12 +237,12 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
     use crate::arrays::ConstantArray;
     use crate::arrays::PrimitiveArray;
-    use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
@@ -254,7 +257,7 @@ mod tests {
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[test]
-    fn null_input_skips_fallible_mask() -> VortexResult<()> {
+    fn null_input_preserves_mask_error() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let zero = buffer![0u32, 0].into_array();
         let mask = zero.numeric(zero.clone(), NumericOperator::Div)?.compare(
@@ -263,22 +266,27 @@ mod tests {
             CompareMode::TOTAL_ORDER,
         )?;
         let input = ConstantArray::new(Scalar::null_native::<i32>(), 2).into_array();
-        let masked = input.clone().mask(mask)?;
-        assert!(masked.execute_scalar(0, &mut ctx)?.is_null());
-        assert!(
+        let masked = input.mask(mask)?;
+        for err in [
+            masked
+                .clone()
+                .execute::<Canonical>(&mut ctx)
+                .expect_err("batch"),
+            masked
+                .execute_scalar(0, &mut ctx)
+                .expect_err("one-off probe"),
             masked
                 .repeated_probe()
-                .execute_scalar(1, &mut ctx)?
-                .is_null()
-        );
-        assert_arrays_eq!(masked, input, &mut ctx);
+                .execute_scalar(1, &mut ctx)
+                .expect_err("repeated probe"),
+        ] {
+            assert!(err.to_string().contains("division by zero"), "{err}");
+        }
         Ok(())
     }
 
-    /// A comparison with an all-false mask is null without evaluating its other operand, here a
-    /// cast that fails, as it is after the expression optimizer folds the mask.
     #[test]
-    fn compare_with_all_false_mask_skips_other_operand() -> VortexResult<()> {
+    fn compare_with_all_false_mask_preserves_cast_error() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let validity = Validity::Array(BoolArray::from_iter([false]).into_array());
         let input = PrimitiveArray::new(buffer![0i32], validity).into_array();
@@ -289,15 +297,9 @@ mod tests {
         let result =
             failing_cast.compare(masked, CompareOperator::Gte, CompareMode::TOTAL_ORDER)?;
 
-        let expected = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 1);
-        assert!(result.execute_scalar(0, &mut ctx)?.is_null());
-        assert!(
-            result
-                .repeated_probe()
-                .execute_scalar(0, &mut ctx)?
-                .is_null()
-        );
-        assert_arrays_eq!(result, expected, &mut ctx);
+        assert!(result.clone().execute::<Canonical>(&mut ctx).is_err());
+        assert!(result.execute_scalar(0, &mut ctx).is_err());
+        assert!(result.repeated_probe().execute_scalar(0, &mut ctx).is_err());
         Ok(())
     }
 }
