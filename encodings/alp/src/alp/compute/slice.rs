@@ -20,9 +20,9 @@ impl SliceKernel for ALP {
         range: Range<usize>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let sliced_alp = ALP::new(
+        let sliced_alp = ALP::new_with_scale(
             array.encoded().slice(range.clone())?,
-            array.exponents(),
+            array.scale(),
             array
                 .patches()
                 .map(|p| p.slice(range, ctx))

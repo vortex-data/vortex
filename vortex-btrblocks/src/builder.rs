@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use vortex_alp::float_mult_id;
 use vortex_array::ArrayId;
 use vortex_array::VTable;
 use vortex_array::arrays::Constant;
@@ -75,6 +76,8 @@ impl CompressionMode {
             Self::Compact => {
                 #[cfg(feature = "zstd")]
                 excluded.push(binary::ZstdBuffersScheme.id());
+                #[cfg(feature = "pco")]
+                excluded.extend([integer::BinnedIntScheme.id(), float::BinnedFloatScheme.id()]);
             }
             Self::Cuda => {
                 // Keep ALP-RD, which has a CUDA decoder; FSST, which has a CUDA decoder and direct
@@ -96,6 +99,8 @@ impl CompressionMode {
                     binary::VarBinScheme.id(),
                     // No CUDA decoder for PIVCO wavelet trees yet.
                     integer::PivcoScheme.id(),
+                    integer::BinnedIntScheme.id(),
+                    float::BinnedFloatScheme.id(),
                 ]);
                 // Both binary Zstd schemes are kept. Buffer-level compression preserves binary
                 // arrays' buffer layout for zero-conversion GPU decompression, but belongs to the
@@ -136,6 +141,7 @@ impl CompressionMode {
                 decimal_byte_parts_v2_id(),
                 for_v2_id(),
                 bitpacked_v2_id(),
+                float_mult_id(),
                 bool_patches_id(),
                 integer_patches_id(),
                 float_patches_id(),
