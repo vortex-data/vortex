@@ -1345,6 +1345,82 @@ Several runs of a dense selection still each read what lies between their own an
 everything from the first run to the last: a writer anchors the list before a huge one, so a
 selection around a huge list it did not select does not read it.
 
+### The rule alone made filtered scans slower (`e27-*`, NVMe; the S3 half was stopped)
+
+listbench SF 10 on NVMe, 3 iterations, ratio to V1 list. `old` reads ahead whatever the
+selection (`VORTEX_LIST_DENSE=1000000000`), `new` is the rule, `noindex` is E26's.
+
+| Shape      | old        | new        | noindex (E26) |
+| ---------- | ---------- | ---------- | ------------- |
+| filter 1%  | 0.74, 0.75 | 0.78, 0.78 | 0.66, 0.66    |
+| filter 10% | 0.77, 0.77 | 0.83, 0.83 | 0.74, 0.73    |
+| filter 50% | 0.83, 0.82 | 0.86, 0.85 | 0.80, 0.79    |
+
+The rule reads exactly what `noindex` reads for a scattered selection, and is 15% slower than
+it and 5% slower than not having the rule. Per query the loss is on the short-list tables
+(`short` q03 43.4 to 49.6 ms where `noindex` is 43.9) and the gain on long lists is half of
+`noindex`'s (`vectors` q203 19.8 to 16.2 ms, `noindex` 12.3).
+
+Cause: `FilterPlanner` announces the projection's segments for the whole chunk before the
+filter runs, and after it withdraws the ones the kept rows do not read (E18). A list registered
+its read-ahead as chain dependencies, so the filter announced every element segment of the
+chunk. Under the rule the kept rows' compile names no element at all, so all of them were
+withdrawn, and then the source asked for most of them again: three requests to the segment
+source per segment where `noindex` makes one (a request costs microseconds under 32 threads,
+E24; a chunk of short lists has tens of element segments, and there are 1,526 chunks).
+
+Fix (`641241450`): a source records what it reads ahead apart from its chain's dependencies
+(`Compiler::register_ahead`, `Scan::segments_ahead`). A list around it still finds them and
+reads them ahead; a filter neither announces nor withdraws them. Announcing them never bought
+anything a filter could use: an announcement is read only when it lies within a megabyte of a
+polled request, and what a selective filter then gets is E18's over-read.
+`VORTEX_LIST_ANNOUNCE` restores the old behaviour. E28 measures both changes.
+
+## E28: the read-ahead out of the filter's announcements, with and without the rule
+
+Default IO. `old` is E25's behaviour (read ahead always, announced by the filter:
+`VORTEX_LIST_DENSE=1000000000 VORTEX_LIST_ANNOUNCE=1`). `oldD` reads ahead always and is not
+announced. `new` adds E27's rule (a scattered selection reads its offsets first). Ratio to V1
+list of the same session, min and median (`e28-*`; NVMe 3, 7 and 5 iterations; S3 two rounds
+pooled of 4, 7 and 5).
+
+| listbench shape | NVMe old   | NVMe oldD  | NVMe new   | S3 old     | S3 oldD        | S3 new     |
+| --------------- | ---------- | ---------- | ---------- | ---------- | -------------- | ---------- |
+| everything      | 0.93, 0.92 | 0.93, 0.93 | 0.93, 0.92 | 1.11, 1.02 | 1.15, 1.08     | 1.09, 1.06 |
+| 1% range        | 1.07, 0.98 | 1.03, 0.95 | 1.02, 0.95 | 0.87, 0.84 | **0.76, 0.75** | 0.76, 0.74 |
+| one row         | 0.75, 0.72 | 0.75, 0.70 | 0.74, 0.71 | 0.69, 0.66 | 0.65, 0.69     | 0.67, 0.68 |
+| filter 1%       | 0.75, 0.75 | 0.73, 0.72 | 0.67, 0.67 | 0.99, 0.97 | **0.84, 0.81** | 1.04, 0.97 |
+| filter 10%      | 0.77, 0.77 | 0.77, 0.76 | 0.74, 0.74 | 1.09, 1.04 | **0.89, 0.93** | 1.12, 1.07 |
+| filter 50%      | 0.81, 0.81 | 0.82, 0.81 | 0.79, 0.79 | 1.11, 1.05 | **0.95, 0.91** | 1.14, 1.06 |
+| `LIMIT 10`      | 1.11, 1.07 | 1.12, 1.10 | 1.11, 1.06 | 0.48, 0.49 | 0.48, 0.49     | 0.49, 0.50 |
+
+| Suite, storage     | old        | oldD       | new        |
+| ------------------ | ---------- | ---------- | ---------- |
+| PolarSignals, NVMe | 0.89, 0.86 | 0.88, 0.86 | 0.88, 0.86 |
+| PolarSignals, S3   | 0.86, 0.85 | 0.83, 0.85 | 0.86, 0.84 |
+| StatPopGen, NVMe   | 1.04, 1.02 | 1.04, 1.02 | 1.04, 1.02 |
+| StatPopGen, S3     | 0.85, 0.84 | 0.86, 0.84 | 0.86, 0.85 |
+
+- **Not announcing the read-ahead is the win, and it is on S3**: every filtered shape moves
+  from behind V1 to ahead of it (filter 1% 0.99 to 0.84, 10% 1.09 to 0.89, 50% 1.11 to 0.95,
+  1% range 0.87 to 0.76; `short` q304 594 to 391 ms, `deep` q703 476 to 289 ms, StatPopGen q08
+  585 to 521 ms). An announced element segment is read when it lies within a megabyte of a
+  polled predicate, in the predicate's GET, before the filter has run. It costs nothing on
+  NVMe either (filter 1% 0.75 to 0.73). The same must hold for any wide flat column a filter
+  announces; that is the engine's, noted here and left alone.
+- **The scattered rule is rejected.** With the announcements gone it is worth 3-8% on NVMe
+  filters (0.73 to 0.67 at 1%; nearly all of it `vectors` q203, 18.0 to 11.8 ms) and costs
+  20% on S3 at every selectivity (0.84 to 1.04 at 1%, 0.95 to 1.14 at 50%): on an object
+  store a filtered chunk is three rounds instead of two, and what the index over-reads
+  travels in parallel GETs. Even `vectors` at 1%, where the read-ahead is a hundred times what
+  the rows hold, is faster with it on S3 (272 ms against 307). One rule for both storages:
+  **a list with an index always reads ahead.** `VORTEX_LIST_DENSE` is removed.
+- Kept from E27: no size threshold on narrowing, no average-length guess.
+- The index at a quarter of its anchors (`thin4`, with the rule on) is again within noise of
+  the full one on every row of both tables. Without the rule, E26 puts a quarter of the
+  anchors 4% behind on NVMe filters (0.76 to 0.80) and 7% up in bytes read on S3. The spacing
+  stays 65,536 element rows; halving the index is there if the footer bytes matter more.
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
@@ -1374,8 +1450,11 @@ footer so that it costs no read.
 | Option | Status |
 | ------ | ------ |
 | Offsets, then exactly the elements they name | The fallback path; what a file without an index does. |
-| Everything between the anchors around the selection, with the offsets | Current default for all but short single runs, E15. |
-| The rows one run probably holds, by interpolation | Kept for now, E17/E19: only `LIMIT` and short ranges on nested columns gain. First to delete. |
+| Everything between the anchors around the selection, with the offsets | **Current** for all but short single runs, E15. Not announced by a filter, E28. |
+| The rows one run probably holds, by interpolation | Kept, E17/E26: `LIMIT` on nested columns is 1.2-1.5x without it. Its size threshold is gone (E26). |
+| Offsets first when the selection is scattered | Rejected, E27/E28: 3-8% on NVMe filters, minus 20% on S3. |
+| Offsets first when the read is heavy | Rejected, E27: PolarSignals' heavy queries gain on S3 by an accident of file layout, StatPopGen loses 15-35%. |
+| The average list length as a guess when there is no index | Deleted, E27: no file lacks the index. |
 | Narrowing every run of a scattered selection | Rejected, E18. |
 | Decode the superset and slice it, with no second scan of the elements | Not built: simpler source, but decodes every row between anchors for a scattered selection. |
 

@@ -433,35 +433,6 @@ fn indexed_lists_read_their_elements_with_their_offsets(
     assert_selected(&lists.array, &mask, run.arrays)
 }
 
-/// A selection of under half the lists it spans reads its offsets first, then exactly the
-/// elements they name, whatever the index: most of what lies between the anchors around the
-/// selected lists is not theirs.
-#[rstest]
-fn a_scattered_selection_reads_its_offsets_first(
-    #[values(1, 4, 100)] stride: usize,
-) -> VortexResult<()> {
-    let store = Store::default();
-    let lists = lists(
-        &store,
-        &Lengths::Varied.get(LISTS),
-        None,
-        PType::U32,
-        0,
-        |total| integers(&store, total),
-    )?
-    .indexed(stride)?;
-    let mask = Mask::from_indices(LISTS, [1, LISTS - 2]);
-    let run = run(&store, &lists.plan, mask.clone(), false)?;
-    assert_eq!(run.rounds.len(), 2, "{:?}", run.rounds);
-    assert!(
-        run.rounds[0]
-            .iter()
-            .all(|&segment| !lists.is_element_segment(segment))
-    );
-    assert_eq!(run.rounds[1], lists.element_segments_for(&mask));
-    assert_selected(&lists.array, &mask, run.arrays)
-}
-
 /// One list between far anchors reads the element rows it probably holds, not all the rows
 /// between the anchors: with equal lists those are the rows it holds, and with unequal lists it
 /// reads the rest a round later.
@@ -655,7 +626,7 @@ fn a_nested_list_finishes_without_its_read_ahead() -> VortexResult<()> {
 /// A list of lists comes out whole whatever the lengths at either level, the lists selected,
 /// the size of the element segments, whether either level has an element index, and the order
 /// the reads complete in. A level without an index reads its offsets first. With one at both
-/// levels, a selection of at least half the lists it spans asks for everything at once.
+/// levels, everything is asked for at once.
 #[vortex_hegel::test(test_cases = 200)]
 fn nested_lists_survive_any_shape_and_read_order(tc: TestCase) {
     let outer_lengths = tc.draw(
@@ -674,7 +645,6 @@ fn nested_lists_survive_any_shape_and_read_order(tc: TestCase) {
             .min_size(inner_count)
             .max_size(inner_count),
     );
-    // Lists read elements ahead only when at least half of the rows they span are selected.
     let selected = if tc.draw(gs::booleans()) {
         vec![true; outer_lengths.len()]
     } else {
@@ -730,7 +700,7 @@ fn nested_lists_survive_any_shape_and_read_order(tc: TestCase) {
         tc.draw(gs::integers::<usize>().max_value(inflight.len() - 1))
     })
     .unwrap();
-    if inner_stride.is_some() && outer_stride.is_some() && pad.is_none() && mask.all_true() {
+    if inner_stride.is_some() && outer_stride.is_some() && pad.is_none() {
         assert!(run.rounds.len() <= 1, "{:?}", run.rounds);
     }
     assert_selected(&outer.array, &mask, run.arrays).unwrap();

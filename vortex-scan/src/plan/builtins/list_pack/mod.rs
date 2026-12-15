@@ -197,14 +197,11 @@ impl PlanVTable for ListPack {
         let elements = plan.elements()?;
         // An index says which element rows hold the lists, so the segments of those rows are
         // asked for with the offsets, a round before the offsets can say which they are, and
-        // recorded so that a list around this one reads them ahead too. A selection of under
-        // half the lists it spans reads its offsets first: most of what the index names would
-        // be read for nothing (experiments/list-v2, E26).
+        // recorded so that a list around this one reads them ahead too. Without an index the
+        // offsets are read first.
         let ahead = match plan.element_index().and_then(thinned) {
-            Some(index) if mask.true_count() * dense() >= mask.len() => {
-                index.element_selection(&list_rows, &mask, exact_ahead())?
-            }
-            _ => None,
+            Some(index) => index.element_selection(&list_rows, &mask, exact_ahead())?,
+            None => None,
         };
         let ahead = match ahead {
             Some((rows, mask)) => {
@@ -257,16 +254,6 @@ fn exact_ahead() -> bool {
 /// Experiment (experiments/list-v2): `VORTEX_LIST_ANNOUNCE` set.
 fn announces_ahead() -> bool {
     std::env::var_os("VORTEX_LIST_ANNOUNCE").is_some()
-}
-
-/// A selection reads ahead when it takes at least one in this many of the lists it spans.
-///
-/// Experiment (experiments/list-v2): `VORTEX_LIST_DENSE=<n>` overrides it.
-fn dense() -> usize {
-    std::env::var("VORTEX_LIST_DENSE")
-        .ok()
-        .and_then(|dense| dense.parse().ok())
-        .unwrap_or(2)
 }
 
 fn validate_slots(dtype: &DType, row_count: u64, slots: &PlanSlots) -> VortexResult<()> {
