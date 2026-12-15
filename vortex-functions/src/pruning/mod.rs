@@ -410,7 +410,7 @@ fn list_contains_falsify<P: NonNanProof>(
     };
     let value_predicate = if elements.len() <= MAX_LIST_ELEMENT_FALSIFICATIONS {
         per_element()?
-    } else if stat_compare_mode.is_total_order()
+    } else if stat_compare_mode.float_order_for(needle.dtype())? == FloatOrder::TotalOrder
         && SortedValues::supports(list.element_dtype())
         && [&value_min, &value_max]
             .iter()

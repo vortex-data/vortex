@@ -724,6 +724,14 @@ mod tests {
         Ok(())
     }
 
+    fn total_gt(lhs: Expression, rhs: Expression) -> Expression {
+        compare_with_mode(CompareOperator::Gt, CompareMode::TOTAL_ORDER, lhs, rhs)
+    }
+
+    fn total_lte(lhs: Expression, rhs: Expression) -> Expression {
+        compare_with_mode(CompareOperator::Lte, CompareMode::TOTAL_ORDER, lhs, rhs)
+    }
+
     fn cmp_satisfier(
         lhs_nulls: Expression,
         rhs_nulls: Expression,
@@ -826,13 +834,13 @@ mod tests {
             )))?
         );
         assert_eq!(
-            satisfy(&gt(col("f"), lit(1.0f32)))?,
+            satisfy(&total_gt(col("f"), lit(1.0f32)))?,
             bind_opt(Some(and(
                 eq(stat(col("f"), Stat::NaNCount), lit(0u64)),
                 cmp_satisfier(
                     stat(col("f"), Stat::NullCount),
                     lit(0u64),
-                    gt(stat(col("f"), Stat::Min), lit(1.0f32)),
+                    total_gt(stat(col("f"), Stat::Min), lit(1.0f32)),
                 ),
             )))?
         );
@@ -900,6 +908,9 @@ mod tests {
 
     #[test]
     fn test_rewrites_boolean_and_literal_shapes() -> VortexResult<()> {
+        let nested_eq = || {
+            compare_with_mode(CompareOperator::Eq, CompareMode::TOTAL_ORDER, col("n"), col("n"))
+        };
         assert_eq!(
             falsify(&and(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?,
             bind_opt(Some(or(
@@ -925,7 +936,7 @@ mod tests {
             )))?
         );
         assert_eq!(
-            falsify(&or(gt(col("a"), lit(10)), eq(col("n"), col("n"))))?,
+            falsify(&or(gt(col("a"), lit(10)), nested_eq()))?,
             None
         );
 
@@ -958,7 +969,7 @@ mod tests {
         );
         // A conjunction is proven only when both sides are; a disjunction keeps the provable side.
         assert_eq!(
-            satisfy(&and(gt(col("a"), lit(10)), eq(col("n"), col("n"))))?,
+            satisfy(&and(gt(col("a"), lit(10)), nested_eq()))?,
             None
         );
         assert_eq!(
@@ -966,7 +977,7 @@ mod tests {
             bind_opt(Some(or(sat_gt10.clone(), sat_eq20)))?
         );
         assert_eq!(
-            satisfy(&or(gt(col("a"), lit(10)), eq(col("n"), col("n"))))?,
+            satisfy(&or(gt(col("a"), lit(10)), nested_eq()))?,
             bind_opt(Some(sat_gt10))?
         );
 
@@ -1149,7 +1160,7 @@ mod tests {
         let f64_dtype = DType::Primitive(PType::F64, NonNullable);
         let nullable_f64 = DType::Primitive(PType::F64, Nullability::Nullable);
         // Widening and chained infallible float casts keep the NaN guard on the float source column.
-        let chained = gt(
+        let chained = total_gt(
             cast(cast(col("f"), f64_dtype.clone()), nullable_f64.clone()),
             lit(Scalar::primitive(5.0f64, Nullability::Nullable)),
         );
@@ -1157,7 +1168,7 @@ mod tests {
             falsify(&chained)?,
             bind_opt(Some(nan_guarded(
                 col("f"),
-                lt_eq(
+                total_lte(
                     cast(
                         cast(stat(col("f"), Stat::Max), f64_dtype.as_nullable()),
                         nullable_f64,
@@ -1169,25 +1180,25 @@ mod tests {
 
         // Float-backed and nested float-backed extension columns lack NaNCount/AllNonNan stats.
         let ext_2 = ext_f64(2.0, NonNullable);
-        assert_eq!(falsify(&gt(col("e_f"), lit(ext_2)))?, None);
+        assert_eq!(falsify(&total_gt(col("e_f"), lit(ext_2)))?, None);
         assert_eq!(
-            satisfy(&gt(col("e_f"), lit(ext_f64(0.0, NonNullable))))?,
+            satisfy(&total_gt(col("e_f"), lit(ext_f64(0.0, NonNullable))))?,
             None
         );
         assert_eq!(
-            falsify(&gt(
+            falsify(&total_gt(
                 cast(col("e_f"), DType::Extension(f64_ext(Nullability::Nullable))),
                 lit(ext_f64(2.0, Nullability::Nullable)),
             ))?,
             None
         );
         let nested_2 = nested_f64(2.0, NonNullable);
-        assert_eq!(falsify(&gt(col("e_nested"), lit(nested_2.clone())))?, None);
-        assert_eq!(satisfy(&gt(col("e_nested"), lit(nested_2)))?, None);
+        assert_eq!(falsify(&total_gt(col("e_nested"), lit(nested_2.clone())))?, None);
+        assert_eq!(satisfy(&total_gt(col("e_nested"), lit(nested_2)))?, None);
 
         // NaN literals decline Min/Max cleanly.
         assert_eq!(
-            falsify(&gt(
+            falsify(&total_gt(
                 lit(nested_f64(1.0, NonNullable)),
                 lit(nested_f64(f64::NAN, NonNullable))
             ))?,
@@ -1197,14 +1208,14 @@ mod tests {
         // Integer-backed extensions cannot hold NaNs and still rewrite unguarded.
         let int_ext_lit = Scalar::try_extension_ref(i32_ext(NonNullable), Scalar::from(10i32))?;
         assert_eq!(
-            falsify(&gt(col("e_d"), lit(int_ext_lit.clone())))?,
-            bind_opt(Some(lt_eq(stat(col("e_d"), Stat::Max), lit(int_ext_lit))))?
+            falsify(&total_gt(col("e_d"), lit(int_ext_lit.clone())))?,
+            bind_opt(Some(total_lte(stat(col("e_d"), Stat::Max), lit(int_ext_lit))))?
         );
         // Casting an integer to float has a float target dtype, but its source cannot contain NaN.
-        let int_expr = gt(cast(col("a"), f64_dtype.clone()), lit(5.0f64));
+        let int_expr = total_gt(cast(col("a"), f64_dtype.clone()), lit(5.0f64));
         assert_eq!(
             falsify(&int_expr)?,
-            bind_opt(Some(lt_eq(
+            bind_opt(Some(total_lte(
                 cast(stat(col("a"), Stat::Max), f64_dtype.as_nullable()),
                 lit(5.0f64),
             )))?
@@ -1239,11 +1250,11 @@ mod tests {
     #[test]
     fn forwards_min_max_through_decimal_to_f64_cast() -> VortexResult<()> {
         let dtype = DType::Primitive(PType::F64, NonNullable);
-        let expr = gt(cast(col("d"), dtype.clone()), lit(5.0f64));
+        let expr = total_gt(cast(col("d"), dtype.clone()), lit(5.0f64));
 
         assert_eq!(
             falsify(&expr)?,
-            bind_opt(Some(lt_eq(
+            bind_opt(Some(total_lte(
                 cast(stat(col("d"), Stat::Max), dtype.as_nullable()),
                 lit(5.0f64),
             )))?
