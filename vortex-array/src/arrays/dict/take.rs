@@ -17,9 +17,7 @@ use crate::array::VTable;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::Extension;
-use crate::arrays::MaskedArray;
 use crate::arrays::PrimitiveArray;
-use crate::arrays::RepeatedArray;
 use crate::arrays::dict::DictArraySlotsExt;
 use crate::block::MAX_UNFUSED_LEN;
 use crate::kernel::ExecuteParentKernel;
@@ -277,15 +275,6 @@ impl ExecuteParentKernel<Constant> for DictConstantCodesKernel {
             return Ok(None);
         }
         let value = match array.scalar().as_primitive().as_::<usize>() {
-            Some(code) if parent.dtype().is_nested() => {
-                let mut row = parent.values().slice(code..code + 1)?;
-                if parent.dtype().is_nullable() && !row.dtype().is_nullable() {
-                    row = MaskedArray::try_new(row, Validity::AllValid, ctx)?.into_array();
-                }
-                return Ok(Some(
-                    RepeatedArray::try_new(row, parent.len())?.into_array(),
-                ));
-            }
             Some(code) => match parent.values().execute_scalar(code, ctx) {
                 Ok(scalar) => scalar.cast(parent.dtype())?,
                 // Invalid extension values must not prevent storage access or structural

@@ -18,10 +18,8 @@ use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListArray;
 use crate::arrays::PiecewiseSequenceArray;
 use crate::arrays::PrimitiveArray;
-use crate::arrays::Repeated;
 use crate::arrays::VarBinArray;
 use crate::arrays::VarBinViewArray;
-use crate::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use crate::assert_arrays_eq;
 use crate::builders::builder_with_capacity_in;
 use crate::dtype::DType;
@@ -190,50 +188,6 @@ fn test_dict_list_dict_display() {
         x.display_values(&ctx).to_string(),
         "[[\"Bonjour\", \"Bonjour\", null], [\"你好\", \"Hello\"], null, [\"Hello\", \"Hello\"], null, []]"
     )
-}
-
-#[test]
-fn constant_code_repeats_one_list_without_per_row_indices() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let values =
-        FixedSizeListArray::try_new(buffer![3i32, 4].into_array(), 2, Validity::NonNullable, 1)?;
-    let row_bytes = values.nbytes();
-    let codes = ConstantArray::new(0u64, 4096);
-    let dict = DictArray::try_new(codes.into_array(), values.into_array())?;
-    let result = dict.into_array().execute::<FixedSizeListArray>(&mut ctx)?;
-    assert_eq!(result.len(), 4096);
-    assert!(result.elements().is::<Repeated>());
-    assert_eq!(result.nbytes(), row_bytes);
-
-    let expected = FixedSizeListArray::try_new(
-        buffer![3i32, 4, 3, 4].into_array(),
-        2,
-        Validity::NonNullable,
-        2,
-    )?;
-    assert_arrays_eq!(result.slice(4094..4096)?, expected, &mut ctx);
-    Ok(())
-}
-
-#[test]
-fn nullable_constant_code_repeats_the_selected_list() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let values = ListArray::try_new(
-        buffer![1i32, 2, 3].into_array(),
-        buffer![0i32, 1, 3].into_array(),
-        Validity::NonNullable,
-        &mut ctx,
-    )?;
-    let codes = ConstantArray::new(Scalar::primitive(1u64, Nullability::Nullable), 2);
-    let dict = DictArray::try_new(codes.into_array(), values.into_array())?;
-    let expected = ListArray::try_new(
-        buffer![2i32, 3, 2, 3].into_array(),
-        buffer![0i32, 2, 4].into_array(),
-        Validity::AllValid,
-        &mut ctx,
-    )?;
-    assert_arrays_eq!(dict, expected, &mut ctx);
-    Ok(())
 }
 
 #[test]

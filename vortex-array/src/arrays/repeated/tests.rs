@@ -349,10 +349,6 @@ fn variant_child() -> ArrayRef {
 /// Executing repeats the children of a nested child, rather than copying its rows.
 #[rstest]
 #[case::struct_(struct_child(), |array: &ArrayRef| array.as_::<Struct>().unmasked_field(0).clone())]
-#[case::single_struct(
-    struct_child().slice(0..1)?,
-    |array: &ArrayRef| array.as_::<Struct>().unmasked_field(0).clone()
-)]
 #[case::fixed_size_list(
     fixed_size_list_child(),
     |array: &ArrayRef| array.as_::<FixedSizeList>().elements().clone()
