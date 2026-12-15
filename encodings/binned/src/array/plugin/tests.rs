@@ -14,6 +14,7 @@ use vortex_array::arrays::slice::SliceReduce;
 use vortex_array::assert_arrays_eq;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
@@ -67,7 +68,7 @@ fn integer_tables_round_trip_and_ignore_trailing_children() -> VortexResult<()> 
 
     // Wire roundtrip verifies pow2_table == true with 0 explicit table bytes and trailing-children tolerance.
     let ser = Binned
-        .serialize(&enc_pow2.clone().into_array(), &session)?
+        .serialize(enc_pow2.as_array(), &session)?
         .expect("Binned serializes pow2");
     let meta = BinnedMetadata::decode(ser.metadata.as_slice())?;
     assert!(meta.pow2_table);
@@ -189,27 +190,24 @@ fn sliced_residuals_round_trip_only_the_required_blocks() -> VortexResult<()> {
         ByteOptions::pha().with_block_size(8),
         &mut ctx,
     )?;
-    let original = encoded.as_view();
-    let ids = original.bin_ids().as_::<Pivco>();
     let bits = encoded.data().raw_bits().as_host();
     // The middle block starts four bytes into an eight-byte-aligned allocation.
     let aligned = ByteBuffer::copy_from_aligned(bits.as_slice(), Alignment::of::<u64>());
+    let mut data = encoded.data().clone();
+    data.raw_bits = BufferHandle::new_host(aligned);
+    let array = Binned::try_new(
+        input.dtype().clone(),
+        input.len(),
+        data,
+        encoded.bin_ids().clone(),
+        Validity::NonNullable,
+    )?;
     for end in [15usize, 24] {
         let blocks = end.div_ceil(8) - 1;
-        let mut data = encoded.data().clone();
-        data.offset = 1;
-        data.raw_lane_offsets = data.raw_lane_offsets.slice(16..16 + blocks * 16 + 4);
-        data.raw_bits = BufferHandle::new_host(aligned.clone());
-        let child = <Pivco as SliceReduce>::slice(ids, 9..end)?
-            .vortex_expect("Pivco slices without decoding");
-        let view = Binned::try_new(
-            input.dtype().clone(),
-            end - 9,
-            data,
-            child,
-            Validity::NonNullable,
-        )?;
-        let restored = wire_round_trip(view.as_array(), &session)?;
+        let view = Binned::slice(array.as_view(), 9..end)?
+            .vortex_expect("Binned slices without decoding")
+            .optimize_ctx(&session)?;
+        let restored = wire_round_trip(&view, &session)?;
         let decoded = restored.as_::<Binned>();
         let offsets = decoded.data().raw_lane_offsets().as_host().as_slice();
         let expected: Vec<_> = (0..=u32::try_from(blocks * 4)?)
@@ -237,8 +235,98 @@ fn binned_metadata_golden() {
             ebits: vec![1],
             has_validity: true,
             features: 1,
+            trailing_ids: 0,
             pow2_table: true,
         }
         .encode_to_vec(),
     );
+}
+
+#[test]
+fn sliced_wire_round_trip() -> VortexResult<()> {
+    let session = test_session();
+    let mut ctx = session.create_execution_ctx();
+    let input = PrimitiveArray::from_iter((0..12003u64).map(|i| i * 197));
+    let opts = ByteOptions::pha().with_block_size(2048);
+    for array in [
+        Binned::encode_pow2_with_options(input.as_view(), opts, &mut ctx)?,
+        Binned::encode_with_options(input.as_view(), opts, &mut ctx)?,
+    ] {
+        for range in [13..7003, 2049..9000, 4111..input.len()] {
+            let slice = Binned::slice(array.as_view(), range.clone())?
+                .unwrap()
+                .optimize_ctx(&session)?;
+            let wire = Binned.serialize(&slice, &session)?.unwrap();
+            let buffers: Vec<_> = wire
+                .buffers
+                .iter()
+                .cloned()
+                .map(BufferHandle::new_host)
+                .collect();
+            assert!(buffers[1].len() < array.data().raw_bits().len());
+            let rebuilt = Binned.deserialize(
+                ArrayDeserialization::new(
+                    wire.serialized_id,
+                    slice.dtype(),
+                    slice.len(),
+                    &wire.metadata,
+                    &buffers,
+                    &wire.children,
+                ),
+                &session,
+            )?;
+            assert_arrays_eq!(rebuilt, input.as_array().slice(range)?, &mut ctx);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_slices_keep_complete_id_blocks() -> VortexResult<()> {
+    let session = test_session();
+    let mut ctx = session.create_execution_ctx();
+    let opts = ByteOptions::pha().with_block_size(2048);
+    for binary in [false, true] {
+        let input = PrimitiveArray::from_option_iter(
+            (0..8195u64).map(|i| (i % 13 != 0).then_some(if binary { i % 2 } else { i * 197 })),
+        );
+        let encoded = Binned::encode_pow2_with_options(input.as_view(), opts, &mut ctx)?;
+        let ids = encoded
+            .bin_ids()
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        let other =
+            Pivco::encode_with_options(ids.as_view(), opts.with_block_size(1024), &mut ctx)?;
+        for child in [
+            ids.into_array(),
+            other.into_array(),
+            encoded.bin_ids().clone(),
+        ] {
+            let array = Binned::try_new(
+                input.dtype().clone(),
+                input.len(),
+                encoded.data().clone(),
+                child,
+                input.validity()?,
+            )?;
+            let outer = Binned::slice(array.as_view(), 100..8195)?.unwrap();
+            for range in [2051..4095, 4096..4097, 6127..8194, 8193..8195] {
+                let inner =
+                    Binned::slice(outer.as_::<Binned>(), range.start - 100..range.end - 100)?
+                        .unwrap();
+                let expected = input.as_array().slice(range)?;
+                for i in [0, inner.len() - 1] {
+                    assert_eq!(
+                        inner.execute_scalar(i, &mut ctx)?,
+                        expected.execute_scalar(i, &mut ctx)?
+                    );
+                }
+                assert_arrays_eq!(inner.clone(), expected.clone(), &mut ctx);
+                let optimized = inner.optimize_ctx(&session)?;
+                let decoded = wire_round_trip(&optimized, &session)?;
+                assert_arrays_eq!(decoded, expected, &mut ctx);
+            }
+        }
+    }
+    Ok(())
 }

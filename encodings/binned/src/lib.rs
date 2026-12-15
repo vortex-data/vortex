@@ -8,6 +8,7 @@
 mod array;
 mod block;
 mod compress;
+mod compute;
 mod decompress;
 mod ops;
 
@@ -20,12 +21,24 @@ pub use array::BinnedMetadata;
 pub use array::BinnedSlots;
 pub use array::binned_id;
 pub use binned::DEFAULT_BLOCK_SIZE as DEFAULT_BINNED_BLOCK_SIZE;
+use vortex_array::ArrayVTable as _;
+use vortex_array::arrays::Dict;
+use vortex_array::arrays::Filter;
+use vortex_array::arrays::Slice;
+use vortex_array::arrays::dict::TakeExecuteAdaptor;
+use vortex_array::arrays::filter::FilterExecuteAdaptor;
+use vortex_array::arrays::slice::SliceReduceAdaptor;
+use vortex_array::optimizer::kernels::ArrayKernelsExt as _;
 use vortex_array::session::SessionRegisterExt as _;
 
-/// Registers the `vortex.binned` encoding plugin.
+/// Registers the `vortex.binned` encoding plugin, slice rule, and filter/take kernels.
 /// Register the Pivco child encoding separately with `vortex_pivco::initialize`.
 pub fn initialize(session: &vortex_session::VortexSession) {
     session.register_array(Binned, Binned);
+    let kernels = session.kernels();
+    kernels.register_reduce_parent_rule(Slice, Binned, const { &SliceReduceAdaptor(Binned) });
+    kernels.register_execute_parent_kernel(Filter.id(), Binned, FilterExecuteAdaptor(Binned));
+    kernels.register_execute_parent_kernel(Dict.id(), Binned, TakeExecuteAdaptor(Binned));
 }
 
 #[cfg(test)]
