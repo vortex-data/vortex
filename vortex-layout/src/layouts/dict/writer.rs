@@ -26,7 +26,6 @@ use futures::stream::BoxStream;
 use futures::stream::iter;
 use futures::stream::once;
 use futures::try_join;
-use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -1413,7 +1412,8 @@ mod tests {
         .into_array();
         let dtype = values.dtype().clone();
         let (mut sequence_id, eof) = SequenceId::root().split();
-        let input: Vec<VortexResult<_>> = vec![Ok((sequence_id.advance(), values))];
+        let input: Vec<VortexResult<_>> =
+            vec![Ok(SequentialChunk::fully_defined(sequence_id.advance(), values))];
         drop(sequence_id);
 
         let layout = block_on(|handle| async move {
@@ -1453,7 +1453,10 @@ mod tests {
         .into_array();
         let dtype = values.dtype().clone();
         let (mut sequence_id, eof) = SequenceId::root().split();
-        let input: Vec<VortexResult<_>> = vec![Ok((sequence_id.advance(), values.clone()))];
+        let input: Vec<VortexResult<_>> = vec![Ok(SequentialChunk::fully_defined(
+            sequence_id.advance(),
+            values.clone(),
+        ))];
         drop(sequence_id);
 
         let segments = Arc::new(TestSegments::default());
