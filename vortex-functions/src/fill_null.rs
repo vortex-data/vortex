@@ -334,6 +334,46 @@ mod tests {
         Ok(())
     }
 
+    /// fill_null keeps the nested nullability of the input when the fill's nested fields are
+    /// non-nullable, whatever the validity of the input.
+    #[rstest]
+    #[case::all_valid(Validity::AllValid, [Some(1), None])]
+    #[case::all_null(Validity::AllInvalid, [Some(9), Some(9)])]
+    #[case::mixed(Validity::from_iter([true, false]), [Some(1), Some(9)])]
+    fn fill_null_struct_keeps_nested_nullability(
+        #[case] validity: Validity,
+        #[case] expected: [Option<i32>; 2],
+    ) -> VortexResult<()> {
+        let input_dtype = DType::struct_(
+            [("a", DType::Primitive(PType::I32, Nullability::Nullable))],
+            Nullability::Nullable,
+        );
+        let input = StructArray::try_new(
+            FieldNames::from_iter(["a"]),
+            vec![PrimitiveArray::from_option_iter([Some(1i32), None]).into_array()],
+            2,
+            validity,
+        )?
+        .into_array();
+        let fill = Scalar::struct_(
+            DType::struct_([("a", i32_dtype())], Nullability::Nullable),
+            [Scalar::from(9i32)],
+        );
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let result = input.fill_null(fill)?.execute::<ArrayRef>(&mut ctx)?;
+
+        assert_eq!(result.dtype(), &input_dtype);
+        let expected = StructArray::try_new(
+            FieldNames::from_iter(["a"]),
+            vec![PrimitiveArray::from_option_iter(expected).into_array()],
+            2,
+            Validity::AllValid,
+        )?;
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
     /// Inputs with both valid and null rows execute for every zip-backed nested dtype that
     /// `supports_dtype` accepts, with a nullable or a non-nullable fill value.
     #[rstest]
@@ -569,8 +609,7 @@ mod tests {
     }
 
     /// The fills the nested fill_null kernels of this crate declare. A fill whose nested
-    /// nullability differs from the input's is not declared: fill_null would return the dtype of
-    /// the fill rather than the declared return dtype.
+    /// nullability differs from the input's is not declared.
     #[rstest]
     #[case::struct_(DType::struct_([("a", i32_dtype())], Nullability::Nullable), None, true)]
     #[case::list(list(i32_dtype(), Nullability::Nullable), None, true)]
