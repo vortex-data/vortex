@@ -1169,6 +1169,49 @@ takes two reads when the footer is over 64 KiB (65 KB then 43 KB on PolarSignals
 1.5 MB on StatPopGen). If the second read started a little before the footer, pruning would
 need no read at all, in either engine, with nothing speculative in the scan.
 
+## E25: the predicate read-ahead as built, and 2M-value chunks without more slots
+
+Default IO. `pred` is `VORTEX_SCAN_PREDICATE_SPAN=1048576` (start the read of predicates that
+are at most 32 segments spanning under 1 MiB with the zone maps, take up the kept rows' after
+pruning). Ratio to V1 list of the same session, min and median (`e25-*`; iterations as E24).
+
+| Suite, storage      | V2 default | pred       | pred, 2M values, 256 slots | pred, 2M values, 128 slots |
+| ------------------- | ---------- | ---------- | -------------------------- | -------------------------- |
+| PolarSignals, NVMe  | 0.90, 0.89 | 0.90, 0.88 | 0.84, 0.82                 | 0.84, 0.82                 |
+| StatPopGen, NVMe    | 1.04, 1.02 | 1.04, 1.02 | 1.04, 1.01                 | 1.03, 1.00                 |
+| PolarSignals, S3    | 0.85, 0.89 | 0.80, 0.80 | 0.80, 0.80                 | 0.77, 0.80                 |
+| StatPopGen, S3      | 0.87, 0.85 | 0.83, 0.81 | 0.81, 0.79                 | **0.91, 0.94**             |
+
+| listbench shape, storage | V2 default | pred       | pred, 2M, 256 | pred, 2M, 128 |
+| ------------------------ | ---------- | ---------- | ------------- | ------------- |
+| everything, NVMe         | 0.94, 0.92 | 0.94, 0.93 | 0.93, 0.91    | 0.93, 0.91    |
+| 1% range, NVMe           | 1.13, 1.01 | 1.14, 1.00 | 0.96, 0.85    | 0.96, 0.86    |
+| one row, NVMe            | 0.83, 0.70 | 0.90, 0.78 | 0.92, 0.80    | 0.92, 0.81    |
+| `LIMIT 10`, NVMe         | 1.21, 1.15 | 1.16, 1.12 | 1.19, 1.14    | 1.10, 1.14    |
+| everything, S3           | 1.11, 1.11 | 1.14, 1.08 | 1.12, 1.09    | **1.45, 1.37** |
+| 1% range, S3             | 0.88, 0.85 | 0.81, 0.80 | 0.81, 0.79    | 0.82, 0.78    |
+| one row, S3              | 0.70, 0.69 | 0.51, 0.52 | 0.51, 0.51    | 0.52, 0.55    |
+| filter 1%, S3            | 1.03, 0.97 | 0.95, 0.83 | 0.91, 0.82    | 1.02, 0.90    |
+| filter 50%, S3           | 1.10, 1.08 | 1.00, 1.00 | 0.97, 1.02    | 1.12, 1.00    |
+
+- **Predicate read-ahead**: S3 gains on every filtered shape (PolarSignals q05 1.43 to 1.15,
+  q06 0.97 to 0.76, StatPopGen q07/q08 1.03/0.95 to 0.80/0.75, single rows 0.70 to 0.51); costs
+  single rows on NVMe 0.83 to 0.90 (about a millisecond on the 50M and 100M-row tables, nothing
+  elsewhere). Stays opt-in: see E24.
+- **2M-value chunks need the doubled budget on S3** (full scans 1.45x, StatPopGen 0.91 with
+  128 slots). The budget is the DataFusion source's, shared by every scan. So the default stays
+  4M values with 128 slots, where nothing regresses on S3, and what that costs is on NVMe:
+  PolarSignals q00 1.23x, q03 1.16x, q01 1.15x by min (0.90 geomean), and the 1% ranges of the
+  nested tables. 2M values with 256 slots is better or equal on every row of both tables; it is
+  two constants, one of them not this branch's.
+- Why not adapt the chunk to the scan (a scan cut into at least four chunks, or chunks sized
+  from the rows pruning keeps): it fixes PolarSignals, whose partitions are two chunks, but
+  not `structs` q401, whose 1% is a third of one partition, and every such rule needs a
+  constant that depends on how the engine partitions. What is really coupled is the engine's:
+  a slot counts a chunk, the chunk is both the unit of read planning and of parallel compute,
+  so local disk wants many small chunks and object storage wants much in flight. Left open
+  for the engine; nothing here changes it.
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
