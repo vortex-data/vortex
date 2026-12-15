@@ -3,10 +3,15 @@
 
 //! The description of a zone map: what a scan prunes with.
 
+use std::cell::RefCell;
+use std::iter::once;
 use std::sync::Arc;
 
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::FieldName;
+use vortex_array::dtype::PType;
+use vortex_array::dtype::StructFields;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 use vortex_expr::stats::bind::binds_any_stat;
@@ -14,6 +19,7 @@ use vortex_expr::stats::bind::try_bind_stats;
 
 use super::ZoneMapStatsBinder;
 use super::aggregate_stats_table_dtype;
+use super::row_count_field_name;
 
 /// One zone map of a column: its zone length and the aggregates its table stores for each zone.
 #[derive(Clone, Debug)]
@@ -21,6 +27,8 @@ pub struct ZoneMapSpec {
     zone_len: usize,
     aggregate_fns: Arc<[AggregateFnRef]>,
     table_dtype: DType,
+    scope_dtype: DType,
+    row_count_field: FieldName,
 }
 
 impl ZoneMapSpec {
@@ -31,9 +39,21 @@ impl ZoneMapSpec {
         zone_len: usize,
         aggregate_fns: Arc<[AggregateFnRef]>,
     ) -> Self {
+        let table_dtype = aggregate_stats_table_dtype(column_dtype, &aggregate_fns);
+        // Match the scope that ZoneMap builds when it reads the table.
+        let fields = table_dtype.as_struct_fields();
+        let row_count_field = row_count_field_name(fields);
+        let names = fields.names().iter().cloned().chain(once(row_count_field.clone()));
+        let types = fields.fields().chain(once(PType::U64.into()));
+        let scope_dtype = DType::Struct(
+            StructFields::new(names.collect(), types.collect()),
+            table_dtype.nullability(),
+        );
         Self {
             zone_len,
-            table_dtype: aggregate_stats_table_dtype(column_dtype, &aggregate_fns),
+            table_dtype,
+            scope_dtype,
+            row_count_field,
             aggregate_fns,
         }
     }
@@ -98,6 +118,9 @@ impl ZoneMapSpec {
         ZoneMapStatsBinder {
             column_dtype,
             table_dtype: &self.table_dtype,
+            scope_dtype: &self.scope_dtype,
+            row_count_field: &self.row_count_field,
+            bound: RefCell::default(),
             aggregate_fns: &self.aggregate_fns,
         }
     }
