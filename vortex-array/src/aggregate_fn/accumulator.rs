@@ -12,6 +12,7 @@ use vortex_error::vortex_ensure_eq;
 use crate::ArrayRef;
 use crate::Columnar;
 use crate::ExecutionCtx;
+use crate::aggregate_fn::AggregateArgs;
 use crate::aggregate_fn::AggregateDTypes;
 use crate::aggregate_fn::AggregateFn;
 use crate::aggregate_fn::AggregateFnRef;
@@ -76,6 +77,11 @@ impl<V: AggregateFnVTable> Accumulator<V> {
     /// The input, partial, and result dtypes this accumulator was resolved with.
     pub fn dtypes(&self) -> &AggregateDTypes {
         &self.dtypes
+    }
+
+    /// The bound options and resolved dtypes for this aggregate.
+    pub fn args(&self) -> AggregateArgs<'_, V::Options> {
+        self.dtypes.args(&self.options)
     }
 
     /// The state of a group with no accumulated values.

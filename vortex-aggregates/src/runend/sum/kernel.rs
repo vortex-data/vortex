@@ -9,7 +9,6 @@ use std::ops::Range;
 
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
@@ -19,7 +18,6 @@ use vortex_array::arrays::runend::RunEndArrayExt;
 use vortex_array::arrays::runend::RunEndArraySlotsExt;
 use vortex_array::match_each_native_ptype;
 use vortex_array::match_each_unsigned_integer_ptype;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
@@ -48,15 +46,6 @@ impl DynAggregateKernel for RunEndSumKernel {
             return Ok(false);
         }
 
-        let aggregate_fn = accumulator.aggregate_fn();
-        let Some(options) = aggregate_fn
-            .as_opt::<Sum>()
-            .or_else(|| aggregate_fn.as_opt::<SumV2>())
-            .copied()
-        else {
-            return Ok(false);
-        };
-
         let Some(array) = batch.as_opt::<RunEnd>() else {
             return Ok(false);
         };
@@ -76,38 +65,21 @@ impl DynAggregateKernel for RunEndSumKernel {
         let ends = array.ends().clone().execute::<PrimitiveArray>(ctx)?;
         let values = array.values().clone().execute::<PrimitiveArray>(ctx)?;
         let range = array.offset()..array.offset() + batch.len();
-        let (sum, is_empty) = sum_primitive_runs(&ends, &values, &validity, range, options);
 
         if let Some(acc) = accumulator.downcast_mut::<SumV2>() {
+            let (sum, is_empty) =
+                sum_primitive_runs(&ends, &values, &validity, range, *acc.args().options);
             let partial = SumV2Partial::from_sum(sum, is_empty, &acc.dtypes().return_dtype);
             acc.fold_partial(partial)?;
         } else if let Some(acc) = accumulator.downcast_mut::<Sum>() {
+            let (sum, _) =
+                sum_primitive_runs(&ends, &values, &validity, range, *acc.args().options);
             acc.fold_partial(SumPartial { current: sum })?;
         } else {
             return Ok(false);
         }
 
         Ok(true)
-    }
-
-    fn aggregate(
-        &self,
-        aggregate_fn: &AggregateFnRef,
-        batch: &ArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        if !batch.dtype().is_primitive()
-            || !(aggregate_fn.is::<Sum>() || aggregate_fn.is::<SumV2>())
-        {
-            return Ok(None);
-        }
-
-        let mut acc = aggregate_fn.accumulator(batch.dtype())?;
-        if !self.try_accumulate(acc.as_mut(), batch, ctx)? {
-            return Ok(None);
-        }
-
-        Ok(Some(acc.partial_scalar()?))
     }
 }
 

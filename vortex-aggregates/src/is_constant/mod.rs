@@ -176,43 +176,32 @@ fn batch_is_constant(batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<O
 pub struct IsConstant;
 
 impl IsConstant {
-    /// Build a partial scalar from a kernel's `is_constant` result.
-    ///
-    /// Kernels that compute `is_constant` by delegating to child arrays can call this
-    /// to package the boolean result into the partial struct format expected by the
-    /// accumulator, avoiding duplicated boilerplate.
+    /// Build a native partial from the batch and its `is_constant` result.
     pub fn make_partial(
         batch: &ArrayRef,
         is_constant: bool,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Scalar> {
-        let partial_dtype = make_is_constant_partial_dtype(batch.dtype());
+    ) -> VortexResult<IsConstantPartial> {
         if batch.is_empty() {
-            return Ok(Scalar::null(partial_dtype));
+            return Ok(IsConstantPartial::empty());
         }
 
-        if is_constant {
-            let first_value = batch.execute_scalar(0, ctx)?.into_nullable();
-            Ok(Scalar::struct_(
-                partial_dtype,
-                vec![Scalar::bool(true, Nullability::NonNullable), first_value],
-            ))
-        } else {
-            Ok(Scalar::struct_(
-                partial_dtype,
-                vec![
-                    Scalar::bool(false, Nullability::NonNullable),
-                    Scalar::null(batch.dtype().as_nullable()),
-                ],
-            ))
-        }
+        Ok(IsConstantPartial {
+            is_constant,
+            first_value: if is_constant {
+                Some(batch.execute_scalar(0, ctx)?.into_nullable())
+            } else {
+                None
+            },
+        })
     }
 }
 
 /// Partial accumulator state for is_constant.
 pub struct IsConstantPartial {
     is_constant: bool,
-    /// None = empty (no values seen), Some(null) = all nulls, Some(v) = first value seen.
+    /// While constant, `None` means empty and `Some(null)` means all nulls.
+    /// A non-constant batch need not retain a representative value.
     first_value: Option<Scalar>,
 }
 
@@ -383,7 +372,6 @@ impl AggregateFnVTable for IsConstant {
             return Ok(false);
         };
         let partial = IsConstant::make_partial(batch, is_constant, ctx)?;
-        let partial = self.partial_from_scalar(args, &partial)?;
         *state = self.merge_partials(
             args,
             mem::replace(state, IsConstantPartial::empty()),

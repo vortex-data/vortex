@@ -14,6 +14,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::ExtensionStoragePushdown;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
@@ -673,13 +674,14 @@ fn only_fully_defined_batches_cache_statistics() -> VortexResult<()> {
 #[derive(Debug)]
 struct SentinelSumKernel;
 impl DynAggregateKernel for SentinelSumKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        _aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         _batch: &ArrayRef,
         _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        Ok(Some(Scalar::primitive(42i64, Nullability::Nullable)))
+    ) -> VortexResult<bool> {
+        accumulator.combine_partials(&Scalar::primitive(42i64, Nullability::Nullable))?;
+        Ok(true)
     }
 }
 

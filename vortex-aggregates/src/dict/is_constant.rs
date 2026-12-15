@@ -3,12 +3,11 @@
 
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::dict::DictArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
@@ -24,27 +23,28 @@ use crate::is_constant::is_constant;
 pub(crate) struct DictIsConstantKernel;
 
 impl DynAggregateKernel for DictIsConstantKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        if !aggregate_fn.is::<IsConstant>() {
-            return Ok(None);
-        }
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<IsConstant>() else {
+            return Ok(false);
+        };
 
         let Some(dict) = batch.as_opt::<Dict>() else {
-            return Ok(None);
+            return Ok(false);
         };
 
         if batch.is_empty() {
-            return Ok(Some(IsConstant::make_partial(batch, false, ctx)?));
+            return Ok(true);
         }
 
         // If codes are constant, only one dictionary value is referenced (or all codes are null) -> constant.
         if is_constant(dict.codes(), ctx)? {
-            return Ok(Some(IsConstant::make_partial(batch, true, ctx)?));
+            acc.fold_partial(IsConstant::make_partial(batch, true, ctx)?)?;
+            return Ok(true);
         }
 
         // Codes are non-constant and non-empty. If any code is null, there is at least one null
@@ -61,7 +61,8 @@ impl DynAggregateKernel for DictIsConstantKernel {
                 let filtered_values = dict.values().filter(mask)?;
                 filtered_values.all_invalid(ctx)?
             };
-            return Ok(Some(IsConstant::make_partial(batch, result, ctx)?));
+            acc.fold_partial(IsConstant::make_partial(batch, result, ctx)?)?;
+            return Ok(true);
         }
 
         // All codes are valid; check the values array, filtering to only referenced values if needed.
@@ -74,7 +75,8 @@ impl DynAggregateKernel for DictIsConstantKernel {
             is_constant(&filtered_values, ctx)?
         };
 
-        Ok(Some(IsConstant::make_partial(batch, result, ctx)?))
+        acc.fold_partial(IsConstant::make_partial(batch, result, ctx)?)?;
+        Ok(true)
     }
 }
 

@@ -13,36 +13,21 @@ use crate::ExecutionCtx;
 use crate::aggregate_fn::AggregateFnRef;
 use crate::aggregate_fn::DynAccumulator;
 use crate::aggregate_fn::GroupedArray;
-use crate::scalar::Scalar;
 
 /// A pluggable kernel for a single aggregate group.
 pub trait DynAggregateKernel: 'static + Send + Sync + Debug {
     /// Accumulate the entire batch, or return `false` with the accumulator unchanged.
     ///
-    /// Override this to merge native state directly. The default implementation parses the
-    /// partial scalar returned by [`Self::aggregate`]. A nullable accumulator may receive a
-    /// non-nullable batch.
+    /// A nullable accumulator may receive a non-nullable batch. A kernel can downcast the
+    /// accumulator and fold a typed partial, or merge another accumulator for the same input
+    /// dtype and options. A kernel that needs a scalar cast can use
+    /// [`DynAccumulator::combine_partials`].
     fn try_accumulate(
         &self,
         accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        let Some(partial) = self.aggregate(accumulator.aggregate_fn(), batch, ctx)? else {
-            return Ok(false);
-        };
-
-        accumulator.combine_partials(&partial)?;
-        Ok(true)
-    }
-
-    /// Return this batch's partial scalar, or `None` if the kernel declines.
-    fn aggregate(
-        &self,
-        aggregate_fn: &AggregateFnRef,
-        batch: &ArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>>;
+    ) -> VortexResult<bool>;
 }
 
 /// A pluggable kernel for batch aggregation of many groups.

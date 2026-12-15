@@ -10,7 +10,6 @@ use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::Accumulator;
 use vortex_array::aggregate_fn::AccumulatorRef;
-use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
@@ -55,15 +54,6 @@ impl DynAggregateKernel for SentinelSumPartialKernel {
     ) -> VortexResult<bool> {
         accumulator.accumulate(&buffer![42.0f64].into_array(), ctx)?;
         Ok(true)
-    }
-
-    fn aggregate(
-        &self,
-        _aggregate_fn: &AggregateFnRef,
-        _batch: &ArrayRef,
-        _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        unreachable!("The accumulator dispatches through try_accumulate")
     }
 }
 
