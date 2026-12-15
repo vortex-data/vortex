@@ -128,8 +128,7 @@ impl LayoutStrategy for VariantStrategy {
             let chunk_rows = chunk.len();
             let mut exec = session.create_execution_ctx();
             let mut variant = chunk
-                .clone()
-                .optimize_ctx(&mut exec)?
+                .optimize_ctx(&exec)?
                 .execute::<VariantArray>(&mut exec)?;
             let policy_handled = policy.is_some()
                 && variant.shredded().is_none()

@@ -550,9 +550,8 @@ mod tests {
 
             // Optimizing reduces the selection beneath Masked while preserving its mask.
             let resolved = variant
-                .clone()
-                .into_array()
-                .optimize_ctx(&mut ctx)?
+                .as_ref()
+                .optimize_ctx(&ctx)?
                 .execute::<VariantArray>(&mut ctx)?;
             assert!(
                 VariantShred::can_shred(resolved.core_storage(), &session),
@@ -576,9 +575,8 @@ mod tests {
         .into_array();
         let nested_variant = VariantArray::try_new(nested_masked, None)?;
         let nested_resolved = nested_variant
-            .clone()
-            .into_array()
-            .optimize_ctx(&mut ctx)?
+            .as_ref()
+            .optimize_ctx(&ctx)?
             .execute::<VariantArray>(&mut ctx)?;
         assert!(VariantShred::can_shred(
             nested_resolved.core_storage(),
@@ -637,9 +635,8 @@ mod tests {
         .into_array();
         let masked_variant = VariantArray::try_new(masked_slice, None)?;
         let resolved = masked_variant
-            .clone()
-            .into_array()
-            .optimize_ctx(&mut ctx)?
+            .as_ref()
+            .optimize_ctx(&ctx)?
             .execute::<VariantArray>(&mut ctx)?;
         assert!(!VariantShred::can_shred(
             resolved.core_storage(),

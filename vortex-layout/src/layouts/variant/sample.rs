@@ -92,10 +92,7 @@ pub(super) async fn sample_prefix(
         };
         let (id, chunk, defined) = item.into_parts();
         if !chunk.is_empty() {
-            let variant = chunk
-                .clone()
-                .optimize_ctx(ctx)?
-                .execute::<VariantArray>(ctx)?;
+            let variant = chunk.optimize_ctx(ctx)?.execute::<VariantArray>(ctx)?;
             if variant.shredded().is_none()
                 && VariantShred::can_shred(variant.core_storage(), ctx.session())
             {

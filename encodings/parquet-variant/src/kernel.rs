@@ -1278,11 +1278,9 @@ mod tests {
         expected: impl IntoIterator<Item = Option<i32>>,
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let executed = array
-            .optimize_ctx(&SESSION)?
-            .execute::<ArrayRef>(&mut ctx)?;
-        let executed_variant = executed.as_::<ParquetVariant>();
-        let typed_value = executed_variant
+        let reduced = array.optimize_ctx(&SESSION)?;
+        let reduced_variant = reduced.as_::<ParquetVariant>();
+        let typed_value = reduced_variant
             .typed_value()
             .ok_or_else(|| vortex_err!("expected typed_value child"))?;
 
