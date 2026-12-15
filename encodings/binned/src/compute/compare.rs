@@ -70,15 +70,22 @@ impl CompareKernel for Binned {
         };
         // Compute Eq, Lt or Lte, then complement for NotEq, Gte or Gt.
         let lowers = &data.lowers()[..data.bin_count()];
+        let equal = matches!(operator, Eq | NotEq);
+        let inclusive = matches!(operator, Lte | Gt);
         let Ok(target) = u64::try_from(target) else {
+            if !can_compare_canonically(data, None, 0, false) {
+                return Ok(None);
+            }
             return finish(BitBuffer::new_unset(len));
         };
-        let Some(bin) = lowers.partition_point(|&lo| lo <= target).checked_sub(1) else {
+        let bin = lowers.partition_point(|&lo| lo <= target).checked_sub(1);
+        if !can_compare_canonically(data, bin, target, !equal && inclusive) {
+            return Ok(None);
+        }
+        let Some(bin) = bin else {
             return finish(BitBuffer::new_unset(len));
         };
         let id = u8::try_from(bin).map_err(|_| vortex_err!("Invalid bin {bin}"))?;
-        let equal = matches!(operator, Eq | NotEq);
-        let inclusive = matches!(operator, Lte | Gt);
         let delta = target - lowers[bin];
         let width = data.ebits()[bin];
         let max = u64::MAX.checked_shr(64 - u32::from(width)).unwrap_or(0);
@@ -165,6 +172,35 @@ impl CompareKernel for Binned {
     }
 }
 
+/// Returns `true` when no bin wraps `u64` and no bin before `bin` can decode to a value
+/// that crosses `target` (`>= target` for `Eq`/`Lt`, `> target` for `Lte`).
+///
+/// The compressed compare kernel partitions bins at `lowers[bin] <= target`, which is sound
+/// only when earlier bins stay strictly on the low side of `target` and no bin wraps.
+fn can_compare_canonically(
+    data: &BinnedData,
+    bin: Option<usize>,
+    target: u64,
+    inclusive_range: bool,
+) -> bool {
+    if data.is_pow2_table() {
+        return true;
+    }
+    let lowers = &data.lowers()[..data.bin_count()];
+    let ebits = &data.ebits()[..data.bin_count()];
+    let limit = bin.unwrap_or(0);
+    for (i, (&lo, &eb)) in lowers.iter().zip(ebits).enumerate() {
+        let max_delta = u64::MAX.checked_shr(64 - u32::from(eb)).unwrap_or(0);
+        let Some(hi) = lo.checked_add(max_delta) else {
+            return false;
+        };
+        if i < limit && (if inclusive_range { hi > target } else { hi >= target }) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Use i128 to include both negative Pow2 thresholds and the entire u64 range.
 fn ordered_constant(data: &BinnedData, constant: &Scalar) -> Option<i128> {
     let scalar = constant.as_primitive_opt()?;
@@ -172,11 +208,15 @@ fn ordered_constant(data: &BinnedData, constant: &Scalar) -> Option<i128> {
     let tz = data.tz();
     let q = match ptype {
         PType::F32 | PType::F64 => {
-            let last = data.bin_count() - 1;
-            let span = u64::MAX
-                .checked_shr(64 - u32::from(data.ebits()[last]))
+            let max = data.lowers()[..data.bin_count()]
+                .iter()
+                .zip(&data.ebits()[..data.bin_count()])
+                .map(|(&lo, &eb)| {
+                    let span = u64::MAX.checked_shr(64 - u32::from(eb)).unwrap_or(0);
+                    lo.saturating_add(span)
+                })
+                .max()
                 .unwrap_or(0);
-            let max = data.lowers()[last].saturating_add(span);
             macro_rules! quantize {
                 ($float:ty, $uint:ty, $convert:path) => {{
                     let v = scalar.typed_value::<$float>()?;
