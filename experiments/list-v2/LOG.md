@@ -1891,6 +1891,27 @@ reads, so the stock coalescer builds requests half the size, and with every conn
 coalescer sizing requests without regard to whether connections are idle or busy. Not this
 branch's to change.
 
+### `LIMIT 10` on the wide nested tables: the plan for the whole file (NVMe)
+
+`SELECT v LIMIT 10` on `structs` (one 6.3 GB file at SF 10), 300 iterations, min and median ms:
+
+| | V1, list | V2, list | V1, flat | V2, flat |
+| - | -------- | -------- | -------- | -------- |
+| `structs` SF 10 | 2.5, 3.2 | 3.3, 4.6 | 3.2, 4.1 | 2.8, 3.4 |
+| `events` SF 10 | 2.8, 3.8 | 3.2, 5.4 | 3.5, 4.4 | 3.4, 4.4 |
+| `structs` SF 1 | 1.9, 3.1 | 2.1, 3.9 | | |
+
+V2's time grows with the file (2.1 to 3.3 ms for ten times the rows; V1's 1.9 to 2.5), and
+with the list layout more than without. Profiles of 1,500 iterations of each scan (190 and 256
+billion cycles): what V2 has and V1 does not is lowering the file's layout to a plan and
+dropping it again (`Concat::map_chunks`, `LazyPlan`, `slots_from_layout_slots`: 13 billion),
+`VortexFile::scan_file` copying segment locations (5), the allocator (8), and kernel time that
+does not resolve to symbols (32). `ListPack`'s own code is 1 billion. So the cost is the
+engine building a plan node for every chunk of every leaf on each query, of which a list
+layout has more (elements, offsets and validity at every level); the plan cache that would
+keep it is held weakly and gone between queries. With each mechanism off in turn (60
+iterations) nothing moves it outside the noise of a 3 ms query. The engine's, not the list's.
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
