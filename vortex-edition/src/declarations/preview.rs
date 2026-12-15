@@ -33,6 +33,7 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
     added: &[
         EditionMember::array(&"fastlanes.delta"),
         EditionMember::array(&"vortex.decimal_byte_parts.v2"),
+        EditionMember::array(&"vortex.fixed_size_binary"),
         EditionMember::array(&"vortex.widen"),
         EditionMember::aggregate(&"vortex.uncompressed_size_in_bytes"),
     ],

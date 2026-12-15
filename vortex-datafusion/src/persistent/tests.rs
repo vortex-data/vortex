@@ -78,7 +78,7 @@ use vortex::dtype::PType;
 use vortex::dtype::extension::ExtDType;
 use vortex::editions::CORE_2026_08_3;
 use vortex::editions::EditionSessionExt;
-use vortex::editions::UNSTABLE;
+use vortex::editions::PREVIEW;
 use vortex::expr::Expression;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::WriteOptionsSessionExt;
@@ -120,7 +120,7 @@ async fn test_fixed_size_binary_file_pruning(
 ) -> anyhow::Result<()> {
     let ctx = TestSessionContext::default();
     let session = VortexSession::default();
-    session.enable_edition(UNSTABLE)?;
+    session.enable_edition(PREVIEW)?;
 
     let schema = Arc::new(Schema::new(vec![Field::new(
         "key",

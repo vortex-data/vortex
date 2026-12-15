@@ -13,6 +13,7 @@ immutable = false
 arrays = [
     "fastlanes.delta",
     "vortex.decimal_byte_parts.v2",
+    "vortex.fixed_size_binary",
     "vortex.widen",
 ]
 layouts = []
@@ -27,6 +28,7 @@ aggregates = [
 arrays = [
     "fastlanes.delta",
     "vortex.decimal_byte_parts.v2",
+    "vortex.fixed_size_binary",
     "vortex.widen",
 ]
 layouts = []
