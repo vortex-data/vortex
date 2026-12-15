@@ -20,8 +20,10 @@ binned = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
+vortex-mask = { workspace = true }
 vortex-pivco = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
+rand = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }

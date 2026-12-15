@@ -9,6 +9,12 @@
 
 use std::fmt::Display;
 
+use binned::EncodedBinned;
+use binned::f32_to_ordered_quant;
+use binned::f64_to_ordered_quant;
+use binned::f64_to_ordered_tz0;
+use binned::learn_bins_dp;
+use binned::pack_4way_streaming;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -16,6 +22,7 @@ use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::PType;
+use vortex_array::dtype::half::f16;
 use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
@@ -24,6 +31,7 @@ use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
+use vortex_mask::Mask;
 use vortex_pivco::ByteOptions;
 use vortex_pivco::Pivco;
 
@@ -66,6 +74,119 @@ fn choose_auto_byte_options(syms: &[u8], block_size: usize) -> ByteOptions {
     } else {
         pha_opts
     }
+}
+
+#[inline]
+fn f16_to_ordered_quant(x: f16, tz: u8, width_mask: u16, top_bit: u16) -> u64 {
+    binned::f16_bits_to_ordered_quant(x.to_bits(), tz, width_mask, top_bit)
+}
+
+// Use the same ordered representation for sampling and packing. The minimum
+// valid value gives nulls a defined ID without adding a bin to the table.
+fn encode_masked<T: Copy>(
+    vals: &[T],
+    mask: &Mask,
+    block_size: usize,
+    tz: u8,
+    ordered: impl Fn(T) -> u64,
+) -> EncodedBinned {
+    let n = vals.len();
+    if n == 0 || mask.all_false() {
+        return EncodedBinned {
+            bin_ids: vec![0; n],
+            raw_lane_offsets: Vec::new(),
+            raw_bits: Vec::new(),
+            tz: 0,
+            lowers: vec![0],
+            ebits: vec![0],
+            max_ebits: 0,
+            pow2_table: false,
+        };
+    }
+    let all_valid = mask.all_true();
+    let step = (n / 16_384).max(1);
+    let mut sample = Vec::with_capacity(n.div_ceil(step));
+    let mut min = u64::MAX;
+    let mut max = 0;
+    for (i, &x) in vals.iter().enumerate() {
+        if all_valid || mask.value(i) {
+            let q = ordered(x);
+            min = min.min(q);
+            max = max.max(q);
+            if i % step == 0 {
+                sample.push(q);
+            }
+        }
+    }
+    if sample.is_empty() {
+        sample.push(min);
+    }
+    let (lowers, ebits) = learn_bins_dp(&mut sample, n, min, max);
+    let (bin_ids, raw_lane_offsets, raw_bits) =
+        pack_4way_streaming(n, &lowers, &ebits, block_size, |start, dst| {
+            let slice = &vals[start..start + dst.len()];
+            for (j, (d, &x)) in dst.iter_mut().zip(slice).enumerate() {
+                *d = if all_valid || mask.value(start + j) {
+                    ordered(x)
+                } else {
+                    min
+                };
+            }
+        });
+    EncodedBinned {
+        bin_ids,
+        raw_lane_offsets,
+        raw_bits,
+        tz,
+        lowers,
+        max_ebits: ebits.iter().copied().max().unwrap_or_default(),
+        ebits,
+        pow2_table: false,
+    }
+}
+
+fn trailing_zeros<T: Copy>(vals: &[T], mask: &Mask, limit: u8, bits: impl Fn(T) -> u64) -> u8 {
+    let mut tz = limit;
+    let all_valid = mask.all_true();
+    for (i, &x) in vals.iter().enumerate() {
+        if all_valid || mask.value(i) {
+            tz = tz.min(bits(x).trailing_zeros() as u8);
+            if tz == 0 {
+                break;
+            }
+        }
+    }
+    tz
+}
+
+fn encode_f64_learned(vals: &[f64], mask: &Mask, block_size: usize) -> EncodedBinned {
+    if mask.all_true() {
+        return binned::encode_f64_learned(vals, block_size);
+    }
+    let tz = trailing_zeros(vals, mask, binned::MAX_TZ_F64, f64::to_bits);
+    if tz == 0 {
+        return encode_masked(vals, mask, block_size, tz, f64_to_ordered_tz0);
+    }
+    encode_masked(vals, mask, block_size, tz, |x| {
+        f64_to_ordered_quant(x, tz, u64::MAX >> tz, 1 << (63 - tz))
+    })
+}
+
+fn encode_f32_learned(vals: &[f32], mask: &Mask, block_size: usize) -> EncodedBinned {
+    if mask.all_true() {
+        return binned::encode_f32_learned(vals, block_size);
+    }
+    let tz = trailing_zeros(vals, mask, binned::MAX_TZ_F32, |x| u64::from(x.to_bits()));
+    encode_masked(vals, mask, block_size, tz, |x| {
+        f32_to_ordered_quant(x, tz, u32::MAX >> tz, 1 << (31 - tz))
+    })
+}
+
+fn encode_f16_learned(vals: &[f16], mask: &Mask, block_size: usize) -> EncodedBinned {
+    let tz = trailing_zeros(vals, mask, binned::MAX_TZ_F16, |x| u64::from(x.to_bits()));
+    encode_masked(vals, mask, block_size, tz, |x| {
+        f16_to_ordered_quant(x, tz, u16::MAX >> tz, 1 << (15 - tz))
+    })
 }
 
 fn empty_aligned_u32() -> BufferHandle {
@@ -166,7 +287,7 @@ impl Binned {
         validity: Validity,
         block_size: usize,
         explicit_opts: Option<ByteOptions>,
-        parts: binned::EncodedBinned,
+        parts: EncodedBinned,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<BinnedArray> {
         check_residual_payload_len(parts.raw_bits.len())?;
@@ -190,10 +311,74 @@ impl Binned {
         } else {
             BufferHandle::new_host(ByteBuffer::from(parts.raw_bits))
         };
-        let data = BinnedData::try_new_pow2(0, block_size, parts.max_ebits, offsets, bits)?;
+        let data = if parts.pow2_table {
+            BinnedData::try_new_pow2(0, block_size, parts.max_ebits, offsets, bits)?
+        } else {
+            BinnedData::try_new(
+                0,
+                block_size,
+                parts.tz,
+                parts.lowers.into(),
+                parts.ebits.into(),
+                offsets,
+                bits,
+            )?
+        };
         let out = Self::try_new(array.dtype().clone(), array.len(), data, child, validity)?;
         out.statistics().inherit_from(array.statistics());
         Ok(out)
+    }
+
+    /// Encodes a primitive [`PrimitiveArray`] (integer or float) using DP-learned explicit bins +
+    /// 4-way interleaved `raw_bits` + [`Pivco`] wavelet-tree `bin_ids` (auto-selecting
+    /// `OP-PHA` when within `0.02 bpv` of `PHA`, otherwise `PHA`).
+    pub fn encode(
+        array: ArrayView<'_, Primitive>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<BinnedArray> {
+        Self::encode_inner(array, None, ctx)
+    }
+
+    /// Encodes a primitive [`PrimitiveArray`] (integer or float) with explicit [`ByteOptions`]
+    /// for the `bin_ids` child using DP-learned explicit bins.
+    pub fn encode_with_options(
+        array: ArrayView<'_, Primitive>,
+        opts: ByteOptions,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<BinnedArray> {
+        Self::encode_inner(array, Some(opts), ctx)
+    }
+
+    fn encode_inner(
+        array: ArrayView<'_, Primitive>,
+        explicit_opts: Option<ByteOptions>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<BinnedArray> {
+        let block_size = encoding_block_size(explicit_opts)?;
+        let validity = array.validity()?;
+        let mask = validity.execute_mask(array.len(), ctx)?;
+        let parts = match array.ptype() {
+            PType::F64 => encode_f64_learned(array.as_slice::<f64>(), &mask, block_size),
+            PType::F32 => encode_f32_learned(array.as_slice::<f32>(), &mask, block_size),
+            PType::F16 => encode_f16_learned(array.as_slice::<f16>(), &mask, block_size),
+            PType::I64 if mask.all_true() => {
+                binned::encode_i64_learned(array.as_slice::<i64>(), block_size)
+            }
+            PType::U64 if mask.all_true() => {
+                binned::encode_u64_learned(array.as_slice::<u64>(), block_size)
+            }
+            ptype => vortex_array::match_each_integer_ptype!(ptype, |I| {
+                let bias = if ptype.is_signed_int() {
+                    1i128 << (ptype.bit_width() - 1)
+                } else {
+                    0
+                };
+                encode_masked(array.as_slice::<I>(), &mask, block_size, 0, |x| {
+                    (i128::from(x) + bias) as u64
+                })
+            }),
+        };
+        Self::from_encoded(array, validity, block_size, explicit_opts, parts, ctx)
     }
 }
 

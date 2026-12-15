@@ -11329,9 +11329,11 @@ name = "vortex-binned"
 version = "0.1.0"
 dependencies = [
  "binned",
+ "rand 0.10.4",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-mask",
  "vortex-pivco",
  "vortex-session",
 ]
