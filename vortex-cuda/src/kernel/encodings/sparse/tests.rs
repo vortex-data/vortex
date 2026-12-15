@@ -16,6 +16,8 @@ use vortex::buffer::Buffer;
 use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::dtype::Nullability;
 use vortex::dtype::half::f16;
+use vortex::encodings::fastlanes::BitPacked;
+use vortex::encodings::fastlanes::BitPackedArrayExt;
 use vortex::encodings::sparse::Sparse;
 use vortex::error::VortexResult;
 use vortex::scalar::Scalar;
@@ -211,7 +213,7 @@ async fn test_cuda_sparse_sliced_patches() -> VortexResult<()> {
         PrimitiveArray::from_option_iter([None, Some(11i32), None, Some(22), None, Some(33)]);
     let patches = Patches::new(12, 0, indices, values.into_array(), None, &mut ctx)?;
 
-    // Slice the patches directly: a lazy slice decodes the unsliced sparse array first.
+    // Slicing the patches directly gives both the indices and the validity bitmap an offset.
     let sliced = patches
         .slice(2..8, &mut ctx)?
         .ok_or_else(|| vortex_err!("expected patches in the slice"))?;
@@ -228,6 +230,58 @@ async fn test_cuda_sparse_sliced_patches() -> VortexResult<()> {
     let expected =
         PrimitiveArray::from_option_iter([Some(5i32), Some(11), Some(5), None, Some(22), Some(5)]);
     assert_arrays_eq!(result, expected, &mut ctx);
+    Ok(())
+}
+
+#[crate::test]
+async fn test_cuda_sparse_slice_with_device_indices() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut cuda = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+    let positions = PrimitiveArray::from_iter([10u32, 13, 14, 15, 32]);
+    let packed = BitPacked::encode(&positions.into_array(), 6, &mut ctx)?;
+    let indices = BitPacked::try_new(
+        cuda.ensure_on_device(packed.packed().clone())?,
+        PType::U32,
+        Validity::NonNullable,
+        None,
+        6,
+        packed.len(),
+        0,
+    )?;
+    let values = PrimitiveArray::from_option_iter([Some(1i32), Some(11), None, Some(22), Some(33)]);
+    let patches = Patches::new(
+        32,
+        10,
+        indices.into_array(),
+        values.into_array(),
+        None,
+        &mut ctx,
+    )?;
+    let sparse =
+        Sparse::try_new_from_patches(patches, Scalar::primitive(5i32, Nullability::Nullable))?
+            .into_array();
+    let mask = sparse.validity()?.to_array(sparse.len());
+
+    let expected = PrimitiveArray::from_option_iter([Some(11i32), None, Some(22)]);
+    let result = sparse.slice(3..6)?.execute_cuda(&mut cuda).await?;
+    let result = result.into_host(cuda.execution_ctx()).await?.into_array();
+    assert_arrays_eq!(result, expected, &mut ctx);
+
+    let result = mask.slice(3..6)?.execute_cuda(&mut cuda).await?;
+    // The range gets its own device bitmap, not a view starting three bits into the full mask.
+    let parts = result.clone().into_bool().into_data().into_parts(3);
+    assert!(parts.bits.is_on_device());
+    assert_eq!(parts.meta.offset(), 0);
+    let result = result.into_host(cuda.execution_ctx()).await?.into_array();
+    assert_arrays_eq!(result, BoolArray::from_iter([true, false, true]), &mut ctx);
+
+    let result = sparse.slice(10..22)?.execute_cuda(&mut cuda).await?;
+    let result = result.into_host(cuda.execution_ctx()).await?.into_array();
+    assert_arrays_eq!(
+        result,
+        PrimitiveArray::from_option_iter([Some(5i32); 12]),
+        &mut ctx
+    );
     Ok(())
 }
 

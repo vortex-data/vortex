@@ -2,11 +2,13 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::fmt::Debug;
+use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tracing::instrument;
 use vortex::array::ArrayRef;
+use vortex::array::ArrayView;
 use vortex::array::Canonical;
 use vortex::array::IntoArray;
 use vortex::array::arrays::Bool;
@@ -22,7 +24,6 @@ use vortex::dtype::DType;
 use vortex::dtype::NativePType;
 use vortex::dtype::PType;
 use vortex::encodings::sparse::Sparse;
-use vortex::encodings::sparse::SparseArray;
 use vortex::encodings::sparse::SparseExt;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
@@ -55,11 +56,25 @@ impl CudaExecute for SparseExecutor {
         array: ArrayRef,
         ctx: &mut CudaExecutionCtx,
     ) -> VortexResult<Canonical> {
-        let array = array
-            .try_downcast::<Sparse>()
-            .map_err(|_| vortex_err!("Expected SparseArray"))?;
+        let sparse = array
+            .as_opt::<Sparse>()
+            .ok_or_else(|| vortex_err!("Expected SparseArray"))?;
+        Self::execute_range(sparse, 0..array.len(), ctx).await
+    }
+}
+
+impl SparseExecutor {
+    /// Materialize only the requested rows. Filtering patches in the scatter kernel
+    /// avoids searching device-resident indices on the host.
+    pub(crate) async fn execute_range(
+        array: ArrayView<'_, Sparse>,
+        range: Range<usize>,
+        ctx: &mut CudaExecutionCtx,
+    ) -> VortexResult<Canonical> {
         if array.dtype() == &Validity::DTYPE {
-            return decode_sparse_mask(array, ctx).await.map(Canonical::Bool);
+            return decode_sparse_mask(array, range, ctx)
+                .await
+                .map(Canonical::Bool);
         }
         let DType::Primitive(ptype, _) = array.dtype() else {
             vortex_bail!("Unsupported CUDA sparse dtype: {}", array.dtype());
@@ -74,21 +89,22 @@ impl CudaExecute for SparseExecutor {
             width => vortex_bail!("CUDA sparse decoding has no {width}-byte kernel"),
         };
         match_each_unsigned_integer_ptype!(bits_ptype, |U| {
-            decode_sparse::<U>(array, ptype, ctx).await
+            decode_sparse::<U>(array, range, ptype, ctx).await
         })
     }
 }
 
 /// Decodes `array` into values of `ptype`, whose bits have the unsigned type `U`.
 async fn decode_sparse<U>(
-    array: SparseArray,
+    array: ArrayView<'_, Sparse>,
+    range: Range<usize>,
     ptype: PType,
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<Canonical>
 where
     U: NativePType + DeviceRepr + ValidAsZeroBits + Send + Sync + 'static,
 {
-    let len = array.len();
+    let len = range.len();
     let nullable = array.dtype().is_nullable();
     let patches = array.patches();
     let fill = array
@@ -141,6 +157,7 @@ where
         .transpose()?;
     scatter(
         &patches,
+        range,
         Some((values_buffer, &mut output)),
         bitmap.as_mut(),
         values_validity,
@@ -168,9 +185,11 @@ where
 
 /// Parents can retain `Sparse::validity()` independently of the decoded primitive buffer.
 async fn decode_sparse_mask(
-    array: SparseArray,
+    array: ArrayView<'_, Sparse>,
+    range: Range<usize>,
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<BoolArray> {
+    let len = range.len();
     let fill = array
         .data()
         .fill_scalar()
@@ -178,18 +197,18 @@ async fn decode_sparse_mask(
         .value()
         .ok_or_else(|| vortex_err!("Sparse validity fill must be non-null"))?;
     let patches = array.patches();
-    let mut bitmap = filled_bitmap(array.len(), fill, ctx)?;
+    let mut bitmap = filled_bitmap(len, fill, ctx)?;
     let bits = match patches.values().as_constant() {
         Some(value) if value.as_bool().value() == Some(fill) => {
-            return into_bool(bitmap, array.len());
+            return into_bool(bitmap, len);
         }
         // Uniform patches opposite to the fill need no input bitmap.
         Some(_) if fill => Validity::AllInvalid,
         Some(_) => Validity::AllValid,
         None => Validity::Array(patches.values().clone()),
     };
-    scatter::<u8>(&patches, None, Some(&mut bitmap), bits, fill, ctx).await?;
-    into_bool(bitmap, array.len())
+    scatter::<u8>(&patches, range, None, Some(&mut bitmap), bits, fill, ctx).await?;
+    into_bool(bitmap, len)
 }
 
 fn filled_bitmap(
@@ -225,6 +244,7 @@ fn into_bool(bitmap: CudaSlice<u8>, len: usize) -> VortexResult<BoolArray> {
 
 async fn scatter<U: NativePType + DeviceRepr>(
     patches: &Patches,
+    range: Range<usize>,
     primitive: Option<(BufferHandle, &mut CudaSlice<U>)>,
     bitmap: Option<&mut CudaSlice<u8>>,
     values_validity: Validity,
@@ -235,6 +255,10 @@ async fn scatter<U: NativePType + DeviceRepr>(
     if num_patches == 0 {
         return Ok(());
     }
+    let offset = patches
+        .offset()
+        .checked_add(range.start)
+        .ok_or_else(|| vortex_err!("Sparse slice offset overflow"))?;
     let indices = patches
         .indices()
         .clone()
@@ -270,8 +294,8 @@ async fn scatter<U: NativePType + DeviceRepr>(
     };
     let scatter = Scatter {
         num_patches,
-        offset: patches.offset() as u64,
-        len: patches.array_len() as u64,
+        offset: offset as u64,
+        len: range.len() as u64,
         values_validity_ptr,
         values_validity_offset,
         fill_valid: u8::from(fill_valid),
