@@ -183,7 +183,10 @@ pub fn deserialize_rejects_underaligned_views() -> VortexResult<()> {
     ) else {
         vortex_bail!("expected VarBinView::deserialize to reject underaligned views buffer");
     };
-    assert!(error.to_string().contains("must be aligned to 16"), "{error}");
+    assert!(
+        error.to_string().contains("must be aligned to 16"),
+        "{error}"
+    );
     Ok(())
 }
 
