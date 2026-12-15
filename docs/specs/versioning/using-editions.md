@@ -112,12 +112,14 @@ plugin available.
 
 ## Write errors
 
-The writer rejects forbidden formats in arrays, children, layouts, nested extension dtypes, and
+The writer rejects forbidden formats in canonical arrays, layouts, nested extension dtypes, and
 stored aggregate functions.
 
-Selecting an edition restricts the permitted output, but does not automatically reconfigure a custom
-strategy or compressor. Those implementations must therefore construct permitted representations
-themselves. The default compressor's filtering is described in [Compression](design.md#compression).
+For non-canonical array encodings, flat layout serialization checks each node's wire ID against the
+selected editions before serializing it and falls back to write-time rewrites or execution when a
+wire ID is forbidden. Selecting an edition still does not reconfigure a custom strategy or
+compressor, so a custom compressor that emits disallowed encodings pays that fallback cost. The
+default compressor's filtering is described in [Compression](design.md#compression).
 
 When a write fails because a format is forbidden, choose a permitted representation or strategy.
 Alternatively, select a later edition after confirming that the readers meet its requirements.

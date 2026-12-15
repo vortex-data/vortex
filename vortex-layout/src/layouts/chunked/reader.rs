@@ -480,6 +480,7 @@ mod test {
     use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
+    use crate::sequence::SequentialChunk;
     use crate::sequence::SequentialStreamAdapter;
     use crate::sequence::SequentialStreamExt as _;
     use crate::test::SESSION;
@@ -503,9 +504,18 @@ mod test {
                     SequentialStreamAdapter::new(
                         DType::Primitive(PType::I32, NonNullable),
                         stream::iter([
-                            Ok((sequence_id.advance(), buffer![1, 2, 3].into_array())),
-                            Ok((sequence_id.advance(), buffer![4, 5, 6].into_array())),
-                            Ok((sequence_id.advance(), buffer![7, 8, 9].into_array())),
+                            Ok(SequentialChunk::fully_defined(
+                                sequence_id.advance(),
+                                buffer![1, 2, 3].into_array(),
+                            )),
+                            Ok(SequentialChunk::fully_defined(
+                                sequence_id.advance(),
+                                buffer![4, 5, 6].into_array(),
+                            )),
+                            Ok(SequentialChunk::fully_defined(
+                                sequence_id.advance(),
+                                buffer![7, 8, 9].into_array(),
+                            )),
                         ]),
                     )
                     .sendable(),

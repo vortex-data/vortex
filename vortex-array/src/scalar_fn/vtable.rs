@@ -268,7 +268,7 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
         let mut dtypes = Vec::with_capacity(node.child_count());
         for i in 0..node.child_count() {
             let dtype = node.child(i).node_dtype()?;
-            if matches!(dtype, DType::Null) {
+            if !dtype.has_non_nullable_form() {
                 return Ok(ReduceNodeValidity::Irreducible);
             }
             dtypes.push(dtype.as_nonnullable());

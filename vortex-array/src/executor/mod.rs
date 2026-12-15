@@ -312,7 +312,8 @@ impl ArrayRef {
                 child_rewritten = false;
                 let frame = stack.pop().vortex_expect("just peeked");
                 let slot_idx = frame.slot_idx;
-                // SAFETY: `current_array` is the executed slot, so it has the slot's dtype and len.
+                ensure_child_invariants(&current_array, &frame)?;
+                // SAFETY: `current_array` was verified to match the slot's dtype and len.
                 let parent = unsafe {
                     frame
                         .parent_array
@@ -372,18 +373,9 @@ impl ArrayRef {
                 if has_kernel {
                     let frame = stack.pop().vortex_expect("just peeked");
                     let slot_idx = frame.slot_idx;
-                    debug_assert_eq!(
-                        current_array.dtype(),
-                        &frame.original_dtype,
-                        "child dtype changed during execution"
-                    );
-                    debug_assert_eq!(
-                        current_array.len(),
-                        frame.original_len,
-                        "child len changed during execution"
-                    );
-                    // SAFETY: `current_array` is the executed slot, so it has the slot's dtype
-                    // and len. Reattaching it ensures parent kernels never observe a `None` slot.
+                    ensure_child_invariants(&current_array, &frame)?;
+                    // SAFETY: `current_array` was verified to match the slot's dtype and len.
+                    // Reattaching it ensures parent kernels never observe a `None` slot.
                     let parent = unsafe {
                         frame
                             .parent_array
@@ -478,8 +470,7 @@ impl ArrayRef {
             }
 
             let expected_len = current_array.len();
-            // Only the debug postcondition compares dtypes, so skip the clone otherwise.
-            let expected_dtype = cfg!(debug_assertions).then(|| current_array.dtype().clone());
+            let expected_dtype = current_array.dtype().clone();
             // Share the existing stats handle instead of cloning the set; uninitialised stats stay lazy.
             let stats = current_array.statistics().share_existing();
             let encoding_id = current_array.encoding_id();
@@ -488,6 +479,18 @@ impl ArrayRef {
             let (array, step) = result.into_parts();
             match step {
                 ExecutionStep::ExecuteSlot(i, done) => {
+                    vortex_ensure_eq!(
+                        array.len(),
+                        expected_len,
+                        "Result length mismatch for {:?}",
+                        encoding_id
+                    );
+                    vortex_ensure_eq!(
+                        array.dtype(),
+                        &expected_dtype,
+                        "Executed canonical dtype mismatch for {:?}",
+                        encoding_id
+                    );
                     (current_array, current_builder) = push_frame(
                         &mut stack,
                         &mut optimizer,
@@ -501,6 +504,18 @@ impl ArrayRef {
                     child_rewritten = false;
                 }
                 ExecutionStep::ExecuteSpine(i, done) => {
+                    vortex_ensure_eq!(
+                        array.len(),
+                        expected_len,
+                        "Result length mismatch for {:?}",
+                        encoding_id
+                    );
+                    vortex_ensure_eq!(
+                        array.dtype(),
+                        &expected_dtype,
+                        "Executed canonical dtype mismatch for {:?}",
+                        encoding_id
+                    );
                     // On the way down, check everything about fusing this slot that does not need
                     // it executed. A slot that cannot fuse is an ordinary `ExecuteSlot`, so the
                     // way up spends nothing on it.
@@ -613,14 +628,28 @@ fn try_fuse(
         stack.last_mut().vortex_expect("the op's frame").fuse = false;
         return Ok(Err(child));
     }
+    ensure_child_invariants(&child, stack.last().vortex_expect("the op's frame"))?;
     let mut chain = FusedChain::start(&child, source)?;
     // Release the leaf, so a buffer it owned is again the source's alone.
     drop(child);
     loop {
         let parent = stack.pop().vortex_expect("the op's frame").parent_array;
+        let expected_len = parent.len();
+        let expected_dtype = parent.dtype().clone();
         chain.push(&parent, op)?;
         let Some(next) = take_op(stack, chain.dtype(), ctx)? else {
-            return chain.drive(ctx).map(Ok);
+            let driven = chain.drive(ctx)?;
+            vortex_ensure_eq!(
+                driven.len(),
+                expected_len,
+                "Fused chain result length mismatch"
+            );
+            vortex_ensure_eq!(
+                driven.dtype(),
+                &expected_dtype,
+                "Fused chain result dtype mismatch"
+            );
+            return Ok(Ok(driven));
         };
         op = next;
     }
@@ -1014,18 +1043,56 @@ impl Executable for ArrayRef {
         trace_op!(record_single_step_phase_none("execute_parent", &array));
         trace_op!(record_execute_encoding(&array));
 
+        let expected_len = array.len();
+        let expected_dtype = array.dtype().clone();
+        let encoding_id = array.encoding_id();
         let result = array.execute_encoding(ctx)?;
         let (array, step) = result.into_parts();
         match step {
             ExecutionStep::Done => {
+                vortex_ensure_eq!(
+                    array.len(),
+                    expected_len,
+                    "Result length mismatch for {:?}",
+                    encoding_id
+                );
+                vortex_ensure_eq!(
+                    array.dtype(),
+                    &expected_dtype,
+                    "Executed canonical dtype mismatch for {:?}",
+                    encoding_id
+                );
                 trace_op!(record_execute_done(&array));
                 Ok(array)
             }
             ExecutionStep::ExecuteSlot(i, _) | ExecutionStep::ExecuteSpine(i, _) => {
+                vortex_ensure_eq!(
+                    array.len(),
+                    expected_len,
+                    "Result length mismatch for {:?}",
+                    encoding_id
+                );
+                vortex_ensure_eq!(
+                    array.dtype(),
+                    &expected_dtype,
+                    "Executed canonical dtype mismatch for {:?}",
+                    encoding_id
+                );
                 let child = array.slots()[i].clone().vortex_expect("valid slot index");
+                let child_len = child.len();
+                let child_dtype = child.dtype().clone();
                 let executed_child = child.execute::<ArrayRef>(ctx)?;
-                // SAFETY: execution of a child slot produces a logically equivalent array in a
-                // different physical representation, preserving parent values and statistics.
+                vortex_ensure_eq!(
+                    executed_child.dtype(),
+                    &child_dtype,
+                    "child dtype changed during execution"
+                );
+                vortex_ensure_eq!(
+                    executed_child.len(),
+                    child_len,
+                    "child len changed during execution"
+                );
+                // SAFETY: `executed_child` was verified to preserve `child_dtype` and `child_len`.
                 unsafe { array.with_slot(i, executed_child) }
             }
             ExecutionStep::AppendChild(_) => {
@@ -1034,6 +1101,18 @@ impl Executable for ArrayRef {
                 let builder = builder_with_capacity_in(array.dtype(), array.len(), ctx.allocator());
                 let mut builder = execute_into_builder(array, builder, ctx)?;
                 let output = builder.finish();
+                vortex_ensure_eq!(
+                    output.len(),
+                    expected_len,
+                    "Result length mismatch for {:?}",
+                    encoding_id
+                );
+                vortex_ensure_eq!(
+                    output.dtype(),
+                    &expected_dtype,
+                    "Executed canonical dtype mismatch for {:?}",
+                    encoding_id
+                );
                 trace_op!(record_builder_finish(&output));
                 Ok(output)
             }
@@ -1068,21 +1147,27 @@ fn root_done_check<M: Matcher + 'static>(array: &ArrayRef) -> (bool, bool) {
     (M::matches(array), AnyCanonical::matches(array))
 }
 
+fn ensure_child_invariants(child: &ArrayRef, frame: &StackFrame) -> VortexResult<()> {
+    vortex_ensure_eq!(
+        child.dtype(),
+        &frame.original_dtype,
+        "child dtype changed during execution"
+    );
+    vortex_ensure_eq!(
+        child.len(),
+        frame.original_len,
+        "child len changed during execution"
+    );
+    Ok(())
+}
+
 /// Pop a stack frame, restoring the parent with the finished child in its slot.
 fn pop_frame(
     frame: StackFrame,
     child: ArrayRef,
 ) -> VortexResult<(ArrayRef, Option<Box<dyn ArrayBuilder>>)> {
-    debug_assert_eq!(
-        child.dtype(),
-        &frame.original_dtype,
-        "child dtype changed during execution"
-    );
-    debug_assert_eq!(
-        child.len(),
-        frame.original_len,
-        "child len changed during execution"
-    );
+    ensure_child_invariants(&child, &frame)?;
+    // SAFETY: `child` was verified to match the slot's original dtype and length.
     let parent_array = unsafe { frame.parent_array.put_slot_unchecked(frame.slot_idx, child) }?;
     Ok((parent_array, frame.parent_builder))
 }
@@ -1091,7 +1176,7 @@ fn finalize_done(
     result: ArrayRef,
     mut builder: Option<Box<dyn ArrayBuilder>>,
     expected_len: usize,
-    expected_dtype: Option<DType>,
+    expected_dtype: DType,
     stats: ArrayStats,
     encoding_id: ArrayId,
 ) -> VortexResult<(ArrayRef, Option<Box<dyn ArrayBuilder>>)> {
@@ -1101,22 +1186,18 @@ fn finalize_done(
         result
     };
 
-    if cfg!(debug_assertions) {
-        vortex_ensure_eq!(
-            output.len(),
-            expected_len,
-            "Result length mismatch for {:?}",
-            encoding_id
-        );
-        if let Some(expected_dtype) = expected_dtype {
-            vortex_ensure_eq!(
-                output.dtype(),
-                &expected_dtype,
-                "Executed canonical dtype mismatch for {:?}",
-                encoding_id
-            );
-        }
-    }
+    vortex_ensure_eq!(
+        output.len(),
+        expected_len,
+        "Result length mismatch for {:?}",
+        encoding_id
+    );
+    vortex_ensure_eq!(
+        output.dtype(),
+        &expected_dtype,
+        "Executed canonical dtype mismatch for {:?}",
+        encoding_id
+    );
 
     output.statistics().transfer_from(&stats);
     Ok((output, None))
@@ -1142,18 +1223,16 @@ fn execute_parent_for_child(
         #[allow(clippy::unused_enumerate_index)]
         for (_plugin_idx, plugin) in plugins.iter().enumerate() {
             if let Some(result) = plugin.execute_parent(child, parent, slot_idx, ctx)? {
-                if cfg!(debug_assertions) {
-                    vortex_ensure_eq!(
-                        result.len(),
-                        parent.len(),
-                        "Executed parent canonical length mismatch"
-                    );
-                    vortex_ensure_eq!(
-                        result.dtype(),
-                        parent.dtype(),
-                        "Executed parent canonical dtype mismatch"
-                    );
-                }
+                vortex_ensure_eq!(
+                    result.len(),
+                    parent.len(),
+                    "Executed parent canonical length mismatch"
+                );
+                vortex_ensure_eq!(
+                    result.dtype(),
+                    parent.dtype(),
+                    "Executed parent canonical dtype mismatch"
+                );
                 log_parent_rewrite(ctx, phase, slot_idx, parent, child, &result);
                 trace_op!(record_session_execute_parent_applied(
                     phase,

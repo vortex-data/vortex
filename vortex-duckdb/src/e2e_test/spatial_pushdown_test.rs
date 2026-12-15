@@ -54,7 +54,7 @@ const ST_WITHIN_FILTER: &str =
     "ST_Within(geometry, ST_GeomFromText('POLYGON((0 0, 4 0, 4 4, 0 4, 0 0))'))";
 
 /// A vortex file whose single column `geometry` holds [`POINTS`] as native `Point`s.
-fn native_point_file() -> NamedTempFile {
+fn native_point_file(crs: Option<&str>) -> NamedTempFile {
     RUNTIME.block_on(async {
         let xs = PrimitiveArray::from_iter(POINTS.map(|(x, _)| x)).into_array();
         let ys = PrimitiveArray::from_iter(POINTS.map(|(_, y)| y)).into_array();
@@ -62,7 +62,7 @@ fn native_point_file() -> NamedTempFile {
             .unwrap()
             .into_array();
         let dtype = ExtDType::<Point>::try_new(
-            SpatialMetadata::default().with_dimension(Dimension::Xy),
+            SpatialMetadata::new(crs.map(str::to_owned)).with_dimension(Dimension::Xy),
             storage.dtype().nullability(),
         )
         .unwrap();
@@ -122,13 +122,22 @@ fn explain_plan(conn: &Connection, query: &str) -> String {
     plan
 }
 
-/// Assert that filtering `table` with `filter` counts `expected` points and leaves no `FILTER`
+/// Check for a standalone filter operator in the DuckDB plan, not a filter inside the scan.
+fn has_residual_filter(plan: &str) -> bool {
+    plan.split_whitespace()
+        .any(|word| word.eq_ignore_ascii_case("filter"))
+}
+
+/// Assert that filtering `table` with `filter` counts `expected` points and leaves no filter
 /// operator in the plan, i.e. the predicate ran inside the scan.
 fn assert_pushed(conn: &Connection, table: &str, filter: &str, expected: i64) {
     let query = format!("SELECT count(*) FROM {table} WHERE {filter}");
     assert_eq!(query_i64(conn, &query), expected);
     let plan = explain_plan(conn, &query);
-    assert!(!plan.contains("FILTER"), "filter was not pushed:\n{plan}");
+    assert!(
+        !has_residual_filter(&plan),
+        "filter was not pushed:\n{plan}"
+    );
 }
 
 /// Every lowered spatial filter pushes on a direct file scan.
@@ -139,7 +148,7 @@ fn assert_pushed(conn: &Connection, table: &str, filter: &str, expected: i64) {
 #[case::st_contains(ST_CONTAINS_FILTER, 2)]
 #[case::st_within(ST_WITHIN_FILTER, 2)]
 fn spatial_filter_pushes_on_file_scan(#[case] filter: &str, #[case] expected: i64) {
-    let file = native_point_file();
+    let file = native_point_file(None);
     let (_db, conn) = spatial_database();
     let table = format!("'{}'", file.path().to_string_lossy());
     assert_pushed(&conn, &table, filter, expected);
@@ -154,7 +163,7 @@ fn spatial_filter_pushes_on_file_scan(#[case] filter: &str, #[case] expected: i6
 #[case::st_contains(ST_CONTAINS_FILTER, 2)]
 #[case::st_within(ST_WITHIN_FILTER, 2)]
 fn spatial_filter_pushes_through_view(#[case] filter: &str, #[case] expected: i64) {
-    let file = native_point_file();
+    let file = native_point_file(None);
     let (_db, conn) = spatial_database();
     conn.query(&format!(
         "CREATE VIEW points_v AS SELECT * FROM read_vortex('{}')",
@@ -162,4 +171,32 @@ fn spatial_filter_pushes_through_view(#[case] filter: &str, #[case] expected: i6
     ))
     .unwrap();
     assert_pushed(&conn, "points_v", filter, expected);
+}
+
+#[rstest]
+#[case::matching(
+    "EPSG:4326",
+    "ST_SetCRS(ST_GeomFromText('POINT (1 1)'), 'EPSG:4326')",
+    false
+)]
+// DuckDB exposes the empty CRS as unreferenced; Vortex distinguishes it from no CRS.
+#[case::empty_crs("", "ST_GeomFromText('POINT (1 1)')", true)]
+fn test_spatial_filter_respects_crs(
+    #[case] column_crs: &str,
+    #[case] point: &str,
+    #[case] expects_residual_filter: bool,
+) {
+    let file = native_point_file(Some(column_crs));
+    let (_db, conn) = spatial_database();
+    let table = format!("'{}'", file.path().to_string_lossy());
+    let filter = format!("ST_Intersects(geometry, {point})");
+    let query = format!("SELECT count(*) FROM {table} WHERE {filter}");
+
+    assert_eq!(query_i64(&conn, &query), 1);
+    let plan = explain_plan(&conn, &query);
+    assert_eq!(
+        has_residual_filter(&plan),
+        expects_residual_filter,
+        "{plan}"
+    );
 }

@@ -21,6 +21,7 @@ use crate::scalar_fn::ExecutionArgs;
 use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::display::ExprDisplay;
+use crate::validity::Validity;
 
 /// Returns the name of an operand of a two-operand function.
 pub(super) fn binary_child_name(child_idx: usize) -> ChildName {
@@ -46,9 +47,9 @@ pub(super) fn fmt_infix(
 
 /// Executes a strict two-operand function when its operands are ready.
 ///
-/// The operands are ready when both are columnar. A null constant operand also makes them ready,
-/// because it decides the result, such as `x < null`, so `execute` does not need the other
-/// operand executed.
+/// The operands are ready when both are columnar. An all-null operand, such as a null constant or
+/// a columnar array whose validity is all invalid, also makes them ready, because it decides the
+/// result, such as `x < null`, so `execute` does not need the other operand executed.
 pub(super) fn execute_strict_step<V: ScalarFnVTable>(
     vtable: &V,
     options: &V::Options,
@@ -59,6 +60,8 @@ pub(super) fn execute_strict_step<V: ScalarFnVTable>(
     let null = |idx| {
         args.input_matches(idx, |array| {
             array.as_constant().is_some_and(|scalar| scalar.is_null())
+                || (AnyColumnar::matches(array)
+                    && matches!(array.validity(), Ok(Validity::AllInvalid)))
         })
     };
 
@@ -77,6 +80,7 @@ pub(super) fn execute_strict_step<V: ScalarFnVTable>(
 mod tests {
     use std::sync::LazyLock;
 
+    use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
@@ -91,6 +95,7 @@ mod tests {
     use crate::scalar_fn::builtin::operators::BooleanOperator;
     use crate::scalar_fn::builtin::operators::CompareMode;
     use crate::scalar_fn::builtin::operators::CompareOperator;
+    use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -114,6 +119,25 @@ mod tests {
         assert_arrays_eq!(
             result,
             BoolArray::from_iter([false, false, true, false]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    /// An all-invalid operand decides the sum, so the other operand, which overflows here, is not
+    /// executed. The expression optimizer folds the same sum to null.
+    #[test]
+    fn all_invalid_operand_skips_other_operand() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let max = PrimitiveArray::from_iter([i8::MAX]).into_array();
+        let overflow = max.numeric(max.clone(), NumericOperator::Add)?;
+        let null = PrimitiveArray::new(buffer![0i8], Validity::AllInvalid).into_array();
+
+        let result = overflow.numeric(null, NumericOperator::Add)?;
+
+        assert_arrays_eq!(
+            result,
+            PrimitiveArray::from_option_iter([None::<i8>]),
             &mut ctx
         );
         Ok(())

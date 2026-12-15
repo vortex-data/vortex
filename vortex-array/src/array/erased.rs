@@ -15,7 +15,6 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
-use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_mask::Mask;
 
@@ -30,7 +29,6 @@ use crate::ExecutionResult;
 use crate::ExecutionStep;
 use crate::IntoArray;
 use crate::VTable;
-use crate::aggregate_fn::fns::sum::sum;
 use crate::array::ArrayData;
 use crate::array::ArrayDataRef;
 use crate::array::ArrayId;
@@ -39,10 +37,14 @@ use crate::array::ArraySlots;
 use crate::array::DynArrayData;
 use crate::array::probe::ArrayProbe;
 use crate::array::probe::RepeatedArrayProbe;
+use crate::arrays::Bool;
+use crate::arrays::BoolArray;
 use crate::arrays::Constant;
 use crate::arrays::DictArray;
 use crate::arrays::FilterArray;
 use crate::arrays::SliceArray;
+use crate::arrays::bool::BoolArrayExt;
+use crate::arrays::bool::bool_bounds;
 use crate::block::BlockOp;
 use crate::block::BlockSource;
 use crate::buffer::BufferHandle;
@@ -112,6 +114,15 @@ impl ArrayRef {
         let inner = Arc::get_mut(&mut self.0)?;
         *inner.optimized.0.get_mut() = false;
         Some(inner)
+    }
+
+    pub(crate) unsafe fn inner_mut_unchecked<V: VTable>(
+        &mut self,
+    ) -> Option<&mut ArrayInner<ArrayData<V>>> {
+        let inner = self.inner_mut()?;
+        debug_assert!(inner.data.as_any().is::<ArrayData<V>>());
+        let typed = ptr::from_mut(inner).cast::<ArrayInner<ArrayData<V>>>();
+        Some(unsafe { &mut *typed })
     }
 
     /// Returns the record of whether the optimizer has already taken this array to its fixpoint.
@@ -361,7 +372,7 @@ impl ArrayRef {
         match self.validity()? {
             Validity::NonNullable | Validity::AllValid => Ok(true),
             Validity::AllInvalid => Ok(false),
-            Validity::Array(a) => Ok(a.statistics().compute_min::<bool>(ctx).unwrap_or(false)),
+            Validity::Array(a) => Ok(bool_bounds(&a, ctx)?.is_some_and(|bounds| bounds.all_true)),
         }
     }
 
@@ -374,7 +385,7 @@ impl ArrayRef {
         match self.validity()? {
             Validity::NonNullable | Validity::AllValid => Ok(false),
             Validity::AllInvalid => Ok(true),
-            Validity::Array(a) => Ok(!a.statistics().compute_max::<bool>(ctx).unwrap_or(true)),
+            Validity::Array(a) => Ok(!bool_bounds(&a, ctx)?.is_none_or(|bounds| bounds.any_true)),
         }
     }
 
@@ -389,12 +400,30 @@ impl ArrayRef {
         let count = match self.validity()? {
             Validity::NonNullable | Validity::AllValid => len,
             Validity::AllInvalid => 0,
+            // The number of valid rows is the number of `true` values in the validity array, which
+            // its `Sum` statistic gives. Count canonical host bitmaps directly and fall back to
+            // decoding if the session has no `Sum` aggregate.
             Validity::Array(a) => {
-                let array_sum = sum(&a, ctx)?;
-                array_sum
-                    .as_primitive()
-                    .as_::<usize>()
-                    .ok_or_else(|| vortex_err!("sum of validity array is null"))?
+                if let Precision::Exact(count) = a.statistics().get_as::<usize>(Stat::Sum) {
+                    count
+                } else if let Some(bools) = a.as_opt::<Bool>()
+                    && a.is_host()
+                    && !a.dtype().is_nullable()
+                {
+                    let count = bools.to_bit_buffer().true_count();
+                    a.statistics()
+                        .set(Stat::Sum, Precision::exact(count as u64));
+                    count
+                } else {
+                    match a
+                        .statistics()
+                        .compute_stat(Stat::Sum, ctx)?
+                        .and_then(|sum| sum.as_primitive().as_::<usize>())
+                    {
+                        Some(count) => count,
+                        None => a.execute::<BoolArray>(ctx)?.to_bit_buffer().true_count(),
+                    }
+                }
             }
         };
         vortex_ensure!(count <= len, "Valid count exceeds array length");
@@ -492,7 +521,10 @@ impl ArrayRef {
         self.as_opt::<Constant>().map(|a| a.data().scalar())
     }
 
-    /// Total size of the array in bytes, including all children and buffers.
+    /// Total length of the buffers in this array tree, including all children.
+    ///
+    /// This counts buffer payload bytes only. Array metadata, type information and in-memory
+    /// struct sizes are not included, so an encoding with no buffers may return zero.
     pub fn nbytes(&self) -> u64 {
         let mut nbytes = 0;
         for array in self.depth_first_traversal() {

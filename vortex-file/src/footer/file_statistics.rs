@@ -8,6 +8,7 @@
 //! and data exploration.
 use std::hash::Hash;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use flatbuffers::FlatBufferBuilder;
 use flatbuffers::WIPOffset;
@@ -53,9 +54,9 @@ pub struct FileStatistics {
     /// and `dtypes`. For files written before nested field stats, every path has depth 1 (or is the
     /// root path, for a non-struct file dtype).
     paths: Arc<[FieldPath]>,
-    /// Maps each entry in `paths` to its index, so [`Self::get_by_path`] doesn't need to scan
-    /// `paths` linearly.
-    path_index: Arc<HashMap<FieldPath, usize>>,
+    /// Lazily maps each entry in `paths` to its index on the first [`Self::get_by_path`] lookup,
+    /// avoiding `O(N)` map construction when opening wide files that never query by path.
+    path_index: Arc<OnceLock<HashMap<FieldPath, usize>>>,
     /// Legacy top-level-fields-only aggregates, one per top-level struct field (or a single entry
     /// for a non-struct root dtype). Only populated by [`Self::new_with_dtype`], for serialization
     /// into `field_stats`; empty for instances built from [`Self::from_flatbuffer`], which are
@@ -67,8 +68,8 @@ pub struct FileStatistics {
 }
 
 impl FileStatistics {
-    /// Builds `path_index` from `paths` and assembles the final struct. The single place that
-    /// constructs a [`FileStatistics`], so `path_index` can't drift out of sync with `paths`.
+    /// Assembles [`FileStatistics`] with a lazily populated `path_index` so opening wide files
+    /// does not allocate or hash every field path up front.
     fn from_parts(
         aggregates: Arc<[AggregateStats]>,
         dtypes: Arc<[DType]>,
@@ -76,17 +77,11 @@ impl FileStatistics {
         legacy_aggregates: Arc<[AggregateStats]>,
         write_nested: bool,
     ) -> Self {
-        let path_index = paths
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(i, p)| (p, i))
-            .collect();
         Self {
             aggregates,
             dtypes,
             paths,
-            path_index: Arc::new(path_index),
+            path_index: Arc::new(OnceLock::new()),
             legacy_aggregates,
             write_nested,
         }
@@ -329,7 +324,15 @@ impl FileStatistics {
 
     /// Returns the aggregates and data type for the field at the given path, if present.
     pub fn get_by_path(&self, path: &FieldPath) -> Option<(&AggregateStats, &DType)> {
-        self.path_index
+        let index = self.path_index.get_or_init(|| {
+            self.paths
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, p)| (p, i))
+                .collect()
+        });
+        index
             .get(path)
             .map(|&idx| (&self.aggregates[idx], &self.dtypes[idx]))
     }
@@ -347,7 +350,7 @@ fn aggregates_from_array_stats(
         stats_set
             .iter()
             .filter_map(|(stat, value)| {
-                let aggregate_fn = stat.aggregate_fn()?;
+                let aggregate_fn = vortex_aggregates::stat_aggregate_fn(*stat)?;
                 let stat_dtype = stat.dtype(dtype)?;
                 let value = value
                     .clone()
@@ -360,8 +363,8 @@ fn aggregates_from_array_stats(
     ))
 }
 
-/// Resolves an [`fb::AggregateSpec`]'s aggregate function, or `None` if the session doesn't
-/// know it.
+/// Resolves an [`fb::AggregateSpec`]'s aggregate function, or `None` if neither the session nor
+/// the built-in aggregates know it.
 fn aggregate_fn_from_spec(
     spec: &fb::AggregateSpec<'_>,
     session: &VortexSession,
@@ -372,7 +375,7 @@ fn aggregate_fn_from_spec(
         .options()
         .map(|options| options.bytes())
         .unwrap_or_default();
-    AggregateFnRef::from_parts(id, options, session)
+    vortex_aggregates::resolve_aggregate_fn(id, options, session)
 }
 
 /// Reads one entry's partial states, one per spec in `set`, from `partials`.
@@ -578,19 +581,20 @@ impl WriteFlatBuffer for FileStatistics {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
+    use std::sync::LazyLock;
 
     use flatbuffers::FlatBufferBuilder;
     use rstest::rstest;
+    use vortex_aggregates::bounded_max::BoundedMax;
+    use vortex_aggregates::bounded_max::BoundedMaxOptions;
+    use vortex_aggregates::max::Max;
+    use vortex_aggregates::min::Min;
+    use vortex_aggregates::null_count::NullCount;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::EmptyOptions;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
-    use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
-    use vortex_array::aggregate_fn::fns::bounded_max::BoundedMaxOptions;
-    use vortex_array::aggregate_fn::fns::max::Max;
-    use vortex_array::aggregate_fn::fns::min::Min;
-    use vortex_array::aggregate_fn::fns::null_count::NullCount;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::dtype::FieldPath;
     use vortex_array::dtype::Nullability;
@@ -601,6 +605,13 @@ mod tests {
     use vortex_array::stats::Stat;
 
     use super::*;
+
+    /// Reading statistics back resolves their aggregate functions through the session.
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex_aggregates::initialize(&session);
+        session
+    });
 
     fn i32_dtype() -> DType {
         DType::Primitive(PType::I32, Nullability::NonNullable)
@@ -637,7 +648,7 @@ mod tests {
         let bytes = file_stats.write_flatbuffer_bytes()?;
         let fb = flatbuffers::root::<fb::FileStatistics>(bytes.as_ref())
             .vortex_expect("valid flatbuffer");
-        FileStatistics::from_flatbuffer(&fb, file_dtype, &VortexSession::empty())
+        FileStatistics::from_flatbuffer(&fb, file_dtype, &SESSION)
     }
 
     #[test]
@@ -781,7 +792,7 @@ mod tests {
         let mut accumulator = bounded_max.accumulator(&field_dtype)?;
         accumulator.accumulate(
             &VarBinViewArray::from_iter_str(["a value past the bound"]).into_array(),
-            &mut VortexSession::empty().create_execution_ctx(),
+            &mut SESSION.create_execution_ctx(),
         )?;
         let partial = accumulator.partial_scalar()?;
         let file_stats = FileStatistics::new_with_dtype(
@@ -859,7 +870,7 @@ mod tests {
 
     fn read_raw(bytes: &[u8], file_dtype: &DType) -> VortexResult<FileStatistics> {
         let fb = flatbuffers::root::<fb::FileStatistics>(bytes).vortex_expect("valid flatbuffer");
-        FileStatistics::from_flatbuffer(&fb, file_dtype, &VortexSession::empty())
+        FileStatistics::from_flatbuffer(&fb, file_dtype, &SESSION)
     }
 
     /// The options of `min` and its partial state for `value`, length-prefixed as in `partials`.

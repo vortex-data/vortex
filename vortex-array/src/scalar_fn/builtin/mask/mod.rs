@@ -34,6 +34,7 @@ use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::boolean::Boolean;
+use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
 use crate::scalar_fn::is_not_null_node;
 
@@ -122,11 +123,7 @@ impl ScalarFnVTable for Mask {
         execute_canonical(input, mask_array, ctx)
     }
 
-    fn simplify<T: ReduceNode>(
-        &self,
-        _options: &Self::Options,
-        node: &T,
-    ) -> VortexResult<Option<T>> {
+    fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
         let mask = node.child(1);
         let Some(mask_constant) = mask.as_constant() else {
             return Ok(None);
@@ -138,8 +135,18 @@ impl ScalarFnVTable for Mask {
             .vortex_expect("Mask must be non-nullable");
 
         if mask_constant {
-            // Mask is all true, so the output is just the input.
-            Ok(Some(node.child(0)))
+            // Mask is all true, so the output is just the input, widened to the nullable dtype
+            // that `mask` returns.
+            let input = node.child(0);
+            let input_dtype = input.node_dtype()?;
+            if input_dtype.is_nullable() {
+                Ok(Some(input))
+            } else {
+                Ok(Some(input.new_node(
+                    Cast.bind(input_dtype.as_nullable()),
+                    std::slice::from_ref(&input),
+                )?))
+            }
         } else {
             // Mask is all false, so the output is all nulls.
             let input_dtype = node.child(0).node_dtype()?;
@@ -203,4 +210,50 @@ fn execute_canonical(
     let validity = child_to_validity(Some(&mask_array), Nullability::Nullable);
     let canonical = input.execute::<Canonical>(ctx)?;
     Ok(mask_validity_canonical(canonical, validity, ctx)?.into_array())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::LazyLock;
+
+    use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+
+    use crate::IntoArray;
+    use crate::VortexSessionExecute;
+    use crate::arrays::BoolArray;
+    use crate::arrays::ConstantArray;
+    use crate::arrays::PrimitiveArray;
+    use crate::assert_arrays_eq;
+    use crate::builtins::ArrayBuiltins;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability;
+    use crate::dtype::PType;
+    use crate::scalar::Scalar;
+    use crate::scalar_fn::builtin::fill_null::FillNull;
+    use crate::scalar_fn::builtin::operators::CompareMode;
+    use crate::scalar_fn::builtin::operators::CompareOperator;
+    use crate::validity::Validity;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    /// A comparison with an all-false mask is null without evaluating its other operand, here a
+    /// cast that fails, as it is after the expression optimizer folds the mask.
+    #[test]
+    fn compare_with_all_false_mask_skips_other_operand() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let validity = Validity::Array(BoolArray::from_iter([false]).into_array());
+        let input = PrimitiveArray::new(buffer![0i32], validity).into_array();
+        let failing_cast = input.cast(DType::Primitive(PType::I32, Nullability::NonNullable))?;
+        let all_false = ConstantArray::new(false, 1).into_array();
+        let masked = input.mask(FillNull::try_new(all_false.clone(), all_false)?.into_array())?;
+
+        let result =
+            failing_cast.compare(masked, CompareOperator::Gte, CompareMode::TOTAL_ORDER)?;
+
+        let expected = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 1);
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
 }

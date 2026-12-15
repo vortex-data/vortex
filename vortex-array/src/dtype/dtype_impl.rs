@@ -74,7 +74,28 @@ impl DType {
         }
     }
 
-    /// Get a new `DType` with [`Nullability::NonNullable`] (but otherwise the same as `self`)
+    /// Whether the dtype is already non-nullable or can be narrowed at the top level.
+    pub(crate) fn has_non_nullable_form(&self) -> bool {
+        match self {
+            Null => false,
+            Extension(ext) => ext.has_non_nullable_form(),
+            _ => true,
+        }
+    }
+
+    /// Returns the non-nullable form of this dtype, or `None` if it cannot become non-nullable.
+    ///
+    /// An already non-nullable dtype is returned unchanged. An opaque extension read without
+    /// its owning plugin cannot be narrowed.
+    pub fn try_as_nonnullable(&self) -> Option<Self> {
+        self.has_non_nullable_form().then(|| self.as_nonnullable())
+    }
+
+    /// Returns this dtype with non-nullable outer nullability.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the dtype cannot be narrowed. Use [`Self::try_as_nonnullable`] to check.
     pub fn as_nonnullable(&self) -> Self {
         self.with_nullability(Nullability::NonNullable)
     }
@@ -86,7 +107,9 @@ impl DType {
 
     /// Get a new DType with the given nullability (but otherwise the same as `self`).
     ///
-    /// Invoking .with_nullability(NonNullable) on DType::Null panics.
+    /// # Panics
+    ///
+    /// Panics if the dtype has no non-nullable form and `NonNullable` is requested.
     pub fn with_nullability(&self, nullability: Nullability) -> Self {
         match self {
             Null if nullability == Nullability::NonNullable => {

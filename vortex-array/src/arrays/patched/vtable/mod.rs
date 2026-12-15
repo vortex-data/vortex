@@ -227,8 +227,8 @@ pub struct PatchReplace<T: NativePType> {
 }
 
 impl<T: NativePType> PatchReplace<T> {
-    /// Patch `values` and `validity`, the rows from `start` on. Calls must come in row order.
-    pub fn apply(&mut self, start: usize, values: &mut [T], validity: &mut BlockValidity<'_>) {
+    /// Patch `values` and `validity`, the rows from `start` on.
+    pub fn apply(&self, start: usize, values: &mut [T], validity: &mut BlockValidity<'_>) {
         let begin = self.offset + start;
         let end = begin + values.len();
         let first_chunk = self.offset / PATCH_CHUNK_SIZE;

@@ -6,14 +6,17 @@
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
+use crate::ArrayRef;
 use crate::ArrayView;
 use crate::Canonical;
 use crate::CanonicalView;
 use crate::ExecutionCtx;
+use crate::IntoArray;
 use crate::arrays::Bool;
 use crate::arrays::BoolArray;
 use crate::arrays::Decimal;
 use crate::arrays::DecimalArray;
+use crate::arrays::DictArray;
 use crate::arrays::Extension;
 use crate::arrays::ExtensionArray;
 use crate::arrays::FixedSizeBinary;
@@ -37,6 +40,7 @@ use crate::arrays::VarBinViewArray;
 use crate::arrays::VariantArray;
 use crate::arrays::dict::TakeExecute;
 use crate::arrays::dict::TakeReduce;
+use crate::arrays::extension::ExtensionArrayExt;
 use crate::arrays::variant::VariantArraySlotsExt;
 
 /// Take from a canonical array using indices (codes), returning a new canonical array.
@@ -46,6 +50,7 @@ use crate::arrays::variant::VariantArraySlotsExt;
 pub(crate) fn take_canonical(
     values: CanonicalView,
     codes: ArrayView<'_, Primitive>,
+    all_values_referenced: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Canonical> {
     Ok(match values {
@@ -53,7 +58,7 @@ pub(crate) fn take_canonical(
         CanonicalView::Bool(a) => Canonical::Bool(take_bool(a, codes, ctx)?),
         CanonicalView::Primitive(a) => Canonical::Primitive(take_primitive(a, codes, ctx)?),
         CanonicalView::Decimal(a) => Canonical::Decimal(take_decimal(a, codes, ctx)?),
-        CanonicalView::VarBinView(a) => Canonical::VarBinView(take_varbinview(a, codes, ctx)),
+        CanonicalView::VarBinView(a) => Canonical::VarBinView(take_varbinview(a, codes, ctx)?),
         CanonicalView::FixedSizeBinary(a) => {
             Canonical::FixedSizeBinary(take_fixed_size_binary(a, codes, ctx)?)
         }
@@ -64,7 +69,9 @@ pub(crate) fn take_canonical(
         }
         CanonicalView::Struct(a) => Canonical::Struct(take_struct(a, codes)),
         CanonicalView::Union(a) => Canonical::Union(take_union(a, codes)),
-        CanonicalView::Extension(a) => Canonical::Extension(take_extension(a, codes, ctx)),
+        CanonicalView::Extension(a) => {
+            Canonical::Extension(take_extension(a, codes, all_values_referenced, ctx)?)
+        }
         CanonicalView::Variant(a) => {
             let indices = codes.array().clone();
             let taken_core_storage = a.core_storage().take(indices.clone())?;
@@ -130,13 +137,12 @@ fn take_varbinview(
     array: ArrayView<'_, VarBinView>,
     codes: ArrayView<'_, Primitive>,
     ctx: &mut ExecutionCtx,
-) -> VarBinViewArray {
+) -> VortexResult<VarBinViewArray> {
     let codes_ref = codes.array();
-    <VarBinView as TakeExecute>::take(array, codes_ref, ctx)
-        .vortex_expect("take varbinview array")
+    Ok(<VarBinView as TakeExecute>::take(array, codes_ref, ctx)?
         .vortex_expect("take varbinview should not return None")
         .as_::<VarBinView>()
-        .into_owned()
+        .into_owned())
 }
 
 fn take_listview(
@@ -198,12 +204,20 @@ fn take_union(array: ArrayView<'_, Union>, codes: ArrayView<'_, Primitive>) -> U
 fn take_extension(
     array: ArrayView<'_, Extension>,
     codes: ArrayView<'_, Primitive>,
+    all_values_referenced: bool,
     ctx: &mut ExecutionCtx,
-) -> ExtensionArray {
-    let codes_ref = codes.array();
-    <Extension as TakeExecute>::take(array, codes_ref, ctx)
-        .vortex_expect("take extension storage")
-        .vortex_expect("take extension should not return None")
-        .as_::<Extension>()
-        .into_owned()
+) -> VortexResult<ExtensionArray> {
+    let taken_storage = unsafe {
+        DictArray::new_unchecked(codes.array().clone(), array.storage_array().clone())
+            .set_all_values_referenced(all_values_referenced)
+    }
+    .into_array()
+    .execute::<ArrayRef>(ctx)?;
+
+    Ok(ExtensionArray::new(
+        array
+            .ext_dtype()
+            .with_nullability(taken_storage.dtype().nullability()),
+        taken_storage,
+    ))
 }

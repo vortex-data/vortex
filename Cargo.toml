@@ -15,6 +15,7 @@ members = [
     "vortex-cloud",
     "vortex-array",
     "vortex-functions",
+    "vortex-aggregates",
     "vortex-expr",
     "vortex-extensions/vortex-temporal",
     "vortex-arrow",
@@ -32,7 +33,6 @@ members = [
     "vortex-datafusion",
     "vortex-duckdb",
     "vortex-cuda",
-    "vortex-cuda/cub",
     "vortex-cuda/driver",
     "vortex-cuda/ffi",
     "vortex-cuda/gpu-scan-cli",
@@ -58,6 +58,7 @@ members = [
     "encodings/datetime-parts",
     "encodings/fsst",
     "encodings/pco",
+    "encodings/pivco",
     "encodings/sparse",
     "encodings/zigzag",
     "encodings/zstd",
@@ -66,6 +67,7 @@ members = [
     "encodings/onpair",
     "encodings/elias-fano",
     # Extensions
+    "vortex-extensions/vortex-enum",
     "vortex-extensions/vortex-json",
     "vortex-extensions/vortex-spatial",
     "vortex-extensions/vortex-tensor",
@@ -225,6 +227,7 @@ paste = "1.0.15"
 pco = "1.1.0"
 percent-encoding = "2.3.2"
 pin-project-lite = "0.2.15"
+pivco = { version = "=0.1.0-unstable.4", features = ["std"] }
 primitive-types = { version = "0.14.0" }
 proc-macro2 = "1.0.95"
 prost = "0.14"
@@ -253,7 +256,7 @@ rstest = "0.26.1"
 rstest_reuse = "0.7.0"
 rustc-hash = "2.1.1"
 rustix = { version = "1.1", features = ["fs"] }
-serde = "1.0.221"
+serde = "1.0.228"
 serde_json = "1.0.138"
 serde_test = "1.0.176"
 sha2 = "0.11.0"
@@ -264,7 +267,6 @@ smallvec = "1.15.2"
 smol = "2.0.2"
 spatialbench = "0.2"
 static_assertions = "1.1"
-strum = "0.28"
 syn = { version = "3.0.4", features = ["full"] }
 sysinfo = "0.38.0"
 tabled = { version = "0.21.0", default-features = false }
@@ -304,6 +306,7 @@ zstd = { version = "0.14.3", default-features = false, features = [
 
 # BEGIN crates published by this project
 vortex = { version = "0.1.0", path = "./vortex" }
+vortex-aggregates = { version = "0.1.0", path = "./vortex-aggregates", default-features = false }
 vortex-alp = { version = "0.1.0", path = "./encodings/alp", default-features = false }
 vortex-array = { version = "0.1.0", path = "./vortex-array", default-features = false }
 vortex-array-macros = { version = "0.1.0", path = "./vortex-array-macros" }
@@ -319,6 +322,7 @@ vortex-datetime-parts = { version = "0.1.0", path = "./encodings/datetime-parts"
 vortex-decimal-byte-parts = { version = "0.1.0", path = "encodings/decimal-byte-parts", default-features = false }
 vortex-edition = { version = "0.1.0", path = "./vortex-edition", default-features = false }
 vortex-elias-fano = { version = "0.1.0", path = "./encodings/elias-fano", default-features = false }
+vortex-enum = { version = "0.1.0", path = "./vortex-extensions/vortex-enum", default-features = false }
 vortex-error = { version = "0.1.0", path = "./vortex-error", default-features = false }
 vortex-expr = { version = "0.1.0", path = "./vortex-expr", default-features = false }
 vortex-fastlanes = { version = "0.1.0", path = "./encodings/fastlanes", default-features = false }
@@ -336,6 +340,7 @@ vortex-metrics = { version = "0.1.0", path = "./vortex-metrics", default-feature
 vortex-onpair = { version = "0.1.0", path = "./encodings/onpair", default-features = false }
 vortex-parquet-variant = { version = "0.1.0", path = "./encodings/parquet-variant" }
 vortex-pco = { version = "0.1.0", path = "./encodings/pco", default-features = false }
+vortex-pivco = { version = "0.1.0", path = "./encodings/pivco", default-features = false }
 vortex-row = { version = "0.1.0", path = "./vortex-row", default-features = false }
 vortex-scan = { version = "0.1.0", path = "./vortex-scan", default-features = false }
 vortex-sequence = { version = "0.1.0", path = "encodings/sequence", default-features = false }

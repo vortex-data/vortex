@@ -30,6 +30,7 @@ use tpcds::TpcDsBenchmark;
 use tpch::benchmark::TpcHBenchmark;
 use tpch_nested::Shape;
 use tpch_nested::TpcHNestedBenchmark;
+use tsbs::TsbsBenchmark;
 pub use utils::file::*;
 pub use utils::logging::*;
 use vortex::compressor::BtrBlocksCompressorBuilder;
@@ -41,6 +42,7 @@ use vortex::utils::aliases::hash_map::HashMap;
 
 use crate::spatialbench::SpatialBenchBenchmark;
 use crate::vortex_queries::VortexBenchmark;
+use crate::westermo::WestermoBenchmark;
 
 pub mod appian;
 pub mod benchmark;
@@ -66,10 +68,13 @@ pub mod statpopgen;
 pub mod tpcds;
 pub mod tpch;
 pub mod tpch_nested;
+pub mod tsbs;
+pub mod tsmbench;
 pub mod utils;
 pub mod v3;
 pub mod vector_dataset;
 pub mod vortex_queries;
+pub mod westermo;
 
 pub use benchmark::Benchmark;
 pub use benchmark::TableSpec;
@@ -417,6 +422,8 @@ pub enum BenchmarkArg {
     TpcDS,
     #[clap(name = "tpch-nested")]
     TpcHNested,
+    #[clap(name = "tsm-bench")]
+    TsmBench,
     #[clap(name = "statpopgen")]
     StatPopGen,
     #[clap(name = "fineweb")]
@@ -431,8 +438,10 @@ pub enum BenchmarkArg {
     PublicBi,
     #[clap(name = "spatialbench")]
     SpatialBench,
+    Tsbs,
     #[clap(name = "vortex")]
     VortexQueries,
+    Westermo,
 }
 
 /// Default scale factor for TPC-related benchmarks
@@ -514,6 +523,9 @@ pub fn create_benchmark(b: BenchmarkArg, opts: &Opts) -> anyhow::Result<Box<dyn 
             let benchmark = GithubArchiveBenchmark::with_remote_data_dir(remote_data_dir)?;
             Ok(Box::new(benchmark) as _)
         }
+        BenchmarkArg::TsmBench => Ok(Box::new(tsmbench::TsmBench::new(
+            opts.get(REMOTE_DATA_KEY),
+        )?)),
         BenchmarkArg::Job => {
             let remote_data_dir = opts.get_as::<String>(REMOTE_DATA_KEY);
             let benchmark = JobBenchmark::with_remote_data_dir(remote_data_dir)?;
@@ -538,6 +550,8 @@ pub fn create_benchmark(b: BenchmarkArg, opts: &Opts) -> anyhow::Result<Box<dyn 
             let benchmark = SpatialBenchBenchmark::new(scale_factor.to_string(), remote_data_dir)?;
             Ok(Box::new(benchmark) as _)
         }
+        BenchmarkArg::Tsbs => Ok(Box::new(TsbsBenchmark::new(opts.get(REMOTE_DATA_KEY))?)),
+        BenchmarkArg::Westermo => Ok(Box::new(WestermoBenchmark::new(opts.get(REMOTE_DATA_KEY))?)),
         BenchmarkArg::VortexQueries => {
             let mut benchmark = VortexBenchmark::new()?;
             if let Some(query) = opts.get("query") {

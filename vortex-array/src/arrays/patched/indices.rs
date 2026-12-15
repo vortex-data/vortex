@@ -148,14 +148,12 @@ pub(super) fn visit_positions(
             .ok_or_else(|| vortex_err!("Invalid patch chunk range"))?;
         let base = (first_chunk + chunk) * PATCH_CHUNK_SIZE;
         if validate {
-            // Check a whole chunk in parallel lanes on the common valid-input path.
-            let ordered = entries
+            // Valid chunks dominate reads. Check adjacent positions without short-circuiting
+            // so the compiler can vectorize the comparisons.
+            let sorted = entries
                 .array_windows::<2>()
-                .fold(true, |ok, &[a, b]| ok & (a < b));
-            vortex_ensure!(
-                ordered,
-                "Patch positions must be strictly increasing within a chunk"
-            );
+                .fold(true, |sorted, [a, b]| sorted & (a < b));
+            vortex_ensure!(sorted);
             if let (Some(&first), Some(&last)) = (entries.first(), entries.last()) {
                 vortex_ensure!(usize::from(last) < PATCH_CHUNK_SIZE);
                 vortex_ensure!(

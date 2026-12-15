@@ -41,18 +41,21 @@ mod benchmarks {
     use vortex_utils::aliases::hash_set::HashSet;
 
     pub(super) static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        VortexSession::empty()
+        let session = VortexSession::empty()
             .with::<ArraySession>()
             .with::<KernelSession>()
             .with::<AggregateFnSession>()
             .with::<MemorySession>()
-            .with::<CompressionSession>()
+            .with::<CompressionSession>();
+        vortex_aggregates::initialize(&session);
+        session
     });
 
     /// A session that allows only what a default writer may produce, set up as the golden tests
     /// set it up: the encodings the compressor emits, limited by the default `core` edition.
     static WRITE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty().with::<EditionSession>();
+        vortex_aggregates::initialize(&session);
         vortex_alp::initialize(&session);
         vortex_datetime_parts::initialize(&session);
         vortex_decimal_byte_parts::initialize(&session);

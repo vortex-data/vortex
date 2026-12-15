@@ -129,6 +129,7 @@ duckdb_vx_data duckdb_copy_function_copy_to_bind(const char *const *column_names
                                                  size_t column_name_count,
                                                  const duckdb_logical_type *column_types,
                                                  size_t column_type_count,
+                                                 const char *edition,
                                                  duckdb_vx_error *error_out);
 
 extern

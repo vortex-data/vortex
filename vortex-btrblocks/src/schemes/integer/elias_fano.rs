@@ -3,12 +3,12 @@
 
 //! Elias-Fano encoding for sorted unsigned integers.
 
+use vortex_aggregates::is_sorted::is_sorted;
 use vortex_array::ArrayId;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
-use vortex_array::aggregate_fn::fns::is_sorted::is_sorted;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::DeferredEstimate;

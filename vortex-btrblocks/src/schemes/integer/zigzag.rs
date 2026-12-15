@@ -78,26 +78,11 @@ impl Scheme for ZigZagScheme {
     /// Dict codes are unsigned integers (0..cardinality). ZigZag only helps negatives.
     fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
         vec![
-            AncestorExclusion {
-                ancestor: IntDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: FloatDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: StringDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: BinaryDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
-            AncestorExclusion {
-                ancestor: DecimalDictScheme.id(),
-                children: ChildSelection::One(1),
-            },
+            AncestorExclusion::any_ancestor(IntDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::any_ancestor(FloatDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::any_ancestor(StringDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::any_ancestor(BinaryDictScheme.id(), ChildSelection::One(1)),
+            AncestorExclusion::any_ancestor(DecimalDictScheme.id(), ChildSelection::One(1)),
         ]
     }
 

@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use anyhow::anyhow;
 use datafusion::arrow::array::Array;
 use datafusion::arrow::array::DictionaryArray;
+use datafusion::arrow::array::FixedSizeBinaryArray;
 use datafusion::arrow::array::Int32Array;
 use datafusion::arrow::array::ListArray;
 use datafusion::arrow::array::RecordBatch;
@@ -27,12 +28,15 @@ use datafusion::prelude::SessionConfig;
 use datafusion::prelude::SessionContext;
 use datafusion_common::GetExt;
 use datafusion_common::Result as DFResult;
+use datafusion_common::ScalarValue;
 use datafusion_common::arrow::compute::cast;
 use datafusion_common::arrow::compute::concat_batches;
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::stats::Precision;
 use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
+use datafusion_datasource::file_format::FileFormat;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 use datafusion_datasource::source::DataSourceExec;
@@ -47,10 +51,12 @@ use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::collect;
 use datafusion_physical_plan::display::DisplayableExecutionPlan;
 use datafusion_physical_plan::filter::FilterExec;
+use datafusion_physical_plan::metrics::Count;
 use insta::assert_snapshot;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
+use object_store::path::Path;
 use rstest::rstest;
 use vortex::VortexSessionDefault;
 use vortex::array::ArrayRef;
@@ -72,6 +78,7 @@ use vortex::dtype::PType;
 use vortex::dtype::extension::ExtDType;
 use vortex::editions::CORE_2026_08_3;
 use vortex::editions::EditionSessionExt;
+use vortex::editions::UNSTABLE;
 use vortex::expr::Expression;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::WriteOptionsSessionExt;
@@ -84,18 +91,96 @@ use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex::layout::layouts::table::TableStrategy;
 use vortex::session::VortexSession;
+use vortex_arrow::ArrowSessionExt;
 use vortex_json::Json;
 use vortex_tensor::fixed_shape_tensor::FixedShapeTensor;
 use vortex_tensor::fixed_shape_tensor::FixedShapeTensorMetadata;
 use vortex_tensor::vector::ARROW_VECTOR_EXTENSION_NAME;
 use vortex_tensor::vector::Vector;
 
+use super::pruning::FilePruner;
+use super::pruning::FilePruningCache;
+use crate::VortexFormat;
 use crate::VortexFormatFactory;
 use crate::VortexSource;
 use crate::common_tests::TestSessionContext;
 use crate::convert::exprs::DefaultExpressionConverter;
 use crate::convert::exprs::ExpressionConverter;
 use crate::convert::exprs::ProcessedProjection;
+
+#[rstest]
+#[case::ordered_bytes(2, [Some(&[0x80, 0][..]), None, Some(&[0xff, 0])], &[0x80, 0])]
+#[case::zero_width(0, [Some(&[][..]), None, Some(&[])], &[])]
+#[tokio::test]
+async fn test_fixed_size_binary_file_pruning(
+    #[case] width: i32,
+    #[case] values: [Option<&[u8]>; 3],
+    #[case] expected_min: &[u8],
+    #[values(false, true)] use_pruning_cache: bool,
+) -> anyhow::Result<()> {
+    let ctx = TestSessionContext::default();
+    let session = VortexSession::default();
+    session.enable_edition(UNSTABLE)?;
+
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "key",
+        DataType::FixedSizeBinary(width),
+        true,
+    )]));
+    let array = FixedSizeBinaryArray::try_from_sparse_iter_with_size(values.into_iter(), width)?;
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(array)])?;
+
+    let path = Path::from("keys.vortex");
+    let array = session.arrow().from_arrow_record_batch(batch, &schema)?;
+    let mut writer = ObjectStoreWrite::new(Arc::clone(&ctx.store), &path).await?;
+    session
+        .write_options()
+        .write(&mut writer, array.to_array_stream())
+        .await?;
+    writer.shutdown().await?;
+
+    let meta = ctx.store.head(&path).await?;
+    let stats = VortexFormat::new(session)
+        .infer_stats(&ctx.session.state(), &ctx.store, Arc::clone(&schema), &meta)
+        .await?;
+
+    let min = ScalarValue::FixedSizeBinary(width, Some(expected_min.to_vec()));
+    let column = &stats.column_statistics[0];
+    assert_eq!(column.null_count, Precision::Exact(1));
+    assert_eq!(
+        column.min_value.get_value().map(ScalarValue::data_type),
+        Some(DataType::FixedSizeBinary(width))
+    );
+    assert_eq!(column.min_value, Precision::Exact(min.clone()));
+
+    let file = PartitionedFile::from(meta).with_statistics(Arc::new(stats));
+
+    for (op, should_prune) in [
+        (Operator::Lt, true),  // No key is below the minimum.
+        (Operator::Eq, false), // At least one key equals the minimum.
+    ] {
+        let filter = df_expr::binary(
+            Arc::new(df_expr::Column::new("key", 0)),
+            op,
+            Arc::new(df_expr::Literal::new(min.clone())),
+            &schema,
+        )?;
+        let errors = Count::new();
+        let mut pruner = FilePruner::try_new(
+            filter,
+            &schema,
+            &file,
+            errors.clone(),
+            use_pruning_cache.then(Arc::<FilePruningCache>::default),
+        )
+        .ok_or_else(|| anyhow!("expected a pruner for the inferred file statistics"))?;
+
+        assert_eq!(pruner.should_prune_initial().await?, should_prune, "{op}");
+        assert_eq!(errors.value(), 0);
+    }
+
+    Ok(())
+}
 
 #[rstest]
 #[tokio::test]
@@ -142,18 +227,16 @@ async fn test_public_row_index_filtered_projection(
     let native: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(
         Arc::new(df_expr::Column::new("value", 0)),
         Operator::Gt,
-        Arc::new(df_expr::Literal::new(
-            datafusion_common::ScalarValue::Int32(Some(10)),
-        )),
+        Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(10)))),
     ));
     // The per-file adapter introduces an unsupported temporal cast only in residual cases.
     let temporal: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(
         Arc::new(df_expr::Column::new("ts", 1)),
         Operator::Eq,
         Arc::new(df_expr::Literal::new(if residual {
-            datafusion_common::ScalarValue::TimestampMicrosecond(Some(1_000_000), None)
+            ScalarValue::TimestampMicrosecond(Some(1_000_000), None)
         } else {
-            datafusion_common::ScalarValue::TimestampMillisecond(Some(1_000), None)
+            ScalarValue::TimestampMillisecond(Some(1_000), None)
         })),
     ));
     let source = source
@@ -304,16 +387,16 @@ async fn test_query_file(#[values(Some(1), None)] limit: Option<usize>) -> anyho
     for batch in &batches {
         assert_eq!(batch.num_columns(), 2);
         for row in 0..batch.num_rows() {
-            let number = datafusion_common::ScalarValue::try_from_array(batch.column(1), row)?;
-            let datafusion_common::ScalarValue::UInt32(Some(number)) = number else {
+            let number = ScalarValue::try_from_array(batch.column(1), row)?;
+            let ScalarValue::UInt32(Some(number)) = number else {
                 panic!("expected non-null UInt32");
             };
             assert!((1..=8).contains(&number));
             assert!(seen.insert(number), "duplicate row {number}");
             let expected = ["ab", "foo", "bar", "baz"][(number as usize - 1) % 4];
             assert_eq!(
-                datafusion_common::ScalarValue::try_from_array(batch.column(0), row)?,
-                datafusion_common::ScalarValue::Utf8View(Some(expected.to_owned()))
+                ScalarValue::try_from_array(batch.column(0), row)?,
+                ScalarValue::Utf8View(Some(expected.to_owned()))
             );
         }
     }
@@ -739,7 +822,7 @@ async fn test_repartitioned_scan_matches_non_repartitioned_for_uneven_splits(
 ) -> anyhow::Result<()> {
     let store = Arc::new(InMemory::new()) as _;
     let session = VortexSession::default();
-    let path = object_store::path::Path::parse("/split-aligned-repartition.vortex")?;
+    let path = Path::parse("/split-aligned-repartition.vortex")?;
 
     let chunk_1_len = 2_000;
     let chunk_2_len = 5_000;
@@ -844,7 +927,7 @@ async fn test_repartitioned_scan_matches_non_repartitioned_for_uneven_splits(
 async fn v2_inline_chunks_read_through_their_own_sessions() -> anyhow::Result<()> {
     let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
     let session = VortexSession::default();
-    let path = object_store::path::Path::parse("/inline-chunks.vortex")?;
+    let path = Path::parse("/inline-chunks.vortex")?;
 
     let chunk_len = 1_000_i32;
     let chunk_count = 4;
@@ -917,7 +1000,6 @@ async fn arrow_uuid_extension_roundtrip() -> anyhow::Result<()> {
     use datafusion::arrow::array::FixedSizeBinaryArray;
     use datafusion::arrow::array::RecordBatch;
     use datafusion::assert_batches_sorted_eq;
-    use vortex_arrow::ArrowSessionExt;
 
     let ctx = TestSessionContext::default();
     let session = VortexSession::default();
@@ -984,7 +1066,6 @@ async fn arrow_uuid_extension_roundtrip_nested_struct() -> anyhow::Result<()> {
     use datafusion::arrow::array::RecordBatch;
     use datafusion::arrow::array::StructArray as ArrowStructArray;
     use datafusion::assert_batches_sorted_eq;
-    use vortex_arrow::ArrowSessionExt;
 
     let ctx = TestSessionContext::default();
     let session = VortexSession::default();
@@ -1338,27 +1419,19 @@ fn filter_placement(plan: &dyn ExecutionPlan) -> (bool, bool) {
     (in_datafusion, in_scan)
 }
 
-/// Plans string functions over plain and dictionary-encoded label columns in SQL, as DataFusion
-/// coerces them, and checks where the filter runs and that the rows match an in-memory oracle.
-///
-/// DataFusion casts a plain dictionary argument of `contains`, `strpos`, `ends_with`, and the
-/// `LIKE` that constant `starts_with` becomes, to `Utf8`. That cast can overflow, so the filter
-/// stays in DataFusion, also when the dictionary comes from `lower`, which keeps the encoding.
-/// REE columns are cast to `Utf8View`, which cannot overflow, so their filters are pushed down.
 #[rstest]
-#[case::lower_eq("lower(labels) = 'comm_0'", true)]
-#[case::lower_unicode("lower(labels) = 'ος_1'", true)]
-#[case::contains("contains(labels, 'omm_')", false)]
-#[case::contains_lower("contains(lower(labels), 'comm_')", false)]
-#[case::contains_negated("NOT contains(labels, 'omm_')", false)]
-#[case::strpos("strpos(labels, 'm_1') > 0", false)]
-#[case::strpos_lower("strpos(lower(labels), 'm_1') > 0", false)]
-#[case::ends_with("ends_with(labels, '_1')", false)]
-#[case::starts_with("starts_with(labels, 'Comm')", false)]
+#[case::lower_eq("lower(labels) = 'comm_0'")]
+#[case::lower_unicode("lower(labels) = 'ος_1'")]
+#[case::contains("contains(labels, 'omm_')")]
+#[case::contains_lower("contains(lower(labels), 'comm_')")]
+#[case::contains_negated("NOT contains(labels, 'omm_')")]
+#[case::strpos("strpos(labels, 'm_1') > 0")]
+#[case::strpos_lower("strpos(lower(labels), 'm_1') > 0")]
+#[case::ends_with("ends_with(labels, '_1')")]
+#[case::starts_with("starts_with(labels, 'Comm')")]
 #[tokio::test]
 async fn test_string_function_filter_pushdown(
     #[case] predicate: &str,
-    #[case] pushed_on_dictionary: bool,
     #[values("utf8", "view", "dictionary", "runs")] encoding: &str,
     #[values(false, true)] pushdown: bool,
 ) -> anyhow::Result<()> {
@@ -1421,10 +1494,9 @@ async fn test_string_function_filter_pushdown(
     let query = |table: &str| format!("SELECT id FROM {table} WHERE {predicate} ORDER BY id");
     let actual = ctx.session.sql(&query("actual")).await?;
     let plan = actual.clone().create_physical_plan().await?;
-    let pushed = pushdown && (encoding != "dictionary" || pushed_on_dictionary);
     assert_eq!(
         filter_placement(plan.as_ref()),
-        (!pushed, pushed),
+        (!pushdown, pushdown),
         "{}",
         DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
     );

@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Fuzz drivers for Vortex arrays, compression, storage, and Arrow transport.
-//!
-//! Each binary in `fuzz_targets` owns its input generation and checks, while this crate shares
-//! session and runtime initialization and the code that several targets use.
-
 #![expect(clippy::use_debug)]
 
+use std::str::FromStr;
+
+use tracing::level_filters::LevelFilter;
 use vortex_session::VortexSession;
 
 pub mod array;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod corruption;
 pub mod error;
+mod registry;
+mod tree;
 // File module only available for native builds (requires vortex-file which uses tokio)
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod file;
@@ -24,12 +24,27 @@ pub mod variant;
 
 pub const FUZZ_FILE_ARRAY_MAX_LEN: usize = 16_384;
 
-/// Editions the fuzz session enables, so the fuzzers also cover preview and unstable components.
+/// Fuzzer covers all editions
 const FUZZ_EDITIONS: [vortex::editions::EditionId; 3] = [
     vortex::editions::DEFAULT_CORE_EDITION,
     vortex::editions::DEFAULT_PREVIEW_EDITION,
     vortex::editions::UNSTABLE,
 ];
+
+#[expect(clippy::unwrap_used)]
+pub fn init_tracing() {
+    let fmt = tracing_subscriber::fmt::format()
+        .with_ansi(false)
+        .without_time()
+        .compact();
+    let level = std::env::var("RUST_LOG")
+        .map(|v| LevelFilter::from_str(v.as_str()).unwrap())
+        .unwrap_or(LevelFilter::ERROR);
+    tracing_subscriber::fmt()
+        .event_format(fmt)
+        .with_max_level(level)
+        .init();
+}
 
 pub fn enable_fuzz_editions(session: &VortexSession) {
     use vortex::editions::EditionSessionExt;

@@ -17,15 +17,7 @@ use super::StatsSetIntoIter;
 use super::TypedStatsSetRef;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::is_constant::is_constant;
-use crate::aggregate_fn::fns::is_sorted::is_sorted;
-use crate::aggregate_fn::fns::is_sorted::is_strict_sorted;
-use crate::aggregate_fn::fns::min_max::MinMaxResult;
-use crate::aggregate_fn::fns::min_max::min_max;
-use crate::aggregate_fn::fns::nan_count::nan_count;
-use crate::aggregate_fn::fns::sum::sum;
-use crate::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
+use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
 use crate::stats::Precision;
@@ -261,49 +253,16 @@ impl StatsSetRef<'_> {
             return Ok(None);
         }
 
-        Ok(match stat {
-            Stat::Min => min_max(self.dyn_array_ref, ctx, NumericalAggregateOpts::default())?
-                .map(|MinMaxResult { min, max: _ }| min),
-            Stat::Max => min_max(self.dyn_array_ref, ctx, NumericalAggregateOpts::default())?
-                .map(|MinMaxResult { min: _, max }| max),
-            Stat::Sum => {
-                Stat::Sum
-                    .dtype(self.dyn_array_ref.dtype())
-                    .is_some()
-                    .then(|| {
-                        // Sum is supported for this dtype.
-                        sum(self.dyn_array_ref, ctx)
-                    })
-                    .transpose()?
-            }
-            Stat::NullCount => self.dyn_array_ref.invalid_count(ctx).ok().map(Into::into),
-            Stat::IsConstant => {
-                if self.dyn_array_ref.is_empty() {
-                    None
-                } else {
-                    Some(is_constant(self.dyn_array_ref, ctx)?.into())
-                }
-            }
-            Stat::IsSorted => Some(is_sorted(self.dyn_array_ref, ctx)?.into()),
-            Stat::IsStrictSorted => Some(is_strict_sorted(self.dyn_array_ref, ctx)?.into()),
-            Stat::UncompressedSizeInBytes => Stat::UncompressedSizeInBytes
-                .dtype(self.dyn_array_ref.dtype())
-                .is_some()
-                .then(|| uncompressed_size_in_bytes(self.dyn_array_ref, ctx))
-                .transpose()?
-                .map(|s| s.into()),
-            Stat::NaNCount => {
-                Stat::NaNCount
-                    .dtype(self.dyn_array_ref.dtype())
-                    .is_some()
-                    .then(|| {
-                        // NaNCount is supported for this dtype.
-                        nan_count(self.dyn_array_ref, ctx)
-                    })
-                    .transpose()?
-                    .map(|s| s.into())
-            }
-        })
+        // Null counts come from validity, which every array exposes directly.
+        if stat == Stat::NullCount {
+            return Ok(self.dyn_array_ref.invalid_count(ctx).ok().map(Into::into));
+        }
+
+        // The built-in aggregates compute all other statistics. A session without them cannot.
+        let Some(compute_stat) = ctx.session().aggregate_fns().compute_stat_fn() else {
+            return Ok(None);
+        };
+        compute_stat(self.dyn_array_ref, stat, ctx)
     }
 
     pub fn compute_all(&self, stats: &[Stat], ctx: &mut ExecutionCtx) -> VortexResult<StatsSet> {

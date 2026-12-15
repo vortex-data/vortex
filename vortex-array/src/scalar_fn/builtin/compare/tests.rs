@@ -16,8 +16,6 @@ use vortex_session::VortexSession;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
-use crate::aggregate_fn::fns::is_constant::is_constant;
-use crate::aggregate_fn::fns::is_constant::supports_is_constant;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
@@ -55,6 +53,7 @@ use crate::scalar_fn::builtin::compare::Compare;
 use crate::scalar_fn::builtin::compare::CompareOptions;
 use crate::scalar_fn::builtin::compare::comparable;
 use crate::scalar_fn::builtin::compare::scalar_cmp;
+use crate::scalar_fn::builtin::fill_null::FillNull;
 use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 use crate::scalar_fn::builtin::operators::FloatOrder;
@@ -740,6 +739,33 @@ fn test_extension_comparison_checks_dtypes_before_fast_paths(
         .is_err()
     );
 
+    Ok(())
+}
+
+/// An operand that is null once executed decides the comparison, so the other operand, which
+/// fails here, is not executed. The expression optimizer folds the same comparison to null.
+#[test]
+fn compare_with_lazy_null_operand_is_null() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = BoolArray::from_iter([None::<bool>]).into_array();
+    // A fill that is not a constant fails when it executes.
+    let failing = FillNull::try_new(values.clone(), values)?.into_array();
+    let null = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 1);
+    let lazy_null = Compare::try_new(
+        ConstantArray::new(false, 1).into_array(),
+        null.into_array(),
+        CompareOperator::Lt,
+        CompareMode::TOTAL_ORDER,
+    )?;
+
+    let result = Compare::try_new(
+        failing,
+        lazy_null.into_array(),
+        CompareOperator::Gte,
+        CompareMode::TOTAL_ORDER,
+    )?;
+
+    assert_arrays_eq!(result, BoolArray::from_iter([None::<bool>]), &mut ctx);
     Ok(())
 }
 
@@ -1733,11 +1759,6 @@ fn fixed_size_binary_compare_nested() -> VortexResult<()> {
         &mut ctx
     );
 
-    // Fixed-size list of fixed-size binary values exercises nested compare and `is_constant`.
-    let elements = FixedSizeBinaryArray::from_iter([b"aa", b"bb", b"aa", b"bb"], 2).into_array();
-    let fsl = FixedSizeListArray::try_new(elements, 2, Validity::NonNullable, 2)?.into_array();
-    assert!(is_constant(&fsl, &mut ctx)?);
-
     Ok(())
 }
 
@@ -1761,9 +1782,6 @@ fn comparable_fixed_size_binary() -> VortexResult<()> {
     assert!(comparable(&fsl_fsb));
     assert!(comparable(&struct_fsb));
     assert!(comparable(&map_fsb));
-    assert!(supports_is_constant(&fsl_fsb));
-    assert!(supports_is_constant(&list_fsb));
-    assert!(supports_is_constant(&map_fsb));
 
     let opts = CompareOptions::from(CompareOperator::Lt);
     assert!(Compare.supports(&|_, _| false, &opts, &[fsb.clone(), fsb.as_nullable()]));

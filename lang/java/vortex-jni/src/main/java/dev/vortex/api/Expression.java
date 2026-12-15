@@ -479,19 +479,27 @@ public final class Expression {
         return new Expression(NativeExpression.literalTime(0L, unit.tag(), true));
     }
 
-    /**
-     * Create a geometry literal from its OGC Well-Known Binary (WKB) encoding, for use with Vortex's spatial functions
-     * and predicate pushdown over geometry columns.
-     *
-     * <p>The value is decoded into the native Vortex geometry type matching its kind: Point, LineString, Polygon,
-     * MultiPoint, MultiLineString or MultiPolygon, in XY with no coordinate reference system. Geometry collections and
-     * malformed WKB are rejected.
-     */
+    /** Create an unreferenced geometry literal. See {@link #literalGeometry(byte[], String)}. */
     public static Expression literalGeometry(byte[] wkb) {
+        return literalGeometry(wkb, null);
+    }
+
+    /**
+     * Create a native XY geometry literal from its OGC Well-Known Binary (WKB) encoding. Geometry collections and
+     * malformed WKB are rejected.
+     *
+     * @param wkb the geometry's WKB encoding
+     * @param crs the coordinate reference system, or {@code null} for unreferenced geometry. Use the exact CRS of the
+     *     other operand when comparing geometries. This does not transform the coordinates.
+     */
+    public static Expression literalGeometry(byte[] wkb, String crs) {
         if (wkb == null) {
             throw new IllegalArgumentException("geometry literal WKB must not be null");
         }
-        return new Expression(NativeExpression.literalGeometry(wkb));
+        return new Expression(
+                crs == null
+                        ? NativeExpression.literalGeometry(wkb)
+                        : NativeExpression.literalGeometryWithCrs(wkb, crs));
     }
 
     /**

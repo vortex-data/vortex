@@ -110,6 +110,12 @@ def drop_failing_inputs(corpus: Path, artifacts: Path) -> bool:
         except FileNotFoundError:
             pass
     print(f"Merge is incomplete, dropped {dropped} failing inputs from the corpus", flush=True)
+    if MAX_CORPUS_FILES:
+        aged = sorted(corpus_files(corpus), key=lambda path: path.stat().st_mtime)
+        oldest = MAX_CORPUS_FILES // 2
+        for path in aged[oldest : max(oldest, len(aged) - (MAX_CORPUS_FILES - oldest))]:
+            path.unlink()
+            dropped += 1
     return dropped > 0 and bool(corpus_files(corpus))
 
 
@@ -294,7 +300,7 @@ async def minimize(
         with Path(summary_path).open("a") as output:
             output.write(f"### {corpus.name} corpus minimization\n\n{summary}\n")
     # Only publish a fully completed merge. The remote update still
-    # uses the original ETag in checkpoint-fuzz-corpus.sh.
+    # uses the original ETag in checkpoint-corpus.sh.
     replace_corpus(corpus, final.output)
     return True
 
@@ -303,8 +309,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--corpus", type=Path, required=True)
-    parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--shards", type=int, default=8)
     parser.add_argument("--rss-limit-mb", type=int, default=2048)
     parser.add_argument("--max-failed-fraction", type=float, default=0.01)
@@ -313,12 +317,13 @@ def main() -> None:
         parser.error("--shards must be positive")
     if not args.binary.is_file() or not args.corpus.is_dir():
         parser.error("the compiled binary and corpus directory must exist")
+    work_dir = args.corpus.parent.parent / "minimize" / args.corpus.name
     success = asyncio.run(
         minimize(
             args.binary.resolve(),
             args.corpus,
-            args.work_dir,
-            args.artifacts,
+            work_dir,
+            work_dir / "artifacts",
             args.shards,
             args.rss_limit_mb,
             args.max_failed_fraction,

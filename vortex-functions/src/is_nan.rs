@@ -67,6 +67,7 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
+    use vortex_expr::fill_null;
     use vortex_expr::get_item;
     use vortex_expr::lit;
     use vortex_expr::root;
@@ -74,6 +75,7 @@ mod tests {
 
     use super::IsNan;
     use crate::expr::is_nan;
+    use crate::expr::zip_expr;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -214,6 +216,21 @@ mod tests {
             let result = test_array.clone().apply(&is_nan(expr_child))?;
             assert_arrays_eq!(result, expected, &mut ctx);
         }
+        Ok(())
+    }
+
+    /// A lazy input that executes to a constant keeps the result constant, so it can be the
+    /// fill value of `fill_null`.
+    #[test]
+    fn lazy_constant_input_fills_null() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let fill = is_nan(zip_expr(lit(true), lit(1.0f64), lit(2.0f64)));
+
+        let result = BoolArray::from_iter([None::<bool>])
+            .into_array()
+            .apply(&fill_null(root(), fill))?;
+
+        assert_arrays_eq!(result, BoolArray::from_iter([false]), &mut ctx);
         Ok(())
     }
 
