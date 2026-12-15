@@ -26,6 +26,7 @@ use itertools::Itertools;
 use mimalloc::MiMalloc;
 use regex::Regex;
 use vortex::utils::aliases::hash_map::HashMap;
+use vortex_bench::Benchmark;
 use vortex_bench::Engine;
 use vortex_bench::Format;
 use vortex_bench::LogFormat;
@@ -59,8 +60,13 @@ use vortex_bench::public_bi::PBIDataset::Food;
 use vortex_bench::public_bi::PBIDataset::HashTags;
 use vortex_bench::setup_logging_and_tracing_with_format;
 use vortex_bench::statpopgen::StatPopGenBenchmark;
+use vortex_bench::tsbs::TsbsBenchmark;
+use vortex_bench::tsmbench::TsmBench;
 use vortex_bench::v3;
 use vortex_bench::westermo::WestermoBenchmark;
+
+mod file_sizes;
+mod float_mult;
 
 /// The size record name of Parquet with Snappy, beside `parquet`, which is zstd level 3. Every
 /// other writer setting is the same.
@@ -168,6 +174,36 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {
+    if let Some(name @ ("tsbs" | "tsm-bench" | "westermo")) = args.datasets.as_deref() {
+        let (suite, files, values): (Box<dyn Benchmark>, Vec<String>, usize) = match name {
+            "tsbs" => (Box::new(TsbsBenchmark::new(None)?), vec!["cpu.parquet".into()], 1_036_800_000),
+            "tsm-bench" => (
+                Box::new(TsmBench::new(None)?),
+                (0..15).map(|i| format!("d1_{i:02}.parquet")).collect(),
+                518_400_000,
+            ),
+            "westermo" => (
+                Box::new(WestermoBenchmark::new(None)?),
+                vec!["samples.parquet".into()],
+                37_480_534,
+            ),
+            _ => unreachable!(),
+        };
+        suite.generate_base_data().await?;
+        let dir = suite.data_url().to_file_path()
+            .map_err(|_| anyhow::anyhow!("expected local benchmark data"))?
+            .join(Format::Parquet.name());
+        let paths: Vec<_> = files.iter().map(|file| dir.join(file)).collect();
+        for path in &paths {
+            anyhow::ensure!(path.is_file(), "missing {}", path.display());
+        }
+        if args.prepare_data {
+            println!("Prepared {name} ({} files)", paths.len());
+            return Ok(());
+        }
+        float_mult::run(&paths, name, values)?;
+        return file_sizes::run(&paths, name).await;
+    }
     if args.gpu_decompress && !cfg!(feature = "cuda") {
         anyhow::bail!("--gpu-decompress requires building compress-bench with --features cuda");
     }

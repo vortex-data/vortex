@@ -90,6 +90,9 @@ impl ArrayPlugin for ALP {
             .map(|p| p.to_metadata(array.len(), array.dtype()))
             .transpose()?;
 
+        if matches!(array.scale(), ALPScale::Multiplier(_)) {
+            crate::FLOAT_MULT_SERIALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let (id, metadata) = match array.scale() {
             ALPScale::Exponents(exponents) => (
                 VTable::id(self),

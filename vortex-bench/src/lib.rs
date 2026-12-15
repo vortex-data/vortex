@@ -139,7 +139,10 @@ pub fn enable_unstable_encodings(session: &VortexSession) {
         .vortex_expect("unstable edition is registered");
 }
 
-pub static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+pub static SESSION: LazyLock<VortexSession> = LazyLock::new(new_bench_session);
+
+/// Construct the same benchmark session for both halves of the file comparison.
+pub fn new_bench_session() -> VortexSession {
     let session = VortexSession::default().with_tokio();
     vortex_spatial::initialize(&session);
     session
@@ -151,7 +154,7 @@ pub static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .vortex_expect("bench edition declaration is valid");
     enable_unstable_encodings(&session);
     session
-});
+}
 
 /// Enables [`UNSTABLE_BENCH`] on [`SESSION`], so it writes lists with the list layout.
 ///
