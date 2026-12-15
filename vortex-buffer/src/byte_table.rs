@@ -16,6 +16,7 @@ use fearless_simd::u8x16;
 use fearless_simd::u8x32;
 use fearless_simd::u8x64;
 use fearless_simd_macros::simd;
+use vortex_error::vortex_panic;
 
 /// Runs `$body` with `$simd` set to the best SIMD level that has fast byte lookups, and evaluates
 /// to `Some` of its result. Evaluates to `None` on CPUs without AVX2 or NEON, where the lookups
@@ -49,6 +50,23 @@ pub(crate) use dispatch_byte_lookup;
 
 /// Writes `table[index]` for each index to `output`.
 ///
+/// On return, every element of `output` is initialized. Use [`try_take_bytes`] to handle
+/// out-of-bounds indices.
+///
+/// # Panics
+///
+/// Panics if `output` and `indices` have different lengths or an index is out of bounds.
+pub fn take_bytes(table: &[u8], indices: &[u8], output: &mut [MaybeUninit<u8>]) {
+    if let Err(index) = try_take_bytes(table, indices, output) {
+        vortex_panic!(
+            "take index {index} out of bounds for length {}",
+            table.len()
+        );
+    }
+}
+
+/// Writes `table[index]` for each index to `output`, checking bounds during the lookup.
+///
 /// Tables of at most 32 bytes use SIMD byte lookups on x86 CPUs with AVX2 and on aarch64. Other
 /// tables and CPUs use a scalar loop.
 ///
@@ -62,7 +80,11 @@ pub(crate) use dispatch_byte_lookup;
 /// # Panics
 ///
 /// Panics if `output` and `indices` have different lengths.
-pub fn take_bytes(table: &[u8], indices: &[u8], output: &mut [MaybeUninit<u8>]) -> Result<(), u8> {
+pub fn try_take_bytes(
+    table: &[u8],
+    indices: &[u8],
+    output: &mut [MaybeUninit<u8>],
+) -> Result<(), u8> {
     assert_eq!(
         indices.len(),
         output.len(),
@@ -212,13 +234,14 @@ mod tests {
     use hegel::generators as gs;
 
     use super::take_bytes;
+    use super::try_take_bytes;
 
     fn take(table: &[u8], indices: &[u8]) -> Result<Vec<u8>, u8> {
         let mut output = vec![MaybeUninit::uninit(); indices.len()];
-        take_bytes(table, indices, &mut output)?;
+        try_take_bytes(table, indices, &mut output)?;
         Ok(output
             .into_iter()
-            // SAFETY: take_bytes returned `Ok(())`, so it wrote every byte.
+            // SAFETY: try_take_bytes returned `Ok(())`, so it wrote every byte.
             .map(|byte| unsafe { byte.assume_init() })
             .collect())
     }
@@ -237,7 +260,13 @@ mod tests {
     }
 
     #[test]
-    fn take_bytes_rejects_out_of_bounds_index() {
+    #[should_panic(expected = "take index 40 out of bounds for length 40")]
+    fn take_bytes_panics_before_returning_partial_output() {
+        take_bytes(&[0; 40], &[0, 40], &mut [MaybeUninit::uninit(); 2]);
+    }
+
+    #[test]
+    fn try_take_bytes_rejects_out_of_bounds_index() {
         assert_eq!(take(&[], &[0]), Err(0));
 
         let mut indices = vec![0u8; 65];

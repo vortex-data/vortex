@@ -9,7 +9,7 @@ use std::slice;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
-use vortex_buffer::take_bytes;
+use vortex_buffer::try_take_bytes;
 
 use super::FixedWidthTakeValue;
 use super::take_values_fallback;
@@ -82,9 +82,9 @@ fn take<T: FixedWidthTakeValue, I: UnsignedPType>(
             indices.len(),
         )
     };
-    take_bytes(table, indices, spare).ok()?;
+    try_take_bytes(table, indices, spare).ok()?;
 
-    // SAFETY: take_bytes returned `Ok(())`, so it initialized a byte (a valid `T`) for every index.
+    // SAFETY: try_take_bytes succeeded, so each slot holds a byte copied from a valid `T`.
     unsafe { output.set_len(indices.len()) };
     Some(output.freeze())
 }
