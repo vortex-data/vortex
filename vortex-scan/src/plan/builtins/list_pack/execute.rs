@@ -4,7 +4,6 @@
 //! Assembling lists from their offsets, validity and elements.
 
 use std::collections::VecDeque;
-use std::ops::Range;
 
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
@@ -42,6 +41,7 @@ use crate::execution::pipeline::Split;
 use crate::execution::pipeline::Turn;
 use crate::execution::pipeline::ValueCache;
 use crate::plan::PlanRef;
+use crate::plan::builtins::list_pack::element_index::spans_selection;
 use crate::plan::selection::selected;
 use crate::source::SegmentId;
 
@@ -79,32 +79,6 @@ fn element_spans(stored: &[u64], mask: &Mask) -> Vec<(u64, u64)> {
         }
     }
     spans
-}
-
-/// The element rows spanning `spans`, and which of them the spans hold. `None` when the spans
-/// hold no element.
-fn element_selection(spans: &[(u64, u64)]) -> VortexResult<Option<(Range<u64>, Mask)>> {
-    let (Some(&(start, _)), Some(&(_, end))) = (spans.first(), spans.last()) else {
-        return Ok(None);
-    };
-    let len = usize::try_from(end - start)?;
-    let mask = if spans.len() == 1 {
-        Mask::new_true(len)
-    } else {
-        Mask::from_slices(
-            len,
-            spans
-                .iter()
-                .map(|&(first, last)| {
-                    Ok((
-                        usize::try_from(first - start)?,
-                        usize::try_from(last - start)?,
-                    ))
-                })
-                .collect::<VortexResult<Vec<_>>>()?,
-        )
-    };
-    Ok(Some((start..end, mask)))
 }
 
 /// Where each selected list starts among the selected elements, and the end of the last.
@@ -217,7 +191,7 @@ impl ListSource {
         vortex_ensure!(stored.is_sorted(), "List offsets decrease");
         self.offsets = Some(selected_offsets(stored, &self.mask).freeze());
         let spans = element_spans(stored, &self.mask);
-        let Some((rows, mask)) = element_selection(&spans)? else {
+        let Some((rows, mask)) = spans_selection(&spans)? else {
             return Ok(State::Assemble(Vec::new()));
         };
         vortex_ensure!(

@@ -28,6 +28,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_mask::Mask;
 
+use super::ElementIndex;
 use super::ListPackPlan;
 use crate::execution::operators::join;
 use crate::execution::pipeline::ReadRequest;
@@ -117,6 +118,8 @@ struct Lists {
     element_segments: Vec<(u32, Range<u64>)>,
     /// The segments holding the offsets.
     offsets_segments: Range<u32>,
+    /// The plans of the elements, offsets and validity.
+    slots: [Option<PlanRef>; 3],
 }
 
 impl Lists {
@@ -136,6 +139,30 @@ impl Lists {
 
     fn is_element_segment(&self, segment: u32) -> bool {
         self.element_segments.iter().any(|(id, _)| *id == segment)
+    }
+
+    /// The same lists with an element index that anchors every `stride`-th list.
+    fn indexed(mut self, stride: usize) -> VortexResult<Self> {
+        let lists = self.offsets.len() - 1;
+        let anchored: Vec<u64> = (0..=lists as u64).step_by(stride).collect();
+        let elements: Vec<u64> = anchored
+            .iter()
+            .map(|&list| self.offsets[list as usize] - self.offsets[0])
+            .collect();
+        let element_rows = self.offsets[lists] - self.offsets[0];
+        let index = ElementIndex::try_new(anchored, elements, lists as u64, element_rows)?;
+        // SAFETY: the slots are those of the plan `try_new` checked, and the index anchors
+        // lists at their offsets.
+        self.plan = unsafe {
+            ListPackPlan::from_slots_indexed_unchecked(
+                self.plan.dtype().clone(),
+                lists as u64,
+                self.slots.iter().cloned().collect(),
+                Some(index),
+            )
+        }
+        .into_plan();
+        Ok(self)
     }
 }
 
@@ -219,9 +246,9 @@ fn lists_in(
     let plan = ListPackPlan::try_new(
         nullability,
         lengths.len() as u64,
-        elements_plan,
-        offsets_plan,
-        validity_plan,
+        elements_plan.clone(),
+        offsets_plan.clone(),
+        validity_plan.clone(),
     )?
     .into_plan();
     Ok(Lists {
@@ -230,6 +257,7 @@ fn lists_in(
         offsets,
         element_segments,
         offsets_segments,
+        slots: [Some(elements_plan), Some(offsets_plan), validity_plan],
     })
 }
 
@@ -353,6 +381,40 @@ fn lists_read_the_elements_they_select(
     assert!(exact.iter().all(|segment| elements_read.contains(segment)));
     // The offsets and validity, then at most the elements a guess did not cover.
     assert!(run.rounds.len() <= 2, "{:?}", run.rounds);
+    assert_selected(&lists.array, &mask, run.arrays)
+}
+
+/// Lists with an element index ask for their elements with their offsets, whichever lists are
+/// selected and however far apart the anchors are, and for no more than the selected lists
+/// hold when every list is anchored.
+#[rstest]
+fn indexed_lists_read_their_elements_with_their_offsets(
+    #[values(Sel::All, Sel::Contiguous, Sel::EveryOther, Sel::LastOnly)] sel: Sel,
+    #[values(1, 4, 100)] stride: usize,
+) -> VortexResult<()> {
+    let store = Store::default();
+    let lists = lists(
+        &store,
+        &Lengths::EmptyInTheMiddle.get(LISTS),
+        Nulls::Some.valid(LISTS),
+        PType::U32,
+        0,
+        |total| integers(&store, total),
+    )?
+    .indexed(stride)?;
+    let mask = sel.mask(LISTS);
+    let run = run(&store, &lists.plan, mask.clone(), true)?;
+    assert_eq!(run.rounds.len(), 1, "{:?}", run.rounds);
+    let elements_read: Vec<u32> = run
+        .segments()
+        .into_iter()
+        .filter(|&segment| lists.is_element_segment(segment))
+        .collect();
+    let exact = lists.element_segments_for(&mask);
+    assert!(exact.iter().all(|segment| elements_read.contains(segment)));
+    if stride == 1 {
+        assert_eq!(elements_read, exact);
+    }
     assert_selected(&lists.array, &mask, run.arrays)
 }
 
@@ -511,8 +573,10 @@ fn a_nested_list_finishes_without_its_read_ahead() -> VortexResult<()> {
 }
 
 /// A list of lists comes out whole whatever the lengths at either level, the lists selected,
-/// the size of the element segments, and the order the reads complete in. The inner lists read
-/// elements ahead of their offsets, and may finish without some of them.
+/// the size of the element segments, whether either level has an element index, and the order
+/// the reads complete in. Without an index the inner lists read elements ahead of their offsets
+/// and may finish without some of them. With one at both levels, everything is asked for at
+/// once.
 #[vortex_hegel::test(test_cases = 200)]
 fn nested_lists_survive_any_shape_and_read_order(tc: TestCase) {
     let outer_lengths = tc.draw(
@@ -544,6 +608,9 @@ fn nested_lists_survive_any_shape_and_read_order(tc: TestCase) {
     let element_chunk = tc.draw(gs::integers::<usize>().min_value(1).max_value(16));
     let inner_split = tc.draw(gs::integers::<usize>().max_value(inner_count));
     let outer_split = tc.draw(gs::integers::<usize>().max_value(outer_lengths.len()));
+    let stride = || gs::optional(gs::integers::<usize>().min_value(1).max_value(8));
+    let inner_stride = tc.draw(stride());
+    let outer_stride = tc.draw(stride());
 
     let store = Store::default();
     let inner = lists_in(
@@ -557,6 +624,10 @@ fn nested_lists_survive_any_shape_and_read_order(tc: TestCase) {
         |total| integers_in(&store, total, element_chunk),
     )
     .unwrap();
+    let inner = match inner_stride {
+        Some(stride) => inner.indexed(stride).unwrap(),
+        None => inner,
+    };
     // The inner lists are themselves the elements of the outer ones, in segments of their own.
     let outer = lists_in(
         &store,
@@ -569,10 +640,17 @@ fn nested_lists_survive_any_shape_and_read_order(tc: TestCase) {
         |_| Ok((inner.array.clone(), inner.plan.clone())),
     )
     .unwrap();
+    let outer = match outer_stride {
+        Some(stride) => outer.indexed(stride).unwrap(),
+        None => outer,
+    };
     let mask = Mask::from_iter(selected);
     let run = run_in_order(&store, &outer.plan, mask.clone(), |inflight| {
         tc.draw(gs::integers::<usize>().max_value(inflight.len() - 1))
     })
     .unwrap();
+    if inner_stride.is_some() && outer_stride.is_some() {
+        assert!(run.rounds.len() <= 1, "{:?}", run.rounds);
+    }
     assert_selected(&outer.array, &mask, run.arrays).unwrap();
 }

@@ -43,6 +43,7 @@ use crate::children::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::layouts::list::ListLayout;
+use crate::plan::physical::ElementIndex;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -77,7 +78,19 @@ pub struct ListLayoutStrategy {
     offsets: Arc<dyn LayoutStrategy>,
     validity: Arc<dyn LayoutStrategy>,
     fallback: Arc<dyn LayoutStrategy>,
+    anchor_elements: u64,
+    max_anchors: usize,
 }
+
+/// The element rows between the anchors of the element index a list layout records. A flat
+/// chunk of elements holds about this many rows or more, so finer anchors would name no fewer
+/// chunks.
+pub const ANCHOR_ELEMENTS: u64 = 1 << 16;
+
+/// The most anchors the element index of a list layout holds, which bounds what the index adds
+/// to the footer. A column with more elements than these anchors can space at
+/// [`ANCHOR_ELEMENTS`] spaces them twice as far apart, as often as it takes.
+pub const MAX_ANCHORS: usize = 4096;
 
 impl Default for ListLayoutStrategy {
     /// Routes every child (elements, offsets, validity) and the non-list fallback through
@@ -89,11 +102,29 @@ impl Default for ListLayoutStrategy {
             offsets: Arc::clone(&flat),
             validity: Arc::clone(&flat),
             fallback: flat,
+            anchor_elements: env_or("VORTEX_LIST_ANCHOR_ELEMENTS", ANCHOR_ELEMENTS),
+            max_anchors: env_or("VORTEX_LIST_MAX_ANCHORS", MAX_ANCHORS),
         }
     }
 }
 
+/// Experiment (experiments/list-v2): an environment override of a writer default.
+fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
 impl ListLayoutStrategy {
+    /// Anchors the element index about every `anchor_elements` element rows, and at most
+    /// `max_anchors` times. No index is written when `max_anchors` is zero.
+    pub fn with_element_index(mut self, anchor_elements: u64, max_anchors: usize) -> Self {
+        self.anchor_elements = anchor_elements.max(1);
+        self.max_anchors = max_anchors;
+        self
+    }
+
     /// Strategy for the `elements` child.
     pub fn with_elements(mut self, elements: Arc<dyn LayoutStrategy>) -> Self {
         self.elements = elements;
@@ -184,6 +215,7 @@ impl LayoutStrategy for ListLayoutStrategy {
             elements_tx,
             offsets_tx,
             validity_tx,
+            Anchors::new(self.anchor_elements, self.max_anchors),
         );
 
         // Spawn a writer per child sub-stream, concurrently.
@@ -220,14 +252,133 @@ impl LayoutStrategy for ListLayoutStrategy {
         // child writer's error, which is the cause, ahead of the transpose's.
         let (fanout, layouts) = join(fanout_fut, try_join_all(layout_futures)).await;
         let layouts = layouts?;
-        fanout?;
+        let index = fanout?;
         let mut layouts = layouts.into_iter();
         let elements_layout = layouts.next().vortex_expect("elements layout present");
         let offsets_layout = layouts.next().vortex_expect("offsets layout present");
         let validity_layout =
             is_nullable.then(|| layouts.next().vortex_expect("validity layout present"));
 
-        Ok(ListLayout::new(dtype, elements_layout, offsets_layout, validity_layout).into_layout())
+        Ok(ListLayout::new_indexed(
+            dtype,
+            elements_layout,
+            offsets_layout,
+            validity_layout,
+            index,
+        )
+        .into_layout())
+    }
+}
+
+/// The anchors of an element index, recorded as the offsets are written.
+///
+/// A list is anchored when its offset is the first to reach a multiple of the spacing, so the
+/// anchors are about one spacing of element rows apart however long the lists are. The list
+/// before it is anchored too when it holds a spacing of elements or more, so that the lists
+/// that end before a long list are not read with it. The element rows the index gives for a run
+/// of lists then start less than one spacing before the run's elements and end less than two
+/// after them.
+///
+/// Past the most anchors allowed, the spacing doubles and the anchors that the wider spacing
+/// would not have recorded are dropped.
+struct Anchors {
+    spacing: u64,
+    max: usize,
+    anchors: Vec<Anchor>,
+    /// The offset the next anchored list reaches.
+    next: u64,
+    /// The offset of list zero.
+    first: u64,
+}
+
+struct Anchor {
+    list: u64,
+    offset: u64,
+    /// The offset of the list before it, or its own if no multiple of the spacing put it here.
+    previous: u64,
+    /// The elements it holds, if it is anchored for holding many, and zero otherwise.
+    long: u64,
+}
+
+impl Anchors {
+    fn new(spacing: u64, max: usize) -> Self {
+        Self {
+            spacing,
+            max,
+            anchors: Vec::new(),
+            next: spacing,
+            first: 0,
+        }
+    }
+
+    /// Records the anchors among the lists from `first_list` on, which start at `offsets`.
+    /// `before` is the offset of the list before them.
+    fn extend(&mut self, first_list: u64, before: u64, offsets: &[u64]) {
+        if self.max == 0 {
+            return;
+        }
+        let Some(&last) = offsets.last() else {
+            return;
+        };
+        if first_list == 0 {
+            self.first = offsets[0];
+        }
+        let mut from = 0;
+        while self.next <= last {
+            let at = from + offsets[from..].partition_point(|&offset| offset < self.next);
+            let offset = offsets[at];
+            let previous = if at == 0 { before } else { offsets[at - 1] };
+            let list = first_list + at as u64;
+            if list > 0 && offset - previous >= self.spacing {
+                let long = offset - previous;
+                match self.anchors.last_mut() {
+                    Some(anchor) if anchor.list == list - 1 => anchor.long = long,
+                    _ => self.anchors.push(Anchor {
+                        list: list - 1,
+                        offset: previous,
+                        previous,
+                        long,
+                    }),
+                }
+            }
+            self.anchors.push(Anchor {
+                list,
+                offset,
+                previous,
+                long: 0,
+            });
+            from = at + 1;
+            while self.anchors.len() > self.max {
+                self.spacing *= 2;
+                let spacing = self.spacing;
+                self.anchors.retain(|anchor| {
+                    anchor.offset / spacing > anchor.previous / spacing || anchor.long >= spacing
+                });
+            }
+            self.next = (offset / self.spacing + 1) * self.spacing;
+        }
+    }
+
+    /// The index of `list_rows` lists holding `element_rows` elements.
+    fn finish(self, list_rows: u64, element_rows: u64) -> VortexResult<Option<ElementIndex>> {
+        if self.max == 0 {
+            return Ok(None);
+        }
+        // List zero is always anchored, so that a list with an index is told from one without.
+        let mut lists = vec![0];
+        let mut elements = vec![self.first.min(element_rows)];
+        for anchor in self.anchors {
+            if anchor.list > 0 {
+                lists.push(anchor.list);
+                elements.push(anchor.offset);
+            }
+        }
+        Ok(Some(ElementIndex::try_new(
+            lists,
+            elements,
+            list_rows,
+            element_rows,
+        )?))
     }
 }
 
@@ -260,9 +411,11 @@ async fn transpose_list_column(
     elements_tx: Sender<ChildChunk>,
     offsets_tx: Sender<ChildChunk>,
     validity_tx: Option<Sender<ChildChunk>>,
-) -> VortexResult<()> {
+    mut anchors: Anchors,
+) -> VortexResult<Option<ElementIndex>> {
     let mut exec_ctx = session.create_execution_ctx();
     let mut element_base: u64 = 0;
+    let mut list_rows: u64 = 0;
     let mut first = true;
     let mut chunks = futures::stream::iter([Ok(first_chunk)]).chain(stream);
     while let Some(chunk) = chunks.next().await {
@@ -279,7 +432,12 @@ async fn transpose_list_column(
         let n_elements = elements.len() as u64;
         let row_count = offsets.len().saturating_sub(1);
         let offsets = global_offsets(offsets, element_base, first, &mut exec_ctx)?;
+        // Every chunk after the first drops its first offset, which the chunk before it holds.
+        let first_list = if first { 0 } else { list_rows + 1 };
+        anchors.extend(first_list, element_base, offsets.as_slice::<u64>());
+        let offsets = offsets.into_array();
         element_base += n_elements;
+        list_rows += row_count as u64;
         first = false;
 
         if elements_tx
@@ -317,7 +475,7 @@ async fn transpose_list_column(
             }
         }
     }
-    Ok(())
+    anchors.finish(list_rows, element_base)
 }
 
 /// Canonicalize a list-dtype array into a [`ListArray`].
@@ -345,7 +503,7 @@ fn global_offsets(
     element_base: u64,
     first: bool,
     exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
+) -> VortexResult<PrimitiveArray> {
     let widened = offsets.cast(DType::Primitive(PType::U64, Nullability::NonNullable))?;
     let based = if element_base == 0 {
         widened
@@ -359,7 +517,7 @@ fn global_offsets(
         based.slice(1..based.len())?
     };
     // Materialize so the child sub-stream carries a concrete array rather than a lazy expression.
-    Ok(based.execute::<PrimitiveArray>(exec_ctx)?.into_array())
+    based.execute::<PrimitiveArray>(exec_ctx)
 }
 
 /// Matcher for `Array<List>` or `Array<ListView>`.
@@ -379,6 +537,9 @@ mod tests {
     use std::sync::LazyLock;
 
     use futures::stream;
+    use hegel::Generator;
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_aggregates::max::Max;
     use vortex_aggregates::min::Min;
@@ -416,6 +577,70 @@ mod tests {
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
     use crate::test::new_session;
     use crate::test::read_zone_stats;
+
+    /// However the lists are sized and cut into chunks, every anchor names a list and the
+    /// offset it starts at, there are no more anchors than allowed, and the element rows the
+    /// index gives for any run of lists hold the run's elements and reach less than one spacing
+    /// before them and less than two after.
+    #[vortex_hegel::test(test_cases = 200)]
+    fn anchors_bound_the_elements_of_any_lists(tc: TestCase) {
+        let short = gs::integers::<u64>().max_value(6);
+        let long = gs::integers::<u64>().min_value(20).max_value(200);
+        let lengths = tc.draw(gs::vecs(gs::one_of(vec![short.boxed(), long.boxed()])).max_size(64));
+        let base = tc.draw(gs::integers::<u64>().max_value(40));
+        let spacing = tc.draw(gs::integers::<u64>().min_value(1).max_value(32));
+        let max = tc.draw(gs::integers::<usize>().min_value(1).max_value(12));
+        let mut offsets = vec![base];
+        for length in &lengths {
+            offsets.push(offsets[offsets.len() - 1] + length);
+        }
+        let element_rows = offsets[lengths.len()];
+
+        // The writer sees the offsets a chunk at a time: the first chunk whole, and every later
+        // one without its first offset.
+        let mut anchors = Anchors::new(spacing, max);
+        let mut list = 0;
+        while list < lengths.len() || list == 0 {
+            let chunk = tc.draw(
+                gs::integers::<usize>()
+                    .min_value(usize::from(list < lengths.len()))
+                    .max_value(lengths.len() - list),
+            );
+            if list == 0 {
+                anchors.extend(0, 0, &offsets[..=chunk]);
+            } else {
+                anchors.extend(list as u64 + 1, offsets[list], &offsets[list + 1..=list + chunk]);
+            }
+            list += chunk;
+            if lengths.is_empty() {
+                break;
+            }
+        }
+        let spacing = anchors.spacing;
+        let index = anchors
+            .finish(lengths.len() as u64, element_rows)
+            .unwrap()
+            .unwrap();
+
+        assert!(index.lists().len() <= max + 1, "{index:?}");
+        for (&list, &element) in index.lists().iter().zip(index.elements()) {
+            assert_eq!(element, offsets[usize::try_from(list).unwrap()], "{index:?}");
+        }
+        for start in 0..lengths.len() {
+            for end in start + 1..=lengths.len() {
+                let range = index.element_range(start as u64..end as u64, element_rows);
+                let (first, last) = (offsets[start], offsets[end]);
+                assert!(
+                    range.start <= first && first - range.start < spacing.max(base + 1),
+                    "{start}..{end} @ {spacing}: {range:?} {index:?}"
+                );
+                assert!(
+                    last <= range.end && range.end - last < 2 * spacing,
+                    "{start}..{end} @ {spacing}: {range:?} {index:?}"
+                );
+            }
+        }
+    }
 
     fn layout_test_session() -> VortexSession {
         VortexSession::empty()

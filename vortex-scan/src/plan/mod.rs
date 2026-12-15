@@ -36,6 +36,7 @@ pub use builtins::Filter;
 pub use builtins::FilterData;
 pub use builtins::FilterPlan;
 pub use builtins::ListPack;
+pub use builtins::ElementIndex;
 pub use builtins::ListPackData;
 pub use builtins::ListPackPlan;
 pub use builtins::Pack;

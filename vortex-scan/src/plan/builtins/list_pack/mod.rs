@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+mod element_index;
 pub(crate) mod execute;
 pub(crate) mod lengths;
 
@@ -17,6 +18,7 @@ use vortex_error::vortex_err;
 use vortex_mask::Mask;
 use vortex_session::registry::CachedId;
 
+pub use self::element_index::ElementIndex;
 use self::execute::ListSource;
 use crate::execution::operators::UNBOUNDED;
 use crate::plan::pipeline::Chain;
@@ -41,8 +43,11 @@ const VALIDITY: usize = 2;
 pub struct ListPack;
 
 /// Operator-specific list assembly data.
-#[derive(Clone, Debug)]
-pub struct ListPackData;
+#[derive(Clone, Debug, Default)]
+pub struct ListPackData {
+    /// Which element rows hold which lists, when the storage format records it.
+    index: Option<ElementIndex>,
+}
 
 /// A plan that assembles a list from its children.
 pub type ListPackPlan = Plan<ListPack>;
@@ -62,9 +67,36 @@ impl ListPackPlan {
             dtype,
             row_count,
             slots,
-            data: ListPackData,
+            data: ListPackData::default(),
         }
         .into_typed()
+    }
+
+    /// [`Self::from_slots_unchecked`], with an index of the element rows that hold the lists.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::from_slots_unchecked`]. `index` must anchor lists of this plan at the
+    /// element rows their stored offsets give.
+    pub unsafe fn from_slots_indexed_unchecked(
+        dtype: DType,
+        row_count: u64,
+        slots: PlanSlots,
+        index: Option<ElementIndex>,
+    ) -> Self {
+        PlanParts {
+            vtable: ListPack,
+            dtype,
+            row_count,
+            slots,
+            data: ListPackData { index },
+        }
+        .into_typed()
+    }
+
+    /// The index of the element rows that hold the lists, when the storage format records one.
+    pub fn element_index(&self) -> Option<&ElementIndex> {
+        self.data().index.as_ref()
     }
 
     /// Creates a list assembly from `elements` and `offsets`.
@@ -163,15 +195,22 @@ impl PlanVTable for ListPack {
             chains.push(chain);
         }
         let elements = plan.elements()?;
-        // The element segments the lists are guessed to need are asked for with the offsets, a
-        // round before the offsets can say which they are, and are registered like any segment
-        // the chain reads, so that a filter prefetches them and a nested list reads ahead too.
-        let ahead = match guess_elements(&list_rows, &mask, plan.row_count(), elements.row_count())
-        {
-            Some(guess) => {
-                let len = usize::try_from(guess.end - guess.start)?;
-                Scan::segments(compiler.session(), &elements, guess, &Mask::new_true(len))?
-            }
+        // The element segments the lists need are asked for with the offsets, a round before the
+        // offsets can say which they are, and are registered like any segment the chain reads,
+        // so that a filter prefetches them and a nested list reads ahead too. An index names
+        // rows that hold all of them; without one they are guessed from the average list.
+        let element_rows = elements.row_count();
+        let ahead = match plan.element_index().and_then(thinned) {
+            Some(index) => index.element_selection(&list_rows, &mask, element_rows)?,
+            None => guess_elements(&list_rows, &mask, plan.row_count(), element_rows)
+                .map(|guess| -> VortexResult<_> {
+                    let len = usize::try_from(guess.end - guess.start)?;
+                    Ok((guess, Mask::new_true(len)))
+                })
+                .transpose()?,
+        };
+        let ahead = match ahead {
+            Some((rows, mask)) => Scan::segments(compiler.session(), &elements, rows, &mask)?,
             None => Vec::new(),
         };
         for &segment in &ahead {
@@ -187,6 +226,17 @@ impl PlanVTable for ListPack {
             ahead,
         );
         Ok(Some(compiler.join_with(chains, |_| UNBOUNDED, source)))
+    }
+}
+
+/// The index a scan uses.
+///
+/// Experiment (experiments/list-v2): `VORTEX_LIST_INDEX=off` ignores the index and
+/// `VORTEX_LIST_INDEX=<n>` keeps every `n`-th anchor of it.
+fn thinned(index: &ElementIndex) -> Option<Cow<'_, ElementIndex>> {
+    match std::env::var("VORTEX_LIST_INDEX") {
+        Ok(stride) => Some(Cow::Owned(index.thinned(stride.parse().ok()?))),
+        Err(_) => Some(Cow::Borrowed(index)),
     }
 }
 

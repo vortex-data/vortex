@@ -34,6 +34,7 @@ use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
 use crate::lowering::slots_from_layout;
+use crate::plan::physical::ElementIndex;
 use crate::plan::physical::ListPackPlan;
 use crate::plan::physical::PlanRef;
 use crate::segments::SegmentSource;
@@ -58,11 +59,17 @@ pub use List as ListLayoutEncoding;
 #[derive(Clone, Debug)]
 pub struct ListData {
     offsets_ptype: PType,
+    /// Which element rows hold which lists. A reader that ignores it reads the same lists.
+    index: Option<ElementIndex>,
 }
 
 impl std::fmt::Display for ListData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "offsets: {}", self.offsets_ptype)
+        write!(f, "offsets: {}", self.offsets_ptype)?;
+        if let Some(index) = &self.index {
+            write!(f, ", index: {} anchors", index.lists().len())?;
+        }
+        Ok(())
     }
 }
 
@@ -138,12 +145,14 @@ impl VTable for List {
     fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
         // SAFETY: List layout construction validates its element, offsets, and optional validity
         // child shapes. Its slots are `[elements, offsets, validity]`, which are the ListPack
-        // slots.
+        // slots. The index was written from the offsets, and was checked against the row counts
+        // when it was read.
         let plan = unsafe {
-            ListPackPlan::from_slots_unchecked(
+            ListPackPlan::from_slots_indexed_unchecked(
                 layout.dtype().clone(),
                 layout.row_count(),
                 slots_from_layout(&layout.to_layout()),
+                layout.index.clone(),
             )
         };
         Ok(plan.into_plan())
@@ -158,6 +167,18 @@ impl Layout<List> {
         offsets: LayoutRef,
         validity: Option<LayoutRef>,
     ) -> Self {
+        Self::new_indexed(dtype, elements, offsets, validity, None)
+    }
+
+    /// Construct a list layout from its children and an index of the element rows that hold its
+    /// lists, which must anchor lists at the element rows `offsets` gives.
+    pub fn new_indexed(
+        dtype: DType,
+        elements: LayoutRef,
+        offsets: LayoutRef,
+        validity: Option<LayoutRef>,
+        index: Option<ElementIndex>,
+    ) -> Self {
         let row_count = offsets.row_count().saturating_sub(1);
         let offsets_ptype = offsets.dtype().as_ptype();
         let mut children = vec![elements, offsets];
@@ -169,7 +190,10 @@ impl Layout<List> {
             row_count,
             Vec::new(),
             OwnedLayoutChildren::layout_children(children),
-            ListData { offsets_ptype },
+            ListData {
+                offsets_ptype,
+                index,
+            },
         )
         .into_typed()
     }
@@ -194,6 +218,11 @@ impl Layout<List> {
     /// Returns the integer ptype used by offsets.
     pub fn offsets_ptype(&self) -> PType {
         self.offsets_ptype
+    }
+
+    /// Returns the index of the element rows that hold the lists, when the file records one.
+    pub fn element_index(&self) -> Option<&ElementIndex> {
+        self.index.as_ref()
     }
 
     /// Returns the list element dtype.
