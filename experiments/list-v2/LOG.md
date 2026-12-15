@@ -1704,11 +1704,32 @@ non-key columns in a one-element `list<struct>`, the 22 TPC-H queries with an un
 to V1 in CI because V2 could not read list layouts. SF 10, generated with this branch's writer
 (2.0 GB of Vortex), DataFusion, 5 iterations (`e34-*`):
 
-| Storage | V2 list to V1 list (geomean of 22; min, median) | Behind V1                    |
-| ------- | ----------------------------------------------- | ---------------------------- |
-| NVMe    | 0.90, 0.90                                      | q22 only (1.03, 1.09; 38 ms) |
+| Engine, storage  | V2 list to V1 list (geomean of 22; min, median) | Behind V1 by 5% or more                   |
+| ---------------- | ----------------------------------------------- | ----------------------------------------- |
+| DataFusion, NVMe | 0.90, 0.90                                      | q22 (1.03, 1.09; 38 ms)                   |
+| DataFusion, S3   | 1.03, 1.04 (two pooled rounds)                  | 13 of 22; q12 1.32, q13 1.35              |
+| DuckDB, NVMe     | 0.92, 0.92                                      | q22 (1.06, 1.05; 55 ms)                   |
 
-Row counts and hashes of all 22 queries are equal between V1 and V2.
+Row counts and hashes of all 22 queries are equal between V1 and V2 on DataFusion. DuckDB on
+the V2 scan is the first run of list layouts through a second engine's driver; it needed no
+change.
+
+On S3 the suite depends on E32: with slots that carry one 65,536-row chunk each
+(`VORTEX_SCAN_SLOT_VALUES=200000`) q01, q03 and q12 take 2.5-3.1x V1's time, and with E32's
+sharing 0.9-1.2x. What is left is request size again, this time with the connections idle
+(GET trace of q13, `/data/logs/trace/e34-q13-*.tsv`):
+
+| Scan | GETs a run | Read   | Median GET | Largest GETs      | Run                                    |
+| ---- | ---------- | ------ | ---------- | ----------------- | -------------------------------------- |
+| V1   | 127        | 342 MB | 1.18 MB    | 9 MB at p90       | 290 ms                                 |
+| V2   | 88         | 331 MB | 0.40 MB    | 16.6 MB at p90    | 400 ms: footer, then the slowest GET   |
+
+V2 asks for a whole 170 MB file of `orders` in the same instant, which the coalescer turns
+into twelve requests of 10-17 MB that take 150-280 ms each; V1's requests arrive piecemeal
+and stay mid-sized. It is E26's observation about PolarSignals q01 and q08, and the mirror
+image of `structs` in E32, where the connections were all busy and V2's requests were too
+small. In both, V2 states its reads earlier and more completely than V1 does and the stock
+coalescer turns that into the wrong request size. The read driver's, as E32 says.
 
 ### Correctness on the E32 tree
 
