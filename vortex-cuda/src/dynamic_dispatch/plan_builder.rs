@@ -120,8 +120,10 @@ fn is_dyn_dispatch_compatible(array: &ArrayRef) -> bool {
     }
     if id == Dict.id() {
         let arr = array.as_::<Dict>();
-        // Sparse patch values can retain a nullable dtype after removing every null.
-        // Keep the standalone path when codes might still contain nulls.
+        // The fused gather checks bounds, not code validity. A null code can hold an
+        // in-bounds index, so leave possible nulls to the standalone decoder, which
+        // combines code and value validity via `Validity::take`. Sparse patch codes
+        // can retain a nullable dtype even when all codes are valid.
         let codes = arr.codes();
         if codes.dtype().is_nullable() && !codes.validity().is_ok_and(|v| v.definitely_no_nulls()) {
             return false;
