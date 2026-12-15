@@ -17,6 +17,8 @@ use vortex_array::arrays::Constant;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
+use vortex_compressor::scheme::AncestorExclusion;
+use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::DeferredEstimate;
 use vortex_compressor::scheme::EstimateVerdict;
@@ -30,6 +32,8 @@ use crate::ArrayAndStats;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
+use crate::SchemeExt;
+use crate::schemes::float::NullDominatedSparseScheme;
 use crate::schemes::patches::KeptPatches;
 
 /// ALPRD (ALP with Real Double) encoding variant.
@@ -105,6 +109,50 @@ impl Scheme for ALPRDScheme {
             })
         })
         .with_validity(validity))
+    }
+}
+
+/// CUDA can fuse dense ALP-RD, but decoding sparse patch values needs a separate
+/// pass over both bit-packed children and any ALP-RD exceptions before scatter.
+#[derive(Debug)]
+pub(crate) struct CudaALPRDScheme;
+
+impl Scheme for CudaALPRDScheme {
+    fn scheme_name(&self) -> &'static str {
+        ALPRDScheme.scheme_name()
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        ALPRDScheme.matches(canonical)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        ALPRDScheme.produced_encodings()
+    }
+
+    fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
+        vec![AncestorExclusion::direct_parent(
+            NullDominatedSparseScheme.id(),
+            ChildSelection::One(0),
+        )]
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        ALPRDScheme.expected_compression_ratio(data, ctx, exec_ctx)
+    }
+
+    fn encode(
+        &self,
+        data: &ArrayAndStats,
+        ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        ALPRDScheme.encode(data, ctx, exec_ctx)
     }
 }
 
