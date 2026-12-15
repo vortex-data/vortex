@@ -93,7 +93,8 @@ pub(super) fn slice_constant_code(
         let values = array.values().slice(code..code + 1)?;
         let codes = ConstantArray::new(Scalar::zero_value(array.codes().dtype()), len);
         Ok(Some(
-            DictArray::new(codes.into_array(), values).into_array(),
+            // SAFETY: the only code, 0, indexes the single value.
+            unsafe { DictArray::new_unchecked(codes.into_array(), values) }.into_array(),
         ))
     } else {
         Ok(Some(

@@ -68,7 +68,8 @@ impl ArrayReduceRule<Chunked> for ChunkedDictValuesPullUpRule {
         }
 
         let codes = ChunkedArray::try_new(code_chunks, codes_dtype.clone())?.into_array();
-        let dict = DictArray::try_new(codes, values.clone())?;
+        // SAFETY: every chunk of `codes` is the codes of a valid dictionary over `values`.
+        let dict = unsafe { DictArray::new_unchecked(codes, values.clone()) };
         let dict = if all_values_referenced {
             unsafe { dict.set_all_values_referenced(true) }
         } else {

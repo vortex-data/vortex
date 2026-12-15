@@ -99,10 +99,10 @@ impl ArbitraryDictArray {
             _ => unreachable!(),
         };
 
-        Ok(ArbitraryDictArray(
-            DictArray::try_new(codes, values)
-                .vortex_expect("DictArray creation should succeed in arbitrary impl"),
-        ))
+        // SAFETY: `random_codes` draws every code from `0..values_len`.
+        Ok(ArbitraryDictArray(unsafe {
+            DictArray::new_unchecked(codes, values)
+        }))
     }
 }
 
