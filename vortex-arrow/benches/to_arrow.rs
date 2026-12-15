@@ -77,6 +77,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     vortex_decimal_byte_parts::initialize(&session);
     vortex_fsst::initialize(&session);
     vortex_onpair::initialize(&session);
+    vortex_sparse::initialize(&session);
     session.arrays().register(Zstd);
 
     // The Arrow session is otherwise created on its first use, which would be inside the first
