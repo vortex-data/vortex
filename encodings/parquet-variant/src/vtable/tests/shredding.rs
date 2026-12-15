@@ -7,6 +7,9 @@ use std::sync::atomic::Ordering;
 
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::StringArray;
+use parquet_variant::VariantBuilderExt;
+use parquet_variant::VariantDecimal4;
+use parquet_variant_compute::VariantArrayBuilder;
 use parquet_variant_compute::json_to_variant;
 use rstest::rstest;
 use vortex_array::ArrayRef;
@@ -14,6 +17,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::all_non_distinct::variant_scalars_equal;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::StructArray as VxStruct;
@@ -115,6 +119,42 @@ async fn assert_variant_rows(file: &VortexFile, expected: &ArrayRef) -> VortexRe
         );
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn inferred_integer_preserves_decimal_boolean_reads() -> VortexResult<()> {
+    let session = file_session()?;
+    let mut rows = VariantArrayBuilder::new(2);
+    rows.new_object().with_field("n", 1_i64).finish();
+    rows.new_object()
+        .with_field("n", VariantDecimal4::try_new(4, 0)?)
+        .finish();
+    let raw = ParquetVariant::from_arrow_variant(&rows.build(), &session.arrow())?;
+    let query = variant_get(
+        root(),
+        VariantPath::field("n"),
+        Some(DType::Bool(Nullability::Nullable)),
+    );
+    let mut ctx = session.create_execution_ctx();
+    let expected = raw.clone().apply(&query)?.execute::<ArrayRef>(&mut ctx)?;
+    assert_arrays_eq!(
+        expected.clone(),
+        BoolArray::from_iter([Some(true), None]),
+        &mut ctx
+    );
+
+    let builder = WriteStrategyBuilder::from_session(&session)
+        .with_variant_shredding(InferredShredding::default().with_max_sampled_rows(1));
+    let file = write_file(&session, &raw, builder).await?;
+    assert_eq!(shredded_fields(&file, file.footer().layout()).await?, ["n"]);
+    let scanned = file
+        .scan()?
+        .with_projection(query.bind(file.dtype())?)
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(scanned, expected, &mut ctx);
+    assert_variant_rows(&file, &raw).await
 }
 
 #[tokio::test]

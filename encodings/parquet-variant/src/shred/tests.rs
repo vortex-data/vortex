@@ -9,7 +9,10 @@ use arrow_array::StringArray;
 use arrow_schema::DataType;
 use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
 use parquet_variant::Variant as PqVariant;
+use parquet_variant::VariantBuilderExt;
 use parquet_variant::VariantDecimal4;
+use parquet_variant::VariantDecimal8;
+use parquet_variant::VariantDecimal16;
 use parquet_variant::VariantMetadata;
 use parquet_variant_compute::VariantArray as ArrowVariantArray;
 use parquet_variant_compute::VariantArrayBuilder;
@@ -21,6 +24,7 @@ use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Variant;
@@ -337,13 +341,12 @@ fn scalar_shredding_matches_arrow(
     #[case] dtype: DType,
     #[case] arrow_type: DataType,
 ) -> VortexResult<()> {
-    let mut builder = VariantArrayBuilder::new(12);
+    let mut builder = VariantArrayBuilder::new(11);
     for value in [
         PqVariant::Int8(-2),
         PqVariant::Int64(3),
         PqVariant::Int16(128),
         PqVariant::Int64(1_i64 << 40),
-        PqVariant::Decimal4(VariantDecimal4::try_new(4, 0)?),
         PqVariant::Decimal4(VariantDecimal4::try_new(45, 1)?),
         PqVariant::Float(1.5),
         PqVariant::Double(2.5),
@@ -355,6 +358,66 @@ fn scalar_shredding_matches_arrow(
     }
     builder.append_null();
     assert_shredding_matches_arrow(&builder.build(), dtype, &arrow_type)
+}
+
+#[test]
+fn integer_shredding_preserves_decimals_at_root_and_in_lists() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let integer = DType::Primitive(PType::I64, Nullability::Nullable);
+    let decimals = [
+        PqVariant::Decimal4(VariantDecimal4::try_new(4, 0)?),
+        PqVariant::Decimal8(VariantDecimal8::try_new(5, 0)?),
+        PqVariant::Decimal16(VariantDecimal16::try_new(6, 0)?),
+    ];
+    let mut rows = VariantArrayBuilder::new(4);
+    let mut lists = VariantArrayBuilder::new(2);
+    lists.new_list().with_value(1_i64).finish();
+    let mut items = lists.new_list();
+    rows.append_variant(PqVariant::Int64(1));
+    for decimal in decimals {
+        items.append_value(decimal.clone());
+        rows.append_variant(decimal);
+    }
+    items.finish();
+    for (input, target) in [
+        (rows.build(), integer.clone()),
+        (lists.build(), list(integer)),
+    ] {
+        let raw = ParquetVariant::from_arrow_variant(&input, &SESSION.arrow())?;
+        let shredded = shred_into(raw.clone(), target)?;
+        assert_arrays_eq!(shred_into(shredded, raw.dtype().clone())?, raw, &mut ctx);
+    }
+    Ok(())
+}
+
+#[test]
+fn decimal_fallback_keeps_integer_siblings_and_existing_residuals() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut rows = VariantArrayBuilder::new(3);
+    rows.new_object()
+        .with_field("n", 3_i8)
+        .with_field("other", 1_i8)
+        .finish();
+    rows.new_object()
+        .with_field("n", VariantDecimal4::try_new(4, 0)?)
+        .with_field("other", 2_i8)
+        .finish();
+    rows.new_object()
+        .with_field("n", "text")
+        .with_field("other", 3_i8)
+        .finish();
+    let raw = ParquetVariant::from_arrow_variant(&rows.build(), &SESSION.arrow())?;
+    let integer = DType::Primitive(PType::I8, Nullability::Nullable);
+    let target = object(&[("n", integer.clone()), ("other", integer)]);
+    let shredded = shred_into(raw.clone(), target)?;
+    assert_arrays_eq!(
+        typed_field(&shredded, "n")?,
+        PrimitiveArray::from_option_iter([Some(3_i8), None, None]),
+        &mut ctx
+    );
+    assert!(typed_field(&shredded, "other")?.all_valid(&mut ctx)?);
+    assert_arrays_eq!(shred_into(shredded, raw.dtype().clone())?, raw, &mut ctx);
+    Ok(())
 }
 
 #[test]

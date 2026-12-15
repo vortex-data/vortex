@@ -9,11 +9,12 @@
 //!
 //! A schema can specify strings, booleans, signed integers and floats at the root or nested
 //! in structs and lists. Arrow's shredder keeps values that do not fit in the residual binary
-//! column. It accepts fitting signed integers and scale-zero decimals in integer columns, so
-//! an untyped read can return a different numeric type.
+//! column. Fitting signed integers may change width on an untyped read. Decimals stay in
+//! the residual because converting them to integers can change typed reads as well.
 //!
 //! [`InferredShredding`] chooses a schema from a sample.
 
+mod decimal;
 mod infer;
 mod metadata;
 mod object;
@@ -25,6 +26,7 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Fields;
+use decimal::preserve_decimals;
 pub use infer::InferredShredding;
 pub(crate) use metadata::prepare_unshredding;
 use object::try_reshred_object;
@@ -93,7 +95,7 @@ fn rewrite(
         rows = unshred_variant(&rows)?;
     }
     if let Some(target) = target {
-        rows = shred_variant(&rows, target)?;
+        rows = preserve_decimals(&rows, shred_variant(&rows, target)?)?;
     }
     ParquetVariant::from_arrow_variant_with_nullability(
         &rows,
