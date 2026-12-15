@@ -23,8 +23,7 @@ use crate::Encoded;
 use crate::EncodedChildren;
 use crate::Scheme;
 
-// Decoding another array for a small set of exceptions costs more than the bytes saved.
-// Repeated exceptions still benefit from a single constant value.
+/// Smallest nonconstant patch values worth compressing.
 const MIN_PATCH_VALUE_BYTES: u64 = 16 * 1024;
 
 fn is_constant(values: &ArrayRef, ctx: &mut ExecutionCtx) -> bool {
@@ -37,7 +36,6 @@ fn is_constant(values: &ArrayRef, ctx: &mut ExecutionCtx) -> bool {
 
 /// Compresses the given patches by downscaling integers and checking for constant values.
 pub fn compress_patches(patches: Patches, ctx: &mut ExecutionCtx) -> VortexResult<Patches> {
-    // Downscale the patch indices.
     let indices = patches
         .indices()
         .clone()
@@ -45,7 +43,6 @@ pub fn compress_patches(patches: Patches, ctx: &mut ExecutionCtx) -> VortexResul
         .narrow(ctx)?
         .into_array();
 
-    // Check if the values are constant.
     let values = patches.values();
     let values = if is_constant(values, ctx) {
         ConstantArray::new(values.execute_scalar(0, ctx)?, values.len()).into_array()
@@ -93,11 +90,6 @@ impl PatchChildren {
 }
 
 /// Patches a scheme stores with its encoding.
-///
-/// Patches inside the encoding hold the few values it cannot represent, so they are kept as they
-/// are. Large or constant [`Patched`] value arrays cascade like any other child. Their
-/// positions, at most two bytes each, are kept: every lookup searches them, which needs them
-/// decoded.
 pub(crate) enum KeptPatches {
     /// The encoding has no patches.
     None,
@@ -112,9 +104,7 @@ pub(crate) enum KeptPatches {
         /// The offset of the patches into their first chunk.
         offset_within_chunk: Option<usize>,
     },
-    /// Patches in a [`Patched`] array that wraps the encoding, which schemes select when the
-    /// session's editions allow the Patched IDs. The array holds a placeholder for the encoding
-    /// until it is built.
+    /// Patches in a [`Patched`] array around a placeholder for the encoding.
     Patched {
         array: ArrayRef,
         compress_values: bool,
@@ -122,14 +112,8 @@ pub(crate) enum KeptPatches {
 }
 
 impl KeptPatches {
-    /// Returns the arrays of `patches` as children of `scheme`, numbered from `index`.
-    ///
-    /// The patches go in a [`Patched`] array around the encoding when `patched` is set, and inside
-    /// the encoding otherwise. `array` is the input that `patches` patch.
-    ///
-    /// A [`Patched`] array registers its values at `index`, and keeps its
-    /// positions at `index + 1` and chunk offsets at `index + 2`. Patches inside the encoding are
-    /// kept, as [`interior`](Self::interior) describes.
+    /// Registers the arrays of `patches` as children of `scheme` from `index`, in a [`Patched`]
+    /// array when `patched` is set and inside the encoding otherwise.
     ///
     /// # Errors
     ///
@@ -172,11 +156,8 @@ impl KeptPatches {
         Ok((patches, PatchChildren::keep(keep)))
     }
 
-    /// Returns the arrays of `patches` as kept children of `scheme`, numbered from `index`, to be
-    /// stored inside the encoding even when its scheme produces [`Patched`] arrays.
-    ///
-    /// This is for patches of one of the encoding's children, such as ALP-RD's left parts, which a
-    /// [`Patched`] array around the encoding cannot hold.
+    /// Registers the arrays of `patches` as kept children of `scheme` from `index`, stored inside
+    /// the encoding.
     ///
     /// # Errors
     ///
@@ -214,13 +195,12 @@ impl KeptPatches {
         Ok((patches, keep))
     }
 
-    /// Builds the encoding with `build`, which receives the patches to store inside it, then wraps
-    /// it in its [`Patched`] array, if it has one.
+    /// Builds the encoding with `build` and wraps it in its [`Patched`] array, if any.
     ///
     /// # Errors
     ///
-    /// Returns an error if a patch child is missing, `build` fails, or the encoding it builds does
-    /// not match the placeholder in the [`Patched`] array.
+    /// Returns an error if a patch child is missing, `build` fails, or the built encoding does not
+    /// match the placeholder.
     pub(crate) fn build(
         self,
         children: &mut EncodedChildren,
@@ -241,7 +221,7 @@ impl KeptPatches {
                 } else {
                     None
                 };
-                // SAFETY: these are the parts of valid patches, with their arrays kept unchanged.
+                // SAFETY: the parts of valid patches, unchanged.
                 let patches = unsafe {
                     Patches::new_unchecked(
                         array_len,
@@ -272,18 +252,14 @@ impl KeptPatches {
                     patch_values,
                 }
                 .into_slots();
-                // SAFETY: the encoding replaces the placeholder, its input, which it matches except
-                // where the patches override it, so the patched values are unchanged; the array
-                // has no statistics yet. The compressed values are the same as the slot they
-                // replace, and the positions were kept as they were.
+                // SAFETY: each new slot holds the same values as the one it replaces.
                 unsafe { array.with_slots(slots) }
             }
         }
     }
 }
 
-/// Encodes `fill`, `len` times, with `patches` replacing some rows, as a [`Patched`] array around a
-/// constant: the `Patched` form of a Sparse array.
+/// Encodes `len` rows of `fill` with `patches` as a [`Patched`] array around a constant.
 ///
 /// # Errors
 ///
@@ -314,8 +290,7 @@ pub(crate) fn encode_patched_constant(
             patch_values,
         }
         .into_slots();
-        // SAFETY: the compressed children hold the same values as the slots they replace, and the
-        // array has no statistics yet.
+        // SAFETY: each new slot holds the same values as the one it replaces.
         unsafe { patched.into_array().with_slots(slots) }
     }))
 }
