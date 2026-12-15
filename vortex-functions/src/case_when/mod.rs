@@ -20,6 +20,7 @@ use std::slice;
 use std::sync::Arc;
 
 use prost::Message;
+use vortex_array::AnyColumnar;
 use vortex_array::ArrayDataRef;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -33,12 +34,14 @@ use vortex_array::dtype::DType;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::proto::expr as pb;
+use vortex_array::require_input;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ReduceNode;
+use vortex_array::scalar_fn::ScalarFnExecutionResult;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::ScalarFnVTable;
@@ -293,6 +296,26 @@ impl ScalarFnVTable for CaseWhen {
 
         // `remaining` now selects the rows that no branch matched.
         merge_case_branches(&branches, &remaining, &else_value, &output_dtype, ctx)
+    }
+
+    fn execute_step(
+        &self,
+        options: &Self::Options,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ScalarFnExecutionResult> {
+        let num_pairs = options.num_when_then_pairs as usize;
+        for i in 0..num_pairs {
+            require_input!(args, i * 2 => AnyColumnar);
+            if !args.input_matches(i * 2, |cond| {
+                cond.as_constant()
+                    .is_some_and(|s| s.as_bool().value() != Some(true))
+            })? {
+                break;
+            }
+        }
+        self.execute(options, args, ctx)
+            .map(ScalarFnExecutionResult::done)
     }
 
     fn simplify<T: ReduceNode>(

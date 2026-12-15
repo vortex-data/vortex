@@ -41,6 +41,7 @@ use crate::dtype::PType;
 use crate::dtype::StructFields;
 use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
+use crate::require_input;
 use crate::scalar::StructCastMode;
 use crate::scalar::visit_struct_cast_fields;
 use crate::scalar_fn::Arity;
@@ -48,6 +49,7 @@ use crate::scalar_fn::ChildName;
 use crate::scalar_fn::ExecutionArgs;
 use crate::scalar_fn::ReduceNode;
 use crate::scalar_fn::ReduceNodeValidity;
+use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
@@ -270,6 +272,17 @@ impl ScalarFnVTable for Cast {
                     .cast(target_dtype.clone()),
             },
         }
+    }
+
+    fn execute_step(
+        &self,
+        target_dtype: &DType,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ScalarFnExecutionResult> {
+        require_input!(args, 0 => AnyColumnar);
+        self.execute(target_dtype, args, ctx)
+            .map(ScalarFnExecutionResult::done)
     }
 
     fn reduce<T: ReduceNode>(&self, target_dtype: &DType, node: &T) -> VortexResult<Option<T>> {

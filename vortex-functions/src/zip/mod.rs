@@ -22,6 +22,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 pub use kernel::*;
+use vortex_array::AnyColumnar;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -48,11 +49,13 @@ use vortex_array::dtype::StructFields;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
+use vortex_array::require_input;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ReduceNode;
+use vortex_array::scalar_fn::ScalarFnExecutionResult;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
@@ -225,6 +228,17 @@ impl ScalarFnVTable for Zip {
             unreachable!("trivial masks returned above");
         };
         zip_impl(&if_true, &if_false, &mask, ctx)
+    }
+
+    fn execute_step(
+        &self,
+        options: &Self::Options,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ScalarFnExecutionResult> {
+        require_input!(args, 2 => AnyColumnar);
+        self.execute(options, args, ctx)
+            .map(ScalarFnExecutionResult::done)
     }
 
     fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
@@ -529,6 +543,27 @@ mod tests {
         assert_arrays_eq!(zipped, expected, &mut ctx);
         assert_eq!(zipped.execute_scalar(0, &mut ctx)?, Scalar::from(1u32));
         assert_eq!(zipped.execute_scalar(1, &mut ctx)?, Scalar::from(2u32));
+
+        let mut probe = zipped.repeated_probe();
+        assert_eq!(probe.execute_scalar(0, &mut ctx)?, Scalar::from(1u32));
+        assert_eq!(probe.execute_scalar(1, &mut ctx)?, Scalar::from(2u32));
+
+        // Mixed mask: each row only probes the branch it selects, widening nullability to match.
+        let mixed_mask = BoolArray::from_iter([Some(true), Some(false)]).into_array();
+        let left = buffer![10u32, 20]
+            .into_array()
+            .numeric(buffer![2u32, 0].into_array(), NumericOperator::Div)?;
+        let right = PrimitiveArray::from_option_iter([None, Some(7u32)]).into_array();
+        let mixed = mixed_mask.zip(left, right)?;
+        let mut mixed_probe = mixed.repeated_probe();
+        assert_eq!(
+            mixed_probe.execute_scalar(0, &mut ctx)?,
+            Scalar::from(Some(5u32))
+        );
+        assert_eq!(
+            mixed_probe.execute_scalar(1, &mut ctx)?,
+            Scalar::from(Some(7u32))
+        );
         Ok(())
     }
 

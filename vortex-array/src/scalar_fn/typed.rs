@@ -207,7 +207,7 @@ impl<V: ScalarFnVTable> DynScalarFn for TypedScalarFnInstance<V> {
                 );
                 // Requesting an input that already matches would loop without progress.
                 vortex_ensure!(
-                    !done(&args.get(*idx)?),
+                    !args.input_matches(*idx, *done)?,
                     "Scalar function {} requested execution of input {idx}, which is already done",
                     self.vtable.id(),
                 );
