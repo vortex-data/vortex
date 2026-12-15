@@ -11,6 +11,7 @@ use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
@@ -164,7 +165,7 @@ pub fn deserialize_null_views() -> VortexResult<()> {
 /// The views buffer alignment comes from untrusted wire metadata and must be checked before the
 /// buffer is reinterpreted as [`BinaryView`]s.
 #[test]
-pub fn deserialize_rejects_underaligned_views() {
+pub fn deserialize_rejects_underaligned_views() -> VortexResult<()> {
     let views = Buffer::<BinaryView>::copy_from([BinaryView::new_inlined(b"abc")]);
     let mut bytes = ByteBufferMut::with_capacity_aligned(17, Alignment::of::<BinaryView>());
     bytes.push(0);
@@ -174,21 +175,21 @@ pub fn deserialize_rejects_underaligned_views() {
 
     let buffers = [BufferHandle::new_host(underaligned)];
     let children: [ArrayRef; 0] = [];
-    let error = VarBinView
-        .deserialize(
-            ArrayDeserialization::new(
-                ArrayPlugin::id(&VarBinView),
-                &DType::Utf8(Nullability::NonNullable),
-                1,
-                &[],
-                &buffers,
-                &children,
-            ),
-            &SESSION,
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("must be aligned to 16"), "{error}");
+    let Err(error) = VarBinView.deserialize(
+        ArrayDeserialization::new(
+            ArrayPlugin::id(&VarBinView),
+            &DType::Utf8(Nullability::NonNullable),
+            1,
+            &[],
+            &buffers,
+            &children,
+        ),
+        &SESSION,
+    ) else {
+        vortex_bail!("expected VarBinView::deserialize to reject underaligned views buffer");
+    };
+    assert!(error.to_string().contains("must be aligned to 16"), "{error}");
+    Ok(())
 }
 
 /// Validates `views` into a single data buffer as nullable UTF-8.
