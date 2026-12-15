@@ -5,7 +5,6 @@ mod driver;
 mod request;
 
 pub(crate) use driver::IoRequestStream;
-pub(crate) use driver::SlotPolicy;
 pub(crate) use request::IoRequest;
 pub(crate) use request::ReadRequest;
 pub(crate) use request::RequestId;

@@ -950,3 +950,96 @@ segments so the zone-map read coalesces with them, bounded in bytes, but its ses
 when the root retires, which races with the chunks that would use the bytes; (b) prune per
 chunk in the chunk's session, losing the cheap whole-scan prune; (c) leave it: at scale V1 pays
 the same round, it only wins while the whole file's predicates fit in one coalesced read.
+
+## E20: the simplest request-sizing policy that keeps E19's win
+
+V2 on S3, ratio to V1 at the default IO settings (minimum, median), `e20-*`, same protocol:
+
+| Policy                              | PolarSignals | StatPopGen | listbench everything | filter 1%, 50% |
+| ----------------------------------- | ------------ | ---------- | -------------------- | -------------- |
+| default (16 MiB cap)                | 0.87, 0.88   | 0.86, 0.86 | 1.14, 1.15           | 1.07, 1.12     |
+| `cap2` (2 MiB cap)                  | 0.70, 0.72   | 0.71, 0.69 | 0.97, 0.99           | 0.84, 0.85     |
+| `low2` (share rule, no late cut)    | 0.70, 0.74   | 0.71, 0.69 | 0.97, 1.06           | 0.82, 0.85     |
+| `late` + 4 MiB cap                  | 0.74, 0.73   | 0.78, 0.76 | 0.86, 0.85           | 0.83, 0.85     |
+| `late1` (share rule, 1 MiB floor)   | 0.73, 0.78   | 0.71, 0.81 | 0.87, 1.01           | 0.84, 0.89     |
+| `late2` (share rule, 2 MiB floor)   | 0.72, 0.73   | 0.70, 0.68 | 0.82, 0.91           | 0.81, 0.86     |
+| `late2` again (this run)            | 0.74, 0.73   | 0.70, 0.69 | 0.85, 0.88           | 0.80, 0.86     |
+
+- Where slots are idle (PolarSignals, StatPopGen) everything that keeps a read near 2 MiB is
+  equal: a constant, `cap2`, is as good as the adaptive rules. 1 MiB is worse at the median.
+- Where slots are full (big scans) the late cut is what helps (0.97 to 0.85), and a floor that
+  can grow with the backlog is no better than `late` + a 4 MiB cap there.
+- So the minimal change is two independent, small things: **cut late** (the driver takes from
+  the coalescing stream only what it can start) and **a lower cap**. The share rule
+  (`polled bytes / free slots`) adds nothing measurable over `late` + a constant cap between 2
+  and 4 MiB. To settle between 2 and 4 MiB with the late cut: `late` + 2 MiB cap is not run
+  yet.
+- V1 gains from the same change (E19: 4-14%), so it is an IO-layer improvement in its own
+  right, and V2 stays ahead of V1 under it.
+
+## E21: one chunk size for both storages, now that the IO layer sizes requests
+
+E11 and E16 found that local disk wants about 1M values a chunk and object storage about 4M,
+because a chunk was also the unit of IO. With requests sized by the IO layer (`late2`), the
+chunk size is swept again with the slots scaled to keep the values in flight equal (128 slots at
+4M, 256 at 2M, 512 at 1M). Ratio to V1 at the default IO settings (minimum, median).
+
+| Chunk values (slots) | PS NVMe    | PS q00 NVMe | SPG NVMe   | PS S3      | SPG S3     | listbench everything, S3 | filter 50%, S3 |
+| -------------------- | ---------- | ----------- | ---------- | ---------- | ---------- | ------------------------ | -------------- |
+| 4M (128)             | 0.88, 0.87 | 1.27        | 1.04, 1.01 | 0.71, 0.72 | 0.69, 0.69 | 0.85, 0.88               | 0.86, 0.85     |
+| 2M (256)             | 0.83, 0.81 | 0.64        | 1.03, 1.01 | 0.70, 0.72 | 0.71, 0.68 | 0.79, 0.90               | 0.80, 0.81     |
+| 1M (512)             | 0.84, 0.81 | 0.62        | 1.06, 1.03 | 0.71, 0.72 | 0.70, 0.67 | 0.74, 0.78               | 0.75, 0.71     |
+
+listbench on NVMe: 1% range 0.98 / 0.81 / 0.72; unnest under a filter (shape 30) 0.88 / 0.98 /
+1.13; nested unnest (41, 43) 0.96 / 0.95 / 1.07; StatPopGen q05 1.11 / 1.12 / 1.21.
+
+- The storage trade-off is gone: on S3 small chunks are now as good on the acceptance suites
+  and better on big scans, because a chunk's reads no longer have to be large for its GETs
+  to be.
+- 2M is the point that keeps what 1M wins (PolarSignals q00, short ranges) without what 1M
+  loses on local disk (StatPopGen full scans, unnest: more chunks, more per-chunk overhead).
+- Open: whether 2M needs the 256 slots or works with the driver's 128.
+
+StatPopGen on NVMe is level with V1, not behind: 30 iterations of q02, q03, q05 give medians
+of 38.0, 87.8, 42.7 ms against V1's 37.8-38.3, 87.3-88.5, 39.4-41.9 ms. V1's minimum is
+about 5% lower because its runs vary more (38-49 ms on q05 against V2's 41-44 ms). `perf`
+shows the same CPU time and the same profile on both (60% in the `IS NOT NULL` to float
+conversion and the sum), and no scan knob moves it (chunk values 1M-16M, slots 32-512,
+partition cells, morsel rows, index on or off). Only q05 is behind at the median, by 1-3 ms.
+
+## E22: late cut with a constant cap, no share rule
+
+`VORTEX_IO_LATE` with `VORTEX_COALESCE_MAX=2MiB`, V2 on S3, same protocol, ratio to V1 at the
+default IO settings (minimum, median), `e22-*`:
+
+| Config                         | PolarSignals | StatPopGen | everything | filter 1% | filter 50% |
+| ------------------------------ | ------------ | ---------- | ---------- | --------- | ---------- |
+| V2 `late2` (share rule), 4M    | 0.74, 0.73   | 0.70, 0.69 | 0.85, 0.88 | 0.80, 0.79 | 0.86, 0.85 |
+| V2 late + 2 MiB cap, 4M        | 0.72, 0.73   | 0.71, 0.69 | 0.88, 0.93 | 0.81, 0.80 | 0.86, 0.80 |
+| V2 late + 2 MiB cap, 2M (256)  | 0.72, 0.71   | 0.70, 0.68 | 0.83, 0.89 | 0.72, 0.68 | 0.78, 0.76 |
+| V2 late + 2 MiB cap, 1M (512)  | 0.70, 0.71   | 0.70, 0.68 | 0.73, 0.72 | 0.67, 0.61 | 0.74, 0.69 |
+| V2 late + 3 MiB cap, 4M        | 0.71, 0.72   | 0.74, 0.71 | 0.88, 0.90 | 0.79, 0.74 | 0.86, 0.82 |
+| V1 late + 2 MiB cap            | 0.96, 0.96   | 0.86, 0.88 | 0.79, 0.86 | 0.81, 0.78 | 0.82, 0.80 |
+
+The constant cap does everything the share rule did, so the share rule is deleted: the IO
+change is the late cut (about fifteen lines in `ReadDriver` and `IoRequestStream`) and one
+constant, the object store's coalescing cap, 16 MiB to 2 MiB. Under it V2 with 2M-value chunks
+is ahead of V1 on both acceptance suites (0.72 against 0.96, 0.70 against 0.86) and level or
+ahead on every listbench shape.
+
+## E23 preparation: where a small chunk's overhead goes
+
+`perf` on listbench q404 (`structs`, 10% filter, NVMe), 4M against 1M-value chunks: 148B
+against 191B cycles. The decode work is the same; the difference is per-chunk fixed cost:
+
+- Compiling the projection, inclusive: 4.0% of 148B against 6.5% of 191B. A filtered chunk
+  compiles its projection three times: to announce its segments, to withdraw the announcements
+  the filter made unnecessary (E18), and to run it. Each `ListPack` compile compiles its
+  elements once more, to name the segments it reads ahead.
+- Zeroed allocations (`_mi_page_malloc_zero`): 5.2B against 11.0B cycles, spread over compile,
+  decode and IO submission.
+- `ListSource::ready` itself: 5-7B cycles, the passes over the offsets of the 300M inner lists
+  (sortedness check, rebasing, element spans). Independent of the chunk size.
+
+With a 2 MiB cap an unneeded announcement can add at most 2 MiB to a read, so withdrawing
+may no longer be worth its compile. E23 measures the candidate with and without it.

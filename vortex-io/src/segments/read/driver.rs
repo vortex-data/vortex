@@ -39,23 +39,12 @@ pin_project! {
         coalesce_window: Option<CoalesceConfig>,
         // Maximum physical reads returned by one stream item.
         batch_size: usize,
-        // Experiment (experiments/list-v2): the reads the driver can start now, and how the
-        // stream uses them.
-        slots: Option<(Arc<AtomicUsize>, SlotPolicy)>,
+        // The reads the driver can start now, when it publishes them: the stream then emits
+        // no more than that, so a request that must wait for a slot waits uncut and can still
+        // merge with the neighbours registered meanwhile.
+        slots: Option<Arc<AtomicUsize>>,
         state: State,
     }
-}
-
-/// Experiment (experiments/list-v2): how a request stream uses the reads its driver can start.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct SlotPolicy {
-    /// Emit no more reads than the driver can start, so a request that must wait for a slot
-    /// waits uncut and can still merge with neighbours registered meanwhile.
-    pub(crate) late: bool,
-    /// Cap a coalesced read at the polled bytes shared over the free slots, and no lower than
-    /// this: with idle slots many small reads finish sooner than one large read, and with
-    /// full slots a large read moves more through each.
-    pub(crate) low: Option<u64>,
 }
 
 impl<S> IoRequestStream<S> {
@@ -82,9 +71,10 @@ impl<S> IoRequestStream<S> {
         }
     }
 
-    /// The stream reading `slots` for the reads its driver can start, used as `policy` says.
-    pub(crate) fn with_slots(mut self, slots: Arc<AtomicUsize>, policy: SlotPolicy) -> Self {
-        self.slots = Some((slots, policy));
+    /// The stream emitting no more reads at a time than `slots`, which its driver keeps at
+    /// the number of reads it can start.
+    pub(crate) fn with_slots(mut self, slots: Arc<AtomicUsize>) -> Self {
+        self.slots = Some(slots);
         self
     }
 }
@@ -115,23 +105,15 @@ where
             }
         }
 
-        let mut batch_size = *this.batch_size;
-        let mut window = *this.coalesce_window;
-        if let Some((slots, policy)) = this.slots.as_ref() {
-            let free = slots.load(Ordering::Relaxed);
-            if policy.late {
-                batch_size = batch_size.min(free);
-            }
-            if let (Some(low), Some(window)) = (policy.low, window.as_mut()) {
-                let share = this.state.polled_bytes() / free.max(1) as u64;
-                window.max_size = share.clamp(low.min(window.max_size), window.max_size);
-            }
-        }
+        let batch_size = match this.slots.as_ref() {
+            Some(slots) => slots.load(Ordering::Relaxed).min(*this.batch_size),
+            None => *this.batch_size,
+        };
 
         // Emit a partial batch immediately so the downstream driver can fill free I/O slots.
         let mut batch = Vec::with_capacity(batch_size);
         while batch.len() < batch_size {
-            let Some(request) = this.state.next(window.as_ref()) else {
+            let Some(request) = this.state.next(this.coalesce_window.as_ref()) else {
                 break;
             };
             batch.push(request);
@@ -213,14 +195,6 @@ impl State {
                 }
             }
         }
-    }
-
-    /// The bytes of the requests waiting for a read.
-    fn polled_bytes(&self) -> u64 {
-        self.polled_requests
-            .values()
-            .map(|request| request.length as u64)
-            .sum()
     }
 
     /// Get the next request, if any.
