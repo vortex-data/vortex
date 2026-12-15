@@ -64,16 +64,15 @@ pub(crate) struct Call {
     pub(crate) function: ScalarFnRef,
     pub(crate) args: Vec<DType>,
     /// Indices of arguments that must be literals.
-    pub(crate) literal_args: &'static [usize],
+    pub(crate) literal_indices: &'static [usize],
 }
 
 impl Call {
-    /// Where an expression of `dtype` fits, ignoring nullability.
     pub(crate) fn matching_arg_indices(&self, dtype: &DType) -> impl Iterator<Item = usize> {
         self.args
             .iter()
             .positions(move |arg| dtype.eq_ignore_nullability(arg))
-            .filter(|index| !self.literal_args.contains(index))
+            .filter(|index| !self.literal_indices.contains(index))
     }
 }
 
@@ -197,7 +196,7 @@ fn over(pool: &[DType], keep: fn(&DType) -> bool, shape: Expression) -> Vec<Call
     let calls = pool.iter().filter(|dtype| keep(dtype)).map(|dtype| Call {
         function: function.clone(),
         args: vec![dtype.clone(); arity],
-        literal_args: &[],
+        literal_indices: &[],
     });
     calls.collect()
 }
@@ -206,7 +205,7 @@ fn call(shape: Expression, args: Vec<DType>) -> Call {
     Call {
         function: function(shape),
         args,
-        literal_args: &[],
+        literal_indices: &[],
     }
 }
 

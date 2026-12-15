@@ -94,7 +94,7 @@ fn grow_step(
             if Some(index) == current_index {
                 return Some(current.clone());
             }
-            if call.literal_args.contains(&index) {
+            if call.literal_indices.contains(&index) {
                 return literal(leaves, data, rng, arg);
             }
 
