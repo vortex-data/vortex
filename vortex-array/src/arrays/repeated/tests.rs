@@ -350,7 +350,7 @@ fn variant_child() -> ArrayRef {
 #[rstest]
 #[case::struct_(struct_child(), |array: &ArrayRef| array.as_::<Struct>().unmasked_field(0).clone())]
 #[case::single_struct(
-    struct_child().slice(0..1).expect("first struct"),
+    struct_child().slice(0..1)?,
     |array: &ArrayRef| array.as_::<Struct>().unmasked_field(0).clone()
 )]
 #[case::fixed_size_list(
