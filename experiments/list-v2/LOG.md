@@ -872,3 +872,81 @@ the held request). `VORTEX_SCAN_WITHDRAW=off` keeps them. Trace of the lookup's 
 | kept          | 16.16 MB             | 149 ms |
 | withdrawn     | 1.80 MB              | 42 ms  |
 | V1            | 0.90 MB (a round later) | 53 ms |
+
+## E19: ablation of withdraw, narrowing and request sizing (2026-12-15)
+
+One binary, env knobs, V1 and V2 both on the list layout. S3: PolarSignals and StatPopGen two
+interleaved runs of 7 iterations pooled, listbench one run of 5 over shapes 0-5, 7, 9. NVMe: 5
+iterations, listbench 3. Ratios are to **V1 at the default IO settings**, minimum then median
+(`ab.py`); files `e19-*`.
+
+Request sizing variants (IO layer, apply to V1 too):
+
+- `cap4`: `VORTEX_COALESCE_MAX=4MiB`, the object store's coalescing cap lowered from 16 MiB.
+- `late`: `VORTEX_IO_LATE`, the read driver takes requests from the coalescing stream only as
+  its 192 slots free up, so a request that has to wait is cut when it is sent, with every
+  neighbour registered by then, and not when it is first polled.
+- `late4`, `late2`: `late` plus `VORTEX_COALESCE_LOW=4MiB|2MiB`: a coalesced read is capped at
+  `polled bytes / free slots`, clamped to `[low, 16 MiB]`. Idle slots get many small reads,
+  full slots get large ones.
+
+Geomeans, simulated S3:
+
+| Config                | PolarSignals | StatPopGen | listbench everything | filter 1/10/50%  | 1% range | LIMIT 10 |
+| --------------------- | ------------ | ---------- | -------------------- | ---------------- | -------- | -------- |
+| V1 default (base)     | 1.00         | 1.00       | 1.00                 | 1.00             | 1.00     | 1.00     |
+| V2 default            | 0.87, 0.88   | 0.86, 0.86 | 1.14, 1.15           | 1.07-1.12        | 0.83     | 0.50     |
+| V2, no withdraw       | 0.85, 0.87   | 0.85, 0.85 | 1.12, 1.18           | 1.08-1.12        | 0.83     | 0.50     |
+| V2, no narrowing      | 0.86, 0.86   | 0.84, 0.86 | 1.08, 1.18           | 1.06-1.12        | 0.83     | 0.60     |
+| V2 `late`             | 0.85, 0.86   | 0.85, 0.88 | 0.98, 1.10           | 1.00-1.10        | 0.83     | 0.49     |
+| V2 `cap4`             | 0.73, 0.75   | 0.79, 0.77 | 0.99, 0.99           | 0.83-0.88        | 0.67     | 0.50     |
+| V2 `late4`            | 0.73, 0.73   | 0.78, 0.76 | 0.88, 0.92           | 0.84-0.91        | 0.66     | 0.47     |
+| V2 `late2`            | 0.72, 0.73   | 0.70, 0.68 | 0.82, 0.91           | 0.81-0.86        | 0.65     | 0.50     |
+| V1 `cap4`             | 0.95, 0.95   | 0.93, 0.94 | 0.92, 0.98           | 0.92-0.97        | 0.94     | 1.00     |
+| V1 `late4`            | 0.90, 0.95   | 0.93, 0.94 | 0.83, 0.87           | 0.86-0.90        | 0.91     | 1.02     |
+| V1 `late2`            | 0.96, 0.95   | 0.86, 0.87 | 0.82, 0.86           | 0.79-0.81        | 0.88     | 0.97     |
+
+Per query, the E17 gaps on PolarSignals S3 under `late2` (V2 `late2` against V1 `late2`,
+minimums in ms): q00 151 against 189, q01 199 against 218, q03 195 against 228, q08 260 against
+290. All four are now ahead of V1 at the same setting, and 25-35% ahead of V1 at the default.
+StatPopGen q07/q08 (`SELECT *` of a point and a small range) go from 561 and 527 ms to 294 and
+303 ms (V1 `late2`: 328 and 343 ms).
+
+Still behind on S3: PolarSignals q05, 73 ms against 54 ms under every setting (see below).
+listbench filtered shapes are level with V1 at the same setting (0.81-0.86 against 0.79-0.81)
+and 15-20% ahead of V1 at the default.
+
+NVMe: no IO variant moves anything (PolarSignals 0.87-0.89 for every V2 config, StatPopGen
+1.02-1.04, listbench shapes within 2%), so the policy can be judged on object storage alone.
+What is left on NVMe against V1: PolarSignals q00 1.29x and q03 1.12x, StatPopGen q02-q05
+1.06-1.11x (minimum; medians 1.00-1.10x), listbench `LIMIT 10` 1.18x (1.44x without
+narrowing).
+
+Reading the ablation:
+
+- **Request sizing is the largest lever on S3 and it is general.** It is worth 15-30% to V2 and
+  4-14% to V1, on every suite. `late2` dominates `cap4`: equal where slots are idle
+  (PolarSignals), better where they are full (StatPopGen 0.70 against 0.79, big scans 0.82
+  against 0.99). `late` alone only helps big scans. The pieces want each other: cutting late
+  lets full slots carry large reads, the share rule keeps idle slots from carrying one huge
+  read.
+- **Withdraw**: no cost anywhere, fixes the selective-filter over-read (listbench one row on
+  NVMe 0.81 to 0.73, S3 0.76 to 0.70). General, small, stays.
+- **Narrowing** (E17): only `LIMIT 10` moves, 0.60 to 0.50 on S3 and 1.44x to 1.18x on NVMe.
+  Kept for now; it is the first candidate to delete if the `LIMIT` gap closes another way.
+
+### PolarSignals q05: V2 spends a round on zone maps that V1 gets for free
+
+Trace, one iteration (after the footer): V1 is two rounds, one 98 KB GET and then two GETs
+(288 B, 12 KB). V2 is three: 1.3 KB (zone maps), then 0.1-1.3 KB (the filter's columns), then
+12 KB (the projection). V1 creates the requests of the filter's columns when the scan starts,
+so the zone-map read, which is polled first, coalesces with them: they are within 1 MiB of each
+other in a 1M-row file. V2's `PrunePlanner` prefetches only the zone maps; a chunk's
+`FilterPlanner` asks for the predicate segments after pruning. Every filtered V2 scan pays
+this round, and it shows where a query is two rounds in all: q05 is 80 ms against 55 ms.
+
+Not a list question. Options, none taken yet: (a) the prune planner announces the predicate
+segments so the zone-map read coalesces with them, bounded in bytes, but its session is cleared
+when the root retires, which races with the chunks that would use the bytes; (b) prune per
+chunk in the chunk's session, losing the cheap whole-scan prune; (c) leave it: at scale V1 pays
+the same round, it only wins while the whole file's predicates fit in one coalesced read.
