@@ -1,10 +1,107 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_array::IntoArray;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::validity::Validity;
 use vortex_buffer::ByteBuffer;
+use vortex_error::VortexResult;
+use vortex_pivco::ByteOptions;
+use vortex_pivco::Pivco;
 
-use super::BinnedData;
+use crate::Binned;
+use crate::BinnedData;
+use crate::test_session;
+
+#[test]
+fn check_residual_lane_lengths_and_padding() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    // One complete quad plus two tail rows. Lane zero needs three nibbles.
+    let build = |lane_one: u32, bytes: usize| {
+        let offsets: Vec<_> = [0, lane_one, 3, 4, 5]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut bits = vec![0x51, 0x06, 2, 3, 4];
+        bits.resize(bytes, 0);
+        let data = BinnedData::try_new_pow2(
+            0,
+            8,
+            4,
+            BufferHandle::new_host(ByteBuffer::from(offsets)),
+            BufferHandle::new_host(ByteBuffer::from(bits)),
+        )?;
+        let ids = PrimitiveArray::from_iter([5u8; 6]);
+        Binned::try_new(
+            ids.dtype().clone(),
+            6,
+            data,
+            ids.into_array(),
+            Validity::NonNullable,
+        )
+    };
+    vortex_array::assert_arrays_eq!(
+        build(2, 21)?.into_array(),
+        PrimitiveArray::from_iter([17u8, 18, 19, 20, 21, 22]).into_array(),
+        &mut ctx
+    );
+    let truncated = build(1, 21)?
+        .into_array()
+        .execute::<PrimitiveArray>(&mut ctx)
+        .unwrap_err();
+    assert!(truncated.to_string().contains("Truncated residual lane 0"));
+    assert!(build(2, 20).is_err());
+    Ok(())
+}
+
+#[test]
+fn undefined_ids_fail_scalar_and_batch_reads() -> VortexResult<()> {
+    let session = test_session();
+    let mut ctx = session.create_execution_ctx();
+    for pow2 in [false, true] {
+        let data = if pow2 {
+            BinnedData::try_new_pow2(
+                0,
+                8192,
+                0,
+                BufferHandle::new_host(ByteBuffer::empty()),
+                BufferHandle::new_host(ByteBuffer::empty()),
+            )?
+        } else {
+            BinnedData::try_new(
+                0,
+                8192,
+                0,
+                vec![42].into(),
+                vec![0].into(),
+                BufferHandle::new_host(ByteBuffer::empty()),
+                BufferHandle::new_host(ByteBuffer::empty()),
+            )?
+        };
+        let ids = PrimitiveArray::from_iter([0u8, if pow2 { 2 } else { 1 }]);
+        let packed = Pivco::encode_with_options(
+            ids.as_view(),
+            ByteOptions::ph().with_block_size(8192),
+            &mut ctx,
+        )?;
+        for child in [ids.clone().into_array(), packed.into_array()] {
+            let array = Binned::try_new(
+                ids.dtype().clone(),
+                2,
+                data.clone(),
+                child,
+                Validity::NonNullable,
+            )?
+            .into_array();
+
+            assert!(array.execute_scalar(1, &mut ctx).is_err());
+            assert!(array.execute::<PrimitiveArray>(&mut ctx).is_err());
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn reject_invalid_table_and_buffers() {
@@ -27,6 +124,46 @@ fn reject_invalid_table_and_buffers() {
     }
     let data = BinnedData::try_new_pow2(0, 8, 2, empty(), empty()).unwrap();
     assert!(data.validate_buffers(1).is_err());
+}
+
+#[test]
+fn read_explicit_and_implicit_bins() -> VortexResult<()> {
+    let session = test_session();
+    let mut ctx = session.create_execution_ctx();
+    let empty = || BufferHandle::new_host(ByteBuffer::empty());
+    for (data, expected) in [
+        (
+            BinnedData::try_new_pow2(0, 8, 0, empty(), empty())?,
+            [1u8, 0, 1],
+        ),
+        (
+            BinnedData::try_new(
+                0,
+                8,
+                0,
+                vec![12, 33].into(),
+                vec![0, 0].into(),
+                empty(),
+                empty(),
+            )?,
+            [33u8, 12, 33],
+        ),
+    ] {
+        let ids = PrimitiveArray::from_iter([1u8, 0, 1]);
+        let array = Binned::try_new(
+            ids.dtype().clone(),
+            3,
+            data,
+            ids.into_array(),
+            Validity::NonNullable,
+        )?;
+        vortex_array::assert_arrays_eq!(
+            array.into_array(),
+            PrimitiveArray::from_iter(expected).into_array(),
+            &mut ctx
+        );
+    }
+    Ok(())
 }
 
 #[test]
