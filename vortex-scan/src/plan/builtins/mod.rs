@@ -27,6 +27,7 @@ pub use filter::FilterPlan;
 pub use list_pack::ListPack;
 pub use list_pack::ListPackData;
 pub use list_pack::ListPackPlan;
+pub(crate) use list_pack::lengths::ExpressionListPackRule;
 pub(crate) use pack::ExpressionPackRule;
 pub use pack::Pack;
 pub use pack::PackData;

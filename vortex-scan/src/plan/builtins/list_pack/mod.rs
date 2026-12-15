@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 pub(crate) mod execute;
+pub(crate) mod lengths;
 
 use std::borrow::Cow;
 use std::ops::Range;

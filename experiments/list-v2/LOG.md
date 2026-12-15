@@ -288,3 +288,36 @@ Conclusion: chunks must be sized by what the projection reads, and a list's elem
 Next: (a) `list_length` / `is_null` pushdown through `ListPack`; (b) chunk sizing from the plan;
 (c) request rounds on simulated S3 and the element index; (d) PolarSignals q00 (3.3x on V2,
 flat and list alike) and StatPopGen q09/q10; (e) `LIMIT`.
+
+## E2/E3 on simulated S3 (V2 list, offsets first)
+
+| Suite        | V2 flat | V2 list | V2 list, 512-row chunks | GETs: V1 list / V2 flat / V2 list / 512 |
+| ------------ | ------- | ------- | ----------------------- | --------------------------------------- |
+| PolarSignals | 0.91x   | 0.87x   |                         | 2075 / 394 / 2503 / -                   |
+| StatPopGen   | 1.16x   | 1.34x   | 1.18x                   | 2867 / 467 / 817 / 2283                 |
+
+V2 list already beats V1 list on PolarSignals on S3. The list layout costs 5-6x the requests of
+the flat layout on both engines: element reads come one chunk at a time after the offsets, so
+the IO layer cannot coalesce them. That is the case for knowing the element range up front.
+
+## E4: lengths and validity without elements
+
+`ExpressionListPackRule` (`list_pack/lengths.rs`): an `Eval` over a `ListPack` whose expression
+reads only `is_null`/`is_not_null` of the list becomes an `Eval` over the validity child; one that
+reads `list_length` becomes an `Eval` over a new `ListLengths` plan (offsets + validity).
+listbench SF 10 NVMe geomean 1.20x -> 1.07x of V1 list. `array_length(v) > 50` went from up to
+14x to 0.4-1.3x; `v IS NULL` on `sparse` from 7.4x to 0.9x. `SUM(array_length(v))` is unchanged
+on both engines: DataFusion evaluates that projection above the scan, so the scan is asked for
+`v` whole.
+
+## E5: LIMIT
+
+The V2 DataFusion opener passed no limit to the scan and trimmed its output with a
+`LimitStream`, so `LIMIT 10` read whole chunks. With no filter, the limit is now the first rows
+of the partition's row range (`persistent/opener.rs`). `LIMIT 10` on listbench: 3-72x -> 0.7-1.9x
+(1-2 ms either way). StatPopGen q01: 14.4x -> 1.03x.
+
+## E6: projection morsel rows (`VORTEX_SCAN_OUTPUT_ROWS`, default 65,536)
+
+Not the cause of the nested range gap: structs shape 1 is 6.8x at the default, 7.6x at 4,096 and
+11.9x at 512. PolarSignals q08 improves at 4,096 (1.49x -> 1.04x), q00 does not (3.3x).

@@ -597,6 +597,12 @@ impl FileOpener for VortexOpener {
                 scan_file.segments =
                     shared_segment_source(&segment_sources, &file.object_meta, scan_file.segments);
                 scan_file.cache = Some(shared_scan_cache(&scan_caches, &file.object_meta));
+                // Without a filter, a limit is the first rows of this partition's range.
+                let unfiltered_limit = limit.filter(|_| {
+                    residual_filter.is_none()
+                        && native_filter.is_none()
+                        && file.extensions.get::<VortexAccessPlan>().is_none()
+                });
                 let mut builder = V2ScanBuilder::new(vxf.session().clone(), scan_file)
                     .with_projection(scan_projection)
                     .with_some_filter(native_filter)
@@ -610,7 +616,13 @@ impl FileOpener for VortexOpener {
                     if rows.is_empty() {
                         return Ok(stream::empty().boxed());
                     }
+                    let rows = match unfiltered_limit {
+                        Some(limit) => rows.start..rows.end.min(rows.start.saturating_add(limit)),
+                        None => rows,
+                    };
                     builder = builder.with_row_range(rows);
+                } else if let Some(limit) = unfiltered_limit {
+                    builder = builder.with_row_range(0..limit.min(vxf.row_count()));
                 }
                 if let Some(selection) = file
                     .extensions
