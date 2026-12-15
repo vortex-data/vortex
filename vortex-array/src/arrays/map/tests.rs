@@ -26,6 +26,7 @@ use crate::arrays::ListViewArray;
 use crate::arrays::Map;
 use crate::arrays::MapArray;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::RepeatedArray;
 use crate::arrays::map::MapArrayExt;
 use crate::arrays::map::MapArraySlotsExt;
 use crate::arrays::map::MapData;
@@ -311,6 +312,21 @@ fn scalar_access_preserves_variable_entry_counts_and_utf8_pairs() -> VortexResul
         assert_eq!(array.execute_scalar(index, &mut ctx)?, expected);
     }
 
+    Ok(())
+}
+
+#[test]
+fn repeat_reuses_map_entries() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let entries = Some(vec![(key(1), value(Some("one"))), (key(2), value(None))]);
+    let row = map_array_from_rows(map_dtype()?, Nullability::NonNullable, [entries.clone()])?;
+    let row_bytes = row.nbytes();
+    let result = RepeatedArray::try_new(row.into_array(), 3)?
+        .into_array()
+        .execute::<MapArray>(&mut ctx)?;
+    let expected = map_array_from_rows(map_dtype()?, Nullability::NonNullable, vec![entries; 3])?;
+    assert_eq!(result.nbytes(), row_bytes);
+    assert_arrays_eq!(result, expected, &mut ctx);
     Ok(())
 }
 

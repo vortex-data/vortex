@@ -8,9 +8,8 @@
 //! `[1, 2, 3, 1, 2, 3, 1]`. Any slice of a `RepeatedArray` is therefore another `RepeatedArray`
 //! over the child rotated to the slice's start, or a slice of the child.
 //!
-//! Execution decodes the child once. A nested child (struct, list, fixed-size list, extension or
-//! Variant) then executes to the same container over repeated children, so no values are copied;
-//! any other child is appended once per copy.
+//! Execution decodes the child once. Nested arrays repeat their children without copying values.
+//! A single null row repeats as a null constant so its hidden children stay hidden.
 //!
 //! `Repeated` has no wire form, so the default [`ArraySession`] does not register it, and an array
 //! that holds a `Repeated` cannot be serialized.

@@ -17,12 +17,11 @@ use crate::array::VTable;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::Extension;
+use crate::arrays::MaskedArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::RepeatedArray;
 use crate::arrays::dict::DictArraySlotsExt;
 use crate::block::MAX_UNFUSED_LEN;
-use crate::builtins::ArrayBuiltins;
-use crate::dtype::DType;
 use crate::kernel::ExecuteParentKernel;
 use crate::matcher::Matcher;
 use crate::optimizer::rules::ArrayParentReduceRule;
@@ -279,22 +278,13 @@ impl ExecuteParentKernel<Constant> for DictConstantCodesKernel {
         }
         let value = match array.scalar().as_primitive().as_::<usize>() {
             Some(code) if parent.dtype().is_nested() => {
-                // A valid code can select a null row. Its hidden children may fail a later cast.
-                if parent.values().is_invalid(code, ctx)? {
-                    Scalar::null(parent.dtype().clone())
-                } else if matches!(parent.dtype(), DType::List(..) | DType::FixedSizeList(..)) {
-                    // Repeat the row without allocating one gather index per output list.
-                    // Nullable codes can widen the row's nullability.
-                    let row = parent
-                        .values()
-                        .slice(code..code + 1)?
-                        .cast(parent.dtype().clone())?;
-                    return Ok(Some(
-                        RepeatedArray::try_new(row, parent.len())?.into_array(),
-                    ));
-                } else {
-                    return Ok(None);
+                let mut row = parent.values().slice(code..code + 1)?;
+                if parent.dtype().is_nullable() && !row.dtype().is_nullable() {
+                    row = MaskedArray::try_new(row, Validity::AllValid, ctx)?.into_array();
                 }
+                return Ok(Some(
+                    RepeatedArray::try_new(row, parent.len())?.into_array(),
+                ));
             }
             Some(code) => match parent.values().execute_scalar(code, ctx) {
                 Ok(scalar) => scalar.cast(parent.dtype())?,

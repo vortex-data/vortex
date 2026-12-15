@@ -22,6 +22,7 @@ use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::RepeatedArray;
 use crate::arrays::Union;
 use crate::arrays::UnionArray;
 use crate::arrays::union::UnionArrayExt;
@@ -84,6 +85,24 @@ fn nullable_union_array() -> VortexResult<UnionArray> {
             PrimitiveArray::from_option_iter([Some(0i64), Some(0), None, Some(40)]).into_array(),
         ],
     )
+}
+
+#[test]
+fn repeat_preserves_type_ids_and_sparse_children() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let row = union_array()?.slice(1..2)?;
+    let result = RepeatedArray::try_new(row, 3)?
+        .into_array()
+        .execute::<UnionArray>(&mut ctx)?;
+    let expected = UnionArray::try_new(
+        PrimitiveArray::from_iter([9u8; 3]).into_array(),
+        variants()?,
+        vec![
+            PrimitiveArray::from_iter([0i32; 3]).into_array(),
+            BoolArray::from_iter([true; 3]).into_array(),
+        ],
+    )?;
+    assert_same_rows(&result.into_array(), &expected)
 }
 
 #[test]

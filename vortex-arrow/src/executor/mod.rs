@@ -751,8 +751,10 @@ mod tests {
         BoolArray::from_iter([true, false]).into_array()
     }
 
-    #[test]
-    fn constant_code_skips_hidden_elements_of_null_lists() -> VortexResult<()> {
+    #[rstest]
+    #[case(1)]
+    #[case(3)]
+    fn constant_code_skips_hidden_elements_of_null_lists(#[case] len: usize) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let values = FixedSizeListArray::try_new(
             PrimitiveArray::from_iter([i32::MAX]).into_array(),
@@ -760,14 +762,14 @@ mod tests {
             Validity::AllInvalid,
             1,
         )?;
-        let codes = ConstantArray::new(0u64, 3);
+        let codes = ConstantArray::new(0u64, len);
         let dict = DictArray::try_new(codes.into_array(), values.into_array())?;
         let item = Arc::new(Field::new("item", DataType::Int8, false));
         let field = Field::new("lists", DataType::FixedSizeList(item, 1), true);
         let exported = dict.into_array().execute_arrow(Some(&field), &mut ctx)?;
         assert_eq!(exported.data_type(), field.data_type());
-        assert_eq!(exported.len(), 3);
-        assert_eq!(exported.null_count(), 3);
+        assert_eq!(exported.len(), len);
+        assert_eq!(exported.null_count(), len);
         Ok(())
     }
 
