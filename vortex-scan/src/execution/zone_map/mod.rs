@@ -358,16 +358,10 @@ impl ZoneMapStatsBinder<'_> {
 
             match stored.can_satisfy(requested) {
                 AggregateFnSatisfaction::Exact => {
-                    return Some(aggregate_result_expr(
-                        stored,
-                        get_item(field_name, root()),
-                    ));
+                    return Some(aggregate_result_expr(stored, get_item(field_name, root())));
                 }
                 AggregateFnSatisfaction::Approximate => {
-                    approximate = Some(aggregate_result_expr(
-                        stored,
-                        get_item(field_name, root()),
-                    ));
+                    approximate = Some(aggregate_result_expr(stored, get_item(field_name, root())));
                 }
                 AggregateFnSatisfaction::No => {}
             }

@@ -43,7 +43,11 @@ impl ZoneMapSpec {
         // Match the scope that ZoneMap builds when it reads the table.
         let fields = table_dtype.as_struct_fields();
         let row_count_field = row_count_field_name(fields);
-        let names = fields.names().iter().cloned().chain(once(row_count_field.clone()));
+        let names = fields
+            .names()
+            .iter()
+            .cloned()
+            .chain(once(row_count_field.clone()));
         let types = fields.fields().chain(once(PType::U64.into()));
         let scope_dtype = DType::Struct(
             StructFields::new(names.collect(), types.collect()),
@@ -51,10 +55,10 @@ impl ZoneMapSpec {
         );
         Self {
             zone_len,
+            aggregate_fns,
             table_dtype,
             scope_dtype,
             row_count_field,
-            aggregate_fns,
         }
     }
 
