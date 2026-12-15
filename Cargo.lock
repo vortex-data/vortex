@@ -11239,6 +11239,7 @@ dependencies = [
  "vortex-onpair",
  "vortex-scan",
  "vortex-session",
+ "vortex-sparse",
  "vortex-temporal",
  "vortex-zstd",
 ]

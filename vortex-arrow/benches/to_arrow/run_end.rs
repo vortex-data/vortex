@@ -16,14 +16,19 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::DictArray;
 use vortex_array::arrays::MaskedArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability::Nullable;
+use vortex_array::dtype::PType;
+use vortex_array::scalar::Scalar;
 use vortex_array::test_harness::mark_decoded;
 use vortex_array::validity::Validity;
 use vortex_arrow::ExecuteArrowExt;
+use vortex_sparse::Sparse;
 
 use super::SESSION;
 
@@ -32,6 +37,11 @@ enum Case {
     MaskedSingle,
     MaskedSlicedChunks,
     OneRowRuns,
+    DictionaryCodes,
+    DictionarySparseCodes,
+    SparseStrings,
+    MaskedSparseValidity,
+    MaskedBitmapValidity,
 }
 
 impl Display for Case {
@@ -40,6 +50,11 @@ impl Display for Case {
             Self::MaskedSingle => "masked_single",
             Self::MaskedSlicedChunks => "masked_sliced_chunks",
             Self::OneRowRuns => "one_row_runs",
+            Self::DictionaryCodes => "dictionary_codes",
+            Self::DictionarySparseCodes => "dictionary_sparse_codes",
+            Self::SparseStrings => "sparse_strings",
+            Self::MaskedSparseValidity => "masked_sparse_validity",
+            Self::MaskedBitmapValidity => "masked_bitmap_validity",
         })
     }
 }
@@ -48,6 +63,16 @@ const CASES: &[Case] = &[
     Case::MaskedSingle,
     Case::MaskedSlicedChunks,
     Case::OneRowRuns,
+    Case::DictionaryCodes,
+    Case::DictionarySparseCodes,
+    Case::SparseStrings,
+    Case::MaskedSparseValidity,
+    Case::MaskedBitmapValidity,
+];
+
+const STRINGS: [&str; 2] = [
+    "service.namespace.production-region-west",
+    "service.namespace.production-region-east",
 ];
 
 impl Case {
@@ -66,6 +91,16 @@ impl Case {
     fn value(self, row: usize) -> Option<&'static str> {
         match self {
             Self::MaskedSlicedChunks => matches!(row % 1024, 127..135 | 767..889).then_some("west"),
+            Self::DictionaryCodes => match row / 127 % 3 {
+                0 => Some(STRINGS[0]),
+                1 => Some(STRINGS[1]),
+                _ => None,
+            },
+            Self::DictionarySparseCodes | Self::SparseStrings => {
+                (row % 127 == 3).then_some(STRINGS[row / 127 % 2])
+            }
+            Self::MaskedSparseValidity => (row % 127 == 3).then_some(STRINGS[0]),
+            Self::MaskedBitmapValidity => (row / 127).is_multiple_of(2).then_some(STRINGS[0]),
             _ => (row / self.run_length())
                 .is_multiple_of(2)
                 .then_some("west"),
@@ -85,12 +120,85 @@ impl Case {
     }
 
     fn array(self, total: usize) -> ArrayRef {
+        let mut ctx = SESSION.create_execution_ctx();
+        match self {
+            Self::DictionaryCodes => {
+                return DictArray::try_new(
+                    PrimitiveArray::from_option_iter(
+                        (0..total).map(|row| [Some(0u32), Some(1), None][row / 127 % 3]),
+                    )
+                    .into_array(),
+                    VarBinViewArray::from_iter_str(STRINGS).into_array(),
+                )
+                .unwrap()
+                .into_array();
+            }
+            Self::DictionarySparseCodes | Self::SparseStrings | Self::MaskedSparseValidity => {
+                let indices = PrimitiveArray::from_iter(
+                    (3..total)
+                        .step_by(127)
+                        .map(|row| u32::try_from(row).unwrap()),
+                );
+                let count = indices.len();
+                let (values, fill) = match self {
+                    Self::DictionarySparseCodes => (
+                        PrimitiveArray::from_option_iter(
+                            (0..count).map(|patch| Some(u32::try_from(patch % 2).unwrap())),
+                        )
+                        .into_array(),
+                        Scalar::null(DType::Primitive(PType::U32, Nullable)),
+                    ),
+                    Self::SparseStrings => (
+                        VarBinViewArray::from_iter_nullable_str(
+                            (0..count).map(|patch| Some(STRINGS[patch % 2])),
+                        )
+                        .into_array(),
+                        Scalar::null(DType::Utf8(Nullable)),
+                    ),
+                    _ => (
+                        BoolArray::from_iter((0..count).map(|_| true)).into_array(),
+                        false.into(),
+                    ),
+                };
+                let sparse = Sparse::try_new(indices.into_array(), values, total, fill, &mut ctx)
+                    .unwrap()
+                    .into_array();
+                return match self {
+                    Self::DictionarySparseCodes => DictArray::try_new(
+                        sparse,
+                        VarBinViewArray::from_iter_str(STRINGS).into_array(),
+                    )
+                    .unwrap()
+                    .into_array(),
+                    Self::MaskedSparseValidity => MaskedArray::try_new(
+                        ConstantArray::new(STRINGS[0], total).into_array(),
+                        Validity::Array(sparse),
+                        &mut ctx,
+                    )
+                    .unwrap()
+                    .into_array(),
+                    _ => sparse,
+                };
+            }
+            Self::MaskedBitmapValidity => {
+                return MaskedArray::try_new(
+                    ConstantArray::new(STRINGS[0], total).into_array(),
+                    Validity::Array(
+                        BoolArray::from_iter((0..total).map(|row| (row / 127).is_multiple_of(2)))
+                            .into_array(),
+                    ),
+                    &mut ctx,
+                )
+                .unwrap()
+                .into_array();
+            }
+            _ => {}
+        }
         let chunk_rows = if matches!(self, Self::MaskedSingle) {
             total
         } else {
             total / 2
         };
-        let mut ctx = SESSION.create_execution_ctx();
         let mut chunks: Vec<_> = (0..total)
             .step_by(chunk_rows)
             .map(|start| {
