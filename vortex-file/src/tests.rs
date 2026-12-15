@@ -3887,6 +3887,30 @@ async fn test_segment_ordering_dict_codes_before_values() -> VortexResult<()> {
 
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
+async fn repeated_string_keys_share_a_dictionary_across_blocks() -> VortexResult<()> {
+    let keys = (0..4000).map(|i| format!("host_{i}")).collect::<Vec<_>>();
+    let hosts = VarBinViewArray::from_iter_str(keys.iter().cycle().take(65_536)).into_array();
+    let array = StructArray::from_fields(&[("host", hosts)])?.into_array();
+    let mut buffer = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .write(&mut buffer, array.clone().to_array_stream())
+        .await?;
+    assert!(layout_has_dict(summary.footer().layout().as_ref()));
+
+    let actual = SESSION
+        .open_options()
+        .open_buffer(buffer)?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
 async fn dict_probe_honours_configured_compressor() -> VortexResult<()> {
     // Low-cardinality strings so the default cascade picks a dictionary.
     let n = 32_768;
