@@ -16,6 +16,7 @@
 //! scale-zero decimal to occupy an integer column, which would change its type on an untyped read.
 
 mod infer;
+mod metadata;
 mod object;
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,7 @@ use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Fields;
 pub use infer::InferredShredding;
+use metadata::prepare_unshredding;
 use object::try_reshred_object;
 use parquet_variant::Variant as PqVariant;
 use parquet_variant_compute::shred_variant;
@@ -77,7 +79,8 @@ fn apply_shredding(
     {
         return Ok(result);
     }
-    rewrite(array, target, ctx)
+    let prepared = prepare_unshredding(array, None, ctx)?;
+    rewrite(prepared.as_view(), target, ctx)
 }
 
 /// Fold any remaining typed values into the residual before shredding it.

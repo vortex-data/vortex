@@ -34,8 +34,10 @@ use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_session::VortexSession;
 
+use super::shred;
 use crate::InferredShredding;
 use crate::ParquetVariant;
+use crate::ParquetVariantArraySlotsExt;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -254,6 +256,47 @@ fn reuses_complete_fields_when_adding_and_dropping_siblings() -> VortexResult<()
     assert_eq!(shredded_names(dropped.clone())?, ["kind"]);
     assert!(ArrayRef::ptr_eq(&kind, &typed_field(&dropped, "kind")?));
     assert_arrays_eq!(shred_into(dropped, raw.dtype().clone())?, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn demotes_a_field_missing_from_the_metadata_dictionary() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let both = object(&[("kind", utf8()), ("extra", utf8())]);
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"kind":"event","extra":"payload"}"#,
+        r#"{"kind":"other","extra":"data","z":{"id":1}}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let storage = shred(raw.clone(), &both, &mut ctx)?;
+
+    // Only the residual supplied dictionary entries. The first dictionary is
+    // empty and the second already assigns IDs to z and id.
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{}"#,
+        r#"{"z":{"id":1}}"#,
+    ]));
+    let core = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let core = core.as_::<ParquetVariant>();
+    let input = ParquetVariant::try_new(
+        storage.validity()?,
+        core.metadata().clone(),
+        core.value().cloned(),
+        storage.as_::<ParquetVariant>().typed_value().cloned(),
+    )?
+    .into_array()
+    .execute::<VariantArray>(&mut ctx)?
+    .into_array();
+    let kind = typed_field(&input, "kind")?;
+    let result = shred_into(input, object(&[("kind", utf8())]))?;
+    assert_eq!(shredded_names(result.clone())?, ["kind"]);
+    assert!(ArrayRef::ptr_eq(&kind, &typed_field(&result, "kind")?));
+    assert_arrays_eq!(
+        get(result.clone(), &["extra"], utf8())?,
+        get(raw.clone(), &["extra"], utf8())?,
+        &mut ctx
+    );
+    assert_arrays_eq!(shred_into(result, raw.dtype().clone())?, raw, &mut ctx);
     Ok(())
 }
 

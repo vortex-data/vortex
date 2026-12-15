@@ -18,6 +18,7 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
+use super::metadata::prepare_unshredding;
 use super::rewrite;
 use super::shredding_type;
 use crate::ParquetVariant;
@@ -66,23 +67,21 @@ pub(super) fn try_reshred_object(
         .filter(|name| !kept.contains_key::<str>(name.as_ref()))
         .cloned()
         .collect::<Vec<_>>();
-    let (mask, dropped) = if removed.is_empty() {
+    let rest = if removed.is_empty() {
         // Hide missing residuals from Arrow so it doesn't synthesize a Variant
         // null alongside an object whose fields were already fully shredded.
         let Some(value) = array.value() else {
             return Ok(None);
         };
-        (validity.clone().and(value.validity()?)?, None)
+        ParquetVariant::try_new(
+            validity.clone().and(value.validity()?)?,
+            array.metadata().clone(),
+            Some(value.clone()),
+            None,
+        )?
     } else {
-        let dropped = object.into_owned().project(&removed)?;
-        (validity.clone(), Some(dropped.into_array()))
+        prepare_unshredding(array, Some(&removed), ctx)?
     };
-    let rest = ParquetVariant::try_new(
-        mask,
-        array.metadata().clone(),
-        array.value().cloned(),
-        dropped,
-    )?;
     let additions = (!added.is_empty()).then(|| DataType::Struct(added.into()));
     let result = rewrite(rest.as_view(), additions.as_ref(), ctx)?;
     let result = result.as_::<ParquetVariant>();
@@ -101,7 +100,7 @@ pub(super) fn try_reshred_object(
     let typed = StructArray::try_from_iter_with_validity(fields, object.validity()?)?;
     let output = ParquetVariant::try_new(
         validity,
-        array.metadata().clone(),
+        result.metadata().clone(),
         result.value().cloned(),
         Some(typed.into_array()),
     )?;
