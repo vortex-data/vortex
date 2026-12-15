@@ -27,6 +27,7 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
@@ -293,6 +294,24 @@ impl ScalarFnVTable for CaseWhen {
 
         // `remaining` now selects the rows that no branch matched.
         merge_case_branches(&branches, &remaining, &else_value, &output_dtype, ctx)
+    }
+
+    fn probe_scalar(
+        &self,
+        options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        let end = options.num_when_then_pairs as usize * 2;
+        for condition in (0..end).step_by(2) {
+            if Option::<bool>::try_from(args.get(condition)?)? == Some(true) {
+                return args.branch(condition + 1);
+            }
+        }
+        if options.has_else {
+            args.branch(end)
+        } else {
+            Ok(Scalar::null(args.dtype().clone()))
+        }
     }
 
     fn simplify<T: ReduceNode>(

@@ -772,6 +772,68 @@ fn selected_rows_do_not_execute_erroring_branches_or_later_conditions() -> Vorte
     Ok(())
 }
 
+#[test]
+fn scalar_reads_skip_unselected_fallible_branches_and_later_conditions() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let condition = BoolArray::from_iter([Some(true), Some(false), None]).into_array();
+    let division = buffer![20i32, 30, 40]
+        .into_array()
+        .numeric(buffer![2i32, 0, 0].into_array(), NumericOperator::Div)?;
+    let later_condition = buffer![10i32, 20, 0]
+        .into_array()
+        .numeric(buffer![0i32, 2, 1].into_array(), NumericOperator::Div)?
+        .compare(
+            ConstantArray::new(0i32, 3).into_array(),
+            CompareOperator::Gt,
+            CompareMode::TOTAL_ORDER,
+        )?;
+    let else_branch = buffer![1i32, 2, 3]
+        .into_array()
+        .numeric(buffer![0i32, 0, 1].into_array(), NumericOperator::Div)?;
+
+    let case_with_else = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 2,
+            has_else: true,
+        }),
+        vec![
+            condition.clone(),
+            division.clone(),
+            later_condition,
+            ConstantArray::new(9i32, 3).into_array(),
+            else_branch,
+        ],
+    )?
+    .into_array();
+    // Row 0 hits THEN 0 without running later_condition or ELSE; row 1 hits WHEN 1 without
+    // running THEN 0 or ELSE; row 2 falls through to ELSE without running THEN 0.
+    let expected = buffer![10i32, 9, 3].into_array();
+    assert_arrays_eq!(case_with_else, expected, &mut ctx);
+    let mut probe = case_with_else.repeated_probe();
+    assert_eq!(probe.execute_scalar(0, &mut ctx)?, Scalar::from(10i32));
+    assert_eq!(probe.execute_scalar(1, &mut ctx)?, Scalar::from(9i32));
+    assert_eq!(probe.execute_scalar(2, &mut ctx)?, Scalar::from(3i32));
+
+    let case_no_else = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: false,
+        }),
+        vec![condition, division],
+    )?
+    .into_array();
+    let expected = PrimitiveArray::from_option_iter([Some(10i32), None, None]).into_array();
+    assert_arrays_eq!(case_no_else, expected, &mut ctx);
+    let mut probe = case_no_else.repeated_probe();
+    assert_eq!(
+        probe.execute_scalar(0, &mut ctx)?,
+        Scalar::from(Some(10i32))
+    );
+    assert!(probe.execute_scalar(1, &mut ctx)?.is_null());
+    assert!(probe.execute_scalar(2, &mut ctx)?.is_null());
+    Ok(())
+}
+
 #[rstest]
 #[case::with_else(true)]
 #[case::without_else(false)]

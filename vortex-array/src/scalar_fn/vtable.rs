@@ -22,6 +22,7 @@ use crate::IntoArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
+use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::dtype::DType;
 use crate::dtype::FieldName;
 use crate::executor::DonePredicate;
@@ -188,6 +189,16 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     ) -> VortexResult<Option<Self::Options>> {
         _ = (options, args);
         Ok(None)
+    }
+
+    /// Read one row through the input probes. The default evaluates all arguments as constants.
+    /// Functions with conditional inputs must read only the arguments needed for this row.
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        args.probe_all()
     }
 
     /// Execute the expression over the input arguments.
