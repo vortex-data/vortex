@@ -127,7 +127,9 @@ enum State {
 ///
 /// The offsets say which elements the selected lists hold, so the source reads them first, then
 /// scans exactly those elements with a scan of its own, whose reads it passes on as its own.
-/// The lists are emitted together.
+/// The element segments an index named when the plan was compiled are asked for with the
+/// offsets, so that scan finds their bytes arrived and the list costs one round of reads, not
+/// two; they change when bytes are asked for and nothing else. The lists are emitted together.
 pub(crate) struct ListSource {
     elements: PlanRef,
     offsets_dtype: DType,

@@ -1589,6 +1589,97 @@ the same session, min and median; S3 is two pooled rounds.
   min, 1.06 and 1.05 by median), PolarSignals q05 on S3 (1.48, 1.39: the predicate round) and
   q01 and q08 on S3 by median (1.22 and 1.13; 1.05 and 0.95 by min).
 
+## E32: a slot is 4M values for every scan that reads lists, and only for those
+
+E31's S3 geomeans hid one table: a full scan of `sparse` (100M rows, 60% null and 30% empty
+lists) took 400 ms against V1's 186 ms, and had since E29. Its rows are light, so its chunks
+are the engine's 65,536 rows, 1,526 of them; the DataFusion source has 128 slots and each of
+the 32 partitions one of its own, and a chunk on S3 costs a round of 30 ms however small it
+is: ten waves. Chunks of 1M rows (`VORTEX_SCAN_CHUNK_ROWS`) run it in 131 ms.
+
+It is not the list layout's: V2 on the flat-layout copy of the table takes 393 ms where V1
+takes 113 ms. The engine sizes a chunk in rows, so a narrow scan fills a slot with far less
+than a wide one does.
+
+Two changes (`ab9249bff`), both to the rule this branch added in E9 and E29 and to nothing of
+the engine's:
+
+- **Chunks that make up a slot share it, light or heavy.** E29 applied this only to chunks
+  the value cap had cut. Now a slot carries `SLOT_VALUES` (4M) for any scan that reads
+  lists: `sparse` runs 64 chunks a slot.
+- **Only scans that read lists are sized by values** (`values_per_row` reports whether it
+  met a list). Since E9 a projection of more than 32 flat columns had also been cut smaller
+  than upstream cuts it, which nothing here measured. A scan without lists now gets exactly
+  upstream's chunks and slots. `VORTEX_SCAN_WEIGH=all` applies the rule to every scan, to
+  measure it.
+
+`e32-*`, the tree without withdraw and with both changes, to V1 list of the same session (min,
+median; S3 two pooled rounds):
+
+| Suite, storage     | E31        | E32            |
+| ------------------ | ---------- | -------------- |
+| PolarSignals, NVMe | 0.83, 0.80 | 0.81, 0.80     |
+| PolarSignals, S3   | 0.80, 0.83 | 0.82, 0.86     |
+| StatPopGen, NVMe   | 1.01, 0.99 | 1.01, 0.96     |
+| StatPopGen, S3     | 0.80, 0.78 | 0.78, 0.77     |
+
+| listbench shape, storage | E31        | E32            |
+| ------------------------ | ---------- | -------------- |
+| everything, NVMe         | 0.93, 0.90 | 0.92, 0.92     |
+| 1% range, NVMe           | 0.85, 0.80 | 0.81, 0.75     |
+| one row, NVMe            | 0.68, 0.67 | 0.67, 0.66     |
+| filter 1%, NVMe          | 0.71, 0.71 | 0.67, 0.67     |
+| filter 10%, NVMe         | 0.76, 0.76 | 0.75, 0.76     |
+| filter 50%, NVMe         | 0.81, 0.80 | 0.79, 0.79     |
+| `LIMIT 10`, NVMe         | 1.08, 1.12 | 1.15, 1.12     |
+| everything, S3           | 1.11, 1.03 | **0.87, 0.78** |
+| 1% range, S3             | 0.77, 0.77 | 0.73, 0.75     |
+| one row, S3              | 0.67, 0.70 | 0.70, 0.73     |
+| filter 1%, S3            | 0.82, 0.76 | **0.74, 0.75** |
+| filter 50%, S3           | 0.95, 0.90 | **0.77, 0.77** |
+| `LIMIT 10`, S3           | 0.51, 0.53 | 0.49, 0.50     |
+
+Full scans on S3 by table (min, median): `short` 1.21 to 0.67, `heavy_tail` 1.17 to 0.87,
+`strings` 1.21 to 1.00, `sparse` 2.16 to 0.67. Every table is now ahead of V1 or level, but
+`structs` (1.33, 1.18).
+
+### Why `structs` trails on S3: request size, with every connection busy
+
+GET trace of `structs` shape 0 (`/data/logs/trace/e33-q400-*.tsv`):
+
+| Scan                              | Mean GET | Median GET | GETs in flight (median of 192) |
+| --------------------------------- | -------- | ---------- | ------------------------------ |
+| V1                                | 2.7 MB   | 1.15 MB    | 178                            |
+| V2, 2M-value chunks (default)     | 1.4 MB   | 0.66 MB    | 187                            |
+| V2, 1M-value chunks               | 1.3 MB   | 0.74 MB    | 188                            |
+| V2, 262,144-row chunks (64M values) | 12.0 MB | 16.0 MB    | 185                            |
+
+The object store's 192 connections are busy the whole scan in every row, so the slots are not
+what limits it: the bytes each request brings are. A chunk asks for its segments when it
+starts, a connection is free within milliseconds, and the request leaves before the next
+chunk's neighbours could join it. With 262,144-row chunks the scan takes 974 ms against
+V1's 915 ms (1.06, 0.92), where the default takes 1,282 ms. PolarSignals is the opposite case
+(E26, E29): its queries read a few hundred megabytes, the connections are not all busy, and a
+large request is latency. What a request should hold depends on whether the connections are
+busy, which is the read driver's to know and not a chunk's (E19-E22 measured that policy;
+out of scope here).
+
+### The same rule on flat-layout data (`e32f-*`): evidence for the engine's owners
+
+V2 against V1 on the flat-layout copies of the nine tables, shapes 0 and 5, and V2 with the
+rule applied to every scan (`VORTEX_SCAN_WEIGH=all`); geomean of 18 queries, min and median:
+
+| Storage | V2, as upstream | V2, a slot is 4M values |
+| ------- | --------------- | ----------------------- |
+| S3      | 1.26, 1.16      | 1.10, 1.03              |
+| NVMe    | 1.15, 1.15      | 1.14, 1.16              |
+
+`sparse` on S3: 3.25x V1 as upstream, 1.01x with the rule. So upstream's V2 leaves S3
+throughput unused on narrow scans, and sharing slots by values recovers it at no cost on
+NVMe. It is not turned on for scans without lists: that is every scan's concurrency, and the
+engine owners' decision. (On NVMe, V2 is 1.4-1.6x V1 on four of the flat tables with or
+without the rule: lists inside flat chunks, not this branch's subject.)
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
@@ -1632,7 +1723,8 @@ footer so that it costs no read.
 | ------ | ------ |
 | Chunks sized by leaf values, not rows | Kept, E9: 2M values a chunk, and 512 rows or more (E31). |
 | 2M-value chunks with twice the slots | Best everywhere (E24), but the slots are the shared budget of every scan, and 2M with the budget unchanged loses on S3 (E25). |
-| **Chunks of heavy rows two to a slot** | **Current**, E29: the same in flight as 4M-value chunks, the budget untouched, light rows unchanged. |
+| **Chunks that make up a slot of 4M values share it** | **Current**, E29 for heavy rows (two to a slot), E32 for light ones (`sparse` on S3 2.16x to 0.67x). The budget is untouched. |
+| Sizing by values only scans that read lists | **Current**, E32: every other scan gets upstream's chunks and slots exactly. Applied to all scans it takes V2 on flat data on S3 from 1.26x V1 to 1.10x; the engine owners' call. |
 | A list's read-ahead announced by the filter | Removed, E28: every filtered shape on S3 gains 15-20%. |
 | Withdrawing a filter's unneeded announcements | Removed, E31: worth 8-10% on single rows while lists registered their read-ahead (E24), nothing since they do not (E28). |
 | Projection pieces as parallel planners | Rejected, E7: nested spawns run inline. |
