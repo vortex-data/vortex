@@ -179,8 +179,8 @@ public final class VortexWriter implements AutoCloseable {
         }
 
         /**
-         * Experimental. Split columns based on content instead of fixed row counts so unchanged data can
-         * deduplicate after edits. Off by default.
+         * Experimental. Split columns based on content instead of fixed row counts so unchanged data can deduplicate
+         * after edits. Off by default.
          */
         public Builder contentDefinedChunking(boolean contentDefinedChunking) {
             this.contentDefinedChunking = contentDefinedChunking;
