@@ -102,6 +102,19 @@ def _literal_value(
                 _dtype.timestamp(unit=unit, nullable=False),
                 _temporal_scalar(substrait_object.precision_timestamp.value, pa.timestamp(unit)),
             )
+        case "timestamp_tz":
+            # Substrait represents instants in UTC, in microseconds unless precision is given.
+            return (
+                _dtype.timestamp(unit="us", tz="UTC", nullable=False),
+                _temporal_scalar(substrait_object.timestamp_tz, pa.timestamp("us", tz="UTC")),
+            )
+        case "precision_timestamp_tz":
+            timestamp = substrait_object.precision_timestamp_tz
+            unit = _precision_to_unit("precision_timestamp_tz", timestamp.precision)
+            return (
+                _dtype.timestamp(unit=unit, tz="UTC", nullable=False),
+                _temporal_scalar(timestamp.value, pa.timestamp(unit, tz="UTC")),
+            )
         case "date":
             # The unit here is from the substrait definition
             return (_dtype.date(unit="days", nullable=False), _temporal_scalar(substrait_object.date, pa.date32()))
@@ -135,13 +148,9 @@ def _literal_value(
             raise NotImplementedError
         case "var_char":
             raise NotImplementedError
-        case "precision_timestamp_tz":
-            raise NotImplementedError
         case "struct":
             raise NotImplementedError
         case "map":
-            raise NotImplementedError
-        case "timestamp_tz":
             raise NotImplementedError
         case "uuid":
             raise NotImplementedError

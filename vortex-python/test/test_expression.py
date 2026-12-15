@@ -38,6 +38,7 @@ UNSIGNED_NULL_CASES: list[UnsignedNullCase] = [
 
 TEMPORAL_CASES: list[tuple[pa.DataType, object, object]] = [
     (pa.timestamp("us"), datetime(2024, 1, 2, 3, 4, 5, 6), datetime(2024, 1, 2)),
+    (pa.timestamp("us", tz="UTC"), -1, 1),
     (pa.date32(), date(2024, 1, 2), date(2024, 1, 3)),
     (pa.time64("us"), time(3, 4, 5, 6), time(3, 4)),
 ]
@@ -162,6 +163,18 @@ class TestArrowToVortexWithViews:
             [True, False, None], type=pa.bool_()
         )
 
+    def test_view_literals_from_arrow_columns(self) -> None:
+        table = pa.table(
+            {
+                "name": pa.array(["alice", "alice", "bob", None], type=pa.string_view()),
+                "data": pa.array([b"\xff", b"other", b"\xff", b"\xff"], type=pa.binary_view()),
+            }
+        )
+        expr = (pc.field("name") == table["name"][0]) & (pc.field("data") == table["data"][0])
+        predicate = arrow_to_vortex(expr, table.schema)
+        result = vx.array(table).apply(predicate).to_arrow_array(combine_chunks=True)
+        assert result == pa.array([True, False, False, None])
+
     def test_null_literal_expression(self) -> None:
         schema = pa.schema([("id", pa.int64())])
         expr = pc.field("id") == pa.scalar(None, type=pa.int64())
@@ -200,6 +213,16 @@ class TestArrowToVortexTemporal:
         assert source.apply(vortex_expr).to_arrow_array(combine_chunks=True) == pa.array(
             [True, False, False], type=pa.bool_()
         )
+
+
+def test_substrait_precision_timestamp_tz_literal() -> None:
+    literal = Expression.Literal()
+    literal.precision_timestamp_tz.precision = 9
+    literal.precision_timestamp_tz.value = -1
+    values = pa.array([-1, 0, None], type=pa.timestamp("ns", tz="UTC"))
+    predicate = ve.column("ts") == vx_substrait.literal(literal)
+    result = vx.array(pa.table({"ts": values})).apply(predicate).to_arrow_array(combine_chunks=True)
+    assert result == pa.array([True, False, None])
 
 
 def test_substrait_typed_null_literal() -> None:
