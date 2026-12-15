@@ -493,7 +493,9 @@ __device__ inline void apply_scalar_ops(T *values,
             const T *dict = reinterpret_cast<const T *>(smem + op.params.dict.values_smem_byte_offset);
 #pragma unroll
             for (uint32_t i = 0; i < N; ++i) {
-                values[i] = dict[static_cast<uint32_t>(values[i])];
+                // Match the standalone gather for out-of-range codes, including corrupt input.
+                const uint64_t code = static_cast<uint64_t>(values[i]);
+                values[i] = code < op.params.dict.values_len ? dict[code] : T {};
             }
             break;
         }

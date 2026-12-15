@@ -423,13 +423,14 @@ impl ScalarOp {
 
     /// Dictionary gather: use current value as index into decoded values
     /// in shared memory (populated by an earlier input stage).
-    pub fn dict(values_smem_byte_offset: u32, output_ptype: PTypeTag) -> Self {
+    pub fn dict(values_smem_byte_offset: u32, values_len: u32, output_ptype: PTypeTag) -> Self {
         Self {
             op_code: ScalarOp_ScalarOpCode_DICT,
             output_ptype,
             params: ScalarParams {
                 dict: ScalarParams_DictParams {
                     values_smem_byte_offset,
+                    values_len,
                 },
             },
         }
@@ -2353,6 +2354,21 @@ mod tests {
         let expected_arr = PrimitiveArray::new(Buffer::from(expected), NonNullable).into_array();
         assert_arrays_eq!(result, expected_arr, &mut cpu_ctx);
 
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_fused_dict_checks_codes_before_narrowing() -> VortexResult<()> {
+        let dict = DictArray::try_new(
+            buffer![1u64, 2, 1 << 32, 0].into_array(),
+            buffer![11u64, 22].into_array(),
+        )?;
+        let actual = decode_fused(&dict.into_array()).await?;
+        assert_arrays_eq!(
+            actual,
+            buffer![22u64, 0, 0, 11].into_array(),
+            &mut SESSION.create_execution_ctx()
+        );
         Ok(())
     }
 

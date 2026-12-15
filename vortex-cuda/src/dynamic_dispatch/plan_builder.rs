@@ -1218,13 +1218,14 @@ impl FusedPlan {
 
         let values_ptype = PType::try_from(values.dtype())?;
 
-        let values_len = values.len() as u32;
+        let values_len = u32::try_from(values.len())?;
         let values_spec = self.walk_child(values, pending_subtrees)?;
         let values_smem_byte_offset = self.push_smem_stage(values_spec, values_len);
 
         let pipeline = self.walk_child(codes, pending_subtrees)?;
         Ok(pipeline.then(ScalarOp::dict(
             values_smem_byte_offset,
+            values_len,
             ptype_to_tag(values_ptype),
         )))
     }
