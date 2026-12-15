@@ -78,8 +78,7 @@ independent plugin projects state their own policy.
 changing, so its members and their wire contracts can change under the same IDs. Plugins can add
 members through ordinary edition inclusions.
 
-- `array`: `vortex.fixed_size_binary`, `vortex.patched.bool`, `vortex.patched.float`,
-  `vortex.patched.integer`, `vortex.pivco`
+- `array`: `vortex.patched.bool`, `vortex.patched.float`, `vortex.patched.integer`, `vortex.pivco`
 - `layout`: `vortex.variant`, `vortex.zoned.v2`
 - `dtype`: `vortex.duration`, `vortex.enum`
 
@@ -88,7 +87,7 @@ members through ordinary edition inclusions.
 `PREVIEW` is a rolling edition that never freezes. It holds formats with settled wire contracts
 for broader testing before they enter a dated `core` edition.
 
-- `array`: `fastlanes.delta`, `vortex.decimal_byte_parts.v2`, `vortex.widen`
+- `array`: `fastlanes.delta`, `vortex.decimal_byte_parts.v2`, `vortex.fixed_size_binary`, `vortex.widen`
 - `aggregate`: `vortex.uncompressed_size_in_bytes`
 
 ### `tensor2026.04.0`
