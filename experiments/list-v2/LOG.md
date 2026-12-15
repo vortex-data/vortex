@@ -1421,6 +1421,87 @@ pooled of 4, 7 and 5).
   anchors 4% behind on NVMe filters (0.76 to 0.80) and 7% up in bytes read on S3. The spacing
   stays 65,536 element rows; halving the index is there if the footer bytes matter more.
 
+## E29: chunks of heavy rows share a slot
+
+E16, E21 and E24 all found the same thing: a chunk is what one task computes, so local disk
+wants about 1-2M values in it, and it is what holds one of the driver's slots while its reads
+are in flight, so object storage wants about 4M. 2M-value chunks with twice the slots was the
+best setting everywhere, but the slots are the DataFusion source's (`4 * cores`), shared by
+every scan, and not this branch's to double.
+
+Change (`96f077234`): the two sizes are two constants. A chunk aims at `CHUNK_VALUES` (2M) and
+a slot carries `SLOT_VALUES` (4M). A scan whose rows are heavy enough for the value cap to cut
+its chunks runs `slot_rows / chunk_rows` consecutive chunks in each slot it takes: the first
+chunk to run acquires the slot, the last to end releases it (`SharedSlot` in the scan driver,
+30 lines). A scan of light rows has chunks that fill a slot and behaves exactly as before, and
+the budget, its size and what it counts are untouched.
+
+Default IO. `base` is one 4M-value chunk a slot (`VORTEX_SCAN_CHUNK_VALUES=4194304`), `share2`
+the new default, `share4` 1M-value chunks four to a slot. Ratio to V1 list of the same
+session, min and median (`e29-*`; iterations as E28).
+
+| Suite, storage     | base       | share2         | share4         |
+| ------------------ | ---------- | -------------- | -------------- |
+| PolarSignals, NVMe | 0.89, 0.86 | **0.83, 0.80** | 0.82, 0.80     |
+| PolarSignals, S3   | 0.85, 0.85 | 0.83, 0.86     | **0.77, 0.80** |
+| StatPopGen, NVMe   | 1.03, 0.99 | 1.02, 0.99     | 1.05, 1.00     |
+| StatPopGen, S3     | 0.86, 0.84 | 0.84, 0.83     | 0.85, 0.83     |
+
+| listbench shape, storage | base       | share2         | share4     |
+| ------------------------ | ---------- | -------------- | ---------- |
+| everything, NVMe         | 0.91, 0.90 | 0.90, 0.88     | 0.92, 0.90 |
+| 1% range, NVMe           | 0.99, 0.94 | **0.83, 0.78** | 0.74, 0.71 |
+| filter 1%, NVMe          | 0.71, 0.72 | 0.71, 0.72     | 0.75, 0.74 |
+| filter 10%, NVMe         | 0.76, 0.76 | 0.78, 0.77     | 0.83, 0.81 |
+| filter 50%, NVMe         | 0.82, 0.84 | 0.83, 0.84     | 0.87, 0.88 |
+| unnest under a filter (30), NVMe | 0.88, 0.90 | 0.99, 1.00 | 1.09, 1.08 |
+| `LIMIT 10`, NVMe         | 1.14, 1.11 | 1.11, 1.11     | 1.13, 1.12 |
+| everything, S3           | 1.07, 1.04 | 1.10, 0.94     | 1.09, 0.97 |
+| 1% range, S3             | 0.78, 0.73 | 0.77, 0.74     | 0.77, 0.74 |
+| filter 1%, S3            | 0.86, 0.84 | 0.87, 0.83     | 0.89, 0.82 |
+| filter 50%, S3           | 0.94, 0.93 | 0.90, 0.94     | 0.89, 0.86 |
+
+PolarSignals per query, the ones that were behind V1:
+
+| Query, storage | base       | share2     | share4     |
+| -------------- | ---------- | ---------- | ---------- |
+| q00, NVMe      | 1.25, 1.30 | 0.68, 0.69 | 0.60, 0.65 |
+| q01, NVMe      | 1.12, 0.97 | 1.00, 0.87 | 1.05, 0.89 |
+| q03, NVMe      | 1.18, 0.98 | 1.06, 0.90 | 1.02, 0.89 |
+| q01, S3        | 1.31, 1.21 | 1.13, 1.00 | 0.87, 0.91 |
+| q03, S3        | 1.20, 1.10 | 1.10, 1.09 | 0.81, 0.98 |
+| q08, S3        | 1.25, 1.22 | 1.22, 1.31 | 0.94, 1.08 |
+| q05, S3        | 1.32, 1.41 | 1.34, 1.45 | 1.36, 1.49 |
+
+- **Sharing keeps on S3 what 4M-value chunks had** (every S3 row is level or better) and
+  gives local disk the finer cut: PolarSignals on NVMe 0.89 to 0.83, q00 from 25% behind V1
+  to 32% ahead, 1% ranges 0.99 to 0.83 (`structs` q401 18.1 to 13.0 ms, `events` q801 10.5 to
+  7.7 ms).
+- **Four to a slot is better still for PolarSignals** (S3 0.77, with q01, q03 and q08 all
+  ahead of V1: a chunk's registration is then small enough that the coalescer's GETs are)
+  **and worse for filtered scans of heavy rows on NVMe** (filter 10% 0.76 to 0.83, unnest
+  under a filter 0.88 to 1.09, StatPopGen q05 1.09 to 1.20): every chunk compiles its
+  projection, and four times the chunks is four times that. Two is the default; it loses
+  nothing on S3 and 0-10% on those shapes (`structs` q404 159 to 170 ms).
+- Still behind V1: PolarSignals q05 on S3 (the predicate round, E24: opt-in), q08 on S3 (the
+  16 MiB GETs, E26), and 1% ranges of `structs` and `deep` on NVMe (1.21x and 1.24x: one
+  third of a partition is still one or two chunks).
+
+### E30: a compile that only lists dependencies skips the read-ahead (`849a4c8fa`)
+
+A filtered chunk compiles its projection three times (E23): to announce, to withdraw and to
+run. Since E28 the first two do not use what a list reads ahead, so the list no longer
+compiles its elements to work it out (`Compiler::wants_ahead`). NVMe, 5 iterations, ms:
+`events` q804 62.0 to 59.9 (4M) and 67.8 to 59.3 (2M), q841 93.6 to 88.2 and 99.3 to 93.7,
+`structs` q404 174.5 to 169.8 at 2M. A few percent of the per-chunk cost, which is what small
+chunks pay.
+
+Also in that commit: the golden file of the list layout's metadata bytes
+(`vortex-layout/goldenfiles/list.metadata`, required by the wire-contract doc and missing on
+`develop`), and `list_layouts_return_an_error`, upstream's test that V2 rejects list layouts
+and which this branch had left failing, is replaced by one that scans a list layout with and
+without a filter.
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
@@ -1462,8 +1543,10 @@ footer so that it costs no read.
 
 | Option | Status |
 | ------ | ------ |
-| Chunks sized by leaf values, not rows | Kept, E9. 2M values is the size that works on both storages (E21). |
-| 2M-value chunks with twice the slots | Best everywhere (E24), but the slots are the shared budget of every scan. E25 measures 2M with the budget unchanged. |
+| Chunks sized by leaf values, not rows | Kept, E9: 2M values a chunk. |
+| 2M-value chunks with twice the slots | Best everywhere (E24), but the slots are the shared budget of every scan, and 2M with the budget unchanged loses on S3 (E25). |
+| **Chunks of heavy rows two to a slot** | **Current**, E29: the same in flight as 4M-value chunks, the budget untouched, light rows unchanged. |
+| A list's read-ahead announced by the filter | Removed, E28: every filtered shape on S3 gains 15-20%. |
 | Withdrawing a filter's unneeded announcements | Kept, E24: on default IO it is worth 8-10% on single rows on both storages and on sparse filters on S3. |
 | Projection pieces as parallel planners | Rejected, E7: nested spawns run inline. |
 | Reading close-together predicates with the zone maps | Opt-in experiment, E24/E25: PolarSignals on S3 0.85 to 0.72. Breaks the engine's read-only-what-pruning-keeps invariant, so it is the engine owners' call. |
