@@ -508,8 +508,20 @@ async fn compaction_can_preserve_replace_or_remove_shredding() -> VortexResult<(
     .await?;
     assert_eq!(
         shredded_fields(&preserved, preserved.footer().layout()).await?,
-        ["commit", "kind"]
+        ["commit", "kind", "n"]
     );
+
+    let inferred = write_file(
+        &session,
+        &input,
+        builder().with_variant_shredding(Reshred(InferredShredding::default())),
+    )
+    .await?;
+    assert_eq!(
+        shredded_fields(&inferred, inferred.footer().layout()).await?,
+        ["commit", "kind", "n"]
+    );
+    assert_variant_rows(&inferred, &raw).await?;
 
     let replaced = write_file(
         &session,
