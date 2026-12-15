@@ -351,7 +351,16 @@ fn validate_view_codes<C: IntegerPType>(
 
     let in_bounds = |code: C| code.to_usize().is_some_and(|idx| idx < values_len);
     let valid = match validity.bit_buffer() {
-        AllOr::All => codes.iter().copied().all(in_bounds),
+        AllOr::All => {
+            let Some(&first) = codes.first() else {
+                return Ok(());
+            };
+
+            let (min, max) = codes
+                .iter()
+                .fold((first, first), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+            min >= C::zero() && in_bounds(max)
+        }
         AllOr::None => true,
         AllOr::Some(bits) => bits.set_indices().all(|row| in_bounds(codes[row])),
     };
@@ -649,6 +658,10 @@ mod tests {
     #[rstest]
     #[case::unsigned(buffer![0u8, 9].into_array(), vec![Some("one")])]
     #[case::negative(buffer![0i32, -1].into_array(), vec![Some("one")])]
+    #[case::nullable_codes(
+        PrimitiveArray::from_option_iter([None, Some(9u8)]).into_array(),
+        vec![Some("one")]
+    )]
     #[case::nullable_values(buffer![0u8, 9].into_array(), vec![Some("a"), None, Some("b"), None])]
     fn view_gather_rejects_invalid_codes_before_appending(
         #[case] codes: ArrayRef,
