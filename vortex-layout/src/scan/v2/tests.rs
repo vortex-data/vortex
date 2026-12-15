@@ -786,10 +786,12 @@ fn small_zoned_leaves(block_len: usize) -> Arc<dyn LayoutStrategy> {
         ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(block_len).unwrap_or(NonZeroUsize::MIN),
-                ..Default::default()
-            },
+            ZonedLayoutOptions::with_one_default_zone(
+                u32::try_from(block_len)
+                    .ok()
+                    .and_then(NonZeroU32::new)
+                    .unwrap_or(NonZeroU32::MIN),
+            ),
         ),
         RepartitionWriterOptions {
             block_size_minimum: 0,
