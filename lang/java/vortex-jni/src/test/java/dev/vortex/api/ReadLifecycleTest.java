@@ -101,7 +101,7 @@ final class ReadLifecycleTest {
 
         long[] out = new long[2];
         assertThrows(RuntimeException.class, () -> NativeSession.enableEdition(invalidPointer, "core2025.10.0"));
-        String[] editions = {"core2025.10.0", "unstable2026.10.0"};
+        String[] editions = {"core2025.10.0", "unstable"};
         assertThrows(RuntimeException.class, () -> NativeSession.enableEditions(invalidPointer, editions));
         assertThrows(RuntimeException.class, () -> NativeSession.newWriteSession(invalidPointer, editions));
         assertThrows(RuntimeException.class, () -> NativeDataSource.rowCount(invalidPointer, out));

@@ -25,7 +25,7 @@ pub const FUZZ_FILE_ARRAY_MAX_LEN: usize = 16_384;
 /// Fuzzer covers all editions
 const FUZZ_EDITIONS: [vortex::editions::EditionId; 3] = [
     vortex::editions::DEFAULT_CORE_EDITION,
-    vortex::editions::DEFAULT_PREVIEW_EDITION,
+    vortex::editions::PREVIEW,
     vortex::editions::UNSTABLE,
 ];
 

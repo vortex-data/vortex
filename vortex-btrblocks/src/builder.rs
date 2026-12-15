@@ -396,9 +396,9 @@ mod tests {
     use vortex_edition::EDITION_DECLARATIONS;
     use vortex_edition::EDITION_FAMILIES;
     use vortex_edition::EditionSessionExt;
+    use vortex_edition::PREVIEW;
+    use vortex_edition::UNSTABLE;
     use vortex_edition::declarations::core::CORE_2026_08_3;
-    use vortex_edition::declarations::preview::PREVIEW_2026_11_0;
-    use vortex_edition::declarations::unstable::UNSTABLE;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
     use vortex_fastlanes::bitpacked_v1_id;
@@ -675,7 +675,7 @@ mod tests {
         }
         session.enable_edition(CORE_2026_08_3)?;
         if preview {
-            session.enable_edition(PREVIEW_2026_11_0)?;
+            session.enable_edition(PREVIEW)?;
         }
 
         let builder = BtrBlocksCompressorBuilder::from_session(&session);
@@ -710,7 +710,7 @@ mod tests {
             session.register_edition(declaration)?;
         }
         session.enable_edition(CORE_2026_08_3)?;
-        session.enable_edition(PREVIEW_2026_11_0)?;
+        session.enable_edition(PREVIEW)?;
         if unstable {
             session.enable_edition(UNSTABLE)?;
         }

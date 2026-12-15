@@ -10,7 +10,7 @@ import vortex as vx
 
 # Readers before the `vortex.zoned` layout, for example Vortex 0.73, can read this edition.
 OLD_READER_EDITION = "core2025.10.0"
-UNSTABLE_EDITION = "unstable2026.10.0"
+UNSTABLE_EDITION = "unstable"
 
 
 def table() -> pa.Table:
@@ -74,7 +74,7 @@ def test_write_combines_editions(tmp_path, use_options):
 
 def test_write_to_combines_editions():
     source = pa.table({"elapsed": pa.array([1, None], type=pa.duration("us"))})
-    editions = (UNSTABLE_EDITION, "preview2026.11.0")
+    editions = (UNSTABLE_EDITION, "preview")
     with io.BytesIO() as output:
         vx.io.write_to(source, output, edition=editions)
         assert vx.open_readable(output).to_arrow().read_all().equals(source)
@@ -108,6 +108,14 @@ def test_rejected_edition_write_leaves_target_untouched(tmp_path, existing):
         assert path.read_bytes() == b"keep me"
     else:
         assert not path.exists()
+
+
+def test_preview_keeps_default_core_formats(tmp_path):
+    path = str(tmp_path / "preview.vortex")
+
+    vx.io.write(table(), path, edition="preview")
+
+    assert b"vortex.zoned" in layout_ids(path)
 
 
 @pytest.mark.parametrize("edition", ["core1999.01.0", [UNSTABLE_EDITION, "core1999.01.0"]])
