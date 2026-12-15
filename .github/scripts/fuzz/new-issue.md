@@ -1,4 +1,5 @@
 {% set corruption = target.startswith("file_corruption") %}
+{% set wasm = target.endswith("_wasm") %}
 {% if hegel %}
 Property test failed
 {%- else %}
@@ -39,6 +40,11 @@ gh run download {{ run }} --repo {{ slug }} \
   --pattern 'hegel-db-*' --merge-multiple --dir hegel-db
 HEGEL_DATABASE=$PWD/hegel-db cargo nextest run --all-features \
   -p {{ target.split("::")[0] }} '{{ crash.file }}'
+{% elif wasm %}
+gh run download {{ run }} --repo {{ slug }} \
+  --name {{ target }}-crash-artifacts --dir fuzz-artifacts
+NIGHTLY_TOOLCHAIN=nightly .github/scripts/fuzz/run-wasm.sh \
+  fuzz-artifacts/{{ target }}/{{ crash.file }}
 {% else %}
 gh run download {{ run }} --repo {{ slug }} \
   --name {{ target }}-crash-artifacts --dir fuzz-artifacts
