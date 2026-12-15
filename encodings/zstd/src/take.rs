@@ -194,8 +194,11 @@ mod tests {
             .expect("Zstd slice reduces");
         let plain = plain.slice(start..end)?;
 
-        let selected: Vec<bool> =
-            tc.draw(gs::vecs(gs::booleans()).min_size(end - start).max_size(end - start));
+        let selected: Vec<bool> = tc.draw(
+            gs::vecs(gs::booleans())
+                .min_size(end - start)
+                .max_size(end - start),
+        );
         let rows = selected
             .iter()
             .enumerate()
@@ -213,10 +216,9 @@ mod tests {
         let indices = index_array(rows).cast(DType::Primitive(ptype, Nullability::NonNullable))?;
 
         let expected = plain.take(indices.clone())?;
-        if let Some(pruned) =
-            <Zstd as TakeExecute>::take(sliced.as_::<Zstd>(), &indices, &mut ctx)?
+        if let Some(pruned) = <Zstd as TakeExecute>::take(sliced.as_::<Zstd>(), &indices, &mut ctx)?
         {
-            assert_arrays_eq!(pruned, expected.clone(), &mut ctx);
+            assert_arrays_eq!(pruned, expected, &mut ctx);
         }
         assert_arrays_eq!(sliced.take(indices)?, expected, &mut ctx);
         Ok(())
@@ -282,7 +284,7 @@ mod tests {
         let direct = <Zstd as TakeExecute>::take(compressed.as_::<Zstd>(), &indices, &mut ctx)?;
         if should_prune {
             let pruned = direct.expect("expected TakeExecute to prune frames");
-            assert_arrays_eq!(pruned, expected.clone(), &mut ctx);
+            assert_arrays_eq!(pruned, expected, &mut ctx);
         } else {
             assert!(direct.is_none(), "expected TakeExecute to decline pruning");
         }
@@ -313,7 +315,7 @@ mod tests {
         let direct = <Zstd as TakeExecute>::take(compressed.as_::<Zstd>(), &indices, &mut ctx)?;
         if should_prune {
             let pruned = direct.expect("expected TakeExecute to prune frames");
-            assert_arrays_eq!(pruned, expected.clone(), &mut ctx);
+            assert_arrays_eq!(pruned, expected, &mut ctx);
         } else {
             assert!(direct.is_none(), "expected TakeExecute to decline pruning");
         }
@@ -360,7 +362,7 @@ mod tests {
 
         let pruned = <Zstd as TakeExecute>::take(compressed.as_::<Zstd>(), &indices, &mut ctx)?
             .expect("nullable sparse take should prune frames");
-        assert_arrays_eq!(pruned, expected.clone(), &mut ctx);
+        assert_arrays_eq!(pruned, expected, &mut ctx);
         assert_arrays_eq!(compressed.take(indices)?, expected, &mut ctx);
         Ok(())
     }
@@ -384,14 +386,17 @@ mod tests {
 
         let sliced_len = slice.end - slice.start;
         let indices = index_array(vec![0, 1, (sliced_len - 1) as u64]);
-        let expected = vbv.into_array().slice(slice.clone())?.take(indices.clone())?;
+        let expected = vbv
+            .into_array()
+            .slice(slice.clone())?
+            .take(indices.clone())?;
         let sliced_zstd = <Zstd as SliceReduce>::slice(compressed.as_::<Zstd>(), slice.clone())?
             .expect("Zstd slice reduces");
 
         let direct = <Zstd as TakeExecute>::take(sliced_zstd.as_::<Zstd>(), &indices, &mut ctx)?;
         if should_prune {
             let pruned = direct.expect("expected sliced TakeExecute to prune frames");
-            assert_arrays_eq!(pruned, expected.clone(), &mut ctx);
+            assert_arrays_eq!(pruned, expected, &mut ctx);
         } else {
             assert!(direct.is_none(), "expected sliced TakeExecute to decline");
         }
