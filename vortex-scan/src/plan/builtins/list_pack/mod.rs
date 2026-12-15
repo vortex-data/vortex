@@ -21,6 +21,7 @@ use self::execute::ListSource;
 use crate::execution::operators::UNBOUNDED;
 use crate::plan::pipeline::Chain;
 use crate::plan::pipeline::Compiler;
+use crate::plan::pipeline::Scan;
 use crate::plan::selection::selected_slice;
 
 use crate::plan::Plan;
@@ -146,6 +147,7 @@ impl PlanVTable for ListPack {
         };
         let rows = rows.start + span.start as u64..rows.start + span.end as u64;
         let offsets = plan.offsets()?;
+        let list_rows = rows.clone();
         let offset_rows = rows.start..rows.end + 1;
         let Some(offsets_chain) =
             compiler.compile(&offsets, offset_rows, &Mask::new_true(mask.len() + 1))?
@@ -160,16 +162,53 @@ impl PlanVTable for ListPack {
             };
             chains.push(chain);
         }
+        let elements = plan.elements()?;
+        // The element segments the lists are guessed to need are asked for with the offsets, a
+        // round before the offsets can say which they are, and are registered like any segment
+        // the chain reads, so that a filter prefetches them and a nested list reads ahead too.
+        let ahead = match guess_elements(&list_rows, &mask, plan.row_count(), elements.row_count())
+        {
+            Some(guess) => {
+                let len = usize::try_from(guess.end - guess.start)?;
+                Scan::segments(compiler.session(), &elements, guess, &Mask::new_true(len))?
+            }
+            None => Vec::new(),
+        };
+        for &segment in &ahead {
+            compiler.register_segment(segment);
+        }
         let source = ListSource::new(
-            plan.elements()?,
+            elements,
             offsets.dtype().clone(),
             validity.is_some(),
             mask,
             compiler.values().clone(),
             compiler.row_offset(),
+            ahead,
         );
         Ok(Some(compiler.join_with(chains, |_| UNBOUNDED, source)))
     }
+}
+
+/// The element rows the lists `rows` of a column of `lists` lists and `elements` elements are
+/// guessed to hold, from the average list alone, so that they can be read before the offsets
+/// say exactly which they are. `None` when a guess is not worth reading for.
+///
+/// Experiment (experiments/list-v2): `VORTEX_LIST_GUESS` enables it, and its value is the
+/// fraction of the guessed span added on either side.
+fn guess_elements(rows: &Range<u64>, mask: &Mask, lists: u64, elements: u64) -> Option<Range<u64>> {
+    let slack: f64 = std::env::var("VORTEX_LIST_GUESS").ok()?.parse().ok()?;
+    // A sparse selection reads few of the elements its rows span.
+    if lists == 0 || elements == 0 || mask.true_count() * 2 < mask.len() {
+        return None;
+    }
+    let per_list = elements as f64 / lists as f64;
+    let start = rows.start as f64 * per_list;
+    let end = rows.end as f64 * per_list;
+    let slack = (end - start) * slack;
+    let start = (start - slack).floor().max(0.0) as u64;
+    let end = ((end + slack).ceil() as u64).min(elements);
+    (start < end).then_some(start..end)
 }
 
 fn validate_slots(dtype: &DType, row_count: u64, slots: &PlanSlots) -> VortexResult<()> {

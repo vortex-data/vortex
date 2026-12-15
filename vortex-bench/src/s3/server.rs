@@ -85,6 +85,8 @@ struct State {
     ordinals: Mutex<BTreeMap<(String, String), u64>>,
     metrics: Arc<Metrics>,
     started: Instant,
+    /// One line per GET, when `S3_SIMULATE_TRACE` names a file (list layout experiments).
+    trace: Option<Mutex<std::fs::File>>,
 }
 
 /// A loopback S3 read endpoint whose objects remain in RAM for its lifetime.
@@ -126,6 +128,10 @@ impl Server {
             ordinals: Mutex::new(BTreeMap::new()),
             metrics: Arc::new(Metrics::default()),
             started: Instant::now(),
+            trace: std::env::var_os("S3_SIMULATE_TRACE")
+                .map(std::fs::File::create)
+                .transpose()?
+                .map(Mutex::new),
         });
         if let Some(root) = root {
             let root = root.canonicalize()?;
@@ -481,6 +487,19 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> anyhow::Result<
                 active,
                 ordinal,
             )?;
+            if let Some(trace) = &state.trace {
+                use std::io::Write;
+                writeln!(
+                    trace.lock(),
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    guard.started.duration_since(state.started).as_micros(),
+                    key,
+                    actual.start,
+                    actual.end,
+                    timing.header_us + timing.gap_us + timing.transfer_us,
+                    active,
+                )?;
+            }
             let header_ready = guard
                 .started
                 .checked_add(Duration::from_micros(timing.header_us))

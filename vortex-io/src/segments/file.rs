@@ -315,6 +315,14 @@ impl FileSegmentSource {
             .max()
             .unwrap_or_else(Alignment::none);
         let coalesce_config = reader.coalesce_config().map(|mut config| {
+            // Experiment (experiments/list-v2): cap the coalesced read of an object store.
+            if config.max_size == crate::CoalesceConfig::object_storage().max_size
+                && let Some(max_size) = std::env::var("VORTEX_COALESCE_MAX")
+                    .ok()
+                    .and_then(|max_size| max_size.parse().ok())
+            {
+                config.max_size = max_size;
+            }
             // Aligning the coalesced start down can add up to (alignment - 1) bytes.
             // Increase max_size to keep the effective payload window consistent.
             let extra = (max_alignment.as_usize() as u64).saturating_sub(1);

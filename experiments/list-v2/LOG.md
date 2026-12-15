@@ -367,3 +367,126 @@ NVMe, DataFusion, ratio to V1 list (geomean), with E2+E4+E5+E9:
 StatPopGen is within 9% of V1 on every query but q09 (1.56x) and q10 (1.84x). listbench's worst
 cells are now `structs` and `events` scattered reads and length scans at 1.1-1.2x, and
 `LIMIT 10` on `structs` at 1.5x (2.5 ms vs 3.7 ms).
+
+### E9 on simulated S3: small chunks cost rounds
+
+Same code, simulated S3, ratio to V1 list (3 iterations):
+
+| Suite             | V2 flat | V2 list, E2 (65,536-row chunks) | V2 list, E9 (1M-value chunks) |
+| ----------------- | ------- | ------------------------------- | ----------------------------- |
+| PolarSignals SF 1 | 0.91x   | 0.87x (2,503 GETs)              | 0.89x (7,038 GETs)            |
+| StatPopGen SF 100 | 1.16x   | 1.34x (817 GETs)                | 1.37x (7,733 GETs)            |
+
+V1 list makes 2,075 and 2,867 GETs for the same runs. So E9 fixed NVMe and left S3 where it
+was, with three to nine times the requests.
+
+## E10: what a list scan costs on S3, and reading elements ahead
+
+**The latency model.** `ci-us-east-1-c8gd16.json` has a p50 of 27 ms for any GET up to 256 KiB,
+29 ms up to 1 MiB and 88 ms up to 8 MiB, with p90 about 1.5x and p99 about 2.7x the p50. A GET
+costs a round trip whatever it holds, so a scan's time is rounds times about 30 ms, plus the
+tail of the slowest request of each round.
+
+**A request trace.** `S3_SIMULATE_TRACE=<file>` (added to the simulator's server) writes one
+line per GET; `experiments/list-v2/trace.py` groups them into rounds. StatPopGen q10, one run:
+
+| Scan                                  | GETs | Rounds | IO wall time | Query time |
+| ------------------------------------- | ---- | ------ | ------------ | ---------- |
+| V1 list                               | 16   | 2      | 118 ms       | 346 ms     |
+| V2 list, 1M-value chunks (E9)         | 273  | 15     | 562 ms       | 722 ms     |
+| V2 list, 1M chunks, read-ahead        | 142+ | 14+    | 461 ms+      |            |
+| V2 list, 4M chunks, read-ahead        | 14   | 1      | 94 ms        | 477 ms     |
+| V2 list, 1M chunks, budget 1024, r-a  | 14   | 1      | 94 ms        | 480 ms     |
+
+Two separate costs:
+
+1. **Offsets, then elements, is two rounds.** V1 pays it too (2 rounds). Reading ahead removes
+   it: `ListPack::compile` guesses the element rows of its lists from the average list
+   (`rows * elements.row_count / row_count`, widened by a slack fraction), `ListSource` asks for
+   the segments that guess compiles to together with the offsets, and the element scan takes
+   what arrived and asks for whatever the guess missed. No format change: the guess is what an
+   element index would say exactly. `VORTEX_LIST_GUESS=<slack>` enables it (off by default while
+   it is an experiment); it is skipped when under half of the chunk's rows are selected.
+2. **The chunk budget.** DataFusion's source runs `4 * cores` = 128 chunks at once
+   (`ChunkBudget`). StatPopGen at 1M values per chunk is about 780 chunks of 128 rows, so they
+   pass through the budget in about six waves of two rounds each. A chunk waiting for a read
+   holds a slot it does not compute in. With the budget raised to 1,024
+   (`VORTEX_SCAN_CHUNK_BUDGET`, experiment knob) or the chunks four times larger, every chunk's
+   reads are in flight at once, the IO layer coalesces them into 14 GETs, and the scan takes one
+   round. The coalescing works; the budget was the limit.
+
+What is left of q10 after that is compute, not IO: 94 ms of IO in a 480 ms query, against V1's
+118 ms in 346 ms. It is the same gap q10 shows on NVMe (1.84x).
+
+Simulated S3, ratio to V1 list (3 iterations; the simulator's draws make single queries move by
+10-20% between runs):
+
+| V2 list configuration                  | PolarSignals | GETs  | StatPopGen | GETs  |
+| -------------------------------------- | ------------ | ----- | ---------- | ----- |
+| 1M values (E9)                         | 0.89x        | 7,038 | 1.37x      | 7,733 |
+| 1M values, read-ahead, slack 0         | 0.85x        | 5,731 | 1.32x      | 7,090 |
+| 1M values, read-ahead, slack 0.1       | 0.85x        | 5,756 | 1.15x      | 7,196 |
+| 4M values                              | 0.83x        | 3,994 | 1.01x      | 710   |
+| 4M values, read-ahead, slack 0.1       | **0.82x**    | 2,310 | **0.85x**  | 554   |
+| 16M values, read-ahead, slack 0.1      | 0.86x        | 1,500 | 0.96x      | 554   |
+
+At 4M values with read-ahead StatPopGen is under V1 on every query but q09 (1.04x) and q10
+(1.43x), both compute. PolarSignals has q00 (1.27x), q01 (1.22x) and q05 (1.35x) over.
+
+## E11: one chunk size for both storages
+
+Read-ahead on (slack 0.1), chunk size swept. Ratio to V1 list, geomean.
+
+NVMe (5 iterations; listbench 3):
+
+| Chunk values | PolarSignals | StatPopGen | listbench SF 10 |
+| ------------ | ------------ | ---------- | --------------- |
+| 1M (E9)      | 0.78x        | 1.12x      | 0.82x           |
+| 2M           | 0.80x        | 1.10x      | 0.82x           |
+| 4M           | 0.83x        | 1.11x      | 0.82x           |
+
+Read-ahead costs nothing on NVMe (E9 without it: 0.80x, 1.14x, 0.82x). NVMe is flat from 1M to
+4M except PolarSignals q00, a narrow time range whose rows fit one or two 4M chunks (17.7 ms at
+1M, 30.9 ms at 4M, V1 29.2 ms).
+
+Simulated S3 (7 iterations, against a V1 baseline also run 7 times, `e11-*-s3-v1-list`; that
+baseline is 1.00x and 1.02x of the 3-iteration one in geomean, with single queries off by up to
+1.5x, so per-query S3 numbers below about 20% are noise):
+
+| Chunk values | PolarSignals | GETs  | StatPopGen | GETs  |
+| ------------ | ------------ | ----- | ---------- | ----- |
+| 2M           | 0.80x        | 5,184 | 1.00x      | 4,669 |
+| 4M           | 0.82x        | 4,686 | 0.85x      | 1,290 |
+
+StatPopGen at 2M is 390 chunks, three waves through the budget of 128; at 4M it is 195, and
+most of them are in flight together. So the chunk size only moves the point at which the budget
+binds: a file four times larger would be back to waves at 4M. A scan on object storage wants its
+reads in flight ahead of the chunks that compute on them, which the per-chunk budget does not
+allow. That is an engine question, not a list one, and is left open here.
+
+## E12: the coalescing cap
+
+With read-ahead registered at compile time (`Scan::segments` of the guessed element rows, so a
+nested list's guess is part of its parent's and a filter's prefetch sees it), PolarSignals q01
+reads its lists in **one** round after the filter, 45 GETs for 334 MB, with no element segment
+missed by the guess over 248 lists and 87% of the segments read ahead used
+(`VORTEX_LIST_GUESS_STATS`). V1 takes 3 rounds and 178 GETs for the same bytes.
+
+But the one round is slow. Every segment is asked for at once, so the IO layer coalesces
+neighbours up to `CoalesceConfig::object_storage()`'s 16 MiB, and a 16 MiB GET takes about
+300 ms in the model (27 ms to the first byte, then the connection's throughput). V1 asks in
+three rounds, so its requests coalesce less and each finishes in 40-150 ms. Capping the
+coalesced read (`VORTEX_COALESCE_MAX`, experiment knob in `FileSegmentSource`), q01, one run:
+
+| Cap     | GETs in the data round | Slowest GET | Query time (two runs) |
+| ------- | ---------------------- | ----------- | --------------------- |
+| 16 MiB  | 45                     | 269-318 ms  | 482, 420 ms           |
+| 8 MiB   | 64-70                  | 155-197 ms  | 420, 259 ms           |
+| 4 MiB   | 113-116                | 106-107 ms  | 336, 222 ms           |
+| 2 MiB   | 240 (192 + 48)         | 88 ms       | 340, 216 ms           |
+| 1 MiB   | 425 (three waves)      | 77-644 ms   | 604, 732 ms           |
+| V1, 16  | 178                    | 154 ms      | 409, 500 ms           |
+| V1, 2   | 291                    | 147 ms      | 342, 315 ms           |
+
+4 MiB is what `CoalesceConfig::file()` already uses. Below 2 MiB the requests pass the reader's
+192 concurrent requests and queue.

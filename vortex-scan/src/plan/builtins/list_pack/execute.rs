@@ -7,10 +7,12 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -128,6 +130,19 @@ fn selected_offsets(stored: &[u64], mask: &Mask) -> BufferMut<u64> {
     offsets
 }
 
+/// Element segments read before the offsets say which are needed.
+#[derive(Default)]
+struct Speculation {
+    /// Segments asked for and not yet arrived.
+    pending: FxHashSet<SegmentId>,
+    /// Segments that arrived, kept for the element scan to ask for.
+    arrived: FxHashMap<SegmentId, BufferHandle>,
+    /// Experiment counters: read-ahead segments the element scan used, and segments it needed
+    /// that were not read ahead.
+    used: FxHashSet<SegmentId>,
+    missed: usize,
+}
+
 /// A scan of the elements the selected lists hold, run inside the list's own pipeline.
 struct ElementScan {
     scan: Scan,
@@ -162,6 +177,9 @@ pub(crate) struct ListSource {
     row_offset: u64,
     /// The selected lists' offsets among the selected elements, once the stored ones arrived.
     offsets: Option<Buffer<u64>>,
+    /// The element segments to ask for before the offsets arrive.
+    ahead: Vec<SegmentId>,
+    speculation: Speculation,
     state: State,
 }
 
@@ -173,6 +191,7 @@ impl ListSource {
         mask: Mask,
         values: ValueCache,
         row_offset: u64,
+        ahead: Vec<SegmentId>,
     ) -> Self {
         Self {
             elements,
@@ -182,6 +201,8 @@ impl ListSource {
             values,
             row_offset,
             offsets: None,
+            ahead,
+            speculation: Speculation::default(),
             state: State::Lists,
         }
     }
@@ -259,11 +280,34 @@ impl ListSource {
     }
 }
 
+impl Speculation {
+    /// Stores an arrived segment if it was read ahead, or hands it back.
+    fn take(&mut self, segment: SegmentId, bytes: BufferHandle) -> Option<BufferHandle> {
+        if self.pending.remove(&segment) {
+            self.arrived.insert(segment, bytes);
+            None
+        } else {
+            Some(bytes)
+        }
+    }
+}
+
 impl ElementScan {
-    /// Runs the scan until it waits for bytes or finishes, passing its reads on through `cx`.
-    /// Returns whether it has finished.
-    fn advance(&mut self, cx: &mut Cx<'_>) -> VortexResult<bool> {
+    /// Runs the scan until it waits for bytes or finishes, passing its reads on through `cx`
+    /// unless `speculation` holds them already. Returns whether it has finished.
+    fn advance(&mut self, speculation: &mut Speculation, cx: &mut Cx<'_>) -> VortexResult<bool> {
         while let Some((segment, bytes)) = cx.take_segment() {
+            let bytes = match speculation.take(segment, bytes) {
+                Some(bytes) => bytes,
+                None => {
+                    // Reads that waited for the read-ahead segment.
+                    let bytes = speculation.arrived[&segment].clone();
+                    for read in self.reads.remove(&segment).unwrap_or_default() {
+                        self.scan.deliver(read, bytes.clone())?;
+                    }
+                    continue;
+                }
+            };
             let read = self
                 .reads
                 .get_mut(&segment)
@@ -274,11 +318,21 @@ impl ElementScan {
         loop {
             match self.scan.step()? {
                 Turn::Read(read) => {
+                    if let Some(bytes) = speculation.arrived.get(&read.segment_id) {
+                        speculation.used.insert(read.segment_id);
+                        self.scan.deliver(read.id, bytes.clone())?;
+                        continue;
+                    }
                     self.reads
                         .entry(read.segment_id)
                         .or_default()
                         .push_back(read.id);
-                    cx.request_read(read.segment_id);
+                    if speculation.pending.contains(&read.segment_id) {
+                        speculation.used.insert(read.segment_id);
+                    } else {
+                        speculation.missed += 1;
+                        cx.request_read(read.segment_id);
+                    }
                 }
                 Turn::Output(_, array) => self.elements.push(array),
                 Turn::Waiting => return Ok(false),
@@ -291,6 +345,19 @@ impl ElementScan {
 impl Source for ListSource {
     fn ready(&mut self, cx: &mut Cx<'_>) -> VortexResult<SourceReady> {
         if matches!(self.state, State::Lists) {
+            if !self.ahead.is_empty() {
+                for segment in std::mem::take(&mut self.ahead) {
+                    self.speculation.pending.insert(segment);
+                    cx.request_read(segment);
+                }
+                return Ok(SourceReady::Blocked(SourceBlocked::Io));
+            }
+            while let Some((segment, bytes)) = cx.take_segment() {
+                vortex_ensure!(
+                    self.speculation.take(segment, bytes).is_none(),
+                    "List got segment {segment} unasked"
+                );
+            }
             // A multi-inlet sink may close its outlet in a run after its last push, so an inlet
             // is complete only once it closes.
             for index in 0..1 + usize::from(self.nullable) {
@@ -301,10 +368,19 @@ impl Source for ListSource {
             self.state = self.start_elements(cx)?;
         }
         if let State::Elements(scan) = &mut self.state {
-            if !scan.advance(cx)? {
+            if !scan.advance(&mut self.speculation, cx)? {
                 return Ok(SourceReady::Blocked(SourceBlocked::Io));
             }
             self.state = State::Assemble(std::mem::take(&mut scan.elements));
+            if std::env::var_os("VORTEX_LIST_GUESS_STATS").is_some() {
+                let ahead = self.speculation.arrived.len() + self.speculation.pending.len();
+                eprintln!(
+                    "listguess ahead {ahead} used {} missed {}",
+                    self.speculation.used.len(),
+                    self.speculation.missed
+                );
+            }
+            self.speculation = Speculation::default();
         }
         Ok(SourceReady::Ready)
     }
