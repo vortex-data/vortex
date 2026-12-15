@@ -324,7 +324,7 @@ fn validity_check_rejects_column_fill() -> VortexResult<()> {
         expr.return_dtype(input.dtype()).expect_err("column fill"),
         input.apply(&expr).expect_err("column fill"),
     ];
-    let rule = "fill_null requires a literal fill value";
+    let rule = "fill_null requires a literal for fill_value";
     for error in errors {
         assert!(error.to_string().contains(rule), "{error}");
     }
@@ -336,7 +336,7 @@ fn non_nullable_input_rejects_computed_fill() {
     let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
     let expr = fill_null(root(), checked_add(lit(40i32), lit(2i32)));
     let error = expr.bind(&dtype).expect_err("the fill must be a literal");
-    let rule = "fill_null requires a literal fill value";
+    let rule = "fill_null requires a literal for fill_value";
     assert!(error.to_string().contains(rule), "{error}");
 }
 
