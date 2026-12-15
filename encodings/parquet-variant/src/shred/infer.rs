@@ -12,7 +12,6 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::Chunked;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
-use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::optimizer::ArrayOptimizer;
@@ -293,9 +292,7 @@ fn collect_shreddable_chunks(
         return Ok(());
     }
     let variant = array.execute::<VariantArray>(ctx)?;
-    if variant.shredded().is_none()
-        && VariantShred::can_shred(variant.core_storage(), ctx.session())
-    {
+    if let Some(variant) = VariantShred::shreddable_input(&variant, ctx)? {
         chunks.push(variant.into_array());
     }
     Ok(())

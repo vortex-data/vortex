@@ -13,7 +13,6 @@ use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::VariantArray;
-use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_error::VortexResult;
 use vortex_functions::variant_shred::VariantShred;
@@ -90,12 +89,11 @@ pub(super) async fn sample_prefix(
             input.input = SequentialStreamAdapter::new(dtype.clone(), stream::empty()).sendable();
             break eof;
         };
-        let (id, chunk, defined) = item.into_parts();
+        let (id, mut chunk, defined) = item.into_parts();
         if !chunk.is_empty() {
             let variant = chunk.optimize_ctx(ctx)?.execute::<VariantArray>(ctx)?;
-            if variant.shredded().is_none()
-                && VariantShred::can_shred(variant.core_storage(), ctx.session())
-            {
+            if let Some(input) = VariantShred::shreddable_input(&variant, ctx)? {
+                chunk = input.into_array();
                 let visible = sample_rows(&chunk, &defined, remaining)?;
                 remaining -= visible.len();
                 if !visible.is_empty() {

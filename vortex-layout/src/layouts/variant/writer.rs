@@ -130,11 +130,12 @@ impl LayoutStrategy for VariantStrategy {
             let mut variant = chunk
                 .optimize_ctx(&exec)?
                 .execute::<VariantArray>(&mut exec)?;
-            let policy_handled = policy.is_some()
-                && variant.shredded().is_none()
-                && VariantShred::can_shred(variant.core_storage(), session);
-            if let Some(policy) = policy.filter(|_| policy_handled) {
+            if let Some(policy) = policy
+                && let Some(input) = VariantShred::shreddable_input(&variant, &mut exec)?
+            {
+                variant = input;
                 if let Some(rows) = pending_sample.take() {
+                    let chunk = variant.clone().into_array();
                     run_rows = 0;
                     let sample = sample_rows(&chunk, &defined, rows)?;
                     if sample.len() < rows && chunk.nbytes() < MAX_BUFFERED_BYTES {

@@ -16,10 +16,14 @@ use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::Dict;
+use vortex_array::arrays::Filter;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::MaskedArray;
 use vortex_array::arrays::ScalarFnArray;
+use vortex_array::arrays::Slice;
 use vortex_array::arrays::Variant;
+use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::masked::MaskedArrayExt;
 use vortex_array::arrays::masked::MaskedArraySlotsExt;
 use vortex_array::arrays::scalar_fn::ExactScalarFn;
@@ -76,6 +80,31 @@ impl VariantShred {
     /// Returns an error if `input` is not a Variant.
     pub fn try_new(input: ArrayRef, schema: DType) -> VortexResult<ScalarFnArray> {
         ScalarFnArray::try_new(VariantShred.bind(VariantShredOptions::new(schema)), [input])
+    }
+
+    /// Returns the unshredded input a policy can sample and shred, resolving deferred selections.
+    pub fn shreddable_input(
+        variant: &VariantArray,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<VariantArray>> {
+        if variant.shredded().is_some() {
+            return Ok(None);
+        }
+        let core = variant.core_storage();
+        if Self::can_shred(core, ctx.session()) {
+            return Ok(Some(variant.clone()));
+        }
+        // A take with fallible indices cannot reduce until its codes have executed.
+        // Only execute selections: an unsupported storage encoding may canonicalize
+        // to a Variant over itself.
+        let selection = unwrap_masked(core);
+        if !selection.is::<Dict>() && !selection.is::<Filter>() && !selection.is::<Slice>() {
+            return Ok(None);
+        }
+        let resolved = core.clone().execute::<VariantArray>(ctx)?;
+        Ok((resolved.shredded().is_none()
+            && Self::can_shred(resolved.core_storage(), ctx.session()))
+        .then_some(resolved))
     }
 
     /// Returns whether `core` can be shredded by a kernel registered in `session`.
