@@ -156,6 +156,13 @@ impl PlanReuseWave {
     /// detached [`PlanReuse`] for compressing that chunk concurrently.
     pub fn next_chunk(&mut self) -> PlanReuse {
         let step = step_from_cached(&mut self.snapshot, self.options);
+        // Space out reservations within this wave. Only a completed comparison
+        // resets the shared counter at commit, since a constant can skip selection.
+        if matches!(step, Step::Challenge(_))
+            && let Some(entry) = &mut self.snapshot
+        {
+            entry.replays = 0;
+        }
         PlanReuse {
             options: self.options,
             state: Mutex::new(PlanReuseMode::Detached {
@@ -174,9 +181,6 @@ impl PlanReuseWave {
         let PlanReuseMode::Shared(cached) = &mut *state else {
             return;
         };
-        if let (Some(entry), Some(snapshot)) = (cached.as_mut(), &self.snapshot) {
-            entry.replays = snapshot.replays;
-        }
         // State writes can copy the plan. Check against the original snapshot until
         // a replacement invalidates the remaining replays in this wave.
         let mut base = cached.as_ref().map(|entry| Arc::clone(&entry.plan));
@@ -184,15 +188,18 @@ impl PlanReuseWave {
             let PlanReuseMode::Detached { update, .. } = chunk.state.into_inner() else {
                 continue;
             };
+            // Account in stream order, independently of the steps reserved for this wave.
+            if let Some(entry) = cached.as_mut() {
+                entry.replays = entry.replays.saturating_add(1);
+            }
             match update {
                 Some(PlanUpdate::Replace { plan, ratio }) => {
                     if matches!(plan.root_decision(), Some(Decision::Scheme(_))) {
                         base = None;
-                        let replays = cached.as_ref().map_or(0, |entry| entry.replays);
                         *cached = Some(CachedPlan {
                             plan: Arc::new(plan),
                             ratio,
-                            replays,
+                            replays: 0,
                         });
                     }
                 }
@@ -212,6 +219,7 @@ impl PlanReuseWave {
                         CompressionPlan::commit_replay(&mut entry.plan, recorded);
                         if let Some(ratio) = ratio {
                             entry.ratio = ratio;
+                            entry.replays = 0;
                         }
                     }
                 }
@@ -231,11 +239,10 @@ fn step_from_cached(cached: &mut Option<CachedPlan>, options: PlanReuseOptions) 
         .challenge_after
         .is_some_and(|limit| entry.replays >= limit)
     {
-        entry.replays = 0;
         return Step::Challenge(entry.clone());
     }
 
-    entry.replays += 1;
+    entry.replays = entry.replays.saturating_add(1);
     Step::Replay(entry.clone())
 }
 
