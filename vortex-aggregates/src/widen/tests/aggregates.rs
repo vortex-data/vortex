@@ -96,7 +96,13 @@ fn canonical_batch(
     dtype: &DType,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<PrimitiveArray> {
-    PrimitiveArray::from_option_iter(values.iter().copied())
+    let values = if dtype.is_nullable() {
+        PrimitiveArray::from_option_iter(values.iter().copied())
+    } else {
+        PrimitiveArray::from_iter(values.iter().map(|v| v.vortex_expect("required batch")))
+    };
+
+    values
         .into_array()
         .cast(dtype.clone())?
         .execute::<PrimitiveArray>(ctx)

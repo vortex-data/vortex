@@ -43,6 +43,7 @@ use vortex_array::require_opt_child;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
+use vortex_array::scalar::StructCastMode;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::session::SessionRegisterExt;
@@ -550,7 +551,7 @@ impl SparseData {
         }
 
         let fill = if let Some(fill) = fill_value {
-            fill.cast(array.dtype())?
+            fill.cast_with_mode(array.dtype(), StructCastMode::ByPosition)?
         } else {
             match fill::dominant_value(array, &mask, ctx)? {
                 Some(fill) => fill,
@@ -573,7 +574,8 @@ impl SparseData {
             .filter(non_fill_mask.clone())?
             .execute::<CanonicalValidity>(ctx)?
             .0
-            .into_array();
+            .into_array()
+            .cast(array.dtype().clone())?;
 
         let indices: Buffer<u64> = match non_fill_mask {
             Mask::AllTrue(count) => {

@@ -1360,10 +1360,10 @@ mod tests {
 
         // Nullable-to-non-nullable cast is fallible.
         let drop_nulls = gt(
-            cast(
+            vortex_expr::assert_not_null(cast(
                 root(),
                 DType::Primitive(PType::I64, Nullability::NonNullable),
-            ),
+            )),
             lit(10i64),
         )
         .bind(&nullable_i32)?;
