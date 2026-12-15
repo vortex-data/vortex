@@ -623,3 +623,146 @@ those the element scan then used, and segments it needed that were not asked for
 
 So the guess is right for PolarSignals and StatPopGen and wrong for skewed data and for
 filtered reads. An index is what covers those: next experiment.
+
+## E15: an element index in the list layout (2026-12-15)
+
+Owner's direction from the start ("shredding recursively + element index"), now backed by the
+read-ahead statistics above: the guess covers even lists read densely and nothing else.
+
+### Design
+
+- **What it is.** Sparse anchors `(list, element row)`: "list `l` starts at element row `e`",
+  which is `offsets[l]`. Offsets never decrease, so the lists of any run lie between the anchor
+  at or before its first list and the anchor at or after its end. That is known when the plan
+  is compiled, with no IO, so `ListPack::compile` registers the element segments with the
+  offsets' and they are read in the same round. Nothing else in the source changed: it still
+  reads the offsets, then scans exactly the element rows they name, and finds the bytes there.
+- **Nested lists.** The lists of an inner list are the elements of the outer one, so the outer
+  range maps through the inner index to the inner elements, at any depth, at compile time.
+  The inner range a run later asks for (from exact outer offsets) is inside the one compiled
+  (from the outer anchors), so it is never missed.
+- **Scattered selections.** Each run of selected lists maps to its anchor interval and the
+  intervals are merged into a mask on the element rows, so a filter that keeps 1% of the rows
+  reads the anchor intervals that hold a kept row and no others
+  (`ElementIndex::element_selection`).
+- **Which lists are anchored** (`Anchors` in the list writer). The first list whose offset
+  reaches each multiple of the spacing (65,536 element rows: about the rows of a flat chunk of
+  elements, so finer anchors would name no fewer segments), and the list before it when that
+  one holds a spacing of elements or more, so a run that ends before a huge list does not read
+  it. Anchors are spaced by elements, not by lists: a column of empty lists has none and a
+  column of 100,000-element lists has one per list. The element rows the index gives for a run
+  start less than one spacing before the run's elements and end less than two after (property
+  test `anchors_bound_the_elements_of_any_lists`).
+- **Size** (the owner's objection to the footer was its size). The anchors are two packed
+  varint fields of deltas in `ListLayoutMetadata` (tags 2 and 3), about 5 bytes an anchor. A
+  writer keeps at most 4,096 anchors per list (about 20 KB); past that it doubles the spacing
+  and drops the anchors the wider spacing would not have recorded. A reader that does not know
+  the fields reads the same lists (wire contract: an ignorable metadata field under the same
+  layout ID). List zero is always anchored, which tells an indexed list from one without.
+
+  | File                         | Layout before | Layout after | Whole footer |
+  | ---------------------------- | ------------- | ------------ | ------------ |
+  | PolarSignals (2 list levels) | 62.1 KB       | 70.4 KB      | +8%          |
+  | StatPopGen SF100             | 1,014 KB      | 1,052 KB     | +2.6%        |
+  | listbench `heavy_tail`       | 185.6 KB      | 199.8 KB     | +5%          |
+  | listbench `structs`          | 478.0 KB      | 511.1 KB     | +4%          |
+  | listbench `events` (4 lists) | 120.1 KB      | 154.2 KB     | +18%         |
+
+- **Fallback.** A list without an index still reads ahead by the average-length guess.
+  `VORTEX_LIST_INDEX=off` ignores the index and `VORTEX_LIST_INDEX=<n>` keeps every `n`-th
+  anchor (experiment knobs, for measuring coarser indexes without rewriting data).
+  `VORTEX_LIST_ANCHOR_ELEMENTS` and `VORTEX_LIST_MAX_ANCHORS` override the writer's defaults.
+
+The old files are kept in `/data/noindex` (same segments byte for byte; only the layout
+flatbuffer differs).
+
+### Read-ahead with the index (listbench SF10, all 115 queries)
+
+`/data/logs/guess/e15-nvme.txt`: 588,820 segments asked for with the offsets, 492,417 used by
+that list source, **0 missed** (the guess: 1,067,282 missed). The 16% not used by the source
+that asked are mostly the segments at the edges of a 65,536-row morsel, which its neighbour
+uses: morsels of a chunk share the chunk's reads.
+
+### Results (`e15-*`; V1 re-run on the rewritten files in the same session)
+
+Ratio to V1 list, geomean, and the queries more than 5% behind:
+
+| Suite, storage      | Guess (E14) | Index (E15) | Index, queries above 1.05x                        |
+| ------------------- | ----------- | ----------- | ------------------------------------------------- |
+| PolarSignals, NVMe  | 0.87x       | 0.86x       | q00 1.20x, q03 1.08x                              |
+| PolarSignals, S3    | 0.83x       | 0.80x       | q00 1.06x, q01 1.13x, q03 1.14x, q05 1.35x        |
+| StatPopGen, NVMe    | 1.00x       | 1.01x       | q02 1.07x, q07 1.07x                              |
+| StatPopGen, S3      | 0.85x       | 0.86x       | q07 1.06x                                         |
+| listbench SF10, NVMe| 0.84x       | 0.85x       | `LIMIT 10` on nested tables, see below            |
+
+(The E14 column is recomputed against the same V1 runs.) Bytes read over the whole S3 run:
+PolarSignals 7.79 GB (guess) and 7.81 GB (index), V1 7.78 GB; StatPopGen 4.38 GB and 4.58 GB,
+V1 5.16 GB. GETs: PolarSignals 1,778 against V1's 4,705; StatPopGen 1,410 against 6,662.
+
+On the two suites the index changes nothing measurable: their lists are even and read densely,
+which is the case the guess already handled. What it changes is in listbench.
+
+**listbench on simulated S3.** Single cells are not readable: the same V1 binary run twice
+differs by a median of 7% a cell, 32% at the 90th percentile (3 iterations, and the first
+iteration of a query is often 2x the others). Grouped by shape and taking each query's fastest
+iteration, ratio to V1 (`e15` V1 run):
+
+| Shapes                                   | Queries | No read-ahead | Guess | Index |
+| ---------------------------------------- | ------- | ------------- | ----- | ----- |
+| everything (0, 20)                       | 13      | 1.28x         | 1.11x | 1.10x |
+| 1% range (1, 21)                         | 13      | 0.97x         | 0.93x | 0.86x |
+| one row (2)                              | 9       | 0.95x         | 0.77x | 0.75x |
+| filtered (3, 4, 5, 7, 30, 32, 41, 43)    | 41      | 1.11x         | 1.27x | 1.06x |
+| `LIMIT 10` (9)                           | 9       | 0.92x         | 0.50x | 0.58x |
+| lengths and nulls (6, 8, 10)             | 27      | 1.20x         | 1.12x | 1.15x |
+| all                                      | 115     | 1.10x         | 1.05x | 0.99x |
+
+- Filtered reads are where the index pays: the guess was *worse* than no read-ahead there
+  (1.27x against 1.11x; it does not apply to a scattered selection, and the filter stage's
+  announcement of the unfiltered guess seems to cost), the index is 1.06x.
+- Ranges and single rows improve a little; `LIMIT 10` gets worse (0.50x to 0.58x), and on NVMe
+  `LIMIT 10` on the nested tables went from 4.2 to 6.2 ms (`structs`), 1.6 to 2.9 ms (`deep`),
+  3.9 to 6.4 ms (`events`); V1 takes 2.5, 1.8 and 3.8 ms. A read of ten rows now reads
+  everything between the anchors around them, up to three spacings of elements, and at the
+  next level down everything between the anchors around *those*: the over-read multiplies
+  with depth. Next: read only what a short run of lists probably holds.
+- Full scans and length scans are 10-15% behind V1 on S3 whatever the read-ahead. That is not
+  the list's: see the trace below.
+
+### Why big scans trail V1 on S3: request size
+
+`short`, `SELECT v`, three iterations, simulator trace (`/data/logs/trace/e15-lb0-*.tsv`). Both
+engines keep the object store's 192 request slots per file full (in-flight p50 188). What
+differs is what a slot carries:
+
+| GET size      | V1 GETs | V1 bytes | V2 GETs | V2 bytes | cost p50 | MB/s per slot |
+| ------------- | ------- | -------- | ------- | -------- | -------- | ------------- |
+| under 128 KiB | 729     | 75 MB    | 1,697   | 177 MB   | 28 ms    | 4             |
+| 128-512 KiB   | 2,346   | 758 MB   | 3,059   | 924 MB   | 30 ms    | 10            |
+| 0.5-1 MiB     | 700     | 555 MB   | 1,911   | 1,602 MB | 32 ms    | 25            |
+| 1-2 MiB       | 811     | 1,225 MB | 843     | 1,167 MB | 36 ms    | 40            |
+| 2-4 MiB       | 312     | 882 MB   | 59      | 180 MB   | 48-60 ms | 50-60         |
+| 4-8 MiB       | 144     | 823 MB   | 42      | 230 MB   | 73-85 ms | 65-80         |
+| 8-16 MiB      | 50      | 549 MB   | 3       | 29 MB    | 93-113 ms| 100           |
+
+V2 reads 11% fewer bytes in 50% more GETs. A request costs about 28 ms however small it is, so
+when the slots are the limit, a larger request moves more bytes through each: V1 puts 46% of
+its bytes in GETs over 2 MiB, V2 10%.
+
+Where V2's small requests come from: a projection chunk without a filter is at most 65,536
+rows (`MAX_ROWS_PER_CHUNK`), which for a column of short lists is 1.6 MB, and its offsets and
+its elements are too far apart in the file to coalesce, so a chunk is two or three GETs of half
+a megabyte. The coalescer merges a request with the requests registered beside it when it is
+first polled; requests then wait for a slot already cut, and a neighbour that arrives while
+they wait cannot join them (`ReadDriver::pending`).
+
+The opposite happens on PolarSignals q01 and q03 (E12): there a chunk is 16,384 rows of heavy
+nested lists, all of it requested at once, so the coalescer builds 16 MiB GETs while most of
+the 192 slots sit idle, and a 16 MiB GET takes about 300 ms. One fixed cap cannot be right for
+both: with idle slots a request should be small and there should be many, with full slots it
+should be as large as allowed. (Real S3 from this instance, single stream, `curl` on a public
+object: transfer after first byte about 20-50 ms for 4 MiB, 130-190 ms for 8 MiB, 150-340 ms
+for 16 MiB, so the simulator's cost for large GETs is not an artifact.)
+
+`SUM(array_length(v))` (shape 6) reads the same bytes as `SELECT v`: DataFusion evaluates the
+length above the scan, so it is a full scan on both engines.
