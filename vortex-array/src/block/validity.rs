@@ -35,6 +35,12 @@ impl<'a> BlockValidity<'a> {
         }
     }
 
+    /// Whether all rows are known to be valid without inspecting the block's bits.
+    #[inline]
+    pub(crate) fn known_all_valid(&self) -> bool {
+        self.window.is_none() && self.source.all_true()
+    }
+
     /// Whether `row`, counted from the block's first row, is valid.
     #[inline]
     pub fn is_valid(&self, row: usize) -> bool {
