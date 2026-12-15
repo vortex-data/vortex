@@ -35,6 +35,7 @@ use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
+use vortex_array::test_harness::assert_decode_rejects_non_nullable;
 use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
 use vortex_buffer::BufferMut;
@@ -908,7 +909,6 @@ fn test_onpair_decode_rejects_missing_children() -> vortex_error::VortexResult<(
 #[test]
 fn test_onpair_decode_rejects_validity_child_on_non_nullable_dtype()
 -> vortex_error::VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
     let input = VarBinArray::from_iter(
         [
             Some("https://www.example.com/page"),
@@ -919,29 +919,7 @@ fn test_onpair_decode_rejects_validity_child_on_non_nullable_dtype()
         ],
         DType::Utf8(Nullability::Nullable),
     );
-    let encoded = compress_onpair(input.as_ref(), &mut ctx)?.into_array();
-    let len = encoded.len();
-    let array_ctx = ArrayContext::empty();
-    let mut bytes = ByteBufferMut::empty();
-    for buffer in encoded.serialize(&array_ctx, &SESSION, &SerializeOptions::default())? {
-        bytes.extend_from_slice(&buffer);
-    }
-    let serialized = SerializedArray::try_from(bytes.freeze())?;
-    let err = serialized
-        .decode(
-            &DType::Utf8(Nullability::NonNullable),
-            len,
-            &ReadContext::new(array_ctx.to_ids()),
-            &SESSION,
-        )
-        .err()
-        .ok_or_else(|| {
-            vortex_error::vortex_err!("decoded a validity child of a non-nullable OnPair")
-        })?;
-    assert!(
-        err.to_string()
-            .contains("A validity child requires a nullable dtype"),
-        "unexpected error: {err}"
-    );
-    Ok(())
+    let encoded =
+        compress_onpair(input.as_ref(), &mut SESSION.create_execution_ctx())?.into_array();
+    assert_decode_rejects_non_nullable(&encoded, &SESSION)
 }

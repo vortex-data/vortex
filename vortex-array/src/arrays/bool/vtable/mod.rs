@@ -168,8 +168,6 @@ mod tests {
     use std::sync::LazyLock;
 
     use vortex_buffer::ByteBufferMut;
-    use vortex_error::VortexResult;
-    use vortex_error::vortex_err;
     use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
 
@@ -178,8 +176,6 @@ mod tests {
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
     use crate::assert_arrays_eq;
-    use crate::dtype::DType;
-    use crate::dtype::Nullability;
     use crate::serde::SerializeOptions;
     use crate::serde::SerializedArray;
 
@@ -209,35 +205,5 @@ mod tests {
             .unwrap();
 
         assert_arrays_eq!(decoded, array, &mut ctx);
-    }
-
-    #[test]
-    fn decode_rejects_validity_child_of_non_nullable_dtype() -> VortexResult<()> {
-        let array = BoolArray::from_iter([Some(true), None, Some(false), None]).into_array();
-        let len = array.len();
-
-        let array_ctx = ArrayContext::empty();
-        let serialized = array.serialize(&array_ctx, &SESSION, &SerializeOptions::default())?;
-        let mut concat = ByteBufferMut::empty();
-        for buf in serialized {
-            concat.extend_from_slice(buf.as_ref());
-        }
-        let parts = SerializedArray::try_from(concat.freeze())?;
-
-        let err = parts
-            .decode(
-                &DType::Bool(Nullability::NonNullable),
-                len,
-                &ReadContext::new(array_ctx.to_ids()),
-                &SESSION,
-            )
-            .err()
-            .ok_or_else(|| vortex_err!("decoded a validity child of a non-nullable bool"))?;
-        assert!(
-            err.to_string()
-                .contains("A validity child requires a nullable dtype"),
-            "unexpected error: {err}"
-        );
-        Ok(())
     }
 }

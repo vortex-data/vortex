@@ -33,6 +33,7 @@ use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
+use vortex_array::test_harness::assert_decode_rejects_non_nullable;
 use vortex_array::test_harness::trace::TraceOptions;
 use vortex_array::test_harness::trace::TraceResolution;
 use vortex_array::test_harness::trace::trace_op_with;
@@ -809,32 +810,10 @@ fn test_zstd_deserialize_rejects_dictionary_without_buffers() {
 
 #[test]
 fn test_zstd_deserialize_rejects_validity_child_on_non_nullable_dtype() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
     let values = PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), None]);
-    let zstd = Zstd::from_primitive(&values, 3, 0, &mut ctx)?.into_array();
-    let array_ctx = ArrayContext::empty();
-    let mut concat = ByteBufferMut::empty();
-    for buf in zstd.serialize(&array_ctx, &SESSION, &SerializeOptions::default())? {
-        concat.extend_from_slice(buf.as_ref());
-    }
-    let parts = SerializedArray::try_from(concat.freeze())?;
-    let err = parts
-        .decode(
-            &DType::Primitive(PType::I32, Nullability::NonNullable),
-            4,
-            &ReadContext::new(array_ctx.to_ids()),
-            &SESSION,
-        )
-        .err()
-        .ok_or_else(|| {
-            vortex_error::vortex_err!("decoded a validity child of a non-nullable Zstd")
-        })?;
-    assert!(
-        err.to_string()
-            .contains("A validity child requires a nullable dtype"),
-        "unexpected error: {err}"
-    );
-    Ok(())
+    let zstd =
+        Zstd::from_primitive(&values, 3, 0, &mut SESSION.create_execution_ctx())?.into_array();
+    assert_decode_rejects_non_nullable(&zstd, &SESSION)
 }
 
 #[test]

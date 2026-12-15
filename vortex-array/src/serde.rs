@@ -1167,6 +1167,7 @@ mod tests {
     use crate::dtype::FieldNames;
     use crate::dtype::Nullability;
     use crate::session::ArraySession;
+    use crate::test_harness::assert_decode_rejects_non_nullable;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -1794,6 +1795,7 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let validity = Validity::from_iter([true, false]);
         let arrays = [
+            BoolArray::from_iter([Some(true), None]).into_array(),
             VarBinViewArray::from_iter_nullable_str([Some("a"), None]).into_array(),
             VarBinArray::from_iter([Some("a"), None], DType::Utf8(Nullability::Nullable))
                 .into_array(),
@@ -1835,35 +1837,7 @@ mod tests {
         ];
 
         for array in arrays {
-            let encoding = array.encoding_id();
-            let len = array.len();
-            let non_nullable_dtype = array.dtype().as_nonnullable();
-            let array_ctx = ArrayContext::empty();
-            let serialized = array.serialize(&array_ctx, &SESSION, &SerializeOptions::default())?;
-            let mut concat = ByteBufferMut::empty();
-            for buf in serialized {
-                concat.extend_from_slice(buf.as_ref());
-            }
-            let parts = SerializedArray::try_from(concat.freeze())?;
-            let err = parts
-                .decode(
-                    &non_nullable_dtype,
-                    len,
-                    &ReadContext::new(array_ctx.to_ids()),
-                    &SESSION,
-                )
-                .err()
-                .ok_or_else(|| {
-                    vortex_err!(
-                        "{encoding} decoded a validity child with non-nullable dtype \
-                         {non_nullable_dtype}"
-                    )
-                })?;
-            assert!(
-                err.to_string()
-                    .contains("A validity child requires a nullable dtype"),
-                "{encoding}: unexpected error: {err}"
-            );
+            assert_decode_rejects_non_nullable(&array, &SESSION)?;
         }
 
         Ok(())

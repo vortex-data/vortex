@@ -284,10 +284,10 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::assert_arrays_eq;
-    use vortex_array::dtype::Nullability;
     use vortex_array::serde::SerializeOptions;
     use vortex_array::serde::SerializedArray;
     use vortex_array::session::ArraySessionExt;
+    use vortex_array::test_harness::assert_decode_rejects_non_nullable;
     use vortex_buffer::ByteBufferMut;
     use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
@@ -362,39 +362,9 @@ mod tests {
 
     #[test]
     fn test_bytebool_rejects_validity_child_on_non_nullable_dtype() -> VortexResult<()> {
-        let array = ByteBool::from_option_vec(vec![Some(true), None, Some(false), None]);
-        let len = array.len();
-        let session = VortexSession::empty();
-        session.arrays().register(ByteBool);
-
-        let ctx = ArrayContext::empty();
-        let serialized =
-            array
-                .into_array()
-                .serialize(&ctx, &session, &SerializeOptions::default())?;
-        let mut concat = ByteBufferMut::empty();
-        for buf in serialized {
-            concat.extend_from_slice(buf.as_ref());
-        }
-
-        let parts = SerializedArray::try_from(concat.freeze())?;
-        let err = parts
-            .decode(
-                &DType::Bool(Nullability::NonNullable),
-                len,
-                &ReadContext::new(ctx.to_ids()),
-                &session,
-            )
-            .err()
-            .ok_or_else(|| {
-                vortex_error::vortex_err!("decoded a validity child of a non-nullable ByteBool")
-            })?;
-        assert!(
-            err.to_string()
-                .contains("A validity child requires a nullable dtype"),
-            "unexpected error: {err}"
-        );
-        Ok(())
+        let array =
+            ByteBool::from_option_vec(vec![Some(true), None, Some(false), None]).into_array();
+        assert_decode_rejects_non_nullable(&array, &SESSION)
     }
 
     #[test]
