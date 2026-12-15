@@ -440,7 +440,10 @@ async fn requires_decryption() -> VortexResult<()> {
 async fn rejects_wrong_key() -> VortexResult<()> {
     let bytes = write(Some(FileEncryption::new(footer_key()))).await?;
     let wrong = FileDecryption::new(Arc::new(EncryptionKey::from([0; 32])));
-    expect_err(open(bytes.clone(), Some(wrong.clone())), "Failed to decrypt");
+    expect_err(
+        open(bytes.clone(), Some(wrong.clone())),
+        "Failed to decrypt",
+    );
     expect_err(
         SESSION
             .open_options()
