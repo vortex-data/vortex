@@ -33,6 +33,7 @@ use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::assert_arrays_eq;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::Claim;
 use vortex_array::dtype::Claims;
 use vortex_array::dtype::DType;
@@ -414,6 +415,20 @@ fn row_encoding_rejects_types_without_ord(#[case] col: VortexResult<ArrayRef>) -
         }
     }
 
+    Ok(())
+}
+
+#[test]
+fn reject_unordered_column_before_evaluating_earlier_columns() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // Executing the first column would fail because 1000 overflows i8.
+    let cast = buffer![1000i64]
+        .into_array()
+        .cast(DType::Primitive(PType::I8, Nullability::NonNullable))?;
+    let error = RowEncoder::default()
+        .encode(&[cast, json_array()?], &mut ctx)
+        .expect_err("the encoder must check every dtype before executing the cast");
+    assert!(error.to_string().contains("requires the Ord claim"));
     Ok(())
 }
 

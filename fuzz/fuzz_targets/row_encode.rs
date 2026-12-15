@@ -201,7 +201,9 @@ fn dtype_row_encodable(dtype: &DType) -> bool {
         DType::Struct(fields, _) => fields.fields().all(|f| dtype_row_encodable(&f)),
         DType::List(elem, _) | DType::FixedSizeList(elem, ..) => dtype_row_encodable(elem),
         DType::Map(map_dtype, _) => dtype_row_encodable(&map_dtype.entries_dtype()),
-        DType::Extension(ext) => dtype.holds(Claim::Ord) && dtype_row_encodable(ext.storage_dtype()),
+        DType::Extension(ext) => {
+            dtype.holds(Claim::Ord) && dtype_row_encodable(ext.storage_dtype())
+        }
         _ => false,
     }
 }
