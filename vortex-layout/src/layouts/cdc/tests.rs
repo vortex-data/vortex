@@ -31,8 +31,6 @@ use vortex_array::dtype::MapDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::UnionVariants;
-use vortex_temporal::datetime::TimeUnit;
-use vortex_temporal::datetime::Timestamp;
 use vortex_array::scalar::Scalar;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::validity::Validity;
@@ -43,6 +41,8 @@ use vortex_error::vortex_err;
 use vortex_io::Backpressure;
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::RuntimeSessionExt;
+use vortex_temporal::datetime::TimeUnit;
+use vortex_temporal::datetime::Timestamp;
 use vortex_utils::aliases::hash_set::HashSet;
 
 use super::*;
@@ -51,6 +51,7 @@ use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::segments::TestSegments;
 use crate::sequence::SequenceId;
 use crate::sequence::SequentialArrayStreamExt;
+use crate::sequence::SequentialChunk;
 use crate::test::SESSION;
 use crate::test::new_session;
 
@@ -187,7 +188,7 @@ fn retained_tail_counts_toward_the_write_estimate() -> VortexResult<()> {
         let dtype = array.dtype().clone();
         let (mut ptr, eof) = SequenceId::root().split();
         let input = async_stream::stream! {
-            yield Ok((ptr.advance(), array));
+            yield Ok(SequentialChunk::fully_defined(ptr.advance(), array));
             assert_eq!(tracker.pending_bytes(), 32 * 8);
         };
         let layout = CdcRepartitionStrategy::new(FlatLayoutStrategy::default(), test_options())
