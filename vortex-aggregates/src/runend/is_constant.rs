@@ -11,7 +11,6 @@ use vortex_error::VortexResult;
 
 use super::active_physical_range;
 use crate::is_constant::IsConstant;
-use crate::is_constant::is_constant;
 
 /// RunEnd-specific is_constant kernel.
 ///
@@ -40,19 +39,7 @@ impl DynAggregateKernel for RunEndIsConstantKernel {
         }
 
         let active_range = active_physical_range(run_end, ctx)?;
-        let result = if active_range.len() == 1 {
-            true
-        } else {
-            let values = run_end.values();
-            if active_range == (0..values.len()) {
-                is_constant(values, ctx)?
-            } else {
-                let sliced_values = values.slice(active_range)?;
-                is_constant(&sliced_values, ctx)?
-            }
-        };
-
-        acc.fold_partial(IsConstant::make_partial(batch, result, ctx)?)?;
+        acc.accumulate(&run_end.values().slice(active_range)?, ctx)?;
         Ok(true)
     }
 }
