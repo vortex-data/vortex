@@ -19,6 +19,8 @@ use vortex::array::arrays::primitive::PrimitiveDataParts;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::match_each_unsigned_integer_ptype;
 use vortex::array::patches::Patches;
+use vortex::array::stats::Precision;
+use vortex::array::stats::Stat;
 use vortex::array::validity::Validity;
 use vortex::dtype::DType;
 use vortex::dtype::NativePType;
@@ -42,6 +44,7 @@ use crate::executor::CudaArrayExt;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
 use crate::executor::execute_validity_cuda;
+use crate::executor::known_valid_count;
 use crate::kernel::checked_grid_dim_x;
 
 /// CUDA decoder for primitive sparse arrays and their sparse validity masks.
@@ -152,6 +155,13 @@ where
             (fill_valid, &values_validity),
             (true, Validity::NonNullable | Validity::AllValid) | (false, Validity::AllInvalid)
         );
+    // A slice may omit some patches. Only a full decode can reuse their valid count.
+    let valid_count = if needs_bitmap && len == array.len() && num_patches <= len {
+        let valid_fill_rows = if fill_valid { len - num_patches } else { 0 };
+        known_valid_count(&values_validity, num_patches).map(|count| valid_fill_rows + count)
+    } else {
+        None
+    };
     let mut bitmap = needs_bitmap
         .then(|| filled_bitmap(len, fill_valid, ctx))
         .transpose()?;
@@ -167,7 +177,12 @@ where
     .await?;
 
     let validity = if let Some(bitmap) = bitmap {
-        Validity::Array(into_bool(bitmap, len)?.into_array())
+        let bits = into_bool(bitmap, len)?.into_array();
+        if let Some(valid) = valid_count {
+            bits.statistics()
+                .set(Stat::Sum, Precision::exact(valid as u64));
+        }
+        Validity::Array(bits)
     } else if !nullable {
         Validity::NonNullable
     } else if fill_valid {
