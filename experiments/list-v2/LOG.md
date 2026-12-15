@@ -490,3 +490,23 @@ coalesced read (`VORTEX_COALESCE_MAX`, experiment knob in `FileSegmentSource`), 
 
 4 MiB is what `CoalesceConfig::file()` already uses. Below 2 MiB the requests pass the reader's
 192 concurrent requests and queue.
+
+Both acceptance suites on simulated S3, 4M-value chunks, read-ahead with slack 0.1, 7
+iterations, ratio to V1 list at the default cap (`e11-*-s3-v1-list`):
+
+| Scan, coalescing cap       | PolarSignals | GETs  | StatPopGen | GETs  |
+| -------------------------- | ------------ | ----- | ---------- | ----- |
+| V1 list, 16 MiB (baseline) | 1.00x        |       | 1.00x      |       |
+| V1 list, 4 MiB             | 0.95x        | 5,564 | 0.94x      | 7,256 |
+| V2 list, 16 MiB            | 0.83x        | 1,738 | 0.89x      | 1,223 |
+| V2 list, 4 MiB             | **0.70x**    | 3,376 | **0.81x**  | 2,092 |
+| V2 list, 2 MiB             | 0.68x        | 6,174 | 0.73x      | 3,129 |
+
+V2 with the list layout is ahead of V1 with it on S3 at the default cap, and further ahead
+with a smaller one, which helps V1 by 5% and V2 by 10-15%. The cap is a property of the IO
+layer for every scan of object storage, so changing its default is the owner's call; nothing on
+this branch changes it.
+
+Still over V1 on S3: StatPopGen q10 (1.31x, compute, see NVMe) and PolarSignals q05 (1.4-1.5x,
+64 ms against 95 ms; it reads no list and V2 on the flat layout is as slow, so it is V2's, not
+the list's).
