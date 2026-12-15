@@ -107,7 +107,7 @@ def read_crashes() -> Iterator[dict[str, str]]:
 
 
 def read_failures() -> Iterator[dict[str, str]]:
-    for report in sorted(Path("logs").glob("*/junit.xml")):
+    for report in sorted(Path("logs").glob("junit.xml")):
         for case in ElementTree.parse(report).iter("testcase"):
             failure = case.find("failure")
             if failure is None:
