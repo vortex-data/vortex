@@ -9,6 +9,45 @@ session dies, start here.
 **Goal.** `vortex.list` scanned by V2 must match or beat `vortex.list` scanned by V1 on DataFusion
 for StatPopGen and PolarSignals, on NVMe and S3. Build a broader list benchmark set alongside.
 
+## Where it stands (2026-12-15, `6f803a1ea`)
+
+Ratio to V1 with the list layout, DataFusion, geomean of the minimum (E32, E34, E36):
+
+| Suite | NVMe | Simulated S3 |
+| ----- | ---- | ------------ |
+| PolarSignals SF 1 | 0.82 | 0.81 |
+| StatPopGen SF 100 | 1.01 (0.97 by median) | 0.78 |
+| Nested TPC-H SF 10 (not tuned on) | 0.90 | 1.03 |
+| listbench SF 10, everything | 0.96 | 0.90 |
+
+The design, each piece with the experiment that shows what it buys (E36 has the ablation):
+
+1. **Lists are shredded recursively** (`[elements, offsets, validity?]`, global offsets); that
+   is the writer's and was already so.
+2. **An element index in the list layout's metadata**: the element row every 65,536 elements,
+   at most 4,096 anchors (about 20 KB) a list. It lets a scan ask for a list's elements in the
+   same round as its offsets, at every nesting level. It changes when bytes are asked for and
+   nothing else; a list without one reads offsets first. Worth 0.78 against 0.95 on StatPopGen
+   on S3 and every shape of listbench there; nothing on NVMe.
+3. **Scans that read lists size their chunks by values** (2M a chunk, 512 rows or more) and
+   run as many chunks in a slot as make up 4M values. Every other scan gets upstream's chunks.
+4. **Small pieces**: lengths and validity answered from offsets alone, an unfiltered `LIMIT`
+   pushed into the scan, byte partitions of small files cut on a finer grid.
+
+Checks: `cargo test -p vortex-scan --lib` 574 passed (`d68223210`); V1 and V2 return the same
+rows on all 139 listbench queries and 22 nested TPC-H queries. clippy and fmt have not been run.
+
+What is left behind V1, and whose it is:
+
+- S3 request sizes on heavy reads (PolarSignals q01/q08 1.0-1.2, nested TPC-H q12/q13 1.3,
+  `structs` full scan 1.4): the stock coalescer, which sizes requests without regard to
+  whether connections are idle or busy. Out of scope by the owner's instruction.
+- PolarSignals q05 on S3 (1.4; reads no list): a predicate read that costs a round. Measured
+  fix in `02f9c19dc`, removed because it breaks an engine invariant.
+- StatPopGen q03-q05 on NVMe: 6-11% behind at the best run, level at the median (E32).
+- `LIMIT 10` on NVMe: 1.09, on queries of 1 ms; the wide nested tables are 1 ms behind V1 in
+  building the plan for the whole file (profile after E36).
+
 ## Machine and commands
 
 - `c8gd.8xlarge`, 32 vCPU arm64, 61 GiB, NVMe at `/data` (wiped if the instance stops).
