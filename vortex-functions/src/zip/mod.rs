@@ -462,6 +462,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::UnionVariants;
+    use vortex_array::scalar::NumericOperator;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
@@ -513,6 +514,22 @@ mod tests {
         let expected = buffer![10, 2, 3, 40, 5].into_array();
 
         assert_arrays_eq!(result, expected, &mut ctx);
+    }
+
+    #[test]
+    fn scalar_reads_skip_unselected_fallible_branch() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let division = buffer![0u32, 0]
+            .into_array()
+            .numeric(buffer![0u32, 0].into_array(), NumericOperator::Div)?;
+        let mask = BoolArray::from_iter([None::<bool>, None]).into_array();
+        let zipped = mask.zip(division, buffer![1u32, 2].into_array())?;
+
+        let expected = buffer![1u32, 2].into_array();
+        assert_arrays_eq!(zipped, expected, &mut ctx);
+        assert_eq!(zipped.execute_scalar(0, &mut ctx)?, Scalar::from(1u32));
+        assert_eq!(zipped.execute_scalar(1, &mut ctx)?, Scalar::from(2u32));
+        Ok(())
     }
 
     #[test]

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
 use crate::ExecutionCtx;
@@ -9,7 +8,6 @@ use crate::IntoArray;
 use crate::ProbeState;
 use crate::array::ArrayView;
 use crate::array::OperationsVTable;
-use crate::arrays::ConstantArray;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::vtable::ScalarFn;
 use crate::columnar::Columnar;
@@ -20,31 +18,27 @@ impl OperationsVTable<ScalarFn> for ScalarFn {
     type ProbeState = ();
 
     /// The evaluated scalar carries the row's nullness, so no separate validity check is needed.
+    ///
+    /// The function runs over the row's lazy children rather than their evaluated scalars, so it
+    /// decides which children to execute exactly as batch execution of the row would. A
+    /// conditional such as `zip` or `case_when` never evaluates a branch its row does not select,
+    /// so a fallible branch cannot fail the read.
     fn probe_scalar(
         state: &mut ProbeState<'_, ScalarFn>,
         index: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         let array = state.array();
-        let mut inputs = Vec::with_capacity(array.child_count());
-        for slot in 0..array.child_count() {
-            let mut child = state
-                .slot(slot)?
-                .vortex_expect("ScalarFnArray child slot is present");
-            inputs.push(ConstantArray::new(child.execute_scalar(index, ctx)?, 1).into_array());
-        }
+        let inputs = array
+            .iter_children()
+            .map(|child| child.slice(index..index + 1))
+            .collect::<VortexResult<Vec<_>>>()?;
 
         let args = VecExecutionArgs::new(inputs, 1);
         let result = array.scalar_fn().execute(&args, ctx)?;
 
         let scalar = match result.execute::<Columnar>(ctx)? {
-            Columnar::Canonical(arr) => {
-                tracing::info!(
-                    "Scalar function {} returned non-constant array from execution over all scalar inputs",
-                    array.scalar_fn(),
-                );
-                arr.into_array().execute_scalar(0, ctx)?
-            }
+            Columnar::Canonical(arr) => arr.into_array().execute_scalar(0, ctx)?,
             Columnar::Constant(constant) => constant.scalar().clone(),
         };
 
