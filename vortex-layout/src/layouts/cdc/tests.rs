@@ -464,6 +464,19 @@ fn digests_distinguish_rows_of_every_value_type(
     Ok(())
 }
 
+#[rstest]
+fn sliced_rows_keep_digests(#[values("list", "union")] kind: &str) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let array = sample_rows(kind, &mut ctx)?;
+    let expected = row_digests(&array, &mut ctx)?;
+    let array = array.into_array();
+    for range in [0..1, 1..3, 3..4] {
+        let slice = array.slice(range.clone())?.execute::<Canonical>(&mut ctx)?;
+        assert_eq!(row_digests(&slice, &mut ctx)?, expected[range]);
+    }
+    Ok(())
+}
+
 /// Nulls must digest from their validity marker alone: the storage behind a null is undefined
 /// padding, and letting it reach the digest would tie boundaries to how nulls were encoded.
 #[test]
@@ -479,6 +492,9 @@ fn null_rows_ignore_the_values_behind_them() -> VortexResult<()> {
     let padded_with_seven = digests([1, 7, 3])?;
     let padded_with_999 = digests([1, 999, 3])?;
     assert_eq!(padded_with_seven, padded_with_999);
+    // Each nullable i64 spends one byte on validity and eight on a present value.
+    let widths: Vec<_> = padded_with_seven.iter().map(|d| d.width).collect();
+    assert_eq!(widths, [9, 1, 9]);
     Ok(())
 }
 
