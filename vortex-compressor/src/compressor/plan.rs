@@ -7,7 +7,6 @@
 //! skips scheme estimation at the positions that the plan covers. A replayed child whose ratio
 //! deviates too much also gets a new selection, and the smaller result wins.
 
-use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -16,6 +15,8 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
 use crate::scheme::SchemeId;
+use crate::scheme::SchemeState;
+use crate::scheme::StateUpdate;
 
 /// A cascade position: the `(scheme, child index)` chain from the root.
 type CascadePosition = Vec<(SchemeId, usize)>;
@@ -37,7 +38,9 @@ pub(crate) struct Planned {
     /// The compression ratio that the decision gave.
     pub(crate) ratio: f64,
     /// Immutable, in-memory state shared by replays of this scheme.
-    state: Option<Arc<dyn Any + Send + Sync>>,
+    state: Option<SchemeState>,
+    /// A replay that omitted an update inherits earlier updates in the same wave.
+    inherited: bool,
 }
 
 /// The decisions that the compressor made for one array.
@@ -77,16 +80,6 @@ pub(crate) struct RecordedPlan {
     pub(crate) root_selected: bool,
 }
 
-/// Full-input estimates can produce reusable outputs for several competing schemes.
-/// Keep their state separate until the compressor knows which output it kept.
-#[derive(Debug, Default)]
-struct Recording {
-    /// Decisions of completed selections.
-    plan: CompressionPlan,
-    /// State staged by candidate schemes, keyed by cascade position and scheme ID.
-    candidates: FxHashMap<(CascadePosition, SchemeId), Arc<dyn Any + Send + Sync>>,
-}
-
 /// The plan to replay and the recorder for the current call, carried by a
 /// [`CompressorContext`](crate::scheme::CompressorContext).
 #[derive(Debug)]
@@ -96,7 +89,7 @@ pub(crate) struct PlanState {
     /// Maximum deviation allowed when replaying a child decision.
     max_ratio_deviation: f64,
     /// The decisions of the current call.
-    recorded: Mutex<Recording>,
+    recorded: Mutex<CompressionPlan>,
     /// Set when any child fell back from `replay` to full selection.
     child_replanned: AtomicBool,
     /// Set when the root fell through from `replay` to full selection.
@@ -155,45 +148,31 @@ impl PlanState {
         planned.state.as_ref()?.downcast_ref()
     }
 
-    /// Stages a candidate's state until the winning output is known.
-    pub(crate) fn record_state(
-        &self,
-        position: &[(SchemeId, usize)],
-        scheme: SchemeId,
-        state: Arc<dyn Any + Send + Sync>,
-    ) {
-        self.recorded
-            .lock()
-            .candidates
-            .insert((position.to_vec(), scheme), state);
-    }
-
-    /// Records the winner, carrying its state forward when replaying a cached subtree.
+    /// Records only state belonging to the winning output.
     pub(crate) fn record(
         &self,
         position: &[(SchemeId, usize)],
         decision: Decision,
         ratio: f64,
         replaying: bool,
+        update: StateUpdate,
     ) {
-        let mut recorded = self.recorded.lock();
-        let state = match decision {
-            Decision::Scheme(id) if !recorded.candidates.is_empty() => {
-                recorded.candidates.remove(&(position.to_vec(), id))
-            }
-            _ => None,
+        let previous = self
+            .planned(position)
+            .filter(|p| replaying && p.decision == decision);
+        let inherited = previous.is_some() && matches!(update, StateUpdate::Keep);
+        let state = match update {
+            StateUpdate::Keep => previous.and_then(|p| p.state.clone()),
+            StateUpdate::Set(state) => Some(state),
+            StateUpdate::Clear => None,
         };
-        let state = state.or_else(|| {
-            self.planned(position)
-                .filter(|p| replaying && p.decision == decision)
-                .and_then(|p| p.state.clone())
-        });
-        recorded.plan.decisions.insert(
+        self.recorded.lock().decisions.insert(
             position.to_vec(),
             Planned {
                 decision,
                 ratio,
                 state,
+                inherited,
             },
         );
     }
@@ -203,12 +182,8 @@ impl PlanState {
         &self,
         prefix: &[(SchemeId, usize)],
     ) -> FxHashMap<CascadePosition, Planned> {
-        let mut recorded = self.recorded.lock();
-        recorded
-            .candidates
-            .retain(|(pos, _), _| !pos.starts_with(prefix));
-        recorded
-            .plan
+        self.recorded
+            .lock()
             .decisions
             .extract_if(|pos, _| pos.starts_with(prefix))
             .collect()
@@ -221,16 +196,13 @@ impl PlanState {
         snapshot: FxHashMap<CascadePosition, Planned>,
     ) {
         let mut recorded = self.recorded.lock();
-        recorded
-            .plan
-            .decisions
-            .retain(|pos, _| !pos.starts_with(prefix));
-        recorded.plan.decisions.extend(snapshot);
+        recorded.decisions.retain(|pos, _| !pos.starts_with(prefix));
+        recorded.decisions.extend(snapshot);
     }
 
     /// Consumes the state and returns the recorded plan and fallback flags.
     pub(crate) fn into_recorded(self) -> RecordedPlan {
-        let mut plan = self.recorded.into_inner().plan;
+        let mut plan = self.recorded.into_inner();
         // Discard descendants produced by losing full-input trials, including their state.
         let unused: Vec<_> = plan
             .decisions
@@ -261,6 +233,7 @@ mod tests {
 
     use super::Decision;
     use super::PlanState;
+    use super::StateUpdate;
     use super::ratio_within;
     use crate::builtins::FloatDictScheme;
     use crate::builtins::IntDictScheme;
@@ -275,36 +248,42 @@ mod tests {
         let child = FloatDictScheme.id();
         let state = Arc::new(PlanState::new(None, 0.1));
         let ctx = CompressorContext::new().with_plan(Arc::clone(&state));
-        ctx.record_plan_state(root, Table(1));
-        ctx.record_plan_state(child, Table(2));
-        ctx.clone()
-            .with_sampling()
-            .record_plan_state(root, Table(3));
-        ctx.clone().with_trial().record_plan_state(root, Table(4));
+        state.record(
+            &[],
+            Decision::Scheme(root),
+            2.0,
+            false,
+            StateUpdate::Set(Arc::new(Table(1))),
+        );
         for index in 0..2 {
             let nested = ctx.clone().descend_with_scheme(root, index);
-            nested.record_plan_state(child, Table(10 + index));
             state.record(
                 nested.cascade_history(),
                 Decision::Scheme(child),
                 2.0,
                 false,
+                StateUpdate::Set(Arc::new(Table(10 + index))),
             );
         }
-        state.record(&[], Decision::Scheme(root), 2.0, false);
         drop(ctx);
 
         let plan = Arc::into_inner(state).unwrap().into_recorded().plan;
         let replay = Arc::new(PlanState::new(Some(Arc::new(plan)), 0.1));
         let ctx = CompressorContext::new().with_plan(replay);
-        assert!(ctx.replay_state::<Table>(root).is_none());
-        let ctx = ctx.for_replay();
-        assert_eq!(ctx.replay_state::<Table>(root).unwrap().0, 1);
-        assert!(ctx.replay_state::<u32>(root).is_none());
-        assert!(ctx.replay_state::<Table>(child).is_none());
+        assert!(ctx.previous_state::<Table>().is_none());
+        let wrong_scheme = ctx.clone().for_replay(child);
+        assert!(wrong_scheme.previous_state::<Table>().is_none());
+        let ctx = ctx.for_replay(root);
+        assert_eq!(ctx.previous_state::<Table>().unwrap().0, 1);
+        assert!(ctx.previous_state::<u32>().is_none());
+        assert!(ctx.clone().with_trial().previous_state::<Table>().is_none());
+        assert!(ctx.clone().with_sampling().previous_state::<Table>().is_none());
         for index in 0..2 {
-            let nested = ctx.clone().descend_with_scheme(root, index).for_replay();
-            let table = nested.replay_state::<Table>(child).unwrap();
+            let nested = ctx
+                .clone()
+                .descend_with_scheme(root, index)
+                .for_replay(child);
+            let table = nested.previous_state::<Table>().unwrap();
             assert_eq!(table.0, 10 + index);
         }
     }

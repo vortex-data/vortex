@@ -15,6 +15,7 @@ use vortex_buffer::BitBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 
+use super::TrialOutput;
 use crate::CascadingCompressor;
 use crate::scheme::Child;
 use crate::scheme::ChildDecision;
@@ -47,10 +48,22 @@ impl CascadingCompressor {
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        Ok(self.compress_trial(scheme, encoded, compress_ctx, exec_ctx)?.array)
+    }
+
+    /// Keeps the state with the completed array until selection chooses a winner.
+    pub(crate) fn compress_trial(
+        &self,
+        scheme: SchemeId,
+        mut encoded: Encoded,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<TrialOutput> {
         vortex_ensure!(
             !encoded.is_uses_compress(),
             "scheme {scheme} does not implement Scheme::encode, so it has no encoding to compress"
         );
+        let state = std::mem::take(&mut encoded.state);
         let (compress, keep, validity, ctor) = encoded.into_parts();
 
         let compressed = compress
@@ -75,7 +88,11 @@ impl CascadingCompressor {
         #[cfg(debug_assertions)]
         registered.check(scheme, &array)?;
 
-        Ok(array)
+        Ok(TrialOutput {
+            scheme,
+            array,
+            state,
+        })
     }
 
     /// Compresses or keeps a registered child, as the scheme requested unless the policy

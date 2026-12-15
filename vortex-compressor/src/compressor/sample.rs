@@ -16,6 +16,7 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
+use super::TrialOutput;
 use super::cascade::exact_uncompressed_size;
 use crate::CascadingCompressor;
 use crate::scheme::CompressorContext;
@@ -370,7 +371,7 @@ pub(super) fn estimate_with_sampling(
     data: &ArrayAndStats,
     compress_ctx: CompressorContext,
     exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<(EstimateScore, Option<ArrayRef>)> {
+) -> VortexResult<(EstimateScore, Option<TrialOutput>)> {
     let sample = compression_sample(data, scheme.stats_options(), &compress_ctx, exec_ctx)?;
 
     // A sample of only nulls compresses to almost nothing whatever the scheme, so its ratio says
@@ -392,7 +393,7 @@ pub(super) fn estimate_with_sampling(
         compress_ctx.with_sampling()
     };
 
-    let compressed =
+    let output =
         match compressor.compress_with_scheme(scheme, &sample.data, &trial_ctx, exec_ctx) {
             Ok(compressed) => compressed,
             Err(err) => {
@@ -401,7 +402,8 @@ pub(super) fn estimate_with_sampling(
             }
         };
 
-    let fixed = scheme.fixed_nbytes(&compressed);
+    let compressed = &output.array;
+    let fixed = scheme.fixed_nbytes(compressed);
     let after = if fixed == 0 || whole_input || sample.data.array().len() >= data.array().len() {
         compressed.nbytes()
     } else {
@@ -430,7 +432,7 @@ pub(super) fn estimate_with_sampling(
 
     // When `whole_input` is true, `sample.data` is the whole `data` and `trial_ctx` equals
     // `compress_ctx`, so `compressed` is already the exact output for `data`.
-    let reusable = whole_input.then_some(compressed);
+    let reusable = whole_input.then_some(output);
     Ok((score, reusable))
 }
 

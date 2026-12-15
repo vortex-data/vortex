@@ -50,21 +50,23 @@ use crate::scheme::EstimateVerdict;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
 use crate::scheme::SchemeId;
+use crate::scheme::StateUpdate;
 use crate::stats::ArrayAndStats;
 use crate::stats::GenerateStatsOptions;
 use crate::trace;
 
-/// A complete compressed output that a scheme produced while estimating its ratio.
+/// A complete output and the state to retain if it wins, including during full-input trials.
 ///
 /// An estimate callback may store one in its [`ArrayAndStats`]. Its size is a measurement, while
 /// the winning scheme was picked on an estimate, so the compressor keeps the trial output
 /// whenever it is smaller than what the winner actually produced.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct TrialOutput {
     /// The scheme that produced the output.
     pub(crate) scheme: SchemeId,
     /// The compressed array.
     pub(crate) array: ArrayRef,
+    pub(crate) state: StateUpdate,
 }
 
 /// Default scheme for `FixedSizeList` that keeps the list dense and compresses its elements and
@@ -513,7 +515,7 @@ impl CascadingCompressor {
 
         // A planned scheme that is no longer eligible, or that rejects the array, falls back to
         // the full selection.
-        let Some(plan) = compress_ctx.plan() else {
+        let Some(plan) = compress_ctx.plan().filter(|_| compress_ctx.can_replay()) else {
             return self.select_and_compress(
                 &eligible_schemes,
                 default_scheme,
@@ -529,7 +531,7 @@ impl CascadingCompressor {
                 decision: Decision::Unchanged,
                 ..
             }) => {
-                record_decision(&compress_ctx, Decision::Unchanged, 1.0);
+                record_decision(&compress_ctx, Decision::Unchanged, 1.0, StateUpdate::Keep);
                 return Ok(Selection::Unchanged(array, None));
             }
             Some(
@@ -579,7 +581,7 @@ impl CascadingCompressor {
         }
 
         if plan.has_replay() {
-            // A failed replay may already have staged state and compressed children.
+            // A failed replay may already have compressed children.
             plan.take_subtree(compress_ctx.cascade_history());
             if compress_ctx.cascade_history().is_empty() {
                 plan.mark_root_selected();
@@ -624,7 +626,7 @@ impl CascadingCompressor {
             exec_ctx,
         )?
         else {
-            record_decision(&compress_ctx, Decision::Unchanged, 1.0);
+            record_decision(&compress_ctx, Decision::Unchanged, 1.0, StateUpdate::Keep);
             return Ok(Selection::unchanged(data));
         };
         let winner = selected.scheme;
@@ -658,7 +660,7 @@ impl CascadingCompressor {
         let compress_ctx = compress_ctx
             .clone()
             .with_merged_stats_options(opts)
-            .for_replay();
+            .for_replay(scheme.id());
         let data = ArrayAndStats::new(array.clone(), opts);
 
         let usable = match scheme.expected_compression_ratio(&data, compress_ctx.clone(), exec_ctx)
@@ -701,7 +703,7 @@ impl CascadingCompressor {
         data: ArrayAndStats,
         before_nbytes: u64,
         winner_estimate: WinnerEstimate,
-        selected_output: Option<ArrayRef>,
+        selected_output: Option<TrialOutput>,
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Selection> {
@@ -710,7 +712,7 @@ impl CascadingCompressor {
         // the scheme name and cascade history before propagating. Replays are not reported, because
         // the caller falls back to the full selection.
         let _winner_span = trace::winner_compress_span(winner.id(), before_nbytes).entered();
-        let compressed = match selected_output {
+        let output = match selected_output {
             Some(compressed) => compressed,
             None => {
                 let error_ctx = trace::enabled_error_context(&compress_ctx);
@@ -732,14 +734,12 @@ impl CascadingCompressor {
         };
 
         // The winner was picked on estimates. A trial output is measured, so it wins when smaller.
-        let (winning_scheme, compressed) = match data.get::<TrialOutput>() {
-            Some(trial) if trial.array.nbytes() < compressed.nbytes() => {
-                (trial.scheme, trial.array.clone())
-            }
-            _ => (winner.id(), compressed),
+        let output = match data.get::<TrialOutput>() {
+            Some(trial) if trial.array.nbytes() < output.array.nbytes() => (*trial).clone(),
+            _ => output,
         };
 
-        let after_nbytes = compressed.nbytes();
+        let after_nbytes = output.array.nbytes();
         let actual_ratio = (after_nbytes != 0).then(|| before_nbytes as f64 / after_nbytes as f64);
 
         let accepted = after_nbytes < before_nbytes
@@ -754,10 +754,15 @@ impl CascadingCompressor {
 
         if accepted {
             let ratio = before_nbytes as f64 / after_nbytes.max(1) as f64;
-            record_decision(&compress_ctx, Decision::Scheme(winning_scheme), ratio);
-            Ok(Selection::Compressed(compressed))
+            record_decision(
+                &compress_ctx,
+                Decision::Scheme(output.scheme),
+                ratio,
+                output.state,
+            );
+            Ok(Selection::Compressed(output.array))
         } else {
-            record_decision(&compress_ctx, Decision::Unchanged, 1.0);
+            record_decision(&compress_ctx, Decision::Unchanged, 1.0, StateUpdate::Keep);
             Ok(Selection::unchanged(data))
         }
     }
@@ -833,30 +838,41 @@ impl CascadingCompressor {
         data: &ArrayAndStats,
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
+    ) -> VortexResult<TrialOutput> {
         if let Some(trial) = data.get::<TrialOutput>()
             && trial.scheme == scheme.id()
         {
-            return Ok(trial.array.clone());
+            return Ok((*trial).clone());
         }
         let encoded = scheme.encode(data, compress_ctx, exec_ctx)?;
         if encoded.is_uses_compress() {
             // The scheme compresses its children, and any validity it stores, itself.
             #[expect(deprecated, reason = "the fallback for schemes not yet on `encode`")]
-            return scheme.compress(self, data, compress_ctx.clone(), exec_ctx);
+            let array = scheme.compress(self, data, compress_ctx.clone(), exec_ctx)?;
+            return Ok(TrialOutput {
+                scheme: scheme.id(),
+                array,
+                state: StateUpdate::Keep,
+            });
         }
-        self.compress_encoded(scheme.id(), encoded, compress_ctx, exec_ctx)
+        self.compress_trial(scheme.id(), encoded, compress_ctx, exec_ctx)
     }
 }
 
 /// Records `decision` at the cascade position of `compress_ctx`, if it carries a plan.
-fn record_decision(compress_ctx: &CompressorContext, decision: Decision, ratio: f64) {
+fn record_decision(
+    compress_ctx: &CompressorContext,
+    decision: Decision,
+    ratio: f64,
+    state: StateUpdate,
+) {
     if let Some(plan) = compress_ctx.plan() {
         plan.record(
             compress_ctx.cascade_history(),
             decision,
             ratio,
             compress_ctx.is_replaying(),
+            state,
         );
     }
 }

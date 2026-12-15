@@ -22,8 +22,10 @@
 //! [`Scheme`]: crate::scheme::Scheme
 //! [`Scheme::encode`]: crate::scheme::Scheme::encode
 
+use std::any::Any;
 use std::fmt;
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use vortex_array::ArrayRef;
 use vortex_array::ArraySlots;
@@ -151,6 +153,17 @@ fn take<const N: usize>(arrays: &mut Vec<ArrayRef>, what: &str) -> VortexResult<
 pub type EncodedCtor =
     Box<dyn FnOnce(&mut EncodedChildren, &mut ExecutionCtx) -> VortexResult<ArrayRef>>;
 
+/// State is local to a single scheme decision and shared read-only by concurrent replays.
+pub(crate) type SchemeState = Arc<dyn Any + Send + Sync>;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) enum StateUpdate {
+    #[default]
+    Keep,
+    Set(SchemeState),
+    Clear,
+}
+
 /// A scheme's encoding, with its children not compressed yet.
 ///
 /// The compressor compresses every child in [`compress`](Self::compress) and the bitmap in
@@ -169,6 +182,7 @@ pub struct Encoded {
     /// Set by the default [`Scheme::encode`]: the scheme does not implement `encode`, so the
     /// compressor calls the deprecated [`Scheme::compress`] instead.
     uses_compress: bool,
+    pub(crate) state: StateUpdate,
 }
 
 impl Debug for Encoded {
@@ -194,6 +208,7 @@ impl Encoded {
             validity: None,
             ctor: Box::new(ctor),
             uses_compress: false,
+            state: StateUpdate::Keep,
         }
     }
 
@@ -273,6 +288,7 @@ impl Encoded {
             validity,
             ctor,
             uses_compress,
+            state,
         } = self;
         inner_compress.extend(compress);
         inner_keep.extend(keep);
@@ -285,7 +301,24 @@ impl Encoded {
                 wrap(inner, children, exec_ctx)
             }),
             uses_compress,
+            state,
         }
+    }
+
+    /// Saves a value for the next replay of this scheme at this cascade position.
+    ///
+    /// Only a winning encoding can publish state. It stays in memory and is never serialized.
+    /// Omitting this call on replay preserves the previous value. A fresh selection starts
+    /// without state, even when the same scheme wins again.
+    pub fn with_state<T: Send + Sync + 'static>(mut self, state: T) -> Self {
+        self.state = StateUpdate::Set(Arc::new(state));
+        self
+    }
+
+    /// Discards this scheme's previous state if this encoding wins.
+    pub fn clear_state(mut self) -> Self {
+        self.state = StateUpdate::Clear;
+        self
     }
 
     /// Registers the encoding's validity. Its bitmap, if any, is compressed.

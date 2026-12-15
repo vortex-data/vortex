@@ -24,6 +24,8 @@ pub use encoded::ChildRequest;
 pub use encoded::Encoded;
 pub use encoded::EncodedChildren;
 pub use encoded::EncodedCtor;
+pub(crate) use encoded::SchemeState;
+pub(crate) use encoded::StateUpdate;
 pub use estimate::CompressionEstimate;
 pub use estimate::DeferredEstimate;
 pub use estimate::EstimateFn;
@@ -260,6 +262,9 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     /// Register every child of the result in [`Encoded::compress`], or in [`Encoded::keep`] to
     /// leave it uncompressed, and register the encoding's own validity with
     /// [`Encoded::with_validity`].
+    ///
+    /// On replay, a scheme can borrow its last committed state through
+    /// [`CompressorContext::previous_state`] and return updated state with [`Encoded::with_state`].
     ///
     /// Every scheme should implement this. The default makes the compressor call the deprecated
     /// [`compress`](Self::compress) instead, so that schemes written before `encode` keep working.

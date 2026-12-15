@@ -32,7 +32,6 @@ use vortex_utils::aliases::hash_map::HashMap;
 
 use super::dictionary_encoded;
 use crate::CascadingCompressor;
-use crate::compressor::TrialOutput;
 use crate::compressor::estimate_compression_ratio_with_sampling;
 use crate::compressor::exact_uncompressed_size;
 use crate::compressor::sample_slices;
@@ -162,19 +161,16 @@ fn estimate_bytes_dictionary(
             exec_ctx,
         );
     };
-    let compressed = compressor.compress_encoded(
+    let output = compressor.compress_trial(
         scheme.id(),
         dictionary_encoded(scheme, &dictionary),
         &compress_ctx,
         exec_ctx,
     )?;
-    let score = EstimateScore::from_sample_sizes(profile.uncompressed_nbytes, compressed.nbytes());
+    let score = EstimateScore::from_sample_sizes(profile.uncompressed_nbytes, output.array.nbytes());
     // Keep the trial even when its ratio loses: the compressor prefers it to a winner whose
     // actual output turns out larger.
-    data.get_or_insert_with(|| TrialOutput {
-        scheme: scheme.id(),
-        array: compressed,
-    });
+    data.get_or_insert_with(|| output);
     if !score_is_best(score, best_so_far) {
         return Ok(EstimateVerdict::Skip);
     }

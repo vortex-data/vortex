@@ -500,6 +500,7 @@ impl Scheme for TrialStoringScheme {
                 data.get_or_insert_with(|| TrialOutput {
                     scheme: TrialStoringScheme.id(),
                     array,
+                    state: Default::default(),
                 });
                 Ok(EstimateVerdict::Skip)
             },

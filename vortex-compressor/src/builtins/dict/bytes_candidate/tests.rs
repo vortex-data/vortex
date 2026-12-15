@@ -253,7 +253,7 @@ fn completed_candidate_is_reused() -> VortexResult<()> {
         &mut exec_ctx,
     )?;
 
-    assert!(ArrayRef::ptr_eq(&cached.array, &compressed));
+    assert!(ArrayRef::ptr_eq(&cached.array, &compressed.array));
     Ok(())
 }
 
