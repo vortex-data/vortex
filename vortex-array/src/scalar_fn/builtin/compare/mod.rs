@@ -48,6 +48,7 @@ use crate::arrays::extension::ExtensionArrayExt;
 use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
+use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::kernel::ExecuteParentKernel;
@@ -65,6 +66,7 @@ use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::binary::binary_child_name;
 use crate::scalar_fn::builtin::binary::execute_strict_step;
 use crate::scalar_fn::builtin::binary::fmt_infix;
+use crate::scalar_fn::builtin::binary::is_null_operand;
 use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 use crate::scalar_fn::display::ExprDisplay;
@@ -228,6 +230,14 @@ impl ScalarFnVTable for Compare {
             [lhs, rhs] => lhs.eq_ignore_nullability(rhs) && comparable(lhs),
             _ => false,
         }
+    }
+
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        args.probe_until_null(is_null_operand)
     }
 
     fn execute(

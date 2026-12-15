@@ -1812,9 +1812,13 @@ fn test_null_literal_skips_lazy_input_execution_in_scalar_fn_array() -> VortexRe
     let array = ScalarFnArray::try_new(
         PackedGreaterThan::<false>.bind(EmptyOptions),
         [lhs, rhs.into_array()],
-    )?;
+    )?
+    .into_array();
     let mut ctx = SESSION.create_execution_ctx();
 
+    let mut probe = array.repeated_probe();
+    assert!(array.execute_scalar(0, &mut ctx)?.is_null());
+    assert!(probe.execute_scalar(0, &mut ctx)?.is_null());
     assert_arrays_eq!(array, BoolArray::from_iter([None::<bool>]), &mut ctx);
     Ok(())
 }

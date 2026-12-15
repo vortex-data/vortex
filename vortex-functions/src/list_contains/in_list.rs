@@ -8,8 +8,10 @@ use std::fmt::Formatter;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::ScalarFnArray;
+use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::dtype::DType;
 use vortex_array::kernel::SupportsFn;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::ExecutionArgs;
@@ -120,6 +122,20 @@ impl ScalarFnVTable for InList {
             [needle, list] => membership_supports(list, needle),
             _ => false,
         }
+    }
+
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        // As in `compute_list_contains`, the list's validity can decide the result before the
+        // needle is evaluated.
+        if args.is_invalid(1)? || args.is_invalid(0)? {
+            return Ok(Scalar::null(args.dtype().clone()));
+        }
+
+        args.probe_all()
     }
 
     fn execute(

@@ -32,8 +32,10 @@ use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::arrays::Constant;
 use crate::arrays::ScalarFn;
+use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::dtype::DType;
 use crate::kernel::SupportsFn;
+use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
 use crate::scalar_fn::ExecutionArgs;
@@ -76,6 +78,14 @@ impl<F: RowFn> ScalarFnVTable for F {
     // dispatch selects, which are the types execute decodes.
     fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
         row_fn_return_dtype(self, options, args).is_ok()
+    }
+
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        args.probe_until_null(is_null_literal)
     }
 
     fn execute(

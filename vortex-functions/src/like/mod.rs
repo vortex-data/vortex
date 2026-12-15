@@ -21,6 +21,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::varbinview::ResolvedViews;
 use vortex_array::dtype::DType;
@@ -93,6 +94,10 @@ impl Like {
     ) -> VortexResult<ScalarFnArray> {
         ScalarFnArray::try_new(Like.bind(options), [input, pattern])
     }
+}
+
+fn is_null_pattern(pattern: &ArrayRef) -> bool {
+    pattern.as_constant().is_some_and(Scalar::is_null)
 }
 
 impl ScalarFnVTable for Like {
@@ -183,6 +188,18 @@ impl ScalarFnVTable for Like {
         matches!(args, [DType::Utf8(_), DType::Utf8(_)])
     }
 
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        if args.input_matches(1, is_null_pattern)? {
+            return Ok(Scalar::null(args.dtype().clone()));
+        }
+
+        args.probe_all()
+    }
+
     fn execute(
         &self,
         options: &Self::Options,
@@ -202,11 +219,7 @@ impl ScalarFnVTable for Like {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ScalarFnExecutionResult> {
         // A null pattern decides every row without reading the input.
-        if !args.input_matches(1, |pattern| {
-            pattern
-                .as_constant()
-                .is_some_and(|pattern| pattern.is_null())
-        })? {
+        if !args.input_matches(1, is_null_pattern)? {
             require_input!(args, 0 => AnyColumnar);
             require_input!(args, 1 => AnyColumnar);
         }

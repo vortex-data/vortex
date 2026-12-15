@@ -192,7 +192,8 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     }
 
     /// Read one row through the input probes. The default evaluates all arguments as constants.
-    /// Functions with conditional inputs must read only the arguments needed for this row.
+    /// Functions with conditional inputs must skip the same inputs as batch execution. A strict
+    /// function can still require every input because evaluating a child can fail.
     fn probe_scalar(
         &self,
         _options: &Self::Options,

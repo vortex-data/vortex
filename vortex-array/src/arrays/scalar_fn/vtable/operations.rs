@@ -35,6 +35,27 @@ impl ScalarFnProbe<'_, '_> {
         self.state.array().array().dtype()
     }
 
+    /// Tests the original input at `slot` before probing turns each value into a constant.
+    pub fn input_matches(
+        &mut self,
+        slot: usize,
+        predicate: fn(&ArrayRef) -> bool,
+    ) -> VortexResult<bool> {
+        let input = self
+            .state
+            .slot(slot)?
+            .vortex_expect("ScalarFnArray child slot is present");
+        Ok(predicate(input.array()))
+    }
+
+    /// Returns whether the input at `slot` is null for this row.
+    pub fn is_invalid(&mut self, slot: usize) -> VortexResult<bool> {
+        self.state
+            .slot(slot)?
+            .vortex_expect("ScalarFnArray child slot is present")
+            .execute_is_invalid(self.index, self.ctx)
+    }
+
     /// Read the input at `slot` for this row, reusing its preparation across repeated reads.
     pub fn get(&mut self, slot: usize) -> VortexResult<Scalar> {
         self.state
@@ -52,17 +73,40 @@ impl ScalarFnProbe<'_, '_> {
         value.cast(self.dtype())
     }
 
-    pub(crate) fn probe_all(&mut self) -> VortexResult<Scalar> {
+    /// Reads every input in order and executes the function on one row of constants.
+    pub fn probe_all(&mut self) -> VortexResult<Scalar> {
+        self.probe_inputs(false)
+    }
+
+    /// Skips the remaining inputs when the batch executor can return an all-null result.
+    pub(crate) fn probe_until_null(
+        &mut self,
+        is_null_operand: fn(&ArrayRef) -> bool,
+    ) -> VortexResult<Scalar> {
+        if self.dtype().is_nullable() && self.state.array().iter_children().any(is_null_operand) {
+            return Ok(Scalar::null(self.dtype().clone()));
+        }
+
+        self.probe_inputs(true)
+    }
+
+    fn probe_inputs(&mut self, short_circuit_null: bool) -> VortexResult<Scalar> {
         let array = self.state.array();
         let mut inputs = Vec::with_capacity(array.child_count());
         for slot in 0..array.child_count() {
             let value = self.get(slot)?;
-            if value.is_null()
+
+            // The executor checks again after a lazy input becomes columnar. A single null
+            // in a mixed-validity input doesn't let it skip a fallible sibling.
+            if short_circuit_null
+                && value.is_null()
                 && slot + 1 < array.child_count()
-                && array.scalar_fn().signature().is_strict()
+                && !AnyColumnar::matches(array.get_child(slot))
+                && (array.len() == 1 || array.get_child(slot).all_invalid(self.ctx)?)
             {
                 return Ok(Scalar::null(array.dtype().clone()));
             }
+
             inputs.push(ConstantArray::new(value, 1).into_array());
         }
 
@@ -112,25 +156,6 @@ impl OperationsVTable<ScalarFn> for ScalarFn {
                 }
                 if let Some(retained) = retained {
                     *retained = ScalarFnProbeState::Direct;
-                }
-            }
-        }
-
-        // A null columnar operand can decide a strict result before a fallible sibling runs.
-        if array.dtype().is_nullable()
-            && array.child_count() > 1
-            && array.scalar_fn().signature().is_strict()
-            && array.iter_children().any(|c| !AnyColumnar::matches(c))
-        {
-            for (slot, child) in array.iter_children().enumerate() {
-                if child.dtype().is_nullable()
-                    && AnyColumnar::matches(child)
-                    && state
-                        .slot(slot)?
-                        .vortex_expect("ScalarFnArray child slot is present")
-                        .execute_is_invalid(index, ctx)?
-                {
-                    return Ok(Scalar::null(array.dtype().clone()));
                 }
             }
         }
@@ -457,13 +482,14 @@ mod tests {
         let field = struct_arr.get_item("ok")?;
         assert_eq!(field.execute_scalar(1, &mut ctx)?, Scalar::from(43u32));
 
-        // Strict function with a null columnar child on the right skips fallible lhs.
+        // Compare skips a fallible lhs when the rhs is all null.
         let all_null_rhs = PrimitiveArray::new(buffer![0u32, 0], Validity::AllInvalid).into_array();
         let cmp = div_zero.compare(all_null_rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
         assert_eq!(
             cmp.execute_scalar(0, &mut ctx)?,
             Scalar::null(DType::Bool(Nullability::Nullable))
         );
+        assert!(cmp.repeated_probe().execute_scalar(0, &mut ctx)?.is_null());
         Ok(())
     }
 }

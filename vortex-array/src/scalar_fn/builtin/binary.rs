@@ -13,6 +13,7 @@ use std::fmt::Formatter;
 use vortex_error::VortexResult;
 
 use crate::AnyColumnar;
+use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::matcher::Matcher;
 use crate::require_input;
@@ -45,6 +46,11 @@ pub(super) fn fmt_infix(
     write!(f, ")")
 }
 
+pub(super) fn is_null_operand(array: &ArrayRef) -> bool {
+    array.as_constant().is_some_and(|scalar| scalar.is_null())
+        || (AnyColumnar::matches(array) && matches!(array.validity(), Ok(Validity::AllInvalid)))
+}
+
 /// Executes a strict two-operand function when its operands are ready.
 ///
 /// The operands are ready when both are columnar. An all-null operand, such as a null constant or
@@ -57,13 +63,7 @@ pub(super) fn execute_strict_step<V: ScalarFnVTable>(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ScalarFnExecutionResult> {
     let columnar = |idx| args.input_matches(idx, AnyColumnar::matches);
-    let null = |idx| {
-        args.input_matches(idx, |array| {
-            array.as_constant().is_some_and(|scalar| scalar.is_null())
-                || (AnyColumnar::matches(array)
-                    && matches!(array.validity(), Ok(Validity::AllInvalid)))
-        })
-    };
+    let null = |idx| args.input_matches(idx, is_null_operand);
 
     let ready = (columnar(0)? && columnar(1)?) || null(0)? || null(1)?;
     if !ready {
@@ -84,6 +84,7 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
@@ -133,13 +134,52 @@ mod tests {
         let overflow = max.numeric(max.clone(), NumericOperator::Add)?;
         let null = PrimitiveArray::new(buffer![0i8], Validity::AllInvalid).into_array();
 
-        let result = overflow.numeric(null, NumericOperator::Add)?;
+        // The executor can discover an all-null lhs after executing it.
+        let lazy_null = null.numeric(max, NumericOperator::Add)?;
+        for result in [
+            overflow.numeric(null, NumericOperator::Add)?,
+            lazy_null.numeric(overflow, NumericOperator::Add)?,
+        ] {
+            let expected = PrimitiveArray::from_option_iter([None::<i8>]);
+            assert_arrays_eq!(result, expected, &mut ctx);
+            let mut probe = result.repeated_probe();
+            assert!(result.execute_scalar(0, &mut ctx)?.is_null());
+            assert!(probe.execute_scalar(0, &mut ctx)?.is_null());
+        }
 
-        assert_arrays_eq!(
-            result,
-            PrimitiveArray::from_option_iter([None::<i8>]),
-            &mut ctx
-        );
+        Ok(())
+    }
+
+    #[test]
+    fn one_null_row_does_not_skip_a_fallible_operand() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let division = buffer![1i32, 1]
+            .into_array()
+            .numeric(buffer![0i32, 1].into_array(), NumericOperator::Div)?;
+        let mixed = PrimitiveArray::from_option_iter([None, Some(1i32)]).into_array();
+        let lazy_mixed = mixed.numeric(buffer![1i32, 1].into_array(), NumericOperator::Add)?;
+        for result in [
+            division.numeric(mixed, NumericOperator::Add)?,
+            lazy_mixed.numeric(division, NumericOperator::Add)?,
+        ] {
+            let mut probe = result.repeated_probe();
+
+            for err in [
+                result
+                    .clone()
+                    .execute::<Canonical>(&mut ctx)
+                    .expect_err("batch"),
+                result
+                    .execute_scalar(0, &mut ctx)
+                    .expect_err("one-off probe"),
+                probe
+                    .execute_scalar(0, &mut ctx)
+                    .expect_err("repeated probe"),
+            ] {
+                assert!(err.to_string().contains("division by zero"), "{err}");
+            }
+        }
+
         Ok(())
     }
 }
