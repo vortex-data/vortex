@@ -57,15 +57,13 @@ type NewDType = fn(&mut Unstructured<'_>, usize) -> AResult<DType>;
 /// Given argument dtypes A..., return expression valid for R(A...) for some R
 type Rule = fn(&[DType]) -> Vec<Call>;
 
-/// A candidate function call with a target dtype for each argument.
-///
 /// The tree builder places the current expression in one matching position
 /// and fills the rest with existing expressions or literals.
 #[derive(Clone)]
 pub(crate) struct Call {
     pub(crate) function: ScalarFnRef,
     pub(crate) args: Vec<DType>,
-    /// Indices of literal-only arguments.
+    /// Indices of arguments that must be literals.
     pub(crate) literal_args: &'static [usize],
 }
 
