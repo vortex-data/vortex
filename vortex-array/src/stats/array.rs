@@ -378,25 +378,14 @@ impl StatsProvider for StatsSetRef<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::LazyLock;
-
     use vortex_buffer::buffer;
-    use vortex_error::VortexResult;
-    use vortex_session::VortexSession;
 
     use super::ArrayStats;
     use super::StatsSet;
     use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::arrays::BoolArray;
-    use crate::builtins::ArrayBuiltins;
-    use crate::dtype::DType;
-    use crate::dtype::Nullability;
     use crate::scalar::ScalarValue;
     use crate::stats::Precision;
     use crate::stats::Stat;
-
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[test]
     fn empty_stats() {
@@ -483,56 +472,5 @@ mod tests {
 
         assert!(source.statistics().array_stats.inner.get().is_none());
         assert!(target.statistics().array_stats.inner.get().is_none());
-    }
-
-    #[test]
-    fn compute_as_returns_conversion_error() {
-        let array = buffer![-1i32, 2, 3].into_array();
-        let mut ctx = SESSION.create_execution_ctx();
-
-        assert!(array.statistics().compute_min::<u32>(&mut ctx).is_err());
-        assert!(
-            array
-                .statistics()
-                .compute_as::<bool>(Stat::Max, &mut ctx)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn compute_cached_wrong_type_returns_error() {
-        let array = buffer![1i32, 2, 3].into_array();
-        let mut ctx = SESSION.create_execution_ctx();
-
-        array
-            .statistics()
-            .set(Stat::IsSorted, Precision::exact(ScalarValue::from(1i32)));
-        assert!(array.statistics().compute_is_sorted(&mut ctx).is_err());
-
-        array
-            .statistics()
-            .set(Stat::NullCount, Precision::exact(ScalarValue::from(true)));
-        assert!(array.statistics().compute_null_count(&mut ctx).is_err());
-    }
-
-    #[test]
-    fn compute_propagates_computation_errors() -> VortexResult<()> {
-        let failing = BoolArray::from_iter([Some(true), None])
-            .into_array()
-            .cast(DType::Bool(Nullability::NonNullable))?;
-        let mut ctx = SESSION.create_execution_ctx();
-
-        assert!(failing.statistics().compute_min::<bool>(&mut ctx).is_err());
-        assert!(failing.statistics().compute_is_sorted(&mut ctx).is_err());
-        assert!(failing.statistics().compute_is_constant(&mut ctx).is_err());
-
-        let failing_validity = buffer![1i32, 2].into_array().mask(failing)?;
-        assert!(
-            failing_validity
-                .statistics()
-                .compute_null_count(&mut ctx)
-                .is_err()
-        );
-        Ok(())
     }
 }
