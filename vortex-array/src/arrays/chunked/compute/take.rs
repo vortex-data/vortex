@@ -305,7 +305,9 @@ fn take_chunked_in_order(
     let indices_values = indices.as_slice::<u64>();
     let n = indices_values.len();
     let chunk_offsets = array.chunk_offset_values();
-    let out_dtype = array.dtype().union_nullability(indices.dtype().nullability());
+    let out_dtype = array
+        .dtype()
+        .union_nullability(indices.dtype().nullability());
     let run_validity = if out_dtype.is_nullable() {
         Validity::AllValid
     } else {
@@ -881,12 +883,13 @@ fn take_piecewise_chunked(
         return Ok(Some(result));
     }
 
-    // Long out-of-order runs: append a slice of each run to the result in output order, so the
-    // rows are decoded once and copied once.
-    if !array.dtype().is_nested()
-        && output_len >= runs.len() * MIN_AVERAGE_DIRECT_RUN
-        && (sparse_long_runs(array, &plans, runs.len(), output_len)
-            || slices_reduce(array, &runs, ctx)?)
+    // Append slices in output order for long runs. Variant needs this even for short runs:
+    // its flattened core can still be chunked, so a reorder take could recurse indefinitely.
+    if array.dtype().is_variant()
+        || (!array.dtype().is_nested()
+            && output_len >= runs.len() * MIN_AVERAGE_DIRECT_RUN
+            && (sparse_long_runs(array, &plans, runs.len(), output_len)
+                || slices_reduce(array, &runs, ctx)?))
     {
         let mut flattener = ChunkFlattener::new(array.dtype(), output_len, ctx.allocator());
 
@@ -2198,7 +2201,8 @@ mod tests {
     }
 
     #[test]
-    fn test_take_chunked_variant_heterogeneous_shredded_unsorted_and_nullable() -> VortexResult<()> {
+    fn test_take_chunked_variant_heterogeneous_shredded_unsorted_and_nullable() -> VortexResult<()>
+    {
         let mut ctx = SESSION.create_execution_ctx();
         let make_core = |vals: &[i32]| -> VortexResult<ArrayRef> {
             Ok(ChunkedArray::try_new(
@@ -2215,58 +2219,55 @@ mod tests {
         };
 
         // Two Variant chunks with incompatible shredded dtypes (`i32` vs `u64`).
-        let chunk0 = VariantArray::try_new(
-            make_core(&[10, 20])?,
-            Some(buffer![10i32, 20].into_array()),
-        )?
-        .into_array();
-        let chunk1 = VariantArray::try_new(
-            make_core(&[30, 40])?,
-            Some(buffer![30u64, 40].into_array()),
-        )?
-        .into_array();
+        let chunk0 =
+            VariantArray::try_new(make_core(&[10, 20])?, Some(buffer![10i32, 20].into_array()))?
+                .into_array();
+        let chunk1 =
+            VariantArray::try_new(make_core(&[30, 40])?, Some(buffer![30u64, 40].into_array()))?
+                .into_array();
         let chunked = ChunkedArray::try_new(
             vec![chunk0, chunk1],
             DType::Variant(Nullability::NonNullable),
         )?
         .into_array();
 
-        // Unsorted non-nullable take across both heterogeneous chunks.
-        let unsorted = chunked.take(buffer![3u64, 0, 2, 1].into_array())?;
-        assert_eq!(unsorted.len(), 4);
-        assert_eq!(
-            unsorted.execute_scalar(0, &mut ctx)?,
-            Scalar::variant(Scalar::primitive(40u64, Nullability::NonNullable))
+        let expected = |values: Vec<Scalar>| {
+            ChunkedArray::from_iter(
+                values
+                    .into_iter()
+                    .map(|value| ConstantArray::new(value, 1).into_array()),
+            )
+        };
+        let ten = Scalar::variant(Scalar::from(10i32));
+        let twenty = Scalar::variant(Scalar::from(20i32));
+        let thirty = Scalar::variant(Scalar::from(30u64));
+        let forty = Scalar::variant(Scalar::from(40u64));
+        assert_arrays_eq!(
+            chunked.take(buffer![3u64, 0, 2, 1].into_array())?,
+            expected(vec![
+                forty.clone(),
+                ten.clone(),
+                thirty.clone(),
+                twenty.clone()
+            ]),
+            &mut ctx
         );
-        assert_eq!(
-            unsorted.execute_scalar(1, &mut ctx)?,
-            Scalar::variant(Scalar::primitive(10i32, Nullability::NonNullable))
-        );
-        assert_eq!(
-            unsorted.execute_scalar(2, &mut ctx)?,
-            Scalar::variant(Scalar::primitive(30u64, Nullability::NonNullable))
-        );
-        assert_eq!(
-            unsorted.execute_scalar(3, &mut ctx)?,
-            Scalar::variant(Scalar::primitive(20i32, Nullability::NonNullable))
-        );
-
-        // Unsorted nullable take over non-nullable Variant chunks.
         let nullable_indices =
             PrimitiveArray::from_option_iter([Some(2u64), None, Some(0)]).into_array();
-        let nullable_out = chunked.take(nullable_indices)?;
-        assert_eq!(nullable_out.dtype(), &DType::Variant(Nullability::Nullable));
-        assert_eq!(nullable_out.len(), 3);
-        assert!(nullable_out.execute_scalar(1, &mut ctx)?.is_null());
-        assert_eq!(
-            nullable_out.execute_scalar(0, &mut ctx)?,
-            Scalar::variant(Scalar::primitive(30u64, Nullability::NonNullable))
-                .into_nullable()
+        assert_arrays_eq!(
+            chunked.take(nullable_indices)?,
+            expected(vec![
+                thirty.clone().into_nullable(),
+                Scalar::null(DType::Variant(Nullability::Nullable)),
+                ten.clone().into_nullable(),
+            ]),
+            &mut ctx
         );
-        assert_eq!(
-            nullable_out.execute_scalar(2, &mut ctx)?,
-            Scalar::variant(Scalar::primitive(10i32, Nullability::NonNullable))
-                .into_nullable()
+        let pieces = contiguous_pieces(&[0, 2, 1, 3], &[1, 1, 1, 1])?;
+        assert_arrays_eq!(
+            chunked.take(pieces)?,
+            expected(vec![ten, thirty, twenty, forty]),
+            &mut ctx
         );
         Ok(())
     }
