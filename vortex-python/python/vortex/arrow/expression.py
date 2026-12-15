@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-from typing import overload
+from __future__ import annotations
+
+from typing import Any, overload
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -29,7 +31,7 @@ def ensure_vortex_expression(expression: pc.Expression | Expr | None, *, schema:
     return expression
 
 
-def _field_for_substrait(field: pa.Field) -> pa.Field:
+def _field_for_substrait(field: pa.Field[Any]) -> pa.Field[Any]:
     # PyArrow's to_substrait doesn't support view types. Vortex treats these as equivalent.
     # https://github.com/vortex-data/vortex/issues/5759
     if field.type == pa.string_view():
@@ -65,7 +67,8 @@ def _normalize_view_literals(expression: pc.Expression) -> pc.Expression | None:
     sink = pa.BufferOutputStream()
     with ipc.new_file(sink, batch.schema) as writer:
         writer.write_batch(batch)
-    return restore(sink.getvalue())
+    normalized = restore(sink.getvalue())
+    return normalized if isinstance(normalized, pc.Expression) else None
 
 
 def arrow_to_vortex(arrow_expression: pc.Expression, schema: pa.Schema) -> Expr:
