@@ -32,7 +32,7 @@ use crate::array::shredded_list;
 /// Arrow looks up each field name in a read-only dictionary and panics if a
 /// name is missing. Complete the dictionary before projecting the fields to
 /// fold back into bytes so retained fields also have IDs on the next read.
-pub(super) fn prepare_unshredding(
+pub(crate) fn prepare_unshredding(
     array: ArrayView<'_, ParquetVariant>,
     projection: Option<&[FieldName]>,
     ctx: &mut ExecutionCtx,

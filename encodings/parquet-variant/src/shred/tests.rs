@@ -460,6 +460,37 @@ fn reshreds_nested_and_mixed_fields_without_losing_values() -> VortexResult<()> 
 }
 
 #[test]
+fn unifies_shadowed_fields_with_missing_typed_field_ids() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"a":"first"}"#,
+        r#"{"a":"second","b":"typed"}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let first = shred_into(raw.slice(0..1)?, object(&[("a", utf8())]))?;
+    let second = shred(raw.slice(1..2)?, &object(&[("b", utf8())]), &mut ctx)?;
+    // The residual dictionary only knows a. Unioning the two schemas shadows
+    // a and forces b back into that same dictionary during unification.
+    let residual_json: ArrowArrayRef =
+        Arc::new(StringArray::from_iter_values([r#"{"a":"second"}"#]));
+    let residual =
+        ParquetVariant::from_arrow_variant(&json_to_variant(&residual_json)?, &SESSION.arrow())?;
+    let residual = residual.as_::<ParquetVariant>();
+    let second = ParquetVariant::try_new(
+        second.validity()?,
+        residual.metadata().clone(),
+        residual.value().cloned(),
+        second.as_::<ParquetVariant>().typed_value().cloned(),
+    )?;
+    let chunks = ChunkedArray::from_iter([first, second.into_array()])
+        .into_array()
+        .execute::<VariantArray>(&mut ctx)?;
+    let plain = shred_into(chunks.into_array(), raw.dtype().clone())?;
+    assert_arrays_eq!(plain, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
 fn reshreds_padded_fields_from_different_chunks() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let raw = variants()?;
