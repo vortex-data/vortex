@@ -48,7 +48,9 @@ impl CascadingCompressor {
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        Ok(self.compress_trial(scheme, encoded, compress_ctx, exec_ctx)?.array)
+        Ok(self
+            .compress_trial(scheme, encoded, compress_ctx, exec_ctx)?
+            .array)
     }
 
     /// Keeps the state with the completed array until selection chooses a winner.

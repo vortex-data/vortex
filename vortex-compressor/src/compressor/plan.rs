@@ -277,7 +277,12 @@ mod tests {
         assert_eq!(ctx.previous_state::<Table>().unwrap().0, 1);
         assert!(ctx.previous_state::<u32>().is_none());
         assert!(ctx.clone().with_trial().previous_state::<Table>().is_none());
-        assert!(ctx.clone().with_sampling().previous_state::<Table>().is_none());
+        assert!(
+            ctx.clone()
+                .with_sampling()
+                .previous_state::<Table>()
+                .is_none()
+        );
         for index in 0..2 {
             let nested = ctx
                 .clone()

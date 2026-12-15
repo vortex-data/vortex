@@ -17,6 +17,7 @@ use crate::stats::GenerateStatsOptions;
 /// Maximum cascade depth for compression.
 pub const MAX_CASCADE: usize = 3;
 
+/// Replay mode at the current cascade position.
 #[derive(Debug, Clone, Copy)]
 enum Replay {
     /// Look up the recorded decision at this position.
@@ -95,6 +96,7 @@ impl CompressorContext {
         matches!(self.replay, Replay::Scheme(_))
     }
 
+    /// Whether to consult the plan before selecting a scheme at this position.
     pub(crate) fn can_replay(&self) -> bool {
         matches!(self.replay, Replay::Pending)
     }

@@ -66,6 +66,7 @@ pub(crate) struct TrialOutput {
     pub(crate) scheme: SchemeId,
     /// The compressed array.
     pub(crate) array: ArrayRef,
+    /// State change associated with this exact output.
     pub(crate) state: StateUpdate,
 }
 

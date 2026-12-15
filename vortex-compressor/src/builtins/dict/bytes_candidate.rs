@@ -167,7 +167,8 @@ fn estimate_bytes_dictionary(
         &compress_ctx,
         exec_ctx,
     )?;
-    let score = EstimateScore::from_sample_sizes(profile.uncompressed_nbytes, output.array.nbytes());
+    let score =
+        EstimateScore::from_sample_sizes(profile.uncompressed_nbytes, output.array.nbytes());
     // Keep the trial even when its ratio loses: the compressor prefers it to a winner whose
     // actual output turns out larger.
     data.get_or_insert_with(|| output);

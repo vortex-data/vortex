@@ -156,11 +156,15 @@ pub type EncodedCtor =
 /// State is local to a single scheme decision and shared read-only by concurrent replays.
 pub(crate) type SchemeState = Arc<dyn Any + Send + Sync>;
 
+/// How a winning encoding updates the state at its cascade position.
 #[derive(Debug, Clone, Default)]
 pub(crate) enum StateUpdate {
+    /// Inherit the replayed state, or start empty on fresh selection.
     #[default]
     Keep,
+    /// Save a new value for subsequent replays.
     Set(SchemeState),
+    /// Discard any previously saved value.
     Clear,
 }
 
@@ -182,6 +186,7 @@ pub struct Encoded {
     /// Set by the default [`Scheme::encode`]: the scheme does not implement `encode`, so the
     /// compressor calls the deprecated [`Scheme::compress`] instead.
     uses_compress: bool,
+    /// Proposed state change, applied only if this encoding wins.
     pub(crate) state: StateUpdate,
 }
 
