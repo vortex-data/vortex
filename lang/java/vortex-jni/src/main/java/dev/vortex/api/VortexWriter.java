@@ -179,13 +179,8 @@ public final class VortexWriter implements AutoCloseable {
         }
 
         /**
-         * Partition columns at content-defined boundaries instead of fixed row counts, so edited versions of the same
-         * dataset share most of their encoded bytes on content-addressed storage such as Hugging Face Xet. Off by
-         * default.
-         *
-         * <p>This is an experimental write mode that trades cross-chunk dictionary encoding and block coalescing for
-         * deduplication-friendly output. Zone maps and per-chunk compression still apply, and the file is read like any
-         * other.
+         * Experimental. Split columns based on content instead of fixed row counts so unchanged data can
+         * deduplicate after edits. Off by default.
          */
         public Builder contentDefinedChunking(boolean contentDefinedChunking) {
             this.contentDefinedChunking = contentDefinedChunking;

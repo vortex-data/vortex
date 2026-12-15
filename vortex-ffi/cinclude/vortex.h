@@ -605,7 +605,7 @@ typedef struct {
 } vx_scan_options;
 
 /**
- * File write options. All fields are optional; zero-initialize this struct for default behavior.
+ * File write options.
  */
 typedef struct {
     /**
@@ -613,8 +613,8 @@ typedef struct {
      */
     bool compact;
     /**
-     * If true, partition columns at content-defined boundaries so edited versions of a dataset
-     * deduplicate well on content-addressed storage.
+     * Experimental. By default, split columns at fixed row counts. Set to true to split
+     * based on content instead, so unchanged data can deduplicate after edits.
      */
     bool content_defined_chunking;
 } vx_write_options;

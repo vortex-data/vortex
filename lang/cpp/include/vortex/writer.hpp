@@ -14,18 +14,17 @@
 namespace vortex {
 
 /**
- * File write configuration. Fields are append-only and should be set via
- * designated initializers.
+ * File write configuration.
  *
  * Example:
  *
  * Writer writer = Writer::open(session, "file.vortex", dtype, {.content_defined_chunking = true});
  */
 struct WriteOptions {
-    // If true, prefer smaller file size over read throughput and latency.
+    // Allow Zstd for strings and binary and Pco for numbers. This can slow reads.
     bool compact = false;
-    // If true, partition columns at content-defined boundaries so edited versions of
-    // a dataset deduplicate well on content-addressed storage (e.g. Hugging Face Xet).
+    // Experimental. By default, split columns at fixed row counts. Set to true to split
+    // based on content instead, so unchanged data can deduplicate after edits.
     bool content_defined_chunking = false;
 };
 
@@ -39,9 +38,10 @@ struct WriteOptions {
  */
 class Writer {
 public:
-    static Writer open(const Session &session, std::string_view path, const DataType &dtype);
-    static Writer
-    open(const Session &session, std::string_view path, const DataType &dtype, const WriteOptions &options);
+    static Writer open(const Session &session,
+                       std::string_view path,
+                       const DataType &dtype,
+                       const WriteOptions &options = {});
 
     Writer(const Writer &) = delete;
     Writer &operator=(const Writer &) = delete;

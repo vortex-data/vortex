@@ -23,10 +23,6 @@ void Writer::Deleter::operator()(vx_array_sink *ptr) const noexcept {
     vx_array_sink_abort(ptr);
 }
 
-Writer Writer::open(const Session &session, std::string_view path, const DataType &dtype) {
-    return open(session, path, dtype, {});
-}
-
 Writer Writer::open(const Session &session,
                     std::string_view path,
                     const DataType &dtype,

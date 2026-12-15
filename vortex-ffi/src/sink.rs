@@ -54,9 +54,8 @@ pub struct vx_array_sink {
 
 /// Open a file sink with an explicit layout strategy.
 ///
-/// This is a Rust API for FFI crates layered on top of `vortex-ffi`. A `dtype` that the enabled editions do not permit is rejected
-/// before the file is created. File creation and write errors are reported when the returned sink
-/// is closed.
+/// The enabled editions must permit the dtype before the writer creates the file.
+/// File creation and write errors are reported when the returned sink is closed.
 ///
 /// # Safety
 ///
@@ -99,14 +98,14 @@ pub unsafe fn vx_array_sink_open_file_with_strategy(
     })))
 }
 
-/// File write options. All fields are optional; zero-initialize this struct for default behavior.
+/// File write options.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct vx_write_options {
     /// If true, use compact encodings that trade read throughput for smaller file size.
     pub compact: bool,
-    /// If true, partition columns at content-defined boundaries so edited versions of a dataset
-    /// deduplicate well on content-addressed storage.
+    /// Experimental. By default, split columns at fixed row counts. Set to true to split
+    /// based on content instead, so unchanged data can deduplicate after edits.
     pub content_defined_chunking: bool,
 }
 
