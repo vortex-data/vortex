@@ -374,7 +374,6 @@ fn validate_rejects_inconsistent_declarations() -> VortexResult<()> {
     );
 
     for (id, expected) in [
-        (EditionId::undated("test"), "must be mutable"),
         (EditionId::new("Test", 2026, 1, 0), "lowercase family"),
         (EditionId::new("test", 2026, 13, 0), "month in 01-12"),
     ] {
@@ -533,32 +532,55 @@ fn undated_id_cannot_alias_a_dated_edition() -> VortexResult<()> {
 
 #[test]
 fn undated_edition_must_be_alone_in_its_family() -> VortexResult<()> {
-    let editions = session();
-    editions.declare_edition(Edition {
-        id: EditionId::undated("test"),
-        immutable: false,
-        min_library_version: None,
-    })?;
+    static ROLLING: EditionDeclaration = EditionDeclaration {
+        edition: Edition {
+            id: EditionId::undated("test"),
+            immutable: false,
+            min_library_version: None,
+        },
+        added: &[EditionMember::array(&"test.rolling")],
+    };
 
-    let error = editions.validate().unwrap_err().to_string();
-    assert!(error.contains("only edition in its family"), "{error}");
+    let dated = &DECLARATIONS[0];
+    for (first, conflicting) in [(&ROLLING, dated), (dated, &ROLLING)] {
+        let session = VortexSession::empty();
+        session.editions().declare_family(&TEST_FAMILY)?;
+        session.register_edition(first)?;
+        session.enable_edition(first.edition.id)?;
+        let members = session.enabled_component_ids(ComponentKind::Array);
+
+        let error = session
+            .register_edition(conflicting)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("only edition in its family"), "{error}");
+        assert!(session.enable_edition(conflicting.edition.id).is_err());
+        assert_eq!(session.enabled_component_ids(ComponentKind::Array), members);
+        session.editions().validate()?;
+    }
 
     Ok(())
 }
 
-/// An edition that never freezes, such as `UNSTABLE`, can never record a minimum version.
 #[test]
-fn edition_that_never_freezes_must_remain_a_draft() -> VortexResult<()> {
+fn undated_edition_must_be_a_mutable_draft() -> VortexResult<()> {
     let editions = EditionSession::empty();
     editions.declare_family(&unstable::FAMILY)?;
-    editions.declare_edition(Edition {
-        id: UNSTABLE,
-        immutable: false,
+    let rolling = unstable::DECLARATION.edition;
+    let immutable = Edition {
+        immutable: true,
+        ..rolling
+    };
+    let frozen = Edition {
         min_library_version: Some("1.0.0"),
-    })?;
+        ..rolling
+    };
 
-    let error = editions.validate().unwrap_err().to_string();
-    assert!(error.contains("never freezes"), "{error}");
+    for (edition, expected) in [(immutable, "must be mutable"), (frozen, "never freezes")] {
+        let error = editions.declare_edition(edition).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(editions.find(&UNSTABLE).is_none());
+    }
     Ok(())
 }
 

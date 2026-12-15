@@ -59,6 +59,9 @@ use vortex_session::registry::Id;
 ///
 /// Dated editions inherit the members of earlier editions in the same family. A rolling
 /// edition uses the family name alone because it is the only edition in its family.
+///
+/// [`Ord`] sorts identifiers by family, then by date and revision. Use
+/// [`Self::is_at_or_before`] to determine whether an edition inherits a member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EditionId {
     /// The edition family, e.g. `core`.

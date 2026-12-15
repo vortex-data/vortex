@@ -60,10 +60,30 @@ impl Inner {
     }
 
     fn check_edition(&self, edition: Edition) -> VortexResult<String> {
-        let key = edition.id.to_string();
+        let id = edition.id;
+        let key = id.to_string();
         if self.editions.contains_key(&key) {
             vortex_bail!("duplicate edition {key}");
         }
+        if id.date.is_none() && edition.immutable {
+            vortex_bail!("undated edition {id} must be mutable");
+        }
+        if !edition.immutable && !edition.is_draft() {
+            vortex_bail!(
+                "edition {id} never freezes, so it cannot record a min_library_version; \
+                 promote members into a new edition"
+            );
+        }
+
+        if let Some(existing) = self.editions.values().find(|other| {
+            other.id.family == id.family && (id.date.is_none() || other.id.date.is_none())
+        }) {
+            vortex_bail!(
+                "an undated edition must be the only edition in its family, got {} and {id}",
+                existing.id,
+            );
+        }
+
         Ok(key)
     }
 
@@ -195,7 +215,8 @@ impl EditionSession {
         self.inner.read().families.get(name).copied()
     }
 
-    /// Declare an edition. Errors if an edition with the same id is already declared.
+    /// Declare an edition. IDs must be unique. An undated edition must be a mutable
+    /// draft and the only edition in its family.
     pub fn declare_edition(&self, edition: Edition) -> VortexResult<()> {
         let mut inner = self.inner.write();
         let key = inner.check_edition(edition)?;
@@ -257,9 +278,9 @@ impl EditionSession {
     }
 
     /// Validate all registered declarations. Errors on editions in undeclared families,
-    /// inclusions referencing undeclared editions, undated editions that can freeze or share a
-    /// family, frozen editions following drafts, malformed version strings, and members
-    /// requiring a release newer than their edition declares.
+    /// inclusions referencing undeclared editions, frozen editions following drafts,
+    /// malformed version strings, and members requiring a release newer than their
+    /// edition declares.
     pub fn validate(&self) -> VortexResult<()> {
         let editions = self.editions();
 
@@ -277,16 +298,6 @@ impl EditionSession {
                     edition.id.family,
                 );
             }
-            if edition.id.date.is_none() && edition.immutable {
-                vortex_bail!("undated edition {} must be mutable", edition.id);
-            }
-            if !edition.immutable && !edition.is_draft() {
-                vortex_bail!(
-                    "edition {} never freezes, so it cannot record a min_library_version; \
-                     promote members into a new edition",
-                    edition.id
-                );
-            }
             if let Some(version) = edition.min_library_version
                 && parse_release(version).is_none()
             {
@@ -301,14 +312,6 @@ impl EditionSession {
             let (prev, next) = (&pair[0], &pair[1]);
             if prev.id.family != next.id.family {
                 continue;
-            }
-
-            if prev.id.date.is_none() || next.id.date.is_none() {
-                vortex_bail!(
-                    "an undated edition must be the only edition in its family, got {} and {}",
-                    prev.id,
-                    next.id,
-                );
             }
 
             if prev.is_draft() && !next.is_draft() {
