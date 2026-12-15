@@ -20,6 +20,11 @@ impl OperationsVTable<ScalarFn> for ScalarFn {
     type ProbeState = ();
 
     /// The evaluated scalar carries the row's nullness, so no separate validity check is needed.
+    ///
+    /// A function need not evaluate every input, for example a CASE WHEN skips its unselected
+    /// branches and `is_not_null` reads only validity. An input whose read fails is therefore
+    /// passed as a lazy one-row slice, as batch execution passes it: the function raises the
+    /// error again only if it evaluates that input.
     fn probe_scalar(
         state: &mut ProbeState<'_, ScalarFn>,
         index: usize,
@@ -31,7 +36,11 @@ impl OperationsVTable<ScalarFn> for ScalarFn {
             let mut child = state
                 .slot(slot)?
                 .vortex_expect("ScalarFnArray child slot is present");
-            inputs.push(ConstantArray::new(child.execute_scalar(index, ctx)?, 1).into_array());
+            let input = match child.execute_scalar(index, ctx) {
+                Ok(scalar) => ConstantArray::new(scalar, 1).into_array(),
+                Err(_) => child.array().slice(index..index + 1)?,
+            };
+            inputs.push(input);
         }
 
         let args = VecExecutionArgs::new(inputs, 1);
@@ -90,14 +99,23 @@ mod tests {
     use crate::arrays::scalar_fn::vtable::ScalarFn;
     use crate::assert_arrays_eq;
     use crate::compute::conformance::consistency::test_scalar_probe_consistency;
+    use crate::dtype::DType;
+    use crate::dtype::DecimalDType;
+    use crate::dtype::FieldNames;
+    use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::scalar::NumericOperator;
     use crate::scalar::Scalar;
+    use crate::scalar_fn::ScalarFnVTableExt;
     use crate::scalar_fn::TypedScalarFnInstance;
+    use crate::scalar_fn::builtin::cast::Cast;
     use crate::scalar_fn::builtin::compare::Compare;
+    use crate::scalar_fn::builtin::is_not_null::IsNotNull;
     use crate::scalar_fn::builtin::literal::Literal;
     use crate::scalar_fn::builtin::numeric::Numeric;
     use crate::scalar_fn::builtin::operators::CompareOperator;
+    use crate::scalar_fn::builtin::pack::Pack;
+    use crate::scalar_fn::builtin::pack::PackOptions;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -305,6 +323,30 @@ mod tests {
     fn scalar_fn_probe_preserves_nested_nulls_and_slices() -> VortexResult<()> {
         let array = scalar_nested_add()?;
         test_scalar_probe_consistency(&array, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    /// `is_not_null` reads only the validity of its input, so batch execution never evaluates the
+    /// failing cast below the non-nullable `pack`. Reading a row must not evaluate it either.
+    #[test]
+    fn scalar_fn_probe_does_not_evaluate_unused_fallible_child() -> VortexResult<()> {
+        let ctx = &mut SESSION.create_execution_ctx();
+        let decimal = DType::Decimal(DecimalDType::new(61, -39), Nullability::Nullable);
+        let values = PrimitiveArray::from_iter([1u16, 2]).into_array();
+        let cast = ScalarFnArray::try_new(Cast.bind(decimal), [values])?.into_array();
+        let options = PackOptions {
+            names: FieldNames::from(["a"]),
+            nullability: Nullability::NonNullable,
+        };
+        let pack = ScalarFnArray::try_new(Pack.bind(options), [cast])?.into_array();
+        let array = IsNotNull::new(pack).into_array();
+
+        assert_arrays_eq!(array, BoolArray::from_iter([true, true]), ctx);
+        assert_eq!(array.execute_scalar(1, ctx)?, Scalar::from(true));
+        assert_eq!(
+            array.repeated_probe().execute_scalar(0, ctx)?,
+            Scalar::from(true)
+        );
         Ok(())
     }
 
