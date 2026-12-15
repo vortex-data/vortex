@@ -1680,6 +1680,41 @@ NVMe. It is not turned on for scans without lists: that is every scan's concurre
 engine owners' decision. (On NVMe, V2 is 1.4-1.6x V1 on four of the flat tables with or
 without the rule: lists inside flat chunks, not this branch's subject.)
 
+### StatPopGen's full scans on NVMe: level at the median, 7% behind at the best run
+
+q02 to q06 are 1.01-1.11 of V1 by min and 0.96-1.03 by median in every session since E24.
+20 iterations at 1M, 2M and 4M values a chunk give the same numbers (8M, a chunk a partition,
+is 1.2x), so it is not the chunk size. Profiles of q02 and q05, 30-40 iterations each scan:
+
+- The work is the same to within 2%: q02 is `take_byte_records` and `fill_records` (dictionary
+  codes to genotypes), q05 is a pushed-down `list_sum(list_transform(GT, g IS NOT NULL))`
+  that spends 35% of the query turning bits into doubles one at a time and 25% summing them,
+  on either scan.
+- V2 uses 8% more CPU, and no symbol holds it: zeroed allocations under Pivco decoding are
+  the largest (1.6 to 2.6 billion cycles of 95), then a tail of compiles, array-tree
+  deserialization and `arc_swap` bookkeeping in Patched arrays, each a tenth of a percent.
+- V1's runs vary more (q02: min 34.1, median 38.9 ms) than V2's (36.3, 36.3).
+
+Nothing here is the list source's to fix.
+
+## E34: nested TPC-H, a suite nothing here was tuned on
+
+`tpch-nested` (the repository's port of DataFusion Comet's nested benchmark: every table's
+non-key columns in a one-element `list<struct>`, the 22 TPC-H queries with an unnest) is pinned
+to V1 in CI because V2 could not read list layouts. SF 10, generated with this branch's writer
+(2.0 GB of Vortex), DataFusion, 5 iterations (`e34-*`):
+
+| Storage | V2 list to V1 list (geomean of 22; min, median) | Behind V1                    |
+| ------- | ----------------------------------------------- | ---------------------------- |
+| NVMe    | 0.90, 0.90                                      | q22 only (1.03, 1.09; 38 ms) |
+
+Row counts and hashes of all 22 queries are equal between V1 and V2.
+
+### Correctness on the E32 tree
+
+The three suites again after E31 and E32's changes: 139 row counts equal, 129 hashes equal,
+and the ten that differ are the nine `LIMIT 10` shapes and `events` 43.
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
