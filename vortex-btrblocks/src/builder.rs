@@ -788,9 +788,14 @@ mod tests {
             (0..131_072u32).map(|row| (row % 20 == 0).then(|| f64::from(row).sqrt())),
         )
         .into_array();
-        let builder = BtrBlocksCompressorBuilder::empty()
+        let mut builder = BtrBlocksCompressorBuilder::empty()
             .with_new_scheme(&float::ALPRDScheme)
             .with_new_scheme(&float::NullDominatedSparseScheme);
+        // Compare interior Sparse patches: the CUDA preset never writes Patched arrays.
+        builder
+            .allowed
+            .excluded
+            .extend([float_patches_id(), integer_patches_id()]);
         let mut ctx = SESSION.create_execution_ctx();
         let control = builder.clone().build().compress(&input, &mut ctx)?;
         let cuda = builder
