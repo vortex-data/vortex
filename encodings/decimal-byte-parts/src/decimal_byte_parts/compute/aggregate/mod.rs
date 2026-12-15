@@ -95,8 +95,10 @@ impl DynAggregateKernel for DecimalBytePartsAggregateKernel {
             acc.fold_partial(MinMaxPartial::from_result(acc.args(), Some(result))?)?;
         } else if accumulator.aggregate_fn().is::<Min>() {
             accumulator.combine_partials(&min.into_nullable())?;
-        } else {
+        } else if accumulator.aggregate_fn().is::<Max>() {
             accumulator.combine_partials(&max.into_nullable())?;
+        } else {
+            return Ok(false);
         }
         Ok(true)
     }
