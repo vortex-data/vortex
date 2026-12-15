@@ -388,7 +388,11 @@ mod builtin {
     }
 
     fn fill_null(pool: &[DType]) -> Vec<Call> {
-        over(pool, |_| true, vx::fill_null(hole(), hole()))
+        let mut calls = over(pool, |_| true, vx::fill_null(hole(), hole()));
+        for call in &mut calls {
+            call.literal_indices = &[1];
+        }
+        calls
     }
 
     fn mask(pool: &[DType]) -> Vec<Call> {
