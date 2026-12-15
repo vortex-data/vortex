@@ -41,7 +41,8 @@ What is left behind V1, and whose it is:
 
 - S3 request sizes on heavy reads (PolarSignals q01/q08 1.0-1.2, nested TPC-H q12/q13 1.3,
   `structs` full scan 1.4): the stock coalescer, which sizes requests without regard to
-  whether connections are idle or busy. Out of scope by the owner's instruction.
+  whether connections are idle or busy. Out of scope by the owner's instruction, and the
+  "too large" half rests on the simulator's extrapolation past 8 MiB (see the trace after E36).
 - PolarSignals q05 on S3 (1.4; reads no list): a predicate read that costs a round. Measured
   fix in `02f9c19dc`, removed because it breaks an engine invariant.
 - StatPopGen q03-q05 on NVMe: 6-11% behind at the best run, level at the median (E32).
@@ -1864,12 +1865,10 @@ What each one is for:
   the difference between beating V1 and matching it on StatPopGen (0.78 against 0.95) and on
   every shape of listbench. PolarSignals is level in the geomean because it splits: the queries
   that read lengths or a few lists lose without the index (q02 0.63 to 0.80, q10 0.44 to 0.51,
-  q11 0.45 to 0.56), while the three heaviest reads are *faster* without it (q03 0.97 to 0.76,
-  q08 1.14 to 0.78, q01 1.04 to 0.81 by minimum and level by median). That is E26's finding
-  again: read ahead, their bytes are stated all at once and the stock coalescer turns them into
-  16 MiB requests while connections sit idle; offsets first, the same bytes arrive in two
-  rounds of smaller requests. E27 looked for a rule that tells the two apart and found none
-  that does not cost StatPopGen, whose heavy reads need the read-ahead.
+  q11 0.45 to 0.56), while the three heaviest reads came out faster without it in these two rounds (q03 0.97 to
+  0.76, q08 1.14 to 0.78, q01 1.04 to 0.81 by minimum and level by median). **That did not
+  reproduce** in a traced rerun of q08 (below: level, and noisier without the index), so
+  it is noise, not a finding.
 - **Narrowing a single run: `LIMIT 10` only** (1.09 to 1.41 on NVMe, 0.49 to 0.59 on S3), and
   nothing anywhere else.
 - **Sizing by values: PolarSignals** (q00 0.66 to 3.37 on NVMe without it, q01/q03/q08 1.4 to
@@ -1890,6 +1889,50 @@ reads, so the stock coalescer builds requests half the size, and with every conn
 (E32) that is what costs. It is the mirror of PolarSignals q01/q08 above, and both are the
 coalescer sizing requests without regard to whether connections are idle or busy. Not this
 branch's to change.
+
+### Why a larger request can be slower here, and how far to trust it (`tr-q08-*`)
+
+Owner's objection: a bigger request should beat many small ones, because each request pays a
+fixed latency. Checked against the simulator's model and a GET trace of PolarSignals q08.
+
+What the profile charges (`vortex-bench/src/s3/model.rs`): a sample is drawn from the band for
+the request's size and the in-flight count, its header and first-byte times are charged as
+they are, and its transfer time is scaled linearly by bytes. Headers are 15-20 ms for requests
+up to 1 MiB and 20-30 ms in the largest band; the largest band is 768 observations, **all of
+exactly 8 MiB** (the probe's requests), at 55-65 ms of transfer, about 135 MB/s. Every request
+over 1 MiB is priced from those: about 25 ms + bytes at 135 MB/s. So 1 MiB is about 33 ms,
+4 MiB 55 ms, 16 MiB 150 ms. The fixed cost equals the transfer at 3-4 MiB.
+
+The trace, six iterations each (query ms; GETs and MB an iteration; where the bytes are):
+
+| | Query, min-max | GETs | MB | Requests of 8 MiB or more | Their cost, median / max | Last GET starts | IO span |
+| - | -------------- | ---- | --- | ------------------------ | ------------------------ | --------------- | ------- |
+| V1 | 355-485 | 200 | 347 | 5 a query, 49 MB | 125 / 208 ms | 150 ms in | 259-381 ms |
+| V2 | 416-538 | 113 | 352 | 15 a query, 200 MB | 152 / 393 ms | 65-105 ms in | 339-457 ms |
+| V2, no index | 359-804 | 478 | 363 | 1 a query, 12 MB | 104 / 225 ms | 190-200 ms in | 292-763 ms |
+
+So the objection holds for what it is about: V2 has fewer rounds and its last request starts
+50-80 ms before V1's. What costs is that a request is carried by one connection: V2 states a
+chunk's bytes at once, the coalescer finds more neighbours and builds 16 MiB requests, and a
+query waits for its slowest request, 150-390 ms, while V1's are 40-70 ms each on connections
+that were idle anyway. Merging sixteen 1 MiB neighbours saves fifteen requests and no time
+unless they would have queued for a connection (`structs`, where larger is better) or run in
+sequence.
+
+How far to trust it:
+
+- Everything over 8 MiB is a linear extrapolation from one probe size. Real connections may
+  well carry a larger request faster per byte.
+- The model has no shared bandwidth: each connection gets its 135 MB/s whatever else is in
+  flight. These runs average about 1 GB/s, under this instance's 15 Gbit/s, but a burst is not.
+- **E36's "faster without the index" on PolarSignals q03/q08 does not reproduce**: here q08
+  without the index is 1.01 by minimum and 1.13 by median, the same as with it (1.17, 1.11),
+  and far noisier. Two rounds of five iterations were not enough to call it; struck from the
+  conclusions above.
+- The gap this is about is 10-17% of one query, about 60 ms.
+
+AWS's own guidance for parallel ranged GETs is 8-16 MB parts, which is the stock cap. Nothing
+here is evidence strong enough to argue with the default.
 
 ### `LIMIT 10` on the wide nested tables: the plan for the whole file (NVMe)
 
